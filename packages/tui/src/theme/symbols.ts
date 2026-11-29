@@ -2,8 +2,9 @@
  * Symbol presets: the glyph tables (`data/symbols.json`) and the
  * `SymbolSet` a theme hands painters.
  */
-// The logger subpath, not the `@oh-my-pi/pi-utils` barrel (which loads the native addon):
+// The logger and dirs subpaths, not the `@oh-my-pi/pi-utils` barrel (which loads the native addon):
 // key-hint formatting reads these tables on addon-free CLI paths (`omp --help`).
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { type BoxGlyphs, CONSERVATIVE_EMOJI, type EmojiSupport, type SymbolSet } from "./contract";
 import SYMBOL_DATA from "./data/symbols.json" with { type: "json" };
@@ -13,6 +14,23 @@ import type { SpinnerFramesOverride, SymbolPreset } from "./schema";
 export type SymbolTable = Readonly<Record<string, string>>;
 
 const PRESETS: Readonly<Record<SymbolPreset, SymbolTable>> = SYMBOL_DATA.presets;
+/**
+ * Company-intranet Unicode preset: the default unicode table with the few
+ * emoji glyphs older terminals rarely cover rewritten as text symbols. Only
+ * the unicode preset takes this patch, and a theme's own `symbols.overrides`
+ * still apply after it, so an explicit ASCII/nerd preset or per-glyph theme
+ * setting wins.
+ */
+const OFFLINE_UNICODE: SymbolTable = {
+	...PRESETS.unicode,
+	"cmd.eraser": "×",
+	"cmd.extension": "⊞",
+	"cmd.compass": "→",
+	"cmd.stethoscope": "✚",
+	"cmd.power": "■",
+	"icon.tokens": "#",
+	"icon.extensionHook": "↪",
+};
 const SPINNERS: Readonly<
 	Record<SymbolPreset, { readonly status: readonly string[]; readonly activity: readonly string[] }>
 > = SYMBOL_DATA.spinners;
@@ -51,7 +69,7 @@ export function languageKey(lang: string | undefined): string | undefined {
 
 /** The glyph table of a preset (no theme overrides). */
 export function presetSymbols(preset: SymbolPreset): SymbolTable {
-	return PRESETS[preset];
+	return preset === "unicode" && isCompanyOffline() ? OFFLINE_UNICODE : PRESETS[preset];
 }
 
 /** Options a theme file gives its symbols. */
@@ -92,7 +110,7 @@ export class ThemeSymbols implements SymbolSet {
 
 	constructor(options: SymbolOptions) {
 		this.preset = options.preset;
-		const base = PRESETS[options.preset];
+		const base = presetSymbols(options.preset);
 		const table: Record<string, string> = { ...base };
 		const overrides = options.overrides ?? {};
 		for (const key in overrides) {

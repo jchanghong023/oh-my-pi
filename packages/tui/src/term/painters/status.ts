@@ -24,6 +24,8 @@ export interface StatusRowOptions {
 	readonly separator?: string;
 	/** Groups to draw (default both). */
 	readonly groups?: StatusGroups;
+	/** A layout that already fit the same rows can paint them without fitting again. */
+	readonly fit?: StatusFit;
 }
 
 /** A painted row and the segments' hit regions in it. */
@@ -171,10 +173,12 @@ export function statusRow(cx: PaintContext, segs: readonly UiNode[], options: St
 	const width = cx.width;
 	const separator = options.separator ?? cx.theme.style("dim", "·");
 	const sepWidth = visibleWidth(separator);
-	const { left, right, leftWidth, rightWidth } = fitStatus(cx, segs, {
-		separatorWidth: sepWidth,
-		...(options.groups ? { groups: options.groups } : {}),
-	});
+	const { left, right, leftWidth, rightWidth } =
+		options.fit ??
+		fitStatus(cx, segs, {
+			separatorWidth: sepWidth,
+			...(options.groups ? { groups: options.groups } : {}),
+		});
 	if (left.length === 0 && right.length === 0) return { row: "", hits: [] };
 
 	const hits: Hit[] = [];
