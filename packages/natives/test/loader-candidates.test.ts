@@ -23,7 +23,7 @@ const TAG = `${process.platform}-${process.arch}`;
 const LEAF_PACKAGE = `@oh-my-pi/pi-natives-${TAG}`;
 const ADDON = `pi_natives.${TAG}.node`;
 const LOADER_SOURCES = path.join(import.meta.dir, "..", "native");
-const LOADER_MODULES = ["loader-state.js", "embedded-addon.js", "version-sentinel.js"];
+const LOADER_MODULES = ["loader-state.js", "embedded-addon.js", "offline-root.js", "version-sentinel.js"];
 
 const roots: string[] = [];
 
@@ -188,7 +188,7 @@ describe("native loader candidate resolution", () => {
 		// A file there may come from any build of this version and passes the
 		// release-version check, so falling back to it after a failed
 		// extraction would load another build's addon.
-		const versionedDir = "/home/u/.omp/natives/18.20.2";
+		const versionedDir = path.resolve("/home/u/.omp/natives/18.20.2");
 		const shared = path.join(versionedDir, "pi_natives.linux-x64-modern.node");
 		const userData = "/home/u/.local/bin/pi_natives.linux-x64-modern.node";
 		const own = path.join(versionedDir, "embedded-aaaa", "pi_natives.linux-x64-modern.node");

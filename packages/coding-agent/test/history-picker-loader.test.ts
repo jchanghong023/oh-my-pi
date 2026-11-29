@@ -17,6 +17,7 @@ import { jsx } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { initWithStartupBackground } from "./helpers/startup-background";
 
 const LOADER = "Loading the session history";
 const PICKER = "pick the point to continue from";
@@ -88,7 +89,9 @@ const LONG = 200;
 
 async function start(exchanges: number): Promise<void> {
 	appendExchanges(exchanges);
-	await mode.init({ suppressWelcomeIntro: true });
+	// The deferred startup background repaints the status line after its reads;
+	// wait for it so the `steady` frame the loading-frame test diffs against is final.
+	await initWithStartupBackground(mode, { suppressWelcomeIntro: true });
 	await mode.renderInitialMessages();
 	void mode.getUserInput();
 	await term.settle();

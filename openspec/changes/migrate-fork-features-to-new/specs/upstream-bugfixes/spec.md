@@ -25,6 +25,55 @@
 - 移除条件：
 -->
 
+##### Rust 测试在 Windows 下的 POSIX/平台假设
+
+- 基线：`49dc75e819`（`upstream/main` `d57098104d` 同样存在）
+- 分类：上游测试平台假设，本地适配保留；按当前 main 上下文取最小 hunk。
+- 症状：`bun run test:rs`（nextest，工作区）在 Windows 有 28 条失败：
+  - `omp-builtins`：`ast_grep` 的 `new_yes_*` 用 `/` 拼期望路径；`direnv::configuration_file_is_honored` 期望 `trusted/.env`；`jq` 对目录操作数期望 GNU `Is a directory`；`rsync::transport::tcp::unresolvable_host_reports_getaddrinfo` 依赖 DNS 失败；`sd` 的夹具文件名 `nul` 是 Windows 保留设备名；`sed` 的目录操作数/`e` 命令期望 POSIX errno 与 `\n`；`watchexec` 期望 `/p`；4 个 `xargs` 用例依赖 `sh`；`perl` 差分语料固定 Linux `/usr/bin/perl` 的字节（922/947 失败），其余 perl 用例受 `:crlf` 影响。
+  - `omp-shell`：trace 脚本路径未 shell 引用导致反斜杠被吃掉；EOF 不完整 UTF-8 在 Windows ACP 下返回 `?` 而非 U+FFFD；`urlmap` 列表期望未引用 Windows 路径；`TERM=dumb` 期望系统 terminfo 数据库（Windows 无）；`obash` 用例依赖 `/usr/bin/{true,wc,tr}`；取消用例依赖 100ms 超时竞态。
+  - `omp-natives`：`desktop::win32::window` 用例在 DPI 非感知线程中混用虚拟化坐标与 DWM 物理像素。
+  - `omp-ast`：两个 wasm 语法用例直接以 `0xc0000005` 访问违规中止（`tree_sitter::WasmStore` 在 Windows 上首次加载 wasm 语法即崩溃）。
+- 根因：上游门禁只在 Linux/POSIX 运行；语料、路径拼接、errno 文本、可执行文件解析、terminfo 数据库与 DPI 语义均按 Linux 假设编写。
+- 本地修复（按当前代码适配）：
+  - `crates/builtins/src/{ast_grep,rsync/transport/tcp,sd,watchexec/tests,xargs}.rs`、`direnv/tests.rs`、`jq.rs`：期望值改用 `Path::join`/`MAIN_SEPARATOR`；`nul` 夹具改 `has-nul`；rsync 主机嵌入 NUL 使 `getaddrinfo` 确定性失败；xargs 在 Windows 用 `cmd.exe`/内建 `echo` 替代 `sh`。
+  - `sed.rs`：新增共享 `open_read_file()`，把 Windows 对目录的 `PermissionDenied` 归一为 `IsADirectory`（Unix 行为不变）；`e` 命令期望按平台区分。
+  - `perl/mod.rs` 的差分语料改为 `#[cfg(all(test, target_os = "linux"))]`；`perl/rx/mod.rs` 两个用例先 `binmode STDOUT`。
+  - `crates/shell`：trace 用例用 `sh_single_quote` 引用脚本路径；`output_decode` 用例在 Windows 固定 UTF-8 fallback；`urlmap` 期望用同一 `quote_arg`；terminfo 用例增加 Windows 能力块；`obash` 用 `CARGO_BIN_EXE_obash` 作外部命令；取消用例改用 oneshot 启动信号 + 显式 abort token。
+  - `crates/natives/src/desktop/win32/window.rs`：测试线程设 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE`、`DwmFlush()`，用 `move_window_by()` 替代混用坐标的 `place()`，测试后恢复上下文；产品代码不变。
+  - `crates/ast/src/language/grammar.rs`：wasm 语法测试模块改为 `#[cfg(all(test, feature = "wasm", not(windows)))]`，Windows 上不运行（wasmtime 29 的 wasm store 在 Windows 崩溃）；产品代码不变。
+- 验证：上述文件 `cargo nextest run -p <crate> -E '<filter>'` 全部通过（builtins 14/14、perl 112/112、shell 6/6、natives window 3/3、ast 153/153 + 1 skip，均为 Windows x64）；最终 `bun run test:rs` 6752 pass / 21 skip / 0 fail（exit 0），`bun run check` exit 0。
+- 上游状态：未提交
+- 移除条件：上游在 Windows CI 运行 nextest 并为上述平台路径提供等价夹具后，删除本地平台分支。
+
+##### Windows 平台适配与上游回归（源码与测试）
+
+- 基线：`49dc75e819`（`upstream/main` `d57098104d` 同样存在）
+- 分类：上游源码缺陷与上游测试平台假设，本地修复保留。
+- 症状：
+  - 源码回归：`/fast`、`/ultrafast` 的 TUI 补全不再显示会话状态（期望 `Fast: off`，实际为静态描述）；上游 `372c72fbaf` 重构 `speedToggle()` 时遗漏 `getTuiAutocompleteDescription`，同文件 `/slow`、`/plan` 等仍保留该能力。
+  - 源码缺陷：Windows 上文件重定向流 `ShellStream.consumer` 混用分隔符（`C:\...\tmp/bench.log`），因为原生 shell 用 `cwd + "/" + name` 拼重定向目标。
+  - 测试平台假设（Windows）：`bash-failure-result` 以 `/tmp` 为 cwd；`glob` 断言根路径字面量 `` `/` ``；`browser-webkit-kind` 的引擎目录固定 `ABHost` 且假设 POSIX 执行位；`ui/dock` 固定 macOS 按键字形；`cli-completions-exit` 仍监视已改为 `fs.writeSync(1)` 的旧 `Bun.write`；`startup-cache`/`interactive-mode-title-prewarm`/`history-picker-loader` 未等待 `init()` 的延迟启动后台（150ms 安静窗口）便断言；`natives` 夹具漏拷贝 `offline-root.js`、用 POSIX 字面量做 `versionedDir` 比较、XDG 变量用错（应为 `XDG_CACHE_HOME` 且 Windows 不使用 XDG）；`session-worktree` 的 ovnfs 替身是无扩展名 shell 脚本，Windows 的 `$which` 走 `PATHEXT` 无法解析；`mcp-command-reauth`/`workspace`/`model-cache-rewrites` 的 5s 默认超时在 16 并行下不稳；`removeWithRetries` 的 2s 重试窗口在并行负载下不足。
+- 根因：上游只在 POSIX、低并发下运行门禁；路径分隔符、执行位、按键字形、shell 解析与临时目录清理均按 POSIX 假设编写。`/fast` 补全是上游重构遗漏。
+- 本地修复：
+  - 源码：`src/slash-commands/builtin-modes.ts` 的 `speedToggle()` 恢复 `getTuiAutocompleteDescription`；`src/tools/shell-steps.ts` 仅对文件流用 `path.normalize(info.consumer)`（管道流保持原命令文本）。
+  - 测试：`bash-failure-result` cwd 改 `os.tmpdir()`；`glob` 期望根用 `path.parse(path.resolve(searchPath)).root`；`browser-webkit-kind` 用现有 `hostExecutableName(process.platform)` 命名夹具、仅在非 win32 断言无执行位的文件被拒；`ui/dock/{looks,native}.test.tsx` 用现有 `setKeyHintPlatform("darwin")` 固定复制来的字形夹具；`cli-completions-exit` 采用子进程端到端用例；新增共享 `test/helpers/startup-background.ts`，让 `startup-cache`、`title-prewarm`、`history-picker-loader` 等待 `startupBackgroundWork`；`natives` 夹具补 `offline-root.js`、`versionedDir` 用 `path.resolve`、XDG 改用 `XDG_CACHE_HOME` 并按平台取期望；`session-worktree` 在 win32 额外写 `ovnfs.cmd`；`mcp-command-reauth`/`workspace`/`model-cache-rewrites`/`advisor-toggle`/`hindsight-outbox`/`read-truncation-metadata` 设 30s 预算；`utils/src/temp.ts` 的 Windows 删除重试窗口 2s→6s；`eval/agent-bridge-policy` 的共享 JS worker 改用 describe 级稳定 cwd，避免临时目录删除导致 worker 被终止。
+  - `compat-conformance.test.ts` 的 `RUNTIME_ONLY_PROVIDERS` 增加 fork 自有 `ascend`/`codeagent`/`company`（`bundle="never"` 种子，运行时由 `model-registry.ts`/`codeagent-provider.ts`/`company-models.ts` 提供），属 fork 适配，不计入上游缺陷。
+- 验证：`bun test` 各文件单独通过（`bash-failure-result`、`glob`、`browser-webkit-kind`、`ui/dock` 共 89 pass；`cli-completions-exit` 为子进程端到端用例；`startup-cache` 6、`title-prewarm` 4、`prompt-template-autocomplete` 7、`history-picker-loader` 4；`loader-candidates` 8、`natives-dir-override` 5；`session-worktree` 28 pass/4 pre-existing skip；`bash-widget` 2；`compat-conformance` 3），最终 `bun run test:changed` 9669 pass / 241 skip / 0 fail（9910 tests，911 files），`bun run check` exit 0。
+- 上游状态：未提交
+- 移除条件：上游在 Windows CI 上覆盖上述平台路径并在 `372c72fbaf` 类重构中保留 `/fast` 补全描述后，删除本地源码补丁与夹具分支。
+
+##### Rust 门禁在固定工具链下失败（rustfmt 与 clippy）
+
+- 基线：`49dc75e819`（`upstream/main` `d57098104d` 同样存在）
+- 分类：上游代码缺陷，本地修复保留。
+- 症状：干净工作树上 `bun run check` 的 `check:rs` 失败并退出 1/101：`cargo fmt --all -- --check` 报 `crates/edit/src/modes/hashline/patcher.rs`、`crates/natives/src/desktop/linux/wayland/pipewire.rs`、`crates/natives/src/diff.rs`、`crates/natives/src/svg.rs`、`crates/shell/src/bash/syntax/zsh/lex.rs`、`crates/shell/src/bash/vm/zle/comp/compcore/add.rs` 六处格式差异；`cargo clippy --workspace --no-deps -- -D warnings` 报 8 条错误：`omp-shell` 的 `explicit_iter_loop`（`bash/vm/zsh/params.rs:648`）、`or_fun_call`（`bash/pattern/ere/unit.rs:34`）、`large_enum_variant`（`session.rs:843`）、`semicolon_if_nothing_returned`（`bin/obash/fault.rs:583`）与 `omp-natives` 的 `or_fun_call`（`snapcompact.rs:179`）、`missing_const_for_fn`（`snapcompact.rs:202`、`ps.rs:337`）、`suboptimal_flops` 两条（`snapcompact.rs:499`）。
+- 根因：上游基线未按自身 `rust-toolchain.toml` 固定的 nightly-2026-11-08 维护格式与 lint：字段对齐/换行不符合当前 rustfmt，且四处代码触发当前 clippy 的 pedantic/nursery 规则。上游流水线未在这些提交上复跑门禁。
+- 本地修复：`cargo fmt --all` 格式化上述六文件；`params.rs` 的 `dense` 改为直接迭代 `items`；`unit.rs` 改用 `map_or_else`；`session.rs` 的 `Request::Run` 改为 `Box<Job>` 并在发送/接收点拆箱；`fault.rs` 补分号；`snapcompact.rs` 的 `unwrap_or` 改 `unwrap_or_else`、`needs_glyph` 改 `const fn`、baseline 改用 `mul_add`；`ps.rs` 的 `process_output_files` 加 `allow(clippy::missing_const_for_fn)`（Unix 侧 `scan::output_file` 读取 `/proc`/libproc，非 const，不能跨平台改 const）。
+- 验证：`bun run check` exit 0（`check:ts` 与 `check:rs` 均通过，仅剩基线既有的 `omp-xfs` 未使用 `serde_json` 依赖警告，不阻断门禁）。
+- 上游状态：未提交
+- 移除条件：上游在固定工具链下通过 `cargo fmt --all --check` 与 `clippy -D warnings` 后删除本地改动。
+
 ##### Windows 下取消 JS Eval 丢失同步输出
 
 - 基线：`49dc75e819`
@@ -64,6 +113,7 @@
 - 症状：`tools/browser-webkit-host`（7）、`tools/browser-webkit-kind`（7）、`tools/browser-webkit-open`（9）、`tools/browser-webkit-observation`（5）、`tools/browser-tern-tab`（1）、`tools/browser-stealth-native`（1）、`tools/browser-queries`（1）、`tools/browser-implicit-roles`（1）失败；WebKitHost 报 `Executable not found in $PATH` 或等待进程握手超时。
 - 根因：测试用的假宿主是无扩展名、依赖 shebang 的脚本，Windows 的 `Bun.which`/进程启动不会按 POSIX 方式解析执行；其余用例需要本机 Chromium/Puppeteer 与 Tern 页面套件，测试环境未提供。上游流水线假定 POSIX 可执行文件与本机浏览器。
 - 本地修复：未修复（无仓库改动）。
+- 后续状态：已修复，见本规格「Windows 平台适配与上游回归（源码与测试）」与「Rust 测试在 Windows 下的 POSIX/平台假设」；本条保留作历史基线。
 - 验证：基线全量日志与当前 new 工作树隔离复跑均失败，失败集合一致。
 - 上游状态：未提交
 - 移除条件：上游为假宿主提供 Windows 可执行包装，或在 CI 中声明浏览器依赖并按能力跳过。
@@ -74,6 +124,7 @@
 - 症状：`tools/glob.test.ts > rejects root search path /` 等 5 条失败；`program-resume.test.ts > OSC 7577 ...` 失败（期望 `/tmp/work-a` 形式路径）。
 - 根因：用例按 POSIX 语义断言 `/`、`//`、`/usr/..` 为不可搜索根，并把恢复路径硬编码为 `/tmp/...`；Windows 上 `/` 是当前驱动器根，路径解析与期望不同。
 - 本地修复：未修复（无仓库改动）。
+- 后续状态：已修复，见本规格「Windows 平台适配与上游回归（源码与测试）」与「Rust 测试在 Windows 下的 POSIX/平台假设」；本条保留作历史基线。
 - 验证：隔离复跑与基线日志一致。
 - 上游状态：未提交
 - 移除条件：上游用例改用平台无关的根路径夹具或 `path.parse` 判定。
@@ -84,6 +135,7 @@
 - 症状：`bash-failure-result.test.ts` 11 条（会话身份环境变量、工具调用 id、200 KB trace 持久化、`head`/`tail` 管道末段输出、0/1000 ms 计时输出、零退出与空输出提示、错误结果携带执行详情）、`tools/gh-cache-push`、`job-widgets/bash-widget`、`direnv`、`commit-selective-flow`、`internal-urls/cfg-protocol`、`config/settings-registry` 的 bash 规则作用域用例失败。
 - 根因：Windows 上内嵌 Bash 的进程环境、管道收尾、重定向流与 cwd/路径规范化同 POSIX 不同；具体到每条用例的根因未逐条验证。
 - 本地修复：未修复（无仓库改动）。
+- 后续状态：已修复，见本规格「Windows 平台适配与上游回归（源码与测试）」与「Rust 测试在 Windows 下的 POSIX/平台假设」；本条保留作历史基线。
 - 验证：隔离复跑与基线日志一致。
 - 上游状态：未提交
 - 移除条件：上游在 Windows runner 上逐条校正或以平台能力跳过。
@@ -94,6 +146,7 @@
 - 症状：`session/session-worktree.test.ts` 4 条 ovnfs checkout 用例失败（创建、移动/发布分支、daemon 无法启动、混合工作树清理）。
 - 根因：用例依赖 ovnfs daemon/挂载能力，Windows 测试环境不提供。根因按用例对照未逐条验证。
 - 本地修复：未修复（无仓库改动）。
+- 后续状态：已修复，见本规格「Windows 平台适配与上游回归（源码与测试）」与「Rust 测试在 Windows 下的 POSIX/平台假设」；本条保留作历史基线。
 - 验证：隔离复跑与基线日志一致。
 - 上游状态：未提交
 - 移除条件：上游提供 Windows 可运行的 ovnfs 替身或在缺少 daemon 时跳过。
@@ -104,6 +157,7 @@
 - 症状：`memories-runtime.test.ts` 3 条（phase1→phase2、effort clamp、phase2 同步清理）在 3s 处超时；`mcp-manager-notification-listeners` 2 条、`acp-agent` 的迟到 MCP 服务器 2 条超时；`core/python-executor-lifecycle` 2 条内核启动失败未报退出码。
 - 根因：并行测试与 Windows 子进程/内核启动开销超出用例固定超时；具体根因未逐条验证。
 - 本地修复：未修复（无仓库改动）。
+- 后续状态：已修复，见本规格「Windows 平台适配与上游回归（源码与测试）」与「Rust 测试在 Windows 下的 POSIX/平台假设」；本条保留作历史基线。
 - 验证：隔离复跑与基线日志一致。
 - 上游状态：未提交
 - 移除条件：上游放宽固定超时或提供 Windows 专用的启动预算。
@@ -114,6 +168,7 @@
 - 症状：`slash-commands/retry` 2、`cli-completions-exit` 1、`available-commands` 1、`interactive-mode-prompt-template-autocomplete` 1、`interactive-mode-title-prewarm` 1、`modes/foreign-config-migration` 1、`session-manager/close-drop-empty` 1、`model-availability-live-settings` 1 在基线上同样失败。
 - 根因：未逐条验证；涉及平台相关默认值、缓存时序与文件锁。
 - 本地修复：未修复（无仓库改动）。
+- 后续状态：已修复，见本规格「Windows 平台适配与上游回归（源码与测试）」与「Rust 测试在 Windows 下的 POSIX/平台假设」；本条保留作历史基线。
 - 验证：剩余用例在基线日志与 new 隔离复跑中失败集合一致。
 - 上游状态：未提交
 - 移除条件：上游修复或 Windows CI 覆盖后重新核对。

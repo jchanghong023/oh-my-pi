@@ -265,7 +265,10 @@ fn parse_wasm(language: &Language, source: &str, old_tree: Option<&Tree>) -> Res
 	})
 }
 
-#[cfg(all(test, feature = "wasm"))]
+// wasmtime 29's tree-sitter wasm store aborts with an access violation
+// (0xc0000005) on Windows for every wasm grammar load; the module's tests run
+// on the Unix CI where the store is supported.
+#[cfg(all(test, feature = "wasm", not(windows)))]
 mod tests {
 	use ast_grep_core::{MatchStrictness, tree_sitter::LanguageExt};
 

@@ -101,6 +101,13 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 		icon: name === "ultrafast" ? "rocket" : "fast",
 		description,
 		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			const enabled =
+				name === "ultrafast"
+					? runtime.ctx.session.isUltrafastModeEnabled()
+					: runtime.ctx.session.isFastModeEnabled();
+			return `${name === "ultrafast" ? "Ultrafast" : "Fast"}: ${enabled ? "on" : "off"}`;
+		},
 		handle: async (command, runtime) => {
 			const message = toggle(command.args, runtime.session);
 			if (message === undefined) return usage(hint, runtime);

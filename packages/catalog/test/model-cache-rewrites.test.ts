@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -23,6 +23,9 @@ import { removeWithRetries } from "../../utils/src/temp";
 import rules from "../src/compat/rules.json" with { type: "json" };
 
 const TTL_MS = 24 * 60 * 60 * 1000;
+
+// Rewrites every bundled provider's rows into one SQLite file; 16 parallel workers on Windows make 5s flaky.
+setDefaultTimeout(30_000);
 
 function spec(id: string, provider = "rewrite-test"): ModelSpec<"openai-completions"> {
 	return {

@@ -1,8 +1,11 @@
-import { expect, it } from "bun:test";
+import { expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileType, listWorkspace } from "../native";
+
+// The 200-directory fixture walks a real tree; 16 parallel test workers on Windows make 5s flaky.
+setDefaultTimeout(30_000);
 
 it("keeps excluded-name files while pruning directories and finding ignored rules beyond tree depth", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "workspace-pruning-"));

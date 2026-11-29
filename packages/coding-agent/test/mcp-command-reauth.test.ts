@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,6 +25,9 @@ import {
 } from "./helpers/interactive-mode-context";
 import type { InputInterceptor } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
+
+// OAuth discovery flows hit real timers and SQLite; 16 parallel workers on Windows make 5s flaky.
+setDefaultTimeout(30_000);
 
 const RAW_SERVER_URL = `https://\${MCP_HOST}/mcp`;
 const EXPANDED_SERVER_URL = "https://mcp.example.com/mcp";

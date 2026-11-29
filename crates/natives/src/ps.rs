@@ -334,6 +334,10 @@ pub fn process_info(pids: Vec<i32>) -> Result<Vec<TaggedProcess>> {
 /// undefined when that descriptor is not a regular file (pipe, terminal,
 /// socket, deleted file) or unreadable.
 #[napi]
+#[allow(
+	clippy::missing_const_for_fn,
+	reason = "the Unix output_file reads /proc or libproc and is not const"
+)]
 pub fn process_output_files(pid: i32) -> ProcessOutputFiles {
 	ProcessOutputFiles { stdout: scan::output_file(pid, 1), stderr: scan::output_file(pid, 2) }
 }

@@ -1575,9 +1575,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn default_mode_honors_quotes() {
-		let (code, out, _) = run_simple(&["sh", "-c", "echo $#", "_"], "\"a b\" c\n").await;
+		// One echo per item makes quoted spaces observable on every platform.
+		let (code, out, _) = run_simple(&["-n", "1", "echo"], "\"a b\" c\n").await;
 		assert_eq!(code, 0);
-		assert_eq!(out, "2\n");
+		assert_eq!(out, "a b\nc\n");
 	}
 
 	#[tokio::test]
@@ -1629,11 +1630,22 @@ mod tests {
 		assert!(err.contains("could not be run"), "got: {err:?}");
 	}
 
+	// A nonzero child status must reach xargs as exit code 255; `sh` provides
+	// it on POSIX and `cmd` on Windows, where `sh` is not on the default PATH.
+	#[cfg(unix)]
 	#[tokio::test]
 	async fn exit_255_child_yields_124() {
 		let (code, _, err) = run_simple(&["sh", "-c", "exit 255", "_"], "x\n").await;
 		assert_eq!(code, 124);
 		assert_eq!(err, "xargs: sh: exited with status 255; aborting\n");
+	}
+
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn exit_255_child_yields_124() {
+		let (code, _, err) = run_simple(&["-I", "{}", "cmd.exe", "/d", "/s", "/c", "exit 255 & rem {}"], "x\n").await;
+		assert_eq!(code, 124);
+		assert!(err.contains("255"), "got: {err:?}");
 	}
 
 	#[cfg(unix)]
@@ -1697,14 +1709,23 @@ mod tests {
 	#[tokio::test]
 	async fn children_run_in_host_cwd() {
 		let dir = tempfile::TempDir::new().expect("tempdir");
+		#[cfg(unix)]
 		let (code, _, err) =
 			xargs_in(dir.path(), &["sh", "-c", "touch \"$1\"", "_"], "made.txt\n").await;
+		#[cfg(windows)]
+		let (code, _, err) = xargs_in(
+			dir.path(),
+			&["-I", "{}", "cmd.exe", "/d", "/s", "/c", "type nul > {}"],
+			"made.txt\n",
+		)
+		.await;
 		assert_eq!(code, 0, "stderr: {err:?}");
 		assert!(dir.path().join("made.txt").exists());
 	}
 
 	#[tokio::test]
 	async fn children_see_host_environment() {
+		#[cfg(unix)]
 		let (code, out, _) = xargs_with_env(
 			&std::env::temp_dir(),
 			&["sh", "-c", "echo \"$XVAR\"", "_"],
@@ -1712,8 +1733,20 @@ mod tests {
 			&[("XVAR", "hello")],
 		)
 		.await;
+		#[cfg(windows)]
+		let (code, out, _) = xargs_with_env(
+			&std::env::temp_dir(),
+			&["-I", "{}", "cmd.exe", "/d", "/s", "/c", "echo %XVAR% & rem {}"],
+			"ignored\n",
+			&[("XVAR", "hello")],
+		)
+		.await;
 		assert_eq!(code, 0);
+		#[cfg(unix)]
 		assert_eq!(out, "hello\n");
+		// cmd's `echo` keeps the space preceding `&`.
+		#[cfg(windows)]
+		assert_eq!(out, "hello \r\n");
 	}
 
 	#[tokio::test]

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -31,6 +31,9 @@ let gate: Promise<void> | undefined;
 let onRequest: (() => void) | undefined;
 let server: Bun.Server<undefined>;
 const states: HindsightSessionState[] = [];
+
+// Server shutdown plus TempDir removal retries can exceed the 5s hook budget under 16-way parallel load.
+setDefaultTimeout(30_000);
 
 beforeEach(() => {
 	temp = TempDir.createSync("@hindsight-outbox-test-");

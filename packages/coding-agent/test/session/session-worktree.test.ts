@@ -469,6 +469,8 @@ describe("session worktree helpers (ovnfs checkout)", () => {
 		git(repo, "commit", "-q", "-m", "init");
 		const command = path.join(root, "ovnfs");
 		await Bun.write(command, "#!/bin/sh\n");
+		// Windows resolves executables through PATHEXT, so `$which` needs a runnable companion for the stand-in.
+		if (process.platform === "win32") await Bun.write(`${command}.cmd`, "@exit /b 0\r\n");
 		await fs.chmod(command, 0o755);
 		settings = Settings.isolated({ "ovnfs.path": command });
 		savedEnv = process.env.OMP_WORKTREE_DIR;

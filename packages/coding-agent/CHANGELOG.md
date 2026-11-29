@@ -162,6 +162,7 @@
 
 ### Fixed
 
+- `/fast` and `/ultrafast` show their live on/off state again in slash-command autocomplete.
 - `bun run local` reports the recovery file path if the previous executable cannot be restored.
 - CodeAgent distinguishes authentication rejection without exposing the response body.
 - Running `omp openwiki visualize` from a repository subdirectory uses the Wiki at the repository root by default; explicit paths are unchanged.

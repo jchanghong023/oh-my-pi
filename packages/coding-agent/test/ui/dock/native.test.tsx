@@ -34,6 +34,7 @@ import {
 	WorkingRow,
 	type WorkingSpec,
 } from "../../../src/ui/dock";
+import { setKeyHintPlatform } from "../../../src/ui/keys/format";
 import fixtures from "./native-fixtures.json";
 
 const NOW = 1_700_000_000_000;
@@ -41,10 +42,12 @@ const env = staticEnvironment(loadThemeSync("dark"));
 const realNow = Date.now;
 
 beforeAll(() => {
+	setKeyHintPlatform("darwin");
 	Date.now = () => NOW;
 });
 afterAll(() => {
 	Date.now = realNow;
+	setKeyHintPlatform(undefined);
 });
 
 /** A described node in the corpus form. */

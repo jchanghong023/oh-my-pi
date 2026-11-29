@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,7 +14,11 @@ import { printRows } from "../../src/ui/print-rows";
 import { ToolBlock } from "../../src/ui/transcript/tool-block";
 import { toolCall, toolText } from "../helpers/tool-text";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+// Artifact archives and SQLite handles keep Windows files locked past the 5s hook budget.
+setDefaultTimeout(30_000);
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -59,7 +63,7 @@ describe("read truncation metadata", () => {
 	});
 
 	afterEach(async () => {
-		await fs.rm(root, { recursive: true, force: true });
+		await removeWithRetries(root);
 	});
 
 	it("keeps byte-limited local content and its continuation without serializing a second truncation body", async () => {

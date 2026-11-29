@@ -16,6 +16,7 @@ import { StartupCache } from "../src/modes/interactive/startup-cache";
 import { predictedStatusLine, type StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { effectiveStatusSettings, segmentView } from "../src/ui/status/segments";
 import { createModeTerminal } from "./helpers/mode-terminal";
+import { initWithStartupBackground } from "./helpers/startup-background";
 
 const prediction: StatusPrediction = {
 	settings: { preset: "custom", leftSegments: ["pi", "model"], rightSegments: ["context_pct"] },
@@ -129,7 +130,8 @@ describe("interactive mode status prediction", () => {
 		});
 		const term = createModeTerminal();
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
-		await mode.init();
+		// The prediction is written by the deferred startup background, not by init itself.
+		await initWithStartupBackground(mode);
 
 		const predicted = cache.read(getProjectDir()).status;
 		expect(predicted?.facts.model?.id).toBe("claude-sonnet-4-5");

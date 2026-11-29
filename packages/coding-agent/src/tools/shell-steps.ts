@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import type { PipeStreamInfo, PipeStreams } from "@oh-my-pi/pi-natives";
 
 /** Bytes off a stream's end a view reads: screens of text, not the megabyte a stream keeps. */
@@ -48,7 +49,8 @@ export function nativeShellStreams(streams: PipeStreams): ShellStream[] {
 		id: shellStreamId(info),
 		kind: info.file ? "file" : "pipe",
 		producer: info.producer,
-		consumer: info.consumer,
+		// The shell builds a redirect target from its cwd with `/`, so a file's path can mix separators on Windows.
+		consumer: info.file ? path.normalize(info.consumer) : info.consumer,
 		...(info.node !== undefined ? { node: info.node } : {}),
 		bytes: info.total,
 		open: info.open,

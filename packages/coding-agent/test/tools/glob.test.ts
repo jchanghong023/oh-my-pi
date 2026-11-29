@@ -36,7 +36,8 @@ async function expectRootSearchRejected(searchPath: string): Promise<void> {
 	}
 
 	expect(thrown).toBeInstanceOf(ToolError);
-	expect(thrown.message).toStartWith("Refusing to search the filesystem root `/`");
+	const root = path.parse(path.resolve(searchPath)).root;
+	expect(thrown.message).toStartWith(`Refusing to search the filesystem root \`${root}\``);
 }
 
 describe("GlobTool.execute", () => {

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -607,6 +607,14 @@ describe("agent() through eval runtimes", () => {
 	// and top-level `const`/`let` are demoted to `var`, so reuse never leaks state
 	// these tests observe. Torn down in afterAll via disposeAllVmContexts().
 	const sharedJsSessionId = "agent-bridge-shared-js";
+	// The worker inherits the cwd of its first cell. Deleting that per-test temp
+	// directory makes Windows terminate the process, so every shared cell runs in
+	// one describe-scoped directory removed only after the worker is disposed.
+	let sharedJsCwd: TempDir;
+
+	beforeAll(() => {
+		sharedJsCwd = TempDir.createSync("@omp-eval-agent-shared-");
+	});
 
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -616,6 +624,7 @@ describe("agent() through eval runtimes", () => {
 	afterAll(async () => {
 		await disposeAllVmContexts();
 		await disposeAllKernelSessions();
+		sharedJsCwd.removeSync();
 	});
 
 	it("exposes agent() in JavaScript and parses structured output", async () => {
@@ -646,7 +655,7 @@ describe("agent() through eval runtimes", () => {
 				"const [text, data, nodeData] = await wait([textHandle, dataHandle, node]);",
 				"return JSON.stringify({ text, data, node: { data: nodeData, handle: node.handle, id: node.id } });",
 			].join("\n"),
-			{ cwd: tempDir.path(), sessionId: sharedJsSessionId, session, sessionFile },
+			{ cwd: sharedJsCwd.path(), sessionId: sharedJsSessionId, session, sessionFile },
 		);
 
 		expect(result.exitCode).toBe(0);
@@ -666,7 +675,7 @@ describe("agent() through eval runtimes", () => {
 		);
 		const result = await executeJs(
 			'const h = await agent("hello"); const value = await wait([h.id]); let error; try { await wait(["not-owned"]); } catch (e) { error = e.message; } return JSON.stringify({ value, error });',
-			{ cwd: tempDir.path(), sessionId: sharedJsSessionId, session, sessionFile },
+			{ cwd: sharedJsCwd.path(), sessionId: sharedJsSessionId, session, sessionFile },
 		);
 		expect(result.exitCode).toBe(0);
 		const resultValue = JSON.parse(result.output.trim());
@@ -693,7 +702,7 @@ describe("agent() through eval runtimes", () => {
 		);
 		const result = await executeJs(
 			'const value = await wait(["OwnWorker"]); let error; try { await wait(["ForeignWorker"]); } catch (e) { error = e.message; } return JSON.stringify({value, error});',
-			{ cwd: tempDir.path(), sessionId: sharedJsSessionId, session, sessionFile },
+			{ cwd: sharedJsCwd.path(), sessionId: sharedJsSessionId, session, sessionFile },
 		);
 		expect(result.exitCode).toBe(0);
 		const data = JSON.parse(result.output.trim());
@@ -709,7 +718,7 @@ describe("agent() through eval runtimes", () => {
 
 		const result = await executeJs(
 			'const hs = ["a", "b", "c", "d"].map(name => agent(name)); return JSON.stringify(await wait(hs));',
-			{ cwd: tempDir.path(), sessionId: sharedJsSessionId, session, sessionFile },
+			{ cwd: sharedJsCwd.path(), sessionId: sharedJsSessionId, session, sessionFile },
 		);
 
 		expect(result.exitCode).toBe(0);
@@ -736,7 +745,7 @@ describe("agent() through eval runtimes", () => {
 				'const second = await wait([agent("ok"), agent("bad")], { raiseErrors: false });',
 				"return JSON.stringify({ raised, values: [second[0], second[1].message] });",
 			].join("\n"),
-			{ cwd: tempDir.path(), sessionId: sharedJsSessionId, session, sessionFile },
+			{ cwd: sharedJsCwd.path(), sessionId: sharedJsSessionId, session, sessionFile },
 		);
 
 		expect(result.exitCode).toBe(0);
@@ -885,7 +894,7 @@ describe("agent() through eval runtimes", () => {
 		const result = await executeJs(
 			'const handle = await agent("investigate", { label: "Scout" }); await handle.wait();',
 			{
-				cwd: tempDir.path(),
+				cwd: sharedJsCwd.path(),
 				sessionId: sharedJsSessionId,
 				session,
 				sessionFile,

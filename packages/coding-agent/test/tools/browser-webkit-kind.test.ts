@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveBrowserKind, resolveWebKitKind, type WebKitKind } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { hostExecutableName } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/kind";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 
 let root: string;
@@ -18,7 +19,7 @@ beforeAll(async () => {
 	root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "webkit-kind-")));
 	engineDir = path.join(root, "engine");
 	emptyDir = path.join(root, "empty");
-	executable = path.join(engineDir, "ABHost");
+	executable = path.join(engineDir, hostExecutableName(process.platform));
 	await fs.mkdir(emptyDir);
 	await Bun.write(executable, "#!/bin/sh\n");
 	await fs.chmod(executable, 0o755);
@@ -80,9 +81,12 @@ describe("resolveBrowserKind with omp's WebKit host", () => {
 		const plainFile = path.join(root, "not-executable");
 		await Bun.write(plainFile, "");
 		await fs.chmod(plainFile, 0o644);
-		expect(
-			(await resolveBrowserKind({ action: "open" }, session(), { PI_BROWSER_WEBKIT_PATH: plainFile })).kind,
-		).toBe("headless");
+		// Windows has no execute bit: X_OK there only checks that the file exists.
+		if (process.platform !== "win32") {
+			expect(
+				(await resolveBrowserKind({ action: "open" }, session(), { PI_BROWSER_WEBKIT_PATH: plainFile })).kind,
+			).toBe("headless");
+		}
 	});
 
 	it("follows the browser.webkit setting, with PI_BROWSER_WEBKIT overriding it either way", async () => {
@@ -182,7 +186,11 @@ describe("resolveBrowserKind with omp's WebKit host", () => {
 		expect(resolveWebKitKind(null, inDirectory, "win32")).toEqual({ kind: "webkit", path: windowsHost });
 		// The same directory holds no host for another platform, and a POSIX engine directory none for Windows.
 		expect(resolveWebKitKind(null, inDirectory, "linux")).toBeNull();
-		expect(resolveWebKitKind(null, { PI_BROWSER_WEBKIT_PATH: engineDir }, "win32")).toBeNull();
+		const posixEngine = path.join(root, "posix-engine");
+		const posixHost = path.join(posixEngine, "ABHost");
+		await Bun.write(posixHost, "");
+		await fs.chmod(posixHost, 0o755);
+		expect(resolveWebKitKind(null, { PI_BROWSER_WEBKIT_PATH: posixEngine }, "win32")).toBeNull();
 		// A file is the executable whatever it is called and whatever the platform.
 		expect(resolveWebKitKind(null, { PI_BROWSER_WEBKIT_PATH: windowsHost }, "linux")).toEqual({
 			kind: "webkit",

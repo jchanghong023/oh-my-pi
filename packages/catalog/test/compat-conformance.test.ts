@@ -58,6 +58,16 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	// User-configured models.yml provider pointing at
 	// https://inference-api.nousresearch.com/v1 (NousResearch inference API).
 	"nous",
+	// Fork-owned Ascend intranet lane: a `bundle="never"` seed served by
+	// model-registry.ts `getAscendRuntimeModels()` only in Windows ordinary mode.
+	"ascend",
+	// Fork-owned CodeAgent intranet lane: a `bundle="never"` seed served by
+	// codeagent-provider.ts `getCodeAgentModels()` from the HKCU-held token.
+	"codeagent",
+	// Fork-owned intranet lane: a `bundle="never"` seed served by
+	// company-models.ts `getCompanyChatModels()` from the cached Claude endpoint
+	// when OMP_OFFLINE enables the lane.
+	"company",
 ]);
 
 function collectReferencedProviders(): Map<string, string> {
