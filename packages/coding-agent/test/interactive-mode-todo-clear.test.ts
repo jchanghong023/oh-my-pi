@@ -733,7 +733,7 @@ describe("InteractiveMode todo HUD anchor", () => {
 			expect(lastLine.startsWith(" ")).toBe(true);
 		});
 
-		it("places compact todo on the right side of the active loader / intent spinner", async () => {
+		it("right-aligns the compact todo in the status row on a short terminal", async () => {
 			await setTerminalRows(14);
 			mode.setTodos([
 				{
@@ -745,21 +745,19 @@ describe("InteractiveMode todo HUD anchor", () => {
 				},
 			]);
 
-			mode.ensureWorkingRow();
-			mode.setWorkingMessage("Reading src/index.ts (esc to interrupt)");
-
 			expect(todoRows(mode, 120)).toHaveLength(0);
 
-			const rendered = statusRows(mode, 120);
-			expect(rendered.length).toBeGreaterThanOrEqual(2);
-			const lastLine = Bun.stripANSI(rendered[rendered.length - 1] ?? "");
-			// Left side has the intent spinner/message
-			expect(lastLine).toContain("Reading src/index.ts");
-			// Right side has the compact todo
+			// The active working row lives in the dock activity line (see
+			// interactive-mode-activity-line.test.ts); the status row carries the
+			// compact todo, right-aligned.
+			const lastLine =
+				statusRows(mode, 120)
+					.map(line => Bun.stripANSI(line))
+					.findLast(line => line.trim().length > 0) ?? "";
 			expect(lastLine).toContain("TODO 0/2");
 			expect(lastLine).toContain("Inspect server");
-			// Left message comes before right todo
-			expect(lastLine.indexOf("Reading src/index.ts")).toBeLessThan(lastLine.indexOf("TODO 0/2"));
+			expect(lastLine.trimEnd().endsWith("Inspect server")).toBe(true);
+			expect(lastLine.startsWith(" ")).toBe(true);
 		});
 
 		it("shows completed summary when all tasks are done in compact mode", async () => {

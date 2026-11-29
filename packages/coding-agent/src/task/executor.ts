@@ -4905,7 +4905,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				: agent.spawns.join(",");
 
 	const lspEnabled = enableLsp ?? true;
-	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
 	const completionProbe = isCompletionProbeEnabled(settings, parentDepth);
 	const monitor = createSubagentRunMonitor({
@@ -5369,7 +5368,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					agentName: agent.name,
 					enableLsp: lspEnabled,
 					enableIrc: options.enableIrc,
-					skipPythonPreflight,
 					enableMCP,
 					mcpManager,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.

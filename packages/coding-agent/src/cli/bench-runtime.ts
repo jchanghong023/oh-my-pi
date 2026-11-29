@@ -20,6 +20,7 @@ import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ApiKeyResolverModel } from "../config/api-key-resolver";
+import { initializeModelLane } from "../config/company-models";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelString, getModelMatchPreferences, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
@@ -70,6 +71,9 @@ export interface BenchTarget {
 export async function createDefaultBenchRuntime(): Promise<BenchRuntime> {
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd });
+	// Canonical company-lane init: OMP_OFFLINE only, before the registry composes
+	// provider rows. Non-persistent role defaults let company role aliases resolve.
+	await initializeModelLane(settings, undefined, warning => process.stderr.write(`${chalk.yellow(warning)}\n`));
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);

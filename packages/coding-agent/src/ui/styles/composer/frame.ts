@@ -100,6 +100,8 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const rows: string[] = [];
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
+	// Status rows the top chrome could not hold wrap inside the shape's side chrome.
+	for (const row of status?.overflow ?? []) rows.push(" ".repeat(side) + row);
 	let cursor: Cell | undefined;
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;

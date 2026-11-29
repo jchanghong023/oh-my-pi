@@ -36,7 +36,11 @@ import type {
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
 import type { AgentViewSession } from "../../session/agent-session-handle";
-import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
+import {
+	type BashExecutionMessage,
+	type PythonExecutionMessage,
+	SKILL_PROMPT_MESSAGE_TYPE,
+} from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
@@ -87,6 +91,8 @@ export interface DisplayFlags {
 	readonly toolOutputExpanded: Signal<boolean>;
 	/** `display.toolActivity`. */
 	readonly toolActivity: Signal<ToolActivityMode>;
+	/** The clean/compact projection shared by clean and compact (the applied display mode). */
+	readonly cleanTranscript: Accessor<boolean>;
 	/** Thinking hidden (the effective state: the setting, or thinking off with nothing to reveal). */
 	readonly hideThinking: Signal<boolean>;
 	readonly proseOnlyThinking: Signal<boolean>;
@@ -299,6 +305,7 @@ export class TranscriptPresenter {
 			transient: signals.transient,
 			finalized: signals.finalized,
 			hideThinking: display.hideThinking,
+			hideThinkingActivity: display.cleanTranscript,
 			expandThinking: display.expandThinkingBlocks,
 			proseOnlyThinking: display.proseOnlyThinking.peek(),
 			showImages: display.showImages,
@@ -399,21 +406,30 @@ export class TranscriptPresenter {
 		const packed = signal(false);
 		const factory = presented
 			? () => {
+					// Advisor notes and user-invoked skills stay visible when drawn in full;
+					// a presenter's compact row should follow the same visibility.
+					const alwaysVisible =
+						presented.customType === "advisor" || presented.customType === SKILL_PROMPT_MESSAGE_TYPE;
 					const fold = cardExpansion(display.toolOutputExpanded);
 					const presentation = computed(() => this.presentationOf(messageBlock(presented)));
-					this.#watchPresentation(() => block, presentation);
-					return (
+					const hidden = () => face.suppressInCleanTranscript === true && display.cleanTranscript();
+					this.#watchPresentation(
+						() => block,
+						() => (hidden() ? false : presentation()),
+					);
+					const draw = () => (
 						<PresentedBlockNode
 							block={() => messageBlock(presented)}
 							presentation={presentation}
 							expanded={fold.expanded}
 							onToggle={fold.toggle}
-							activityVisible={() => display.toolActivity() !== "hidden"}
+							activityVisible={() => alwaysVisible || display.toolActivity() !== "hidden"}
 							packed={packed}
 						>
 							{face.face({ expanded: fold.expanded, onToggle: expanded => fold.toggle(!expanded) })}
 						</PresentedBlockNode>
 					);
+					return face.suppressInCleanTranscript ? () => (hidden() ? undefined : draw()) : draw;
 				}
 			: face.face;
 		const own = face.compact;

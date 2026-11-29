@@ -459,7 +459,6 @@ export class AppFrame {
 						<spacer size="sm" />
 						<Welcome
 							version={this.welcome.version}
-							update={this.welcome.update}
 							tip={() => {
 								return welcomeTip({
 									nagRoll: this.#rolls.nag,

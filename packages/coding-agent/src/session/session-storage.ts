@@ -737,6 +737,30 @@ async function writeLinesToFile(target: string, lines: readonly string[]): Promi
 	await sink.end();
 }
 
+/** Stage of one session delete a diagnostic record reports. */
+type SessionDeleteStage = "transcript" | "artifacts" | "backup";
+
+/** How one session delete ended; `partial` is a removed transcript whose cleanup failed. */
+type SessionDeleteResult = "success" | "failed" | "partial";
+
+/**
+ * Record one stage of a session delete. Every record of one delete carries the
+ * same `operationId`, so its stages correlate. Paths, error text and file
+ * contents stay out: they may carry user data, and the caller's thrown error
+ * keeps the detail.
+ */
+function logSessionDeleteStage(
+	operationId: string,
+	stage: SessionDeleteStage,
+	result: SessionDeleteResult,
+	startedAt: number,
+): void {
+	const context = { operationId, stage, result, elapsedMs: Math.round(performance.now() - startedAt) };
+	if (result === "success") logger.debug("Session delete completed", context);
+	else if (result === "partial") logger.warn("Session delete removed the transcript but not its cleanup", context);
+	else logger.warn("Session delete failed before removing the transcript", context);
+}
+
 export class FileSessionStorage implements SessionStorage {
 	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
@@ -1390,15 +1414,30 @@ export class FileSessionStorage implements SessionStorage {
 	 * durable append to a draft-only session.
 	 */
 	deleteSessionWithArtifactsIf(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean> {
+		const operationId = crypto.randomUUID();
+		const startedAt = performance.now();
 		const deleted = this.withSessionFileLockSync(sessionPath, () => {
-			const content = fs.readFileSync(sessionPath, "utf-8");
+			let content: string;
+			try {
+				content = fs.readFileSync(sessionPath, "utf-8");
+			} catch (err) {
+				// A plain ENOENT is the caller's ordinary signal, not a failed delete.
+				if (!isEnoent(err)) logSessionDeleteStage(operationId, "transcript", "failed", startedAt);
+				throw err;
+			}
 			if (!shouldDelete(content)) return false;
 
-			fs.unlinkSync(sessionPath);
+			try {
+				fs.unlinkSync(sessionPath);
+			} catch (err) {
+				if (!isEnoent(err)) logSessionDeleteStage(operationId, "transcript", "failed", startedAt);
+				throw err;
+			}
 			const artifactsDir = sessionPath.slice(0, -6);
 			try {
 				fs.rmSync(artifactsDir, { recursive: true, force: true });
 			} catch (err) {
+				logSessionDeleteStage(operationId, "artifacts", "partial", startedAt);
 				const error = toError(err);
 				throw new Error(
 					`Session file deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
@@ -1407,6 +1446,7 @@ export class FileSessionStorage implements SessionStorage {
 			}
 			return true;
 		});
+		if (deleted) logSessionDeleteStage(operationId, "artifacts", "success", startedAt);
 		return Promise.resolve(deleted);
 	}
 
@@ -1418,6 +1458,8 @@ export class FileSessionStorage implements SessionStorage {
 		sessionPath: string,
 		options?: { historyDbPath?: string; statsDbPath?: string },
 	): Promise<void> {
+		const operationId = crypto.randomUUID();
+		const startedAt = performance.now();
 		// Read the id while the transcript is still here. Rows are purged only
 		// once that transcript is gone, so a failed unlink does not drop
 		// history/stats for a session that is still on disk. A transcript that
@@ -1429,7 +1471,10 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			await this.unlink(sessionPath);
 		} catch (err) {
-			if (!isEnoent(err)) throw err;
+			if (!isEnoent(err)) {
+				logSessionDeleteStage(operationId, "transcript", "failed", startedAt);
+				throw err;
+			}
 			alreadyGone = err;
 		}
 		// Best-effort: a busy dashboard store never fails the delete itself.
@@ -1444,6 +1489,7 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			await fsp.rm(artifactsDir, { recursive: true, force: true });
 		} catch (err) {
+			logSessionDeleteStage(operationId, "artifacts", "partial", startedAt);
 			const error = toError(err);
 			throw new Error(
 				`Session file deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
@@ -1458,17 +1504,20 @@ export class FileSessionStorage implements SessionStorage {
 		// newest stale backup (#11499). Best-effort — a locked file warns
 		// instead of failing the delete the user asked for.
 		const base = path.basename(sessionPath);
+		let backupFailed = false;
 		for (const bak of this.listFilesSync(path.dirname(sessionPath), "*.bak")) {
 			if (!path.basename(bak).startsWith(`${base}.`)) continue;
 			try {
 				await fsp.unlink(bak);
 			} catch (err) {
+				backupFailed = true;
 				logger.warn("Failed to remove stale session backup during delete", {
 					path: bak,
 					error: toError(err).message,
 				});
 			}
 		}
+		logSessionDeleteStage(operationId, "backup", backupFailed ? "partial" : "success", startedAt);
 	}
 }
 

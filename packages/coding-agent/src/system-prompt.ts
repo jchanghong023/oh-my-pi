@@ -18,6 +18,7 @@ import {
 	logger,
 	prompt,
 } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { contextFileCapability } from "./capability/context-file";
 import { systemPromptCapability } from "./capability/system-prompt";
 import { findConfigFile } from "./config";
@@ -34,6 +35,7 @@ import activeRepoContextTemplate from "./prompts/system/active-repo-context.md" 
 import customSystemPromptTemplate from "./prompts/system/custom-system-prompt.md" with { type: "text" };
 import defaultPersonality from "./prompts/system/personalities/default.md" with { type: "text" };
 import friendlyPersonality from "./prompts/system/personalities/friendly.md" with { type: "text" };
+import offlineNoticeTemplate from "./prompts/system/offline-notice.md" with { type: "text" };
 import pragmaticPersonality from "./prompts/system/personalities/pragmatic.md" with { type: "text" };
 import projectPromptTemplate from "./prompts/system/project-prompt.md" with { type: "text" };
 import systemPromptTemplate from "./prompts/system/system-prompt.md" with { type: "text" };
@@ -668,6 +670,27 @@ export interface BuildSystemPromptResult {
 /** Static wrapper; compiled (not rendered) so user-authored Markdown passes through byte-for-byte. */
 const renderUserAppend = prompt.compile(userAppendPromptTemplate.trimEnd());
 
+/**
+ * Guidance block for company-intranet mode. OMP_OFFLINE is a deployment mode,
+ * not the one-shot `--offline` model switch, so this never reacts to the flag.
+ */
+function renderOfflineSystemNotice(): string | undefined {
+	if (!isCompanyOffline()) return undefined;
+	return prompt.render(offlineNoticeTemplate).trim();
+}
+
+/**
+ * Append the company-intranet guidance once to provider-facing prompt blocks.
+ * Every existing block is preserved verbatim, including a full user or
+ * extension override, and a prompt that already carries the notice is returned
+ * unchanged so no request repeats it.
+ */
+export function appendOfflineSystemNotice(systemPrompt: string[] | undefined): string[] | undefined {
+	const notice = renderOfflineSystemNotice();
+	if (!notice || systemPrompt?.some(block => block.includes(notice))) return systemPrompt;
+	return [...(systemPrompt ?? []), notice];
+}
+
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
 
 /** Drops the leading whitespace `String.trim` removes, shifting ranges with it. */
@@ -1195,6 +1218,11 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		systemPrompt.push(projectPrompt.text);
 	}
 
+	// Company-intranet guidance rides the shared prompt blocks. The provider
+	// transform repeats this call for overrides that replace the prompt after
+	// the builder; both paths share one append check.
+	const finalSystemPrompt = appendOfflineSystemNotice(systemPrompt) ?? systemPrompt;
+
 	// Claim delivery only when the rendered block 0 actually carries the tool-command
 	// catalog, so a template that references {{toolCommandDocs}} keeps mount-notice
 	// dedupe while one that omits it stays honest.
@@ -1202,5 +1230,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		!resolvedCustomPrompt && toolCommandDocs.length > 0 && rendered.text.includes(toolCommandDocs)
 			? mountedCommands.map(mounted => mounted.name)
 			: undefined;
-	return { systemPrompt, toolCommandCatalogNames, sources: { blocks: systemPrompt.slice(), sources } };
+	return {
+		systemPrompt: finalSystemPrompt,
+		toolCommandCatalogNames,
+		sources: { blocks: finalSystemPrompt.slice(), sources },
+	};
 }

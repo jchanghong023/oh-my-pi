@@ -60,15 +60,31 @@ export function runningJobWidgets(manager: AsyncJobManagerApi, agentId: string |
 }
 
 /** Each agent's parent: the registry's link, else the owner of the task job that runs it. */
-function jobTreeParents(manager: AsyncJobManagerApi): Map<string, string> {
+function jobTreeParents(
+	manager: AsyncJobManagerApi,
+	jobs: readonly AsyncJob[] = manager.getAllJobs(),
+	additionalJobs?: readonly AsyncJob[],
+): Map<string, string> {
 	const parents = new Map<string, string>();
-	for (const job of [...manager.getRunningJobs(), ...manager.getRecentJobs(Number.POSITIVE_INFINITY)]) {
+	for (const job of jobs) {
+		if (job.agentId !== undefined && job.ownerId !== undefined) parents.set(job.agentId, job.ownerId);
+	}
+	for (const job of additionalJobs ?? []) {
 		if (job.agentId !== undefined && job.ownerId !== undefined) parents.set(job.agentId, job.ownerId);
 	}
 	for (const ref of AgentRegistry.global().list()) {
 		if (ref.parentId !== undefined) parents.set(ref.id, ref.parentId);
 	}
 	return parents;
+}
+
+/** Whether the root's tree owns a job whose native run or cleanup has not returned. */
+export function hasUnsettledJobsInTree(manager: AsyncJobManagerApi, rootId: string | undefined): boolean {
+	const jobs = manager.getUnsettledJobs();
+	if (jobs.length === 0) return false;
+	if (!rootId) return true;
+	const parents = jobTreeParents(manager, manager.getAllJobs(), jobs);
+	return jobs.some(job => inJobTree(job, rootId, parents));
 }
 
 /** Whether `job`'s owner is `rootId` or descends from it; every job when `rootId` is undefined. */

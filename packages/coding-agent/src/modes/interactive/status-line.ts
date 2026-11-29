@@ -33,6 +33,7 @@ import { latestJobWidget } from "../../tools/details/job-widget";
 import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings } from "../../ui/status/facts";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
+import type { GitStatus } from "../view-model/status-line/types";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 import {
 	type CodexResetFireworksEvent,
@@ -112,10 +113,33 @@ export interface StatusModes {
 interface VcsSnapshot {
 	readonly cwd: string;
 	readonly branch: string | null;
-	readonly status: { staged: number; unstaged: number; untracked: number } | null;
+	readonly status: GitStatus | null;
 	readonly pr: { number: number; url: string } | null;
 	readonly worktree?: { projectName: string; worktreeName: string };
 	readonly activeRepoRoot?: string;
+}
+
+/** Per-path porcelain change masks: index (1), worktree (2), untracked (4), then the unique count per mask. */
+function porcelainChangeCounts(status: string): GitStatus {
+	const records = status.split("\0");
+	const paths = new Map<string, number>();
+	for (let i = 0; i < records.length; i++) {
+		const record = records[i]!;
+		if (record.length < 4 || record[2] !== " ") continue;
+		const xy = record.slice(0, 2);
+		if (/[RC]/.test(xy)) i++; // NUL-form rename/copy records carry a second path.
+		if (xy === "!!") continue;
+		const mask = xy === "??" ? 4 : Number(xy[0] !== " ") | (Number(xy[1] !== " ") << 1);
+		const file = record.slice(3);
+		paths.set(file, (paths.get(file) ?? 0) | mask);
+	}
+	const counts: [number, number, number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0, 0, 0];
+	for (const mask of paths.values()) {
+		for (let enabled = 1; enabled < counts.length; enabled++) {
+			if (mask & enabled) counts[enabled] = counts[enabled]! + 1;
+		}
+	}
+	return counts;
 }
 
 /** See the module docs. */
@@ -798,7 +822,25 @@ export class SessionStatusLine implements StatusLineModel {
 				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
 				const operational = git ?? vcs.repo(gitCwd)?.asGit();
 				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
-				const status = (await repository.statusSummary().catch(() => null)) ?? null;
+				const status =
+					operational && typeof operational.statusPorcelain === "function"
+						? await operational
+								.statusPorcelain({ untracked: "all", nulTerminated: true })
+								.then(porcelainChangeCounts)
+								.catch(() => null)
+						: await repository
+								.statusSummary()
+								.then(({ staged, unstaged, untracked }): GitStatus => [
+									0,
+									staged,
+									unstaged,
+									staged + unstaged,
+									untracked,
+									staged + untracked,
+									unstaged + untracked,
+									staged + unstaged + untracked,
+								])
+								.catch(() => null);
 				const worktree = linkedWorktreeNames(git?.linkedWorktree());
 				// The default branch has no pull request of its own: no lookup for it.
 				const pr =
@@ -808,7 +850,7 @@ export class SessionStatusLine implements StatusLineModel {
 				next = {
 					cwd,
 					branch,
-					status: status && { staged: status.staged, unstaged: status.unstaged, untracked: status.untracked },
+					status,
 					pr,
 					...(worktree ? { worktree } : {}),
 					...(active ? { activeRepoRoot: active.relativeRepoRoot } : {}),

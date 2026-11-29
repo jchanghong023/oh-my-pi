@@ -43,6 +43,7 @@ import { owningSessionId } from "../tools/session-id";
 import { isIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
+import { isBundledDeveloperTestAgent } from "./agents";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import { type ExecutorOptions, runSubprocess, type SubagentToolResult, usesYield } from "./executor";
@@ -506,7 +507,11 @@ export async function resolveEffectiveSubagentPolicy(
 	const agents = [...discovery.agents, ...sessionAgents];
 	const agent = getAgent(agents, agentName);
 	if (!agent) {
-		const available = agents.map(candidate => candidate.name).join(", ") || "none";
+		const available =
+			agents
+				.filter(candidate => !isBundledDeveloperTestAgent(candidate))
+				.map(candidate => candidate.name)
+				.join(", ") || "none";
 		const searched = discovery.searchedDirs?.map(dir => shortenPath(dir)).join(", ") || "none";
 		throw new StructuredSubagentError(
 			"preflight",
@@ -516,7 +521,7 @@ export async function resolveEffectiveSubagentPolicy(
 	const disabledAgents = cfgTaskDisabledAgents.get(request.session.settings);
 	if (disabledAgents.includes(agentName)) {
 		const enabled = agents
-			.filter(candidate => !disabledAgents.includes(candidate.name))
+			.filter(candidate => !isBundledDeveloperTestAgent(candidate) && !disabledAgents.includes(candidate.name))
 			.map(candidate => candidate.name);
 		throw new StructuredSubagentError(
 			"preflight",

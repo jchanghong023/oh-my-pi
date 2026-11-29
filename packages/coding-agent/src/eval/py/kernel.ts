@@ -24,7 +24,7 @@ import { stageRunnerScript } from "../runner-cache";
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
 import {
-	enumeratePythonRuntimes,
+	enumerateEvalPythonRuntimes,
 	filterEnv,
 	type PythonRuntime,
 	resolveExplicitPythonRuntime,
@@ -163,7 +163,7 @@ async function probePythonKernelAvailability(
 		const baseEnv = filterEnv(env);
 		const runtimes = interpreter
 			? [resolveExplicitPythonRuntime(interpreter, cwd, baseEnv)]
-			: enumeratePythonRuntimes(cwd, baseEnv);
+			: enumerateEvalPythonRuntimes(cwd, baseEnv);
 		if (runtimes.length === 0) {
 			return { ok: false, reason: "Python executable not found on PATH" };
 		}

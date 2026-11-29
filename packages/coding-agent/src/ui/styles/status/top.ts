@@ -15,11 +15,15 @@
  * context segments leave the groups and the gauge carries their percent and
  * window labels; `annotated`/`embedded` also mark where background
  * compaction starts and where auto-compaction fires.
+ *
+ * A top border that cannot hold every segment keeps the context labels first
+ * and wraps the rest onto rows of their own, so a narrow frame loses neither
+ * its usage nor the tail of a start-cut path.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { fitStatus } from "@oh-my-pi/pi-tui/term/painters/status";
-import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { fitStatus, type StatusFit } from "@oh-my-pi/pi-tui/term/painters/status";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
@@ -64,9 +68,6 @@ function bgSgr(theme: Theme, key: string): string {
 	return styled.slice(0, styled.indexOf("\u0000"));
 }
 
-/** Live-work badges the bar adds in front of the configured right segments. */
-const BADGES = new Set(["subagent-badge", "jobs"]);
-
 const isContext = (node: UiNode) => node.key() === "context_pct" || node.key() === "context_total";
 
 function embeddedPercent(percent: number): string {
@@ -76,6 +77,48 @@ function embeddedPercent(percent: number): string {
 /** Cells the embedded gauge needs for its labels (the window label alone while usage is unknown). */
 function embeddedWidth(percent: number | null, window: number): number {
 	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + formatNumber(window).length + 2;
+}
+
+/**
+ * Wrap the segments the fitted row could not hold at their natural width,
+ * joined by the bar's separator and cut only when one fills a row alone.
+ * Their own looks keep their colors and start-cut path tails.
+ */
+export function statusOverflow(cx: PaintContext, segs: readonly UiNode[], fit: StatusFit): string[] {
+	const { theme, width } = cx;
+	if (width < 1 || fit.left.length + fit.right.length === segs.length) return [];
+	const shown = new Set<UiNode>();
+	for (const { node } of fit.left) shown.add(node);
+	for (const { node } of fit.right) shown.add(node);
+	const fg = theme.fgSgr("text");
+	const separator = ` ${theme.fg("statusLineSep", theme.symbols.symbol("sep.dot").trim() || "·")}${fg} `;
+	const separatorWidth = visibleWidth(separator);
+	const rows: string[] = [];
+	let row = "";
+	let used = 0;
+	for (const seg of segs) {
+		if (shown.has(seg)) continue;
+		let text = cx.paint(seg, width).rows[0] ?? "";
+		if (!text) continue;
+		// A look that cannot fit the row (a wide icon, a path prefix) is cut here,
+		// so an overflow row never spends more cells than the bar offers.
+		let cells = visibleWidth(text);
+		if (cells > width) {
+			text = truncate(text, width, theme.symbols.ellipsis);
+			if (!text) continue;
+			cells = visibleWidth(text);
+		}
+		if (row && used + separatorWidth + cells <= width) {
+			row += separator + text;
+			used += separatorWidth + cells;
+		} else {
+			if (row) rows.push(`${row}\x1b[39m`);
+			row = fg + text;
+			used = cells;
+		}
+	}
+	if (row) rows.push(`${row}\x1b[39m`);
+	return rows;
 }
 
 /** The gauge rule of `width` cells between the groups. */
@@ -203,7 +246,7 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 		look.contextLine === "embedded" &&
 		window > 0 &&
 		segs.some(isContext) &&
-		segs.some(seg => !isContext(seg) && !BADGES.has(seg.key() ?? ""));
+		segs.some(seg => !isContext(seg) && seg.key() !== "jobs");
 	if (embedded) segs = segs.filter(seg => !isContext(seg));
 	const gaugeWidth = embedded ? embeddedWidth(percent, window) : 0;
 
@@ -219,7 +262,11 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 			return count === 1 && leftWidth + rightWidth + gaugeWidth > width ? 1 : gaugeWidth;
 		},
 	});
-	if (fit.left.length === 0 && fit.right.length === 0) return EMPTY_BLOCK;
+	const gap = Math.max(0, width - fit.leftWidth - fit.rightWidth);
+	// A boxed bar keeps its context labels and then wraps what the row could not hold.
+	const overflow =
+		look.attachment === "top-border" ? statusOverflow(cx, embedded && gap < gaugeWidth ? look.segs : segs, fit) : [];
+	if (fit.left.length === 0 && fit.right.length === 0 && overflow.length === 0) return EMPTY_BLOCK;
 
 	const fg = theme.fgSgr("text");
 	const sepSgr = theme.fgSgr("statusLineSep");
@@ -243,9 +290,11 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const rightRow = right ? (caps ? `${capSgr}${unfaint}${caps.left}${RESET}` : "") + right : "";
 	let row: string;
 	if (width === 0 || (chip && (!leftRow || !rightRow))) row = leftRow + (leftRow && rightRow ? " " : "") + rightRow;
-	else row = leftRow + gauge(look, Math.max(1, width - fit.leftWidth - fit.rightWidth), embedded, cx) + rightRow;
-	if (look.faint) row = `\x1b[2m${row.replaceAll(RESET, `${RESET}\x1b[2m`)}\x1b[22m`;
-	return { rows: [row] };
+	else row = leftRow + gauge(look, Math.max(1, gap), embedded, cx) + rightRow;
+	const rows = overflow.length > 0 ? [row, ...overflow] : [row];
+	return {
+		rows: look.faint ? rows.map(line => `\x1b[2m${line.replaceAll(RESET, `${RESET}\x1b[2m`)}\x1b[22m`) : rows,
+	};
 }
 
 defineRolePainter("status", "omp.status.top", paintTop);

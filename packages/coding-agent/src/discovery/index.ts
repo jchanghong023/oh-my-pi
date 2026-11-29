@@ -19,6 +19,8 @@ import "../capability/ssh";
 import "../capability/system-prompt";
 import "../capability/tool";
 // Import providers (each registers itself on import)
+import "../extensibility/plugins/developer-test-agent";
+import "./bundled-workflows";
 import "./agent-plugins";
 import "./agents-md";
 import "./claude-md";

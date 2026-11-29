@@ -240,6 +240,7 @@ function serveManager(
 		getRunningJobs: (manager, filter) => toJobWires(manager.getRunningJobs(filter)),
 		getRecentJobs: (manager, limit, filter) => toJobWires(manager.getRecentJobs(limit, filter)),
 		getAllJobs: (manager, filter) => toJobWires(manager.getAllJobs(filter)),
+		getUnsettledJobs: manager => toJobWires(manager.getUnsettledJobs()),
 		backgroundJob: (manager, jobId) => manager.backgroundJob(jobId),
 		releaseForegroundJob: (manager, jobId) => manager.releaseForegroundJob(jobId),
 		getDeliveryState: (manager, filter) => manager.getDeliveryState(filter),

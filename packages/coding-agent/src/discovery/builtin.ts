@@ -38,6 +38,9 @@ import {
 	SOURCE_PATHS,
 	scanSkillsFromDir,
 } from "./helpers";
+// Side-effect import: registers the lowest-priority bundled JCH skill provider
+// alongside the other discovery providers whenever native discovery loads.
+import "./bundled-jch";
 
 const PROVIDER_ID = "native";
 const DISPLAY_NAME = "OMP";

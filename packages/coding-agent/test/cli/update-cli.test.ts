@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { removeWithRetries, setAgentDir, setProjectDir, VERSION } from "@oh-my-pi/pi-utils";
 import { currentBuildHost, OMP_BUILD } from "../../src/cli/build-service";
+import { cnbBinaryNameForHost } from "../../src/cli/cnb-release";
 import { fixedNpmRegistry } from "../../src/cli/npm-registry";
 import { getLatestRelease, runUpdateCommand } from "../../src/cli/update-cli";
 import { cfgUpdateChannel } from "../../src/modes/settings";
@@ -18,12 +19,14 @@ type FetchInit = RequestInit | BunFetchRequestInit;
 describe("runUpdateCommand version source", () => {
 	const dirs: string[] = [];
 	let settingsState: SettingsTestState | undefined;
+	let previousUpdateRepository: string | undefined;
 
 	// `runUpdateCommand` initializes the global Settings singleton from the
 	// project and agent dirs; point both at a scratch dir so the host's config
 	// is never read, and drop the singleton afterwards so later files get a
 	// fresh `Settings.init()`.
 	beforeEach(async () => {
+		previousUpdateRepository = process.env.PI_UPDATE_REPOSITORY;
 		settingsState = beginSettingsTest();
 		const scratch = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-update-settings-")));
 		dirs.push(scratch);
@@ -35,6 +38,9 @@ describe("runUpdateCommand version source", () => {
 		AgentStorage.close();
 		restoreSettingsTestState(settingsState);
 		settingsState = undefined;
+		if (previousUpdateRepository === undefined) delete process.env.PI_UPDATE_REPOSITORY;
+		else process.env.PI_UPDATE_REPOSITORY = previousUpdateRepository;
+		previousUpdateRepository = undefined;
 		await Promise.all(dirs.splice(0).map(dir => removeWithRetries(dir)));
 	});
 
@@ -49,13 +55,15 @@ describe("runUpdateCommand version source", () => {
 		return dir;
 	}
 
-	/** Route global fetch through `respond`, recording each request. */
-	function stubFetch(respond: (url: string) => Response): Array<{ url: string; signal?: AbortSignal | null }> {
-		const requests: Array<{ url: string; signal?: AbortSignal | null }> = [];
+	/** Route global fetch through `respond`, recording each request and its init. */
+	function stubFetch(
+		respond: (url: string, init?: FetchInit) => Response,
+	): Array<{ url: string; init?: FetchInit; signal?: AbortSignal | null }> {
+		const requests: Array<{ url: string; init?: FetchInit; signal?: AbortSignal | null }> = [];
 		const fetchStub = Object.assign(
 			async (input: FetchInput, init?: FetchInit) => {
-				requests.push({ url: String(input), signal: init?.signal });
-				return respond(String(input));
+				requests.push({ url: String(input), init, signal: init?.signal });
+				return respond(String(input), init);
 			},
 			{ preconnect: globalThis.fetch.preconnect },
 		);
@@ -92,7 +100,7 @@ describe("runUpdateCommand version source", () => {
 	});
 
 	it.skipIf(process.platform === "win32")(
-		"updates a standalone binary from the build service without asking npm",
+		"updates a standalone binary from CNB when published, else the build service, without asking npm",
 		async () => {
 			const dir = await isolatePath();
 			const ompPath = path.join(dir, "omp");
@@ -100,11 +108,60 @@ describe("runUpdateCommand version source", () => {
 			await fs.chmod(ompPath, 0o755);
 			const next = "#!/bin/sh\necho omp/999.0.0\n";
 			const host = await currentBuildHost();
+			process.env.PI_BUILD_URL = "https://build.test";
+			const { logs } = quiet();
+			const binaryName = await cnbBinaryNameForHost(host);
+
+			if (binaryName) {
+				process.env.PI_UPDATE_REPOSITORY = "jchanghong/bin@omp";
+				const metadataUrl = "https://cnb.cool/jchanghong/bin/-/releases/tags/omp";
+				const downloadUrl = `https://cnb.cool/jchanghong/bin/-/releases/download/omp/${binaryName}`;
+				const signedUrl = `https://r2.test/omp/${binaryName}?signature=1`;
+				const requests = stubFetch(url => {
+					if (url === metadataUrl) {
+						return Response.json({
+							tag_name: "omp",
+							name: "v999.0.0",
+							assets: [
+								{
+									name: binaryName,
+									size: Buffer.byteLength(next),
+									hash_algo: "sha256",
+									hash_value: Bun.SHA256.hash(next, "hex"),
+								},
+							],
+						});
+					}
+					if (url === downloadUrl) {
+						return new Response(null, { status: 302, headers: { location: signedUrl } });
+					}
+					if (url === signedUrl) return new Response(next);
+					return new Response(null, { status: 404 });
+				});
+
+				await runUpdateCommand({ force: false, check: false });
+
+				expect(requests.map(request => request.url)).toEqual([metadataUrl, downloadUrl, signedUrl]);
+				const [metadata, download, artifact] = requests;
+				expect(metadata?.init?.redirect).toBe("manual");
+				expect((metadata?.init as BunFetchRequestInit | undefined)?.tls).toEqual({ rejectUnauthorized: true });
+				expect(new Headers(metadata?.init?.headers).get("accept")).toBe("application/vnd.cnb.api+json");
+				expect(download?.init?.redirect).toBe("manual");
+				expect((download?.init as BunFetchRequestInit | undefined)?.tls).toEqual({ rejectUnauthorized: true });
+				expect(artifact?.init?.redirect).toBe("error");
+				for (const request of requests) {
+					expect(request.signal).toBeInstanceOf(AbortSignal);
+					expect(request.url).not.toContain("registry.npmjs.org");
+				}
+				expect(requests.some(request => request.url.startsWith("https://build.test/"))).toBe(false);
+				expect(await Bun.file(ompPath).text()).toBe(next);
+				expect(logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
+				return;
+			}
+
 			const { target } = host;
 			const fileName = OMP_BUILD.fileName(host, "999.0.0");
-			process.env.PI_BUILD_URL = "https://build.test";
 			const check = `https://build.test/api/products/omp/latest/${target}?channel=stable&from_version=${VERSION}`;
-			const { logs } = quiet();
 			const requests = stubFetch(url => {
 				if (url === check) {
 					return Response.json({
@@ -120,6 +177,7 @@ describe("runUpdateCommand version source", () => {
 			await runUpdateCommand({ force: false, check: false });
 
 			expect(requests.map(request => request.url)).toEqual([check, "https://r2.test/omp"]);
+			expect(requests.some(request => request.url.includes("registry.npmjs.org"))).toBe(false);
 			expect(await Bun.file(ompPath).text()).toBe(next);
 			expect(logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
 		},

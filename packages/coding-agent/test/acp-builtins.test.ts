@@ -21,7 +21,7 @@ import { getProjectDir, removeWithRetries, setProjectDir, TempDir } from "@oh-my
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
-import { cfgOvnfsPath, cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgOvnfsPath } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { makeAssistantMessage } from "./session-manager/helpers";
 import { initTheme } from "../src/ui/theme/service";
 
@@ -1228,7 +1228,7 @@ describe("wave 3 commands", () => {
 		}
 	});
 
-	it("/wt: creates a worktree carrying uncommitted changes and relocates the session into it", async () => {
+	it("/wt: checks out only committed content, leaves source changes in place, and reuses the worktree", async () => {
 		const { output, runtime, fakeSessionManager } = createRuntime();
 		cfgOvnfsPath.override(runtime.settings, "/nonexistent/ovnfs");
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wt-"));
@@ -1248,13 +1248,19 @@ describe("wave 3 commands", () => {
 			await git("init", "-q", "-b", "main");
 			await git("config", "user.email", "t@example.com");
 			await git("config", "user.name", "t");
+			await git("config", "core.autocrlf", "false");
 			// A hooks directory of its own: `/wt` runs post-checkout, and the host's global hooks must stay out.
 			await git("config", "core.hooksPath", path.join(root, "hooks"));
 			await Bun.write(path.join(repoDir, "tracked.txt"), "committed\n");
+			await Bun.write(path.join(repoDir, "staged.txt"), "committed\n");
+			await Bun.write(path.join(repoDir, "unstaged.txt"), "committed\n");
 			await Bun.write(path.join(repoDir, ".gitignore"), "build/\n");
 			await git("add", "-A");
 			await git("commit", "-qm", "init");
-			await Bun.write(path.join(repoDir, "tracked.txt"), "edited\n");
+			// One staged, one unstaged, one untracked change: none may move with `/wt`.
+			await Bun.write(path.join(repoDir, "staged.txt"), "staged edit\n");
+			await git("add", "staged.txt");
+			await Bun.write(path.join(repoDir, "unstaged.txt"), "unstaged edit\n");
 			await Bun.write(path.join(repoDir, "untracked.txt"), "new\n");
 			await Bun.write(path.join(repoDir, "build/out.txt"), "ignored\n");
 			fakeSessionManager._cwd = repoDir;
@@ -1266,76 +1272,33 @@ describe("wave 3 commands", () => {
 			expect(movedTo).toBeDefined();
 			expect(movedTo!.startsWith(await fs.realpath(worktreeBase))).toBe(true);
 			expect(output[0]).toContain(`Moved to worktree ${movedTo} on branch feature/x`);
-			expect(await Bun.file(path.join(movedTo!, "tracked.txt")).text()).toBe("edited\n");
-			expect(await Bun.file(path.join(movedTo!, "untracked.txt")).text()).toBe("new\n");
+			expect(output[0]).toContain("started from clean HEAD");
+			// The worktree checked out only committed content.
+			expect(await Bun.file(path.join(movedTo!, "tracked.txt")).text()).toBe("committed\n");
+			expect(await Bun.file(path.join(movedTo!, "staged.txt")).text()).toBe("committed\n");
+			expect(await Bun.file(path.join(movedTo!, "unstaged.txt")).text()).toBe("committed\n");
+			expect(await Bun.file(path.join(movedTo!, "untracked.txt")).exists()).toBe(false);
+			// Staged, unstaged, untracked, and ignored files all stayed in the source checkout.
+			expect(await Bun.file(path.join(repoDir, "staged.txt")).text()).toBe("staged edit\n");
+			expect(await Bun.file(path.join(repoDir, "unstaged.txt")).text()).toBe("unstaged edit\n");
+			expect(await Bun.file(path.join(repoDir, "untracked.txt")).text()).toBe("new\n");
+			expect(await Bun.file(path.join(repoDir, "build/out.txt")).text()).toBe("ignored\n");
+			expect(await git("diff", "--cached", "--name-only")).toBe("staged.txt");
+			expect(await git("diff", "--name-only")).toBe("unstaged.txt");
+			expect(await git("ls-files", "--others", "--exclude-standard")).toBe("untracked.txt");
 			const headRef = (await Bun.file(path.join(movedTo!, ".git")).text()).trim();
 			expect(headRef.startsWith("gitdir: ")).toBe(true);
 			const branches = await git("worktree", "list", "--porcelain");
 			expect(branches).toContain("branch refs/heads/feature/x");
-			// The source checkout is untouched.
-			expect(await Bun.file(path.join(repoDir, "tracked.txt")).text()).toBe("edited\n");
 			expect(await git("symbolic-ref", "HEAD")).toBe("refs/heads/main");
-		} finally {
-			setProjectDir(originalProjectDir);
-			if (originalWorktreeDir === undefined) delete process.env.OMP_WORKTREE_DIR;
-			else process.env.OMP_WORKTREE_DIR = originalWorktreeDir;
-			await fs.rm(root, { recursive: true, force: true });
-		}
-	});
 
-	it("/wt: with worktree.cleanSource=true, cleans the source checkout while preserving the worktree", async () => {
-		const { output, runtime, fakeSessionManager } = createRuntime();
-		cfgWorktreeCleanSource.override(runtime.settings, true);
-		cfgOvnfsPath.override(runtime.settings, "/nonexistent/ovnfs");
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wt-clean-"));
-		const repoDir = path.join(root, "repo");
-		const worktreeBase = path.join(root, "wt");
-		const originalProjectDir = process.cwd();
-		const originalWorktreeDir = process.env.OMP_WORKTREE_DIR;
-		process.env.OMP_WORKTREE_DIR = worktreeBase;
-		const git = async (...args: string[]) => {
-			const proc = Bun.spawn(["git", ...args], { cwd: repoDir, stdout: "pipe", stderr: "pipe" });
-			const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-			expect(code).toBe(0);
-			return stdout.trim();
-		};
-		try {
-			await fs.mkdir(repoDir, { recursive: true });
-			await git("init", "-q", "-b", "main");
-			await git("config", "user.email", "t@example.com");
-			await git("config", "user.name", "t");
-			// The reset source is compared byte-for-byte; Git for Windows'
-			// system `core.autocrlf=true` would restore it as CRLF.
-			await git("config", "core.autocrlf", "false");
-			// A hooks directory of its own: `/wt` runs post-checkout, and the host's global hooks must stay out.
-			await git("config", "core.hooksPath", path.join(root, "hooks"));
-			await Bun.write(path.join(repoDir, "tracked.txt"), "committed\n");
-			await Bun.write(path.join(repoDir, ".gitignore"), "build/\n");
-			await git("add", "-A");
-			await git("commit", "-qm", "init");
-			await Bun.write(path.join(repoDir, "tracked.txt"), "edited\n");
-			await Bun.write(path.join(repoDir, "untracked.txt"), "new\n");
-			await Bun.write(path.join(repoDir, "build/out.txt"), "ignored\n");
-			fakeSessionManager._cwd = repoDir;
-
-			const result = await executeAcpBuiltinSlashCommand("/wt feature/clean", runtime);
-
-			expect(result).toEqual({ consumed: true });
-			const movedTo = fakeSessionManager._movedTo;
-			expect(movedTo).toBeDefined();
-			expect(movedTo!.startsWith(await fs.realpath(worktreeBase))).toBe(true);
-			expect(output[0]).toContain(`Moved to worktree ${movedTo} on branch feature/clean`);
-			expect(output[0]).toContain("uncommitted changes moved, source checkout cleaned");
-			// The worktree carries all uncommitted changes.
-			expect(await Bun.file(path.join(movedTo!, "tracked.txt")).text()).toBe("edited\n");
-			expect(await Bun.file(path.join(movedTo!, "untracked.txt")).text()).toBe("new\n");
-			// The source checkout was reset and cleaned.
-			expect(await Bun.file(path.join(repoDir, "tracked.txt")).text()).toBe("committed\n");
-			expect(await Bun.file(path.join(repoDir, "untracked.txt")).exists()).toBe(false);
-			// Ignored files survive in the source checkout.
-			expect(await Bun.file(path.join(repoDir, "build/out.txt")).text()).toBe("ignored\n");
-			expect(await git("symbolic-ref", "HEAD")).toBe("refs/heads/main");
-			expect(await git("status", "--porcelain")).toBe("");
+			// A second `/wt` on the same branch reuses the worktree, leaving both sides dirty.
+			await Bun.write(path.join(movedTo!, "worktree-local.txt"), "worktree edit\n");
+			await executeAcpBuiltinSlashCommand("/wt feature/x", runtime);
+			expect(fakeSessionManager._movedTo).toBe(movedTo);
+			expect(output.at(-1)).toContain(`Reused worktree ${movedTo} on branch feature/x`);
+			expect(await Bun.file(path.join(movedTo!, "worktree-local.txt")).text()).toBe("worktree edit\n");
+			expect(await Bun.file(path.join(repoDir, "untracked.txt")).text()).toBe("new\n");
 		} finally {
 			setProjectDir(originalProjectDir);
 			if (originalWorktreeDir === undefined) delete process.env.OMP_WORKTREE_DIR;
@@ -1348,11 +1311,10 @@ describe("wave 3 commands", () => {
 		["and reports its failure", false],
 		["and drops its warning once the prompt was cancelled", true],
 	])(
-		"/wt: reports the move, then runs the post-checkout hook after the source cleanup %s",
+		"/wt: reports the move, then runs the post-checkout hook in the relocated worktree %s",
 		async (_what, cancelled) => {
 			const { output, runtime, fakeSessionManager } = createRuntime();
 			const prompt = new AbortController();
-			cfgWorktreeCleanSource.override(runtime.settings, true);
 			cfgOvnfsPath.override(runtime.settings, "/nonexistent/ovnfs");
 			const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wt-hook-"));
 			const repoDir = path.join(root, "repo");
@@ -1393,9 +1355,10 @@ describe("wave 3 commands", () => {
 					expect.stringContaining(`Moved to worktree ${movedTo} on branch feature/hook`),
 					...(cancelled ? [] : ["Warning: Worktree created, but post-checkout hook exited with 3: not today"]),
 				]);
-				// The hook ran in the worktree, and the carried-over file had already left the source.
-				expect(await Bun.file(path.join(movedTo!, ".source-at-hook")).text()).toBe("");
-				expect(await Bun.file(path.join(movedTo!, "untracked.txt")).text()).toBe("new\n");
+				// The hook ran in the worktree, while the untracked file stayed in the source checkout.
+				expect(await Bun.file(path.join(movedTo!, ".source-at-hook")).text()).toContain("untracked.txt");
+				expect(await Bun.file(path.join(movedTo!, "untracked.txt")).exists()).toBe(false);
+				expect(await Bun.file(path.join(repoDir, "untracked.txt")).text()).toBe("new\n");
 			} finally {
 				setProjectDir(originalProjectDir);
 				if (originalWorktreeDir === undefined) delete process.env.OMP_WORKTREE_DIR;

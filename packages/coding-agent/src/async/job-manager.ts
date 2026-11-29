@@ -59,7 +59,13 @@ const RETAINED_ARTIFACTS_CLEANUP_GRACE_MS = 60_000;
  * the model to still read the advertised `agent://` pointer.
  */
 const RETAINED_ARTIFACTS_CLEANUP_MAX_WAIT_MS = DEFAULT_RETENTION_MS;
-const DEFAULT_MAX_RUNNING_JOBS = 15;
+/**
+ * Hard ceiling on concurrently running background jobs per main session. One
+ * manager serves one root session and every subagent it spawns, so this covers
+ * the root's own task/workpool/bash/eval jobs and all derived work at any
+ * depth. `async.maxJobs` may lower the limit; a higher value is clamped here.
+ */
+const MAX_RUNNING_JOBS = 32;
 /** Abort reason used only when the owning session shuts down the entire manager. */
 export const ASYNC_JOB_MANAGER_SHUTDOWN_REASON = Symbol("AsyncJobManager shutdown");
 
@@ -259,7 +265,11 @@ export interface AsyncJobManagerOptions {
 	 * would leak one agent's result into another session.
 	 */
 	onJobComplete?: AsyncJobDeliverySink;
-	/** Running-job cap; a function is re-read on every capacity check so a live setting resizes the cap. */
+	/**
+	 * Running-job cap; a function is re-read on every capacity check so a live
+	 * setting resizes the cap. It may only lower the per-root hard ceiling
+	 * ({@link MAX_RUNNING_JOBS}): higher values are clamped.
+	 */
 	maxRunningJobs?: number | (() => number);
 	retentionMs?: number;
 	/**
@@ -366,8 +376,14 @@ export interface AsyncJobRunContext {
 	jobId: string;
 	signal: AbortSignal;
 	reportProgress: (text: string, details?: AsyncJobDetails) => Promise<void>;
-	/** Clear the queued flag once the job actually starts executing. */
-	markRunning: () => void;
+	/**
+	 * Clear the queued flag once the job actually starts executing. The local
+	 * manager admits synchronously; a worker reaches this manager over the
+	 * thread link, so its job body must await the returned confirmation before
+	 * running real work — a refused admission then surfaces before the work
+	 * starts instead of after it did.
+	 */
+	markRunning: () => void | Promise<void>;
 }
 
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
@@ -417,6 +433,8 @@ export interface AsyncJobManagerApi {
 	getRecentJobs(limit?: number, filter?: AsyncJobFilter): AsyncJob[];
 	/** Every background job row. */
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[];
+	/** Native runs and cleanup still in flight, including cancelled and foreground jobs. */
+	getUnsettledJobs(): AsyncJob[];
 	/** Promote a foreground-backed job to a background job; false for unknown ids. */
 	backgroundJob(jobId: string): boolean;
 	/** Drop a foreground-backed job whose result the foreground call already returned. */
@@ -452,6 +470,32 @@ export interface AsyncJobManagerApi {
 	isDeliveryPending(jobId: string): boolean;
 	/** True when a foreground snapshot consumed this job's result while its push was still queued. */
 	isDeliverySuperseded(jobId: string): boolean;
+}
+
+/** Final outcome recorded for a background job's runtime diagnostics. */
+type AsyncJobOutcome = "completed" | "failed" | "cancelled" | "timeout" | "unknown";
+
+/** Whether a cancellation/timeout reason is explicitly a timeout; never inferred without one. */
+function isTimeoutOutcome(reason: unknown): boolean {
+	if (typeof DOMException !== "undefined" && reason instanceof DOMException) return reason.name === "TimeoutError";
+	return reason instanceof Error && reason.name === "TimeoutError";
+}
+
+/**
+ * Classify a settled job from its recorded status and abort signal. A failed or
+ * cancelled job with no explicit timeout reason stays failed/cancelled rather
+ * than guessing a timeout.
+ */
+function jobOutcome(job: AsyncJob, error?: unknown): AsyncJobOutcome {
+	const signalReason = job.abortController.signal.aborted ? job.abortController.signal.reason : undefined;
+	// `latestDetails.timedOut` is the structured timeout flag bash jobs report,
+	// so a failed timeout is not guessed from prose or inferred without a signal.
+	const timedOut = job.latestDetails?.timedOut === true || isTimeoutOutcome(signalReason) || isTimeoutOutcome(error);
+	if (timedOut) return "timeout";
+	if (job.status === "completed") return "completed";
+	if (job.status === "cancelled") return "cancelled";
+	if (job.status === "failed") return "failed";
+	return "unknown";
 }
 
 export class AsyncJobManager implements AsyncJobManagerApi {
@@ -573,39 +617,63 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		);
 	}
 
-	/** Effective running-job cap (at least 1), resolved at check time. */
+	/**
+	 * Effective running-job cap (at least 1), resolved at check time. The
+	 * configured limit may lower {@link MAX_RUNNING_JOBS} but never raise it.
+	 */
 	get #maxRunningJobs(): number {
 		const option = this.#maxRunningJobsOption;
 		const value = typeof option === "function" ? option() : option;
-		return Math.max(1, Math.floor(value ?? DEFAULT_MAX_RUNNING_JOBS));
+		return Math.min(MAX_RUNNING_JOBS, Math.max(1, Math.floor(value ?? MAX_RUNNING_JOBS)));
 	}
 
 	/** True when the running-job count has reached the configured cap. */
 	get atCapacity(): boolean {
 		if (this.#disposed) return true;
-		// Mirror register(): queued jobs hold no execution slot.
+		return this.#runningJobCount() >= this.#maxRunningJobs;
+	}
+
+	/**
+	 * Jobs occupying an execution slot. Queued jobs hold none until their body
+	 * calls `markRunning()`, so a parked batch cannot starve admission.
+	 */
+	#runningJobCount(): number {
 		let activeCount = 0;
 		for (const job of this.#jobs.values()) {
 			if (job.status === "running" && !job.queued) activeCount++;
 		}
-		return activeCount >= this.#maxRunningJobs;
+		return activeCount;
+	}
+
+	#capacityError(maxRunningJobs: number): Error {
+		return new Error(
+			`Background job limit reached (${maxRunningJobs}). Wait for running jobs to finish or cancel one.`,
+		);
+	}
+
+	/** Record one job's terminal phase under its job id, without payload text. */
+	#logSettled(job: AsyncJob, error?: unknown): void {
+		const outcome = jobOutcome(job, error);
+		const details = {
+			jobId: job.id,
+			jobType: job.type,
+			outcome,
+			durationMs: Math.max(0, (job.endTime ?? Date.now()) - job.startTime),
+		};
+		if (outcome === "failed" || outcome === "timeout" || outcome === "unknown") {
+			logger.warn("Async job settled", details);
+		} else {
+			logger.info("Async job settled", details);
+		}
 	}
 
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
 		if (this.#disposed) {
 			throw new Error("Async job manager is disposed");
 		}
-		// Queued jobs hold no execution slot yet — only count jobs that are
-		// actually running so a large parked batch cannot starve registration.
-		let activeCount = 0;
-		for (const existing of this.#jobs.values()) {
-			if (existing.status === "running" && !existing.queued) activeCount++;
-		}
 		const maxRunningJobs = this.#maxRunningJobs;
-		if (activeCount >= maxRunningJobs) {
-			throw new Error(
-				`Background job limit reached (${maxRunningJobs}). Wait for running jobs to finish or cancel one.`,
-			);
+		if (this.#runningJobCount() >= maxRunningJobs) {
+			throw this.#capacityError(maxRunningJobs);
 		}
 
 		const id = this.#claimJobId(options?.id);
@@ -653,8 +721,23 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					reportProgress,
 					markRunning: () => {
 						if (!job.queued) return;
+						// A queued task body may have registered before the cap
+						// filled (several TaskTool sessions share this root
+						// manager). Re-check at the transition to running so
+						// derived work cannot push the root past the hard cap.
+						const maxRunningJobs = this.#maxRunningJobs;
+						if (this.#runningJobCount() >= maxRunningJobs) {
+							const error = this.#capacityError(maxRunningJobs);
+							abortController.abort(error);
+							throw error;
+						}
 						job.queued = false;
 						this.#notifyJobsChanged(id);
+						logger.info("Async job running", {
+							jobId: id,
+							jobType: type,
+							waitMs: Math.max(0, Date.now() - startTime),
+						});
 					},
 				});
 				job.endTime = Date.now();
@@ -672,6 +755,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#recordAgentReply(job);
 					this.#enqueueDelivery(id, text);
 				}
+				this.#logSettled(job);
 			} catch (error) {
 				job.endTime = Date.now();
 				if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
@@ -682,6 +766,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#recordAgentReply(job);
 					this.#enqueueDelivery(id, errorText);
 				}
+				this.#logSettled(job, error);
 			}
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
 			else this.#scheduleEviction(id);
@@ -700,6 +785,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 		this.#jobs.set(id, job);
 		this.#evicted.delete(id);
+		logger.info("Async job started", {
+			jobId: id,
+			jobType: type,
+			queued: job.queued === true,
+		});
+		if (job.queued !== true) {
+			logger.info("Async job running", { jobId: id, jobType: type, waitMs: 0 });
+		}
 		this.#notifyJobsChanged(id);
 		return id;
 	}
@@ -819,6 +912,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Every background job row; foreground-backed jobs stay hidden until promoted. */
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[] {
 		return this.#visibleJobs(filter);
+	}
+
+	/** Native runs and cleanup still in flight, including cancelled and foreground jobs. */
+	getUnsettledJobs(): AsyncJob[] {
+		const unsettled: AsyncJob[] = [];
+		for (const job of this.#jobs.values()) {
+			if (job.endTime === undefined) unsettled.push(job);
+		}
+		return unsettled;
 	}
 
 	/**

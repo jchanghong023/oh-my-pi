@@ -34,6 +34,7 @@ import {
 	cfgProvidersOpenrouterVariant,
 	cfgProvidersStreamFirstEventTimeoutSeconds,
 	cfgProvidersStreamIdleTimeoutSeconds,
+	cfgProvidersThinkingProbe,
 	cfgRetryMaxDelayMs,
 	cfgTextVerbosity,
 	validateProviderMaxInFlightRequests,
@@ -176,6 +177,9 @@ export function createSettingsAwareStreamFn(
 			streamFirstEventTimeoutMs: streamOptions?.streamFirstEventTimeoutMs ?? streamFirstEventTimeoutMs,
 			streamIdleTimeoutMs: streamOptions?.streamIdleTimeoutMs ?? streamIdleTimeoutMs,
 			maxRetryDelayMs: streamOptions?.maxRetryDelayMs ?? cfgRetryMaxDelayMs.get(settings),
+			// Unknown-model thinking probes are opt-in; read the setting per
+			// request so a mid-session toggle reaches the next call.
+			thinkingProbe: streamOptions?.thinkingProbe ?? cfgProvidersThinkingProbe.get(settings),
 			maxInFlightRequests,
 			loopGuard: {
 				enabled: cfgModelLoopGuardEnabled.get(settings),

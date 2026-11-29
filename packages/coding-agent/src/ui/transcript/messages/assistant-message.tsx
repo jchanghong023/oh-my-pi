@@ -83,6 +83,8 @@ export interface AssistantMessageModel {
 	readonly finalized?: Reactive<boolean>;
 	/** Thinking hidden (Ctrl+T): only the live head shows. */
 	readonly hideThinking?: Reactive<boolean>;
+	/** Clean and compact omit all thinking activity, including live pulses and collapsed folds. */
+	readonly hideThinkingActivity?: Reactive<boolean>;
 	/** Keep finished thinking expanded. */
 	readonly expandThinking?: Reactive<boolean>;
 	/** Elide fenced code in thinking. */
@@ -353,6 +355,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const finalized = flag(model.finalized, false);
 		const live = !finalized && flag(model.transient, false);
 		const hide = flag(model.hideThinking, false);
+		const hideActivity = flag(model.hideThinkingActivity, false);
 		const expand = flag(model.expandThinking, false);
 		const showImages = flag(model.showImages, true);
 		const renderSvg = flag(model.renderSvg, false) && showFigureImages();
@@ -376,7 +379,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					c =>
 						hasVisibleText(c) ||
 						(c.type === "image" && !!c.data && !!c.mimeType) ||
-						(c.type === "thinking" &&
+						(!hideActivity &&
+							c.type === "thinking" &&
 							hasDisplayableThinking(c.thinking, formatThinkingForDisplay(c.thinking, proseOnly))),
 				);
 		const toggles = toggled();
@@ -472,7 +476,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else if (clock && clock.end === undefined) {
 					clock.end = untrack(now);
 				}
-				if (hide && !thinkingLive) continue;
+				if (hideActivity || (hide && !thinkingLive)) continue;
 				out.set(`k${i}`, {
 					kind: "thinking",
 					index: i,
@@ -534,6 +538,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
 	const slots = computed(() => [...parts().keys()], { equals: sameSlots });
 	const thinkingDots = (): { tokens: number; rate: number } | undefined => {
+		if (flag(model.hideThinkingActivity, false)) return undefined;
 		const current = reply();
 		if (!current || !flag(model.hideThinking, false) || flag(model.finalized, false)) return undefined;
 		if (!flag(model.transient, false) || thinkingTail(current.answer) === undefined) return undefined;

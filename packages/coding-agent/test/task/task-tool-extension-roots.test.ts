@@ -64,7 +64,6 @@ describe("a session's task tool after another session in its directory discovere
 			rules: [],
 			enableMCP: false,
 			enableLsp: false,
-			skipPythonPreflight: true,
 			...roots,
 		});
 		sessions.push(session);

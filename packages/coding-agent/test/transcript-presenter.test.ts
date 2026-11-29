@@ -70,7 +70,7 @@ describe("extension transcript presenters", () => {
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated(),
+			settings: Settings.isolated({ "display.toolActivity": "detailed" }),
 			modelRegistry,
 		});
 		term = createModeTerminal({ columns: 120, rows: 32 });
@@ -568,7 +568,7 @@ describe("extension transcript presenters", () => {
 				initialState: { model: session.model!, systemPrompt: ["Test"], tools: [], messages: [] },
 			}),
 			sessionManager: SessionManager.create(childDir, childDir),
-			settings: Settings.isolated(),
+			settings: Settings.isolated({ "display.toolActivity": "detailed" }),
 			modelRegistry,
 		});
 		try {

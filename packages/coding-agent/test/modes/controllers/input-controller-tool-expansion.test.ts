@@ -1,16 +1,18 @@
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, type Mock, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgDisplayToolActivity } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { contextDisplay, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 describe("InputController tool output expansion", () => {
-	it("flips the reactive expansion flag", () => {
+	it("flips the reactive expansion flag in the detailed and concise modes", () => {
 		const showStatus = vi.fn();
 		const ctx = {
+			displayMode: "detailed",
+			hideToolActivity: false,
 			toolOutputExpanded: false,
-			toolActivity: "detailed",
 			showStatus,
 		} as unknown as InteractiveModeContext;
 
@@ -23,7 +25,8 @@ describe("InputController tool output expansion", () => {
 	it("does not expand hidden tool activity and explains why", () => {
 		const showStatus = vi.fn();
 		const ctx = {
-			toolActivity: "hidden",
+			displayMode: "clean",
+			hideToolActivity: true,
 			toolOutputExpanded: false,
 			keybindings: KeybindingsManager.inMemory(),
 			showStatus,
@@ -34,31 +37,55 @@ describe("InputController tool output expansion", () => {
 		expect(ctx.toolOutputExpanded).toBe(false);
 		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("/settings"));
 	});
-});
 
-describe("InputController tool activity cycle", () => {
-	it("cycles detailed, concise and hidden, persisting each, rebuilding scrollback and folding tools", () => {
-		const settings = Settings.isolated();
-		const replayHistory = vi.fn();
+	it("routes Ctrl+O to compact details instead of expanding transcript blocks", () => {
 		const showStatus = vi.fn();
+		const toggleCompactDetails = vi.fn(() => true);
 		const ctx = {
-			toolActivity: "detailed",
-			toolOutputExpanded: true,
-			settings,
-			shell: { host: { replayHistory } },
+			displayMode: "compact",
+			hideToolActivity: true,
+			toolOutputExpanded: false,
+			toggleCompactDetails,
 			showStatus,
 		} as unknown as InteractiveModeContext;
+
+		new InputController(ctx).toggleToolOutputExpansion();
+
+		expect(toggleCompactDetails).toHaveBeenCalledTimes(1);
+		expect(ctx.toolOutputExpanded).toBe(false);
+		expect(showStatus).not.toHaveBeenCalled();
+	});
+});
+
+describe("InputController display mode cycle", () => {
+	it("cycles detailed, concise, clean and compact, persisting each and rebuilding scrollback", () => {
+		const settings = Settings.isolated();
+		const replayHistory = vi.fn();
+		const ctx = createInteractiveModeContext({ settings, shell: { host: { replayHistory } } });
+		const showStatus = ctx.showStatus as unknown as Mock<(message: string) => void>;
+		const display = contextDisplay(ctx);
 		const controller = new InputController(ctx);
 
-		for (const [index, mode] of (["concise", "hidden", "detailed"] as const).entries()) {
+		expect(ctx.displayMode).toBe("detailed");
+		expect(ctx.cleanTranscript).toBe(false);
+
+		for (const [index, mode] of (["concise", "clean", "compact", "detailed"] as const).entries()) {
 			ctx.toolOutputExpanded = true;
 			controller.cycleToolActivity();
 
-			expect(ctx.toolActivity).toBe(mode);
+			expect(ctx.displayMode).toBe(mode);
+			expect(ctx.cleanTranscript).toBe(mode === "clean" || mode === "compact");
+			expect(ctx.hideToolActivity).toBe(mode === "clean" || mode === "compact");
+			expect(ctx.toolActivity).toBe(mode === "clean" || mode === "compact" ? "hidden" : mode);
 			expect(cfgDisplayToolActivity.get(settings)).toBe(mode);
 			expect(ctx.toolOutputExpanded).toBe(false);
+			expect(display.compactDetails()).toBe(false);
 			expect(replayHistory).toHaveBeenCalledTimes(index + 1);
-			expect(showStatus).toHaveBeenLastCalledWith(`Tool activity: ${mode}`);
+			expect(showStatus).toHaveBeenLastCalledWith(
+				mode === "clean" || mode === "compact"
+					? expect.stringContaining(`Display mode: ${mode}`)
+					: `Tool activity: ${mode}`,
+			);
 		}
 	});
 });

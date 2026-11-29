@@ -1,3 +1,4 @@
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
@@ -147,7 +148,7 @@ export const cfgComposerShape = register({
 	id: "composer.shape",
 	prepaint: true,
 	type: "string",
-	default: "band",
+	default: "box",
 	ui: {
 		tab: "appearance",
 		group: "Composer",
@@ -518,7 +519,7 @@ export const cfgTerminalShowProgress = register({
 export const cfgTerminalProgramStatus = register({
 	id: "terminal.programStatus",
 	type: "boolean",
-	default: true,
+	default: !isCompanyOffline(),
 	ui: {
 		tab: "appearance",
 		group: "Display",
@@ -654,7 +655,7 @@ export const cfgTuiCodexResetFireworks = register({
 export const cfgTuiTitleState = register({
 	id: "tui.titleState",
 	type: "boolean",
-	default: true,
+	default: !isCompanyOffline(),
 	ui: {
 		tab: "appearance",
 		group: "Display",
@@ -892,14 +893,23 @@ export const cfgDisplaySmoothStreaming = register({
 	},
 });
 
-/** How the transcript shows model-initiated tool calls, in `app.tools.toggleVisibility` cycle order. */
-export const TOOL_ACTIVITY_MODES = ["detailed", "concise", "hidden"] as const;
+/** Selectable display modes, in Ctrl+Shift+O cycle order. */
+export const TOOL_ACTIVITY_MODES = ["detailed", "concise", "clean", "compact"] as const;
+/** One of the four selectable {@link TOOL_ACTIVITY_MODES}. */
+export type DisplayMode = (typeof TOOL_ACTIVITY_MODES)[number];
+
+export function isDisplayMode(value: unknown): value is DisplayMode {
+	return value === "detailed" || value === "concise" || value === "clean" || value === "compact";
+}
+
+/** Persisted by older builds in place of `clean`; accepted on load, never offered or cycled. */
+const LEGACY_HIDDEN_MODE = "hidden";
 
 export const cfgDisplayToolActivity = register({
 	id: "display.toolActivity",
 	type: "enum",
-	values: TOOL_ACTIVITY_MODES,
-	default: "detailed",
+	values: [...TOOL_ACTIVITY_MODES, LEGACY_HIDDEN_MODE] as const,
+	default: "compact",
 	ui: {
 		tab: "appearance",
 		group: "Display",
@@ -913,13 +923,33 @@ export const cfgDisplayToolActivity = register({
 				label: "Concise",
 				description: "One row per call: time, status, tool and intent; no arguments or output",
 			},
-			{ value: "hidden", label: "Hidden", description: "Hide tool calls and results from the transcript" },
+			{ value: "clean", label: "Clean", description: "Hide tool activity and thinking" },
+			{ value: "compact", label: "Compact", description: "Clean transcript with live activity, output and diff" },
 		],
 	},
 });
 
-/** {@link cfgDisplayToolActivity}'s value. */
-export type ToolActivityMode = (typeof TOOL_ACTIVITY_MODES)[number];
+/** Map a stored value to a selectable mode; legacy `hidden` reads as `clean`. */
+export function resolveDisplayMode(value: unknown): DisplayMode {
+	if (isDisplayMode(value)) return value;
+	return value === LEGACY_HIDDEN_MODE ? "clean" : "compact";
+}
+
+export function nextDisplayMode(mode: DisplayMode): DisplayMode {
+	return TOOL_ACTIVITY_MODES[(TOOL_ACTIVITY_MODES.indexOf(mode) + 1) % TOOL_ACTIVITY_MODES.length]!;
+}
+
+/** The transcript projection shared by `clean` and `compact`; only compact mounts live activity. */
+export function isCleanTranscript(mode: DisplayMode): mode is "clean" | "compact" {
+	return mode === "clean" || mode === "compact";
+}
+
+/** The upstream transcript's tool-card presentation. */
+export type ToolActivityMode = "detailed" | "concise" | "hidden";
+
+export function transcriptToolActivity(mode: DisplayMode | typeof LEGACY_HIDDEN_MODE): ToolActivityMode {
+	return mode === LEGACY_HIDDEN_MODE || isCleanTranscript(mode) ? "hidden" : mode;
+}
 
 export const cfgDisplayShowTokenUsage = register({
 	id: "display.showTokenUsage",
@@ -936,7 +966,7 @@ export const cfgDisplayShowTokenUsage = register({
 export const cfgDisplayShowTurnTime = register({
 	id: "display.showTurnTime",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "appearance",
 		group: "Display",
@@ -990,7 +1020,7 @@ export const cfgDisplayAdvisorCollapsedLines = register({
 });
 /** Transcript display preferences the shell applies to its tool, message and image blocks. */
 export const cfgTranscriptDisplay = combine({
-	toolActivity: cfgDisplayToolActivity,
+	toolActivity: cfgDisplayToolActivity.map(transcriptToolActivity),
 	shellVisualization: cfgDisplayShellVisualization,
 	readToolResultPreview: cfgReadToolResultPreview,
 	showImages: cfgTerminalShowImages,
@@ -1463,24 +1493,12 @@ export const cfgStartupShowSplash = register({
 export const cfgStartupSetupWizard = register({
 	id: "startup.setupWizard",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "interaction",
 		group: "Startup & Updates",
 		label: "Setup Wizard",
 		description: "Show newly added onboarding steps once per setup version",
-	},
-});
-
-export const cfgStartupCheckUpdate = register({
-	id: "startup.checkUpdate",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "interaction",
-		group: "Startup & Updates",
-		label: "Check for Updates",
-		description: "Check for omp updates on startup",
 	},
 });
 
@@ -1493,29 +1511,11 @@ export const cfgUpdateChannel = register({
 		tab: "interaction",
 		group: "Startup & Updates",
 		label: "Update Channel",
-		description: "Update channel used by omp update and the startup update check",
+		description: "Update channel used by omp update",
 		options: [
 			{ value: "stable", label: "Stable" },
 			{ value: "canary", label: "Canary" },
 		],
-	},
-});
-
-/**
- * Background self-update: a launch that finds a newer release installs it the
- * way `omp update` would, showing progress beside the welcome banner's version;
- * the next launch runs it. Ignored where omp cannot update itself (Tern, Nix, a
- * source checkout). Offered by the setup wizard.
- */
-export const cfgUpdateAuto = register({
-	id: "update.auto",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "interaction",
-		group: "Startup & Updates",
-		label: "Auto Update",
-		description: "Install omp updates in the background on startup; the next launch runs the new version",
 	},
 });
 

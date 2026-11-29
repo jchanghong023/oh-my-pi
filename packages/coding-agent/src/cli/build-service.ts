@@ -44,6 +44,20 @@ export type UpdateChannel = "stable" | "canary";
 
 export type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+/**
+ * Release metadata and artifacts never use the relaxed runtime TLS default:
+ * the updater must not act on bytes it could not authenticate, even when
+ * `NODE_TLS_REJECT_UNAUTHORIZED=0` or a runtime `fetch` wrapper is relaxed.
+ * Bun applies the per-request `tls.rejectUnauthorized` over the process
+ * default; the field lives only on `BunFetchRequestInit`, not lib DOM's
+ * `RequestInit`, which is why injected {@link Fetch} implementations still
+ * receive it at runtime.
+ */
+export function withStrictReleaseTls(init: RequestInit): BunFetchRequestInit {
+	const tls = (init as BunFetchRequestInit).tls;
+	return { ...init, tls: { ...tls, rejectUnauthorized: true } };
+}
+
 /** Build service origin used when `PI_BUILD_URL` is unset. */
 export const DEFAULT_BUILD_URL = "https://build.stencil.so";
 
@@ -305,10 +319,13 @@ export async function fetchBuild(selector: BuildSelector, options: FetchBuildOpt
 	let response: Response;
 	let body: unknown;
 	try {
-		response = await (options.fetchImpl ?? fetch)(url, {
-			headers: { Accept: "application/json", "User-Agent": `${APP_NAME}/${VERSION}` },
-			signal: withTimeoutSignal(timeoutMs),
-		});
+		response = await (options.fetchImpl ?? fetch)(
+			url,
+			withStrictReleaseTls({
+				headers: { Accept: "application/json", "User-Agent": `${APP_NAME}/${VERSION}` },
+				signal: withTimeoutSignal(timeoutMs),
+			}),
+		);
 		try {
 			body = await response.json();
 		} catch (err) {
@@ -374,10 +391,13 @@ export async function downloadBuildFile(options: BuildFileDownloadOptions): Prom
 
 	let response: Response;
 	try {
-		response = await fetchImpl(options.url, {
-			redirect: "follow",
-			signal: withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS),
-		});
+		response = await fetchImpl(
+			options.url,
+			withStrictReleaseTls({
+				redirect: "follow",
+				signal: withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS),
+			}),
+		);
 	} catch (err) {
 		if (isTimeoutError(err)) throw timeoutError(err);
 		if (isUnsupportedProxyError(err)) throw new Error(unsupportedProxyMessage(), { cause: err });

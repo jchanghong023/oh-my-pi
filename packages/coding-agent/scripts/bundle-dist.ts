@@ -3,10 +3,17 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { embeddedBundledWorkflowFiles } from "./embed-bundled-workflows";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
+import {
+	buildCliNoticesText,
+	buildOpenWikiResourceText,
+	cliNoticesFile,
+	openWikiResourceFile,
+} from "./openwiki-visual-assets";
 
 const packageDir = path.join(import.meta.dir, "..");
 const defaultOutDir = path.join(packageDir, "dist");
@@ -40,6 +47,18 @@ const inlineNativeNoticesPlugin: Bun.BunPlugin = {
 // @ark/schema is patched, so it — and arktype, which pulls @ark/schema — stay
 // bundled).
 const RUNTIME_EXTERNAL = ["puppeteer-core", "@babel/parser"];
+const WIKI_EXTERNAL = [
+	"@langchain/core",
+	"@langchain/core/*",
+	"@langchain/openai",
+	"@langchain/openai/*",
+	"deepagents",
+	"deepagents/*",
+	"langchain",
+	"langchain/*",
+	"zod",
+	"zod/*",
+];
 
 async function runCommand(command: string[]): Promise<void> {
 	const proc = Bun.spawn(command, {
@@ -79,9 +98,12 @@ async function cleanBundleOutputs(outDir: string): Promise<void> {
 				entry =>
 					entry === "cli.js" ||
 					entry === "docs-index.generated.txt" ||
+					entry === "openwiki-vendor.js" ||
+					entry === "openwiki-resources.generated.txt" ||
 					entry.endsWith(".node") ||
 					entry.endsWith(".js.map") ||
 					/\.json-[^/]+\.zst$/.test(entry) ||
+					/^bundled-workflows\.tar(?:-[^.]+)?\.gz$/.test(entry) ||
 					(entry.startsWith("CHANGELOG-") && entry.endsWith(".md")) ||
 					obsoleteHtmlExportAssetPattern.test(entry),
 			)
@@ -104,6 +126,21 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 	// build-time embed) can still resolve omp:// docs (see src/internal-urls/docs-index.ts).
 	try {
 		const docsPayload = await buildDocsIndexPayload();
+		const [wiki, openWikiText, cliNotices] = await Promise.all([
+			Bun.build({
+				entrypoints: [path.join(packageDir, "scripts/openwiki-vendor-entry.ts")],
+				outdir: outDir,
+				naming: "openwiki-vendor.js",
+				target: "bun",
+				external: [...ALWAYS_EXTERNAL, ...RUNTIME_EXTERNAL, ...WIKI_EXTERNAL],
+				throw: false,
+			}),
+			buildOpenWikiResourceText(),
+			buildCliNoticesText(),
+		]);
+		if (!wiki.success) {
+			throw new Error(`OpenWiki vendor bundle failed:\n${wiki.logs.map(log => log.message).join("\n")}`);
+		}
 		// Build in-process: the docs embed payload is far larger than Linux's
 		// 128KiB per-argv-string cap, so it can never be passed as a CLI
 		// `--define` (posix_spawn fails with E2BIG).
@@ -112,9 +149,14 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 			outdir: outDir,
 			target: "bun",
 			// Also refreshes `src/.../extension.generated.json`, which SDK consumers of `src` read.
-			files: await embeddedRelayExtensionFiles(),
+			files: {
+				...(await embeddedRelayExtensionFiles()),
+				...(await embeddedBundledWorkflowFiles()),
+				[openWikiResourceFile]: openWikiText,
+				[cliNoticesFile]: cliNotices,
+			},
 			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin(), inlineNativeNoticesPlugin],
-			external: [...ALWAYS_EXTERNAL, ...RUNTIME_EXTERNAL],
+			external: [...ALWAYS_EXTERNAL, ...RUNTIME_EXTERNAL, ...WIKI_EXTERNAL],
 			define: {
 				"process.env.PI_BUNDLED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify(docsPayload.payload),
@@ -132,6 +174,7 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 		}
 		await ensureShebang(cliPath);
 		await Bun.write(path.join(outDir, "docs-index.generated.txt"), docsPayload.payload);
+		await Bun.write(path.join(outDir, "openwiki-resources.generated.txt"), openWikiText);
 	} finally {
 		await runCommand(["bun", "--cwd=../stats", "run", "gen:stats:reset"]);
 	}

@@ -1,20 +1,23 @@
 /**
  * Speculative subagent launch for streamed batch `task` calls.
  *
- * While a `{ context, tasks[] }` call streams, {@link TaskLaunchSession} starts
- * each item's subagent as soon as that item's JSON object closes, instead of
- * waiting for the whole call. When the call finishes streaming:
+ * While a `{ context, tasks[] }` call streams, {@link TaskLaunchSession}
+ * prepares each item's subagent as soon as that item's JSON object closes:
+ * preflight, agent-id reservation, and the spawn permit happen ahead of
+ * dispatch, while the executor only runs once the item's owning job admits it
+ * against the root's background-job limit. When the call finishes streaming:
  *
- * - invalid call (parse/validation error) → every launched run is aborted;
- * - launched items differ from the finished call → every launched run is aborted;
- * - otherwise the not-yet-launched remainder starts too.
+ * - invalid call (parse/validation error) → every prepared run is aborted;
+ * - prepared items differ from the finished call → every prepared run is aborted;
+ * - otherwise the not-yet-prepared remainder is prepared too.
  *
  * Dispatch then adopts the runs whose spawn params still match
- * ({@link TaskLaunchSession.adopt}); anything unadopted is aborted when the
- * agent loop discards the session (blocked call, changed arguments, aborted
- * turn). Launches require host authorization (`authorizeLaunch`), which denies
- * whenever approval is not auto-allow or extension lifecycle handlers could
- * veto the call.
+ * ({@link TaskLaunchSession.adopt}) and registers each one's job; the job's
+ * admission decides whether that body reaches its executor. Anything unadopted
+ * is aborted when the agent loop discards the session (blocked call, changed
+ * arguments, aborted turn). Launches require host authorization
+ * (`authorizeLaunch`), which denies whenever approval is not auto-allow or
+ * extension lifecycle handlers could veto the call.
  */
 import {
 	canonicalJson,
@@ -191,7 +194,7 @@ export class BatchArgsScanner {
 export interface TaskLauncher {
 	/** Per-spawn params of a batch call (or streamed prefix), or undefined when it fails validation. */
 	spawns(args: unknown): TaskParams[] | undefined;
-	/** Preflight and start one spawn; undefined when it may not start early. */
+	/** Preflight and prepare one spawn ahead of dispatch; undefined when it may not start early. */
 	start(toolCallId: string, spawn: TaskParams, index: number, signal: AbortSignal): Promise<SpawnRun | undefined>;
 }
 
@@ -242,7 +245,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		}
 	}
 
-	/** The call finished streaming: abort on error or delta, else launch the remainder. */
+	/** The call finished streaming: abort on error or delta, else prepare the remainder. */
 	finalize(context: ToolSpeculationAssessmentContext): void {
 		if (this.#closed) return;
 		const spawns = this.#options.launcher.spawns(context.args);
@@ -266,7 +269,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	}
 
 	/**
-	 * Hand every launched run whose spawn params equal `spawns[index]` to the
+	 * Hand every prepared run whose spawn params equal `spawns[index]` to the
 	 * dispatching call and abort the rest. Closes the session.
 	 */
 	async adopt(spawns: readonly TaskParams[]): Promise<Map<number, SpawnRun>> {
@@ -283,7 +286,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		return adopted;
 	}
 
-	/** Dispatch finished without adopting: nothing launched may keep running. */
+	/** Dispatch finished without adopting: nothing prepared may keep running. */
 	commit(): void {
 		this.discard("task call committed without adopting speculative launches");
 	}
@@ -309,7 +312,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		return true;
 	}
 
-	/** Plan `index` now; authorize and start it behind earlier launches so ids and permits stay in item order. */
+	/** Plan `index` now; authorize and prepare it behind earlier launches so ids and permits stay in item order. */
 	#schedule(toolCall: AgentToolCall, args: Readonly<Record<string, unknown>>, spawn: TaskParams, index: number): void {
 		this.#planned.set(index, canonicalJson(spawn));
 		this.#queue = this.#queue.then(() => this.#launch(toolCall, args, spawn, index));

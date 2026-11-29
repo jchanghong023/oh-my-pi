@@ -19,6 +19,7 @@ import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi
 import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
+import { initializeModelLane } from "../config/company-models";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
@@ -420,6 +421,9 @@ export async function runModelsCommand(command: ModelsCommandArgs): Promise<void
 
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd, configFiles: command.flags.config });
+	// Canonical company-lane init: OMP_OFFLINE only, before the registry composes
+	// provider rows. Runtime role defaults are non-persistent.
+	await initializeModelLane(settings, undefined, warning => process.stderr.write(`${chalk.yellow(warning)}\n`));
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);

@@ -68,7 +68,6 @@ describe("SDK delayed quota error after a provider switch", () => {
 				slashCommands: [],
 				enableMCP: false,
 				enableLsp: false,
-				skipPythonPreflight: true,
 				cacheWarming: "off",
 			});
 			cleanups.push(() => session.dispose());
@@ -150,7 +149,6 @@ describe("SDK delayed quota error after a provider switch", () => {
 			slashCommands: [],
 			enableMCP: false,
 			enableLsp: false,
-			skipPythonPreflight: true,
 			cacheWarming: "off",
 		});
 		cleanups.push(() => session.dispose());

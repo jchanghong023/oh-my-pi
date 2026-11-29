@@ -15,6 +15,15 @@ import { disposeStatusLines, flushStatus, lineText, statusLine, statusSession } 
 
 type GitStatus = { staged: number; unstaged: number; untracked: number };
 
+/** Porcelain NUL records for the counts (one path per change, as the status line counts them). */
+function porcelainStatus(counts: GitStatus): string {
+	const records: string[] = [];
+	for (let i = 0; i < counts.staged; i++) records.push(`M  staged-${i}`);
+	for (let i = 0; i < counts.unstaged; i++) records.push(` M worktree-${i}`);
+	for (let i = 0; i < counts.untracked; i++) records.push(`?? untracked-${i}`);
+	return records.length > 0 ? `${records.join("\0")}\0` : "";
+}
+
 /** The status line's least time between two git/jj reads (`VCS_READ_INTERVAL_MS`). */
 const READ_INTERVAL_MS = 5_000;
 
@@ -57,7 +66,11 @@ function fakeRepo(
 			commit: undefined,
 		};
 	};
-	const git = { headSync, linkedWorktree: () => null } as unknown as VcsGitRepo;
+	const git = {
+		headSync,
+		linkedWorktree: () => null,
+		statusPorcelain: async () => porcelainStatus((await statusSummary()) ?? { staged: 0, unstaged: 0, untracked: 0 }),
+	} as unknown as VcsGitRepo;
 	return {
 		kind: () => "git",
 		asGit: () => git,
@@ -100,7 +113,7 @@ describe("status line VCS refresh", () => {
 
 		const text = lineText(line);
 		expect(text).toContain("cold-branch");
-		expect(text).toContain("+2");
+		expect(text).toContain("Changes: 2");
 	});
 
 	it("reads nothing while the terminal shows the checkout itself", async () => {
@@ -139,7 +152,7 @@ describe("status line VCS refresh", () => {
 
 		lineText(line);
 		await flushStatus();
-		expect(lineText(line)).toContain("+1");
+		expect(lineText(line)).toContain("Changes: 1");
 
 		// Repaints and other session events reuse the facts.
 		line.refresh();
@@ -155,7 +168,7 @@ describe("status line VCS refresh", () => {
 		lineText(line);
 		await flushStatus();
 		expect(statusSummary).toHaveBeenCalledTimes(2);
-		expect(lineText(line)).toContain("*7");
+		expect(lineText(line)).toContain("Changes: 7");
 
 		vi.advanceTimersByTime(READ_INTERVAL_MS);
 		emit("agent_start");
@@ -163,7 +176,7 @@ describe("status line VCS refresh", () => {
 		lineText(line);
 		await flushStatus();
 		expect(statusSummary).toHaveBeenCalledTimes(3);
-		expect(lineText(line)).toContain("?3");
+		expect(lineText(line)).toContain("Changes: 3");
 	});
 
 	it("reads at most once per interval and runs a skipped read once the run yields", async () => {
@@ -192,7 +205,7 @@ describe("status line VCS refresh", () => {
 		lineText(line);
 		await flushStatus();
 		expect(statusSummary).toHaveBeenCalledTimes(2);
-		expect(lineText(line)).toContain("*4");
+		expect(lineText(line)).toContain("Changes: 4");
 	});
 
 	it("re-reads git facts after a user command", async () => {

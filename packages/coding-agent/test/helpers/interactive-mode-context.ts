@@ -25,9 +25,16 @@
  *   (focus moves in; closing restores it).
  * - Working rows keep real state: `working` follows `showWorking` /
  *   `clearWorking` / `ensureWorkingRow` (all `vi.fn`).
- * - Display flags (`toolOutputExpanded`, `toolActivity`, `hideThinkingBlock`,
- *   `proseOnlyThinking`, `expandThinkingBlocks`) are signals behind plain
- *   properties ({@link contextDisplay} returns them).
+ * - Display flags (`toolOutputExpanded`, `toolActivity`, `compactDetails`,
+ *   `hideThinkingBlock`, `proseOnlyThinking`, `expandThinkingBlocks`) are
+ *   signals behind plain properties ({@link contextDisplay} returns them).
+ *   `displayMode`, `cleanTranscript` and `hideToolActivity` derive from the
+ *   selected mode; `syncDisplayMode`/`setToolActivity` apply it like the real
+ *   mode (setToolActivity also persists and replays history).
+ *
+ * The fixture defaults to `detailed` so controller tests keep the upstream
+ * tool-card projection. Production defaults to `compact`; select a mode
+ * explicitly when a test is about the default.
  *
  * Overrides are partial at every depth. Plain-object overrides merge onto the
  * default (getters preserved), so `session: { isStreaming: true }` keeps the
@@ -52,7 +59,15 @@ import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
-import { cfgTerminalShowImages, type ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgDisplayToolActivity,
+	cfgTerminalShowImages,
+	isCleanTranscript,
+	resolveDisplayMode,
+	transcriptToolActivity,
+	type DisplayMode,
+	type ToolActivityMode,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
 	PresentOptions,
@@ -242,6 +257,8 @@ const RESOLVED_AHEAD: Record<string, true> = {
 	viewSession: true,
 	sessionManager: true,
 	settings: true,
+	displayMode: true,
+	hideToolActivity: true,
 };
 
 /** Build a controller-ready context; see the module doc for override semantics. */
@@ -260,6 +277,19 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 	shell.setHome(frame.composer.field);
 	shell.focus(frame.composer.field);
 	const display = createDisplay();
+	// Detailed keeps the upstream card projection for controller tests; a test
+	// about the mode default or an explicit setting selects it below.
+	const displayMode = signal<DisplayMode>("detailed");
+	/** Apply a mode to the fixture's signals; true when history needs a replay. */
+	const applyDisplayMode = (next: DisplayMode): boolean => {
+		if (displayMode() === next) return false;
+		displayMode.set(next);
+		display.toolActivity.set(transcriptToolActivity(next));
+		display.toolOutputExpanded.set(false);
+		// The real dock closes its diff when compact deactivates.
+		if (next !== "compact") display.compactDetails.set(false);
+		return true;
+	};
 	const input: ContextInput = { interceptors: [], globalKeys: [] };
 	let working: WorkingKind | undefined;
 	const statusLine: StatusLineModel = {
@@ -365,6 +395,35 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		set toolActivity(value: ToolActivityMode) {
 			display.toolActivity.set(value);
 		},
+		get hideToolActivity() {
+			return display.toolActivity() === "hidden";
+		},
+		set hideToolActivity(hidden: boolean) {
+			display.toolActivity.set(hidden ? "hidden" : "detailed");
+		},
+		get displayMode() {
+			return displayMode();
+		},
+		get cleanTranscript() {
+			return isCleanTranscript(displayMode());
+		},
+		syncDisplayMode: applyDisplayMode,
+		setToolActivity(this: InteractiveModeContext, next: DisplayMode): void {
+			const changed = this.syncDisplayMode(next);
+			cfgDisplayToolActivity.set(this.settings, next);
+			if (changed) this.shell.host?.replayHistory();
+			this.showStatus(
+				isCleanTranscript(next)
+					? `Display mode: ${next}${next === "compact" ? "; tool details: /display detailed" : ""}`
+					: `Tool activity: ${next}`,
+			);
+		},
+		/** Fixture stand-in: compact always has details to unfold here; override for the no-diff case. */
+		toggleCompactDetails(): boolean {
+			if (displayMode() !== "compact") return false;
+			display.compactDetails.set(!display.compactDetails());
+			return true;
+		},
 		get hideThinkingBlock() {
 			return display.hideThinkingBlock();
 		},
@@ -459,6 +518,10 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		setTodos: vi.fn(),
 	} satisfies ContextOverrides;
 	layer(ctx, overrides, RESOLVED_AHEAD);
+	if (cfgDisplayToolActivity.isConfigured(contextSettings))
+		applyDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(contextSettings)));
+	if (overrides.displayMode !== undefined) applyDisplayMode(overrides.displayMode);
+	if (overrides.hideToolActivity !== undefined) ctx.hideToolActivity = overrides.hideToolActivity;
 	displays.set(ctx, display);
 	inputs.set(ctx, input);
 	// The real transcript presenter over the fixture's shell, view session and display flags.
@@ -473,6 +536,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			display: {
 				toolOutputExpanded: display.toolOutputExpanded,
 				toolActivity: display.toolActivity,
+				cleanTranscript: () => isCleanTranscript(displayMode()),
 				hideThinking: display.hideThinkingBlock,
 				proseOnlyThinking: display.proseOnlyThinking,
 				expandThinkingBlocks: display.expandThinkingBlocks,
@@ -512,6 +576,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 export interface ContextDisplay {
 	readonly toolOutputExpanded: Signal<boolean>;
 	readonly toolActivity: Signal<ToolActivityMode>;
+	/** Compact mode's file-diff expansion, toggled by {@link InteractiveModeContext.toggleCompactDetails}. */
+	readonly compactDetails: Signal<boolean>;
 	readonly hideThinkingBlock: Signal<boolean>;
 	readonly proseOnlyThinking: Signal<boolean>;
 	readonly expandThinkingBlocks: Signal<boolean>;
@@ -523,6 +589,7 @@ function createDisplay(): ContextDisplay {
 	return {
 		toolOutputExpanded: signal(false),
 		toolActivity: signal<ToolActivityMode>("detailed"),
+		compactDetails: signal(false),
 		hideThinkingBlock: signal(false),
 		proseOnlyThinking: signal(true),
 		expandThinkingBlocks: signal(false),

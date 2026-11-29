@@ -1766,7 +1766,8 @@ export class SelectorController {
 			TreeSelector({
 				roots: tree,
 				currentLeafId: realLeafId,
-				terminalHeight: untrack(this.ctx.shell.size).rows,
+				terminalHeight: () => this.ctx.shell.size().rows,
+				terminalWidth: () => this.ctx.shell.size().columns,
 				onSelect: async (entryId, options) => {
 					// Selecting the current leaf is normally a no-op (already there) —
 					// unless it's an `ask` toolResult, in which case the re-answer flow

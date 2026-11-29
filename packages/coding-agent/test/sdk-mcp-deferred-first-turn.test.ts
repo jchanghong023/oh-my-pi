@@ -141,7 +141,6 @@ async function createDeferredSession(options?: { deferStartupWork?: boolean }) {
 		promptTemplates: [],
 		slashCommands: [],
 		enableLsp: false,
-		skipPythonPreflight: true,
 		enableMCP: true,
 		hasUI: true,
 		extensions: [

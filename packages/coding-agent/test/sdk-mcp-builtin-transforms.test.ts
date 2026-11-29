@@ -77,7 +77,6 @@ describe("createAgentSession built-in MCP transforms", () => {
 			promptTemplates: [],
 			slashCommands: [],
 			enableLsp: false,
-			skipPythonPreflight: true,
 			enableMCP: true,
 		});
 		sessions.push(session);

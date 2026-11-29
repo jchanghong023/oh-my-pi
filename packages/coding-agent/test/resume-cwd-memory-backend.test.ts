@@ -120,7 +120,6 @@ describe("TUI /resume and /move into another directory with Mnemopi memory", () 
 			slashCommands: [],
 			enableMCP: false,
 			enableLsp: false,
-			skipPythonPreflight: true,
 			rules: [],
 			preloadedCustomToolPaths: [],
 		});

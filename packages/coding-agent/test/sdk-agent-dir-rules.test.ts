@@ -66,7 +66,6 @@ async function createScopedSession(agentDir: string, { discovery = false } = {})
 		slashCommands: [],
 		enableMCP: false,
 		enableLsp: false,
-		skipPythonPreflight: true,
 	});
 	return { session, authStorage };
 }

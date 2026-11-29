@@ -1,0 +1,152 @@
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
+import { isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
+
+export const CODEAGENT_PROVIDER_ID = "codeagent";
+export const CODEAGENT_TOKEN_VALUE = "JCH_CODEAGENT3_X_AUTH_TOKEN";
+const CODEAGENT_SAFE_ERROR_MESSAGE = "CodeAgent request failed";
+const RETRY_HINT_PATTERN = /\bretry-after-ms=\d+\b/;
+
+/** The registry token and raw provider bodies must never reach a terminal event or result. */
+function safeCodeAgentErrorMessage(message: string | undefined): string {
+	const retryHint = message?.match(RETRY_HINT_PATTERN)?.[0];
+	return retryHint ? `${CODEAGENT_SAFE_ERROR_MESSAGE} ${retryHint}` : CODEAGENT_SAFE_ERROR_MESSAGE;
+}
+
+function safeCodeAgentError(message: AssistantMessage): AssistantMessage {
+	return { ...message, errorMessage: safeCodeAgentErrorMessage(message.errorMessage) };
+}
+
+/** 直接查询当前用户注册表；绝不使用进程环境变量中的 Token 快照。 */
+export function readCodeAgentRegistryToken(): string | undefined {
+	if (process.platform !== "win32" || isCompanyOffline()) return undefined;
+	try {
+		const result = Bun.spawnSync(["reg.exe", "query", "HKCU\\Environment", "/v", CODEAGENT_TOKEN_VALUE], {
+			stdout: "pipe",
+			stderr: "ignore",
+			timeout: 2000,
+		});
+		if (result.exitCode !== 0) return undefined;
+		const match = result.stdout.toString().match(/^[\t ]*JCH_CODEAGENT3_X_AUTH_TOKEN[\t ]+REG_SZ[\t ]+(\S[^\r\n]*)/m);
+		return match?.[1] || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export class CodeAgentTokenCache {
+	#token: string | undefined;
+	constructor(private readonly readToken: () => string | undefined = readCodeAgentRegistryToken) {
+		this.refresh();
+	}
+	get token(): string | undefined {
+		return this.#token;
+	}
+	refresh(): string | undefined {
+		try {
+			const token = this.readToken();
+			// 读取失败或无效值不清空已缓存的凭据，也不记录异常载荷。
+			if (token && !/[\r\n\0]/.test(token)) this.#token = token;
+		} catch {}
+		return this.#token;
+	}
+}
+
+let cache: CodeAgentTokenCache | undefined;
+let models: Model<"openai-completions">[] | undefined;
+const codeAgentSeed = seedModels<"openai-completions">(CODEAGENT_PROVIDER_ID);
+
+export function getCodeAgentModels(): Model<"openai-completions">[] {
+	return (models ??= codeAgentSeed.map(spec => buildModel(spec)));
+}
+
+/** 注册表快照在正常 registry 启动读取一次；旧会话与旧模型对象共享活缓存。 */
+export function initializeCodeAgentProvider(initialCache?: CodeAgentTokenCache): void {
+	if (initialCache) cache = initialCache;
+	if (!cache) {
+		cache = new CodeAgentTokenCache();
+		logger.info("CodeAgent credential cache initialized", {
+			provider: CODEAGENT_PROVIDER_ID,
+			available: !!cache.token,
+		});
+	}
+	setProviderHooks(CODEAGENT_PROVIDER_ID, {
+		stream: (model, context, options) =>
+			streamCodeAgent(
+				model as Model<"openai-completions">,
+				context,
+				options as OpenAICompletionsOptions,
+				(cache ??= new CodeAgentTokenCache()),
+			),
+	});
+}
+
+/** 认证失败时仅刷新后续请求使用的凭据，不重发当前请求。 */
+export function streamCodeAgent(
+	model: Model<"openai-completions">,
+	context: Context,
+	options: OpenAICompletionsOptions | undefined,
+	tokenCache: CodeAgentTokenCache,
+): AssistantMessageEventStream {
+	const outer = new AssistantMessageEventStream();
+	void (async () => {
+		const token = tokenCache.token;
+		const baseFetch = options?.fetch ?? fetch;
+		// 传输层或格式兜底若尝试再次发送，本次请求只能在网络层被拒绝。
+		let dispatched = false;
+		const inner = streamOpenAICompletions(model, context, {
+			...options,
+			apiKey: NO_AUTH_SENTINEL,
+			// 错误 SSE 不进入原始诊断日志；终端错误由底层安全归一化。
+			onSseEvent: undefined,
+			// CodeAgent 只允许凭据刷新层决定后续请求，传输层与空响应层都不重放本次请求。
+			maxHttpAttempts: 1,
+			acceptEmptyResponse: true,
+			// 供应商错误体可能回显注册表 Token：在落盘/上报前统一替换为安全原因。
+			redactErrors: true,
+			fetch: async (input, init) => {
+				if (dispatched) throw new Error("CodeAgent request replay is disabled");
+				dispatched = true;
+				const headers = new Headers(init?.headers);
+				headers.delete("authorization");
+				headers.delete("x-api-key");
+				headers.delete("api-key");
+				headers.delete("x-auth-token");
+				if (token) headers.set("x-auth-token", token);
+				return baseFetch(input, { ...init, headers, redirect: "error" });
+			},
+		});
+		for await (const event of inner) {
+			if (event.type === "error") {
+				if (
+					event.reason !== "aborted" &&
+					!options?.signal?.aborted &&
+					AIError.is(event.error.errorId, AIError.Flag.AuthFailed)
+				) {
+					const next = tokenCache.refresh();
+					logger.info("CodeAgent credentials reloaded after authentication failure", {
+						provider: CODEAGENT_PROVIDER_ID,
+						token_changed: next !== token,
+					});
+				}
+				if (event.reason !== "aborted") {
+					outer.push({ ...event, error: safeCodeAgentError(event.error) });
+					continue;
+				}
+			}
+			outer.push(event);
+		}
+		const result = await inner.result();
+		outer.end(result.stopReason === "error" ? safeCodeAgentError(result) : result);
+	})().catch(() => {
+		// 不向调用者或日志透传可能包含 Token 的底层异常。
+		outer.fail(new Error("CodeAgent request failed"));
+	});
+	return outer;
+}

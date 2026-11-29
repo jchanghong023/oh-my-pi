@@ -796,6 +796,7 @@ describe("LSP diagnostics freshness", () => {
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			settings: Settings.isolated({
+				"lsp.enabled": true,
 				"lsp.formatOnWrite": false,
 				"lsp.diagnosticsOnWrite": true,
 				"lsp.diagnosticsDeduplicate": true,
@@ -855,6 +856,7 @@ describe("LSP diagnostics freshness", () => {
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			settings: Settings.isolated({
+				"lsp.enabled": true,
 				"lsp.formatOnWrite": false,
 				"lsp.diagnosticsOnEdit": true,
 				"lsp.diagnosticsDeduplicate": true,

@@ -118,7 +118,6 @@ const create = async (
 		enableMCP: false,
 		enableLsp: false,
 		enableIrc: true,
-		skipPythonPreflight: true,
 		cacheWarming: "off",
 		toolNames: tools,
 		restrictToolNames: true,

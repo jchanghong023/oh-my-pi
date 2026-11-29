@@ -40,6 +40,7 @@ import {
 	type BeforeToolCallResult,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
+	type ToolCallContext,
 	resolveTelemetry,
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
@@ -198,8 +199,9 @@ import {
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
+import { GoalAutopilotSession, isGoalAutoOrchestrateContext } from "../goals/autopilot-session";
 import { GoalRuntime } from "../goals/runtime";
-import type { GoalModeState, GoalTokenUsage } from "../goals/state";
+import { type GoalModeState, type GoalTokenUsage, type LocalGoalModeState, publicGoalModeState } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import {
 	InternalUrlRouter,
@@ -323,6 +325,14 @@ import {
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { VibeModeState } from "../vibe/state";
+import {
+	buildWorkspaceModeReminder,
+	isWorkspaceModeContext,
+	resolveWorkspaceModeScope,
+	restoreWorkspaceModeState,
+	WORKSPACE_MODE_STATE_TYPE,
+	type WorkspaceModeState,
+} from "../workspace-mode";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
 	type AgentModelChange,
@@ -334,6 +344,7 @@ import {
 	asyncJobSnapshot,
 	asyncJobTree,
 	cancelOwnedAsyncJob,
+	hasUnsettledJobsInTree,
 	inspectAsyncJob,
 	requestJobTreeCaptions,
 	runningJobWidgets,
@@ -1232,8 +1243,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
 	#planModeState: PlanModeState | undefined;
 	#vibeModeState: VibeModeState | undefined;
-	#goalModeState: GoalModeState | undefined;
+	/** Request-local workspace reminders injected by this session; never persisted. */
+	readonly #workspaceModeReminders = new WeakSet<AgentMessage>();
+	#goalModeState: LocalGoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
+	readonly #goalAutopilot: GoalAutopilotSession;
+	/** `autoOrchestrate` per goal id, so ordinary usage commits skip the branch scan. */
+	readonly #goalAutoOrchestrateById = new Map<string, boolean>();
 	readonly #advisors: SessionAdvisors;
 	/** Resolves once the resume-time advisor spend backfill settles. */
 	#advisorCostRestore: Promise<void> = Promise.resolve();
@@ -2012,7 +2028,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				observation = this.#startTurnObservation(records);
-				return this.agent.prompt(records);
+				return this.#bindGoalAutopilot(() => this.agent.prompt(records));
 			})
 			.catch(error => {
 				if (error instanceof AgentBusyError) {
@@ -2278,6 +2294,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
+		// Workspace reminders and Autopilot directives are model-bound and never replayed from a loaded transcript.
+		this.agent.replaceMessages(
+			this.agent.state.messages.filter(
+				message => !isWorkspaceModeContext(message) && !isGoalAutoOrchestrateContext(message),
+			),
+		);
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
@@ -2693,6 +2715,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
+			const goalState = this.#goalModeState;
+			if (
+				context?.willContinue &&
+				!signal?.aborted &&
+				goalState?.enabled &&
+				goalState.autoOrchestrate === true &&
+				goalState.mode === "active" &&
+				goalState.goal.status === "active"
+			) {
+				// Autopilot never yields between tool batches. Deliver user feedback
+				// at this completed-batch boundary, not during a running tool.
+				const followUp = this.agent.peekFollowUpQueue();
+				const index = followUp.findIndex(isUserAuthoredQueuedMessage);
+				if (index >= 0) {
+					this.agent.moveFollowUpsToSteering(
+						this.#withoutQueuedUserMessage(followUp, index),
+						followUp.slice(this.#queuedUserGroupStart(followUp, index), index + 1),
+					);
+				}
+			}
 		});
 		this.yieldQueue = new YieldQueue({
 			// A transition swaps the transcript under the agent, and a scheduled
@@ -2729,7 +2771,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let turnError: unknown;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
-					await this.agent.prompt(messages.length === 1 ? first : messages);
+					await this.#bindGoalAutopilot(() => this.agent.prompt(messages.length === 1 ? first : messages));
 				} catch (error) {
 					turnError = error;
 					throw error;
@@ -3015,11 +3057,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncAgentSessionId();
 		this.#todo.syncFromBranch();
 		this.#modelMentions.syncFromBranch();
+		this.#goalAutopilot = new GoalAutopilotSession({
+			getState: () => this.#goalModeState,
+			sessionGeneration: () => this.#sessionGeneration,
+			promptGeneration: () => this.#promptGeneration,
+			isDisposed: () => this.#isDisposed,
+			isStreaming: () => this.agent.state.isStreaming,
+			isMain: () => this.#agentKind === "main",
+			enabledTools: () => this.getEnabledToolNames(),
+			flushUsage: () => this.#goalRuntime.flushUsage("allowed"),
+		});
 		this.#goalRuntime = new GoalRuntime({
 			getState: () => this.#goalModeState,
-			setState: state => {
-				this.#goalModeState = state;
-			},
+			setState: state => this.setGoalModeState(state),
+			onAutopilotResumed: (goalId, source) => this.#goalAutopilot.resume(goalId, source),
 			getCurrentUsage: () => this.#goalUsage(),
 			emit: event => {
 				if (event.type === "goal_updated") {
@@ -3030,7 +3081,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (mode === "none") {
 					this.sessionManager.appendModeChange("none");
 				} else if (state) {
-					this.sessionManager.appendModeChange(mode, { goal: state.goal });
+					this.sessionManager.appendModeChange(mode, {
+						goal: state.goal,
+						...(state.autoOrchestrate === true ? { autoOrchestrate: true } : {}),
+					});
 				}
 			},
 			sendHiddenMessage: async message => {
@@ -3266,6 +3320,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
 			),
+		);
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook((_signal, context) => {
+				context.messages = this.#applyWorkspaceModeReminder(context.messages);
+			}),
+		);
+		// Runs after workspace reminders so a native compaction summary stays the
+		// provider's opening message and carries the directive right behind it.
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook((_signal, context) => {
+				context.messages = this.#goalAutopilot.applyNotice(context.messages);
+			}),
 		);
 		// A session that moves to another file gets a new id for the same list: no list write tells the todo backend.
 		this.addDisposer(this.sessionManager.onPersistenceNotice(() => this.#mirrorTodoPhases()));
@@ -3814,6 +3880,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	getAsyncJobTree(options?: { recentLimit?: number }): AsyncJobTree | null {
 		const manager = this.#asyncJobManager;
 		return manager ? asyncJobTree(manager, this.#agentId, options) : null;
+	}
+
+	/**
+	 * Whether this agent or a descendant still has a visible background job
+	 * whose native run or cleanup has not returned. Cancelled and queued jobs
+	 * count; a released foreground job stays out of the manager's visible set.
+	 * Lineage follows the agent registry, falling back to the owner recorded on
+	 * the task job that runs a subagent once its registry entry is gone.
+	 */
+	hasUnsettledAsyncJobTree(): boolean {
+		const manager = this.#asyncJobManager;
+		return manager !== undefined && hasUnsettledJobsInTree(manager, this.#agentId);
 	}
 
 	/**
@@ -5899,7 +5977,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
-					await this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
+					await this.#bindGoalAutopilot(
+						() => this.agent.continue(signal, { queuedOnly: request.options.queuedOnly }),
+						signal,
+					);
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -8489,6 +8570,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #unpersistedEvalStateContexts = new WeakSet<AgentMessage>();
 
 	#withEvalStateContext(context: SessionContext): SessionContext {
+		context = {
+			...context,
+			messages: context.messages.filter(
+				message => !this.#isWorkspaceModeReminder(message) && !isGoalAutoOrchestrateContext(message),
+			),
+		};
 		const evalStateContext = this.#buildEvalStateContextMessage(context.messages);
 		if (!evalStateContext) return context;
 		this.#unpersistedEvalStateContexts.add(evalStateContext);
@@ -8505,8 +8592,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * instead, so browsing the tree adds no duplicates.
 	 */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
-		this.#persistRebuiltEvalStateContext(messages);
-		this.agent.replaceMessages(messages);
+		const retained = messages.filter(
+			message => !this.#isWorkspaceModeReminder(message) && !isGoalAutoOrchestrateContext(message),
+		);
+		this.#persistRebuiltEvalStateContext(retained);
+		this.agent.replaceMessages(retained);
 	}
 
 	/** Persist the snapshot a rebuild appended to `messages`, if any; see {@link replaceMessagesFromSessionContext}. */
@@ -8716,6 +8806,63 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#prewalk.state;
 	}
 
+	getWorkspaceModeState(): WorkspaceModeState {
+		return restoreWorkspaceModeState(this.sessionManager.getBranch());
+	}
+
+	isWorkspaceModeEnabled(): boolean {
+		return this.getWorkspaceModeState().enabled;
+	}
+
+	setWorkspaceModeEnabled(enabled: boolean): WorkspaceModeState {
+		const state: WorkspaceModeState = { enabled };
+		this.sessionManager.appendCustomEntry(WORKSPACE_MODE_STATE_TYPE, state);
+		this.#dropWorkspaceModeContext();
+		return state;
+	}
+
+	toggleWorkspaceMode(): WorkspaceModeState {
+		return this.setWorkspaceModeEnabled(!this.isWorkspaceModeEnabled());
+	}
+
+	/** Rebuild the one active reminder, dropping any reminder retained by a loaded transcript. */
+	#applyWorkspaceModeReminder(messages: AgentMessage[]): AgentMessage[] {
+		const retained = messages.filter(message => !this.#isWorkspaceModeReminder(message));
+		if (!this.isWorkspaceModeEnabled()) {
+			return retained.length === messages.length ? messages : retained;
+		}
+		const cwd = this.sessionManager.getCwd();
+		const reminder = buildWorkspaceModeReminder(resolveWorkspaceModeScope(cwd, this.#localProtocolOptions()));
+		this.#workspaceModeReminders.add(reminder);
+		const first = retained[0];
+		// Native replay must open with the signed summary; the reminder follows it.
+		if (first?.role === "compactionSummary" && first.providerPayload?.type === "anthropicCompaction") {
+			return [first, reminder, ...retained.slice(1)];
+		}
+		return [reminder, ...retained];
+	}
+
+	#isWorkspaceModeReminder(message: AgentMessage): boolean {
+		return isWorkspaceModeContext(message) || this.#workspaceModeReminders.has(message);
+	}
+
+	/** Drop stale reminder rows from live history, queues, and the next-turn batch. */
+	#dropWorkspaceModeContext(): void {
+		const messages = this.agent.state.messages;
+		const filtered = messages.filter(message => !this.#isWorkspaceModeReminder(message));
+		if (filtered.length !== messages.length) this.agent.replaceMessages(filtered);
+		const steering = this.agent.peekSteeringQueue();
+		const followUp = this.agent.peekFollowUpQueue();
+		const filteredSteering = steering.filter(message => !this.#isWorkspaceModeReminder(message));
+		const filteredFollowUp = followUp.filter(message => !this.#isWorkspaceModeReminder(message));
+		if (filteredSteering.length !== steering.length || filteredFollowUp.length !== followUp.length) {
+			this.agent.replaceQueues(filteredSteering, filteredFollowUp);
+		}
+		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
+			message => !this.#isWorkspaceModeReminder(message),
+		);
+	}
+
 	setPlanModeState(state: PlanModeState | undefined): void {
 		this.#planModeState = state;
 		if (state?.enabled) {
@@ -8735,11 +8882,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	getGoalModeState(): GoalModeState | undefined {
+		return this.#goalModeState ? publicGoalModeState(this.#goalModeState) : undefined;
+	}
+
+	/** Session-local state including the `/goal-autopilot` marker; never handed to events. */
+	getLocalGoalModeState(): LocalGoalModeState | undefined {
 		return this.#goalModeState;
 	}
 
+	/**
+	 * Attach the Autopilot request for this exact tool batch to the context the
+	 * main SDK builds for loop-dispatched calls. Direct, advisor, autolearn, and
+	 * tool-session contexts deliberately stay untagged.
+	 */
+	bindGoalAutopilotToolContext(context: AgentToolContext, toolCall?: ToolCallContext): void {
+		if (this.#agentKind !== "main") return;
+		this.#goalAutopilot.bindToolContext(context, toolCall);
+	}
+
 	setGoalModeState(state: GoalModeState | undefined): void {
-		this.#goalModeState = state;
+		const resolved = state ? this.#restoreGoalAutoOrchestrate(state) : undefined;
+		if (resolved?.autoOrchestrate === true) this.#goalAutoOrchestrateById.set(resolved.goal.id, true);
+		this.#goalAutopilot.stateChanged(this.#goalModeState, resolved);
+		this.#goalModeState = resolved;
+	}
+
+	/**
+	 * A resumed branch record carries `autoOrchestrate` on its `mode_change`.
+	 * Hosts rebuilding the public state preserve it here instead of degrading an
+	 * unattended goal to an ordinary one after a restart or branch switch.
+	 */
+	#restoreGoalAutoOrchestrate(state: GoalModeState): LocalGoalModeState {
+		if ((state as LocalGoalModeState).autoOrchestrate === true) return state as LocalGoalModeState;
+		const goalId = state.goal.id;
+		const known = this.#goalAutoOrchestrateById.get(goalId);
+		if (known === true) return { ...state, autoOrchestrate: true };
+		// Usage commits reach this path after every tool; only an unknown goal id
+		// pays for the branch scan, and a missing record is not cached because the
+		// create write may still be landing.
+		if (known === false) return state;
+		const branch = this.sessionManager.getBranch();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type !== "mode_change") continue;
+			const data = entry.data;
+			const goal = data?.goal;
+			if (!isRecord(goal) || goal.id !== goalId) continue;
+			const autoOrchestrate = data?.autoOrchestrate === true;
+			this.#goalAutoOrchestrateById.set(goalId, autoOrchestrate);
+			return autoOrchestrate ? { ...state, autoOrchestrate: true } : state;
+		}
+		return state;
 	}
 
 	getVibeModeState(): VibeModeState | undefined {
@@ -10076,6 +10269,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		throw new AgentStartPolicyChangedError();
 	}
 
+	/**
+	 * Admit this prompt/continuation as the only owner that may mint Autopilot
+	 * batch requests for the run. Requests themselves are tagged per assistant
+	 * response's tool batch in `bindGoalAutopilotToolContext`; the admission
+	 * scope ends with the call, so later turns and child agents inherit nothing.
+	 */
+	#bindGoalAutopilot<T>(operation: () => T, signal?: AbortSignal): T {
+		// A subagent can be dispatched from inside the main prompt's async chain.
+		// Give it an empty admission so it never reads the parent's prompt owner.
+		if (this.#agentKind !== "main") return this.#goalAutopilot.withoutAdmission(operation);
+		return this.#goalAutopilot.bindPrompt(operation, signal);
+	}
+
 	async #promptWithMessage(
 		message: AgentMessage,
 		expandedText: string,
@@ -10361,15 +10567,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#planReferenceSent = true;
 			}
 			try {
-				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-					// `agent.prompt` claims streaming synchronously before its
-					// first await: this callback fires exactly when THIS
-					// client-owned run goes live (never on a busy-retry that
-					// waits behind an autonomous run) — wake steers parked on
-					// the dispatch so they admit into the run they targeted.
-					this.#wakeDispatchLiveWaiters();
-					options?.followUpBatch?.release();
-				});
+				const run = this.#bindGoalAutopilot(
+					() =>
+						this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
+							// `agent.prompt` claims streaming synchronously before its
+							// first await: this callback fires exactly when THIS
+							// client-owned run goes live (never on a busy-retry that
+							// waits behind an autonomous run) — wake steers parked on
+							// the dispatch so they admit into the run they targeted.
+							this.#wakeDispatchLiveWaiters();
+							options?.followUpBatch?.release();
+						}),
+					setupAbort.signal,
+				);
 				await run;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
@@ -11339,7 +11549,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
-			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
+			const run = this.#bindGoalAutopilot(
+				() => this.agent.prompt(prepared.length > 1 ? prepared : message),
+				setupAbort.signal,
+			);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
 			// prompt must keep parking through it — waking on this claim

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { Settings } from "../../../../src/config/settings";
 import { SessionStatusLine } from "../../../../src/modes/interactive/status-line";
+import type { StatusLineSettings } from "../../../../src/modes/view-model/status-line/types";
 import type { AgentViewSession } from "../../../../src/session/agent-session-handle";
 import { SessionManager } from "../../../../src/session/session-manager";
 import { statusSegs } from "../../../../src/ui/status/status-line";
@@ -68,9 +69,10 @@ function makeSession(
 	} as unknown as AgentViewSession;
 }
 
-/** The status line's segments as plain text. */
-function statusText(session: AgentViewSession): string {
+/** The status line's segments as plain text, under `settings` when given. */
+function statusText(session: AgentViewSession, settings?: Partial<StatusLineSettings>): string {
 	const line = statusLines.track(new SessionStatusLine(session));
+	if (settings) line.previewSettings(settings);
 	return statusSegs(line.settings(), line.facts())
 		.map(seg => `${seg.icon ?? ""}${seg.spans.map(span => span.t).join("")}`)
 		.join(" | ");
@@ -105,14 +107,16 @@ describe("session status line", () => {
 	});
 
 	it("shows primary and advisor costs separately", () => {
-		const text = statusText(makeSession(false, { cost: 2.67, advisorCost: 0.41, usingSubscription: true }));
+		const text = statusText(makeSession(false, { cost: 2.67, advisorCost: 0.41, usingSubscription: true }), {
+			preset: "full",
+		});
 		expect(text).toContain("2.67");
 		expect(text).toContain("0.41");
 		expect(text.indexOf("2.67")).toBeLessThan(text.indexOf("0.41"));
 	});
 
 	it("omits advisor cost when the advisor has never been active", () => {
-		const text = statusText(makeSession(false, { cost: 2.67, usingSubscription: true }));
+		const text = statusText(makeSession(false, { cost: 2.67, usingSubscription: true }), { preset: "full" });
 		expect(text).toContain("2.67");
 		expect(text).not.toContain("0.41");
 	});

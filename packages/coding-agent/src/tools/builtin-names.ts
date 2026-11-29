@@ -36,6 +36,24 @@ export const BUILTIN_TOOL_NAMES = [
 export type BuiltinToolName = (typeof BUILTIN_TOOL_NAMES)[number];
 
 /**
+ * Built-ins that ship behind an opt-in setting and are therefore not part of the
+ * upstream documented catalog above. Tool-name validation accepts them, but they
+ * stay out of `BUILTIN_TOOL_NAMES`/`BUILTIN_TOOL_HELP` so the upstream tool docs
+ * and defaults table describe only unconditionally shipped tools.
+ */
+export const OPTIONAL_BUILTIN_TOOL_NAMES = [
+	"openwiki_search",
+	"openwiki_read",
+	"openwiki_list_workspaces",
+	"openwiki_list_wikis",
+] as const;
+
+export type OptionalBuiltinToolName = (typeof OPTIONAL_BUILTIN_TOOL_NAMES)[number];
+
+/** Setting that activates {@link OPTIONAL_BUILTIN_TOOL_NAMES}, named in availability errors. */
+export const OPTIONAL_BUILTIN_TOOL_ENABLE_SETTING = "openwiki.tools.enabled";
+
+/**
  * CLI help entry for a built-in: its summary and whether default settings activate it. A
  * `detected` tool needs no setting change but appears only when `detectedWhen` holds.
  */
@@ -65,7 +83,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	todo: { summary: "Track a todo list", defaultState: "on" },
 	ask: { summary: "Ask the user questions (interactive mode only)", defaultState: "on" },
 	web_search: { summary: "Search the web", defaultState: "on" },
-	lsp: { summary: "Language server queries (code intelligence)", defaultState: "on" },
+	lsp: { summary: "Language server queries (code intelligence)", defaultState: "off" },
 	ast_edit: { summary: "Rewrite code with AST patterns", defaultState: "on" },
 	debug: { summary: "Debug a running process over DAP", defaultState: "on" },
 	ast_grep: { summary: "Search code with AST patterns", defaultState: "off" },
@@ -91,7 +109,7 @@ export type HiddenToolName = (typeof HIDDEN_TOOL_NAMES)[number];
 const LEGACY_BUILTIN_TOOL_NAME_ALIASES: ReadonlyMap<string, BuiltinToolName> = new Map([["search", "grep"]]);
 
 const CANONICAL_TOOL_NAMES: Record<string, true> = Object.fromEntries(
-	[...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES].map(name => [name, true]),
+	[...BUILTIN_TOOL_NAMES, ...OPTIONAL_BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES].map(name => [name, true]),
 );
 
 /** Canonicalize built-in IDs and legacy aliases. Leave plugin names unchanged. */

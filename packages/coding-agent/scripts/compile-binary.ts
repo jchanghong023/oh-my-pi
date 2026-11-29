@@ -3,9 +3,16 @@
 import { USER_AGENT } from "@oh-my-pi/pi-utils/dirs";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
 import { buildDocsIndexPayload } from "./generate-docs-index";
+import { embeddedBundledWorkflowFiles } from "./embed-bundled-workflows";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
+import {
+	buildCliNoticesText,
+	buildOpenWikiResourceText,
+	cliNoticesFile,
+	openWikiResourceFile,
+} from "./openwiki-visual-assets";
 
 /** Native runtime dependencies always resolved from the on-demand install instead of embedded into compiled binaries. */
 export const COMPILED_EXTERNAL_DEPENDENCIES: readonly string[] = Object.freeze([
@@ -47,6 +54,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY = "1";
 	}
 	try {
+		const [openWikiResources, cliNotices] = await Promise.all([buildOpenWikiResourceText(), buildCliNoticesText()]);
 		const output = await Bun.build({
 			entrypoints: [options.entrypoint],
 			root: options.repoRoot,
@@ -54,6 +62,9 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			files: {
 				...(options.native ? await embeddedAddonFiles(options.native) : {}),
 				...(await embeddedRelayExtensionFiles()),
+				...(await embeddedBundledWorkflowFiles()),
+				[openWikiResourceFile]: openWikiResources,
+				[cliNoticesFile]: cliNotices,
 			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),

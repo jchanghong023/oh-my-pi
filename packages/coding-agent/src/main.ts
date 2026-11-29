@@ -18,11 +18,12 @@ import {
 	getAgentDir,
 	getLogPath,
 	getProjectDir,
+	isCompanyOffline,
 	normalizePathForComparison,
 	setProjectDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
-import { $env, isBunTestRuntime, isCompiledBinary, setInteractiveHost } from "@oh-my-pi/pi-utils/env";
+import { $env, isBunTestRuntime, setInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { fuzzyFilter } from "./utils/fuzzy";
@@ -44,13 +45,10 @@ import { buildInitialMessage } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
 import { formatKeyHint } from "./ui/keys/hints";
 import type { SessionPickerOptions } from "./modes/view-model/apps/session-picker";
-import type * as BuildService from "./cli/build-service";
-import type * as AutoUpdate from "./cli/auto-update";
-import type * as UpdateCli from "./cli/update-cli";
 import { applyStartupCwd } from "./cli/startup-cwd";
-import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
+import { initializeModelLane } from "./config/company-models";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import { applyModelPresetOverrides, applyPresetLaunchThinkingLevel } from "./config/model-presets";
 import { formatModelSelectorValue } from "./config/model-selector";
@@ -152,7 +150,7 @@ import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingL
 import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
-import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
+import { cfgTitleRefreshOnReplan } from "./utils/title-settings";
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
@@ -173,7 +171,6 @@ import {
 	cfgMarketplaceAutoUpdate,
 	cfgSetupVersion,
 	cfgStartupChangelogMode,
-	cfgStartupCheckUpdate,
 	cfgStartupQuiet,
 	cfgStartupSetupWizard,
 	cfgStartupShowSplash,
@@ -187,8 +184,6 @@ import {
 	cfgTuiVimMode,
 	cfgTuiMaxFps,
 	cfgTuiMotion,
-	cfgUpdateAuto,
-	cfgUpdateChannel,
 } from "./modes/settings";
 import {
 	cfgDefaultThinkingLevel,
@@ -288,31 +283,6 @@ async function writeRpcModelRestoreNotice(message: string): Promise<void> {
 /** Print a non-fatal startup warning, for launches without a UI to show it in. */
 function writeStartupWarning(warning: string): void {
 	process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
-}
-
-async function checkForNewVersion(currentVersion: string): Promise<string | undefined> {
-	if (!cfgStartupCheckUpdate.get(settings) && !cfgUpdateAuto.get(settings)) {
-		return;
-	}
-	try {
-		// Checkouts update through git and a manager (Tern) updates its omp itself:
-		// "run omp update" would be wrong advice for both.
-		if (isSourceCheckout() || (await managedInstallName(process.execPath))) return;
-		const channel = cfgUpdateChannel.get(settings);
-		// A compiled binary updates from the build service; naming the running
-		// version lets the service prepare the patch `omp update` will then use.
-		let version: string;
-		if (isCompiledBinary()) {
-			const { fetchBuild } = require("./cli/build-service") as typeof BuildService;
-			({ version } = await fetchBuild({ channel }, { timeoutMs: 5_000, fromVersion: currentVersion }));
-		} else {
-			const { getLatestRelease } = require("./cli/update-cli") as typeof UpdateCli;
-			({ version } = await getLatestRelease({ timeoutMs: 5_000, channel }));
-		}
-		return Bun.semver.order(version, currentVersion) > 0 ? version : undefined;
-	} catch {
-		return undefined;
-	}
 }
 
 // Protocol hosts inherit OMP's neutral defaults for settings declaring `protocolDefault`
@@ -517,7 +487,7 @@ export async function submitInteractiveInput(
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
 			await session.resume();
-		} else if (isKnownSkillCommand(skillHost, input.text)) {
+		} else if (input.expandPromptTemplates !== false && isKnownSkillCommand(skillHost, input.text)) {
 			// Resubmitted skill text must dispatch through the skill path, or the
 			// model receives a literal `/skill:` token.
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
@@ -534,6 +504,7 @@ export async function submitInteractiveInput(
 					submittedAt: input.submittedAt,
 					images: input.images,
 					streamingBehavior,
+					expandPromptTemplates: input.expandPromptTemplates,
 					followUps: input.followUps,
 				});
 			} catch (error: unknown) {
@@ -756,7 +727,6 @@ async function runInteractiveMode(
 	session: AgentSession,
 	version: string,
 	notifs: (InteractiveModeNotify | null)[],
-	versionCheckPromise: Promise<string | undefined>,
 	initialMessages: string[],
 	setExtensionUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void,
 	lspServers: LspStartupServerInfo[] | undefined,
@@ -805,31 +775,29 @@ async function runInteractiveMode(
 		// Cold-launch gate: the full setup wizard (every scene + the overlay and
 		// their TUI/OAuth/search/theme deps) is heavy, yet the common case only needs
 		// to know whether the stored setup version is current. Lazy-load the wizard
-		// barrel only when setup is stale, forced, or the explicit startup splash
-		// setting needs the shared setup splash renderer.
+		// barrel only when setup is enabled and stale, forced, or the explicit startup
+		// splash setting needs the shared setup splash renderer.
 		const storedSetupVersion = cfgSetupVersion.get(settings);
+		const setupWizardEnabled = cfgStartupSetupWizard.get(settings);
 		setupWizard =
-			forceSetupWizard || storedSetupVersion < CURRENT_SETUP_VERSION || showStartupSplash
+			forceSetupWizard || (setupWizardEnabled && storedSetupVersion < CURRENT_SETUP_VERSION) || showStartupSplash
 				? await import("./modes/setup")
 				: undefined;
 		const setupOptions = {
 			resuming,
 			isTTY: process.stdin.isTTY && process.stdout.isTTY,
-			setupWizardEnabled: cfgStartupSetupWizard.get(settings),
+			setupWizardEnabled,
 			force: forceSetupWizard,
 		};
-		setupScenes = setupWizard
-			? await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)
-			: [];
-		// Every newer scene declined to run here (the auto-update question in a
-		// source checkout or under Tern): record the version as seen, or every
-		// launch would load the wizard only to skip it again.
-		if (
-			setupWizard &&
-			setupScenes.length === 0 &&
-			storedSetupVersion < CURRENT_SETUP_VERSION &&
-			setupWizard.setupWizardAllowed(setupOptions)
-		) {
+		const setupAllowed = setupWizard?.setupWizardAllowed(setupOptions) === true;
+		setupScenes =
+			setupWizard && setupAllowed
+				? await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)
+				: [];
+		// Every newer scene declined to run here (for example, terminal-only
+		// scenes under Tern): record the version as seen, or every launch would
+		// load the wizard only to skip it again.
+		if (setupWizard && setupScenes.length === 0 && storedSetupVersion < CURRENT_SETUP_VERSION && setupAllowed) {
 			await setupWizard.markSetupWizardComplete(settings);
 		}
 		playStartupSplash = showStartupSplash && setupScenes.length === 0;
@@ -865,9 +833,6 @@ async function runInteractiveMode(
 			await setupWizard.runSetupWizard(mode, setupScenes);
 		}
 
-		// Consume failures immediately, but defer any banner until the transcript is stable.
-		const checkedVersionPromise = versionCheckPromise.catch(() => undefined);
-
 		// `init` already cleared native history before painting the startup frame.
 		// Replaying resumed transcript rows and repainting the viewport is enough;
 		// another clear would only archive the startup frame. In-process session
@@ -875,22 +840,6 @@ async function runInteractiveMode(
 		await logger.time("InteractiveMode.renderInitialMessages", () =>
 			mode.renderInitialMessages({ preserveExistingChat: true }),
 		);
-		// A resolved version check must not insert its banner into a partial transcript.
-		const notifyNewVersion = (newVersion: string): void => {
-			if (cfgStartupCheckUpdate.get(settings)) mode.showNewVersionNotification(newVersion);
-		};
-		if (cfgUpdateAuto.get(settings)) {
-			const { runAutoUpdate } = require("./cli/auto-update") as typeof AutoUpdate;
-			void runAutoUpdate(checkedVersionPromise, {
-				show: update => mode.showVersionUpdate(update),
-				notify: notifyNewVersion,
-			});
-		} else {
-			checkedVersionPromise.then(newVersion => {
-				if (newVersion) notifyNewVersion(newVersion);
-			});
-		}
-
 		const advisorConfigWarnings = session.getAdvisorConfigWarnings();
 		if (advisorConfigWarnings.length > 0) {
 			// Pulled here, not pushed from SessionAdvisors: the constructor-time
@@ -2186,6 +2135,13 @@ export async function runRootCommand(
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);
 		if (parsedArgs.noSpotlight) cfgNoSpotlight.override(settingsInstance, true);
 		if (parsedArgs.offline) cfgOffline.override(settingsInstance, true);
+		// Company intranet mode follows OMP_OFFLINE only; the one-shot --offline
+		// model switch above never enables the company lane.
+		const companyOffline = isCompanyOffline();
+		// Company intranet launch policy (runtime override, never persisted): a
+		// todo replan must not rename the session in the background. An explicit
+		// /rename still wins because it records the user title source.
+		if (companyOffline) cfgTitleRefreshOnReplan.override(settingsInstance, false);
 		if (parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui") {
 			applyProtocolDefaults("rpc", settingsInstance);
 			// RPC hosts own their processes: no leftover reminder, no session-end reaping.
@@ -2193,6 +2149,13 @@ export async function runRootCommand(
 		} else if (parsedArgs.mode === "acp") {
 			applyProtocolDefaults("acp", settingsInstance);
 		}
+
+		// The company lane must exist before this registry composes its provider
+		// rows synchronously; SDK-side sessions use the same helper, so the
+		// non-persistent role defaults are installed once per settings instance.
+		await initializeModelLane(settingsInstance, companyOffline, warning =>
+			process.stderr.write(`${chalk.yellow(warning)}\n`),
+		);
 
 		// The registry composes policy-dependent metadata synchronously, including
 		// extended-context window caps, so it must receive the finalized settings.
@@ -2821,35 +2784,12 @@ export async function runRootCommand(
 				stdoutIsTTY: process.stdout.isTTY,
 			});
 
-			// Read the changelog marker once, before the post-paint changelog step in
-			// `startDeferredStartupWork` advances it; the first-launch eval warning judges
-			// the marker as this launch found it. The probe may spawn a detached
-			// interpreter; abort it on process exit so Ctrl-C during startup cannot orphan
-			// a hung configured python.interpreter.
-			let lastChangelogVersion: string | undefined;
-			let pythonEvalWarningPromise: Promise<string | undefined> | undefined;
-			if (isInteractive) {
-				// Args and files are settled. Overlap the SDK with the changelog read
-				// and probe; the cached promise still surfaces import errors at use.
-				if (!deps.createAgentSession) void loadStartupSessionCreator().catch(() => {});
-				lastChangelogVersion = await readLastChangelogVersion();
-				const pythonEvalProbeAbort = new AbortController();
-				const unregisterPythonEvalProbe = postmortem.register(
-					"python-eval-startup-probe",
-					() => pythonEvalProbeAbort.abort(),
-					{ exitOnly: true },
-				);
-				pythonEvalWarningPromise = resolveFirstLaunchPythonEvalWarning({
-					args: parsedArgs,
-					lastChangelogVersion,
-					cwd: sessionOptions.cwd ?? getProjectDir(),
-					settings: settingsInstance,
-					signal: pythonEvalProbeAbort.signal,
-				}).finally(unregisterPythonEvalProbe);
-			}
+			// Overlap SDK loading with the changelog read; Python probing stays on Eval use.
+			if (isInteractive && !deps.createAgentSession) void loadStartupSessionCreator().catch(() => {});
 			// Resumed and imported sessions neither show nor advance the startup changelog.
 			const showsStartupChangelog =
 				isInteractive && !(parsedArgs.continue || parsedArgs.resume || isForeignSessionImport(parsedArgs));
+			const lastChangelogVersion = showsStartupChangelog ? await readLastChangelogVersion() : undefined;
 
 			const preloadProviderRegistrations =
 				isInteractive && autoResumed ? extensionsResult.runtime.pendingProviderRegistrations.slice() : [];
@@ -2926,12 +2866,6 @@ export async function runRootCommand(
 				validateToolNames(initialArgs.tools, sessionToolNames);
 			} catch (error) {
 				await session.dispose();
-				// With no working eval backend, `--tools eval` is rejected here, before the startup
-				// notification path; carry the interpreter diagnosis instead of a bare "Unknown tool".
-				const evalWarning = sessionToolNames.includes("eval") ? undefined : await pythonEvalWarningPromise;
-				if (evalWarning && error instanceof CliUsageError) {
-					throw new CliUsageError(`${error.message}\n${evalWarning}`);
-				}
 				const maxRecursionDepth = cfgTaskMaxRecursionDepth.get(settingsInstance);
 				if (
 					error instanceof CliUsageError &&
@@ -3134,8 +3068,6 @@ export async function runRootCommand(
 					input: rpcInput,
 				});
 			} else if (isInteractive) {
-				const versionCheckPromise = checkForNewVersion(VERSION).catch(() => undefined);
-
 				const modelScopeNotification = buildModelScopeNotification(
 					scopedModels,
 					cfgStartupQuiet.get(settingsInstance),
@@ -3145,11 +3077,6 @@ export async function runRootCommand(
 					// terminal in raw mode here, and the TUI's first clearScrollback paint
 					// would wipe a pre-TUI line anyway.
 					notifs.push(modelScopeNotification);
-				}
-
-				const pythonEvalWarning = await pythonEvalWarningPromise;
-				if (pythonEvalWarning) {
-					notifs.push({ kind: "warn", message: pythonEvalWarning });
 				}
 
 				if ($env.PI_TIMING) {
@@ -3166,7 +3093,6 @@ export async function runRootCommand(
 						session,
 						VERSION,
 						notifs,
-						versionCheckPromise,
 						initialArgs.messages,
 						setToolUIContext,
 						lspServers,

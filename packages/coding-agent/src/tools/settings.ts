@@ -782,7 +782,7 @@ export const cfgArchiveEnabled = register({
 export const cfgCommitEnabled = register({
 	id: "commit.enabled",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "tools",
 		group: "Available Tools",
@@ -1027,6 +1027,18 @@ export const cfgWebSearchEnabled = register({
 	},
 });
 
+export const cfgOpenWikiToolsEnabled = register({
+	id: "openwiki.tools.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "OpenWiki Queries",
+		description: "List, search, and read existing local OpenWiki workspaces without model credentials",
+	},
+});
+
 export const cfgSecurityEnabled = register({
 	id: "security.enabled",
 	type: "boolean",
@@ -1132,7 +1144,7 @@ export const cfgAsyncMaxJobs = register({
 	id: "async.maxJobs",
 	protocolDefault: ["rpc"],
 	type: "number",
-	default: 100,
+	default: 32,
 });
 
 // Print mode is single-shot by default: it disposes after the last prompt, cancelling the
@@ -1352,6 +1364,7 @@ export const cfgBuiltinToolGates = combine({
 	grep: cfgGrepEnabled,
 	launch: cfgLaunchEnabled,
 	lsp: cfgLspEnabled,
+	openWiki: cfgOpenWikiToolsEnabled,
 	security: cfgSecurityEnabled,
 	taskMaxRecursionDepth: cfgTaskMaxRecursionDepth,
 	todo: cfgTodoEnabled,

@@ -73,7 +73,6 @@ import {
 import { ExecRun } from "../../ui/transcript/exec-run";
 import { continuesConversation } from "./conversation-position";
 import { displaceableBy } from "./displaceable";
-import { UpdateNotice } from "../interactive/update-notice";
 
 /** What a history replay draws into and reads: the live mode, or a replica with a transcript of its own. */
 export type ReplayTarget = Pick<
@@ -1110,10 +1109,6 @@ export class UiHelpers {
 		);
 	}
 
-	showNewVersionNotification(newVersion: string): void {
-		this.ctx.present(() => jsx(UpdateNotice, { version: newVersion }));
-	}
-
 	/** Feed the queued-message band: the session's steering and follow-ups, plus the compaction queue. */
 	updatePendingMessagesDisplay(): void {
 		const queuedMessages = this.ctx.viewSession.getQueuedMessages() as QueuedMessages;
@@ -1141,10 +1136,15 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: { preserveDraft?: boolean; loopNEntry?: true },
 	): void {
 		const queuedImages = images && images.length > 0 ? images : undefined;
-		this.ctx.compactionQueuedMessages.push({ text, mode, images: queuedImages } as CompactionQueuedMessage);
+		this.ctx.compactionQueuedMessages.push({
+			text,
+			mode,
+			images: queuedImages,
+			...(options?.loopNEntry ? { loopNEntry: true } : {}),
+		});
 		if (options?.preserveDraft) this.ctx.composer.addToHistory(text);
 		else {
 			this.ctx.composer.addToHistory(text);
@@ -1170,6 +1170,27 @@ export class UiHelpers {
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
 	): Promise<void> {
+		// A LoopN item is literal prompt text even when it starts with `/`.
+		if (message.loopNEntry) {
+			try {
+				const forwarded = await this.ctx.withLocalSubmission(
+					message.text,
+					() =>
+						this.ctx.session.prompt(message.text, {
+							streamingBehavior: message.mode,
+							images: message.images,
+							expandPromptTemplates: false,
+							onPromptQueued: onQueued,
+						}),
+					{ imageCount: message.images?.length ?? 0 },
+				);
+				if (!forwarded) this.#parkLoopOnLocalConsume(message.text, false);
+			} catch (error) {
+				this.#parkLoopOnLocalConsume(message.text, false);
+				throw error;
+			}
+			return;
+		}
 		const builtin = await executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
 			input: message.images ? { images: message.images } : undefined,
@@ -1179,12 +1200,17 @@ export class UiHelpers {
 			return;
 		}
 		if (typeof builtin === "string") {
+			// `/loopn` queued behind compaction returns its first item here; arm the
+			// cycle and keep that item literal, like the direct submit path.
+			const loopNEntry = this.ctx.loopNActive;
+			if (loopNEntry) this.ctx.setLoopPrompt(builtin);
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
+				...(loopNEntry ? { expandPromptTemplates: false } : {}),
 				onPromptQueued: onQueued,
 			});
-			this.#parkLoopOnLocalConsume(message.text, forwarded);
+			this.#parkLoopOnLocalConsume(loopNEntry ? builtin : message.text, forwarded);
 			return;
 		}
 		if (
@@ -1248,7 +1274,11 @@ export class UiHelpers {
 			return;
 		}
 
-		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
+		// A stopped LoopN owns no queued item: its first prompt must not run later
+		// as a plain prompt after the cycle ended.
+		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])].filter(
+			message => !message.loopNEntry || this.ctx.loopNActive,
+		);
 		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
 		this.ctx.updatePendingMessagesDisplay();
 		// On failure the batch goes back to the compaction queue, so the messages this flush pushed
@@ -1301,7 +1331,7 @@ export class UiHelpers {
 
 			let firstPromptIndex = -1;
 			for (let i = 0; i < queuedMessages.length; i++) {
-				if (!this.ctx.isKnownSlashCommand(queuedMessages[i].text)) {
+				if (queuedMessages[i].loopNEntry || !this.ctx.isKnownSlashCommand(queuedMessages[i].text)) {
 					firstPromptIndex = i;
 					break;
 				}
@@ -1352,6 +1382,7 @@ export class UiHelpers {
 			};
 			const onFirstFailed = (error: unknown) => {
 				firstFailed = true;
+				if (first.loopNEntry) this.#parkLoopOnLocalConsume(first.text, false);
 				if (!firstLeftOut) {
 					restoreQueue(error);
 					return;
@@ -1366,6 +1397,7 @@ export class UiHelpers {
 			// the batch, or puts it back if one already left it out.
 			const onFirstDropped = () => {
 				firstAdmitted = undefined;
+				if (first.loopNEntry) this.#parkLoopOnLocalConsume(first.text, false);
 				if (!firstLeftOut) return;
 				putFirstBack();
 				this.ctx.updatePendingMessagesDisplay();
@@ -1377,7 +1409,7 @@ export class UiHelpers {
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
 			let promptPromise: Promise<unknown>;
-			if (isKnownSkillCommand(this.ctx, first.text)) {
+			if (!first.loopNEntry && isKnownSkillCommand(this.ctx, first.text)) {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
 				promptPromise = built
 					? this.ctx.session
@@ -1396,6 +1428,7 @@ export class UiHelpers {
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
+						...(first.loopNEntry ? { expandPromptTemplates: false } : {}),
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
 					})

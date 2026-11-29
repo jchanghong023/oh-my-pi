@@ -24,6 +24,8 @@ export interface ComposerStatusContent {
 	readonly content: string;
 	/** Cells of `content`. */
 	readonly width: number;
+	/** Rows of the status that did not fit the top chrome, at the width it was offered. */
+	readonly overflow?: readonly string[];
 }
 
 /** Where a shape's top chrome carries the status line. */
@@ -179,14 +181,17 @@ export function caretOverflow(shape: ComposerShape, paddingX: number): number {
 	return shape.sideBorders && paddingX > 0 ? 1 : 0;
 }
 
+/** A top rule reserves one cell before and one after its status chip. */
+export const TOP_RULE_CHIP_RESERVE = 2;
+
 /** A full-width rule, with the status docked against its right end. */
 function topRule(cx: ComposerChromeContext): string {
 	const { box, width, status } = cx;
-	if (status && status.width > 0 && width > 2) {
+	if (status && status.width > 0 && width > TOP_RULE_CHIP_RESERVE) {
 		let content = status.content;
 		let chip = status.width;
-		if (chip > width - 2) {
-			content = truncate(content, width - 2);
+		if (chip > width - TOP_RULE_CHIP_RESERVE) {
+			content = truncate(content, width - TOP_RULE_CHIP_RESERVE);
 			chip = visibleWidth(content);
 		}
 		return cx.border(box.horizontal.repeat(Math.max(0, width - chip - 1))) + content + cx.border(box.horizontal);

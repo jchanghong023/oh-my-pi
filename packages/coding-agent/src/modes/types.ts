@@ -39,7 +39,7 @@ import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt } from "../session/agent-session-types";
 import type { CompactMode } from "../session/compact-modes";
-import type { ToolActivityMode } from "./settings";
+import type { DisplayMode, ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
@@ -99,6 +99,8 @@ export type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** First LoopN item is a prompt even when its text looks like a slash command. */
+	loopNEntry?: true;
 };
 
 /**
@@ -112,6 +114,12 @@ export type YieldCompaction = ConversationPosition & {
 	instructions?: string;
 	mode?: CompactMode;
 };
+
+/** Options of `/goal-autopilot`: unattended authorization is set only by the explicit command. */
+export interface GoalCommandOptions {
+	autoOrchestrate?: boolean;
+	streamingBehavior?: "steer" | "followUp";
+}
 
 export type SubmittedUserInput = {
 	text: string;
@@ -129,6 +137,8 @@ export type SubmittedUserInput = {
 	 *  it). Normal user Enter carries "steer" to match the streaming-branch Enter;
 	 *  background/continuation submits omit it and default to "followUp". */
 	streamingBehavior?: "steer" | "followUp";
+	/** False sends the text literally: no extension command, template or skill rewrite. */
+	expandPromptTemplates?: boolean;
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: string[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
@@ -629,8 +639,20 @@ export interface InteractiveModeContext {
 	 * scrollback is rebuilt (`shell.host?.replayHistory()`). No walking blocks to push it.
 	 */
 	toolOutputExpanded: boolean;
-	/** How tool activity shows: `display.toolActivity` (reactive, see {@link toolOutputExpanded}). */
+	/** Whether tool activity is hidden from the transcript (clean and compact modes). */
+	readonly hideToolActivity: boolean;
+	/** How model-initiated tools are projected into the transcript (clean and compact project as hidden). */
 	toolActivity: ToolActivityMode;
+	/** Selectable display mode currently applied to the view. */
+	readonly displayMode: DisplayMode;
+	/** The clean transcript projection shared by clean and compact. */
+	readonly cleanTranscript: boolean;
+	/** Persist and apply an explicit display-mode gesture without disturbing the conversation. */
+	setToolActivity(mode: DisplayMode): void;
+	/** Apply a display mode to the live view; true when terminal history needs a replay. */
+	syncDisplayMode(mode: DisplayMode): boolean;
+	/** Compact mode's Ctrl+O: open/advance or close this turn's file diff. */
+	toggleCompactDetails(): boolean;
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
 	vibeModeEnabled: boolean;
@@ -811,14 +833,13 @@ export interface InteractiveModeContext {
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void;
 	/** The provider's `active-notice` line when the viewed session moves onto a new model of that provider. */
 	showActiveModelNotice(): void;
-	showNewVersionNotification(newVersion: string): void;
 	clearEditor(): void;
 	updatePendingMessagesDisplay(): void;
 	queueCompactionMessage(
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: { preserveDraft?: boolean; loopNEntry?: true },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -990,8 +1011,8 @@ export interface InteractiveModeContext {
 	): Promise<CompactionOutcome>;
 	handleShakeCommand(mode: ShakeMode): Promise<void>;
 	handleMoveCommand(targetPath?: string): Promise<void>;
-	/** `/wt`: fork the checkout into a new worktree (keeping changes unless `keepChanges` is false) and move there. */
-	handleWorktreeCommand(branch?: string, options?: { keepChanges?: boolean }): Promise<void>;
+	/** `/wt`: switch to the worktree for `branch`, reusing it or creating it beside the source checkout. */
+	handleWorktreeCommand(branch?: string): Promise<void>;
 	withBtwSessionMove(operation: () => Promise<boolean>): Promise<boolean>;
 	handleRenameCommand(title: string): Promise<void>;
 	handleMemoryCommand(text: string): Promise<void>;
@@ -1128,11 +1149,18 @@ export interface InteractiveModeContext {
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
 	): Promise<boolean>;
-	handleGoalModeCommand(rest?: string, input?: Pick<SubmittedUserInput, "images" | "imageLinks">): Promise<boolean>;
+	handleGoalModeCommand(
+		rest?: string,
+		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		options?: GoalCommandOptions,
+	): Promise<boolean>;
 	handleGuidedGoalCommand(rest?: string, input?: Pick<SubmittedUserInput, "images" | "imageLinks">): Promise<boolean>;
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
 	isGuidedGoalInterviewActive(): boolean;
+	/** `/loopn` holds an ordered prompt cycle. */
+	readonly loopNActive: boolean;
 	handleLoopCommand(args?: string): Promise<string | undefined>;
+	handleLoopNCommand(args?: string): string | undefined;
 	setLoopPrompt(prompt: string): void;
 	armLoopAutoSubmit(): void;
 	disableLoopMode(message?: string): void;

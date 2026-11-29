@@ -2,8 +2,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from "bu
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getCapability } from "@oh-my-pi/pi-coding-agent/discovery";
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { getWslWindowsHomeCandidate, runHostProbe } from "@oh-my-pi/pi-coding-agent/discovery/agents";
+import { type Skill as CapabilitySkill, skillCapability } from "@oh-my-pi/pi-coding-agent/capability/skill";
 import {
 	type LoadSkillsResult,
 	loadSkills,
@@ -54,12 +56,22 @@ const originalEnv: Record<string, string | undefined> = Object.fromEntries(
 	isolatedEnvKeys.map(key => [key, process.env[key]]),
 );
 let isolatedHome = "";
+let restoreBundledSkills: (() => void) | undefined;
 // Re-armed before every test: an inner test's `mockRestore()` on its own
 // `os.homedir` spy restores the real function, not this one.
 const isolateHomedir = () => spyOn(os, "homedir").mockReturnValue(isolatedHome);
 
 beforeAll(async () => {
 	isolatedHome = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "pi-skills-home-")));
+	// Bundled skills do not live under HOME or obey foreign CLI source toggles.
+	const bundled = getCapability<CapabilitySkill>(skillCapability.id)?.providers.filter(
+		provider =>
+			provider.id === "bundled-workflows" || provider.id === "bundled-jch" || provider.id === "developer-test-agent",
+	);
+	const loaders = bundled?.map(provider => spyOn(provider, "load").mockResolvedValue({ items: [] })) ?? [];
+	restoreBundledSkills = () => {
+		for (const loader of loaders) loader.mockRestore();
+	};
 	isolateHomedir();
 	for (const key of ["HOME", "USERPROFILE"] as const) {
 		process.env[key] = isolatedHome;
@@ -73,6 +85,7 @@ beforeEach(() => {
 });
 
 afterAll(async () => {
+	restoreBundledSkills?.();
 	for (const key of isolatedEnvKeys) restoreEnvValue(key, originalEnv[key]);
 	isolateHomedir().mockRestore();
 	__resetDirsFromEnvForTests();
@@ -683,7 +696,9 @@ describe("collision handling", () => {
 
 	/** Project with `.claude/skills/calendar` (priority 80) and `.agents/skills/calendar` (priority 70) copied from fixtures. */
 	async function projectWithProviderCopies(claudeFrom: string, agentsFrom: string | undefined) {
-		const project = await fs.mkdtemp(path.join(os.tmpdir(), "skills-provider-copies-"));
+		// Under the fake home: the ancestor walk must stop there, or a real
+		// `~/.claude/skills` (outside the mocked home) leaks into the assertion.
+		const project = await fs.mkdtemp(path.join(isolatedHome, "skills-provider-copies-"));
 		const claudeFile = path.join(project, ".claude", "skills", "calendar", "SKILL.md");
 		await fs.mkdir(path.dirname(claudeFile), { recursive: true });
 		await fs.copyFile(claudeFrom, claudeFile);
@@ -927,7 +942,7 @@ describe("collision handling", () => {
 	});
 
 	it("lets a custom-directory skill override a provider skill and keeps a taken namespaced slot suffixed", async () => {
-		const project = await fs.mkdtemp(path.join(os.tmpdir(), "skills-displaced-"));
+		const project = await fs.mkdtemp(path.join(isolatedHome, "skills-displaced-"));
 		try {
 			// Project-level .claude/skills/calendar (provider "claude"; the dotted
 			// home makes its namespace fall back to the provider id) versus a custom

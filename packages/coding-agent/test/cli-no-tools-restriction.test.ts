@@ -92,7 +92,6 @@ describe("--no-tools", () => {
 			promptTemplates: [],
 			slashCommands: [],
 			rules: [],
-			skipPythonPreflight: true,
 			extensions: [extensionTool],
 			customTools: [fixtureTool("sdk_tool")],
 			mcpTools: [fixtureTool("mcp__fixture_ping", { mcpServerName: "fixture", mcpToolName: "ping" })],

@@ -22,11 +22,13 @@ import {
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
+import { isDisplayMode, nextDisplayMode } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { modelMentionSelector } from "../session/model-mention-syntax";
 import { CLI_THINKING_LEVELS, getConfiguredThinkingLevelMetadata } from "../thinking/levels";
+import { WORKSPACE_SLASH_COMMANDS } from "../workspace-mode";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { commandConsumed, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
@@ -221,6 +223,33 @@ export function formatTokenCount(value: number): string {
 	return value.toLocaleString();
 }
 
+const GOAL_MODE_SLASH_COMMAND: SlashCommandSpec = {
+	name: "goal",
+	icon: "goal",
+	description: "Toggle goal mode (persistent autonomous objective for this session)",
+	subcommands: [
+		{ name: "set", description: "Set or replace the goal", usage: "<objective>" },
+		{ name: "show", description: "Show current goal details" },
+		{ name: "pause", description: "Pause the current goal" },
+		{ name: "resume", description: "Resume a paused goal" },
+		{ name: "drop", description: "Drop the current goal" },
+		{ name: "budget", description: "Adjust the token budget", usage: "<N|off>" },
+	],
+	inlineHint: "[objective]",
+	allowArgs: true,
+	getTuiAutocompleteDescription: runtime => {
+		if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
+		if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
+		const state = runtime.ctx.session.getGoalModeState();
+		return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
+	},
+	handleTui: async (command, runtime) => {
+		await runWithDetachedDraft(command, runtime, () =>
+			runtime.ctx.handleGoalModeCommand(command.args || undefined, runtime.input),
+		);
+	},
+};
+
 export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "security",
@@ -253,6 +282,33 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "display",
+		icon: "settings",
+		description: "Cycle detailed, concise, clean, and compact display modes",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: [
+			{ name: "detailed", description: "Show full tool cards" },
+			{ name: "concise", description: "Show one status row per tool call" },
+			{ name: "clean", description: "Hide thinking and tool activity" },
+			{
+				name: "compact",
+				description:
+					"Hide tool history cards; show this turn's file diffs, two activity lines, and recent tool output above the composer",
+			},
+		],
+		handleTui: (command, runtime) => {
+			const mode = command.args.trim() || nextDisplayMode(runtime.ctx.displayMode);
+			if (!isDisplayMode(mode)) {
+				runtime.ctx.showWarning("Usage: /display [detailed|concise|clean|compact]");
+				clearSubmittedText(runtime);
+				return;
+			}
+			runtime.ctx.setToolActivity(mode);
+			clearSubmittedText(runtime);
+		},
+	},
+	{
 		name: "setup",
 		aliases: ["providers"],
 		icon: "gear",
@@ -270,6 +326,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			clearSubmittedText(runtime);
 		},
 	},
+	...WORKSPACE_SLASH_COMMANDS,
 	{
 		name: "plan",
 		icon: "plan",
@@ -320,29 +377,19 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			);
 		},
 	},
+	GOAL_MODE_SLASH_COMMAND,
 	{
-		name: "goal",
-		icon: "goal",
-		description: "Toggle goal mode (persistent autonomous objective for this session)",
-		subcommands: [
-			{ name: "set", description: "Set or replace the goal", usage: "<objective>" },
-			{ name: "show", description: "Show current goal details" },
-			{ name: "pause", description: "Pause the current goal" },
-			{ name: "resume", description: "Resume a paused goal" },
-			{ name: "drop", description: "Drop the current goal" },
-			{ name: "budget", description: "Adjust the token budget", usage: "<N|off>" },
-		],
-		inlineHint: "[objective]",
-		allowArgs: true,
-		getTuiAutocompleteDescription: runtime => {
-			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
-			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
-			const state = runtime.ctx.session.getGoalModeState();
-			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
-		},
+		...GOAL_MODE_SLASH_COMMAND,
+		name: "goal-autopilot",
+		description:
+			"Manage a persistent goal with unattended orchestration saved in history and restored after compaction",
+		inlineHint: "<objective>|show|pause|resume|drop|budget",
 		handleTui: async (command, runtime) => {
 			await runWithDetachedDraft(command, runtime, () =>
-				runtime.ctx.handleGoalModeCommand(command.args || undefined, runtime.input),
+				runtime.ctx.handleGoalModeCommand(command.args || undefined, runtime.input, {
+					autoOrchestrate: true,
+					streamingBehavior: runtime.followUp ? "followUp" : "steer",
+				}),
 			);
 		},
 	},
@@ -382,6 +429,19 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			clearSubmittedText(runtime);
 			// Surface any inline prompt so the dispatcher returns it and the normal
 			// submit flow runs the first loop iteration (recording it as the loop prompt).
+			if (prompt) return { prompt };
+		},
+	},
+	{
+		name: "loopn",
+		icon: "loop",
+		description: "Cycle through prompts in order; Esc or /loopn stops",
+		inlineHint: '"prompt1" "prompt2" …',
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => (runtime.ctx.loopNActive ? "LoopN: on" : "LoopN: off"),
+		handleTui: (command, runtime) => {
+			const prompt = runtime.ctx.handleLoopNCommand(command.args);
+			clearSubmittedText(runtime);
 			if (prompt) return { prompt };
 		},
 	},

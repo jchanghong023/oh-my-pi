@@ -10,8 +10,10 @@ import {
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { goalAutopilotRequest, hasEarlierGoalAutopilotReview } from "../../goals/request-context";
+import { GoalTool } from "../../goals/tools/goal-tool";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
@@ -415,12 +417,42 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			reason: resolved.reason,
 		};
 
-		if (approvalCheck.required) {
-			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
-			if (
-				scheduledCall?.id === toolCallId &&
-				(scheduledCall.name === this.tool.name || scheduledCall.name === this.tool.customWireName)
-			) {
+		const autopilot = goalAutopilotRequest(context);
+		const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
+		const scheduledCallMatches =
+			scheduledCall !== undefined &&
+			scheduledCall.id === toolCallId &&
+			(scheduledCall.name === this.tool.name || scheduledCall.name === this.tool.customWireName);
+		const completedGoal =
+			this.tool instanceof GoalTool &&
+			scheduledCall !== undefined &&
+			scheduledCallMatches &&
+			scheduledCall.name === this.tool.name &&
+			isRecord(effectiveParams) &&
+			effectiveParams.op === "complete";
+		const reviewedCompletion = completedGoal && autopilot !== undefined && hasEarlierGoalAutopilotReview(autopilot);
+		// An Autopilot request may answer only the ordinary mode prompt for the
+		// call it actually scheduled: explicit user/tool policies, restricted
+		// folders, and provider safety checks keep their independent approval
+		// path, and a stale scope or async work without a matching schedule gets
+		// no new authorization. A reviewed completion may still finish across the
+		// budget edge; every other call keeps the strict active scope.
+		const autopilotEligible =
+			autopilot !== undefined &&
+			approvalCheck.required &&
+			pendingSafetyChecks.length === 0 &&
+			resolved.source === "mode" &&
+			scheduledCallMatches &&
+			(autopilot.isCurrent() || (reviewedCompletion && autopilot.isCompletionCurrent()));
+		if (autopilot && autopilotEligible) {
+			try {
+				await autopilot.approve(this.runner.approvalRecords, toolCallId, this.tool.name, signal, completedGoal);
+			} catch (error) {
+				cancelPreflight();
+				throw error;
+			}
+		} else if (approvalCheck.required) {
+			if (scheduledCallMatches) {
 				await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
 			}
 
@@ -529,6 +561,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				}
 				context.providerSafetyApproved = true;
 			}
+		}
+		if (
+			autopilot &&
+			autopilotEligible &&
+			(!(reviewedCompletion ? autopilot.isCompletionCurrent() : autopilot.isCurrent()) || signal?.aborted)
+		) {
+			cancelPreflight();
+			throw new Error(`Tool "${this.tool.name}": Goal Autopilot run is no longer active.`);
 		}
 
 		// Execute the actual tool

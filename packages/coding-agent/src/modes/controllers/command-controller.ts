@@ -59,13 +59,12 @@ import {
 } from "../../session/runtime-identity";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
-	cleanSourceCheckoutIfConfigured,
 	createSessionWorktree,
 	defaultSessionWorktreeBranch,
 	formatSessionWorktreeSummary,
 	runSessionWorktreeHook,
+	type SessionWorktreeResult,
 } from "../../session/session-worktree";
-import type { SessionWorktree } from "../../worktree/backend";
 import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
 import {
 	codexUsagePlan,
@@ -1789,29 +1788,25 @@ export class CommandController {
 	}
 
 	/**
-	 * `/wt [<branch>]` — fork the checkout into a new worktree (an ovnfs
-	 * checkout when ovnfs is found, else a linked git worktree) on
-	 * `branch` (default `wt/<timestamp>`), carrying uncommitted changes along
-	 * unless `keepChanges` is false, then relocate the session there like `/move`.
+	 * `/wt [<branch>]` — reuse the worktree already on `branch` (this checkout
+	 * included), or create a linked Git worktree beside the source checkout, then
+	 * relocate the session there like `/move`. New branches start from the source
+	 * `HEAD`; staged, unstaged, and untracked files stay in their own checkout.
 	 * Returns the worktree only when the session now lives in it.
 	 */
-	async handleWorktreeCommand(
-		branch?: string,
-		options: { keepChanges?: boolean } = {},
-	): Promise<SessionWorktree | undefined> {
+	async handleWorktreeCommand(branch?: string): Promise<SessionWorktreeResult | undefined> {
 		if (this.ctx.session.isStreaming) {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before creating a worktree.");
 			return undefined;
 		}
-		let created: SessionWorktree | undefined;
+		let created: SessionWorktreeResult | undefined;
 		await this.#withSessionMove(async () => {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
 			const cwd = this.ctx.sessionManager.getCwd();
-			this.ctx.showWorking("maintenance", { label: `Creating worktree on ${branchName}…`, startedAt: Date.now() });
-			let worktree: SessionWorktree;
+			this.ctx.showWorking("maintenance", { label: `Opening worktree on ${branchName}…`, startedAt: Date.now() });
+			let worktree: SessionWorktreeResult;
 			try {
 				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, {
-					...options,
 					session: this.ctx.sessionManager.getSessionId(),
 				});
 			} catch (err) {
@@ -1826,15 +1821,12 @@ export class CommandController {
 					error: worktree.cloneError,
 				});
 			}
-			if (!(await this.#relocateSession(worktree.path))) return false;
-			created = worktree;
-			const cleanup = worktree.keptChanges
-				? await cleanSourceCheckoutIfConfigured(cwd, this.ctx.settings)
-				: { cleaned: false, errorMessage: undefined };
-			if (cleanup.errorMessage !== undefined) {
-				this.ctx.showWarning(`Worktree created, but cleaning source checkout failed: ${cleanup.errorMessage}`);
+			// A reused worktree can be the directory the session already lives in.
+			if (path.resolve(worktree.path) !== path.resolve(cwd) && !(await this.#relocateSession(worktree.path))) {
+				return false;
 			}
-			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree, cleanup.cleaned)));
+			created = worktree;
+			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree)));
 			return true;
 		});
 		return created;
@@ -1845,7 +1837,9 @@ export class CommandController {
 	 * its warnings. It removes only its own row, so a turn's working loader survives the hook's end;
 	 * a turn starting or ending during the hook clears the status rows, spinner included.
 	 */
-	async runWorktreeHook(worktree: SessionWorktree): Promise<void> {
+	async runWorktreeHook(worktree: SessionWorktreeResult): Promise<void> {
+		// A reused checkout never went through `git worktree add`, so it owes no hook.
+		if (worktree.created === false) return;
 		// The status row is a turn's while one runs: the hook shows there only when it is free.
 		const shown = this.ctx.working === undefined;
 		if (shown) this.ctx.showWorking("maintenance", { label: "Running post-checkout hook…", startedAt: Date.now() });

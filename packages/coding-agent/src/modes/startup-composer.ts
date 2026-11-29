@@ -22,7 +22,7 @@ import type { ComposerThemePreferences } from "./view-model/prompt/composer-cach
 /** The preferences a frame starts with when nothing is cached. */
 const STARTUP_DEFAULTS: StartupPreferences = {
 	quiet: false,
-	composerShape: "band",
+	composerShape: "box",
 	resizeScrollback: "rebuild",
 	autocompleteMaxVisible: 5,
 	vim: false,

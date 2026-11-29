@@ -364,71 +364,91 @@ export class WorkPool {
 			index: index + 1,
 		}));
 		const outputSchema = buildWorkPoolOutputSchema(workPoolYieldItems);
-		const jobId = manager.register(
-			"task",
-			batch.id,
-			async ({ signal, reportProgress, markRunning }) => {
-				markRunning();
-				const onProgress = (progress: AgentProgress): void => {
-					if (progress.contextTokens !== undefined) agent.contextTokens = progress.contextTokens;
-					if (progress.contextWindow !== undefined) agent.contextWindow = progress.contextWindow;
-					const details: TaskToolDetails = {
-						projectAgentsDir: null,
-						results: [],
-						totalDurationMs: Date.now() - batch.startedAt,
-						progress: [progress],
-					};
-					void reportProgress(`Running agent ${agent.id}...`, { ...details });
-				};
-				let result: SingleResult;
-				try {
-					if (agent.turns === 0) {
-						const execution = await runStructuredSubagent({
-							session: this.session,
-							invocationKind: "eval",
-							assignment: message,
-							...(this.context ? { context: this.context } : {}),
-							agent: this.policy.agentName,
-							...(this.#model !== undefined ? { perCallModel: this.#model } : {}),
-							identity: { id: agent.id },
-							customTools: this.customTools,
-							outputSchema,
-							schemaMode: "strict",
-							workPoolYieldItems,
-							keepAlive: true,
-							retainArtifacts: true,
-							enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
-							signal,
-							onProgress,
-						});
-						result = execution.result;
-					} else {
-						result = await runSubagentFollowUpTurn({
-							id: agent.id,
-							agent: this.policy.agent,
-							message,
-							outputSchema,
-							outputSchemaMode: "strict",
-							outputSchemaSource: "caller",
-							workPoolYieldItems,
-							signal,
-							onProgress,
-							eventBus: this.session.eventBus,
-							subagentEventBus: this.session.subagentEventBus,
-							artifactsDir: this.session.getSessionFile()?.slice(0, -6),
-							maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
-							completionProbe: isCompletionProbeEnabled(this.session.settings, this.session.taskDepth ?? 0),
-							...softRequestBudgetFor(this.policy.agent.name, this.session.settings),
-						});
+		let jobId: string;
+		try {
+			jobId = manager.register(
+				"task",
+				batch.id,
+				async ({ signal, reportProgress, markRunning }) => {
+					try {
+						await markRunning();
+					} catch (error) {
+						// Root admission refused this turn (the job is gone or the
+						// root is at its cap). Settle it through the ordinary path
+						// so the pool drains instead of waiting for a run that
+						// never started.
+						const output = error instanceof Error ? error.message : String(error);
+						return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output });
 					}
-				} catch (error) {
-					const output = error instanceof Error ? error.message : String(error);
-					return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output });
-				}
-				return this.#settleTurn(agent, batch, result);
-			},
-			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
-		);
+					const onProgress = (progress: AgentProgress): void => {
+						if (progress.contextTokens !== undefined) agent.contextTokens = progress.contextTokens;
+						if (progress.contextWindow !== undefined) agent.contextWindow = progress.contextWindow;
+						const details: TaskToolDetails = {
+							projectAgentsDir: null,
+							results: [],
+							totalDurationMs: Date.now() - batch.startedAt,
+							progress: [progress],
+						};
+						void reportProgress(`Running agent ${agent.id}...`, { ...details });
+					};
+					let result: SingleResult;
+					try {
+						if (agent.turns === 0) {
+							const execution = await runStructuredSubagent({
+								session: this.session,
+								invocationKind: "eval",
+								assignment: message,
+								...(this.context ? { context: this.context } : {}),
+								agent: this.policy.agentName,
+								...(this.#model !== undefined ? { perCallModel: this.#model } : {}),
+								identity: { id: agent.id },
+								customTools: this.customTools,
+								outputSchema,
+								schemaMode: "strict",
+								workPoolYieldItems,
+								keepAlive: true,
+								retainArtifacts: true,
+								enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+								signal,
+								onProgress,
+							});
+							result = execution.result;
+						} else {
+							result = await runSubagentFollowUpTurn({
+								id: agent.id,
+								agent: this.policy.agent,
+								message,
+								outputSchema,
+								outputSchemaMode: "strict",
+								outputSchemaSource: "caller",
+								workPoolYieldItems,
+								signal,
+								onProgress,
+								eventBus: this.session.eventBus,
+								subagentEventBus: this.session.subagentEventBus,
+								artifactsDir: this.session.getSessionFile()?.slice(0, -6),
+								maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+								completionProbe: isCompletionProbeEnabled(this.session.settings, this.session.taskDepth ?? 0),
+								...softRequestBudgetFor(this.policy.agent.name, this.session.settings),
+							});
+						}
+					} catch (error) {
+						const output = error instanceof Error ? error.message : String(error);
+						return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output });
+					}
+					return this.#settleTurn(agent, batch, result);
+				},
+				{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
+			);
+		} catch (error) {
+			// Root admission refused this batch (background-job cap reached, or
+			// the manager is gone). Fail its items through the ordinary settle
+			// path so the pool drains instead of waiting forever for a job that
+			// was never registered.
+			const output = error instanceof Error ? error.message : String(error);
+			void this.#settleTurn(agent, batch, { exitCode: 1, output, error: output }).catch(() => this.#notifyDrained());
+			return;
+		}
 		batch.jobId = jobId;
 		agent.jobId = jobId;
 		manager.watchJobs([jobId]);

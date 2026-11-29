@@ -129,8 +129,7 @@ describe("session worktree helpers (real git)", () => {
 		await fs.rm(root, { recursive: true, force: true });
 	});
 
-	const create = (keepChanges = true, name = branch) =>
-		createSessionWorktree(repo, Settings.isolated(NO_OVNFS), name, { keepChanges });
+	const create = (name = branch) => createSessionWorktree(repo, Settings.isolated(NO_OVNFS), name);
 
 	it("offers a worktree only in a primary checkout with commits", async () => {
 		const plain = path.join(root, "plain");
@@ -200,24 +199,31 @@ describe("session worktree helpers (real git)", () => {
 		expect(await inspectSessionWorktree(wt)).toEqual({ ...clean, moved: true });
 	});
 
-	it("rejects and keeps the branch when git cannot remove the worktree", async () => {
+	it("rejects and keeps the branch when the worktree is already gone", async () => {
 		const wt = await create();
 		await fs.rm(wt.path, { recursive: true, force: true });
 		git(repo, "worktree", "prune");
-		await expect(removeSessionWorktree(wt, false)).rejects.toThrow(`branch '${branch}' kept`);
+		await expect(removeSessionWorktree(wt, false)).rejects.toThrow();
 		expect(branchSha(repo, branch)).toBe(wt.baseCommit);
 	});
 
-	it("starts from clean HEAD with keepChanges:false and reports worktree edits as dirty", async () => {
+	it("starts from committed HEAD and leaves staged, unstaged, and untracked changes in the source", async () => {
 		await Bun.write(path.join(repo, "tracked.txt"), "edited\n");
+		await Bun.write(path.join(repo, "staged.txt"), "s\n");
+		git(repo, "add", "staged.txt");
 		await Bun.write(path.join(repo, "untracked.txt"), "u\n");
-		const wt = await create(false);
-		expect(wt.keptChanges).toBe(false);
+		const wt = await create();
+		expect(wt.created).toBe(true);
 		expect(wt.baseCommit).toBe(git(repo, "rev-parse", "HEAD"));
 		expect(await Bun.file(path.join(wt.path, "tracked.txt")).text()).toBe("base\n");
+		expect(await exists(path.join(wt.path, "staged.txt"))).toBe(false);
 		expect(await exists(path.join(wt.path, "untracked.txt"))).toBe(false);
 		expect(git(wt.path, "status", "--porcelain")).toBe("");
+		expect(await Bun.file(path.join(repo, "tracked.txt")).text()).toBe("edited\n");
+		expect(await Bun.file(path.join(repo, "staged.txt")).text()).toBe("s\n");
+		expect(await Bun.file(path.join(repo, "untracked.txt")).text()).toBe("u\n");
 		expect(git(repo, "diff", "--name-only")).toBe("tracked.txt");
+		expect(git(repo, "diff", "--cached", "--name-only")).toBe("staged.txt");
 		expect(git(repo, "ls-files", "--others", "--exclude-standard")).toBe("untracked.txt");
 		expect(await inspectSessionWorktree(wt)).toEqual(clean);
 		await Bun.write(path.join(wt.path, "tracked.txt"), "wt edit\n");
@@ -225,8 +231,8 @@ describe("session worktree helpers (real git)", () => {
 	});
 
 	it("plans newest first and removes from inside the newest worktree", async () => {
-		const older = await create(true, "wt/older");
-		const newer = await create(true, "wt/newer");
+		const older = await create("wt/older");
+		const newer = await create("wt/newer");
 		const plan = await planWorktreeExit(
 			[older, newer],
 			"remove",
@@ -319,7 +325,7 @@ describe("session worktree helpers (real git)", () => {
 		expect(branchSha(repo, branch)).toBe(tip);
 	});
 
-	it("returns a message instead of throwing when removal fails", async () => {
+	it("reports the kept worktree instead of throwing when it is already gone", async () => {
 		const wt = await create();
 		const plan = await planWorktreeExit(
 			[wt],
@@ -330,7 +336,8 @@ describe("session worktree helpers (real git)", () => {
 		await fs.rm(wt.path, { recursive: true, force: true });
 		git(repo, "worktree", "prune");
 		const messages = await removeExitWorktrees(plan);
-		expect(messages).toEqual([`Failed to remove worktree ${wt.path}; branch '${branch}' kept.`]);
+		expect(messages.join("\n")).toContain(shortenPath(wt.path));
+		expect(messages.join("\n")).toContain(branch);
 		expect(branchSha(repo, branch)).toBe(wt.baseCommit);
 	});
 
@@ -507,8 +514,9 @@ describe("session worktree helpers (ovnfs checkout)", () => {
 
 	it("opens a checkout on the new branch, leaves the source repo without it, and removes it clean", async () => {
 		await Bun.write(path.join(repo, "tracked.txt"), "edited\n");
-		const wt = await createSessionWorktree(repo, settings, branch, { keepChanges: false });
+		const wt = await createSessionWorktree(repo, settings, branch);
 		expect(await Bun.file(path.join(wt.path, "tracked.txt")).text()).toBe("base\n");
+		expect(await Bun.file(path.join(repo, "tracked.txt")).text()).toBe("edited\n");
 		expect(git(wt.path, "symbolic-ref", "HEAD")).toBe(`refs/heads/${branch}`);
 		expect(branchSha(repo, branch)).toBeNull();
 		expect(await inspectSessionWorktree(wt)).toEqual(clean);

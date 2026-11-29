@@ -93,20 +93,6 @@ export const cfgWorktreeClone = register({
 	},
 });
 
-export const cfgWorktreeCleanSource = register({
-	id: "worktree.cleanSource",
-	protocolDefault: ["rpc", "acp"],
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tasks",
-		group: "Isolation",
-		label: "Clean Source Checkout on /wt",
-		description:
-			"When creating a worktree with `/wt`, reset tracked changes and remove untracked files from the original checkout after carrying them over",
-	},
-});
-
 export const cfgWorktreeOnStart = register({
 	id: "worktree.onStart",
 	protocolDefault: ["rpc", "acp"],
@@ -355,7 +341,7 @@ export const cfgTaskSpeculativeLaunch = register({
 		group: "Subagents",
 		label: "Speculative Task Launch",
 		description:
-			"Start each batch subagent as soon as its tasks[] item finishes streaming instead of waiting for the whole task call. Launched agents are aborted if the finished call fails validation, is blocked, or its arguments change. Requires auto-allowed task approval and no extension tool lifecycle handlers.",
+			"Prepare each batch subagent as soon as its tasks[] item finishes streaming instead of waiting for the whole task call: agent id, preflight, and concurrency permit are reserved early, but the run executes only after dispatch admits it within the background-job limit. Prepared agents are aborted if the finished call fails validation, is blocked, or its arguments change. Requires auto-allowed task approval and no extension tool lifecycle handlers.",
 	},
 });
 

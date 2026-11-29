@@ -49,6 +49,7 @@ import type { NotificationRule } from "../../session/transcript/ttsr-notificatio
 import { PROPOSE_COMMAND_NAME } from "../../tools/details/resolve";
 import type { TodoPhase } from "../../tools/details/todo";
 import { proposeDispatchDetails } from "../../tools/resolve";
+import { toolCommandDispatches } from "../../tools/tool-commands";
 import { cfgSpeechEnabled, cfgSpeechMode } from "../../tts/settings";
 import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
@@ -100,6 +101,20 @@ function hasCommittedTodo(events: unknown): boolean {
 	return (
 		Array.isArray(events) && events.some(event => isRecord(event) && event.op === "todo" && event.committed === true)
 	);
+}
+
+/** The last todo update a bash run dispatched (`todo` inside an eval cell or shell command). */
+function lastBashTodoUpdate(result: unknown): TodoPhase[] | undefined {
+	const dispatch = toolCommandDispatches("bash", result).findLast(
+		entry =>
+			entry.tool === "todo" &&
+			entry.mode === "execute" &&
+			entry.exitCode === 0 &&
+			isRecord(entry.inner) &&
+			entry.inner.op !== "view" &&
+			Array.isArray(entry.inner.phases),
+	);
+	return (dispatch?.inner as { phases: TodoPhase[] } | undefined)?.phases;
 }
 
 /** Eval status events live on each cell. */
@@ -401,6 +416,8 @@ export class EventController {
 	 * until the next loop starts or the run ends.
 	 */
 	#showingAsyncWait = false;
+	/** Keeps the compact dock's wait label live while the run is paused on outside work. */
+	#unsubscribeAsyncWait?: () => void;
 	/**
 	 * The user ended a wait on outside work ({@link stopAwaitingAsyncWork}): the
 	 * run's next `agent_end` is a user interrupt, though its messages are the
@@ -432,7 +449,11 @@ export class EventController {
 	#vocalizedMessageUpdates = new WeakSet<object>();
 	static readonly #MESSAGE_UPDATE_COALESCE_MS = 33;
 
-	constructor(private ctx: InteractiveModeContext) {
+	constructor(
+		private ctx: InteractiveModeContext,
+		private readonly observeCompact?: (event: AgentSessionEvent) => void,
+		private readonly refreshCompact?: () => void,
+	) {
 		// Enhanced speech (`speech.enhanced`) rewrites blocks through the
 		// tiny/smol role with this session's registry and credentials; the
 		// vocalizer falls back to mechanical cleanup when unset. Tolerates
@@ -565,6 +586,7 @@ export class EventController {
 	}
 
 	dispose(): void {
+		this.#clearAsyncWait();
 		this.#detachToolApprovalPreviewWaiter?.();
 		this.#detachToolApprovalPreviewWaiter = undefined;
 		this.#clearApprovalPreviewGates();
@@ -1087,8 +1109,15 @@ export class EventController {
 	 */
 	async dispatchSessionEvent(event: AgentSessionEvent): Promise<void> {
 		if (event.type === "message_update") {
-			this.#enqueueMessageUpdate(event);
-			return;
+			// Clean and compact draw no thinking, but its start/end boundaries are
+			// still applied serially (not coalesced) so the streaming projection
+			// never inherits a fold from the mode before it.
+			const clean = this.ctx.cleanTranscript;
+			const type = event.assistantMessageEvent.type;
+			if (!clean || (type !== "thinking_start" && type !== "thinking_end")) {
+				this.#enqueueMessageUpdate(event);
+				return;
+			}
 		}
 		await this.runSerialized(async () => {
 			await this.handleEvent(event);
@@ -1231,6 +1260,7 @@ export class EventController {
 		this.#pendingMessageUpdate = undefined;
 		this.#pendingMessageRestart = false;
 		this.#dispatchGeneration++;
+		this.#clearAsyncWait();
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
@@ -1304,6 +1334,7 @@ export class EventController {
 
 		const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
 		await run(event);
+		this.observeCompact?.(event);
 	}
 
 	#setTerminalProgress(active: boolean): void {
@@ -1397,7 +1428,7 @@ export class EventController {
 		// Something outside woke the run: the row stops naming the wait and
 		// follows this loop's intents again.
 		if (this.#showingAsyncWait) {
-			this.#showingAsyncWait = false;
+			this.#clearAsyncWait();
 			this.ctx.setWorkingMessage();
 		}
 		this.#readToolCallArgs.clear();
@@ -1452,7 +1483,8 @@ export class EventController {
 				this.#turnStartedAt = event.message.timestamp;
 				this.#turnUsage.reset();
 			}
-			const taskJobToast = this.ctx.shell.native() ? nativeTaskJobToast(event.message) : undefined;
+			const taskJobToast =
+				!this.ctx.cleanTranscript && this.ctx.shell.native() ? nativeTaskJobToast(event.message) : undefined;
 			if (
 				event.message.role === "custom" &&
 				this.ctx.optimisticSkillMessagePending &&
@@ -2462,6 +2494,10 @@ export class EventController {
 			const details = event.result.details as { op?: string; phases?: TodoPhase[] } | undefined;
 			if (details?.op !== "view" && details?.phases) this.ctx.setTodos(details.phases);
 		}
+		if (event.toolName === "bash" && this.ctx.cleanTranscript) {
+			const phases = lastBashTodoUpdate(event.result);
+			if (phases) this.ctx.setTodos(phases);
+		}
 		if (event.toolName === "eval" && hasNestedTodo(event.result.details)) {
 			this.ctx.setTodos(this.ctx.viewSession.getTodoPhases());
 		}
@@ -2583,6 +2619,13 @@ export class EventController {
 		this.#showingAsyncWait = true;
 		this.ctx.ensureWorkingRow();
 		this.ctx.setWorkingMessage(() => formatAsyncWaitLabel(session.wakeSources));
+		if (this.refreshCompact) this.#unsubscribeAsyncWait ??= session.subscribeWakeState(this.refreshCompact);
+	}
+
+	#clearAsyncWait(): void {
+		this.#showingAsyncWait = false;
+		this.#unsubscribeAsyncWait?.();
+		this.#unsubscribeAsyncWait = undefined;
 	}
 
 	/**
@@ -2598,6 +2641,13 @@ export class EventController {
 	isAwaitingAsyncWork(): boolean {
 		const session = this.ctx.session;
 		return session.isRunActive && !session.isStreaming && session.wakeSources !== undefined;
+	}
+
+	/** What a paused run awaits, for the compact dock's waiting row. */
+	get asyncWaitLabel(): string | undefined {
+		return this.#showingAsyncWait && this.ctx.viewSession === this.ctx.session && this.isAwaitingAsyncWork()
+			? formatAsyncWaitLabel(this.ctx.session.wakeSources)
+			: undefined;
 	}
 
 	/**
@@ -2638,7 +2688,7 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		options?: { interrupted?: boolean },
 	): Promise<void> {
-		this.#showingAsyncWait = false;
+		this.#clearAsyncWait();
 		this.#setTerminalProgress(false);
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();

@@ -15,6 +15,7 @@ import {
 	formatBytes,
 	getProjectDir,
 	getUpdateStateDir,
+	isCompanyOffline,
 	isCompiledBinary,
 	isEnoent,
 	logger,
@@ -40,8 +41,17 @@ import {
 	type Fetch,
 	fetchBuild,
 	type UpdateChannel,
+	withStrictReleaseTls,
 } from "./build-service";
-import { isSourceCheckout, managedInstallName } from "./managed-install";
+import {
+	type CnbReleaseInfo,
+	cnbBinaryNameForHost,
+	cnbDownloadFetch,
+	compareCnbVersions,
+	fetchCnbReleaseInfo,
+	resolveCnbBuild,
+} from "./cnb-release";
+import { managedInstallName } from "./managed-install";
 import {
 	DEFAULT_NPM_REGISTRY,
 	loadNpmRegistryResolver,
@@ -52,8 +62,6 @@ import {
 
 import { cfgUpdateChannel } from "../modes/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-
-export { isSourceCheckout };
 
 const PACKAGE = "@oh-my-pi/pi-coding-agent";
 const HOMEBREW_FORMULA = "can1357/tap/omp";
@@ -90,9 +98,8 @@ function currentNativeTag(): string {
 }
 
 /**
- * Live progress of an install, for callers that display it (the auto-update
- * banner). `installing` covers the binary swap and package-manager runs, which
- * report no byte count.
+ * Live progress of an install for hosts that display it. `installing` covers
+ * the binary swap and package-manager runs, which report no byte count.
  */
 export type UpdateProgress =
 	| { phase: "downloading"; version: string; received: number; total: number }
@@ -298,18 +305,6 @@ function tryRealpath(p: string): string | undefined {
 	} catch {
 		return undefined;
 	}
-}
-
-/**
- * Whether the running omp may install its own updates: not a source checkout
- * (git updates it), not kept by a managing app (Tern updates its omp itself),
- * and not in the Nix store. Judged from the running build alone, without the
- * package-manager probes `omp update` runs.
- */
-export async function canSelfUpdate(): Promise<boolean> {
-	if (isSourceCheckout()) return false;
-	if (isPathInDirectory(isCompiledBinary() ? process.execPath : import.meta.dir, NIX_STORE_DIR)) return false;
-	return (await managedInstallName(process.execPath)) === undefined;
 }
 
 function isSymlinkPath(p: string): boolean {
@@ -571,12 +566,16 @@ export function resolveUpdateTargetFromPath(
  * Homebrew/mise detection always runs: both managers install the standalone
  * release binaries and stay valid regardless of how the release is distributed.
  */
-async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): Promise<UpdateTarget> {
+async function resolveUpdateTarget(options: {
+	allowPackageManagers: boolean;
+	/** Path to classify instead of the PATH `omp` (the running executable when compiled). */
+	ompPath?: string;
+}): Promise<UpdateTarget> {
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
 	const miseAvailable = $which("mise") !== undefined;
 	const miseBinDirs = miseAvailable ? await getMiseBinDirs() : [];
 	const miseDataDir = miseAvailable ? getMiseDataDir() : undefined;
-	const ompPath = resolveOmpPath();
+	const ompPath = options.ompPath ?? resolveOmpPath();
 
 	// Binary-only releases skip package-manager routing, but a symlinked
 	// launcher still needs the manager bin dirs to tell a bun/npm launcher
@@ -618,7 +617,7 @@ async function fetchLatestManifest(
 	const origin = registry.url === DEFAULT_NPM_REGISTRY ? "" : ` from ${registry.url} (${registry.source})`;
 	const get = async (url: string): Promise<Response> => {
 		try {
-			return await fetch(url, { headers, signal: withTimeoutSignal(timeoutMs) });
+			return await fetch(url, withStrictReleaseTls({ headers, signal: withTimeoutSignal(timeoutMs) }));
 		} catch (err) {
 			if (isTimeoutError(err)) {
 				throw new Error(
@@ -973,15 +972,16 @@ function resolveOmpPath(): string | undefined {
 
 /**
  * Parse the version a launcher reports from `omp --version` output
- * (`omp/X.Y.Z`, or a prerelease such as `omp/X.Y.Z-canary.1`).
+ * (`omp/X.Y.Z`, `omp/X.Y.Z-canary.1`, or a fork build such as
+ * `omp/X.Y.Z+fork.7`).
  *
- * The prerelease suffix is preserved so a correctly installed canary build
- * verifies as up to date instead of appearing to report a stale `X.Y.Z` and
- * being mistaken for an unreplaced launcher.
+ * The prerelease and build suffixes are preserved so a correctly installed
+ * build verifies as up to date instead of appearing to report a stale `X.Y.Z`
+ * and being mistaken for an unreplaced launcher.
  */
 export function parseReportedVersion(output: string): string | undefined {
 	if (!output.startsWith(`${APP_NAME}/`)) return undefined;
-	return output.slice(APP_NAME.length + 1).match(/^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/)?.[1];
+	return output.slice(APP_NAME.length + 1).match(/^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/)?.[1];
 }
 
 async function reportedVersionAtPath(binaryPath: string): Promise<string | undefined> {
@@ -2079,7 +2079,7 @@ interface UpdateRequest {
 	onProgress?: UpdateProgressListener;
 }
 
-/** Options for {@link runUpdateCommand}: the `omp update` flags, plus a progress listener for background runs. */
+/** Options for {@link runUpdateCommand}: the `omp update` flags, plus an optional progress listener. */
 export interface UpdateOptions {
 	force: boolean;
 	check: boolean;
@@ -2105,9 +2105,9 @@ function updateError(what: string, err: unknown): Error {
 }
 
 /**
- * Lock held while an update installs, so `omp update` and the background
- * auto-update never run two installers (two `bun install -g`, or a package
- * manager racing a binary swap) against the same install.
+ * Lock held while an update installs, so two `omp update` runs never replace
+ * the same install concurrently (two `bun install -g`, or a package manager
+ * racing a binary swap).
  */
 function acquireInstallLock(): FileLockHandle {
 	const dir = getUpdateStateDir();
@@ -2118,12 +2118,12 @@ function acquireInstallLock(): FileLockHandle {
 }
 
 /**
- * Print how the offered `version` relates to the running build. Returns false
- * when there is nothing to install: not newer, and neither `--force` nor a
- * channel switch asks for it.
+ * Print how the offered `version` relates to the installed build. Returns
+ * false when there is nothing to install: not newer, and neither `--force` nor
+ * a channel switch asks for it.
  */
-function announceOffer(version: string, request: UpdateRequest): boolean {
-	const comparison = compareVersions(version, VERSION);
+function announceOffer(version: string, request: UpdateRequest, currentVersion: string = VERSION): boolean {
+	const comparison = compareVersions(version, currentVersion);
 	if (comparison <= 0 && !request.force && !request.isChannelSwitch) {
 		const icon = currentTheme().symbols.symbol("status.success");
 		console.log(chalk.green(`${icon} Already up to date`));
@@ -2132,7 +2132,7 @@ function announceOffer(version: string, request: UpdateRequest): boolean {
 	if (request.isChannelSwitch) {
 		console.log(
 			chalk.yellow(
-				`Switching to ${request.channel} ${version}${comparison < 0 ? ` (downgrade from ${VERSION})` : ""}`,
+				`Switching to ${request.channel} ${version}${comparison < 0 ? ` (downgrade from ${currentVersion})` : ""}`,
 			),
 		);
 	} else if (comparison > 0) {
@@ -2144,28 +2144,124 @@ function announceOffer(version: string, request: UpdateRequest): boolean {
 }
 
 /**
- * Update a standalone binary install from the build service: the newest build
- * on the channel, asked with the installed version so the answer can carry a
- * patch from it. npm is never consulted.
+ * Print how a CNB release relates to the installed build. A CNB update never
+ * downgrades: an older release (or a same-version `--check`) is reported as
+ * current, while `--force` can reinstall the same version.
+ */
+function announceCnbOffer(version: string, currentVersion: string, request: UpdateRequest): boolean {
+	const comparison = compareCnbVersions(version, currentVersion);
+	if (comparison < 0 || (comparison === 0 && (!request.force || request.check))) {
+		const icon = currentTheme().symbols.symbol("status.success");
+		console.log(chalk.green(`${icon} Already up to date`));
+		return false;
+	}
+	console.log(
+		comparison > 0
+			? chalk.cyan(`New version available: ${version}`)
+			: chalk.yellow(`Forcing reinstall of ${version}`),
+	);
+	return true;
+}
+
+/**
+ * Warn when PATH resolves `omp` to a different file than the one being
+ * updated, even when no download is needed. Without this a stale launcher
+ * would keep shadowing a correct install while `omp update` reports success.
+ */
+function warnOnPathConflict(targetPath: string): void {
+	const active = $which(APP_NAME, { cache: WhichCachePolicy.Fresh }) ?? undefined;
+	if (!active) return;
+	const activePath = tryRealpath(active) ?? active;
+	if (normalizePathForComparison(activePath) === normalizePathForComparison(targetPath)) return;
+	console.log(
+		chalk.yellow(
+			`Warning: ${APP_NAME} resolves to ${activePath} in PATH, not update target ${targetPath}. ` +
+				`Run \`${APP_NAME} --version\` to confirm which binary is active.`,
+		),
+	);
+}
+
+/** A standalone build offered for this host, from CNB or the upstream build service. */
+type StandaloneCandidate = { source: "cnb"; release: CnbReleaseInfo } | { source: "build"; build: BuildAnswer };
+
+/**
+ * The newest standalone build for this host: CNB on the platforms this fork
+ * publishes (Windows x64 and glibc Linux x64), the upstream build service
+ * everywhere else. A channel only exists on the build service; CNB publishes
+ * the single rolling `omp` tag.
+ */
+async function checkStandaloneBuild(channel: UpdateChannel, fromVersion: string): Promise<StandaloneCandidate> {
+	const binaryName = await cnbBinaryNameForHost();
+	if (!binaryName) return { source: "build", build: await fetchBuild({ channel }, { fromVersion }) };
+	if (channel === "canary") {
+		throw new Error("Canary updates are unavailable for standalone OMP binaries; use `omp update --stable`.");
+	}
+	return { source: "cnb", release: await fetchCnbReleaseInfo(binaryName) };
+}
+
+function standaloneVersion(candidate: StandaloneCandidate): string {
+	return candidate.source === "cnb" ? candidate.release.version : candidate.build.version;
+}
+
+/** Resolve a candidate's asset and the fetch wrapper that keeps its signed URL private. */
+async function resolveStandaloneAnswer(
+	candidate: StandaloneCandidate,
+): Promise<{ build: BuildAnswer; downloadFetch?: Fetch }> {
+	if (candidate.source === "build") return { build: candidate.build };
+	const build = await resolveCnbBuild(candidate.release);
+	return { build, downloadFetch: cnbDownloadFetch(build) };
+}
+
+/** Install a checked candidate through the shared replacement/verification path. */
+async function installStandaloneBuild(
+	targetPath: string,
+	candidate: StandaloneCandidate,
+	options: BuildDownloadOptions & {
+		validateExistingTarget?: boolean;
+		verifyInstalledVersion?: typeof verifyInstalledVersion;
+	},
+): Promise<void> {
+	const { build, downloadFetch } = await resolveStandaloneAnswer(candidate);
+	await updateViaBinaryAt(targetPath, build, {
+		...options,
+		fetchImpl: downloadFetch ?? options.fetchImpl,
+	});
+}
+
+/**
+ * Update a standalone binary install: CNB on supported platforms, else the
+ * upstream build service. The installed launcher's own reported version is
+ * the comparison base, so a source CLI updating a PATH standalone, or a stale
+ * launcher, still checks the binary that will actually be replaced.
  */
 async function runBinaryUpdate(
 	target: BinaryUpdateTarget | undefined,
 	targetError: unknown,
 	request: UpdateRequest,
 ): Promise<UpdateOutcome> {
-	let build: BuildAnswer;
+	const currentVersion = target ? ((await reportedVersionAtPath(target.path)) ?? VERSION) : VERSION;
+	let candidate: StandaloneCandidate;
 	try {
 		const fromVersion = target ? await installedBuildVersion(target.path) : VERSION;
-		build = await fetchBuild({ channel: request.channel }, { fromVersion });
+		candidate = await checkStandaloneBuild(request.channel, fromVersion);
 	} catch (err) {
 		throw updateError("Failed to check for updates", err);
 	}
-	if (!announceOffer(build.version, request)) return { kind: "current" };
-	if (request.check) return { kind: "available", version: build.version };
+	if (candidate.source === "cnb" && target) warnOnPathConflict(target.path);
+	const version = standaloneVersion(candidate);
+	const offered =
+		candidate.source === "cnb"
+			? announceCnbOffer(version, currentVersion, request)
+			: announceOffer(version, request, currentVersion);
+	if (!offered) {
+		if (request.isChannelSwitch && request.persistChannel && !request.check) persistChannel(request.channel);
+		return { kind: "current" };
+	}
+	if (request.check) return { kind: "available", version };
 
 	try {
 		if (!target) throw targetError;
-		await updateViaBinaryAt(target.path, build, {
+		await installStandaloneBuild(target.path, candidate, {
 			validateExistingTarget: target.validateExistingTarget,
 			onProgress: request.onProgress,
 		});
@@ -2173,7 +2269,7 @@ async function runBinaryUpdate(
 	} catch (err) {
 		throw updateError("Update failed", err);
 	}
-	return { kind: "installed", version: build.version };
+	return { kind: "installed", version };
 }
 
 /**
@@ -2182,10 +2278,10 @@ async function runBinaryUpdate(
  *
  * The launcher is resolved again without package-manager routing: a manager
  * symlink is taken over in place, a Windows script launcher gets `omp.exe`
- * beside it. The binary is the build service's newest on the channel. A build
- * older than npm's release that would not move the install forward means the
- * release is still uploading, so the update stops instead of reinstalling or
- * downgrading.
+ * beside it. The binary is CNB's rolling release on supported platforms, else
+ * the build service's newest on the channel. A build older than npm's release
+ * that would not move the install forward means the release is still
+ * uploading, so the update stops instead of reinstalling or downgrading.
  */
 async function updateToStandaloneBinary(
 	manager: "bun" | "npm",
@@ -2195,34 +2291,36 @@ async function updateToStandaloneBinary(
 ): Promise<string> {
 	const target = await resolveUpdateTarget({ allowPackageManagers: false });
 	const fromVersion = target.method === "binary" ? await installedBuildVersion(target.path) : VERSION;
-	const build = await fetchBuild({ channel }, { fromVersion });
-	if (compareVersions(build.version, release.version) < 0 && compareVersions(build.version, VERSION) <= 0) {
+	const candidate = await checkStandaloneBuild(channel, fromVersion);
+	const buildVersion = standaloneVersion(candidate);
+	if (compareVersions(buildVersion, release.version) < 0 && compareVersions(buildVersion, VERSION) <= 0) {
 		throw new Error(
-			`${release.version} ships as a standalone binary, but the newest ${channel} build of it published for this platform is ${build.version}; retry in a few minutes once it finishes uploading, or reinstall with: ${installerHint()}`,
+			`${release.version} ships as a standalone binary, but the newest ${channel} build of it published for this platform is ${buildVersion}; retry in a few minutes once it finishes uploading, or reinstall with: ${installerHint()}`,
 		);
 	}
-	if (build.version !== release.version) {
-		console.log(chalk.dim(`Installing the newest published ${channel} build, ${build.version}.`));
+	if (buildVersion !== release.version) {
+		console.log(chalk.dim(`Installing the newest published ${channel} build, ${buildVersion}.`));
 	}
 	const unmanaged = `This install is no longer managed by ${manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`;
 	if (target.method === "binary") {
 		if (target.replacesSymlink) {
 			console.log(chalk.dim("Replacing the package-manager launcher with the standalone binary."));
 		}
-		await updateViaBinaryAt(target.path, build, {
+		await installStandaloneBuild(target.path, candidate, {
 			validateExistingTarget: target.validateExistingTarget,
 			onProgress,
 		});
 		if (target.replacesSymlink) console.log(chalk.yellow(unmanaged));
-		return build.version;
+		return buildVersion;
 	}
 	// Without package-manager routing only a Windows script launcher resolves
 	// to a manager (the bun/npm bin-dir probes are skipped), so its path is known.
 	if (target.method !== "npm" || !target.path) throw new Error(`Could not resolve ${APP_NAME} launcher path in PATH`);
 	console.log(chalk.dim("This release ships as a standalone binary; replacing the script launcher."));
-	await updateViaShimTakeover(target.path, build, { onProgress });
+	const { build, downloadFetch } = await resolveStandaloneAnswer(candidate);
+	await updateViaShimTakeover(target.path, build, { onProgress, fetchImpl: downloadFetch });
 	console.log(chalk.yellow(unmanaged));
-	return build.version;
+	return buildVersion;
 }
 
 /**
@@ -2290,16 +2388,21 @@ async function runManagedUpdate(
 /**
  * Run the update command.
  *
- * The installer that owns the PATH `omp` decides where the version comes
- * from: a standalone binary asks the build service, a package-manager install
- * asks npm. When no target resolves, the running build's kind decides, so
- * `--check` still answers; installing then fails on the unresolved target.
+ * A compiled binary updates its own executable on CNB-published platforms,
+ * warning when PATH resolves elsewhere; a source CLI updates the install PATH
+ * resolves (standalone via CNB, package-manager via npm). When no target
+ * resolves, the running build's kind decides, so `--check` still answers;
+ * installing then fails on the unresolved target.
  *
  * Progress and results print to stdout. Throws when the check or the install
- * fails, or when another update holds the install lock.
+ * fails, when the process is offline, or when another update holds the lock.
  */
 export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutcome> {
-	const ompPath = resolveOmpPath();
+	if (isCompanyOffline()) throw new Error("OMP cannot check for or install updates in offline mode.");
+	// A compiled process is the standalone install, whatever PATH resolves to;
+	// a source CLI has no install of its own and updates the PATH one.
+	const compiled = isCompiledBinary();
+	const ompPath = compiled ? (tryRealpath(process.execPath) ?? process.execPath) : resolveOmpPath();
 	const manager = ompPath ? await managedInstallName(ompPath) : undefined;
 	if (manager) {
 		const reason = `${ompPath} is installed and kept up to date by ${manager}; update it from ${manager}.`;
@@ -2326,12 +2429,12 @@ export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutco
 		let target: UpdateTarget | undefined;
 		let targetError: unknown;
 		try {
-			target = await resolveUpdateTarget({ allowPackageManagers: true });
+			target = await resolveUpdateTarget({ allowPackageManagers: !compiled, ompPath });
 		} catch (err) {
 			targetError = err;
 		}
 		if (target?.method === "binary") return await runBinaryUpdate(target, targetError, request);
-		if (!target && isCompiledBinary()) return await runBinaryUpdate(undefined, targetError, request);
+		if (!target && compiled) return await runBinaryUpdate(undefined, targetError, request);
 		return await runManagedUpdate(target, targetError, request);
 	} finally {
 		lock?.release();

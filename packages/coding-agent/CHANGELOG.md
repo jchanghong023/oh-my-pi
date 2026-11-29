@@ -4,6 +4,8 @@
 
 ### Breaking Changes
 
+- Removed `worktree.cleanSource`; `/wt` always leaves staged, unstaged, and untracked changes in the source checkout.
+- Removed startup update checks and automatic app updates. Use `omp update --check` to check manually and `omp update` to install an update.
 - `/fast`, `/ultrafast`, and `/computer` toggle without arguments and accept explicit `on` or `off`. Check their status with `/session info`. The legacy `/fast ultra` still enables Ultrafast.
 - Snapcompact uses one installed font for the whole transcript. If no installed font covers it, automatic and default manual compaction try the next configured method, and inline content stays as text. The `silver16-bw` frame layout is now `cjk16-bw`.
 - Removed the `cwd` parameter from the `bash` tool; a leading `cd <path> && …` still selects the working directory
@@ -18,13 +20,24 @@
 
 ### Added
 
+- Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search and browser tools are unavailable, and enabled HTTP tools remain available.
+- Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
+- Bundled OpenSpec, Superpowers skills and scripts, and the `/dt` Developer Test Agent in standalone builds.
+- Added `omp openwiki` for repository wiki generation, updates, and visualization; enable `openwiki.tools.enabled` for local wiki queries.
+- Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases, verify downloads, and record separate installer logs.
 - Added `--prepaint=on|off|force` to control the composer drawn before startup finishes: `off` waits for the full interface, `force` draws it even for flags that would change it
 - Todo backends can define an optional `apply`: the selected backend is asked before the model's `todo` call commits, and returning `{ block: true, reason }` refuses the call with the list unchanged ([#20355](https://github.com/can1357/oh-my-pi/pull/20355) by [@Dangerboi](https://github.com/Dangerboi))
 - `models.yml` `compat.neutralizeDeepseekSpecialTokens` turns DeepSeek chat-template token breaking on or off per model (on by default for DeepSeek-class models on chat-completions) ([#20832](https://github.com/can1357/oh-my-pi/pull/20832) by [@dany-on-demand](https://github.com/dany-on-demand))
 - Added `--preset <name>` to start a session on a saved model preset (`/modelpreset save`), applying its roles and default thinking level for that run only ([#20306](https://github.com/can1357/oh-my-pi/pull/20306) by [@nick-maderight](https://github.com/nick-maderight))
 - Credentials in `agent.db` can be encrypted with a master key kept in the OS credential vault (macOS Keychain, Windows Credential Manager, Secret Service): fresh installs encrypt when the vault answers without prompting (never on headless hosts; ad-hoc signed local macOS builds never touch the vault), existing unencrypted stores stay as they are, and `auth.encrypt: true`/`false` (or `OMP_AUTH_ENCRYPT`) forces it on or off, where off decrypts stored credentials once and stops touching the vault; `omp auth key` prints the master key and `omp auth key <key|->` installs one, re-encrypting stored credentials under it
 - Added OSC 7577 Program Resume Protocol reporting so supporting terminals (Tern, Rex, etc.) automatically restore open omp sessions with `--restore` and their launch flags after a crash or restart
-- Added a concise tool display mode, `display.toolActivity: concise`: each model tool call draws as one row with its time, status, tool and intent (`Ctrl+O`, or unfolding a row in Tern, opens the full card, and a failure keeps its last error line on the row); `display.toolActivity` (`detailed`, `concise`, `hidden`) replaces `display.hideToolActivity`, whose saved values migrate, and `Ctrl+Shift+O` now cycles the three modes ([#2785](https://github.com/can1357/oh-my-pi/issues/2785))
+- Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. `compact` is the default and shows current activity, recent tool output, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
+- Search `/tree` by tool intent and open a stored tool call's input, result, and status with `Alt+Enter`.
+- Added `/workspace`, `/minimal`, `/jchime`, `/sketch`, and `/loopn` for write-scope reminders, scoped prompts, draft drawings, and ordered prompt loops.
+- Added `/goal-autopilot` for unattended goals with token budgets, pause and resume, and a 60-second timeout for unanswered forms.
+- Added `/ultrathink`, `/orchestrate`, and `/workflowz` to send a task with an explicit working mode.
+- Added `/collab2` for numbered rooms on trusted isolated intranets.
+- On Windows, manually select CodeAgent with the current user's registry credentials or Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 - Added the `wait.idleTimeout` setting: `ladder` (default) keeps today's 5s/4m windows, a duration such as `30m` makes `wait` on your own background jobs and services return a still-running snapshot only after that window, and `none` blocks until a job or service finishes, a message or steering arrives, or you interrupt; waits for a reply are unchanged ([#18485](https://github.com/can1357/oh-my-pi/issues/18485))
 - Added the `tui.showLinkUrl` setting to hide the URL drawn after named Markdown links where the label is a clickable terminal hyperlink ([#13162](https://github.com/can1357/oh-my-pi/pull/13162) by [@pavel-kalmykov](https://github.com/pavel-kalmykov))
 - Added `statusLine.segmentOptions.model.showProvider` to prefix the status-line model with its provider (`anthropic/Opus 4.8`) and `statusLine.segmentOptions.model.display` (`name`, `id` or `full`) to show the exact model id, with `statusLine.segmentOptions.model.maxLength` to cap the label ([#20559](https://github.com/can1357/oh-my-pi/pull/20559) by [@Xytronix](https://github.com/Xytronix))
@@ -79,6 +92,11 @@
 
 ### Changed
 
+- The startup wizard, LSP, and AI-assisted commits are off by default; Python is checked only when Python Eval starts.
+- A root session runs at most 32 background jobs, including its subagents' jobs; `async.maxJobs` can lower the limit.
+- `/wt <branch>` reuses an existing checkout or creates one from committed state without transferring local changes.
+- The terminal defaults to a rounded composer, a left-aligned status bar, and per-turn timings; company intranet mode favors compatible Unicode symbols and disables automatic renaming on replan and terminal state exchange by default.
+- Unknown-model thinking probes are opt-in. Session memory defaults to multilingual embeddings, with the company service available when enabled and no explicit vector settings are supplied.
 - Launches with `--config` draw the composer before startup finishes unless an overlay sets a setting that frame shows (`tui.screen`, theme, symbols, composer shape, vim mode, quiet startup); `PI_CONFIG_FILES` overlays that set one now skip it too
 - OTLP export runs on OpenTelemetry JS SDK 3; `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`, `OTEL_BSP_*` and the span limit variables are no longer read (the documented `OTEL_*` variables work as before)
 - On public sites, browser `tab.console()` and `tab.errors()` record from the first call on a tab (the result's `captureStartedAt` marks when), so pages cannot detect the capture; local and dev pages still record from load
@@ -131,6 +149,7 @@
 
 ### Fixed
 
+- Compact display mode now honors the session's own `display.toolActivity` setting instead of the process-wide default, so SDK and embedded sessions start in their configured mode
 - `/resume` into a session without subagents no longer keeps showing the previous session's subagents above the composer
 - Fixed stealth injection registry to preserve native function source strings across frames
 - In Tern, `/copy` and `/annotate session` share the same block picker on desktop and mobile. Clicking a side preview accepts the full item and closes the picker ([#20791](https://github.com/can1357/oh-my-pi/pull/20791) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).

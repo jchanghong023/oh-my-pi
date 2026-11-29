@@ -6,7 +6,6 @@ import {
 	getCustomSessionFilesDir,
 	getSessionsDir,
 	getTerminalSessionsDir,
-	getWorktreesDir,
 	hashPath,
 	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
@@ -287,26 +286,25 @@ export async function worktreeSessionDirs(
 	}
 }
 
-/** Stand-in worktree name: encoding a path through it yields the name around any managed worktree's. */
-const WORKTREE_NAME_PROBE = "{worktree}";
-
 /**
  * Session directories for the `prefix` folder of agent-managed worktrees of
  * the repository at `primaryRoot`, matched by directory name. Those worktrees
- * live at `<worktree base>/<slug>-<hashPath(primaryRoot)>[-<n>]` (see
- * `createSessionWorktree` and `resolveAvailableWorktreePath`), so the match
- * needs no git metadata and survives the worktree's removal.
+ * live at `<parent of a checkout root>/<slug>-<hashPath(primaryRoot)>[-<n>]`
+ * or `<configured worktree base>/<slug>-<hashPath(primaryRoot)>[-<n>]` (see
+ * `createLinkedSessionWorktree` and `resolveAvailableWorktreePath`), so the
+ * match needs no git metadata and survives the worktree's removal.
  */
 function managedWorktreeSessionDirs(primaryRoot: string, prefix: string, sessionsRoot: string): string[] {
-	// Encode against the canonical base: a live worktree's directory was named
-	// from its realpath, and the probe path does not exist to be resolved.
-	const probe = path.join(resolveEquivalentPath(getWorktreesDir()), WORKTREE_NAME_PROBE, prefix);
-	const [head, tail] = path.basename(sessionDirForCwd(probe, sessionsRoot)).split(WORKTREE_NAME_PROBE);
-	if (tail === undefined) return [];
+	const prefixParts = prefix ? path.normalize(prefix).split(path.sep).filter(Boolean) : [];
+	const suffix = encodeRelativeSessionDirName("", prefixParts.join(path.sep));
+	// An absolute-path bucket appends `--`; both forms must match.
+	const suffixes = [suffix, `${suffix}--`];
 	// The name hashes the root as spelled when the worktree was made; a symlinked
 	// spelling (macOS `/tmp` vs `/private/tmp`) hashes differently, so accept both.
-	const hashes = new Set([hashPath(primaryRoot), hashPath(resolveEquivalentPath(primaryRoot))]);
-	const name = new RegExp(`^[\\w.-]+-(?:${[...hashes].join("|")})(?:-\\d+)?$`);
+	const hashes = [...new Set([hashPath(primaryRoot), hashPath(resolveEquivalentPath(primaryRoot))])];
+	// resolveAvailableWorktreePath allocates the unsuffixed name or -2 through -100.
+	const base = `[\\w.-]+-(?:${hashes.join("|")})`;
+	const encodedName = new RegExp(`(?:^|-)${base}(?:-(?:[2-9]|[1-9]\\d|100))?$`);
 	let entries: string[];
 	try {
 		entries = fs.readdirSync(sessionsRoot);
@@ -315,8 +313,15 @@ function managedWorktreeSessionDirs(primaryRoot: string, prefix: string, session
 	}
 	const dirs: string[] = [];
 	for (const entry of entries) {
-		if (entry.length <= head.length + tail.length || !entry.startsWith(head) || !entry.endsWith(tail)) continue;
-		if (name.test(entry.slice(head.length, entry.length - tail.length))) dirs.push(path.join(sessionsRoot, entry));
+		if (!entry.startsWith("-")) continue;
+		for (const tail of suffixes) {
+			if (tail !== suffix && !entry.startsWith("--")) continue;
+			if (!entry.endsWith(tail)) continue;
+			const worktreePath = tail ? entry.slice(0, -tail.length) : entry;
+			if (!encodedName.test(worktreePath)) continue;
+			dirs.push(path.join(sessionsRoot, entry));
+			break;
+		}
 	}
 	return dirs;
 }
@@ -359,7 +364,13 @@ export async function computeDefaultSessionDirAsync(
 }
 
 function* prepareProjectSessionDir(
-	{ encodedDirName, hashedDirName, shadowedHomeDirName, shadowedHomeHashedDirName, resolvedCwd }: DefaultSessionDirNames,
+	{
+		encodedDirName,
+		hashedDirName,
+		shadowedHomeDirName,
+		shadowedHomeHashedDirName,
+		resolvedCwd,
+	}: DefaultSessionDirNames,
 	storage: SessionStorage,
 	sessionsRoot: string,
 	requestedRoot: string,

@@ -8,6 +8,7 @@
  * `launch` — see #1496 for the original "args silently leak to the LLM"
  * regression that motivated the split.
  */
+import * as path from "node:path";
 import type { CommandEntry } from "@oh-my-pi/pi-utils/cli";
 import * as commandHelp from "./cli/command-help";
 import {
@@ -18,10 +19,30 @@ import {
 	VALUELESS_FLAGS,
 } from "./cli/flag-tables";
 import type * as LaunchHelp from "./commands/launch-help";
+import type * as OpenSpecCommand from "./commands/openspec";
+import type * as OpenWikiCommand from "./commands/openwiki";
+import type * as SuperpowersCommand from "./commands/superpowers";
 
 function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
 	const module: typeof LaunchHelp = require("./commands/launch-help");
 	return module.launchHelp;
+}
+
+// These three commands stay off the startup module graph: their runtimes load
+// only when the command is dispatched, not for root help or other commands.
+function loadOpenSpecCommand(): Promise<typeof OpenSpecCommand.default> {
+	const module: typeof OpenSpecCommand = require("./commands/openspec");
+	return Promise.resolve(module.default);
+}
+
+function loadOpenWikiCommand(): Promise<typeof OpenWikiCommand.default> {
+	const module: typeof OpenWikiCommand = require("./commands/openwiki");
+	return Promise.resolve(module.default);
+}
+
+function loadSuperpowersCommand(): Promise<typeof SuperpowersCommand.default> {
+	const module: typeof SuperpowersCommand = require("./commands/superpowers");
+	return Promise.resolve(module.default);
 }
 
 export const commands: CommandEntry[] = [
@@ -176,6 +197,16 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.modelsHelp,
 	},
 	{
+		name: "openspec",
+		load: loadOpenSpecCommand,
+		help: commandHelp.openspecHelp,
+	},
+	{
+		name: "openwiki",
+		load: loadOpenWikiCommand,
+		help: commandHelp.openwikiHelp,
+	},
+	{
 		name: "plugin",
 		load: () => import("./commands/plugin").then(m => m.default),
 		aliases: ["plugins"],
@@ -258,6 +289,11 @@ export const commands: CommandEntry[] = [
 		load: () => import("./commands/skill").then(m => m.default),
 		aliases: ["skills"],
 		help: commandHelp.skillHelp,
+	},
+	{
+		name: "superpowers",
+		load: loadSuperpowersCommand,
+		help: commandHelp.superpowersHelp,
 	},
 	{
 		name: "ssh",
@@ -405,7 +441,7 @@ export type ResolvedCliArgv = { argv: string[] } | { error: string };
  * scanning hits a non-subcommand positional, an end-of-options `--`, or the end
  * of argv first.
  */
-function leadingSubcommandIndex(argv: string[]): number {
+function leadingSubcommandIndex(argv: readonly string[]): number {
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index];
 		if (arg === "--") return -1;
@@ -413,6 +449,21 @@ function leadingSubcommandIndex(argv: string[]): number {
 		if (flagConsumesValue(arg, argv[index + 1])) index += 1;
 	}
 	return -1;
+}
+
+/**
+ * Top-level command the runner will dispatch for `argv`, decided by the same
+ * scan as {@link resolveCliArgv}: a subcommand hidden behind leading global
+ * option flags (`omp --cwd <dir> update`) resolves to that subcommand, and
+ * everything the resolver would forward as a prompt resolves to `launch`.
+ *
+ * Startup policy (the relaxed runtime TLS default) must key off this, not
+ * `argv[0]`, or a leading flag would make `update`/`install` look like an
+ * ordinary launch before argv is hoisted.
+ */
+export function resolveTopLevelCommand(argv: readonly string[]): string {
+	const index = leadingSubcommandIndex(argv);
+	return index >= 0 ? argv[index] : "launch";
 }
 
 /** Whether `arg` names a flag from the launch surface (bare or `--flag=value`). */
@@ -455,6 +506,80 @@ function stripLaunchGlobalFlags(sub: string, leading: readonly string[]): string
 		kept.push(arg);
 	}
 	return kept;
+}
+
+export type BundledWorkflowCommand = "openspec" | "superpowers";
+
+export interface BundledWorkflowInvocation {
+	readonly command: BundledWorkflowCommand;
+	/** Arguments owned by the child CLI, in their original order. */
+	readonly args: string[];
+	/** Absolute cwd from the leading `--cwd` (last one wins), if any. */
+	readonly cwd: string | undefined;
+}
+
+/**
+ * Resolve a bundled passthrough workflow hidden behind leading launch-global
+ * flags (`omp --cwd <dir> openspec list`). These commands own every argument
+ * after their name, including `--help`, so only the leading segment is
+ * classified: `--cwd` becomes the child cwd (resolved against the invocation
+ * directory), other recognized launch-global flags are dropped, and unknown
+ * leading tokens are preserved ahead of the raw suffix just as
+ * {@link resolveCliArgv} does for a hoisted subcommand.
+ *
+ * Returns `undefined` for top-level meta actions and for anything that is not a
+ * direct `openspec`/`superpowers` command, leaving prompt/command routing to
+ * the existing resolver.
+ */
+export function resolveBundledWorkflowInvocation(
+	argv: readonly string[],
+	invocationCwd: string = process.cwd(),
+): BundledWorkflowInvocation | undefined {
+	const first = argv[0];
+	if (
+		first === "--help" ||
+		first === "-h" ||
+		first === "--version" ||
+		first === "-v" ||
+		first === "help" ||
+		first === "--license" ||
+		first === "--smoke-test"
+	) {
+		return undefined;
+	}
+	const commandIndex = leadingSubcommandIndex(argv);
+	if (commandIndex < 0) return undefined;
+	const command = argv[commandIndex];
+	if (command !== "openspec" && command !== "superpowers") return undefined;
+
+	const forwarded: string[] = [];
+	let cwd: string | undefined;
+	const leading = argv.slice(0, commandIndex);
+	for (let index = 0; index < leading.length; index += 1) {
+		const arg = leading[index];
+		if (arg === "--cwd") {
+			const value = leading[index + 1];
+			if (value !== undefined && flagConsumesValue(arg, value)) {
+				cwd = value;
+				index += 1;
+			}
+			continue;
+		}
+		if (arg.startsWith("--cwd=")) {
+			cwd = arg.slice("--cwd=".length);
+			continue;
+		}
+		if (isLaunchGlobalFlag(arg)) {
+			if (flagConsumesValue(arg, leading[index + 1])) index += 1;
+			continue;
+		}
+		forwarded.push(arg);
+	}
+	return {
+		command,
+		args: [...forwarded, ...argv.slice(commandIndex + 1)],
+		cwd: cwd === undefined ? undefined : path.resolve(invocationCwd, cwd),
+	};
 }
 
 /**

@@ -80,7 +80,14 @@ describe("CommandController /move", () => {
 			const target = path.join(sourceDir, "checkout");
 			vi.spyOn(sessionWorktree, "createSessionWorktree").mockImplementation(async () => {
 				await fs.mkdir(target);
-				return { path: target, branch: "feature", sourceCwd: sourceDir, baseCommit: "0", keptChanges: true };
+				return {
+					path: target,
+					branch: "feature",
+					sourceCwd: sourceDir,
+					baseCommit: "0",
+					keptChanges: false,
+					created: true,
+				};
 			});
 			ctx.withBtwSessionMove = vi.fn(async () => false);
 			await new CommandController(ctx).handleWorktreeCommand("feature");
@@ -96,7 +103,7 @@ describe("CommandController /move", () => {
 		}
 	});
 
-	it("holds one migration gate through worktree creation, relocation and source cleanup", async () => {
+	it("holds one migration gate through worktree creation and relocation", async () => {
 		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wt-lifecycle-"));
 		const creating = Promise.withResolvers<void>();
 		const created = Promise.withResolvers<void>();
@@ -124,7 +131,14 @@ describe("CommandController /move", () => {
 				creating.resolve();
 				await created.promise;
 				await fs.mkdir(target);
-				return { path: target, branch: "feature", sourceCwd: sourceDir, baseCommit: "0", keptChanges: true };
+				return {
+					path: target,
+					branch: "feature",
+					sourceCwd: sourceDir,
+					baseCommit: "0",
+					keptChanges: false,
+					created: true,
+				};
 			});
 			ctx.session.moveSession = async cwd => {
 				expect(held).toBe(true);
@@ -132,11 +146,6 @@ describe("CommandController /move", () => {
 				await relocated.promise;
 				state.cwd = cwd;
 			};
-			const cleanup = vi.spyOn(sessionWorktree, "cleanSourceCheckoutIfConfigured").mockImplementation(async () => {
-				expect(held).toBe(true);
-				expect(state.cwd).toBe(target);
-				return { cleaned: false };
-			});
 			command = new CommandController(ctx).handleWorktreeCommand("feature");
 			await creating.promise;
 			expect(held).toBe(true);
@@ -145,7 +154,6 @@ describe("CommandController /move", () => {
 			await relocating.promise;
 			expect(held).toBe(true);
 			expect(state.cwd).toBe(sourceDir);
-			expect(cleanup).not.toHaveBeenCalled();
 			relocated.resolve();
 			await command;
 			expect(held).toBe(false);

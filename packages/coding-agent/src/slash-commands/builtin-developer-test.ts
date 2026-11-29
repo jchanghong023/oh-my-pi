@@ -1,0 +1,194 @@
+import { prompt } from "@oh-my-pi/pi-utils";
+import {
+	BUNDLED_DEVELOPER_TEST_NAMESPACE,
+	getDeveloperTestAgentRoot,
+} from "../extensibility/plugins/developer-test-agent";
+import cloudFixTemplate from "../prompts/developer-test-agent/cloud-dt-fix.md" with { type: "text" };
+import delegationTemplate from "../prompts/developer-test-agent/dt.md" with { type: "text" };
+import { usage } from "./helpers/parse";
+import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime, SlashCommandSpec } from "./types";
+
+/** Cloud-fix entry points that require a specific external CLI. */
+export const DEVELOPER_TEST_CLOUD_TOOLS = {
+	codecov: "codecovcli",
+	codecheck: "codecheck",
+} as const;
+
+const SUBCOMMANDS = [
+	{ name: "generate", description: "Generate unit tests (full pipeline including fix/coverage/assertion review)" },
+	{ name: "fix", description: "Fix compilation or failing unit tests" },
+	{ name: "coverage", description: "Analyze coverage and raise it to the requested threshold" },
+	{ name: "review", description: "Review assertion quality and validity" },
+	{ name: "report", description: "Produce a unit-test execution and coverage report" },
+	{ name: "cloud-fix", description: "Repair Java cloud gate results (MR, CodeCov, or testcodecheck)", usage: "<url>" },
+] as const;
+
+type Intent = (typeof SUBCOMMANDS)[number]["name"];
+
+const SKILL_BY_INTENT: Readonly<Record<Exclude<Intent, "cloud-fix">, string>> = {
+	generate: "generate-ut",
+	fix: "fix-ut",
+	coverage: "improve-coverage",
+	review: "improve-validity",
+	report: "test-report",
+};
+
+const INTENT_ALIASES: Readonly<Record<string, Intent>> = {
+	gen: "generate",
+	cov: "coverage",
+	assert: "review",
+	assertion: "review",
+	assertions: "review",
+	"assertion-review": "review",
+	reports: "report",
+	cloudfix: "cloud-fix",
+};
+
+const LANGUAGE_ALIASES: Readonly<Record<string, string>> = {
+	python: "Python",
+	py: "Python",
+	java: "Java",
+	c: "C/C++",
+	cc: "C/C++",
+	cpp: "C/C++",
+	"c++": "C/C++",
+	cxx: "C/C++",
+	go: "Go",
+	golang: "Go",
+};
+
+const USAGE = [
+	"Developer Test Agent — Python, Java, C/C++, Go.",
+	"",
+	"  /dt generate <request>     Generate tests (generate → fix → coverage → review → report)",
+	"  /dt fix <request>          Fix compilation errors or failing tests",
+	"  /dt coverage <request>     Analyze coverage and raise it to the threshold",
+	"  /dt review <request>       Review assertion validity",
+	"  /dt report <request>       Produce an execution and coverage report",
+	"  /dt cloud-fix <url>        Repair Java cloud gate results",
+	"  /dt <request>              Delegate the request; the agent selects language and intent",
+	"",
+	"Options: --lang python|java|c|cpp|go   Force the target language.",
+	"Cloud gates require codecovcli (MR / CodeCov) or codecheck (testcodecheck).",
+].join("\n");
+
+const LANGUAGE_OPTION = /(?:^|\s)--(?:lang|language)(?:\s|=|$)/i;
+const LANGUAGE_OPTION_VALUE = /(?:^|\s)--(?:lang|language)(?:=|\s+)(\S+)/i;
+const LANGUAGE_OPTION_ERROR = "Expected exactly one --lang/--language option with a value.";
+
+/** `--lang`/`--language` anywhere in the argument string, stripped before dispatch. */
+function extractLanguage(input: string): { request: string; language?: string } | { error: string } {
+	const match = input.match(LANGUAGE_OPTION_VALUE);
+	if (!match) {
+		if (LANGUAGE_OPTION.test(input.trim())) return { error: LANGUAGE_OPTION_ERROR };
+		return { request: input };
+	}
+	const raw = match[1]!.toLowerCase();
+	const language = LANGUAGE_ALIASES[raw];
+	if (!language) {
+		const expected = Object.keys(LANGUAGE_ALIASES).join("|");
+		return { error: `Unknown --lang value "${match[1]}". Expected one of: ${expected}.` };
+	}
+	const request = input.replace(match[0], " ").trim();
+	// A second (possibly dangling) option would otherwise be forwarded as request text.
+	if (LANGUAGE_OPTION.test(request)) return { error: LANGUAGE_OPTION_ERROR };
+	return { request, language };
+}
+
+function parseIntent(input: string): { intent?: Intent; request: string } {
+	const trimmed = input.trim();
+	if (!trimmed) return { request: "" };
+	const space = trimmed.search(/\s/);
+	const first = (space === -1 ? trimmed : trimmed.slice(0, space)).toLowerCase();
+	const intent = SUBCOMMANDS.find(subcommand => subcommand.name === first)?.name ?? INTENT_ALIASES[first];
+	if (!intent) return { request: trimmed };
+	return { intent, request: space === -1 ? "" : trimmed.slice(space + 1).trim() };
+}
+
+/** Classify a cloud link exactly as the bundled cloud-fix workflow does. */
+export function requiredCloudTool(value: string): string | { error: string } {
+	let url: URL;
+	try {
+		url = new URL(value);
+	} catch {
+		return { error: `Invalid cloud link: ${value}` };
+	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") {
+		return { error: `Cloud link must use http or https: ${value}` };
+	}
+	const pathname = url.pathname.replace(/\/+$/, "");
+	if (/\/merge_requests\/\d+$/.test(pathname) || /\/code-cov-web\/dtReport\/[^/]+$/.test(pathname)) {
+		return DEVELOPER_TEST_CLOUD_TOOLS.codecov;
+	}
+	return DEVELOPER_TEST_CLOUD_TOOLS.codecheck;
+}
+
+function cloudToolMissingMessage(tool: string): string {
+	return [
+		`developer-test-agent: missing required tool "${tool}"`,
+		"Cloud repair was not started; no cloud result is claimed.",
+		"Install and expose the tool on PATH, then retry.",
+	].join("\n");
+}
+
+async function dispatch(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	const language = extractLanguage(command.args);
+	if ("error" in language) return usage(`${language.error}\n\n${USAGE}`, runtime);
+
+	const { intent, request } = parseIntent(language.request);
+	const loweredRequest = language.request.toLowerCase();
+	if (loweredRequest === "help" || loweredRequest === "--help") {
+		await runtime.output(USAGE);
+		return;
+	}
+	if (!language.request) {
+		await runtime.output(USAGE);
+		return;
+	}
+
+	if (intent === "cloud-fix") {
+		if (language.language && language.language !== "Java") {
+			return usage(`Cloud gate repair supports Java only; --lang was ${language.language}.\n\n${USAGE}`, runtime);
+		}
+		if (!request) {
+			return usage(`Missing required <url> after /dt cloud-fix.\n\n${USAGE}`, runtime);
+		}
+		const tool = requiredCloudTool(request);
+		if (typeof tool !== "string") return usage(`${tool.error}\n\n${USAGE}`, runtime);
+		if (!Bun.which(tool)) return usage(cloudToolMissingMessage(tool), runtime);
+		let pluginRoot: string;
+		try {
+			pluginRoot = (await getDeveloperTestAgentRoot(runtime.settings.getAgentDir())).replaceAll("\\", "/");
+		} catch {
+			return usage(
+				`developer-test-agent resources are unavailable; no cloud repair was started.\n\n${USAGE}`,
+				runtime,
+			);
+		}
+		return { prompt: prompt.render(cloudFixTemplate, { pluginRoot, rawArguments: request }) };
+	}
+
+	if (intent && !request) return usage(`Missing request after /dt ${intent}.\n\n${USAGE}`, runtime);
+
+	const skill = intent ? SKILL_BY_INTENT[intent] : "";
+	return {
+		prompt: prompt.render(delegationTemplate, {
+			skill,
+			language: language.language ?? "",
+			rawArguments: request,
+		}),
+	};
+}
+
+/** `/dt` — manual Developer Test Agent entry; registration is wired by the command registry. */
+export const BUILTIN_DEVELOPER_TEST_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
+	{
+		name: "dt",
+		icon: "skill",
+		description: `Delegate manual unit-test work to the bundled ${BUNDLED_DEVELOPER_TEST_NAMESPACE} agent`,
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: SUBCOMMANDS.map(subcommand => ({ ...subcommand })),
+		handle: dispatch,
+	},
+];

@@ -91,6 +91,8 @@ export interface MessageFace {
 	readonly face: (fold?: { expanded: Accessor<boolean>; onToggle: (expanded: boolean) => void }) => JSXNode;
 	/** The message the extension transcript presenters see: the face is drawn as they ask (in full, a compact row, or hidden). */
 	readonly presented?: CustomOrHookMessage;
+	/** Suppress the entire projection in clean/compact, including extension output. */
+	readonly suppressInCleanTranscript?: true;
 	/** Packs against compact neighbours (an extension renderer's one-row output). */
 	readonly compact?: Accessor<boolean>;
 	/** A prompt bubble's reaction: the next reply's opening emoji lands here. */
@@ -148,6 +150,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 				/>
 			),
 			presented: message,
+			suppressInCleanTranscript: true,
 			...(renderer ? { compact: () => isCompactOutput(output()) } : {}),
 		};
 	}
@@ -168,6 +171,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 		return {
 			face: () => <LaunchCompletion details={details} content={message.content} visible={env.activityVisible} />,
 			presented: message,
+			suppressInCleanTranscript: true,
 		};
 	}
 	if (customType === ASYNC_NOTIFY_MESSAGE_TYPE) {

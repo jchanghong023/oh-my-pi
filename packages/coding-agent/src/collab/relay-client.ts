@@ -102,6 +102,8 @@ export interface CollabSocketOptions {
 	wsUrl: string;
 	role: "host" | "guest";
 	key: CryptoKey;
+	/** Numbered rooms are direct, have one connection lifetime, and explicitly admit hosts. */
+	numberedRoom?: boolean;
 }
 
 export class CollabSocket {
@@ -121,6 +123,7 @@ export class CollabSocket {
 	#attempt = 0;
 	/** Terminal state: intentional close or fatal failure. Cleared by connect(). */
 	#closed = false;
+	#pendingNumberedClose: Promise<void> | undefined;
 	/** Allows a previously joined guest to outlive room recreation races. */
 	#retryMissingRoom = false;
 	/** Set while a transient drop is being retried; the next open is a new room. */
@@ -204,7 +207,7 @@ export class CollabSocket {
 	onRoomRecreated?: () => void;
 
 	connect(): void {
-		if (this.#ws || this.#retryTimer) return;
+		if (this.#ws || this.#retryTimer || this.#pendingNumberedClose) return;
 		this.#closed = false;
 		this.#retryMissingRoom = false;
 		this.#hostReclaimUntil = undefined;
@@ -240,7 +243,7 @@ export class CollabSocket {
 	}
 
 	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string, advisory = false): boolean {
-		if (this.#closed) return false;
+		if (this.#closed || this.#pendingNumberedClose) return false;
 		let serialized: string;
 		try {
 			serialized = typeof frame === "string" ? frame : JSON.stringify(frame);
@@ -279,7 +282,7 @@ export class CollabSocket {
 	 * @returns whether the batch was admitted.
 	 */
 	sendBatch(frames: Iterable<CollabFrame | EncodedFrame>, targetPeer: number, retainedBytes: number): boolean {
-		if (this.#closed) return false;
+		if (this.#closed || this.#pendingNumberedClose) return false;
 		return this.#enqueueSend({
 			frames: frames[Symbol.iterator](),
 			targetPeer,
@@ -646,22 +649,29 @@ export class CollabSocket {
 		this.#stopHeartbeat();
 		const wasClosed = this.#closed;
 		this.#closed = true;
+		this.#pendingNumberedClose = undefined;
 		this.#retryMissingRoom = false;
 		const ws = this.#ws;
 		this.#ws = null;
-		const prepared = this.#pendingSends.flatMap(pending =>
-			pending.preparedEnvelope ? [pending.preparedEnvelope] : [],
-		);
+		const prepared =
+			ws && !this.#opts.numberedRoom
+				? this.#pendingSends.flatMap(pending => (pending.preparedEnvelope ? [pending.preparedEnvelope] : []))
+				: undefined;
 		this.#discardPendingSends();
 		if (ws) {
 			try {
-				// Closing is terminal, so backpressure no longer matters: every
-				// prepared envelope (typically a final `bye`) enters the socket buffer
-				// ahead of the close frame.
-				if (ws.readyState === WebSocket.OPEN) {
-					for (const envelope of prepared) ws.send(envelope);
+				if (this.#opts.numberedRoom) {
+					// Revocation must drop frames already buffered by Bun as well.
+					ws.terminate();
+				} else {
+					// Closing is terminal, so backpressure no longer matters: every
+					// prepared envelope (typically a final `bye`) enters the socket buffer
+					// ahead of the close frame.
+					if (prepared && ws.readyState === WebSocket.OPEN) {
+						for (const envelope of prepared) ws.send(envelope);
+					}
+					ws.close(1000);
 				}
-				ws.close(1000);
 			} catch {
 				// already closing/closed
 			}
@@ -673,7 +683,7 @@ export class CollabSocket {
 		this.#clearBackpressureDrain();
 		const url = `${this.#opts.wsUrl}?role=${this.#opts.role}`;
 		const options = {
-			proxy: getProxyForUrl("collab", new URL(url)),
+			proxy: this.#opts.numberedRoom ? "" : getProxyForUrl("collab", new URL(url)),
 		} satisfies Bun.WebSocketOptions;
 		const ws: WebSocket = Reflect.construct(WebSocket, [url, options]);
 		ws.binaryType = "arraybuffer";
@@ -681,6 +691,9 @@ export class CollabSocket {
 		ws.onopen = () => {
 			if (this.#ws !== ws) return;
 			this.#startHeartbeat(ws);
+			// The intranet service admits hosts explicitly; do not commit (or send)
+			// until its host-ready message confirms this connection owns the room.
+			if (this.#opts.numberedRoom && this.#opts.role === "host") return;
 			if (this.#rejoining && this.#hostReclaimUntil !== undefined && Date.now() < this.#hostReclaimUntil) {
 				// The relay may still refuse this socket as a duplicate host; commit only
 				// once it has had the chance to.
@@ -736,7 +749,12 @@ export class CollabSocket {
 				}
 				return;
 			}
-			logger.debug("collab: relay connection went silent; reconnecting", { role: this.#opts.role });
+			logger.debug(
+				this.#opts.numberedRoom
+					? "collab: relay connection went silent"
+					: "collab: relay connection went silent; reconnecting",
+				{ role: this.#opts.role },
+			);
 			this.#clearBackpressureDrain();
 			this.#clearProvisional();
 			this.#stopHeartbeat();
@@ -787,11 +805,20 @@ export class CollabSocket {
 
 	#handleMessage(ws: WebSocket, data: unknown): void {
 		if (typeof data === "string") {
-			let msg: RelayControlMessage;
+			let msg: RelayControlMessage | { t: "host-ready" };
 			try {
-				msg = JSON.parse(data) as RelayControlMessage;
+				msg = JSON.parse(data) as typeof msg;
 			} catch {
 				logger.debug("collab: ignoring malformed control message");
+				return;
+			}
+			if (typeof msg !== "object" || msg === null) return;
+			if (msg.t === "host-ready") {
+				if (this.#opts.numberedRoom && this.#opts.role === "host") this.#commitOpen(ws);
+				return;
+			}
+			if (this.#opts.numberedRoom && this.#opts.role === "guest" && msg.t === "room-closed") {
+				this.#closeNumberedRoom("room closed");
 				return;
 			}
 			this.#applyPeerLifecycle(msg);
@@ -874,6 +901,12 @@ export class CollabSocket {
 
 	#handleClose(code: number, reason: string): void {
 		if (this.#closed) return;
+		if (this.#opts.numberedRoom) {
+			const closeReason = RELAY_CLOSE_REASONS[code] ?? `connection lost (code ${code})`;
+			if (this.#opts.role === "guest") this.#closeNumberedRoom(closeReason);
+			else this.#failFatal(closeReason);
+			return;
+		}
 		if (code === 4009 && this.#hostReclaimUntil !== undefined && Date.now() < this.#hostReclaimUntil) {
 			logger.debug("collab: relay still holds this host's dropped connection; retrying", {
 				attempt: this.#reclaimAttempt,
@@ -909,6 +942,27 @@ export class CollabSocket {
 		this.#scheduleRetry(this.#attempt++);
 	}
 
+	#closeNumberedRoom(reason: string): void {
+		if (this.#closed || this.#pendingNumberedClose) return;
+		// Freeze sends and new input while delivering records already received.
+		const draining = this.#recvChain;
+		this.#pendingNumberedClose = draining;
+		this.#discardPendingSends();
+		this.#stopHeartbeat();
+		const ws = this.#ws;
+		this.#ws = null;
+		try {
+			ws?.terminate();
+		} catch {
+			// Already closed.
+		}
+		void draining.then(() => {
+			if (this.#pendingNumberedClose !== draining) return;
+			this.#pendingNumberedClose = undefined;
+			this.#failFatal(reason);
+		});
+	}
+
 	/** Decryption failure: wrong key or corrupted frame. Never reconnect. */
 	#failFatal(reason: string): void {
 		if (this.#closed) return;
@@ -921,7 +975,8 @@ export class CollabSocket {
 		this.#ws = null;
 		if (ws) {
 			try {
-				ws.close(1000);
+				if (this.#opts.numberedRoom) ws.terminate();
+				else ws.close(1000);
 			} catch {
 				// already closing/closed
 			}

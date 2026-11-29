@@ -1,7 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, mock, vi } from "bun:test";
+import { afterEach, describe, expect, it, mock, vi } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import { runOnboardingSetup } from "@oh-my-pi/pi-coding-agent/commands/setup";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgSetupVersion, cfgSymbolPreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -67,11 +66,6 @@ function mountScene(view: SceneView): LayerTerminal {
 }
 
 describe("setup wizard scene selection", () => {
-	// Tests run from a source checkout, which never updates itself; pin a self-updating install.
-	beforeEach(() => {
-		vi.spyOn(updateCli, "canSelfUpdate").mockResolvedValue(true);
-	});
-
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
@@ -81,13 +75,13 @@ describe("setup wizard scene selection", () => {
 		expect(scenes.map(scene => scene.id)).toEqual(ALL_SCENES.map(scene => scene.id));
 	});
 
-	it("keeps CURRENT_SETUP_VERSION in sync with the highest scene minVersion", () => {
-		// main.ts's cold-launch gate sources CURRENT_SETUP_VERSION from the tiny
-		// `setup-version` module to decide whether to load the wizard at all. If a
-		// new scene raises the bar but the constant is not bumped, stale installs
-		// would never see the scene. Guard the invariant the gate relies on.
+	it("keeps CURRENT_SETUP_VERSION at least as high as every scene's minVersion", () => {
+		// main.ts's cold-launch gate compares the stored version with this constant.
+		// Versions are monotonic: removing a scene never lowers it, so equality does
+		// not hold once a scene is retired. It must still cover every active scene,
+		// or a fresh install would skip a scene the constant predates.
 		const highestMinVersion = Math.max(...ALL_SCENES.map(scene => scene.minVersion));
-		expect(CURRENT_SETUP_VERSION).toBe(highestMinVersion);
+		expect(CURRENT_SETUP_VERSION).toBeGreaterThanOrEqual(highestMinVersion);
 	});
 
 	it("runs only scenes newer than the stored setup version", async () => {
@@ -142,14 +136,6 @@ describe("setup wizard scene selection", () => {
 				force: true,
 			}),
 		).toEqual([]);
-	});
-
-	it("skips the auto-update question where omp cannot update itself (Tern, Nix, a source checkout)", async () => {
-		vi.spyOn(updateCli, "canSelfUpdate").mockResolvedValue(false);
-		const scenes = await selectSetupScenes(0, ALL_SCENES, fakeContextWithConfiguredModel(), { isTTY: true });
-		expect(scenes.map(scene => scene.id)).toEqual(
-			ALL_SCENES.map(scene => scene.id).filter(id => id !== "auto-update"),
-		);
 	});
 
 	it("drops the glyph scene once the terminal renders omp's bundled icons in-band", async () => {

@@ -252,7 +252,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 					jobId: ctx.jobId,
 					signal: fromWireSignal(ctx.signal),
 					reportProgress: ctx.reportProgress,
-					markRunning: () => ignoreSettle(ctx.markRunning()),
+					markRunning: () => ctx.markRunning(),
 				});
 			} finally {
 				// Sent ahead of the result, so main's final widget read sees the job's last output.
@@ -316,6 +316,10 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[] {
 		return this.#rows(this.#remote.callSync("getAllJobs", filter));
+	}
+
+	getUnsettledJobs(): AsyncJob[] {
+		return this.#rows(this.#remote.callSync("getUnsettledJobs"));
 	}
 
 	backgroundJob(jobId: string): boolean {

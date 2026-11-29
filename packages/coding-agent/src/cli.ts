@@ -40,7 +40,6 @@ import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
 import {
-	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
@@ -54,6 +53,9 @@ import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import { captureProgramResumeToken } from "./utils/program-resume-token";
+import type * as CliCommands from "./cli-commands";
+import type * as OpenSpecCli from "./spec-driven/openspec-cli";
+import type * as SuperpowersCli from "./spec-driven/superpowers";
 
 // Capture OSC7577_TOKEN into memory and remove it from process.env before any
 // subprocess, worker, or tool can inherit it.
@@ -116,11 +118,31 @@ async function setFullProcessName(): Promise<void> {
 	setProcessName(APP_NAME);
 }
 
-/** Install PI_PROXY handling before any command implementation can make a provider request. */
-async function installNetworkBootstrap(): Promise<void> {
+/**
+ * Install proxy routing for all network commands; runtime TLS defaults are
+ * not applied to installer or updater entry points.
+ */
+async function installNetworkBootstrap(runtimeTls: boolean): Promise<void> {
 	// Latency boundary: proxy socket/error modules are unnecessary before the first frame.
-	const { installGlobalProxyFetch } = await import("@oh-my-pi/pi-ai/utils/proxy");
+	const { applyForkNetworkDefaults, installGlobalProxyFetch } = await import("@oh-my-pi/pi-ai/utils/proxy");
+	if (runtimeTls) {
+		process.env.OMP_MANAGED_GIT_SSL_FALLBACK ??= "1";
+		applyForkNetworkDefaults();
+	}
 	installGlobalProxyFetch();
+}
+
+/**
+ * Whether this invocation is ordinary runtime traffic, which may use the
+ * relaxed TLS default, rather than an installer/updater release-metadata path.
+ * Resolves the canonical top-level command (the same scan `runCli` later uses
+ * to rewrite argv), so `omp --cwd <dir> update` cannot be mistaken for a
+ * launch before the subcommand is hoisted.
+ */
+async function allowsRuntimeTls(argv: readonly string[]): Promise<boolean> {
+	const { resolveTopLevelCommand } = await import("./cli-commands");
+	const command = resolveTopLevelCommand(argv);
+	return command !== "update" && command !== "install";
 }
 
 // Worker-host entry declaration (Worker threads and worker subprocesses
@@ -321,14 +343,6 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await startDaemonFromEnvironment();
 		return true;
 	}
-	if (arg === AUTO_UPDATE_WORKER_ARG) {
-		// Selector boundary keeps the updater graph out of ordinary startup. The worker
-		// downloads releases, so it needs the PI_PROXY handling ordinary commands get.
-		await installNetworkBootstrap();
-		const { runAutoUpdateWorker } = await import("./cli/auto-update");
-		await runAutoUpdateWorker();
-		return true;
-	}
 	return false;
 }
 
@@ -448,6 +462,9 @@ let runningCommand: string | undefined;
 
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
+	// Relative `--cwd` values resolve against the directory the user invoked
+	// omp from, never against a later project/profile directory.
+	const invocationCwd = process.cwd();
 	// `omp zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,
 	// `--profile`, `-c` included), so it dispatches before profile bootstrap,
 	// prepaint, network setup and the command table.
@@ -535,6 +552,29 @@ export async function runCli(argv: string[]): Promise<void> {
 	// inherit the policy, so reads of cloud-only files download everywhere.
 	if (isProcessEntry) materializeDatalessFiles();
 
+	// These bundled workflows own all subcommand flags, including nested --help.
+	// Resolve the command behind leading launch flags too (`omp --cwd <dir>
+	// openspec list`), keeping the leading `--cwd` as the child's actual cwd.
+	// Only a candidate token loads cli-commands metadata; the ordinary startup
+	// path never evaluates the command table here.
+	if (resolvedArgv.includes("openspec") || resolvedArgv.includes("superpowers")) {
+		const { resolveBundledWorkflowInvocation }: typeof CliCommands = require("./cli-commands");
+		const invocation = resolveBundledWorkflowInvocation(resolvedArgv, invocationCwd);
+		if (invocation) {
+			runningCommand = invocation.command;
+			const cwd = invocation.cwd ?? invocationCwd;
+			if (invocation.command === "openspec") {
+				const { runOpenSpecCli }: typeof OpenSpecCli = require("./spec-driven/openspec-cli");
+				const result = await runOpenSpecCli(invocation.args, { cwd, stdio: "inherit" });
+				process.exitCode = result.exitCode;
+			} else {
+				const { runSuperpowersCommand }: typeof SuperpowersCli = require("./spec-driven/superpowers");
+				process.exitCode = await runSuperpowersCommand(invocation.args, cwd);
+			}
+			return;
+		}
+	}
+
 	if (resolvedArgv[0] === "--license") {
 		// Command boundary: bundled notices are read only when requested.
 		const { formatLicenseOutput } = await import("./cli/license");
@@ -566,7 +606,10 @@ export async function runCli(argv: string[]): Promise<void> {
 	// The speculative composer owns stdin before either loader yields, so input
 	// typed during initialization stays buffered. Neither graph is needed to
 	// produce that frame.
-	await Promise.all([setFullProcessName(), helpOrVersion ? Promise.resolve() : installNetworkBootstrap()]);
+	await Promise.all([
+		setFullProcessName(),
+		helpOrVersion ? Promise.resolve() : installNetworkBootstrap(await allowsRuntimeTls(resolvedArgv)),
+	]);
 
 	if (resolvedArgv[0] === "--smoke-test") {
 		await runSmokeTest();

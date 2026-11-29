@@ -1,8 +1,8 @@
 /**
  * Status-line segments under pressure: the session name's accent follows the
  * `sessionAccent` setting, the path segment shrinks with its `maxLength`
- * option, and a bar too narrow for every segment drops the model before the
- * working directory.
+ * option, and a bar too narrow for every segment keeps the working directory
+ * visible while wrapping the model.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -68,7 +68,7 @@ describe("path segment truncation at varying maxLength", () => {
 });
 
 describe("overflow: path survives before model", () => {
-	it("drops the model segment before the cwd path when both cannot fit", () => {
+	it("keeps the cwd path on the first row and wraps the model when both cannot fit", () => {
 		const settings: StatusLineSettings = {
 			preset: "custom",
 			leftSegments: ["pi", "model", "path"],
@@ -81,7 +81,7 @@ describe("overflow: path survives before model", () => {
 				path: { abbreviate: false, maxLength: 32, stripWorkPrefix: false },
 			},
 		};
-		const modelName = `MODEL_SHOULD_DROP_${"x".repeat(24)}`;
+		const modelName = `MODEL_WRAPS_${"x".repeat(44)}`;
 		const facts = statusFacts({
 			model: { id: modelName, name: modelName, thinking: false },
 			cwd: "/tmp/root/cwdxyz",
@@ -89,8 +89,10 @@ describe("overflow: path survives before model", () => {
 		});
 
 		expect(statusText(settings, facts, 160)).toContain(modelName);
-		const narrow = statusText(settings, facts, 40);
-		expect(narrow).toContain("xyz");
-		expect(narrow).not.toContain("MODEL_SHOULD_DROP");
+		const [first, ...overflow] = statusText(settings, facts, 40).split("\n");
+		expect(first).toContain("xyz");
+		expect(first).not.toContain("MODEL_WRAPS");
+		expect(overflow.some(row => row.includes("MODEL_WRAPS"))).toBe(true);
+		expect([first, ...overflow].every(row => visibleWidth(row!) <= 40)).toBe(true);
 	});
 });

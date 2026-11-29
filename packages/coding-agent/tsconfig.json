@@ -1,5 +1,5 @@
 {
 	"extends": "../tsconfig.workspace.json",
 	"include": ["src", "test", "scripts", "examples"],
-	"exclude": ["examples/extensions/with-deps"]
+	"exclude": ["examples/extensions/with-deps", "scripts/openwiki-vendor-entry.ts"]
 }

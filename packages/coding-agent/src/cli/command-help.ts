@@ -105,6 +105,12 @@ export const joinHelp = { description: "Join a shared collab session (same as /j
 
 export const modelsHelp = { description: "List, search, and refresh available models" } satisfies CommandMetadata;
 
+export const openspecHelp = { description: "Run the bundled OpenSpec CLI" } satisfies CommandMetadata;
+
+export const openwikiHelp = {
+	description: "Generate and manage repository OpenWiki documentation",
+} satisfies CommandMetadata;
+
 export const pluginHelp = { description: "Manage plugins (install, uninstall, list, etc.)" } satisfies CommandMetadata;
 
 export const playHelp = {
@@ -169,6 +175,10 @@ export function nativeShellHelp(name: keyof typeof NATIVE_SHELL_DESCRIPTIONS) {
 
 export const skillHelp = {
 	description: "Install, search, publish, and manage skills on the Skillshare registry (skills.omp.sh)",
+} satisfies CommandMetadata;
+
+export const superpowersHelp = {
+	description: "Run a trusted bundled Superpowers skill script",
 } satisfies CommandMetadata;
 
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;

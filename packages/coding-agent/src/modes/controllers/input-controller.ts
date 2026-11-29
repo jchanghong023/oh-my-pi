@@ -69,7 +69,6 @@ import { createModelBrowserSource } from "../model-browser-source";
 import {
 	cfgBareExitOnEmptySession,
 	cfgBareSlashCommands,
-	cfgDisplayToolActivity,
 	cfgDoubleEscapeAction,
 	cfgEmojiAutocomplete,
 	cfgImagesAutoResize,
@@ -77,7 +76,7 @@ import {
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
-	TOOL_ACTIVITY_MODES,
+	nextDisplayMode,
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
@@ -115,8 +114,8 @@ export function shouldSkipHistory(slashText: string): boolean {
 	// /login <anything> — parseCallbackInput() accepts redirect URLs, query
 	// strings (?code=...), and raw auth codes, all of which carry secrets.
 	if (name === "login" && hasArgs) return true;
-	// /join <link> — the link carries the 32-byte room key and write token.
-	if (name === "join" && hasArgs) return true;
+	// /join <link> and /collab2 <room> are credentials: neither belongs in history.
+	if ((name === "join" || name === "collab2") && hasArgs) return true;
 	if (name === "mcp") {
 		const args = body.slice(sep + 1).trim();
 		return args.startsWith("add") && /--token\s/.test(args);
@@ -185,6 +184,7 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"omfg",
 	"handoff",
 	"cleanse",
+	"collab2",
 ]);
 
 function looksLikePastedShellPrompt(code: string): boolean {
@@ -813,6 +813,8 @@ export class InputController {
 			const viewSession = this.ctx.viewSession;
 			let aborted = false;
 			if (viewSession.isCompacting || this.ctx.session.isBackgroundCompacting) {
+				// LoopN must stop before compaction settles and advances to the next prompt.
+				if (this.ctx.loopNActive) this.ctx.pauseLoop();
 				safeAbort("compaction", () => viewSession.abortCompaction());
 				aborted = true;
 			}
@@ -1218,6 +1220,9 @@ export class InputController {
 				this.ctx.composer.pendingImageLinks.length > 0 ? [...this.ctx.composer.pendingImageLinks] : undefined;
 			let hasInputImages = (inputImages?.length ?? 0) > 0;
 			const submittedImages = inputImages;
+			// `/loopn` returns its first item as a literal prompt, even when it looks
+			// like a slash command, bash or Python.
+			let loopNEntry = false;
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
 			// `/queue` placement behind a queued `/compact` must follow the order the user sent them.
@@ -1228,7 +1233,8 @@ export class InputController {
 				await earlier;
 				// A startup-deferred extension's input hook must see the first submission.
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (runner?.hasHandlers("input")) {
+				// A numbered-room join carries a room credential; never route it through extensions.
+				if (runner?.hasHandlers("input") && parseSlashCommand(text)?.name !== "collab2") {
 					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks);
 					if (!input) {
 						// The handler consumed the submission. The editor text was reset
@@ -1301,6 +1307,7 @@ export class InputController {
 					// "/loop 10 fix bug" rather than just "fix bug".
 					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
 					text = slashResult;
+					loopNEntry = submittedMode === "loopn";
 				}
 			}
 
@@ -1335,10 +1342,11 @@ export class InputController {
 			// transcript and runnable mid-turn, so they never steer the running work.
 			// The side question carries text only, so the submitted attachments drop.
 			if (
-				await this.#runSideFileCommand(text, {
+				!loopNEntry &&
+				(await this.#runSideFileCommand(text, {
 					detach: () => this.#detachSideSubmission(draftText, submittedImages),
 					restore: () => this.#restoreResetSubmission(submittedText),
-				})
+				}))
 			) {
 				return;
 			}
@@ -1347,7 +1355,7 @@ export class InputController {
 			// free-text Enter semantics below); Ctrl+Enter routes through `handleFollowUp`.
 			// During compaction, queue immediately so bash/python/loop-mode branches do
 			// not consume the skill before the compaction-resume path re-parses it.
-			if (text && isKnownSkillCommand(this.ctx, text)) {
+			if (!loopNEntry && text && isKnownSkillCommand(this.ctx, text)) {
 				// Capture here too: this branch's own early returns below would
 				// otherwise skip the non-skill capture further down.
 				if (this.ctx.loopModeEnabled) {
@@ -1370,7 +1378,7 @@ export class InputController {
 			}
 
 			// Handle bash command (! for normal, !! for excluded from context)
-			if (text.startsWith("!")) {
+			if (!loopNEntry && text.startsWith("!")) {
 				const isExcluded = text.startsWith("!!");
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
@@ -1391,7 +1399,7 @@ export class InputController {
 
 			// Handle python command (`$ <code>` for normal, `$$ <code>` for excluded from context).
 			// Shell-style variables such as `$HOME` are normal prose unless a space follows the sigil.
-			const pythonCommand = parsePythonCommandInput(text);
+			const pythonCommand = loopNEntry ? undefined : parsePythonCommandInput(text);
 			if (pythonCommand) {
 				const { code, isExcluded } = pythonCommand;
 				if (code) {
@@ -1413,7 +1421,10 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.ctx.queueCompactionMessage(text, "steer", images);
+				// LoopN's first item is literal: arm it now and mark the queued entry so
+				// the drain sends it as prompt text instead of running it as a command.
+				if (loopNEntry) this.ctx.setLoopPrompt(text);
+				this.ctx.queueCompactionMessage(text, "steer", images, loopNEntry ? { loopNEntry: true } : undefined);
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -1426,7 +1437,7 @@ export class InputController {
 			// Extension commands are local actions. Execute them before the normal
 			// submission path creates an optimistic user message; otherwise a
 			// consumed command remains rendered like a prompt sent to the model.
-			if (this.#isLocalExtensionCommand(text)) {
+			if (!loopNEntry && this.#isLocalExtensionCommand(text)) {
 				this.#clearDraft(text);
 				try {
 					await this.ctx.session.prompt(text, { images: inputImages });
@@ -1460,7 +1471,12 @@ export class InputController {
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
+						() =>
+							this.ctx.session.prompt(text, {
+								streamingBehavior: "steer",
+								images,
+								...(loopNEntry ? { expandPromptTemplates: false } : {}),
+							}),
 						{ imageCount: images?.length ?? 0 },
 					);
 					// An inline `/loop` body arms the loop only after dispatch
@@ -1468,8 +1484,12 @@ export class InputController {
 					// retain a body whose dispatch rejects, resubmitting a failed
 					// prompt after every yield. A rejection leaves prior loop
 					// state untouched, so the previous body (if any) survives.
-					if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
+					if ((submittedMode === "loop" || loopNEntry) && forwarded) this.ctx.setLoopPrompt(text);
+					// A locally consumed LoopN item starts no turn: end the cycle rather than
+					// leaving it armed with an item that can never advance.
+					else if (loopNEntry) this.ctx.pauseLoop();
 				} catch (error) {
+					if (loopNEntry) this.ctx.pauseLoop();
 					// Don't lose the queued steer draft: restore images then the collapsed
 					// text so chip tokens survive the retry.
 					if (images && images.length > 0) {
@@ -1509,7 +1529,13 @@ export class InputController {
 				// streaming-branch Enter (above) and keeps the message from throwing
 				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
-					{ text, images, imageLinks: inputImageLinks, streamingBehavior: "steer" },
+					{
+						text,
+						images,
+						imageLinks: inputImageLinks,
+						streamingBehavior: "steer",
+						...(loopNEntry ? { expandPromptTemplates: false } : {}),
+					},
 					{ clearEditor: false },
 				);
 				this.ctx.onInputCallback(submission);
@@ -1526,7 +1552,12 @@ export class InputController {
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
+						() =>
+							this.ctx.session.prompt(text, {
+								streamingBehavior: "steer",
+								images,
+								...(loopNEntry ? { expandPromptTemplates: false } : {}),
+							}),
 						{ imageCount: images?.length ?? 0 },
 					);
 					// The idle block above already armed this body synchronously.
@@ -2217,7 +2248,8 @@ export class InputController {
 			try {
 				await earlier;
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
+				// Numbered-room joins stay local: the room code is a credential.
+				if (this.ctx.session.extensionRunner?.hasHandlers("input") && parseSlashCommand(text)?.name !== "collab2") {
 					try {
 						const input = await this.#runInputHandlers(text, images, imageLinks);
 						if (!input) return;
@@ -2259,7 +2291,9 @@ export class InputController {
 		// A compaction queued for the next yield holds later follow-ups the same
 		// way, so they run after it.
 		this.releaseStaleYieldCompaction();
-		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
+		// `/collab2 join|stop` must not wait for (or queue behind) compaction: it
+		// only touches the room socket, never the session.
+		if ((this.ctx.session.isCompacting || this.ctx.yieldCompaction) && parseSlashCommand(text)?.name !== "collab2") {
 			if (
 				text &&
 				!this.#matchesBuiltinSlashCommand(text) &&
@@ -2271,6 +2305,7 @@ export class InputController {
 			return;
 		}
 
+		let loopNEntry = false;
 		if (text) {
 			try {
 				const input =
@@ -2289,6 +2324,7 @@ export class InputController {
 					// Command handled but returned remaining text to use as prompt.
 					// Record the original slash command text so Up Arrow recalls it.
 					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
+					loopNEntry = parseSlashCommand(text)?.name === "loopn";
 					text = slashResult;
 				}
 			} catch (error) {
@@ -2298,12 +2334,16 @@ export class InputController {
 			}
 		}
 
-		if (text && (await this.#runSideFileCommand(text, restoreSideDraft))) return;
+		if (!loopNEntry && text && (await this.#runSideFileCommand(text, restoreSideDraft))) return;
+
+		// A LoopN item is literal prompt text; arming it here lets the scheduler
+		// continue the sequence after this turn yields.
+		if (loopNEntry) this.ctx.setLoopPrompt(text);
 
 		// Skill commands invoke through the custom-message path regardless of
 		// which keybinding submitted them. Enter routes them as `steer`;
 		// Ctrl+Enter (this handler) routes them as `followUp`.
-		if (text && (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, true))) {
+		if (!loopNEntry && text && (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, true))) {
 			return;
 		}
 
@@ -2313,6 +2353,7 @@ export class InputController {
 		const restoreOnError = (error: unknown) => {
 			restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			if (loopNEntry && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 		};
 
 		if (this.ctx.session.isStreaming) {
@@ -2321,7 +2362,11 @@ export class InputController {
 				await this.ctx.withLocalSubmission(
 					text,
 					() => {
-						const pending = this.ctx.session.prompt(text, { streamingBehavior: "followUp", images });
+						const pending = this.ctx.session.prompt(text, {
+							streamingBehavior: "followUp",
+							images,
+							...(loopNEntry ? { expandPromptTemplates: false } : {}),
+						});
 						admitted();
 						return pending;
 					},
@@ -2340,7 +2385,10 @@ export class InputController {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, { images });
+					const pending = this.ctx.session.prompt(text, {
+						images,
+						...(loopNEntry ? { expandPromptTemplates: false } : {}),
+					});
 					admitted();
 					return pending;
 				},
@@ -3214,7 +3262,8 @@ export class InputController {
 	}
 
 	toggleToolOutputExpansion(): void {
-		if (this.ctx.toolActivity === "hidden") {
+		if (this.ctx.displayMode === "compact" && this.ctx.toggleCompactDetails()) return;
+		if (this.ctx.hideToolActivity) {
 			const visibilityKey = actionKey("app.tools.toggleVisibility", this.ctx.keybindings);
 			const visibilityHint = visibilityKey ? `${visibilityKey} or /settings` : "/settings";
 			this.ctx.showStatus(`Tool activity is hidden — show it with ${visibilityHint} before expanding`);
@@ -3224,18 +3273,9 @@ export class InputController {
 		this.ctx.showStatus(`Tool output expansion: ${this.ctx.toolOutputExpanded ? "enabled" : "disabled"}`);
 	}
 
-	/** `app.tools.toggleVisibility`: tool activity detailed → concise → hidden → detailed. */
+	/** `app.tools.toggleVisibility`: detailed → concise → clean → compact → detailed. */
 	cycleToolActivity(): void {
-		const next =
-			TOOL_ACTIVITY_MODES[(TOOL_ACTIVITY_MODES.indexOf(this.ctx.toolActivity) + 1) % TOOL_ACTIVITY_MODES.length]!;
-		this.ctx.toolActivity = next;
-		cfgDisplayToolActivity.set(this.ctx.settings, next);
-		// A new mode starts folded: Ctrl+O left on would draw every concise row as its full card.
-		this.ctx.toolOutputExpanded = false;
-		// Live blocks follow the mode; tool rows already retired to terminal history change only
-		// when the scrollback is rebuilt.
-		this.ctx.shell.host?.replayHistory();
-		this.ctx.showStatus(`Tool activity: ${next}`);
+		this.ctx.setToolActivity(nextDisplayMode(this.ctx.displayMode));
 	}
 
 	setToolsExpanded(expanded: boolean): void {

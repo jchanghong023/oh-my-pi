@@ -68,7 +68,7 @@ export const cfgMnemopiEmbeddingVariant = register({
 	id: "mnemopi.embeddingVariant",
 	type: "enum",
 	values: ["en", "multilingual"] as const,
-	default: "en",
+	default: "multilingual",
 	ui: {
 		tab: "memory",
 		group: "Mnemopi",

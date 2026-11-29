@@ -12,7 +12,6 @@ describe("BUILTIN_TOOL_HELP", () => {
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			settings: Settings.isolated(),
-			skipPythonPreflight: true,
 		};
 		const plan = await resolveBuiltinToolPlan(session);
 		// `detected` tools depend on host capabilities, such as judge availability.

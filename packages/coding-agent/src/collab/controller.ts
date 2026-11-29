@@ -16,7 +16,9 @@ import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import type { InteractiveModeContext } from "../modes/types";
 import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
+import { CollabGuestLink } from "./guest";
 import { CollabHost, CollabHostStoppedError, CollabRelayUnavailableError } from "./host";
+import { NumberedRoomClient, NumberedRoomError } from "./numbered-room";
 import type { CollabAccess } from "./registry";
 
 import { cfgCollabAutoStart, cfgCollabRelayUrl, cfgCollabWebUrl } from "./settings";
@@ -46,6 +48,15 @@ export class CollabController {
 	#ctx: InteractiveModeContext;
 	#generation = 0;
 	#host: CollabHost | undefined;
+	#legacyStarts = 0;
+	#numberedStart: AbortController | undefined;
+	#numberedLookup: AbortController | undefined;
+	/**
+	 * Bumped whenever a numbered room is invalidated — stop, session switch,
+	 * host loss, or shutdown. A start or lookup that crossed one of those must
+	 * not install a room the controller no longer owns.
+	 */
+	#numberedEpoch = 0;
 	/** Serializes stop/start sequences so a rotation never interleaves with another. */
 	#ops: Promise<void> = Promise.resolve();
 	/** Explicit stop invalidates launch requests, not the saved auto-start policy. */
@@ -157,8 +168,12 @@ export class CollabController {
 		if (this.#shutdown) throw new CollabHostStoppedError("collab controller shut down");
 		if (this.#ctx.collabGuest) throw new CollabHostStoppedError("collab guest owns the session");
 		const existing = this.host;
+		if (this.#host?.numberedRoom && !this.#host.ending) {
+			throw new CollabHostStoppedError("Stop the Collab2 room first (/collab2 stop)");
+		}
 		if (existing && (existing.access === "control" || options.access === "view")) return existing;
 		const stopEpoch = this.#stopEpoch;
+		this.#legacyStarts++;
 		// Abort an in-flight or stale room before queuing behind its startup.
 		const stopping =
 			this.#host && this.#stopHost(this.#host, existing ? "restarting with control access" : SESSION_SWITCH_REASON);
@@ -169,21 +184,130 @@ export class CollabController {
 			// A preceding manual start or rotation may have installed a room while
 			// this request waited. Reuse or upgrade it rather than racing its launch.
 			const current = this.host;
+			if (current?.numberedRoom) throw new CollabHostStoppedError("Stop the Collab2 room first (/collab2 stop)");
 			if (current && (current.access === "control" || options.access === "view")) return current;
 			if (current) await this.#stopHost(current, "restarting with control access");
 			return this.#launch(options.access, stopEpoch, options.relay);
 		});
+		const settled = started.finally(() => {
+			this.#legacyStarts--;
+		});
 		// Report manual failures to the caller without poisoning later rotations.
+		this.#ops = settled.then(
+			() => {},
+			() => {},
+		);
+		return settled;
+	}
+
+	#assertNumberedRoomAvailable(): void {
+		if (this.#shutdown || this.#ctx.session.isSessionTransitioning) {
+			throw new NumberedRoomError("The local session is changing or shutting down");
+		}
+		if (this.#ctx.collabGuest) throw new NumberedRoomError("Already in a collab session (/leave first)");
+		if ((this.#host && !this.#host.stopped) || this.#legacyStarts > 0)
+			throw new NumberedRoomError("Already hosting or starting a collab session");
+	}
+
+	/**
+	 * Claim `roomNumber` for this session. Success is reported only after the
+	 * service accepted the registration; a start invalidated while connecting or
+	 * registering never leaves a room behind.
+	 */
+	async startNumberedRoom(roomNumber: string): Promise<CollabHost> {
+		this.#assertNumberedRoomAvailable();
+		if (this.#numberedStart || this.#numberedLookup) throw new NumberedRoomError("Collab2 is already starting");
+		const client = new NumberedRoomClient();
+		this.#observeSessionChanges();
+		const start = new AbortController();
+		this.#numberedStart = start;
+		const stopEpoch = this.#stopEpoch;
+		const epoch = this.#numberedEpoch;
+		const claim = {
+			client,
+			roomNumber,
+			isCurrent: () => !start.signal.aborted && epoch === this.#numberedEpoch,
+		};
+		const started = this.#ops.then(async () => {
+			if (!claim.isCurrent()) throw new NumberedRoomError("Collab2 start was cancelled");
+			this.#assertNumberedRoomAvailable();
+			return this.#launch("control", stopEpoch, undefined, claim);
+		});
 		this.#ops = started.then(
 			() => {},
 			() => {},
 		);
-		return started;
+		try {
+			const host = await started;
+			// A stop, session switch, or host loss during the claim owns the
+			// invalidation: release the late room instead of reporting it open.
+			if (epoch !== this.#numberedEpoch || start.signal.aborted || this.#host !== host) {
+				await this.#stopHost(host, "Collab2 start was cancelled");
+				throw new NumberedRoomError("Collab2 start was cancelled");
+			}
+			return host;
+		} finally {
+			if (this.#numberedStart === start) this.#numberedStart = undefined;
+		}
+	}
+
+	/**
+	 * Resolve a room number and enter it as a writer. The lookup is cancelled by
+	 * `/leave`, stop, a session change, or shutdown; a response that arrives after
+	 * any of those — or after the controller generation advanced — is discarded.
+	 */
+	async joinNumberedRoom(roomNumber: string): Promise<void> {
+		this.#assertNumberedRoomAvailable();
+		if (this.#numberedStart || this.#numberedLookup) throw new NumberedRoomError("Collab2 is already starting");
+		const client = new NumberedRoomClient();
+		this.#observeSessionChanges();
+		const lookup = new AbortController();
+		this.#numberedLookup = lookup;
+		const sessionId = this.#ctx.sessionManager.getSessionId();
+		const epoch = this.#numberedEpoch;
+		const generation = this.#generation;
+		try {
+			const room = await client.lookup(roomNumber, lookup.signal);
+			const host = this.#host;
+			if (host?.stopped) await this.#stopHost(host, "joining another session");
+			if (
+				lookup.signal.aborted ||
+				epoch !== this.#numberedEpoch ||
+				generation !== this.#generation ||
+				sessionId !== this.#ctx.sessionManager.getSessionId()
+			) {
+				throw new NumberedRoomError("Collab2 lookup was cancelled");
+			}
+			// Recheck and claim synchronously after lookup: it does not reserve the
+			// active session against legacy collaboration or session transitions.
+			this.#assertNumberedRoomAvailable();
+			this.#numberedLookup = undefined;
+			await new CollabGuestLink(this.#ctx).joinNumberedRoom(room);
+		} finally {
+			if (this.#numberedLookup === lookup) this.#numberedLookup = undefined;
+		}
+	}
+
+	/** Stop only this controller's numbered room, never a `/collab` room. */
+	async stopNumberedRoom(): Promise<boolean> {
+		const start = this.#numberedStart;
+		start?.abort();
+		const host = this.#host;
+		if (!host?.numberedRoom) {
+			if (!start) return false;
+			this.#numberedEpoch++;
+			return true;
+		}
+		this.#numberedEpoch++;
+		await this.#stopHost(host, "host stopped");
+		return true;
 	}
 
 	/** Cancel pending launches and stop the current room, including a stop already in flight. */
 	async stop(reason: string): Promise<void> {
 		this.#stopEpoch++;
+		this.#numberedEpoch++;
+		this.#numberedLookup?.abort();
 		if (this.#host) await this.#stopHost(this.#host, reason);
 	}
 
@@ -205,6 +329,9 @@ export class CollabController {
 	/** Stop hosting for good; no further rooms are started for this process. */
 	async shutdown(reason: string): Promise<void> {
 		this.#shutdown = true;
+		this.#numberedEpoch++;
+		this.#numberedStart?.abort();
+		this.#numberedLookup?.abort();
 		this.#shutdownWake?.resolve();
 		clearTimeout(this.#relaunchTimer);
 		this.#relaunchTimer = undefined;
@@ -234,7 +361,17 @@ export class CollabController {
 	 * can be retained. During a session transition, wait for its final identity
 	 * and state first. Connect only after the previous room is fully gone.
 	 */
-	async #launch(access: CollabAccess, stopEpoch: number, relay?: string): Promise<CollabHost> {
+	async #launch(
+		access: CollabAccess,
+		stopEpoch: number,
+		relay?: string,
+		numberedRoom?: { client: NumberedRoomClient; roomNumber: string; isCurrent?: () => boolean },
+	): Promise<CollabHost> {
+		const claimStillCurrent = (): void => {
+			if (numberedRoom?.isCurrent && !numberedRoom.isCurrent()) {
+				throw new NumberedRoomError("Collab2 start was cancelled");
+			}
+		};
 		if (this.#shutdown) throw new CollabHostStoppedError("collab controller shut down");
 		if (stopEpoch !== this.#stopEpoch) throw new CollabHostStoppedError("collab controller stopped");
 		// Identity cleanup callbacks can precede awaited hooks and message replacement.
@@ -243,19 +380,22 @@ export class CollabController {
 			const shutdown = (this.#shutdownWake ??= Promise.withResolvers<void>()).promise;
 			await Promise.race([this.#ctx.session.waitForSessionTransition(), shutdown]);
 		}
+		// A numbered claim stopped or invalidated while waiting owns the outcome.
+		claimStillCurrent();
 		// Manual upgrades may reach this after awaiting the old room's stop.
 		// Shutdown or an explicit stop may have overtaken either wait.
 		if (this.#shutdown) throw new CollabHostStoppedError("collab controller shut down");
 		if (stopEpoch !== this.#stopEpoch) throw new CollabHostStoppedError("collab controller stopped");
 		if (this.#ctx.collabGuest) throw new CollabHostStoppedError("collab guest owns the session");
-		const relayUrl = this.#resolveRelayUrl(relay);
-		const webUrl = cfgCollabWebUrl.get(this.#ctx.settings) || "";
+		const relayUrl = numberedRoom ? "" : this.#resolveRelayUrl(relay);
+		const webUrl = numberedRoom ? "" : cfgCollabWebUrl.get(this.#ctx.settings) || "";
 		this.#observeSessionChanges();
 		const previous = this.#host;
 		const host: CollabHost = new CollabHost(this.#ctx, {
 			instanceId: this.instanceId,
 			generation: ++this.#generation,
 			access,
+			numberedRoom,
 			guestActionsReady: () => this.#startupComplete && !this.#ctx.session.isSessionTransitioning,
 			onEnded: () => this.#onHostEnded(host),
 		});
@@ -265,8 +405,10 @@ export class CollabController {
 			// A previous room may still be withdrawing subscriptions and registry
 			// state after a fatal close. Finish that before installing new taps.
 			if (previous) await this.#stopHost(previous, "replaced");
+			claimStillCurrent();
 			await host.start(relayUrl, webUrl);
 		} catch (err) {
+			if (numberedRoom) await this.#stopHost(host, "Collab2 startup failed");
 			if (this.#host === host) this.#host = undefined;
 			if (this.#ctx.collabHost === host) this.#ctx.collabHost = undefined;
 			// No guest or registry reader ever saw this room, so its successor takes
@@ -311,6 +453,9 @@ export class CollabController {
 	 * stop it, then apply the auto-start policy to the new session.
 	 */
 	#onSessionChanged(): void {
+		this.#numberedEpoch++;
+		this.#numberedStart?.abort();
+		this.#numberedLookup?.abort();
 		const previous = this.#host;
 		if (this.host) return;
 		// Stop synchronously so a room still connecting is aborted now rather than
@@ -325,6 +470,13 @@ export class CollabController {
 	 */
 	#onHostEnded(host: CollabHost): void {
 		if (host !== this.#host) return;
+		if (host.numberedRoom) {
+			// A closed number is invalid and is never re-registered automatically;
+			// the host reopens it manually.
+			this.#numberedEpoch++;
+			this.#host = undefined;
+			return;
+		}
 		this.#scheduleRelaunch(this.#stopEpoch);
 	}
 

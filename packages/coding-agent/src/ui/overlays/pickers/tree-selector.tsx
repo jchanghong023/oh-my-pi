@@ -2,14 +2,18 @@
 /**
  * The session tree (`/tree`): every entry of the session as a `tree` picker,
  * the branch holding the current leaf first, filter tabs (default, no tools,
- * user only, labeled, all) and fuzzy search over entry text. Enter switches
- * to the selected entry (Shift+Enter summarizes the abandoned branch first);
- * Shift+L labels it (the label editor takes the preview pane).
+ * user only, labeled, all) and fuzzy search over entry text and a tool
+ * result's recorded purpose. Enter switches to the selected entry
+ * (Shift+Enter summarizes the abandoned branch first); Shift+L labels it
+ * (the label editor takes the preview pane). A tool record opens with
+ * Alt+Enter (or the first unbound of Alt+I/Alt+V) to show its stored status,
+ * input and output; Shift+Up/Shift+Down scroll it.
  */
-import { batch, computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { batch, computed, effect, type JSXNode, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
-import type { TspPickerAction, TspPickerItem, TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { wrapChars } from "@oh-my-pi/pi-tui/text/width";
+import { INTENT_FIELD, type TspPickerAction, type TspPickerItem, type TspSpan, type TspText } from "@oh-my-pi/pi-wire";
 import {
 	advisorLabel,
 	advisorTreeDisplay,
@@ -24,7 +28,12 @@ import {
 	stripSystemWrapperTags,
 	type TreeToolCall,
 } from "../../../modes/view-model/overlays/tree-entry-labels";
-import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
+import {
+	isUserRequestEntry,
+	textContent,
+	type TranscriptEntryLike,
+} from "../../../session/transcript/transcript-entry";
+import { toolResultReplies } from "../../../session/transcript/reply-write";
 import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
 import { fuzzyMatch } from "../../../utils/fuzzy";
 import { replaceTabs } from "../../../utils/text-width";
@@ -35,7 +44,7 @@ import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { matchesAppInterrupt, matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { collectBlocks, type Target, targetCopy, turnPreview } from "./copy-selector";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
-import { confirmKbd } from "../../keys/hints";
+import { confirmKbd, formatKeyHint, formatKeyHints } from "../../keys/hints";
 
 /** Session-tree display filters. */
 export const TREE_FILTER_MODES = ["default", "no-tools", "user-only", "labeled-only", "all"] as const;
@@ -66,8 +75,10 @@ export interface TreeSelectorProps {
 	readonly roots: readonly TreeSelectorNode[];
 	/** The session's current leaf. */
 	readonly currentLeafId: string | null;
-	/** Terminal rows: the list pages by about half of them. */
-	readonly terminalHeight: number;
+	/** Terminal rows (live when supplied as an accessor): the list pages by about half of them. */
+	readonly terminalHeight: number | (() => number);
+	/** Terminal columns, used to wrap an opened tool record. */
+	readonly terminalWidth?: () => number;
 	onSelect(entryId: string, options: { summarize: boolean }): void;
 	onCancel(): void;
 	onLabelChange?(entryId: string, label: string | undefined): void;
@@ -120,6 +131,17 @@ interface EntryPart {
 	readonly strong?: boolean;
 }
 
+/** The marker a tool result's image block contributes to its record. */
+interface TreeResultImageRef {
+	readonly mimeType: string;
+}
+
+/** An opened tool record: the entry it belongs to and its sanitized text. */
+interface ToolDetailsView {
+	readonly id: string;
+	readonly text: string;
+}
+
 interface MessageLike {
 	role: string;
 	content?: unknown;
@@ -127,6 +149,12 @@ interface MessageLike {
 	toolCallId?: string;
 	toolName?: string;
 	command?: string;
+	code?: string;
+	output?: string;
+	exitCode?: number;
+	cancelled?: boolean;
+	isError?: boolean;
+	details?: unknown;
 }
 
 function messageOf(entry: SessionTreeEntry): MessageLike | undefined {
@@ -136,6 +164,83 @@ function messageOf(entry: SessionTreeEntry): MessageLike | undefined {
 const normalize = (text: string): string => text.replace(/[\n\t]/g, " ").trim();
 /** Text for a single-line row or header: line breaks fold to spaces, escapes and controls go, tabs expand. */
 const rowText = (text: string): string => replaceTabs(sanitizeText(text.replace(/[\r\n\u2028\u2029]/g, " ")));
+
+/** The recorded call behind a tool result, when its assistant message is in the tree. */
+function toolCallOf(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): TreeToolCall | undefined {
+	const message = messageOf(entry);
+	return message?.role === "toolResult" && message.toolCallId ? toolCalls.get(message.toolCallId) : undefined;
+}
+
+/** A tool result's recorded purpose (`i`), the text `/tree` searches by. */
+function toolIntent(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): string | undefined {
+	const intent = toolCallOf(entry, toolCalls)?.arguments[INTENT_FIELD];
+	return typeof intent === "string" ? sanitizeTreeField(intent) : undefined;
+}
+
+/** A tool result's first image block, shown as a marker in its record. */
+function treeResultImage(message: MessageLike): TreeResultImageRef | undefined {
+	const content = message.content;
+	if (!Array.isArray(content)) return undefined;
+	return content.find(
+		(candidate): candidate is TreeResultImageRef =>
+			isRecord(candidate) && candidate.type === "image" && typeof candidate.mimeType === "string",
+	);
+}
+
+/** Tool arguments as text; an unserializable record reads as unavailable instead of throwing. */
+function serializeArguments(value: unknown): string {
+	try {
+		return JSON.stringify(value) ?? "(unavailable)";
+	} catch {
+		return "(unavailable)";
+	}
+}
+
+/** The selected record's actual status, input and output, read from the stored entry only. */
+function toolDetails(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): string | undefined {
+	const message = messageOf(entry);
+	if (!message) return undefined;
+	if (message.role === "toolResult") {
+		const content = message.content;
+		const output = typeof content === "string" ? content : Array.isArray(content) ? textContent(content, "\n") : "";
+		const image = treeResultImage(message);
+		const result =
+			[
+				...(image ? [`[Image: ${sanitizeTreeField(image.mimeType)}]`] : []),
+				...toolResultReplies(message.details),
+				output,
+			].join("\n\n") || "(no output)";
+		const call = toolCallOf(entry, toolCalls);
+		return sanitizeText(
+			`Status: ${message.isError ? "Failed" : "Success"}\nArguments: ${call ? serializeArguments(call.arguments) : "(unavailable)"}\nResult:\n${result}`,
+		);
+	}
+	if (message.role === "bashExecution" || message.role === "pythonExecution") {
+		const args = message.role === "bashExecution" ? { command: message.command } : { code: message.code };
+		const status = message.cancelled
+			? "Cancelled"
+			: message.exitCode === undefined
+				? "Exit code unavailable"
+				: `${message.exitCode === 0 ? "Success" : "Failed"} (exit code ${message.exitCode})`;
+		const output = typeof message.output === "string" && message.output ? message.output : "(no output)";
+		return sanitizeText(`Status: ${status}\nArguments: ${serializeArguments(args)}\nResult:\n${output}`);
+	}
+	return undefined;
+}
+
+/** Candidate keys for opening a tool record, in order; navigation bindings win over it. */
+const TREE_BRANCH_ACTIONS = ["app.tree.previousBranch", "app.tree.nextBranch"] as const;
+function treeDetailsKey(): string {
+	const keybindings = getKeybindings();
+	return (
+		["alt+enter", "alt+i", "alt+v"].find(
+			key =>
+				selectKeyId(key, keybindings) === key &&
+				!matchesAppInterrupt(key, keybindings) &&
+				!TREE_BRANCH_ACTIONS.some(action => keybindings.matchesId(key, action)),
+		) ?? ""
+	);
+}
 
 /** An entry's row text as styled parts; a tool result is named by its call in `toolCalls`. */
 function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): EntryPart[] {
@@ -167,8 +272,13 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 				return [head, { t: "(no content)", s: "muted" }];
 			}
 			case "toolResult": {
-				const call = message.toolCallId ? toolCalls.get(message.toolCallId) : undefined;
-				if (call) return [{ t: formatToolCall(call.name, call.arguments), s: "muted" }];
+				const call = toolCallOf(entry, toolCalls);
+				if (call) {
+					const intent = call.arguments[INTENT_FIELD];
+					const label = typeof intent === "string" ? sanitizeTreeField(intent) : "";
+					const summary = formatToolCall(call.name, call.arguments);
+					return label ? [{ t: `${label} ` }, { t: summary, s: "muted" }] : [{ t: summary, s: "muted" }];
+				}
 				return [{ t: `[${message.toolName ?? "tool"}]`, s: "muted" }];
 			}
 			case "bashExecution":
@@ -302,10 +412,13 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const branchPoints = new Set(
 		rows.filter(row => row.parent !== undefined && row.siblings > 1).map(row => row.parent!),
 	);
-	const maxVisible = Math.max(
-		1,
-		Math.min(Math.max(5, Math.floor(props.terminalHeight / 2)), props.terminalHeight - 8),
-	);
+	const terminalRows = (): number =>
+		typeof props.terminalHeight === "function" ? props.terminalHeight() : props.terminalHeight;
+	const maxVisible = (): number =>
+		Math.max(1, Math.min(Math.max(5, Math.floor(terminalRows() / 2)), terminalRows() - 8));
+	const detailWidth = (): number => Math.max(2, Math.min(64, (props.terminalWidth?.() ?? 80) - 18));
+	// Detail rows follow the selection: keep them inside the list window's rows after it.
+	const detailHeight = (): number => Math.max(1, Math.floor(maxVisible() / 2) - 1);
 
 	const filter = signal<TreeFilterMode>(props.initialFilterMode ?? "default");
 	const search = signal<LineState>({ text: "", cursor: 0 });
@@ -338,7 +451,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		}
 		const tokens = search().text.toLowerCase().split(/\s+/).filter(Boolean);
 		if (tokens.length === 0) return true;
-		const text = entrySearchText(entry, labels().get(entry.id));
+		const text = `${entrySearchText(entry, labels().get(entry.id))} ${toolIntent(entry, toolCalls) ?? ""}`;
 		return tokens.every(token => fuzzyMatch(token, text).matches);
 	};
 	const visible = computed(() => rows.filter(passes));
@@ -352,6 +465,51 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	/** The selection the user made; shown as its nearest visible row. */
 	const anchor = signal<string | null>(leafId ?? rows.at(-1)?.node.entry.id ?? null);
 	const selected = computed(() => nearestVisible(anchor()));
+	const expanded = signal<ToolDetailsView | undefined>(undefined);
+	const detailScroll = signal(0);
+	const detailLines = computed(() => {
+		const details = expanded();
+		return details ? wrapChars(replaceTabs(details.text), detailWidth()) : [];
+	});
+	effect(() => {
+		const details = expanded();
+		if (!details) return;
+		if (details.id !== selected()) {
+			expanded.set(undefined);
+			return;
+		}
+		const max = Math.max(0, detailLines().length - detailHeight());
+		if (detailScroll() > max) detailScroll.set(max);
+	});
+	const selectedNode = (): TreeSelectorNode | undefined => {
+		const id = selected();
+		return id === null ? undefined : nodeById.get(id);
+	};
+	const canToggleDetails = (): boolean => {
+		const node = selectedNode();
+		const role = node ? messageOf(node.entry)?.role : undefined;
+		return role === "toolResult" || role === "bashExecution" || role === "pythonExecution";
+	};
+	const toggleDetails = (): boolean => {
+		const node = selectedNode();
+		if (!node) return false;
+		const openId = expanded()?.id;
+		const text = openId === node.entry.id ? undefined : toolDetails(node.entry, toolCalls);
+		if (text === undefined && openId !== node.entry.id) return false;
+		batch(() => {
+			detailScroll.set(0);
+			expanded.set(text === undefined ? undefined : { id: node.entry.id, text });
+		});
+		return true;
+	};
+	const scrollDetails = (direction: -1 | 1): void => {
+		const max = Math.max(0, detailLines().length - detailHeight());
+		const next = Math.max(0, Math.min(max, detailScroll() + direction));
+		if (next !== detailScroll()) detailScroll.set(next);
+	};
+	// Detail rows reuse the picker's own tree rows; their ids never enter session navigation.
+	let detailPrefix = "detail:";
+	while (rows.some(row => row.node.entry.id.startsWith(detailPrefix))) detailPrefix = `:${detailPrefix}`;
 	const index = (): number => visible().findIndex(row => row.node.entry.id === selected());
 	const selectAt = (at: number): void => {
 		const row = visible()[at];
@@ -495,6 +653,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			return true;
 		}
 		const id = selectKeyId(key, keybindings);
+		if (id && id === treeDetailsKey() && toggleDetails()) return true;
 		switch (id) {
 			case "up":
 				move(-1, true);
@@ -530,11 +689,11 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				return true;
 			case "pageUp":
 			case "left":
-				move(-maxVisible, false);
+				move(-maxVisible(), false);
 				return true;
 			case "pageDown":
 			case "right":
-				move(maxVisible, false);
+				move(maxVisible(), false);
 				return true;
 			case "shift+enter":
 				confirm(true);
@@ -552,6 +711,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			case "ctrl+o":
 				cycleFilter(1);
 				return true;
+		}
+		if (expanded() && (key.id === "shift+up" || key.id === "shift+down")) {
+			scrollDetails(key.id === "shift+up" ? -1 : 1);
+			return true;
 		}
 		const mode = FILTER_KEYS[key.id];
 		if (mode) {
@@ -617,6 +780,15 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 					pickerAction("summarize", "Summarize & switch", ["shift", "enter"]),
 					pickerAction("label", "Label", ["shift", "l"]),
 					pickerAction("filter", "Filter", ["ctrl", "o"]),
+					...(canToggleDetails()
+						? [
+								pickerAction(
+									"details",
+									"Tool details",
+									treeDetailsKey() ? treeDetailsKey().split("+").filter(Boolean) : undefined,
+								),
+							]
+						: []),
 					closeAction(),
 				];
 	const onAction = (act: string, value?: string): void => {
@@ -640,16 +812,62 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				return;
 			case "filter":
 				return cycleFilter(1);
+			case "details":
+				toggleDetails();
+				return;
 			case "close":
 				return escape();
 			case "clear":
 				return setSearch({ text: "", cursor: 0 });
 		}
 	};
+	const detailItems = computed<TspPickerItem[] | undefined>(() => {
+		// Continuation rows exist only for hosts that render TSP items; the terminal
+		// paint reads the same details from `term.entries`. Adding disabled rows to
+		// the terminal order would leave pointer selection stuck on `detail:N`.
+		if (!nativeRendering()) return undefined;
+		const details = expanded();
+		if (!details || details.id !== selected() || labelEditor()) return undefined;
+		const lines = detailLines();
+		const offset = Math.min(detailScroll(), Math.max(0, lines.length - detailHeight()));
+		return lines.slice(offset, offset + detailHeight()).map((line, index) => ({
+			id: `${detailPrefix}${index}`,
+			label: [{ t: line, s: "muted" }],
+			node: "marker",
+			disabled: true,
+		}));
+	});
+	/** The key hint appended to the selected tool row: open, or close/scroll while it is open. */
+	const detailHintParts = (key: string, open: boolean): EntryPart[] =>
+		open
+			? [
+					...(key
+						? [
+								{ t: `  ${formatKeyHint(key)}`, s: "key" },
+								{ t: ": close", s: "muted" },
+							]
+						: []),
+					{ t: "  ", s: "muted" },
+					{ t: formatKeyHints(["shift+up", "shift+down"]), s: "key" },
+					{ t: ": scroll details", s: "muted" },
+				]
+			: [
+					{ t: "  ", s: "muted" },
+					{ t: formatKeyHint(key), s: "key" },
+					{ t: ": tool details", s: "muted" },
+				];
 	const term = (): TreeLookTerm => {
 		const shown = visible();
+		const editor = labelEditor();
+		const details = expanded();
+		const selectedId = selected();
+		const key = treeDetailsKey();
+		const at = shown.findIndex(row => row.node.entry.id === selectedId);
 		const lookRows: TreeLookRow[] = shown.map(row => {
 			const id = row.node.entry.id;
+			const parts = partsOf(row.node.entry);
+			if (id === selectedId && !editor && key && (details?.id === id || canToggleDetails()))
+				parts.push(...detailHintParts(key, details?.id === id));
 			return {
 				id,
 				depth: row.depth,
@@ -658,15 +876,28 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				guides: row.guides,
 				active: activePath.has(id),
 				label: labels().get(id),
-				parts: partsOf(row.node.entry),
+				parts,
 			};
 		});
-		const editor = labelEditor();
+		if (!editor && at >= 0 && details?.id === selectedId) {
+			const lines = detailLines();
+			const offset = Math.min(detailScroll(), Math.max(0, lines.length - detailHeight()));
+			const extra = lines.slice(offset, offset + detailHeight()).map((line, index): TreeLookRow => ({
+				id: `${detailPrefix}${index}`,
+				depth: 0,
+				branch: false,
+				last: true,
+				guides: [],
+				active: false,
+				parts: [{ t: line, s: "muted" }],
+			}));
+			lookRows.splice(at + 1, 0, ...extra);
+		}
 		return {
 			look: "omp.tree",
 			entries: lookRows,
 			field: search(),
-			maxRows: maxVisible,
+			maxRows: maxVisible(),
 			label: editor ? editor.line : undefined,
 			filterLabel: filter() === "default" ? "" : ` ${FILTER_LABELS[filter()]}`,
 			total: rows.length,
@@ -683,14 +914,22 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				noun="entries"
 				size="lg"
 				layout="tree"
-				preview="side"
+				preview={() => (detailItems()?.length ? "none" : "side")}
 				query={() => search().text}
 				cursor={() => search().cursor}
 				placeholder="Search entries…"
 				tabs={FILTER_TABS}
 				tab={filter}
 				items={items}
-				order={() => visible().map(row => row.node.entry.id)}
+				itemsAdd={detailItems}
+				order={() => {
+					const ids = visible().map(row => row.node.entry.id);
+					const details = detailItems();
+					const target = expanded();
+					if (!details?.length || !target) return ids;
+					const at = ids.indexOf(target.id) + 1;
+					return [...ids.slice(0, at), ...details.map(item => item.id), ...ids.slice(at)];
+				}}
 				selected={selected}
 				current={leafId === null ? [] : [leafId]}
 				total={rows.length}

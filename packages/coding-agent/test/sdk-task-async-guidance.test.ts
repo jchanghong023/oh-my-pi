@@ -140,7 +140,6 @@ async function harness(
 		slashCommands: [],
 		enableMCP: false,
 		enableLsp: false,
-		skipPythonPreflight: true,
 		toolNames: ["task", "wait"],
 		...options,
 	});

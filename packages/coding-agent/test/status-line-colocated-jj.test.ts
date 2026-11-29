@@ -71,6 +71,7 @@ function gitHandle(head: VcsHeadState | null): VcsGitRepo {
 	return {
 		headSync: () => head,
 		linkedWorktree: () => null,
+		statusPorcelain: async () => "",
 		statusSummary: async (): Promise<GitStatus | null> => ({
 			staged: 0,
 			unstaged: 0,
@@ -93,6 +94,7 @@ function operationalGit(root: string, head: VcsHeadState | null): VcsRepo {
 		asGit: () => handle,
 		asJj: () => null,
 		root: () => root,
+		statusPorcelain: handle.statusPorcelain,
 		statusSummary: (signal?: AbortSignal) => handle.statusSummary(signal),
 	} as unknown as VcsRepo;
 }

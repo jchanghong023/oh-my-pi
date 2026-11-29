@@ -36,6 +36,7 @@ import {
 	setRuntimeProviderRule,
 } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { collapseBuiltVariants, reviewedCollapseTable } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import {
 	clampCodexContextWindow,
 	clampsContextOverride,
@@ -86,7 +87,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
-import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isBunTestRuntime, isCompanyOffline, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
@@ -181,6 +182,9 @@ import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-con
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
+import { getCompanyChatModels } from "./company-models";
+import { COMPANY_PROVIDER_ID, getCompanyConfig, isCompanyLaneActive } from "./company-provider";
+import { CODEAGENT_PROVIDER_ID, getCodeAgentModels, initializeCodeAgentProvider } from "./codeagent-provider";
 import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
@@ -560,6 +564,40 @@ export interface ModelRegistryRefreshOptions {
 	refreshCommandCredentials?: boolean;
 	/** Keep the cooldowns {@link ModelRegistry.suppressSelector} recorded instead of clearing them. */
 	keepSuppressedSelectors?: boolean;
+}
+
+/**
+ * Fork-owned provider ids. Extension registration throws for them, and
+ * models.yml sections are dropped before any override, API key, discovery, or
+ * model row is read, so config cannot replace their endpoint or credentials.
+ */
+const RESERVED_MODEL_PROVIDER_IDS = new Set([COMPANY_PROVIDER_ID, CODEAGENT_PROVIDER_ID]);
+const ASCEND_PROVIDER_ID = "ascend";
+
+let ascendRuntimeModels: Model<"anthropic-messages">[] | undefined;
+
+/** KDL-authored Ascend roster, synthesized only in Windows ordinary mode. */
+function getAscendRuntimeModels(): Model<"anthropic-messages">[] {
+	return (ascendRuntimeModels ??= seedModels<"anthropic-messages">(ASCEND_PROVIDER_ID).map(spec => buildModel(spec)));
+}
+
+/**
+ * Drop fork-reserved provider sections before any models.yml consumer installs
+ * endpoint overrides, credentials, or model rows. The fork owns these ids, so a
+ * section for one may neither swap its base URL nor attach competing creds; it
+ * is ignored silently so its configured values never reach a warning or a
+ * request. Arbitrary user providers pass through untouched.
+ */
+function withoutReservedProviderSections(config: ModelsConfig): ModelsConfig {
+	const providers = config.providers;
+	if (providers === undefined) return config;
+	let filtered: NonNullable<ModelsConfig["providers"]> | undefined;
+	for (const providerName of Object.keys(providers)) {
+		if (!RESERVED_MODEL_PROVIDER_IDS.has(providerName.trim().toLowerCase())) continue;
+		filtered ??= { ...providers };
+		delete filtered[providerName];
+	}
+	return filtered === undefined ? config : { ...config, providers: filtered };
 }
 
 /** Authentication material returned to legacy extensions for one model request. */
@@ -1807,6 +1845,7 @@ export class ModelRegistry {
 		} = logger.time("modelRegistry:loadCustomModels", () => this.#loadCustomModels());
 		this.#configError = configError;
 		this.#keylessProviders = keylessProviders;
+		if (this.#includesCodeAgent()) this.#keylessProviders.add(CODEAGENT_PROVIDER_ID);
 		this.#discoverableProviders = discoverableProviders;
 		this.#customModelOverlays = customModels;
 		this.#providerOverrides = this.#internProviderOverrides(overrides);
@@ -1881,8 +1920,107 @@ export class ModelRegistry {
 		this.#startupCacheResetEpoch++;
 	}
 
+	/** Whether this registry applies client-side model configuration; a broker-backed gateway does not. */
+	#honorsLocalModelConfig(): boolean {
+		return !this.#ignoreLocalModelConfig;
+	}
+
+	/** Windows ordinary mode: fork runtime rosters exist only outside OMP_OFFLINE. */
+	#includesWindowsRuntimeLanes(): boolean {
+		return (
+			this.#honorsLocalModelConfig() && process.platform === "win32" && !isCompanyOffline() && !isCompanyLaneActive()
+		);
+	}
+
+	#includesCodeAgent(): boolean {
+		return this.#includesWindowsRuntimeLanes();
+	}
+
+	#includesAscend(): boolean {
+		return this.#includesWindowsRuntimeLanes();
+	}
+
+	/** Valid company snapshot, or undefined when the lane is inactive/uninitialized/invalid. */
+	#companyConfig(): ReturnType<typeof getCompanyConfig> {
+		try {
+			return getCompanyConfig();
+		} catch {
+			// A registry can be composed while the main thread is still publishing the
+			// snapshot; report the lane absent instead of failing catalog construction.
+			return undefined;
+		}
+	}
+
+	/**
+	 * Local company eligibility: `true`/`false` when this registry resolves the
+	 * company lane from client settings, or `undefined` when a broker-backed
+	 * gateway must use the ordinary credential store instead. An absent local
+	 * lane stays fail-closed (`false`), never broker-authenticated.
+	 */
+	#localCompanyEligibility(): boolean | undefined {
+		if (!this.#honorsLocalModelConfig()) return undefined;
+		return this.#companyConfig() !== undefined;
+	}
+
+	/**
+	 * Company request credential from the client-side Claude snapshot. Absent in
+	 * gateway mode or with an absent lane, and — when `baseUrl` is supplied —
+	 * only for the configured company origin, so a models.yml or runtime
+	 * endpoint override can never carry the token off that origin.
+	 */
+	#localCompanyToken(baseUrl?: string): string | undefined {
+		if (!this.#honorsLocalModelConfig()) return undefined;
+		const config = this.#companyConfig();
+		if (config === undefined) return undefined;
+		if (baseUrl === undefined) return config.token;
+		try {
+			return new URL(baseUrl).origin === new URL(config.baseUrl).origin ? config.token : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Provider rows synthesized at runtime instead of read from the bundled catalog. */
+	#runtimeLaneModels(providerFilter?: ReadonlySet<string>): Model<Api>[] {
+		const rows: Model<Api>[] = [];
+		if (this.#localCompanyEligibility() === true) {
+			const company = getCompanyChatModels();
+			if (
+				company.length > 0 &&
+				(!providerFilter || this.#providerFilterIncludes(providerFilter, COMPANY_PROVIDER_ID))
+			) {
+				rows.push(...company);
+			}
+		}
+		if (
+			this.#includesCodeAgent() &&
+			(!providerFilter || this.#providerFilterIncludes(providerFilter, CODEAGENT_PROVIDER_ID))
+		) {
+			initializeCodeAgentProvider();
+			rows.push(...getCodeAgentModels());
+		}
+		if (
+			this.#includesAscend() &&
+			(!providerFilter || this.#providerFilterIncludes(providerFilter, ASCEND_PROVIDER_ID))
+		) {
+			rows.push(...getAscendRuntimeModels());
+		}
+		return rows;
+	}
+
+	#providerFilterIncludes(providerFilter: ReadonlySet<string>, providerId: string): boolean {
+		if (providerFilter.has(providerId)) return true;
+		for (const provider of providerFilter) {
+			if (provider.toLowerCase() === providerId) return true;
+		}
+		return false;
+	}
+
 	#knownStaticProviders(): string[] {
 		const providers = new Set<string>(getBundledProviders());
+		if (this.#includesCodeAgent()) providers.add(CODEAGENT_PROVIDER_ID);
+		if (this.#includesAscend()) providers.add(ASCEND_PROVIDER_ID);
+		if (this.#localCompanyEligibility() === true) providers.add(COMPANY_PROVIDER_ID);
 		for (const provider of this.#pendingStandardCacheProviders) providers.add(provider);
 		for (const provider of this.#cachedStandardModelsByProvider.keys()) providers.add(provider);
 		for (const model of this.#cachedDiscoverableModels) providers.add(model.provider);
@@ -2203,8 +2341,11 @@ export class ModelRegistry {
 			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, { kind: "chat" });
 		}
 		return this.#mergeResolvedModels(
-			resolvedDefaults,
-			selectProviderModels(this.#runtimeDiscoveredModels, providerFilter),
+			this.#mergeResolvedModels(
+				resolvedDefaults,
+				selectProviderModels(this.#runtimeDiscoveredModels, providerFilter),
+			),
+			this.#runtimeLaneModels(providerFilter),
 		);
 	}
 
@@ -2824,7 +2965,7 @@ export class ModelRegistry {
 		// send broker bearers to a configured endpoint, install config keys that
 		// shadow broker credentials (bypassing account pooling/refresh/accounting),
 		// or route a pi-native gateway back into itself.
-		if (this.#ignoreLocalModelConfig) {
+		if (!this.#honorsLocalModelConfig()) {
 			return {
 				models: [],
 				overrides: new Map(),
@@ -2837,7 +2978,7 @@ export class ModelRegistry {
 		}
 		const loaded = this.#modelsConfigFile.tryLoad();
 		this.#publishModelsFileWarnings(loaded);
-		const { value, error, status } = loaded;
+		const { value: loadedValue, error, status } = loaded;
 
 		if (status === "error") {
 			return {
@@ -2861,6 +3002,8 @@ export class ModelRegistry {
 				found: false,
 			};
 		}
+
+		const value = withoutReservedProviderSections(loadedValue);
 
 		for (const keyPath of getUnknownCompatKeys(value)) {
 			if (this.#warnedCompatKeys.has(keyPath)) continue;
@@ -4455,7 +4598,8 @@ export class ModelRegistry {
 		return model;
 	}
 
-	#parseModels(config: ModelsConfig): CustomModelOverlay[] {
+	#parseModels(rawConfig: ModelsConfig): CustomModelOverlay[] {
+		const config = withoutReservedProviderSections(rawConfig);
 		const models: CustomModelOverlay[] = [];
 		for (const [providerName, providerConfig] of Object.entries(config.providers ?? {})) {
 			const modelDefs = providerConfig.models ?? [];
@@ -4616,11 +4760,17 @@ export class ModelRegistry {
 				// models stay usable exactly like an `auth: none` endpoint's
 				// (issue #12281). Implicit local providers are already covered
 				// by `#keylessProviders`.
+				// A gateway registry reports `undefined` here: the company lane's
+				// local snapshot is client routing, so broker auth decides.
+				const localCompany = provider === COMPANY_PROVIDER_ID ? this.#localCompanyEligibility() : undefined;
 				available =
 					!disabledProviders.has(provider) &&
-					(this.#keylessProviders.has(provider) ||
-						this.authStorage.keys.source(provider) !== undefined ||
-						this.authStorage.keys.keyless(provider));
+					(localCompany ??
+						(provider === CODEAGENT_PROVIDER_ID
+							? this.#includesCodeAgent()
+							: this.#keylessProviders.has(provider) ||
+								this.authStorage.keys.source(provider) !== undefined ||
+								this.authStorage.keys.keyless(provider)));
 				byProvider.set(provider, available);
 			}
 			return available;
@@ -4941,6 +5091,9 @@ export class ModelRegistry {
 	 * ignores that alias so SuperGrok is not auto-selected from a paid key.
 	 */
 	hasConfiguredAuth(model: Model<Api>): boolean {
+		const localCompany = model.provider === COMPANY_PROVIDER_ID ? this.#localCompanyEligibility() : undefined;
+		if (localCompany !== undefined) return localCompany;
+		if (model.provider === CODEAGENT_PROVIDER_ID) return this.#includesCodeAgent();
 		const keyConfig = this.#customProviderApiKeys.get(model.provider);
 		return (
 			keyConfig !== undefined ||
@@ -4960,6 +5113,9 @@ export class ModelRegistry {
 	 * and issue #9967.
 	 */
 	hasConcreteAuth(provider: string): boolean {
+		const localCompany = provider === COMPANY_PROVIDER_ID ? this.#localCompanyEligibility() : undefined;
+		if (localCompany !== undefined) return localCompany;
+		if (provider === CODEAGENT_PROVIDER_ID) return this.#includesCodeAgent();
 		const keyConfig = this.#customProviderApiKeys.get(provider);
 		return (
 			keyConfig !== undefined ||
@@ -5066,8 +5222,13 @@ export class ModelRegistry {
 		return resolveProviderModelReference(provider, modelId, this.#modelsForProviderLookup(provider));
 	}
 
-	/** Whether settings disable `provider` (`disabledProviders`). */
+	/** Whether settings disable `provider`, or its fork runtime lane is absent (gateway company uses broker auth). */
 	#isProviderDisabled(provider: string): boolean {
+		if (provider === CODEAGENT_PROVIDER_ID && !this.#includesCodeAgent()) return true;
+		if (provider === ASCEND_PROVIDER_ID && !this.#includesAscend()) return true;
+		// `undefined` means a gateway registry: its broker catalog/auth decides,
+		// so an absent client-side company lane must not deny the provider.
+		if (provider === COMPANY_PROVIDER_ID && this.#localCompanyEligibility() === false) return true;
 		return getDisabledProviderIdsFromSettings(this.#settings).has(provider);
 	}
 
@@ -5117,6 +5278,7 @@ export class ModelRegistry {
 	 * Catalog inspection never executes command-backed values.
 	 */
 	async getProviderHeaders(provider: string): Promise<Record<string, string> | undefined> {
+		if (provider === COMPANY_PROVIDER_ID) return undefined;
 		const resolver = createConfigHeaderResolver([
 			this.#providerOverrides.get(provider)?.headers,
 			this.#runtimeProviderOverrides.get(provider)?.headers,
@@ -5146,6 +5308,13 @@ export class ModelRegistry {
 		// A disabled provider gets no credential, so no request reaches it however
 		// its model was obtained.
 		if (this.#isProviderDisabled(model.provider)) return undefined;
+		if (model.provider === COMPANY_PROVIDER_ID) {
+			const localCompany = this.#localCompanyEligibility();
+			if (localCompany !== undefined) {
+				return localCompany ? this.#localCompanyToken(model.baseUrl) : undefined;
+			}
+		}
+		if (model.provider === CODEAGENT_PROVIDER_ID) return kNoAuth;
 		if (this.#isKeylessProvider(model.provider)) {
 			return kNoAuth;
 		}
@@ -5207,6 +5376,15 @@ export class ModelRegistry {
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined> {
 		if (this.#isProviderDisabled(provider)) return undefined;
+		if (provider === COMPANY_PROVIDER_ID) {
+			const localCompany = this.#localCompanyEligibility();
+			if (localCompany !== undefined) {
+				if (!localCompany) return undefined;
+				const token = this.#localCompanyToken(options?.baseUrl);
+				return token === undefined ? undefined : { apiKey: token };
+			}
+		}
+		if (provider === CODEAGENT_PROVIDER_ID) return { apiKey: kNoAuth };
 		if (options?.forceRefresh) this.#invalidateProviderCommandConfigs(provider);
 		if (this.#isKeylessProvider(provider)) {
 			return { apiKey: kNoAuth };
@@ -5248,6 +5426,11 @@ export class ModelRegistry {
 	}
 
 	async #peekApiKeyForProvider(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
+		if (provider === COMPANY_PROVIDER_ID) {
+			const localCompany = this.#localCompanyEligibility();
+			if (localCompany !== undefined) return localCompany ? this.#localCompanyToken() : undefined;
+		}
+		if (provider === CODEAGENT_PROVIDER_ID) return kNoAuth;
 		if (this.#keylessProviders.has(provider) && this.authStorage.keys.source(provider) === undefined) {
 			return kNoAuth;
 		}
@@ -5410,6 +5593,9 @@ export class ModelRegistry {
 	}
 
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
+		if (RESERVED_MODEL_PROVIDER_IDS.has(providerName.trim().toLowerCase())) {
+			throw new Error(`Provider "${providerName}" is reserved by this fork and cannot be registered.`);
+		}
 		if (config.streamSimple && !config.api) {
 			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
 		}

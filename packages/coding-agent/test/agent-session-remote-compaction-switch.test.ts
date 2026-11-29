@@ -13,6 +13,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -120,6 +121,7 @@ describe("switch after an OpenAI remote compaction", () => {
 
 	afterAll(async () => {
 		authStorage.close();
+		closeModelCache();
 		// `setAgentDir` writes the env and clears profile keys: put back exactly what was there, absent included.
 		for (const [key, value] of Object.entries(originalEnv)) restoreEnvValue(key, value);
 		__resetDirsFromEnvForTests();

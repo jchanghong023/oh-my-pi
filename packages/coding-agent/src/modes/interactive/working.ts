@@ -36,6 +36,9 @@ export class WorkingRows {
 	readonly #host: WorkingHost;
 	#kind: WorkingKind | undefined;
 	#message: string | (() => string) = DEFAULT_WORKING_MESSAGE;
+	/** The non-turn rows' spec, kept so a display-mode change can hide/show the turn row. */
+	#spec: WorkingSpec | undefined;
+	#compact = false;
 	/** A message set before the turn row exists; applied when it shows. */
 	#pending: string | (() => string) | undefined;
 
@@ -48,21 +51,35 @@ export class WorkingRows {
 		return this.#kind;
 	}
 
+	/**
+	 * Compact mode draws the turn's live activity in its own dock; hiding the
+	 * regular turn row avoids a second, stale "Working…" line above it.
+	 */
+	setDisplay(compact: boolean): void {
+		if (this.#compact === compact) return;
+		this.#compact = compact;
+		this.#syncRow();
+	}
+
+	#syncRow(): void {
+		if (this.#kind === undefined || this.#spec === undefined) return;
+		const hidden = this.#compact && this.#kind === "turn";
+		this.#host.status.row.set(hidden ? undefined : { kind: "working", spec: this.#spec });
+	}
+
 	/** Put `spec` in the status row as `kind`, filling the app's defaults. */
 	show(kind: WorkingKind, spec: WorkingSpec): void {
 		this.#kind = kind;
 		const accent = spec.accent ?? (() => this.#accent());
 		const shimmer = spec.shimmer ?? this.#host.shimmer();
 		const trailer = spec.trailer ?? (kind === "turn" ? () => this.#host.trailer() : undefined);
-		this.#host.status.row.set({
-			kind: "working",
-			spec: {
-				...spec,
-				...(accent ? { accent } : {}),
-				...(shimmer ? { shimmer } : {}),
-				...(trailer ? { trailer } : {}),
-			},
-		});
+		this.#spec = {
+			...spec,
+			...(accent ? { accent } : {}),
+			...(shimmer ? { shimmer } : {}),
+			...(trailer ? { trailer } : {}),
+		};
+		this.#syncRow();
 	}
 
 	/** Take the row down (only when `kind` holds it, when given); the idle retry hint may take its place. */
@@ -70,6 +87,7 @@ export class WorkingRows {
 		if (this.#kind === undefined || (kind !== undefined && this.#kind !== kind)) return false;
 		const wasTurn = this.#kind === "turn";
 		this.#kind = undefined;
+		this.#spec = undefined;
 		this.#host.status.row.set(undefined);
 		if (wasTurn) this.#message = DEFAULT_WORKING_MESSAGE;
 		this.syncRetryHint();

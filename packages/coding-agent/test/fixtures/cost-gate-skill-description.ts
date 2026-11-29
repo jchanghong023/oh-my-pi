@@ -133,7 +133,6 @@ try {
 			disableExtensionDiscovery: true,
 			enableMCP: false,
 			enableLsp: false,
-			skipPythonPreflight: true,
 			cacheWarming: "off",
 			contextFiles: [],
 			promptTemplates: [],

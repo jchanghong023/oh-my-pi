@@ -1,16 +1,36 @@
-/** Session relocation and exit policy for worktrees created by `/wt`. */
+/** Session relocation and exit policy for worktrees `/wt` creates or reuses. */
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { sanitizeDisplayLines, sanitizeDisplayWarnings, shortenPath } from "../utils/render-utils";
-import { $which, logger } from "@oh-my-pi/pi-utils";
+import { $which, hashPath, isEnoent } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 import type { Settings } from "../config/settings";
-import { cfgWorktreeCleanSource, type cfgWorktreeOnExit } from "../task/settings";
+import { cfgWorktreeBase, type cfgWorktreeOnExit } from "../task/settings";
 import { formatIsolationBackend } from "../task/worktree";
-import type { SessionWorktree } from "../worktree/backend";
+import type { SessionWorktree, WorktreeBackend } from "../worktree/backend";
+import { gitWorktree } from "../worktree/git";
+import { sessionWorktreeMarker, withSessionWorktreeLock } from "../worktree/git-managed";
+import { resolveAvailableWorktreePath } from "../worktree/paths";
 import { creationBackend, worktreeBackend, worktreeOrigin } from "../worktree/worktrees";
 import type { AgentSession } from "./agent-session";
+
+/** A session worktree plus whether `/wt` created its checkout and its branch. */
+export type SessionWorktreeResult = SessionWorktree & {
+	/**
+	 * `false` when `/wt` reused a worktree that already held the branch. Absent
+	 * only from callers that predate reuse; such a checkout counts as created.
+	 */
+	created?: boolean;
+	/**
+	 * `false` when the branch already existed, so exit keeps it even after a
+	 * clean worktree is removed. Absent only from callers that predate reuse;
+	 * such a branch counts as created by `/wt`.
+	 */
+	createdBranch?: boolean;
+};
 
 /** State of a session-owned worktree at exit. */
 export interface SessionWorktreeState {
@@ -53,46 +73,19 @@ export function defaultSessionWorktreeBranch(now = new Date()): string {
 	return `wt/${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 }
 
-/** One-line confirmation shown after the session moved into `worktree`. */
-export function formatSessionWorktreeSummary(worktree: SessionWorktree, sourceCleaned = false): string {
-	const changeStatus = !worktree.keptChanges
-		? "started from clean HEAD"
-		: sourceCleaned
-			? "uncommitted changes moved, source checkout cleaned"
-			: "uncommitted changes carried over";
+/** One-line confirmation shown after the session moved into `worktree`, or found it on `branch`. */
+export function formatSessionWorktreeSummary(worktree: SessionWorktreeResult): string {
 	const on = `${worktree.path} on branch ${worktree.branch}`;
 	if (worktree.ovnfs) {
 		const { checkout } = worktree.ovnfs;
-		return `Moved to ovnfs checkout ${checkout} at ${on} (${changeStatus}; \`ovnfs land ${checkout}\` lands its commits).`;
+		return `Moved to ovnfs checkout ${checkout} at ${on} (started from clean HEAD; \`ovnfs land ${checkout}\` lands its commits).`;
+	}
+	if (worktree.created === false) {
+		return `Reused worktree ${on}; its checked-out state was left untouched.`;
 	}
 	const how =
 		worktree.clonedWith === undefined ? "checked out" : `cloned via ${formatIsolationBackend(worktree.clonedWith)}`;
-	return `Moved to worktree ${on} (${how}, ${changeStatus}).`;
-}
-
-/**
- * If `worktree.cleanSource` is enabled, resets and cleans the source checkout.
- * Catches git errors and returns `{ cleaned: true }` on success, or `{ cleaned: false, errorMessage }` on failure.
- */
-export async function cleanSourceCheckoutIfConfigured(
-	sourceCwd: string,
-	settings: Settings,
-): Promise<{ cleaned: boolean; errorMessage?: string }> {
-	if (!cfgWorktreeCleanSource.get(settings)) {
-		return { cleaned: false };
-	}
-	try {
-		const repository = vcs.requireGit(sourceCwd);
-		await repository.reset("hard", "HEAD");
-		await repository.clean({});
-		return { cleaned: true };
-	} catch (error) {
-		logger.warn("failed to clean source checkout after /wt", { cwd: sourceCwd, error });
-		return {
-			cleaned: false,
-			errorMessage: error instanceof Error ? error.message : String(error),
-		};
-	}
+	return `Moved to worktree ${on} (${how}, started from clean HEAD).`;
 }
 
 /** Bytes at the end of a failed hook's output that are searched for its last line. */
@@ -106,9 +99,11 @@ const HOOK_OUTPUT_TAIL_BYTES = 4096;
  * keeps the worktree and comes back as a display-ready warning.
  */
 export async function runSessionWorktreeHook(
-	worktree: SessionWorktree,
+	worktree: SessionWorktreeResult,
 	session: Pick<AgentSession, "isDisposed" | "refreshSkillsAndCommands">,
 ): Promise<string[]> {
+	// Only a checkout `/wt` created went through `git worktree add`, so only it owes the hook.
+	if (worktree.created === false) return [];
 	// Without a `git` executable no hook can run: stay silent, as `/wt` was before it ran hooks.
 	if (!$which("git")) return [];
 	const warnings: string[] = [];
@@ -139,20 +134,207 @@ export async function runSessionWorktreeHook(
 	return sanitizeDisplayWarnings(warnings.map(warning => `Worktree created, but ${warning}`));
 }
 
+/** `value` as an absolute directory with `~` expanded, or undefined when unset or relative. */
+function explicitDirectory(value: string | undefined): string | undefined {
+	const trimmed = value?.trim();
+	if (!trimmed) return undefined;
+	const expanded =
+		trimmed === "~"
+			? os.homedir()
+			: trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+				? path.join(os.homedir(), trimmed.slice(2))
+				: trimmed;
+	return path.isAbsolute(expanded) ? path.normalize(expanded) : undefined;
+}
+
 /**
- * Create the worktree for `/wt`: an ovnfs checkout when `isolation.backend` is
- * auto and ovnfs is found, else a linked git worktree. Throws with a
- * user-facing message when `cwd` is not a git checkout, `branch` already
- * exists, the checkout name is taken, or git or ovnfs refuses. An ovnfs
- * checkout records `options.session`, the session moving into it.
+ * The managed base only when the user set `OMP_WORKTREE_DIR` or `worktree.base`;
+ * unset leaves `/wt` worktrees beside their source checkout.
+ */
+function configuredWorktreeBase(settings: Settings): string | undefined {
+	return explicitDirectory(process.env.OMP_WORKTREE_DIR) ?? explicitDirectory(cfgWorktreeBase.get(settings));
+}
+
+/** Ownership marker contents, or undefined when this checkout predates markers. */
+async function readSessionWorktreeMarker(gitDir: string): Promise<string | undefined> {
+	return fs.readFile(sessionWorktreeMarker(gitDir), "utf8").catch(error => {
+		if (!isEnoent(error)) throw error;
+		return undefined;
+	});
+}
+
+/**
+ * Why `wt` must not be removed, or undefined when this session still solely
+ * owns it. Only a Git checkout whose marker says `owned` is provably ours: a
+ * second `/wt` on the same branch rewrites the marker to `shared`, and a
+ * missing marker or checkout cannot prove ownership. An ovnfs checkout is
+ * recorded per session and never reused.
+ */
+async function worktreeRemovalRefusal(wt: SessionWorktree): Promise<string | undefined> {
+	if (wt.ovnfs) return undefined;
+	const gitEntry = await fs.stat(path.join(wt.path, ".git")).catch(() => undefined);
+	const checkout = gitEntry ? vcs.git(wt.path) : null;
+	if (!checkout) return "its checkout is already gone";
+	const marker = await readSessionWorktreeMarker(checkout.info().gitDir);
+	if (marker === "owned") return undefined;
+	return marker === "shared" ? "another session reused it" : "its ownership marker is missing";
+}
+
+/** The checkout already on `branch` in this repository, if it is usable. */
+async function findBranchCheckout(
+	repository: VcsGitRepo,
+	cwd: string,
+	branch: string,
+	branchRef: string,
+	baseCommit: string,
+): Promise<SessionWorktreeResult | undefined> {
+	if ((await repository.currentBranch()) === branch) {
+		// The session already lives on the branch, possibly in a subdirectory: keep
+		// its exact cwd so `/wt` does not relocate it to the repository root.
+		return {
+			path: cwd,
+			branch,
+			sourceCwd: cwd,
+			baseCommit,
+			keptChanges: false,
+			created: false,
+			createdBranch: false,
+		};
+	}
+	const { repoRoot, commonDir } = repository.info();
+	const worktrees = await repository.worktrees();
+	let invalidRegistration: Error | undefined;
+	for (const existing of worktrees) {
+		if (existing.branch !== branchRef) continue;
+		const primary = existing === worktrees[0];
+		let registeredPath = existing.path;
+		// A separate Git directory has no implicit path back to the primary
+		// checkout. Listings may report the caller's root or the metadata dir.
+		if (
+			primary &&
+			repository.linkedWorktree() &&
+			(path.relative(repoRoot, registeredPath) === "" || path.relative(commonDir, registeredPath) === "")
+		) {
+			const configuredRoot = await repository.configGet("core.worktree");
+			if (!configuredRoot) {
+				invalidRegistration ??= new Error(
+					`Cannot locate the primary checkout of '${branch}' from '${cwd}': its Git directory is separate and has no core.worktree path. Open OMP from the primary checkout instead.`,
+				);
+				continue;
+			}
+			registeredPath = path.resolve(commonDir, configuredRoot);
+		}
+		try {
+			const reusedPath = await fs.realpath(registeredPath);
+			const checkout = vcs.requireGit(reusedPath);
+			const info = checkout.info();
+			const canonicalCommonDir = await fs.realpath(commonDir);
+			if (
+				(await fs.realpath(info.repoRoot)) !== reusedPath ||
+				(await fs.realpath(info.commonDir)) !== canonicalCommonDir ||
+				(primary && (await fs.realpath(info.gitDir)) !== canonicalCommonDir) ||
+				(await checkout.head()).refName !== branchRef
+			) {
+				throw new Error("Directory is not a checkout of the requested branch in this repository.");
+			}
+			// Reusing a `/wt` checkout makes it belong to no single session.
+			if (!primary && (await readSessionWorktreeMarker(info.gitDir)) === "owned") {
+				await fs.writeFile(sessionWorktreeMarker(info.gitDir), "shared");
+			}
+			return {
+				path: reusedPath,
+				branch,
+				sourceCwd: cwd,
+				baseCommit,
+				keptChanges: false,
+				created: false,
+				createdBranch: false,
+			};
+		} catch (cause) {
+			invalidRegistration ??= new Error(
+				`Cannot reuse worktree ${registeredPath} for '${branch}'. Restore the checkout or run \`git worktree repair\` if it was moved; its registration was left intact.`,
+				{ cause },
+			);
+		}
+	}
+	if (invalidRegistration) throw invalidRegistration;
+	return undefined;
+}
+
+/** Create a linked Git worktree, always from committed state. */
+async function createLinkedSessionWorktree(
+	repository: VcsGitRepo,
+	settings: Settings,
+	cwd: string,
+	branch: string,
+	branchRef: string,
+	createdBranch: boolean,
+	baseCommit: string,
+): Promise<SessionWorktreeResult> {
+	const sourceRoot = repository.info().repoRoot;
+	const primaryRoot = repository.primaryRoot();
+	const slug = branch.replaceAll(/[^A-Za-z0-9._-]+/g, "-");
+	const name = `${slug}-${hashPath(primaryRoot)}`;
+	// An explicit managed base keeps the tree visible to `omp worktree`; otherwise
+	// put it beside the source checkout. A subdirectory's parent would land inside
+	// the source tree.
+	const managedBase = configuredWorktreeBase(settings);
+	const basePath = managedBase ? path.join(managedBase, name) : path.join(path.dirname(sourceRoot), name);
+	const worktreePath = await resolveAvailableWorktreePath(basePath, await repository.worktrees());
+	await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+	if (createdBranch) await repository.createBranch(branch, baseCommit, false);
+	// `clone: false` checks out only the commit: a live-tree clone could carry
+	// staged or untracked files from the source into the new worktree.
+	const result = await repository.worktreeAdd(worktreePath, branchRef, {
+		detach: false,
+		clone: false,
+		keepChanges: false,
+	});
+	const canonicalPath = await fs.realpath(worktreePath);
+	// A failed marker write leaves the new checkout unowned; never remove it here.
+	await fs.writeFile(sessionWorktreeMarker(vcs.requireGit(canonicalPath).info().gitDir), "owned");
+	return {
+		path: canonicalPath,
+		branch,
+		clonedWith: result.clonedWith ?? undefined,
+		cloneError: result.cloneError ?? undefined,
+		sourceCwd: cwd,
+		baseCommit,
+		keptChanges: false,
+		created: true,
+		createdBranch,
+	};
+}
+
+/** A new branch's ovnfs checkout, created after the session-worktree lock is released. */
+interface PendingOvnfsWorktree {
+	kind: "ovnfs";
+	backend: WorktreeBackend;
+	baseCommit: string;
+}
+
+/**
+ * Resolve the worktree for `/wt`. Reuses the checkout already on `branch`,
+ * including this session's own, so no worktree can hold a branch twice.
+ * Otherwise creates a linked Git worktree beside the source checkout (or in an
+ * explicitly configured `worktree.base`): from the branch tip for an existing
+ * branch, or from the source `HEAD` for a new one. A new branch still becomes
+ * an ovnfs checkout when `isolation.backend` selects it. Uncommitted changes
+ * never leave either checkout.
+ * Throws with a user-facing message when `cwd` is not a git checkout, the
+ * branch name is invalid, an existing registration is broken, or git or ovnfs
+ * refuses. An ovnfs checkout records `options.session`, the session moving in.
+ * Branch resolution, reuse, Git creation, and the ownership marker are
+ * serialized across processes with the repository's session-worktree lock; the
+ * lock is released before an ovnfs checkout is copied and before the caller
+ * runs the post-checkout hook or moves the session.
  */
 export async function createSessionWorktree(
 	cwd: string,
 	settings: Settings,
 	branch: string,
-	options: { keepChanges?: boolean; session?: string } = {},
-): Promise<SessionWorktree> {
-	const keepChanges = options.keepChanges ?? true;
+	options: { session?: string } = {},
+): Promise<SessionWorktreeResult> {
 	try {
 		await settings.flush();
 	} catch (err) {
@@ -165,23 +347,42 @@ export async function createSessionWorktree(
 	if (!/^[^\s~^:?*[\\]+$/.test(branch) || branch.startsWith("-") || branch.endsWith("/") || branch.includes("..")) {
 		throw new Error(`Invalid branch name: ${branch}`);
 	}
-	const branchRef = `refs/heads/${branch}`;
-	if (await repository.refExists(branchRef)) {
-		throw new Error(`Branch '${branch}' already exists; pick another name.`);
-	}
-	const baseCommit = await repository.headSha();
-	if (!baseCommit) {
-		throw new Error(`Cannot create a worktree: ${cwd} has no commits.`);
-	}
-	return creationBackend(settings).create({
+	const resolution = await withSessionWorktreeLock(
+		repository.info().commonDir,
+		async (): Promise<SessionWorktreeResult | PendingOvnfsWorktree> => {
+			const branchRef = `refs/heads/${branch}`;
+			const branchCommit = await repository.resolveRef(branchRef);
+			const createdBranch = branchCommit === null || branchCommit === undefined;
+			const baseCommit = branchCommit ?? (await repository.headSha());
+			if (!baseCommit) {
+				throw new Error(`Cannot create a worktree: ${cwd} has no commits.`);
+			}
+			if (!createdBranch) {
+				const reused = await findBranchCheckout(repository, cwd, branch, branchRef, baseCommit);
+				if (reused) return reused;
+			}
+			// Use the same selection as every other creation path: the shared Git backend
+			// or an ovnfs checkout. Only Git needs `/wt`'s reuse, placement, and marker.
+			if (createdBranch) {
+				const backend = creationBackend(settings);
+				// Copying an ovnfs checkout is slow and changes nothing in this repository,
+				// so do it after releasing the lock other sessions contend for.
+				if (backend !== gitWorktree) return { kind: "ovnfs", backend, baseCommit };
+			}
+			return createLinkedSessionWorktree(repository, settings, cwd, branch, branchRef, createdBranch, baseCommit);
+		},
+	);
+	if (!("kind" in resolution)) return resolution;
+	const worktree = await resolution.backend.create({
 		repository,
 		settings,
 		branch,
 		sourceCwd: cwd,
-		baseCommit,
-		keptChanges: keepChanges,
+		baseCommit: resolution.baseCommit,
+		keptChanges: false,
 		session: options.session,
 	});
+	return { ...worktree, created: true, createdBranch: true };
 }
 
 /** State of `wt` plus a fingerprint that changes whenever any file, ref, or `HEAD` in it changes. */
@@ -246,7 +447,7 @@ function describeWorktreeRisk(wt: SessionWorktree, state: SessionWorktreeState):
 
 /** A worktree chosen for removal at exit. */
 export interface WorktreeExitPlan {
-	worktree: SessionWorktree;
+	worktree: SessionWorktreeResult;
 	/**
 	 * Snapshot fingerprint at the time removal was decided or approved; the
 	 * worktree is kept if it changed since. Absent under `force`: removed regardless.
@@ -257,10 +458,12 @@ export interface WorktreeExitPlan {
 /**
  * Applies `policy` to `owned` and returns the worktrees to remove, newest first.
  * Calls `confirm` for each worktree that needs a prompt; inspection errors go to
- * `warn` and keep that worktree.
+ * `warn` and keep that worktree. A worktree `/wt` reused belongs to whoever
+ * created it and is never removed here; one another session reused (marker
+ * `shared`) or whose ownership cannot be proven is kept with a warning.
  */
 export async function planWorktreeExit(
-	owned: readonly SessionWorktree[],
+	owned: readonly SessionWorktreeResult[],
 	policy: WorktreeExitPolicy,
 	confirm: (title: string, message: string) => Promise<boolean>,
 	warn: (message: string) => void,
@@ -269,7 +472,13 @@ export async function planWorktreeExit(
 	const plan: WorktreeExitPlan[] = [];
 	// Newest first: a `/wt` worktree may have been forked from an older owned one.
 	for (const worktree of owned.toReversed()) {
+		if (worktree.created === false) continue;
 		try {
+			const refusal = await worktreeRemovalRefusal(worktree);
+			if (refusal) {
+				warn(`Kept worktree ${shortenPath(worktree.path)}: ${refusal}.`);
+				continue;
+			}
 			const { state, fingerprint } = await snapshotSessionWorktree(worktree);
 			const action = decideWorktreeExit(policy, state);
 			if (action === "keep") continue;
@@ -322,11 +531,29 @@ export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Pr
 }
 
 /**
- * Force-remove `wt`; also delete its branch unless it `moved` (has new commits).
- * An ovnfs checkout's moved branch is first copied into the source repo, where
- * it is kept. Throws a user-facing error when git or ovnfs refuses a step; the
- * checkout then stays.
+ * Remove `wt` unless another session reused it, its ownership marker is
+ * missing, or its checkout is gone; then keep it and throw a user-facing
+ * message. A branch that predated `/wt` is always kept, as is every branch
+ * whose tip `moved`. A Git checkout's final marker check and removal run under
+ * the repository's session-worktree lock, so a concurrent `/wt` reuse either
+ * lands before this check or after the removal. An ovnfs checkout's moved
+ * branch is first copied into the source repo, where it is kept; its daemon
+ * operations stay outside that lock. Throws when git or ovnfs refuses a step;
+ * the checkout then stays.
  */
-export async function removeSessionWorktree(wt: SessionWorktree, moved: boolean): Promise<void> {
-	await worktreeBackend(wt).remove(wt, moved);
+export async function removeSessionWorktree(wt: SessionWorktreeResult, moved: boolean): Promise<void> {
+	if (wt.created === false) return;
+	const remove = async () => {
+		const refusal = await worktreeRemovalRefusal(wt);
+		if (refusal) {
+			throw new Error(`Kept worktree ${shortenPath(wt.path)}: ${refusal}; branch '${wt.branch}' was kept.`);
+		}
+		// Only a branch this session created may disappear with a clean worktree.
+		await worktreeBackend(wt).remove(wt, moved || (wt.createdBranch === false && !wt.ovnfs));
+	};
+	// An ovnfs checkout is recorded per session and never shares this repository
+	// lock; its daemon round trips must not hold up `/wt` or exit cleanup.
+	const commonDir = wt.ovnfs ? undefined : vcs.git(wt.sourceCwd)?.info().commonDir;
+	if (!commonDir) return remove();
+	await withSessionWorktreeLock(commonDir, remove);
 }

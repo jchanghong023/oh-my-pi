@@ -22,8 +22,12 @@ function makeSession(
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
+		settings: Settings.isolated({
+			"edit.mode": "patch",
+			"lsp.enabled": options.enableLsp ?? false,
+			...options.settings,
+		}),
 		enableLsp: options.enableLsp ?? false,
-		settings: Settings.isolated({ "edit.mode": "patch", ...options.settings }),
 		getArtifactsDir: () => null,
 		getSessionId: () => null,
 		getPlanModeState: () => undefined,

@@ -10,6 +10,22 @@ export interface GoalModeState {
 	goal: Goal;
 }
 
+/**
+ * Session-local goal state. `autoOrchestrate` marks a goal created by
+ * `/goal-autopilot`; it selects unattended authorization and the completion
+ * review gate, and never belongs to the public `goal_updated` event.
+ */
+export interface LocalGoalModeState extends GoalModeState {
+	autoOrchestrate?: boolean;
+}
+
+/** Strip session-local fields before reporting a goal state outside the session. */
+export function publicGoalModeState(state: LocalGoalModeState): GoalModeState {
+	if (!("autoOrchestrate" in state)) return state;
+	const { autoOrchestrate: _, ...fields } = state;
+	return fields;
+}
+
 export type GoalRuntimeEvent =
 	| { type: "goal_updated"; goal: Goal | null; state?: GoalModeState }
 	| { type: "goal_continuation_requested"; prompt: string };
@@ -44,6 +60,25 @@ export function goalFromModeData(modeData: Record<string, unknown> | undefined):
 		timeUsedSeconds: value.timeUsedSeconds,
 		createdAt: value.createdAt,
 		updatedAt: value.updatedAt,
+	};
+}
+
+/**
+ * Rebuild the persisted goal mode from the current branch's `mode_change`.
+ * `autoOrchestrate` is part of the branch record so an autopilot goal does not
+ * silently degrade to an ordinary goal after a branch switch or restart.
+ */
+export function goalModeStateFromModeData(
+	mode: "goal" | "goal_paused",
+	modeData: Record<string, unknown> | undefined,
+): LocalGoalModeState | undefined {
+	const goal = goalFromModeData(modeData);
+	if (!goal) return undefined;
+	return {
+		enabled: mode === "goal",
+		mode: "active",
+		goal,
+		...(modeData?.autoOrchestrate === true ? { autoOrchestrate: true } : {}),
 	};
 }
 

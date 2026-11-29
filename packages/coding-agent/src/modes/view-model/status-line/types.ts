@@ -70,6 +70,18 @@ export interface StatusLineSettings {
 	contextLine?: ContextLineMode;
 }
 
+/** Distinct paths visible for each bit mask: index (1), worktree (2), untracked (4). */
+export type GitStatus = readonly [
+	none: number,
+	index: number,
+	worktree: number,
+	indexOrWorktree: number,
+	untracked: number,
+	indexOrUntracked: number,
+	worktreeOrUntracked: number,
+	all: number,
+];
+
 export interface SegmentContext {
 	session: StatusLineSession;
 	/** Deterministic wall clock for previews/tests; production omits it. */
@@ -186,7 +198,7 @@ export interface SegmentContext {
 	brandFgAnsi?: string;
 	git: {
 		branch: string | null;
-		status: { staged: number; unstaged: number; untracked: number } | null;
+		status: GitStatus | null;
 		pr: { number: number; url: string } | null;
 	};
 	/**

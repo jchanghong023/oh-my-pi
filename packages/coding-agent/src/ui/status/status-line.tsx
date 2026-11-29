@@ -8,8 +8,8 @@
  * Drop order follows the bar's terminal behaviour: the right group yields
  * before the left, each from its outer end; the session title truncates
  * before anything on its side drops and the path before anything on its own
- * (both down to 8 cells), and each of them drops last on its side. Live-work
- * badges (running subagents, background jobs) lead the right group.
+ * (both down to 8 cells), and each of them drops last on its side. Background
+ * jobs appear before the configured right group.
  *
  * Terminal look: `src/ui/styles/status/status-line.ts`.
  */
@@ -61,32 +61,14 @@ export type StatusHookLook = {
 /** The bar's segments, in order, for `settings` over `facts`. */
 export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): StatusSeg[] {
 	const effective = effectiveStatusSettings(settings);
-	const badge = facts.subagents > 0;
 	const collect = (ids: readonly StatusLineSegmentId[]) =>
 		ids.flatMap(id => {
-			if (badge && id === "subagents") return [];
 			const segView = segmentView(id, facts, effective);
 			return segView ? [{ id, view: segView }] : [];
 		});
 	const left = collect(effective.leftSegments);
 	const right = collect(effective.rightSegments);
 	const badges: StatusSeg[] = [];
-	if (badge) {
-		const count = `${facts.subagents}`;
-		badges.push({
-			key: "subagent-badge",
-			side: "right",
-			priority: 0,
-			icon: "agents",
-			spans: [{ t: count, s: "statusLineSubagents" }],
-			look: {
-				pieces: [
-					{ icon: "agents", s: "statusLineSubagents" },
-					{ t: count, s: "statusLineSubagents" },
-				],
-			},
-		});
-	}
 	if (facts.jobs > 0) {
 		const count = `${facts.jobs}`;
 		badges.push({
@@ -149,8 +131,8 @@ export interface StatusLineProps {
 export interface StatusChrome {
 	/** Status for the composer's top chrome (`composer.setStatus`). */
 	readonly composerStatus: ComposerStatusSource;
-	/** The bottom bar with `groups` at `width` cells ("" when nothing shows). */
-	bottomBar(cx: PaintContext, groups: "full" | "left", width: number): string;
+	/** The bottom bar rows with `groups` at `width` cells (empty when nothing shows). */
+	bottomBar(cx: PaintContext, groups: "full" | "left", width: number): readonly string[];
 }
 
 /** Terminal look facts of a top attachment (`omp.status.top`). */
@@ -249,10 +231,13 @@ export function createStatusLine(props: StatusLineProps): {
 	const bottoms = { full: bottom("both"), left: bottom("left") };
 	const chrome: StatusChrome = {
 		composerStatus(cx, attachment, width) {
-			const row = cx.paint(tops[attachment], width).rows[0];
-			return row ? { content: row, width: visibleWidth(row) } : undefined;
+			const rows = cx.paint(tops[attachment], width).rows;
+			const row = rows[0];
+			return row
+				? { content: row, width: visibleWidth(row), ...(rows.length > 1 ? { overflow: rows.slice(1) } : {}) }
+				: undefined;
 		},
-		bottomBar: (cx, groups, width) => cx.paint(bottoms[groups], width).rows[0] ?? "",
+		bottomBar: (cx, groups, width) => cx.paint(bottoms[groups], width).rows,
 	};
 	const panel = (
 		<col role="omp.status.panel" term={(): StatusPanelLook => ({ placement: props.placement() })}>

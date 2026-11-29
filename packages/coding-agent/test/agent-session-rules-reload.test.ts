@@ -73,7 +73,6 @@ async function createReloadSession(
 		slashCommands: [],
 		enableMCP: false,
 		enableLsp: false,
-		skipPythonPreflight: true,
 	});
 	return { session, authStorage };
 }

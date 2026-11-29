@@ -73,7 +73,11 @@ async function startHarness(): Promise<Harness> {
 			getApiKey: () => "test-key",
 		}),
 		sessionManager: manager,
-		settings: Settings.isolated({ "compaction.enabled": false, "compaction.keepRecentTokens": 1 }),
+		settings: Settings.isolated({
+			"display.toolActivity": "detailed",
+			"compaction.enabled": false,
+			"compaction.keepRecentTokens": 1,
+		}),
 		modelRegistry,
 		sideStreamFn: side.stream,
 	});

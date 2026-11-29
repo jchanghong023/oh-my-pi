@@ -6,6 +6,7 @@
 import { Effort } from "@oh-my-pi/pi-ai";
 import { parseFrontmatter, prompt } from "@oh-my-pi/pi-utils";
 import { parseAgentFields } from "../discovery/helpers";
+import { developerTestAgentMd } from "../extensibility/plugins/developer-test-agent";
 // Embed agent markdown files at build time
 import agentFrontmatterTemplate from "../prompts/agents/frontmatter.md" with { type: "text" };
 import reviewerMd from "../prompts/agents/reviewer.md" with { type: "text" };
@@ -45,6 +46,7 @@ const EMBEDDED_AGENT_DEFS: EmbeddedAgentDef[] = [
 	{ fileName: "scout.md", template: scoutMd },
 	{ fileName: "reviewer.md", template: reviewerMd },
 	{ fileName: "security-reviewer.md", template: securityReviewerMd },
+	{ fileName: "developer-test-agent.md", template: developerTestAgentMd },
 	{
 		fileName: "task.md",
 		frontmatter: {
@@ -120,6 +122,20 @@ export function parseAgent(
 		source,
 		filePath,
 	};
+}
+
+/**
+ * True only for the bundled developer-test-agent prompt. It stays resolvable by
+ * its explicit name (`task`/`/dt`) but is never advertised as an ordinary
+ * model-selectable agent; a user, project, or session agent with the same name
+ * is a distinct definition and remains advertised.
+ */
+export function isBundledDeveloperTestAgent(agent: Pick<AgentDefinition, "name" | "source" | "filePath">): boolean {
+	return (
+		agent.name === "developer-test-agent" &&
+		agent.source === "bundled" &&
+		agent.filePath === "embedded:developer-test-agent.md"
+	);
 }
 
 /** Cache for bundled agents */

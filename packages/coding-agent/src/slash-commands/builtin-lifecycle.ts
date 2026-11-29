@@ -12,13 +12,12 @@ import { isInterruptReason } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
 import {
-	cleanSourceCheckoutIfConfigured,
 	createSessionWorktree,
 	defaultSessionWorktreeBranch,
 	formatSessionWorktreeSummary,
 	runSessionWorktreeHook,
+	type SessionWorktreeResult,
 } from "../session/session-worktree";
-import type { SessionWorktree } from "../worktree/backend";
 import { formatShakeSummary, type ShakeMode } from "../session/shake-types";
 import { resolveToCwd } from "../tools/path-utils";
 import { commandConsumed, usage } from "./helpers/parse";
@@ -732,15 +731,15 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "wt",
 		aliases: ["worktree"],
 		icon: "folderMove",
-		description: "Move this session into a new worktree, changes included",
-		acpDescription: "Move this session into a new worktree, changes included",
+		description: "Move this session to the worktree for a branch, reusing or creating it",
+		acpDescription: "Move this session to the worktree for a branch",
 		inlineHint: "[<branch>]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
 			if (runtime.session.isStreaming) return usage("Cannot create a worktree while streaming.", runtime);
 			const branch = command.args.trim() || defaultSessionWorktreeBranch();
 			const sourceCwd = runtime.sessionManager.getCwd();
-			let worktree: SessionWorktree;
+			let worktree: SessionWorktreeResult;
 			try {
 				worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch, {
 					session: runtime.sessionManager.getSessionId(),
@@ -748,15 +747,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			} catch (err) {
 				return usage(`Worktree creation failed: ${errorMessage(err)}`, runtime);
 			}
-			const failure = await relocateHeadlessSession(runtime, worktree.path);
-			if (failure) return failure;
-			const cleanup = await cleanSourceCheckoutIfConfigured(sourceCwd, runtime.settings);
-			if (cleanup.errorMessage !== undefined) {
-				await runtime.output(
-					`Warning: Worktree created, but cleaning source checkout failed: ${cleanup.errorMessage}`,
-				);
+			// The session may already live in the worktree it asked for.
+			if (path.resolve(worktree.path) !== path.resolve(sourceCwd)) {
+				const failure = await relocateHeadlessSession(runtime, worktree.path);
+				if (failure) return failure;
 			}
-			await runtime.output(formatSessionWorktreeSummary(worktree, cleanup.cleaned));
+			await runtime.output(formatSessionWorktreeSummary(worktree));
 			for (const warning of await runSessionWorktreeHook(worktree, runtime.session)) {
 				// Cancelled while the hook ran: ACP has answered the prompt, and a late warning would land in the next turn.
 				if (!runtime.signal?.aborted) await runtime.output(`Warning: ${warning}`);

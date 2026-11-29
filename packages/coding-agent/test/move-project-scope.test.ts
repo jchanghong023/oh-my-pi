@@ -162,7 +162,6 @@ describe("/move re-scopes project-discovered capabilities", () => {
 				promptTemplates: [],
 				slashCommands: [],
 				enableLsp: false,
-				skipPythonPreflight: true,
 				rules: [],
 			}));
 			const live = session;

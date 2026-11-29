@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $env, $whichAll, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 
 const DEFAULT_ENV_ALLOWLIST = new Set([
 	"PATH",
@@ -270,13 +271,49 @@ export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, str
 	return runtimes;
 }
 
+/** Preset interpreter path used by the Linux company-intranet Eval environment. */
+const COMPANY_OFFLINE_PYTHON = "/software/public/python/3.11.4/bin/python3.11";
+
 /**
- * Resolve the highest-priority Python runtime. Prefer {@link enumeratePythonRuntimes}
+ * Candidate runtimes for Python Eval. On Linux in company-intranet mode, the
+ * preset Python 3.11 is tried before the normal compatible discovery. An
+ * explicit `python.interpreter` bypasses this ordering.
+ */
+export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string, string | undefined>): PythonRuntime[] {
+	const runtimes = enumeratePythonRuntimes(cwd, baseEnv);
+	if (process.platform !== "linux" || !isCompanyOffline()) return runtimes;
+
+	// Isolate the preset and PATH fallbacks from a stale venv or PYTHONPATH;
+	// existing venv candidates keep the environment they were detected with.
+	const env = { ...baseEnv };
+	delete env.VIRTUAL_ENV;
+	delete env.CONDA_PREFIX;
+	delete env.CONDA_DEFAULT_ENV;
+	delete env.PYTHONPATH;
+	delete env.PYTHONHOME;
+	if (fs.existsSync(COMPANY_OFFLINE_PYTHON)) {
+		const existing = runtimes.findIndex(runtime => runtime.pythonPath === COMPANY_OFFLINE_PYTHON);
+		if (existing !== -1) runtimes.splice(existing, 1);
+		runtimes.unshift({ pythonPath: COMPANY_OFFLINE_PYTHON, env });
+	}
+	const seen = new Set(runtimes.map(runtime => runtime.pythonPath));
+	for (const command of ["python3.15", "python3.14", "python3.13", "python3.12", "python3.11", "python3", "python"]) {
+		for (const pythonPath of $whichAll(command, { PATH: baseEnv.PATH })) {
+			if (seen.has(pythonPath)) continue;
+			seen.add(pythonPath);
+			runtimes.push({ pythonPath, env });
+		}
+	}
+	return runtimes;
+}
+
+/**
+ * Resolve the highest-priority Python Eval runtime. Prefer {@link enumerateEvalPythonRuntimes}
  * when you can probe candidates; this returns only the first one and throws when
  * no interpreter exists.
  */
 export function resolvePythonRuntime(cwd: string, baseEnv: Record<string, string | undefined>): PythonRuntime {
-	const [runtime] = enumeratePythonRuntimes(cwd, baseEnv);
+	const [runtime] = enumerateEvalPythonRuntimes(cwd, baseEnv);
 	if (!runtime) {
 		throw new Error("Python executable not found on PATH");
 	}

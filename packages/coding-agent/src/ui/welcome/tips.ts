@@ -23,7 +23,7 @@ const LINES: readonly string[] = tipsText
 	.filter(line => line.length > 0);
 
 /** The nag shown instead of a tip to one in ten sessions on the plain unicode preset. */
-export const NERD_FONT_NAG = "Please use nerdfont 😭.";
+export const NERD_FONT_NAG = "请使用 Nerd Font 字体。";
 
 /** Every tip with its markers resolved for the renderer: Tern pitches dropped under Tern, unmarked otherwise. */
 export function tipPool(tern: boolean): string[] {

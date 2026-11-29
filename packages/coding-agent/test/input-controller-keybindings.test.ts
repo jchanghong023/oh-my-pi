@@ -6,6 +6,13 @@ import type { KeyId } from "@oh-my-pi/pi-coding-agent/config/keybindings/key-id"
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import {
+	cfgDisplayToolActivity,
+	isCleanTranscript,
+	transcriptToolActivity,
+	type DisplayMode,
+	type ToolActivityMode,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
@@ -46,6 +53,8 @@ function createContext() {
 	const insertAtom = vi.spyOn(editor, "insertAtom");
 	const input = createInputHarness();
 	const keybindings = KeybindingsManager.inMemory({ ...KEYS });
+	let displayMode: DisplayMode = "detailed";
+	let toolActivity: ToolActivityMode = transcriptToolActivity(displayMode);
 	let focused: UiNode | null = editor.field;
 	let overlayVisible = false;
 	const writeRaw = vi.fn<(data: string) => void>();
@@ -130,7 +139,29 @@ function createContext() {
 		isBashMode: false,
 		isPythonMode: false,
 		isBtwMode: false,
-		toolActivity: "detailed",
+		get toolActivity() {
+			return toolActivity;
+		},
+		set toolActivity(value: ToolActivityMode) {
+			toolActivity = value;
+		},
+		get hideToolActivity() {
+			return toolActivity === "hidden";
+		},
+		get displayMode() {
+			return displayMode;
+		},
+		get cleanTranscript() {
+			return isCleanTranscript(displayMode);
+		},
+		setToolActivity(this: InteractiveModeContext, next: DisplayMode) {
+			if (displayMode !== next) {
+				displayMode = next;
+				toolActivity = transcriptToolActivity(next);
+				this.toolOutputExpanded = false;
+			}
+			cfgDisplayToolActivity.set(this.settings, next);
+		},
 		toolOutputExpanded: false,
 		settings: Settings.isolated(),
 		handleHotkeysCommand: vi.fn(),
@@ -1421,7 +1452,9 @@ describe("InputController global editor actions", () => {
 		expect(context.press("ctrl+g")).toBe("global");
 		expect(openExternalEditor).toHaveBeenCalledTimes(1);
 		expect(context.press("ctrl+shift+o")).toBe("global");
+		expect(context.ctx.displayMode).toBe("concise");
 		expect(context.ctx.toolActivity).toBe("concise");
+		expect(cfgDisplayToolActivity.get(context.ctx.settings)).toBe("concise");
 		expect(context.press("alt+l")).toBe("global");
 		expect(context.spies.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
 	});
@@ -1459,6 +1492,7 @@ describe("InputController global editor actions", () => {
 		expect(context.press("alt+l")).toBe("focused");
 		expect(context.press("ctrl+shift+o")).toBe("focused");
 		expect(context.spies.resetDisplayAfterAppearanceRefresh).not.toHaveBeenCalled();
+		expect(context.ctx.displayMode).toBe("detailed");
 		expect(context.ctx.toolActivity).toBe("detailed");
 
 		// A remapped display reset reaches the app again.

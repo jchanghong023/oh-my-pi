@@ -57,7 +57,6 @@ it("runs the primary's snapcompact transform on the auto-learn capture request",
 		slashCommands: [],
 		enableMCP: false,
 		enableLsp: false,
-		skipPythonPreflight: true,
 	});
 	try {
 		await session.sendUserMessage("hello");

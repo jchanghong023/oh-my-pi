@@ -1226,6 +1226,19 @@ export const cfgProvidersKimiApiFormat = register({
 	},
 });
 
+export const cfgProvidersThinkingProbe = register({
+	id: "providers.thinkingProbe",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Thinking Capability Probe",
+		description:
+			"Send an extra request to discover which thinking levels an unknown model supports. Off by default to avoid extra calls to internal and custom providers.",
+	},
+});
+
 export const cfgProvidersOpenaiWebsockets = register({
 	id: "providers.openaiWebsockets",
 	type: "enum",

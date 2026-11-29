@@ -18,7 +18,7 @@ export const BUILTIN_COMMIT_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		inlineHint: "[instructions]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
-			if (!runtime.session.getAdvertisedEvalPreludes().some(prelude => prelude.name === "commit")) {
+			if (!runtime.session.getEvalPreludes().some(prelude => prelude.name === "commit")) {
 				return usage("/commit needs the eval tool and the `commit.enabled` setting.", runtime);
 			}
 			try {

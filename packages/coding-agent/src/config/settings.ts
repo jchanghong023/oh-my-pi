@@ -314,6 +314,17 @@ function projectLayerForMerge(project: RawSettings): RawSettings {
 	return filteredRoles ? { ...project, modelRoles: filteredRoles } : project;
 }
 
+/**
+ * How a model role resolves in one instance's layers: a usable selector, an
+ * explicit clear (a `null`/unusable entry, including the runtime tombstones a
+ * `--preset` installs), or no mention at all. Only `absent` may fall back to
+ * process defaults.
+ */
+type ModelRoleResolution =
+	| { readonly kind: "assigned"; readonly modelId: string }
+	| { readonly kind: "cleared" }
+	| { readonly kind: "absent" };
+
 /** One instance's own layers, lowest precedence first. */
 interface OwnLayers {
 	global: RawSettings;
@@ -843,6 +854,13 @@ export class Settings {
 	 * role from this set, re-owning it.
 	 */
 	#untrustedRuntimeModelRoles = new Set<string>();
+	/**
+	 * Process model-role defaults below every configured layer. They are never
+	 * persisted; an explicit role — including a `null`/unusable clear in a preset,
+	 * overlay, or config layer — wins, and a loader can remove them again when its
+	 * lane stops applying.
+	 */
+	#defaultModelRoles: Readonly<Record<string, string>> | undefined;
 
 	/** Legacy `lastChangelogVersion` captured from config.yml during migration (now a marker file). */
 	#legacyLastChangelogVersion?: string;
@@ -1636,6 +1654,7 @@ export class Settings {
 		}
 		cloned.#global = structuredClone(this.#global);
 		cloned.#configOverlay = structuredClone(this.#configOverlay);
+		cloned.#defaultModelRoles = this.#modelRoleDefaults();
 		// A soft-pinned default yields to a value the clone's own scope configures.
 		cloned.#softPins = new Set(this.#softPins);
 		const layers = { ...cloned.#ownLayers(), overrides: this.#buildOriginalOverrides() };
@@ -2030,6 +2049,73 @@ export class Settings {
 	}
 
 	/**
+	 * The `modelRoles` map `layer` sets; `null` when the layer replaces the whole
+	 * map with a non-record (a bare `modelRoles:`), `undefined` when it sets none.
+	 */
+	#modelRoleMapInLayer(layer: RawSettings): Record<string, unknown> | null | undefined {
+		const value = getByPath(layer, ["modelRoles"]);
+		if (value === undefined) return undefined;
+		return isRecord(value) ? value : null;
+	}
+
+	/**
+	 * `role`'s selector inside a `modelRoles` map: `undefined` when the map does
+	 * not name it, `null` when it names it without a usable value (a
+	 * `null`/invalid entry). The distinction lets {@link #resolveModelRole}
+	 * separate "never configured" from "explicitly cleared".
+	 */
+	#modelRoleValueInMap(roles: Record<string, unknown>, role: ModelRole | string): string | null | undefined {
+		if (!Object.hasOwn(roles, role)) return undefined;
+		return modelRoleValueFromUnknown(roles[role]) ?? null;
+	}
+
+	/**
+	 * Resolve `role` through runtime override → config overlay → project →
+	 * global → overlay parent. A `null`/unusable entry is a tombstone on the
+	 * runtime and overlay layers (it blocks every lower layer) and on global,
+	 * as is a whole-map `modelRoles:` with no record. A project entry is not:
+	 * `null` there means "cleared in this project, fall back to global" (see
+	 * {@link projectLayerForMerge}), but with nothing below it still counts as
+	 * an explicit clear. Process defaults fill only an `absent` role.
+	 */
+	#resolveModelRole(role: ModelRole | string): ModelRoleResolution {
+		const runtimeRoles = this.#modelRoleMapInLayer(this.#overrides);
+		if (runtimeRoles === null) return { kind: "cleared" };
+		if (runtimeRoles !== undefined) {
+			const runtime = this.#modelRoleValueInMap(runtimeRoles, role);
+			if (runtime !== undefined) {
+				return runtime === null ? { kind: "cleared" } : { kind: "assigned", modelId: runtime };
+			}
+		}
+		const overlayRoles = this.#modelRoleMapInLayer(this.#configOverlay);
+		if (overlayRoles === null) return { kind: "cleared" };
+		if (overlayRoles !== undefined) {
+			const overlay = this.#modelRoleValueInMap(overlayRoles, role);
+			if (overlay !== undefined) {
+				return overlay === null ? { kind: "cleared" } : { kind: "assigned", modelId: overlay };
+			}
+		}
+		const projectRoles = this.#modelRoleMapInLayer(this.#project);
+		if (projectRoles === null) return { kind: "cleared" };
+		let projectCleared = false;
+		if (projectRoles !== undefined) {
+			const project = this.#modelRoleValueInMap(projectRoles, role);
+			if (project !== undefined && project !== null) return { kind: "assigned", modelId: project };
+			projectCleared = project === null;
+		}
+		const globalRoles = this.#modelRoleMapInLayer(this.#global);
+		if (globalRoles === null) return { kind: "cleared" };
+		if (globalRoles !== undefined) {
+			const global = this.#modelRoleValueInMap(globalRoles, role);
+			if (global !== undefined) {
+				return global === null ? { kind: "cleared" } : { kind: "assigned", modelId: global };
+			}
+		}
+		const inherited: ModelRoleResolution = this.#parent ? this.#parent.#resolveModelRole(role) : { kind: "absent" };
+		return projectCleared && inherited.kind === "absent" ? { kind: "cleared" } : inherited;
+	}
+
+	/**
 	 * Set the full `modelRoles` map on the runtime override layer without
 	 * routing through the public {@link override} method. Internal callers
 	 * (project edits, global fallback updates) use this so they can control
@@ -2236,18 +2322,28 @@ export class Settings {
 		preview.#configOverlay = this.#configOverlay;
 		preview.#overrides = { ...this.#overrides };
 		preview.#savedRuntimeModelRoleOverrides = new Map(this.#savedRuntimeModelRoleOverrides);
+		preview.#defaultModelRoles = this.#modelRoleDefaults();
 		preview.#remerge();
 		preview.replaceModelRoles(modelRoles);
 		return preview;
 	}
 
 	/**
-	 * Get a model role (helper for modelRoles record).
+	 * Get a model role (helper for modelRoles record). An explicit assignment —
+	 * including a `null`/unusable clear in any layer — wins over this process's
+	 * installed model-role defaults; only a role no layer mentions falls back.
 	 */
 	getModelRole(role: ModelRole | string): string | undefined {
-		const roles: unknown = cfgModelRoles.get(this);
-		if (!isRecord(roles)) return undefined;
-		return modelRoleValueFromUnknown(roles[role]);
+		const resolution = this.#resolveModelRole(role);
+		if (resolution.kind === "assigned") return resolution.modelId;
+		if (resolution.kind === "cleared") return undefined;
+		const defaults = this.#modelRoleDefaults();
+		return Object.hasOwn(defaults, role) ? defaults[role] : undefined;
+	}
+
+	/** Own process defaults, else the overlay parent's; `{}` when neither defines any. */
+	#modelRoleDefaults(): Readonly<Record<string, string>> {
+		return this.#defaultModelRoles ?? (this.#parent ? this.#parent.#modelRoleDefaults() : {});
 	}
 	/**
 	 * Get a model role from only the global settings layer (an {@link overlay}'s own, else its parent's).
@@ -2324,21 +2420,52 @@ export class Settings {
 	}
 
 	/**
-	 * Get all model roles (helper for modelRoles record).
+	 * Get all model roles (helper for modelRoles record). Like {@link getModelRole},
+	 * an explicit clear removes the role instead of resurrecting a process default;
+	 * defaults fill only roles no layer mentions.
 	 */
 	getModelRoles(): ReadOnlyDict<string> {
 		const roles: unknown = cfgModelRoles.get(this);
-		if (!isRecord(roles)) return {};
-
+		const defaults = this.#modelRoleDefaults();
 		const normalized: Record<string, string> = {};
-		for (const role in roles) {
-			if (!Object.hasOwn(roles, role)) continue;
-			const modelId = modelRoleValueFromUnknown(roles[role]);
-			if (modelId !== undefined) {
-				normalized[role] = modelId;
+		const roleNames = new Set<string>(Object.keys(defaults));
+		if (isRecord(roles)) {
+			for (const role in roles) {
+				if (Object.hasOwn(roles, role)) roleNames.add(role);
+			}
+		}
+
+		for (const role of roleNames) {
+			const resolution = this.#resolveModelRole(role);
+			if (resolution.kind === "assigned") {
+				normalized[role] = resolution.modelId;
+			} else if (resolution.kind === "absent" && Object.hasOwn(defaults, role)) {
+				normalized[role] = defaults[role];
 			}
 		}
 		return normalized;
+	}
+
+	/**
+	 * Install process model-role defaults for one lane without persisting them.
+	 * Configured roles and explicit clears always win. The returned disposer
+	 * removes only this installation, so a loader can drop the lane when it
+	 * becomes unavailable.
+	 */
+	installModelRoleDefaults(roles: ReadOnlyDict<string>): () => void {
+		const defaults: Record<string, string> = {};
+		for (const [role, modelId] of Object.entries(roles)) {
+			if (modelId) defaults[role] = modelId;
+		}
+		const previous = this.getModelRoles();
+		this.#defaultModelRoles = defaults;
+		if (!Bun.deepEquals(previous, this.getModelRoles())) this.#notifyChange(cfgModelRoles);
+		return () => {
+			if (this.#defaultModelRoles !== defaults) return;
+			const current = this.getModelRoles();
+			this.#defaultModelRoles = undefined;
+			if (!Bun.deepEquals(current, this.getModelRoles())) this.#notifyChange(cfgModelRoles);
+		};
 	}
 
 	/*

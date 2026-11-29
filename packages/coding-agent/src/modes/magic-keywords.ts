@@ -52,6 +52,8 @@ export interface MagicKeyword {
 	description: string;
 	/** Tools that must all be enabled for the notice to apply; the notice is skipped otherwise. */
 	requires: readonly string[];
+	/** Whether this keyword also has a built-in slash command that submits the same request. */
+	slashCommand?: true;
 	/** Render the hidden notice queued ahead of the user message. */
 	notice: (context: MagicKeywordContext) => string;
 }
@@ -65,9 +67,16 @@ export const CHILLAX_NOTICE: string = chillaxNotice.trim();
 /** Hidden notice for "jevify": bulk classification through the eval kernel's `judge()`. */
 export const JEVIFY_NOTICE: string = jevifyNotice.trim();
 
-/** Hidden notice for "orchestrate", naming only the tools the session actually exposes. */
-export function renderOrchestrateNotice({ tools }: Pick<MagicKeywordContext, "tools">): string {
-	return prompt.render(orchestrateNotice, { tools }).trim();
+/**
+ * Render the shared orchestration rules. `authority: "user"` drops the
+ * system-notice framing because the guidance rides in an explicit user
+ * request, never as harness authority.
+ */
+export function renderOrchestrateNotice(
+	{ tools }: Pick<MagicKeywordContext, "tools">,
+	options: { authority?: "user" } = {},
+): string {
+	return prompt.render(orchestrateNotice, { tools, userAuthority: options.authority === "user" }).trim();
 }
 
 /** Hidden notice for "workflowz", shaped by the active task/eval capabilities. */
@@ -92,6 +101,7 @@ export const MAGIC_KEYWORDS = [
 	{
 		id: "ultrathink",
 		word: "ultrathink",
+		slashCommand: true,
 		hue: [0, 330],
 		label: "Ultrathink Keyword",
 		description: "Let standalone ultrathink request maximum automatic thinking and append its hidden notice",
@@ -113,6 +123,7 @@ export const MAGIC_KEYWORDS = [
 	{
 		id: "orchestrate",
 		word: "orchestrate",
+		slashCommand: true,
 		hue: [150, 280],
 		label: "Orchestrate Keyword",
 		description: "Let standalone orchestrate append its hidden multi-agent orchestration notice",
@@ -123,6 +134,7 @@ export const MAGIC_KEYWORDS = [
 	{
 		id: "workflow",
 		word: "workflowz",
+		slashCommand: true,
 		hue: [30, 150],
 		label: "Workflow Keyword",
 		description: "Let standalone workflowz append its hidden eval workflow notice",

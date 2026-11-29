@@ -60,7 +60,7 @@ describe("startup composer prepaint graph", () => {
 		expectGraphExcludes(main, [
 			...featureOnly,
 			// Test the combined graph: loading these from launch instead of main is not a win.
-			/cli\/(?:auto-update|update-cli|build-service|gc-auto-compress|gc-compress|file-processor)\.ts$/,
+			/cli\/(?:update-cli|build-service|gc-auto-compress|gc-compress|file-processor)\.ts$/,
 			/session\/(?:foreign-session-import|claude-session-store|codex-session-store)\.ts$/,
 			/eval\/py\/kernel\.ts$/,
 			/utils\/src\/ar\/index\.ts$/,

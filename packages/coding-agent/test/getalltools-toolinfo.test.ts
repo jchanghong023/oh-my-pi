@@ -241,7 +241,6 @@ describe("AgentSession.getAllToolInfos", () => {
 				slashCommands: [],
 				enableMCP: false,
 				enableLsp: false,
-				skipPythonPreflight: true,
 				rules: [],
 				preloadedCustomToolPaths: [],
 			});

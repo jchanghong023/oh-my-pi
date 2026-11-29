@@ -1,7 +1,7 @@
 import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ToolConversationState } from "./tool-state";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { NotifyBatch } from "../async/notify";
 import type { Rule } from "../capability/rule";
@@ -10,7 +10,6 @@ import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
 import { EditTool } from "../edit";
-import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type {
 	BeforeSubagentSpawnEvent,
@@ -55,7 +54,13 @@ import { AskTool } from "./ask";
 import { AstEditTool } from "./ast-edit";
 import { AstGrepTool } from "./ast-grep";
 import { BashTool } from "./bash";
-import { type BuiltinToolName, type HiddenToolName, normalizeToolName, normalizeToolNames } from "./builtin-names";
+import {
+	type BuiltinToolName,
+	type HiddenToolName,
+	normalizeToolName,
+	normalizeToolNames,
+	type OptionalBuiltinToolName,
+} from "./builtin-names";
 import { type CheckpointState, CheckpointTool, type CompletedRewindState, RewindTool } from "./checkpoint";
 import { ContextNotesTool, NewContextTool } from "./context-notes";
 import { DebugTool } from "./debug";
@@ -73,6 +78,7 @@ import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
+import { OPENWIKI_QUERY_TOOLS } from "./openwiki";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
@@ -97,6 +103,7 @@ import {
 	cfgGlobEnabled,
 	cfgGrepEnabled,
 	cfgLaunchEnabled,
+	cfgOpenWikiToolsEnabled,
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
@@ -104,9 +111,9 @@ import {
 } from "./settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
+import { cfgBrowserEnabled } from "./browser/settings";
 import { cfgEditMode } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
-import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
@@ -207,8 +214,6 @@ export interface ToolSession {
 	getApiKey?: AgentOptions["getApiKey"];
 	/** Current session whose stored credential affinities should seed a child session. */
 	getCredentialSourceSessionId?: () => string | undefined;
-	/** Skip subprocess-kernel availability checks and warmup */
-	skipPythonPreflight?: boolean;
 	/** Pre-loaded context files (AGENTS.md, etc) */
 	contextFiles?: ContextFileEntry[];
 	/** No context files beyond `contextFiles`, not even for additional workspace roots (forwarded to subagents) */
@@ -584,7 +589,8 @@ export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool |
  * Public callable factory map. External callers may invoke `BUILTIN_TOOLS.read(session)` or
  * `BUILTIN_TOOLS[name](session)` to construct a tool directly.
  */
-export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
+export const BUILTIN_TOOLS: Record<BuiltinToolName | OptionalBuiltinToolName, ToolFactory> = {
+	...OPENWIKI_QUERY_TOOLS,
 	read: s => new ReadTool(s),
 	security_scan: s => new SecurityScanTool(s),
 	bash: s => new BashTool(s),
@@ -607,7 +613,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	task: s => TaskTool.create(s),
 	wait: s => new WaitTool(s),
 	todo: s => new TodoTool(s),
-	web_search: s => new WebSearchTool(s),
+	web_search: s => (isIntranetDisabledTool("web_search") ? null : new WebSearchTool(s)),
 	write: s => new WriteTool(s),
 	memory_edit: MemoryEditTool.createIf,
 	retain: MemoryRetainTool.createIf,
@@ -630,9 +636,9 @@ export type ToolName = BuiltinToolName;
  * reconcile. Memory-backend tools other than `learn` follow `memory.backend` through
  * the memory backend's own tool replacement instead.
  */
-export const SETTINGS_GATED_BUILTIN_TOOL_NAMES: readonly BuiltinToolName[] = (
-	Object.keys(BUILTIN_TOOLS) as BuiltinToolName[]
-).filter(name => name === "learn" || !(MEMORY_BACKEND_TOOL_NAMES as readonly string[]).includes(name));
+export const SETTINGS_GATED_BUILTIN_TOOL_NAMES = (Object.keys(BUILTIN_TOOLS) as (keyof typeof BUILTIN_TOOLS)[]).filter(
+	name => name === "learn" || !(MEMORY_BACKEND_TOOL_NAMES as readonly string[]).includes(name),
+);
 
 /** Built-in tool selection {@link createTools} constructs for a session under its current settings. */
 export interface BuiltinToolPlan {
@@ -646,6 +652,42 @@ export interface BuiltinToolPlan {
 
 function canUseTaskTool(session: Pick<ToolSession, "settings" | "taskDepth">): boolean {
 	return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
+}
+
+/**
+ * Company intranet mode disables external web access through the shared tool
+ * registry and the browser eval prelude. One-shot `--offline` does not.
+ */
+function isIntranetDisabledTool(name: string): boolean {
+	return name === "web_search" && isCompanyOffline();
+}
+
+const INTRANET_DISABLED_EVAL_PRELUDES = new Set(["browser"]);
+const intranetPreludeRestrictedSessions = new WeakSet<ToolSession>();
+
+/**
+ * Hide external-browser preludes from every consumer of the session's eval
+ * prelude lists (prompt advertisement, MCP filtering, eval execution). The
+ * session's local prelude builder reads `browser.enabled`, so the same mode
+ * also pins both external-web settings off for this session without touching
+ * persisted user configuration.
+ */
+function applyIntranetToolRestrictions(session: ToolSession): void {
+	if (!isCompanyOffline()) return;
+	cfgBrowserEnabled.override(session.settings, false);
+	cfgWebSearchEnabled.override(session.settings, false);
+	if (intranetPreludeRestrictedSessions.has(session)) return;
+	intranetPreludeRestrictedSessions.add(session);
+	const getPreludes = session.getEvalPreludes?.bind(session);
+	if (getPreludes) {
+		session.getEvalPreludes = () =>
+			getPreludes().filter(prelude => !INTRANET_DISABLED_EVAL_PRELUDES.has(prelude.name));
+	}
+	const getAdvertised = session.getAdvertisedEvalPreludes?.bind(session);
+	if (getAdvertised) {
+		session.getAdvertisedEvalPreludes = () =>
+			getAdvertised().filter(prelude => !INTRANET_DISABLED_EVAL_PRELUDES.has(prelude.name));
+	}
 }
 
 /** Whether startup can begin the agent scan for the requested built-in task tool. */
@@ -693,31 +735,9 @@ async function buildBuiltinToolPlan(
 	const backends = resolveEvalBackends(session);
 	const allowPython = backends.python;
 	const allowJs = backends.js;
-	const skipEvalPreflight = session.skipPythonPreflight === true;
-	// Eval tool is enabled if ANY backend is reachable. JS needs no preflight, so
-	// we only probe Python when JS is disabled — otherwise allowEval is
-	// already true and per-backend availability is checked at first invocation.
-	let pythonAvailable = true;
-	const evalRequested = requestedTools === undefined || requestedTools.includes("eval");
-	if (!skipEvalPreflight && !allowJs && evalRequested) {
-		if (allowPython) {
-			const availability = await logger.time(
-				"createTools:pythonCheck",
-				checkPythonKernelAvailability,
-				session.cwd,
-				cfgPythonInterpreter.get(session.settings)?.trim() || undefined,
-			);
-			pythonAvailable = availability.ok;
-			if (!availability.ok) {
-				logger.warn("Python kernel unavailable and JS backend disabled", { reason: availability.reason });
-			}
-		}
-	}
-
-	const effectivePythonAllowed = allowPython && pythonAvailable;
-	// Eval is exposed whenever any backend is reachable. A backend may be
-	// unreachable, in which case eval dispatches exclusively to the others.
-	const allowEval = effectivePythonAllowed || allowJs;
+	// Eval is exposed whenever any backend is reachable. Python availability is
+	// checked at the first actual Python Eval run, never while building tools.
+	const allowEval = allowPython || allowJs;
 
 	// Checkpoint and rewind are a pair: listing one without the other strands
 	// the agent (it can checkpoint but not rewind, or vice versa). Auto-include
@@ -813,7 +833,9 @@ async function buildBuiltinToolPlan(
 		if (name === "gitlab") return cfgGitlabEnabled.get(session.settings);
 		if (name === "ast_grep") return cfgAstGrepEnabled.get(session.settings);
 		if (name === "ast_edit") return cfgAstEditEnabled.get(session.settings);
-		if (name === "web_search") return cfgWebSearchEnabled.get(session.settings);
+		if (name === "web_search")
+			return !isIntranetDisabledTool("web_search") && cfgWebSearchEnabled.get(session.settings);
+		if (Object.hasOwn(OPENWIKI_QUERY_TOOLS, name)) return cfgOpenWikiToolsEnabled.get(session.settings);
 		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
 		if (name === "ask") return cfgAskEnabled.get(session.settings);
@@ -909,6 +931,7 @@ export async function createTools(
 	toolNames?: string[],
 	options?: CreateToolsOptions,
 ): Promise<Tool[]> {
+	applyIntranetToolRestrictions(session);
 	const restrictToolNames = session.restrictToolNames === true;
 	const { requestedTools, names } = await buildBuiltinToolPlan(session, toolNames, options?.resolveAutoFind);
 	const allTools: Record<string, ToolFactory> = { ...BUILTIN_TOOLS, ...HIDDEN_TOOLS };

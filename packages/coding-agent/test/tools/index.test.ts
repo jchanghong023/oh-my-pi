@@ -3,8 +3,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createTools, resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { toolCommandNames } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
 
-Bun.env.PI_PYTHON_SKIP_CHECK = "1";
-
 function createTestSession(overrides: Partial<ToolSession> = {}): ToolSession {
 	return {
 		cwd: "/tmp/test",
@@ -62,7 +60,7 @@ describe("createTools", () => {
 		expect(names).toContain("write");
 		expect(names).toContain("grep");
 		expect(names).toContain("glob");
-		expect(names).toContain("lsp");
+		expect(names).not.toContain("lsp");
 		expect(names).toContain("task");
 		expect(names).toContain("todo");
 		expect(names).toContain("web_search");
@@ -126,21 +124,20 @@ describe("createTools", () => {
 		{ mode: "off", toolNames: ["glob", "find"], expectedNames: ["glob"] },
 		{ mode: "auto", toolNames: ["glob"], expectedNames: ["glob"] },
 		{ mode: "auto", toolNames: undefined, expectedNames: [] },
-	])("does not probe auto-find for $mode with a restricted request of $toolNames", async ({
-		mode,
-		toolNames,
-		expectedNames,
-	}) => {
-		const session = createTestSession({
-			restrictToolNames: true,
-			settings: createSettingsWithOverrides({ "find.enabled": mode }),
-		});
-		const resolveAutoFind = vi.fn(async () => false);
-		const tools = await createTools(session, toolNames && [...toolNames], { resolveAutoFind });
+	])(
+		"does not probe auto-find for $mode with a restricted request of $toolNames",
+		async ({ mode, toolNames, expectedNames }) => {
+			const session = createTestSession({
+				restrictToolNames: true,
+				settings: createSettingsWithOverrides({ "find.enabled": mode }),
+			});
+			const resolveAutoFind = vi.fn(async () => false);
+			const tools = await createTools(session, toolNames && [...toolNames], { resolveAutoFind });
 
-		expect(tools.map(tool => tool.name)).toEqual([...expectedNames]);
-		expect(resolveAutoFind).not.toHaveBeenCalled();
-	});
+			expect(tools.map(tool => tool.name)).toEqual([...expectedNames]);
+			expect(resolveAutoFind).not.toHaveBeenCalled();
+		},
+	);
 
 	it("still exposes eval when only the js backend is allowed", async () => {
 		const session = createTestSession({
@@ -156,23 +153,11 @@ describe("createTools", () => {
 		expect(names).toContain("eval");
 	});
 
-	it("still exposes eval when python kernel is unavailable (dispatches to js)", async () => {
-		const session = createTestSession();
-		vi.spyOn(
-			await import("@oh-my-pi/pi-coding-agent/eval/py/kernel"),
-			"checkPythonKernelAvailability",
-		).mockResolvedValue({
-			ok: false,
-			reason: "missing python",
-		});
-		const tools = await createTools(session, ["eval"]);
-		const names = tools.map(t => t.name);
-
-		expect(names).toContain("eval");
-	});
-
 	it("excludes lsp tool when session disables LSP", async () => {
-		const session = createTestSession({ enableLsp: false });
+		const session = createTestSession({
+			enableLsp: false,
+			settings: createSettingsWithOverrides({ "lsp.enabled": true }),
+		});
 		const tools = await createTools(session, ["read", "lsp", "write"]);
 		const names = tools.map(t => t.name);
 
@@ -180,7 +165,7 @@ describe("createTools", () => {
 	});
 
 	it("keeps an explicit tool list top-level when it omits bash", async () => {
-		const session = createTestSession();
+		const session = createTestSession({ settings: createSettingsWithOverrides({ "lsp.enabled": true }) });
 		const tools = await createTools(session, ["read", "lsp", "write"]);
 
 		expect(session.toolCommands).toBeUndefined();

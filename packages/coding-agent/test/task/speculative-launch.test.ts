@@ -3,10 +3,9 @@
  *
  * 1. The scanner surfaces a `tasks[]` item only once its object closes —
  *    braces/quotes inside strings never close it early.
- * 2. An item's subagent starts while later items still stream; dispatch
- *    adopts the running agents instead of spawning duplicates.
- * 3. A finished call that is invalid, or whose items differ from what was
- *    launched, aborts every speculative agent.
+ * 2. Streamed items prepare early, but detached executors start only after
+ *    dispatch admits them against the root session's background limit.
+ * 3. An invalid or changed call discards prepared items without running them.
  * 4. The host only authorizes launches under auto-allow approval with no
  *    extension lifecycle handlers.
  */
@@ -20,6 +19,7 @@ import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -72,7 +72,6 @@ function makeResult(id: string): SingleResult {
 /** Observable lifecycle of one mocked subagent run, keyed by agent id. */
 interface SpawnEvents {
 	started: PromiseWithResolvers<void>;
-	aborted: PromiseWithResolvers<void>;
 	release: PromiseWithResolvers<void>;
 }
 
@@ -137,7 +136,6 @@ describe("task speculative launch", () => {
 		if (!events) {
 			events = {
 				started: Promise.withResolvers<void>(),
-				aborted: Promise.withResolvers<void>(),
 				release: Promise.withResolvers<void>(),
 			};
 			spawns.set(id, events);
@@ -165,7 +163,6 @@ describe("task speculative launch", () => {
 			options.signal?.addEventListener(
 				"abort",
 				() => {
-					events.aborted.resolve();
 					events.release.resolve();
 				},
 				{ once: true },
@@ -186,19 +183,41 @@ describe("task speculative launch", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	it("starts each item as it closes and dispatch adopts the running agents", async () => {
+	it("dispatch starts each prepared item once after background admission", async () => {
 		const { tool, manager, session } = await openSession();
+		// ID reservation marks preparation: each call is one item prepared ahead
+		// of execution. Dispatch must adopt those runs instead of preparing again.
+		const allocations: string[] = [];
+		const alphaPrepared = Promise.withResolvers<void>();
+		const betaPrepared = Promise.withResolvers<void>();
+		const allocate = AgentOutputManager.prototype.allocate;
+		vi.spyOn(AgentOutputManager.prototype, "allocate").mockImplementation(async function (
+			this: AgentOutputManager,
+			id: string,
+		) {
+			const allocated = await allocate.call(this, id);
+			allocations.push(allocated);
+			if (allocations.length === 1) alphaPrepared.resolve();
+			else if (allocations.length === 2) betaPrepared.resolve();
+			return allocated;
+		});
 
 		session.update(toolCall, alphaClosed);
-		await spawn("Alpha").started.promise;
-		expect(startedIds.has("Beta")).toBe(false);
+		await alphaPrepared.promise;
+		expect(allocations).toEqual(["Alpha"]);
+		expect(executorModule.runSubprocess).not.toHaveBeenCalled();
 
 		session.finalize({ toolCall, args });
-		await spawn("Beta").started.promise;
+		await betaPrepared.promise;
+		expect(allocations).toEqual(["Alpha", "Beta"]);
+		expect(executorModule.runSubprocess).not.toHaveBeenCalled();
 
 		const result = await tool.execute(toolCall.id, args);
+		await Promise.all([spawn("Alpha").started.promise, spawn("Beta").started.promise]);
 
 		expect(executorModule.runSubprocess).toHaveBeenCalledTimes(2);
+		// Both prepared runs were adopted: no third id was reserved.
+		expect(allocations).toEqual(["Alpha", "Beta"]);
 		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha", "Beta"]);
 		spawn("Alpha").release.resolve();
 		spawn("Beta").release.resolve();
@@ -216,9 +235,9 @@ describe("task speculative launch", () => {
 		};
 		const original = structuredClone(submitted);
 		session.update(toolCall, JSON.stringify(submitted));
-		await spawn("Alpha").started.promise;
 		session.finalize({ toolCall, args: submitted });
 		const result = await tool.execute(toolCall.id, submitted);
+		await spawn("Alpha").started.promise;
 		expect(executorModule.runSubprocess).toHaveBeenCalledTimes(1);
 		expect(submitted).toEqual(original);
 		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha"]);
@@ -227,11 +246,9 @@ describe("task speculative launch", () => {
 		expect(manager.getJob("Alpha")!.status).toBe("completed");
 	});
 
-	it("aborts launched agents when the finished call is invalid", async () => {
+	it("discards prepared agents without executing an invalid finished call", async () => {
 		const { session } = await openSession();
 		session.update(toolCall, alphaClosed);
-		await spawn("Alpha").started.promise;
-
 		session.finalize({
 			toolCall,
 			args: {
@@ -243,15 +260,16 @@ describe("task speculative launch", () => {
 			},
 		});
 
-		await spawn("Alpha").aborted.promise;
-		expect([...startedIds]).toEqual(["Alpha"]);
+		// Adopt with the streamed Alpha's planned params: `finalize` must have
+		// closed the session, or this returns the prepared run instead of none.
+		const adopted = await session.adopt([{ agent: "task", name: "Alpha", task: "Do A.", context: "ctx" }]);
+		expect(adopted.size).toBe(0);
+		expect(startedIds.size).toBe(0);
 	});
 
-	it("aborts launched agents when finished items differ from what launched", async () => {
+	it("discards prepared agents when the finished items differ", async () => {
 		const { session } = await openSession();
 		session.update(toolCall, alphaClosed);
-		await spawn("Alpha").started.promise;
-
 		const changed = {
 			context: "ctx",
 			tasks: [
@@ -262,8 +280,11 @@ describe("task speculative launch", () => {
 		expect(session.matchesFinalArgs(changed)).toBe(false);
 		session.finalize({ toolCall, args: changed });
 
-		await spawn("Alpha").aborted.promise;
-		expect([...startedIds]).toEqual(["Alpha"]);
+		// Matching the streamed Alpha's planned params proves `finalize` discarded
+		// it; adoption would otherwise hand the prepared run back.
+		const adopted = await session.adopt([{ agent: "task", name: "Alpha", task: "Do A.", context: "ctx" }]);
+		expect(adopted.size).toBe(0);
+		expect(startedIds.size).toBe(0);
 	});
 });
 

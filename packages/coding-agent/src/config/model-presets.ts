@@ -86,7 +86,7 @@ export function applyModelPresetOverrides(
 	if (typeof preset === "string") return { kind: "invalid", reason: preset };
 	// `null` tombstones hide roles from lower layers. The preset's record wins whole.
 	const roles: Record<string, string | null> = {};
-	for (const role of Object.keys(settings.getModelRoles())) {
+	for (const role of Object.keys(configuredModelRoles(settings))) {
 		if (!Object.hasOwn(preset.modelRoles, role)) roles[role] = null;
 	}
 	Object.assign(roles, preset.modelRoles);
@@ -120,12 +120,26 @@ export function getModelPresetNames(settings: Settings): string[] {
 }
 
 /**
+ * Effective role assignments that come from a settings layer rather than a
+ * process fallback (`installModelRoleDefaults`). Presets store and compare only
+ * user choices: a company lane's defaults are never snapshotted, never make a
+ * preset look active, and never look shadowed.
+ */
+function configuredModelRoles(settings: Settings): Record<string, string> {
+	const roles: Record<string, string> = {};
+	for (const [role, modelId] of Object.entries(settings.getModelRoles())) {
+		if (modelId !== undefined && settings.getModelRoleProvenance(role) !== "default") roles[role] = modelId;
+	}
+	return roles;
+}
+
+/**
  * First saved preset (by name) the current setup matches: identical effective
  * role assignments and, when the preset records one, the same default thinking
  * level. Undefined when the roles were edited past every preset.
  */
 export function findActiveModelPreset(settings: Settings): string | undefined {
-	const roles = settings.getModelRoles();
+	const roles = configuredModelRoles(settings);
 	// Same filter as `saveModelPreset`: empty selectors are never stored.
 	const roleIds = Object.keys(roles).filter(role => roles[role]);
 	const thinking = cfgDefaultThinkingLevel.get(settings);
@@ -154,7 +168,7 @@ export function saveModelPreset(settings: Settings, name: string): ModelPreset {
 		throw new Error(`Invalid preset name "${name}": use a letter, then letters, digits, - or _`);
 	}
 	const modelRoles: Record<string, string> = {};
-	for (const [role, selector] of Object.entries(settings.getModelRoles())) {
+	for (const [role, selector] of Object.entries(configuredModelRoles(settings))) {
 		if (selector) modelRoles[role] = selector;
 	}
 	const preset: ModelPreset = { modelRoles, defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings) };
@@ -289,36 +303,43 @@ function pickAutomaticDefault(session: ModelPresetSession, candidates: Model[]):
 
 /**
  * Resolve a default model and thinking selector against the prospective role assignments.
+ * An implicit process default is a preference; fall back to automatic selection if unusable.
  * Without an explicit `:level` on the selector, the preset's own `defaultThinkingLevel`
  * applies even when a higher layer still decides the setting — the switch is for this
  * session; the shadowing layer is reported separately.
  */
 function resolvePresetDefault(
+	settings: Settings,
 	session: ModelPresetSession,
 	candidates: Model[],
 	preset: ModelPreset,
-	roleValue: string | undefined,
-	options: { settings: Settings; roleLookup: ModelRoleLookup },
+	{
+		roleValue,
+		implicit,
+		roleLookup,
+	}: { roleValue: string | undefined; implicit: boolean; roleLookup: ModelRoleLookup },
 ): { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | string {
 	const fallbackLevel =
-		preset.defaultThinkingLevel ?? parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(options.settings));
-	if (!roleValue) {
-		const model = pickAutomaticDefault(session, candidates);
-		return model ? { model, thinkingLevel: fallbackLevel } : "no model with configured credentials is available";
+		preset.defaultThinkingLevel ?? parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings));
+	if (roleValue) {
+		const resolved = resolveModelRoleValue(roleValue, candidates, { settings, roleLookup });
+		if (!resolved.model) {
+			if (!implicit) return `default model \`${roleValue}\` is not available`;
+		} else if (!session.modelRegistry.hasConfiguredAuth(resolved.model)) {
+			if (!implicit) return `no credentials for ${resolved.model.provider}/${resolved.model.id}`;
+		} else {
+			return {
+				model: resolved.model,
+				thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : fallbackLevel,
+			};
+		}
 	}
-	const resolved = resolveModelRoleValue(roleValue, candidates, options);
-	if (!resolved.model) return `default model \`${roleValue}\` is not available`;
-	if (!session.modelRegistry.hasConfiguredAuth(resolved.model)) {
-		return `no credentials for ${resolved.model.provider}/${resolved.model.id}`;
-	}
-	return {
-		model: resolved.model,
-		thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : fallbackLevel,
-	};
+	const model = pickAutomaticDefault(session, candidates);
+	return model ? { model, thinkingLevel: fallbackLevel } : "no model with configured credentials is available";
 }
 
 function shadowedRoles(settings: Settings, preset: ModelPreset): ModelPresetShadowedRole[] {
-	const effective = settings.getModelRoles();
+	const effective = configuredModelRoles(settings);
 	const roles = new Set([...Object.keys(effective), ...Object.keys(preset.modelRoles)]);
 	const shadowed: ModelPresetShadowedRole[] = [];
 	for (const role of [...roles].sort((a, b) => a.localeCompare(b))) {
@@ -371,19 +392,27 @@ async function applyModelPresetLocked(
 	const prospective = settings.previewModelRoles(preset.modelRoles);
 	const roleLookup: ModelRoleLookup = prospective;
 	const candidates = roleModelCandidates(session, roleLookup);
-	const options = { settings, roleLookup };
 	const presetDefault = Object.hasOwn(preset.modelRoles, "default") ? preset.modelRoles.default : undefined;
 	const effectiveDefault = roleLookup.getModelRole("default");
+	const source = prospective.getModelRoleProvenance("default");
 	if (presetDefault && presetDefault !== effectiveDefault) {
-		const result = resolvePresetDefault(session, candidates, preset, presetDefault, options);
+		const result = resolvePresetDefault(settings, session, candidates, preset, {
+			roleValue: presetDefault,
+			implicit: false,
+			roleLookup,
+		});
 		if (typeof result === "string") return { kind: "unavailable", reason: result };
 	}
-	const live = resolvePresetDefault(session, candidates, preset, effectiveDefault, options);
+	const live = resolvePresetDefault(settings, session, candidates, preset, {
+		roleValue: effectiveDefault,
+		implicit: source === "default",
+		roleLookup,
+	});
 	if (typeof live === "string") {
-		// When another layer will still decide `default`, name it: the user never chose that model in the preset.
+		// When an explicit layer will still decide `default`, name it: the user never chose that model in the preset.
 		const reason =
-			effectiveDefault !== undefined && effectiveDefault !== presetDefault
-				? `${live} (default set by ${SOURCE_LABELS[prospective.getModelRoleProvenance("default")]})`
+			source !== "default" && effectiveDefault !== undefined && effectiveDefault !== presetDefault
+				? `${live} (default set by ${SOURCE_LABELS[source]})`
 				: live;
 		return { kind: "unavailable", reason };
 	}

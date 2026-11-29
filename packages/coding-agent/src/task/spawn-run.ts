@@ -7,6 +7,10 @@
  * owner that adopts it binds its abort signal and progress/artifact sinks via
  * {@link SpawnRun.attach}, and the latest progress update replays on attach so
  * a run that advanced before adoption is not rendered as pending.
+ *
+ * A detached (job-backed) run's body also waits on {@link SpawnRun.admit}: the
+ * permit bounds concurrency, while admission (the root's background-job cap)
+ * decides whether the run may reach its executor at all.
  */
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { TaskToolDetails } from "./task-details";
@@ -57,6 +61,15 @@ export class SpawnRun {
 	#retainedCleanup: (() => Promise<void>) | undefined;
 	#discarded = false;
 	/**
+	 * Admission gate of a detached run: its body waits here until the owning
+	 * job admits it, and {@link SpawnRun.admit} settles it, so a refused
+	 * background-job admission never reaches the executor. Unused by inline
+	 * runs, which no job owns.
+	 */
+	readonly #admission = Promise.withResolvers<void>();
+	#admissionSettled = false;
+	#onAdmissionAbort: (() => void) | undefined;
+	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
 	 * source of its job widget; closed once the run settles.
 	 */
@@ -74,8 +87,23 @@ export class SpawnRun {
 	) {
 		const invokedAt = Date.now();
 		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
+		if (this.identity.detached) {
+			// A detached run is job-backed: the permit may be held before its job
+			// exists (speculative launch), so the gate, not the permit, decides
+			// when the body may start. Discarding or cancelling settles it so a
+			// body parked here releases the permit instead of waiting forever.
+			this.#onAdmissionAbort = () => {
+				this.#closeAdmissionGate();
+				this.#admission.reject(this.#controller.signal.reason ?? new Error("Spawn run aborted before admission"));
+			};
+			if (this.#controller.signal.aborted) this.#onAdmissionAbort();
+			else this.#controller.signal.addEventListener("abort", this.#onAdmissionAbort, { once: true });
+			// The body and `admit` both observe the gate; keep a pre-body rejection quiet.
+			void this.#admission.promise.catch(() => {});
+		}
 		this.result = this.started.then(async timing => {
 			try {
+				if (this.identity.detached) await this.#admission.promise;
 				return await body({
 					signal: this.#controller.signal,
 					timing,
@@ -122,6 +150,37 @@ export class SpawnRun {
 			if (owner.onArtifactsRetained) owner.onArtifactsRetained(retained);
 			else void retained();
 		}
+	}
+
+	/**
+	 * Let a detached run's body start: run the owning job's admission and
+	 * settle the gate only on success, so a refused (or cancelled) admission
+	 * never reaches the executor and releases the permit through `result`.
+	 * The gate is awaited afterwards too: a cancellation that landed while
+	 * `confirm` was in flight (a worker's admission is a round trip) already
+	 * rejected it, so the caller observes the abort instead of reporting a
+	 * start that never happens.
+	 */
+	async admit(confirm: () => void | Promise<void>): Promise<void> {
+		if (!this.#admissionSettled) {
+			try {
+				await confirm();
+			} catch (error) {
+				this.#closeAdmissionGate();
+				this.#admission.reject(error);
+				throw error;
+			}
+			this.#closeAdmissionGate();
+			this.#admission.resolve();
+		}
+		await this.#admission.promise;
+	}
+
+	/** Settle the admission gate once, dropping its abort listener. */
+	#closeAdmissionGate(): void {
+		if (this.#admissionSettled) return;
+		this.#admissionSettled = true;
+		if (this.#onAdmissionAbort) this.#controller.signal.removeEventListener("abort", this.#onAdmissionAbort);
 	}
 
 	/** Abort an unadopted run and drop anything it retained; nothing ever consumes its result. */

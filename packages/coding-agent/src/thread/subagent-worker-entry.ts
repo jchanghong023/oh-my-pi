@@ -9,8 +9,10 @@
  *
  * Its first import routes every log record to main (`./worker-log-install`)
  * before the rest of its graph evaluates. Like the CLI's network bootstrap, it
- * then installs PI_PROXY handling on this realm's `globalThis.fetch` (each
- * worker realm has its own), before any service can make a request.
+ * then installs the runtime TLS default and PI_PROXY handling on this realm's
+ * `globalThis.fetch` (each worker realm has its own), before any service can
+ * make a request: subagent inference executes here, on this realm's fetch, not
+ * on the parent's.
  *
  * This module only wires the link: thread identity, every service's worker
  * hooks, and the `boot`/`ping` handlers. It deliberately performs no
@@ -19,7 +21,7 @@
  */
 import "./worker-log-install";
 import { MessagePort, parentPort } from "node:worker_threads";
-import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
+import { applyForkNetworkDefaults, installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { isThreadId, setCurrentThreadId } from "./identity";
@@ -28,6 +30,10 @@ import { type RpcFrame, RpcLink } from "./rpc";
 import { THREAD_SERVICES } from "./services/index";
 import { warmUpSubagentWorker } from "./worker-warm-up";
 
+// Each realm has its own `globalThis.fetch`: install the same defaults the CLI
+// gives the main realm, in the same order, so subagent inference honors the
+// runtime TLS policy while an explicit NODE_TLS_REJECT_UNAUTHORIZED still wins.
+applyForkNetworkDefaults();
 installGlobalProxyFetch();
 
 if (!parentPort) throw new Error("subagent-worker-entry: missing parentPort");

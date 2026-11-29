@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import type { EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
 import { enforceInlineByteCap } from "../streaming-output";
@@ -53,12 +54,7 @@ import { ToolError } from "../tool-errors";
 import { toolResult } from "../tool-result";
 import { clampTimeout } from "../tool-timeouts";
 
-import {
-	cfgBrowserHeadless,
-	cfgBrowserIdleCloseSec,
-	cfgBrowserWebKit,
-	cfgBrowserWebKitPath,
-} from "./settings";
+import { cfgBrowserHeadless, cfgBrowserIdleCloseSec, cfgBrowserWebKit, cfgBrowserWebKitPath } from "./settings";
 import { cfgToolsMaxTimeout } from "../settings";
 
 import { chromiumKind, configuredRelayUrl, ownBrowserKind, resolveBrowserKind, selectBrowserKind } from "./select-kind";
@@ -196,6 +192,7 @@ export async function invokeBrowser(
 	parameters: unknown,
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
+	if (isCompanyOffline()) throw new ToolError("Browser is unavailable in company intranet mode.");
 	const parsed = browserSchema(withStringApp(parameters));
 	if (parsed instanceof type.errors) {
 		throw new ToolError(`browser received invalid arguments: ${parsed.summary}`);

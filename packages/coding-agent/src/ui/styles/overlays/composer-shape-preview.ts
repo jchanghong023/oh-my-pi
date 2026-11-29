@@ -22,8 +22,8 @@ import {
 export interface PreviewStatus {
 	/** Status for the shape's top chrome at `width` cells. */
 	top(attachment: StatusAttachment, width: number): ComposerStatusContent | undefined;
-	/** The bottom bar with `groups` at `width` cells ("" when nothing shows). */
-	bottom(groups: "full" | "left", width: number): string;
+	/** The bottom bar with `groups` at `width` cells, wrapped rows included (empty when nothing shows). */
+	bottom(groups: "full" | "left", width: number): readonly string[];
 }
 
 /** Narrowest preview. */
@@ -73,6 +73,7 @@ export function composerShapePreviewRows(theme: Theme, id: string, width: number
 	const rows: string[] = [];
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
+	for (const row of content?.overflow ?? []) rows.push(spaces(side) + row);
 	rows.push(
 		...composerRowLines(shape, {
 			...chrome,
@@ -88,10 +89,10 @@ export function composerShapePreviewRows(theme: Theme, id: string, width: number
 	if (bottom !== undefined) rows.push(bottom);
 	const bar = shape.bottomBar ?? "none";
 	if (bar !== "none" && status) {
-		const row = status.bottom(bar, width);
-		if (row) {
+		const statusRows = status.bottom(bar, width);
+		if (statusRows.length > 0) {
 			if (shape.bottomBarGap) rows.push("");
-			rows.push(row);
+			rows.push(...statusRows);
 		}
 	}
 	return rows;

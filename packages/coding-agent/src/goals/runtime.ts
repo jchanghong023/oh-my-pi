@@ -3,14 +3,36 @@ import goalBudgetLimitPrompt from "../prompts/goals/goal-budget-limit.md" with {
 import goalContinuationPrompt from "../prompts/goals/goal-continuation.md" with { type: "text" };
 import goalModeActivePrompt from "../prompts/goals/goal-mode-active.md" with { type: "text" };
 import type { Goal } from "../tools/details/goal";
-import type { GoalBudgetSteering, GoalModeState, GoalRuntimeEvent, GoalTokenUsage } from "./state";
+import { type GoalAutopilotRequest, hasEarlierGoalAutopilotReview } from "./request-context";
+import {
+	type GoalBudgetSteering,
+	type GoalRuntimeEvent,
+	type GoalTokenUsage,
+	type LocalGoalModeState,
+	publicGoalModeState,
+} from "./state";
+
+/** A budget-limited response can finish a review but has no Autopilot approval scope. */
+export class GoalAutopilotCompletionRequest {
+	constructor(
+		readonly run: GoalAutopilotRequest["run"],
+		readonly isCurrent: () => boolean,
+	) {}
+
+	/** Completion-only identity: this request never grants ordinary approval. */
+	isCompletionCurrent(): boolean {
+		return this.isCurrent();
+	}
+}
 
 export interface GoalRuntimeHost {
-	getState(): GoalModeState | undefined;
-	setState(state: GoalModeState | undefined): void;
+	getState(): LocalGoalModeState | undefined;
+	setState(state: LocalGoalModeState | undefined): void;
+	/** A new run started for this goal, so no response captured before the resume is current. */
+	onAutopilotResumed?(goalId: string, source: "explicit" | "restored"): void;
 	getCurrentUsage(): GoalTokenUsage;
 	emit(event: GoalRuntimeEvent): void | Promise<void>;
-	persist(mode: "goal" | "goal_paused" | "none", state?: GoalModeState): void;
+	persist(mode: "goal" | "goal_paused" | "none", state?: LocalGoalModeState): void;
 	sendHiddenMessage(message: {
 		customType: string;
 		content: string;
@@ -36,13 +58,20 @@ export interface GoalRuntimeSnapshot {
 	budgetReportedFor?: string;
 }
 
+export interface GoalStartInput {
+	objective: string;
+	tokenBudget?: number;
+	/** Marks `/goal-autopilot`: unattended authorization and a completion review gate. */
+	autoOrchestrate?: boolean;
+}
+
 export type GoalPromptKind = "active" | "continuation" | "budget-limit";
 
 function cloneGoal(goal: Goal): Goal {
 	return { ...goal };
 }
 
-function cloneState(state: GoalModeState): GoalModeState {
+function cloneState(state: LocalGoalModeState): LocalGoalModeState {
 	return { ...state, goal: cloneGoal(state.goal) };
 }
 
@@ -165,21 +194,32 @@ export class GoalRuntime {
 		}
 	}
 
-	#getStateClone(): GoalModeState | undefined {
+	#getStateClone(): LocalGoalModeState | undefined {
 		const state = this.#host.getState();
 		return state ? cloneState(state) : undefined;
 	}
 
 	async #commitState(
-		state: GoalModeState | undefined,
-		options?: { persist?: "goal" | "goal_paused" | "none"; emit?: boolean },
+		state: LocalGoalModeState | undefined,
+		options?: {
+			persist?: "goal" | "goal_paused" | "none";
+			emit?: boolean;
+			resumeAutopilot?: "explicit" | "restored";
+		},
 	): Promise<void> {
 		this.#host.setState(state ? cloneState(state) : undefined);
 		if (options?.persist) {
 			this.#host.persist(options.persist, state);
 		}
+		if (options?.resumeAutopilot && state?.autoOrchestrate === true) {
+			this.#host.onAutopilotResumed?.(state.goal.id, options.resumeAutopilot);
+		}
 		if (options?.emit !== false) {
-			await this.#host.emit({ type: "goal_updated", goal: state ? cloneGoal(state.goal) : null, state });
+			await this.#host.emit({
+				type: "goal_updated",
+				goal: state ? cloneGoal(state.goal) : null,
+				state: state ? publicGoalModeState(state) : undefined,
+			});
 		}
 	}
 
@@ -268,12 +308,12 @@ export class GoalRuntime {
 		});
 	}
 
-	async onThreadResumed(options?: { preserveActiveGoal?: boolean }): Promise<GoalModeState | undefined> {
+	async onThreadResumed(options?: { preserveActiveGoal?: boolean }): Promise<LocalGoalModeState | undefined> {
 		const state = this.#getStateClone();
 		if (!state) return undefined;
 		if (options?.preserveActiveGoal && state.enabled && state.goal.status === "active") {
 			this.#markActiveAccounting(state.goal, true);
-			await this.#commitState(state, { emit: true });
+			await this.#commitState(state, { emit: true, resumeAutopilot: "restored" });
 			return state;
 		}
 		if (state.goal.status === "active") {
@@ -294,7 +334,7 @@ export class GoalRuntime {
 		return state;
 	}
 
-	async onBudgetMutated(newBudget: number | undefined): Promise<GoalModeState | undefined> {
+	async onBudgetMutated(newBudget: number | undefined): Promise<LocalGoalModeState | undefined> {
 		validateTokenBudget(newBudget);
 		return await this.#withAccounting(async () => {
 			this.#budgetReportedFor = undefined;
@@ -304,19 +344,24 @@ export class GoalRuntime {
 			state.goal.tokenBudget = newBudget;
 			state.goal.updatedAt = this.#now();
 			let shouldSteer = false;
+			const wasBudgetLimited = state.goal.status === "budget-limited";
 			if (newBudget !== undefined && isBudgetExhausted(state.goal)) {
 				if (state.goal.status === "active") {
 					state.goal.status = "budget-limited";
 					shouldSteer = true;
 				}
-			} else if (state.goal.status === "budget-limited") {
+			} else if (wasBudgetLimited) {
 				state.goal.status = "active";
 				state.enabled = true;
 				this.#markActiveAccounting(state.goal);
 			}
-			await this.#commitState(state, { persist: state.enabled ? "goal" : "goal_paused" });
+			await this.#commitState(state, {
+				persist: state.enabled ? "goal" : "goal_paused",
+				// Lifting the cap restores a previously admitted run, not a new one.
+				resumeAutopilot: wasBudgetLimited && state.goal.status === "active" ? "restored" : undefined,
+			});
 			if (shouldSteer) {
-				await this.#sendBudgetLimitSteer(state.goal);
+				await this.#sendBudgetLimitSteer(state);
 			}
 			return state;
 		});
@@ -327,7 +372,8 @@ export class GoalRuntime {
 		steering: GoalBudgetSteering,
 		currentUsage?: GoalTokenUsage,
 		persistWallClock = false,
-	): Promise<void> {
+		completionRequest?: GoalAutopilotRequest,
+	): Promise<Goal | undefined> {
 		const state = this.#getStateClone();
 		if (!state?.enabled || !isAccountingStatus(state.goal)) return;
 		if (this.#turnSnapshot?.activeGoalId !== state.goal.id && this.#wallClock.activeGoalId !== state.goal.id) return;
@@ -362,21 +408,34 @@ export class GoalRuntime {
 		// objective snapshots. Keep normal tool flushes in memory/UI only, but make wall-clock
 		// usage durable before internal session switches because the active runtime is leaving.
 		const shouldPersistUsage = tokenDelta > 0 || flippedToBudgetLimited || (persistWallClock && wallSeconds > 0);
-		await this.#commitState(state, { persist: shouldPersistUsage ? "goal" : undefined });
+		// Completing an already reviewed goal must commit while the originating response is still current.
+		// Publishing the budget transition first replaces the run and revokes that response's scope.
+		const completed =
+			flippedToBudgetLimited &&
+			state.autoOrchestrate === true &&
+			completionRequest !== undefined &&
+			completionRequest.run.goalId === state.goal.id &&
+			hasEarlierGoalAutopilotReview(completionRequest) &&
+			completionRequest.isCompletionCurrent()
+				? await this.#finishGoal(state)
+				: undefined;
+		if (!completed) await this.#commitState(state, { persist: shouldPersistUsage ? "goal" : undefined });
+		if (completed) return completed;
 
 		if (state.goal.status !== "budget-limited") {
 			this.#budgetReportedFor = undefined;
 		}
 		if (steering === "allowed" && flippedToBudgetLimited && this.#budgetReportedFor !== state.goal.id) {
-			await this.#sendBudgetLimitSteer(state.goal);
+			await this.#sendBudgetLimitSteer(state);
 		}
+		return undefined;
 	}
 
 	async flushUsage(steering: GoalBudgetSteering, currentUsage?: GoalTokenUsage): Promise<void> {
 		await this.#withAccounting(() => this.#flushUsageLocked(steering, currentUsage));
 	}
 
-	#createGoalState(objective: string, tokenBudget: number | undefined): GoalModeState {
+	#createGoalState(objective: string, tokenBudget: number | undefined, autoOrchestrate?: boolean): LocalGoalModeState {
 		const now = this.#now();
 		const goal: Goal = {
 			id: String(Snowflake.next()),
@@ -388,19 +447,28 @@ export class GoalRuntime {
 			createdAt: now,
 			updatedAt: now,
 		};
+		if (autoOrchestrate === true) return { enabled: true, mode: "active", goal, autoOrchestrate: true };
 		return { enabled: true, mode: "active", goal };
 	}
 
-	async createGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {
+	async createGoal(input: GoalStartInput): Promise<LocalGoalModeState>;
+	async createGoal(
+		input: GoalStartInput,
+		isCurrent: (() => boolean) | undefined,
+	): Promise<LocalGoalModeState | undefined>;
+	async createGoal(input: GoalStartInput, isCurrent?: () => boolean): Promise<LocalGoalModeState | undefined> {
 		const objective = input.objective.trim();
 		if (!objective) throw new Error("objective is required when op=create");
 		validateTokenBudget(input.tokenBudget);
 		return await this.#withAccounting(async () => {
+			// A host may prepare tools before entry. Recheck after waiting for the
+			// accounting queue so a cancelled entry cannot commit into a newer session.
+			if (isCurrent && !isCurrent()) return;
 			const existing = this.#host.getState();
 			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
 				throw new Error("cannot create a new goal because this session already has a goal");
 			}
-			const state = this.#createGoalState(objective, input.tokenBudget);
+			const state = this.#createGoalState(objective, input.tokenBudget, input.autoOrchestrate);
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
 			await this.#commitState(state, { persist: "goal" });
@@ -408,17 +476,26 @@ export class GoalRuntime {
 		});
 	}
 
-	async replaceGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {
+	async replaceGoal(input: GoalStartInput): Promise<LocalGoalModeState>;
+	async replaceGoal(
+		input: GoalStartInput,
+		isCurrent: (() => boolean) | undefined,
+	): Promise<LocalGoalModeState | undefined>;
+	async replaceGoal(input: GoalStartInput, isCurrent?: () => boolean): Promise<LocalGoalModeState | undefined> {
 		const objective = input.objective.trim();
 		if (!objective) throw new Error("objective is required when op=replace");
 		validateTokenBudget(input.tokenBudget);
 		return await this.#withAccounting(async () => {
+			if (isCurrent && !isCurrent()) return;
 			const existing = this.#host.getState();
 			if (!existing?.enabled || !isAccountingStatus(existing.goal)) {
 				throw new Error("cannot replace goal because no goal is active");
 			}
 			await this.#flushUsageLocked("suppressed");
-			const state = this.#createGoalState(objective, input.tokenBudget);
+			// Usage persistence can emit asynchronous host events. A pause, abort,
+			// replacement, or session switch during them takes precedence over entry.
+			if (isCurrent && !isCurrent()) return;
+			const state = this.#createGoalState(objective, input.tokenBudget, input.autoOrchestrate);
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
 			await this.#commitState(state, { persist: "goal" });
@@ -426,11 +503,18 @@ export class GoalRuntime {
 		});
 	}
 
-	async resumeGoal(): Promise<GoalModeState> {
+	async resumeGoal(source: "user" | "tool" = "user", request?: GoalAutopilotRequest): Promise<LocalGoalModeState> {
 		return await this.#withAccounting(async () => {
 			const state = this.#getStateClone();
 			if (!state?.goal) throw new Error("No paused goal.");
 			if (state.goal.status === "complete") throw new Error("Goal is already complete.");
+			if (
+				source === "tool" &&
+				state.autoOrchestrate === true &&
+				(!request?.isCurrent() || request.run.goalId !== state.goal.id)
+			) {
+				throw new Error("Goal Autopilot must be resumed by the user. Use /goal-autopilot resume.");
+			}
 			state.enabled = true;
 			state.mode = "active";
 			state.reason = undefined;
@@ -439,12 +523,15 @@ export class GoalRuntime {
 			state.goal.updatedAt = this.#now();
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
-			await this.#commitState(state, { persist: "goal" });
+			await this.#commitState(state, {
+				persist: "goal",
+				resumeAutopilot: source === "user" ? "explicit" : undefined,
+			});
 			return state;
 		});
 	}
 
-	async pauseGoal(): Promise<GoalModeState | undefined> {
+	async pauseGoal(): Promise<LocalGoalModeState | undefined> {
 		return await this.#withAccounting(async () => {
 			await this.#flushUsageLocked("suppressed");
 			const state = this.#getStateClone();
@@ -474,16 +561,25 @@ export class GoalRuntime {
 			await this.#host.emit({
 				type: "goal_updated",
 				goal: dropped,
-				state: { ...state, enabled: false, goal: dropped },
+				state: publicGoalModeState({ ...state, enabled: false, goal: dropped }),
 			});
 			await this.#commitState(undefined, { persist: "none", emit: false });
 			return dropped;
 		});
 	}
 
-	async completeGoalFromTool(): Promise<Goal> {
+	async completeGoalFromTool(request?: GoalAutopilotRequest | GoalAutopilotCompletionRequest): Promise<Goal> {
 		return await this.#withAccounting(async () => {
-			await this.#flushUsageLocked("suppressed");
+			if (request && (!request.isCompletionCurrent() || request.run.goalId !== this.#host.getState()?.goal.id)) {
+				throw new Error("Goal Autopilot run is no longer active.");
+			}
+			const completed = await this.#flushUsageLocked(
+				"suppressed",
+				undefined,
+				false,
+				request instanceof GoalAutopilotCompletionRequest ? undefined : request,
+			);
+			if (completed) return completed;
 			const state = this.#getStateClone();
 			if (!state?.goal) {
 				throw new Error("cannot complete goal because no goal is active");
@@ -494,16 +590,42 @@ export class GoalRuntime {
 			if (state.goal.status === "dropped") {
 				throw new Error("cannot complete a dropped goal");
 			}
-			state.enabled = false;
-			state.goal.status = "complete";
-			state.goal.updatedAt = this.#now();
-			state.mode = "exiting";
-			state.reason = "completed";
-			this.#clearActiveAccounting();
-			this.#budgetReportedFor = undefined;
-			await this.#commitState(state, { persist: "goal" });
-			return state.goal;
+			if (request && (!request.isCompletionCurrent() || request.run.goalId !== state.goal.id)) {
+				throw new Error("Goal Autopilot run is no longer active.");
+			}
+			if (state.autoOrchestrate === true) {
+				if (!request || !state.enabled) {
+					throw new Error("Goal completion requires a current Autopilot request.");
+				}
+				if (state.goal.status === "budget-limited") {
+					if (!hasEarlierGoalAutopilotReview(request)) {
+						throw new Error("Goal completion requires an earlier Autopilot review.");
+					}
+				} else {
+					if (state.goal.status !== "active" || request instanceof GoalAutopilotCompletionRequest) {
+						throw new Error("Goal completion requires a current Autopilot request.");
+					}
+					// The first attempt only records the review: a later request must attest it.
+					if (!hasEarlierGoalAutopilotReview(request)) {
+						request.run.review = request;
+						return state.goal;
+					}
+				}
+			}
+			return await this.#finishGoal(state);
 		});
+	}
+
+	async #finishGoal(state: LocalGoalModeState): Promise<Goal> {
+		state.enabled = false;
+		state.goal.status = "complete";
+		state.goal.updatedAt = this.#now();
+		state.mode = "exiting";
+		state.reason = "completed";
+		this.#clearActiveAccounting();
+		this.#budgetReportedFor = undefined;
+		await this.#commitState(state, { persist: "goal" });
+		return state.goal;
 	}
 
 	buildActivePrompt(): string | undefined {
@@ -520,7 +642,8 @@ export class GoalRuntime {
 			: undefined;
 	}
 
-	async #sendBudgetLimitSteer(goal: Goal): Promise<void> {
+	async #sendBudgetLimitSteer(state: LocalGoalModeState): Promise<void> {
+		const { goal } = state;
 		if (this.#budgetReportedFor === goal.id) return;
 		this.#budgetReportedFor = goal.id;
 		await this.#host.sendHiddenMessage({

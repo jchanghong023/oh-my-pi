@@ -5,6 +5,7 @@ import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { cfgDisplayToolActivity } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -222,6 +223,7 @@ describe("libkitty end-to-end", () => {
 		term.dispose();
 		start(120, 10);
 		await mode.init({ suppressWelcomeIntro: true });
+		mode.setToolActivity("detailed");
 		void mode.getUserInput();
 		await term.settle();
 
@@ -253,7 +255,7 @@ describe("libkitty end-to-end", () => {
 		expect(buffer().some(row => row.includes(THINK))).toBe(false);
 		expect(viewport().some(row => row.includes("LIVE_EDITOR_DRAFT"))).toBe(true);
 	});
-	it("hides tool activity already retired to native scrollback when the real shortcut toggles", async () => {
+	it("cycles the four display modes without leaving retired tool rows or changing the draft", async () => {
 		const usage: Usage = {
 			input: 0,
 			output: 0,
@@ -263,10 +265,18 @@ describe("libkitty end-to-end", () => {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		};
 		const TOOL_MARKER = "RETIRED_TOOL_ACTIVITY_MARKER";
+		const TOOL_INTENT = "Preparing retirement fixture";
 		const callId = "retired-tool-call";
 		const toolCall: AssistantMessage = {
 			role: "assistant",
-			content: [{ type: "toolCall", id: callId, name: "bash", arguments: { command: `printf ${TOOL_MARKER}` } }],
+			content: [
+				{
+					type: "toolCall",
+					id: callId,
+					name: "bash",
+					arguments: { command: `printf ${TOOL_MARKER}`, i: TOOL_INTENT },
+				},
+			],
 			api: "anthropic-messages",
 			provider: "anthropic",
 			model: "claude-sonnet",
@@ -300,6 +310,14 @@ describe("libkitty end-to-end", () => {
 		void mode.getUserInput();
 		await term.settle();
 
+		// Production opens in compact (historical tool rows hidden); this check
+		// starts from the detailed card the retired row was painted in.
+		expect(mode.displayMode).toBe("compact");
+		expect(mode.cleanTranscript).toBe(true);
+		expect(mode.toolActivity).toBe("hidden");
+		mode.setToolActivity("detailed");
+		await term.settle();
+
 		// Tool visibility is a global input-controller action; it reads the live keybindings.
 		mode.keybindings.setUserBindings({ "app.tools.toggleVisibility": "alt+o" });
 		mode.renderSessionContext({
@@ -325,13 +343,23 @@ describe("libkitty end-to-end", () => {
 		await term.waitFor(() => viewport().some(row => row.includes("LIVE_EDITOR_DRAFT")));
 
 		// Alt+O is the configured app.tools.toggleVisibility binding from this test's keybinding manager:
-		// detailed → concise (the row still names the command) → hidden.
-		term.press("alt+o");
-		await term.waitFor(() => mode.toolActivity === "concise");
-		term.press("alt+o");
-		await term.waitFor(() => !buffer().some(row => row.includes(TOOL_MARKER)));
-		expect(mode.toolActivity).toBe("hidden");
-		expect(buffer().some(row => row.includes(TOOL_MARKER))).toBe(false);
-		expect(viewport().some(row => row.includes("LIVE_EDITOR_DRAFT"))).toBe(true);
+		// detailed → concise (one row, the intent only) → clean → compact → detailed.
+		for (const display of ["concise", "clean", "compact", "detailed"] as const) {
+			term.press("alt+o");
+			await term.waitFor(() => {
+				const rows = buffer();
+				return (
+					mode.displayMode === display &&
+					rows.some(row => row.includes(TOOL_MARKER)) === (display === "detailed") &&
+					(display === "detailed" || rows.some(row => row.includes(TOOL_INTENT)) === (display === "concise"))
+				);
+			});
+			expect(mode.hideToolActivity).toBe(display === "clean" || display === "compact");
+			expect(mode.cleanTranscript).toBe(display === "clean" || display === "compact");
+			expect(mode.toolActivity).toBe(display === "clean" || display === "compact" ? "hidden" : display);
+			expect(cfgDisplayToolActivity.get(session.settings)).toBe(display);
+			expect(session.settings.getGlobalSettings().display).toMatchObject({ toolActivity: display });
+			expect(viewport().some(row => row.includes("LIVE_EDITOR_DRAFT"))).toBe(true);
+		}
 	});
 });

@@ -20,7 +20,7 @@ const STAND_IN: StatusChrome = {
 		if (attachment === "top-band") return { content: `band ${t}`, width: 5 + t.length };
 		return { content: `chip ${t}`, width: 5 + t.length };
 	},
-	bottomBar: (_cx, groups, width) => `bar ${groups} ${PREVIEW_TITLE} ${width}`,
+	bottomBar: (_cx, groups, width) => [`bar ${groups} ${PREVIEW_TITLE} ${width}`],
 };
 
 stagedSuite("overlays/composer-shape-preview", corpusCase => {

@@ -56,7 +56,6 @@ test("each advisor's repeat-read warning counts only its own reads", async () =>
 			slashCommands: [],
 			enableMCP: false,
 			enableLsp: false,
-			skipPythonPreflight: true,
 			rules: [],
 			preloadedCustomToolPaths: [],
 			toolNames: ["read"],

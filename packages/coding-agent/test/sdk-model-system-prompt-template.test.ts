@@ -44,7 +44,6 @@ async function withTemplateSession<T>(
 			slashCommands: [],
 			enableMCP: false,
 			enableLsp: false,
-			skipPythonPreflight: true,
 		});
 		session = result.session;
 		return await fn(session, tempDir);

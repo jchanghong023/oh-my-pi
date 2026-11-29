@@ -15,7 +15,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
-import { statusRow } from "@oh-my-pi/pi-tui/term/painters/status";
+import { fitStatus, statusRow } from "@oh-my-pi/pi-tui/term/painters/status";
 import { truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 
@@ -35,6 +35,7 @@ import { sessionAccentHex } from "../../status/accent";
 import { BRAND_FADE_MS } from "../../status/facts";
 import type { IconPiece, LookPiece, SegLook } from "../../status/look";
 import type { StatusBarLook, StatusHookLook, StatusPanelLook } from "../../status/status-line";
+import { statusOverflow } from "./top";
 
 /** Paints look pieces under one theme and session accent. */
 class LookPainter {
@@ -160,7 +161,7 @@ class LookPainter {
 		const full = look.pieces.map(piece => this.piece(piece)).join("");
 		if (visibleWidth(full) <= width) return full;
 		if (look.truncate !== "start") return truncate(full, width, ellipsis);
-		// Start-cut: the leading icons stay, the text keeps its tail (in its own style).
+		// Start-cut: the leading icons stay while they fit, and the text keeps its tail (in its own style).
 		let lead = 0;
 		while (lead < look.pieces.length && "icon" in look.pieces[lead]!) lead++;
 		const prefix = look.pieces
@@ -171,8 +172,11 @@ class LookPainter {
 		const first = rest[0];
 		if (!first || !("t" in first)) return truncate(full, width, ellipsis);
 		const plain = rest.map(piece => ("t" in piece ? piece.t : "")).join("");
-		const room = Math.max(0, width - visibleWidth(prefix));
-		return prefix + this.link(this.style(first.s, truncateStart(plain, room, ellipsis)), first.href);
+		// A narrow row prefers the path's tail: keep the icons whole only while they fit.
+		const prefixWidth = visibleWidth(prefix);
+		const head = prefixWidth <= width ? prefix : "";
+		const room = Math.max(0, width - (head ? prefixWidth : 0));
+		return head + this.link(this.style(first.s, truncateStart(plain, room, ellipsis)), first.href);
 	}
 }
 
@@ -193,9 +197,13 @@ function paintBar(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as { term?: StatusBarLook };
 	const groups = props.term?.groups ?? "both";
 	const segs = (props.term?.segs ?? node.children()).filter(child => child.kind === "seg");
-	const { row, hits } = statusRow(cx, segs, { separator: separator(cx.theme), groups });
-	if (!row) return EMPTY_BLOCK;
-	return hits.length > 0 ? { rows: [row], hits } : { rows: [row] };
+	const mark = separator(cx.theme);
+	const fitted = groups === "left" ? segs.filter(seg => (seg.props() as { side?: string }).side !== "right") : segs;
+	const fit = fitStatus(cx, fitted, { separatorWidth: visibleWidth(mark) });
+	const { row, hits } = statusRow(cx, segs, { separator: mark, groups, fit });
+	const overflow = statusOverflow(cx, fitted, fit);
+	if (!row && overflow.length === 0) return EMPTY_BLOCK;
+	return { rows: row ? [row, ...overflow] : overflow, ...(hits.length > 0 ? { hits } : {}) };
 }
 
 function paintPanel(node: UiNode, cx: PaintContext): Block {

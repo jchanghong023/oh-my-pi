@@ -33,6 +33,8 @@ export type DockSlot =
 	| "status"
 	| "attachments"
 	| "editorGap"
+	/** Compact mode's activity, output preview and turn diff, above the composer. */
+	| "compact"
 	| "widgetsAbove"
 	/** The tool-approval prompt: no dock position of its own, the composer's column leads with it. */
 	| "approval"
@@ -63,6 +65,7 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"attachments",
 	"editorGap",
 	"widgetsAbove",
+	"compact",
 	"composer",
 	"widgetsBelow",
 ];
@@ -81,6 +84,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"status",
 	"tray",
 	"pendingMessages",
+	"compact",
 	"composer",
 	"widgetsBelow",
 ];

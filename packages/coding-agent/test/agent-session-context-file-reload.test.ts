@@ -66,7 +66,6 @@ async function openReloadSession(
 		slashCommands: [],
 		enableMCP: false,
 		enableLsp: false,
-		skipPythonPreflight: true,
 	});
 	return {
 		session,

@@ -270,7 +270,7 @@ describe("ACP lazy startup", () => {
 		// An unset ACP config observes the background-job schema defaults.
 		await expect(runAcpStartup(Settings.isolated())).resolves.toEqual({
 			asyncEnabled: true,
-			asyncMaxJobs: 100,
+			asyncMaxJobs: 32,
 			bashAutoBackground: true,
 			bashAutoBackgroundThresholdMs: 60000,
 		});

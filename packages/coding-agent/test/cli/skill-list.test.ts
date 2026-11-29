@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type Skill as CapabilitySkill, skillCapability } from "../../src/capability/skill";
 import { handleSkillList, runSkillsCommand } from "../../src/cli/skill-list";
 import { resetSettingsForTest } from "../../src/config/settings";
+import { getCapability } from "../../src/discovery";
 import { AgentStorage } from "../../src/session/agent-storage";
 import { getAgentDir, removeWithRetries, setAgentDir, Snowflake } from "@oh-my-pi/pi-utils";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
@@ -16,6 +18,24 @@ import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 // or CI runner's real agent config leaks into every assertion here.
 let tempHome: string;
 let originalAgentDir: string;
+let restoreBundledSkills: (() => void) | undefined;
+
+beforeAll(() => {
+	// Bundled skills ship with the product but are not part of the custom-dir
+	// listing asserted below; stub their loaders like test/skills.test.ts.
+	const bundled = getCapability<CapabilitySkill>(skillCapability.id)?.providers.filter(
+		provider =>
+			provider.id === "bundled-workflows" || provider.id === "bundled-jch" || provider.id === "developer-test-agent",
+	);
+	const loaders = bundled?.map(provider => spyOn(provider, "load").mockResolvedValue({ items: [] })) ?? [];
+	restoreBundledSkills = () => {
+		for (const loader of loaders) loader.mockRestore();
+	};
+});
+
+afterAll(() => {
+	restoreBundledSkills?.();
+});
 
 beforeEach(async () => {
 	originalAgentDir = getAgentDir();
@@ -32,7 +52,8 @@ afterEach(async () => {
 
 describe("runSkillsCommand", () => {
 	test("lists skills for a directory with public metadata", async () => {
-		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-skills-cmd-"));
+		// Under the fake home: the project ancestor walk must stop there.
+		const directory = await fs.mkdtemp(path.join(tempHome, "omp-skills-cmd-"));
 		const skillsRoot = path.join(directory, "skills-fixture");
 		await fs.mkdir(path.join(skillsRoot, "first", "calendar"), { recursive: true });
 		await fs.mkdir(path.join(skillsRoot, "second", "reviewer"), { recursive: true });
@@ -97,7 +118,7 @@ describe("runSkillsCommand", () => {
 	});
 
 	test("expands a tilde custom directory against the home directory", async () => {
-		const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-skills-tilde-${Snowflake.next()}-`));
+		const directory = await fs.mkdtemp(path.join(tempHome, `omp-skills-tilde-${Snowflake.next()}-`));
 		// `os.homedir()` is stubbed to `tempHome` above, so `~/example-skills`
 		// names this fixture directory.
 		const skillsRoot = path.join(tempHome, "example-skills");
@@ -179,7 +200,7 @@ describe("handleSkillList", () => {
 	});
 
 	test("applies global manualSkills from config and lets a project list clear it", async () => {
-		const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-skills-layer-${Snowflake.next()}-`));
+		const directory = await fs.mkdtemp(path.join(tempHome, `omp-skills-layer-${Snowflake.next()}-`));
 		const projectDir = path.join(directory, "project");
 		const skillsRoot = path.join(directory, "skills");
 		const agentDir = getAgentDir();

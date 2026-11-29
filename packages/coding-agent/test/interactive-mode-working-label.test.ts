@@ -80,7 +80,11 @@ describe("InteractiveMode live working label", () => {
 				streamFn: mock.stream,
 			}),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			settings: Settings.isolated({
+				"display.toolActivity": "detailed",
+				"compaction.enabled": false,
+				"retry.enabled": false,
+			}),
 			modelRegistry,
 			asyncJobManager: jobs,
 		});

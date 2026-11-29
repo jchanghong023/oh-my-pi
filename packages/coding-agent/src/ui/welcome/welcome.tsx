@@ -1,8 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The welcome card (`omp.welcome`): the lockup — the omp mark beside the
- * `omp` wordmark with the version (and any self-update activity) under it —
- * and the session's tip.
+ * `omp` wordmark with the version under it — and the session's tip.
  *
  * Terminal look (`src/ui/styles/welcome/welcome.ts`): the gradient logo and
  * half-block wordmark centered, the tip under it. The intro sweeps the
@@ -10,18 +9,14 @@
  * `introStart`; a native terminal animates its own builtin mark.
  */
 import { type Accessor, computed, type JSXNode, Show, type Signal, signal } from "@oh-my-pi/pi-tui";
-import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
-import type { VersionUpdate } from "../../modes/view-model/prompt/welcome";
+import type { TspText } from "@oh-my-pi/pi-wire";
 import "../styles/welcome";
 import { INTRO_MS } from "./logo";
 import { isNewTip, type TipKeyStyle, tipText } from "./tips";
 
-export type { VersionUpdate };
-
 /** Terminal look facts of the card. */
 export type WelcomeLook = {
 	readonly version: string;
-	readonly update: VersionUpdate | null;
 	/** Terminal-clock ms the intro started; null at rest. */
 	readonly introStart: number | null;
 	/** The tip body (keys formatted, links as `link` spans). */
@@ -30,29 +25,8 @@ export type WelcomeLook = {
 	readonly isNew?: boolean;
 };
 
-/** Download percent, floored so 100% means every byte arrived. */
-export function updatePercent(fraction: number): string {
-	return `${Math.floor(Math.min(1, Math.max(0, fraction)) * 100)}%`;
-}
-
-/** Tone of an update: accent while running, success when ready, warning when failed. */
-export function updateTone(update: VersionUpdate): "accent" | "success" | "warning" {
-	return update.phase === "ready" ? "success" : update.phase === "failed" ? "warning" : "accent";
-}
-
-/** Native spans of an update after the version. */
-function updateSpans(update: VersionUpdate): TspSpan[] {
-	const tone = updateTone(update);
-	const head: TspSpan = { t: ` → v${update.version}`, s: `${tone} mono` };
-	if (update.phase === "ready") return [head, { t: " next launch", s: tone }];
-	if (update.phase === "failed") return [head, { t: " update failed", s: tone }];
-	if (update.fraction === undefined) return [head, { t: " updating…", s: "muted" }];
-	return [head, { t: ` ${updatePercent(update.fraction)}`, s: `${tone} mono` }];
-}
-
 export interface WelcomeProps {
 	readonly version: Accessor<string>;
-	readonly update: Accessor<VersionUpdate | null>;
 	/** The tips.txt line of the session (see `welcomeTip`); undefined shows none. */
 	readonly tip: Accessor<string | undefined>;
 	/** How the tip's keys read. */
@@ -71,7 +45,6 @@ export function Welcome(props: WelcomeProps): JSXNode {
 		const text = body();
 		return {
 			version: props.version(),
-			update: props.update(),
 			introStart: props.introStart(),
 			...(tip !== undefined && text !== undefined ? { tip: text, isNew: isNewTip(tip) } : {}),
 		};
@@ -90,11 +63,7 @@ export function Welcome(props: WelcomeProps): JSXNode {
 					<text
 						key="omp.welcome.version"
 						role="omp.welcome.version"
-						spans={() => {
-							const update = props.update();
-							const version: TspSpan = { t: `v${props.version()}`, s: "dim mono" };
-							return update ? [version, ...updateSpans(update)] : [version];
-						}}
+						spans={() => [{ t: `v${props.version()}`, s: "dim mono" }]}
 						wrap="none"
 					/>
 				</col>
@@ -115,7 +84,7 @@ export function Welcome(props: WelcomeProps): JSXNode {
 						wrap="word"
 					/>
 					<Show when={() => isNewTip(props.tip() ?? "")}>
-						<shimmer role="omp.welcome.new" text="New" />
+						<shimmer role="omp.welcome.new" text="新功能" />
 					</Show>
 				</row>
 			</Show>
@@ -124,14 +93,13 @@ export function Welcome(props: WelcomeProps): JSXNode {
 }
 
 /**
- * The welcome card's state: version, update activity, the latched tip and the
- * intro. `playIntro` starts the sweep on the terminal clock and settles it
+ * The welcome card's state: version, the latched tip and the intro.
+ * `playIntro` starts the sweep on the terminal clock and settles it
  * after {@link INTRO_MS}; a card built with an intro due stays {@link live}
  * until the intro played or was skipped.
  */
 export class WelcomeModel {
 	readonly version: Signal<string>;
-	readonly update = signal<VersionUpdate | null>(null);
 	readonly introStart = signal<number | null>(null);
 	/** An intro is due: whoever owns startup will {@link playIntro} or {@link skipIntro}. */
 	readonly #introDue: Signal<boolean>;

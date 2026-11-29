@@ -16,6 +16,7 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -128,6 +129,7 @@ describe("snapcompact archive read by another model", () => {
 
 	afterAll(async () => {
 		authStorage.close();
+		closeModelCache();
 		setAgentDir(originalAgentDir);
 		await fs.rm(tempDir, { recursive: true, force: true });
 	});

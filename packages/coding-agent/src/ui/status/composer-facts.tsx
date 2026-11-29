@@ -42,7 +42,6 @@ const HOMED: Partial<Record<StatusLineSegmentId, true>> = {
 	path: true,
 	pr: true,
 	session_name: true,
-	subagents: true,
 	vim: true,
 };
 
@@ -315,7 +314,6 @@ export function StatusBarPreview(props: {
 		const settings = effectiveStatusSettings(props.settings());
 		const state = props.facts();
 		const faint = state.focusedAgentId !== undefined;
-		const badge = state.subagents > 0;
 		const segs: JSXNode[] = [];
 		const push = (
 			key: string,
@@ -344,18 +342,12 @@ export function StatusBarPreview(props: {
 		};
 		const collect = (side: "left" | "right", ids: readonly StatusLineSegmentId[]): void => {
 			ids.forEach((id, index) => {
-				if (badge && id === "subagents") return;
 				const view = segmentView(id, state, settings);
 				if (view) push(id, side, side === "left" ? ids.length - index : index + 1, view);
 			});
 		};
 		collect("left", settings.leftSegments);
-		// Live-work badges lead the right group: on its inner edge, they drop before any configured segment.
-		if (badge)
-			push("subagent-badge", "right", 0, {
-				spans: [{ t: `${state.subagents}`, s: "statusLineSubagents" }],
-				icon: "agents",
-			});
+		// Background jobs lead the configured right group.
 		if (state.jobs > 0)
 			push("jobs", "right", 0, { spans: [{ t: `${state.jobs}`, s: "statusLineSubagents" }], icon: "job" });
 		collect("right", settings.rightSegments);

@@ -136,7 +136,7 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 			return [
 				{
 					label: "clean",
-					facts: { git: { branch: "main", status: { staged: 0, unstaged: 0, untracked: 0 }, pr: null } },
+					facts: { git: { branch: "main", status: [0, 0, 0, 0, 0, 0, 0, 0], pr: null } },
 				},
 				{ label: "dirty" },
 			];

@@ -208,7 +208,6 @@ import {
 	VibeSessionRegistry,
 } from "../vibe/runtime";
 
-import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
 import {
 	type PlanReviewAnnotationState,
@@ -246,6 +245,7 @@ import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-
 import { OAuthManualInputManager } from "./oauth-manual-input";
 import { formatPersistenceNotice } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
+import { parseCommandArgs } from "../utils/command-args";
 import {
 	getInspectableSubagentCount,
 	getRunningSubagentBadgeAgentIds,
@@ -269,6 +269,7 @@ import type {
 	CompactionQueuedMessage,
 	ComposerOwner,
 	CwdChangeOptions,
+	GoalCommandOptions,
 	InteractiveModeContext,
 	InteractiveModeInitOptions,
 	InteractiveSelectorDialogOptions,
@@ -356,6 +357,10 @@ import {
 	cfgTuiVimStartMode,
 	cfgTuiVimYankToClipboard,
 	cfgCompletionNotify,
+	isCleanTranscript,
+	resolveDisplayMode,
+	transcriptToolActivity,
+	type DisplayMode,
 	type ToolActivityMode,
 } from "./settings";
 import { pickTableChart } from "../auto-graph/planner";
@@ -448,6 +453,7 @@ import type { ExecRun } from "../ui/transcript/exec-run";
 import { applyFileLinkSetting } from "../utils/file-links";
 import { openPath } from "../utils/open";
 import { AppFrame } from "./interactive/frame";
+import { CompactDock } from "./interactive/compact-dock";
 import { SessionStatusLine } from "./interactive/status-line";
 import type { MessageFaceEnv } from "./interactive/messages";
 import { type DisplayFlags, TranscriptPresenter } from "./interactive/transcript";
@@ -707,10 +713,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #messageEnv: MessageFaceEnv;
 	/** The status row's working row. */
 	readonly #working: WorkingRows;
+	/** Compact mode's live activity, output and diff projection. */
+	readonly #compactDock: CompactDock;
+	/** The one applied display mode; a signal so the clean projection repaints in place. */
+	readonly #displayMode = signal<DisplayMode | undefined>(undefined);
 	/** The view's display flags as signals the blocks read (the fields below write them). */
 	readonly #display: DisplayFlags = {
 		toolOutputExpanded: signal(false),
 		toolActivity: signal<ToolActivityMode>("detailed"),
+		cleanTranscript: () => this.cleanTranscript,
 		hideThinking: signal(false),
 		proseOnlyThinking: signal(true),
 		expandThinkingBlocks: signal(false),
@@ -735,11 +746,23 @@ export class InteractiveMode implements InteractiveModeContext {
 	set toolOutputExpanded(expanded: boolean) {
 		this.#display.toolOutputExpanded.set(expanded);
 	}
+	get hideToolActivity(): boolean {
+		return this.toolActivity === "hidden";
+	}
+	set hideToolActivity(hidden: boolean) {
+		this.#display.toolActivity.set(hidden ? "hidden" : "detailed");
+	}
 	get toolActivity(): ToolActivityMode {
 		return this.#display.toolActivity();
 	}
 	set toolActivity(mode: ToolActivityMode) {
 		this.#display.toolActivity.set(mode);
+	}
+	get displayMode(): DisplayMode {
+		return this.#displayMode() ?? resolveDisplayMode(cfgDisplayToolActivity.get(this.settings));
+	}
+	get cleanTranscript(): boolean {
+		return isCleanTranscript(this.displayMode);
 	}
 	todoExpanded = false;
 	planModeEnabled = false;
@@ -749,6 +772,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	vibeModeEnabled = false;
 	planModePlanFilePath: string | undefined = undefined;
 	loopModeEnabled = false;
+	/** `/loopn`'s ordered prompts; defined while the cycle is active. */
+	#loopNPrompts: string[] | undefined;
+	#loopNIndex = 0;
+	get loopNActive(): boolean {
+		return this.#loopNPrompts !== undefined;
+	}
 	loopModePaused = false;
 	loopPrompt: string | undefined = undefined;
 	loopLimit: LoopLimitRuntime | undefined = undefined;
@@ -1382,6 +1411,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	clearTransientSessionUi(options?: { viewOnly?: boolean }): void {
 		this.#hideSessionInfo();
 		this.#working.clear();
+		this.#compactDock.clear();
 		this.#presenter.clearPendingExecRuns();
 		this.hud.queue.groups.set([]);
 		this.#clearJudgmentBatchProgress();
@@ -1634,7 +1664,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.hud.subagents.onToggle = () => this.#togglePinnedHudExpanded();
 		this.hud.queue.onEdit = () => this.handleDequeue();
 
-		this.#display.toolActivity.set(cfgDisplayToolActivity.get(settings));
 		this.#display.proseOnlyThinking.set(cfgProseOnlyThinking.get(settings));
 		this.#display.expandThinkingBlocks.set(cfgExpandThinkingBlocks.get(settings));
 		this.#syncTranscriptDisplaySettings();
@@ -1690,7 +1719,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#omfgController = new OmfgController(this);
 		this.#cleanseController = new CleanseCommandController(this);
 		this.#extensionUiController = new ExtensionUiController(this);
-		this.#eventController = new EventController(this);
+		this.#eventController = new EventController(
+			this,
+			event => this.#compactDock.observe(event),
+			() => this.#compactDock.invalidate(),
+		);
+		this.#compactDock = new CompactDock(
+			this,
+			this.shell.dock.slot("compact"),
+			() => this.#eventController.asyncWaitLabel,
+		);
 		this.#commandController = new CommandController(this);
 		this.#todoCommandController = new TodoCommandController(this);
 		this.#liveCommandController = new LiveCommandController(this);
@@ -1698,6 +1736,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#focusController = new SessionFocusController(this);
 		// Through the setter: the blocks read the synced signal, and its effective value needs the view session.
 		this.hideThinkingBlock = cfgHideThinkingBlock.get(settings);
+		this.syncDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(this.settings)));
 		this.#inputController = new InputController(this);
 		this.collabController = new CollabController(this);
 		this.session.setPromptDropped?.(prompt => this.restoreDroppedPrompt(prompt));
@@ -1826,6 +1865,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
+		// The compact diff consumes Esc/arrows only while it is expanded; the normal commands stay.
+		this.#eventBusUnsubscribers.push(
+			this.interceptInput(
+				event => event.type === "key" && event.key.kind !== "release" && this.#compactDock.handleKey(event.key.id),
+			),
+		);
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
 		// A live task card's agent row (terminal): view that agent.
 		this.shell.transcript.onAction = act => {
@@ -2377,7 +2422,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				// run and must not park the loop.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
-					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
+					if (last?.stopReason === "error" && (this.loopNActive || (this.loopModeEnabled && this.loopPrompt))) {
 						this.pauseLoop();
 					} else if (this.onInputCallback) {
 						this.#scheduleLoopAutoSubmit();
@@ -2850,17 +2895,33 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
+	/** LoopN holds its next item until the root turn's whole derived job tree is idle. */
+	#hasLoopNBackgroundWork(): boolean {
+		return this.loopNActive && this.session.hasUnsettledAsyncJobTree();
+	}
+
 	#submitLoopPromptWhenReady(prompt: string): void {
 		if (!this.loopModeEnabled || this.loopPrompt !== prompt || !this.onInputCallback) return;
 		if (isLoopDurationExpired(this.loopLimit)) {
 			this.disableLoopMode("Loop time limit reached. Loop mode disabled.");
 			return;
 		}
-		if (this.#isAutoSubmitBlocked()) {
+		if (this.#isAutoSubmitBlocked() || this.#hasLoopNBackgroundWork()) {
 			this.#deferLoopAutoSubmit(() => this.#submitLoopPromptWhenReady(prompt));
 			return;
 		}
-		this.onInputCallback(this.startPendingSubmission({ text: prompt }));
+		if (this.#loopNPrompts) {
+			this.#loopNIndex = (this.#loopNIndex + 1) % this.#loopNPrompts.length;
+			prompt = this.#loopNPrompts[this.#loopNIndex]!;
+			this.loopPrompt = prompt;
+			this.#syncLoopModeStatus();
+		}
+		this.onInputCallback(
+			this.startPendingSubmission({
+				text: prompt,
+				...(this.loopNActive ? { expandPromptTemplates: false } : {}),
+			}),
+		);
 	}
 
 	/** One loop iteration; while it runs, idle maintenance treats the loop's next turn as scheduled. */
@@ -2876,7 +2937,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async #loopIteration(action: "prompt" | "compact" | "reset", prompt: string): Promise<void> {
 		if (!this.loopModeEnabled || this.loopPrompt !== prompt || !this.onInputCallback) return;
-		if (this.#isAutoSubmitBlocked()) {
+		if (this.#isAutoSubmitBlocked() || (action !== "prompt" && this.#hasLoopNBackgroundWork())) {
 			this.#deferLoopAutoSubmit(() => {
 				void this.#runLoopIteration(action, prompt);
 			});
@@ -2987,6 +3048,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			: this.loopPrompt
 				? "running"
 				: "waiting";
+		// A named hook status renders in both the native and terminal rows; an
+		// ordered LoopN exposes its current position there.
+		this.statusLine.setHookStatus(
+			"loopn",
+			this.#loopNPrompts ? `LoopN · ${this.#loopNIndex + 1}/${this.#loopNPrompts.length}` : undefined,
+		);
 		this.statusLine.setModes({
 			loop: this.loopModeEnabled
 				? {
@@ -2999,13 +3066,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#notifyModeChanged();
 	}
 
-	disableLoopMode(message = "Loop mode disabled."): void {
-		const wasEnabled = this.loopModeEnabled;
+	/** Drop every loop fact, including the LoopN cycle; callers own reporting. */
+	#clearLoopState(): void {
 		this.loopModeEnabled = false;
 		this.loopModePaused = false;
 		this.loopPrompt = undefined;
 		this.loopLimit = undefined;
 		this.loopCondition = undefined;
+		this.#loopNPrompts = undefined;
+		this.#loopNIndex = 0;
+	}
+
+	disableLoopMode(message = "Loop mode disabled."): void {
+		const wasEnabled = this.loopModeEnabled;
+		this.#clearLoopState();
 		this.#cancelLoopAutoSubmit();
 		this.#abortLoopCondition();
 		this.#syncLoopModeStatus();
@@ -3043,6 +3117,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * user submits becomes the new loop prompt and resumes iteration.
 	 */
 	pauseLoop(): void {
+		// LoopN is a finite sequence: Esc/toggle ends it outright instead of
+		// leaving a paused cycle that a later manual prompt would restart.
+		if (this.loopNActive) {
+			this.disableLoopMode("LoopN stopped.");
+			return;
+		}
 		this.loopPrompt = undefined;
 		this.loopModePaused = true;
 		this.#cancelLoopAutoSubmit();
@@ -3051,6 +3131,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handleLoopCommand(args = ""): Promise<string | undefined> {
+		if (this.loopNActive) {
+			this.showError("Stop /loopn before starting /loop.");
+			return undefined;
+		}
 		if (this.loopModeEnabled) {
 			this.disableLoopMode();
 			return undefined;
@@ -3068,6 +3152,32 @@ export class InteractiveMode implements InteractiveModeContext {
 		return parsed.prompt;
 	}
 
+	handleLoopNCommand(args = ""): string | undefined {
+		if (this.loopNActive) {
+			this.disableLoopMode("LoopN stopped.");
+			return undefined;
+		}
+		if (this.loopModeEnabled) {
+			this.showError("Stop /loop before starting /loopn.");
+			return undefined;
+		}
+		let prompts: string[];
+		try {
+			prompts = parseCommandArgs(args, { strict: true });
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+			return undefined;
+		}
+		if (prompts.length === 0 || prompts.some(prompt => !prompt.trim())) {
+			this.showError('Usage: /loopn "prompt1" "prompt2" … (non-empty prompts only)');
+			return undefined;
+		}
+		this.#loopNPrompts = prompts;
+		this.#loopNIndex = 0;
+		this.#enableLoopMode(undefined, undefined, true);
+		return prompts[0];
+	}
+
 	#enableLoopMode(
 		limit: LoopLimitConfig | undefined,
 		condition: LoopConditionConfig | undefined,
@@ -3079,6 +3189,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.loopLimit = createLoopLimitRuntime(limit);
 		this.loopCondition = condition;
 		this.#syncLoopModeStatus();
+		if (this.loopNActive) {
+			this.showStatus(
+				`LoopN enabled. ${actionKey("app.interrupt", this.keybindings)} or /loopn stops the sequence.`,
+			);
+			return;
+		}
 		const limitSuffix = limit ? ` Limited to ${describeLoopLimit(limit)}.` : "";
 		const remainingSuffix = this.loopLimit ? ` ${describeLoopLimitRuntime(this.loopLimit)}.` : "";
 		// The condition is a *continuation* signal: the first iteration always
@@ -3428,6 +3544,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
+			expandPromptTemplates?: boolean;
 			followUps?: string[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
@@ -3440,6 +3557,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			customType: input.customType,
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
+			expandPromptTemplates: input.expandPromptTemplates,
 			followUps: input.followUps,
 			cancelled: false,
 			started: false,
@@ -3454,7 +3572,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		// message, and EventController appends that canonical row on its own. An
 		// ordinary optimistic user row would survive as a duplicate, so mirror the
 		// dispatch condition here.
-		if (!submission.customType && !isKnownSkillCommand(this, submission.text)) {
+		if (
+			!submission.customType &&
+			(submission.expandPromptTemplates === false || !isKnownSkillCommand(this, submission.text))
+		) {
 			this.#resetGoalContinuationSuppression();
 			const imageCount = submission.images?.length ?? 0;
 			this.optimisticUserMessageSignature = `${submission.text}\u0000${imageCount}`;
@@ -3659,12 +3780,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Field comparisons skip effects the keybinding toggles already applied. The blocks read
 		// these flags reactively; rows already in scrollback change only with a replay.
-		const toolActivity = cfgDisplayToolActivity.get(this.settings);
-		if (any("display.toolActivity") && toolActivity !== this.toolActivity) {
-			this.toolActivity = toolActivity;
-			// A new mode starts folded: Ctrl+O left on would draw every concise row as its full card.
-			this.toolOutputExpanded = false;
-			resetDisplay = true;
+		if (any("display.toolActivity")) {
+			if (this.syncDisplayMode(resolveDisplayMode(next["display.toolActivity"]))) resetDisplay = true;
 		}
 		if (any("terminal.showImages", "display.shellVisualization")) this.#syncTranscriptDisplaySettings();
 		if (any("tui.autoGraph")) {
@@ -5016,6 +5133,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		tokenBudget?: number;
 		resume?: boolean;
 		silent?: boolean;
+		autoOrchestrate?: boolean;
+		streamingBehavior?: GoalCommandOptions["streamingBehavior"];
 	}): Promise<void> {
 		using _hold = this.#holdModeChanges();
 		if (this.goalModeEnabled) {
@@ -5045,6 +5164,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				: await this.session.goalRuntime.createGoal({
 						objective: options.objective ?? "",
 						tokenBudget: options.tokenBudget,
+						autoOrchestrate: options.autoOrchestrate,
 					});
 			await this.session.setActiveToolsByName(goalTools);
 		} catch (error) {
@@ -5064,7 +5184,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.goalModeEnabled = true;
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
-		if (this.session.isStreaming) {
+		// Autopilot's scoped directive rides the objective's own prompt; a separate
+		// steer would run ahead of the follow-up that starts the goal.
+		if (this.session.isStreaming && !options.autoOrchestrate) {
 			await this.session.sendGoalModeContext({ deliverAs: "steer" });
 		}
 		if (!options.silent) {
@@ -6142,6 +6264,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async handleGoalModeCommand(
 		rest?: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		options?: GoalCommandOptions,
 	): Promise<boolean> {
 		if (this.planModeEnabled || this.planModePaused) {
 			this.#warnPlanModeBlocks();
@@ -6156,9 +6279,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			return false;
 		}
 		const { sub, rest: subRest } = parseGoalSubcommand(rest ?? "");
-		if (sub) return await this.#dispatchGoalSubcommand(sub, subRest, input);
+		if (sub) return await this.#dispatchGoalSubcommand(sub, subRest, input, options);
 		if (this.goalModeEnabled) {
 			if (subRest) {
+				// The explicit autopilot command replaces the active goal; plain /goal keeps refusing.
+				if (options?.autoOrchestrate) return await this.#replaceGoalFromObjective(subRest, input, options);
 				this.showStatus("Goal mode is already active. Use /goal to manage it, or /goal drop to start over.");
 				return false;
 			}
@@ -6174,14 +6299,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#openGoalMenu("paused");
 			return false;
 		}
-		if (subRest) return await this.#startGoalFromObjective(subRest, input);
+		if (subRest) return await this.#startGoalFromObjective(subRest, input, options);
 		const objective = (
 			await this.showHookEditor("Goal objective", undefined, undefined, {
 				promptStyle: true,
 			})
 		)?.trim();
 		if (!objective) return false;
-		return await this.#startGoalFromObjective(objective, input);
+		return await this.#startGoalFromObjective(objective, input, options);
 	}
 	async handleGuidedGoalCommand(
 		rest?: string,
@@ -6250,10 +6375,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		sub: GoalSubcommand,
 		rest: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		options?: GoalCommandOptions,
 	): Promise<boolean> {
 		switch (sub) {
 			case "set":
-				return await this.#handleGoalSetSubcommand(rest, input);
+				return await this.#handleGoalSetSubcommand(rest, input, options);
 			case "show":
 				this.#showGoalDetails();
 				return false;
@@ -6395,63 +6521,75 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #startGoalFromObjective(
 		objective: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		options?: GoalCommandOptions,
 	): Promise<boolean> {
-		await this.#enterGoalMode({ objective, silent: true });
+		await this.#enterGoalMode({
+			objective,
+			silent: true,
+			autoOrchestrate: options?.autoOrchestrate,
+			streamingBehavior: options?.streamingBehavior,
+		});
+		if (!this.goalModeEnabled) return false;
 		this.#resetGoalContinuationSuppression();
-		if (this.session.isStreaming) {
-			const images = input?.images?.length ? input.images : undefined;
-			await this.withLocalSubmission(
-				objective,
-				() =>
-					this.session.prompt(objective, {
-						streamingBehavior: "steer",
-						images,
-					}),
-				{ imageCount: images?.length ?? 0 },
-			);
-			return true;
-		}
-		if (this.onInputCallback) {
-			this.onInputCallback(this.startPendingSubmission({ text: objective, ...input }, { preserveDraft: true }));
-			return true;
-		}
-		return false;
+		return await this.#submitGoalObjective(objective, input, options);
 	}
 
 	async #replaceGoalFromObjective(
 		objective: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		options?: GoalCommandOptions,
 	): Promise<boolean> {
-		const state = await this.session.goalRuntime.replaceGoal({ objective });
+		const state = await this.session.goalRuntime.replaceGoal({
+			objective,
+			autoOrchestrate: options?.autoOrchestrate,
+		});
 		this.session.setGoalModeState(state);
 		this.goalModeEnabled = true;
 		this.goalModePaused = false;
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
-		if (this.session.isStreaming) {
+		if (this.session.isStreaming && !options?.autoOrchestrate) {
 			await this.session.sendGoalModeContext({ deliverAs: "steer" });
+		}
+		return await this.#submitGoalObjective(objective, input, options);
+	}
+
+	/**
+	 * Start the goal's first turn through the normal submission path. An autopilot
+	 * goal already running must start as a follow-up: a steer would join a run
+	 * that began before the goal existed and carries no authorization.
+	 */
+	async #submitGoalObjective(
+		objective: string,
+		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		options?: GoalCommandOptions,
+	): Promise<boolean> {
+		// Autopilot launches behind the current run so its own continuation binds
+		// the authorization; ordinary /goal keeps the caller's queue intent.
+		const streamingBehavior = options?.autoOrchestrate ? "followUp" : (options?.streamingBehavior ?? "steer");
+		if (this.session.isStreaming || this.session.isCompacting || !this.onInputCallback) {
 			const images = input?.images?.length ? input.images : undefined;
 			await this.withLocalSubmission(
 				objective,
 				() =>
 					this.session.prompt(objective, {
-						streamingBehavior: "steer",
+						streamingBehavior,
 						images,
 					}),
 				{ imageCount: images?.length ?? 0 },
 			);
 			return true;
 		}
-		if (this.onInputCallback) {
-			this.onInputCallback(this.startPendingSubmission({ text: objective, ...input }, { preserveDraft: true }));
-			return true;
-		}
-		return false;
+		this.onInputCallback(
+			this.startPendingSubmission({ text: objective, ...input, streamingBehavior }, { preserveDraft: true }),
+		);
+		return true;
 	}
 
 	async #handleGoalSetSubcommand(
 		rest: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		options?: GoalCommandOptions,
 	): Promise<boolean> {
 		if (!this.goalModeEnabled && this.#getPausedGoalState()) {
 			this.showWarning("Resume the current goal first, or drop it before setting a new objective.");
@@ -6465,8 +6603,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					})
 				)?.trim();
 		if (!objective) return false;
-		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, input);
-		return await this.#startGoalFromObjective(objective, input);
+		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, input, options);
+		return await this.#startGoalFromObjective(objective, input, options);
 	}
 
 	/** Manually (re-)open the plan-review overlay — bound to `/plan-review`. Lets
@@ -7238,6 +7376,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// outlive session disposal: an unaborted `sleep 30`-style condition can
 		// resolve mid-teardown and drive `#passesLoopCondition` into invoking the
 		// pending input callback against a session that is already disposing.
+		this.statusLine.setHookStatus("loopn", undefined);
+		this.#clearLoopState();
 		this.#abortLoopCondition();
 		this.#cancelLoopAutoSubmit();
 
@@ -7671,6 +7811,38 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#sessionInfoOverlayHandle?.close();
 	}
 
+	/**
+	 * Explicit display gesture (`/display`, Ctrl+Shift+O): change the live view first, then persist
+	 * the preference. The conversation, pending tools and run state stay in place.
+	 */
+	setToolActivity(mode: DisplayMode): void {
+		const changed = this.syncDisplayMode(mode);
+		cfgDisplayToolActivity.set(this.settings, mode);
+		if (changed) this.shell.host?.replayHistory();
+		this.showStatus(
+			isCleanTranscript(mode)
+				? `Display mode: ${mode}${mode === "compact" ? "; tool details: /display detailed" : ""}`
+				: `Tool activity: ${mode}`,
+		);
+	}
+
+	/** Apply a display mode to the live signals; true when terminal history needs a replay. */
+	syncDisplayMode(mode: DisplayMode): boolean {
+		if (this.#displayMode() === mode) return false;
+		this.#displayMode.set(mode);
+		this.#display.toolActivity.set(transcriptToolActivity(mode));
+		this.toolOutputExpanded = false;
+		// The dock owns the turn's live row in compact mode; keep only its maintenance rows.
+		this.#working.setDisplay(mode === "compact");
+		this.#compactDock.setActive(mode === "compact");
+		return true;
+	}
+
+	/** Compact mode's Ctrl+O: unfold this turn's file diff, or close it when already open. */
+	toggleCompactDetails(): boolean {
+		return this.#compactDock.toggleDetails();
+	}
+
 	resetTranscript(): void {
 		this.transcriptBlocks = new WeakMap();
 		this.#frame.welcomeBlock = undefined;
@@ -7773,15 +7945,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#working.applyPending();
 	}
 
-	showNewVersionNotification(newVersion: string): void {
-		this.#uiHelpers.showNewVersionNotification(newVersion);
-	}
-
-	/** Show (or with `null`, clear) background auto-update progress after the welcome banner's version. */
-	showVersionUpdate(update: VersionUpdate | null): void {
-		this.#frame.welcome.update.set(update);
-	}
-
 	/**
 	 * Add this launch's release notes below the welcome header. Startup calls it
 	 * after the first session-bound frame; quiet startup and hidden mode show nothing.
@@ -7825,7 +7988,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: { preserveDraft?: boolean; loopNEntry?: true },
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
@@ -7869,6 +8032,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.noteDisplayableThinkingContent(message);
 		}
 		this.#uiHelpers.renderSessionContext(sessionContext, options);
+		this.#compactDock.restore();
 	}
 
 	/** Build a session context in bounded chunks so terminal input runs between event-loop turns. */
@@ -7881,6 +8045,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.noteDisplayableThinkingContent(message);
 		}
 		await this.#uiHelpers.renderSessionContextIncrementally(sessionContext, options, renderChunk);
+		this.#compactDock.restore();
 	}
 
 	async renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void> {
@@ -7888,6 +8053,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#applyExtensionLinks();
 		this.#applyTranscriptPresenters();
 		await this.#uiHelpers.renderInitialMessages(options);
+		this.#compactDock.restore();
 		void this.#btwController.placeNotes();
 		this.syncRetryHintRow();
 		// A switch or tree move that replays the transcript strands a `/compact` queued for the old position.
@@ -8046,9 +8212,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#commandController.handleMoveCommand(targetPath);
 	}
 
-	async handleWorktreeCommand(branch?: string, options?: { keepChanges?: boolean }): Promise<void> {
+	async handleWorktreeCommand(branch?: string): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
-		const worktree = await this.#commandController.handleWorktreeCommand(branch, options);
+		const worktree = await this.#commandController.handleWorktreeCommand(branch);
 		if (!worktree) return;
 		this.#ownedWorktrees.push(worktree);
 		this.#worktreesInHook.add(worktree);
@@ -8089,7 +8255,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			) {
 				return;
 			}
-			await this.handleWorktreeCommand(undefined, { keepChanges: false });
+			await this.handleWorktreeCommand();
 		} catch (err) {
 			this.showWarning(`Worktree not created: ${err instanceof Error ? err.message : String(err)}`);
 		}

@@ -101,7 +101,6 @@ describe("auto-learn skill notice", () => {
 			slashCommands: [],
 			enableMCP: false,
 			enableLsp: false,
-			skipPythonPreflight: true,
 			...(toolNames ? { toolNames } : {}),
 		});
 		sessions.push(session);

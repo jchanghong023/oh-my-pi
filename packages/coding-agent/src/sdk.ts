@@ -39,6 +39,7 @@ import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-mes
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -71,6 +72,8 @@ import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldEnableAppendOnlyContext } from "./config/append-only-context-mode";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
+import { canUseCompanyModels, initializeModelLane } from "./config/company-models";
+import { COMPANY_PROVIDER_ID, getCompanyConfigError } from "./config/company-provider";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
@@ -298,6 +301,7 @@ import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-
 import { createSpeculativeToolExecutionConfig } from "./speculation/host";
 import { closeAllConnections } from "./ssh/connection-manager";
 import {
+	appendOfflineSystemNotice,
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
 	cfgSystemPromptInputs,
@@ -935,8 +939,6 @@ export interface CreateAgentSessionOptions {
 	lspReadOnly?: boolean;
 	/** Whether this invocation may expose IRC. `false` removes it even for subagents. */
 	enableIrc?: boolean;
-	/** Skip subprocess-kernel availability checks and prelude warmup */
-	skipPythonPreflight?: boolean;
 	/** Tool names explicitly requested (enables disabled-by-default tools) */
 	toolNames?: string[];
 	/** Names from `toolNames` that a fork inherits as tool commands rather than explicit top-level tools. */
@@ -1890,6 +1892,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const restoreProviderToggles = bindsProcessState
 		? logger.time("initializeWithSettings", initializeWithSettings, settings)
 		: undefined;
+	// Ready the company lane and its non-persistent role defaults before anything
+	// composes the model registry or resolves a selector. OMP_OFFLINE alone
+	// decides the company lane; `--offline` stays a one-shot model setting.
+	await logger.time("initializeModelLane", () => initializeModelLane(settings, isCompanyOffline()));
 	const unbindSessionEffects = bindsProcessState ? bindEffects(settings) : undefined;
 	// Until the session is handed back (its dispose wrapper then owns the process-state holds
 	// and the credential listener), any startup failure below releases them.
@@ -1935,6 +1941,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		throw new Error(
 			"options.authStorage and options.modelRegistry.authStorage must be the same instance when both are provided",
 		);
+	}
+	// A caller-supplied registry may predate this session's company lane. Re-compose
+	// its policies so the now-ready runtime rows are selectable, as for our own.
+	if (options.modelRegistry && canUseCompanyModels(settings) && !modelRegistry.hasProvider(COMPANY_PROVIDER_ID)) {
+		await logger.time("reapplyModelPolicies:company", () => modelRegistry.reapplyModelPolicies());
 	}
 	// Subscribe before any getApiKey() call so startup model probes can't fire a
 	// credential_disabled event past us. An embedder's constructor handler makes the
@@ -2552,7 +2563,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// only a legacy pointer to whichever root first installed it, never a routing fallback.
 	const asyncJobManager = !options.parentTaskPrefix
 		? new AsyncJobManager({
-				maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(settings)),
+				maxRunningJobs: () => cfgAsyncMaxJobs.get(settings),
 			})
 		: undefined;
 	if (asyncJobManager) {
@@ -2696,7 +2707,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? requestedToolNames?.includes("edit") === true
 					: !requestedToolNames || requestedToolNames.includes("edit");
 			},
-			skipPythonPreflight: options.skipPythonPreflight,
 			contextFiles,
 			noContextFiles: options.noContextFiles,
 			get workspaceTree() {
@@ -3819,7 +3829,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			await tryResolveDefaultRole();
 
-			if (!model) {
+			const companyError =
+				!hasExplicitModel && !disabledProviderIds(settings).has(COMPANY_PROVIDER_ID)
+					? getCompanyConfigError()
+					: undefined;
+			const unavailableCompanyDefault =
+				companyError !== undefined &&
+				(() => {
+					const selector = settings.getModelRole("default");
+					return (
+						!selector ||
+						resolveConfiguredModelPatterns(selector, settings).some(
+							pattern => parseModelString(pattern)?.provider.trim().toLowerCase() === COMPANY_PROVIDER_ID,
+						)
+					);
+				})();
+			// A broken company target fails with its own reason; never substitute an
+			// unrelated public account in place of the configured intranet lane.
+			if (!model && !unavailableCompanyDefault) {
 				let fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
 				let pick = pickDefaultAvailableModel(fallbackCandidates.filter(hasModelAuth), provider =>
 					modelRegistry.hasConcreteAuth(provider),
@@ -3877,8 +3904,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			} else {
 				const patterns = cfgEnabledModels.get(settings);
-				modelFallbackMessage =
-					patterns && patterns.length > 0
+				modelFallbackMessage = unavailableCompanyDefault
+					? companyError
+					: patterns && patterns.length > 0
 						? `No model available matching enabledModels (${patterns.join(", ")}) with usable credentials. Configure auth for an allowed provider or adjust enabledModels.`
 						: "No default model selected. Use /login, set an API key environment variable, or select a local model with /model or --model.";
 			}
@@ -4965,6 +4993,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
+				// A static systemPrompt or a before_agent_start override replaces the built
+				// blocks after construction; keep the company notice on the final request
+				// without touching the override's own text.
+				const systemPromptWithNotice = appendOfflineSystemNotice(transformed.systemPrompt);
+				if (systemPromptWithNotice !== transformed.systemPrompt) {
+					transformed = { ...transformed, systemPrompt: systemPromptWithNotice };
+				}
 				transformed = obfuscator ? obfuscateProviderContext(obfuscator, transformed) : transformed;
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
@@ -5152,7 +5187,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
 			...cfgSampling.get(settings),
-			getToolContext: tc => toolContextStore.getContext(tc),
+			getToolContext: tc => {
+				const context = toolContextStore.getContext(tc);
+				// Only loop-dispatched main-session batches get an Autopilot tag.
+				session?.bindGoalAutopilotToolContext(context, tc);
+				return context;
+			},
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;

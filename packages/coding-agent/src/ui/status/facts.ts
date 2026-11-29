@@ -5,7 +5,7 @@
  * sessions or settings themselves.
  */
 import type { FastServiceTier } from "../../config/service-tier";
-import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
+import type { GitStatus, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { JobWidgetView } from "../../tools/details/job-widget";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../../modes/view-model/status-line/loop";
 import type { PromptCacheStatus, SessionTreePosition } from "../../modes/view-model/status-line/host";
@@ -125,7 +125,7 @@ export interface StatusFacts {
 	readonly worktree?: { readonly projectName: string; readonly worktreeName: string };
 	readonly git?: {
 		readonly branch: string | null;
-		readonly status: { readonly staged: number; readonly unstaged: number; readonly untracked: number } | null;
+		readonly status: GitStatus | null;
 		readonly pr: { readonly number: number; readonly url: string } | null;
 	};
 	readonly hostname?: string;
