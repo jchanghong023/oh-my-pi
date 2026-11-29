@@ -48,6 +48,10 @@ export interface MnemopiEmbeddingRuntimeOptions {
 	model?: string;
 	/** Whether the resolved remote embedding endpoint may be called. */
 	allowRemote?: (baseUrl: string) => boolean;
+	/** Redirect policy; `"error"` keeps credentials on the configured origin. */
+	requestRedirect?: () => RequestInit["redirect"];
+	/** Total request attempts per embedding call (retryable statuses only). */
+	requestMaxAttempts?: number;
 	/** Whether local inference and loading an uncached local model are allowed. */
 	allowLocal?: () => boolean;
 	allowLocalLoad?: () => boolean;
@@ -100,6 +104,8 @@ export interface ResolvedMnemopiEmbeddingRuntimeOptions {
 	disabled?: boolean;
 	model?: string;
 	allowRemote?: (baseUrl: string) => boolean;
+	requestRedirect?: () => RequestInit["redirect"];
+	requestMaxAttempts?: number;
 	allowLocal?: () => boolean;
 	allowLocalLoad?: () => boolean;
 	apiUrl?: string;

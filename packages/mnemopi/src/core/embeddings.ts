@@ -440,7 +440,9 @@ async function embedApi(texts: readonly string[], role: EmbeddingRole): Promise<
 
 async function embedApiBatch(texts: readonly string[], role: EmbeddingRole): Promise<EmbeddingMatrix | null> {
 	const baseUrl = embeddingBaseUrl();
-	const allowRemote = activeEmbeddingOptions()?.allowRemote;
+	const active = activeEmbeddingOptions();
+	const allowRemote = active?.allowRemote;
+	const requestRedirect = active?.requestRedirect;
 	if (allowRemote?.(baseUrl) === false) return null;
 	const isCustom = !hostMatchesUrl(baseUrl, "openrouter");
 	const apiKey = embeddingApiKey();
@@ -471,11 +473,16 @@ async function embedApiBatch(texts: readonly string[], role: EmbeddingRole): Pro
 				headers,
 				body,
 				signal: AbortSignal.timeout(30000),
-				maxAttempts: 3,
+				maxAttempts: active?.requestMaxAttempts ?? 3,
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
 				fetch: (input, init) => {
 					if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
-					return fetch(input, init);
+					const redirect = requestRedirect?.();
+					// A redirect could replay the POST body outside the approved origin.
+					return fetch(
+						input,
+						redirect === undefined ? init : { ...init, redirect: redirect === "error" ? "manual" : redirect },
+					);
 				},
 			});
 			if (res.status === 401) {

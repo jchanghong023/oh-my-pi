@@ -191,6 +191,8 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 				: nestedEmbeddings?.disabled;
 	const embeddingModel = options.embeddingModel ?? nestedEmbeddings?.model;
 	const embeddingAllowRemote = nestedEmbeddings?.allowRemote;
+	const embeddingRequestRedirect = nestedEmbeddings?.requestRedirect;
+	const embeddingRequestMaxAttempts = nestedEmbeddings?.requestMaxAttempts;
 	const embeddingAllowLocal = nestedEmbeddings?.allowLocal;
 	const embeddingAllowLocalLoad = nestedEmbeddings?.allowLocalLoad;
 	const embeddingApiUrl = options.embeddingApiUrl ?? nestedEmbeddings?.apiUrl;
@@ -206,6 +208,7 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 		embeddingDisabled !== undefined ||
 		embeddingModel !== undefined ||
 		embeddingAllowRemote !== undefined ||
+		embeddingRequestRedirect !== undefined ||
 		embeddingAllowLocal !== undefined ||
 		embeddingAllowLocalLoad !== undefined ||
 		embeddingApiUrl !== undefined ||
@@ -213,6 +216,7 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 		embeddingProvider !== undefined ||
 		embeddingMaxInputChars !== undefined ||
 		embeddingBatchSize !== undefined ||
+		embeddingRequestMaxAttempts !== undefined ||
 		embeddingQueryPrefix !== undefined ||
 		embeddingInputType !== undefined ||
 		embeddingOnRequestFailed !== undefined
@@ -220,6 +224,8 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 					disabled: embeddingDisabled,
 					model: embeddingModel,
 					allowRemote: embeddingAllowRemote,
+					requestRedirect: embeddingRequestRedirect,
+					requestMaxAttempts: embeddingRequestMaxAttempts,
 					allowLocal: embeddingAllowLocal,
 					allowLocalLoad: embeddingAllowLocalLoad,
 					apiUrl: embeddingApiUrl,
