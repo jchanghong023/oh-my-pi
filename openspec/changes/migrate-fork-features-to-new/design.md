@@ -19,6 +19,7 @@
 5. **内置能力只保留产品入口及必要资源。** 沿 `new` 的 CLI、技能、插件和工具发现入口接入 JCH、OpenSpec、Superpowers、Developer Test Agent 和 OpenWiki。`main` 的 `vendor/` 资源、`openwiki-cli.ts`、`openwiki-resources.ts` 与已有运行入口是筛选来源，不照搬整棵依赖、测试或发布树；构建接线仅保留源码运行和独立产物交付确需的部分。OpenWiki 的写入／模型生成入口与查询、预览、浏览、导出分开，后者不经过模型凭据初始化；沿用检查点及既有 Wiki 格式，不引入数据迁移。只移动独立模块，避免为单一适配场景引入通用插件框架。
 6. **安装和更新保持有限的独立入口。** 用 `main` 的 `scripts/install.sh`、`scripts/install.ps1`、`cnb-release-contract.ts` 对照实际安装、日志和元数据合同，和 `new` 的现有更新命令衔接；集中渠道、平台和产物规则，不将 CNB 改造传播到上游通用 CI。先校验再替换；Windows 占用处理只作用于已核对映像路径的目标进程；PATH 和 Browser Relay 的部分失败不得伪报全成功或回滚已生效的更新。这比复刻整个发行流水线改动小，也比只改下载 URL 能覆盖真实安装合同。
 7. **草稿优化复用输入控制器和模型角色。** 在 `new` 的输入提交入口接入按需改写，不新增提示框架、独立模型通道或后台任务。改写使用现有 `smol` 角色；公司内网模式只允许当前会话模型的提供者。空草稿、带图片或视频附件的草稿不发起改写；失败只提示并保留原草稿，不自动提交任务。
+8. **本地变更测试复用 Bun 原生选择与并行。** 根 `package.json` 的 `test:changed` 以当前分支与 `upstream/main` 的 merge-base 作为 `--changed` 基准，先校验该基准是有效提交，无效时不启动测试；支持 Bun 的文件级并行，附加参数原样传给末尾的 `bun test`，后出现的 `--parallel=N` 覆盖默认 worker 数。沿用现有 CI 测试入口的三个测试运行环境变量，不复制分块、超时或调度逻辑，也不改动 CI 和既有入口。
 
 ## Risks / Trade-offs
 
