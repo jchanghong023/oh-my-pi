@@ -14,7 +14,7 @@ import { CompactToolOutputPreview } from "../compact-tool-output-preview";
 import { type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
-import { mountCompactDock, type CompactDockSlot } from "./compact-dock-view";
+import { COMPACT_OUTPUT_ROWS, mountCompactDock, type CompactDockSlot } from "./compact-dock-view";
 
 type ModelStage = "waiting" | "thinking" | "replying" | "tool-arguments";
 
@@ -182,7 +182,7 @@ export class CompactDock {
 					return ctx.shell;
 				},
 			},
-			() => this.#availableRows() - (this.#diffHasRows() ? 3 : 0),
+			() => Math.min(COMPACT_OUTPUT_ROWS, this.#availableRows() - (this.#diff.hasChanges() ? 3 : 0)),
 			(id, file) => this.#diff.coveredDiff(id, file),
 			invalidate,
 		);
@@ -369,10 +369,6 @@ export class CompactDock {
 				started: true,
 			});
 		}
-	}
-
-	#diffHasRows(): boolean {
-		return this.ctx.displayMode === "compact" && this.#diff.hasChanges();
 	}
 
 	#activityRows(width: number): readonly (CompactActionRow | undefined)[] {

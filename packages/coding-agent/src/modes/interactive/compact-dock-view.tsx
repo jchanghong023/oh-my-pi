@@ -11,6 +11,8 @@ export interface CompactDockSlot {
 
 const empty = () => [];
 
+export const COMPACT_OUTPUT_ROWS = 3;
+
 /** Rows owned by the live dock; none of them enters the transcript. */
 export function mountCompactDock(
 	slot: CompactDockSlot,
@@ -26,19 +28,22 @@ export function mountCompactDock(
 		return render(width);
 	};
 	const paintDiff = paint(diff);
-	const paintOutput = paint(output);
+	const paintOutput = paint(width => {
+		const rows = [...output(width)];
+		while (rows.length < COMPACT_OUTPUT_ROWS) rows.push("");
+		return rows;
+	});
 	slot.set(
 		() => () =>
 			visible() && (
 				<col key="compact">
 					<canvas role="omp.compact.diff" paint={paintDiff} />
-					<canvas role="omp.compact.output" paint={paintOutput} />
 					<col role="omp.compact.activity">
+						<canvas role="omp.compact.output" paint={paintOutput} />
 						{() => {
 							revision();
 							const width = columns();
 							const rows = activity(width);
-							if (rows.length === 0) return undefined;
 							const [model, agent] = rows;
 							const action = (entry: CompactActionRow | undefined): JSXNode => {
 								const pad = width > 1 && <text key="pad" text=" " wrap="none" />;

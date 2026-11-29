@@ -94,6 +94,19 @@ describe("libkitty end-to-end", () => {
 		await term.waitFor(rows => rows.some(row => row.includes("requires a non-empty draft")));
 	});
 
+	it("reserves five rows for compact status and tool output even when idle", async () => {
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.settle();
+
+		const aboveCompact = mode.shell.rowsBelow("widgetsAbove");
+		const belowCompact = mode.shell.rowsBelow("compact");
+		expect(aboveCompact).toBe((belowCompact ?? 0) + 5);
+
+		mode.syncDisplayMode("clean");
+		await term.settle();
+		expect(mode.shell.rowsBelow("widgetsAbove")).toBe(mode.shell.rowsBelow("compact"));
+	});
+
 	it("keeps the whole buffer clean across non-overflowing width resizes", async () => {
 		term.resize(140, 40);
 		await mode.init({ suppressWelcomeIntro: true });
