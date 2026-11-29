@@ -3,6 +3,7 @@
  * Replaces per-provider JSON files with a single cache.db.
  */
 import type { Database } from "bun:sqlite";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import {
@@ -468,6 +469,10 @@ function runModelCacheDb<T>(
 		}
 	}
 
+	// SQLite never creates the database's parent directory. Intranet mode opens
+	// models.db below a lazily created shared-memory cache root, so ensure the
+	// path exists as the other SQLite stores already do before the first open.
+	fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
 	return openSqliteDatabaseSync(
 		resolvedPath,
 		db => {
