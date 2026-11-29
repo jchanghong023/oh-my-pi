@@ -2,33 +2,315 @@
 set -e
 
 # OMP Coding Agent Installer
-# Usage: curl -fsSL https://omp.sh/install | sh
-#        curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v18.8.9
-#        curl -fsSL https://omp.sh/install | sh -s -- --uninstall
+# Usage: sh scripts/install.sh [--binary [--ref <release-tag>]]
+#        sh scripts/install.sh --source [--ref <tag|commit|branch>]
+#        sh scripts/install.sh --uninstall [--purge]
 #
 # Options:
+#   --binary       Install the prebuilt standalone binary (default). It comes
+#                  from this fork's public CNB release repository
+#                  `jchanghong/bin`, release `omp`; only Linux glibc x64 is
+#                  supported. Set PI_UPDATE_REPOSITORY=owner/repository[@tag]
+#                  to install from another public CNB source.
 #   --source       Install via bun (installs bun if needed)
-#   --binary       Install the prebuilt binary (default)
-#   --ref <ref>    Install specific tag/commit/branch (source mode); binary
-#                  mode takes a release tag (v<version>)
-#   -r <ref>       Shorthand for --ref
-#   --uninstall    Remove omp: the binary this script installs, or the bun/npm
-#                  global package. Keeps omp's state directory (~/.omp) unless
-#                  you confirm at the prompt (interactive runs only)
-#   --purge        Uninstall and also delete omp's state directory (~/.omp, or
-#                  $HOME/$PI_CONFIG_DIR) without asking
+#   --ref <tag>    Binary mode: a published CNB release tag (default `omp`).
+#                  Source mode: a tag, commit or branch.
+#   -r <tag>       Shorthand for --ref
+#   --uninstall    Remove omp; keep state unless confirmed interactively
+#   --purge        Uninstall and delete omp's state without asking
 #
-# Prebuilt binaries come from the build service (PI_BUILD_URL, default
-# https://build.stencil.so) and are checked against its sha256 before install.
+# The standalone binary is verified against the SHA-256 in the release
+# metadata, and must report the requested version, before it replaces an
+# existing install. Release metadata is fetched with strict TLS; only the
+# checksum-verified binary download may relax TLS on old runtimes.
+# Installer progress is logged separately from omp's application logs.
 
 REPO="can1357/oh-my-pi"
 PACKAGE="@oh-my-pi/pi-coding-agent"
 INSTALL_DIR="${PI_INSTALL_DIR:-$HOME/.local/bin}"
-BUILD_URL="${PI_BUILD_URL:-https://build.stencil.so}"
-while [ "${BUILD_URL%/}" != "$BUILD_URL" ]; do
-    BUILD_URL="${BUILD_URL%/}"
-done
 MIN_BUN_VERSION="1.4.4"
+
+# CNB release contract mirrored from
+# packages/coding-agent/src/cli/cnb-release-contract.ts on the fork's main
+# branch. The installer is standalone and cannot import it.
+CNB_HOST='cnb.cool'
+CNB_DEFAULT_REPO='jchanghong/bin'
+CNB_DEFAULT_TAG='omp'
+CNB_BINARY='omp-linux-x64'
+CNB_PLATFORM='linux-x64'
+CNB_TITLE_PATTERN=' \[omp:v[^][]*\]$'
+CNB_TITLE_OFFSET=6
+VERSION_PATTERN='v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
+
+# Standalone bootstrap diagnostics: no Bun/omp dependency, no command output or
+# untrusted release text. Fixed-size events bound each attempt; keep at most 20
+# completed attempts within the same five-day window as application logs.
+install_now_ms() {
+    value="$(date +%s%3N 2>/dev/null)" || value=""
+    case "$value" in
+        ""|*[!0-9]*) value="$(date +%s 2>/dev/null)000" ;;
+    esac
+    case "$value" in ""|*[!0-9]*) value=0 ;; esac
+    printf '%s\n' "$value"
+}
+INSTALL_STARTED_MS="$(install_now_ms)"
+INSTALL_OPERATION_ID="install-${INSTALL_STARTED_MS}-$$"
+INSTALL_STAGE=arguments
+INSTALL_STAGE_MS="$INSTALL_STARTED_MS"
+INSTALL_RESULT=success
+INSTALL_PLATFORM=unknown
+INSTALL_VERSION=unspecified
+INSTALL_LOG=""
+INSTALL_LOG_DIR=""
+TMP_BINARY=""
+CANDIDATE_VERIFIED=false
+SOURCE_TMP_DIR=""
+
+normalized_log_setting() (
+    value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+)
+
+case "$(normalized_log_setting "${OMP_LOG_LEVEL:-}")" in
+    error) INSTALL_LOG_THRESHOLD=0 ;;
+    warn) INSTALL_LOG_THRESHOLD=1 ;;
+    info) INSTALL_LOG_THRESHOLD=2 ;;
+    *) INSTALL_LOG_THRESHOLD=3 ;;
+esac
+
+install_log_emit() (
+    # A subshell prevents diagnostics from changing caller state or exit status.
+    [ -n "$INSTALL_LOG" ] || exit 0
+    now="$(install_now_ms)"
+    timestamp="$(date -u '+%Y-%m-%dT%H:%M:%S.%3NZ' 2>/dev/null)" || timestamp=""
+    case "$timestamp" in
+        ""|*N*) timestamp="$(date -u '+%Y-%m-%dT%H:%M:%S.000Z' 2>/dev/null)" ;;
+    esac
+    elapsed=$((now - INSTALL_STAGE_MS))
+    [ "$elapsed" -ge 0 ] || elapsed=0
+    if ! { printf 'timestamp=%s level=%s pid=%s component=installer event=%s message=%s operation_id=%s stage=%s elapsed_ms=%s platform=%s target_version=%s %s\n' \
+        "$timestamp" "$1" "$$" "$2" "$2" "$INSTALL_OPERATION_ID" "$INSTALL_STAGE" "$elapsed" \
+        "$INSTALL_PLATFORM" "$INSTALL_VERSION" "${3:-}" >> "$INSTALL_LOG"; } 2>/dev/null; then
+        exit 1
+    fi
+    exit 0
+)
+
+install_log() {
+    case "$1" in
+        ERROR) [ "$INSTALL_LOG_THRESHOLD" -ge 0 ] || return 0 ;;
+        WARN) [ "$INSTALL_LOG_THRESHOLD" -ge 1 ] || return 0 ;;
+        INFO) [ "$INSTALL_LOG_THRESHOLD" -ge 2 ] || return 0 ;;
+        DEBUG) [ "$INSTALL_LOG_THRESHOLD" -ge 3 ] || return 0 ;;
+    esac
+    if ! install_log_emit "$@"; then
+        INSTALL_LOG=""
+        printf '%s\n' 'omp installer: diagnostic log writing unavailable; continuing without file logging.' >&2 || :
+    fi
+    return 0
+}
+
+install_log_name_valid() {
+    log_candidate="${1##*/}"
+    case "$log_candidate" in
+        omp.install.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].*.log) ;;
+        *) return 1 ;;
+    esac
+    log_fields="${log_candidate#omp.install.??????????.}"
+    log_epoch="${log_fields%%.*}"
+    log_pid="${log_fields#*.}"
+    log_pid="${log_pid%.log}"
+    case "$log_epoch" in ""|*[!0-9]*) return 1 ;; esac
+    case "$log_pid" in ""|*[!0-9]*) return 1 ;; esac
+}
+
+# Count active attempts against the 20-file budget so a live current attempt
+# reserves its completed slot, but only delete logs whose process is gone.
+# Running the same pass after the terminal event closes the race between
+# concurrent installers and guarantees the completed budget once they exit.
+install_log_prune() (
+    prune_dir="$1"
+    announce="$2"
+    case "$prune_dir" in /*) ;; *) exit 0 ;; esac
+    retained=0
+    for old in "$prune_dir"/omp.install.*.log; do
+        [ -f "$old" ] || continue
+        install_log_name_valid "$old" || continue
+        old_pid="${old%.log}"; old_pid="${old_pid##*.}"
+        case "$old_pid" in ""|*[!0-9]*) continue ;; esac
+        retained=$((retained + 1))
+    done
+    removed=0
+    # Glob order is oldest first, so the 20-file budget discards the furthest
+    # history and keeps the newest completed attempts.
+    for old in "$prune_dir"/omp.install.*.log; do
+        [ -f "$old" ] || continue
+        install_log_name_valid "$old" || continue
+        old_pid="${old%.log}"; old_pid="${old_pid##*.}"
+        case "$old_pid" in ""|*[!0-9]*) continue ;; esac
+        kill -0 "$old_pid" 2>/dev/null && continue
+        [ "$old" = "$INSTALL_LOG" ] && continue
+        if [ "$retained" -gt 20 ] || [ -n "$(find "$old" -mtime +4 -print 2>/dev/null)" ]; then
+            if rm -f "$old" 2>/dev/null; then
+                retained=$((retained - 1))
+                removed=$((removed + 1))
+            fi
+        fi
+    done
+    if [ "$announce" = startup ]; then
+        install_log DEBUG log_retention_completed "result=success removed_count=$removed retained_count=$retained"
+    fi
+    exit 0
+)
+
+# Match the application's lexical path normalization without resolving symlinks.
+normalize_absolute_path() (
+    rest="${1#/}"
+    normalized=""
+    while [ -n "$rest" ]; do
+        component="${rest%%/*}"
+        case "$component" in
+            ""|.) ;;
+            ..) normalized="${normalized%/*}" ;;
+            *) normalized="$normalized/$component" ;;
+        esac
+        case "$rest" in
+            */*) rest="${rest#*/}" ;;
+            *) break ;;
+        esac
+    done
+    printf '%s' "${normalized:-/}"
+)
+
+explicit_config_root() {
+    configured_root="$(printf '%s' "${OMP_CONFIG_ROOT:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "${HOME:-}" in
+        /*)
+            case "$configured_root" in
+                "~") configured_root="$HOME" ;;
+                "~/"*|"~\\"*) configured_root="$HOME${configured_root#?}" ;;
+            esac
+            ;;
+    esac
+    case "$configured_root" in /*) normalize_absolute_path "$configured_root" ;; esac
+}
+
+install_log_init() {
+    log_root=""
+    platform_root=""
+    case "${HOME:-}" in
+        /*)
+            log_root="$HOME/${PI_CONFIG_DIR:-.omp}"
+            platform_root="$HOME/.local/state/omp"
+            ;;
+    esac
+    log_profile="$(printf '%s' "${OMP_PROFILE-${PI_PROFILE:-}}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    # Invalid profile input must not make a bootstrap install fail.
+    case "$log_profile" in
+        ""|default) log_profile="" ;;
+        *[!a-z0-9._-]*|[!a-z0-9]*|*.) log_profile="" ;;
+    esac
+    [ "${#log_profile}" -le 64 ] || log_profile=""
+    profile_base="${log_profile%%.*}"
+    case "$profile_base" in con|prn|aux|nul|com[0-9]|lpt[0-9]) log_profile="" ;; esac
+    profile_suffix=""
+    [ -z "$log_profile" ] || profile_suffix="/profiles/$log_profile"
+    expanded_root="$(explicit_config_root)"
+    case "$expanded_root" in
+        /*) log_root="$expanded_root" ;;
+        *)
+            case "${XDG_STATE_HOME:-}" in
+                /*)
+                    xdg_root="$(normalize_absolute_path "$XDG_STATE_HOME/omp")"
+                    # Logging must not create the directory that marks a profile as migrated.
+                    if [ -d "$xdg_root$profile_suffix" ]; then log_root="$xdg_root"; fi
+                    ;;
+            esac
+            ;;
+    esac
+    log_fallback=false
+    log_name="omp.install.$(date -u +%Y-%m-%d 2>/dev/null).${INSTALL_STARTED_MS}.$$.log"
+    for root in "$log_root" "$platform_root"; do
+        case "$root" in /*) ;; *) continue ;; esac
+        log_dir="$(normalize_absolute_path "$root$profile_suffix/logs")"
+        log_path="$log_dir/$log_name"
+        if mkdir -p "$log_dir" 2>/dev/null && (
+            umask 077
+            set -C
+            [ ! -e "$log_path" ] && [ ! -L "$log_path" ] && : > "$log_path"
+        ) 2>/dev/null; then
+            INSTALL_LOG="$log_path"
+            INSTALL_LOG_DIR="$log_dir"
+            break
+        fi
+        log_fallback=true
+    done
+    if [ -z "$INSTALL_LOG" ]; then
+        printf '%s\n' 'omp installer: diagnostic log directories unavailable; continuing without file logging.' >&2
+        return 0
+    fi
+    # Only installer logs are eligible, never application logs or live attempts.
+    install_log_prune "$INSTALL_LOG_DIR" startup || :
+    if [ "$log_fallback" = true ]; then install_log WARN log_directory_fallback 'result=fallback'; fi
+}
+
+install_finish() {
+    install_exit="$1"
+    if [ -n "$SOURCE_TMP_DIR" ]; then
+        if rm -rf "$SOURCE_TMP_DIR"; then
+            install_log INFO cleanup_completed 'target=source_checkout result=removed'
+        else
+            install_log WARN cleanup_failed 'target=source_checkout result=retained'
+        fi
+        SOURCE_TMP_DIR=""
+    fi
+    if [ -n "$TMP_BINARY" ] && [ "$CANDIDATE_VERIFIED" != true ]; then
+        if rm -f "$TMP_BINARY"; then
+            install_log INFO cleanup_completed 'target=candidate result=removed'
+        else
+            install_log WARN cleanup_failed 'target=candidate result=retained'
+        fi
+    fi
+    if [ "$install_exit" -ne 0 ] && [ "$INSTALL_RESULT" != cancelled ]; then
+        install_log ERROR stage_failed "result=failed exit_code=$install_exit"
+        INSTALL_RESULT=failed
+    fi
+    INSTALL_STAGE_MS="$INSTALL_STARTED_MS"
+    if [ "$INSTALL_RESULT" = failed ]; then
+        install_log ERROR install_failed "result=failed exit_code=$install_exit"
+    elif [ "$INSTALL_RESULT" = cancelled ]; then
+        install_log INFO install_cancelled "result=cancelled exit_code=$install_exit"
+    else
+        install_log INFO install_completed "result=$INSTALL_RESULT exit_code=$install_exit"
+    fi
+    install_log_prune "$INSTALL_LOG_DIR" || :
+}
+
+# Accept only a bounded release-version identifier in diagnostic fields.
+install_log_version() {
+    INSTALL_VERSION=redacted
+    # grep anchors apply per line; reject control characters before matching.
+    case "$1" in *[!v0-9.+fork]*) return 0 ;; esac
+    if [ "${#1}" -le 64 ] && printf '%s\n' "$1" | LC_ALL=C grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(\+fork\.[0-9]+)?$'; then
+        INSTALL_VERSION="$1"
+    fi
+    return 0
+}
+
+# curl codes classify HTTP/network failures without copying error/body text.
+install_curl_failed() {
+    case "$1" in
+        22) kind=http ;;
+        28) kind=timeout ;;
+        6) kind=dns ;;
+        7) kind=connect ;;
+        35|60) kind=tls ;;
+        *) kind=network ;;
+    esac
+    install_log ERROR http_request_failed "result=failed curl_exit=$1 error_type=$kind http_status=${3:-unavailable} endpoint=$2"
+}
 
 # Parse arguments
 MODE=""
@@ -92,9 +374,8 @@ if [ -n "$UNINSTALL" ] && { [ -n "$MODE" ] || [ -n "$REF" ]; }; then
     exit 1
 fi
 
-# The prebuilt binary is the default: it updates itself with delta patches,
-# which a bun package install cannot. A ref can name a branch or commit, which
-# only a source install can build, so a bare --ref selects source.
+# The prebuilt binary is the default. A bare --ref keeps its historical
+# meaning of a source install, where it can name a branch or commit.
 if [ -z "$MODE" ]; then
     if [ -n "$REF" ]; then
         MODE="source"
@@ -217,8 +498,8 @@ install_via_bun() {
             exit 1
         fi
 
-        TMP_DIR="$(mktemp -d)"
-        trap 'rm -rf "$TMP_DIR"' EXIT
+        SOURCE_TMP_DIR="$(mktemp -d)"
+        TMP_DIR="$SOURCE_TMP_DIR"
 
         if git clone --depth 1 --branch "$REF" "https://github.com/${REPO}.git" "$TMP_DIR" >/dev/null 2>&1; then
             :
@@ -252,138 +533,432 @@ install_via_bun() {
     echo "Run 'omp' to get started!"
 }
 
-# The string value of field "$1" in the one-line JSON on stdin (last
-# occurrence). Escaped quotes inside JSON strings never end in `"<key>"`, so
-# string contents cannot fake a key.
-json_string() {
-    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"
-}
-
-# The members of the build service answer's top-level `file` object (the
-# requested target's file). `build.files[]` lists every target's file under the
-# `files` key, so its sha256s never match here.
-json_file_object() {
-    sed -n 's/.*"file"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p'
-}
-
-# Hex sha256 of file "$1".
-sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | cut -d ' ' -f 1
-    else
-        shasum -a 256 "$1" | cut -d ' ' -f 1
+# Resolve the public CNB release repository and tag. The default is this fork's
+# jchanghong/bin release `omp`; PI_UPDATE_REPOSITORY=owner/repository[@tag]
+# selects another public source, matching `omp update`.
+resolve_release_source() {
+    install_repo="$CNB_DEFAULT_REPO"
+    install_tag_default="$CNB_DEFAULT_TAG"
+    source_spec="$(printf '%s' "${PI_UPDATE_REPOSITORY:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [ -n "$source_spec" ]; then
+        case "$source_spec" in
+            *@*)
+                install_repo="${source_spec%%@*}"
+                install_tag_default="${source_spec#*@}"
+                ;;
+            *) install_repo="$source_spec" ;;
+        esac
     fi
-}
-
-# Install binary from the build service
-install_binary() {
-    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
-        echo "sha256sum or shasum is required to verify the downloaded binary"
+    repo_invalid=""
+    case "$install_repo" in
+        *.git) repo_invalid=1 ;;
+    esac
+    if [ -n "$repo_invalid" ] ||
+        ! printf '%s\n' "$install_repo" | LC_ALL=C grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$'; then
+        echo "Invalid CNB source; expected owner/repository[@tag]." >&2
         exit 1
     fi
-
-    # Detect platform
-    OS="$(uname -s)"
-    ARCH="$(host_arch)"
-
-    case "$OS" in
-        Linux)  PLATFORM="linux" ;;
-        Darwin) PLATFORM="macos" ;;
-        *)      echo "Unsupported OS: $OS"; exit 1 ;;
-    esac
-
-    case "$ARCH" in
-        x64)   TARGET_ARCH="x86_64" ;;
-        arm64) TARGET_ARCH="arm64" ;;
-        *)     echo "Unsupported architecture: $ARCH"; exit 1 ;;
-    esac
-
-    if [ "$PLATFORM" = "linux" ]; then
-        if [ -f /etc/alpine-release ] || { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; }; then
-            PLATFORM="linux-musl"
-        fi
-    fi
-
-    TARGET="${PLATFORM}-${TARGET_ARCH}"
-    if [ -n "$REF" ]; then
-        if ! printf '%s\n' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "Binary installs take a release tag (v<version>) for --ref, got: $REF"
-            echo "For branch/commit installs, use --source with --ref."
+    RELEASE_TAG="${REF:-$install_tag_default}"
+    case "$RELEASE_TAG" in
+        ""|.|*..*|*//*|*/|*[!A-Za-z0-9._+/-]*|[!A-Za-z0-9]*)
+            echo "Invalid release tag: $RELEASE_TAG" >&2
             exit 1
+            ;;
+    esac
+    CNB_RELEASES="https://$CNB_HOST/$install_repo/-/releases"
+}
+
+# `omp --version` reports omp/<version>.
+installed_binary_matches() {
+    target="${INSTALL_DIR}/omp"
+    [ -x "$target" ] || return 1
+    installed_output=$("$target" --version 2>/dev/null) || return 1
+    [ "$installed_output" = "omp/$1" ]
+}
+
+# Detect sessions using the installed Linux binary before atomically replacing
+# its directory entry. Existing processes keep their old inode and must never
+# be terminated by the installer.
+warn_running_omp() {
+    OMP_PROCESS_DETECTION_AVAILABLE=false
+    PIDS=""
+    # Resolve the install target's real path so a symlinked $INSTALL_DIR (e.g.
+    # $HOME/.local) still matches the canonical /proc/<pid>/exe of a running
+    # omp. readlink -f is GNU-only (macOS/BSD lack -f), so fall back to a POSIX
+    # cd + pwd -P on the directory. On a fresh install the binary may not exist
+    # yet, in which case keep the literal path.
+    if [ -e "${INSTALL_DIR}/omp" ]; then
+        if INSTALL_OMP="$(readlink -f "${INSTALL_DIR}/omp" 2>/dev/null)"; then
+            :
+        elif [ -d "$INSTALL_DIR" ]; then
+            install_log WARN executable_path_fallback 'target=installed result=directory_resolution'
+            INSTALL_OMP="$(CDPATH= cd -- "$INSTALL_DIR" 2>/dev/null && pwd -P)/omp"
+        else
+            INSTALL_OMP="${INSTALL_DIR}/omp"
+            install_log WARN executable_path_fallback 'target=installed result=literal_path'
         fi
-        echo "Fetching omp ${REF#v}..."
-        API_URL="${BUILD_URL}/api/products/omp/versions/${REF#v}/${TARGET}"
     else
-        echo "Fetching latest release..."
-        API_URL="${BUILD_URL}/api/products/omp/latest/${TARGET}?channel=stable"
-    fi
-    if ! BUILD_JSON=$(curl -fsSL --connect-timeout 10 --max-time 60 "$API_URL"); then
-        echo "Failed to resolve an omp build for ${TARGET} from ${API_URL}"
-        exit 1
-    fi
-    BUILD_JSON=$(printf '%s' "$BUILD_JSON" | tr -d '\r\n')
-
-    VERSION=$(printf '%s\n' "$BUILD_JSON" | json_string version)
-    FILE_JSON=$(printf '%s\n' "$BUILD_JSON" | json_file_object)
-    BINARY=$(printf '%s\n' "$FILE_JSON" | json_string name)
-    EXPECTED_SHA256=$(printf '%s\n' "$FILE_JSON" | json_string sha256)
-    # Go's JSON encoder writes `&` in the presigned URL as \u0026.
-    DOWNLOAD_URL=$(printf '%s\n' "$BUILD_JSON" | json_string download | sed 's/\\u0026/\&/g')
-    if [ -z "$VERSION" ] || [ -z "$BINARY" ] || [ -z "$DOWNLOAD_URL" ] ||
-        ! printf '%s\n' "$EXPECTED_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
-        echo "Unexpected answer from ${API_URL}"
-        exit 1
-    fi
-    echo "Using version: $VERSION"
-
-    mkdir -p "$INSTALL_DIR"
-    # Download next to the destination and move it into place only once the
-    # checksum matches, so a bad download never replaces a working omp.
-    DOWNLOAD_PATH="${INSTALL_DIR}/.omp.download.$$"
-    trap 'rm -f "$DOWNLOAD_PATH"' EXIT
-    echo "Downloading ${BINARY}..."
-    curl -fsSL --connect-timeout 10 --speed-limit 1024 --speed-time 30 "$DOWNLOAD_URL" -o "$DOWNLOAD_PATH"
-    ACTUAL_SHA256="$(sha256_of "$DOWNLOAD_PATH")"
-    if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-        echo "Checksum mismatch for ${BINARY}: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}"
-        exit 1
-    fi
-    chmod +x "$DOWNLOAD_PATH"
-    mv -f "$DOWNLOAD_PATH" "${INSTALL_DIR}/omp"
-
-    # Verify the freshly installed binary can actually start before reporting
-    # success. Bun's musl-target binaries link libstdc++/libgcc dynamically,
-    # which stock Alpine/musl systems do not ship, so the download succeeds while
-    # the binary exits 127 with relocation errors. Never claim success for a
-    # binary that cannot run.
-    if ! SMOKE_OUTPUT="$("${INSTALL_DIR}/omp" --version 2>&1)"; then
-        echo ""
-        echo "✗ omp was downloaded to ${INSTALL_DIR}/omp but cannot start:"
-        echo "$SMOKE_OUTPUT" | sed 's/^/    /'
-        if [ "$PLATFORM" = "linux-musl" ]; then
-            echo ""
-            echo "The musl build links libstdc++/libgcc dynamically. Install them, then re-run 'omp':"
-            if command -v apk >/dev/null 2>&1; then
-                echo "    apk add libstdc++ libgcc"
-            else
-                echo "    (install the libstdc++ and libgcc runtime packages for your distro)"
-            fi
-        fi
-        exit 1
+        INSTALL_OMP="${INSTALL_DIR}/omp"
     fi
 
+    if [ -d /proc ]; then
+        OMP_PROCESS_DETECTION_AVAILABLE=true
+        for EXE in /proc/[0-9]*/exe; do
+            [ -r "$EXE" ] || continue
+            EXE_PATH="$(readlink -f "$EXE" 2>/dev/null)" || EXE_PATH="$(readlink "$EXE" 2>/dev/null)" || continue
+            # A binary replaced by a previous install resolves to
+            # "/path/omp (deleted)" for the process still holding the old inode.
+            case "$EXE_PATH" in
+                *" (deleted)") EXE_PATH="${EXE_PATH% (deleted)}" ;;
+            esac
+            [ "$EXE_PATH" = "$INSTALL_OMP" ] || continue
+            PID="${EXE#/proc/}"
+            PIDS="$PIDS ${PID%/exe}"
+        done
+    fi
+
+    [ -z "$PIDS" ] && return 0
     echo ""
-    echo "✓ Installed omp to ${INSTALL_DIR}/omp"
+    echo "⚠ Running omp sessions detected at ${INSTALL_OMP} (PIDs:${PIDS})."
+    echo "  They will continue using the old inode and old version after this atomic update."
+    echo "  Exit and restart those sessions to use the new version; there is no need to force-end current work."
+}
 
-    # An omp earlier on PATH (a previous `bun install -g`, Homebrew, ...) keeps
-    # winning over this install until it is removed or INSTALL_DIR moves ahead.
+# Read only top-level release fields and the named asset in the top-level
+# assets array. Scan JSON tokens so nested fields cannot spoof them.
+release_asset_metadata() {
+    VERSION_PATTERN="$VERSION_PATTERN" CNB_TITLE_PATTERN="$CNB_TITLE_PATTERN" CNB_TITLE_OFFSET="$CNB_TITLE_OFFSET" \
+        LC_ALL=C awk -v binary="$1" '
+        function next_token(    first) {
+            sub(/^[ \t\r\n]+/, "", json)
+            first = substr(json, 1, 1)
+            if (first == "" || index("{}[],:", first)) {
+                token = first
+            } else if (match(json, /^"([^"\\[:cntrl:]]|\\(["\\\/bfnrt]|u[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]))*"/) ||
+                       match(json, /^(-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?|true|false|null)/)) {
+                token = substr(json, 1, RLENGTH)
+            } else {
+                exit 1
+            }
+            json = substr(json, length(token) + 1)
+        }
+
+        function value(scope, depth,    key, child, names, algorithms, hashes, name, algorithm, hash) {
+            if (depth > 64 || (scope == "release" && token != "{")) exit 1
+            if ((scope == "assets" && token != "[") || (scope == "asset" && token != "{"))
+                invalid_assets = 1
+            if (token == "{") {
+                next_token()
+                if (token != "}") {
+                    while (1) {
+                        # CNB emits literal keys. Reject escaped aliases.
+                        if (token !~ /^"[^\\]*"$/) exit 1
+                        key = substr(token, 2, length(token) - 2)
+                        next_token()
+                        if (token != ":") exit 1
+                        next_token()
+                        child = ""
+                        if (scope == "release" && key == "tag_name") {
+                            tags++
+                            if (token ~ /^"[^\\[:space:]]+"$/)
+                                tag = substr(token, 2, length(token) - 2)
+                        } else if (scope == "release" && key == "name") {
+                            titles++
+                            if (substr(token, 1, 1) == "\"")
+                                title = substr(token, 2, length(token) - 2)
+                        } else if (scope == "release" && key == "assets") {
+                            asset_arrays++
+                            child = "assets"
+                        } else if (scope == "release" && (key == "draft" || key == "prerelease")) {
+                            # The updater refuses drafts and prereleases before
+                            # reading any version or asset metadata.
+                            if (token == "true") {
+                                if (key == "draft") draft = 1
+                                else prerelease = 1
+                            }
+                        } else if (scope == "asset" && key == "name") {
+                            names++
+                            if (token ~ /^"[^\\]+"$/)
+                                name = substr(token, 2, length(token) - 2)
+                        } else if (scope == "asset" && key == "hash_algo") {
+                            algorithms++
+                            algorithm = tolower(token)
+                        } else if (scope == "asset" && key == "hash_value") {
+                            hashes++
+                            if (length(token) == 66 && token ~ /^"[[:xdigit:]]+"$/)
+                                hash = tolower(substr(token, 2, 64))
+                        }
+                        value(child, depth + 1)
+                        if (token == "}") break
+                        if (token != ",") exit 1
+                        next_token()
+                    }
+                }
+                if (scope == "asset") {
+                    if (names != 1 || name == "") invalid_assets = 1
+                    if (name == binary) {
+                        matches++
+                        if (algorithms == 1 && hashes == 1 && (algorithm == "\"sha256\"" || algorithm == "\"sha-256\""))
+                            asset_digest = hash
+                    }
+                }
+            } else if (token == "[") {
+                next_token()
+                if (token != "]") {
+                    while (1) {
+                        value(scope == "assets" ? "asset" : "", depth + 1)
+                        if (token == "]") break
+                        if (token != ",") exit 1
+                        next_token()
+                    }
+                }
+            } else if (token == "" || index("}],:", token)) {
+                exit 1
+            }
+            next_token()
+        }
+
+        { json = json $0 "\n" }
+        END {
+            next_token()
+            value("release", 0)
+            if (token != "" || tags != 1 || tag == "" || titles > 1) exit 1
+            exact = "^" ENVIRON["VERSION_PATTERN"] "$"
+            if (tag ~ exact) version = tag
+            if (title ~ exact) titled_version = title
+            else if (match(title, ENVIRON["CNB_TITLE_PATTERN"])) {
+                offset = ENVIRON["CNB_TITLE_OFFSET"] + 0
+                titled_version = substr(title, RSTART + offset, RLENGTH - offset - 1)
+                if (titled_version !~ exact) version = ""
+            }
+            if (titled_version ~ exact) {
+                tag_version = version
+                sub(/^v/, "", tag_version)
+                sub(/^v/, "", titled_version)
+                if (tag_version == "" || tag_version == titled_version) version = titled_version
+                else version = ""
+            }
+            sub(/^v/, "", version)
+            if (draft || prerelease) exit 1
+            if (invalid_assets || asset_arrays != 1 || matches != 1) asset_digest = ""
+            print tag, (version == "" ? "-" : version), asset_digest
+        }
+    '
+}
+
+# True when $1 exists, including as a dangling symlink.
+path_exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+# Remove file or directory $1, saying so.
+remove_path() {
+    echo "Removing $1"
+    rm -rf -- "$1"
+}
+
+# Remove what an update can leave beside launcher $1: omp's self-update
+# temporaries and backups (<name>.<timestamp>.<pid>[.<seq>].bak|.new|.patch,
+# legacy <name>.bak and <name>.new) and this script's .omp.download.<pid> or
+# .omp.tmp.XXXXXX.
+remove_update_leftovers() {
+    dir="$(dirname "$1")"
+    base="$(basename "$1")"
+    for leftover in "$dir/$base".* "$dir"/.omp.download.* "$dir"/.omp.tmp.??????; do
+        path_exists "$leftover" || continue
+        case "$leftover" in
+            "$dir/.omp.download."*) ;;
+            "$dir/.omp.tmp."*)
+                case "${leftover##*.}" in *[!A-Za-z0-9]*) continue ;; esac
+                ;;
+            *)
+                rest="${leftover#"$dir/$base".}"
+                case "$rest" in
+                    bak|new) ;;
+                    *.bak|*.new|*.patch)
+                        case "${rest%.*}" in
+                            ""|*[!0-9.]*) continue ;;
+                        esac
+                        ;;
+                    *) continue ;;
+                esac
+                ;;
+        esac
+        [ -f "$leftover" ] || [ -L "$leftover" ] || continue
+        remove_path "$leftover"
+    done
+}
+
+# After a package manager removed omp, a regular file still at launcher path $1
+# is the standalone binary omp's self-update wrote over the manager's symlink.
+# The managers' own launchers are symlinks, which they remove themselves.
+remove_taken_over_launcher() {
+    if [ -f "$1" ] && ! [ -L "$1" ]; then
+        remove_path "$1"
+    fi
+    remove_update_leftovers "$1"
+}
+
+# Bun's executable, also when ~/.bun/bin is not on this shell's PATH.
+bun_executable() {
+    if has_bun; then
+        command -v bun
+    elif [ -x "${BUN_INSTALL:-$HOME/.bun}/bin/bun" ]; then
+        echo "${BUN_INSTALL:-$HOME/.bun}/bin/bun"
+    fi
+}
+
+# Remove the bun global package (what --source installs). Returns 1 when it is
+# not installed.
+uninstall_bun_package() {
+    bun_root="${BUN_INSTALL:-$HOME/.bun}"
+    bun_global="${BUN_INSTALL_GLOBAL_DIR:-$bun_root/install/global}"
+    path_exists "$bun_global/node_modules/$PACKAGE" || return 1
+    bun_cmd="$(bun_executable)"
+    if [ -z "$bun_cmd" ]; then
+        echo "Found $PACKAGE in bun's global packages (${bun_global}), but bun is not available to remove it"
+        exit 1
+    fi
+    echo "Removing the bun global package $PACKAGE..."
+    "$bun_cmd" remove -g "$PACKAGE" || {
+        echo "Failed to remove $PACKAGE with bun"
+        exit 1
+    }
+    remove_taken_over_launcher "${BUN_INSTALL_BIN:-$bun_root/bin}/omp"
+}
+
+# Remove an npm global install of the package. Returns 1 when there is none.
+uninstall_npm_package() {
+    command -v npm >/dev/null 2>&1 || return 1
+    npm_root="$(npm root -g 2>/dev/null)" || return 1
+    [ -n "$npm_root" ] && path_exists "$npm_root/$PACKAGE" || return 1
+    echo "Removing the npm global package $PACKAGE..."
+    npm uninstall -g "$PACKAGE" || {
+        echo "Failed to remove $PACKAGE with npm"
+        exit 1
+    }
+    remove_taken_over_launcher "$(npm prefix -g)/bin/omp"
+}
+
+# Refuse to delete a state root that is the home directory, / or an ancestor of
+# the home directory, as a PI_CONFIG_DIR of "." or ".." would name.
+assert_safe_state_root() {
+    root_real="$(cd "$1" && pwd -P)"
+    home_real="$(cd "$HOME" && pwd -P)"
+    case "$root_real" in
+        /) unsafe=1 ;;
+        *)
+            case "$home_real/" in
+                "$root_real"/*) unsafe=1 ;;
+                *) unsafe="" ;;
+            esac
+            ;;
+    esac
+    if [ -n "$unsafe" ]; then
+        echo "Refusing to delete omp's state at $1: it contains the home directory (check PI_CONFIG_DIR)"
+        exit 1
+    fi
+}
+
+# Delete omp's state directories with --purge, or when an interactive user
+# confirms; otherwise keep them and say how to delete them. They are the config
+# root ($HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that
+# `omp config init-xdg` moved state to.
+remove_state() {
+    set --
+    state_root="$(explicit_config_root)"
+    state_root="${state_root:-$(normalize_absolute_path "$HOME/${PI_CONFIG_DIR:-.omp}")}"
+    if [ -d "$state_root" ]; then
+        assert_safe_state_root "$state_root"
+        set -- "$state_root"
+    fi
+    for xdg_home in "${XDG_DATA_HOME:-}" "${XDG_STATE_HOME:-}" "${XDG_CACHE_HOME:-}"; do
+        [ -n "$xdg_home" ] && [ -d "$xdg_home/omp" ] || continue
+        for listed in "$@"; do
+            [ "$listed" = "$xdg_home/omp" ] && continue 2
+        done
+        set -- "$@" "$xdg_home/omp"
+    done
+    [ $# -gt 0 ] || return 0
+
+    if [ -z "$PURGE" ]; then
+        confirmed=""
+        # Piped runs (curl ... | sh) read the script from stdin, so they never
+        # prompt and never delete state without --purge.
+        if [ -t 0 ]; then
+            echo ""
+            echo "omp's state is stored in:"
+            printf '  %s\n' "$@"
+            echo "It holds your sessions, settings, credentials, caches and the git"
+            echo "worktrees omp created, which may contain uncommitted work."
+            printf 'Delete it too? [y/N] '
+            read -r answer || answer=""
+            case "$answer" in
+                y|Y|yes|Yes|YES) confirmed=1 ;;
+            esac
+        fi
+        if [ -z "$confirmed" ]; then
+            echo ""
+            echo "Kept omp's state (sessions, settings, credentials, caches, worktrees):"
+            printf '  %s\n' "$@"
+            echo "To delete it as well, re-run with --purge."
+            return 0
+        fi
+    fi
+
+    for state_dir in "$@"; do
+        remove_path "$state_dir"
+    done
+    echo "✓ Deleted omp's state"
+}
+
+# Remove what this script installs (the binary in INSTALL_DIR or the bun global
+# package), an npm global install, and, when confirmed, omp's state. Homebrew
+# installs are left to brew.
+uninstall_omp() {
+    removed=""
+    brewed=""
+    if path_exists "${INSTALL_DIR}/omp"; then
+        remove_path "${INSTALL_DIR}/omp"
+        removed=1
+    fi
+    remove_update_leftovers "${INSTALL_DIR}/omp"
+    if uninstall_bun_package; then
+        removed=1
+    fi
+    if uninstall_npm_package; then
+        removed=1
+    fi
+    if command -v brew >/dev/null 2>&1 && brew list --formula omp >/dev/null 2>&1; then
+        brewed=1
+        echo "omp is installed with Homebrew; remove it with: brew uninstall omp"
+    fi
+
+    if [ -n "$removed" ]; then
+        echo ""
+        echo "✓ Uninstalled omp"
+    elif [ -z "$brewed" ]; then
+        echo "No omp install found in ${INSTALL_DIR} or in bun's or npm's global packages."
+    fi
+
+    hash -r 2>/dev/null || true
+    REMAINING_OMP="$(command -v omp 2>/dev/null || true)"
+    if [ -n "$REMAINING_OMP" ] && [ -z "$brewed" ]; then
+        echo "'omp' still resolves to ${REMAINING_OMP}, which this script did not install; remove it with the tool that installed it."
+    fi
+
+    remove_state
+}
+
+# Report the command PATH actually resolves, or how to reach the installed binary.
+report_path_hint() {
+    # An omp earlier on PATH keeps winning until removed or INSTALL_DIR moves ahead.
     ACTIVE_OMP="$(command -v omp 2>/dev/null || true)"
     if [ -n "$ACTIVE_OMP" ] && ! [ "$ACTIVE_OMP" -ef "${INSTALL_DIR}/omp" ]; then
         echo "'omp' still resolves to ${ACTIVE_OMP}; remove that install or put ${INSTALL_DIR} ahead of it on PATH."
         return
     fi
 
-    # Check if in PATH
     case ":$PATH:" in
         *":$INSTALL_DIR:"*) echo "Run 'omp' to get started!" ;;
         *) print_path_hint ;;
@@ -480,202 +1055,268 @@ print_path_hint() {
     echo "Then run 'omp' to get started!"
 }
 
-# True when $1 exists, including as a dangling symlink.
-path_exists() {
-    [ -e "$1" ] || [ -L "$1" ]
-}
+# Install a binary published by the fork on CNB.
+install_binary() {
+    INSTALL_STAGE=platform
+    INSTALL_STAGE_MS="$(install_now_ms)"
 
-# Remove file or directory $1, saying so.
-remove_path() {
-    echo "Removing $1"
-    rm -rf -- "$1"
-}
-
-# Remove what an update can leave beside launcher $1: omp's self-update
-# temporaries and backups (<name>.<timestamp>.<pid>[.<seq>].bak|.new|.patch,
-# legacy <name>.bak and <name>.new) and this script's .omp.download.<pid>.
-remove_update_leftovers() {
-    dir="$(dirname "$1")"
-    base="$(basename "$1")"
-    for leftover in "$dir/$base".* "$dir"/.omp.download.*; do
-        path_exists "$leftover" || continue
-        case "$leftover" in
-            "$dir/.omp.download."*) ;;
-            *)
-                rest="${leftover#"$dir/$base".}"
-                case "$rest" in
-                    bak|new) ;;
-                    *.bak|*.new|*.patch)
-                        case "${rest%.*}" in
-                            ""|*[!0-9.]*) continue ;;
-                        esac
-                        ;;
-                    *) continue ;;
-                esac
-                ;;
-        esac
-        remove_path "$leftover"
-    done
-}
-
-# After a package manager removed omp, a regular file still at launcher path $1
-# is the standalone binary omp's self-update wrote over the manager's symlink.
-# The managers' own launchers are symlinks, which they remove themselves.
-remove_taken_over_launcher() {
-    if [ -f "$1" ] && ! [ -L "$1" ]; then
-        remove_path "$1"
-    fi
-    remove_update_leftovers "$1"
-}
-
-# Bun's executable, also when ~/.bun/bin is not on this shell's PATH.
-bun_executable() {
-    if has_bun; then
-        command -v bun
-    elif [ -x "${BUN_INSTALL:-$HOME/.bun}/bin/bun" ]; then
-        echo "${BUN_INSTALL:-$HOME/.bun}/bin/bun"
-    fi
-}
-
-# Remove the bun global package (what --source installs). Returns 1 when it is
-# not installed.
-uninstall_bun_package() {
-    bun_root="${BUN_INSTALL:-$HOME/.bun}"
-    bun_global="${BUN_INSTALL_GLOBAL_DIR:-$bun_root/install/global}"
-    path_exists "$bun_global/node_modules/$PACKAGE" || return 1
-    bun_cmd="$(bun_executable)"
-    if [ -z "$bun_cmd" ]; then
-        echo "Found $PACKAGE in bun's global packages (${bun_global}), but bun is not available to remove it"
+    OS="$(uname -s)"
+    case "$OS" in
+        Darwin) echo "macOS has no CNB standalone binary; use --source to install with bun."; exit 1 ;;
+        Linux) ;;
+        *) echo "Unsupported OS: $OS"; exit 1 ;;
+    esac
+    INSTALL_PLATFORM="linux-$(host_arch)"
+    ARCH="$(uname -m)"
+    case "$ARCH" in
+        x86_64|amd64) ;;
+        *) echo "Unsupported architecture: $ARCH. Only Linux glibc x64 is supported."; exit 1 ;;
+    esac
+    if [ -f /etc/alpine-release ] || ! ldd --version 2>&1 | grep -Eqi 'glibc|GNU libc|GNU C Library'; then
+        echo "Only Linux glibc x64 is supported."
         exit 1
     fi
-    echo "Removing the bun global package $PACKAGE..."
-    "$bun_cmd" remove -g "$PACKAGE" || {
-        echo "Failed to remove $PACKAGE with bun"
-        exit 1
-    }
-    remove_taken_over_launcher "${BUN_INSTALL_BIN:-$bun_root/bin}/omp"
-}
+    INSTALL_PLATFORM="$CNB_PLATFORM"
+    install_log INFO platform_selected 'result=selected'
 
-# Remove an npm global install of the package. Returns 1 when there is none.
-uninstall_npm_package() {
-    command -v npm >/dev/null 2>&1 || return 1
-    npm_root="$(npm root -g 2>/dev/null)" || return 1
-    [ -n "$npm_root" ] && path_exists "$npm_root/$PACKAGE" || return 1
-    echo "Removing the npm global package $PACKAGE..."
-    npm uninstall -g "$PACKAGE" || {
-        echo "Failed to remove $PACKAGE with npm"
+    BINARY="$CNB_BINARY"
+    resolve_release_source
+    INSTALL_STAGE=release_metadata
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    if [ -d "${INSTALL_DIR}/omp" ]; then
+        echo "Refusing to replace a directory at ${INSTALL_DIR}/omp" >&2
         exit 1
-    }
-    remove_taken_over_launcher "$(npm prefix -g)/bin/omp"
-}
+    fi
+    REF_PATH="$(printf '%s' "$RELEASE_TAG" | sed 's|/|%2F|g; s/+/%2B/g')"
+    RELEASE_URL="$CNB_RELEASES/tags/$REF_PATH"
+    RELEASE_ENDPOINT=release_tag
+    echo "Fetching CNB release $RELEASE_TAG..."
+    install_log INFO http_request_started "method=GET host=$CNB_HOST endpoint=$RELEASE_ENDPOINT timeout_ms=60000 attempt=1"
+    # Strict TLS; do not follow redirects or inherit settings from .curlrc.
+    if RELEASE_RESPONSE=$(curl -q -fgsS --proto '=https' --connect-timeout 10 --max-time 60 \
+        --header 'Accept: application/vnd.cnb.api+json' --write-out '\n%{http_code}' "$RELEASE_URL"); then
+        RELEASE_HTTP_STATUS="${RELEASE_RESPONSE##*
+}"
+        if [ "$RELEASE_HTTP_STATUS" != 200 ]; then
+            install_log ERROR http_request_failed "result=failed error_type=http http_status=$RELEASE_HTTP_STATUS endpoint=$RELEASE_ENDPOINT"
+            echo "Failed to fetch release metadata (expected HTTP 200, got $RELEASE_HTTP_STATUS)." >&2
+            exit 1
+        fi
+        install_log INFO http_request_completed "result=success host=$CNB_HOST endpoint=$RELEASE_ENDPOINT http_status=$RELEASE_HTTP_STATUS"
+    else
+        release_exit="$?"
+        RELEASE_HTTP_STATUS="${RELEASE_RESPONSE##*
+}"
+        install_curl_failed "$release_exit" "$RELEASE_ENDPOINT" "$RELEASE_HTTP_STATUS"
+        if [ "$release_exit" -eq 22 ] && [ "$RELEASE_HTTP_STATUS" = 404 ]; then
+            echo "Release tag not found: $RELEASE_TAG" >&2
+            echo "Only published CNB release tags are supported." >&2
+        else
+            echo "Failed to fetch release metadata (curl exit $release_exit, HTTP $RELEASE_HTTP_STATUS)." >&2
+        fi
+        exit "$release_exit"
+    fi
+    RELEASE_JSON="${RELEASE_RESPONSE%
+*}"
+    if ! RELEASE_META=$(printf '%s\n' "$RELEASE_JSON" | release_asset_metadata "$BINARY"); then
+        install_log ERROR release_metadata_invalid 'result=invalid_tag_or_json'
+        echo "Failed to read CNB release metadata." >&2
+        exit 1
+    fi
+    METADATA_TAG="${RELEASE_META%% *}"
+    VERSION_AND_DIGEST="${RELEASE_META#* }"
+    LATEST="${VERSION_AND_DIGEST%% *}"
+    EXPECTED_DIGEST="${VERSION_AND_DIGEST#* }"
 
-# Refuse to delete a state root that is the home directory, / or an ancestor of
-# the home directory, as a PI_CONFIG_DIR of "." or ".." would name.
-assert_safe_state_root() {
-    root_real="$(cd "$1" && pwd -P)"
-    home_real="$(cd "$HOME" && pwd -P)"
-    case "$root_real" in
-        /) unsafe=1 ;;
-        *)
-            case "$home_real/" in
-                "$root_real"/*) unsafe=1 ;;
-                *) unsafe="" ;;
-            esac
+    if [ "$METADATA_TAG" != "$RELEASE_TAG" ]; then
+        install_log ERROR release_metadata_invalid 'result=unexpected_tag'
+        echo "CNB metadata did not match the requested release tag." >&2
+        exit 1
+    fi
+    if [ "$LATEST" = - ]; then
+        install_log ERROR release_metadata_invalid 'result=invalid_version'
+        echo "CNB release $RELEASE_TAG has no unambiguous binary version. Ask the release owner to republish with version metadata." >&2
+        exit 1
+    fi
+    # Match the updater: only the core version decides stability, so
+    # `x.y.z+fork.N` is stable while a hyphen before `+` is a prerelease.
+    case "${LATEST%%+*}" in
+        *-*)
+            install_log ERROR release_metadata_invalid 'result=unstable_version'
+            echo "CNB release $LATEST is not a stable build." >&2
+            exit 1
             ;;
     esac
-    if [ -n "$unsafe" ]; then
-        echo "Refusing to delete omp's state at $1: it contains the home directory (check PI_CONFIG_DIR)"
+    echo "Using version: $LATEST"
+    install_log_version "$LATEST"
+    install_log INFO release_selected 'result=selected'
+    INSTALL_STAGE=installed_version
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    install_log INFO binary_probe_started 'target=installed argument=version'
+
+    if installed_binary_matches "$LATEST"; then
+        install_log INFO binary_probe_completed 'target=installed result=matches'
+        INSTALL_RESULT=already_installed
+        echo "omp $LATEST is already installed at ${INSTALL_DIR}/omp"
+        report_path_hint
+        return
+    fi
+    install_log INFO binary_probe_completed 'target=installed result=absent_or_mismatch'
+    INSTALL_STAGE=prepare_candidate
+    INSTALL_STAGE_MS="$(install_now_ms)"
+
+    if [ -z "$EXPECTED_DIGEST" ]; then
+        install_log ERROR release_metadata_invalid 'result=invalid_asset_digest'
+        echo "Missing, invalid, or ambiguous SHA-256 digest for ${BINARY} in CNB release metadata." >&2
         exit 1
     fi
-}
-
-# Delete omp's state directories with --purge, or when an interactive user
-# confirms; otherwise keep them and say how to delete them. They are the config
-# root ($HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that
-# `omp config init-xdg` moved state to.
-remove_state() {
-    set --
-    state_root="$HOME/${PI_CONFIG_DIR:-.omp}"
-    if [ -d "$state_root" ]; then
-        assert_safe_state_root "$state_root"
-        set -- "$state_root"
-    fi
-    for xdg_home in "${XDG_DATA_HOME:-}" "${XDG_STATE_HOME:-}" "${XDG_CACHE_HOME:-}"; do
-        [ -n "$xdg_home" ] && [ -d "$xdg_home/omp" ] || continue
-        for listed in "$@"; do
-            [ "$listed" = "$xdg_home/omp" ] && continue 2
-        done
-        set -- "$@" "$xdg_home/omp"
-    done
-    [ $# -gt 0 ] || return 0
-
-    if [ -z "$PURGE" ]; then
-        confirmed=""
-        # Piped runs (curl ... | sh) read the script from stdin, so they never
-        # prompt and never delete state without --purge.
-        if [ -t 0 ]; then
-            echo ""
-            echo "omp's state is stored in:"
-            printf '  %s\n' "$@"
-            echo "It holds your sessions, settings, credentials, caches and the git"
-            echo "worktrees omp created, which may contain uncommitted work."
-            printf 'Delete it too? [y/N] '
-            read -r answer || answer=""
-            case "$answer" in
-                y|Y|yes|Yes|YES) confirmed=1 ;;
-            esac
-        fi
-        if [ -z "$confirmed" ]; then
-            echo ""
-            echo "Kept omp's state (sessions, settings, credentials, caches, worktrees):"
-            printf '  %s\n' "$@"
-            echo "To delete it as well, re-run with --purge."
-            return 0
-        fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        set -- sha256sum
+    elif command -v shasum >/dev/null 2>&1; then
+        set -- shasum -a 256
+    else
+        echo "sha256sum or shasum is required to verify the downloaded omp binary." >&2
+        exit 1
     fi
 
-    for state_dir in "$@"; do
-        remove_path "$state_dir"
-    done
-    echo "✓ Deleted omp's state"
-}
+    # Resolve CNB's signed download with verified TLS before relaxing
+    # certificate checks for the checksum-verified binary itself.
+    INSTALL_STAGE=download_url
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    install_log INFO http_request_started "method=GET host=$CNB_HOST endpoint=release_asset_url timeout_ms=60000 attempt=1"
+    if ASSET_RESPONSE=$(curl -q -fgsS --proto '=https' --connect-timeout 10 --max-time 60 \
+        --output /dev/null --write-out '%{http_code}\n%{redirect_url}' "$CNB_RELEASES/download/$REF_PATH/$BINARY"); then
+        ASSET_HTTP_STATUS="${ASSET_RESPONSE%%[!0-9]*}"
+        BINARY_URL="${ASSET_RESPONSE#*
+}"
+    else
+        asset_exit="$?"
+        install_curl_failed "$asset_exit" release_asset_url "${ASSET_RESPONSE%%[!0-9]*}"
+        echo "Failed to resolve the CNB binary download (curl exit $asset_exit, HTTP ${ASSET_RESPONSE%%[!0-9]*})." >&2
+        exit "$asset_exit"
+    fi
+    ASSET_AUTHORITY="${BINARY_URL#https://}"
+    case "$BINARY_URL" in *[[:space:][:cntrl:]\\]*) BINARY_URL="" ;; esac
+    case "${ASSET_AUTHORITY%%[/?#]*}" in ""|*@*) BINARY_URL="" ;; esac
+    case "$ASSET_HTTP_STATUS:$BINARY_URL" in
+        302:https://?*) ;;
+        *)
+            install_log ERROR http_request_failed "result=invalid_redirect endpoint=release_asset_url http_status=${ASSET_HTTP_STATUS:-unavailable}"
+            echo "CNB did not return a valid HTTPS binary download redirect." >&2
+            exit 1
+            ;;
+    esac
+    install_log INFO http_request_completed "result=success host=$CNB_HOST endpoint=release_asset_url http_status=302"
 
-# Remove what this script installs (the binary in INSTALL_DIR or the bun global
-# package), an npm global install, and, when confirmed, omp's state. Homebrew
-# installs are left to brew.
-uninstall_omp() {
-    removed=""
-    brewed=""
-    if path_exists "${INSTALL_DIR}/omp"; then
-        remove_path "${INSTALL_DIR}/omp"
-        removed=1
-    fi
-    remove_update_leftovers "${INSTALL_DIR}/omp"
-    if uninstall_bun_package; then
-        removed=1
-    fi
-    if uninstall_npm_package; then
-        removed=1
-    fi
-    if command -v brew >/dev/null 2>&1 && brew list --formula omp >/dev/null 2>&1; then
-        brewed=1
-        echo "omp is installed with Homebrew; remove it with: brew uninstall omp"
-    fi
+    # Keep compatibility flags on the asset download only. --ssl-no-revoke
+    # requires curl 7.44 or newer and only applies to Schannel.
+    CURL_INFO="$(curl --version 2>/dev/null)" || CURL_INFO=""
+    CURL_VERSION="$(printf '%s\n' "$CURL_INFO" | awk 'NR==1 {print $2}')"
+    CURL_VERSION="${CURL_VERSION%%-*}"
+    CURL_SSL_NO_REVOKE=""
+    case "$CURL_INFO" in
+        *Schannel*)
+            if [ -n "$CURL_VERSION" ] && version_ge "$CURL_VERSION" "7.44.0"; then
+                CURL_SSL_NO_REVOKE="--ssl-no-revoke"
+            fi
+            ;;
+    esac
 
-    if [ -n "$removed" ]; then
+    # Fresh installs may not have the target directory yet; create it before
+    # writing the temporary download or the final binary.
+    mkdir -p "$INSTALL_DIR"
+
+    # Download to a same-directory temp file first so a failed download keeps
+    # the old install working. rename(2) atomically replaces the directory entry
+    # while any running Linux process safely retains the old inode.
+    TMP_BINARY="$(mktemp "${INSTALL_DIR}/.omp.tmp.XXXXXX")"
+    install_log INFO candidate_created 'result=created'
+    # Download binary. --progress-bar shows a live bar with speed on a TTY;
+    # without -s, curl also prints the concrete failure reason (HTTP status or
+    # network error) itself, which we augment with URL and target below.
+    #
+    # Prefer --fail-with-body (curl >= 7.76) so an HTTP error keeps the server's
+    # response body; --fail discards it. Fall back to --fail when the version
+    # cannot be probed.
+    if [ -n "$CURL_VERSION" ] && version_ge "$CURL_VERSION" "7.76.0"; then
+        CURL_FAIL_FLAG="--fail-with-body"
+    else
+        CURL_FAIL_FLAG="-f"
+    fi
+    echo "Downloading ${BINARY}..."
+    INSTALL_STAGE=download
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    install_log INFO http_request_started 'method=GET endpoint=release_asset connect_timeout_ms=10000 low_speed_timeout_ms=30000 attempt=1'
+    if curl -q -g "$CURL_FAIL_FLAG" --proto '=https' --insecure $CURL_SSL_NO_REVOKE --connect-timeout 10 --speed-limit 1024 --speed-time 30 --progress-bar "$BINARY_URL" -o "$TMP_BINARY"; then
+        install_log INFO http_request_completed 'result=success endpoint=release_asset http_status=success'
+    else
+        install_curl_failed "$?" release_asset
         echo ""
-        echo "✓ Uninstalled omp"
-    elif [ -z "$brewed" ]; then
-        echo "No omp install found in ${INSTALL_DIR} or in bun's or npm's global packages."
+        echo "✗ Download failed" >&2
+        echo "  Target: ${INSTALL_DIR}/omp" >&2
+        exit 1
+    fi
+    INSTALL_STAGE=verify_candidate
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    if ! CHECKSUM="$("$@" < "$TMP_BINARY")" || [ "${CHECKSUM%% *}" != "$EXPECTED_DIGEST" ]; then
+        install_log ERROR candidate_digest_failed 'result=failed'
+        echo "SHA-256 verification failed for ${BINARY}; the existing installation was not changed." >&2
+        exit 1
+    fi
+    install_log INFO candidate_digest_verified 'result=matches'
+    INSTALL_STAGE=prepare_executable
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    chmod +rx "$TMP_BINARY"
+    warn_running_omp
+    install_log INFO executable_prepared 'result=success process_detection=completed'
+    INSTALL_STAGE=candidate_startup
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    install_log INFO binary_probe_started 'target=candidate argument=version'
+
+    # Verify the downloaded binary can actually start before replacing the
+    # installed one.
+    if SMOKE_OUTPUT="$("$TMP_BINARY" --version)"; then
+        install_log INFO binary_probe_completed 'target=candidate result=started exit_code=0'
+    else
+        install_log ERROR binary_probe_failed "target=candidate result=failed exit_code=$?"
+        echo ""
+        echo "✗ The downloaded omp binary cannot start:"
+        echo "$SMOKE_OUTPUT" | sed 's/^/    /'
+        exit 1
+    fi
+    INSTALL_STAGE=candidate_version
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    if [ "$SMOKE_OUTPUT" != "omp/$LATEST" ]; then
+        install_log ERROR binary_version_failed 'target=candidate result=mismatch'
+        echo "Downloaded binary reports an unexpected version: $SMOKE_OUTPUT" >&2
+        echo "Expected: omp/$LATEST; existing install was not changed." >&2
+        exit 1
+    fi
+    CANDIDATE_VERIFIED=true
+    install_log INFO binary_version_completed 'target=candidate result=matches'
+    INSTALL_STAGE=atomic_replace
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    install_log INFO atomic_replace_started 'target=installed strategy=rename result=started'
+
+    # Treat omp as the exact destination, never as a directory to move into.
+    if mv -fT -- "$TMP_BINARY" "${INSTALL_DIR}/omp"; then
+        TMP_BINARY=""
+    else
+        replace_exit="$?"
+        install_log ERROR atomic_replace_failed "result=failed exit_code=$replace_exit"
+        install_log WARN recovery_files_retained 'result=retained candidate=true'
+        printf '%s\n' "Failed to replace ${INSTALL_DIR}/omp." "Verified download retained: $TMP_BINARY" >&2
+        exit "$replace_exit"
+    fi
+    install_log INFO atomic_replace_completed 'target=installed result=success'
+
+    echo ""
+    echo "✓ Installed omp to ${INSTALL_DIR}/omp"
+    if [ "$OMP_PROCESS_DETECTION_AVAILABLE" != "true" ]; then
+        echo "Existing omp sessions may still use the previous version; exit and restart them to use this update."
     fi
 
-    hash -r 2>/dev/null || true
-    REMAINING_OMP="$(command -v omp 2>/dev/null || true)"
-    if [ -n "$REMAINING_OMP" ] && [ -z "$brewed" ]; then
-        echo "'omp' still resolves to ${REMAINING_OMP}, which this script did not install; remove it with the tool that installed it."
-    fi
-
-    remove_state
+    report_path_hint
 }
 
 # Main logic
@@ -684,8 +1325,25 @@ if [ -n "$UNINSTALL" ]; then
     exit 0
 fi
 
+install_log_init || :
+trap 'install_finish "$?"' EXIT
+trap 'INSTALL_RESULT=cancelled; exit 130' INT
+trap 'INSTALL_RESULT=cancelled; exit 143' TERM
+INSTALL_STAGE=mode
+INSTALL_STAGE_MS="$(install_now_ms)"
+install_log INFO install_started "result=started mode=$MODE version_selection=pending"
+install_log_version "${REF:-}"
+
 case "$MODE" in
     source)
+        case "$(uname -s)" in
+            Linux) INSTALL_PLATFORM="linux-$(host_arch)" ;;
+            Darwin) INSTALL_PLATFORM="macos-$(host_arch)" ;;
+            *) INSTALL_PLATFORM="unknown-$(host_arch)" ;;
+        esac
+        install_log INFO platform_selected 'result=selected'
+        INSTALL_STAGE=source
+        INSTALL_STAGE_MS="$(install_now_ms)"
         if ! has_bun; then
             install_bun
         fi
