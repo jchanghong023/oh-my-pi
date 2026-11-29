@@ -1,0 +1,13 @@
+{
+  "name": "superpowers",
+  "version": "7.0.2",
+  "description": "Superpowers skills and runtime bootstrap for coding agents",
+  "type": "module",
+  "keywords": [
+    "skills",
+    "tdd",
+    "debugging",
+    "collaboration",
+    "workflow"
+  ]
+}

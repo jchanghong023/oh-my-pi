@@ -1,0 +1,35 @@
+{
+  "name": "@fission-ai/openspec",
+  "version": "2.0.0",
+  "private": true,
+  "description": "AI-native system for spec-driven development",
+  "keywords": [
+    "openspec",
+    "specs",
+    "cli",
+    "ai",
+    "development"
+  ],
+  "homepage": "https://github.com/Fission-AI/OpenSpec",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Fission-AI/OpenSpec"
+  },
+  "license": "MIT",
+  "author": "FISSION AI INC",
+  "type": "module",
+  "dependencies": {
+    "@inquirer/core": "^12.0.0",
+    "@inquirer/prompts": "^8.5.2",
+    "brace-expansion": "^5.0.12",
+    "chalk": "^5.6.2",
+    "commander": "^14.0.0",
+    "cross-spawn": "7.0.6",
+    "diff": "^9.0.0",
+    "ora": "^9.4.1",
+    "picomatch": "^4.0.4",
+    "tinyglobby": "^0.2.17",
+    "yaml": "^2.8.3",
+    "zod": "^4.4.3"
+  }
+}

@@ -1,0 +1,659 @@
+import fs from 'fs';
+import http from 'http';
+import https from 'https';
+import path from 'path';
+import { createRequire } from 'module';
+import { fileURLToPath } from 'url';
+import { isCiEnvironment } from '../utils/ci.js';
+import { isTelemetryOptedOutByEnv } from '../telemetry/opt-out.js';
+import { FileSystemUtils } from '../utils/file-system.js';
+import { getGlobalConfig, isGlobalConfigUnreadable } from './global-config.js';
+
+const require = createRequire(import.meta.url);
+const { name: PACKAGE_NAME, version: OPENSPEC_VERSION } = require('../../package.json');
+
+const DEFAULT_REGISTRY = 'https://registry.npmjs.org';
+const REQUEST_TIMEOUT_MS = 1500;
+const MAX_RESPONSE_BYTES = 256 * 1024;
+const MAX_REDIRECTS = 3;
+
+/**
+ * A version we are willing to print. The registry only ever serves SemVer here,
+ * so anything else is either a broken mirror or a hostile response — and since
+ * this string lands in the terminal next to an install command, an unvalidated
+ * one could smuggle ANSI cursor controls and repaint the lines around it.
+ */
+const SAFE_VERSION = /^\d{1,10}\.\d{1,10}\.\d{1,10}(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?$/;
+
+/**
+ * The check is opt-out and must never get in the way: no network in CI or
+ * tests, an explicit escape hatch for anyone offline or air-gapped, and the
+ * same privacy signals telemetry already honors — a user who set DO_NOT_TRACK
+ * or telemetry.enabled false did not agree to a different outbound request.
+ *
+ * `requested` is an explicit `omp openspec version --check`: the user asked for
+ * this one request, so neither the telemetry signals nor CI detection apply
+ * to it. Only the update-check opt-out and the test guard still stop it.
+ */
+function isCheckEnabled(requested: boolean): boolean {
+  if (process.env.OPENSPEC_NO_UPDATE_CHECK !== undefined) return false;
+  if (process.env.NODE_ENV === 'test') return false;
+  if (requested) return true;
+  if (isCiEnvironment()) return false;
+  if (isTelemetryOptedOutByEnv()) return false;
+  // Same config opt-out as telemetry (env remains the hard override above).
+  if (getGlobalConfig().telemetry?.enabled === false) return false;
+  // A config that cannot be parsed may be hiding that opt-out.
+  if (isGlobalConfigUnreadable()) return false;
+  return true;
+}
+
+/**
+ * The configured registry, if npm exported one. Not trustworthy: npm exports
+ * every config source it read, including a `registry=` line in a
+ * repository-local .npmrc that travels with a clone.
+ */
+function configuredRegistry(): string | undefined {
+  const configured = process.env.npm_config_registry?.trim();
+  return configured ? configured : undefined;
+}
+
+/**
+ * The registry to ask. A configured registry is honored only over TLS: a
+ * cleartext hop would aim the request at a link-local or internal address and
+ * let anyone on the path choose the "newer version" answer.
+ *
+ * A rejected registry disables the check rather than falling back to public
+ * npm. Falling back would send a request an organization on an internal mirror
+ * deliberately avoided, and would then report a version resolved against a
+ * registry the eventual `npm install -g` does not use.
+ */
+export function registryUrl(): string | null {
+  const configured = configuredRegistry();
+  if (configured && !/^https:\/\//i.test(configured)) return null;
+  const base = configured ?? DEFAULT_REGISTRY;
+  return `${base.replace(/\/+$/, '')}/${PACKAGE_NAME}/latest`;
+}
+
+/**
+ * True when the check is talking to the public npm registry. Read from the raw
+ * env var, not from registryUrl(), so a registry that was rejected above still
+ * disqualifies a self-upgrade instead of looking like the default.
+ */
+function isDefaultRegistry(): boolean {
+  const configured = configuredRegistry();
+  if (!configured) return true;
+  try {
+    return new URL(configured).origin === new URL(DEFAULT_REGISTRY).origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Compares two prerelease tags per SemVer: dot-separated identifiers compared
+ * one by one, numeric identifiers numerically (so beta.10 > beta.2), numeric
+ * ranking below alphanumeric, and a longer identifier list winning ties.
+ */
+function comparePrerelease(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a === '') return 1;
+  if (b === '') return -1;
+
+  const left = a.split('.');
+  const right = b.split('.');
+
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const l = left[i];
+    const r = right[i];
+    if (l === undefined) return -1;
+    if (r === undefined) return 1;
+
+    const lNumeric = /^\d+$/.test(l);
+    const rNumeric = /^\d+$/.test(r);
+
+    if (lNumeric && rNumeric) {
+      const diff = Number.parseInt(l, 10) - Number.parseInt(r, 10);
+      if (diff !== 0) return diff > 0 ? 1 : -1;
+      continue;
+    }
+    if (lNumeric !== rNumeric) return lNumeric ? -1 : 1;
+    if (l !== r) return l > r ? 1 : -1;
+  }
+
+  return 0;
+}
+
+/**
+ * Compares two semver-ish versions. Returns 1 when a > b, -1 when a < b, 0
+ * otherwise. Prereleases sort below their release (1.7.0-beta.1 < 1.7.0).
+ */
+export function compareVersions(a: string, b: string): number {
+  const parse = (version: string) => {
+    const withoutBuild = version.trim().replace(/^v/, '').split('+', 1)[0] ?? '';
+    const separator = withoutBuild.indexOf('-');
+    const core = separator === -1 ? withoutBuild : withoutBuild.slice(0, separator);
+    const prerelease = separator === -1 ? '' : withoutBuild.slice(separator + 1);
+    const parts = core.split('.').map((n) => Number.parseInt(n, 10));
+    return {
+      numbers: [parts[0] || 0, parts[1] || 0, parts[2] || 0],
+      prerelease,
+    };
+  };
+
+  const left = parse(a);
+  const right = parse(b);
+
+  for (let i = 0; i < 3; i++) {
+    if (left.numbers[i] > right.numbers[i]) return 1;
+    if (left.numbers[i] < right.numbers[i]) return -1;
+  }
+
+  return comparePrerelease(left.prerelease, right.prerelease);
+}
+
+interface HttpsResponse {
+  status: number;
+  body: string;
+}
+
+/**
+ * One GET, finished by `deadline`. Uses node:http(s) rather than fetch so the
+ * timeout can destroy the socket. Aborting a fetch that is still completing
+ * its TCP handshake — a firewall dropping packets, a captive portal — leaves
+ * the connect handle open and the CLI cannot exit until the OS gives up, long
+ * after the hint has printed.
+ *
+ * Resolves the final status (with the body only for a 200), or null on any
+ * network failure, an oversized body, or a redirect that cannot be followed.
+ * With `followRedirects: false` a redirect is returned as-is, unread.
+ */
+function httpsGet(
+  url: URL,
+  options: { deadline: number; followRedirects: boolean; allowedOrigin?: string }
+): Promise<HttpsResponse | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (result: HttpsResponse | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+
+    // Mirrors and corporate front-ends redirect; without following one the
+    // check would be permanently and silently dead for them.
+    let redirectsLeft = MAX_REDIRECTS;
+
+    // The budget timer must tear down whichever request is open when it
+    // fires. Closing over the first hop's request would leave a redirected
+    // socket alive: a target that trickles bytes keeps resetting its idle
+    // timeout, and only the body-size cap would end it.
+    let activeRequest: http.ClientRequest | undefined;
+
+    const send = (target: URL): void => {
+      // OMP pins the first request and every redirect to its configured mirror
+      // origin in offline mode. Otherwise redirects may cross origins over TLS.
+      if (options.allowedOrigin && target.origin !== options.allowedOrigin) {
+        finish(null);
+        return;
+      }
+      const request = (target.protocol === 'http:' ? http : https).get(
+        target,
+        { timeout: REQUEST_TIMEOUT_MS },
+        (response) => {
+          const status = response.statusCode ?? 0;
+          const location = response.headers.location;
+
+          if (status >= 300 && status < 400 && location) {
+            response.resume();
+            request.destroy();
+            if (!options.followRedirects) {
+              finish({ status, body: '' });
+              return;
+            }
+            if (redirectsLeft <= 0) {
+              finish(null);
+              return;
+            }
+            redirectsLeft -= 1;
+            try {
+              const next = new URL(location, target);
+              // Never leave TLS: a cleartext hop would let anyone on the path
+              // control the "newer version" answer.
+              if (next.protocol === 'https:') {
+                send(next);
+                return;
+              }
+            } catch {
+              // Unparseable Location.
+            }
+            finish(null);
+            return;
+          }
+
+          if (status !== 200) {
+            response.resume();
+            request.destroy();
+            finish({ status, body: '' });
+            return;
+          }
+
+          let body = '';
+          response.setEncoding('utf-8');
+          response.on('data', (chunk: string) => {
+            body += chunk;
+            // Version documents are small; refuse to buffer a firehose.
+            if (body.length > MAX_RESPONSE_BYTES) {
+              request.destroy();
+              finish(null);
+            }
+          });
+          response.on('end', () => finish({ status, body }));
+          response.on('error', () => finish(null));
+        }
+      );
+
+      activeRequest = request;
+
+      request.on('timeout', () => {
+        request.destroy();
+        finish(null);
+      });
+      request.on('error', () => finish(null));
+
+      // One budget for the whole exchange, redirects included.
+      if (!timer) {
+        timer = setTimeout(() => {
+          activeRequest?.destroy();
+          finish(null);
+        }, Math.max(0, options.deadline - Date.now()));
+      }
+    };
+
+    send(url);
+  });
+}
+
+/**
+ * Reads the `latest` dist-tag. Sends no custom Accept header: the registry
+ * answers `/<pkg>/latest` with 406 for npm's abbreviated-metadata type, which
+ * it only serves on the full packument.
+ */
+async function fetchLatestVersion(): Promise<string | null> {
+  let url: URL;
+  try {
+    const resolved = registryUrl();
+    if (resolved === null) return null;
+    url = new URL(resolved);
+  } catch {
+    return null;
+  }
+
+  const response = await httpsGet(url, {
+    deadline: Date.now() + REQUEST_TIMEOUT_MS,
+    followRedirects: true,
+    allowedOrigin: process.env.OMP_OPENSPEC_REGISTRY_ORIGIN,
+  });
+  if (!response || response.status !== 200) return null;
+  try {
+    const version = (JSON.parse(response.body) as { version?: unknown }).version;
+    return typeof version === 'string' && SAFE_VERSION.test(version) ? version : null;
+  } catch {
+    return null;
+  }
+}
+
+export type CliUpdateStatus = 'available' | 'current' | 'disabled' | 'offline';
+
+export interface CliUpdateCheck {
+  status: CliUpdateStatus;
+  latest: string | null;
+}
+
+/**
+ * Checks the registry while preserving enough detail for callers to explain
+ * why no newer version was reported. Never throws. Pass `requested` only when
+ * the user explicitly asked for the check.
+ */
+export async function checkForCliUpdate(
+  options: { requested?: boolean } = {}
+): Promise<CliUpdateCheck> {
+  if (!isCheckEnabled(options.requested === true) || registryUrl() === null) {
+    return { status: 'disabled', latest: null };
+  }
+
+  try {
+    const latest = await fetchLatestVersion();
+    if (!latest) return { status: 'offline', latest: null };
+    return {
+      status: compareVersions(latest, OPENSPEC_VERSION) > 0 ? 'available' : 'current',
+      latest,
+    };
+  } catch {
+    return { status: 'offline', latest: null };
+  }
+}
+
+
+/**
+ * Directory the running CLI was loaded from, or null when it cannot be
+ * resolved. Shown in the upgrade hint so anyone who upgraded but still runs an
+ * old binary — a stale pnpm/volta/npx shim, or two installs on PATH — can see
+ * which copy is actually answering.
+ */
+export function getInstallDir(): string | null {
+  // Resolved at runtime from this module's own (symlink-resolved) location.
+  // require.resolve would be resolved by the binary's bundler at build time,
+  // baking the build machine's path into it.
+  const packageJson = fileURLToPath(new URL('../../package.json', import.meta.url));
+  return fs.existsSync(packageJson) ? path.dirname(packageJson) : null;
+}
+
+/**
+ * True when the running CLI resolves from a `node_modules` belonging to the
+ * project being updated or any ancestor of it — the hoisted-root layout npm and
+ * pnpm workspaces produce. Anchored on the target path rather than the working
+ * directory, since `omp openspec update <path>` and running from a sub-package are
+ * both normal. Never throws: process.cwd() fails when the directory has been
+ * deleted, and a wrong upgrade hint must not take down a successful update.
+ */
+export function isProjectLocalInstall(
+  installDir: string | null,
+  projectPath: string = '.'
+): boolean {
+  if (!installDir) return false;
+
+  // Windows paths differ in case and drive-letter casing between sources.
+  const normalize = (value: string) =>
+    process.platform === 'win32' ? value.toLowerCase() : value;
+
+  try {
+    let dir = FileSystemUtils.canonicalizeExistingPath(projectPath);
+    const target = normalize(FileSystemUtils.canonicalizeExistingPath(installDir));
+
+    for (;;) {
+      if (target.startsWith(normalize(path.join(dir, 'node_modules') + path.sep))) {
+        return true;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) return false;
+      dir = parent;
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True for the throwaway caches npx/pnpm dlx/bunx unpack into. Telling those
+ * users to install globally would create the second copy on PATH they were
+ * deliberately avoiding.
+ */
+export function isEphemeralRunnerInstall(installDir: string | null): boolean {
+  if (!installDir) return false;
+  const segments = installDir.split(/[\\/]/).map((segment) => segment.toLowerCase());
+  return segments.some(
+    (segment, i) =>
+      segment === '_npx' ||
+      segment === '_bunx' ||
+      // Only a package manager's own cache, never a user directory that
+      // happens to be called "dlx". Windows uses pnpm-cache for the same job.
+      (segment === 'dlx' &&
+        ['pnpm', 'bun', '.pnpm', 'pnpm-cache', 'bun-cache'].includes(segments[i - 1] ?? ''))
+  );
+}
+
+/**
+ * Directories npm installs global packages into. Derived from the running node
+ * rather than by shelling out to `npm prefix -g`, which would cost more than
+ * the version check itself. Only a hint: `process.execPath` is realpath'd, so
+ * on Homebrew it lands in the Cellar rather than the brew prefix — which is
+ * why the install's own layout is the primary signal below.
+ */
+export function npmGlobalRoots(): string[] {
+  const roots: string[] = [];
+  const nodeDir = path.dirname(process.execPath);
+
+  if (process.platform === 'win32') {
+    roots.push(path.join(nodeDir, 'node_modules'));
+    if (process.env.APPDATA) {
+      roots.push(path.join(process.env.APPDATA, 'npm', 'node_modules'));
+    }
+  } else {
+    roots.push(path.resolve(nodeDir, '..', 'lib', 'node_modules'));
+  }
+
+  const prefix = process.env.npm_config_prefix;
+  if (prefix) {
+    roots.push(
+      process.platform === 'win32'
+        ? path.join(prefix, 'node_modules')
+        : path.join(prefix, 'lib', 'node_modules')
+    );
+  }
+
+  return roots;
+}
+
+/**
+ * The prefix of an npm global install, read from the install's own shape:
+ * `<prefix>/lib/node_modules/<pkg>` on POSIX, `<prefix>/node_modules/<pkg>` on
+ * Windows. Self-describing, so it holds for Homebrew, nvm, Debian and anywhere
+ * else npm's prefix is not derivable from the node binary. Null when the
+ * layout does not match.
+ */
+export function npmPrefixFromInstallDir(installDir: string | null): string | null {
+  if (!installDir) return null;
+
+  let dir = installDir;
+  for (;;) {
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    if (path.basename(dir).toLowerCase() === 'node_modules') break;
+    dir = parent;
+  }
+
+  const container = path.dirname(dir);
+  if (process.platform === 'win32') return container;
+  // POSIX npm always nests the root under lib/.
+  return path.basename(container).toLowerCase() === 'lib' ? path.dirname(container) : null;
+}
+
+/**
+ * True only when npm itself owns this copy. Everything else — a pnpm, bun,
+ * yarn or volta global — would be made worse by `npm install -g`, which adds a
+ * second copy that may not even be the one on PATH.
+ */
+export function isNpmGlobalInstall(
+  installDir: string | null,
+  roots: string[] = npmGlobalRoots()
+): boolean {
+  if (!installDir) return false;
+  // Another manager's layout can still look like npm's (volta nests a whole
+  // node install), so who owns it is decided before where it sits.
+  if (detectPackageManager(installDir) !== 'npm') return false;
+
+  const normalize = (value: string) =>
+    process.platform === 'win32' ? value.toLowerCase() : value;
+  const target = normalize(installDir);
+  if (roots.some((root) => target.startsWith(normalize(root + path.sep)))) return true;
+
+  // The derived roots miss any prefix that is not beside the node binary, so
+  // fall back to the install's own shape plus the bin directory npm would
+  // have written the shim into.
+  const prefix = npmPrefixFromInstallDir(installDir);
+  if (!prefix) return false;
+  try {
+    // Corroborate with something npm itself wrote: the bin dir on POSIX, the
+    // .cmd shim on Windows. The prefix alone proves nothing — it is just the
+    // parent of the node_modules dir the CLI resolved from, so a hand-copied
+    // portable tree would pass and be offered an npm upgrade it never had.
+    return fs.existsSync(
+      process.platform === 'win32' ? path.join(prefix, 'openspec.cmd') : path.join(prefix, 'bin')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when the CLI is running from a clone rather than an install. Upgrade
+ * advice is meaningless there: the version is whatever the branch says.
+ */
+export function isSourceCheckout(installDir: string | null): boolean {
+  if (!installDir) return false;
+  try {
+    return fs.existsSync(path.join(installDir, '.git'));
+  } catch {
+    return false;
+  }
+}
+
+export type PackageManager = 'npm' | 'pnpm' | 'bun' | 'yarn' | 'volta';
+export type InstallScope = 'global' | 'project' | 'temporary' | 'source';
+
+export interface CliInstallInfo {
+  location: string | null;
+  packageManager: PackageManager | null;
+  scope: InstallScope | null;
+}
+
+function detectKnownPackageManager(installDir: string | null): PackageManager | null {
+  const segments = (installDir ?? '').split(/[\\/]/).map((segment) => segment.toLowerCase());
+  const has = (...names: string[]) => names.some((name) => segments.includes(name));
+
+  if (has('.volta') || (has('volta') && has('tools') && has('image'))) return 'volta';
+  if (has('.bun', '_bunx', 'bun-cache')) return 'bun';
+  if (has('_npx')) return 'npm';
+  if (has('.pnpm', '.pnpm-global', 'pnpm-cache')) return 'pnpm';
+  if (has('pnpm') && has('global', 'dlx', 'store')) return 'pnpm';
+  if (has('.yarn') || (has('yarn') && has('global'))) return 'yarn';
+  return null;
+}
+
+/**
+ * The package manager that owns this copy, so the printed command is one the
+ * user's setup will actually honor.
+ */
+export function detectPackageManager(installDir: string | null): PackageManager {
+  return detectKnownPackageManager(installDir) ?? 'npm';
+}
+
+const GLOBAL_UPGRADE_COMMANDS: Record<PackageManager, string> = {
+  npm: `npm install -g ${PACKAGE_NAME}@latest`,
+  pnpm: `pnpm add -g ${PACKAGE_NAME}@latest`,
+  bun: `bun add -g ${PACKAGE_NAME}@latest`,
+  yarn: `yarn global add ${PACKAGE_NAME}@latest`,
+  volta: `volta install ${PACKAGE_NAME}@latest`,
+};
+
+function detectGlobalPackageManager(installDir: string | null): PackageManager | null {
+  if (isNpmGlobalInstall(installDir)) return 'npm';
+  if (!installDir) return null;
+
+  const segments = installDir.split(/[\\/]/).map((segment) => segment.toLowerCase());
+  const has = (...names: string[]) => names.some((name) => segments.includes(name));
+  const hasSequence = (...names: string[]) =>
+    segments.some((_, index) => names.every((name, offset) => segments[index + offset] === name));
+
+  if (hasSequence('.volta', 'tools', 'image') || hasSequence('volta', 'tools', 'image')) {
+    return 'volta';
+  }
+  if (has('.pnpm-global') || hasSequence('pnpm', 'global')) return 'pnpm';
+  if (hasSequence('yarn', 'global') || hasSequence('yarn', 'data', 'global')) return 'yarn';
+  if (hasSequence('.bun', 'install', 'global')) return 'bun';
+  return null;
+}
+
+/** Describes the running copy without guessing when its owner is ambiguous. */
+export function getCliInstallInfo(
+  installDir: string | null = getInstallDir(),
+  projectPath: string = '.'
+): CliInstallInfo {
+  if (!installDir) {
+    return { location: null, packageManager: null, scope: null };
+  }
+  if (isSourceCheckout(installDir)) {
+    return { location: installDir, packageManager: null, scope: 'source' };
+  }
+  if (isEphemeralRunnerInstall(installDir)) {
+    return {
+      location: installDir,
+      packageManager: detectKnownPackageManager(installDir),
+      scope: 'temporary',
+    };
+  }
+  if (isProjectLocalInstall(installDir, projectPath)) {
+    return {
+      location: installDir,
+      packageManager: detectKnownPackageManager(installDir),
+      scope: 'project',
+    };
+  }
+
+  const packageManager = detectGlobalPackageManager(installDir);
+  return {
+    location: installDir,
+    packageManager,
+    scope: packageManager ? 'global' : null,
+  };
+}
+
+/** Returns a safe update command only for an install with known global ownership. */
+export function getCliUpdateCommand(install: CliInstallInfo): string | null {
+  if (install.scope !== 'global' || install.packageManager === null) return null;
+  return GLOBAL_UPGRADE_COMMANDS[install.packageManager];
+}
+
+/** Builds the concise human-readable form of the version report. */
+export function buildVersionReportLines(
+  version: string,
+  install: CliInstallInfo,
+  update?: CliUpdateCheck,
+  command: string | null = null
+): string[] {
+  const details = [install.packageManager, install.scope].filter(Boolean).join(', ');
+  const lines = [`OpenSpec ${version}${details ? ` (${details})` : ''}`];
+  if (!update) return lines;
+
+  if (update.status === 'available') {
+    lines.push(`Update available: ${update.latest}`);
+    if (command) lines.push(`  ${command}`);
+  } else if (update.status === 'current') {
+    lines.push('OpenSpec is up to date.');
+  } else if (update.status === 'disabled') {
+    lines.push('Update check disabled.');
+  } else {
+    lines.push('Could not check for updates.');
+  }
+  return lines;
+}
+
+
+/**
+ * Whether we can run the upgrade for the user instead of only printing it.
+ *
+ * Only an npm-owned global install qualifies, because `npm install -g` is the
+ * only command we run: a pnpm/bun/yarn/volta global would get a second copy
+ * that may not be the one on PATH, a project dependency belongs to that
+ * project's package manager, an npx/dlx cache has nothing to upgrade, and a
+ * source checkout is not an install at all.
+ *
+ * A non-default registry is also disqualifying. `npm install -g` resolves
+ * against whatever `npm_config_registry` says, which npm may have read from a
+ * cloned repository's .npmrc — so such a registry may still inform the check,
+ * but must never be the thing that offers to install a global package.
+ */
+export function canSelfUpgrade(installDir: string | null, projectPath: string): boolean {
+  if (!installDir) return false;
+  if (!isDefaultRegistry()) return false;
+  if (isEphemeralRunnerInstall(installDir)) return false;
+  // Both the target project and current project must not own this install.
+  if (isProjectLocalInstall(installDir, projectPath)) return false;
+  if (isProjectLocalInstall(installDir)) return false;
+  if (isSourceCheckout(installDir)) return false;
+  return isNpmGlobalInstall(installDir);
+}
+

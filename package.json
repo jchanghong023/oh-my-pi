@@ -7,7 +7,8 @@
 	"workspaces": {
 		"packages": [
 			"packages/*",
-			"python/robomp/web"
+			"python/robomp/web",
+			"vendor/openspec"
 		],
 		"catalog": {
 			"@babel/generator": "^8.1.3",
@@ -146,6 +147,7 @@
 		"release": "bun scripts/release.ts",
 		"gen:compat": "bun --cwd=packages/catalog run gen:compat",
 		"gen:models": "bun --cwd=packages/catalog run gen:models",
+		"gen:openwiki-resources": "bun packages/coding-agent/scripts/openwiki-visual-assets.ts",
 		"gen:clippy": "bun scripts/gen-clippy-bazelrc.ts",
 		"gen:bazel-lock": "bun scripts/gen-bazel-lock.ts",
 		"gen:grammars": "bun scripts/gen-grammars.ts",

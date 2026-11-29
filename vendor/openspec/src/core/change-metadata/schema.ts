@@ -1,0 +1,45 @@
+import { z } from 'zod';
+
+export { isKebabId } from '../id.js';
+
+
+/** Top-level keys ChangeMetadataSchema recognizes. Anything else is ignored. */
+export const CHANGE_METADATA_KNOWN_KEYS = [
+  'schema',
+  'created',
+  'goal',
+  'affected_areas',
+  'skip_specs',
+  'retire_capabilities',
+] as const;
+
+export type ChangeMetadataKnownKey = (typeof CHANGE_METADATA_KNOWN_KEYS)[number];
+
+// Per-change metadata schema. The schema field is validated against available
+// workflow schemas when metadata is read or written.
+export const ChangeMetadataSchema = z.object({
+  schema: z.string().min(1, { message: 'schema is required' }),
+  created: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, {
+      message: 'created must be YYYY-MM-DD format',
+    })
+    .optional(),
+  goal: z.string().min(1).optional(),
+  affected_areas: z.array(z.string().min(1)).optional(),
+  // Declares that this change intentionally has no spec deltas (pure refactor,
+  // tooling, or docs work). Validation accepts zero deltas, and the artifact
+  // graph counts artifacts whose `generates` path lives under specs/ as
+  // complete - that path prefix, not the artifact id, is the contract custom
+  // schemas inherit.
+  skip_specs: z.boolean().optional(),
+  // Declares that this change may retire a capability: when its REMOVED entries
+  // take the last requirement a capability has, archive deletes that
+  // capability's main spec instead of aborting on a spec it could not write
+  // (#1302). Required because the deletion is not recoverable from the working
+  // tree - only from git - so it is the author's call, not an inference from the
+  // shape of a delta.
+  retire_capabilities: z.boolean().optional(),
+});
+
+export type ChangeMetadata = z.infer<typeof ChangeMetadataSchema>;
