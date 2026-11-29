@@ -19,6 +19,7 @@
  */
 import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import type { CredentialRefreshLeaseFence, AuthCredentialStore } from "../auth/store";
 import type { SqliteAuthCredentialStore } from "../auth/sqlite-credential-store";
 import type {
@@ -29,7 +30,7 @@ import type {
 	StoredAuthCredential,
 	StoredCredentialBlock,
 } from "../auth/types";
-import { refreshProviderOAuthToken } from "../registry/oauth";
+import { offlineOAuthRefresh, refreshProviderOAuthToken } from "../registry/oauth";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
@@ -289,16 +290,19 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/** Local rows mint in this process with their real refresh token; broker rows refresh on the broker. */
-	refreshOAuthCredential(
+	async refreshOAuthCredential(
 		provider: Provider,
 		credentialId: number,
 		credential: OAuthCredential,
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials> {
-		return isLocalId(credentialId)
-			? refreshProviderOAuthToken(provider, credential, signal, reason)
-			: this.#broker.refreshOAuthCredential(provider, credentialId, credential, signal, reason);
+		if (isLocalId(credentialId)) return refreshProviderOAuthToken(provider, credential, signal, reason);
+		// A broker refresh is a remote/public exchange: offline mode serves an
+		// unexpired row and refuses renewal before the broker is contacted.
+		const offline = offlineOAuthRefresh(provider, credential, reason);
+		if (offline) return offline;
+		return this.#broker.refreshOAuthCredential(provider, credentialId, credential, signal, reason);
 	}
 
 	async prepareForRequest(credentialId: number, opts?: { signal?: AbortSignal }): Promise<boolean> {
@@ -324,8 +328,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	async markCredentialSuspect(credentialId: number, opts?: { signal?: AbortSignal }): Promise<void> {
-		// A local row has no broker copy to re-issue; the caller re-reads the store next.
-		if (!isLocalId(credentialId)) await this.#broker.markCredentialSuspect(credentialId, opts);
+		// A broker refresh is a remote/public exchange the intranet forbids. A
+		// local row has no broker copy to re-issue; callers re-read the store.
+		if (isLocalId(credentialId) || isCompanyOffline()) return;
+		await this.#broker.markCredentialSuspect(credentialId, opts);
 	}
 }
 

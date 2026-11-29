@@ -227,7 +227,13 @@ import {
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../utils/proxy";
+import {
+	connectProxiedSocket,
+	getForkRuntimeTlsRejectUnauthorized,
+	getInstalledWindowsProxyForUrl,
+	getProxyForUrl,
+	wrapFetchForProxy,
+} from "../utils/proxy";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
@@ -1513,18 +1519,24 @@ function streamCursorWithWireMode(
 			// Before connecting: the RunSSE fallback for a failed connect does not push its own start.
 			if (!retryContext) stream.push({ type: "start", partial: output });
 			if (transportMode === "http2") {
-				const proxyUrl = getProxyForUrl(model.provider, new URL(baseUrl));
+				const targetUrl = new URL(baseUrl);
+				const proxyUrl = getProxyForUrl(model.provider, targetUrl) ?? getInstalledWindowsProxyForUrl(targetUrl);
+				// The fork runtime TLS default is a fetch wrapper, not an env var, so
+				// both node:http2 paths set the verification flag themselves. An
+				// explicit NODE_TLS_REJECT_UNAUTHORIZED still wins.
+				const runtimeTls = { rejectUnauthorized: getForkRuntimeTlsRejectUnauthorized() };
 				let client: http2.ClientHttp2Session;
 				if (proxyUrl) {
 					const tlsSocket = await connectProxiedSocket(proxyUrl, baseUrl, {
 						signal: options?.signal,
 						timeoutMs: CURSOR_PROXY_TUNNEL_TIMEOUT_MS,
+						tls: runtimeTls,
 					});
 					client = http2.connect(baseUrl, {
 						createConnection: () => tlsSocket,
 					});
 				} else {
-					client = http2.connect(baseUrl);
+					client = http2.connect(baseUrl, runtimeTls);
 				}
 				h2Client = client;
 				client.on("error", error => settleH2(mapH2TransportError(error, baseUrl)));

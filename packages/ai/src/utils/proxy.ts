@@ -4,6 +4,9 @@ import * as logger from "@oh-my-pi/pi-utils/logger";
 import { AbortError } from "../error/abort";
 import { StreamTimeoutError, ValidationError } from "../error/validation";
 import type { FetchImpl } from "../types";
+import { matchesForkSystemProxyBypass } from "./fork-system-proxy-bypass";
+
+export { matchesForkSystemProxyBypass } from "./fork-system-proxy-bypass";
 
 /**
  * Host:port of a proxy URL for logging. Proxy URLs can carry basic-auth
@@ -162,6 +165,15 @@ export function getProxyForUrl(provider: string, url: URL): string | undefined {
 }
 
 /**
+ * Whether `init` already picked its own route (`unix` socket or an explicit
+ * `proxy`, including `false`). Callers that add a fallback route must leave
+ * such a request alone.
+ */
+export function hasExplicitRequestRoute(init: RequestInit | undefined): boolean {
+	return !!init && (("unix" in init && !!init.unix) || ("proxy" in init && (init.proxy === false || !!init.proxy)));
+}
+
+/**
  * Return `init` with `proxy: proxyUrl` set when the request should tunnel.
  * A caller-supplied `init.proxy` always wins (the innermost, most specific
  * decision); Unix sockets, local/metadata hosts, NO_PROXY matches, and
@@ -172,7 +184,7 @@ export function withProxyInit(
 	init: RequestInit | undefined,
 	proxyUrl: string,
 ): RequestInit | undefined {
-	if (init && (("unix" in init && init.unix) || ("proxy" in init && init.proxy))) return init;
+	if (hasExplicitRequestRoute(init)) return init;
 	const urlStr = input instanceof Request ? input.url : input.toString();
 	let urlObj: URL;
 	try {
@@ -219,15 +231,331 @@ export function wrapFetchForProxy(fetchImpl: FetchImpl, provider: string): Fetch
 	return wrapFetchWithProxyUrl(fetchImpl, getProxyForProvider(provider));
 }
 
+/**
+ * Registry key holding the per-user Windows system proxy (WinInet "Internet
+ * Settings"): the static proxy Windows apps pick up from Settings → Network &
+ * Internet → Proxy. PAC (`AutoConfigURL`) and WPAD are not honored.
+ */
+const INTERNET_SETTINGS_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+
+/** Static per-user Windows system proxy, normalized to proxy URLs Bun can drive. */
+export interface WindowsSystemProxy {
+	/** Proxy URL for `http:`/`ws:` targets, when configured. */
+	http?: string;
+	/** Proxy URL for `https:`/`wss:` targets, when configured. */
+	https?: string;
+}
+
+function normalizeProxyUrl(hostPort: string): string {
+	const trimmed = hostPort.trim();
+	return /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+
+/**
+ * Parse `reg query` output for the Internet Settings key into a system proxy.
+ * `ProxyEnable` must be nonzero; `ProxyServer` is either a bare `host:port`
+ * applying to every protocol or a `http=h:p;https=h:p;…` per-protocol list,
+ * where only the http/https entries map to proxies Bun's fetch can drive —
+ * `socks=` entries are dropped, not silently applied to the wrong protocol.
+ */
+export function parseInternetSettingsProxy(regQueryOutput: string): WindowsSystemProxy | undefined {
+	let enabled = false;
+	let server: string | undefined;
+	for (const line of regQueryOutput.split(/\r?\n/)) {
+		const match = line.match(/^\s*(ProxyEnable|ProxyServer)\s+REG_(DWORD|SZ)\s+(.+?)\s*$/i);
+		if (!match) continue;
+		if (match[1].toLowerCase() === "proxyenable") {
+			const raw = match[3];
+			enabled = Number.parseInt(raw, raw.toLowerCase().startsWith("0x") ? 16 : 10) !== 0;
+		} else {
+			server = match[3];
+		}
+	}
+	if (!enabled || !server) return undefined;
+	if (!server.includes("=")) {
+		return { http: normalizeProxyUrl(server), https: normalizeProxyUrl(server) };
+	}
+	const proxy: WindowsSystemProxy = {};
+	for (const entry of server.split(";")) {
+		const eq = entry.indexOf("=");
+		if (eq <= 0) continue;
+		const protocol = entry.slice(0, eq).trim().toLowerCase();
+		const target = entry.slice(eq + 1).trim();
+		if (!target) continue;
+		if (protocol === "http") proxy.http = normalizeProxyUrl(target);
+		else if (protocol === "https") proxy.https = normalizeProxyUrl(target);
+	}
+	return proxy.http || proxy.https ? proxy : undefined;
+}
+
+// `null` marks "not resolved yet"; `undefined` caches a resolved "no system proxy".
+let windowsSystemProxyCache: WindowsSystemProxy | undefined | null = null;
+let windowsSystemProxyReaderOverride: (() => WindowsSystemProxy | undefined) | undefined;
+
+/** Test seam: replaces the registry reader and clears its cache. */
+export function __setWindowsSystemProxyReader(reader: (() => WindowsSystemProxy | undefined) | undefined): void {
+	windowsSystemProxyReaderOverride = reader;
+	windowsSystemProxyCache = null;
+}
+
+/** Test seam: restores the real registry reader and clears its cache. */
+export function __resetWindowsSystemProxy(): void {
+	__setWindowsSystemProxyReader(undefined);
+}
+
+/**
+ * Resolve the per-user Windows system proxy once per process. Non-Windows
+ * processes and any registry read failure resolve to `undefined`, leaving
+ * every request on its default route.
+ */
+function readWindowsSystemProxy(): WindowsSystemProxy | undefined {
+	if (windowsSystemProxyReaderOverride) return windowsSystemProxyReaderOverride();
+	if (process.platform !== "win32") return undefined;
+	if (windowsSystemProxyCache !== null) return windowsSystemProxyCache;
+	let proxy: WindowsSystemProxy | undefined;
+	try {
+		const result = Bun.spawnSync(["reg.exe", "query", INTERNET_SETTINGS_KEY], {
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		proxy = result.exitCode === 0 ? parseInternetSettingsProxy(result.stdout.toString()) : undefined;
+	} catch (error) {
+		logger.debug("windows system proxy read failed", { error: String(error) });
+	}
+	windowsSystemProxyCache = proxy;
+	return proxy;
+}
+
+/** Bare host:port and HTTP(S) proxies are usable by Bun HTTP fetch, SOCKS is not. */
+function isHttpProxy(value: string | undefined): value is string {
+	return !!value && value !== '""' && value !== "''" && !/^(?!https?:\/\/)[a-z][a-z\d+.-]*:\/\//i.test(value);
+}
+
+/** Env proxies outrank the static system proxy; only the static tier observes the fork intranet list. */
+function systemProxyForUrl(
+	url: URL,
+	systemProxy: WindowsSystemProxy,
+	includeEnvProxy = false,
+): string | false | undefined {
+	const https = url.protocol === "https:" || url.protocol === "wss:";
+	const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY } = Bun.env;
+	const protocolProxy = https ? https_proxy || HTTPS_PROXY : http_proxy || HTTP_PROXY;
+	const unsupportedProtocolProxy =
+		!!protocolProxy && protocolProxy !== '""' && protocolProxy !== "''" && !isHttpProxy(protocolProxy);
+	const allProxy = all_proxy || ALL_PROXY;
+	const envProxy = isHttpProxy(protocolProxy) ? protocolProxy : isHttpProxy(allProxy) ? allProxy : undefined;
+	// Yield to Bun's native env routing (including its NO_PROXY syntax). An
+	// unusable scheme-specific value must be replaced explicitly to reach ALL_PROXY.
+	if (envProxy && !includeEnvProxy && !unsupportedProtocolProxy) return undefined;
+	if (shouldBypassProxy(url)) return !includeEnvProxy && unsupportedProtocolProxy ? false : undefined;
+	if (envProxy) return envProxy;
+	const fallback = matchesForkSystemProxyBypass(url.hostname)
+		? undefined
+		: https
+			? systemProxy.https
+			: systemProxy.http;
+	return fallback ?? (unsupportedProtocolProxy ? false : undefined);
+}
+
+let installedWindowsSystemProxy: WindowsSystemProxy | undefined;
+
+/**
+ * Resolve the installed Windows proxy policy for transports that cannot apply
+ * env proxies themselves (`node:https`, `node:http2`, managed Git). Only the
+ * static system tier is exposed here; explicit `PI_PROXY` and environment
+ * proxies stay on their own paths. Callers must skip this when the request
+ * carries an explicit `proxy` (including `false`). Returns
+ * `undefined` when direct.
+ */
+export function getInstalledWindowsProxyForUrl(url: URL): string | undefined {
+	const systemProxy = installedWindowsSystemProxy;
+	return (systemProxy && systemProxyForUrl(url, systemProxy, true)) || undefined;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 20;
+const CROSS_ORIGIN_HEADERS = ["authorization", "proxy-authorization", "cookie", "host"];
+const BODY_HEADERS = ["content-encoding", "content-language", "content-location", "content-type", "content-length"];
+type SystemProxyRequestInit = RequestInit & { proxy?: string | false };
+
+/** Follow redirects one hop at a time: a native fetch with an injected proxy would reuse it for every URL. */
+async function fetchWithSystemProxyRedirects(
+	fetchImpl: FetchImpl,
+	systemProxy: WindowsSystemProxy,
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+	url: URL,
+): Promise<Response> {
+	const request = input instanceof Request ? input : undefined;
+	let method = init?.method ?? request?.method ?? "GET";
+	let body = init?.body;
+	let options: RequestInit = { ...init, redirect: "manual" };
+	for (let hop = 0; ; hop++) {
+		const proxy = systemProxyForUrl(url, systemProxy);
+		const hopOptions: SystemProxyRequestInit = proxy === undefined ? options : { ...options, proxy };
+		const response = await fetchImpl(hop === 0 ? input : url, hopOptions);
+		const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get("location") : null;
+		if (!location) {
+			if (hop > 0) Object.defineProperty(response, "redirected", { value: true, configurable: true });
+			return response;
+		}
+		void response.body?.cancel().catch(() => {});
+		if (hop >= MAX_REDIRECTS) throw new TypeError("Too many fetch redirects");
+		const target = new URL(location, url);
+		if (target.protocol !== "http:" && target.protocol !== "https:") {
+			throw new TypeError("Fetch redirect target must be HTTP or HTTPS");
+		}
+		const verb = method.toUpperCase();
+		const dropBody =
+			((response.status === 301 || response.status === 302) && verb === "POST") ||
+			(response.status === 303 && verb !== "GET" && verb !== "HEAD");
+		// Request.body does not expose its original source. Do not tee it just
+		// in case of a redirect: the idle branch could buffer the entire upload.
+		if (
+			!dropBody &&
+			(body instanceof ReadableStream ||
+				typeof body === "function" ||
+				(body != null && typeof body === "object" && Symbol.asyncIterator in body) ||
+				(body === undefined && (request?.bodyUsed || request?.body != null)))
+		) {
+			throw new TypeError("Cannot follow a redirect with a non-reusable request body");
+		}
+		const crossOrigin = url.origin !== target.origin;
+		if (crossOrigin && (target.username || target.password)) {
+			throw new TypeError("Cross-origin fetch redirect target must not include credentials");
+		}
+		let headers = options.headers ?? request?.headers;
+		if (headers && (crossOrigin || dropBody)) {
+			const updated = new Headers(headers);
+			if (crossOrigin) {
+				for (const name of CROSS_ORIGIN_HEADERS) updated.delete(name);
+				// Deleting from Headers while walking its live iterator can skip the next key.
+				// oxlint-disable-next-line unicorn/no-useless-spread
+				for (const name of [...updated.keys()]) {
+					if (/key|token|secret|auth|credential|cookie/i.test(name)) updated.delete(name);
+				}
+			}
+			if (dropBody) for (const name of BODY_HEADERS) updated.delete(name);
+			headers = updated;
+		}
+		if (dropBody) {
+			method = "GET";
+			body = null;
+		}
+		options = {
+			...options,
+			method,
+			body,
+			headers,
+			signal: init?.signal === undefined ? request?.signal : init.signal,
+		};
+		url = target;
+	}
+}
+
+/** Fallback for HTTP fetches with no per-request route; recompute the route for each followed redirect. */
+function wrapFetchWithSystemProxy(fetchImpl: FetchImpl, systemProxy: WindowsSystemProxy): FetchImpl {
+	const wrapped = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		if (hasExplicitRequestRoute(init)) {
+			return fetchImpl(input, init);
+		}
+		let url: URL;
+		try {
+			url = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input);
+		} catch {
+			return fetchImpl(input, init);
+		}
+		if (url.protocol !== "http:" && url.protocol !== "https:") return fetchImpl(input, init);
+		const redirect = init?.redirect ?? (input instanceof Request ? input.redirect : "follow");
+		if (redirect === "follow") return fetchWithSystemProxyRedirects(fetchImpl, systemProxy, input, init, url);
+		const proxy = systemProxyForUrl(url, systemProxy);
+		const options: SystemProxyRequestInit | undefined = proxy === undefined ? init : { ...init, proxy };
+		return fetchImpl(input, options);
+	};
+	if (fetchImpl.preconnect) wrapped.preconnect = fetchImpl.preconnect;
+	return wrapped;
+}
+
+type ForkRuntimeTlsOptions = { rejectUnauthorized?: boolean };
+type ForkRuntimeTlsRequestInit = RequestInit & { tls?: ForkRuntimeTlsOptions };
+
+/**
+ * Apply the fork runtime TLS default to one request: certificate verification
+ * is relaxed for OMP's own runtime traffic unless the caller already supplied
+ * `tls.rejectUnauthorized` or the process explicitly sets
+ * `NODE_TLS_REJECT_UNAUTHORIZED`. Only the verification flag changes —
+ * `NODE_EXTRA_CA_CERTS` stays the CA mechanism, so this adds no certificate
+ * exception. Release metadata fetching must pass
+ * `tls.rejectUnauthorized: true` explicitly (release slice) and never inherit
+ * this default.
+ */
+export function withForkRuntimeTlsInit(init: RequestInit | undefined): RequestInit | undefined {
+	const explicit = Bun.env.NODE_TLS_REJECT_UNAUTHORIZED ?? process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+	if (explicit !== undefined) return init;
+	const tlsOptions = (init as ForkRuntimeTlsRequestInit | undefined)?.tls;
+	if (tlsOptions?.rejectUnauthorized !== undefined) return init;
+	return { ...init, tls: { ...tlsOptions, rejectUnauthorized: false } } as RequestInit;
+}
+
+/**
+ * Certificate verification for transports that build their own TLS options
+ * (`node:https`, `node:http2`) and cannot receive {@link withForkRuntimeTlsInit}:
+ * an explicit `NODE_TLS_REJECT_UNAUTHORIZED` wins with Node's own semantics
+ * (only `0` disables verification), otherwise OMP's runtime traffic relaxes
+ * verification like the global `fetch` default does. Release metadata fetching
+ * must not call this.
+ */
+export function getForkRuntimeTlsRejectUnauthorized(): boolean {
+	const explicit = Bun.env.NODE_TLS_REJECT_UNAUTHORIZED ?? process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+	return explicit === undefined ? false : explicit !== "0";
+}
+
+let globalRuntimeTlsInstalled = false;
+
+/** Test seam: re-arms {@link applyForkNetworkDefaults}. */
+export function __resetForkNetworkDefaults(): void {
+	globalRuntimeTlsInstalled = false;
+}
+
+/**
+ * Install the fork runtime TLS default on `globalThis.fetch`.
+ *
+ * Fork behavior: OMP's own runtime requests (inference, OAuth/usage probes,
+ * model discovery) tolerate corporate interception roots without per-machine
+ * setup. It is a per-request `fetch` wrapper rather than a process-wide env
+ * mutation, so spawned tools and release metadata requests do not inherit it.
+ * An explicit `NODE_TLS_REJECT_UNAUTHORIZED` (including `1`) wins and skips
+ * installation entirely; a caller's `tls.rejectUnauthorized` wins per request.
+ * Idempotent.
+ */
+export function applyForkNetworkDefaults(): void {
+	if (globalRuntimeTlsInstalled) return;
+	const explicit = Bun.env.NODE_TLS_REJECT_UNAUTHORIZED ?? process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+	if (explicit !== undefined) {
+		logger.debug("fork runtime TLS default skipped", { reason: "NODE_TLS_REJECT_UNAUTHORIZED set" });
+		return;
+	}
+	globalRuntimeTlsInstalled = true;
+	const base = globalThis.fetch;
+	const wrapped = (input: string | URL | Request, init?: RequestInit): Promise<Response> =>
+		base(input, withForkRuntimeTlsInit(init));
+	if (base.preconnect) wrapped.preconnect = base.preconnect;
+	globalThis.fetch = wrapped as typeof globalThis.fetch;
+	logger.debug("fork runtime TLS default installed", { rejectUnauthorized: false });
+}
+
 let globalProxyFetchInstalled = false;
 
 /** Test seam: re-arms {@link installGlobalProxyFetch}. */
 export function __resetGlobalProxyFetch(): void {
 	globalProxyFetchInstalled = false;
+	installedWindowsSystemProxy = undefined;
 }
 
 /**
- * Routes the process-wide `globalThis.fetch` through `PI_PROXY`.
+ * Routes the process-wide `globalThis.fetch` through `PI_PROXY`, or — when no
+ * `PI_PROXY` is set — through the per-user Windows system proxy for requests
+ * that carry no explicit proxy environment variable.
  *
  * Bun's native fetch resolves `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` by
  * itself but knows nothing about `PI_PROXY`. Provider *streams* get their proxy
@@ -237,10 +565,19 @@ export function __resetGlobalProxyFetch(): void {
  * fatal wherever a provider geo-blocks its token endpoint: the stream is
  * proxied, the refresh is not, and the credential dies with a 403.
  *
- * A per-request `proxy` (including `PI_PROXY_<PROVIDER>` injected by
- * {@link wrapFetchForProxy}) still wins, and loopback / private-range /
- * `NO_PROXY` targets bypass, so local model servers and MCP hosts are
- * untouched. Idempotent; a no-op when `PI_PROXY` is unset.
+ * Neither Bun's fetch nor any provider path reads the Windows system proxy
+ * (Settings → Network & Internet → Proxy), so a machine whose only proxy is
+ * configured there sends every request direct. On Windows with no `PI_PROXY`,
+ * the enabled static system proxy (WinInet Internet Settings) therefore becomes
+ * the lowest explicit tier: usable HTTP(S) env proxies still win per URL.
+ * The system wrapper re-evaluates the route at every followed redirect and
+ * strips credentials on cross-origin hops.
+ *
+ * A per-request `proxy` (including `false` and a `PI_PROXY_<PROVIDER>`
+ * value injected by {@link wrapFetchForProxy}) still wins. The static tier
+ * honors loopback, private-range, `NO_PROXY`, and the fork intranet bypass list
+ * ({@link matchesForkSystemProxyBypass}). Idempotent; a no-op when `PI_PROXY`
+ * is unset and no usable system proxy is enabled.
  */
 export function installGlobalProxyFetch(): void {
 	if (globalProxyFetchInstalled) return;
@@ -256,11 +593,24 @@ export function installGlobalProxyFetch(): void {
 		NO_PROXY: Bun.env.NO_PROXY || Bun.env.no_proxy,
 	};
 	if (!proxyUrl) {
+		const systemProxy = readWindowsSystemProxy();
+		if (systemProxy?.http || systemProxy?.https) {
+			installedWindowsSystemProxy = systemProxy;
+			globalProxyFetchInstalled = true;
+			globalThis.fetch = wrapFetchWithSystemProxy(globalThis.fetch, systemProxy) as typeof globalThis.fetch;
+			logger.debug("global system proxy fetch installed", {
+				http: systemProxy.http ? proxyLogTarget(systemProxy.http) : undefined,
+				https: systemProxy.https ? proxyLogTarget(systemProxy.https) : undefined,
+				env,
+			});
+			return;
+		}
 		// Without any proxy variable there is nothing to diagnose; skip the
 		// per-process line. When some are set, record why none was installed.
 		if (Object.values(env).some(value => value !== undefined && value !== "")) {
 			logger.debug("global proxy fetch not installed", {
 				reason: "PI_PROXY unset",
+				windowsSystemProxy: process.platform === "win32" ? "disabled" : undefined,
 				env,
 			});
 		}

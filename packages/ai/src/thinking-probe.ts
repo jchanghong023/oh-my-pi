@@ -265,8 +265,6 @@ async function learn<TApi extends Api>(
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
 ): Promise<ThinkingCapability> {
-	const cached = readThinkingCapability(model, options.thinkingCapabilityDbPath);
-	if (cached) return cached;
 	const key = JSON.stringify([
 		options.thinkingCapabilityDbPath,
 		model.provider,
@@ -326,10 +324,15 @@ export function withProbedThinking<TApi extends Api>(
 	) {
 		return run(model, context, options);
 	}
+	// Probing is opt-in: callers that omit the flag, including direct and
+	// auxiliary calls, must only issue their real inference request. A cached
+	// capability stays reusable without any probe traffic.
+	const cached = readThinkingCapability(model, options.thinkingCapabilityDbPath);
+	if (!cached && options.thinkingProbe !== true) return run(model, context, options);
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
 		try {
-			const capability = await learn(model, options, run);
+			const capability = cached ?? (await learn(model, options, run));
 			options.signal?.throwIfAborted();
 			// Use a format this run accepted, or the first unrejected one; fall
 			// back to the primary hypothesis only if even the plain check was refused.

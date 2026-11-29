@@ -49,6 +49,9 @@
 
 ### Changed
 
+- Company intranet mode continues to use valid saved credentials without refreshing them over the public network.
+- On Windows, runtime HTTP requests support the system static proxy when no explicit proxy applies.
+- Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Install and update release metadata always uses strict checks.
 - Explicit OpenAI prompt caching (`promptCache: { mode: "explicit" }`) now marks the leading instructions, every user message, and each run of tool outputs, so each request reads the prefix the previous one wrote, and nested gateway markers are rejected ([#12880](https://github.com/can1357/oh-my-pi/pull/12880) by [@ZenAlexa](https://github.com/ZenAlexa)).
 - GitHub Copilot Responses requests for `gpt-6.2-sol` now default to `reasoning.summary: "detailed"` instead of `"auto"`, which often came back blank; an explicit summary level still wins ([#20804](https://github.com/can1357/oh-my-pi/pull/20804) by [@wapenshaw](https://github.com/wapenshaw))
 - Expanded xAI text-to-speech support with configurable playback speed, PCM output, and inputs up to 60,000 characters.

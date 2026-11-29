@@ -29,6 +29,7 @@ import {
 import { getKimiCommonHeaders } from "../registry/oauth/kimi";
 import { getEnvApiKey } from "../env-api-key";
 import type {
+	Api,
 	AssistantMessage,
 	Context,
 	Message,
@@ -55,7 +56,7 @@ import {
 	withReplaySafeStreamRetry,
 } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import type { RawHttpRequestDump } from "../utils/http-inspector";
+import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
 import {
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
@@ -804,6 +805,14 @@ export interface OpenAICompletionsOptions extends StreamOptions {
 	 * wrappers whose native client strips the SDK telemetry headers.
 	 */
 	omitStainlessTimeoutHeader?: boolean;
+	/**
+	 * Replace provider error text with a fixed safe reason and suppress persisted
+	 * raw request dumps and captured response bodies, while keeping the HTTP
+	 * status, classified flags, stopReason, and retry hints. For transports whose
+	 * provider errors can echo request credentials outside standard auth headers.
+	 * Set only by the in-process CodeAgent adapter.
+	 */
+	redactErrors?: boolean;
 }
 
 type AppliedToolStrictMode = "mixed" | "all_strict" | "none";
@@ -990,6 +999,39 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime" });
 	}
 	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code: parsed.code });
+}
+
+const REDACTED_PROVIDER_ERROR_MESSAGE = "Provider request failed";
+
+/** Captured provider body is diagnostic detail only; keep status/headers for retry policy. */
+function redactCapturedErrorResponse(
+	captured: CapturedHttpErrorResponse | undefined,
+): CapturedHttpErrorResponse | undefined {
+	return captured ? { status: captured.status, headers: captured.headers } : undefined;
+}
+
+/**
+ * Preserve the original error's classification and transport metadata while
+ * replacing every message-bearing field with a fixed safe reason. `finalize`
+ * still receives the same status, headers, and flags, so stopReason and retry
+ * decisions are unchanged; only the raw provider text is dropped before it can
+ * reach a dump, log, or terminal event.
+ */
+function redactProviderError(
+	error: unknown,
+	provider: string,
+	api: Api,
+	captured: CapturedHttpErrorResponse | undefined,
+): unknown {
+	const id = AIError.classify(error, api);
+	const status = AIError.status(error) ?? captured?.status;
+	const headers = (error instanceof AIError.ProviderHttpError ? error.headers : undefined) ?? captured?.headers;
+	const code = error instanceof AIError.ProviderHttpError ? error.code : undefined;
+	const safe =
+		status === undefined
+			? new AIError.ProviderResponseError(REDACTED_PROVIDER_ERROR_MESSAGE, { provider, kind: "runtime" })
+			: new AIError.ProviderHttpError(REDACTED_PROVIDER_ERROR_MESSAGE, status, { headers, code });
+	return AIError.attach(safe, id);
 }
 
 const streamOpenAICompletionsOnce = (
@@ -2091,13 +2133,19 @@ const streamOpenAICompletionsOnce = (
 				finishOpenBlocksOnError();
 			} catch {}
 			const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
-			const result = await AIError.finalize(error, {
-				api: model.api,
-				provider: model.provider,
-				abortTracker,
-				rawRequestDump,
-				capturedErrorResponse,
-			});
+			const redactErrors = options?.redactErrors === true;
+			const result = await AIError.finalize(
+				redactErrors ? redactProviderError(error, model.provider, model.api, capturedErrorResponse) : error,
+				{
+					api: model.api,
+					provider: model.provider,
+					abortTracker,
+					rawRequestDump: redactErrors ? undefined : rawRequestDump,
+					capturedErrorResponse: redactErrors
+						? redactCapturedErrorResponse(capturedErrorResponse)
+						: capturedErrorResponse,
+				},
+			);
 			output.stopReason = result.stopReason;
 			output.errorStatus = result.status;
 			if (error instanceof OpenAIHttpError && AIError.isTransientStatus(result.status)) {
@@ -2106,7 +2154,7 @@ const streamOpenAICompletionsOnce = (
 			output.errorId = result.id;
 			output.errorMessage = result.message;
 			// Some providers via OpenRouter include extra details here.
-			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
+			const rawMetadata = redactErrors ? undefined : readOpenRouterRawMetadata(capturedErrorResponse);
 			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;

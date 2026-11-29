@@ -1073,12 +1073,15 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 
 async function* iterateAnthropicEvents(
 	response: Response,
+	diagnostics: AnthropicEnvelopeDiagnostics,
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
 ): AsyncGenerator<AnthropicStreamEvent> {
 	if (!response.body) {
 		throw new AIError.AnthropicStreamEnvelopeError("Attempted to iterate over an Anthropic response with no body");
 	}
+	const reportEnvelopeAnomaly = (detail: string): void =>
+		reportAnthropicEnvelopeAnomalyAt(detail, diagnostics, "sse_decode");
 
 	let sawMessageStart = false;
 	let sawMessageEnd = false;
@@ -1112,7 +1115,7 @@ async function* iterateAnthropicEvents(
 		try {
 			const event = JSON.parse(sse.data) as RawMessageStreamEvent;
 			if (event.type !== sse.event) {
-				reportAnthropicEnvelopeAnomaly(`event type ${event.type} does not match SSE event ${sse.event}`);
+				reportEnvelopeAnomaly("SSE event name does not match the event payload type");
 			}
 			if (event.type === "message_start") {
 				sawMessageStart = true;
@@ -1122,16 +1125,9 @@ async function* iterateAnthropicEvents(
 				sawTerminalDelta = true;
 			}
 			yield event;
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			reportAnthropicEnvelopeAnomaly(
-				`could not parse SSE event ${sse.event}: ${message}; skipping frame; data=${sse.data}`,
-			);
+		} catch {
+			reportEnvelopeAnomaly("could not parse the SSE event payload");
 		}
-	}
-
-	if (sawMessageStart && !sawMessageEnd && !signal?.aborted) {
-		reportAnthropicEnvelopeAnomaly("stream ended before message_stop");
 	}
 }
 
@@ -1212,6 +1208,7 @@ function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, 
 
 async function getAnthropicStreamResponse(
 	request: unknown,
+	diagnostics: AnthropicEnvelopeDiagnostics,
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
 ): Promise<{
@@ -1223,7 +1220,7 @@ async function getAnthropicStreamResponse(
 	if (hasAnthropicRawResponseRequest(request)) {
 		const response = await request.asResponse();
 		return {
-			events: iterateAnthropicEvents(response, signal, onSseEvent),
+			events: iterateAnthropicEvents(response, diagnostics, signal, onSseEvent),
 			response,
 			requestId: response.headers.get("request-id"),
 			recordsRawSseEvents: true,
@@ -1270,15 +1267,50 @@ const PING_PROGRESS_MAX_IDLE_MULTIPLIER = 3;
  */
 const ANTHROPIC_POST_STOP_GRACE_MS = 2_500;
 
+/** Fixed stage of the Anthropic stream lifecycle that an envelope anomaly degraded. */
+type AnthropicEnvelopeAnomalyStage = "sse_decode" | "stream_consume";
+
+/** These branches keep the turn alive, so their fixed outcome is always `degraded`. */
+type AnthropicEnvelopeAnomalyResult = "degraded";
+
+/**
+ * Request-scoped diagnostics for envelope anomalies. `operationId` is minted
+ * locally, so anomalies from one stream attempt can be grouped without logging
+ * a provider-issued request id, credential, or account identifier.
+ */
+type AnthropicEnvelopeDiagnostics = {
+	readonly operationId: string;
+	readonly startedAt: number;
+};
+
+function createAnthropicEnvelopeDiagnostics(startedAt: number): AnthropicEnvelopeDiagnostics {
+	return { operationId: crypto.randomUUID(), startedAt };
+}
+
 /**
  * Log a malformed-stream-envelope anomaly without aborting the turn. The strict
  * parser would `throw new AnthropicStreamEnvelopeError(...)` here; we instead
  * surface a warning and let the caller skip the offending event (or finalize what
  * already streamed) so a non-conforming endpoint degrades to best-effort content
  * rather than failing the request.
+ *
+ * The structured fields stay to the fixed stage/result vocabulary, the anonymous
+ * request operation id, and elapsed time; callers pass only protocol metadata
+ * (event types, block indexes) as `detail`, never payloads, errors, or ids.
  */
-function reportAnthropicEnvelopeAnomaly(detail: string): void {
-	logger.warn(`anthropic: ignoring malformed stream envelope: ${detail}`);
+function reportAnthropicEnvelopeAnomalyAt(
+	detail: string,
+	diagnostics: AnthropicEnvelopeDiagnostics,
+	stage: AnthropicEnvelopeAnomalyStage,
+): void {
+	const result: AnthropicEnvelopeAnomalyResult = "degraded";
+	const context = {
+		operationId: diagnostics.operationId,
+		stage,
+		result,
+		elapsedMs: Math.round(performance.now() - diagnostics.startedAt),
+	};
+	logger.warn(`anthropic: ignoring malformed stream envelope: ${detail}`, context);
 }
 
 function shouldIgnoreAnthropicPreambleEvent(eventType: unknown): boolean {
@@ -1955,6 +1987,9 @@ const streamAnthropicOnce = (
 
 	(async () => {
 		const startTime = performance.now();
+		const envelopeDiagnostics = createAnthropicEnvelopeDiagnostics(startTime);
+		const reportEnvelopeAnomaly = (detail: string): void =>
+			reportAnthropicEnvelopeAnomalyAt(detail, envelopeDiagnostics, "stream_consume");
 		let firstTokenTime: number | undefined;
 
 		const sourceModel = transport?.sourceModel ?? model;
@@ -2572,12 +2607,10 @@ const streamAnthropicOnce = (
 							if (isRecord(input)) {
 								block.block.input = input;
 							} else {
-								reportAnthropicEnvelopeAnomaly("server_tool_use input is not a JSON object");
+								reportEnvelopeAnomaly("server_tool_use input is not a JSON object");
 							}
-						} catch (parseError) {
-							reportAnthropicEnvelopeAnomaly(
-								`server_tool_use ${block.block.id} input is not valid JSON: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
-							);
+						} catch {
+							reportEnvelopeAnomaly("server_tool_use input is not valid JSON");
 						}
 					}
 					clearStreamingPartialJson(block);
@@ -2589,9 +2622,7 @@ const streamAnthropicOnce = (
 					// Keep malformed calls non-fatal, but never execute their auto-closed previews.
 					block.arguments = parseToolCallArguments(finalJson);
 					if (isRecord(block.arguments) && "__parseError" in block.arguments) {
-						reportAnthropicEnvelopeAnomaly(
-							`tool_use ${block.id} arguments are not valid JSON: ${block.arguments.__parseError}`,
-						);
+						reportEnvelopeAnomaly("tool_use arguments are not valid JSON");
 					}
 					clearStreamingPartialJson(block);
 					pushToolCallEvent({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
@@ -2865,7 +2896,12 @@ const streamAnthropicOnce = (
 							response,
 							requestId,
 							recordsRawSseEvents,
-						} = await getAnthropicStreamResponse(anthropicRequest, requestSignal, rawSseObserver));
+						} = await getAnthropicStreamResponse(
+							anthropicRequest,
+							envelopeDiagnostics,
+							requestSignal,
+							rawSseObserver,
+						));
 					} catch (error) {
 						if (error instanceof AnthropicConnectionTimeoutError && !activeAbortTracker.wasCallerAbort()) {
 							throw firstEventTimeoutAbortError;
@@ -2969,7 +3005,7 @@ const streamAnthropicOnce = (
 								// stream; keep the original message but surface the anomaly. Events
 								// for blocks still open from the first envelope continue to apply,
 								// but replayed blocks are dropped below (see closedBlockIndexes).
-								reportAnthropicEnvelopeAnomaly("duplicate message_start event");
+								reportEnvelopeAnomaly("duplicate message_start event");
 								sawSplicedEnvelope = true;
 								continue;
 							}
@@ -3004,7 +3040,7 @@ const streamAnthropicOnce = (
 									calculateCost(sourceModel, output.usage, output.timestamp);
 								}
 							} else {
-								reportAnthropicEnvelopeAnomaly("message_start missing usage");
+								reportEnvelopeAnomaly("message_start missing usage");
 							}
 							continue;
 						}
@@ -3018,25 +3054,25 @@ const streamAnthropicOnce = (
 
 						if (event.type === "content_block_start") {
 							if (sawTerminalEnvelope) {
-								reportAnthropicEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
+								reportEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
 								continue;
 							}
 							if (openBlocks.has(event.index)) {
-								reportAnthropicEnvelopeAnomaly(`duplicate content_block_start index ${event.index}`);
+								reportEnvelopeAnomaly(`duplicate content_block_start index ${event.index}`);
 								continue;
 							}
 							if (sawSplicedEnvelope && closedBlockIndexes.has(event.index)) {
 								// A spliced envelope replaying an index this stream already
 								// completed would append duplicate text/tool calls; consume its
 								// events silently instead.
-								reportAnthropicEnvelopeAnomaly(
+								reportEnvelopeAnomaly(
 									`replayed content_block_start index ${event.index} after duplicate message_start`,
 								);
 								openBlocks.set(event.index, { contentIndex: -1, kind: "ignored" });
 								continue;
 							}
 							if (!event.content_block?.type) {
-								reportAnthropicEnvelopeAnomaly("content_block_start missing content_block payload");
+								reportEnvelopeAnomaly("content_block_start missing content_block payload");
 								continue;
 							}
 							if (!firstTokenTime) firstTokenTime = performance.now();
@@ -3049,7 +3085,7 @@ const streamAnthropicOnce = (
 								// apart (see `collapseFallbackSegments`).
 								const fallback = parseAnthropicFallbackWireBlock(event.content_block);
 								if (!fallback) {
-									reportAnthropicEnvelopeAnomaly("fallback content_block missing model refs");
+									reportEnvelopeAnomaly("fallback content_block missing model refs");
 									openBlocks.set(event.index, { contentIndex: -1, kind: "ignored" });
 									continue;
 								}
@@ -3169,25 +3205,23 @@ const streamAnthropicOnce = (
 							}
 						} else if (event.type === "content_block_delta") {
 							if (sawTerminalEnvelope) {
-								reportAnthropicEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
+								reportEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
 								continue;
 							}
 							const openBlock = openBlocks.get(event.index);
 							if (!openBlock) {
-								reportAnthropicEnvelopeAnomaly(
-									`received content_block_delta for unopened index ${event.index}`,
-								);
+								reportEnvelopeAnomaly(`received content_block_delta for unopened index ${event.index}`);
 								continue;
 							}
 							if (openBlock.kind === "ignored") continue;
 							if (!event.delta?.type) {
-								reportAnthropicEnvelopeAnomaly("content_block_delta missing delta payload");
+								reportEnvelopeAnomaly("content_block_delta missing delta payload");
 								continue;
 							}
 							const block = blocks[openBlock.contentIndex];
 							if (event.delta.type === "text_delta") {
 								if (openBlock.kind !== "text" || block?.type !== "text") {
-									reportAnthropicEnvelopeAnomaly(`received text_delta for ${openBlock.kind} block`);
+									reportEnvelopeAnomaly(`received text_delta for ${openBlock.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -3200,7 +3234,7 @@ const streamAnthropicOnce = (
 								});
 							} else if (event.delta.type === "thinking_delta") {
 								if (openBlock.kind !== "thinking" || block?.type !== "thinking") {
-									reportAnthropicEnvelopeAnomaly(`received thinking_delta for ${openBlock.kind} block`);
+									reportEnvelopeAnomaly(`received thinking_delta for ${openBlock.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -3222,7 +3256,7 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								if (openBlock.kind !== "toolCall" || block?.type !== "toolCall") {
-									reportAnthropicEnvelopeAnomaly(`received input_json_delta for ${openBlock.kind} block`);
+									reportEnvelopeAnomaly(`received input_json_delta for ${openBlock.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -3243,7 +3277,7 @@ const streamAnthropicOnce = (
 								});
 							} else if (event.delta.type === "signature_delta") {
 								if (openBlock.kind !== "thinking" || block?.type !== "thinking") {
-									reportAnthropicEnvelopeAnomaly(`received signature_delta for ${openBlock.kind} block`);
+									reportEnvelopeAnomaly(`received signature_delta for ${openBlock.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -3256,12 +3290,12 @@ const streamAnthropicOnce = (
 							}
 						} else if (event.type === "content_block_stop") {
 							if (sawTerminalEnvelope) {
-								reportAnthropicEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
+								reportEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
 								continue;
 							}
 							const openBlock = openBlocks.get(event.index);
 							if (!openBlock) {
-								reportAnthropicEnvelopeAnomaly(`received content_block_stop for unopened index ${event.index}`);
+								reportEnvelopeAnomaly(`received content_block_stop for unopened index ${event.index}`);
 								continue;
 							}
 							if (openBlock.kind === "ignored") {
@@ -3275,7 +3309,7 @@ const streamAnthropicOnce = (
 							}
 							const block = blocks[openBlock.contentIndex];
 							if (!block || block.type !== openBlock.kind) {
-								reportAnthropicEnvelopeAnomaly(`content_block_stop kind mismatch for index ${event.index}`);
+								reportEnvelopeAnomaly(`content_block_stop kind mismatch for index ${event.index}`);
 								openBlocks.delete(event.index);
 								continue;
 							}
@@ -3286,7 +3320,7 @@ const streamAnthropicOnce = (
 							if (sawTerminalEnvelope) {
 								// A spliced reconnect's second envelope must not overwrite the
 								// completed message's stop reason or usage.
-								reportAnthropicEnvelopeAnomaly("received message_delta after terminal stop signal");
+								reportEnvelopeAnomaly("received message_delta after terminal stop signal");
 								continue;
 							}
 							if (resolveCatalogPolicy(model).reportsAiu === true) {
@@ -3305,7 +3339,7 @@ const streamAnthropicOnce = (
 							);
 							const rawStopReason = delta?.stop_reason;
 							if (rawStopReason) {
-								output.stopReason = mapStopReason(rawStopReason);
+								output.stopReason = mapStopReason(rawStopReason, reportEnvelopeAnomaly);
 								sawTerminalEnvelope = true;
 								// On-demand compaction ends with no ordinary assistant content.
 								// A non-compaction stop (e.g. max_tokens) is not a usable summary.
@@ -3417,11 +3451,11 @@ const streamAnthropicOnce = (
 						// A stop_reason arrived via message_delta, so generation finished;
 						// only the trailing message_stop frame is missing (non-conforming
 						// gateway). Degrade to best-effort instead of discarding the turn.
-						reportAnthropicEnvelopeAnomaly("stream ended before message_stop");
+						reportEnvelopeAnomaly("stream ended before message_stop");
 					}
 					if (openBlocks.size > 0) {
 						for (const [openIndex, openBlock] of openBlocks) {
-							reportAnthropicEnvelopeAnomaly(
+							reportEnvelopeAnomaly(
 								`stream ended with an unterminated ${openBlock.kind} block at index ${openIndex}`,
 							);
 							if (openBlock.kind === "ignored" || openBlock.contentIndex < 0) continue;
@@ -7246,7 +7280,7 @@ function convertTools(
 	});
 }
 
-function mapStopReason(reason: string): StopReason {
+function mapStopReason(reason: string, onAnomaly: (detail: string) => void): StopReason {
 	switch (reason) {
 		case "end_turn":
 			return "stop";
@@ -7273,7 +7307,7 @@ function mapStopReason(reason: string): StopReason {
 			// "model_context_window_exceeded") and arrive on the trailing
 			// message_delta after all content has streamed. Degrade to a normal
 			// stop instead of failing the fully streamed turn.
-			reportAnthropicEnvelopeAnomaly(`unhandled stop reason: ${reason}`);
+			onAnomaly("unhandled stop reason");
 			return "stop";
 	}
 }

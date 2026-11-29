@@ -40,7 +40,7 @@ import * as openaiChat from "../providers/openai-chat-server";
 import * as openaiResponses from "../providers/openai-responses-server";
 import * as piNative from "../providers/pi-native-server";
 import { completeSimple, streamSimple } from "../stream";
-import type { Api, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
@@ -307,6 +307,71 @@ function chatRouteRejection(model: Model<Api>): string | undefined {
 }
 
 // (handlePassthrough removed — see note above.)
+/**
+ * A foreign chat wire cannot express provider-native signatures and payloads.
+ * An embedded caller can retain the exact assistant tool turns and replay them
+ * when the same conversation returns the corresponding tool results.
+ */
+class EmbeddedToolTurns {
+	// A conversation may resend its entire history, so consuming a turn on the
+	// first replay loses signatures on later rounds. Keep recent turns instead,
+	// bounded both by count and by the approximate UTF-16 size of their payloads.
+	static readonly maxTurns = 2048;
+	static readonly maxBytes = 16 * 1024 * 1024;
+	#turns = new Map<string, { message: AssistantMessage; bytes: number }>();
+	#bytes = 0;
+	#closed = false;
+
+	#key(sessionId: string, message: AssistantMessage, toWireId?: (id: string) => string): string | undefined {
+		const calls = message.content.filter(part => part.type === "toolCall");
+		return calls.length > 0 && calls.every(call => call.id)
+			? JSON.stringify([
+					sessionId,
+					calls.map(call => [toWireId ? toWireId(call.id) : call.id, call.name, call.arguments]),
+				])
+			: undefined;
+	}
+
+	remember(sessionId: string, message: AssistantMessage, toWireId?: (id: string) => string): void {
+		if (this.#closed) return;
+		const key = this.#key(sessionId, message, toWireId);
+		if (!key) return;
+		const previous = this.#turns.get(key);
+		if (previous) {
+			this.#bytes -= previous.bytes;
+			this.#turns.delete(key);
+		}
+		const bytes = (key.length + JSON.stringify(message).length) * 2;
+		if (bytes > EmbeddedToolTurns.maxBytes) return;
+		this.#turns.set(key, { message, bytes });
+		this.#bytes += bytes;
+		while (this.#turns.size > EmbeddedToolTurns.maxTurns || this.#bytes > EmbeddedToolTurns.maxBytes) {
+			const oldest = this.#turns.keys().next().value;
+			if (oldest === undefined) break;
+			this.#bytes -= this.#turns.get(oldest)!.bytes;
+			this.#turns.delete(oldest);
+		}
+	}
+
+	restore(sessionId: string, context: Context): void {
+		context.messages = context.messages.map(message => {
+			if (message.role !== "assistant") return message;
+			const key = this.#key(sessionId, message);
+			if (!key) return message;
+			const turn = this.#turns.get(key);
+			if (!turn) return message;
+			this.#turns.delete(key);
+			this.#turns.set(key, turn);
+			return turn.message;
+		});
+	}
+
+	clear(): void {
+		this.#turns.clear();
+		this.#closed = true;
+		this.#bytes = 0;
+	}
+}
 
 async function handleFormatEndpoint(
 	route: FormatRoute,
@@ -314,6 +379,7 @@ async function handleFormatEndpoint(
 	req: Request,
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
+	toolTurns?: EmbeddedToolTurns,
 ): Promise<Response> {
 	const startedAt = performance.now();
 	const requestId = crypto.randomUUID();
@@ -394,7 +460,22 @@ async function handleFormatEndpoint(
 	const clientKey = normalizeClientSessionKey(parsed.options.promptCacheKey);
 	const toolsJson = clientKey === undefined ? serializeTools(parsed.context) : undefined;
 	const sessionId = clientKey ?? deriveSessionId(parsed.modelId, parsed.context, toolsJson);
+	// When there is no explicit key, tool declarations can still change
+	// between turns, unlike the conversation seed.
+	const toolTurnSessionId = toolTurns
+		? JSON.stringify([
+				bootOpts.client?.name ?? null,
+				route.label,
+				parsed.modelId,
+				clientKey !== undefined,
+				clientKey ?? deriveSessionId(parsed.modelId, { messages: parsed.context.messages.slice(0, 1) }),
+			])
+		: sessionId;
+	// Responses wire ids drop the provider-native `|item_id`; remember under the
+	// id the client echoes back so restore matches the replayed `call_id`.
+	const rememberWireId = route.module === openaiResponses ? openaiResponses.wireCallId : undefined;
 	parsed.options.promptCacheKey = sessionId;
+	toolTurns?.restore(toolTurnSessionId, parsed.context);
 
 	// pi-ai's stream() does NOT consult AuthStorage — the caller (us) is
 	// expected to resolve the credential and pass it as `options.apiKey`.
@@ -412,6 +493,7 @@ async function handleFormatEndpoint(
 	if ("status" in apiKey) return route.module.formatError(apiKey.status, apiKey.type, apiKey.message);
 
 	const streamOpts = buildStreamOptions(parsed, model, controller.signal);
+	streamOpts.thinkingProbe = bootOpts.thinkingProbe;
 	// Only the upstream-bound options: `encodeStream` reads the caller's parsed
 	// request, and the Anthropic encoder answers its `anthropic-beta`.
 	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
@@ -457,6 +539,8 @@ async function handleFormatEndpoint(
 		try {
 			if (controller.signal.aborted) return clientClosedResponse(route);
 			const message = await completeSimple(model, parsed.context, streamOpts);
+			if (message.stopReason !== "error" && message.stopReason !== "aborted")
+				toolTurns?.remember(toolTurnSessionId, message, rememberWireId);
 			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
 			if (message.stopReason === "aborted" || message.stopReason === "error") {
 				const errorMessage =
@@ -525,6 +609,28 @@ async function handleFormatEndpoint(
 			.finally(settle);
 		streamOwnsLease = true;
 
+		// Remember before exposing the terminal event: the client may immediately
+		// send tool results on another concurrent request when it sees that event.
+		if (toolTurns) {
+			const iterate = events[Symbol.asyncIterator].bind(events);
+			let terminalSeen = false;
+			events[Symbol.asyncIterator] = async function* () {
+				for await (const event of { [Symbol.asyncIterator]: iterate }) {
+					if (event.type === "done") {
+						terminalSeen = true;
+						toolTurns.remember(toolTurnSessionId, event.message, rememberWireId);
+					} else if (event.type === "error") {
+						terminalSeen = true;
+					}
+					yield event;
+				}
+				// Some providers end with a result but no terminal event.
+				const message = terminalSeen ? undefined : await events.result().catch(() => undefined);
+				if (message && message.stopReason !== "error" && message.stopReason !== "aborted") {
+					toolTurns.remember(toolTurnSessionId, message, rememberWireId);
+				}
+			};
+		}
 		const sseStream = route.module.encodeStream(events, parsed.modelId, parsed.options, {
 			signal: controller.signal,
 			onCancel: reason => {
@@ -642,6 +748,8 @@ async function handlePiNative(
 	const streamOpts: SimpleStreamOptions = {
 		...parsed.options,
 		signal: controller.signal,
+		thinkingProbe:
+			bootOpts.thinkingProbe === false ? false : (parsed.options.thinkingProbe ?? bootOpts.thinkingProbe),
 		cursorExternalToolExecutor: true,
 		providerSessionState: lease.states,
 	};
@@ -939,6 +1047,7 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
  */
 export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
+	const toolTurns = hostOpts.preserveAssistantToolTurns ? new EmbeddedToolTurns() : undefined;
 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
 		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
@@ -962,7 +1071,7 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Provider-format dispatch.
 			const formatRoute = FORMAT_ROUTES[pathname];
 			if (formatRoute && req.method === "POST") {
-				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates);
+				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates, toolTurns);
 			}
 
 			// Pi-native fast path. Same auth + provider plumbing as the
@@ -1041,7 +1150,13 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			return json(500, { error: "internal error" });
 		}
 	};
-	return { route, close: () => sessionStates.close() };
+	return {
+		route,
+		close: () => {
+			toolTurns?.clear();
+			sessionStates.close();
+		},
+	};
 }
 
 export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServerHandle {

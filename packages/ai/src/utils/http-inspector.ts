@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getLogsDir, isBunTestRuntime, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { getLogsDir, isBunTestRuntime, isCompanyOffline, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error/flags";
 import { appendRetryAfterHint, errorMessageText, getHeadersFromError } from "./retry-after.js";
 
@@ -84,8 +84,11 @@ export async function appendRawHttpRequestDumpFor400(
 	error: unknown,
 	dump: RawHttpRequestDump | undefined,
 ): Promise<string> {
-	// Never persist dumps under the test runner: providers exercise the 400 path
-	if (!dump || isBunTestRuntime() || !shouldDumpRejectedRequest(error)) {
+	// Never persist dumps under the test runner (providers exercise the 400 path)
+	// or in company intranet mode (OMP_OFFLINE): rejected payloads must not
+	// become on-disk artifacts there. The provider outcome, status and retry hint
+	// already in `message` are returned untouched.
+	if (!dump || isBunTestRuntime() || isCompanyOffline() || !shouldDumpRejectedRequest(error)) {
 		return message;
 	}
 

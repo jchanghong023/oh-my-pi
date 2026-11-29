@@ -6,6 +6,11 @@ import * as zlib from "node:zlib";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ConnectionLostBeforeResponseError } from "../error";
 import type { FetchImpl } from "../types";
+import {
+	getForkRuntimeTlsRejectUnauthorized,
+	getInstalledWindowsProxyForUrl,
+	hasExplicitRequestRoute,
+} from "../utils/proxy";
 
 /** `host/path` for logging; query strings can carry keys. */
 function logTarget(input: string | URL | Request): string {
@@ -84,7 +89,9 @@ function resolveTlsOptions(url: URL, options: CoworkTlsOptions | undefined): tls
 	const resolved: tls.ConnectionOptions = {
 		ALPNProtocols: ["http/1.1"],
 		ciphers: options?.ciphers ?? tls.DEFAULT_CIPHERS,
-		rejectUnauthorized: options?.rejectUnauthorized ?? true,
+		// The fork runtime TLS default reaches global fetch through a wrapper, not
+		// an env var, so a Node transport has to opt in explicitly.
+		rejectUnauthorized: options?.rejectUnauthorized ?? getForkRuntimeTlsRejectUnauthorized(),
 		servername: options?.serverName ?? url.hostname,
 	};
 	if (options?.ca !== undefined) resolved.ca = options.ca;
@@ -309,13 +316,15 @@ async function sendCoworkRequest(
  * the proxy looked configured, the traffic left on the default route, and a
  * region-blocked egress answered `403 Request not allowed`. Bun's own `fetch`
  * honors `init.proxy`, so a configured proxy wins over the Cowork profile.
+ * The installed Windows system proxy is delegated the same way; direct
+ * requests stay here and apply the fork runtime TLS default explicitly.
  */
 export const coworkFetch: FetchImpl = async (input, init) => {
 	if (
 		init === undefined ||
 		input instanceof Request ||
 		!isHeaderRecord(init.headers) ||
-		("proxy" in init && Boolean(init.proxy))
+		hasExplicitRequestRoute(init)
 	) {
 		// Reason is logged because the switch changes both the TLS fingerprint and
 		// who applies the proxy.
@@ -326,7 +335,7 @@ export const coworkFetch: FetchImpl = async (input, init) => {
 					? "request-object-input"
 					: !isHeaderRecord(init.headers)
 						? "headers-not-record"
-						: "proxy-configured";
+						: "explicit-route";
 		logger.debug("cowork transport bypassed", { url: logTarget(input), reason, proxy: initProxy(init) });
 		return fallbackFetch(input, init);
 	}
@@ -340,6 +349,17 @@ export const coworkFetch: FetchImpl = async (input, init) => {
 	if (url.protocol !== "https:") {
 		logger.debug("cowork transport bypassed", { url: `${url.host}${url.pathname}`, reason: "not-https" });
 		return fallbackFetch(input, init);
+	}
+	const proxy = getInstalledWindowsProxyForUrl(url);
+	if (proxy) {
+		// The direct Cowork transport returns redirects without following them.
+		const proxiedInit: CoworkRequestInit = { ...init, proxy, redirect: init.redirect ?? "manual" };
+		logger.debug("cowork transport bypassed", {
+			url: `${url.host}${url.pathname}`,
+			reason: "proxy-configured",
+			proxy: initProxy(proxiedInit),
+		});
+		return fallbackFetch(input, proxiedInit);
 	}
 	const body = resolveBody(init.body);
 	if (init.body != null && body === undefined) {

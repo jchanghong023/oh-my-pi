@@ -7,6 +7,8 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import {
 	__resetGlobalProxyFetch,
 	__resetProxyCache,
+	__resetWindowsSystemProxy,
+	__setWindowsSystemProxyReader,
 	connectProxiedSocket,
 	getProxyForProvider,
 	getProxyForUrl,
@@ -307,6 +309,7 @@ describe("installGlobalProxyFetch", () => {
 
 	beforeEach(() => {
 		calls = [];
+		__setWindowsSystemProxyReader(() => undefined);
 		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 			calls.push({
 				url: input instanceof Request ? input.url : String(input),
@@ -319,6 +322,7 @@ describe("installGlobalProxyFetch", () => {
 	afterEach(() => {
 		globalThis.fetch = nativeFetch;
 		__resetGlobalProxyFetch();
+		__resetWindowsSystemProxy();
 	});
 
 	it("routes bare global fetch through PI_PROXY", async () => {
@@ -328,7 +332,7 @@ describe("installGlobalProxyFetch", () => {
 		expect(calls[0].proxy).toBe(PROXY);
 	});
 
-	it("leaves global fetch untouched when PI_PROXY is unset", async () => {
+	it("leaves global fetch untouched without an application or system proxy", async () => {
 		const before = globalThis.fetch;
 		installGlobalProxyFetch();
 		expect(globalThis.fetch).toBe(before);

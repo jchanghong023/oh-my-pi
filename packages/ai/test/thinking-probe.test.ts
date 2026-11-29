@@ -128,7 +128,11 @@ describe("unknown-model thinking negotiation", () => {
 			thinkingCapabilityDbPath: dbPath,
 			signal: AbortSignal.timeout(4000),
 		};
-		const first = await streamSimple(model, context, { ...options, reasoning: Effort.XHigh }).result();
+		const first = await streamSimple(model, context, {
+			...options,
+			thinkingProbe: true,
+			reasoning: Effort.XHigh,
+		}).result();
 		expect(first.stopReason).toBe("stop");
 		expect(
 			requests
@@ -147,13 +151,39 @@ describe("unknown-model thinking negotiation", () => {
 				.map(attempt => attempt.effort)
 				.sort(),
 		).toEqual([Effort.Medium, Effort.Minimal, Effort.XHigh]);
+		// This caller opts out of probing; the cached capability is still
+		// reused, so only the real turn reaches the wire. XHigh is rejected by
+		// the fake service, proving the cached format clamped it to High.
 		const second = await streamSimple(unknownModel("openai-completions"), context, {
 			...options,
-			reasoning: Effort.Max,
+			thinkingProbe: false,
+			reasoning: Effort.XHigh,
 		}).result();
 		expect(second.stopReason).toBe("stop");
 		expect(requests).toHaveLength(9);
-		expect(requests.at(-1)?.reasoning_effort).toBe("max");
+		expect(requests.at(-1)?.reasoning_effort).toBe("high");
+	});
+
+	it("sends only the real inference request when an unknown model's probe is not opted in", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const model = unknownModel("openai-completions");
+		const requests: Record<string, unknown>[] = [];
+		const fetch: FetchImpl = async (_url, init) => {
+			requests.push(bodyRecord(init));
+			return chatSuccess(2);
+		};
+		const result = await streamSimple(model, context, {
+			apiKey: "test",
+			fetch,
+			reasoning: Effort.High,
+			thinkingCapabilityDbPath: temp.join("models.db"),
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(requests).toHaveLength(1);
+		const sent = requests[0];
+		if (!sent) throw new Error("Missing real request");
+		expect(isCapabilityProbe(sent)).toBe(false);
+		expect(readThinkingCapability(model, temp.join("models.db"))).toBeUndefined();
 	});
 
 	it("learns nested reasoning.effort after top-level strings fail and uses that format for the real turn", async () => {
@@ -172,6 +202,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.Max,
 			thinkingCapabilityDbPath: temp.join("models.db"),
 		}).result();
@@ -193,6 +224,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.High,
 			maxTokens: 256,
 			thinkingCapabilityDbPath: temp.join("models.db"),
@@ -219,6 +251,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.Medium,
 			thinkingCapabilityDbPath: temp.join("models.db"),
 		}).result();
@@ -243,6 +276,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.High,
 			thinkingCapabilityDbPath: temp.join("models.db"),
 		}).result();
@@ -266,6 +300,7 @@ describe("unknown-model thinking negotiation", () => {
 		const options = {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.High,
 			thinkingCapabilityDbPath: temp.join("models.db"),
 		};
@@ -298,6 +333,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.High,
 			thinkingCapabilityDbPath: temp.join("models.db"),
 		}).result();
@@ -337,6 +373,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.Max,
 			thinkingCapabilityDbPath: dbPath,
 		}).result();
@@ -377,6 +414,7 @@ describe("unknown-model thinking negotiation", () => {
 		const first = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.Max,
 			thinkingCapabilityDbPath: dbPath,
 		}).result();
@@ -390,6 +428,7 @@ describe("unknown-model thinking negotiation", () => {
 		const second = await streamSimple(unknownModel("openai-completions"), context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.Medium,
 			thinkingCapabilityDbPath: dbPath,
 		}).result();
@@ -431,6 +470,7 @@ describe("unknown-model thinking negotiation", () => {
 		const first = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.Max,
 			thinkingCapabilityDbPath: dbPath,
 		}).result();
@@ -444,6 +484,7 @@ describe("unknown-model thinking negotiation", () => {
 		const second = await streamSimple(unknownModel("openai-completions"), context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.Max,
 			thinkingCapabilityDbPath: dbPath,
 		}).result();
@@ -482,6 +523,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.Max,
 			thinkingCapabilityDbPath: dbPath,
 		}).result();
@@ -510,6 +552,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.High,
 			thinkingCapabilityDbPath: dbPath,
 		}).result();
@@ -540,6 +583,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.Max,
 			thinkingCapabilityDbPath: dbPath,
 		}).result();
@@ -574,6 +618,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await streamSimple(model, context, {
 			apiKey: "test",
 			fetch,
+			thinkingProbe: true,
 			reasoning: Effort.High,
 			thinkingCapabilityDbPath: dbPath,
 		}).result();

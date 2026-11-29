@@ -66,6 +66,25 @@ export interface AuthGatewayRouteOptions {
 	excludeProviders?: ReadonlySet<string>;
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
 	fetch?: FetchImpl;
+	/** Whether the host permits pi-native thinking probes; callers can still opt out. */
+	thinkingProbe?: boolean;
+	/**
+	 * Host-owned credential selection and retry policy, for an in-process router.
+	 * Scoped clients always use storage instead: the host resolver has no client
+	 * scope and cannot enforce their account restrictions.
+	 */
+	credentials?: {
+		resolve(
+			model: Model<Api>,
+			sessionId: string,
+			signal: AbortSignal,
+			serviceTier?: ServiceTier,
+		): Promise<ResolvedApiKey | undefined>;
+		/** Build the retry resolver with the credential already selected for this request. */
+		resolver(model: Model<Api>, sessionId: string, initialKey: ResolvedApiKey): ApiKeyResolver;
+	};
+	/** Retain provider-native assistant tool turns for this in-process router. */
+	preserveAssistantToolTurns?: boolean;
 	/**
 	 * The scoped client that sent this request, set per request by the HTTP
 	 * server: it narrows `resolveModel` / `listModels`, and every credential
@@ -75,7 +94,7 @@ export interface AuthGatewayRouteOptions {
 }
 
 /** The route options a request's credential lookups read. */
-export type AuthGatewayCredentialOptions = Pick<AuthGatewayRouteOptions, "storage" | "client">;
+export type AuthGatewayCredentialOptions = Pick<AuthGatewayRouteOptions, "storage" | "client" | "credentials">;
 
 /** The HTTP server's options: the routes' plus its listener and inbound auth. */
 export interface AuthGatewayBootOptions extends AuthGatewayServerOptions, AuthGatewayRouteOptions {}
@@ -140,11 +159,14 @@ export async function resolveGatewayApiKey(
 ): Promise<ResolvedApiKey | GatewayErrorClassification> {
 	let apiKey: ResolvedApiKey | undefined;
 	try {
-		apiKey = await opts.storage.keys.getWithCredential(
-			model.provider,
-			gatewayCredentialSessionId(opts, model, sessionId),
-			modelKeyOptions(model, signal, serviceTier),
-		);
+		apiKey =
+			opts.credentials && !opts.client
+				? await opts.credentials.resolve(model, sessionId, signal, serviceTier)
+				: await opts.storage.keys.getWithCredential(
+						model.provider,
+						gatewayCredentialSessionId(opts, model, sessionId),
+						modelKeyOptions(model, signal, serviceTier),
+					);
 	} catch (error) {
 		const classified = classifyGatewayError(error);
 		logger.warn("auth-gateway getApiKey threw", { provider: model.provider, peer, error: classified.message });
@@ -244,6 +266,19 @@ export function buildGatewayApiKeyResolver(
 	peer: string,
 	onResolvedKey?: (resolved: ResolvedApiKey) => void,
 ): ApiKeyResolver {
+	if (initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined) {
+		return ({ error }) => (error === undefined ? initialKey : undefined);
+	}
+	if (opts.credentials && !opts.client) {
+		const resolver = opts.credentials.resolver(model, sessionId, initialKey);
+		return async context => {
+			if (context.error === undefined) return initialKey;
+			const value = await resolver({ ...context, signal: context.signal ?? requestSignal });
+			const resolved = typeof value === "string" ? { apiKey: value } : value;
+			if (resolved) onResolvedKey?.(resolved);
+			return resolved;
+		};
+	}
 	const { storage } = opts;
 	let lastKey = initialKey.apiKey;
 	// One resolver serves many requests, and they fail out of order, so the
@@ -251,9 +286,6 @@ export function buildGatewayApiKeyResolver(
 	const provenance = createOAuthProvenance();
 	provenance.record(initialKey);
 	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
-		if (initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined) {
-			return error === undefined ? initialKey : undefined;
-		}
 		const sig = signal ?? requestSignal;
 		// Only the bearer the failed request actually sent names the rejected
 		// token; a caller that cannot report it keeps the previous behaviour.

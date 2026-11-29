@@ -3,16 +3,12 @@
 // ============================================================================
 
 import { authPolicyFor, providerDisabledReason, providerLoginWarning } from "@oh-my-pi/pi-catalog/compat/auth";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import type { OAuthRefreshReason } from "../../auth/types";
 import * as AIError from "../../error";
 import { jwtExpiryMs, NEVER_EXPIRES } from "../engine/common";
 import { getProviderDefinition, PROVIDER_REGISTRY } from "../registry";
-import type {
-	OAuthCredentials,
-	OAuthProviderId,
-	OAuthProviderInfo,
-	OAuthProviderInterface,
-} from "./types";
+import type { OAuthCredentials, OAuthProviderId, OAuthProviderInfo, OAuthProviderInterface } from "./types";
 
 export * from "./anthropic";
 export * from "./device-code";
@@ -126,6 +122,40 @@ export function unregisterOAuthProviders(sourceId: string): void {
 }
 
 /**
+ * Company-intranet (`OMP_OFFLINE`) gate for every credential exchange.
+ *
+ * Offline processes keep using credentials they already hold: an unexpired
+ * grant is returned unchanged. A grant the provider already rejected
+ * (`auth-recovery`) is never replayed. When an exchange is required, this
+ * throws a retryable {@link AIError.OAuthRefreshUnavailableError} so callers
+ * surface the OMP_OFFLINE reason and keep the stored credential instead of
+ * disabling or deleting it.
+ *
+ * Every refresh path funnels through this gate — the SDK's local exchange, a
+ * caller or store refresh override, and a remote auth broker — because none of
+ * them exposes an endpoint contract proving the exchange stays on the intranet.
+ *
+ * @returns the credential to serve offline, or `undefined` in normal mode so
+ * the caller performs its refresh.
+ */
+export function offlineOAuthRefresh<T extends OAuthCredentials>(
+	provider: OAuthProviderId,
+	credentials: T,
+	reason?: OAuthRefreshReason,
+): T | undefined {
+	if (!isCompanyOffline()) return undefined;
+	const current = normalizeOAuthCredentialExpiry(provider, credentials);
+	if (reason !== "auth-recovery" && Date.now() < current.expires) return current;
+	throw new AIError.OAuthRefreshUnavailableError(
+		provider,
+		new AIError.OAuthError(
+			`OAuth credential for ${provider} requires an exchange, which OMP_OFFLINE blocks: public or unverified credential exchange is disabled on the company intranet. The stored credential is kept.`,
+			{ kind: "configuration", provider, definitive: false },
+		),
+	);
+}
+
+/**
  * Refresh a built-in OAuth grant, cancelling provider work when refresh ownership ends.
  */
 export async function refreshOAuthToken(
@@ -150,8 +180,10 @@ export async function refreshOAuthToken(
 		});
 	}
 	// Providers without a real refresher (static bearer tokens / API keys that
-	// don't expire) return the credentials unchanged.
-	return def.refreshToken ? def.refreshToken(credentials, signal, reason) : credentials;
+	// don't expire) return the credentials unchanged, offline included.
+	if (!def.refreshToken) return credentials;
+	const offline = offlineOAuthRefresh(provider, credentials, reason);
+	return offline ?? def.refreshToken(credentials, signal, reason);
 }
 
 /**
@@ -173,7 +205,8 @@ export async function refreshProviderOAuthToken(
 			provider,
 		});
 	}
-	return custom.refreshToken(credentials, signal, reason);
+	const offline = offlineOAuthRefresh(provider, credentials, reason);
+	return offline ?? custom.refreshToken(credentials, signal, reason);
 }
 const JWT_EXPIRY_SKEW_MS = 5 * 60_000;
 export function normalizeOAuthCredentialExpiry<T extends OAuthCredentials>(provider: string, credentials: T): T {
