@@ -562,7 +562,7 @@ mod tests {
 	use std::{
 		fs::File,
 		io::Write,
-		os::fd::{FromRawFd, OwnedFd},
+		os::fd::{FromRawFd, OwnedFd, RawFd},
 	};
 
 	use super::{KeyStroke, KeyboardLayout};
@@ -583,11 +583,14 @@ mod tests {
 
 	#[test]
 	fn reads_the_keymap_from_the_start_of_a_shared_fd() {
-		// SAFETY: `memfd_create` returns a fresh descriptor or -1; ownership
-		// moves into the `File` exactly once.
+		// SAFETY: the name is NUL-terminated; the returned descriptor is checked
+		// and its ownership moves into the `File` exactly once.
 		let mut file = unsafe {
-			let fd = libc::memfd_create(c"xkb".as_ptr(), 0);
-			assert!(fd >= 0, "memfd_create failed");
+			let fd = libc::syscall(libc::SYS_memfd_create, c"xkb".as_ptr(), 0);
+			let fd = RawFd::try_from(fd)
+				.ok()
+				.filter(|&fd| fd >= 0)
+				.expect("memfd_create failed");
 			File::from_raw_fd(fd)
 		};
 		// The compositor writes the keymap and leaves the shared offset at EOF.
