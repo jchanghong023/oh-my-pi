@@ -114,6 +114,21 @@ describe("enumeratePythonRuntimes", () => {
 		expect(runtimes.map(r => r.pythonPath)).toEqual([shimPy3, brewPy3, systemPy, shimPy]);
 	});
 
+	it.skipIf(process.platform !== "win32")("skips Microsoft Store Python aliases on PATH", () => {
+		const storePy = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe";
+		const storePyExe = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe";
+		const realPy = "C:\\Python313\\python.exe";
+		vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(managedDir);
+		vi.spyOn(piUtils, "$whichAll").mockImplementation(bin =>
+			bin === "python3" ? [storePy] : bin === "python" ? [storePyExe, realPy] : [],
+		);
+		vi.spyOn(fs, "existsSync").mockReturnValue(false);
+
+		const runtimes = enumeratePythonRuntimes("C:\\work", {});
+
+		expect(runtimes.map(r => r.pythonPath)).toEqual([realPy]);
+	});
+
 	it("resolves an explicit interpreter without falling through to discovery", () => {
 		vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(managedDir);
 		vi.spyOn(piUtils, "$whichAll").mockImplementation(bin => (bin === "python" ? [systemPy] : []));

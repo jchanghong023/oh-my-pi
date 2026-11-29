@@ -145,7 +145,7 @@
 - 基线：`49dc75e819`
 - 症状：`python3` 解析到 `WindowsApps\python3.exe` 的 Store 存根，Python Eval/venv 相关探测失败。
 - 根因：上游解释器探测按 `$PATH` 顺序取第一个 `python3`，Windows 的 Store 执行别名排在真实 Python 之前且不会报错。
-- 本地修复：本机将 `WindowsApps\python3.exe` 改名为 `python3.exe.disabled`（可逆），并把真实 Python 3.13 加入 `PATH`；仓库源码未改。
-- 验证：`python --version` 与 Python Eval 相关用例恢复正常；Store 存根不再被选中。
+- 本地修复：`src/eval/py/venv.ts` 新增 `isWindowsStorePythonAlias`；`src/eval/py/runtime.ts` 的 `enumeratePythonRuntimes` 与 `enumerateEvalPythonRuntimes` 过滤命中 `WindowsApps` 的候选；`venv.ts` 的 `systemPython` 改用 `$whichAll` 过滤后依次探测，避免 Store 别名遮蔽后续真实解释器。本机改名不再必需。
+- 验证：`bun test test/core/python-kernel-env.test.ts` 11 pass/0 fail，含新增 win32 用例（mock PATH 仅含 `WindowsApps` 别名与真实解释器，断言只返回后者）；`bun run check:ts` exit 0。
 - 上游状态：未提交
-- 移除条件：上游在 `runtime.ts`/`venv.ts` 的候选过滤中排除 `WindowsApps` 存根后，恢复本机文件名并删除该环境步骤。
+- 移除条件：上游在解释器探测中排除 `WindowsApps` 存根后，删除该 helper 与两处过滤，并恢复本机 `python3.exe` 文件名。

@@ -150,6 +150,7 @@
 ### Fixed
 
 - Compact display mode now honors the session's own `display.toolActivity` setting instead of the process-wide default, so SDK and embedded sessions start in their configured mode
+- Python discovery on Windows skips Microsoft Store execution aliases instead of selecting a `WindowsApps` stub that only opens the Store
 - `/resume` into a session without subagents no longer keeps showing the previous session's subagents above the composer
 - Fixed stealth injection registry to preserve native function source strings across frames
 - In Tern, `/copy` and `/annotate session` share the same block picker on desktop and mobile. Clicking a side preview accepts the full item and closes the picker ([#20791](https://github.com/can1357/oh-my-pi/pull/20791) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).

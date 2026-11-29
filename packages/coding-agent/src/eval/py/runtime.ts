@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $env, $whichAll, getPythonEnvDir } from "@oh-my-pi/pi-utils";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
+import { isWindowsStorePythonAlias } from "./venv";
 
 const DEFAULT_ENV_ALLOWLIST = new Set([
 	"PATH",
@@ -265,6 +266,7 @@ export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, str
 	}
 
 	for (const systemPath of [...$whichAll("python3"), ...$whichAll("python")]) {
+		if (isWindowsStorePythonAlias(systemPath)) continue;
 		push({ pythonPath: systemPath, env: { ...baseEnv } });
 	}
 
@@ -299,6 +301,7 @@ export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string,
 	const seen = new Set(runtimes.map(runtime => runtime.pythonPath));
 	for (const command of ["python3.15", "python3.14", "python3.13", "python3.12", "python3.11", "python3", "python"]) {
 		for (const pythonPath of $whichAll(command, { PATH: baseEnv.PATH })) {
+			if (isWindowsStorePythonAlias(pythonPath)) continue;
 			if (seen.has(pythonPath)) continue;
 			seen.add(pythonPath);
 			runtimes.push({ pythonPath, env });
