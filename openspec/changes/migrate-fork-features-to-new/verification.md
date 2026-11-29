@@ -66,3 +66,24 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 - 12.6 真实 `InteractiveMode` + memory terminal（`interactive-terminal-e2e.test.ts`，12 pass）：Alt+O 模式来回与 compact 高度恢复；compact 上游边框（`Compact` 头部、上下边框闭合）；120×10 短终端下边框仍闭合且输入框可用；运行任务行→冻结 `done` 后高度不变，工具输出替换任务行；`renderSessionContext` 的 `restore` 路径恢复摘要与 OMP 行。`bun run test:changed` 最终 9651 pass / 0 fail。未验证：真实第二个会话的切换本身（仅覆盖会话切换共用的 `restore` 路径）。
 - 未验证：真实 PTY 中的焦点与会话切换（内存终端已覆盖共享的 `restore` 路径）；10.14 待 12.7 复跑。
 - 收口（review 修复后）：`bun run check` EXIT 0；`bun run test:changed` 9651 pass / 241 skip / 0 fail（9892 tests / 906 files）；e2e 12 pass（含 diff 的 Up/Down、PageDown 尾部、PageUp、Esc）、compact-dock 15、preview 2、diff 2（含首卡超高 `+N more files`）、pin 2、tray 15。差异为实时编辑卡片、默认可见并按可用行裁剪滚动；未写入转录，不触发历史重放。
+
+## 11.14 底栏模型与思考等级
+
+- 根因：`dev` 在 `config/fork-setting-defaults.ts` 把 `statusLine.compactThinkingLevel` 覆盖为 `false`；迁移只保留了设置定义，没有恢复该默认值，于是沿用上游的 `true`，底栏把等级折进模型图标。
+- 修复：`modes/settings.ts` 的 `cfgStatusLineCompactThinkingLevel.default` 由 `true` 改为 `false`；不重建已删除的默认值覆盖表，不改底栏分组、渲染器或紧凑五行状态区。用户显式开启仍走原有紧凑图标路径。变更记录在 `packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]`。
+- 真实终端（`interactive-terminal-e2e.test.ts`，真实 `InteractiveMode` + memory terminal，13 pass）：默认底栏行为 `⬢ Sonnet 4.5 · ◒ high`，模型名在前、等级字形与文字在后；`setThinkingLevel(medium)` 后同一行就地重绘为 `· ◑ med`；切到不支持思考的 `openai/gpt-4.1-mini` 后同一行只剩模型名，无等级字形。
+- 渲染分支（`test/ui/status/status-line.test.ts`，7 pass）：固定等级 `high` 在默认设置下渲染为模型名后的 ` · <等级>` 后缀，显式开启 `compactThinkingLevel` 后改为模型名前的等级图标且不再出现分隔点。
+- 模式覆盖：该设置定义没有 `isCompanyOffline()` 或模式分支，普通和公司内网模式读到同一默认值，差异只在符号预设；渲染分支测试使用内网预设 `unicode` 覆盖该渲染。
+- 门禁：`bun run fmt:ts`、`bun run check` 均 exit 0（Rust 半边只有既有的 `serde_json` unused 依赖警告）。
+- 未验证：未另起真实内网会话的 PTY 验收（该设置无模式分支，内网渲染由 `unicode` 预设用例覆盖）；未验证 `omp-native` 原生渲染路径的同一行视觉，原生与终端共用同一 `pieces` 投影。
+
+## 12.7 五行状态区与实时差异收口复跑
+
+- 基准：工作树 @ `e14cc129014b`（含本变更未提交改动）。五行改版后旧「紧凑两行活动」证据（10.10–10.13、11.9 中记录）不再引用，以下为本轮复跑结果。
+- compact 单测 25 pass / 0 fail：`modes/compact-dock.test.ts`（任务行 wait/background 顺序与 `+N`、终态冻结并停扫光、工具组 1 标题 + 2 行正文、正文变短保持高度、隐藏模式后保留并按截止时间冻结、裁剪后仍保留三行、展开 diff 时放行 Up/Down、OMP 行维护与停止、调用准备期不重复工具名、job 标签清洗、压缩与停止动作、失败／取消字形、运行 spinner→终态字形、`/clear` 归零、失败与中断的重试提示）、`modes/compact-tool-output-preview.test.ts`（`/clear` 后仍读取会话保留正文并映射取消状态、保留截止后隐藏）、`modes/compact-file-diff.test.ts`（默认绘制上游卡片并按可用行裁剪、`restore` 后保留）、`compact-modes.test.ts`。
+- tray/pin 46 pass / 0 fail：`interactive-mode-tray.test.ts`、`tray.test.ts`、`interactive-mode-session-pin.test.ts`，确认改版未改变 native tray caption 与 pin 行为。
+- 真实 `InteractiveMode` + memory terminal 13 pass（`interactive-terminal-e2e.test.ts`）：12.6 的模式来回与高度恢复、上游边框闭合、120×10 短终端可输入、运行任务行→冻结 `done` 高度不变、工具输出替换任务行、`restore` 恢复摘要与 OMP 行，以及 11.14 新增的底栏模型／等级用例。
+- 对 10.14 紧凑审核点的结论：10.10 的启动恢复／焦点／`/tree` 重放保留最新调用由 12.6 的 `restore` 用例与 preview 单测覆盖；10.11 的跨显示与焦点保留由「隐藏模式后保留并按截止时间冻结」覆盖；10.12 的后台作业优先与终态由任务行用例覆盖；10.13 的过滤与运行/成功/失败/取消投影由 preview 与状态字形用例覆盖。以上在五行改版后仍成立。
+- 高度裁剪：`compact-file-diff.test.ts` 断言卡片按可用行裁剪（超高时显示 `+N more files`），e2e 在 120×10 下边框仍闭合、输入框可用。
+- CHANGELOG：`packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]` 已覆盖五行区块与模式隔离、状态字形、实时差异默认可见且裁剪、`Ctrl+O`／`Esc`／PageUp 等键、输入框 Up/Down，以及 11.14 的底栏默认变化；本轮补全五行区块「只按内容增长并保留到新会话」的表述。
+- 未验证：真实 PTY 中的滚动手感与逐帧动画观感、真实焦点／会话切换本身（仅覆盖共享 `restore` 路径）、原生渲染路径目测。10.14 的完整切换门槛仍被 11.10、11.12、11.13 和最终发行产物阻塞。

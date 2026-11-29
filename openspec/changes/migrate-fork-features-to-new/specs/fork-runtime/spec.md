@@ -54,6 +54,22 @@ OMP MUST 默认跳过启动设置向导、关闭语言服务和 AI 辅助提交�
 - **WHEN** 用户用默认设置启动，或显式开启语言服务或 AI 辅助提交
 - **THEN** 默认不自动进入向导或启用上述能力；AI 辅助提交的开关同时约束 `/commit` 和 Eval 的提交入口。
 
+### Requirement: 子代理委托默认值
+
+用户未显式配置 `task.eager` 时，OMP MUST 按运行模式确定委托默认值：公司内网模式（`OMP_OFFLINE`）为 `always`，其他环境为 `preferred`。只指定 `--offline` MUST NOT 改变该默认值。显式配置的 `task.eager` MUST 优先，`default` MUST 仍可手动选择。该默认值 MUST NOT 改变提示词模板、提醒注入或 task 工具逻辑。
+
+#### Scenario: 公司内网模式
+- **WHEN** 设置 `OMP_OFFLINE` 且未显式配置 `task.eager`
+- **THEN** 生效值为 `always`。
+
+#### Scenario: 普通模式
+- **WHEN** 未设置 `OMP_OFFLINE`（包括只指定 `--offline`）且未显式配置 `task.eager`
+- **THEN** 生效值为 `preferred`。
+
+#### Scenario: 显式配置优先
+- **WHEN** 任一模式下显式配置 `task.eager` 为 `default`、`preferred` 或 `always`
+- **THEN** 使用该显式值，模式默认值不覆盖它。
+
 ### Requirement: profile 短参数
 
 CLI MUST 接受 `-P <名称>` 作为 `--profile <名称>` 的等价短参数，在启动前选择配置档；缺少值时 MUST 提示错误。`--` 之后的参数 MUST 原样传递。由子命令自己解析的参数 MUST NOT 被当作 profile 选择。

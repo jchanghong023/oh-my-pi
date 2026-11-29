@@ -100,6 +100,42 @@ test("compact automatic thinking distinguishes pending, low and high in the mode
 	});
 });
 
+test("a pinned thinking level is a suffix by default and folds into the icon when compact", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	const dot = env.theme().symbols.symbol("sep.dot").trim();
+	const base: StatusLineSettings = {
+		preset: "custom",
+		leftSegments: ["model"],
+		rightSegments: [],
+		compactThinkingLevel: false,
+	};
+	createRoot(dispose => {
+		try {
+			const facts = signal<StatusFacts>(corpusStatusFacts());
+			const settings = signal<StatusLineSettings>(base);
+			const { preview } = createStatusLine({
+				settings,
+				facts,
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+			});
+			const bar = preview(undefined);
+			const row = () => Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim();
+			// The default appends ` · <level>` after the model name.
+			const suffix = row();
+			expect(suffix).toContain("Opus");
+			expect(suffix.indexOf("high")).toBeGreaterThan(suffix.indexOf("Opus"));
+			expect(suffix).toContain(dot);
+			// The compact level drops the suffix and leads the name with the effort glyph.
+			settings.set({ ...base, compactThinkingLevel: true });
+			const folded = row();
+			expect(folded.indexOf("high")).toBeLessThan(folded.indexOf("Opus"));
+			expect(folded).not.toContain(dot);
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("the brand hides the profile when its segment opts out", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
 	const facts = { ...corpusStatusFacts(), profile: "work" };

@@ -11,6 +11,8 @@
 - 以 [`USER_FEATURES.md`](../../../USER_FEATURES.md) 为唯一用户功能范围，在现有 `new` 上逐项保留清单规定的入口、默认行为、平台条件和用户可见结果；`new` 已有等价行为时不改。
 - 不合并 `main`，不重建 `new`。优先复用上游设置和接口；`main` 的实现能以较小差异接入就直接迁移，过度设计就精简，架构不适合 `new` 就按上游接口重写。只引入清单功能运行和交付必需的实现、配置与资源，不迁清单外功能或与交付无关的构建、发布、CI 改动；`local`、`cnb`、`pack:sdk` 属于清单交付链路。
 - 补充迁移复核发现、并已补入清单的用户行为与交付入口：fork 核心快捷键默认、`-P` profile 短参数、内网 `knowledge` MCP、程序状态关闭时的 OSC 7501 查询门控、紧凑五行状态区（持久摘要、OMP 动作与结果、任务／工具内容、状态区唯一性与模式隔离）、转录重放与显示切换后的输出保留、输出过滤与取消／失败状态投影、`omp update` 的二进制下载证书边界与 TTY 字节进度，以及 `local`、`cnb`、`pack:sdk` 三个开发／发布入口。
+- 复核并恢复现有底栏模型段（UF-07）在 `dev` 的默认展示：并列显示模型图标与名称、思考图标与等级文字；保留用户显式开启的紧凑等级显示，不新增底栏段。
+- 增加 `task.eager` 的模式默认值：公司内网模式（`OMP_OFFLINE`）默认 `always`，其他环境（含仅 `--offline`）默认 `preferred`；显式配置优先，`default` 仍可手动选择；不改提示词、提醒注入和 task 工具逻辑。
 - 新增根 `package.json` 的 `test:changed` 开发入口：将当前分支与 `upstream/main` 的 merge-base 交给 Bun 原生选择，不保证覆盖导入图外或 Bun 未识别的跨包依赖；支持文件级并行，可透传 `--parallel=N` 覆盖 worker 数；不改 CI、现有 TypeScript 测试入口和 Rust 入口。
 - 不迁移 `main` 的测试和测试基础设施。优先用 `new` 已有的相关检查及实际入口逐项验收；仅当有明确的用户可见回归风险且现有检查无法覆盖时，才新增最小测试并说明理由。Developer Test Agent 是清单中的产品功能，不属于被排除的仓库测试。
 - 原计划在清单逐项验收后，将日常使用和维护从当时的 `main` 切到 `new`；迁移方案本身不删除分支，也不修改远端默认分支。
@@ -27,7 +29,7 @@
 - `numbered-room-collaboration`：可信隔离内网中的编号房开房、加入、实时协作、离开和关房。
 - `openwiki`：内置仓库 Wiki 生成和更新、只读查询、可视化及静态导出。
 - `model-providers`：Windows CodeAgent 和 Ascend、内网公司模型及角色默认和限额、未知模型思考探测、会话记忆向量默认与内网回退。
-- `fork-runtime`：内网模式和凭据隔离、配置与运行数据目录、原生产物缓存位置、启动默认值、后台任务上限、按需 Python 探测、Windows 代理与 OMP 的 HTTPS 策略、运行诊断日志、profile 短参数和内网知识 MCP。
+- `fork-runtime`：内网模式和凭据隔离、配置与运行数据目录、原生产物缓存位置、启动与子代理委托默认值、后台任务上限、按需 Python 探测、Windows 代理与 OMP 的 HTTPS 策略、运行诊断日志、profile 短参数和内网知识 MCP。
 - `standalone-distribution`：Windows x64 和 Linux glibc x64 的 CNB 独立安装、更新检查和原位更新、Browser Relay 同步、二进制下载证书边界、TTY 字节进度及安装日志。
 - `fork-release-tooling`：Windows 本地安装、CNB 发布和 Windows/Linux SDK 打包入口。
 - `local-change-testing`：以当前分支与 `upstream/main` 的 merge-base 为基准，复用 Bun 的变更选择和文件级并行；不改变 CI、现有测试入口和 Rust 入口。

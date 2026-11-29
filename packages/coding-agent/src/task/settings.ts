@@ -11,7 +11,7 @@ import { effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { $which, isCompanyOffline, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { getThinkingLevelMetadata } from "../thinking/levels";
 import { setFeedModelBadgeEnabled } from "../utils/render-utils";
 
@@ -245,7 +245,7 @@ export const cfgTaskEager = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "enum",
 	values: ["default", "preferred", "always"] as const,
-	default: "default",
+	default: isCompanyOffline() ? "always" : "preferred",
 	ui: {
 		tab: "tasks",
 		group: "Subagents",

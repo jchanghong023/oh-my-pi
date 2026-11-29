@@ -17,6 +17,9 @@
 1. **按用户合同筛选，不按提交筛选。** 对照 `new`、`main` 和共同上游基线：行为等价则复用；独立且依赖中没有清单外行为的实现直接移植；共享文件只引入必要变更；旧接入方式不适合 `new` 时沿上游接口重写。拒绝合并、整段拣选复杂提交或覆盖共享文件：`main` 的 `builtin-modes.ts` 把清单命令与 `/todoloop` 混在一起，还有独立的 `/crawl`，这些不应进入 `new`。每批复核相对实施时上游基线的生产文件差异，不以行数代替维护面判断。
 2. **先落运行设置和策略，再接模型。** 在 `packages/utils/src/dirs.ts` 的现有目录解析和现有 CLI、会话启动链路落实模式与目录；用已有设置定义表达默认值，硬边界和启动覆盖不写回用户配置。复用 `packages/ai/src/utils/proxy.ts` 一类共同 HTTP 入口和托管 Git 环境，Windows 系统代理属于非显式默认。宽松 TLS 仅限规格中的运行请求，安装器和 `omp update` 读取发行元数据走严格校验路径；内网凭据刷新禁令在实际刷新入口生效，不靠提示词阻止，显式配置的其他向量地址不得收到公司凭据。模型目录和策略沿用 `packages/catalog` 的描述符和 KDL；旧认证和向量实现仅移植必要的读取、注册、生命周期及错误处理，不另造模型路由表。逐入口打补丁或用进程全局开关替代明确优先级，都会扩大影响面。原生 addon 与 grammar 缓存沿用同一目录解析：addon 留在持久／XDG 缓存根，避开可能以 `noexec` 挂载的 `/dev/shm`；grammar 目录与 `pi-utils` 的 `getNativeGrammarsDir()` 指向同一位置。
 3. **TUI 采用现有状态的显示投影。** `new` 已有状态栏、`ToolArgsRevealController` / `decodeStreamedToolArgs`、`ui-helpers.ts` 的历史重建和转录渲染。紧凑活动、输出作为显示层；文件差异保留在输入框上方的实时区，复用上游编辑卡片（头部与编号 diff 行），默认可见并按可用高度裁剪/滚动；不写入转录，不因新消息重放历史。显示层不因更改显示模式而重建会话或修改转录；实时和历史路径共用参数解码。`/tree` 在现有选择器上扩展实际工具记录。单独评估 `main` 的 `compact-dock` 等局部实现，不覆盖包含多个功能的 `interactive-mode.ts`，也不为预览维护第二份完整工具状态。紧凑模式使用唯一的五行状态区：摘要行持久保留最后一条可显示的思考／推理摘要，OMP 行承担实际动作、维护动作和结果，最多三行内容按等待任务、运行任务、当前工具组、冻结组混合填充。其他三种显示模式沿用现有活动行和状态行，门控只按显示模式切换，不改变其代码路径。
+
+   底栏模型段已支持独立等级后缀和紧凑等级图标。`dev` 通过 fork 默认值将 `statusLine.compactThinkingLevel` 设为 `false`；在现有设置定义恢复这个默认值即可，保留用户显式覆盖和主题符号。不迁旧的默认值覆盖表，不改底栏分组、渲染器或紧凑五行活动区。
+
 4. **终端命令沿用上游会话和协作接口。** `/wt` 由 `new` 的 `builtin-lifecycle.ts` 和 `workspace-tree.ts` 提供基础；仅补工作树放置、复用或保全方面实际缺失的行为。独立的 `/workspace`、`/minimal`、`/jchime`、`/sketch` 接现有命令表、提示和草稿入口。`/loopn` 复用当前轮、后台任务结束和取消信号，不另写全局计时器轮询会话。`/goal-autopilot` 沿 `goals/runtime.ts`、现有 Goal 持久化、队列与压缩继续机制增加无人值守行为；以请求、会话和有效目标绑定本次授权，暂停、替换或切会话不得沿用旧授权，普通 `/goal` 和普通表单不变。`/collab2` 仅添加编号房登记及其生命周期，复用 `new` 的 `builtin-collaboration.ts` 和 `collab/` 的会话传输与来宾接入，不复制协议或改变 `/collab`。
 5. **内置能力只保留产品入口及必要资源。** 沿 `new` 的 CLI、技能、插件和工具发现入口接入 JCH、OpenSpec、Superpowers、Developer Test Agent 和 OpenWiki。`main` 的 `vendor/` 资源、`openwiki-cli.ts`、`openwiki-resources.ts` 与已有运行入口是筛选来源，不照搬整棵依赖、测试或发布树；构建接线仅保留源码运行和独立产物交付确需的部分。OpenWiki 的写入／模型生成入口与查询、预览、浏览、导出分开，后者不经过模型凭据初始化；沿用检查点及既有 Wiki 格式，不引入数据迁移。只移动独立模块，避免为单一适配场景引入通用插件框架。
 6. **安装和更新保持有限的独立入口。** 用 `main` 的 `scripts/install.sh`、`scripts/install.ps1`、`cnb-release-contract.ts` 对照实际安装、日志和元数据合同，和 `new` 的现有更新命令衔接；集中渠道、平台和产物规则，不将 CNB 改造传播到上游通用 CI。先校验再替换；Windows 占用处理只作用于已核对映像路径的目标进程；PATH 和 Browser Relay 的部分失败不得伪报全成功或回滚已生效的更新。这比复刻整个发行流水线改动小，也比只改下载 URL 能覆盖真实安装合同。
@@ -29,6 +32,8 @@
 12. **开发／发布入口是薄封装。** `local`、`cnb`、`pack:sdk` 复用现有 `bazel-natives`、`build-binary`、`build-release-native`、`ci-release-build-binaries` 和打包脚本；`local` 复用现有原子替换及错误出口。`cnb` 由 Windows x64 协调并按工作树加锁，Linux 侧在 Ubuntu-24.04 WSL 的共享构建目录用现有锁串行构建；官方 `cnb` CLI 经 Node 以 stdin 传参，上传地址只接受 HTTPS。不新建发布流水线，不改上游通用 CI。
 13. **紧凑实时投影保留在会话事实，五行显示在其上冻结。** 最新工具输出和会话保留截止时间从会话状态读取，本轮差异在输入框上方的实时区按工具结果绘制，不改写转录；启动恢复、焦点／会话切换和 `/tree` 重放重建显示，不清除会话保留的调用、正文和截止时间。显示模式切换只切可见性，保留五行内容和高度；会话保留到期不再收起已冻结的内容行。新会话（含 `/clear`）、`/delete` 成功或切换查看的会话时，摘要与冻结组随视图重置；焦点切走再回来时，会话保留期内的工具输出仍按 10.10–10.11 重建。工具返回但后台作业仍在运行时，任务行继续显示该作业，直到完成、失败或取消。输出正文复用工具自身的展示文本投影，过滤启动通知、装饰行、空白行和已由差异区块展示的内容；状态区分运行、成功、失败和取消。
 14. **在实际操作分支记录降级和部分提交。** 沿用现有日志入口，在选择回退方式或确认部分提交已落地时记录对应结果；不靠错误文案推断，不另建日志框架。
+16. **子代理委托默认值只改设置默认。** 在 `packages/coding-agent/src/task/settings.ts` 复用 `isCompanyOffline()`，把 `task.eager` 的默认值设为 `isCompanyOffline() ? "always" : "preferred"`。不改提示词、提醒注入或 task 工具分支；显式配置优先，`default` 保留为可手动选择的档位；仅 `--offline` 不改变该默认判断。
+
 15. **紧凑状态区以最小差异隔离在 compact。** 五行状态、冻结组栈、OMP 优先级和任务订阅都落在 `CompactDock` 与 compact view；`status` 只增加一个 compact 门控，非 compact 路径的代码和数据形状不变。OMP 维护文本复用 `workingMessage()`，native 停止 action 复用 `interruptFromPointer()`；结果行复用 event-controller 的结算，重试提示按 `hasAbortedToolCallTail` 显示。任务行来自会话的异步任务快照和 `wakeSources.jobs`；工具行来自会话保留的实时输出投影。终端用 `ui/styles/tools/frame.ts` 的 `frameRows` 框住五行（头部固定 `Compact`，运行中的行用 accent 边框、静止用 borderMuted），边框列宽从内容宽度扣除；native 保持满宽自有 chrome。内容行在标签前带上游同款状态字形：运行中 spinner 帧、成功 `status.success`、失败 `status.error`、取消 `status.pending`，颜色随行 tone；摘要和 OMP 行不显示图标，图标槽与标签对齐，运行中图标随终端时钟更新。短终端按可用高度裁剪，内部目标高度不回退；实时差异默认可见，超过可用高度时裁剪并滚动，不写历史。
 
 ## Risks / Trade-offs
@@ -38,6 +43,7 @@
 - 内网凭据、公网刷新、无人值守审批及宽松 TLS 都可能因共享入口而超范围 → 分别核对模式和授权的正反条件，使用隔离配置与本地替代源，不用真实用户凭据做探测。安装和更新的发行元数据严格校验分别验收。
 - Linux / CentOS 7、Windows 注册表和占用替换、独立产物或公司服务并非都能在一种环境验证 → 分开记载平台、源码或产物、隔离或实机证据。不可用的环境记为未验证，不用另一环境代验，不提前切换。
 - 快捷键默认整体交换会改变既有肌肉记忆，二进制下载放宽证书校验依赖校验和保证完整性，CNB 发布依赖 Windows + WSL 与外部 CLI → 用实际 TUI、隔离安装目录和不可信本地源分别验证；不访问真实凭据，环境不可用记为未验证。
+- `task.eager` 在未显式配置时的默认值由 `default` 变为 `preferred`，公司内网模式变为 `always`，会改变既有用户的委托引导 → 保留显式配置与 `default` 档位，验收三个默认场景和显式覆盖，并在 changelog 记录用户可见默认变化。
 
 ## Migration Plan
 

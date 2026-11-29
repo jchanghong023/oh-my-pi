@@ -4,7 +4,9 @@
 
 ### Changed
 
-- Compact mode now draws a framed five-row activity block (persistent reasoning summary, OMP action, task/tool rows with upstream status glyphs) and leaves the other display modes' activity rows unchanged.
+- The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
+- `task.eager` now defaults to `always` in company intranet mode and `preferred` elsewhere; an explicit setting still wins, and `default` remains selectable.
+- Compact mode now draws a framed five-row activity block (persistent reasoning summary, OMP action, background-job and tool rows with upstream status glyphs) that grows only as content arrives and keeps its rows until a new session; the other display modes keep their own activity rows.
 
 ### Fixed
 

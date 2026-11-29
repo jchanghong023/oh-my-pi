@@ -1,7 +1,8 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -639,4 +640,37 @@ describe("libkitty end-to-end", () => {
 			else Bun.env.TMUX = savedTmux;
 		}
 	});
+
+	it("shows the thinking level beside the model name and drops it for a model without thinking", async () => {
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
+		const high = currentTheme().symbols.icon("thinking.high");
+		const medium = currentTheme().symbols.icon("thinking.medium");
+		session.setThinkingLevel(ThinkingLevel.High);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await term.settle();
+
+		const modelRow = (rows: readonly string[], name: string) => rows.find(row => row.includes(name));
+		// The default appends the effort glyph and word after the model name.
+		const suffixRow = modelRow(term.screen(), "Sonnet 4.5");
+		expect(suffixRow).toBeDefined();
+		expect(suffixRow!.indexOf("high")).toBeGreaterThan(suffixRow!.indexOf("Sonnet 4.5"));
+
+		// A level change repaints the suffix in place.
+		session.setThinkingLevel(ThinkingLevel.Medium);
+		await term.waitFor(rows => {
+			const row = modelRow(rows, "Sonnet 4.5");
+			return row !== undefined && row.includes(medium) && !row.includes(high);
+		});
+
+		// A model without thinking has no level at all.
+		const plain = getBundledModel("openai", "gpt-4.1-mini");
+		if (!plain) throw new Error("Expected openai/gpt-4.1-mini in the bundled catalog");
+		await session.setModelTemporary(plain);
+		await term.waitFor(rows => {
+			const row = modelRow(rows, "GPT-4.1 mini");
+			return row !== undefined && !row.includes(high) && !row.includes(medium);
+		});
+	}, 20_000);
 });

@@ -107,6 +107,7 @@
 - [x] 11.11 用脱离源码树的最终独立产物按第 5 节补内置工作流入口证据，实际调用 OpenSpec、Superpowers 和 `/dt`，不以版本或帮助输出代验。
 - [ ] 11.12 用同一独立产物按第 6 节补 OpenWiki 的生成／续跑、只读查询及可视化／导出证据；从仓库子目录验默认可视化入口，只有确认默认路径与生成不一致才修默认解析，显式路径语义保持不变。
 - [ ] 11.13 按 7.1 和 7.3 补 Windows 和 Linux 隔离安装证据，覆盖占用、替换失败保留可用文件、PATH、日志保留。Linux 仅验检查和手动提示；Windows 验写入失败报告部分完成。
+- [x] 11.14 在现有设置定义恢复 `dev` 的底栏思考等级默认样式；用隔离配置在实际终端验证普通和公司内网模式默认同时显示模型名与思考等级文字，切换模型或思考等级立即更新，不支持思考的模型无等级后缀，显式启用紧凑等级后仅用图标表示等级。按 10.14 记录验收证据，并在 `packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]` 记录用户可见修复。（UF-07）
 
 ## 12. 紧凑五行状态区改版
 
@@ -118,8 +119,12 @@
 - [x] 12.4 内容行接入工具组：1 行标题 + 最多 2 行有效输出；标题跟随最近有有效输出的调用；过滤启动通知、装饰行、空白行和 Diff 覆盖内容；冻结、宽度重排和单行输出补位；验证不补空行、不重复、工具行不扫光。
 - [x] 12.5 OMP 行接入维护与结果：压缩／重试标签与每秒倒计时、native 点击停止、失败／中断结果、`hasAbortedToolCallTail` 时的 `F5 to retry`；验证 status 行不重复、点击与按键一致、中断结果准确。
 - [x] 12.6 用真实 `InteractiveMode` + memory terminal 验证模式来回、任务／工具切换、冻结高度、短终端裁剪、上游边框和会话切换重种；按需复用现有 `interactive-terminal-e2e.test.ts`，不新增测试体系。
-- [ ] 12.7 更新 `packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]`，在 `verification.md` 记录五行改版和实时差异默认可见与高度裁剪的证据，并重跑 10.14 的紧凑相关审核；未验证项如实记录。
+- [x] 12.7 更新 `packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]`，在 `verification.md` 记录五行改版和实时差异默认可见与高度裁剪的证据，并重跑 10.14 的紧凑相关审核；未验证项如实记录。
 - [x] 12.8 同步 `USER_FEATURES.md` 的 UF-01、UF-02、UF-03、UF-52：五行状态区、模式隔离、内容行与冻结、持久摘要。
 - [x] 12.9 让 compact 在输入框上方的实时区默认显示本轮成功工具报告的文件差异（复用上游编辑卡片，超过可用高度时裁剪并滚动，`Ctrl+O` 展开/收起），不改写转录或触发历史重放；验证默认可见、高度裁剪与 `Ctrl+O`。（UF-04）
 - [x] 12.10 核对 `verification.md` 的实时差异默认可见与高度裁剪证据并如实记录未验证项（`USER_FEATURES.md` 的 UF-04 已按授权同步为新合同）。
 - [x] 12.11 在内容行标签前加上游工具卡片同款状态字形：运行中主题 spinner 帧、成功 `status.success`、失败 `status.error`、取消 `status.pending`，颜色随行 tone；摘要和 OMP 行不加，图标与标签间一个空格，保持对齐、边框宽度和五行上限；在 compact-dock 单测覆盖运行/成功/失败/取消状态，`bun run check` 与相关测试通过。
+
+## 13. 子代理委托默认值
+
+- [x] 13.1 只在 `packages/coding-agent/src/task/settings.ts` 复用 `isCompanyOffline()` 调整 `task.eager` 默认值：`OMP_OFFLINE` 公司内网模式默认 `always`，其他环境（含仅 `--offline`）默认 `preferred`；显式配置优先，`default` 仍可手动选择，不改提示词和工具逻辑。用隔离配置核对三种默认场景与显式覆盖，运行受影响的现有 task/eager 测试，并在 `packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]` 记录默认变化。（清单 UF-57）

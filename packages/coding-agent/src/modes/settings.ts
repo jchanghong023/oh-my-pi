@@ -276,7 +276,7 @@ export const cfgStatusLineTransparent = register({
 export const cfgStatusLineCompactThinkingLevel = register({
 	id: "statusLine.compactThinkingLevel",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "appearance",
 		group: "Status Line",
