@@ -676,7 +676,11 @@ const renderUserAppend = prompt.compile(userAppendPromptTemplate.trimEnd());
  */
 function renderOfflineSystemNotice(): string | undefined {
 	if (!isCompanyOffline()) return undefined;
-	return prompt.render(offlineNoticeTemplate).trim();
+	const linux = process.platform === "linux";
+	// The user's login shell only shapes command guidance; it never selects the
+	// `bash` tool's execution language.
+	const shell = path.posix.basename($env.SHELL ?? "");
+	return prompt.render(offlineNoticeTemplate, { linux, csh: linux && (shell === "csh" || shell === "tcsh") }).trim();
 }
 
 /**

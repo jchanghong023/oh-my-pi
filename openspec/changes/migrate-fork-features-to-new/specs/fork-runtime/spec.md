@@ -14,6 +14,10 @@
 - **WHEN** 只指定 `--offline`，或同时设置 `OMP_OFFLINE` 和 `--offline`
 - **THEN** `--offline` 仅覆盖当次模型离线设置，不单独启用公司内网模式，且可与公司内网模式并用。
 
+#### Scenario: Linux 与 csh 终端的提示词
+- **WHEN** 公司内网模式在 Linux 上运行，或用户登录 Shell 为 csh/tcsh
+- **THEN** 系统提示词包含对应的 NFS、`/dev/shm`、`OMP_CONFIG_ROOT` 或 csh 语法约束；其他平台不注入对应段落。
+
 ### Requirement: 持久配置和内网运行数据
 
 `OMP_CONFIG_ROOT` MUST 接受绝对路径和以 `~` 开头的路径，以指定配置、凭据及会话的持久目录。公司内网红区运行需要同时设置 `OMP_OFFLINE` 和可写的绝对配置路径。
@@ -21,6 +25,14 @@
 #### Scenario: Linux 公司内网模式
 - **WHEN** 在 Linux 上以公司内网模式运行
 - **THEN** 默认将缓存、运行日志及统计数据放入 `/dev/shm/omp-<用户编号>`；配置、凭据和会话留在持久目录。
+
+### Requirement: 原生产物缓存位置
+
+OMP 的原生 addon 与 WASM grammar MUST 跟随 `OMP_CONFIG_ROOT`、profile 与 XDG 缓存位置。可执行 addon MUST NOT 放在可能以 `noexec` 挂载的 `/dev/shm`；grammar 目录 MUST 与 `pi-utils` 的 grammar 路径解析一致。
+
+#### Scenario: 配置根、profile 与内网缓存
+- **WHEN** 设置了 `OMP_CONFIG_ROOT` 或 profile，或在 Linux 公司内网模式运行
+- **THEN** 已解压的 addon 位于持久或 XDG 缓存根；启用内网缓存时，grammar 目录使用 `/dev/shm/omp-<用户编号>`，并与 `getNativeGrammarsDir()` 指向同一位置。
 
 ### Requirement: 常用能力的运行默认值
 

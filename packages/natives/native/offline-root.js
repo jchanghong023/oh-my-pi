@@ -1,0 +1,206 @@
+/**
+ * Native-cache path resolution shared by the loader and tests.
+ *
+ * The loader runs before `@oh-my-pi/pi-utils` is available (and must not import
+ * it), so the rules for `OMP_CONFIG_ROOT`, profiles, XDG and the Linux intranet
+ * cache live here. `packages/utils/src/dirs.ts` implements the same rules for
+ * the rest of the process; `test/natives-dir-config-root.test.ts` pins the two
+ * resolutions together.
+ */
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+/** Config directory name (`~/.omp`) when `PI_CONFIG_DIR` is unset. */
+export const DEFAULT_CONFIG_DIR_NAME = ".omp";
+
+const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?$/i;
+const LINUX_SHARED_MEMORY_ROOT = "/dev/shm";
+
+function expandDirectory(value) {
+	const dir = value?.trim();
+	if (!dir) return undefined;
+	if (dir === "~" || dir.startsWith("~/") || dir.startsWith("~\\")) return os.homedir() + dir.slice(1);
+	return dir;
+}
+
+/**
+ * A fully qualified path: on Windows `path.isAbsolute` also accepts a path
+ * rooted on the current drive, which would silently follow the launch drive.
+ */
+function isFullyQualifiedDir(dir) {
+	return path.isAbsolute(dir) && (process.platform !== "win32" || path.parse(dir).root.length > 1);
+}
+
+function normalizePersistentRoot(root) {
+	const normalized = path.normalize(root);
+	return normalized.length > path.parse(normalized).root.length && normalized.endsWith(path.sep)
+		? normalized.slice(0, -1)
+		: normalized;
+}
+
+/**
+ * Normalize and validate a profile name. The default profile is `undefined`;
+ * invalid and Windows-reserved names throw so a stray export cannot escape the
+ * config root.
+ */
+export function normalizeProfileName(profile) {
+	const normalized = profile?.trim();
+	if (!normalized || normalized === "default") return undefined;
+	if (
+		normalized === "." ||
+		normalized === ".." ||
+		normalized.endsWith(".") ||
+		!PROFILE_NAME_RE.test(normalized) ||
+		WINDOWS_RESERVED_BASENAME_RE.test(normalized)
+	) {
+		throw new Error(
+			`Invalid OMP profile "${profile}". Profile names must match ${PROFILE_NAME_RE.source}, ` +
+				`cannot be "." or "..", cannot end with ".", and cannot be a Windows reserved device name ` +
+				`(CON, PRN, AUX, NUL, COM0-9, LPT0-9, or any of those with an extension).`,
+		);
+	}
+	return normalized;
+}
+
+function safeProfile(profile) {
+	try {
+		return normalizeProfileName(profile);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Expand `~`; keep any absolute value (including a Windows current-drive root). */
+export function resolveAbsoluteDir(value) {
+	const dir = expandDirectory(value);
+	return dir && path.isAbsolute(dir) ? path.normalize(dir) : undefined;
+}
+
+/** `PI_NATIVES_DIR`, preserving the historical acceptance of a current-drive root. */
+export function resolveNativesDirOverride() {
+	return resolveAbsoluteDir(process.env.PI_NATIVES_DIR);
+}
+
+/** Explicit `OMP_CONFIG_ROOT`; relative paths and Windows current-drive roots are ignored. */
+export function resolveConfigRootOverride() {
+	const dir = expandDirectory(process.env.OMP_CONFIG_ROOT);
+	return dir && isFullyQualifiedDir(dir) ? normalizePersistentRoot(dir) : undefined;
+}
+
+/** Persistent data root: `OMP_CONFIG_ROOT` or `~/<PI_CONFIG_DIR|.omp>`. */
+export function resolvePersistentRoot() {
+	return (
+		resolveConfigRootOverride() ??
+		normalizePersistentRoot(path.join(os.homedir(), process.env.PI_CONFIG_DIR || DEFAULT_CONFIG_DIR_NAME))
+	);
+}
+
+/** Company intranet mode, enabled only by `OMP_OFFLINE` (never the one-shot `--offline`). */
+export function offlineFromEnv() {
+	const raw = process.env.OMP_OFFLINE?.trim().toLowerCase();
+	return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+/** Per-user Linux shared-memory root. */
+export function resolveLinuxPrivateCacheRoot() {
+	if (process.platform !== "linux" || typeof process.getuid !== "function") return undefined;
+	return path.join(LINUX_SHARED_MEMORY_ROOT, `omp-${process.getuid()}`);
+}
+
+function lstat(directory) {
+	try {
+		return fs.lstatSync(directory);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Create when absent, then require a real directory owned by `uid` with mode 0700. */
+function ensurePrivateCacheRoot(directory, uid) {
+	let stat = lstat(directory);
+	if (!stat) {
+		try {
+			fs.mkdirSync(directory, { mode: 0o700 });
+		} catch (error) {
+			if (error?.code !== "EEXIST") return false;
+		}
+		stat = lstat(directory);
+	}
+	return stat?.isDirectory() === true && stat.uid === uid && (stat.mode & 0o777) === 0o700;
+}
+
+/** `/dev/shm` must be a real root-owned directory, sticky when others may write. */
+function isTrustedSharedMemoryRoot() {
+	const stat = lstat(LINUX_SHARED_MEMORY_ROOT);
+	if (!stat?.isDirectory() || stat.uid !== 0) return false;
+	return (stat.mode & 0o022) === 0 || (stat.mode & 0o1000) !== 0;
+}
+
+/**
+ * Intranet cache root in `/dev/shm`; named profiles keep the usual layout.
+ * Any unsafe or uncreatable level falls back to the persistent root.
+ */
+function resolveCacheRoot(profile) {
+	if (!offlineFromEnv()) return undefined;
+	const root = resolveLinuxPrivateCacheRoot();
+	const uid = typeof process.geteuid === "function" ? process.geteuid() : undefined;
+	if (!root || uid === undefined || !isTrustedSharedMemoryRoot() || !ensurePrivateCacheRoot(root, uid)) return undefined;
+	if (!profile) return root;
+	const profilesDir = path.join(root, "profiles");
+	if (!ensurePrivateCacheRoot(profilesDir, uid)) return undefined;
+	const profileRoot = path.join(profilesDir, profile);
+	return ensurePrivateCacheRoot(profileRoot, uid) ? profileRoot : undefined;
+}
+
+/** An existing migrated XDG root for this profile, or `undefined`. */
+export function resolveXdgRoot(value, profile) {
+	if (!value) return undefined;
+	try {
+		const root = profile ? path.join(value, "omp", "profiles", profile) : path.join(value, "omp");
+		return fs.existsSync(root) ? root : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Directories the native loader uses.
+ *
+ * `addonCacheDir` holds the platform addon and never points into `/dev/shm`,
+ * which may be mounted `noexec`. `nativesDir` additionally serves the WASM
+ * grammar directory, so it follows the intranet cache root (and therefore
+ * `pi-utils` `getNativeGrammarsDir()`) when one is active.
+ */
+export function resolveNativeDirs() {
+	const override = resolveNativesDirOverride();
+	if (override) return { nativesDir: override, addonCacheDir: override };
+
+	const profile = safeProfile(process.env.OMP_PROFILE ?? process.env.PI_PROFILE);
+	const baseRoot = resolvePersistentRoot();
+	const configRoot = profile ? path.join(baseRoot, "profiles", profile) : baseRoot;
+	const defaultAgentDir = path.join(configRoot, "agent");
+	// A profile owns its derived agent dir; PI_CODING_AGENT_DIR applies only to
+	// the default profile, matching the pi-utils resolver.
+	const agentOverride = profile ? undefined : process.env.PI_CODING_AGENT_DIR;
+	// A profile-derived agent dir inherited from a parent process is not the
+	// user's own default-profile override.
+	const piProfile = safeProfile(process.env.PI_PROFILE);
+	const derivedAgent = piProfile ? path.join(baseRoot, "profiles", piProfile, "agent") : undefined;
+	const isDefaultAgent =
+		!agentOverride || agentOverride === derivedAgent || path.resolve(agentOverride) === defaultAgentDir;
+	const xdgCache =
+		(process.platform === "linux" || process.platform === "darwin") &&
+		!resolveConfigRootOverride() &&
+		isDefaultAgent
+			? resolveXdgRoot(process.env.XDG_CACHE_HOME, profile)
+			: undefined;
+
+	const persistentCache = xdgCache ?? configRoot;
+	const cacheRoot = resolveCacheRoot(profile);
+	return {
+		nativesDir: path.join(cacheRoot ?? persistentCache, "natives"),
+		addonCacheDir: path.join(persistentCache, "natives"),
+	};
+}

@@ -20,6 +20,9 @@
 
 ### Added
 
+- Added `Alt+U` prompt optimization: rewrites the composer draft with the lightweight model, keeps the original language and constraints, cancels on a second press, and stays on the session provider in company intranet mode.
+- Compact mode shows the newest line of streamed thinking beside `Model thinking`; hidden thinking keeps the status word only.
+- Company intranet sessions include Linux NFS/`/dev/shm` and csh/tcsh terminal guidance in the system prompt.
 - Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search and browser tools are unavailable, and enabled HTTP tools remain available.
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
 - Bundled OpenSpec, Superpowers skills and scripts, and the `/dt` Developer Test Agent in standalone builds.

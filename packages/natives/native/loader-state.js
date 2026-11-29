@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
+import { resolveNativeDirs } from "./offline-root.js";
 import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionStamp } from "./version-sentinel.js";
 
 /**
@@ -53,22 +54,6 @@ function startupMarker(text) {
 	} catch {
 		// stderr unavailable; markers are best-effort
 	}
-}
-
-function getNativesDir() {
-	// Match pi-utils directory overrides without depending on pi-utils.
-	const override = process.env.PI_NATIVES_DIR?.trim();
-	if (override) {
-		let dir = override;
-		if (dir === "~") dir = os.homedir();
-		else if (dir.startsWith("~/") || dir.startsWith("~\\")) dir = os.homedir() + dir.slice(1);
-		if (path.isAbsolute(dir)) return path.normalize(dir);
-	}
-	const xdgDataHome = process.env.XDG_DATA_HOME;
-	if (xdgDataHome && fs.existsSync(path.join(xdgDataHome, "omp"))) {
-		return path.join(xdgDataHome, "omp", "natives");
-	}
-	return path.join(os.homedir(), ".omp", "natives");
 }
 
 /**
@@ -952,8 +937,8 @@ export function initLoaderContext(overrides = {}) {
 	const packageVersion = packageJson.version;
 	const nativeDir = overrides.nativeDir ?? path.join(import.meta.dir, "..", "native");
 	const execDir = path.dirname(process.execPath);
-	const nativesDir = getNativesDir();
-	const versionedDir = path.join(nativesDir, packageVersion);
+	const { nativesDir, addonCacheDir } = resolveNativeDirs();
+	const versionedDir = path.join(addonCacheDir, packageVersion);
 	const userDataDir =
 		platform === "win32"
 			? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "omp")
@@ -1022,6 +1007,7 @@ export function initLoaderContext(overrides = {}) {
 		candidates,
 		isWorkspaceLoad,
 		nativesDir,
+		addonCacheDir,
 	};
 }
 
@@ -1084,7 +1070,7 @@ export function loadNative() {
 			installNativeTokioRuntime(bindings);
 			configureGrammarDir(bindings, ctx.nativesDir);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
-			cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
+			cleanupStaleNativeVersions({ nativesDir: ctx.addonCacheDir, currentVersion: ctx.packageVersion });
 			if (hasEmbedded) {
 				pruneStaleEmbeddedAddons({
 					targetDir: ctx.versionedDir,

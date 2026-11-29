@@ -15,14 +15,15 @@
 
 ### New Capabilities
 
-- `terminal-interaction`：显示模式、紧凑活动和工具输出／差异、`/tree` 详情、输入框和底栏、轮次用时、界面语言及内网终端默认行为。
+- `terminal-interaction`：显示模式、紧凑活动和思考正文预览、工具输出／差异、`/tree` 详情、输入框和底栏、轮次用时、界面语言及内网终端默认行为。
+- `prompt-enhancement`：发送前用轻量模型改写当前草稿，保持原意、语言和显式约束，并在内网模式限制提供者。
 - `personal-commands`：工作区写入范围提醒、会话工作树切换、最小改动指令、Linux 中文输入法排查和离线画板。
 - `spec-driven-orchestration`：顺序循环提示词、无人值守目标、深度思考、多步统筹和预设工作流程，保留中止、阻塞及独立审批行为。
 - `bundled-workflows`：内置 JCH 技能、OpenSpec 命令和技能、Superpowers 技能及其脚本入口、Developer Test Agent。
 - `numbered-room-collaboration`：可信隔离内网中的编号房开房、加入、实时协作、离开和关房。
 - `openwiki`：内置仓库 Wiki 生成和更新、只读查询、可视化及静态导出。
 - `model-providers`：Windows CodeAgent 和 Ascend、内网公司模型及角色默认和限额、未知模型思考探测、会话记忆向量默认与内网回退。
-- `fork-runtime`：内网模式和凭据隔离、配置与运行数据目录、启动默认值、后台任务上限、按需 Python 探测、Windows 代理与 OMP 的 HTTPS 策略、运行诊断日志。
+- `fork-runtime`：内网模式和凭据隔离、配置与运行数据目录、原生产物缓存位置、启动默认值、后台任务上限、按需 Python 探测、Windows 代理与 OMP 的 HTTPS 策略、运行诊断日志。
 - `standalone-distribution`：Windows x64 和 Linux glibc x64 的 CNB 独立安装、更新检查和原位更新、Browser Relay 同步及安装日志。
 
 ### Modified Capabilities

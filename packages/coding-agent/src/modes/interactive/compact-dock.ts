@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
@@ -5,6 +6,8 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, truncate as truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
+import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
+import { wrapTextWithAnsi } from "../../utils/text-width";
 import { CompactFileDiff } from "../compact-file-diff";
 import { CompactToolOutputPreview } from "../compact-tool-output-preview";
 import { type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
@@ -55,6 +58,8 @@ export interface CompactDockContext {
 	readonly viewSession: InteractiveModeContext["viewSession"];
 	readonly shell: InteractiveModeContext["shell"];
 	readonly composer: InteractiveModeContext["composer"];
+	readonly effectiveHideThinkingBlock: boolean;
+	readonly proseOnlyThinking: boolean;
 }
 
 function clean(value: string): string {
@@ -116,6 +121,31 @@ function categoryOf(name: string, summary: CompactToolSummary, started: boolean)
 	return name === "bash" ? "exec" : "call";
 }
 
+/**
+ * Newest displayable prose row of the streaming thinking block, fitted to
+ * `width`. Empty when thinking is hidden, the message carries no thinking, or
+ * only placeholder text is left.
+ */
+export function compactThinkingDetail(
+	message: AgentMessage | null | undefined,
+	proseOnly: boolean,
+	width: number,
+	hidden: boolean,
+): string {
+	if (hidden || width <= 0 || message?.role !== "assistant") return "";
+	const block = message.content.findLast(item => item.type === "thinking");
+	if (!block) return "";
+	const formatted = formatThinkingForDisplay(block.thinking, proseOnly);
+	if (!hasDisplayableThinking(block.thinking, formatted)) return "";
+	const line = formatted.split("\n").findLast(row => {
+		const value = clean(row).trim();
+		return !!value && !/^[.…\s]+$/.test(value);
+	});
+	if (!line) return "";
+	const rows = wrapTextWithAnsi(clean(line), width);
+	return rows.findLast(row => row.trim() && visibleWidth(row) <= width)?.trim() ?? "";
+}
+
 /** Owns the live-only activity, output and diff projections without changing session or transcript facts. */
 export class CompactDock {
 	readonly #active = signal(false);
@@ -123,6 +153,7 @@ export class CompactDock {
 	readonly #diff: CompactFileDiff;
 	readonly #calls = new Map<string, TrackedCall>();
 	#stage: ModelStage | null = null;
+	#thinkingPreview?: { source: string; width: number; proseOnly: boolean; text: string };
 	readonly invalidate: () => void;
 
 	constructor(
@@ -193,6 +224,7 @@ export class CompactDock {
 	clear(): void {
 		this.#calls.clear();
 		this.#stage = null;
+		this.#thinkingPreview = undefined;
 		this.#output.clear();
 		this.#diff.clear();
 		this.invalidate();
@@ -320,12 +352,35 @@ export class CompactDock {
 	}
 
 	#modelRow(stage: ModelStage, width: number): CompactActionRow {
+		const word = truncateToWidth(`Model ${MODEL_WORDS[stage]}`, width);
+		const detailWidth = width - visibleWidth(word) - ACTION_GAP.length;
+		const text = stage === "thinking" && detailWidth > 0 ? this.#thinkingDetail(detailWidth) : "";
 		return {
-			word: truncateToWidth(`Model ${MODEL_WORDS[stage]}`, width),
+			word,
 			running: false,
 			tone: "muted",
-			detail: [],
+			detail: text ? [{ text: truncateToWidth(text, detailWidth), tone: "text" }] : [],
 		};
+	}
+
+	/** Latest displayable prose of the streaming thinking block, or "" when hidden. */
+	#thinkingDetail(width: number): string {
+		if (this.ctx.effectiveHideThinkingBlock) {
+			this.#thinkingPreview = undefined;
+			return "";
+		}
+		const message = this.ctx.viewSession.agent.state.streamMessage;
+		const proseOnly = this.ctx.proseOnlyThinking;
+		const source =
+			message?.role === "assistant"
+				? message.content.findLast(item => item.type === "thinking")?.thinking
+				: undefined;
+		const cached = this.#thinkingPreview;
+		if (cached && cached.source === source && cached.width === width && cached.proseOnly === proseOnly)
+			return cached.text;
+		const text = compactThinkingDetail(message, proseOnly, width, this.ctx.effectiveHideThinkingBlock);
+		this.#thinkingPreview = { source: source ?? "", width, proseOnly, text };
+		return text;
 	}
 
 	#waitRow(label: string, width: number): CompactActionRow {
