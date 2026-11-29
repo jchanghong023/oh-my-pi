@@ -130,7 +130,7 @@ describe("interactive mode status prediction", () => {
 		});
 		const term = createModeTerminal();
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
-		// The prediction is written by the deferred startup background, not by init itself.
+		// The prediction is written by init()'s deferred startup pass, which initWithStartupBackground waits out.
 		await initWithStartupBackground(mode);
 
 		const predicted = cache.read(getProjectDir()).status;

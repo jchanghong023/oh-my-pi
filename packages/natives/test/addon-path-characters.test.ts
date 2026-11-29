@@ -104,7 +104,7 @@ beforeAll(async () => {
 	root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-path-chars-"));
 	loaderDir = path.join(root, "loader");
 	await fs.mkdir(path.join(loaderDir, "native"), { recursive: true });
-	for (const file of ["loader-state.js", "embedded-addon.js", "version-sentinel.js"]) {
+	for (const file of ["loader-state.js", "embedded-addon.js", "offline-root.js", "version-sentinel.js"]) {
 		await fs.copyFile(path.join(packageDir, "native", file), path.join(loaderDir, "native", file));
 	}
 	await fs.copyFile(path.join(packageDir, "package.json"), path.join(loaderDir, "package.json"));

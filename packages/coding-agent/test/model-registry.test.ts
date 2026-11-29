@@ -36,6 +36,7 @@ describe("ModelRegistry", () => {
 	let originalOllamaBaseUrl: string | undefined;
 	let originalOllamaHost: string | undefined;
 	let originalOllamaContextLength: string | undefined;
+	let originalZhipuApiKey: string | undefined;
 
 	// Shared, read-only fixtures: each registry's heavy bundled-catalog
 	// construction runs once in a `beforeAll` hook (hooks are excluded from a
@@ -48,6 +49,7 @@ describe("ModelRegistry", () => {
 	let bootOllamaBaseUrl: string | undefined;
 	let bootOllamaHost: string | undefined;
 	let bootOllamaContextLength: string | undefined;
+	let bootZhipuApiKey: string | undefined;
 	const spies: Array<{ mockRestore: () => void }> = [];
 
 	beforeEach(async () => {
@@ -55,9 +57,11 @@ describe("ModelRegistry", () => {
 		originalOllamaBaseUrl = Bun.env.OLLAMA_BASE_URL;
 		originalOllamaHost = Bun.env.OLLAMA_HOST;
 		originalOllamaContextLength = Bun.env.OLLAMA_CONTEXT_LENGTH;
+		originalZhipuApiKey = Bun.env.ZHIPU_API_KEY;
 		delete Bun.env.OLLAMA_BASE_URL;
 		delete Bun.env.OLLAMA_HOST;
 		delete Bun.env.OLLAMA_CONTEXT_LENGTH;
+		delete Bun.env.ZHIPU_API_KEY;
 		tempDir = path.join(os.tmpdir(), `pi-test-model-registry-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		modelsJsonPath = path.join(tempDir, "models.json");
@@ -86,6 +90,8 @@ describe("ModelRegistry", () => {
 		} else {
 			Bun.env.OLLAMA_CONTEXT_LENGTH = originalOllamaContextLength;
 		}
+		if (originalZhipuApiKey === undefined) delete Bun.env.ZHIPU_API_KEY;
+		else Bun.env.ZHIPU_API_KEY = originalZhipuApiKey;
 		authStorage.close();
 		if (tempDir && fs.existsSync(tempDir)) {
 			removeSyncWithRetries(tempDir);
@@ -99,9 +105,11 @@ describe("ModelRegistry", () => {
 		bootOllamaBaseUrl = Bun.env.OLLAMA_BASE_URL;
 		bootOllamaHost = Bun.env.OLLAMA_HOST;
 		bootOllamaContextLength = Bun.env.OLLAMA_CONTEXT_LENGTH;
+		bootZhipuApiKey = Bun.env.ZHIPU_API_KEY;
 		delete Bun.env.OLLAMA_BASE_URL;
 		delete Bun.env.OLLAMA_HOST;
 		delete Bun.env.OLLAMA_CONTEXT_LENGTH;
+		delete Bun.env.ZHIPU_API_KEY;
 		sharedAuth = await AuthStorage.create(":memory:");
 		sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-test-mr-shared-"));
 		// Unmodified bundled catalog (no custom config); reused by built-in-only
@@ -121,6 +129,8 @@ describe("ModelRegistry", () => {
 		else Bun.env.OLLAMA_HOST = bootOllamaHost;
 		if (bootOllamaContextLength === undefined) delete Bun.env.OLLAMA_CONTEXT_LENGTH;
 		else Bun.env.OLLAMA_CONTEXT_LENGTH = bootOllamaContextLength;
+		if (bootZhipuApiKey === undefined) delete Bun.env.ZHIPU_API_KEY;
+		else Bun.env.ZHIPU_API_KEY = bootZhipuApiKey;
 		resetSettingsForTest();
 	});
 
@@ -3795,7 +3805,7 @@ describe("ModelRegistry", () => {
 				{
 					seedCache: dbPath =>
 						writeModelCache(
-							"cached-compact-proxy:openai-models-list-context-v8",
+							"cached-compact-proxy:openai-models-list-context-v9",
 							Date.now(),
 							[
 								buildModel({
@@ -3857,7 +3867,7 @@ describe("ModelRegistry", () => {
 			litellmCurrentNamespaceCache = readonlyRegistry(litellmProxyConfig(), {
 				seedCache: dbPath =>
 					writeModelCache(
-						"litellm-proxy:litellm-rich-v7",
+						"litellm-proxy:litellm-rich-v8",
 						Date.now(),
 						[litellmCachedModel("MiniMax-M3")],
 						true,
@@ -3942,7 +3952,7 @@ describe("ModelRegistry", () => {
 			expect(getModelsForProvider(litellmStaleNamespaceCache, "litellm-proxy")).toHaveLength(0);
 		});
 
-		test("restores LiteLLM backend session policy from rich-v7 alias rows without changing their API", () => {
+		test("restores LiteLLM backend session policy from rich-v8 alias rows without changing their API", () => {
 			const model = litellmCurrentNamespaceCache.find("litellm-proxy", "minimax/minimax-m3");
 			expect(model?.name).toBe("MiniMax-M3");
 			expect(model?.provider).toBe("litellm-proxy");

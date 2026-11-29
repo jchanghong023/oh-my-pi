@@ -10,6 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock } from "@oh-my-pi/pi-natives";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "../../src/daemon/protocol";
@@ -109,7 +110,7 @@ export class IsolatedDaemon {
 				else process.env[DAEMON_DIR_ENV] = this.#previousDir;
 				if (this.#previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = this.#previousTcp;
 			}
-			await fs.rm(this.dir, { recursive: true, force: true });
+			await removeWithRetries(this.dir);
 		}
 	}
 }

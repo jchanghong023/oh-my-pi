@@ -1,6 +1,5 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as os from "node:os";
 import * as path from "node:path";
 import { closeDb, initDb, insertMessageStats, STATS_BUSY_TIMEOUT_MS_ENV } from "@oh-my-pi/omp-stats/db";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
@@ -18,13 +17,15 @@ let tempDir: TempDir | undefined;
 
 beforeEach(() => {
 	tempDir = TempDir.createSync("@omp-stats-activity-lock-");
-	for (const key of [...XDG_KEYS, "PI_CONFIG_DIR", STATS_BUSY_TIMEOUT_MS_ENV]) {
+	for (const key of [...XDG_KEYS, "PI_CONFIG_DIR", "OMP_CONFIG_ROOT", STATS_BUSY_TIMEOUT_MS_ENV]) {
 		originalEnv[key] = process.env[key];
 		delete process.env[key];
 	}
-	const configDir = path.relative(os.homedir(), tempDir.join("config"));
-	process.env.PI_CONFIG_DIR = configDir;
-	setAgentDir(path.join(os.homedir(), configDir, "agent"));
+	// TEMP can live on another drive on Windows, where `path.relative(os.homedir(), …)`
+	// yields an absolute path that home-relative PI_CONFIG_DIR cannot express.
+	const configRoot = tempDir.join("config");
+	process.env.OMP_CONFIG_ROOT = configRoot;
+	setAgentDir(path.join(configRoot, "agent"));
 });
 
 afterEach(() => {

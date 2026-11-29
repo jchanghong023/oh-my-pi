@@ -19,6 +19,6 @@ These resolved paths cover the Git project when present, the system temporary di
 
 - You MAY read outside these roots, subject to existing restrictions.
 - Before external modification, creation, deletion, movement, or renaming, you MUST explain the specific target paths and operations, ask the user, and wait for authorization. Moves and renames MUST account for both source and destination.
-- Existing explicit user authorization for that path AND operation needs no repeated question. You MUST NOT extend it to other paths or operations.
+- Existing explicit user authorization for that path AND operation needs no repeated question. You NEVER extend it to other paths or operations.
 - You MUST apply these rules to every write mechanism: file tools, Bash, Eval, imported modules, scripts, and subprocesses, including indirect writes.
 - This reminder is NOT a sandbox or reliable filesystem write protection. It does not grant, block, or change any tool or approval rule; existing approval policies, tool restrictions, and Plan constraints remain unchanged.

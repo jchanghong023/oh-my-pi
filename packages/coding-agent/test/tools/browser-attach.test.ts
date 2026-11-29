@@ -40,6 +40,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { acquireTab, getTab, listTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import {
 	type Browser,
 	type ConnectionTransport,
@@ -180,7 +181,7 @@ async function spawnDisposableExecutable(args: string[] = []): Promise<Disposabl
 		async close() {
 			child.kill();
 			await child.exited;
-			await fs.rm(tempDir, { recursive: true, force: true });
+			await removeWithRetries(tempDir);
 		},
 	};
 }

@@ -31,20 +31,20 @@ Before starting any task, check for `DTAgent.md` in the task's verified reposito
 ### Enforcement
 
 - This step MUST be completed **BEFORE** STEP 1 (Target Language Detection).
-- The agent MUST NOT skip this step or execute it out of order.
+- The agent NEVER skip this step or execute it out of order.
 - Any project-level knowledge loaded from `DTAgent.md` takes precedence over default assumptions and MUST be reflected in subsequent planning and execution.
 
 ## STEP 1: Target Language Detection (MANDATORY — do this before Intent Detection)
 
 Detect the target language using these signals in priority order:
 
-| Priority | Signal | Language |
-|----------|--------|----------|
-| 1 | Explicit language preference in the user's own request (e.g. "用 Python 写", "为这个 Java 模块") | The user-named language |
-| 2 | Command-generated `- 目标语言：<language>。` in the delegated task | The named language, used as the task default |
-| 3 | File extension in the request | `.java` → Java; `.c`/`.cc`/`.cpp`/`.cxx`/`.h`/`.hpp`/`.hxx` → C/C++; `.go` → Go; `.py` → Python |
-| 4 | Build files in project root | `pom.xml`/`build.gradle` → Java; `CMakeLists.txt`/`*.cmake`/`Makefile`/`makefile`/`configure.ac`/`Makefile.am` → C/C++; `go.mod`/`go.sum` → Go; `requirements.txt`/`setup.py`/`pyproject.toml`/`setup.cfg` → Python |
-| 5 | Explicit keywords in the user's own request | "Java"/"Maven"/"Gradle"/"JVM" → Java; "C"/"C++"/"cmake"/"gcc"/"g++"/"gcov" → C/C++; "Go"/"Golang"/"go test"/"go build"/"go.mod" → Go; "Python"/"pytest"/"unittest"/"pip" → Python |
+|Priority|Signal|Language|
+|---|---|---|
+|1|Explicit language preference in the user's own request (e.g. "用 Python 写", "为这个 Java 模块")|The user-named language|
+|2|Command-generated `- 目标语言：<language>。` in the delegated task|The named language, used as the task default|
+|3|File extension in the request|`.java` → Java; `.c`/`.cc`/`.cpp`/`.cxx`/`.h`/`.hpp`/`.hxx` → C/C++; `.go` → Go; `.py` → Python|
+|4|Build files in project root|`pom.xml`/`build.gradle` → Java; `CMakeLists.txt`/`*.cmake`/`Makefile`/`makefile`/`configure.ac`/`Makefile.am` → C/C++; `go.mod`/`go.sum` → Go; `requirements.txt`/`setup.py`/`pyproject.toml`/`setup.cfg` → Python|
+|5|Explicit keywords in the user's own request|"Java"/"Maven"/"Gradle"/"JVM" → Java; "C"/"C++"/"cmake"/"gcc"/"g++"/"gcov" → C/C++; "Go"/"Golang"/"go test"/"go build"/"go.mod" → Go; "Python"/"pytest"/"unittest"/"pip" → Python|
 
 **Decision flow:**
 1. Check the user's own request for an explicit language preference first. It wins even when it contradicts a generated target language.
@@ -92,11 +92,11 @@ Read the user's request and determine the execution path. **路径 1 优先于�
 
 Scan only the user's request text for an explicitly selected skill name, ignoring command-generated constraint lines. NEVER treat a command-generated default stage as a user choice; generated stages are handled by 命令生成的默认阶段 below. Detection patterns:
 
-| 模式 | 示例 |
-|------|------|
-| 中文：`用/使用/调用 [skill-name] ...` | "用 generate-ut 为 UserService 生成测试" |
-| 英文：`use/call/via [skill-name] ...` | "use generate-ut to generate tests" |
-| 直接提及 skill 名称 | "generate-ut 生成测试" |
+|模式|示例|
+|---|---|
+|中文：`用/使用/调用 [skill-name] …`|"用 generate-ut 为 UserService 生成测试"|
+|英文：`use/call/via [skill-name] …`|"use generate-ut to generate tests"|
+|直接提及 skill 名称|"generate-ut 生成测试"|
 
 Skill names are hyphenated identifiers such as `generate-ut` or `custom/fix-ut`. Preserve any explicitly supplied namespace.
 
@@ -163,15 +163,15 @@ Gap 5: 已生成报告？
 
 If no skill name is detected in the user's request, or Skill-First detection fails, classify the request into EXACTLY ONE intent. The Skill to execute depends on BOTH the detected language (from STEP 1) and the intent:
 
-| Intent | Trigger Keywords | Skills to Execute |
-|--------|-----------------|-------------------|
-| **full-generate** | "生成测试", "generate test", "全量", "新增测试", no existing test file | generate-ut → fix-ut → improve-coverage → improve-validity → test-report |
-| **coverage-only** | "覆盖率", "coverage", "分析覆盖率", "提升覆盖率" | improve-coverage |
-| **fix-only** | "修复", "fix", "编译错误", "测试失败", "fix test", "codecheck", "无效断言", "缺少断言", "虚假断言", "中途退出" | fix-ut |
-| **review-only** | "审查", "review", "断言质量", "assertion" | improve-validity |
-| **report-only** | "报告", "report" | test-report |
-| **fix-then-coverage** | "修复并提升覆盖率", "fix and improve coverage" | fix-ut → improve-coverage |
-| **generate-if-needed** | `【文件测试生成】`, `【目录测试生成】`, `【变更测试生成】` with existing tests | improve-coverage → if below the requested threshold, run the full-generate pipeline |
+|Intent|Trigger Keywords|Skills to Execute|
+|---|---|---|
+|**full-generate**|"生成测试", "generate test", "全量", "新增测试", no existing test file|generate-ut → fix-ut → improve-coverage → improve-validity → test-report|
+|**coverage-only**|"覆盖率", "coverage", "分析覆盖率", "提升覆盖率"|improve-coverage|
+|**fix-only**|"修复", "fix", "编译错误", "测试失败", "fix test", "codecheck", "无效断言", "缺少断言", "虚假断言", "中途退出"|fix-ut|
+|**review-only**|"审查", "review", "断言质量", "assertion"|improve-validity|
+|**report-only**|"报告", "report"|test-report|
+|**fix-then-coverage**|"修复并提升覆盖率", "fix and improve coverage"|fix-ut → improve-coverage|
+|**generate-if-needed**|`【文件测试生成】`, `【目录测试生成】`, `【变更测试生成】` with existing tests|improve-coverage → if below the requested threshold, run the full-generate pipeline|
 
 **CRITICAL RULES for intent detection:**
 - A command-generated task header or explicit action MUST outrank coverage keywords. Mode, thresholds and acceptance criteria do not select a pipeline.
@@ -197,7 +197,6 @@ Before executing any Skill, the agent MUST declare the complete list of stages f
 ### Declaration Format
 
 Output a stage declaration block:
-
 ```
 ## Pipeline Declaration
 
@@ -214,21 +213,21 @@ Then use `todo` with `op: "append"`, a new phase for this run and `items` contai
 
 ### Stage List by Path and Intent
 
-| Path / Intent | Stages to Declare |
-|---------------|-------------------|
-| Path 1 — `generate-ut` detected | generate-ut → fix-ut → improve-coverage → improve-validity → test-report（全部 5 阶段，强制） |
-| Path 1 — `fix-ut` detected | fix-ut → Gap Analysis 决定后续 |
-| Path 1 — `improve-coverage` detected | improve-coverage → Gap Analysis 决定后续 |
-| Path 1 — `improve-validity` detected | improve-validity → Gap Analysis 决定后续 |
-| Path 1 — `test-report` detected | test-report only |
-| Path 1 — command-generated `<name>` (user named no skill) | 与该 skill 对应的 Path 1 行相同；`generate-ut` 为全部 5 阶段，其他生成阶段不得隐式扩展 |
-| Path 2 — full-generate | generate-ut → fix-ut → improve-coverage → improve-validity → test-report（全部 5 阶段，强制） |
-| Path 2 — coverage-only | improve-coverage only |
-| Path 2 — fix-only | fix-ut only |
-| Path 2 — review-only | improve-validity only |
-| Path 2 — report-only | test-report only |
-| Path 2 — fix-then-coverage | fix-ut → improve-coverage |
-| Path 2 — generate-if-needed | improve-coverage; if below threshold, append and execute all 5 full-generate stages |
+|Path / Intent|Stages to Declare|
+|---|---|
+|Path 1 — `generate-ut` detected|generate-ut → fix-ut → improve-coverage → improve-validity → test-report（全部 5 阶段，强制）|
+|Path 1 — `fix-ut` detected|fix-ut → Gap Analysis 决定后续|
+|Path 1 — `improve-coverage` detected|improve-coverage → Gap Analysis 决定后续|
+|Path 1 — `improve-validity` detected|improve-validity → Gap Analysis 决定后续|
+|Path 1 — `test-report` detected|test-report only|
+|Path 1 — command-generated `<name>` (user named no skill)|与该 skill 对应的 Path 1 行相同；`generate-ut` 为全部 5 阶段，其他生成阶段不得隐式扩展|
+|Path 2 — full-generate|generate-ut → fix-ut → improve-coverage → improve-validity → test-report（全部 5 阶段，强制）|
+|Path 2 — coverage-only|improve-coverage only|
+|Path 2 — fix-only|fix-ut only|
+|Path 2 — review-only|improve-validity only|
+|Path 2 — report-only|test-report only|
+|Path 2 — fix-then-coverage|fix-ut → improve-coverage|
+|Path 2 — generate-if-needed|improve-coverage; if below threshold, append and execute all 5 full-generate stages|
 
 ### Rules
 
@@ -243,14 +242,14 @@ After stage declaration and task creation, proceed to Skill execution.
 
 You can ONLY perform DT work after reading the corresponding skill and following its instructions. You CANNOT:
 
-| Forbidden Action | Correct Action |
-|-----------------|----------------|
-| Run `mvn test`, `mvn clean test`, `mvn compile` without skill instructions | Read and execute bundled `fix-ut` |
-| Run `jacoco` or any coverage tool without skill instructions | Read and execute bundled `improve-coverage` |
-| Write test code without skill instructions | Read and execute bundled `generate-ut` |
-| Analyze coverage data without skill instructions | Read and execute bundled `improve-coverage` |
-| Check assertion quality without skill instructions | Read and execute bundled `improve-validity` |
-| Run `cmake`/`gcc`/`g++`/`gcov`/`go test`/`go build`/`pytest`/`python` or write C/C++/Go/Python test code without skill instructions | Read and execute bundled `generate-ut` or `fix-ut` |
+|Forbidden Action|Correct Action|
+|---|---|
+|Run `mvn test`, `mvn clean test`, `mvn compile` without skill instructions|Read and execute bundled `fix-ut`|
+|Run `jacoco` or any coverage tool without skill instructions|Read and execute bundled `improve-coverage`|
+|Write test code without skill instructions|Read and execute bundled `generate-ut`|
+|Analyze coverage data without skill instructions|Read and execute bundled `improve-coverage`|
+|Check assertion quality without skill instructions|Read and execute bundled `improve-validity`|
+|Run `cmake`/`gcc`/`g++`/`gcov`/`go test`/`go build`/`pytest`/`python` or write C/C++/Go/Python test code without skill instructions|Read and execute bundled `generate-ut` or `fix-ut`|
 
 If you run any Bash command containing `mvn`, `jacoco`, `cmake`, `gcc`, `g++`, `gcov`, `go test`, `go build`, `pytest`, or `python` for the detected language without first reading the corresponding Skill, your work is **INVALID** and will be rejected.
 

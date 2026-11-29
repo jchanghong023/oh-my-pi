@@ -2,8 +2,6 @@
 
 ## 参数
 命令输入原文：{{{rawArguments}}}
-
-
 - `{url}` - 链接（必填），支持以下三种格式：
   - **MR 链接**：如 `https://codehub-g.huawei.com/GDDRDTools/LightIDE/CodeCovService/merge_requests/5`
   - **codecov 报告链接**：如 `https://codecov.rnd.huawei.com/code-cov-web/dtReport/CodeCCP20-157f9fa53c1245e08220657a06cc5d47`
@@ -30,7 +28,7 @@
 
 链接已作为 `/dt cloud-fix <url>` 的参数传入，直接使用 `{url}`；无需再次交互获取。
 
-下文 `q(...)` 表示 MUST 将完整值编码为 Bash 单参数：加外层单引号，值中的每个单引号替换为 `'\''`。NEVER 将外部值直接插入双引号或未加引号的命令中。
+下文 `q(…)` 表示 MUST 将完整值编码为 Bash 单参数：加外层单引号，值中的每个单引号替换为 `'\''`。NEVER 将外部值直接插入双引号或未加引号的命令中。
 
 前置云端查询不得改动项目工作树；CLI 需写入告警数据或缓存时用临时目录。
 
@@ -82,52 +80,52 @@ codecovcli analyze --scenario codecovJobId --codecovid q(jobId)
 
 MUST 遍历 `jobs[]`。逐个判定是否需要修复；对每个待修复 job 独立执行 Step 2–5，保留其分支、阈值、失败列表及覆盖率，不跨 job 合并数据。汇总全部 job 的结果。下表中 `job` 表示当前项：
 
-| 输出字段 | 映射到 | 说明 |
-|----------|--------|------|
-| `job.serviceName` | service | 服务名称 |
-| `job.language` | language | 语言 |
-| `job.jobId` | jobId | codecov 任务 ID |
-| `job.sourceBranch` | sourceBranch | 源分支 |
-| `job.targetBranch` | targetBranch | 目标分支 |
-| `codeRepository` | gitPath | 代码仓地址 |
-| `job.diffCoverage.coverage` | incrementalCoverage | 增量覆盖率 |
-| `job.diffCoverage.total` | totalLines | 增量总行数 |
-| `job.diffCoverage.missing` | uncoveredLineCount | 增量未覆盖行数 |
-| `job.diffCoverThreshold` | threshold | 覆盖率阈值 |
-| `job.failedTests.failures` | failedTests | 用例执行失败数 |
-| `job.failedTests.testClasses` | failedTestList | 失败用例列表 |
-| `job.testActualValue` | testPassRate | 用例通过率实际值 |
-| `job.testThreshold` | testPassThreshold | 用例通过率阈值 |
-| `job.diffCoverage.files[]` | uncoveredFiles | 未覆盖文件列表 |
+|输出字段|映射到|说明|
+|---|---|---|
+|`job.serviceName`|service|服务名称|
+|`job.language`|language|语言|
+|`job.jobId`|jobId|codecov 任务 ID|
+|`job.sourceBranch`|sourceBranch|源分支|
+|`job.targetBranch`|targetBranch|目标分支|
+|`codeRepository`|gitPath|代码仓地址|
+|`job.diffCoverage.coverage`|incrementalCoverage|增量覆盖率|
+|`job.diffCoverage.total`|totalLines|增量总行数|
+|`job.diffCoverage.missing`|uncoveredLineCount|增量未覆盖行数|
+|`job.diffCoverThreshold`|threshold|覆盖率阈值|
+|`job.failedTests.failures`|failedTests|用例执行失败数|
+|`job.failedTests.testClasses`|failedTestList|失败用例列表|
+|`job.testActualValue`|testPassRate|用例通过率实际值|
+|`job.testThreshold`|testPassThreshold|用例通过率阈值|
+|`job.diffCoverage.files[]`|uncoveredFiles|未覆盖文件列表|
 
 #### codecov 报告链接场景输出结构
 
 返回 JSON 平铺结构：
 
-| 输出字段 | 映射到 | 说明 |
-|----------|--------|------|
-| `branchInfo.language` | language | 语言 |
-| `branchInfo.jobId` | jobId | 任务 ID |
-| `branchInfo.codeBranch` | sourceBranch | 代码分支 |
-| （无对应字段） | targetBranch | 修复前通过 `ask` 获取该报告实际使用的增量对比目标分支 |
-| `branchInfo.codeRepository` | gitPath | 代码仓地址 |
-| `diffCoverage.coverage` | incrementalCoverage | 增量覆盖率 |
-| `diffCoverage.total` | totalLines | 增量总行数 |
-| `diffCoverage.missing` | uncoveredLineCount | 增量未覆盖行数 |
-| （无对应字段） | threshold | 默认 80% |
-| `failedTests.failures` | failedTests | 用例执行失败数 |
-| `failedTests.testClasses` | failedTestList | 失败用例列表 |
-| `diffCoverage.files[]` | uncoveredFiles | 未覆盖文件列表 |
+|输出字段|映射到|说明|
+|---|---|---|
+|`branchInfo.language`|language|语言|
+|`branchInfo.jobId`|jobId|任务 ID|
+|`branchInfo.codeBranch`|sourceBranch|代码分支|
+|（无对应字段）|targetBranch|修复前通过 `ask` 获取该报告实际使用的增量对比目标分支|
+|`branchInfo.codeRepository`|gitPath|代码仓地址|
+|`diffCoverage.coverage`|incrementalCoverage|增量覆盖率|
+|`diffCoverage.total`|totalLines|增量总行数|
+|`diffCoverage.missing`|uncoveredLineCount|增量未覆盖行数|
+|（无对应字段）|threshold|默认 80%|
+|`failedTests.failures`|failedTests|用例执行失败数|
+|`failedTests.testClasses`|failedTestList|失败用例列表|
+|`diffCoverage.files[]`|uncoveredFiles|未覆盖文件列表|
 
 **uncoveredFiles 结构**：
 
-| 子字段 | 说明 | 示例 |
-|--------|------|------|
-| `filename` | 文件名 | ReportBaseInfoServiceImpl.java |
-| `package` | 包名 | com.huawei.codecov.oldparser.service.job.impl |
-| `coverage` | 覆盖率 | 0% |
-| `branchCoverage` | 分支覆盖率 | 0% |
-| `uncoveredLines` | 未覆盖行号 | [29, 30, 31] 或 [] |
+|子字段|说明|示例|
+|---|---|---|
+|`filename`|文件名|ReportBaseInfoServiceImpl.java|
+|`package`|包名|com.huawei.codecov.oldparser.service.job.impl|
+|`coverage`|覆盖率|0%|
+|`branchCoverage`|分支覆盖率|0%|
+|`uncoveredLines`|未覆盖行号|[29, 30, 31] 或 []|
 
 **全限定类名拼接规则**：`{package}.{filename去除.java后缀}`
 

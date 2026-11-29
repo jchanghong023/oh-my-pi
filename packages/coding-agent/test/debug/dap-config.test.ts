@@ -77,7 +77,7 @@ afterEach(async () => {
 		process.env.OMP_MARKETPLACE_DIR = ORIGINAL_OMP_MARKETPLACE_DIR;
 	}
 	await injectPluginDirRoots(os.homedir(), []);
-	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+	await Promise.all(tempDirs.splice(0).map(dir => piUtils.removeWithRetries(dir)));
 });
 
 describe("DAP adapter configuration", () => {
