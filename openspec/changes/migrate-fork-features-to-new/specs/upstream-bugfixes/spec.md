@@ -43,11 +43,11 @@
 ### Windows 下临时目录清理遇到未释放的 SQLite 句柄（EBUSY）
 
 - 基线：`49dc75e819`
-- 分类：上游测试问题，本地适配保留（仅下列四个文件的 `closeModelCache` 改动；其余 EBUSY 失败未修复）。
+- 分类：上游测试问题，本地适配保留（已复跑的 EBUSY 用例均通过关闭句柄或调整清理顺序修复；完整 16 并行复跑 EBUSY 为 0）。
 - 症状：`archive-prelude`、`archive activity`、`acp-agent`、`mcp-connection-status-events`、`mcp-manager-notification-listeners`、`sdk-autolearn-skill-notice`、`config/settings-registry`、`startup-cache`、`model-availability-live-settings` 等测试断言通过后，`afterEach`/`afterAll` 的 `rm` 因 `EBUSY: resource busy or locked` 失败，整条测试记败；单测耗时被拖到 2s 以上。
 - 根因：测试进程仍持有模型目录缓存（`models.db`，`@oh-my-pi/pi-catalog/model-cache`）或 AgentStorage SQLite 句柄；Windows 拒绝删除被打开的文件，POSIX 允许。上游测试流水线只在 POSIX 运行，未在清理前关闭这些句柄。
-- 本地适配（保留）：在已复跑的用例中于清理前调用 `closeModelCache()`：`test/usage-cli-extension-usage.test.ts`、`test/main-cross-project-resume.test.ts`、`test/agent-session-snapcompact-reader.test.ts`、`test/agent-session-remote-compaction-switch.test.ts`。其余文件见症状清单，尚未逐个修复。
-- 验证：上述四个文件 `bun test` 全绿（16/16、10/10 等）；其余 EBUSY 用例仍失败，已计入基线固有失败清单。
+- 本地适配（保留）：`test/usage-cli-extension-usage.test.ts`、`test/main-cross-project-resume.test.ts`、`test/agent-session-snapcompact-reader.test.ts`、`test/agent-session-remote-compaction-switch.test.ts` 在清理前调用 `closeModelCache()`；`test/sdk-autolearn-skill-notice.test.ts` 在 `afterEach` 关闭本用例创建的 `AuthStorage`；`test/startup-composer.test.ts` 在 `uninstallInMemoryRelay()` 删除临时 home 前关闭模型缓存、`AgentStorage`、`HistoryStorage` 与 `AuthStorage`；`test/sdk-model-selection.test.ts` 增加 `HistoryStorage.close()`、`closeModelCache()`，并把清理改为异步 `removeWithRetries()` 以让后台工作完成；`test/eval/dsm-prelude.test.ts` 的夹具目录改用 `removeWithRetries()`，等待 JS worker 退出后释放 cwd。
+- 验证：上述文件 `bun test` 全绿（各文件 91/91、24/24、11/11、5/5 等）；16 并行 `bun run test:changed` 复跑 EBUSY 为 0，剩余 48 条失败均属其他平台/基线问题。
 - 上游状态：未提交
 - 移除条件：上游在 Windows CI 覆盖或集中提供临时目录/句柄清理后删除本地调用。
 
@@ -104,10 +104,10 @@
 ### 其余基线固有失败（CLI/SDK 状态与默认值）
 
 - 基线：`49dc75e819`
-- 症状：`slash-commands/retry` 2、`cli-completions-exit` 1、`available-commands` 1、`interactive-mode-prompt-template-autocomplete` 1、`interactive-mode-title-prewarm` 1、`modes/foreign-config-migration` 1、`session-manager/close-drop-empty` 1、`sdk-model-selection` 3（Codex 上下文上限、压缩点切换、agentDir 覆盖）、`model-availability-live-settings` 1、`auto-learn skill notice` 5 在基线上同样失败。
+- 症状：`slash-commands/retry` 2、`cli-completions-exit` 1、`available-commands` 1、`interactive-mode-prompt-template-autocomplete` 1、`interactive-mode-title-prewarm` 1、`modes/foreign-config-migration` 1、`session-manager/close-drop-empty` 1、`model-availability-live-settings` 1 在基线上同样失败。
 - 根因：未逐条验证；涉及平台相关默认值、缓存时序与文件锁。
 - 本地修复：未修复（无仓库改动）。
-- 验证：基线日志与 new 隔离复跑失败集合一致。
+- 验证：剩余用例在基线日志与 new 隔离复跑中失败集合一致。
 - 上游状态：未提交
 - 移除条件：上游修复或 Windows CI 覆盖后重新核对。
 

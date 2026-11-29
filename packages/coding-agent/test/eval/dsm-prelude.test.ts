@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, IpcServer, ipcEndpoint } from "@oh-my-pi/pi-natives";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import * as daemon from "../../src/daemon/client";
 import type { DaemonClient, DaemonTunnel, UnitRef } from "../../src/daemon/protocol";
@@ -196,7 +197,7 @@ async function fixture(maxTimeout = 0) {
 		for (const db of databases) db.disconnect();
 		for (const connection of connections) connection.destroy();
 		await server.close();
-		await fs.rm(dir, { recursive: true, force: true });
+		await removeWithRetries(dir);
 	});
 	vi.spyOn(daemon, "daemonClient").mockResolvedValue(hostDaemon(endpoint));
 	const connect = async () => {

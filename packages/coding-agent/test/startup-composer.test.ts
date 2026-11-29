@@ -21,6 +21,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
@@ -264,8 +267,11 @@ describe("outer startup collaboration gate", () => {
 			mode?.stop();
 			stopPendingStartupComposer();
 			vi.restoreAllMocks();
-			uninstallInMemoryRelay();
+			closeModelCache();
+			AgentStorage.close();
+			HistoryStorage.close();
 			authStorage.close();
+			uninstallInMemoryRelay();
 			// setProjectDir chdir'd into tempDir; Windows cannot delete the process cwd.
 			setProjectDir(originalProject);
 			await testSession.cleanup();

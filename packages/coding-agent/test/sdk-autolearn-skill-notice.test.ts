@@ -48,6 +48,7 @@ function noticeCount(body: string): number {
 
 describe("auto-learn skill notice", () => {
 	const sessions: AgentSession[] = [];
+	const authStorages: AuthStorage[] = [];
 	let tempHome: string;
 	let tempCwd: string;
 	let originalAgentDir: string;
@@ -77,6 +78,7 @@ describe("auto-learn skill notice", () => {
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
+		for (const authStorage of authStorages.splice(0)) authStorage.close();
 		vi.restoreAllMocks();
 		restoreEnvValue("CLAUDE_CONFIG_DIR", originalClaudeConfigDir);
 		setAgentDir(originalAgentDir);
@@ -86,6 +88,7 @@ describe("auto-learn skill notice", () => {
 	async function startSession(sessionManager: SessionManager, toolNames?: string[]): Promise<AgentSession> {
 		const model = getBundledModel("venice", "deepseek-v4-1-flash");
 		const authStorage = await AuthStorage.create(path.join(tempHome, "auth.db"));
+		authStorages.push(authStorage);
 		authStorage.keys.setRuntime(model.provider, "test-key");
 		const { session } = await createAgentSession({
 			cwd: tempCwd,
