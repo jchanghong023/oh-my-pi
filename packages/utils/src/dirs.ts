@@ -2,13 +2,20 @@
  * Centralized path helpers for omp config directories.
  *
  * Uses PI_CONFIG_DIR (default ".omp") for the config root and
- * PI_CODING_AGENT_DIR to override the agent directory.
+ * PI_CODING_AGENT_DIR to override the agent directory. OMP_CONFIG_ROOT
+ * (absolute or `~`-expanded) relocates the whole persistent root — config,
+ * credentials, and sessions included — off the home directory; relative and
+ * Windows drive-implicit values are ignored.
  *
  * On Linux, if XDG_DATA_HOME / XDG_STATE_HOME / XDG_CACHE_HOME environment
  * variables are set, paths are redirected to XDG-compliant locations under
  * $XDG_*_HOME/omp/. This requires running `omp config migrate` first to
  * move data to the new locations. No filesystem existence checks are performed
  * — if the env var is set, omp trusts that the migration has been done.
+ *
+ * Company intranet mode (OMP_OFFLINE) keeps config, credentials, and sessions
+ * on the persistent root while routing caches, run logs, and stats to the
+ * per-user Linux shared-memory root (/dev/shm/omp-<uid>).
  */
 
 import * as fs from "node:fs";
@@ -16,7 +23,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { engines, version } from "../package.json" with { type: "json" };
-import { isEnoent, isEnotdir } from "./fs-error";
+import { isEexist, isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
@@ -112,9 +119,125 @@ function readProfileFromEnvSafe(): string | undefined {
 	}
 }
 
+/**
+ * Company intranet mode, enabled only by OMP_OFFLINE. Truthiness matches the
+ * upstream resolver: a trimmed, case-insensitive `1`, `true`, `yes`, or `on`.
+ * This is distinct from the one-shot `--offline` model switch.
+ */
+export function isCompanyOffline(): boolean {
+	const raw = process.env.OMP_OFFLINE?.trim().toLowerCase();
+	return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+/** Expand a leading `~` to the user's home directory. */
+function expandDirectory(value: string | undefined): string | undefined {
+	const dir = value?.trim();
+	if (!dir) return undefined;
+	if (dir === "~" || dir.startsWith("~/") || dir.startsWith("~\\")) {
+		return os.homedir() + dir.slice(1);
+	}
+	return dir;
+}
+
+/**
+ * Only a fully qualified path is a valid persistent-root override. On Windows,
+ * `path.isAbsolute` also accepts a path rooted on the current drive, which would
+ * silently re-anchor to the launch drive; require a drive or UNC root instead.
+ */
+function isFullyQualifiedDir(dir: string): boolean {
+	return path.isAbsolute(dir) && (process.platform !== "win32" || path.parse(dir).root.length > 1);
+}
+
+function normalizePersistentRoot(root: string): string {
+	const normalized = path.normalize(root);
+	return normalized.length > path.parse(normalized).root.length && normalized.endsWith(path.sep)
+		? normalized.slice(0, -1)
+		: normalized;
+}
+
+/**
+ * Resolve an explicit OMP_CONFIG_ROOT without touching the filesystem.
+ * `~` is expanded; relative paths and Windows current-drive roots are ignored
+ * so a stray export cannot silently re-anchor config onto cwd.
+ */
+export function resolveConfigRootOverride(): string | undefined {
+	const dir = expandDirectory(process.env.OMP_CONFIG_ROOT);
+	return dir && isFullyQualifiedDir(dir) ? normalizePersistentRoot(dir) : undefined;
+}
+
+/** Linux shared-memory mount hosting the per-user intranet cache roots. */
+const LINUX_SHARED_MEMORY_ROOT = "/dev/shm";
+
+/** Per-user Linux shared-memory root used for intranet caches. */
+export function resolveLinuxPrivateCacheRoot(): string | undefined {
+	if (process.platform !== "linux" || typeof process.getuid !== "function") return undefined;
+	return path.join(LINUX_SHARED_MEMORY_ROOT, `omp-${process.getuid()}`);
+}
+
+/** lstat without following symlinks; an inaccessible path is treated as unusable. */
+function lstatPrivateCacheEntry(directory: string): fs.Stats | undefined {
+	try {
+		return fs.lstatSync(directory);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Verify the per-user shared-memory root is a real directory owned by the
+ * effective uid with exactly 0700 permissions, creating it with mode 0700 when
+ * absent. An existing path is never chmodded or followed, so another account
+ * (or a pre-planted symlink) cannot smuggle state into the cache root.
+ */
+function isPrivateCacheRoot(directory: string, uid: number): boolean {
+	let stat = lstatPrivateCacheEntry(directory);
+	if (!stat) {
+		try {
+			fs.mkdirSync(directory, { mode: 0o700 });
+		} catch (error) {
+			if (!isEexist(error)) return false;
+		}
+		stat = lstatPrivateCacheEntry(directory);
+	}
+	return stat?.isDirectory() === true && stat.uid === uid && (stat.mode & 0o777) === 0o700;
+}
+
+/**
+ * The shared-memory mount must itself be trustworthy before a per-user root
+ * inside it is accepted: a real (never symlinked) directory owned by root, and
+ * sticky whenever group or other users can write to it, so they cannot rename
+ * or replace the per-user entry. Checked once when the resolver is built; a
+ * stat on every cache write would tax the hot path without removing the parent
+ * threat already ruled out here.
+ */
+function isTrustedSharedMemoryRoot(): boolean {
+	const stat = lstatPrivateCacheEntry(LINUX_SHARED_MEMORY_ROOT);
+	if (!stat?.isDirectory() || stat.uid !== 0) return false;
+	return (stat.mode & 0o022) === 0 || (stat.mode & 0o1000) !== 0;
+}
+
+/**
+ * Intranet cache root; named profiles keep their usual layout below it. The
+ * shared-memory mount, per-user root and its `profiles/<name>` container are
+ * validated/created here (real directory, current euid, 0700); when any level
+ * is unsafe or cannot be created, caches fall back to the persistent root
+ * rather than using it.
+ */
+function resolveCacheRoot(profile: string | undefined): string | undefined {
+	if (!isCompanyOffline()) return undefined;
+	const root = resolveLinuxPrivateCacheRoot();
+	const uid = typeof process.geteuid === "function" ? process.geteuid() : undefined;
+	if (!root || !isTrustedSharedMemoryRoot() || uid === undefined || !isPrivateCacheRoot(root, uid)) return undefined;
+	if (!profile) return root;
+	const profilesDir = path.join(root, "profiles");
+	if (!isPrivateCacheRoot(profilesDir, uid)) return undefined;
+	const profileRoot = path.join(profilesDir, profile);
+	return isPrivateCacheRoot(profileRoot, uid) ? profileRoot : undefined;
+}
+
 /** Profile-independent config root (~/.omp), shared by every omp profile. */
 export function getBaseConfigRoot(): string {
-	return path.join(os.homedir(), getConfigDirName());
+	return resolveConfigRootOverride() ?? path.join(os.homedir(), getConfigDirName());
 }
 
 function getProfileConfigRoot(profile: string | undefined): string {
@@ -363,6 +486,10 @@ type XdgCategory = "data" | "state" | "cache";
 class DirResolver {
 	readonly configRoot: string;
 	readonly agentDir: string;
+	/** Linux intranet cache root; caches and run logs live here instead of configRoot. */
+	readonly cacheRoot: string | undefined;
+	/** Cache root for executable helpers; /dev/shm may be mounted noexec. */
+	readonly executableCacheRoot: string;
 
 	// Per-category base dirs. Without XDG, all three equal configRoot / agentDir.
 	// With XDG on Linux, they point to $XDG_*_HOME/omp/.
@@ -376,6 +503,7 @@ class DirResolver {
 	constructor(options: { agentDirOverride?: string; profile?: string } = {}) {
 		const profile = normalizeProfileName(options.profile);
 		this.configRoot = getProfileConfigRoot(profile);
+		this.cacheRoot = resolveCacheRoot(profile);
 
 		const defaultAgent = path.join(this.configRoot, "agent");
 		const agentDirOverride = profile ? undefined : options.agentDirOverride;
@@ -397,7 +525,9 @@ class DirResolver {
 		let xdgData: string | undefined;
 		let xdgState: string | undefined;
 		let xdgCache: string | undefined;
-		const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
+		// An explicit OMP root owns data, cache, and runtime paths even when XDG is set.
+		const xdgPlatform =
+			(process.platform === "linux" || process.platform === "darwin") && !resolveConfigRootOverride();
 		if (xdgPlatform && isDefault) {
 			const resolveIf = (envVar: string) => {
 				const value = process.env[envVar];
@@ -437,13 +567,15 @@ class DirResolver {
 		this.#rootDirs = {
 			data: xdgData ?? this.configRoot,
 			state: xdgState ?? this.configRoot,
-			cache: xdgCache ?? this.configRoot,
+			cache: this.cacheRoot ?? xdgCache ?? this.configRoot,
 		};
+		// Executable helpers stay off /dev/shm, which may be mounted noexec.
+		this.executableCacheRoot = xdgCache ?? this.configRoot;
 		// XDG flattens the agent/ prefix: ~/.omp/agent/sessions → $XDG_DATA_HOME/omp/sessions
 		this.#agentDirs = {
 			data: xdgData ?? this.agentDir,
 			state: xdgState ?? this.agentDir,
-			cache: xdgCache ?? this.agentDir,
+			cache: this.cacheRoot ? path.join(this.cacheRoot, "agent") : (xdgCache ?? this.agentDir),
 		};
 		const baseRoot = getBaseConfigRoot();
 		this.#baseRootDirs = {
@@ -669,9 +801,7 @@ export function getReportsDir(): string {
 }
 
 /**
- * Get the self-update state directory (~/.omp/update): the background
- * auto-update's status file and worker log, and the lock that keeps two
- * installs (`omp update`, auto-update) from running at once.
+ * State directory for self-update, including the lock that serializes manual installs.
  */
 export function getUpdateStateDir(): string {
 	return dirs.rootSubdir("update", "state");
@@ -696,6 +826,8 @@ export function getLogsDir(): string {
 	if (isBunTestRuntime()) {
 		return getTestTempDir("omp-test-logs");
 	}
+	// Intranet run logs live on shared memory; config and sessions stay persistent.
+	if (dirs.cacheRoot) return path.join(dirs.cacheRoot, "logs");
 	return dirs.rootSubdir("logs", "state");
 }
 
@@ -927,10 +1059,14 @@ export function getLegacyPiExtensionCacheDbPath(): string {
  * Get the encrypted auth-broker snapshot cache path (~/.omp/cache/auth-broker-snapshot.enc).
  * Honors the `OMP_AUTH_BROKER_SNAPSHOT_CACHE` env var when set so tests and
  * operators can isolate or relocate the cache file.
+ *
+ * The snapshot is credential material: in company intranet mode it stays on the
+ * persistent root instead of the shared-memory cache root.
  */
 export function getAuthBrokerSnapshotCachePath(): string {
 	const override = process.env.OMP_AUTH_BROKER_SNAPSHOT_CACHE;
 	if (override) return override;
+	if (dirs.cacheRoot) return path.join(dirs.configRoot, "cache", "auth-broker-snapshot.enc");
 	return dirs.rootSubdir(path.join("cache", "auth-broker-snapshot.enc"), "cache");
 }
 
@@ -950,7 +1086,7 @@ export function getAvatarCacheDir(): string {
 
 /** Get the directory holding the `bun` stub a compiled omp appends to its JS eval kernel's PATH (~/.omp/cache/bun-stub). */
 export function getBunStubDir(): string {
-	return dirs.rootSubdir(path.join("cache", "bun-stub"), "cache");
+	return path.join(dirs.executableCacheRoot, "cache", "bun-stub");
 }
 
 /** Get the local FastEmbed model cache directory (~/.omp/cache/fastembed). */
@@ -977,9 +1113,9 @@ export function getNativesDir(): string {
 	return resolveAbsoluteDir(process.env.PI_NATIVES_DIR) ?? dirs.rootSubdir("natives", "cache");
 }
 
-/** Get the stats database path (~/.omp/stats.db). */
+/** Get the stats database path (~/.omp/stats.db; intranet: /dev/shm/omp-<uid>/stats.db). */
 export function getStatsDbPath(): string {
-	return dirs.rootSubdir("stats.db", "data");
+	return dirs.cacheRoot ? path.join(dirs.cacheRoot, "stats.db") : dirs.rootSubdir("stats.db", "data");
 }
 
 /** Get the autoresearch state directory (~/.omp/autoresearch). */
@@ -1038,7 +1174,9 @@ export function getTranscriptIndexDbPath(agentDir?: string): string {
 
 /** Get the path to models.db (model cache database). */
 export function getModelDbPath(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, "models.db", "data");
+	// Intranet mode keeps the model catalog in the private shared-memory cache;
+	// ordinary and XDG installs keep their previous persistent data path.
+	return dirs.agentSubdir(agentDir, "models.db", dirs.cacheRoot ? "cache" : "data");
 }
 
 /** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models). */

@@ -13,14 +13,16 @@
  * per 64 KiB — while `warn`/`error` records are written at once together with
  * everything buffered before them; exit, fatal, and signal paths flush the
  * rest. `OMP_LOG_LEVEL` optionally limits the levels written to the file and
- * the console (default: all).
+ * the console (default: `warn` in company intranet mode, all otherwise).
+ * Intranet filtering also gates registered sinks, so suppressed payloads never
+ * reach an out-of-band transport.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isPromise } from "node:util/types";
-import { getLogsDir, localDay } from "./dirs";
+import { getLogsDir, isCompanyOffline, localDay } from "./dirs";
 import { RotatingFileSink } from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
 import { sanitizeText } from "./sanitize-text";
@@ -79,6 +81,7 @@ export function setLogForwarder(forwarder: LogForwarder | undefined): void {
  * merged in. On a thread that forwards itself, the record is forwarded on.
  */
 export function emitForeign(event: LogEvent): void {
+	if (isOfflineLevelFiltered(event.level)) return;
 	const forwarder = logForwarder;
 	if (forwarder) {
 		try {
@@ -466,14 +469,26 @@ const IMMEDIATE_FLUSH_RANK = LOG_LEVEL_RANK.warn;
 
 /**
  * Rank of the most verbose level the local transports (file and console)
- * write: `OMP_LOG_LEVEL` (error|warn|info|debug, case-insensitive), default
- * `debug` (everything).
+ * write. Explicit `OMP_LOG_LEVEL` (error|warn|info|debug, case-insensitive)
+ * wins; company intranet mode defaults to `warn` so warnings and errors are
+ * written immediately, other processes to `debug` (everything).
  */
 function resolveLevelRank(): number {
 	const requested = process.env.OMP_LOG_LEVEL?.trim().toLowerCase();
 	return requested && Object.hasOwn(LOG_LEVEL_RANK, requested)
 		? LOG_LEVEL_RANK[requested as LogLevel]
-		: LOG_LEVEL_RANK.debug;
+		: isCompanyOffline()
+			? LOG_LEVEL_RANK.warn
+			: LOG_LEVEL_RANK.debug;
+}
+
+/**
+ * Drop records the company-intranet default filters out before their context is
+ * serialized or a sink sees them, so offline mode does not forward `info` and
+ * `debug` payloads through a registered sink.
+ */
+function isOfflineLevelFiltered(level: LogLevel): boolean {
+	return isCompanyOffline() && LOG_LEVEL_RANK[level] > resolveLevelRank();
 }
 
 /**
@@ -552,7 +567,8 @@ function emitLocally(
  * long-running services (the auth broker, etc.) that want their structured
  * logs piped into a process supervisor instead of the rotating file.
  * The previous file transport writes its buffered records before closing, and
- * the level (`OMP_LOG_LEVEL`) is re-read on each reconfiguration.
+ * the level (`OMP_LOG_LEVEL`, else the company-intranet default) is re-read on
+ * each reconfiguration.
  */
 export function setTransports(opts: { console?: boolean; file?: boolean | string }): void {
 	transportOpts = opts;
@@ -584,6 +600,7 @@ export function error(message: string, context?: Record<string, unknown>): void 
  * @param context - The context to log.
  */
 export function warn(message: string, context?: Record<string, unknown>): void {
+	if (isOfflineLevelFiltered("warn")) return;
 	if (logForwarder) return forwardRecord(logForwarder, "warn", message, context);
 	try {
 		emitLocally("warn", message, context);
@@ -599,6 +616,7 @@ export function warn(message: string, context?: Record<string, unknown>): void {
  * @param context - The context to log.
  */
 export function info(message: string, context?: Record<string, unknown>): void {
+	if (isOfflineLevelFiltered("info")) return;
 	if (logForwarder) return forwardRecord(logForwarder, "info", message, context);
 	try {
 		emitLocally("info", message, context);
@@ -614,6 +632,7 @@ export function info(message: string, context?: Record<string, unknown>): void {
  * @param context - The context to log.
  */
 export function debug(message: string, context?: Record<string, unknown>): void {
+	if (isOfflineLevelFiltered("debug")) return;
 	if (logForwarder) return forwardRecord(logForwarder, "debug", message, context);
 	try {
 		emitLocally("debug", message, context);
