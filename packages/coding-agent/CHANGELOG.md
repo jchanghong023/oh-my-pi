@@ -20,6 +20,9 @@
 
 ### Added
 
+- Added `-P <name>` as a short alias for `--profile`.
+- Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
+- Added `bun run local`, `bun run cnb`, and `bun run pack:sdk` for Windows local installs, CNB publishing, and SDK ZIPs.
 - Added `Alt+U` prompt optimization: rewrites the composer draft with the lightweight model, keeps the original language and constraints, cancels on a second press, and stays on the session provider in company intranet mode.
 - Compact mode shows the newest line of streamed thinking beside `Model thinking`; hidden thinking keeps the status word only.
 - Company intranet sessions include Linux NFS/`/dev/shm` and csh/tcsh terminal guidance in the system prompt.
@@ -95,6 +98,9 @@
 
 ### Changed
 
+- Core keyboard defaults now use `Alt+E` for the thinking level (plus `F6` on macOS), `Alt+P` for the thinking toggle, `Ctrl+T` for the temporary model, and `Shift+Tab` for plan mode; explicit bindings still win.
+- Disabling OSC 7501 program status, including the intranet default, no longer sends the capability query; enabling it probes once.
+- `omp update` downloads verified binaries with the runtime TLS policy while release metadata and redirects stay strictly verified, and TTY downloads show received and total bytes.
 - The startup wizard, LSP, and AI-assisted commits are off by default; Python is checked only when Python Eval starts.
 - A root session runs at most 32 background jobs, including its subagents' jobs; `async.maxJobs` can lower the limit.
 - `/wt <branch>` reuses an existing checkout or creates one from committed state without transferring local changes.
@@ -152,6 +158,12 @@
 
 ### Fixed
 
+- Linux x64 release binaries ship only the glibc 2.17 baseline addon, avoiding the newer-glibc AVX2 addon on CentOS 7; Windows x64 keeps the modern addon.
+- Company intranet mode no longer requests the public models.dev catalog during startup or background model refresh; bundled and cached models are used instead.
+- Compact mode keeps the newest tool output through transcript rebuilds and display or focus switches, including its three-second retention.
+- Compact mode keeps a running background job visible as current work, filters startup notices, decoration and rows already shown in the file diff, and shows cancelled or failed calls instead of `Done`.
+- Windows JS Eval no longer drops output printed before a cancelled cell is killed; every output frame now reaches the session before the cancellation settles.
+- Marketplace plugin details shorten install paths to `~` on Windows instead of showing the absolute home directory.
 - Compact display mode now honors the session's own `display.toolActivity` setting instead of the process-wide default, so SDK and embedded sessions start in their configured mode
 - Python discovery on Windows skips Microsoft Store execution aliases instead of selecting a `WindowsApps` stub that only opens the Store
 - `/resume` into a session without subagents no longer keeps showing the previous session's subagents above the composer

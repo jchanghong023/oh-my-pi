@@ -40,6 +40,28 @@
 - 移除条件：
 -->
 
+### Windows 下取消 JS Eval 丢失同步输出
+
+- 基线：`49dc75e819`
+- 分类：上游代码缺陷，本地修复保留。
+- 症状：默认 subprocess JS 内核中，单元格先同步 `console.log` 一段输出再进入死循环，取消或超时后父进程只收到首行；worker 线程模式不受影响。`eval/js-cancel-output.test.ts` 的 subprocess 用例稳定失败。
+- 根因：子进程通过异步 `process.send` 回传 `text`/`display` 帧；Bun 1.4.4 在 Windows 上把这些帧排在子进程事件循环的后续轮次，父进程 SIGKILL 单元格时尚未发出的帧直接丢失。worker 线程的 `postMessage` 由父侧端口缓冲，因此不丢失。
+- 本地修复：`src/subprocess/stdout-frame.ts` 新增带前缀的行分隔帧；`src/cli.ts` 的 `runIpcSubprocessWorker` 在 JS worker 上把所有出站帧同步写 fd 1；`src/subprocess/worker-client.ts` 以 `stdout: "pipe"` 读取并分发；`src/eval/js/context-manager.ts` 为 JS worker 启用该通道。IPC 仍负责入站控制帧。
+- 验证：`bun test packages/coding-agent/test/eval/js-cancel-output.test.ts` 4 pass/0 fail（subprocess 与 worker 线程、成功与取消路径）。
+- 上游状态：未提交
+- 移除条件：上游改为同步或可排空的子进程输出通道，或 Windows CI 覆盖该取消路径后删除本地帧通道。
+
+### Windows 下插件市场安装路径不缩略 home
+
+- 基线：`49dc75e819`
+- 分类：上游代码缺陷，本地修复保留。
+- 症状：原生 Windows 未设置 `HOME` 时，插件市场详情把安装路径显示为 `C:\Users\<user>\.omp\...`，而不是 `~/.omp/...`。
+- 根因：`src/ui/overlays/plugins/settings.tsx` 的本地 `shortenPath` 只读 `process.env.HOME`；Windows 使用 `os.homedir()` 且不设置 `HOME`。
+- 本地修复：删除本地 helper，改用 `src/utils/render-utils.ts` 的 `shortenPath`（`os.homedir()` 加分隔符规范化）。
+- 验证：`bun test packages/coding-agent/test/modes/components/plugin-list-marketplace.test.ts` 8 pass/0 fail。
+- 上游状态：未提交
+- 移除条件：上游统一使用可移植的 `shortenPath` 后删除本地改动。
+
 ### Windows 下临时目录清理遇到未释放的 SQLite 句柄（EBUSY）
 
 - 基线：`49dc75e819`
@@ -94,7 +116,7 @@
 ### Windows 慢环境下的管线/通知超时
 
 - 基线：`49dc75e819`
-- 症状：`memories-runtime.test.ts` 3 条（phase1→phase2、effort clamp、phase2 同步清理）在 3s 处超时；`mcp-manager-notification-listeners` 2 条、`acp-agent` 的迟到 MCP 服务器 2 条超时；`core/python-executor-lifecycle` 2 条内核启动失败未报退出码；`eval/js-cancel-output`、`eval/dsm-prelude` 各 1 条失败。
+- 症状：`memories-runtime.test.ts` 3 条（phase1→phase2、effort clamp、phase2 同步清理）在 3s 处超时；`mcp-manager-notification-listeners` 2 条、`acp-agent` 的迟到 MCP 服务器 2 条超时；`core/python-executor-lifecycle` 2 条内核启动失败未报退出码。
 - 根因：并行测试与 Windows 子进程/内核启动开销超出用例固定超时；具体根因未逐条验证。
 - 本地修复：未修复（无仓库改动）。
 - 验证：隔离复跑与基线日志一致。

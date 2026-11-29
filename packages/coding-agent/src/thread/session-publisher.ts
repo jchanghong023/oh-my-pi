@@ -138,7 +138,7 @@ function findQueuedMessage(messages: Iterable<AgentMessage>, id: string): AgentM
 
 /** View state without the event-maintained running tool updates, as diffed between flushes. */
 /** View state without the event-maintained running tool updates, as diffed between flushes. */
-type DiffedViewState = Omit<SessionViewState, "activeToolExecutionUpdates">;
+type DiffedViewState = Omit<SessionViewState, "activeToolExecutionUpdates" | "liveToolOutput">;
 
 /** Live objects behind the wire copies of the heavy view fields; an unchanged source reuses its copy. */
 interface ViewSources {
@@ -427,6 +427,7 @@ export class SessionPublisher {
 			const state: SessionViewState = {
 				...next,
 				activeToolExecutionUpdates: toWireData([...this.session.activeToolExecutionUpdates()]),
+				liveToolOutput: toWireData(this.session.getLiveToolOutputSnapshot()),
 			};
 			this.#bridge.remote.notify("view", this.#key, state, this.#entriesDelta());
 			return;

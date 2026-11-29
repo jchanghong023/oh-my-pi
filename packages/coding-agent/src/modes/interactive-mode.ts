@@ -717,6 +717,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #compactDock: CompactDock;
 	/** The one applied display mode; a signal so the clean projection repaints in place. */
 	readonly #displayMode = signal<DisplayMode | undefined>(undefined);
+	#programStatusProbeStarted = false;
 	/** The view's display flags as signals the blocks read (the fields below write them). */
 	readonly #display: DisplayFlags = {
 		toolOutputExpanded: signal(false),
@@ -1936,8 +1937,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * pane, so their panes are not asked.
 	 */
 	#probeProgramStatus(): void {
+		if (!cfgTerminalProgramStatus.get(this.settings) || this.#programStatusProbeStarted) return;
 		const driver = this.shell.host?.driver;
 		if (!driver || insideMultiplexer(Bun.env)) return;
+		this.#programStatusProbeStarted = true;
 		const stop = this.interceptInput(event => {
 			if (event.type !== "osc" || !event.raw.startsWith("\x1b]7501;")) return false;
 			stop();
@@ -3858,7 +3861,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#syncFrameSettings();
 		if (any("tui.titleState")) setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
 		if (any("tui.titleSpinner")) setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
-		if (any("terminal.programStatus")) setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
+		if (any("terminal.programStatus")) {
+			setProgramStatusEnabled(next["terminal.programStatus"]);
+			if (next["terminal.programStatus"]) this.#probeProgramStatus();
+		}
 		if (any("motion")) {
 			setTerminalTitleSpinnerInterval(next.motion.titleSpinnerInterval);
 			this.#syncFrameSettings();

@@ -1,0 +1,55 @@
+# Spec Delta
+
+## Purpose
+
+规定 fork 的本地安装、CNB 发布和 SDK 打包入口，让维护者用现有构建产物完成 Windows 本地安装、CNB 资产发布以及 Windows/Linux x64 SDK 交付。
+
+## ADDED Requirements
+
+### Requirement: Windows 本地安装入口
+
+根 `package.json` MUST 提供 `local` 脚本，在 Windows x64 上构建原生 addon 和可执行文件，并安装到 `PI_INSTALL_DIR` 指定的目录或 `%LOCALAPPDATA%\omp`。
+
+#### Scenario: 安装与拒绝不安全目标
+- **WHEN** 用户在 Windows x64 执行 `bun run local`，或目标不是普通文件、是符号链接、或等于构建输出
+- **THEN** 前者构建并原子替换 `omp.exe`，打印耗时；后者拒绝替换并说明原因，不删除现有安装。
+
+#### Scenario: 替换失败
+- **WHEN** 候选文件已生成但替换目标失败
+- **THEN** 尽量恢复旧可执行文件；无法恢复时保留恢复文件路径并报告失败；不得停止正在运行的 OMP 进程。
+
+### Requirement: CNB 发布入口
+
+根 `package.json` MUST 提供 `cnb` 脚本，以 Windows x64 为协调端，按 `--repo`、`--tag`、`--asset`（可重复）发布 CNB 资产；`--help` MUST 说明默认来源、标签和四个默认资产。
+
+#### Scenario: 资产选择与双主机构建
+- **WHEN** 用户只选择 Windows 资产，或同时选择 Windows 和 Linux 资产
+- **THEN** 只构建和覆盖所选资产；同时构建时 Windows 与 Ubuntu-24.04 WSL 的 Git 提交、`vendor/openwiki` 路径内容和 Bun 版本／修订必须一致，否则拒绝发布。
+
+#### Scenario: 发布前校验与失败可见
+- **WHEN** 工作树或子模块不干净、身份不一致、上传地址非 HTTPS、或发布失败
+- **THEN** 拒绝继续并给出可识别的原因；上传令牌和签名 URL MUST NOT 出现在命令行、日志或错误输出中。
+
+#### Scenario: 并发发布与标题更新
+- **WHEN** 同一工作树已有发布在运行，或所选二进制资产全部确认
+- **THEN** 第二个发布被拒绝；全部二进制确认后才更新共享版本标题，未确认资产单独报告且不宣称成功。
+
+### Requirement: 原生核心包的发布内容
+
+发布原生核心包 MUST 包含加载链静态导入的全部 native 模块及类型声明，确保安装后的包可被导入。
+
+#### Scenario: 校验原生核心包清单
+- **WHEN** 生成原生核心包的发布清单
+- **THEN** `native/loader-state.js` 的同目录静态导入（含 `offline-root.js`）及对应类型声明都在清单中；缺失文件会使发布包导入失败。
+
+### Requirement: SDK 打包入口
+
+根 `package.json` MUST 提供 `pack:sdk` 脚本，在 Windows 或 Linux x64 上生成 ZIP 和 SHA-256。
+
+#### Scenario: 打包内容
+- **WHEN** 用户执行 `bun run pack:sdk [输出.zip]`
+- **THEN** 只打包受 Git 跟踪的仓库文件（排除 `bench`、`test`、`examples`）、`vendor/openwiki` 内的受跟踪文件和与当前 `pi-natives` 版本匹配的原生 addon；生成包含格式版本、OMP 版本、提交、Bun 版本、平台、架构和 addon 名的 `omp-sdk.json`，并输出 ZIP 的 SHA-256。
+
+#### Scenario: 缺少前置条件
+- **WHEN** 没有受支持平台或架构、`vendor/openwiki` 未初始化、或原生 addon 缺失／版本不匹配
+- **THEN** 拒绝打包并指出缺少的前置条件，不产出不完整的 ZIP。

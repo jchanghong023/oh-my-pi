@@ -339,7 +339,11 @@ import {
 	type AgentModelSelectionState,
 	type AgentViewSession,
 	isLocalAgentSession,
+	type LiveToolOutputPreview,
+	type LiveToolOutputProjection,
+	type LiveToolOutputSnapshot,
 } from "./agent-session-handle";
+import { LiveToolOutputState } from "./live-tool-output";
 import {
 	asyncJobSnapshot,
 	asyncJobTree,
@@ -1200,6 +1204,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
+	/** Live display facts for compact Output: retained across transcript rebuilds and view switches. */
+	readonly #liveToolOutput = new LiveToolOutputState();
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
 	#runStartedAt: number | undefined;
@@ -4466,6 +4472,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
+		this.#liveToolOutput.observe(event, Date.now());
 		if (event.type === "tool_execution_update") {
 			// Returned background calls have no later tool result to persist their
 			// terminal frame. Keep the latest update for future focus rebuilds;
@@ -6413,6 +6420,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#openRun(): void {
 		if (this.#runActive) return;
 		this.#runActive = true;
+		this.#liveToolOutput.setRunActive(true, Date.now());
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");
 	}
@@ -6520,6 +6528,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
 	#closeRun(): void {
 		this.#runActive = false;
+		this.#liveToolOutput.setRunActive(false, Date.now());
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
 		const ended = this.#runEnded;
@@ -6628,6 +6637,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	activeToolExecutionUpdates(): readonly Extract<AgentSessionEvent, { type: "tool_execution_update" }>[] {
 		return [...this.#activeToolExecutionUpdates.values()];
+	}
+
+	/** Most recent projected Output, including its original dismissal deadline. */
+	getLiveToolOutputPreview(project?: LiveToolOutputProjection): LiveToolOutputPreview | undefined {
+		return this.#liveToolOutput.preview(project);
+	}
+
+	/** Dispatch facts for in-flight calls and retained Output candidates. */
+	getLiveToolOutputSnapshot(): readonly LiveToolOutputSnapshot[] {
+		return this.#liveToolOutput.snapshot();
 	}
 
 	/**
@@ -9043,6 +9062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
+		this.#liveToolOutput.clear();
 	}
 
 	/**

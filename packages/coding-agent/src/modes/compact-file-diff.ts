@@ -199,6 +199,15 @@ export class CompactFileDiff {
 		return this.#turn.length > 0;
 	}
 
+	/** The original diff for a call/path while the user has the Diff open. */
+	coveredDiff(toolCallId: string, file: string): string | undefined {
+		if (!this.#expanded) return undefined;
+		const cwd = this.ctx.viewSession.sessionManager.getCwd();
+		return this.#turn.findLast(
+			change => change.toolCallId === toolCallId && path.relative(file, path.resolve(cwd, change.path)) === "",
+		)?.diff;
+	}
+
 	clear(): void {
 		const wasExpanded = this.#expanded;
 		this.#turn = [];

@@ -14,6 +14,7 @@ try {
  * CLI entry point — registers all commands explicitly and delegates to the
  * lightweight CLI runner from pi-utils.
  */
+import * as fs from "node:fs";
 import type * as WorkerThreads from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
@@ -52,6 +53,7 @@ import { stopPendingStartupComposer } from "./modes/startup-frame";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import { encodeWorkerStdoutFrame } from "./subprocess/stdout-frame";
 import { captureProgramResumeToken } from "./utils/program-resume-token";
 import type * as CliCommands from "./cli-commands";
 import type * as OpenSpecCli from "./spec-driven/openspec-cli";
@@ -300,7 +302,7 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		// SIGKILL the kernel and erase the eval session's state.
 		await runIpcSubprocessWorker<JsWorkerInbound, JsWorkerOutbound>(
 			transport => startJsEvalProcess(transport, interceptUnhandledRejections),
-			{ rethrowConnectedSendErrors: true },
+			{ rethrowConnectedSendErrors: true, stdoutFrames: true },
 		);
 		return true;
 	}
@@ -374,6 +376,13 @@ async function runIpcSubprocessWorker<In, Out>(
 		 * Channel-gone failures still shut down.
 		 */
 		rethrowConnectedSendErrors?: boolean;
+		/**
+		 * Write every outbound frame synchronously to fd 1 instead of the async
+		 * IPC channel. The JS-eval worker needs this so a SIGKILL on a cancelled
+		 * cell cannot discard output still queued inside its runtime; the parent
+		 * reads the same prefixed newline-delimited JSON from stdout.
+		 */
+		stdoutFrames?: boolean;
 	},
 ): Promise<void> {
 	const { promise: shuttingDown, resolve: shutdown } = Promise.withResolvers<void>();
@@ -387,10 +396,27 @@ async function runIpcSubprocessWorker<In, Out>(
 		// the await + SIGKILL tail below is what actually exits.
 		shutdown();
 	}
+	const writeStdoutFrame = (message: Out): void => {
+		const data = Buffer.from(encodeWorkerStdoutFrame(message));
+		try {
+			let offset = 0;
+			while (offset < data.length) {
+				const written = fs.writeSync(1, data, offset, data.length - offset);
+				if (written <= 0) throw new Error("stdout write made no progress");
+				offset += written;
+			}
+		} catch {
+			shutdown();
+		}
+	};
 	const send = (message: Out): void => {
 		const sender = ipcSend();
 		if (!sender) {
 			shutdown();
+			return;
+		}
+		if (options?.stdoutFrames) {
+			writeStdoutFrame(message);
 			return;
 		}
 		try {
@@ -404,6 +430,10 @@ async function runIpcSubprocessWorker<In, Out>(
 		const sender = ipcSend();
 		if (!sender) {
 			shutdown();
+			return Promise.resolve();
+		}
+		if (options?.stdoutFrames) {
+			writeStdoutFrame(message);
 			return Promise.resolve();
 		}
 		const { promise, resolve } = Promise.withResolvers<void>();

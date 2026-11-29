@@ -391,13 +391,10 @@ export async function downloadBuildFile(options: BuildFileDownloadOptions): Prom
 
 	let response: Response;
 	try {
-		response = await fetchImpl(
-			options.url,
-			withStrictReleaseTls({
-				redirect: "follow",
-				signal: withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS),
-			}),
-		);
+		response = await fetchImpl(options.url, {
+			redirect: "follow",
+			signal: withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS),
+		});
 	} catch (err) {
 		if (isTimeoutError(err)) throw timeoutError(err);
 		if (isUnsupportedProxyError(err)) throw new Error(unsupportedProxyMessage(), { cause: err });

@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
+import { decodeWorkerStdoutFrame } from "./stdout-frame";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -315,6 +316,12 @@ export function createWorkerSubprocess<Outbound>(options: {
 	reportCleanExit?: boolean;
 	/** Whether an idle worker should stop keeping the parent event loop alive. */
 	unref?: boolean;
+	/**
+	 * Read newline-delimited JSON frames from the child's stdout as well as its
+	 * IPC channel. The JS-eval worker writes every outbound frame there so a
+	 * hard kill cannot discard output that is still queued in the child runtime.
+	 */
+	stdoutFrames?: boolean;
 }): SpawnedSubprocess<Outbound> {
 	const inbound = new Set<(message: Outbound) => void>();
 	const errors = new Set<(error: Error) => void>();
@@ -338,7 +345,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 		detached: options.detached,
 		env: options.env,
 		stdin: "ignore",
-		stdout: "ignore",
+		stdout: options.stdoutFrames ? "pipe" : "ignore",
 		stderr: stderrCapture.target,
 		serialization: "advanced",
 		windowsHide: true,
@@ -368,6 +375,40 @@ export function createWorkerSubprocess<Outbound>(options: {
 			});
 		},
 	});
+	const stdout = options.stdoutFrames
+		? (proc as unknown as { stdout?: ReadableStream<Uint8Array> }).stdout
+		: undefined;
+	if (stdout) {
+		const decoder = new TextDecoder();
+		let pending = "";
+		const dispatch = (line: string): void => {
+			const message = decodeWorkerStdoutFrame(line.replace(/\r$/, ""));
+			if (message === undefined) return;
+			for (const handler of inbound) handler(message as Outbound);
+		};
+		void (async () => {
+			const reader = stdout.getReader();
+			try {
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					pending += decoder.decode(value, { stream: true });
+					let newline = pending.indexOf("\n");
+					while (newline >= 0) {
+						dispatch(pending.slice(0, newline));
+						pending = pending.slice(newline + 1);
+						newline = pending.indexOf("\n");
+					}
+				}
+				pending += decoder.decode();
+				if (pending) dispatch(pending);
+			} catch {
+				// The pipe closed; the exit path reports any worker failure.
+			} finally {
+				reader.releaseLock();
+			}
+		})();
+	}
 	// Bun raises a malformed advanced-serialization frame as a process-global
 	// uncaughtException with no channel attribution (oven-sh/bun#37287). Register
 	// a fault handler so that failure rejects this worker's in-flight requests and

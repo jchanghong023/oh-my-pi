@@ -976,6 +976,7 @@ function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 		exitLabel: "JS eval worker",
 		detached: shouldDetachKernel(process.platform),
 		reportCleanExit: true,
+		stdoutFrames: true,
 		unref: false,
 	});
 	const pid = spawned.proc.pid;

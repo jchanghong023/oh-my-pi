@@ -24,6 +24,8 @@
 
 ### Fixed
 
+- Standalone binaries can embed only the requested x64 addon variant; Linux release packages use the glibc 2.17 baseline, Windows the modern addon.
+- The published native core now includes `native/offline-root.js` and its type declarations, so `@oh-my-pi/pi-natives` imports after installation.
 - Reduced Snapcompact frame sizes with indexed PNGs while retaining antialiased text.
 - Improved URL reading to preserve model tables, source-code indentation, linked content cards, meaningful button labels, and sign-in instructions while removing unrelated news, footer content, and empty whitespace-only paragraphs.
 - Fixed `Process.terminate` so descendants that start their own sessions are still terminated reliably.

@@ -1,4 +1,4 @@
-import { spillUrl } from "@oh-my-pi/pi-utils";
+import { parseSpillUrl, spillUrl } from "@oh-my-pi/pi-utils";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { OutputArtifactError } from "./streaming-output";
 import { formatGroupedFiles } from "./grouped-file-output";
@@ -207,6 +207,22 @@ export const RAW_SELECTOR = ":raw";
 /** The footer naming the spill that holds the raw output a tool result was cut from, with the `:raw` selector for verbatim reads. */
 export function formatRawOutputNotice(artifactId: string): string {
 	return `${RAW_OUTPUT_PREFIX}${spillUrl(artifactId)}${RAW_SELECTOR}${RAW_OUTPUT_SUFFIX}`;
+}
+
+/** Output without its trailing raw-output footer, and the bare spill it named. */
+export function stripRawOutputNotice(text: string): { text: string; artifactId?: string } {
+	let artifactId: string | undefined;
+	const stripped = stripTrailingNotice(text, line => {
+		if (!line.startsWith(RAW_OUTPUT_PREFIX) || !line.endsWith(RAW_OUTPUT_SUFFIX)) return false;
+		const url = line.slice(RAW_OUTPUT_PREFIX.length, line.length - RAW_OUTPUT_SUFFIX.length);
+		const id = parseSpillUrl(url);
+		if (id === undefined) return false;
+		const bare = spillUrl(id);
+		if (url !== bare && url !== `${bare}${RAW_SELECTOR}`) return false;
+		artifactId = String(id);
+		return true;
+	});
+	return artifactId === undefined ? { text } : { text: stripped, artifactId };
 }
 
 /** The column-cap clause {@link formatOutputNotice} puts in a notice, alone or after other parts. */

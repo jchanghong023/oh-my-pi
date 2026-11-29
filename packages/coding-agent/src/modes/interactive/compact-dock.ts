@@ -4,8 +4,9 @@ import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, truncate as truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
+import { isSettledJobFrame } from "../../session/transcript/tool-execution";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
 import { wrapTextWithAnsi } from "../../utils/text-width";
 import { CompactFileDiff } from "../compact-file-diff";
@@ -50,6 +51,8 @@ type TrackedCall = {
 	intent?: string;
 	/** Dispatched to the executor; false while the arguments are still streaming. */
 	started: boolean;
+	/** The call returned but its background job still runs; keep it as current work. */
+	background?: boolean;
 };
 
 /** Only display facts; the session remains the owner of the full tool state. */
@@ -172,9 +175,15 @@ export class CompactDock {
 				get displayMode() {
 					return ctx.displayMode;
 				},
-				settled: () => this.#settled(),
+				get viewSession() {
+					return ctx.viewSession;
+				},
+				get shell() {
+					return ctx.shell;
+				},
 			},
 			() => this.#availableRows() - (this.#diffHasRows() ? 3 : 0),
+			(id, file) => this.#diff.coveredDiff(id, file),
 			invalidate,
 		);
 		const repaint = mountCompactDock(
@@ -206,17 +215,16 @@ export class CompactDock {
 	observe(event: AgentSessionEvent): void {
 		this.#stage = nextModelStage(this.#stage, event);
 		this.#trackCalls(event);
-		// Diffs stay current for a switch into compact mid-turn; the output
-		// preview follows the visible dock only.
+		// Diffs stay current for a switch into compact mid-turn. Output comes
+		// from the session's retained live facts, so it survives this switch.
 		this.#diff.observe(event);
-		if (this.#active.peek()) this.#output.observe(event);
 		this.invalidate();
 	}
 
 	restore(): void {
 		if (!this.#active.peek()) return;
 		this.#seedPendingCalls();
-		this.#output.restore(this.ctx.viewSession.activeToolExecutionUpdates());
+		this.#output.restore();
 		this.#diff.restore(this.ctx.viewSession.agent.state.messages);
 		this.invalidate();
 	}
@@ -241,12 +249,12 @@ export class CompactDock {
 	#trackCalls(event: AgentSessionEvent): void {
 		switch (event.type) {
 			case "agent_start":
-				this.#calls.clear();
+				for (const call of this.#calls.values()) if (!call.background) this.#calls.delete(call.id);
 				this.#seedPendingCalls();
 				this.#stage = event.resumedToolCallIds?.length ? null : "waiting";
 				return;
 			case "turn_start":
-				this.#calls.clear();
+				for (const call of this.#calls.values()) if (!call.background) this.#calls.delete(call.id);
 				return;
 			case "agent_end":
 				this.#calls.clear();
@@ -270,9 +278,33 @@ export class CompactDock {
 				}
 				return;
 			}
-			case "tool_execution_end":
+			case "tool_execution_update": {
+				const call = this.#calls.get(event.toolCallId);
+				if (!call) return;
+				call.name = event.toolName;
+				if (event.args != null && (!isRecord(event.args) || Object.keys(event.args).length > 0))
+					call.args = event.args;
+				const details = isRecord(event.partialResult?.details) ? event.partialResult.details : undefined;
+				if (isSettledJobFrame(details)) {
+					if (call.background) this.#calls.delete(event.toolCallId);
+					else call.started = true;
+				}
+				return;
+			}
+			case "tool_execution_end": {
+				const call = this.#calls.get(event.toolCallId);
+				if (!call) return;
+				const details = isRecord(event.result?.details) ? event.result.details : undefined;
+				const job = isRecord(details?.async) ? details.async : undefined;
+				if (!event.isError && details?.cancelled !== true && job?.state === "running") {
+					call.name = event.toolName;
+					call.started = true;
+					call.background = true;
+					return;
+				}
 				this.#calls.delete(event.toolCallId);
 				return;
+			}
 			case "message_update": {
 				if (event.message.role !== "assistant") return;
 				for (const block of event.message.content) {
@@ -298,8 +330,22 @@ export class CompactDock {
 		}
 	}
 
-	/** Recover dispatched calls on a switch into compact while tools are already running. */
+	/** Recover dispatched and background calls after a display or focus switch. */
 	#seedPendingCalls(): void {
+		for (const snapshot of this.ctx.viewSession.getLiveToolOutputSnapshot()) {
+			if (this.#calls.has(snapshot.toolCallId)) continue;
+			const details = isRecord(snapshot.result?.details) ? snapshot.result.details : undefined;
+			const job = isRecord(details?.async) ? details.async : undefined;
+			if (job?.state !== "running") continue;
+			this.#calls.set(snapshot.toolCallId, {
+				id: snapshot.toolCallId,
+				name: snapshot.toolName,
+				args: snapshot.args,
+				intent: snapshot.intent,
+				started: true,
+				background: true,
+			});
+		}
 		const state = this.ctx.viewSession.agent.state;
 		if (state.pendingToolCalls.size === 0) return;
 		const updates = this.ctx.viewSession.activeToolExecutionUpdates();
@@ -323,16 +369,6 @@ export class CompactDock {
 				started: true,
 			});
 		}
-	}
-
-	/** The whole task, the wait row and the dock's own work have stopped. */
-	#settled(): boolean {
-		return (
-			this.#calls.size === 0 &&
-			!this.ctx.viewSession.hasPendingWake &&
-			!this.ctx.viewSession.isCompacting &&
-			this.asyncWaitLabel() === undefined
-		);
 	}
 
 	#diffHasRows(): boolean {

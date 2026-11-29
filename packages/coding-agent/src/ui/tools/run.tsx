@@ -6,7 +6,7 @@
  * card (`src/ui/styles/tools/run.ts`).
  */
 import * as path from "node:path";
-import { formatBytes, getProjectDir, parseSpillUrl, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
+import { formatBytes, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
@@ -15,8 +15,6 @@ import {
 	formatTruncationMetaNotice,
 	type MinimizedMeta,
 	type OutputMeta,
-	RAW_SELECTOR,
-	stripTrailingNotice,
 } from "../../tools/output-meta-format";
 import { shortenPath } from "../../utils/render-utils";
 
@@ -157,25 +155,6 @@ export function displayWorkdir(workdir: string | undefined, projectDir: string =
 /** Text as one plain line for a shell command preview. */
 export function shellLineText(text: string): string {
 	return replaceTabs(sanitizeText(text)).replace(/[\r\n]/g, " ");
-}
-
-const RAW_OUTPUT_PREFIX = "[raw output: ";
-const RAW_OUTPUT_SUFFIX = "]";
-
-/** Output without its trailing `[raw output: <spill>]` footer, and the spill it named. */
-export function stripRawOutputNotice(text: string): { text: string; artifactId?: string } {
-	let artifactId: string | undefined;
-	const stripped = stripTrailingNotice(text, line => {
-		if (!line.startsWith(RAW_OUTPUT_PREFIX) || !line.endsWith(RAW_OUTPUT_SUFFIX)) return false;
-		const url = line.slice(RAW_OUTPUT_PREFIX.length, line.length - RAW_OUTPUT_SUFFIX.length);
-		const id = parseSpillUrl(url);
-		if (id === undefined) return false;
-		const bare = spillUrl(id);
-		if (url !== bare && url !== `${bare}${RAW_SELECTOR}`) return false;
-		artifactId = String(id);
-		return true;
-	});
-	return artifactId === undefined ? { text } : { text: stripped, artifactId };
 }
 
 /** `git 120.4KB → 3.2KB`: the minimizer that ran and the bytes it took the output from and to. */

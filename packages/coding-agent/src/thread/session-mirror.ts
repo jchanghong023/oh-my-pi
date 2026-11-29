@@ -38,6 +38,7 @@ import type {
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentViewToolSchema,
+	LiveToolOutputSnapshot,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
@@ -193,6 +194,8 @@ export interface SessionViewState {
 	 * starts a watch; main keeps it current from the forwarded event stream.
 	 */
 	activeToolExecutionUpdates: ToolExecutionUpdateEvent[];
+	/** Retained compact Output facts, sent when the view attaches. */
+	liveToolOutput: readonly LiveToolOutputSnapshot[];
 }
 
 /** One field of {@link SessionViewState}. */

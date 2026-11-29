@@ -20,6 +20,8 @@ export const EMBEDDED_ADDON_ZSTD_LEVEL = 19;
 export interface NativeEmbedTarget {
 	readonly platform: string;
 	readonly arch: string;
+	/** Embed only this x64 variant; omitted SDK builds retain both available variants. */
+	readonly x64Variant?: "baseline" | "modern";
 }
 
 /** Inputs for {@link embeddedAddonFiles}. */
@@ -48,16 +50,20 @@ export interface EmbedOptions extends NativeEmbedTarget {
 export async function embeddedAddonFiles({
 	platform,
 	arch,
+	x64Variant,
 	nativeDir = defaultNativeDir,
 	version = packageJson.version,
 }: EmbedOptions): Promise<Record<string, string | Uint8Array>> {
+	if (x64Variant !== undefined && (arch !== "x64" || (x64Variant !== "baseline" && x64Variant !== "modern"))) {
+		throw new Error(`Invalid explicit native x64 variant ${JSON.stringify(x64Variant)} for ${platform}-${arch}.`);
+	}
 	const platformTag = `${platform}-${arch}`;
 	const candidates =
 		arch === "x64"
 			? [
 					{ variant: "modern", filename: `pi_natives.${platformTag}-modern.node` },
 					{ variant: "baseline", filename: `pi_natives.${platformTag}-baseline.node` },
-				]
+				].filter(candidate => x64Variant === undefined || candidate.variant === x64Variant)
 			: [{ variant: "default", filename: `pi_natives.${platformTag}.node` }];
 
 	// Override keys must equal the bundler's symlink-resolved module paths.

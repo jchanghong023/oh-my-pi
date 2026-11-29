@@ -2,6 +2,7 @@
  * Check for and install updates.
  */
 
+import { formatBytes } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { updateHelp as commandHelp } from "../cli/command-help";
@@ -29,15 +30,31 @@ export default class Update extends Command {
 		if (flags.plugins) {
 			await pluginCli.runPluginCommand({ action: "upgrade", args: [], flags: flags.check ? { dryRun: true } : {} });
 		} else {
+			const tty = process.stdout.isTTY === true;
+			let progressLine = false;
+			const onProgress: updateCli.UpdateProgressListener | undefined = tty
+				? progress => {
+						if (progress.phase === "downloading") {
+							progressLine = true;
+							process.stdout.write(`\r  ${formatBytes(progress.received)} / ${formatBytes(progress.total)}    `);
+						} else if (progressLine) {
+							process.stdout.write("\n");
+							progressLine = false;
+						}
+					}
+				: undefined;
 			try {
 				await updateCli.runUpdateCommand({
 					force: flags.force,
 					check: flags.check,
 					channel: flags.canary ? "canary" : flags.stable ? "stable" : undefined,
+					...(onProgress ? { onProgress } : {}),
 				});
 			} catch (err) {
 				console.error(chalk.red(err instanceof Error ? err.message : String(err)));
 				process.exit(1);
+			} finally {
+				if (progressLine) process.stdout.write("\n");
 			}
 		}
 	}

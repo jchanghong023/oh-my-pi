@@ -12,8 +12,7 @@ import type { JSXNode, UiEvent } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../../tools/output-meta-format";
-import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
-import { formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
+import { isSoleToolInvocation, stripBashNotices } from "../../tools/details/bash";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -30,7 +29,6 @@ import {
 	RunOutput,
 	type RunState,
 	shellLineText,
-	stripRawOutputNotice,
 } from "./run";
 
 /** Shell result details the presenter reads. */
@@ -66,35 +64,6 @@ export interface BashRenderContext {
 	readonly timeout?: number;
 	/** Host lookup of mounted tools behind the run's tool commands. */
 	readonly resolveToolCommandMounted?: ToolCommandResolver;
-}
-
-/** Characters that make a command line more than one simple command (outside single quotes). */
-const COMPOUND_CHARS = new Set(["|", "&", ";", "<", ">", "(", ")", "$", "`", "\n"]);
-
-/** Whether `command` is one simple invocation of `tool`: no pipes, lists, redirections or substitutions. */
-function isSoleInvocation(command: string | undefined, tool: string): boolean {
-	const line = command?.trim();
-	if (!line || (line !== tool && !line.startsWith(`${tool} `) && !line.startsWith(`${tool}\t`))) return false;
-	let quote: "'" | '"' | undefined;
-	for (let i = 0; i < line.length; i++) {
-		const ch = line[i]!;
-		if (quote === "'") {
-			if (ch === "'") quote = undefined;
-			continue;
-		}
-		if (ch === "\\") {
-			i++;
-			continue;
-		}
-		if (quote === '"') {
-			if (ch === '"') quote = undefined;
-			else if (ch === "$" || ch === "`") return false;
-			continue;
-		}
-		if (ch === "'" || ch === '"') quote = ch;
-		else if (COMPOUND_CHARS.has(ch)) return false;
-	}
-	return true;
 }
 
 /** A footer fact of the terminal look: an icon (symbol key) and text, dim unless `color`. */
@@ -234,23 +203,6 @@ function callIntent(args: unknown): string | undefined {
 	const value = argsRecord(args)?.[INTENT_FIELD];
 	// The brief label (`Listing files` of `Listing files: Which files changed?`).
 	return typeof value === "string" ? toolIntentLabel(value).replace(/\s+/g, " ").trim() || undefined : undefined;
-}
-
-/** Output with the LLM-facing notices (background, exit, wall time, artifact, truncation) removed. */
-function stripNotices(raw: string, details: BashDetails | undefined): { text: string; artifactId?: string } {
-	const job = details?.async;
-	let text =
-		job?.state === "running"
-			? stripTrailingNotice(raw, line => {
-					const prefix = `[backgrounded as ${job.jobId}`;
-					return line.startsWith(prefix) && (line[prefix.length] === "," || line[prefix.length] === " ");
-				})
-			: raw;
-	text = stripOutputNotice(text, details?.meta);
-	if (details?.exitCode !== undefined) text = stripTrailingNotice(text, formatExitCodeNotice(details.exitCode));
-	if (details?.wallTimeMs !== undefined && details.wallTimeNoticeEmitted !== false)
-		text = stripTrailingNotice(text, formatWallTimeNotice(details.wallTimeMs));
-	return stripRawOutputNotice(text);
 }
 
 function runState(
@@ -475,7 +427,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const isError = result.isError === true;
 			const isPartial = state.isPartial;
 			const raw = context?.output ?? resultText(result);
-			const stripped = stripNotices(raw, details);
+			const stripped = stripBashNotices(raw, details);
 			const output = stripped.text.trimEnd();
 			const expanded = context?.expanded ?? state.expanded;
 			const showingFull = expanded && context?.isFullOutput === true;
@@ -492,7 +444,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const meta = details?.meta;
 			const dispatches = details?.toolCommands ?? [];
 			const only = dispatches.length === 1 ? dispatches[0] : undefined;
-			const sole = only?.mode === "execute" && isSoleInvocation(config.command(args), only.tool);
+			const sole = only ? isSoleToolInvocation(config.command(args), only) : false;
 			const commandNodes = dispatches.map((dispatch, index) => {
 				const running = isPartial && index === dispatches.length - 1;
 				const nested: ToolViewState = {

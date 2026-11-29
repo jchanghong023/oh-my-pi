@@ -1,4 +1,4 @@
-import { USER_AGENT, getInstallId } from "@oh-my-pi/pi-utils";
+import { USER_AGENT, getInstallId, isCompanyOffline } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { toClinePassPublicModelId } from "../cline-pass-model-id";
 import {
@@ -193,6 +193,13 @@ export function fetchWellKnownModels(fetchImpl?: FetchImpl, signal?: AbortSignal
 }
 
 function fetchRevalidatedWellKnownModels(fetchImpl?: FetchImpl, signal?: AbortSignal): Promise<unknown> {
+	// OMP_OFFLINE: catalog.stencil.so is public. Fail closed so every caller
+	// falls back to the SQLite cache or bundled slice without a network attempt.
+	// Reject instead of resolving an empty catalog: an empty success would make
+	// the pass authoritative and prune the cached rows.
+	if (isCompanyOffline()) {
+		return Promise.reject(new Error("models.dev catalog disabled in OMP_OFFLINE"));
+	}
 	const session = getCatalogSession(fetchImpl);
 	if (!session.inflight) {
 		session.inflight = withOpenAICompatibleDiscoveryTimeout(

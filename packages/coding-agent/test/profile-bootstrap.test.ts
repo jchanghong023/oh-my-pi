@@ -17,6 +17,24 @@ describe("extractProfileFlags", () => {
 		});
 	});
 
+	it("accepts -P as a --profile alias", () => {
+		expect(extractProfileFlags(["-P", "work", "follow up"])).toEqual({
+			argv: ["follow up"],
+			profile: "work",
+			aliasName: undefined,
+		});
+		expect(parseArgs(["-P", "work"]).profile).toBe("work");
+		expect(() => extractProfileFlags(["-P", "--version"])).toThrow("-P requires a profile name");
+		// `--`, subcommand-owned args, and string-flag values keep their meaning.
+		expect(extractProfileFlags(["grep", "-P", "work"])).toEqual({
+			argv: ["grep", "-P", "work"],
+			profile: undefined,
+			aliasName: undefined,
+		});
+		expect(extractProfileFlags(["--", "-P", "work"]).profile).toBeUndefined();
+		expect(extractProfileFlags(["--system-prompt", "-P", "work"]).profile).toBeUndefined();
+	});
+
 	it("does not eat the value of known string-valued flags", () => {
 		// `omp --system-prompt --profile foo` must pass the literal `--profile`
 		// through to the launch parser (it's the system prompt) and `foo` is the

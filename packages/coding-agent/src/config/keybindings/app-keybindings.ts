@@ -113,11 +113,11 @@ export const KEYBINDINGS = {
 		description: "Reset terminal display",
 	},
 	"app.thinking.cycle": {
-		defaultKeys: "shift+tab",
+		defaultKeys: process.platform === "darwin" ? ["alt+e", "f6"] : "alt+e",
 		description: "Cycle thinking level",
 	},
 	"app.thinking.toggle": {
-		defaultKeys: "ctrl+t",
+		defaultKeys: "alt+p",
 		description: "Toggle thinking mode",
 	},
 	"app.prompt.enhance": {
@@ -137,7 +137,7 @@ export const KEYBINDINGS = {
 		description: "Select model",
 	},
 	"app.model.selectTemporary": {
-		defaultKeys: "alt+p",
+		defaultKeys: "ctrl+t",
 		description: "Select temporary model for current session",
 	},
 	"app.tools.expand": {
@@ -349,7 +349,7 @@ export const KEYBINDINGS = {
 		description: "Jump to the next branch in /tree",
 	},
 	"app.plan.toggle": {
-		defaultKeys: "alt+shift+p",
+		defaultKeys: "shift+tab",
 		description: "Toggle plan mode",
 	},
 	"app.history.search": {

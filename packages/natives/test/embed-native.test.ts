@@ -55,6 +55,28 @@ describe("native addon embedding", () => {
 		}
 	});
 
+	it("embeds only the requested x64 variant", async () => {
+		const nativeDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-embed-"));
+		try {
+			const stamp = "PI_NATIVES_VERSION_STAMP:18.1.1\0";
+			await Bun.write(path.join(nativeDir, "pi_natives.linux-x64-modern.node"), `modern ${stamp}`.repeat(64));
+			await Bun.write(path.join(nativeDir, "pi_natives.linux-x64-baseline.node"), `baseline ${stamp}`.repeat(64));
+			const files = await embeddedAddonFiles({
+				platform: "linux",
+				arch: "x64",
+				x64Variant: "baseline",
+				nativeDir,
+				version: "18.1.1",
+			});
+			expect(Object.keys(files).map(key => path.basename(key))).toEqual([
+				"pi_natives.linux-x64-baseline.node.zst",
+				"embedded-addon.js",
+			]);
+		} finally {
+			await fs.rm(nativeDir, { recursive: true, force: true });
+		}
+	});
+
 	it("emits a manifest whose zstd frames the loader extracts back to the addon", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-embed-"));
 		const nativeDir = path.join(root, "native");
