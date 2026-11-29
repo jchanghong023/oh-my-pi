@@ -717,7 +717,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #compactDock: CompactDock;
 	/** The one applied display mode; a signal so the clean projection repaints in place. */
 	readonly #displayMode = signal<DisplayMode | undefined>(undefined);
+	/** One OSC 7501 capability query per enabled period. */
 	#programStatusProbeStarted = false;
+	/** Drops the pending query's reply interceptor when reporting is disabled mid-probe. */
+	#programStatusProbeStop: (() => void) | undefined;
 	/** The view's display flags as signals the blocks read (the fields below write them). */
 	readonly #display: DisplayFlags = {
 		toolOutputExpanded: signal(false),
@@ -825,7 +828,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#todoPhasesOwner?: AgentViewSession;
 	#todoHudHidden = false;
 	#hideThinkingBlock = false;
-	/** Ctrl+T: thinking hidden (the blocks read the effective state, see {@link effectiveHideThinkingBlock}). */
+	/** Alt+P: thinking hidden (the blocks read the effective state, see {@link effectiveHideThinkingBlock}). */
 	get hideThinkingBlock(): boolean {
 		return this.#hideThinkingBlock;
 	}
@@ -842,7 +845,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	get hasDisplayableThinkingContent(): boolean {
 		return this.#sessionsWithDisplayableThinkingContent.has(this.viewSession);
 	}
-	/** Record received reasoning content so Ctrl+T can reveal it even when model metadata says thinking is off. */
+	/** Record received reasoning content so Alt+P can reveal it even when model metadata says thinking is off. */
 	noteDisplayableThinkingContent(message: AgentMessage): boolean {
 		if (this.hasDisplayableThinkingContent || !messageHasDisplayableThinking(message, this.proseOnlyThinking)) {
 			return false;
@@ -1934,16 +1937,23 @@ export class InteractiveMode implements InteractiveModeContext {
 	/**
 	 * Ask whether the terminal keeps OSC 7501 program-status records (working/blocked); only a
 	 * confirmed receiver gets them. Multiplexers can consume the query or leak the reply into the
-	 * pane, so their panes are not asked.
+	 * pane, so their panes are not asked. Disabling removes the pending reply listener.
 	 */
 	#probeProgramStatus(): void {
-		if (!cfgTerminalProgramStatus.get(this.settings) || this.#programStatusProbeStarted) return;
+		if (!cfgTerminalProgramStatus.get(this.settings)) {
+			this.#programStatusProbeStop?.();
+			this.#programStatusProbeStop = undefined;
+			this.#programStatusProbeStarted = false;
+			return;
+		}
+		if (this.#programStatusProbeStarted) return;
 		const driver = this.shell.host?.driver;
 		if (!driver || insideMultiplexer(Bun.env)) return;
 		this.#programStatusProbeStarted = true;
 		const stop = this.interceptInput(event => {
 			if (event.type !== "osc" || !event.raw.startsWith("\x1b]7501;")) return false;
 			stop();
+			this.#programStatusProbeStop = undefined;
 			const fields = /^\x1b\]7501;\?((?::[^\x07\x1b]*)?)(?:\x07|\x1b\\)$/u.exec(event.raw)?.[1];
 			if (fields === undefined) return true;
 			let states: string[] | undefined;
@@ -1958,7 +1968,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			setProgramStatusSupported(states === undefined || (states.includes("working") && states.includes("blocked")));
 			return true;
 		});
-		this.#eventBusUnsubscribers.push(stop);
+		this.#programStatusProbeStop = stop;
 		driver.writeRaw("\x1b]7501;?\x1b\\");
 	}
 
@@ -3863,7 +3873,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (any("tui.titleSpinner")) setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
 		if (any("terminal.programStatus")) {
 			setProgramStatusEnabled(next["terminal.programStatus"]);
-			if (next["terminal.programStatus"]) this.#probeProgramStatus();
+			this.#probeProgramStatus();
 		}
 		if (any("motion")) {
 			setTerminalTitleSpinnerInterval(next.motion.titleSpinnerInterval);
@@ -7129,6 +7139,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#extensionUiController.clearExtensionTerminalInputListeners();
 		this.#extensionUiController.clearHookWidgets();
 		this.#extensionUiController.disposeComposerShapes();
+		this.#programStatusProbeStop?.();
+		this.#programStatusProbeStop = undefined;
 		for (const unsubscribe of this.#eventBusUnsubscribers) {
 			unsubscribe();
 		}

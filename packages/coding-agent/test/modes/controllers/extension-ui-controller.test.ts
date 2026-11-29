@@ -23,6 +23,7 @@ import {
 	disposeProgramStatus,
 	initProgramStatus,
 	setProgramStatusEnabled,
+	setProgramStatusSupported,
 	setRunStatus,
 } from "../../../src/utils/run-status";
 import * as titleGenerator from "../../../src/utils/title-generator";
@@ -887,6 +888,7 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		});
 		initProgramStatus();
 		setProgramStatusEnabled(true);
+		setProgramStatusSupported(true);
 		setRunStatus({ state: "working" });
 		writes.length = 0;
 	});

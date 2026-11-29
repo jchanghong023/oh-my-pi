@@ -32,6 +32,9 @@ OMP_FORCE_RUST_TASKS=1 bun run test    # 全量本地 TS + Rust 测试（nextest
 - 变量逐条生效；PowerShell 需先 `$env:OMP_FORCE_RUST_TASKS=1`。
 - `bun run test` 是全量本地 TS，不是 fork 改动范围。
 - 禁止 `tsc`；Rust 测试须走 `bun run test:rs`，禁止裸 `cargo test`。
+- TUI 显示和交互测试优先复用现有进程内真实 `InteractiveMode` 测试（`test/helpers/mode-terminal.ts`、`test/interactive-terminal-e2e.test.ts`），用 `bun test` 运行；Windows 同样适用。
+- 只有需要验证真实 PTY/ConPTY 行为（尺寸、粘贴、鼠标等），且现有测试覆盖不到时，才先用 `bun run dev` 启动，再用 `tui-test` 做本机验收；不得为此编译完整二进制。
+- `tui-test` 是可选的本机验收工具，不是强制测试入口。
 
 ## Default Context
 

@@ -16,15 +16,15 @@ OMP MUST 提供从公开 CNB 来源安装 Linux glibc x64 或 Windows x64 独立
 
 ### Requirement: 安装占用与部分失败
 
-安装和更新 MUST 在占用或替换失败时保护可用安装；PATH 设置失败须报告部分完成。
+安装和更新 MUST 在占用或替换失败时保护可用安装。Linux 安装器检查 PATH，缺少安装目录时提供手动指引，不修改 Shell 启动文件；Windows 安装器写入 PATH 失败时须报告部分完成。
 
 #### Scenario: 旧会话或旧程序仍在运行
 - **WHEN** Linux 检测到旧会话运行，或 Windows 遇到目标程序占用
 - **THEN** Linux 提示重启；Windows 先尝试移开旧程序，只有核对占用进程的映像路径后才可结束该进程。
 
-#### Scenario: 替换或 PATH 设置失败
-- **WHEN** 文件替换或 PATH 设置失败
-- **THEN** 替换失败时尽量保留旧版或已校验的新文件；PATH 设置失败时报部分完成，不宣称全部成功。
+#### Scenario: 替换失败或 Windows PATH 写入失败
+- **WHEN** 文件替换失败，或 Windows 安装器尝试写入 PATH 但未成功
+- **THEN** 替换失败时尽量保留旧版或已校验的新文件；PATH 写入失败时保留可用安装并报告部分完成，不宣称全部成功。
 
 ### Requirement: 手动更新及内网禁用
 

@@ -83,7 +83,7 @@ async function replaceAfterWindowsRenameFailure(
 			throw new Error(
 				`Failed to replace file after ${toError(renameError).message} (retry: ${
 					toError(replaceError).message
-				}; rollback: ${toError(rollbackError).message})`,
+				}; rollback: ${toError(rollbackError).message}). Recovery file: ${backupPath}`,
 				{ cause: toError(renameError) },
 			);
 		}

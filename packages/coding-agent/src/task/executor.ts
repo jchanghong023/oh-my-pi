@@ -5047,6 +5047,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
+			const modelSelectionStartedAt = performance.now();
 			const {
 				model,
 				thinkingLevel: resolvedThinkingLevel,
@@ -5078,7 +5079,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				});
 			}
 			if (authFallbackUsed && model) {
+				// A real parent-model substitution is a degraded result, not a failure;
+				// `operationId` ties it to this launch's other diagnostic records.
 				logger.warn("Subagent model has no working credentials; falling back to parent session model", {
+					operationId: id,
+					stage: "model-selection",
+					result: "degraded",
+					elapsedMs: Math.round(performance.now() - modelSelectionStartedAt),
 					requested: modelPatterns,
 					parentModel: options.parentActiveModelPattern,
 					resolvedProvider: model.provider,

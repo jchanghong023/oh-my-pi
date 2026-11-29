@@ -30,7 +30,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { manyToolName } from "../fixtures/many-tools-mcp";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { logger, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -731,20 +731,39 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 			model.provider === parentModel.provider ? "test-key" : undefined,
 		);
 
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, name: "scout", model: [`${requested.provider}/${requested.id}`] },
-			parentActiveModelPattern: `${parentModel.provider}/${parentModel.id}`,
-			serviceTierOverride: "scale",
-			id: "subagent-agent-service-tier-auth-fallback",
-			settings: Settings.isolated({ "tier.subagent": "priority" }),
-			modelRegistry,
-		});
+		const events: logger.LogEvent[] = [];
+		const unregister = logger.registerLogSink(event => events.push(event));
+		try {
+			const result = await runSubprocess({
+				...baseOptions,
+				agent: { ...baseAgent, name: "scout", model: [`${requested.provider}/${requested.id}`] },
+				parentActiveModelPattern: `${parentModel.provider}/${parentModel.id}`,
+				serviceTierOverride: "scale",
+				id: "subagent-agent-service-tier-auth-fallback",
+				settings: Settings.isolated({ "tier.subagent": "priority" }),
+				modelRegistry,
+			});
 
-		expect(result.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.model?.provider).toBe(parentModel.provider);
-		// `scale` is an OpenAI-only tier: it lands on the fallback family and never on Anthropic.
-		expect(childTiers(spy.mock.calls[0]?.[0])).toEqual({ openai: "scale" });
+			expect(result.exitCode).toBe(0);
+			expect(spy.mock.calls[0]?.[0]?.model?.provider).toBe(parentModel.provider);
+			// `scale` is an OpenAI-only tier: it lands on the fallback family and never on Anthropic.
+			expect(childTiers(spy.mock.calls[0]?.[0])).toEqual({ openai: "scale" });
+
+			// The real parent-model substitution is recorded as a degraded
+			// result under this launch's id, distinct from failures.
+			const degraded = events.find(
+				event =>
+					event.message === "Subagent model has no working credentials; falling back to parent session model",
+			);
+			expect(degraded?.context).toMatchObject({
+				operationId: "subagent-agent-service-tier-auth-fallback",
+				stage: "model-selection",
+				result: "degraded",
+				elapsedMs: expect.any(Number),
+			});
+		} finally {
+			unregister();
+		}
 	});
 
 	it("scopes a concrete override to the model the session resolves instead of broadcasting it", async () => {

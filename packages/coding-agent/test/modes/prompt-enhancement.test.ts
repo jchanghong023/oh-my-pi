@@ -1,10 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgOffline } from "../../src/config/auxiliary-model-policy";
 import { Settings } from "../../src/config/settings";
 import {
 	canOptimizePrompt,
+	enhancePrompt,
 	finalizeEnhancementResponse,
 	selectEnhancementModel,
 } from "../../src/modes/controllers/prompt-enhancement";
@@ -15,7 +16,11 @@ function model(provider: string, id: string) {
 	return bundled;
 }
 
-function sessionFor(settings: Settings, active: ReturnType<typeof model>, available: ReturnType<typeof model>[]) {
+function sessionFor(
+	settings: Settings,
+	active: ReturnType<typeof model> | undefined,
+	available: ReturnType<typeof model>[],
+) {
 	return {
 		settings,
 		model: active,
@@ -32,6 +37,17 @@ function sessionFor(settings: Settings, active: ReturnType<typeof model>, availa
 	};
 }
 
+const originalOmpOffline = process.env.OMP_OFFLINE;
+
+beforeEach(() => {
+	delete process.env.OMP_OFFLINE;
+});
+
+afterEach(() => {
+	if (originalOmpOffline === undefined) delete process.env.OMP_OFFLINE;
+	else process.env.OMP_OFFLINE = originalOmpOffline;
+});
+
 describe("prompt enhancement model selection", () => {
 	it("uses the configured lightweight role normally", () => {
 		const openai = model("openai", "gpt-4o");
@@ -42,7 +58,7 @@ describe("prompt enhancement model selection", () => {
 		expect(selectEnhancementModel(sessionFor(settings, openai, [openai, anthropic]))?.id).toBe(anthropic.id);
 	});
 
-	it("never leaves the viewed session's provider in company intranet mode", () => {
+	it("never leaves the viewed session's provider with models.offline enabled", () => {
 		const openai = model("openai", "gpt-4o");
 		const anthropic = model("anthropic", "claude-sonnet-4-5");
 		const settings = Settings.isolated({
@@ -50,6 +66,34 @@ describe("prompt enhancement model selection", () => {
 		});
 		cfgOffline.override(settings, true);
 		expect(selectEnhancementModel(sessionFor(settings, openai, [openai, anthropic]))).toBeUndefined();
+	});
+
+	it("refuses an intranet rewrite without a current session model", async () => {
+		process.env.OMP_OFFLINE = "1";
+		const openai = model("openai", "gpt-4o");
+		const settings = Settings.isolated({ modelRoles: { smol: `${openai.provider}/${openai.id}` } });
+		const session = sessionFor(settings, undefined, [openai]);
+		await expect(enhancePrompt(session, "do it", new AbortController().signal)).rejects.toThrow(
+			/requires a current session model/,
+		);
+	});
+
+	it("rejects an unavailable session provider before resolving credentials when only OMP_OFFLINE is set", async () => {
+		process.env.OMP_OFFLINE = "1";
+		const openai = model("openai", "gpt-4o");
+		const anthropic = model("anthropic", "claude-sonnet-4-5");
+		const settings = Settings.isolated({
+			modelRoles: { smol: `${anthropic.provider}/${anthropic.id}` },
+		});
+		const session = sessionFor(settings, openai, [anthropic]);
+		const resolver = vi.fn(() => {
+			throw new Error("resolver must not run");
+		});
+		session.modelRegistry = { ...session.modelRegistry, resolver };
+		await expect(enhancePrompt(session, "do it", new AbortController().signal)).rejects.toThrow(
+			/No openai model is available/,
+		);
+		expect(resolver).not.toHaveBeenCalled();
 	});
 });
 

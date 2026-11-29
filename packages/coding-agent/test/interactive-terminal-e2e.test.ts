@@ -5,10 +5,11 @@ import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { cfgDisplayToolActivity } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayToolActivity, cfgTerminalProgramStatus } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MULTIPLEXER_ENV_KEYS } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
@@ -83,6 +84,14 @@ describe("libkitty end-to-end", () => {
 		const hits = rows.filter(row => row.includes("hi there omp"));
 		if (hits.length !== 1) dump("viewport after submit", rows);
 		expect(hits.length).toBe(1);
+	});
+
+	it("explains why a blank draft cannot be optimized", async () => {
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await term.settle();
+		term.press("alt+u");
+		await term.waitFor(rows => rows.some(row => row.includes("requires a non-empty draft")));
 	});
 
 	it("keeps the whole buffer clean across non-overflowing width resizes", async () => {
@@ -182,7 +191,7 @@ describe("libkitty end-to-end", () => {
 		}
 	});
 
-	it("hides thinking already retired to native scrollback when Ctrl+T toggles", async () => {
+	it("hides thinking already retired to native scrollback when Alt+P toggles", async () => {
 		const usage: Usage = {
 			input: 0,
 			output: 0,
@@ -227,7 +236,7 @@ describe("libkitty end-to-end", () => {
 		void mode.getUserInput();
 		await term.settle();
 
-		// Observed reasoning content unlocks Ctrl+T and renders the block visible.
+		// Observed reasoning content unlocks Alt+P and renders the block visible.
 		mode.noteDisplayableThinkingContent(thinkingMessage);
 		mode.addMessageToChat(thinkingMessage);
 		for (let i = 0; i < 12; i++) {
@@ -246,8 +255,8 @@ describe("libkitty end-to-end", () => {
 		term.type("LIVE_EDITOR_DRAFT");
 		await term.waitFor(() => viewport().some(row => row.includes("LIVE_EDITOR_DRAFT")));
 
-		// Ctrl+T (0x14): the real keybinding path toggles thinking hidden.
-		term.press("ctrl+t");
+		// Alt+P: the real keybinding path toggles thinking hidden.
+		term.press("alt+p");
 		await term.waitFor(() => !buffer().some(row => row.includes(THINK)));
 
 		// The retired history was cleared and replayed hidden — the marker is gone
@@ -360,6 +369,62 @@ describe("libkitty end-to-end", () => {
 			expect(cfgDisplayToolActivity.get(session.settings)).toBe(display);
 			expect(session.settings.getGlobalSettings().display).toMatchObject({ toolActivity: display });
 			expect(viewport().some(row => row.includes("LIVE_EDITOR_DRAFT"))).toBe(true);
+		}
+	});
+
+	it("asks for OSC 7501 support once per enabled period", async () => {
+		const QUERY = "\x1b]7501;?\x1b\\";
+		const reply = "\x1b]7501;?:states=working,blocked\x1b\\";
+		const count = (text: string) => term.memory.output.join("").split(text).length - 1;
+		const savedEnv = new Map(MULTIPLEXER_ENV_KEYS.map(key => [key, Bun.env[key]] as const));
+		for (const key of MULTIPLEXER_ENV_KEYS) delete Bun.env[key];
+		try {
+			cfgTerminalProgramStatus.set(session.settings, true);
+			await mode.init({ suppressWelcomeIntro: true });
+			await term.settle();
+			expect(count(QUERY)).toBe(1);
+
+			// Off never asks; a late reply to the dropped query does not satisfy the next period.
+			cfgTerminalProgramStatus.set(session.settings, false);
+			await term.settle();
+			term.feed(reply);
+			await term.settle();
+			expect(count(QUERY)).toBe(1);
+
+			cfgTerminalProgramStatus.set(session.settings, true);
+			await term.settle();
+			expect(count(QUERY)).toBe(2);
+
+			// One query per enabled period: the reply does not trigger another.
+			term.feed(reply);
+			await term.settle();
+			expect(count(QUERY)).toBe(2);
+
+			// A later period asks again, still once.
+			cfgTerminalProgramStatus.set(session.settings, false);
+			await term.settle();
+			cfgTerminalProgramStatus.set(session.settings, true);
+			await term.settle();
+			expect(count(QUERY)).toBe(3);
+		} finally {
+			for (const [key, value] of savedEnv) {
+				if (value === undefined) delete Bun.env[key];
+				else Bun.env[key] = value;
+			}
+		}
+	});
+
+	it("skips the OSC 7501 query in a multiplexer pane", async () => {
+		const savedTmux = Bun.env.TMUX;
+		Bun.env.TMUX = "/tmp/tmux-1,1,0";
+		try {
+			cfgTerminalProgramStatus.set(session.settings, true);
+			await mode.init({ suppressWelcomeIntro: true });
+			await term.settle();
+			expect(term.memory.output.join("")).not.toContain("\x1b]7501;?");
+		} finally {
+			if (savedTmux === undefined) delete Bun.env.TMUX;
+			else Bun.env.TMUX = savedTmux;
 		}
 	});
 });

@@ -20,14 +20,15 @@
 4. **终端命令沿用上游会话和协作接口。** `/wt` 由 `new` 的 `builtin-lifecycle.ts` 和 `workspace-tree.ts` 提供基础；仅补工作树放置、复用或保全方面实际缺失的行为。独立的 `/workspace`、`/minimal`、`/jchime`、`/sketch` 接现有命令表、提示和草稿入口。`/loopn` 复用当前轮、后台任务结束和取消信号，不另写全局计时器轮询会话。`/goal-autopilot` 沿 `goals/runtime.ts`、现有 Goal 持久化、队列与压缩继续机制增加无人值守行为；以请求、会话和有效目标绑定本次授权，暂停、替换或切会话不得沿用旧授权，普通 `/goal` 和普通表单不变。`/collab2` 仅添加编号房登记及其生命周期，复用 `new` 的 `builtin-collaboration.ts` 和 `collab/` 的会话传输与来宾接入，不复制协议或改变 `/collab`。
 5. **内置能力只保留产品入口及必要资源。** 沿 `new` 的 CLI、技能、插件和工具发现入口接入 JCH、OpenSpec、Superpowers、Developer Test Agent 和 OpenWiki。`main` 的 `vendor/` 资源、`openwiki-cli.ts`、`openwiki-resources.ts` 与已有运行入口是筛选来源，不照搬整棵依赖、测试或发布树；构建接线仅保留源码运行和独立产物交付确需的部分。OpenWiki 的写入／模型生成入口与查询、预览、浏览、导出分开，后者不经过模型凭据初始化；沿用检查点及既有 Wiki 格式，不引入数据迁移。只移动独立模块，避免为单一适配场景引入通用插件框架。
 6. **安装和更新保持有限的独立入口。** 用 `main` 的 `scripts/install.sh`、`scripts/install.ps1`、`cnb-release-contract.ts` 对照实际安装、日志和元数据合同，和 `new` 的现有更新命令衔接；集中渠道、平台和产物规则，不将 CNB 改造传播到上游通用 CI。先校验再替换；Windows 占用处理只作用于已核对映像路径的目标进程；PATH 和 Browser Relay 的部分失败不得伪报全成功或回滚已生效的更新。这比复刻整个发行流水线改动小，也比只改下载 URL 能覆盖真实安装合同。
-7. **草稿优化复用输入控制器和模型角色。** 在 `new` 的输入提交入口接入按需改写，不新增提示框架、独立模型通道或后台任务。改写使用现有 `smol` 角色；公司内网模式只允许当前会话模型的提供者。空草稿、带图片或视频附件的草稿不发起改写；失败只提示并保留原草稿，不自动提交任务。
-8. **本地变更测试复用 Bun 原生选择与并行。** 根 `package.json` 的 `test:changed` 以当前分支与 `upstream/main` 的 merge-base 作为 `--changed` 基准，先校验该基准是有效提交，无效时不启动测试；支持 Bun 的文件级并行，附加参数原样传给末尾的 `bun test`，后出现的 `--parallel=N` 覆盖默认 worker 数。沿用现有 CI 测试入口的三个测试运行环境变量，不复制分块、超时或调度逻辑，也不改动 CI 和既有入口。
+7. **草稿优化复用输入控制器和模型角色。** 在 `new` 的输入提交入口接入按需改写，不新增提示框架、独立模型通道或后台任务。改写使用现有 `smol` 角色；`OMP_OFFLINE` 或模型离线设置生效时，只从当前会话模型的提供者选取候选，无当前模型或同提供者候选时拒绝，不回退到全局模型池。空草稿、带图片或视频附件的草稿只提示原因，不发起改写；失败保留原草稿，不自动提交任务。
+8. **本地变更测试复用 Bun 原生选择与并行。** 根 `package.json` 的 `test:changed` 以当前分支与 `upstream/main` 的 merge-base 作为 `--changed` 基准，先校验该基准是有效提交，无效时不启动测试；支持 Bun 的文件级并行，附加参数原样传给末尾的 `bun test`，后出现的 `--parallel=N` 覆盖默认 worker 数。沿用现有 CI 测试入口的三个测试运行环境变量，不复制分块、超时或调度逻辑，也不改动 CI 和既有入口。不另建跨包选择器，超出 Bun 导入图的受影响测试按文件显式运行。
 
-9. **快捷键与程序状态探测沿用现有显示层入口。** 在现有 `app-keybindings.ts` 和 `YIELDING_DEFAULTS` 调整默认键，不新增第二套键位表；显式用户绑定优先，备用键让位。OSC 7501 沿用现有 `interceptInput`、`setProgramStatusSupported` 和 `terminal.programStatus` 设置，仅在开启时发送一次查询，重新开启时补查，多路复用器窗格不查询。
+9. **快捷键与程序状态探测沿用现有显示层入口。** 复用现有 `app-keybindings.ts` 和 `YIELDING_DEFAULTS`，不新增第二套键位表；显式用户绑定优先，备用键让位。OSC 7501 沿用现有 `interceptInput`、`setProgramStatusSupported` 和 `terminal.programStatus` 设置；每次开启最多查询一次，重新开启时补查且在确认支持前不上报，多路复用器窗格不查询。
 10. **`-P` 复用现有 profile 引导。** 在 `extractProfileFlags` 和 `parseArgs` 的现有 `--profile` 分支同时接受 `-P <名称>`，沿用现有 `--` 与子命令边界；只补短参数，不迁 `main` 对命令分派、资源命令和 OpenWiki argv 的重构。
 11. **发行元数据严格，二进制下载沿用运行期策略。** 发行元数据与下载跳转继续走严格 TLS；实际二进制的 `downloadBuildFile` 不再无条件强制严格 TLS，改由运行期证书策略决定，并在 SHA-256 校验通过后才安装或替换。`omp update` 在 TTY 上按已接收／总字节写 `\r` 进度，非 TTY 和日志保持逐行，不写控制字符。
-12. **开发／发布入口是薄封装。** `local`、`cnb`、`pack:sdk` 复用现有 `bazel-natives`、`build-binary`、`build-release-native`、`ci-release-build-binaries` 和打包脚本；`cnb` 由 Windows x64 协调、Linux 侧在 Ubuntu-24.04 WSL 构建，官方 `cnb` CLI 经 Node 以 stdin 传参，上传地址只接受 HTTPS，按工作树加锁。不新建发布流水线，不改上游通用 CI。
+12. **开发／发布入口是薄封装。** `local`、`cnb`、`pack:sdk` 复用现有 `bazel-natives`、`build-binary`、`build-release-native`、`ci-release-build-binaries` 和打包脚本；`local` 复用现有原子替换及错误出口。`cnb` 由 Windows x64 协调并按工作树加锁，Linux 侧在 Ubuntu-24.04 WSL 的共享构建目录用现有锁串行构建；官方 `cnb` CLI 经 Node 以 stdin 传参，上传地址只接受 HTTPS。不新建发布流水线，不改上游通用 CI。
 13. **紧凑实时投影保留在会话事实，不依赖转录或挂载时序。** 最新工具输出、三秒保留截止时间和本轮差异从会话状态读取；启动恢复、焦点／会话切换和 `/tree` 重放只重建显示，不清除会话保留的调用、正文和截止时间。显示模式或焦点切换不得提前结束保留期。工具返回但后台作业仍在运行时，活动行以该作业为当前工作，直到完成、失败或取消。输出正文复用工具自身的展示文本投影，过滤启动通知、装饰行、空白行和已由 Diff 展示的内容；状态区分运行、成功、失败和取消。
+14. **在实际操作分支记录降级和部分提交。** 沿用现有日志入口，在选择回退方式或确认部分提交已落地时记录对应结果；不靠错误文案推断，不另建日志框架。
 
 ## Risks / Trade-offs
 
@@ -41,4 +42,4 @@
 
 1. 在现有 `new` 上依次落地运行基础、模型、终端交互和命令、内置能力、发行入口；可独立的功能分批验收。先复用 `new` 的局部检查和真实入口；不引入旧测试，无明确回归缺口不新增测试。
 2. 按 [tasks.md](tasks.md) 逐项核对清单和生产改动边界；验证时隔离用户配置及工作区，不改 `main`、真实凭据或日常使用环境。单批有缺陷，隔离并只撤销该批迁移改动，日常仍使用当前 `main` 产物。
-3. 全部验收后才以 `new` 的交付物接替日常使用和维护；迁移不删除 `main`、不更改远端默认分支，也不覆盖用户现有数据。
+3. 最终切换验收使用候选发行产物，区分源码、独立产物与平台实机证据；CentOS 7（glibc 2.17）的 `--smoke-test` 和 `openwiki --help` 必须在非 WSL 的目标环境通过，不能以静态检查或其他发行版代替。全部验收后才以 `new` 的交付物接替日常使用和维护；迁移不删除 `main`、不更改远端默认分支，也不覆盖用户现有数据。

@@ -15,8 +15,8 @@
 - **THEN** `--offline` 仅覆盖当次模型离线设置，不单独启用公司内网模式，且可与公司内网模式并用。
 
 #### Scenario: Linux 与 csh 终端的提示词
-- **WHEN** 公司内网模式在 Linux 上运行，或用户登录 Shell 为 csh/tcsh
-- **THEN** 系统提示词包含对应的 NFS、`/dev/shm`、`OMP_CONFIG_ROOT` 或 csh 语法约束；其他平台不注入对应段落。
+- **WHEN** 公司内网模式在 Linux 上运行，或公司内网会话的登录 Shell 为 csh/tcsh
+- **THEN** NFS、`/dev/shm` 和 `OMP_CONFIG_ROOT` 的 Linux 专用指引只在 Linux 注入；csh/tcsh 的语法指引按登录 Shell 判断，不受 Linux 条件限制。
 
 ### Requirement: 内网模式不请求公网模型目录
 

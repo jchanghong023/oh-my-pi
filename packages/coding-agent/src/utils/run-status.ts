@@ -103,7 +103,7 @@ function formatReport(status: RunStatus): string {
 }
 
 function report(): void {
-	if (runtime.disposed || !runtime.enabled) return;
+	if (runtime.disposed || !runtime.enabled || !runtime.supported) return;
 	if (!process.stdout.isTTY || isTerminalHeadless()) return;
 	const next = formatReport(shownStatus());
 	if (next === runtime.reported) return;
@@ -142,8 +142,9 @@ function syncPromptZones(): void {
 
 /**
  * Publish a run status transition from the interactive event flow: the title
- * separator (`tui.titleState`) and, unless `terminal.programStatus` is off, the
- * OSC 7501 root record. While a dialog is open, it shows instead.
+ * separator (`tui.titleState`) and, when `terminal.programStatus` is on and the
+ * terminal's probe confirmed support, the OSC 7501 root record. While a dialog
+ * is open, it shows instead.
  */
 export function setRunStatus(status: RunFlowStatus): void {
 	runtime.status = status;
@@ -168,17 +169,27 @@ export function holdBlockedStatus(status: BlockedStatus): () => void {
 	};
 }
 
-/** Turn OSC 7501 reporting on or off (`terminal.programStatus`); off removes the record. */
+/**
+ * Turn OSC 7501 reporting on or off (`terminal.programStatus`); off removes the record. Each
+ * enabled period starts unconfirmed, so only the period's probe may resume reporting.
+ */
 export function setProgramStatusEnabled(enabled: boolean): void {
-	runtime.enabled = enabled;
+	if (runtime.enabled !== enabled) {
+		runtime.enabled = enabled;
+		runtime.supported = false;
+	}
 	if (enabled) report();
 	else clear();
 	syncPromptZones();
 }
 
-/** Update prompt-zone rendering when the terminal's OSC 7501 probe resolves. */
+/**
+ * Record the terminal's OSC 7501 probe result. A confirmed terminal gets the current state
+ * once; an unconfirmed one gets nothing.
+ */
 export function setProgramStatusSupported(supported: boolean): void {
 	runtime.supported = supported;
+	if (supported) report();
 	syncPromptZones();
 }
 

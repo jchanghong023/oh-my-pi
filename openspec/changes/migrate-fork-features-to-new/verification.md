@@ -38,3 +38,15 @@
 ## 结论
 
 CentOS 7 的崩溃根因已在打包层修正：Linux 发布包只嵌入 GLIBC ≤ 2.17 的 baseline addon，Windows 保留 modern addon。但 CentOS 7 的运行复验尚未执行（用户禁止 WSL），因此不能确认平台已通过；10.14 保持未完成，需在非 WSL 的 Linux/CentOS 环境复验 `--smoke-test` 与 `openwiki --help` 后再确认接替日常维护。
+
+## 第 11 节收口复验（部分通过）
+
+本轮基于 `main` 的 `8f10c023b0` 与未提交改动；本地 `upstream` 仍为 `49dc75e819`。上文的文件统计和产物结果是历史记录，不是当前候选提交的最终审核。
+
+- **11.1–11.8 已完成。** `coding-agent` 类型检查通过；本轮定向测试合计 98 通过、1 跳过、0 失败。覆盖草稿拒绝提示和提供者隔离、实际终端键位及 OSC 7501、CodeAgent 认证拒绝与无重放，以及真实降级和部分提交分支。Windows 隔离故障注入确认 `local` 共用替换路径报告且保留可恢复备份；另验证普通／内网及非 Linux `tcsh` 的提示边界。应用 changelog 补了破坏性变更、欢迎区语言和跨包条目引用。
+- **11.9 未完成（Linux 按用户指示本次不测）。** Windows 隔离验证了 `knowledge` 模式门控、项目覆盖且内置项无认证头，内网日志即时写入及级别覆盖，以及通过受控 Windows 系统代理输入验证直连和显式代理优先。`tui-test` 驱动源码 CLI 的隔离终端确认：`Alt+U` 在空草稿时提示拒绝原因；编辑工具产生的新增文件差异可在 `compact` 下用 `Ctrl+O` 展开、`Esc` 收起；`/tree` 搜索后 `Alt+Enter` 显示实际工具输入、结果和成功状态。已有紧凑投影和 Python 解释器选择的定向结果；未验 Linux `/dev/shm`、Python 启动惰性及内网默认的其他实际场景。
+- **11.10 未完成。** 无可用的隔离编号房服务和非 WSL CentOS 7 验收环境，未验证 Windows／CentOS 7 的来宾交互或旧房号失效。
+- **11.11–11.12 未完成。** 按发行选项（含 stats 嵌入资源、minify）构建的 Windows x64 候选在脱离源码树的隔离目录通过 `--smoke-test` 和 `openwiki --help`。此前的临时独立构建通过 OpenSpec 项目识别和不隐式初始化、Superpowers 不在清单和缺 Graphviz 的报告、`/dt` 入口和缺云端工具的报告，以及 OpenWiki 无凭据只读预览、仓库子目录默认和显式路径的静态导出。工作流实际任务、Wiki 生成／续跑和只读查询仍未验收。
+- **11.13 未完成。** Windows 隔离安装器通过非法标签失败、无网络、日志事件关联、20 个文件上限、5 天清理及保留活动日志的检查。未验 Windows 占用、替换失败或 PATH 写入失败；未验 Linux 安装器。
+
+**10.14 保持未完成。** 尚无最终发行产物的非 WSL CentOS 7 `--smoke-test` 与 `openwiki --help` 结果，也未对最终候选提交执行相对本地 `upstream` 的差异审核。

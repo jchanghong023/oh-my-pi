@@ -460,10 +460,10 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
  * applied and popped back (with `--index` so staged WIP stays staged) after
  * the commit, so unrelated user edits never get folded into the agent's
  * commit. A failing `git stash pop` (e.g. user edits collide with the patched
- * lines) leaves the stash entry intact, emits a `logger.warn`, and is
- * returned to the caller as a human-readable warning string — the agent
- * commit already landed, so this is a partial success the workflow needs to
- * see, not a thrown failure.
+ * lines) leaves the stash entry intact and emits a `logger.warn`: when the
+ * agent commit already landed this is a partial success the workflow needs to
+ * see, and it is returned as a human-readable warning; otherwise the apply
+ * failure still propagates.
  *
  * Returns the collected stash-restore warnings (empty when every nested repo
  * was restored cleanly). Throws when the patch apply itself fails.
@@ -477,6 +477,8 @@ export async function applyNestedPatches(
 	commitMessage?: (diff: string) => Promise<string | null>,
 ): Promise<string[]> {
 	const warnings: string[] = [];
+	// One id correlates every stage of this merge-back in the diagnostics log.
+	const operationId = Snowflake.next();
 	// Group patches by target repo to apply all at once and commit
 	const byRepo = new Map<string, NestedRepoPatch[]>();
 	for (const p of patches) {
@@ -498,6 +500,7 @@ export async function applyNestedPatches(
 
 		// Concurrent merge-backs would interleave stash/apply/commit on the
 		// same nested repo and drop each other's edits; serialize per repo.
+		const repoStartedAt = performance.now();
 		await withRepoLock(nestedDir, async () => {
 			const repository = vcs.requireGit(nestedDir);
 			// Preserve any pre-existing dirty state (tracked + untracked) so we
@@ -505,6 +508,9 @@ export async function applyNestedPatches(
 			const stashed = (await repository.isDirty())
 				? await repository.stashPush(`omp-isolation-${Snowflake.next()}`)
 				: false;
+			// Only a landed agent commit can make a failed stash restore a partial
+			// success; the same `finally` also runs when apply/commit threw.
+			let committed = false;
 			try {
 				for (const { patch } of repoPatches) {
 					await repository.applyPatch(patch, {});
@@ -516,12 +522,17 @@ export async function applyNestedPatches(
 					const msg = (await commitMessage?.(combinedDiff)) ?? "changes from isolated task(s)";
 					await repository.stageFiles(touchedFiles);
 					await repository.commitCreate(msg, {});
+					committed = true;
 				}
 			} finally {
 				if (stashed) {
 					const restored = await repository.stashTryPop(true).catch(() => false);
 					if (!restored) {
 						logger.warn("Pre-existing nested-repo dirty state could not be auto-restored", {
+							operationId,
+							stage: "nested-patch-commit",
+							result: committed ? "partial" : "failed",
+							elapsedMs: Math.round(performance.now() - repoStartedAt),
 							nestedDir,
 						});
 						warnings.push(

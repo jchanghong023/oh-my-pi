@@ -18,7 +18,7 @@
 有大量数据要分类或筛查？在消息中加入 `jevify`，让 eval 内核的 `judge()` 批量处理，只读取它标出的内容；输入时看看它的高亮。
 重复 `/login` 登录同一提供商的多个账户，OMP 会自动在这些账户间进行负载均衡。
 运行一次 `omp auth-broker serve`，各台机器即可通过网络获取实时令牌，刷新密钥始终留在主机上；`omp auth-gateway` 提供任何 OpenAI 兼容客户端都能接入的代理。
-按 {key:alt+p}（或 /switch）切换提供商，按 {key:ctrl+p} 依次切换 smol、slow 等角色模型。
+按 {key:ctrl+t}（或 /switch）切换提供商，按 {key:ctrl+p} 依次切换 smol、slow 等角色模型。
 按 {key:ctrl+r} 搜索输入历史，复用过去的消息。
 模型总是选错工具？用 `/force read` 将下一轮限定为指定工具。
 用 `/copy code` 将最后一个代码块复制到剪贴板；`/copy cmd` 复制最后一条 Shell/Python 命令。
@@ -29,7 +29,7 @@ Codex 达到限额？用 `/usage reset` 消耗已保存的重置额度，立即�
 不支持原生工具调用，或推理提供商解析有问题？用 `PI_DIALECT=glm|kimi|anthropic…` 在本地处理工具调用！
 开启 `/advisor`，接入第二个模型，每轮审阅并自动注入建议。
 试试以 -> 开头输入任务，并列出步骤（1. 做 X，2. 做 Y）。
-按 {key:shift+tab} 在推理强度级别之间循环。
+按 {key:alt+e} 切换思考级别，按 {key:alt+p} 隐藏思考内容，按 {key:shift+tab} 切换计划模式。
 OMP 可以调整配置并扩展自身，有使用问题直接问！
 Lint 或类型错误越积越多？用 `omp cleanse`（或在这里输入 /cleanse）查找项目诊断，并通过并行子代理修复；按 {key:escape} 取消。
 [NO-TERN] 悄悄告诉你，OMP 有它的自然栖息地：[tern](https://scl.so/tern)

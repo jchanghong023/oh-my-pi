@@ -680,7 +680,7 @@ function renderOfflineSystemNotice(): string | undefined {
 	// The user's login shell only shapes command guidance; it never selects the
 	// `bash` tool's execution language.
 	const shell = path.posix.basename($env.SHELL ?? "");
-	return prompt.render(offlineNoticeTemplate, { linux, csh: linux && (shell === "csh" || shell === "tcsh") }).trim();
+	return prompt.render(offlineNoticeTemplate, { linux, csh: shell === "csh" || shell === "tcsh" }).trim();
 }
 
 /**

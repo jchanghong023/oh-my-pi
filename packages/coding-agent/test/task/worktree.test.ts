@@ -20,7 +20,7 @@ import {
 import { readRetainedMountBackend } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { logger, removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
 
 const tempDirs: string[] = [];
 
@@ -40,6 +40,17 @@ async function runGit(repo: string, args: string[]): Promise<string> {
 		throw new Error(stderr.trim() || stdout.trim() || `git ${args.join(" ")} failed with exit code ${exitCode ?? 0}`);
 	}
 	return stdout.trim();
+}
+
+/** Run `run` while capturing this process's log records; the sink is removed afterwards. */
+async function captureLogs<T>(run: () => Promise<T>): Promise<{ result: T; events: logger.LogEvent[] }> {
+	const events: logger.LogEvent[] = [];
+	const unregister = logger.registerLogSink(event => events.push(event));
+	try {
+		return { result: await run(), events };
+	} finally {
+		unregister();
+	}
 }
 
 /**
@@ -1267,7 +1278,9 @@ describe("applyNestedPatches", () => {
 			"@@ -1 +1 @@\n" +
 			"-v1\n" +
 			"+v2\n";
-		const warnings = await applyNestedPatches(parentRepo, [{ relativePath: nestedRel, patch }]);
+		const { result: warnings, events } = await captureLogs(() =>
+			applyNestedPatches(parentRepo, [{ relativePath: nestedRel, patch }]),
+		);
 
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]).toContain("could not be auto-restored");
@@ -1280,6 +1293,59 @@ describe("applyNestedPatches", () => {
 		]);
 		expect(committedFiles.trim()).toBe("file.txt");
 		expect(stashList).toContain("omp-isolation-");
+
+		// The record names a partial commit, not a plain failure: only the
+		// stash restore failed, after the agent commit landed.
+		const partial = events.find(
+			event => event.message === "Pre-existing nested-repo dirty state could not be auto-restored",
+		);
+		expect(partial?.context).toMatchObject({
+			operationId: expect.any(String),
+			stage: "nested-patch-commit",
+			result: "partial",
+			elapsedMs: expect.any(Number),
+		});
+	});
+
+	it("records a failure, not a partial commit, when the apply failed before committing", async () => {
+		// The user's WIP sits on the file the first patch edits, so the staged
+		// restore conflicts after the second patch fails — but no agent commit
+		// landed before that failure, so the merge-back is a failure.
+		await fs.writeFile(path.join(nestedDir, "file.txt"), "user wip\n");
+
+		const appliedPatch =
+			"diff --git a/file.txt b/file.txt\n" +
+			"--- a/file.txt\n" +
+			"+++ b/file.txt\n" +
+			"@@ -1 +1 @@\n" +
+			"-v1\n" +
+			"+v2\n";
+		const rejectedPatch =
+			"diff --git a/file.txt b/file.txt\n" +
+			"--- a/file.txt\n" +
+			"+++ b/file.txt\n" +
+			"@@ -1 +1 @@\n" +
+			"-no such context\n" +
+			"+never\n";
+
+		const { events } = await captureLogs(async () => {
+			await expect(
+				applyNestedPatches(parentRepo, [
+					{ relativePath: nestedRel, patch: appliedPatch },
+					{ relativePath: nestedRel, patch: rejectedPatch },
+				]),
+			).rejects.toThrow();
+		});
+
+		const restore = events.find(
+			event => event.message === "Pre-existing nested-repo dirty state could not be auto-restored",
+		);
+		expect(restore?.context).toMatchObject({
+			operationId: expect.any(String),
+			stage: "nested-patch-commit",
+			result: "failed",
+			elapsedMs: expect.any(Number),
+		});
 	});
 
 	it("commits a nested edit of a spaced pathname", async () => {

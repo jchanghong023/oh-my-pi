@@ -170,7 +170,17 @@ export async function runOpenWikiCommand(argv: string[]): Promise<number> {
 			const { getOpenWikiVisualAssets }: typeof OpenWikiVisualAssets = require("../openwiki/visual-assets");
 			const assets = await getOpenWikiVisualAssets();
 			if (controller.signal.aborted) return 130;
-			const wikiRoot = path.resolve(command.wikiDir);
+			const cwd = process.cwd();
+			// The parser uses "openwiki" for both the default and an explicit relative path.
+			const usesDefault =
+				command.wikiDir === "openwiki" &&
+				!parsed.argv.some(
+					(arg, i) => i > 0 && arg === command.wikiDir && !OPENWIKI_VALUE_FLAGS.has(parsed.argv[i - 1]),
+				);
+			const wikiRoot = path.resolve(
+				usesDefault ? await resolveRepositoryRoot(cwd).catch(() => cwd) : cwd,
+				command.wikiDir,
+			);
 			if (command.exportDir) {
 				const result = await exportStaticVisualizer({
 					wikiRoot,

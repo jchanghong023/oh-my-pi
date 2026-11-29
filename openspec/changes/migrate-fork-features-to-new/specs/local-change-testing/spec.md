@@ -2,7 +2,7 @@
 
 ## Purpose
 
-规定 fork 仓库的本地变更测试入口：按当前分支与 `upstream/main` 的 merge-base 选择受当前分支改动影响的 TypeScript 测试，并按需启用 Bun 的文件级并行。
+规定 fork 仓库的本地变更测试入口：以当前分支与 `upstream/main` 的 merge-base 为基准，使用 Bun 原生导入图选择受改动影响的 TypeScript 测试，并按需启用文件级并行。
 
 ## ADDED Requirements
 
@@ -11,7 +11,7 @@
 根 `package.json` MUST 提供 `test:changed` 脚本，以当前分支与 `upstream/main` 的 merge-base 作为 `bun test --changed` 的基准。
 
 #### Scenario: 只运行受当前分支改动影响的测试
-- **WHEN** 当前分支相对 `upstream/main` 的 merge-base 有改动，且测试通过导入图依赖到这些改动
+- **WHEN** 当前分支相对 `upstream/main` 的 merge-base 有改动，且 Bun 的变更选择导入图识别到测试依赖这些改动
 - **THEN** `bun run test:changed` 只运行这些测试；仅在 `upstream/main` 一侧改动的测试不运行。
 
 #### Scenario: 缺少有效的上游基准
@@ -19,8 +19,8 @@
 - **THEN** 命令以非零状态退出，且 MUST NOT 启动 `bun test`、退回默认基准、隐式联网或改用其他远端引用。
 
 #### Scenario: 导入图之外的依赖
-- **WHEN** 测试只通过子进程或运行时文件读取依赖被改动的文件，导入图中没有该依赖
-- **THEN** `test:changed` 不选中该测试；需要覆盖时改用现有 `bun run test:ts` 入口。
+- **WHEN** 测试与改动之间仅有子进程、运行时文件读取等依赖，或跨 workspace 包的依赖未出现在 Bun 的变更选择导入图中
+- **THEN** `test:changed` 不保证选中该测试，也不另建选择器；需要覆盖时显式运行受影响的测试文件。
 
 ### Requirement: Bun 文件级并行
 

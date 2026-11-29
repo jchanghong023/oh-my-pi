@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
 	disposeProgramStatus,
 	holdBlockedStatus,
@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { type ActiveTerminalHarness, startActiveTerminal } from "./helpers/active-terminal";
 
 // OSC 7501 Program Status Protocol reports, as the terminal parses them:
 // https://mitchellh.com/writing/program-status-osc7501
@@ -28,34 +29,27 @@ function decodedMsg(sequence: string): Uint8Array {
 describe("run status OSC 7501 reporting", () => {
 	let writes: string[] = [];
 	let prevHeadless = false;
-	let ttyDescriptor: PropertyDescriptor | undefined;
+	let terminal: ActiveTerminalHarness;
 
-	beforeEach(() => {
+	beforeEach(async () => {
 		// The title is a separate surface with its own suite; keep its writes and spinner out of these.
 		vi.spyOn(titleGenerator, "setTerminalTitleState").mockImplementation(() => {});
 		prevHeadless = setTerminalHeadless(false);
-		ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
-		Object.defineProperty(process.stdout, "isTTY", {
-			value: true,
-			configurable: true,
-		});
-		writes = [];
-		spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
-			writes.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk as Uint8Array));
-			return true;
-		});
-		// Order-independent baseline: the UI owns the terminal, reporting on, idle reported.
+		terminal = await startActiveTerminal();
+		writes = terminal.routed;
+		// Order-independent baseline: the UI owns the terminal, reporting on and confirmed, idle reported.
 		initProgramStatus();
 		setProgramStatusEnabled(true);
+		setProgramStatusSupported(true);
 		setRunStatus({ state: "idle" });
 		writes.length = 0;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		disposeProgramStatus();
+		await terminal.stop();
+		terminal.dispose();
 		vi.restoreAllMocks();
-		if (ttyDescriptor) Object.defineProperty(process.stdout, "isTTY", ttyDescriptor);
-		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
 	});
 
@@ -105,18 +99,39 @@ describe("run status OSC 7501 reporting", () => {
 		writes.length = 0;
 		initProgramStatus();
 		setRunStatus({ state: "idle" });
+		setProgramStatusSupported(true);
 		expect(writes).toEqual([report("state=idle:app=omp")]);
 	});
 
-	it("clears the record when turned off and reports the current status when turned back on", () => {
+	it("clears the record when turned off and reports the current status only once turned back on is confirmed", () => {
 		setRunStatus({ state: "working" });
 		writes.length = 0;
 
 		setProgramStatusEnabled(false);
 		holdBlockedStatus({ state: "blocked", kind: "permission" });
 		setProgramStatusEnabled(true);
+		expect(writes).toEqual([CLEAR]);
 
+		setProgramStatusSupported(true);
 		expect(writes).toEqual([CLEAR, report("state=blocked:kind=permission:app=omp")]);
+	});
+
+	it("writes no record before the probe confirms support, then sends the current state once", () => {
+		setProgramStatusSupported(false);
+		writes.length = 0;
+
+		setRunStatus({ state: "working" });
+		holdBlockedStatus({ state: "blocked", kind: "question", msg: "Deploy?" });
+		expect(writes).toEqual([]);
+
+		setProgramStatusSupported(true);
+		expect(writes).toEqual([
+			report(`state=blocked:kind=question:app=omp:msg=${Buffer.from("Deploy?").toString("base64")}`),
+		]);
+
+		// A repeated confirmation does not report the same record twice.
+		setProgramStatusSupported(true);
+		expect(writes).toHaveLength(1);
 	});
 
 	it("re-sends prompt-invalidated working and blocked records but never repeats a done result", () => {
@@ -177,6 +192,7 @@ describe("run status OSC 7501 reporting", () => {
 		// The prompt runs: its own `working` and `done` replace the startup hold.
 		initProgramStatus({ startupRun: true });
 		setProgramStatusEnabled(true);
+		setProgramStatusSupported(true);
 		setRunStatus({ state: "working" });
 		setRunStatus({ state: "done" });
 		settleStartupRun();
@@ -190,6 +206,7 @@ describe("run status OSC 7501 reporting", () => {
 		// The title separator shows the hold too, not only the record.
 		expect(titleGenerator.setTerminalTitleState).toHaveBeenLastCalledWith("working");
 		setProgramStatusEnabled(true);
+		setProgramStatusSupported(true);
 		settleStartupRun();
 		expect(writes).toEqual([report("state=working:app=omp"), report("state=idle:app=omp")]);
 	});
@@ -200,6 +217,7 @@ describe("run status OSC 7501 reporting", () => {
 
 		// An unknown terminal may ignore OSC 7501; `agent_start` reports
 		// working before the bubble reaches scrollback.
+		setProgramStatusSupported(false);
 		setRunStatus({ state: "working" });
 		expect(marked()).toBe(true);
 		setProgramStatusSupported(true);
@@ -214,6 +232,8 @@ describe("run status OSC 7501 reporting", () => {
 		setProgramStatusEnabled(false);
 		expect(marked()).toBe(true);
 		setProgramStatusEnabled(true);
+		expect(marked()).toBe(true);
+		setProgramStatusSupported(true);
 		expect(marked()).toBe(false);
 		setRunStatus({ state: "done" });
 		expect(marked()).toBe(true);

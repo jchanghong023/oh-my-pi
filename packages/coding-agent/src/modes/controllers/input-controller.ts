@@ -1082,9 +1082,11 @@ export class InputController {
 		const draft = composer.expandedText();
 		const gate = canOptimizePrompt(draft, composer.pendingImages.length);
 		if (!gate.ok) {
-			if (gate.reason === "attachments") {
-				this.ctx.showStatus("Prompt optimization only supports drafts without image or video attachments");
-			}
+			this.ctx.showStatus(
+				gate.reason === "empty"
+					? "Prompt optimization requires a non-empty draft"
+					: "Prompt optimization only supports drafts without image or video attachments",
+			);
 			return;
 		}
 		const request = new AbortController();

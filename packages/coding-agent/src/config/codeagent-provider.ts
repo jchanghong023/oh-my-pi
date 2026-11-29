@@ -11,16 +11,24 @@ import { isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
 export const CODEAGENT_PROVIDER_ID = "codeagent";
 export const CODEAGENT_TOKEN_VALUE = "JCH_CODEAGENT3_X_AUTH_TOKEN";
 const CODEAGENT_SAFE_ERROR_MESSAGE = "CodeAgent request failed";
+const CODEAGENT_AUTH_ERROR_MESSAGE = "CodeAgent authentication was rejected";
 const RETRY_HINT_PATTERN = /\bretry-after-ms=\d+\b/;
 
 /** The registry token and raw provider bodies must never reach a terminal event or result. */
-function safeCodeAgentErrorMessage(message: string | undefined): string {
+function safeCodeAgentErrorMessage(message: string | undefined, authFailed: boolean): string {
+	const safe = authFailed ? CODEAGENT_AUTH_ERROR_MESSAGE : CODEAGENT_SAFE_ERROR_MESSAGE;
 	const retryHint = message?.match(RETRY_HINT_PATTERN)?.[0];
-	return retryHint ? `${CODEAGENT_SAFE_ERROR_MESSAGE} ${retryHint}` : CODEAGENT_SAFE_ERROR_MESSAGE;
+	return retryHint ? `${safe} ${retryHint}` : safe;
 }
 
 function safeCodeAgentError(message: AssistantMessage): AssistantMessage {
-	return { ...message, errorMessage: safeCodeAgentErrorMessage(message.errorMessage) };
+	return {
+		...message,
+		errorMessage: safeCodeAgentErrorMessage(
+			message.errorMessage,
+			AIError.is(message.errorId, AIError.Flag.AuthFailed),
+		),
+	};
 }
 
 /** 直接查询当前用户注册表；绝不使用进程环境变量中的 Token 快照。 */
@@ -100,6 +108,8 @@ export function streamCodeAgent(
 		const baseFetch = options?.fetch ?? fetch;
 		// 传输层或格式兜底若尝试再次发送，本次请求只能在网络层被拒绝。
 		let dispatched = false;
+		// 本次请求的认证拒绝只触发一次注册表重读。
+		let refreshed = false;
 		const inner = streamOpenAICompletions(model, context, {
 			...options,
 			apiKey: NO_AUTH_SENTINEL,
@@ -127,8 +137,10 @@ export function streamCodeAgent(
 				if (
 					event.reason !== "aborted" &&
 					!options?.signal?.aborted &&
+					!refreshed &&
 					AIError.is(event.error.errorId, AIError.Flag.AuthFailed)
 				) {
+					refreshed = true;
 					const next = tokenCache.refresh();
 					logger.info("CodeAgent credentials reloaded after authentication failure", {
 						provider: CODEAGENT_PROVIDER_ID,

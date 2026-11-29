@@ -6,6 +6,7 @@
 
 - Removed `worktree.cleanSource`; `/wt` always leaves staged, unstaged, and untracked changes in the source checkout.
 - Removed startup update checks and automatic app updates. Use `omp update --check` to check manually and `omp update` to install an update.
+- Removed the SDK `skipPythonPreflight` option. Python is now discovered only when Python Eval runs.
 - `/fast`, `/ultrafast`, and `/computer` toggle without arguments and accept explicit `on` or `off`. Check their status with `/session info`. The legacy `/fast ultra` still enables Ultrafast.
 - Snapcompact uses one installed font for the whole transcript. If no installed font covers it, automatic and default manual compaction try the next configured method, and inline content stays as text. The `silver16-bw` frame layout is now `cjk16-bw`.
 - Removed the `cwd` parameter from the `bash` tool; a leading `cd <path> && …` still selects the working directory
@@ -23,10 +24,11 @@
 - Added `-P <name>` as a short alias for `--profile`.
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
 - Added `bun run local`, `bun run cnb`, and `bun run pack:sdk` for Windows local installs, CNB publishing, and SDK ZIPs.
-- Added `Alt+U` prompt optimization: rewrites the composer draft with the lightweight model, keeps the original language and constraints, cancels on a second press, and stays on the session provider in company intranet mode.
+- Added `Alt+U` prompt optimization: rewrites the composer draft with the lightweight model, explains why an empty draft cannot be optimized, and stays on the session provider in company intranet or model-offline mode. Press again to cancel.
 - Compact mode shows the newest line of streamed thinking beside `Model thinking`; hidden thinking keeps the status word only.
 - Company intranet sessions include Linux NFS/`/dev/shm` and csh/tcsh terminal guidance in the system prompt.
 - Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search and browser tools are unavailable, and enabled HTTP tools remain available.
+- For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
 - Bundled OpenSpec, Superpowers skills and scripts, and the `/dt` Developer Test Agent in standalone builds.
 - Added `omp openwiki` for repository wiki generation, updates, and visualization; enable `openwiki.tools.enabled` for local wiki queries.
@@ -99,12 +101,13 @@
 ### Changed
 
 - Core keyboard defaults now use `Alt+E` for the thinking level (plus `F6` on macOS), `Alt+P` for the thinking toggle, `Ctrl+T` for the temporary model, and `Shift+Tab` for plan mode; explicit bindings still win.
-- Disabling OSC 7501 program status, including the intranet default, no longer sends the capability query; enabling it probes once.
+- OSC 7501 program status probes once each time reporting is enabled and sends status only after the terminal confirms support.
 - `omp update` downloads verified binaries with the runtime TLS policy while release metadata and redirects stay strictly verified, and TTY downloads show received and total bytes.
 - The startup wizard, LSP, and AI-assisted commits are off by default; Python is checked only when Python Eval starts.
 - A root session runs at most 32 background jobs, including its subagents' jobs; `async.maxJobs` can lower the limit.
 - `/wt <branch>` reuses an existing checkout or creates one from committed state without transferring local changes.
 - The terminal defaults to a rounded composer, a left-aligned status bar, and per-turn timings; company intranet mode favors compatible Unicode symbols and disables automatic renaming on replan and terminal state exchange by default.
+- The built-in terminal UI uses English and retains Chinese tips, new-feature headings, and font reminders in the welcome area.
 - Unknown-model thinking probes are opt-in. Session memory defaults to multilingual embeddings, with the company service available when enabled and no explicit vector settings are supplied.
 - Launches with `--config` draw the composer before startup finishes unless an overlay sets a setting that frame shows (`tui.screen`, theme, symbols, composer shape, vim mode, quiet startup); `PI_CONFIG_FILES` overlays that set one now skip it too
 - OTLP export runs on OpenTelemetry JS SDK 3; `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`, `OTEL_BSP_*` and the span limit variables are no longer read (the documented `OTEL_*` variables work as before)
@@ -158,6 +161,9 @@
 
 ### Fixed
 
+- `bun run local` reports the recovery file path if the previous executable cannot be restored.
+- CodeAgent distinguishes authentication rejection without exposing the response body.
+- Running `omp openwiki visualize` from a repository subdirectory uses the Wiki at the repository root by default; explicit paths are unchanged.
 - Linux x64 release binaries ship only the glibc 2.17 baseline addon, avoiding the newer-glibc AVX2 addon on CentOS 7; Windows x64 keeps the modern addon.
 - Company intranet mode no longer requests the public models.dev catalog during startup or background model refresh; bundled and cached models are used instead.
 - Compact mode keeps the newest tool output through transcript rebuilds and display or focus switches, including its three-second retention.

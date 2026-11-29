@@ -1,6 +1,6 @@
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { type AssistantMessage, type Message, type Model, streamSimple, type UserMessage } from "@oh-my-pi/pi-ai";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline, sanitizeText } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../../config/model-resolver";
@@ -110,18 +110,26 @@ function recentHistory(session: PromptEnhancementSession, tokenizer: Tokenizer):
 	return history.reverse();
 }
 
+/** Both model-offline and company intranet mode restrict drafts to the viewed provider. */
+function isOfflineRestricted(settings: Settings): boolean {
+	return cfgOffline.get(settings) || isCompanyOffline();
+}
+
 /**
  * Resolve the lightweight model used for a rewrite. Intranet mode never leaves
  * the viewed session's provider, so the draft cannot reach a public provider.
  */
 export function selectEnhancementModel(session: PromptEnhancementSession): Model | undefined {
 	const settings = session.settings;
-	const offline = cfgOffline.get(settings);
-	const provider = session.model?.provider;
-	const pool =
-		offline && provider
-			? providerRoleCandidatePool("smol", settings, session.modelRegistry, provider)
-			: roleCandidatePool("smol", settings, session.modelRegistry);
+	let pool: Model[];
+	if (isOfflineRestricted(settings)) {
+		// Without a viewed model there is no provider to match; the global pool
+		// would let an intranet draft reach a public provider.
+		if (!session.model) return undefined;
+		pool = providerRoleCandidatePool("smol", settings, session.modelRegistry, session.model.provider);
+	} else {
+		pool = roleCandidatePool("smol", settings, session.modelRegistry);
+	}
 	const { model } = resolveModelRoleValue(formatModelRoleAlias("smol"), pool, {
 		settings,
 		matchPreferences: getModelMatchPreferences(settings),
@@ -139,14 +147,14 @@ export async function enhancePrompt(
 	signal: AbortSignal,
 	metadataForProvider?: (provider: string) => Record<string, unknown> | undefined,
 ): Promise<string> {
-	const settings = session.settings;
-	const offline = cfgOffline.get(settings);
+	const { model: activeModel, settings } = session;
 	const model = selectEnhancementModel(session);
 	if (!model) {
+		if (!isOfflineRestricted(settings)) throw new Error("No lightweight model is available for prompt enhancement.");
 		throw new Error(
-			offline && session.model
-				? `No ${session.model.provider} model is available for prompt enhancement in company intranet mode.`
-				: "No lightweight model is available for prompt enhancement.",
+			activeModel
+				? `No ${activeModel.provider} model is available for offline prompt optimization.`
+				: "Offline prompt optimization requires a current session model.",
 		);
 	}
 
