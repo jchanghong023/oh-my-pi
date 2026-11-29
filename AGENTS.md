@@ -10,6 +10,29 @@
 - `openspec/` 和根目录 `AGENTS.md` 是本项目的权威文档，未经用户明确授权不得修改。
 - 代码审查默认不涵盖仓库中任何 `vendor/` 目录下的文件（含所有子目录）；仅在用户明确要求审查这些文件时，才将其纳入审查范围。
 
+### 测试与检查命令
+
+默认按 fork 改动范围验收，不加 `OMP_FORCE_RUST_TASKS`（`check` 自判 Rust 半边，`test:rs` 无改动自跳过）：
+
+```bash
+bun run fmt:ts        # 含 Rust 改动时改用 bun run fmt
+bun run check
+bun run test:changed
+bun run test:rs       # 仅当本次改动含 Rust 代码
+```
+
+仅当用户明确要求跑全部测试时：
+
+```bash
+bun run fmt
+OMP_FORCE_RUST_TASKS=1 bun run check   # Rust 门禁：rustfmt --check + clippy -D warnings
+OMP_FORCE_RUST_TASKS=1 bun run test    # 全量本地 TS + Rust 测试（nextest --workspace + doctest）
+```
+
+- 变量逐条生效；PowerShell 需先 `$env:OMP_FORCE_RUST_TASKS=1`。
+- `bun run test` 是全量本地 TS，不是 fork 改动范围。
+- 禁止 `tsc`；Rust 测试须走 `bun run test:rs`，禁止裸 `cargo test`。
+
 ## Default Context
 
 This repo contains multiple packages, but **`packages/coding-agent/`** is the primary focus. Unless otherwise specified, assume work refers to this package.
