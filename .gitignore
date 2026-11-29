@@ -57,7 +57,6 @@ packages/ai/test/.temp-images/
 .worktrees/
 .worktree/
 compaction-results/
-changes/
 __pycache__/
 
 # Scratch files
