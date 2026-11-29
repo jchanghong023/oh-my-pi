@@ -9,10 +9,10 @@
  */
 import { chmod, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
-import { Process } from "@oh-my-pi/pi-natives";
-import { getAgentDir, pathIsWithinLexical, postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, pathIsWithinLexical, TempDir } from "@oh-my-pi/pi-utils";
 import { resolveExecutablePath } from "../subprocess/worker-client";
 import { getBundledWorkflowRoot } from "./bundled-workflows";
+import { runSupervisedProcess } from "./process-supervisor";
 
 /**
  * Immutable inventory of runnable entrypoints under `vendor/superpowers`.
@@ -185,126 +185,6 @@ async function ensureNodeShim(): Promise<string> {
 	return directory;
 }
 
-interface RunningProcess {
-	readonly pid: number;
-	readonly exitCode: number | null;
-	readonly signalCode: NodeJS.Signals | null;
-	readonly exited: Promise<number>;
-	kill(signal?: number | NodeJS.Signals): void;
-}
-
-async function terminateProcess(child: RunningProcess, handle: Process | null, detached: boolean): Promise<void> {
-	if (child.exitCode !== null || child.signalCode !== null) return;
-	if (handle) {
-		// Native termination walks descendants on Windows and signals the owned
-		// POSIX group; it also covers a root that already exited. A stale native
-		// loader can throw synchronously as well as reject, so either failure
-		// falls through to the portable kill below.
-		let terminated = false;
-		try {
-			terminated = await handle.terminate({ group: detached, timeoutMs: 1000 });
-		} catch {}
-		if (terminated) {
-			await child.exited.catch(() => {});
-			return;
-		}
-	}
-	try {
-		if (process.platform === "win32") {
-			const killer = Bun.spawn(["taskkill", "/PID", String(child.pid), "/T", "/F"], {
-				stdin: "ignore",
-				stdout: "ignore",
-				stderr: "ignore",
-				windowsHide: true,
-			});
-			await killer.exited.catch(() => {});
-		} else if (detached) {
-			process.kill(-child.pid, "SIGTERM");
-		} else {
-			child.kill("SIGTERM");
-		}
-	} catch {}
-	const exited = child.exited.catch(() => {});
-	const timedOut = await Promise.race([
-		exited.then(() => false),
-		new Promise<boolean>(resolve => {
-			const timer = setTimeout(() => resolve(true), 1000);
-			timer.unref?.();
-		}),
-	]);
-	if (!timedOut) return;
-	try {
-		if (process.platform !== "win32" && detached) process.kill(-child.pid, "SIGKILL");
-		else child.kill("SIGKILL");
-	} catch {}
-	await exited;
-}
-
-async function captureText(stream: ReadableStream<Uint8Array> | undefined): Promise<string> {
-	return stream ? new Response(stream).text() : "";
-}
-
-async function run(
-	command: string[],
-	cwd: string,
-	signal: AbortSignal | undefined,
-	extraEnv: Record<string, string>,
-	io: SuperpowersProcessIO,
-	afterStop?: () => Promise<void>,
-): Promise<SuperpowersProcessResult> {
-	signal?.throwIfAborted();
-	const capture = io === "capture";
-	const detached = process.platform !== "win32";
-	const child = Bun.spawn(command, {
-		cwd,
-		detached,
-		stdin: io === "terminal" ? "inherit" : "ignore",
-		stdout: capture ? "pipe" : "inherit",
-		stderr: capture ? "pipe" : "inherit",
-		env: { ...process.env, ...extraEnv },
-		windowsHide: true,
-	}) as RunningProcess & { stdout?: ReadableStream<Uint8Array>; stderr?: ReadableStream<Uint8Array> };
-	// The native handle pins the child's identity for group/tree termination. It
-	// is an optimization: a stale native module can throw and a just-spawned
-	// process can be missing, and either must not abort the run before cleanup
-	// is registered. Without it `terminateProcess` falls back to taskkill/kill.
-	let processHandle: Process | null = null;
-	try {
-		processHandle = Process.fromPid(child.pid) ?? null;
-	} catch {}
-	let stopping: Promise<void> | undefined;
-	const stop = () =>
-		(stopping ??= (async () => {
-			try {
-				await terminateProcess(child, processHandle, detached);
-			} finally {
-				if (afterStop) await afterStop().catch(() => {});
-			}
-		})());
-	const unregisterCleanup = postmortem.register(`superpowers-process:${child.pid}`, stop);
-	const cancelled = Promise.withResolvers<never>();
-	const abort = () => {
-		void stop().then(() => cancelled.reject(signal?.reason ?? new Error("aborted")), cancelled.reject);
-	};
-	signal?.addEventListener("abort", abort, { once: true });
-	if (signal?.aborted) abort();
-	try {
-		const [stdout, stderr, exitCode] = await Promise.race([
-			Promise.all([captureText(child.stdout), captureText(child.stderr), child.exited]),
-			cancelled.promise,
-		]);
-		if (stopping) await stopping;
-		signal?.throwIfAborted();
-		return { exitCode, stdout, stderr };
-	} catch (error) {
-		await stop();
-		throw error;
-	} finally {
-		signal?.removeEventListener("abort", abort);
-		unregisterCleanup();
-	}
-}
-
 export async function runSuperpowersScript(
 	relativePath: string,
 	args: readonly string[],
@@ -343,7 +223,17 @@ export async function runSuperpowersScript(
 	const afterStop = handshakePath ? () => stopBrainstormServer(handshakePath, cwd) : undefined;
 	try {
 		if (JS_SCRIPT.test(relativePath)) {
-			return await run([executable, script, ...args], cwd, signal, { ...env, BUN_BE_BUN: "1" }, io, afterStop);
+			return await runSupervisedProcess({
+				command: [executable, script, ...args],
+				cwd,
+				signal,
+				env: { ...env, BUN_BE_BUN: "1" },
+				stdin: io === "terminal" ? "inherit" : "ignore",
+				capture: io === "capture",
+				treeKill: true,
+				cleanupKey: "superpowers-process",
+				onStop: afterStop,
+			});
 		}
 		const bytes = await readFile(script);
 		const newline = bytes.indexOf(0x0a);
@@ -360,7 +250,17 @@ export async function runSuperpowersScript(
 				process.env.PATH ?? "",
 			].join(path.delimiter);
 		}
-		return await run([bash, script.replaceAll("\\", "/"), ...args], cwd, signal, env, io, afterStop);
+		return await runSupervisedProcess({
+			command: [bash, script.replaceAll("\\", "/"), ...args],
+			cwd,
+			signal,
+			env,
+			stdin: io === "terminal" ? "inherit" : "ignore",
+			capture: io === "capture",
+			treeKill: true,
+			cleanupKey: "superpowers-process",
+			onStop: afterStop,
+		});
 	} finally {
 		await handshake?.remove().catch(() => {});
 	}

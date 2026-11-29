@@ -139,6 +139,11 @@ export class CollabSocket {
 	/** A reclaim-time open not yet confirmed by the relay: not writable, not reported open. */
 	#provisional: WebSocket | undefined;
 	#confirmTimer: NodeJS.Timeout | undefined;
+	/**
+	 * Set for each socket until its open is reported. The intranet service repeats
+	 * `host-ready`; a second one on the same connection is not a reconnect.
+	 */
+	#openUnreported = false;
 	#heartbeatTimer: NodeJS.Timeout | undefined;
 	/** When the current socket last received anything, pongs included. */
 	#lastHeard = 0;
@@ -688,6 +693,7 @@ export class CollabSocket {
 		const ws: WebSocket = Reflect.construct(WebSocket, [url, options]);
 		ws.binaryType = "arraybuffer";
 		this.#ws = ws;
+		this.#openUnreported = true;
 		ws.onopen = () => {
 			if (this.#ws !== ws) return;
 			this.#startHeartbeat(ws);
@@ -776,7 +782,8 @@ export class CollabSocket {
 	}
 
 	#commitOpen(ws: WebSocket): void {
-		if (this.#ws !== ws) return;
+		if (this.#ws !== ws || !this.#openUnreported) return;
+		this.#openUnreported = false;
 		this.#clearProvisional();
 		if (!this.#retryMissingRoom) this.#attempt = 0;
 		// Before waking the sender, or it resumes a stale targeted iterator.

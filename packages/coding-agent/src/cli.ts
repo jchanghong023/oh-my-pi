@@ -380,7 +380,7 @@ async function runIpcSubprocessWorker<In, Out>(
 		 * Write every outbound frame synchronously to fd 1 instead of the async
 		 * IPC channel. The JS-eval worker needs this so a SIGKILL on a cancelled
 		 * cell cannot discard output still queued inside its runtime; the parent
-		 * reads the same prefixed newline-delimited JSON from stdout.
+		 * reads the same prefixed newline-delimited frames from stdout.
 		 */
 		stdoutFrames?: boolean;
 	},
@@ -397,8 +397,8 @@ async function runIpcSubprocessWorker<In, Out>(
 		shutdown();
 	}
 	const writeStdoutFrame = (message: Out): void => {
-		const data = Buffer.from(encodeWorkerStdoutFrame(message));
 		try {
+			const data = Buffer.from(encodeWorkerStdoutFrame(message));
 			let offset = 0;
 			while (offset < data.length) {
 				const written = fs.writeSync(1, data, offset, data.length - offset);

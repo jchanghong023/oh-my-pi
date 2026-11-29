@@ -67,13 +67,30 @@ export function composerShapePreviewRows(theme: Theme, id: string, width: number
 		...(content ? { status: content } : {}),
 	};
 	const gutter = shape.gutter ?? "";
-	const contentWidth = Math.max(1, width - side * 2 - visibleWidth(gutter));
+	const gutterWidth = visibleWidth(gutter);
+	const contentWidth = Math.max(1, width - side * 2 - gutterWidth);
 	const prompt = truncate(PREVIEW_PROMPT, Math.max(1, contentWidth - 1), theme.symbols.ellipsis);
 	const caret = `${prompt}${theme.style("inverse", " ")}`;
 	const rows: string[] = [];
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
-	for (const row of content?.overflow ?? []) rows.push(spaces(side) + row);
+	for (const row of content?.overflow ?? []) {
+		if (!shape.sideBorders) {
+			rows.push(spaces(side) + row);
+			continue;
+		}
+		const width = visibleWidth(row);
+		const rendered = shape.row({
+			...chrome,
+			text: row,
+			pad: spaces(Math.max(0, contentWidth - width)),
+			gutter: spaces(gutterWidth),
+			first: false,
+			last: false,
+			overflow: Math.max(0, width - contentWidth),
+		});
+		rows.push(...(Array.isArray(rendered) ? rendered : rendered.rows));
+	}
 	rows.push(
 		...composerRowLines(shape, {
 			...chrome,

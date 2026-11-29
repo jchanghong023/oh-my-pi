@@ -487,14 +487,20 @@ class DirResolver {
 	readonly configRoot: string;
 	readonly agentDir: string;
 	/** Linux intranet cache root; caches and run logs live here instead of configRoot. */
-	readonly cacheRoot: string | undefined;
+	#cacheRootByOffline = new Map<boolean, string | undefined>();
+	/** Whether `OMP_OFFLINE` was true when the per-path caches below were filled. */
+	#offline = isCompanyOffline();
 	/** Cache root for executable helpers; /dev/shm may be mounted noexec. */
 	readonly executableCacheRoot: string;
 
-	// Per-category base dirs. Without XDG, all three equal configRoot / agentDir.
-	// With XDG on Linux, they point to $XDG_*_HOME/omp/.
-	readonly #rootDirs: Record<XdgCategory, string>;
-	readonly #agentDirs: Record<XdgCategory, string>;
+	// XDG overrides captured at construction. Without XDG, paths fall back to
+	// configRoot / agentDir; the `cache` category additionally depends on the
+	// live {@link cacheRoot} getter so an `OMP_OFFLINE` flip moves every derived
+	// path (natives, models.db, logs, stats) with the predicate.
+	readonly #profile: string | undefined;
+	readonly #xdgData: string | undefined;
+	readonly #xdgState: string | undefined;
+	readonly #xdgCache: string | undefined;
 	readonly #baseRootDirs: Record<XdgCategory, string>;
 
 	readonly #rootCache = new Map<string, string>();
@@ -502,8 +508,8 @@ class DirResolver {
 
 	constructor(options: { agentDirOverride?: string; profile?: string } = {}) {
 		const profile = normalizeProfileName(options.profile);
+		this.#profile = profile;
 		this.configRoot = getProfileConfigRoot(profile);
-		this.cacheRoot = resolveCacheRoot(profile);
 
 		const defaultAgent = path.join(this.configRoot, "agent");
 		const agentDirOverride = profile ? undefined : options.agentDirOverride;
@@ -564,25 +570,64 @@ class DirResolver {
 			return undefined;
 		};
 
-		this.#rootDirs = {
-			data: xdgData ?? this.configRoot,
-			state: xdgState ?? this.configRoot,
-			cache: this.cacheRoot ?? xdgCache ?? this.configRoot,
-		};
+		this.#xdgData = xdgData;
+		this.#xdgState = xdgState;
+		this.#xdgCache = xdgCache;
 		// Executable helpers stay off /dev/shm, which may be mounted noexec.
 		this.executableCacheRoot = xdgCache ?? this.configRoot;
-		// XDG flattens the agent/ prefix: ~/.omp/agent/sessions → $XDG_DATA_HOME/omp/sessions
-		this.#agentDirs = {
-			data: xdgData ?? this.agentDir,
-			state: xdgState ?? this.agentDir,
-			cache: this.cacheRoot ? path.join(this.cacheRoot, "agent") : (xdgCache ?? this.agentDir),
-		};
 		const baseRoot = getBaseConfigRoot();
 		this.#baseRootDirs = {
 			data: resolveBase("XDG_DATA_HOME") ?? baseRoot,
 			state: resolveBase("XDG_STATE_HOME") ?? baseRoot,
 			cache: resolveBase("XDG_CACHE_HOME") ?? baseRoot,
 		};
+	}
+
+	/**
+	 * Linux intranet cache root; caches and run logs live here instead of configRoot.
+	 *
+	 * {@link resolveCacheRoot} validates and, when needed, creates the Linux
+	 * shared-memory root, per-user directory, and `profiles/<name>` container, so
+	 * it is a filesystem operation, not path math. It is therefore resolved lazily
+	 * and memoized per `OMP_OFFLINE` value: a resolver constructed under one
+	 * predicate that is queried after a flip re-resolves exactly once for the new
+	 * value, and every derived path (natives, models.db, logs, stats) reads this
+	 * getter so it moves with the live predicate.
+	 */
+	get cacheRoot(): string | undefined {
+		const offline = this.#liveOffline();
+		if (this.#cacheRootByOffline.has(offline)) return this.#cacheRootByOffline.get(offline);
+		const root = resolveCacheRoot(this.#profile);
+		this.#cacheRootByOffline.set(offline, root);
+		return root;
+	}
+
+	/** Detect an `OMP_OFFLINE` flip and drop per-path caches so derived dirs re-resolve. */
+	#liveOffline(): boolean {
+		const offline = isCompanyOffline();
+		if (offline !== this.#offline) {
+			this.#offline = offline;
+			this.#rootCache.clear();
+			this.#agentCache.clear();
+		}
+		return offline;
+	}
+
+	/** Config-root base for a path category; `cache` follows the live intranet root. */
+	#rootBase(xdg?: XdgCategory): string {
+		if (xdg === "cache") return this.cacheRoot ?? this.#xdgCache ?? this.configRoot;
+		if (xdg === "data") return this.#xdgData ?? this.configRoot;
+		if (xdg === "state") return this.#xdgState ?? this.configRoot;
+		return this.configRoot;
+	}
+
+	/** Agent base for a path category; `cache` follows the live intranet root. */
+	#agentBase(xdg?: XdgCategory): string {
+		if (xdg === "cache")
+			return this.cacheRoot ? path.join(this.cacheRoot, "agent") : (this.#xdgCache ?? this.agentDir);
+		if (xdg === "data") return this.#xdgData ?? this.agentDir;
+		if (xdg === "state") return this.#xdgState ?? this.agentDir;
+		return this.agentDir;
 	}
 
 	/** Profile-independent config-root subdirectory, with optional XDG override. Shared across profiles. */
@@ -592,10 +637,10 @@ class DirResolver {
 
 	/** Config-root subdirectory, with optional XDG override. */
 	rootSubdir(subdir: string, xdg?: XdgCategory): string {
+		this.#liveOffline();
 		const cached = this.#rootCache.get(subdir);
 		if (cached) return cached;
-		const base = xdg ? this.#rootDirs[xdg] : this.configRoot;
-		const result = path.join(base, subdir);
+		const result = path.join(this.#rootBase(xdg), subdir);
 		this.#rootCache.set(subdir, result);
 		return result;
 	}
@@ -603,10 +648,10 @@ class DirResolver {
 	/** Agent subdirectory, with optional XDG override. */
 	agentSubdir(userAgentDir: string | undefined, subdir: string, xdg?: XdgCategory): string {
 		if (!userAgentDir || userAgentDir === this.agentDir) {
+			this.#liveOffline();
 			const cached = this.#agentCache.get(subdir);
 			if (cached) return cached;
-			const base = xdg ? this.#agentDirs[xdg] : this.agentDir;
-			const result = path.join(base, subdir);
+			const result = path.join(this.#agentBase(xdg), subdir);
 			this.#agentCache.set(subdir, result);
 			return result;
 		}

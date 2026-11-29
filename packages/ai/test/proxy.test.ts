@@ -5,16 +5,20 @@ import * as path from "node:path";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import {
+	__resetForkNetworkDefaults,
 	__resetGlobalProxyFetch,
 	__resetProxyCache,
 	__resetWindowsSystemProxy,
 	__setWindowsSystemProxyReader,
+	applyForkNetworkDefaults,
 	connectProxiedSocket,
+	getForkRuntimeTlsRejectUnauthorized,
 	getProxyForProvider,
 	getProxyForUrl,
 	installGlobalProxyFetch,
 	isLocalOrMetadataHost,
 	shouldBypassProxy,
+	withForkRuntimeTlsInit,
 	wrapFetchForProxy,
 } from "@oh-my-pi/pi-ai/utils/proxy";
 
@@ -440,5 +444,67 @@ describe("connectProxiedSocket", () => {
 		} finally {
 			await proxy.close();
 		}
+	});
+});
+
+describe("fork runtime TLS default", () => {
+	let nativeFetch: typeof globalThis.fetch;
+	let savedReject: string | undefined;
+	let savedExtraCa: string | undefined;
+
+	beforeEach(() => {
+		nativeFetch = globalThis.fetch;
+		savedReject = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+		savedExtraCa = process.env.NODE_EXTRA_CA_CERTS;
+	});
+
+	afterEach(() => {
+		for (const [key, value] of [
+			["NODE_TLS_REJECT_UNAUTHORIZED", savedReject],
+			["NODE_EXTRA_CA_CERTS", savedExtraCa],
+		] as const) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		globalThis.fetch = nativeFetch;
+		__resetForkNetworkDefaults();
+	});
+
+	it("lets an explicit env var and per-request TLS setting override only the fork default", async () => {
+		const tlsInits: Array<{ rejectUnauthorized?: boolean } | undefined> = [];
+		const base = (async (_input: string | URL | Request, init?: RequestInit) => {
+			tlsInits.push((init as (RequestInit & { tls?: { rejectUnauthorized?: boolean } }) | undefined)?.tls);
+			return new Response("ok");
+		}) as typeof globalThis.fetch;
+		globalThis.fetch = base;
+		delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+		__resetForkNetworkDefaults();
+
+		applyForkNetworkDefaults();
+		const installed = globalThis.fetch;
+		expect(installed).not.toBe(base);
+		const explicitTrue = { tls: { rejectUnauthorized: true } };
+		await installed("https://example.com/runtime");
+		await installed("https://example.com/release", explicitTrue as RequestInit);
+		expect(tlsInits[0]?.rejectUnauthorized).toBe(false);
+		expect(tlsInits[1]).toBe(explicitTrue.tls);
+		expect(tlsInits[1]?.rejectUnauthorized).toBe(true);
+		expect(getForkRuntimeTlsRejectUnauthorized()).toBe(false);
+		expect(
+			(withForkRuntimeTlsInit(undefined) as { tls?: { rejectUnauthorized?: boolean } } | undefined)?.tls
+				?.rejectUnauthorized,
+		).toBe(false);
+
+		globalThis.fetch = base;
+		process.env.NODE_TLS_REJECT_UNAUTHORIZED = "1";
+		__resetForkNetworkDefaults();
+		applyForkNetworkDefaults();
+		expect(globalThis.fetch).toBe(base);
+		expect(getForkRuntimeTlsRejectUnauthorized()).toBe(true);
+		const untouched: RequestInit = { method: "POST" };
+		expect(withForkRuntimeTlsInit(untouched)).toBe(untouched);
+
+		process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+		expect(getForkRuntimeTlsRejectUnauthorized()).toBe(false);
 	});
 });

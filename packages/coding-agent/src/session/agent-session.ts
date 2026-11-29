@@ -2735,10 +2735,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const followUp = this.agent.peekFollowUpQueue();
 				const index = followUp.findIndex(isUserAuthoredQueuedMessage);
 				if (index >= 0) {
-					this.agent.moveFollowUpsToSteering(
-						this.#withoutQueuedUserMessage(followUp, index),
-						followUp.slice(this.#queuedUserGroupStart(followUp, index), index + 1),
-					);
+					const promoted = followUp.slice(this.#queuedUserGroupStart(followUp, index), index + 1);
+					const message = promoted[promoted.length - 1];
+					if (message.role === "user") message.steering = true;
+					this.agent.moveFollowUpsToSteering(this.#withoutQueuedUserMessage(followUp, index), promoted);
 				}
 			}
 		});

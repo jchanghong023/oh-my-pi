@@ -183,7 +183,7 @@ import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
 import { getCompanyChatModels } from "./company-models";
-import { COMPANY_PROVIDER_ID, getCompanyConfig, isCompanyLaneActive } from "./company-provider";
+import { COMPANY_PROVIDER_ID, type CompanyConfig, getCompanyConfig, isCompanyLaneActive } from "./company-provider";
 import { CODEAGENT_PROVIDER_ID, getCodeAgentModels, initializeCodeAgentProvider } from "./codeagent-provider";
 import {
 	cfgCompactionModelThresholds,
@@ -1941,7 +1941,7 @@ export class ModelRegistry {
 	}
 
 	/** Valid company snapshot, or undefined when the lane is inactive/uninitialized/invalid. */
-	#companyConfig(): ReturnType<typeof getCompanyConfig> {
+	#companyConfig(): Readonly<CompanyConfig> | undefined {
 		try {
 			return getCompanyConfig();
 		} catch {

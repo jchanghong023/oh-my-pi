@@ -382,9 +382,9 @@ export function createWorkerSubprocess<Outbound>(options: {
 		const decoder = new TextDecoder();
 		let pending = "";
 		const dispatch = (line: string): void => {
-			const message = decodeWorkerStdoutFrame(line.replace(/\r$/, ""));
-			if (message === undefined) return;
-			for (const handler of inbound) handler(message as Outbound);
+			const frame = decodeWorkerStdoutFrame(line.replace(/\r$/, ""));
+			if (!frame) return;
+			for (const handler of inbound) handler(frame.message as Outbound);
 		};
 		void (async () => {
 			const reader = stdout.getReader();

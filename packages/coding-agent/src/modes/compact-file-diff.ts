@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -39,9 +40,9 @@ export interface CompactDiffContext {
 
 function displayPath(cwd: string, file: string): string {
 	const relative = path.isAbsolute(file) ? path.relative(cwd, file) : file;
-	return sanitizeText(relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? shortenPath(file) : relative)
-		.replace(/\t/g, "   ")
-		.replace(/[\r\n]+/g, " ");
+	return replaceTabs(
+		sanitizeText(relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? shortenPath(file) : relative),
+	).replace(/[\r\n]+/g, " ");
 }
 
 function operationTitle(op: Operation | undefined): string {
@@ -323,7 +324,10 @@ export class CompactFileDiff {
 			for (let index = 0; index < this.#turn.length; index++) {
 				const card = this.#cardRows(this.#turn[index]!, bodyWidth, false);
 				const gap = rows.length > 0 ? 1 : 0;
-				if (rows.length + gap + card.length > maxRows) {
+				// Files after this one still need their "+N more files" row: reserve it
+				// before a card, so an exactly filled budget cannot slice the marker away.
+				const reserve = index < this.#turn.length - 1 ? 1 : 0;
+				if (rows.length + gap + card.length > maxRows - reserve) {
 					hidden = this.#turn.length - index;
 					break;
 				}

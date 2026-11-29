@@ -288,10 +288,33 @@ async function main(): Promise<void> {
 	);
 	await fs.mkdir(cache, { recursive: true });
 	const lock = path.join(cache, "lock");
+	const busy = (pid?: number) =>
+		new Error(`CNB publication is already running for this worktree${pid === undefined ? "" : ` (PID ${pid})`}.`);
 	try {
 		await fs.mkdir(lock);
-	} catch {
-		throw new Error("CNB publication is already running for this worktree.");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		const recorded = Number(await fs.readFile(path.join(lock, "pid"), "utf8").catch(() => ""));
+		if (!Number.isSafeInteger(recorded) || recorded <= 0) throw busy();
+		let alive = true;
+		try {
+			process.kill(recorded, 0);
+		} catch (error) {
+			alive = (error as NodeJS.ErrnoException).code !== "ESRCH";
+		}
+		if (alive) throw busy(recorded);
+		await fs.rm(lock, { recursive: true, force: true });
+		try {
+			await fs.mkdir(lock);
+		} catch {
+			throw busy(recorded);
+		}
+	}
+	try {
+		await fs.writeFile(path.join(lock, "pid"), `${process.pid}\n`);
+	} catch (error) {
+		await fs.rmdir(lock).catch(() => {});
+		throw error;
 	}
 	let temp: string | undefined;
 	try {
@@ -407,6 +430,7 @@ async function main(): Promise<void> {
 		try {
 			if (temp) await fs.rm(temp, { recursive: true, force: true });
 		} finally {
+			await fs.rm(path.join(lock, "pid"), { force: true });
 			await fs.rmdir(lock);
 		}
 	}

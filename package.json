@@ -82,7 +82,7 @@
 		"test": "bun scripts/ci-test-ts.ts local",
 		"test:ts": "bun scripts/ci-test-ts.ts local-ts",
 		"test:tern": "OMP_REQUIRE_TERN=1 bun test packages/coding-agent/test/tern-interactions.test.ts",
-		"test:changed": "base=$(git merge-base upstream/main HEAD) && git cat-file -e \"$base\" && PI_TEST_RUNTIME=1 BUN_JSC_useConcurrentGC=0 BUN_JSC_numberOfGCMarkers=1 bun test --changed=\"$base\" --parallel=8",
+		"test:changed": "base=$(git merge-base upstream/main HEAD 2>/dev/null || git merge-base origin/main HEAD 2>/dev/null || git merge-base upstream HEAD 2>/dev/null) && git cat-file -e \"$base\" 2>/dev/null || (bun -e 'console.error(\"test:changed: no upstream/main, origin/main, or local upstream branch to diff against\"); process.exit(1)'; exit 1) && PI_TEST_RUNTIME=1 BUN_JSC_useConcurrentGC=0 BUN_JSC_numberOfGCMarkers=1 bun test --changed=\"$base\" --parallel=8",
 		"test:rs": "bun scripts/run-rs-task.ts test:rs",
 		"check": "bun run --parallel check:ts check:rs",
 		"check:ts": "bun run check:tools && bun run --filter './packages/*' --sequential --if-present check:types",

@@ -1099,6 +1099,12 @@ export class InputController {
 				isLocalAgentSession(viewSession) ? viewSession.agent.metadataForProvider(provider) : undefined,
 			);
 			if (this.#promptEnhancement !== request || this.ctx.viewSession !== viewSession) return;
+			if (composer.expandedText() !== draft) {
+				// The draft left or changed under the model (edited, sent, cleared): a rewrite
+				// belongs to text the user no longer has, so drop it and its running status.
+				this.cancelPromptEnhancement(true);
+				return;
+			}
 			if (result !== draft) composer.setText(result);
 			this.ctx.showStatus(result === draft ? "Prompt unchanged" : "Prompt optimized", status);
 		} catch (error) {
@@ -1200,6 +1206,9 @@ export class InputController {
 
 	setupEditorSubmitHandler(): void {
 		const submit = async (text: string) => {
+			// The composer cleared the draft before handing it over: a rewrite still in
+			// flight must not land on the text that replaces it.
+			this.cancelPromptEnhancement();
 			const submittedText = text;
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.

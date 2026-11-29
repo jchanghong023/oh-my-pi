@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `OMP_CONFIG_ROOT` for persistent configuration and session data; Linux company intranet sessions keep caches, logs, and statistics in private shared memory.
+- Company intranet logging defaults to immediate warnings and errors; `OMP_LOG_LEVEL` changes the level.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
@@ -11,9 +16,6 @@
 
 ### Added
 
-- Added `OMP_CONFIG_ROOT` for persistent configuration and session data; Linux company intranet sessions keep caches, logs, and statistics in private shared memory.
-- Company intranet logging defaults to immediate warnings and errors; `OMP_LOG_LEVEL` changes the level.
-- Added `getBunStubDir()` to expose the cache directory used for the `bun` executable stub in compiled applications.
 - Added `getBunStubDir()` to locate the cache directory for the `bun` executable stub used by compiled applications.
 
 ### Fixed

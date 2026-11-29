@@ -47,6 +47,22 @@ const ACTION_WORDS: Record<ToolCategory, string> = {
 	prepare: "Preparing call",
 };
 
+/** Every tag {@link CompactDock} assigns; the block painter aligns all rows to the widest one. */
+const ROW_TAGS = ["think", "omp", "wait", "bg", "done", "failed", "cancel", "tool"] as const;
+
+/** The tag cell the block painter reserves (`COMPACT_TAG_WIDTH` in its view pins the same width). */
+const TAG_WIDTH = Math.max(...ROW_TAGS.map(tag => visibleWidth(tag)));
+
+/** Cells the block painter draws before a row's text: pad, status glyph, tag cell, tag gap. */
+function rowLead(width: number): number {
+	return (width > 1 ? 1 : 0) + 2 + TAG_WIDTH + 2;
+}
+
+/** Cut a row's text to the budget the painter leaves, so its own truncate never eats content. */
+function fitRow(row: CompactRow, width: number): CompactRow {
+	return row.text ? { ...row, text: truncateToWidth(row.text, width) } : row;
+}
+
 type TrackedCall = {
 	id: string;
 	name: string;
@@ -554,9 +570,13 @@ export class CompactDock {
 			this.#activityHeightCached = 0;
 			return [];
 		}
+		// The row painter prepends pad + status glyph + the block's widest tag and then
+		// truncates the whole row to the frame's inner width: budget the text below that
+		// lead so `truncate(cx.width)` never eats it (the `+N (/jobs)` marker included).
+		const textWidth = Math.max(1, contentWidth - rowLead(width));
 		const activity = this.ctx.statusLine.activityState();
 		const rows: CompactRow[] = [];
-		const summary = this.ctx.effectiveHideThinkingBlock ? "" : fitThinkingLine(this.#summary, contentWidth);
+		const summary = this.ctx.effectiveHideThinkingBlock ? "" : fitThinkingLine(this.#summary, textWidth);
 		if (summary) {
 			rows.push({
 				tag: "think",
@@ -571,9 +591,9 @@ export class CompactDock {
 			this.#activityHeightCached = 0;
 			return [];
 		}
-		rows.push(...this.#contentRows(contentWidth, Math.min(3, 5 - rows.length)));
+		rows.push(...this.#contentRows(textWidth, Math.min(3, 5 - rows.length)));
 		this.#activityHeightCached = rows.length + (this.ctx.shell.native() ? 0 : 2);
-		return rows;
+		return rows.map(row => fitRow(row, textWidth));
 	}
 
 	#ompRow(activity: { running: boolean; awaiting: boolean }): CompactRow {
@@ -911,13 +931,15 @@ export class CompactDock {
 	}
 
 	#currentCall(): { call: TrackedCall; running: number } | undefined {
+		// A backgrounded call's job keeps its own `bg` content row: it is not the
+		// work the OMP row announces.
 		let prepared: TrackedCall | undefined;
 		let running = 0;
 		for (const call of this.#calls.values()) {
-			if (call.started) running++;
-			else prepared ??= call;
+			if (call.started && !call.background) running++;
+			else if (!call.started) prepared ??= call;
 		}
-		for (const call of this.#calls.values()) if (call.started) return { call, running };
+		for (const call of this.#calls.values()) if (call.started && !call.background) return { call, running };
 		return prepared ? { call: prepared, running } : undefined;
 	}
 

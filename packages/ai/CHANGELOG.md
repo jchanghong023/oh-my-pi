@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Company intranet mode continues to use valid saved credentials without refreshing them over the public network.
+- On Windows, runtime HTTP requests support the system static proxy when no explicit proxy applies.
+- Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Install and update release metadata always uses strict checks.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
@@ -26,16 +32,6 @@
 
 ### Changed
 
-- Company intranet mode continues to use valid saved credentials without refreshing them over the public network.
-- On Windows, runtime HTTP requests support the system static proxy when no explicit proxy applies.
-- Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Install and update release metadata always uses strict checks.
-- Explicit OpenAI prompt caching (`promptCache: { mode: "explicit" }`) now marks the leading instructions, every user message, and each run of tool outputs, so each request reads the prefix the previous one wrote, and nested gateway markers are rejected ([#12880](https://github.com/can1357/oh-my-pi/pull/12880) by [@ZenAlexa](https://github.com/ZenAlexa)).
-- GitHub Copilot Responses requests for `gpt-6.2-sol` now default to `reasoning.summary: "detailed"` instead of `"auto"`, which often came back blank; an explicit summary level still wins ([#20804](https://github.com/can1357/oh-my-pi/pull/20804) by [@wapenshaw](https://github.com/wapenshaw))
-- Expanded xAI text-to-speech support with configurable playback speed, PCM output, and inputs up to 60,000 characters.
-- Devin sessions now automatically switch to another stored login when the active login has exhausted its weekly quota and has no on-demand balance.
-- The tool-call loop guard now also detects consecutive tool calls whose arguments drift only in numbers, such as `echo merge-live-3` after `echo merge-live-2`, when the assistant's text repeats. Progress-bearing arguments (`grep`'s `skip`, `offset`, cursor keys) and digits inside path-like tokens of command strings keep their values. Legitimate pagination and sweeps over distinct files are not interrupted ([#13426](https://github.com/can1357/oh-my-pi/pull/13426) by [@nick-maderight](https://github.com/nick-maderight))
-- GitHub Copilot requests on token-billed (AI credit) accounts no longer record a premium-request estimate (`usage.premiumRequests`); request-billed accounts, and logins whose billing mode is not yet known, keep it. The mode is read at `/login`, refreshed by each Copilot quota fetch, and probed once in the background for older logins and `COPILOT_GITHUB_TOKEN` ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20807](https://github.com/can1357/oh-my-pi/pull/20807) by [@wapenshaw](https://github.com/wapenshaw))
-- GitHub Copilot quota reports label the allowance "AI Credits" (unit `credits`) when GitHub flags the account as usage-billed (`token_based_billing`); request-billed accounts keep "Premium Requests" ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20807](https://github.com/can1357/oh-my-pi/pull/20807) by [@wapenshaw](https://github.com/wapenshaw))
 - GitHub Copilot now distinguishes AI-credit billing from premium-request billing. Claude and GPT replies record server-reported AI-credit charges and their token-type breakdown in `usage.aiu`, or set `usage.aiuMissing` when no charge was reported. AI-credit accounts show “AI Credits” in quota reports and omit `usage.premiumRequests` estimates; request-billed accounts retain their existing reporting, and accounts with unknown billing still retain the estimate ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw), [#20807](https://github.com/can1357/oh-my-pi/pull/20807) by [@wapenshaw](https://github.com/wapenshaw)).
 - GitHub Copilot’s `gpt-6.2-sol` now defaults to detailed reasoning summaries to avoid blank summaries. Explicit settings still take precedence ([#20804](https://github.com/can1357/oh-my-pi/pull/20804) by [@wapenshaw](https://github.com/wapenshaw)).
 - xAI text-to-speech now supports configurable playback speed, PCM output, and inputs up to 60,000 characters.

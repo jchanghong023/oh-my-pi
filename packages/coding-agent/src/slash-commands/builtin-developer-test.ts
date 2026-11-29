@@ -8,6 +8,7 @@ import delegationTemplate from "../prompts/developer-test-agent/dt.md" with { ty
 import dirTemplate from "../prompts/developer-test-agent/generate-dt-dir.md" with { type: "text" };
 import filesTemplate from "../prompts/developer-test-agent/generate-dt-files.md" with { type: "text" };
 import incrementalTemplate from "../prompts/developer-test-agent/incremental-dt.md" with { type: "text" };
+import { parseCommandArgs } from "../utils/command-args";
 import { usage } from "./helpers/parse";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime, SlashCommandSpec } from "./types";
 
@@ -75,26 +76,34 @@ const USAGE = [
 	"Cloud gates require codecovcli (MR / CodeCov) or codecheck (testcodecheck).",
 ].join("\n");
 
-const LANGUAGE_OPTION = /(?:^|\s)--(?:lang|language)(?:\s|=|$)/i;
-const LANGUAGE_OPTION_VALUE = /(?:^|\s)--(?:lang|language)(?:=|\s+)(\S+)/i;
+const LANGUAGE_OPTION_TOKEN = /^--(?:lang|language)(?:=(.*))?$/i;
 const LANGUAGE_OPTION_ERROR = "Expected exactly one --lang/--language option with a value.";
 
-/** `--lang`/`--language` anywhere in the argument string, stripped before dispatch. */
+/**
+ * `--lang`/`--language` anywhere in the argument string, stripped before dispatch.
+ *
+ * Tokens come from `parseCommandArgs`, so options quoted as part of the request
+ * (`/dt fix "check --lang behavior"`) are request text, not options.
+ */
 function extractLanguage(input: string): { request: string; language?: string } | { error: string } {
-	const match = input.match(LANGUAGE_OPTION_VALUE);
-	if (!match) {
-		if (LANGUAGE_OPTION.test(input.trim())) return { error: LANGUAGE_OPTION_ERROR };
-		return { request: input };
+	const tokens = parseCommandArgs(input);
+	const options: Array<{ index: number; inline?: string }> = [];
+	for (let index = 0; index < tokens.length; index++) {
+		const match = LANGUAGE_OPTION_TOKEN.exec(tokens[index]!);
+		if (match) options.push({ index, inline: match[1] });
 	}
-	const raw = match[1]!.toLowerCase();
-	const language = LANGUAGE_ALIASES[raw];
+	if (options.length === 0) return { request: input };
+	if (options.length > 1) return { error: LANGUAGE_OPTION_ERROR };
+	const [option] = options;
+	const value = option.inline ?? tokens[option.index + 1];
+	const consumed = option.inline === undefined && value !== undefined ? 2 : 1;
+	if (value === undefined || value === "") return { error: LANGUAGE_OPTION_ERROR };
+	const language = LANGUAGE_ALIASES[value.toLowerCase()];
 	if (!language) {
 		const expected = Object.keys(LANGUAGE_ALIASES).join("|");
-		return { error: `Unknown --lang value "${match[1]}". Expected one of: ${expected}.` };
+		return { error: `Unknown --lang value "${value}". Expected one of: ${expected}.` };
 	}
-	const request = input.replace(match[0], " ").trim();
-	// A second (possibly dangling) option would otherwise be forwarded as request text.
-	if (LANGUAGE_OPTION.test(request)) return { error: LANGUAGE_OPTION_ERROR };
+	const request = tokens.filter((_, index) => index < option.index || index >= option.index + consumed).join(" ");
 	return { request, language };
 }
 
@@ -146,6 +155,8 @@ const BASE_VALUE = /(?:^|\s)--base(?:=|\s+)(\S+)/g;
 export function parseIncrementalArgs(input: string): { request: string; base: string } | { error: string } {
 	const values = [...input.matchAll(BASE_VALUE)].map(match => match[1]!);
 	if (values.length > 1) return { error: "Expected at most one --base option." };
+	// `--base --other` must not forward the next option as a branch to `git diff`.
+	if (values.some(value => value.startsWith("-"))) return { error: "Missing value for --base." };
 	if (values.length === 0) {
 		if (BASE_OPTION.test(input)) return { error: "Missing value for --base." };
 		const request = input.trim();

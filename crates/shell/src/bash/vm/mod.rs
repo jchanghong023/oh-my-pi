@@ -2824,6 +2824,20 @@ pub(crate) fn exported_function_name(name: &[u8]) -> Option<&[u8]> {
 		.or_else(|| rest.strip_suffix(b"()"))
 }
 
+#[cfg(test)]
+mod exported_function_name_tests {
+	use super::exported_function_name;
+
+	#[test]
+	fn accepts_both_export_spellings_and_rejects_other_names() {
+		assert_eq!(exported_function_name(b"BASH_FUNC_f%%"), Some(&b"f"[..]));
+		assert_eq!(exported_function_name(b"BASH_FUNC_f()"), Some(&b"f"[..]));
+		assert_eq!(exported_function_name(b"f"), None);
+		assert_eq!(exported_function_name(b"BASH_FUNC_"), None);
+		assert_eq!(exported_function_name(b"BASH_FUNC_f"), None);
+	}
+}
+
 /// Define a function exported through the environment (`BASH_FUNC_f%%` or
 /// the bash 4.2 `BASH_FUNC_f()` spelling).
 fn import_function(k: &mut Kernel, store: &mut dyn StateStore, name: &[u8], value: &[u8]) {

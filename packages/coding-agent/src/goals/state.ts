@@ -64,25 +64,6 @@ export function goalFromModeData(modeData: Record<string, unknown> | undefined):
 }
 
 /**
- * Rebuild the persisted goal mode from the current branch's `mode_change`.
- * `autoOrchestrate` is part of the branch record so an autopilot goal does not
- * silently degrade to an ordinary goal after a branch switch or restart.
- */
-export function goalModeStateFromModeData(
-	mode: "goal" | "goal_paused",
-	modeData: Record<string, unknown> | undefined,
-): LocalGoalModeState | undefined {
-	const goal = goalFromModeData(modeData);
-	if (!goal) return undefined;
-	return {
-		enabled: mode === "goal",
-		mode: "active",
-		goal,
-		...(modeData?.autoOrchestrate === true ? { autoOrchestrate: true } : {}),
-	};
-}
-
-/**
  * Digest of a turn's tool calls and results. Two continuation turns with the same
  * (or empty) activity made no progress, so automatic continuation stops.
  */

@@ -56,7 +56,9 @@ const FORK_SYSTEM_PROXY_BYPASS = [
 	"his.chaspark.com",
 	"models.ascend.huawei.com",
 	"wo-dr.dbankcloud.cn",
-	// IP-literal prefixes: Huawei CGNAT/RFC1918-style internal ranges.
+	// IPv4 prefixes, transcribed verbatim from the corporate list. Each matches any
+	// IPv4 literal starting with that text, including `7.` (all of 7.0.0.0/8) and
+	// `172.32.` (outside RFC1918's 172.16.0.0/12); the ranges are not extrapolated.
 	"7.",
 	"10.",
 	"100.10",

@@ -291,12 +291,6 @@ export async function runOpenWikiCommand(argv: string[]): Promise<number> {
 					throw new Error("Refusing to use openwiki: expected a real directory below the repository root.");
 			}
 			const language = command.language ?? ((await readRepositoryRunState(root)) ? null : "zh-CN");
-			await updateOpenWikiAgentInstructions(root);
-			try {
-				await writeFile(path.join(wikiDir, "INSTRUCTIONS.md"), "", { flag: "wx" });
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			}
 			if (debug)
 				process.stderr.write(
 					`OpenWiki debug: model=${selected.modelId} plannerModel=${planner.modelId} pageConcurrency=${pageConcurrency}\n`,
@@ -340,6 +334,14 @@ export async function runOpenWikiCommand(argv: string[]): Promise<number> {
 			if (result.partialFailure) {
 				process.stderr.write("OpenWiki generation did not complete all pages; run update to retry.\n");
 				return 1;
+			}
+			// Only claim a generated wiki exists in AGENTS.md after generation succeeded;
+			// a failed, interrupted, or partial run leaves the repository note untouched.
+			await updateOpenWikiAgentInstructions(root);
+			try {
+				await writeFile(path.join(wikiDir, "INSTRUCTIONS.md"), "", { flag: "wx" });
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			}
 			if (result.skipped) process.stdout.write("OpenWiki is up to date.\n");
 			return 0;

@@ -101,7 +101,23 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
 	// Status rows the top chrome could not hold wrap inside the shape's side chrome.
-	for (const row of status?.overflow ?? []) rows.push(" ".repeat(side) + row);
+	for (const row of status?.overflow ?? []) {
+		if (!shape.sideBorders) {
+			rows.push(" ".repeat(side) + row);
+			continue;
+		}
+		const width = visibleWidth(row);
+		const rendered = shape.row({
+			...chrome,
+			text: row,
+			pad: " ".repeat(Math.max(0, contentWidth - width)),
+			gutter: " ".repeat(gutterWidth),
+			first: false,
+			last: false,
+			overflow: Math.max(0, width - contentWidth),
+		});
+		rows.push(...(Array.isArray(rendered) ? rendered : rendered.rows));
+	}
 	let cursor: Cell | undefined;
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;
