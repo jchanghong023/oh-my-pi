@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- obash `export -f` now reaches child `bash` on CentOS 7 by exporting both `BASH_FUNC_name%%` and the bash 4.2 `BASH_FUNC_name()` spelling.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
