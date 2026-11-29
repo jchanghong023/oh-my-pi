@@ -43,9 +43,10 @@
 ### Windows 下临时目录清理遇到未释放的 SQLite 句柄（EBUSY）
 
 - 基线：`49dc75e819`
+- 分类：上游测试问题，本地适配保留（仅下列四个文件的 `closeModelCache` 改动；其余 EBUSY 失败未修复）。
 - 症状：`archive-prelude`、`archive activity`、`acp-agent`、`mcp-connection-status-events`、`mcp-manager-notification-listeners`、`sdk-autolearn-skill-notice`、`config/settings-registry`、`startup-cache`、`model-availability-live-settings` 等测试断言通过后，`afterEach`/`afterAll` 的 `rm` 因 `EBUSY: resource busy or locked` 失败，整条测试记败；单测耗时被拖到 2s 以上。
 - 根因：测试进程仍持有模型目录缓存（`models.db`，`@oh-my-pi/pi-catalog/model-cache`）或 AgentStorage SQLite 句柄；Windows 拒绝删除被打开的文件，POSIX 允许。上游测试流水线只在 POSIX 运行，未在清理前关闭这些句柄。
-- 本地修复：在已复跑的用例中于清理前调用 `closeModelCache()`：`test/usage-cli-extension-usage.test.ts`、`test/main-cross-project-resume.test.ts`、`test/agent-session-snapcompact-reader.test.ts`、`test/agent-session-remote-compaction-switch.test.ts`。其余文件见症状清单，尚未逐个修复。
+- 本地适配（保留）：在已复跑的用例中于清理前调用 `closeModelCache()`：`test/usage-cli-extension-usage.test.ts`、`test/main-cross-project-resume.test.ts`、`test/agent-session-snapcompact-reader.test.ts`、`test/agent-session-remote-compaction-switch.test.ts`。其余文件见症状清单，尚未逐个修复。
 - 验证：上述四个文件 `bun test` 全绿（16/16、10/10 等）；其余 EBUSY 用例仍失败，已计入基线固有失败清单。
 - 上游状态：未提交
 - 移除条件：上游在 Windows CI 覆盖或集中提供临时目录/句柄清理后删除本地调用。
@@ -113,9 +114,10 @@
 ### 测试假设 `$HOME` 下没有 `.claude`/`.agents` 技能
 
 - 基线：`49dc75e819`
+- 分类：上游测试问题，本地适配保留。
 - 症状：`test/skills.test.ts` 的 collision 用例与 `test/cli/skill-list.test.ts` 在开发者真实 `~/.claude/skills`、`~/.agents/skills` 存在时失败（项目祖先扫描把真实 home 的 `.claude/skills` 当作项目技能）。
 - 根因：用例把 `os.homedir()` 指向临时 home，但夹具项目仍建在真实 home 的临时目录下；祖先扫描因此越过被 mock 的 home 并读取真实 home 的技能目录。
-- 本地修复：`test/skills.test.ts` 的 `projectWithProviderCopies`/displaced 用例与 `test/cli/skill-list.test.ts` 的三个夹具改在临时 home 下创建，使祖先扫描在 mock home 停止。
+- 本地适配（保留）：`test/skills.test.ts` 的 `projectWithProviderCopies`/displaced 用例与 `test/cli/skill-list.test.ts` 的三个夹具改在临时 home 下创建，使祖先扫描在 mock home 停止。
 - 验证：`bun test test/skills.test.ts` 62 pass/1 skip；`bun test test/cli/skill-list.test.ts test/skillshare/pack.test.ts` 14 pass/1 skip。
 - 上游状态：未提交
 - 移除条件：上游把夹具放在 mock home 下或显式传入 `repoRoot`/`home` 停止扫描。
@@ -123,9 +125,10 @@
 ### skillshare 打包路径长度用例超过 Windows MAX_PATH
 
 - 基线：`49dc75e819`
+- 分类：上游测试问题，本地适配保留。
 - 症状：`test/skillshare/pack.test.ts > enforces file count and path length limits` 在 Windows 上以 `ENOENT` 失败，因为 260+ 字符的夹具路径无法创建。
 - 根因：用例未区分平台，Windows 默认 `MAX_PATH` 限制使超长路径夹具无法落盘；上游流水线只跑 POSIX。
-- 本地修复：拆成两个用例：路径长度用例 `test.skipIf(process.platform === "win32")`，文件数量用例保留并在所有平台执行。
+- 本地适配（保留）：拆成两个用例：路径长度用例 `test.skipIf(process.platform === "win32")`，文件数量用例保留并在所有平台执行。
 - 验证：`bun test test/skillshare/pack.test.ts` 8 pass/0 fail（含 1 skip）。
 - 上游状态：未提交
 - 移除条件：上游拆分用例或启用 Windows 长路径。
