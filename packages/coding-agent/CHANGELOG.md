@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Changed
-
-- Compact mode now shares a fixed five-row area between the tool output preview and the Model and Agent status lines. The file diff panel stays separate.
-
 ### Fixed
 
 - obash `export -f` now reaches child `bash` on CentOS 7 by exporting both `BASH_FUNC_name%%` and the bash 4.2 `BASH_FUNC_name()` spelling.
