@@ -1,5 +1,7 @@
 # Design
 
+> 下文沿用迁移时的分支名：当时的 `new` 现为 `main`，当时的 `main` 现为 `dev`。
+
 ## Context
 
 迁移动机和功能边界见 [proposal.md](proposal.md)，可观察合同见 [规格](specs/)。规划时，本地 `upstream` 与 `upstream/main` 同指 `49dc75e819`；`new` 相对此基线的已提交差异只有 `AGENTS.md` 和 `USER_FEATURES.md`，`main` 从同一基线发展出 2,066 个改动文件。因此以 `new` 的文件和接口为落点，`main` 只用于核对已在用的行为和筛选可独立迁移的实现。`new` 没有登记过的主规格；不复制 `main` 的规格树。

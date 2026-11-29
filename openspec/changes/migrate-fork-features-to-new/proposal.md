@@ -1,5 +1,7 @@
 # Proposal
 
+> 下文沿用迁移时的分支名：当时的 `new` 现为 `main`，当时的 `main` 现为 `dev`。
+
 ## Why
 
 `main` 承载日常使用的 fork 功能，但与上游差异过大，持续同步和维护的成本高。现有 `new` 基本等同于 `upstream` 基线，适合作为接替 `main` 的维护分支：保留日常依赖的功能，减少需要长期维护的代码差异。
@@ -11,7 +13,7 @@
 - 补充迁移复核发现、并已补入清单的用户行为与交付入口：fork 核心快捷键默认、`-P` profile 短参数、内网 `knowledge` MCP、程序状态关闭时的 OSC 7501 查询门控、紧凑输出在转录重放及显示／焦点切换后的保留、后台任务活动行、输出过滤与取消／失败状态投影、`omp update` 的二进制下载证书边界与 TTY 字节进度，以及 `local`、`cnb`、`pack:sdk` 三个开发／发布入口。
 - 新增根 `package.json` 的 `test:changed` 开发入口：按当前分支与 `upstream/main` 的 merge-base 运行受影响的 TypeScript 测试，支持 Bun 的文件级并行，并可透传 `--parallel=N` 覆盖 worker 数；不改 CI、现有 TypeScript 测试入口和 Rust 入口。
 - 不迁移 `main` 的测试和测试基础设施。优先用 `new` 已有的相关检查及实际入口逐项验收；仅当有明确的用户可见回归风险且现有检查无法覆盖时，才新增最小测试并说明理由。Developer Test Agent 是清单中的产品功能，不属于被排除的仓库测试。
-- 清单逐项验收通过后，日常使用和维护切到 `new`，`main` 不再作为维护分支。本变更不删除 `main`，也不修改远端默认分支。
+- 原计划在清单逐项验收后，将日常使用和维护从当时的 `main` 切到 `new`；迁移方案本身不删除分支，也不修改远端默认分支。
 
 ## Capabilities
 
@@ -32,7 +34,7 @@
 
 ### Modified Capabilities
 
-无。`new` 目前没有已登记的 OpenSpec 能力；`main` 的规格只作为清单范围内的行为参考，不整体迁移。
+无。规划时 `new` 尚无已登记的 OpenSpec 能力；当时 `main` 的规格只作为清单范围内的行为参考，不整体迁移。
 
 ## Impact
 
