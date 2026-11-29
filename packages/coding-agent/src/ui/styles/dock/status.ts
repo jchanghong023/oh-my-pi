@@ -35,6 +35,11 @@ function dockRight(left: string, right: string, width: number): string {
 function paintActivity(node: UiNode, cx: PaintContext): Block {
 	const model = termOf<{ status: StatusHudModel }>(node).status;
 	if (!model) return EMPTY_BLOCK;
+	if (model.compact()) {
+		const todo = model.todo;
+		const view = todo?.compact() ? todo.window() : undefined;
+		return view ? { rows: [dockRight("", todoCompactLine(cx.theme, view), cx.width)] } : EMPTY_BLOCK;
+	}
 	const status = node.children().find(child => roleOf(child) === "omp.hud.status");
 	const block = status ? cx.paint(status, cx.width) : EMPTY_BLOCK;
 	const todo = model.todo;

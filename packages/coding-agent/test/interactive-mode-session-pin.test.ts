@@ -86,7 +86,7 @@ describe("InteractiveMode session pin indicator", () => {
 		expect(mode.statusLine.facts().pinned).toBe(true);
 	});
 
-	it("renders the session pin indicator with theme accent in band mode trailer", async () => {
+	it("renders the session pin indicator in the compact frame head", async () => {
 		const dir = TempDir.createSync("omp-session-pin-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
@@ -125,8 +125,15 @@ describe("InteractiveMode session pin indicator", () => {
 		await mode.init();
 
 		mode.applySessionPin(sessionId, true);
+		const prompt = { role: "user", content: [{ type: "text", text: "pin" }], timestamp: 1 } as never;
+		session.agent.state.messages.push(prompt);
+		mode.renderSessionContext({ messages: [prompt], models: {}, injectedTtsrRules: [], mode: "none" });
 
 		const title = `${currentTheme().symbols.symbol("icon.pin")} CHROME: Audit Outreach Leads Status`;
+		await term.waitFor(screen => screen.some(row => row.includes(title)), 2000);
+
+		// The band-mode working trailer still carries the pin outside compact.
+		mode.setToolActivity("detailed");
 		await term.waitFor(screen => screen.some(row => row.trimEnd().endsWith(title)), 2000);
 	});
 });

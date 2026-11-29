@@ -57,6 +57,8 @@ export function backgroundSpec(run: BackgroundRun): WorkingSpec {
 /** What the activity line shows; the controller feeds it. */
 export class StatusHudModel {
 	readonly row = signal<StatusRow | undefined>(undefined);
+	/** Compact mode owns the activity area: the dock's status rows and trailer stay hidden. */
+	readonly compact = signal(false);
 	readonly background = new BackgroundCompactionModel();
 	/** Terminal only: the idle stand-in for the working row's trailer, already styled (`⚡ 41.2 tok/s`). */
 	readonly idleTrailer = signal<string | undefined>(undefined);
@@ -82,19 +84,25 @@ export class StatusHudModel {
 	});
 
 	/** Whether the text terminal's status row draws anything (the editor gap closes under it). */
-	readonly occupied: Accessor<boolean> = () =>
-		this.current() !== undefined ||
-		this.idleTrailer() !== undefined ||
-		(this.todo?.compact() === true && this.todo.window() !== undefined);
+	readonly occupied: Accessor<boolean> = () => {
+		if (this.compact()) return this.todo?.compact() === true && this.todo.window() !== undefined;
+		return (
+			this.current() !== undefined ||
+			this.idleTrailer() !== undefined ||
+			(this.todo?.compact() === true && this.todo.window() !== undefined)
+		);
+	};
 }
 
 /** See the module docs. */
 export function StatusHud(props: { readonly model: StatusHudModel }): JSXNode {
 	const model = props.model;
+	/** Compact mode draws its own activity block; the dock's status rows and caption stay out of the way. */
+	const current = () => (model.compact() ? undefined : model.current());
 	const status = (
 		<col key="status" role="omp.hud.status">
 			{() => {
-				const row = model.current();
+				const row = current();
 				if (!row) return undefined;
 				return row.kind === "working" ? (
 					<WorkingRow spec={row.spec} onInterrupt={() => model.onInterrupt?.()} />
@@ -105,7 +113,7 @@ export function StatusHud(props: { readonly model: StatusHudModel }): JSXNode {
 		</col>
 	);
 	const caption = (): JSXNode => {
-		const text = model.current() ? undefined : model.trayCaption();
+		const text = current() ? undefined : model.trayCaption();
 		return (
 			text !== undefined && <text key="caption" role="omp.tray.caption" text={text} wrap="none" truncate="end" />
 		);
@@ -114,7 +122,7 @@ export function StatusHud(props: { readonly model: StatusHudModel }): JSXNode {
 	return (
 		<row
 			role={() =>
-				model.current() !== undefined ||
+				current() !== undefined ||
 				model.trayCaption() !== undefined ||
 				model.todo?.window() !== undefined ||
 				model.traySeat()
@@ -125,7 +133,7 @@ export function StatusHud(props: { readonly model: StatusHudModel }): JSXNode {
 			gap="sm"
 			term={{ status: model, role: "omp.hud.activity" }}
 		>
-			{() => model.current() !== undefined && status}
+			{() => current() !== undefined && status}
 			{caption}
 			{todo}
 		</row>

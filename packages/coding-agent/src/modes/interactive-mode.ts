@@ -768,6 +768,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	get cleanTranscript(): boolean {
 		return isCleanTranscript(this.displayMode);
 	}
+	/** Effective `tui.hyperlinks`: the setting, else the terminal's capability. */
+	hyperlinks(): boolean {
+		return this.#frame.hyperlinks() ?? this.shell.host?.driver.capabilities.hyperlinks === true;
+	}
 	todoExpanded = false;
 	planModeEnabled = false;
 	planModePaused = false;
@@ -1732,6 +1736,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this,
 			this.shell.dock.slot("compact"),
 			() => this.#eventController.asyncWaitLabel,
+			() => this.#workingTitleTrailer(),
 		);
 		this.#commandController = new CommandController(this);
 		this.#todoCommandController = new TodoCommandController(this);
@@ -1869,10 +1874,18 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
-		// The compact diff consumes Esc/arrows only while it is expanded; the normal commands stay.
+		// The compact diff consumes PageUp/PageDown/Home/End/Esc only while it is
+		// expanded; Up/Down stay with the composer.
 		this.#eventBusUnsubscribers.push(
 			this.interceptInput(
-				event => event.type === "key" && event.key.kind !== "release" && this.#compactDock.handleKey(event.key.id),
+				// The composer owns up/down for history and cursor movement; the diff
+				// still scrolls with pageUp/pageDown/Home/End and closes on Esc.
+				event =>
+					event.type === "key" &&
+					event.key.kind !== "release" &&
+					event.key.id !== "up" &&
+					event.key.id !== "down" &&
+					this.#compactDock.handleKey(event.key.id),
 			),
 		);
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
@@ -7850,7 +7863,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#displayMode.set(mode);
 		this.#display.toolActivity.set(transcriptToolActivity(mode));
 		this.toolOutputExpanded = false;
-		// The dock owns the turn's live row in compact mode; keep only its maintenance rows.
+		// Compact owns the activity area; other modes keep the normal working rows.
+		this.hud.status.compact.set(mode === "compact");
 		this.#working.setDisplay(mode === "compact");
 		this.#compactDock.setActive(mode === "compact");
 		return true;

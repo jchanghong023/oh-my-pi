@@ -1,7 +1,24 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { type Accessor, type JSXNode, signal } from "@oh-my-pi/pi-tui";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
-import type { CompactActionRow } from "./compact-dock";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+
+/** One line of the compact five-row block. */
+export interface CompactRow {
+	readonly tag: string;
+	readonly text: string;
+	/** Theme token for the tag. */
+	readonly tone: string;
+	/** Theme token for the text. */
+	readonly detailTone: string;
+	readonly animated?: boolean;
+	readonly action?: "interrupt";
+	/** Terminal status glyph key before the tag (`status.success`, …). */
+	readonly icon?: "success" | "error" | "pending";
+	/** The row runs: draw the theme spinner frame instead of a static glyph. */
+	readonly iconRunning?: boolean;
+}
 
 /** A dock position that shows one view (the shell's `Slot` satisfies it). */
 export interface CompactDockSlot {
@@ -11,14 +28,18 @@ export interface CompactDockSlot {
 
 const empty = () => [];
 
+/** Widest content tag (`cancel`/`failed`), pinned so rows never re-align between frames. */
+const COMPACT_TAG_WIDTH = 6;
+
 /** Rows owned by the live dock; none of them enters the transcript. */
 export function mountCompactDock(
 	slot: CompactDockSlot,
 	visible: Accessor<boolean>,
 	columns: Accessor<number>,
-	activity: (width: number) => readonly (CompactActionRow | undefined)[] = empty,
-	output: (width: number) => readonly string[] = empty,
+	activity: (width: number) => readonly CompactRow[] = empty,
 	diff: (width: number) => readonly string[] = empty,
+	onInterrupt: () => void = () => {},
+	head: Accessor<string | undefined> = () => undefined,
 ): () => void {
 	const revision = signal(0);
 	const paint = (render: (width: number) => readonly string[]) => (width: number) => {
@@ -26,31 +47,68 @@ export function mountCompactDock(
 		return render(width);
 	};
 	const paintDiff = paint(diff);
-	const paintOutput = paint(output);
 	slot.set(
 		() => () =>
 			visible() && (
 				<col key="compact">
 					<canvas role="omp.compact.diff" paint={paintDiff} />
-					<canvas role="omp.compact.output" paint={paintOutput} />
 					<col role="omp.compact.activity">
 						{() => {
 							revision();
 							const width = columns();
 							const rows = activity(width);
 							if (rows.length === 0) return undefined;
-							const [model, agent] = rows;
-							const action = (entry: CompactActionRow | undefined): JSXNode => {
-								const pad = width > 1 && <text key="pad" text=" " wrap="none" />;
-								if (!entry) return pad || <text text=" " wrap="none" />;
-								const spans: TspSpan[] = [{ t: entry.word, s: entry.tone }];
-								if (entry.detail.length > 0) {
-									spans.push({ t: "  " });
-									for (const part of entry.detail) spans.push({ t: part.text, s: part.tone });
-								}
-								return [pad, <text key="row" spans={spans} wrap="none" />];
-							};
-							return [<row key="model">{action(model)}</row>, <row key="agent">{action(agent)}</row>];
+							const headText = head() ?? "";
+							const tagWidth = Math.max(COMPACT_TAG_WIDTH, ...rows.map(row => visibleWidth(row.tag)));
+							const pad = width > 1 ? " " : "";
+							return rows.map((row, index) => {
+								const tag = row.tag
+									? `${row.tag}${" ".repeat(Math.max(0, tagWidth - visibleWidth(row.tag)))}  `
+									: " ".repeat(tagWidth + 2);
+								const detail: TspSpan[] = row.text ? [{ t: row.text, s: row.detailTone }] : [];
+								const term = {
+									tag: row.tag,
+									text: row.text,
+									tagWidth,
+									pad: pad !== "",
+									tone: row.tone,
+									detailTone: row.detailTone,
+									animated: row.animated === true,
+									icon: row.icon,
+									iconRunning: row.iconRunning === true,
+									head: headText || undefined,
+								};
+								const icon = row.iconRunning ? (
+									<spinner key="icon" style="starburst" tone={row.tone as TspTone} />
+								) : row.icon ? (
+									<text
+										key="icon"
+										spans={[{ t: currentTheme().symbols.symbol(`status.${row.icon}`), s: row.tone }]}
+										wrap="none"
+									/>
+								) : null;
+								return (
+									<row
+										key={`${index}-${row.tag}`}
+										role="omp.compact.row"
+										term={term}
+										actions={row.action ? { click: "interrupt" } : undefined}
+										onAction={act => {
+											if (act === "interrupt") onInterrupt();
+										}}
+									>
+										{pad ? <text key="pad" text={pad} wrap="none" /> : null}
+										{icon ?? <text key="icon" text="  " wrap="none" />}
+										{icon ? <text key="iconGap" text=" " wrap="none" /> : null}
+										<text key="lead" spans={[{ t: tag, s: row.tone }]} wrap="none" />
+										{row.animated ? (
+											<shimmer key="detail" spans={detail} mode="classic" />
+										) : (
+											<text key="detail" spans={detail} wrap="none" />
+										)}
+									</row>
+								);
+							});
 						}}
 					</col>
 				</col>

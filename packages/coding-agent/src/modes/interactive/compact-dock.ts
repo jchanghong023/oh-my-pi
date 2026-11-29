@@ -1,37 +1,40 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ToolCall } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { replaceTabs, truncate as truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { replaceTabs, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { AsyncJobManagerApi } from "../../async/job-manager";
+import { jobDisplayLabel } from "../../async/job-label";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
+import type { AsyncJobSnapshotItem } from "../../session/agent-session-types";
 import { isSettledJobFrame } from "../../session/transcript/tool-execution";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
-import { wrapTextWithAnsi } from "../../utils/text-width";
+import { backgroundSpec } from "../../ui/dock/status";
+import { type WorkingSpec, workingMessage } from "../../ui/dock/working";
+import { keyLabel } from "../../ui/keys/hints";
+import { truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
 import { CompactFileDiff } from "../compact-file-diff";
-import { CompactToolOutputPreview } from "../compact-tool-output-preview";
+import {
+	type CompactPreviewState,
+	type CompactToolSnapshot,
+	CompactToolOutputPreview,
+} from "../compact-tool-output-preview";
 import { type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
-import { mountCompactDock, type CompactDockSlot } from "./compact-dock-view";
+import { type CompactDockSlot, type CompactRow, mountCompactDock } from "./compact-dock-view";
+import type { SessionStatusLine } from "./status-line";
 
 type ModelStage = "waiting" | "thinking" | "replying" | "tool-arguments";
 
 const MODEL_WORDS: Record<ModelStage, string> = {
-	waiting: "waiting",
-	thinking: "thinking",
-	replying: "replying",
-	"tool-arguments": "preparing call",
-};
-
-const ACTION_GAP = "  ";
-
-export type CompactActionRow = {
-	word: string;
-	running: boolean;
-	tone: string;
-	detail: { text: string; tone: string }[];
+	waiting: "Waiting for model",
+	thinking: "Thinking",
+	replying: "Responding",
+	"tool-arguments": "Preparing call",
 };
 
 type ToolCategory = "read" | "exec" | "write" | "call" | "prepare";
@@ -55,6 +58,43 @@ type TrackedCall = {
 	background?: boolean;
 };
 
+type JobState = "running" | "completed" | "failed" | "cancelled";
+
+type JobGroup = {
+	kind: "job";
+	id: string;
+	label: string;
+	role: "wait" | "bg";
+	state: JobState;
+	active: boolean;
+	seen: number;
+};
+
+/** Keep the current body plus the longest raw bodies seen, so short updates cannot shrink the block. */
+function retainToolTexts(previous: readonly string[], next: string): string[] {
+	if (!next) return [...previous];
+	const all = [...new Set([...previous, next])];
+	const lines = (text: string): number => text.split("\n").length;
+	const mostLines = all.reduce((best, text) => (lines(text) > lines(best) ? text : best), all[0]!);
+	const mostChars = all.reduce((best, text) => (text.length > best.length ? text : best), all[0]!);
+	return [...new Set([next, mostLines, mostChars])];
+}
+
+type ToolGroup = {
+	kind: "tool";
+	id: string;
+	toolName: string;
+	target: string;
+	/** Current body; `texts` keeps the longer recent bodies so shrinking output cannot shrink the block. */
+	text: string;
+	texts: string[];
+	state: CompactPreviewState;
+	active: boolean;
+	seen: number;
+};
+
+type ContentGroup = JobGroup | ToolGroup;
+
 /** Only display facts; the session remains the owner of the full tool state. */
 export interface CompactDockContext {
 	readonly displayMode: string;
@@ -63,10 +103,44 @@ export interface CompactDockContext {
 	readonly composer: InteractiveModeContext["composer"];
 	readonly effectiveHideThinkingBlock: boolean;
 	readonly proseOnlyThinking: boolean;
+	readonly hud: InteractiveModeContext["hud"];
+	readonly statusLine: SessionStatusLine;
+	readonly session: InteractiveModeContext["session"];
+	readonly working: InteractiveModeContext["working"];
+	readonly interruptFromPointer: InteractiveModeContext["interruptFromPointer"];
+	readonly keybindings: InteractiveModeContext["keybindings"];
+	readonly hyperlinks: () => boolean;
 }
 
 function clean(value: string): string {
 	return replaceTabs(sanitizeText(stripEscapes(value))).replace(/[\r\n]+/g, " ");
+}
+
+function fitThinkingLine(text: string, width: number): string {
+	if (!text || width <= 0) return "";
+	const rows = wrapTextWithAnsi(text, width);
+	return rows.findLast(row => row.trim() && visibleWidth(row) <= width)?.trim() ?? "";
+}
+
+function outcomeOf(messages: readonly AgentMessage[]): string | undefined {
+	const last = messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+	if (!last) return undefined;
+	if (last.stopReason === "error") return `Failed: ${clean(last.errorMessage ?? "unknown error")}`;
+	if (last.stopReason === "aborted") return "Interrupted";
+	return undefined;
+}
+
+function jobState(status: AsyncJobSnapshotItem["status"]): JobState {
+	switch (status) {
+		case "running":
+			return "running";
+		case "completed":
+			return "completed";
+		case "failed":
+			return "failed";
+		case "cancelled":
+			return "cancelled";
+	}
 }
 
 function nextModelStage(stage: ModelStage | null, event: AgentSessionEvent): ModelStage | null {
@@ -125,17 +199,16 @@ function categoryOf(name: string, summary: CompactToolSummary, started: boolean)
 }
 
 /**
- * Newest displayable prose row of the streaming thinking block, fitted to
- * `width`. Empty when thinking is hidden, the message carries no thinking, or
- * only placeholder text is left.
+ * Newest displayable prose line of the thinking block, unfitted. Empty when
+ * thinking is hidden, the message carries no thinking, or only placeholder
+ * text is left.
  */
-export function compactThinkingDetail(
+export function compactThinkingLine(
 	message: AgentMessage | null | undefined,
 	proseOnly: boolean,
-	width: number,
 	hidden: boolean,
 ): string {
-	if (hidden || width <= 0 || message?.role !== "assistant") return "";
+	if (hidden || message?.role !== "assistant") return "";
 	const block = message.content.findLast(item => item.type === "thinking");
 	if (!block) return "";
 	const formatted = formatThinkingForDisplay(block.thinking, proseOnly);
@@ -144,37 +217,42 @@ export function compactThinkingDetail(
 		const value = clean(row).trim();
 		return !!value && !/^[.…\s]+$/.test(value);
 	});
-	if (!line) return "";
-	const rows = wrapTextWithAnsi(clean(line), width);
-	return rows.findLast(row => row.trim() && visibleWidth(row) <= width)?.trim() ?? "";
+	return line ? clean(line).trim() : "";
 }
 
-/** Owns the live-only activity, output and diff projections without changing session or transcript facts. */
+/** Owns the live-only five-row activity block without changing session or transcript facts. */
 export class CompactDock {
 	readonly #active = signal(false);
 	readonly #output: CompactToolOutputPreview;
 	readonly #diff: CompactFileDiff;
 	readonly #calls = new Map<string, TrackedCall>();
+	readonly #groups = new Map<string, ContentGroup>();
 	#stage: ModelStage | null = null;
-	#thinkingPreview?: { source: string; width: number; proseOnly: boolean; text: string };
+	#started = false;
+	#summary = "";
+	#summaryCache?: { source: string; proseOnly: boolean; line: string };
+	#outcome?: string;
+	#activityHeightCached = 0;
+	#groupSeq = 0;
+	#ompTimer?: NodeJS.Timeout;
+	#jobManager?: AsyncJobManagerApi;
+	#unsubscribeJobs?: () => void;
 	readonly invalidate: () => void;
 
 	constructor(
 		private readonly ctx: CompactDockContext,
 		slot: CompactDockSlot,
 		private readonly asyncWaitLabel: Accessor<string | undefined> = () => undefined,
+		private readonly trailer: Accessor<string | undefined> = () => undefined,
 	) {
 		const invalidate = () => this.invalidate();
 		this.#diff = new CompactFileDiff(
 			ctx,
-			() => Math.min(Math.floor(ctx.shell.size().rows / 3), this.#availableRows()),
+			() => Math.max(0, this.#availableRows() - this.#activityHeight()),
 			invalidate,
 		);
 		this.#output = new CompactToolOutputPreview(
 			{
-				get displayMode() {
-					return ctx.displayMode;
-				},
 				get viewSession() {
 					return ctx.viewSession;
 				},
@@ -182,8 +260,6 @@ export class CompactDock {
 					return ctx.shell;
 				},
 			},
-			() => this.#availableRows() - (this.#diffHasRows() ? 3 : 0),
-			(id, file) => this.#diff.coveredDiff(id, file),
 			invalidate,
 		);
 		const repaint = mountCompactDock(
@@ -191,30 +267,37 @@ export class CompactDock {
 			this.#active,
 			() => ctx.shell.size().columns,
 			width => this.#activityRows(width),
-			width => this.#output.render(width),
 			width => this.#diff.render(width),
+			() => ctx.interruptFromPointer(),
+			() => this.trailer(),
 		);
 		// Wake-state refreshes arrive only as repaints; this is where a countdown
 		// rejected while work was pending gets armed once the dock settles.
 		this.invalidate = () => {
 			this.#output.reconcile();
+			this.#syncOmpTimer();
 			repaint();
 		};
+		this.#syncJobs();
 	}
 
 	setActive(active: boolean): void {
 		if (this.#active.peek() === active) return;
 		this.#active.set(active);
-		if (active) this.restore();
-		else {
+		if (active) {
+			this.#syncJobs();
+			this.restore();
+		} else {
 			this.#output.clear();
 			this.#diff.close();
+			this.#stopOmpTimer();
 		}
 	}
 
 	observe(event: AgentSessionEvent): void {
 		this.#stage = nextModelStage(this.#stage, event);
 		this.#trackCalls(event);
+		this.#trackThinking(event);
 		// Diffs stay current for a switch into compact mid-turn. Output comes
 		// from the session's retained live facts, so it survives this switch.
 		this.#diff.observe(event);
@@ -223,27 +306,94 @@ export class CompactDock {
 
 	restore(): void {
 		if (!this.#active.peek()) return;
+		this.#syncJobs();
 		this.#seedPendingCalls();
 		this.#output.restore();
-		this.#diff.restore(this.ctx.viewSession.agent.state.messages);
+		const messages = this.ctx.viewSession.agent.state.messages;
+		this.#diff.restore(messages);
+		this.#seedHistory(messages);
 		this.invalidate();
 	}
 
 	clear(): void {
 		this.#calls.clear();
 		this.#stage = null;
-		this.#thinkingPreview = undefined;
+		this.#started = false;
+		this.#summary = "";
+		this.#summaryCache = undefined;
+		this.#outcome = undefined;
+		this.#groups.clear();
+		this.#groupSeq = 0;
+		this.#stopOmpTimer();
+		this.#unsubscribeJobs?.();
+		this.#unsubscribeJobs = undefined;
+		this.#jobManager = undefined;
 		this.#output.clear();
 		this.#diff.clear();
+		this.#syncJobs();
 		this.invalidate();
 	}
 
 	handleKey(key: string): boolean {
+		// Up/Down belong to the composer (history and cursor movement); the diff
+		// scrolls with PageUp/PageDown/Home/End and closes on Esc.
+		if (key === "up" || key === "down") return false;
 		return this.#active.peek() && this.#diff.handleKey(key);
+	}
+
+	/** The rows this block paints at `width`: summary, OMP action, then up to three content rows. */
+	render(width: number): readonly CompactRow[] {
+		return this.#activityRows(width);
 	}
 
 	toggleDetails(): boolean {
 		return this.#active.peek() && this.#diff.toggle();
+	}
+
+	#syncJobs(): void {
+		const manager = this.ctx.session.asyncJobManager;
+		if (manager === this.#jobManager) return;
+		this.#unsubscribeJobs?.();
+		this.#jobManager = manager;
+		this.#unsubscribeJobs = manager?.onJobsChanged(() => this.invalidate());
+	}
+
+	#seedHistory(messages: readonly AgentMessage[]): void {
+		if (messages.length > 0) this.#started = true;
+		if (!this.#summary && !this.ctx.effectiveHideThinkingBlock) {
+			for (let index = messages.length - 1; index >= 0; index--) {
+				const message = messages[index]!;
+				if (message.role !== "assistant") continue;
+				const line = this.#thinkingLine(message);
+				if (!line) continue;
+				this.#summary = line;
+				break;
+			}
+		}
+		if (this.#outcome !== undefined || this.ctx.session.isRunActive) return;
+		const last = messages.at(-1);
+		if (last?.role === "assistant") this.#outcome = outcomeOf([last]);
+		else if (this.ctx.viewSession.hasAbortedToolCallTail) this.#outcome = "Interrupted";
+	}
+
+	#trackThinking(event: AgentSessionEvent): void {
+		if (this.ctx.effectiveHideThinkingBlock) return;
+		if (event.type !== "message_update" && event.type !== "message_end") return;
+		if (event.message.role !== "assistant") return;
+		const line = this.#thinkingLine(event.message);
+		if (line) this.#summary = line;
+	}
+
+	#thinkingLine(message: AgentMessage): string {
+		const source =
+			message.role === "assistant"
+				? message.content.findLast(item => item.type === "thinking")?.thinking
+				: undefined;
+		const cached = this.#summaryCache;
+		if (cached && cached.source === source && cached.proseOnly === this.ctx.proseOnlyThinking) return cached.line;
+		const line = compactThinkingLine(message, this.ctx.proseOnlyThinking, false);
+		this.#summaryCache = { source: source ?? "", proseOnly: this.ctx.proseOnlyThinking, line };
+		return line;
 	}
 
 	#trackCalls(event: AgentSessionEvent): void {
@@ -252,11 +402,30 @@ export class CompactDock {
 				for (const call of this.#calls.values()) if (!call.background) this.#calls.delete(call.id);
 				this.#seedPendingCalls();
 				this.#stage = event.resumedToolCallIds?.length ? null : "waiting";
+				this.#started = true;
+				this.#outcome = undefined;
 				return;
 			case "turn_start":
 				for (const call of this.#calls.values()) if (!call.background) this.#calls.delete(call.id);
+				this.#started = true;
+				this.#outcome = undefined;
+				return;
+			case "message_start":
+				if (
+					event.message.role === "user" &&
+					event.message.attribution !== "agent" &&
+					event.message.synthetic !== true
+				) {
+					this.#started = true;
+					this.#outcome = undefined;
+				}
 				return;
 			case "agent_end":
+				// A superseded end (or a focused worker's, while main runs) owns no
+				// teardown here; the live run keeps its rows.
+				if (this.ctx.session.isRunActive) return;
+				this.#outcome =
+					outcomeOf(event.messages) ?? (this.ctx.viewSession.hasAbortedToolCallTail ? "Interrupted" : undefined);
 				this.#calls.clear();
 				this.#stage = null;
 				return;
@@ -371,61 +540,374 @@ export class CompactDock {
 		}
 	}
 
-	#diffHasRows(): boolean {
-		return this.ctx.displayMode === "compact" && this.#diff.hasChanges();
-	}
-
-	#activityRows(width: number): readonly (CompactActionRow | undefined)[] {
-		if (this.ctx.displayMode !== "compact") return [];
+	#activityRows(width: number): readonly CompactRow[] {
+		if (this.ctx.displayMode !== "compact") {
+			this.#activityHeightCached = 0;
+			return [];
+		}
+		// The terminal draws the upstream tool frame around these rows; native (Tern)
+		// has its own chrome and keeps the full width.
+		const frame = this.ctx.shell.native() ? 0 : 4;
 		const inset = Math.min(1, Math.max(0, width - 1));
-		const contentWidth = width - inset;
-		if (contentWidth < 1) return [];
-		const wait = this.asyncWaitLabel();
-		const model = this.#stage ? this.#modelRow(this.#stage, contentWidth) : undefined;
-		const agent = wait ? this.#waitRow(wait, contentWidth) : this.#toolRow(contentWidth);
-		if (!model && !agent) return [];
-		return [model, agent];
+		const contentWidth = width - inset - frame;
+		if (contentWidth < 1) {
+			this.#activityHeightCached = 0;
+			return [];
+		}
+		const activity = this.ctx.statusLine.activityState();
+		const rows: CompactRow[] = [];
+		const summary = this.ctx.effectiveHideThinkingBlock ? "" : fitThinkingLine(this.#summary, contentWidth);
+		if (summary) {
+			rows.push({
+				tag: "think",
+				text: summary,
+				tone: "muted",
+				detailTone: "text",
+				animated: activity.running && !activity.awaiting,
+			});
+		}
+		if (this.#started) rows.push(this.#ompRow(activity));
+		if (rows.length === 0) {
+			this.#activityHeightCached = 0;
+			return [];
+		}
+		rows.push(...this.#contentRows(contentWidth, Math.min(3, 5 - rows.length)));
+		this.#activityHeightCached = rows.length + (this.ctx.shell.native() ? 0 : 2);
+		return rows;
 	}
 
-	#modelRow(stage: ModelStage, width: number): CompactActionRow {
-		const word = truncateToWidth(`Model ${MODEL_WORDS[stage]}`, width);
-		const detailWidth = width - visibleWidth(word) - ACTION_GAP.length;
-		const text = stage === "thinking" && detailWidth > 0 ? this.#thinkingDetail(detailWidth) : "";
+	#ompRow(activity: { running: boolean; awaiting: boolean }): CompactRow {
+		if (activity.awaiting) {
+			return {
+				tag: "omp",
+				text: "Waiting for your answer",
+				tone: "warning",
+				detailTone: "text",
+				animated: false,
+			};
+		}
+		const maintenance = this.#maintenance();
+		if (maintenance) {
+			const text = clean(workingMessage(maintenance, Date.now(), key => keyLabel(currentTheme(), key)));
+			return {
+				tag: "omp",
+				text,
+				tone: maintenance.variant?.kind === "retry" ? "warning" : "accent",
+				detailTone: "muted",
+				animated: activity.running,
+				...(maintenance.interruptKey ? { action: "interrupt" as const } : {}),
+			};
+		}
+		const wait = this.asyncWaitLabel();
+		if (wait) {
+			return {
+				tag: "omp",
+				text: clean(wait),
+				tone: "muted",
+				detailTone: "text",
+				animated: activity.running,
+			};
+		}
+		const current = this.#currentCall();
+		if (current) {
+			const { call, running } = current;
+			const summary = summarizeCompactTool(call.name, call.args, call.intent);
+			const category = categoryOf(call.name, summary, call.started);
+			const target = summary.command ?? summary.file?.path ?? summary.detail;
+			const extra = running > 1 ? ` +${running - 1}` : "";
+			const text = [ACTION_WORDS[category], call.name, target].filter(Boolean).join(" · ");
+			return {
+				tag: "omp",
+				text: clean(`${text}${extra}`),
+				tone: call.started && category === "call" ? "accent" : "muted",
+				detailTone: "text",
+				animated: activity.running,
+			};
+		}
+		if (this.#stage) {
+			return {
+				tag: "omp",
+				text: MODEL_WORDS[this.#stage],
+				tone: "muted",
+				detailTone: "text",
+				animated: activity.running,
+			};
+		}
+		if (this.#outcome) {
+			return {
+				tag: "omp",
+				text: this.#outcomeText(),
+				tone: this.#outcome.startsWith("Failed") ? "error" : "warning",
+				detailTone: "text",
+				animated: false,
+			};
+		}
+		if (this.ctx.session.isRunActive) {
+			return {
+				tag: "omp",
+				text: MODEL_WORDS.waiting,
+				tone: "muted",
+				detailTone: "text",
+				animated: activity.running,
+			};
+		}
 		return {
-			word,
-			running: false,
+			tag: "omp",
+			text: "Waiting for input",
 			tone: "muted",
-			detail: text ? [{ text: truncateToWidth(text, detailWidth), tone: "text" }] : [],
+			detailTone: "dim",
+			animated: false,
 		};
 	}
 
-	/** Latest displayable prose of the streaming thinking block, or "" when hidden. */
-	#thinkingDetail(width: number): string {
-		if (this.ctx.effectiveHideThinkingBlock) {
-			this.#thinkingPreview = undefined;
-			return "";
+	#outcomeText(): string {
+		let text = this.#outcome ?? "";
+		if (!text) return "";
+		if (!this.ctx.viewSession.isStreaming && this.ctx.viewSession.hasAbortedToolCallTail) {
+			const key = this.ctx.keybindings.keysFor("app.retry")[0] ?? "f5";
+			text += ` · ${keyLabel(currentTheme(), key)} to retry`;
 		}
-		const message = this.ctx.viewSession.agent.state.streamMessage;
-		const proseOnly = this.ctx.proseOnlyThinking;
-		const source =
-			message?.role === "assistant"
-				? message.content.findLast(item => item.type === "thinking")?.thinking
-				: undefined;
-		const cached = this.#thinkingPreview;
-		if (cached && cached.source === source && cached.width === width && cached.proseOnly === proseOnly)
-			return cached.text;
-		const text = compactThinkingDetail(message, proseOnly, width, this.ctx.effectiveHideThinkingBlock);
-		this.#thinkingPreview = { source: source ?? "", width, proseOnly, text };
 		return text;
 	}
 
-	#waitRow(label: string, width: number): CompactActionRow {
-		return {
-			word: truncateToWidth(`Agent: ${clean(label)}`, width),
-			running: true,
-			tone: "muted",
-			detail: [],
+	#maintenance(): WorkingSpec | undefined {
+		if (this.ctx.working === "compaction" || this.ctx.working === "retry" || this.ctx.working === "maintenance") {
+			const row = this.ctx.hud.status.row();
+			if (row?.kind === "working") return row.spec;
+		}
+		if (this.ctx.working !== undefined) return undefined;
+		const background = this.ctx.hud.status.background.visible();
+		return background ? backgroundSpec(background) : undefined;
+	}
+
+	#syncOmpTimer(): void {
+		const wanted = this.#active.peek() && this.ctx.working === "retry";
+		if (!wanted) {
+			this.#stopOmpTimer();
+			return;
+		}
+		if (this.#ompTimer) return;
+		this.#ompTimer = setInterval(() => this.invalidate(), 1000);
+		this.#ompTimer.unref?.();
+	}
+
+	#stopOmpTimer(): void {
+		if (!this.#ompTimer) return;
+		clearInterval(this.#ompTimer);
+		this.#ompTimer = undefined;
+	}
+
+	#wakeJobs(): readonly string[] {
+		const session = this.ctx.session;
+		if (this.ctx.viewSession !== session || !session.isRunActive || session.isStreaming) return [];
+		return session.wakeSources?.jobs ?? [];
+	}
+
+	#upsertJob(id: string, item: AsyncJobSnapshotItem | undefined, role: JobGroup["role"], active: boolean): JobGroup {
+		const key = `job:${id}`;
+		const existing = this.#groups.get(key);
+		const state = item ? jobState(item.status) : existing?.kind === "job" ? existing.state : "running";
+		const label = item ? jobDisplayLabel(item) : existing?.kind === "job" ? existing.label : id;
+		if (existing?.kind === "job") {
+			Object.assign(existing, { label, state, role, active, seen: ++this.#groupSeq });
+			return existing;
+		}
+		const group: JobGroup = { kind: "job", id, label, role, state, active, seen: ++this.#groupSeq };
+		this.#groups.set(key, group);
+		this.#trimGroups();
+		return group;
+	}
+
+	#upsertTool(preview: CompactToolSnapshot): ToolGroup {
+		const key = `tool:${preview.call.toolCallId}`;
+		const existing = this.#groups.get(key);
+		const previousTexts = existing?.kind === "tool" ? existing.texts : [];
+		const texts = retainToolTexts(previousTexts, preview.text);
+		if (existing?.kind === "tool") {
+			Object.assign(existing, {
+				toolName: preview.call.toolName,
+				target: preview.target,
+				text: preview.text,
+				texts,
+				state: preview.state,
+				active: true,
+				seen: ++this.#groupSeq,
+			});
+			return existing;
+		}
+		const group: ToolGroup = {
+			kind: "tool",
+			id: preview.call.toolCallId,
+			toolName: preview.call.toolName,
+			target: preview.target,
+			text: preview.text,
+			texts,
+			state: preview.state,
+			active: true,
+			seen: ++this.#groupSeq,
 		};
+		this.#groups.set(key, group);
+		this.#trimGroups();
+		return group;
+	}
+
+	#trimGroups(): void {
+		if (this.#groups.size <= 8) return;
+		const inactive = [...this.#groups.entries()]
+			.filter(([, group]) => !group.active)
+			.sort(([, a], [, b]) => a.seen - b.seen);
+		for (const [key] of inactive) {
+			if (this.#groups.size <= 8) break;
+			this.#groups.delete(key);
+		}
+	}
+
+	#currentGroups(width: number): readonly ContentGroup[] {
+		const awaited = this.#wakeJobs();
+		const snapshot = this.ctx.viewSession.getAsyncJobSnapshot({ recentLimit: 50 });
+		const running = snapshot?.running ?? [];
+		const recent = snapshot?.recent ?? [];
+		const current: JobGroup[] = [];
+		const seen = new Set<string>();
+		for (const id of awaited) {
+			const item = running.find(job => job.id === id) ?? recent.find(job => job.id === id);
+			current.push(this.#upsertJob(id, item, "wait", true));
+			seen.add(id);
+		}
+		for (const item of running) {
+			if (seen.has(item.id)) continue;
+			current.push(this.#upsertJob(item.id, item, "bg", true));
+			seen.add(item.id);
+		}
+		for (const group of this.#groups.values()) {
+			if (group.kind !== "job" || !group.active || seen.has(group.id)) continue;
+			const item = recent.find(job => job.id === group.id);
+			if (item) {
+				Object.assign(group, {
+					label: jobDisplayLabel(item),
+					state: jobState(item.status),
+					active: false,
+					seen: ++this.#groupSeq,
+				});
+			} else {
+				group.active = false;
+				if (group.state === "running") group.state = "completed";
+			}
+		}
+		const preview = this.#output.snapshot();
+		if (preview) {
+			this.#upsertTool(preview);
+		} else {
+			for (const group of this.#groups.values()) {
+				if (group.kind !== "tool" || !group.active) continue;
+				group.active = false;
+				if (group.state === "running") group.state = "completed";
+			}
+		}
+		const out: ContentGroup[] = [...current];
+		if (preview) {
+			const group = this.#groups.get(`tool:${preview.call.toolCallId}`);
+			if (group?.kind === "tool") out.push(group);
+		}
+		const frozen = [...this.#groups.values()]
+			.filter(
+				group =>
+					!group.active &&
+					!(group.kind === "job" && seen.has(group.id)) &&
+					!(group.kind === "tool" && preview?.call.toolCallId === group.id),
+			)
+			.sort((a, b) => b.seen - a.seen);
+		out.push(...frozen);
+		return out;
+	}
+
+	#contentRows(width: number, max: number): CompactRow[] {
+		if (max <= 0) return [];
+		const groups = this.#currentGroups(width);
+		const planned = groups.flatMap(group =>
+			group.kind === "job" ? [this.#jobRow(group)] : this.#toolRows(group, width),
+		);
+		const rows = planned.slice(0, max);
+		const activeJobs = groups.filter(group => group.kind === "job" && group.active).length;
+		const shownJobs = rows.filter(row => row.tag === "wait" || row.tag === "bg").length;
+		const extra = activeJobs - shownJobs;
+		if (extra > 0) {
+			const index = rows.findLastIndex(row => row.tag === "wait" || row.tag === "bg");
+			if (index >= 0) {
+				const suffix = `  +${extra} (/jobs)`;
+				const room = Math.max(0, width - visibleWidth(suffix));
+				rows[index] = { ...rows[index]!, text: `${truncateToWidth(rows[index]!.text, room)}${suffix}` };
+			}
+		}
+		return rows;
+	}
+
+	#jobRow(group: JobGroup): CompactRow {
+		const settled = group.state !== "running";
+		const tag = group.active
+			? group.role === "wait"
+				? "wait"
+				: "bg"
+			: group.state === "completed"
+				? "done"
+				: group.state === "failed"
+					? "failed"
+					: "cancel";
+		const tone = group.active
+			? group.role === "wait"
+				? "accent"
+				: "muted"
+			: group.state === "failed"
+				? "error"
+				: group.state === "cancelled"
+					? "warning"
+					: "muted";
+		return {
+			tag,
+			text: clean(`#${group.id} · ${group.label}`),
+			tone,
+			detailTone: settled ? "dim" : "text",
+			animated: group.active && group.state === "running",
+			iconRunning: group.active && group.state === "running",
+			...(group.state === "completed"
+				? { icon: "success" as const }
+				: group.state === "failed"
+					? { icon: "error" as const }
+					: group.state === "cancelled"
+						? { icon: "pending" as const }
+						: {}),
+		};
+	}
+
+	#toolRows(group: ToolGroup, width: number): CompactRow[] {
+		const state = group.state === "completed" ? "done" : group.state;
+		const title = [group.toolName, group.target, state].filter(Boolean).join(" · ");
+		const rows: CompactRow[] = [
+			{
+				tag: "tool",
+				text: title,
+				tone: group.state === "running" ? "accent" : "muted",
+				detailTone: group.state === "running" ? "text" : "dim",
+				animated: false,
+				iconRunning: group.state === "running",
+				...(group.state === "completed"
+					? { icon: "success" as const }
+					: group.state === "failed"
+						? { icon: "error" as const }
+						: group.state === "cancelled"
+							? { icon: "pending" as const }
+							: {}),
+			},
+		];
+		let body: string[] = [];
+		for (const text of group.texts.length > 0 ? group.texts : group.text ? [group.text] : []) {
+			const lines = wrapTextWithAnsi(replaceTabs(text), width).filter(line => line.trim().length > 0);
+			if (lines.length > body.length) body = lines;
+		}
+		for (const line of body.slice(-2)) {
+			rows.push({ tag: "", text: line.trimEnd(), tone: "muted", detailTone: "toolOutput", animated: false });
+		}
+		return rows;
 	}
 
 	#currentCall(): { call: TrackedCall; running: number } | undefined {
@@ -439,40 +921,13 @@ export class CompactDock {
 		return prepared ? { call: prepared, running } : undefined;
 	}
 
-	#toolRow(width: number): CompactActionRow | undefined {
-		const current = this.#currentCall();
-		if (!current) return undefined;
-		const { call, running } = current;
-		const summary = summarizeCompactTool(call.name, call.args, call.intent);
-		const category = categoryOf(call.name, summary, call.started);
-		const word = truncateToWidth(`Agent: ${ACTION_WORDS[category]}`, width);
-		const extra = running > 1 ? ` +${running - 1}` : "";
-		const extraWidth = visibleWidth(extra);
-		const detailWidth = Math.max(0, width - visibleWidth(word) - ACTION_GAP.length - (running > 1 ? extraWidth : 0));
-		const detail: CompactActionRow["detail"] = [];
-		if (detailWidth > 0) {
-			const target = call.started
-				? (summary.command ?? summary.file?.path ?? summary.detail)
-				: [call.name, summary.command ?? summary.file?.path ?? summary.detail].filter(Boolean).join(" ");
-			const value = truncateToWidth(clean(target), detailWidth);
-			if (value)
-				detail.push({
-					text: value,
-					tone: call.started ? (category === "call" ? "text" : "dim") : "dim",
-				});
-		}
-		if (extra && width - visibleWidth(word) >= ACTION_GAP.length + extraWidth)
-			detail.push({ text: extra, tone: "muted" });
-		return {
-			word,
-			running: call.started,
-			tone: call.started ? (category === "call" ? "accent" : "muted") : "muted",
-			detail,
-		};
-	}
-
 	#availableRows(): number {
 		const draftLines = this.ctx.composer.text().split("\n", 8).length;
 		return Math.max(0, this.ctx.shell.size().rows - 8 - draftLines);
+	}
+
+	/** Rows the five-row activity block takes, frame included; the diff gets the rest. */
+	#activityHeight(): number {
+		return this.ctx.displayMode === "compact" ? this.#activityHeightCached : 0;
 	}
 }

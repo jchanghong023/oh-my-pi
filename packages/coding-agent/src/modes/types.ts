@@ -648,6 +648,8 @@ export interface InteractiveModeContext {
 	readonly displayMode: DisplayMode;
 	/** The clean transcript projection shared by clean and compact. */
 	readonly cleanTranscript: boolean;
+	/** Effective `tui.hyperlinks`: the setting, else the terminal's capability. */
+	hyperlinks(): boolean;
 	/** Persist and apply an explicit display-mode gesture without disturbing the conversation. */
 	setToolActivity(mode: DisplayMode): void;
 	/** Apply a display mode to the live view; true when terminal history needs a replay. */

@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -11,6 +11,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MULTIPLEXER_ENV_KEYS } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
@@ -370,6 +371,217 @@ describe("libkitty end-to-end", () => {
 			expect(session.settings.getGlobalSettings().display).toMatchObject({ toolActivity: display });
 			expect(viewport().some(row => row.includes("LIVE_EDITOR_DRAFT"))).toBe(true);
 		}
+	});
+
+	it("expands the live compact diff with Ctrl+O and scrolls it with page keys", async () => {
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		const usage: Usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const file = path.resolve("compact-diff.ts");
+		const lines = Array.from({ length: 70 }, (_, index) => `+line-${String(index).padStart(2, "0")}`);
+		lines[lines.length - 1] = "+TAIL_MARKER";
+		const diff = `@@ -1,70 +1,70 @@\n${lines.join("\n")}\n`;
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "edit it", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "diff-call", name: "edit", arguments: { path: file, op: "update" } }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet",
+				usage,
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "diff-call",
+				toolName: "edit",
+				content: [{ type: "text", text: "ok" }],
+				details: { path: file, op: "update", diff },
+				isError: false,
+				timestamp: 2,
+			},
+		];
+		session.agent.state.messages.push(...messages);
+		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
+		await term.waitFor(rows => Bun.stripANSI(rows.join("\n")).includes("Edit:"));
+		// Folded: the upstream card preview stops before the tail.
+		expect(buffer().join("\n")).not.toContain("TAIL_MARKER");
+
+		// Ctrl+O expands the card.
+		term.press("ctrl+o");
+		await term.settle();
+		expect(Bun.stripANSI(viewport().join("\n"))).toContain("Edit:");
+
+		// Up/Down stay with the composer while the diff is expanded: a two-line
+		// draft moves its cursor up and back, proving the diff did not eat the keys.
+		term.paste("LINE-ONE\nLINE-TWO");
+		await term.waitFor(rows => rows.some(row => row.includes("LINE-TWO")));
+		const endCursor = mode.composer.cursor();
+		term.press("up");
+		await term.settle();
+		const upCursor = mode.composer.cursor();
+		expect(upCursor).not.toBe(endCursor);
+		term.press("down");
+		await term.settle();
+		expect(mode.composer.cursor()).toBe(endCursor);
+
+		// PageDown reaches the tail of the expanded card; PageUp returns above it.
+		const plainViewport = () => Bun.stripANSI(viewport().join("\n"));
+		let pages = 0;
+		while (!plainViewport().includes("TAIL_MARKER") && pages < 8) {
+			term.press("pagedown");
+			await term.settle();
+			pages++;
+		}
+		expect(pages).toBeLessThan(8);
+		expect(plainViewport()).toContain("TAIL_MARKER");
+		term.press("pageup");
+		await term.settle();
+		expect(plainViewport()).not.toContain("TAIL_MARKER");
+
+		// Escape folds the cards back; the tail is not in the preview.
+		term.press("escape");
+		await term.settle();
+		expect(plainViewport()).toContain("Edit:");
+		expect(buffer().join("\n")).not.toContain("TAIL_MARKER");
+	});
+
+	it("keeps the compact block compact-only and restores it across display modes", async () => {
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await term.settle();
+		const compactRows = () => (mode.shell.rowsBelow("widgetsAbove") ?? 0) - (mode.shell.rowsBelow("compact") ?? 0);
+		const usage: Usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const summary = "Inspecting the compact state before acting.";
+		const assistant: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "thinking", thinking: summary }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet",
+			usage,
+			stopReason: "stop",
+			timestamp: 1,
+		};
+
+		// A new session starts with no compact rows; the OMP row appears with activity.
+		expect(mode.hud.status.compact()).toBe(true);
+		expect(compactRows()).toBe(0);
+		session.agent.state.messages.push(assistant);
+		mode.renderSessionContext({ messages: [assistant], models: {}, injectedTtsrRules: [], mode: "none" });
+		await term.settle();
+		expect(compactRows()).toBe(4);
+
+		mode.setToolActivity("clean");
+		await term.settle();
+		expect(mode.hud.status.compact()).toBe(false);
+		expect(compactRows()).toBe(0);
+
+		mode.setToolActivity("compact");
+		await term.settle();
+		expect(mode.hud.status.compact()).toBe(true);
+		expect(compactRows()).toBe(4);
+		const rows = viewport();
+		expect(rows.some(row => row.includes("think") && row.includes(summary))).toBe(true);
+		expect(rows.some(row => row.includes("omp") && row.includes("Waiting for input"))).toBe(true);
+
+		// The block is drawn in the upstream frame: a head naming it and closed box borders.
+		const box = currentTheme().symbols.box;
+		expect(rows.some(row => row.includes("Compact"))).toBe(true);
+		expect(rows.some(row => row.includes(box.topLeft) && row.includes(box.topRight))).toBe(true);
+		expect(rows.some(row => row.includes(box.bottomLeft) && row.includes(box.bottomRight))).toBe(true);
+
+		// A short terminal keeps the frame closed and leaves the composer usable.
+		term.type("CLIP_DRAFT");
+		term.resize(120, 10);
+		await term.settle();
+		const short = viewport();
+		const shortOk =
+			short.some(row => row.includes("Compact")) &&
+			short.some(row => row.includes("CLIP_DRAFT")) &&
+			short.some(row => row.includes(box.bottomLeft) && row.includes(box.bottomRight));
+		if (!shortOk) dump("short compact", short);
+		expect(shortOk).toBe(true);
+	});
+
+	it("shows running tasks and tools, then freezes their rows at a settled height", async () => {
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await term.settle();
+		const compactRows = () => (mode.shell.rowsBelow("widgetsAbove") ?? 0) - (mode.shell.rowsBelow("compact") ?? 0);
+		const delivery = { queued: 0, delivering: false, pendingJobIds: [] };
+		const job = { id: "job-1", type: "bash", status: "running", label: "bun run task", startTime: 1 };
+		const answer: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "Task running." }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		session.agent.state.messages.push(answer);
+		const stub = (overrides: Record<string, unknown>): void => {
+			Object.assign(session as unknown as Record<string, unknown>, overrides);
+		};
+		const render = (): void => {
+			mode.renderSessionContext({ messages: [answer], models: {}, injectedTtsrRules: [], mode: "none" });
+		};
+
+		stub({
+			getAsyncJobSnapshot: () => ({ running: [job], recent: [], delivery }),
+			getLiveToolOutputPreview: () => undefined,
+		});
+		render();
+		await term.waitFor(rows => rows.some(row => row.includes("bg") && row.includes("bun run task")));
+		const runningHeight = compactRows();
+
+		// The job settles: its row freezes with the terminal state and the block keeps its height.
+		stub({ getAsyncJobSnapshot: () => ({ running: [], recent: [{ ...job, status: "completed" }], delivery }) });
+		render();
+		await term.waitFor(rows => rows.some(row => row.includes("done") && row.includes("bun run task")));
+		expect(compactRows()).toBe(runningHeight);
+
+		// The latest tool output replaces the task row.
+		stub({
+			getAsyncJobSnapshot: () => ({ running: [], recent: [], delivery }),
+			getLiveToolOutputPreview: () => ({
+				call: {
+					toolCallId: "call-1",
+					toolName: "bash",
+					args: { command: "echo hi" },
+					dispatchOrder: 1,
+					terminalAt: 2,
+				},
+				text: "TOOL_ROW_MARKER",
+			}),
+		});
+		render();
+		await term.waitFor(rows => rows.some(row => row.includes("TOOL_ROW_MARKER")));
 	});
 
 	it("asks for OSC 7501 support once per enabled period", async () => {

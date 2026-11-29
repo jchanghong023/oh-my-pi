@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Compact mode now draws a framed five-row activity block (persistent reasoning summary, OMP action, task/tool rows with upstream status glyphs) and leaves the other display modes' activity rows unchanged.
+
 ### Fixed
 
+- Compact mode now shows the current turn's file diff card in the live dock by default (capped to the screen and scrollable, Ctrl+O toggles it), without touching transcript history.
+- Compact mode's composer receives Up/Down again for history and cursor movement; the file-diff panel keeps PageUp/PageDown/Home/End and Esc.
 - obash `export -f` now reaches child `bash` on CentOS 7 by exporting both `BASH_FUNC_name%%` and the bash 4.2 `BASH_FUNC_name()` spelling.
 
 ## [19.3.0] - 2026-11-28

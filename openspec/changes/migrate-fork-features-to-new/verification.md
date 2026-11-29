@@ -1,5 +1,7 @@
 # 10.14 切换前审核
 
+> 五行紧凑状态区改版见 [tasks.md](tasks.md) 第 12 节；10.10–10.13、11.9 的紧凑证据只覆盖改版前行为，10.14 需在 12.7 后重跑紧凑相关审核。下方旧结论保留为改版前记录。
+
 > 下文沿用审核时的分支名：当时的 `new` 现为 `main`，当时的 `main` 现为 `dev`。提交基准不变。
 
 基准：`new` = `c716cb5431`，本地 `upstream` = `49dc75e819`。审核范围包含已提交差异、工作树修改和未跟踪生产文件。
@@ -50,3 +52,17 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 - **DT 批量入口补迁。** `/generate-dt-files`、`/generate-dt-dir`、`/incremental-dt`、`/cloud-dt-fix` 已注册为内置命令并复用 `src/prompts/developer-test-agent/` 的静态模板；handler 测试覆盖缺参、`--base` 解析、云端链接分类与工具缺失。真实 `developer-test-agent` 串行调度与公司云端工具联调需要内网环境，本轮未执行。
 
 **10.14 已完成。** 以候选提交 `4f38d4f601` 审核：相对本地 `upstream`（`49dc75e819`）领先 31 个提交，差异 862 个文件，其中 `vendor/` 401 个、非 vendor 461 个、生产源码/脚本 273 个；`USER_FEATURES.md` 的 56 条功能全部被任务引用；`packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]` 已覆盖用户可见变化。结合 CentOS 7 运行复验，确认候选可接替日常维护。
+
+## 第 12 节五行状态区与差异区块证据
+
+- `bun run check` 通过（review 修复后以完整日志复跑，exit 0；TS 无类型错误，Rust 门禁只有既有的 `serde_json` unused 警告）。
+- 首次 logged check 的 6 个错误：4 个为本轮 `compact-tool-output-preview.test.ts` 的 `snapshot(width)` API/格式问题，2 个为并行 diff 的瞬时 `compactDiffSince` 诊断；修复我方 4 个并格式化后 exit 0，当前树已无这 2 个 diff 诊断。
+- 加入 Up/Down 修复后的当前合并树 logged check 被并行 diff 的 `compact-file-diff.ts:324` `wrapDiffRow` 类型错误阻塞（非本轮文件）；未为此改 diff 文件，等待 diff agent 收口后复跑。
+- compact 单测：`compact-dock.test.ts` 15 pass，`compact-tool-output-preview.test.ts` 3 pass（合计 18 pass；含模式切换保留、manual maintenance、准备阶段名称去重、job label 清洗、工具正文变短且连续多次短更新后仍保留高度并在窄宽度重新换行、超过 8 组裁剪后仍保留三行）。其余紧凑相关单测与真实终端文件在本次测试合并前的合并树基线为 41 pass（该次运行发生在 diff 改动已进入工作树之后），之后未在 diff agent 收口前重跑整套。
+- 真实 `InteractiveMode` + memory terminal：compact 空闲 0 行；摘要 + OMP 显示为上游边框内的 2 行内容（含边框共 4 行）；切到 clean 后 0 行，切回 compact 恢复；边框头部保留 band 标题和 pin；tray caption 保持。
+- Compact 输入框 Up/Down：compact 拦截器放行 up/down；`CompactDock.handleKey` 对二者返回 false（单测包含已展开 diff 的情形）；diff 保留 PageUp/PageDown/Home/End/Esc。
+- 内容行状态字形：运行中 spinner、成功 `status.success`、失败 `status.error`、取消 `status.pending`；颜色随行 tone；摘要/OMP 行无图标；单测覆盖运行、成功、失败、取消。
+- 差异区：compact 在输入框上方实时区默认显示本轮 edit/apply_patch 差异（含 Bash 单一嵌套派发），复用上游编辑卡片（头部、`+N/-M`、编号 diff 行），按实时可用高度裁剪并滚动，`Ctrl+O` 收起/展开，PageUp/PageDown/Home/End 滚动、Esc 折叠；不改写转录、不因新消息重放历史。`coveredDiff` 去重层已删除（会话已在预览前丢弃被 diff 覆盖的文件输出）；未验证真实 PTY 滚动手感。
+- 12.6 真实 `InteractiveMode` + memory terminal（`interactive-terminal-e2e.test.ts`，12 pass）：Alt+O 模式来回与 compact 高度恢复；compact 上游边框（`Compact` 头部、上下边框闭合）；120×10 短终端下边框仍闭合且输入框可用；运行任务行→冻结 `done` 后高度不变，工具输出替换任务行；`renderSessionContext` 的 `restore` 路径恢复摘要与 OMP 行。`bun run test:changed` 最终 9651 pass / 0 fail。未验证：真实第二个会话的切换本身（仅覆盖会话切换共用的 `restore` 路径）。
+- 未验证：真实 PTY 中的焦点与会话切换（内存终端已覆盖共享的 `restore` 路径）；10.14 待 12.7 复跑。
+- 收口（review 修复后）：`bun run check` EXIT 0；`bun run test:changed` 9651 pass / 241 skip / 0 fail（9892 tests / 906 files）；e2e 12 pass（含 diff 的 Up/Down、PageDown 尾部、PageUp、Esc）、compact-dock 15、preview 2、diff 2（含首卡超高 `+N more files`）、pin 2、tray 15。差异为实时编辑卡片、默认可见并按可用行裁剪滚动；未写入转录，不触发历史重放。

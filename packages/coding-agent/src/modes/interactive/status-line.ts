@@ -432,6 +432,11 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#awaiting.set(awaiting);
 	}
 
+	/** The brand's live state: the active clock runs, and an ask waits for the answer. */
+	activityState(): { running: boolean; awaiting: boolean } {
+		return { running: this.#meter().since !== undefined, awaiting: this.#awaiting() };
+	}
+
 	setCollabStatus(status: CollabStatus | null): void {
 		this.#collab.set(status);
 	}

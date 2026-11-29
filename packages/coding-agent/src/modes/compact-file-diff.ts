@@ -1,13 +1,17 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
-import { replaceTabs, spaces, truncate } from "@oh-my-pi/pi-tui/text/width";
+import { UiNode } from "@oh-my-pi/pi-tui";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { isUserAuthoredMessage } from "../session/messages";
-import type { Operation } from "../tools/details/edit";
-import { renderDiff, wrapDiffRow } from "@oh-my-pi/pi-tui/text/diff";
+import { diffStats, type Operation } from "../tools/details/edit";
+import type { EditBodyPart, EditCard, EditTerm } from "../ui/tools/edit";
+import "../ui/styles/tools/block";
+import "../ui/styles/tools/edit";
 import { shortenPath } from "../utils/render-utils";
 import type { InteractiveModeContext } from "./types";
 
@@ -29,22 +33,19 @@ export interface CompactDiffContext {
 	readonly viewSession: Pick<InteractiveModeContext["viewSession"], "sessionManager">;
 	readonly shell: Pick<InteractiveModeContext["shell"], "size" | "focused">;
 	readonly composer: Pick<InteractiveModeContext["composer"], "field" | "completing">;
+	/** Effective `tui.hyperlinks` (the setting, else the terminal capability). */
+	readonly hyperlinks: () => boolean;
 }
 
 function displayPath(cwd: string, file: string): string {
 	const relative = path.isAbsolute(file) ? path.relative(cwd, file) : file;
-	return replaceTabs(
-		sanitizeText(relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? shortenPath(file) : relative),
-	).replace(/[\r\n]+/g, " ");
+	return sanitizeText(relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? shortenPath(file) : relative)
+		.replace(/\t/g, "   ")
+		.replace(/[\r\n]+/g, " ");
 }
 
-function fileAction(change: TurnToolDiff): string {
-	return change.op === "create" ? "Added" : change.op === "delete" ? "Deleted" : "Edited";
-}
-
-function filePathLabel(cwd: string, change: TurnToolDiff): string {
-	const origin = displayPath(cwd, change.sourcePath ?? change.path);
-	return change.move ? `${origin} → ${displayPath(cwd, change.move)}` : origin;
+function operationTitle(op: Operation | undefined): string {
+	return op === "create" ? "Create" : op === "delete" ? "Delete" : "Edit";
 }
 
 function isToolDiffResultError(result: unknown): boolean {
@@ -57,22 +58,29 @@ function isAuthoredPrompt(message: AgentMessage): boolean {
 	return !(message.role === "user" && (message.attribution === "agent" || message.synthetic === true));
 }
 
-/** Editor chrome: its rows can never be retired into terminal history. */
+/**
+ * Editor chrome: its rows can never be retired into terminal history. The turn's
+ * diffs are live content: the upstream edit cards (`Edit: <path> [+N/-M]`, numbered
+ * gutter rows, inline delete/move cards) are drawn by default, trimmed to the dock's
+ * rows; `Ctrl+O` shows the whole cards scrollable, Esc folds them back.
+ */
 export class CompactFileDiff {
 	#turn: TurnToolDiff[] = [];
 	#expanded = false;
 	#offset = 0;
 	#maxOffset = 0;
 	#page = 0;
-	#cachedTheme?: ResolvedTheme;
-	#diffRows = new WeakMap<TurnToolDiff, readonly string[]>();
-	#expandedRows?: {
-		source: readonly TurnToolDiff[];
-		width: number;
-		cwd: string;
-		theme: ResolvedTheme;
-		rows: string[];
-	};
+	#cards = new WeakMap<
+		TurnToolDiff,
+		{
+			width: number;
+			expanded: boolean;
+			cwd: string;
+			theme: ResolvedTheme;
+			hyperlinks: boolean;
+			rows: readonly string[];
+		}
+	>();
 
 	constructor(
 		private readonly ctx: CompactDiffContext,
@@ -82,23 +90,17 @@ export class CompactFileDiff {
 
 	/** Keep only successful file reports of the current turn; never streamed previews. */
 	observe(event: AgentSessionEvent): void {
-		if (
-			event.type === "message_start" &&
-			event.message.role === "user" &&
-			event.message.attribution !== "agent" &&
-			event.message.synthetic !== true
-		) {
+		if (event.type === "message_start" && isAuthoredPrompt(event.message)) {
 			this.#turn = [];
-			this.#expandedRows = undefined;
-			this.close();
+			this.#expanded = false;
+			this.#offset = 0;
+			this.#maxOffset = 0;
+			this.#cards = new WeakMap();
 			this.onChange();
 			return;
 		}
 		if (event.type !== "tool_execution_end") return;
-		if (this.#collectResult(event.toolCallId, event.toolName, event.result, event.isError)) {
-			this.#expandedRows = undefined;
-			this.onChange();
-		}
+		if (this.#collectResult(event.toolCallId, event.toolName, event.result, event.isError)) this.onChange();
 	}
 
 	/**
@@ -124,7 +126,6 @@ export class CompactFileDiff {
 			}
 		}
 		// Keep live reports that arrived before their result message was recorded.
-		// Without an authored turn boundary there is no current turn to merge into.
 		if (start >= 0) {
 			for (const change of previous) {
 				if (
@@ -136,9 +137,12 @@ export class CompactFileDiff {
 					this.#turn.push(change);
 			}
 		}
-		this.#expandedRows = undefined;
-		if (this.#expanded && this.#turn.length === 0) this.close();
-		else this.onChange();
+		// The card preview is the default live view; only Esc/Ctrl+O changes that.
+		this.#expanded = false;
+		this.#offset = 0;
+		this.#maxOffset = 0;
+		this.#cards = new WeakMap();
+		this.onChange();
 	}
 
 	#collectResult(toolCallId: string, toolName: string, result: unknown, isError: boolean | undefined): boolean {
@@ -182,7 +186,6 @@ export class CompactFileDiff {
 			move: rename,
 		};
 		this.#turn.push(change);
-		this.#expandedRows = undefined;
 		return true;
 	}
 
@@ -194,35 +197,16 @@ export class CompactFileDiff {
 		this.onChange();
 	}
 
-	/** Whether the current turn reported file changes (no repaint). */
-	hasChanges(): boolean {
-		return this.#turn.length > 0;
-	}
-
-	/** The original diff for a call/path while the user has the Diff open. */
-	coveredDiff(toolCallId: string, file: string): string | undefined {
-		if (!this.#expanded) return undefined;
-		const cwd = this.ctx.viewSession.sessionManager.getCwd();
-		return this.#turn.findLast(
-			change => change.toolCallId === toolCallId && path.relative(file, path.resolve(cwd, change.path)) === "",
-		)?.diff;
-	}
-
 	clear(): void {
-		const wasExpanded = this.#expanded;
 		this.#turn = [];
-		this.#expandedRows = undefined;
-		this.close();
-		if (!wasExpanded) this.onChange();
-	}
-
-	sync(): void {
-		if (!this.#expanded) return;
-		if (this.#turn.length === 0 || this.ctx.shell.size().columns < 2 || this.availableRows() < 2) this.close();
+		this.#expanded = false;
+		this.#offset = 0;
+		this.#maxOffset = 0;
+		this.#cards = new WeakMap();
+		this.onChange();
 	}
 
 	toggle(): boolean {
-		this.sync();
 		if (this.#expanded) {
 			this.close();
 			return true;
@@ -241,8 +225,8 @@ export class CompactFileDiff {
 	}
 
 	handleKey(key: string): boolean {
-		this.sync();
-		if (!this.#expanded || this.ctx.shell.focused() !== this.ctx.composer.field) return false;
+		if (!this.#expanded || this.#turn.length === 0 || this.ctx.shell.focused() !== this.ctx.composer.field)
+			return false;
 		// Let the focused draft navigate or dismiss its completion before scrolling the diff.
 		if (this.ctx.composer.completing()) return false;
 		if (key === "escape") {
@@ -256,12 +240,6 @@ export class CompactFileDiff {
 				break;
 			case "end":
 				next = this.#maxOffset;
-				break;
-			case "up":
-				next = this.#offset - 1;
-				break;
-			case "down":
-				next = this.#offset + 1;
 				break;
 			case "pageUp":
 				next = this.#offset - this.#page;
@@ -280,64 +258,104 @@ export class CompactFileDiff {
 		return true;
 	}
 
-	#rows(change: TurnToolDiff): readonly string[] {
+	/** One upstream edit card per file; inline for a delete or a pure rename. */
+	#editCard(change: TurnToolDiff, cwd: string): EditCard {
+		const origin = change.sourcePath ?? change.path;
+		const inline = !change.diff || change.op === "delete";
+		const body: EditBodyPart[] = inline ? [] : [{ k: "diff", diff: change.diff, path: origin }];
+		return {
+			kind: inline ? "inline" : "card",
+			// Upstream titles an inline file row `Move` unless the file is deleted.
+			title: inline ? (change.op === "delete" ? "Delete" : "Move") : operationTitle(change.op),
+			path: displayPath(cwd, origin),
+			rename: change.move ? displayPath(cwd, change.move) : undefined,
+			link: {
+				path: path.resolve(cwd, origin),
+				rename: change.move ? path.resolve(cwd, change.move) : undefined,
+				line: change.firstChangedLine,
+			},
+			icon: change.op === "delete" ? "delete" : change.move ? "move" : "edit",
+			stats: diffStats(change.diff),
+			phase: "success",
+			body,
+		};
+	}
+
+	/** One file's card rows, hydrated from the upstream look; never reformatted. */
+	#cardRows(change: TurnToolDiff, width: number, expanded: boolean): readonly string[] {
+		const cwd = this.ctx.viewSession.sessionManager.getCwd();
 		const theme = currentTheme();
-		if (this.#cachedTheme !== theme) {
-			this.#cachedTheme = theme;
-			this.#diffRows = new WeakMap();
-		}
-		let lines = this.#diffRows.get(change);
-		if (lines) return lines;
-		lines = change.diff ? renderDiff(change.diff, { path: change.path, theme }) : [];
-		this.#diffRows.set(change, lines);
-		return lines;
+		const hyperlinks = this.ctx.hyperlinks();
+		const cached = this.#cards.get(change);
+		if (
+			cached?.width === width &&
+			cached.expanded === expanded &&
+			cached.cwd === cwd &&
+			cached.theme === theme &&
+			cached.hyperlinks === hyperlinks
+		)
+			return cached.rows;
+		const node = new UiNode("tool", {
+			role: "omp.tool.edit",
+			name: "edit",
+			status: "done",
+			term: {
+				look: "edit",
+				margin: false,
+				expanded,
+				edit: { cards: [this.#editCard(change, cwd)] } satisfies EditTerm,
+			},
+		});
+		const rows = renderBlock(node, width, { env: staticEnvironment(theme, { hyperlinks }) }).rows;
+		this.#cards.set(change, { width, expanded, cwd, theme, hyperlinks, rows });
+		return rows;
 	}
 
 	render(width: number): readonly string[] {
 		if (this.ctx.displayMode !== "compact") return [];
 		const maxRows = width < 1 ? 0 : this.availableRows();
-		this.sync();
 		if (this.#turn.length === 0 || maxRows < 1) return [];
-		const inset = Math.min(1, width - 1);
-		const bodyWidth = width - inset;
-		const cwd = this.ctx.viewSession.sessionManager.getCwd();
+		const bodyWidth = Math.max(1, width);
 		const theme = currentTheme();
-		const left = spaces(inset);
 		if (!this.#expanded) {
 			const rows: string[] = [];
-			for (const change of this.#turn) {
-				if (rows.length >= maxRows) break;
-				rows.push(
-					left + theme.fg("accent", truncate(`${fileAction(change)} ${filePathLabel(cwd, change)}`, bodyWidth)),
-				);
+			let hidden = 0;
+			for (let index = 0; index < this.#turn.length; index++) {
+				const card = this.#cardRows(this.#turn[index]!, bodyWidth, false);
+				const gap = rows.length > 0 ? 1 : 0;
+				if (rows.length + gap + card.length > maxRows) {
+					hidden = this.#turn.length - index;
+					break;
+				}
+				if (gap > 0) rows.push("");
+				rows.push(...card);
 			}
-			const hidden = this.#turn.length - rows.length;
-			if (hidden > 0 && rows.length > 0)
-				rows[rows.length - 1] = left + theme.fg("muted", truncate(`+${hidden} more files`, bodyWidth));
-			return rows;
-		}
-		let entry = this.#expandedRows;
-		if (
-			!entry ||
-			entry.source !== this.#turn ||
-			entry.width !== bodyWidth ||
-			entry.cwd !== cwd ||
-			entry.theme !== theme
-		) {
-			const rows: string[] = [];
-			for (const change of this.#turn) {
-				rows.push(
-					left + theme.fg("accent", truncate(`${fileAction(change)} ${filePathLabel(cwd, change)}`, bodyWidth)),
-				);
-				for (const line of this.#rows(change)) rows.push(left + wrapDiffRow(line, bodyWidth));
+			if (hidden > 0) {
+				if (rows.length === 0) {
+					// Even the first card does not fit: show its head/top rows and count the
+					// other files, so a tall first file cannot hide them without a marker.
+					const first = this.#cardRows(this.#turn[0]!, bodyWidth, false);
+					const others = this.#turn.length - 1;
+					if (others > 0 && maxRows >= 2)
+						return [
+							...first.slice(0, maxRows - 2),
+							theme.fg("dim", "…"),
+							theme.fg("muted", `+${others} more file${others === 1 ? "" : "s"}`),
+						];
+					return [...first.slice(0, Math.max(0, maxRows - 1)), theme.fg("dim", "…")];
+				}
+				rows.push(theme.fg("muted", `+${hidden} more file${hidden === 1 ? "" : "s"}`));
 			}
-			entry = { source: this.#turn, width: bodyWidth, cwd, theme, rows };
-			this.#expandedRows = entry;
+			return rows.slice(0, maxRows);
 		}
-		const lines = entry.rows;
-		this.#page = Math.min(maxRows, lines.length);
-		this.#maxOffset = Math.max(0, lines.length - this.#page);
+		const rows: string[] = [];
+		for (const change of this.#turn) {
+			if (rows.length > 0) rows.push("");
+			rows.push(...this.#cardRows(change, bodyWidth, true));
+		}
+		this.#page = Math.min(maxRows, rows.length);
+		this.#maxOffset = Math.max(0, rows.length - this.#page);
 		this.#offset = Math.min(this.#offset, this.#maxOffset);
-		return lines.slice(this.#offset, this.#offset + this.#page);
+		return rows.slice(this.#offset, this.#offset + this.#page);
 	}
 }
