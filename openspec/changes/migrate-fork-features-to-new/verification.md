@@ -47,5 +47,6 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 - **11.11 已完成。** 把 CentOS 7 发行候选复制到脱离源码树的隔离目录后，`omp openspec context/list` 在未初始化项目返回 `no_openspec_root`、初始化后识别正确的仓库根；`omp superpowers skills/subagent-driven-development/scripts/sdd-repo` 实际执行并打印仓库根；`/dt cloud-fix` 实际调用并报告缺少 `codecovcli`，未声称云端结果。
 - **11.12 未完成。** 同一独立产物通过 `openwiki --help`、`--dry-run`、无凭据静态导出，并从仓库子目录验证默认使用仓库根 Wiki、显式相对路径使用子目录 Wiki。Wiki 生成／续跑和只读查询仍未验收。
 - **11.13 未完成。** Windows 隔离安装器通过非法标签失败、无网络、日志事件关联、20 个文件上限、5 天清理及保留活动日志的检查。未验 Windows 占用、替换失败或 PATH 写入失败；未验 Linux 安装器。
+- **DT 批量入口补迁。** `/generate-dt-files`、`/generate-dt-dir`、`/incremental-dt`、`/cloud-dt-fix` 已注册为内置命令并复用 `src/prompts/developer-test-agent/` 的静态模板；handler 测试覆盖缺参、`--base` 解析、云端链接分类与工具缺失。真实 `developer-test-agent` 串行调度与公司云端工具联调需要内网环境，本轮未执行。
 
 **10.14 已完成。** 以候选提交 `4f38d4f601` 审核：相对本地 `upstream`（`49dc75e819`）领先 31 个提交，差异 862 个文件，其中 `vendor/` 401 个、非 vendor 461 个、生产源码/脚本 273 个；`USER_FEATURES.md` 的 56 条功能全部被任务引用；`packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]` 已覆盖用户可见变化。结合 CentOS 7 运行复验，确认候选可接替日常维护。

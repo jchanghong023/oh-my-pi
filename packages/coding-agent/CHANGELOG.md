@@ -31,6 +31,7 @@
 - For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
 - Bundled OpenSpec, Superpowers skills and scripts, and the `/dt` Developer Test Agent in standalone builds.
+- Added `/generate-dt-files`, `/generate-dt-dir`, `/incremental-dt`, and `/cloud-dt-fix` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
 - Added `omp openwiki` for repository wiki generation, updates, and visualization; enable `openwiki.tools.enabled` for local wiki queries.
 - Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases, verify downloads, and record separate installer logs.
 - Added `--prepaint=on|off|force` to control the composer drawn before startup finishes: `off` waits for the full interface, `force` draws it even for flags that would change it

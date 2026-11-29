@@ -88,6 +88,7 @@
 - [x] 10.13 收紧紧凑输出的内容与状态投影：过滤启动通知、装饰行、空白行及已由本轮 Diff 展示的内容，状态区分运行／成功／失败／取消，取消或后台失败不得显示为成功。（清单 UF-03）
 - [x] 10.14 第 11 节完成后，用最终发行产物在 WSL2 的 CentOS 7（glibc 2.17）验证 `--smoke-test` 和 `openwiki --help`；以实际候选提交核对 `USER_FEATURES.md`、用户可见变更及相对本地 `upstream` 的生产差异，并在 `verification.md` 更新提交基准、差异范围、验证结果和未验证项。必要场景未通过时保持本项未完成，不确认接替日常维护。
 - [x] 10.15 在公司内网模式关闭公网模型目录请求：启动、恢复会话、首帧和后台刷新均不访问 `catalog.stencil.so`，无缓存时回退随包目录，目录请求失败不写空缓存；用注入 fetch 的目录入口验证内网模式零调用、普通模式仍请求，以及缓存模型保留。（清单 UF-38）
+- [x] 10.16 恢复 Developer Test Agent 的 `/generate-dt-files`、`/generate-dt-dir`、`/incremental-dt` 和 `/cloud-dt-fix` 直接入口：复用 `src/prompts/developer-test-agent/` 的静态工作流模板，批量入口建队列、串行调度、失败不阻塞并输出报告，增量入口解析 `--base`，云端入口复用现有分类与工具预检；用 handler 测试核对缺参、`--base`、云端链接分类与工具缺失，并在 `verification.md` 记录未跑真实 DT 子代理的环境限制。（清单 UF-27）
 
 ## 11. 切换前复核收口
 

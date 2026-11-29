@@ -5,6 +5,9 @@ import {
 } from "../extensibility/plugins/developer-test-agent";
 import cloudFixTemplate from "../prompts/developer-test-agent/cloud-dt-fix.md" with { type: "text" };
 import delegationTemplate from "../prompts/developer-test-agent/dt.md" with { type: "text" };
+import dirTemplate from "../prompts/developer-test-agent/generate-dt-dir.md" with { type: "text" };
+import filesTemplate from "../prompts/developer-test-agent/generate-dt-files.md" with { type: "text" };
+import incrementalTemplate from "../prompts/developer-test-agent/incremental-dt.md" with { type: "text" };
 import { usage } from "./helpers/parse";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime, SlashCommandSpec } from "./types";
 
@@ -131,6 +134,80 @@ function cloudToolMissingMessage(tool: string): string {
 	].join("\n");
 }
 
+const FILES_USAGE = "Usage: /generate-dt-files <file>...";
+const DIR_USAGE = "Usage: /generate-dt-dir <directory>";
+const INCREMENTAL_USAGE = "Usage: /incremental-dt [--base <branch>]";
+const CLOUD_FIX_USAGE = "Usage: /cloud-dt-fix <url>";
+const DEFAULT_BASE = "origin/当前分支名";
+const BASE_OPTION = /(?:^|\s)--base(?:\s|=|$)/;
+const BASE_VALUE = /(?:^|\s)--base(?:=|\s+)(\S+)/g;
+
+/** Split `--base <branch>` out of `/incremental-dt` arguments; the workflow resolves the default itself. */
+export function parseIncrementalArgs(input: string): { request: string; base: string } | { error: string } {
+	const values = [...input.matchAll(BASE_VALUE)].map(match => match[1]!);
+	if (values.length > 1) return { error: "Expected at most one --base option." };
+	if (values.length === 0) {
+		if (BASE_OPTION.test(input)) return { error: "Missing value for --base." };
+		const request = input.trim();
+		const unknown = request.split(/\s+/).find(token => token.startsWith("--"));
+		if (unknown) return { error: `Unknown option: ${unknown}` };
+		return { request, base: DEFAULT_BASE };
+	}
+	let request = input;
+	for (const match of input.matchAll(BASE_VALUE)) request = request.replace(match[0], " ");
+	request = request.trim();
+	if (BASE_OPTION.test(request)) return { error: "Missing value for --base." };
+	const unknown = request.split(/\s+/).find(token => token.startsWith("--"));
+	if (unknown) return { error: `Unknown option: ${unknown}` };
+	return { request, base: values[0]! };
+}
+
+function batchHandler(template: string, usageText: string) {
+	return async (command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> => {
+		const request = command.args.trim();
+		if (!request) return usage(usageText, runtime);
+		return { prompt: prompt.render(template, { rawArguments: request }) };
+	};
+}
+
+async function renderCloudFix(
+	request: string,
+	runtime: SlashCommandRuntime,
+	usageText: string = USAGE,
+): Promise<SlashCommandResult> {
+	const tool = requiredCloudTool(request);
+	if (typeof tool !== "string") return usage(`${tool.error}\n\n${usageText}`, runtime);
+	if (!Bun.which(tool)) return usage(cloudToolMissingMessage(tool), runtime);
+	let pluginRoot: string;
+	try {
+		pluginRoot = (await getDeveloperTestAgentRoot(runtime.settings.getAgentDir())).replaceAll("\\", "/");
+	} catch {
+		return usage(
+			`developer-test-agent resources are unavailable; no cloud repair was started.\n\n${usageText}`,
+			runtime,
+		);
+	}
+	return { prompt: prompt.render(cloudFixTemplate, { pluginRoot, rawArguments: request }) };
+}
+
+async function dispatchCloudFix(
+	command: ParsedSlashCommand,
+	runtime: SlashCommandRuntime,
+): Promise<SlashCommandResult> {
+	const request = command.args.trim();
+	if (!request) return usage(CLOUD_FIX_USAGE, runtime);
+	return renderCloudFix(request, runtime, CLOUD_FIX_USAGE);
+}
+
+async function dispatchIncremental(
+	command: ParsedSlashCommand,
+	runtime: SlashCommandRuntime,
+): Promise<SlashCommandResult> {
+	const parsed = parseIncrementalArgs(command.args);
+	if ("error" in parsed) return usage(`${parsed.error}\n\n${INCREMENTAL_USAGE}`, runtime);
+	return { prompt: prompt.render(incrementalTemplate, { rawArguments: parsed.request, base: parsed.base }) };
+}
+
 async function dispatch(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	const language = extractLanguage(command.args);
 	if ("error" in language) return usage(`${language.error}\n\n${USAGE}`, runtime);
@@ -153,19 +230,7 @@ async function dispatch(command: ParsedSlashCommand, runtime: SlashCommandRuntim
 		if (!request) {
 			return usage(`Missing required <url> after /dt cloud-fix.\n\n${USAGE}`, runtime);
 		}
-		const tool = requiredCloudTool(request);
-		if (typeof tool !== "string") return usage(`${tool.error}\n\n${USAGE}`, runtime);
-		if (!Bun.which(tool)) return usage(cloudToolMissingMessage(tool), runtime);
-		let pluginRoot: string;
-		try {
-			pluginRoot = (await getDeveloperTestAgentRoot(runtime.settings.getAgentDir())).replaceAll("\\", "/");
-		} catch {
-			return usage(
-				`developer-test-agent resources are unavailable; no cloud repair was started.\n\n${USAGE}`,
-				runtime,
-			);
-		}
-		return { prompt: prompt.render(cloudFixTemplate, { pluginRoot, rawArguments: request }) };
+		return renderCloudFix(request, runtime);
 	}
 
 	if (intent && !request) return usage(`Missing request after /dt ${intent}.\n\n${USAGE}`, runtime);
@@ -190,5 +255,33 @@ export const BUILTIN_DEVELOPER_TEST_SLASH_COMMANDS: ReadonlyArray<SlashCommandSp
 		subcommandOptional: true,
 		subcommands: SUBCOMMANDS.map(subcommand => ({ ...subcommand })),
 		handle: dispatch,
+	},
+	{
+		name: "generate-dt-files",
+		icon: "skill",
+		description: "指定文件列表生成单元测试，串行调度 developer-test-agent 逐文件执行，最终输出执行报告。",
+		allowArgs: true,
+		handle: batchHandler(filesTemplate, FILES_USAGE),
+	},
+	{
+		name: "generate-dt-dir",
+		icon: "skill",
+		description: "指定目录全量生成单元测试，串行调度 developer-test-agent 逐文件执行，最终输出执行报告。",
+		allowArgs: true,
+		handle: batchHandler(dirTemplate, DIR_USAGE),
+	},
+	{
+		name: "incremental-dt",
+		icon: "skill",
+		description: "基于本地 Git 变更（本地变更或分支对比）创建 DT 队列并串行执行，最终输出执行报告。",
+		allowArgs: true,
+		handle: dispatchIncremental,
+	},
+	{
+		name: "cloud-dt-fix",
+		icon: "skill",
+		description: "按云端 UT 结果修复用例并提升覆盖率；需要 codecovcli 或 codecheck。",
+		allowArgs: true,
+		handle: dispatchCloudFix,
 	},
 ];
