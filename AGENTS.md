@@ -298,7 +298,11 @@ For the bash tool specifically:
 - NEVER commit unless asked.
 - Never use `tsc`/`npx tsc` — always `bun check`.
 - Never run `cargo test` directly for Rust tests — use `bun run test:rs`. It runs `cargo nextest run` (config: `.config/nextest.toml`) followed by a `cargo test --doc` pass, because nextest does not execute doctests. The doctest pass runs every runnable doctest in the workspace's lib crates; today that is tree-sitter-go's one example (omp-natives is a `cdylib`, which rustdoc skips; omp-builtins' examples are `ignore`d vendored uutils docs).
-- `bun run test:changed` runs only the TypeScript tests affected since the merge base with `upstream/main`, using 16 Bun workers by default; append Bun test flags to override, e.g. `bun run test:changed --parallel=4`. It exits non-zero without starting tests when `upstream/main` or the merge base is unavailable. Tests that reach changed files only through subprocesses or runtime file reads are not selected; use `bun run test:ts` for a full run. Rust tests stay on `bun run test:rs`.
+- `bun run test:changed` runs only the TypeScript tests affected since the merge base with `upstream/main`, using 8 Bun workers by default; append Bun test flags to override, e.g. `bun run test:changed --parallel=4`. It exits non-zero without starting tests when `upstream/main` or the merge base is unavailable. Tests that reach changed files only through subprocesses or runtime file reads are not selected; use `bun run test:ts` for a full run. Rust tests stay on `bun run test:rs`.
+- 门禁取证：先 `bun run test:changed > "$TEMP/omp-test.log" 2>&1`，从日志取完整失败清单，按「合并引入 / 平台环境 / 既有问题」分类后一次修完，最后只跑一次验收；不要用 `tail` 片段决定下一步，也不要修一条跑一次。
+- 修复与复现使用用户真实环境（尤其 `TEMP` 所在磁盘）；不得改环境变量让失败消失。
+- `check:rs` 的 `opusic-sys` 构建脚本需要 Ninja：Windows 将 VS 2022 BuildTools 的 `Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja` 加入 PATH；只有 `cmake` 会 exit 101。
+- Rust 构建不要与时序敏感（子进程、5s 超时）的 TS 测试并发；Windows 句柄 EBUSY 用 `removeWithRetries()`，测试抖动先单文件复现。
 - `bun check`'s Rust half runs only when the branch changed a Rust-affecting file (`*.rs`, `crates/`, Cargo/toolchain files) since its merge base with `upstream/main` or `origin/main`, committed or not; it always runs in GitHub Actions, when that cannot be determined (e.g. shallow clone), or with `OMP_FORCE_RUST_TASKS=1`.
 - Merge commits (maintainer merges of PRs) follow: `Merge PR #<number>: <conventional PR subject> (@<author>)` — e.g. `Merge PR #6386: feat(catalog): add native Meta Model API provider (@eggpeat)`.
 
