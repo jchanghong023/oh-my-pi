@@ -4,6 +4,7 @@ import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
+import { DEFAULT_EMBEDDING_API_URL } from "@oh-my-pi/pi-mnemopi/config";
 import type { MnemopiLlmCompleteOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import type * as MnemopiDiagnoseNs from "@oh-my-pi/pi-mnemopi/diagnose";
 import type { DiagnosticSummary } from "@oh-my-pi/pi-mnemopi/diagnose";
@@ -533,6 +534,11 @@ async function resolveMnemopiProviderOptions(
 	session: AgentSession,
 ): Promise<MnemopiProviderOptions> {
 	const configuredEmbeddings = config.providerOptions.embeddings || undefined;
+	// Pin the effective host for this instance so credential gating and the
+	// request target cannot diverge through a later environment read. The managed
+	// OpenRouter credential is only attached to the official host.
+	const embeddingBaseUrl =
+		config.providerOptions.embeddingApiUrl ?? (Bun.env.MNEMOPI_EMBEDDING_API_URL || DEFAULT_EMBEDDING_API_URL);
 	const base: MnemopiProviderOptions = {
 		noEmbeddings: config.providerOptions.noEmbeddings,
 		embeddings: {
@@ -560,10 +566,10 @@ async function resolveMnemopiProviderOptions(
 			},
 		},
 		embeddingModel: config.providerOptions.embeddingModel,
-		embeddingApiUrl: config.providerOptions.embeddingApiUrl,
+		embeddingApiUrl: embeddingBaseUrl,
 		embeddingApiKey:
 			config.providerOptions.embeddingApiKey ??
-			(await openrouterKeyResolver(modelRegistry, sessionId, config.providerOptions.embeddingApiUrl)),
+			(await openrouterKeyResolver(modelRegistry, sessionId, embeddingBaseUrl)),
 		llm: false,
 	};
 

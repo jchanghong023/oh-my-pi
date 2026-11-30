@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import type { MnemopiOptions } from "@oh-my-pi/pi-mnemopi";
 import { $envExact, getMemoriesDir, logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
@@ -96,12 +95,10 @@ export function resolveMnemopiEmbeddingOptions(
 		embeddingApiUrl,
 		embeddingApiKey:
 			resolveKeyReference(cfgMnemopiEmbeddingApiKey.get(settings)) ??
-			// Only explicit embedding credentials may accompany a custom endpoint; chat
-			// API keys are not embedding configuration. The official OpenRouter host
-			// stays unset so the managed OpenRouter resolver supplies its key.
-			(embeddingApiUrl && !hostMatchesUrl(embeddingApiUrl, "openrouter")
-				? Bun.env.MNEMOPI_EMBEDDING_API_KEY || undefined
-				: undefined),
+			// Explicit embedding credentials always win, including the official
+			// OpenRouter host. Chat API keys are never embedding configuration;
+			// when no explicit key exists, the host supplies its managed resolver.
+			(Bun.env.MNEMOPI_EMBEDDING_API_KEY || undefined),
 		// Applied last: a company default never overrides an explicit setting.
 		...company,
 	};

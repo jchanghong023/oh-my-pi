@@ -38,7 +38,7 @@ import { resolveAssistantErrorPresentation } from "../../../session/transcript/t
 import { fuzzyMatch } from "../../../utils/fuzzy";
 import { replaceTabs } from "../../../utils/text-width";
 import "../../styles/pickers/tree";
-import type { TreeLookRow, TreeLookTerm } from "../../styles/pickers/tree";
+import { TREE_ACTIONS_TRIGGER, type TreeLookRow, type TreeLookTerm } from "../../styles/pickers/tree";
 import { editLine, type LineState } from "../settings/line-edit";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { matchesAppInterrupt, matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
@@ -230,8 +230,8 @@ function toolDetails(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tre
 
 /**
  * Candidate keys for opening a tool record, in order. `onKey` checks branch navigation first, and a
- * candidate claimed by a branch action is skipped here, so a branch binding always wins; when every
- * candidate is taken the details action keeps no key but stays in the action menu.
+ * candidate claimed by a branch action is skipped here, so a branch binding always wins. When every
+ * candidate is taken, the details action keeps no key and an actions menu (below) keeps it reachable.
  */
 const TREE_BRANCH_ACTIONS = ["app.tree.previousBranch", "app.tree.nextBranch"] as const;
 function treeDetailsKey(): string {
@@ -245,6 +245,27 @@ function treeDetailsKey(): string {
 		) ?? ""
 	);
 }
+
+/**
+ * Keys that open the actions menu when no details key is free. Like the details candidates, the first
+ * key a branch action claims is skipped so branch navigation keeps precedence.
+ */
+const TREE_ACTION_MENU_KEYS = ["alt+x", "f1"] as const;
+function treeActionsKey(): string {
+	if (nativeRendering() || treeDetailsKey()) return "";
+	const keybindings = getKeybindings();
+	return (
+		TREE_ACTION_MENU_KEYS.find(
+			key =>
+				selectKeyId(key, keybindings) === key &&
+				!matchesAppInterrupt(key, keybindings) &&
+				!TREE_BRANCH_ACTIONS.some(action => keybindings.matchesId(key, action)),
+		) ?? ""
+	);
+}
+
+/** The id of the one-row Tool details menu; session entry ids never reach it. */
+const TREE_DETAILS_ACTION = "tree-tool-details";
 
 /** An entry's row text as styled parts; a tool result is named by its call in `toolCalls`. */
 function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): EntryPart[] {
@@ -428,6 +449,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const labels = signal(new Map(rows.filter(row => row.node.label).map(row => [row.node.entry.id, row.node.label!])));
 	const labelEditor = signal<{ entryId: string; line: LineState } | null>(null);
+	const detailsMenu = signal(false);
 
 	const passes = (row: Row): boolean => {
 		const node = row.node;
@@ -657,6 +679,15 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			return true;
 		}
 		const id = selectKeyId(key, keybindings);
+		if (detailsMenu()) {
+			if (keybindings.matches(key, "tui.select.confirm")) {
+				detailsMenu.set(false);
+				toggleDetails();
+				return true;
+			}
+			if (matchesSelectCancel(key, keybindings)) detailsMenu.set(false);
+			return true;
+		}
 		if (id && id === treeDetailsKey() && toggleDetails()) return true;
 		switch (id) {
 			case "up":
@@ -678,6 +709,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		}
 		if (keybindings.matches(key, "app.tree.nextBranch")) {
 			moveBranch(1);
+			return true;
+		}
+		if (id && id === treeActionsKey() && canToggleDetails()) {
+			detailsMenu.set(true);
 			return true;
 		}
 		if (matchesAppInterrupt(key, keybindings)) {
@@ -861,17 +896,47 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 					{ t: ": tool details", s: "muted" },
 				];
 	const term = (): TreeLookTerm => {
+		if (detailsMenu()) {
+			return {
+				look: "omp.tree",
+				menu: true,
+				entries: [
+					{
+						id: TREE_DETAILS_ACTION,
+						depth: 0,
+						branch: false,
+						last: true,
+						guides: [],
+						active: false,
+						parts: [{ t: "Tool details" }],
+					},
+				],
+				field: { text: "", cursor: 0 },
+				maxRows: maxVisible(),
+				filterLabel: "",
+				total: 1,
+			};
+		}
 		const shown = visible();
 		const editor = labelEditor();
 		const details = expanded();
 		const selectedId = selected();
 		const key = treeDetailsKey();
+		const actionsKey = key ? "" : treeActionsKey();
 		const at = shown.findIndex(row => row.node.entry.id === selectedId);
 		const lookRows: TreeLookRow[] = shown.map(row => {
 			const id = row.node.entry.id;
 			const parts = partsOf(row.node.entry);
-			if (id === selectedId && !editor && key && (details?.id === id || canToggleDetails()))
-				parts.push(...detailHintParts(key, details?.id === id));
+			if (id === selectedId && !editor && (details?.id === id || canToggleDetails())) {
+				if (details?.id === id) parts.push(...detailHintParts(key, true));
+				else if (key) parts.push(...detailHintParts(key, false));
+				else if (actionsKey)
+					parts.push(
+						{ t: "  ", s: "muted" },
+						{ t: formatKeyHint(actionsKey), s: "key" },
+						{ t: ": tool details", s: "muted" },
+					);
+			}
 			return {
 				id,
 				depth: row.depth,
@@ -905,6 +970,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			label: editor ? editor.line : undefined,
 			filterLabel: filter() === "default" ? "" : ` ${FILTER_LABELS[filter()]}`,
 			total: rows.length,
+			actions: !nativeRendering() && key === "" && actionsKey === "",
 		};
 	};
 
@@ -934,7 +1000,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 					const at = ids.indexOf(target.id) + 1;
 					return [...ids.slice(0, at), ...details.map(item => item.id), ...ids.slice(at)];
 				}}
-				selected={selected}
+				selected={() => (detailsMenu() ? TREE_DETAILS_ACTION : selected())}
 				current={leafId === null ? [] : [leafId]}
 				total={rows.length}
 				empty={empty}
@@ -943,9 +1009,29 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				term={term}
 				onKey={onKey}
 				onSelect={id => {
+					if (!nativeRendering() && id === TREE_ACTIONS_TRIGGER) {
+						if (canToggleDetails()) detailsMenu.set(true);
+						return;
+					}
+					if (detailsMenu()) {
+						if (id === TREE_DETAILS_ACTION) {
+							detailsMenu.set(false);
+							toggleDetails();
+						}
+						return;
+					}
 					if (!labelEditor() && visible().some(row => row.node.entry.id === id)) anchor.set(id);
 				}}
 				onActivate={id => {
+					if (!nativeRendering() && id === TREE_ACTIONS_TRIGGER) {
+						if (canToggleDetails()) detailsMenu.set(true);
+						return;
+					}
+					if (detailsMenu()) {
+						detailsMenu.set(false);
+						toggleDetails();
+						return;
+					}
 					if (labelEditor() || !visible().some(row => row.node.entry.id === id)) return;
 					anchor.set(id);
 					confirm(false);

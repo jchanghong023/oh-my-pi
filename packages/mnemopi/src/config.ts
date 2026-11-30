@@ -69,16 +69,13 @@ export function embeddingDim(env: Env = process.env): number {
 	return EMBEDDING_DIMS[embeddingModel(env)] ?? 384;
 }
 
+// Embedding configuration never inherits generic chat credentials or routing.
 export function embeddingApiKey(env: Env = process.env): string {
-	return envString(
-		"MNEMOPI_EMBEDDING_API_KEY",
-		envString("OPENROUTER_API_KEY", envString("OPENAI_API_KEY", "", env), env),
-		env,
-	);
+	return envString("MNEMOPI_EMBEDDING_API_KEY", "", env);
 }
 
 export function embeddingApiUrl(env: Env = process.env): string {
-	return envString("MNEMOPI_EMBEDDING_API_URL", envString("OPENROUTER_BASE_URL", DEFAULT_EMBEDDING_API_URL, env), env);
+	return envString("MNEMOPI_EMBEDDING_API_URL", DEFAULT_EMBEDDING_API_URL, env);
 }
 
 export function embeddingsDisabled(env: Env = process.env): boolean {

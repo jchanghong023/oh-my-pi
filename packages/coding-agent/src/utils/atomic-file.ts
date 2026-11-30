@@ -48,7 +48,7 @@ export async function replaceFileAtomically(tempPath: string, targetPath: string
 			// Windows denials.
 			if (process.platform !== "win32" || !hasFsCode(error, "EBUSY")) {
 				if (!hasFsCode(error, "EPERM") && !isEexist(error)) throw error;
-				await replaceAfterWindowsRenameFailure(tempPath, targetPath, error, deadline);
+				await replaceAfterWindowsRenameFailure(tempPath, targetPath, error);
 				return;
 			}
 			const remaining = deadline - Date.now();
@@ -62,7 +62,6 @@ async function replaceAfterWindowsRenameFailure(
 	tempPath: string,
 	targetPath: string,
 	renameError: unknown,
-	deadline: number,
 ): Promise<void> {
 	const backupPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.bak`;
 	try {
@@ -70,9 +69,11 @@ async function replaceAfterWindowsRenameFailure(
 	} catch (error) {
 		if (isEnoent(error)) {
 			// The destination vanished between the failed replace and moving it
-			// aside, usually because a concurrent writer removed it. Publish the
-			// staged file within the same budget instead of a single bare rename.
-			await publishAfterVanishedDestination(tempPath, targetPath, renameError, deadline);
+			// aside, usually because a concurrent writer removed it. Renaming over
+			// an absent destination is valid, so publish the staged file once.
+			// ENOENT here is real — the staged source or a path component is gone —
+			// not a missing destination, so preserve the rename's own error.
+			await fs.promises.rename(tempPath, targetPath);
 			return;
 		}
 		throw renameError;
@@ -103,37 +104,6 @@ async function replaceAfterWindowsRenameFailure(
 				backupPath,
 				error: toError(error).message,
 			});
-		}
-	}
-}
-
-/**
- * Publish the staged file after the destination disappeared mid-replacement.
- * `ENOENT` from a rename is usually another writer racing the same directory,
- * so retry with the same backoff as the other Windows rename failures; anything
- * else is a real failure and propagates unchanged.
- */
-async function publishAfterVanishedDestination(
-	tempPath: string,
-	targetPath: string,
-	renameError: unknown,
-	deadline: number,
-): Promise<void> {
-	for (let failures = 0; ; failures++) {
-		try {
-			await fs.promises.rename(tempPath, targetPath);
-			return;
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) {
-				throw new Error(
-					`Cannot publish ${targetPath}: the destination disappeared during atomic replacement ` +
-						`(publish: ${toError(error).message}; replace: ${toError(renameError).message}).`,
-					{ cause: toError(renameError) },
-				);
-			}
-			await Bun.sleep(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** failures));
 		}
 	}
 }
@@ -184,10 +154,21 @@ export async function replaceFileWithAside(
 		try {
 			await fs.promises.rename(targetPath, asidePath);
 		} catch (error) {
-			if (isEnoent(error)) continue;
-			if (!isWindowsReplaceDenial(error)) throw error;
+			// A target that vanished before the move-aside is retried in the same
+			// bounded budget as other Windows denials instead of spinning forever.
 			const remaining = deadline - Date.now();
-			if (remaining <= 0) throw new Error(lockedTargetMessage(targetPath), { cause: error });
+			if (isEnoent(error)) {
+				if (remaining <= 0) {
+					throw new Error(
+						`Cannot replace ${targetPath}: the destination disappeared before it could be moved aside.`,
+						{ cause: error },
+					);
+				}
+			} else if (!isWindowsReplaceDenial(error)) {
+				throw error;
+			} else if (remaining <= 0) {
+				throw new Error(lockedTargetMessage(targetPath), { cause: error });
+			}
 			await Bun.sleep(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** attempts));
 			continue;
 		}

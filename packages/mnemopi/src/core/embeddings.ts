@@ -15,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel } from "fastembed";
+import { DEFAULT_EMBEDDING_API_URL } from "../config";
 import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
 import {
 	type EmbeddingOutput,
@@ -220,12 +221,15 @@ function capInputs(texts: readonly string[]): readonly string[] {
 	return trimmed;
 }
 
+// Generic chat credentials are never embedding credentials: only the explicit
+// embedding key applies, and the host supplies its managed resolver through the
+// runtime options when the official OpenRouter host is in use.
 function embeddingApiKey(): ApiKey {
 	const active = activeEmbeddingOptions();
 	if (active?.apiKey !== undefined) {
 		return active.apiKey;
 	}
-	return $env.MNEMOPI_EMBEDDING_API_KEY || $env.OPENROUTER_API_KEY || $env.OPENAI_API_KEY || "";
+	return $env.MNEMOPI_EMBEDDING_API_KEY || "";
 }
 
 /** A resolver always counts as configured; a static key only when non-empty. */
@@ -233,12 +237,14 @@ function embeddingKeyConfigured(key: ApiKey = embeddingApiKey()): boolean {
 	return typeof key === "function" || key !== "";
 }
 
+// A chat base URL is not embedding routing: only the explicit embedding URL
+// applies, then the official OpenRouter default.
 function embeddingBaseUrl(): string {
 	const active = activeEmbeddingOptions();
 	if (active?.apiUrl !== undefined) {
 		return active.apiUrl;
 	}
-	return $env.MNEMOPI_EMBEDDING_API_URL || $env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1";
+	return $env.MNEMOPI_EMBEDDING_API_URL || DEFAULT_EMBEDDING_API_URL;
 }
 
 function defaultModel(): string {
@@ -278,7 +284,7 @@ export function isApiModel(modelName: string): boolean {
 		return true;
 	}
 	const active = activeEmbeddingOptions();
-	const baseUrl = active?.apiUrl ?? ($env.MNEMOPI_EMBEDDING_API_URL || $env.OPENROUTER_BASE_URL);
+	const baseUrl = active?.apiUrl ?? $env.MNEMOPI_EMBEDDING_API_URL;
 	if (baseUrl !== undefined && baseUrl !== "" && !hostMatchesUrl(baseUrl, "openrouter")) {
 		return true;
 	}
@@ -591,7 +597,7 @@ export async function available(): Promise<boolean> {
 	}
 	if (isApiModel(defaultModel())) {
 		if (active?.allowRemote?.(embeddingBaseUrl()) === false) return false;
-		const baseUrl = active?.apiUrl ?? ($env.MNEMOPI_EMBEDDING_API_URL || $env.OPENROUTER_BASE_URL);
+		const baseUrl = active?.apiUrl ?? $env.MNEMOPI_EMBEDDING_API_URL;
 		if (baseUrl !== undefined && baseUrl !== "" && !hostMatchesUrl(baseUrl, "openrouter")) {
 			return true;
 		}

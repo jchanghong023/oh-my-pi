@@ -78,6 +78,11 @@
 - `omp superpowers` no longer fails to prepare the bundled Node launcher when two runs start at the same time.
 - `bun run local` no longer fails when another process still holds the native addon; it keeps the previous binary instead of leaving none.
 - `bun run local` replaces the installed executable and the native addon while older `omp` processes are still running; the old files are moved aside instead of blocking the build.
+- `/tree` keeps tool details reachable from an actions menu when `Alt+Enter`, `Alt+I`, and `Alt+V` are all bound to branch navigation; those bindings still win.
+- Subagent recent output keeps bracketed assistant lines such as `[Showing …]` and `[took …]` instead of treating them as runner notices.
+- Session memory no longer uses chat gateway models or API keys for embeddings.
+- Windows local installs stop retrying when replacing a running executable times out.
+- Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
 
 ## [19.3.0] - 2026-11-28
 

@@ -202,7 +202,7 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 
 	const companyPy = "/software/public/python/3.11.4/bin/python3.11";
 
-	it("cleans PATH candidates before dedup while the preset leads and venvs keep their env", () => {
+	it("cleans automatic fallbacks while the preset leads and venvs keep their env", () => {
 		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
 		Object.defineProperty(process, "platform", { ...platformDescriptor, value: "linux" });
 		process.env.OMP_OFFLINE = "1";
@@ -211,12 +211,17 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 			const venvDir = path.join(workDir, ".venv");
 			const venvBin = path.join(venvDir, "bin");
 			const venvPy = path.join(venvBin, "python");
+			const managedDir = path.join(path.sep, "home", "u", ".omp", "python-env");
+			const managedBin = path.join(managedDir, "bin");
+			const managedPy = path.join(managedBin, "python");
 			const systemPy = path.join(path.sep, "usr", "bin", "python3");
-			vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(path.join(path.sep, "home", "u", ".omp", "python-env"));
+			vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(managedDir);
 			vi.spyOn(piUtils, "$whichAll").mockImplementation(bin =>
 				bin === "python3" || bin === "python" ? [systemPy] : [],
 			);
-			vi.spyOn(fs, "existsSync").mockImplementation(candidate => candidate === venvPy || candidate === companyPy);
+			vi.spyOn(fs, "existsSync").mockImplementation(
+				candidate => candidate === venvPy || candidate === managedPy || candidate === companyPy,
+			);
 
 			const baseEnv = {
 				PATH: path.join(path.sep, "usr", "bin"),
@@ -228,10 +233,9 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 			};
 			const runtimes = enumerateEvalPythonRuntimes(workDir, baseEnv);
 
-			// Discovery's system candidate is now cleaned in place, so the dedup
-			// keeps it rather than skipping a cleaned PATH fallback by path.
-			expect(runtimes.map(runtime => runtime.pythonPath)).toEqual([companyPy, venvPy, systemPy]);
-			const [preset, venv, system] = runtimes;
+			expect(runtimes.map(runtime => runtime.pythonPath)).toEqual([companyPy, venvPy, managedPy, systemPy]);
+			const [preset, venv, managed, system] = runtimes;
+			// The preset and PATH fallbacks lose the unrelated venv's dirty env.
 			for (const cleaned of [preset, system]) {
 				expect(cleaned.env.VIRTUAL_ENV).toBeUndefined();
 				expect(cleaned.env.CONDA_PREFIX).toBeUndefined();
@@ -240,6 +244,15 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 				expect(cleaned.env.PYTHONHOME).toBeUndefined();
 				expect(cleaned.env.PATH).toBe(baseEnv.PATH);
 			}
+			// The automatically managed env is a fallback too: it starts from the
+			// clean env and keeps only its own activation.
+			expect(managed.venvPath).toBe(managedDir);
+			expect(managed.env.VIRTUAL_ENV).toBe(managedDir);
+			expect(managed.env.CONDA_PREFIX).toBeUndefined();
+			expect(managed.env.CONDA_DEFAULT_ENV).toBeUndefined();
+			expect(managed.env.PYTHONPATH).toBeUndefined();
+			expect(managed.env.PYTHONHOME).toBeUndefined();
+			expect(managed.env.PATH).toBe(`${managedBin}${path.delimiter}${baseEnv.PATH}`);
 			// The detected venv keeps its activation environment.
 			expect(venv.venvPath).toBe(venvDir);
 			expect(venv.env.VIRTUAL_ENV).toBe(venvDir);

@@ -236,8 +236,17 @@ export function resolveExplicitPythonRuntime(
  * rather than committing to the first — a managed env left behind by a removed
  * `uv` install, or a version-manager shim with no version selected for the cwd,
  * no longer shadows a working system Python.
+ *
+ * `fallbackEnv` is the inherited environment for the automatically managed env and
+ * PATH interpreters; the active/project venv keeps `baseEnv` so its own activation
+ * and user-selected environment are preserved. Callers in company-offline mode pass
+ * a cleaned fallback without using an unrelated stale venv.
  */
-export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, string | undefined>): PythonRuntime[] {
+export function enumeratePythonRuntimes(
+	cwd: string,
+	baseEnv: Record<string, string | undefined>,
+	fallbackEnv: Record<string, string | undefined> = baseEnv,
+): PythonRuntime[] {
 	const runtimes: PythonRuntime[] = [];
 	const seen = new Set<string>();
 	const push = (runtime: PythonRuntime): void => {
@@ -260,14 +269,14 @@ export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, str
 		const managedBin = path.dirname(managed.pythonPath);
 		push({
 			pythonPath: managed.pythonPath,
-			env: applyVenvEnv(baseEnv, managed.venvPath, managedBin),
+			env: applyVenvEnv(fallbackEnv, managed.venvPath, managedBin),
 			venvPath: managed.venvPath,
 		});
 	}
 
 	for (const systemPath of [...$whichAll("python3"), ...$whichAll("python")]) {
 		if (isWindowsStorePythonAlias(systemPath)) continue;
-		push({ pythonPath: systemPath, env: { ...baseEnv } });
+		push({ pythonPath: systemPath, env: { ...fallbackEnv } });
 	}
 
 	return runtimes;
@@ -282,23 +291,17 @@ const COMPANY_OFFLINE_PYTHON = "/software/public/python/3.11.4/bin/python3.11";
  * explicit `python.interpreter` bypasses this ordering.
  */
 export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string, string | undefined>): PythonRuntime[] {
-	const runtimes = enumeratePythonRuntimes(cwd, baseEnv);
-	if (process.platform !== "linux" || !isCompanyOffline()) return runtimes;
+	if (process.platform !== "linux" || !isCompanyOffline()) return enumeratePythonRuntimes(cwd, baseEnv);
 
-	// Isolate the preset and PATH fallbacks from a stale venv or PYTHONPATH;
-	// existing venv candidates keep the environment they were detected with.
+	// Isolate the automatic managed env, PATH fallbacks, and preset from a stale
+	// venv or PYTHONPATH; the active/project venv keeps its detected environment.
 	const env = { ...baseEnv };
 	delete env.VIRTUAL_ENV;
 	delete env.CONDA_PREFIX;
 	delete env.CONDA_DEFAULT_ENV;
 	delete env.PYTHONPATH;
 	delete env.PYTHONHOME;
-	// Discovery already added PATH interpreters carrying the dirty base env, and
-	// the dedup below would then skip their cleaned fallbacks by path. Clean them
-	// in place; venv and managed candidates keep their detected environment.
-	for (const runtime of runtimes) {
-		if (!runtime.venvPath) runtime.env = env;
-	}
+	const runtimes = enumeratePythonRuntimes(cwd, baseEnv, env);
 	if (fs.existsSync(COMPANY_OFFLINE_PYTHON)) {
 		const existing = runtimes.findIndex(runtime => runtime.pythonPath === COMPANY_OFFLINE_PYTHON);
 		if (existing !== -1) runtimes.splice(existing, 1);

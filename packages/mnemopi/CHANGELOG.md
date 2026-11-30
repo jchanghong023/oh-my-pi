@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed embedding requests inheriting generic chat base URLs or API keys: only explicit embedding settings and environment variables select the endpoint and credential, while the official OpenRouter host uses host-managed credentials only when no explicit embedding key is set.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

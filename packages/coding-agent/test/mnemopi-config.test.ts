@@ -169,6 +169,16 @@ describe("loadMnemopiConfig embedding endpoint credentials", () => {
 		);
 		expect(embeddingApiKey).toBeUndefined();
 	});
+
+	it("lets an explicit MNEMOPI_EMBEDDING_API_KEY win for the official or default host", () => {
+		const keyFor = (overrides: Record<string, unknown>) =>
+			withEnv(
+				{ MNEMOPI_EMBEDDING_API_KEY: "sk-mnemopi-embedding", OPENROUTER_API_KEY: "sk-or-chat" },
+				() => mnemopiConfigFor(overrides).providerOptions.embeddingApiKey,
+			);
+		expect(keyFor({})).toBe("sk-mnemopi-embedding");
+		expect(keyFor({ "mnemopi.embeddingApiUrl": "https://openrouter.ai/api/v1" })).toBe("sk-mnemopi-embedding");
+	});
 });
 
 describe("loadMnemopiConfig database path resolution", () => {

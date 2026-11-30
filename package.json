@@ -1,7 +1,7 @@
 {
 	"name": "omp",
 	"private": true,
-	"upstreamBaseline": "828ffec8b1",
+	"upstreamBaseline": "828ffec8b1250c7da95df78d6ce27857ae9a8df7",
 	"homepage": "https://omp.sh",
 	"license": "MIT",
 	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
@@ -83,7 +83,7 @@
 		"test": "bun scripts/ci-test-ts.ts local",
 		"test:ts": "bun scripts/ci-test-ts.ts local-ts",
 		"test:tern": "OMP_REQUIRE_TERN=1 bun test packages/coding-agent/test/tern-interactions.test.ts",
-		"test:changed": "base=$(bun -e 'process.stdout.write(require(\"./package.json\").upstreamBaseline ?? \"\")') && test -n \"$base\" && git cat-file -e \"$base^{commit}\" 2>/dev/null && git merge-base --is-ancestor \"$base\" HEAD 2>/dev/null || (bun -e 'console.error(\"test:changed: package.json upstreamBaseline must be a commit that is an ancestor of HEAD\"); process.exit(1)'; exit 1) && echo \"test:changed: baseline $base\" && PI_TEST_RUNTIME=1 BUN_JSC_useConcurrentGC=0 BUN_JSC_numberOfGCMarkers=1 bun test --changed=\"$base\" --parallel=8",
+		"test:changed": "base=$(bun -e 'process.env.GIT_NO_LAZY_FETCH = \"1\"; const base = require(\"./package.json\").upstreamBaseline; const fail = message => { console.error(`test:changed: ${message}`); process.exit(1); }; if (typeof base !== \"string\" || !/^[0-9a-f]{40}$/.test(base)) fail(\"package.json upstreamBaseline must be a full 40-character lowercase hexadecimal commit id\"); const object = Bun.spawnSync([\"git\", \"cat-file\", \"-t\", base], { stdout: \"pipe\", stderr: \"pipe\" }); if (object.exitCode !== 0 || object.stdout.toString().trim() !== \"commit\") fail(\"package.json upstreamBaseline must be a commit object; symbolic refs and tags are not accepted\"); const ancestor = Bun.spawnSync([\"git\", \"merge-base\", \"--is-ancestor\", base, \"HEAD\"], { stdout: \"pipe\", stderr: \"pipe\" }); if (ancestor.exitCode !== 0) fail(\"package.json upstreamBaseline must be an ancestor of HEAD\"); process.stdout.write(base);') && BASE=\"$base\" bun -e 'process.env.BASE || process.exit(1)' && echo \"test:changed: baseline $base\" && PI_TEST_RUNTIME=1 BUN_JSC_useConcurrentGC=0 BUN_JSC_numberOfGCMarkers=1 bun test --changed=\"$base\" --parallel=8",
 		"test:rs": "bun scripts/run-rs-task.ts test:rs",
 		"check": "bun run --parallel check:ts check:rs",
 		"check:ts": "bun run check:tools && bun run --filter './packages/*' --sequential --if-present check:types",

@@ -72,7 +72,7 @@ describe("multilingual embedding metadata", () => {
 		});
 	});
 
-	it("routes only explicit API models or custom endpoints to the API", () => {
+	it("routes only explicit API models or explicit embedding endpoints to the API", () => {
 		withEnvValues(
 			{
 				MNEMOPI_EMBEDDING_API_URL: undefined,
@@ -88,11 +88,24 @@ describe("multilingual embedding metadata", () => {
 			},
 		);
 
+		// A chat base URL never selects API routing for a local embedding model.
 		withEnvValues(
 			{
 				MNEMOPI_EMBEDDING_API_URL: undefined,
 				MNEMOPI_EMBEDDINGS_VIA_API: undefined,
-				OPENROUTER_BASE_URL: "https://llama.example/v1",
+				OPENROUTER_BASE_URL: "https://chat-gateway.example/v1",
+			},
+			() => {
+				expect(isApiModel("BAAI/bge-small-en-v1.5")).toBe(false);
+				expect(isApiModel("some/random-model")).toBe(false);
+			},
+		);
+
+		withEnvValues(
+			{
+				MNEMOPI_EMBEDDING_API_URL: "https://embeddings.example/v1",
+				MNEMOPI_EMBEDDINGS_VIA_API: undefined,
+				OPENROUTER_BASE_URL: undefined,
 			},
 			() => {
 				expect(isApiModel("BAAI/bge-small-en-v1.5")).toBe(true);
@@ -102,9 +115,9 @@ describe("multilingual embedding metadata", () => {
 
 		withEnvValues(
 			{
-				MNEMOPI_EMBEDDING_API_URL: undefined,
+				MNEMOPI_EMBEDDING_API_URL: "https://openrouter.ai/api/v1",
 				MNEMOPI_EMBEDDINGS_VIA_API: undefined,
-				OPENROUTER_BASE_URL: "https://openrouter.ai/api/v1",
+				OPENROUTER_BASE_URL: "https://chat-gateway.example/v1",
 			},
 			() => {
 				expect(isApiModel("jina-embeddings-v5-omni-nano")).toBe(false);

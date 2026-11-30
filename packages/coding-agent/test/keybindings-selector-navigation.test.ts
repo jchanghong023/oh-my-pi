@@ -410,6 +410,81 @@ describe("selector navigation keybindings", () => {
 		expect(selected).toEqual(["sibling"]);
 	});
 
+	it("opens the selected tool record from the actions menu when every details key is branch-bound", () => {
+		setKeybindings(
+			KeybindingsManager.inMemory({
+				"app.tree.previousBranch": ["alt+enter", "alt+v"],
+				"app.tree.nextBranch": "alt+i",
+			}),
+		);
+		const root = createMessageNode("root", null, "Root");
+		const active = createMessageNode("active", "root", "Active branch");
+		const result = createAgentMessageNode("result", "active", {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: [{ type: "text", text: "file.txt" }],
+			isError: false,
+			timestamp: 2,
+		} as AgentMessage);
+		active.children.push(result);
+		const sibling = createMessageNode("sibling", "root", "Sibling branch");
+		root.children.push(active, sibling);
+
+		const selected: string[] = [];
+		const selector = mountTree([root], "result", id => selected.push(id));
+
+		// Alt+Enter, Alt+I, and Alt+V all navigate branches, so the details action has no key.
+		selector.press("alt+x");
+		expect(selector.text()).toContain("Tool details");
+		selector.press("enter");
+		expect(selector.text()).toContain("Status: Success");
+
+		// The three claimed chords still navigate, and Enter switches to the selected branch.
+		selector.press("alt+enter", "enter");
+		selector.press("alt+i", "enter");
+		selector.press("alt+v", "enter");
+		expect(selected).toEqual(["sibling", "active", "sibling"]);
+	});
+
+	it("offers a clickable tool-details action when both fallback chords are branch-bound", () => {
+		setKeybindings(
+			KeybindingsManager.inMemory({
+				"app.tree.previousBranch": ["alt+enter", "alt+v", "alt+x"],
+				"app.tree.nextBranch": ["alt+i", "f1"],
+			}),
+		);
+		const root = createMessageNode("root", null, "Root");
+		const active = createMessageNode("active", "root", "Active branch");
+		const result = createAgentMessageNode("result", "active", {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: [{ type: "text", text: "file.txt" }],
+			isError: false,
+			timestamp: 2,
+		} as AgentMessage);
+		active.children.push(result);
+		const sibling = createMessageNode("sibling", "root", "Sibling branch");
+		root.children.push(active, sibling);
+
+		const selected: string[] = [];
+		const selector = mountTree([root], "result", id => selected.push(id));
+
+		const frame = selector.lines();
+		const triggerRow = frame.findIndex(line => line.includes("[ Tool details ]"));
+		expect(triggerRow).toBeGreaterThanOrEqual(0);
+		const triggerCol = frame[triggerRow]!.indexOf("[ Tool details ]") + 2;
+		selector.handleInput(`\x1b[<0;${triggerCol};${triggerRow + 1}M`);
+		expect(selector.text()).toContain("Tool details");
+		selector.press("enter");
+		expect(selector.text()).toContain("Status: Success");
+
+		// Alt+X is also a branch binding, so it navigates instead of opening the menu.
+		selector.press("alt+x", "enter");
+		expect(selected).toEqual(["sibling"]);
+	});
+
 	it("recomputes branch targets after the filter changes", () => {
 		setKeybindings(BRANCH_KEYBINDINGS);
 		const root = createMessageNode("root", null, "Root");

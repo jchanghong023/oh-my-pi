@@ -19,7 +19,7 @@ import {
 	scrollWindow,
 	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
-import { padTo, truncate } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { caretField } from "./common";
@@ -43,6 +43,9 @@ export type TreeLookRow = {
 	readonly parts: readonly { readonly t: string; readonly s?: string; readonly strong?: boolean }[];
 };
 
+/** The hit item the terminal look uses for its clickable actions trigger. */
+export const TREE_ACTIONS_TRIGGER = "tree-actions-trigger";
+
 /** The look's term facts. */
 export type TreeLookTerm = PickerTerm & {
 	readonly look: "omp.tree";
@@ -55,10 +58,19 @@ export type TreeLookTerm = PickerTerm & {
 	readonly filterLabel: string;
 	/** Entries before filtering. */
 	readonly total: number;
+	/** The actions menu replaces the search field and rows. */
+	readonly menu?: boolean;
+	/** Draw the clickable actions trigger while the details keys are all taken. */
+	readonly actions?: boolean;
 };
 
 /** The key help line, in the user's bindings (branch keys only when bound). */
-function help(theme: Theme): string {
+function help(theme: Theme, menu = false): string {
+	if (menu)
+		return [
+			`${bindingGlyph("tui.select.confirm", "enter", theme)}: open.`,
+			`${bindingGlyph("tui.select.cancel", "escape", theme)}: close.`,
+		].join(" ");
 	const branchKeys = (["app.tree.previousBranch", "app.tree.nextBranch"] as const)
 		.map(action => getKeybindings().keysFor(action)[0])
 		.filter(key => key !== undefined)
@@ -99,8 +111,12 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as TspPickerProps & { term: TreeLookTerm };
 	const term = props.term;
 	const inner = Math.max(1, width - 4);
-	const head = ["", truncate(theme.style("muted", help(theme)), inner, theme.symbols.ellipsis)];
-	head.push(caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner));
+	const head = ["", truncate(theme.style("muted", help(theme, term.menu === true)), inner, theme.symbols.ellipsis)];
+	if (term.menu) head.push(truncate(theme.style("muted", "Actions"), inner, theme.symbols.ellipsis));
+	else
+		head.push(
+			caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner),
+		);
 	const body: string[] = [""];
 	const hits: Hit[] = [];
 	if (term.label) {
@@ -169,6 +185,18 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	}
 	if (!term.label && term.entries.length > 0 && term.filterLabel)
 		body.push(truncate(theme.style("muted", term.filterLabel.trim()), inner, theme.symbols.ellipsis));
+	if (!term.label && !term.menu && term.actions) {
+		const trigger = theme.style("accent", "[ Tool details ]");
+		body.push(truncate(trigger, inner, theme.symbols.ellipsis));
+		hits.push({
+			row: head.length + 2 + body.length - 1,
+			col: 2,
+			width: Math.min(visibleWidth(trigger), inner),
+			height: 1,
+			node,
+			item: TREE_ACTIONS_TRIGGER,
+		});
+	}
 	body.push("");
 	const rows = [
 		boxTop(theme, width, "Session Tree"),
