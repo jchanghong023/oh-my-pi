@@ -33,6 +33,7 @@
 
 ### Changed
 
+- OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
 - `task.eager` now defaults to `always` in company intranet mode and `preferred` elsewhere; an explicit setting still wins, and `default` remains selectable.
 - Compact mode now shows up to six rows above the composer, with background jobs first and one summary per tool call instead of tool output. File summaries show paths and intent; deletes and moves use the same icons as full tool cards.

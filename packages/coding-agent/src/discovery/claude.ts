@@ -4,7 +4,7 @@
  * Loads project-level Claude Code configuration from `.claude` directories:
  * MCP servers (`.claude/.mcp.json`, `.claude/mcp.json`), `.claude/CLAUDE.md`,
  * skills (`.claude/skills`, walking up to the repo root), and slash commands
- * (`.claude/commands`). Claude Code's user-level config (`~/.claude`) is not read.
+ * (`.claude/commands`). Also discovers skills in Claude Code's user config directory.
  * Priority: 80 (tool-specific, below builtin but above shared standards)
  */
 import * as path from "node:path";
@@ -16,6 +16,7 @@ import { type MCPServer, mcpCapability } from "../capability/mcp";
 import { type Skill, skillCapability } from "../capability/skill";
 import { type SlashCommand, slashCommandCapability } from "../capability/slash-command";
 import type { LoadContext, LoadResult } from "../capability/types";
+import { resolveClaudePaths } from "../config/claude-paths";
 import { settings } from "../config/settings";
 import { cfgCommandsEnableClaudeProject } from "../extensibility/settings";
 import { calculateDepth, createSourceMeta, expandEnvVarsDeep, loadFilesFromDir, scanSkillsFromDir } from "./helpers";
@@ -97,11 +98,11 @@ async function loadContextFiles(ctx: LoadContext): Promise<LoadResult<ContextFil
 async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	// Walk up from cwd finding .claude/skills/ in ancestors. Skip $HOME:
 	// `~/.claude` is Claude Code's user config, not a project directory.
-	const projectScans: Promise<LoadResult<Skill>>[] = [];
+	const scans: Promise<LoadResult<Skill>>[] = [];
 	let current = ctx.cwd;
 	while (true) {
 		if (current !== ctx.home) {
-			projectScans.push(
+			scans.push(
 				scanSkillsFromDir(ctx, {
 					dir: path.join(current, CONFIG_DIR, "skills"),
 					providerId: PROVIDER_ID,
@@ -114,15 +115,22 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 		if (parent === current) break; // filesystem root
 		current = parent;
 	}
+	scans.push(
+		scanSkillsFromDir(ctx, {
+			dir: path.join(resolveClaudePaths(ctx.home).configDir, "skills"),
+			providerId: PROVIDER_ID,
+			level: "user",
+		}),
+	);
 
 	const items: Skill[] = [];
 	const warnings: string[] = [];
-	for (const projectResult of await Promise.allSettled(projectScans)) {
-		if (projectResult.status === "fulfilled") {
-			items.push(...projectResult.value.items);
-			warnings.push(...(projectResult.value.warnings ?? []));
-		} else if (!isMissingDirectoryError(projectResult.reason)) {
-			warnings.push(`Failed to scan Claude project skills: ${String(projectResult.reason)}`);
+	for (const result of await Promise.allSettled(scans)) {
+		if (result.status === "fulfilled") {
+			items.push(...result.value.items);
+			warnings.push(...(result.value.warnings ?? []));
+		} else if (!isMissingDirectoryError(result.reason)) {
+			warnings.push(`Failed to scan Claude skills: ${String(result.reason)}`);
 		}
 	}
 
@@ -213,7 +221,7 @@ registerProvider<ContextFile>(contextFileCapability.id, {
 registerProvider<Skill>(skillCapability.id, {
 	id: PROVIDER_ID,
 	displayName: DISPLAY_NAME,
-	description: "Load skills from .claude/skills/*/SKILL.md",
+	description: "Load project and user skills from Claude Code's skills directories",
 	priority: PRIORITY,
 	load: loadSkills,
 });
