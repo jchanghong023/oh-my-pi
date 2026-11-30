@@ -1,3 +1,5 @@
+For `start` or `done`, copy the exact task title from the latest todo result into `task`, without the checkbox or status label. NEVER paraphrase it or use an ID.
+If the exact title is unknown or the update reports "not found", call {"op":"view"} and wait for its result before retrying.
 `todo` NEVER takes a turn of its own: emit it in the same response as your next real tool call (parallel tool calls), `init` beside the first read or action, `done`/`start` beside the next action or check. A response whose only call is `todo` wastes a full model round trip.
 Params: `op` plus `list`, `items`, `task`, `phase` only (no `tasks` field). Examples:
 - `{"op":"init","list":[{"phase":"Investigate","items":["Read config","Reproduce bug"]},{"phase":"Fix","items":["Patch parser"]}]}`
