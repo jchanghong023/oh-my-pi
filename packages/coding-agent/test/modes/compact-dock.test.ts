@@ -134,7 +134,16 @@ describe("CompactDock six-row content", () => {
 		const { dock } = makeDock({
 			runActive: true,
 			awaited: ["1", "2"],
-			jobs: () => snapshot([job("1"), job("2"), job("3"), job("4"), job("5"), job("6")]),
+			jobs: () =>
+				snapshot([
+					{ ...job("1"), type: "task" },
+					{ ...job("hidden"), type: "task" },
+					job("2"),
+					job("3"),
+					job("4"),
+					job("5"),
+					job("6"),
+				]),
 		});
 
 		const rows = dock.render(120);
@@ -142,6 +151,30 @@ describe("CompactDock six-row content", () => {
 		expect(rows.at(-1)?.text).toContain("+2 (/jobs)");
 		expect(rows.find(row => row.tag === "wait")?.iconRunning).toBe(true);
 		expect(rows.find(row => row.tag === "bg")?.iconRunning).toBe(true);
+	});
+
+	it("keeps tool summaries visible while unawaited subagents run, without losing wait or terminal rows", () => {
+		const subagent = { ...job("agent-1"), type: "task" as const };
+		const others = ["agent-2", "agent-3", "agent-4"].map(id => ({ ...job(id), type: "task" as const }));
+		const shell = job("shell");
+		let jobs = snapshot([subagent, ...others, shell]);
+		const awaited: string[] = [];
+		const { dock, context } = makeDock({ runActive: true, awaited, jobs: () => jobs });
+		finish(presentTool(context, "bash", { command: "echo visible" }));
+		const content = () => dock.render(120).slice(2);
+
+		expect(content().map(row => row.tag)).toEqual(["bg", "tool"]);
+		expect(content().map(row => row.text)).toEqual(["#shell · bun run task-shell", "echo visible"]);
+
+		awaited.push(subagent.id);
+		expect(content().map(row => row.tag)).toEqual(["wait", "bg", "tool"]);
+		expect(content()[0]?.text).toContain(`#${subagent.id}`);
+
+		awaited.pop();
+		expect(content().map(row => row.tag)).toEqual(["bg", "tool"]);
+		jobs = snapshot([...others, shell], [{ ...subagent, status: "completed", endTime: 2 }]);
+		expect(content().map(row => row.tag)).toEqual(["bg", "tool", "done"]);
+		expect(content().at(-1)?.text).toContain(`#${subagent.id}`);
 	});
 
 	it("fills the remaining job slots with the current tool and its frozen predecessors", () => {

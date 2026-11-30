@@ -785,7 +785,9 @@ export class CompactDock {
 		}
 		for (const item of running) {
 			if (seen.has(item.id)) continue;
-			current.push(this.#upsertJob(item.id, item, "bg", true));
+			// Track subagents for their terminal rows without duplicating their live HUD rows.
+			const job = this.#upsertJob(item.id, item, "bg", true);
+			if (item.type !== "task") current.push(job);
 			seen.add(item.id);
 		}
 		for (const job of this.#jobs.values()) {

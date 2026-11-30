@@ -36,7 +36,7 @@
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
 - `task.eager` now defaults to `always` in company intranet mode and `preferred` elsewhere; an explicit setting still wins, and `default` remains selectable.
-- Compact mode now shows up to six rows above the composer, with background jobs first and one summary per tool call instead of tool output. File summaries show paths and intent; deletes and moves use the same icons as full tool cards.
+- Compact mode now shows up to six rows above the composer, with background jobs first and one summary per tool call instead of tool output. Running subagents the main agent isn't waiting for stay in the dedicated subagent list so they don't crowd out tool summaries. File summaries show paths and intent; deletes and moves use the same icons as full tool cards.
 - Core keyboard defaults now use `Alt+E` for the thinking level (plus `F6` on macOS), `Alt+P` for the thinking toggle, `Ctrl+T` for the temporary model, and `Shift+Tab` for plan mode; explicit bindings still win.
 - OSC 7501 program status probes once each time reporting is enabled and sends status only after the terminal confirms support.
 - `omp update` downloads verified binaries with the runtime TLS policy while release metadata and redirects stay strictly verified, and TTY downloads show received and total bytes.

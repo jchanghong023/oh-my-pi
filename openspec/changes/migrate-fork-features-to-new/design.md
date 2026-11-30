@@ -35,6 +35,7 @@
 16. **子代理委托默认值只改设置默认。** 在 `packages/coding-agent/src/task/settings.ts` 复用 `isCompanyOffline()`，把 `task.eager` 的默认值设为 `isCompanyOffline() ? "always" : "preferred"`。不改提示词、提醒注入或 task 工具分支；显式配置优先，`default` 保留为可手动选择的档位；仅 `--offline` 不改变该默认判断。
 
 15. **紧凑状态区以最小差异隔离在 compact。** 六行状态、冻结记录、OMP 优先级和任务订阅保留在 `CompactDock` 与 compact view；任务继续来自会话异步任务快照和 `wakeSources.jobs`。`status` 只增加一个 compact 门控；OMP 维护文本复用 `workingMessage()`，native 停止 action 复用 `interruptFromPointer()`，结果行复用 event-controller 的结算，重试提示按 `hasAbortedToolCallTail` 显示。工具行复用上游 `concise` 的时间、状态、工具名、摘要布局和可用的耗时，但不复制错误正文；有文件路径时在摘要中将其与意图并列。路径读取工具已提供的参数或文件变更事实，`edit` 的 `REM`、`MV` 复用上游操作识别及 `tool.delete`、`tool.move` 主题图标；`MV` 显示原路径和新路径。仅成功态替换通用图标；不解析 `bash` 命令，也不改变 `concise` 的渲染。终端沿用 `frameRows` 的 `Compact` 边框和现有活动态着色，native 保持满宽自有边框样式。运行图标继续随终端时钟更新，终态静止；摘要和 OMP 行不加图标。短终端按可用高度裁剪，内部目标高度不回退。
+   只在 `CompactDock` 生成内容行和计算溢出数时排除运行中的 `task` 类型 `bg` 行；保留作业状态追踪、`wait` 行和终态冻结，不改子代理区或 `task` 工具摘要。
 
 17. **JS Eval 输出帧区分编码与传输失败。** 编码失败是调用错误，不是 worker 故障，只有写管道失败才回收 worker；读取端逐帧隔离，避免一帧错误吞掉后续输出。
 
