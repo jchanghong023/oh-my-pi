@@ -92,7 +92,8 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 		newJournal(root, crypto.randomUUID(), body, { parentSession: journal, additionalDirectories: [cwd] }),
 	);
 	const unrelated = sessionFile(`${source}-neighbor`, crypto.randomUUID());
-	await Bun.write(unrelated, newJournal(`${source}-neighbor`, crypto.randomUUID(), body));
+	const unrelatedBefore = newJournal(`${source}-neighbor`, crypto.randomUUID(), body);
+	await Bun.write(unrelated, unrelatedBefore);
 	const custom = path.join(source, "custom.jsonl");
 	await Bun.write(custom, newJournal(source, crypto.randomUUID(), body));
 	const customMarker = path.join(getCustomSessionFilesDir(agentDir), hashPath(custom));
@@ -122,7 +123,10 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 	expect(moved).toEqual({ code: 0, stdout: `${destination}\n`, stderr: "" });
 	expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
 	expect(await Bun.file(path.join(newCwd, "keep.txt")).text()).toBe("workspace data");
-	expect(await Bun.file(unrelated).text()).toContain(`${source}-neighbor`);
+	// The sibling project only shares a name prefix. Its journal must stay byte-identical;
+	// compare the decoded header, since the JSON payload escapes Windows separators.
+	expect(await Bun.file(unrelated).text()).toBe(unrelatedBefore);
+	expect((await readSessionHeaderPrefix(unrelated))?.header.cwd).toBe(`${source}-neighbor`);
 	const current = await Bun.file(relocatedJournal).bytes();
 	const header = await readSessionHeaderPrefix(relocatedJournal);
 	expect(header?.header).toMatchObject({ id, cwd: newCwd, additionalDirectories: [destination, root] });

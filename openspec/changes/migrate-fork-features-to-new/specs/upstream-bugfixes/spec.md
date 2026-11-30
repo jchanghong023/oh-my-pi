@@ -25,6 +25,36 @@
 - 移除条件：
 -->
 
+##### Windows 上 ACP、规则、记忆与 Eval 测试删除临时目录失败
+
+- 基线：`b28a3d938d`（v19.4.0）。
+- 症状：15 个用例在 Windows 清理时报告 `EBUSY` 或 hook 超时。
+- 根因：ACP 的 `agent.db`、规则和记忆测试重定向后的 `models.db`，以及 JS Eval 子进程的工作目录，在夹具删除临时目录时仍被占用。
+- 本地修复：`acp-lazy-startup.test.ts`、`helpers/sdk-lean-session.ts` 和 `advisor-memory.test.ts` 在删除目录前关闭对应的 SQLite 存储；`eval/completion-bridge.test.ts` 在每个用例结束后先停止该用例的 JS worker，再删除目录。不改生产代码或测试超时。
+- 验证：Windows x64 上 `bun run test:changed` 由 20 个失败降为 0 个，10,246 个通过，原有 274 个跳过未增加。
+- 上游状态：未提交。
+- 移除条件：上游夹具在删除前释放这些资源，且对应 Windows 用例不跳过并通过。
+
+##### 四组路径测试在 Windows 误报
+
+- 基线：`b28a3d938d`（v19.4.0）。
+- 症状：记忆数据库路径、OSC 恢复报告、项目迁移和冒号前缀路径各有一个用例在 Windows 失败。
+- 根因：断言混用了 POSIX 路径格式、平台绝对路径及 JSON 中转义后的路径，未区分只转换分隔符、保留原始绝对路径和解析相对路径三种行为。
+- 本地修复：`mnemopi-config.test.ts` 按平台比较分隔符并保留 `..`；`program-resume.test.ts` 使用平台原生的绝对路径夹具；`project-move.test.ts` 比对未迁移日志的原始内容及解码后的工作目录；`tools/path-literal-colon-selector.test.ts` 区分原样保留的绝对路径和相对当前目录解析的路径。
+- 验证：Windows x64 上 `bun run test:changed` 通过，0 个失败，未新增跳过。
+- 上游状态：未提交。
+- 移除条件：上游断言不再依赖 POSIX 路径表示，且这些用例仍覆盖原有路径和序列化约定。
+
+##### 原生托盘断言遗漏新增的 `hub` 字段
+
+- 基线：`b28a3d938d`（v19.4.0）。
+- 症状：托盘可见及隐藏时的原生节点属性与测试期望不符。
+- 根因：上游提交 `a1f8d76df5` 添加 `omp.tray.hub`，让不显示托盘的宿主仍可打开代理中心，但未同步精确属性断言。
+- 本地修复：`ui/dock/native.test.tsx` 在可见及隐藏两种状态均断言 `hub: true`，不改变协议或渲染行为。
+- 验证：Windows x64 上 `bun run test:changed` 通过，0 个失败，未新增跳过。
+- 上游状态：未提交。
+- 移除条件：上游测试覆盖两种状态下的 `hub` 协议字段。
+
 ##### v19.4.0 的 `timeout` 导致 Windows Rust 门禁失败
 
 - 基线：`b28a3d938d`（v19.4.0）。

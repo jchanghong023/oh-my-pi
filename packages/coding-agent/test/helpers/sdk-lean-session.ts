@@ -1,4 +1,5 @@
 import { vi } from "bun:test";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -82,6 +83,9 @@ export class LeanSessionKit {
 			await this.disposeSessions();
 		} finally {
 			this.authStorage.close();
+			// Sessions opened their registry cache under `<dir>/models.db`. When a test redirected the process agent
+			// dir here, that path is the shared default; release it so Windows lets the fixture be deleted.
+			closeModelCache();
 			this.dir.removeSync();
 		}
 	}

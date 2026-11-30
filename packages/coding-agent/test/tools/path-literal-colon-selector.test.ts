@@ -195,7 +195,10 @@ describe("literal colon filename resolution (#4618)", () => {
 
 describe("leading-colon path recovery (#5508)", () => {
 	it.each(["/tmp/file", "./file", "../file"])("strips the stray colon before %s", name => {
-		expect(resolveToCwd(`:${name}`, session.cwd)).toBe(path.resolve(session.cwd, name));
+		// Verbatim absolute inputs stay as written (same contract as root-path-alias.test.ts);
+		// only relative inputs are resolved against cwd.
+		const expected = path.isAbsolute(name) ? name : path.resolve(session.cwd, name);
+		expect(resolveToCwd(`:${name}`, session.cwd)).toBe(expected);
 	});
 
 	it.each(["C:\\repo\\file.ts", ".\\src", "..\\sibling", "\\\\server\\share"])(

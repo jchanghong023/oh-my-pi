@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -25,6 +26,9 @@ afterAll(() => authStorage.close());
 afterEach(async () => {
 	await session?.dispose();
 	session = undefined;
+	// The redirected agent dir owns the shared models.db; release its handle
+	// before deleting the directory (Windows cannot delete an open database).
+	closeModelCache();
 	await tempDir.remove().catch(() => {});
 });
 

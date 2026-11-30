@@ -21,6 +21,7 @@ import {
 	createAgentSession,
 } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgAsyncEnabled, cfgAsyncMaxJobs } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -240,6 +241,8 @@ async function acpLaunch(launchSelector: string | undefined, keys: Record<string
 			for (const session of sessions) if (!session.disposed) await session.dispose();
 			authStorage.close();
 			settings.cancelPendingSaves();
+			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot unlink an open database.
+			AgentStorage.close();
 			for (const dir of dirs) dir.removeSync();
 		},
 	};

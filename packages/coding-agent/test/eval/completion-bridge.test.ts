@@ -23,7 +23,7 @@ import {
 } from "../../src/eval/completion-bridge";
 import { type EvalHandleSnapshot, runEvalCancel, runEvalStatus, runEvalWait } from "../../src/eval/handle-bridge";
 import { IdleTimeout } from "../../src/eval/idle-timeout";
-import { disposeAllVmContexts } from "../../src/eval/js/context-manager";
+import { disposeAllVmContexts, resetVmContext } from "../../src/eval/js/context-manager";
 import { executeJs } from "../../src/eval/js/executor";
 import { disposeAllKernelSessions, type PythonResult } from "../../src/eval/py/executor";
 import { CostGate } from "../../src/session/cost-gate";
@@ -819,7 +819,11 @@ describe("runEvalCompletion", () => {
 
 describe("completion() through eval runtimes", () => {
 	const tempDirs: TempDir[] = [];
-	afterEach(() => {
+	const sessionIds: string[] = [];
+	afterEach(async () => {
+		// A retained JS worker keeps its process cwd inside the per-test directory;
+		// kill it before deleting the directory (Windows refuses an in-use cwd).
+		for (const sessionId of sessionIds.splice(0)) await resetVmContext(sessionId);
 		for (const dir of tempDirs.splice(0)) dir.removeSync();
 	});
 	afterAll(async () => {
@@ -830,9 +834,11 @@ describe("completion() through eval runtimes", () => {
 	function jsOptions() {
 		const tempDir = TempDir.createSync("@omp-eval-completion-js-");
 		tempDirs.push(tempDir);
+		const sessionId = `js-completion:${crypto.randomUUID()}`;
+		sessionIds.push(sessionId);
 		return {
 			cwd: tempDir.path(),
-			sessionId: `js-completion:${crypto.randomUUID()}`,
+			sessionId,
 			session: makeSession({ cwd: tempDir.path() }),
 			sessionFile: tempDir.join("session.jsonl"),
 		};

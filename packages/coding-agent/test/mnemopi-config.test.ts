@@ -121,7 +121,9 @@ const agentDir = "/tmp/mnemopi-blank-db-path-test";
 it.each([
 	[" \t ", path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db")],
 	["  ~/custom.db  ", path.join(os.homedir(), "custom.db")],
-	["/tmp/link/../db.sqlite3", "/tmp/link/../db.sqlite3"],
+	// Separators are normalized to the host, but `..` must survive: after a symlinked directory
+	// it names a different location than the lexically collapsed path.
+	["/tmp/link/../db.sqlite3", "/tmp/link/../db.sqlite3".replaceAll("/", path.sep)],
 ] as const)("resolves dbPath %s", (dbPath, expected) => {
 	expect(config({ "mnemopi.dbPath": dbPath }, agentDir).dbPath).toBe(expected);
 });
