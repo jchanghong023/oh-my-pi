@@ -13,6 +13,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { detectHostAvx2Support, resolveLocalHostAddon } from "../../../scripts/host-detect";
 import { stampNativeVersion } from "../../../scripts/stamp-native-version";
@@ -102,34 +103,96 @@ async function cleanupStaleTemps(dir: string): Promise<void> {
 	}
 }
 
+// A freshly built addon replaces a file that a dev CLI, test worker, or gate run
+// may still have mapped. Windows refuses to delete a loaded image, so retry the
+// replacement briefly (holders are usually short-lived), then move the locked
+// file aside instead of failing the whole build.
+const REPLACE_RETRY_BUDGET_MS = 2_000;
+const REPLACE_RETRY_INITIAL_MS = 10;
+const REPLACE_RETRY_MAX_MS = 250;
+
+function isWindowsLockError(err: unknown): boolean {
+	if (process.platform !== "win32") return false;
+	const code = (err as NodeJS.ErrnoException).code;
+	return code === "EPERM" || code === "EBUSY" || code === "EACCES";
+}
+
+async function replaceWithRetries(tempPath: string, dest: string): Promise<void> {
+	const deadline = Date.now() + REPLACE_RETRY_BUDGET_MS;
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await fs.rename(tempPath, dest);
+			return;
+		} catch (err) {
+			if (!isWindowsLockError(err)) throw err;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) throw err;
+			await Bun.sleep(Math.min(remaining, REPLACE_RETRY_MAX_MS, REPLACE_RETRY_INITIAL_MS * 2 ** attempt));
+		}
+	}
+}
+
 async function installBinary(src: string, dest: string): Promise<void> {
+	const filename = path.basename(dest);
 	const tempPath = `${dest}.tmp.${process.pid}`;
 
 	await fs.copyFile(src, tempPath);
 
 	try {
-		// Atomic rename - works even if dest is loaded on Linux/macOS (old inode stays valid)
-		await fs.rename(tempPath, dest);
-	} catch {
-		// On Windows, loaded DLLs cannot be overwritten via rename
-		// Try delete-then-rename as fallback
 		try {
-			await fs.unlink(dest);
-		} catch (unlinkErr) {
-			if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") {
-				await fs.unlink(tempPath).catch(() => {});
-				const isWindows = process.platform === "win32";
+			// Atomic rename - works even if dest is loaded on Linux/macOS (old inode stays valid)
+			await replaceWithRetries(tempPath, dest);
+			return;
+		} catch (replaceErr) {
+			if (!isWindowsLockError(replaceErr)) {
+				throw new Error(`Failed to install ${filename}: ${(replaceErr as Error).message}`);
+			}
+			// On Windows a loaded addon cannot be replaced in place. Move it aside
+			// (renaming an image is allowed) so the destination is never missing.
+		}
+
+		// `.old.` is swept by cleanupStaleTemps on the next build if still locked.
+		const asidePath = `${dest}.old.${process.pid}.${Date.now()}`;
+		let movedAside = false;
+		try {
+			await fs.rename(dest, asidePath);
+			movedAside = true;
+		} catch (asideErr) {
+			if ((asideErr as NodeJS.ErrnoException).code !== "ENOENT") {
 				throw new Error(
-					`Cannot replace ${path.basename(dest)}${isWindows ? " (file may be in use - close any running processes)" : ""}: ${(unlinkErr as Error).message}`,
+					`Cannot replace ${filename} (file may be in use - close any running processes): ${(asideErr as Error).message}`,
 				);
 			}
 		}
 		try {
 			await fs.rename(tempPath, dest);
-		} catch (finalErr) {
-			await fs.unlink(tempPath).catch(() => {});
-			throw new Error(`Failed to install ${path.basename(dest)}: ${(finalErr as Error).message}`);
+		} catch (installErr) {
+			if (movedAside) {
+				// Never leave the destination missing: put the previous addon back.
+				await fs.rename(asidePath, dest).catch((restoreErr: unknown) => {
+					console.warn(
+						`Could not restore ${filename}; the previous addon remains at ${asidePath}: ${(restoreErr as Error).message}`,
+					);
+				});
+			}
+			throw new Error(`Failed to install ${filename}: ${(installErr as Error).message}`);
 		}
+
+		if (movedAside) {
+			await removeWithRetries(asidePath).catch(() => {});
+			// Bun's `rm({ force: true })` reports success for an addon that is still
+			// mapped and leaves it in place, so confirm instead of trusting the return.
+			const asideStillPresent = await fs.access(asidePath).then(
+				() => true,
+				() => false,
+			);
+			if (asideStillPresent) {
+				console.warn(`Previous ${filename} is still locked; kept it at ${asidePath} (removed on the next build).`);
+			}
+		}
+	} catch (err) {
+		await fs.unlink(tempPath).catch(() => {});
+		throw err;
 	}
 }
 

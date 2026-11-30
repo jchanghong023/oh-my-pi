@@ -75,6 +75,7 @@
 - `/goal-autopilot` no longer discards text or attachments typed while the command is starting.
 - Developer Test Agent batch commands wait for each queued file's background job to finish before starting the next file.
 - `omp superpowers` no longer fails to prepare the bundled Node launcher when two runs start at the same time.
+- `bun run local` no longer fails when another process still holds the native addon; it keeps the previous binary instead of leaving none.
 
 ## [19.3.0] - 2026-11-28
 
