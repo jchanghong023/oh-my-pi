@@ -4,6 +4,7 @@
 
 - 本仓库是上游仓库的 Fork。以本地 `upstream` 分支为上游基准；该分支必须跟踪 `upstream/main`，远端 `upstream` 为 `https://github.com/can1357/oh-my-pi.git`。
 - CentOS 7 验收环境为 WSL2 中的 CentOS 7，源码目录固定为 `/root/oh-my-pi`。该目录的代码必须通过 Git 更新（fetch/pull/checkout），禁止从 Windows 工作树直接复制文件覆盖。
+- `OMP_OFFLINE=1` 启用公司内网模式：停用 Web Search、Browser 和 `omp update`（含 `--check`），保留已启用的内网 HTTP(S) 读取。`--offline` 只覆盖本次运行的模型离线设置，不启用公司内网模式。两者可并用，不能互相替代。
 - 上游基线本身的缺陷（上游代码自身的问题）及其修复必须记录在 `upstream-bugfixes` 规格中：归档前为 `openspec/changes/<变更>/specs/upstream-bugfixes/spec.md`，归档后为 `openspec/specs/upstream-bugfixes/spec.md`。每条记录含基线、症状、根因、本地修复、验证、上游状态和移除条件；fork 自有功能实现的缺陷不记入，用户可见修复仍须写入对应包的 changelog。
 - 上游基线测试失败时，只修复用户能感知到的真实业务缺陷；测试断言、测试夹具或基线测试自身的平台假设不算业务缺陷，不得修改上游基线测试代码来让失败消失。为适配 fork 自有行为（默认值、能力开关、bundled 资源、平台运行通道等）而调整测试不属于此禁止范围。
 - 在满足 Fork 需求的前提下，必须选择与上游差异最小的实现。禁止过度设计或扩大改动范围；能改一个文件完成，就不要改两个。仅在确有必要时新增测试。

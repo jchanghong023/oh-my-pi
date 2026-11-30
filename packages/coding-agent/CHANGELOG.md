@@ -59,6 +59,7 @@
 - Running `omp openwiki visualize` from a repository subdirectory uses the Wiki at the repository root by default; explicit paths are unchanged.
 - Linux x64 release binaries ship only the glibc 2.17 baseline addon, avoiding the newer-glibc AVX2 addon on CentOS 7; Windows x64 keeps the modern addon.
 - Company intranet mode no longer requests the public models.dev catalog during startup or background model refresh; bundled and cached models are used instead.
+- In company intranet mode, `read` keeps direct HTTP(S) access without sending the target URL to third-party readers.
 - Compact mode keeps the newest tool output through transcript rebuilds and display or focus switches, including its three-second retention.
 - Compact mode keeps a running background job visible as current work, filters startup notices, decoration and rows already shown in the file diff, and shows cancelled or failed calls instead of `Done`.
 - Windows JS Eval no longer drops output printed before a cancelled cell is killed; every output frame now reaches the session before the cancellation settles.

@@ -18,6 +18,22 @@
 - **WHEN** 公司内网模式在 Linux 上运行，或公司内网会话的登录 Shell 为 csh/tcsh
 - **THEN** NFS、`/dev/shm` 和 `OMP_CONFIG_ROOT` 的 Linux 专用指引只在 Linux 注入；csh/tcsh 的语法指引按登录 Shell 判断，不受 Linux 条件限制。
 
+### Requirement: 内网 URL 读取不委托远程阅读器
+
+公司内网模式 MUST 保留 `fetch.enabled` 已启用的 HTTP(S) 直读与本地提取。无论设置选择自动回退还是显式指定远程阅读器，`read` MUST NOT 将目标 URL 委托给远程阅读后端。
+
+#### Scenario: 内网 URL 可直接读取
+- **WHEN** 设置 `OMP_OFFLINE`、允许 URL 读取，且内网目标通过直接 HTTP(S) 返回可提取的内容
+- **THEN** `read` 返回本地提取的内容，不调用远程阅读器。
+
+#### Scenario: 本地提取不足或已显式选用远程阅读器
+- **WHEN** 公司内网模式下，本地提取不足而普通模式会尝试远程回退，或用户设置了远程阅读器优先
+- **THEN** `read` 不向远程阅读器发送目标 URL，仍返回直读所得内容或现有读取错误。
+
+#### Scenario: 只启用单次模型离线
+- **WHEN** 未启用 `OMP_OFFLINE`，包括仅在启动时指定 `--offline`
+- **THEN** URL 读取沿用普通模式的后端配置及优先顺序。
+
 ### Requirement: 内网模式不请求公网模型目录
 
 公司内网模式 MUST NOT 在启动、恢复会话、首帧或后台模型刷新时请求公网模型目录（`catalog.stencil.so`）。本地无可用缓存时 MUST 继续使用随包目录；目录请求失败 MUST NOT 以空结果覆盖已有缓存，缓存模型 MUST 保持可用。

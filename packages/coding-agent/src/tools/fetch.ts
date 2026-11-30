@@ -9,7 +9,7 @@ import { type FetchImpl, getEnvApiKey, type ImageContent, type TextContent } fro
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
 import { notebookToEditableText, type ReaderRemoteBackend } from "@oh-my-pi/pi-natives";
-import { $env, errorMessage, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, errorMessage, isCompanyOffline, USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
 	type ArchiveFormat,
 	formatArchiveEntryLines,
@@ -601,7 +601,7 @@ async function renderUrl(
 		apiUserAgent: USER_AGENT,
 		nowMs: Date.now(),
 		...(!raw && (await siteReaderOptions(url, settings, modelRegistry, signal))),
-		...(!raw && (await remoteReaderOptions(settings, storage))),
+		...(!raw && !isCompanyOffline() && (await remoteReaderOptions(settings, storage))),
 		timeoutMs: timeout * 1000,
 		signal,
 		fetch: fetchOverride,

@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { mockFetch } from "../helpers/fetch-mock";
 
-function makeSession(fetch?: FetchImpl): ToolSession {
+function makeSession(
+	fetch?: FetchImpl,
+	settings = Settings.isolated({ "fetch.enabled": true, "providers.webKeyless": true }),
+): ToolSession {
 	const cwd = process.cwd();
 	const artifactsDir = path.join(cwd, ".fetch-http-status-artifacts");
 	return {
@@ -16,7 +20,7 @@ function makeSession(fetch?: FetchImpl): ToolSession {
 		getArtifactsDir: () => artifactsDir,
 		getSessionSpawns: () => null,
 		allocateOutputArtifact: async () => ({ id: "test", path: path.join(artifactsDir, `test.log`) }),
-		settings: Settings.isolated({ "fetch.enabled": true, "providers.webKeyless": true }),
+		settings,
 		fetch,
 	};
 }
@@ -61,7 +65,11 @@ describe("read URL answered by a bot wall", () => {
 		servers.length = 0;
 	});
 
-	async function read(wall: (request: Request) => Response, readerBody: string, raw?: true) {
+	async function read(
+		wall: (request: Request) => Response,
+		readerBody: string,
+		{ raw, intranet, settings }: { raw?: true; intranet?: boolean; settings?: Settings } = {},
+	) {
 		const server = Bun.serve({ port: 0, fetch: wall });
 		servers.push(server);
 		const remoteCalls: string[] = [];
@@ -74,17 +82,25 @@ describe("read URL answered by a bot wall", () => {
 				? new Response(readerBody)
 				: new Response("unavailable", { status: 503 });
 		});
-		const result = await new ReadTool(makeSession(transport)).execute("call", {
-			path: `${origin}/post${raw ? ":raw" : ""}`,
-		});
-		const text = result.content.find(block => block.type === "text")?.text ?? "";
-		return {
-			method: result.details?.method,
-			finalUrl: result.details?.finalUrl,
-			notes: result.details?.notes?.join("\n") ?? "",
-			text,
-			remoteCalls,
-		};
+		const previousOffline = process.env.OMP_OFFLINE;
+		if (intranet) process.env.OMP_OFFLINE = "1";
+		else delete process.env.OMP_OFFLINE;
+		try {
+			const result = await new ReadTool(makeSession(transport, settings)).execute("call", {
+				path: `${origin}/post${raw ? ":raw" : ""}`,
+			});
+			const text = result.content.find(block => block.type === "text")?.text ?? "";
+			return {
+				method: result.details?.method,
+				finalUrl: result.details?.finalUrl,
+				notes: result.details?.notes?.join("\n") ?? "",
+				text,
+				remoteCalls,
+			};
+		} finally {
+			if (previousOffline === undefined) delete process.env.OMP_OFFLINE;
+			else process.env.OMP_OFFLINE = previousOffline;
+		}
 	}
 
 	// The post's old URL redirects to its canonical one, which serves the challenge.
@@ -134,11 +150,47 @@ describe("read URL answered by a bot wall", () => {
 	});
 
 	it("returns the challenge body as fetched for :raw", async () => {
-		const result = await read(challenge, `Markdown Content:\n${POST_MARKDOWN}`, true);
+		const result = await read(challenge, `Markdown Content:\n${POST_MARKDOWN}`, { raw: true });
 
 		expect(result.method).toBe("raw");
 		expect(result.text).toContain('name="js_challenge"');
 		expect(result.remoteCalls).toEqual([]);
+	});
+
+	it("keeps the local blocked result without a remote reader in company intranet mode", async () => {
+		const result = await read(challenge, `Markdown Content:\n${POST_MARKDOWN}`, { intranet: true });
+
+		expect(result.method).toBe("blocked");
+		expect(result.remoteCalls).toEqual([]);
+	});
+
+	it("reads the intranet page locally even when a remote reader is preferred", async () => {
+		const article = "The lab procedure specifies how to verify the instrument calibration before starting a run.";
+		const settings = Settings.isolated({
+			"fetch.enabled": true,
+			"providers.fetch": "jina",
+			"providers.webKeyless": true,
+		});
+		const result = await read(
+			() =>
+				new Response(`<html><body><article><h1>Calibration</h1><p>${article.repeat(4)}</p></article></body></html>`, {
+					headers: { "content-type": "text/html" },
+				}),
+			`Markdown Content:\n${POST_MARKDOWN}`,
+			{ intranet: true, settings },
+		);
+
+		expect(result.text).toContain(article);
+		expect(result.remoteCalls).toEqual([]);
+	});
+
+	it("still uses a remote reader when only the model is offline", async () => {
+		const settings = Settings.isolated({ "fetch.enabled": true, "providers.webKeyless": true });
+		cfgOffline.override(settings, true);
+		const result = await read(challenge, `Markdown Content:\n${POST_MARKDOWN}`, { settings });
+
+		expect(result.method).toBe("jina");
+		expect(result.remoteCalls.find(url => url.startsWith("https://r.jina.ai/"))).toEndWith("/canonical");
 	});
 
 	it.each([
