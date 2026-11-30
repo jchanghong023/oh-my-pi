@@ -1,8 +1,14 @@
 # OMP Fork 内网快启
 
+## 网络与分发
+
+内网没有互联网，不能直接访问 CNB、npm 或其他公网源。发布物需由有外网权限的机器下载后人工传入内网，再复制到目标机的 `PATH` 目录运行（Linux 为 `omp`，Windows 为 `omp.exe`）。内网机器有内部局域网和浏览器，可访问内网 HTTP(S) 服务，但不能访问公网。
+
+以下安装器和 `omp update` 仅适用于能访问 CNB 的机器；红区按“红区”一节人工传入并运行二进制。
+
 ## 安装与更新
 
-Fork 仅从公开的 [CNB Releases](https://cnb.cool/jchanghong/bin/-/releases) 分发 Windows x64 和 Linux glibc x64 预编译二进制，不提供 npm 或源码安装。安装和更新均匿名访问 CNB，自定义更新源也须公开。在 [fork 源码](https://cnb.cool/jchanghong/oh-my-pi)目录中运行下列安装器。
+Fork 仅从公开的 [CNB Releases](https://cnb.cool/jchanghong/bin/-/releases) 分发 Windows x64 和 Linux glibc x64 预编译二进制，不提供 npm 或源码安装。外网侧安装和更新均匿名访问 CNB，自定义更新源也须公开；内网侧不访问 CNB。在 [fork 源码](https://cnb.cool/jchanghong/oh-my-pi)目录中运行下列安装器。
 
 Linux（glibc x64）：
 
@@ -26,7 +32,7 @@ CNB 的 `omp` 发布提供 `omp-sdk-win32-x64.zip`（需 AVX2）和 `omp-sdk-lin
 
 ## 红区
 
-在 CentOS 7 上将 `omp-linux-x64` 安装为 `PATH` 上的 `omp`。红区必配 `OMP_OFFLINE` 和 `OMP_CONFIG_ROOT`：下面两行 `setenv` 可放入 `.cshrc`，其余命令在 tcsh 终端执行。代理就绪后再运行 `omp`：
+在 CentOS 7 上，把人工传入的 `omp-linux-x64` 复制为 `PATH` 上的 `omp`。红区没有互联网，安装器和 `omp update` 都无法访问 CNB。红区必配 `OMP_OFFLINE` 和 `OMP_CONFIG_ROOT`：下面两行 `setenv` 可放入 `.cshrc`，其余命令在 tcsh 终端执行。代理就绪后再运行 `omp`：
 
 ```tcsh
 setenv OMP_OFFLINE 1
@@ -42,7 +48,7 @@ omp
 - `OMP_CONFIG_ROOT`：持久数据目录，存放配置、凭据和会话。
 - 红区 Linux 的性能数据使用 `/dev/shm/omp-<UID>`，包括模型目录缓存 `agent/models.db`、统计和日志。JS eval 的 `bun` 占位脚本和 WebKit 主程序仍使用原有的可执行路径。其他环境沿用原有目录规则。
 
-红区模式会暂时关闭 Web Search 和 Browser。可以让 Agent 用 `read` 读取可达的内网 HTTP(S) 地址，`fetch.enabled` 默认开启，并遵循你的显式设置。
+红区模式会暂时关闭 OMP 的 Web Search 和 Browser 工具，不影响机器浏览器访问内部局域网系统。可以让 Agent 用 `read` 读取可达的内网 HTTP(S) 地址，`fetch.enabled` 默认开启，并遵循你的显式设置。
 
 红区默认关闭终端程序状态通知（OSC 7501），防止不兼容的终端把 `7501…state=working…` 显示成输入。旧版或曾手动开启时，可运行 `omp config set terminal.programStatus false`，然后重启 OMP。
 

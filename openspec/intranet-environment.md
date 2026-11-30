@@ -13,7 +13,7 @@
 | OS | CentOS Linux 7 (Core)，内核 3.10 |
 | 默认 Shell | `/bin/csh`（tcsh 语法，`.cshrc` 驱动环境） |
 | 权限 | LDAP 集中认证，无可用 sudo |
-| 网络 | 内网 DNS，无公网；LDAP autofs 按需挂载 `/home`、`/software` |
+| 网络 | 内网 DNS，无互联网、不能访问公网；有内部局域网和浏览器；LDAP autofs 按需挂载 `/home`、`/software` |
 | 显示 | 无本地桌面，X11 转发到 Windows 侧 X Server，固定 1706×865，软件渲染 |
 
 - glibc 2.17：Linux 产物须保持该基线（与 `docs-zh-CN/quick-start-intranet.md` 的安装包约定一致）。
@@ -21,6 +21,13 @@
 - 中文字体仅有文泉驿系列（无 Noto CJK / 思源 / 宋体），TUI 与 GUI 的中文宽度和字体回退按此验证。
 - 输入法为 IBus + libpinyin，`DBUS_SESSION_BUS_ADDRESS` 为空属正常，IBus 通过 `~/.config/ibus/bus/` 自发现地址；不要把该变量缺失当作输入法故障。
 - 服务器极少重启，但 `/dev/shm` 仍按易失存储对待。
+
+### 网络与分发
+
+- 无互联网：不能访问 CNB、npm、模型目录等公网源；内网 DNS 只解析内部地址。
+- 二进制由人工从外网传入内网，在目标机上直接运行；内网不执行在线安装或自更新。
+- 内网有内部局域网和浏览器，浏览器只能访问内网 HTTP(S) 服务。
+- `OMP_OFFLINE=1` 关闭的是 OMP 的 Web Search/Browser 工具和自动更新，不影响机器浏览器访问内网系统。
 
 ## 存储约束（硬性）
 
