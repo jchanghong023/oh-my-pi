@@ -10,6 +10,7 @@
 import { chmod, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir, pathIsWithinLexical, TempDir } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { resolveExecutablePath } from "../subprocess/worker-client";
 import { getBundledWorkflowRoot } from "./bundled-workflows";
 import { runSupervisedProcess } from "./process-supervisor";
@@ -174,14 +175,28 @@ exec env BUN_BE_BUN=1 "$runtime" "$@"
 async function ensureNodeShim(): Promise<string> {
 	const directory = path.join(getAgentDir(), "cache", "superpowers-bin");
 	const target = path.join(directory, "node");
-	const current = await readFile(target, "utf8").catch(() => undefined);
-	if (current === NODE_SHIM) return directory;
+	const isPublished = async () => (await readFile(target, "utf8").catch(() => undefined)) === NODE_SHIM;
+	if (await isPublished()) return directory;
 	await mkdir(directory, { recursive: true });
-	const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
-	await writeFile(temporary, NODE_SHIM, { mode: 0o755 });
-	await chmod(temporary, 0o755).catch(() => {});
-	await rm(target, { force: true }).catch(() => {});
-	await rename(temporary, target);
+	// Serialize publishing: on Windows `rename` cannot replace an existing file,
+	// so concurrent first runs would otherwise race between `rm` and `rename`.
+	// The same lock/temp/replace pattern publishes bundled workflow archives.
+	await withFileLock(
+		path.join(directory, "publish"),
+		async () => {
+			if (await isPublished()) return;
+			const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+			try {
+				await writeFile(temporary, NODE_SHIM, { mode: 0o755 });
+				await chmod(temporary, 0o755).catch(() => {});
+				await rm(target, { force: true }).catch(() => {});
+				await rename(temporary, target);
+			} finally {
+				await rm(temporary, { force: true }).catch(() => {});
+			}
+		},
+		{ retries: 600, retryDelayMs: 100 },
+	);
 	return directory;
 }
 

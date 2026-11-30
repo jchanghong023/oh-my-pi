@@ -23,6 +23,7 @@ import codebaseDesignDeepening from "../spec-driven/vendor/resources/jch/skills/
 import codebaseDesignLicense from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/LICENSE" with { type: "text" };
 import codebaseDesignSkill from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/SKILL.md" with { type: "text" };
 import grillMeSkill from "../spec-driven/vendor/resources/jch/skills/jch-grill-me/SKILL.md" with { type: "text" };
+import { writeFileAtomically } from "../utils/atomic-file";
 import { createSourceMeta } from "./helpers";
 
 export const BUNDLED_JCH_SKILL_PROVIDER = "bundled-jch";
@@ -104,10 +105,12 @@ async function writeResources(root: string): Promise<string> {
 		for (const resource of skill.resources) {
 			const target = path.join(root, ...resource.path.split("/"));
 			await fs.mkdir(path.dirname(target), { recursive: true });
-			await Bun.write(target, resource.content);
+			// Publish each resource through a staged sibling so a concurrent first
+			// run or `skill://` read never observes a partially written file.
+			await writeFileAtomically(target, resource.content, 0o644);
 		}
 	}
-	await Bun.write(marker, RESOURCE_VERSION);
+	await writeFileAtomically(marker, RESOURCE_VERSION, 0o644);
 	return root;
 }
 

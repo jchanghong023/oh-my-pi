@@ -2077,6 +2077,14 @@ export class Settings {
 	 * `null` there means "cleared in this project, fall back to global" (see
 	 * {@link projectLayerForMerge}), but with nothing below it still counts as
 	 * an explicit clear. Process defaults fill only an `absent` role.
+	 *
+	 * This walk must stay in lockstep with {@link #mergeOwnLayers}: for every
+	 * role, `cfgModelRoles.get(this)` is this resolution except for the two
+	 * cases merge erases, which are why the walk cannot be dropped — a
+	 * whole-map `modelRoles:` non-record (a higher record replaces it, hiding
+	 * the clear) and a project-level null with nothing below it
+	 * ({@link projectLayerForMerge} deletes it, losing the tombstone). Both must
+	 * still block process defaults, so they stay distinguishable only here.
 	 */
 	#resolveModelRole(role: ModelRole | string): ModelRoleResolution {
 		const runtimeRoles = this.#modelRoleMapInLayer(this.#overrides);

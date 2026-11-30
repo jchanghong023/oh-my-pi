@@ -180,6 +180,7 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"plan",
 	"vibe",
 	"goal",
+	"goal-autopilot",
 	"guided-goal",
 	"tan",
 	"btw",

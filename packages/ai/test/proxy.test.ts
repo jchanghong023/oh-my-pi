@@ -17,6 +17,7 @@ import {
 	getProxyForUrl,
 	installGlobalProxyFetch,
 	isLocalOrMetadataHost,
+	parseInternetSettingsProxy,
 	shouldBypassProxy,
 	withForkRuntimeTlsInit,
 	wrapFetchForProxy,
@@ -506,5 +507,65 @@ describe("fork runtime TLS default", () => {
 
 		process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 		expect(getForkRuntimeTlsRejectUnauthorized()).toBe(false);
+	});
+});
+
+describe("parseInternetSettingsProxy", () => {
+	const key = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+	// `reg query <key>` emits the key line, then `    Name    REG_<TYPE>    <data>`.
+	const cases: Array<{
+		name: string;
+		output: string;
+		expected: { http?: string; https?: string } | undefined;
+	}> = [
+		{
+			name: "ProxyEnable=0 disables the proxy even with ProxyServer set",
+			output: [
+				key,
+				"    ProxyEnable    REG_DWORD    0x0",
+				"    ProxyServer    REG_SZ    proxy.corp.example:8080",
+			].join("\r\n"),
+			expected: undefined,
+		},
+		{
+			name: "bare ProxyServer applies to both http and https",
+			output: [
+				key,
+				"    ProxyEnable    REG_DWORD    0x1",
+				"    ProxyServer    REG_SZ    proxy.corp.example:8080",
+			].join("\r\n"),
+			expected: { http: "http://proxy.corp.example:8080", https: "http://proxy.corp.example:8080" },
+		},
+		{
+			name: "per-protocol ProxyServer keeps http and https and ignores socks",
+			output: [
+				key,
+				"    ProxyEnable    REG_DWORD    1",
+				"    ProxyServer    REG_SZ    http=proxy.corp.example:8080;https=secure.corp.example:8443;socks=socks.corp.example:1080",
+			].join("\r\n"),
+			expected: { http: "http://proxy.corp.example:8080", https: "http://secure.corp.example:8443" },
+		},
+		{
+			name: "ProxyEnable=1 without a ProxyServer value has no proxy",
+			output: [key, "    ProxyEnable    REG_DWORD    0x1"].join("\r\n"),
+			expected: undefined,
+		},
+		{
+			name: "ProxyEnable=1 with an empty ProxyServer value has no proxy",
+			output: [key, "    ProxyEnable    REG_DWORD    0x1", "    ProxyServer    REG_SZ"].join("\r\n"),
+			expected: undefined,
+		},
+		{
+			name: "ProxyEnable=1 with a padding-only ProxyServer value has no proxy",
+			output: [key, "    ProxyEnable    REG_DWORD    0x1", "    ProxyServer    REG_SZ    "].join("\r\n"),
+			expected: undefined,
+		},
+	];
+
+	it("parses reg query output into per-protocol proxy URLs", () => {
+		for (const { name, output, expected } of cases) {
+			// Tag the value so a failed row names itself while comparing the real structure.
+			expect({ name, proxy: parseInternetSettingsProxy(output) }).toEqual({ name, proxy: expected });
+		}
 	});
 });

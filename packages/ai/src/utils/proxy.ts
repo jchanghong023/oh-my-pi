@@ -268,7 +268,8 @@ export function parseInternetSettingsProxy(regQueryOutput: string): WindowsSyste
 			const raw = match[3];
 			enabled = Number.parseInt(raw, raw.toLowerCase().startsWith("0x") ? 16 : 10) !== 0;
 		} else {
-			server = match[3];
+			// `reg.exe` pads an empty REG_SZ, so whitespace here means no server.
+			server = match[3].trim();
 		}
 	}
 	if (!enabled || !server) return undefined;

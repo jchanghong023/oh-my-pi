@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import type * as OpenWikiVisualAssetsScript from "../../scripts/openwiki-visual-assets";
+import { isPackagedBuild } from "../utils/packaged-runtime";
 import generatedArchiveText from "./openwiki-resources.generated.txt" with { type: "text" };
 
 const VISUAL_PREFIX = "visual/";
@@ -27,10 +28,6 @@ export interface OpenWikiVisualAssets {
 
 let archive: Promise<OpenWikiArchive> | undefined;
 
-function isEmbeddedRuntime(): boolean {
-	return Boolean(process.env.PI_COMPILED || process.env.PI_BUNDLED);
-}
-
 /**
  * Whether this process runs from a checkout containing the vendored OpenWiki sources.
  *
@@ -40,7 +37,7 @@ function isEmbeddedRuntime(): boolean {
  */
 export function hasOpenWikiSourceCheckout(): boolean {
 	return (
-		!isEmbeddedRuntime() &&
+		!isPackagedBuild() &&
 		existsSync(path.join(SOURCE_VENDOR_ROOT, "package.json")) &&
 		existsSync(path.join(SOURCE_SKILLS_ROOT, SOURCE_SKILL_MARKER))
 	);
@@ -53,7 +50,7 @@ export function getOpenWikiSourceSkillsDir(): string {
 
 /** Embedded archives are immutable; checkout and SDK sidecars may be regenerated. */
 export function loadOpenWikiArchive(): Promise<OpenWikiArchive> {
-	return isEmbeddedRuntime() ? (archive ??= readOpenWikiArchive()) : readOpenWikiArchive();
+	return isPackagedBuild() ? (archive ??= readOpenWikiArchive()) : readOpenWikiArchive();
 }
 
 /** Decode the base64 gzip archive without trusting placeholder content. */
@@ -92,7 +89,7 @@ async function decodeOpenWikiArchive(text: string): Promise<OpenWikiArchive> {
 async function readOpenWikiArchive(): Promise<OpenWikiArchive> {
 	let text = generatedArchiveText;
 	// The npm SDK reads the sidecar generated under dist; embedded builds inline it.
-	if (!isEmbeddedRuntime()) {
+	if (!isPackagedBuild()) {
 		try {
 			text = await Bun.file(new URL("../../dist/openwiki-resources.generated.txt", import.meta.url)).text();
 		} catch (cause) {

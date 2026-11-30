@@ -45,6 +45,7 @@
 - The terminal defaults to a rounded composer, a left-aligned status bar, and per-turn timings; company intranet mode favors compatible Unicode symbols and disables automatic renaming on replan and terminal state exchange by default.
 - The built-in terminal UI uses English and retains Chinese tips, new-feature headings, and font reminders in the welcome area.
 - Unknown-model thinking probes are opt-in. Session memory defaults to multilingual embeddings, with the company service available when enabled and no explicit vector settings are supplied.
+- Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
 
@@ -71,6 +72,9 @@
 - `/dt` treats a missing `--base` value as an error instead of swallowing the next option, and leaves quoted `--lang` text inside the request.
 - `omp openwiki code --init|--update` records the wiki in the repository `AGENTS.md` only after generation succeeds.
 - `/collab2` no longer reports a relay reconnect when the service repeats `host-ready` on the same connection.
+- `/goal-autopilot` no longer discards text or attachments typed while the command is starting.
+- Developer Test Agent batch commands wait for each queued file's background job to finish before starting the next file.
+- `omp superpowers` no longer fails to prepare the bundled Node launcher when two runs start at the same time.
 
 ## [19.3.0] - 2026-11-28
 

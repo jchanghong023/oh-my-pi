@@ -20,6 +20,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import type * as FileLock from "@oh-my-pi/pi-utils/file-lock";
+import { isPackagedBuild } from "../utils/packaged-runtime";
 import { embeddedBundledWorkflowArchive } from "./bundled-workflows-archive";
 
 /** Roots callers may request; the same names are top-level archive directories. */
@@ -94,8 +95,7 @@ function isBundledWorkflowName(value: string): value is BundledWorkflowName {
  */
 export async function getBundledWorkflowRoot(name: BundledWorkflowName, agentDir?: string): Promise<string> {
 	if (!isBundledWorkflowName(name)) throw new Error(`Unknown bundled workflow: ${String(name)}`);
-	const packaged = process.env.PI_COMPILED === "true" || process.env.PI_BUNDLED === "true";
-	if (!packaged) return resolveSourceRoot(name, agentDir);
+	if (!isPackagedBuild()) return resolveSourceRoot(name, agentDir);
 
 	const archive = embeddedBundledWorkflowArchive;
 	if (!archive) throw new Error("Bundled workflow resources are missing from this build; rebuild omp.");
