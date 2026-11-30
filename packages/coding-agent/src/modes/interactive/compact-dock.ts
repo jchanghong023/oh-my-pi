@@ -5,26 +5,26 @@ import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { replaceTabs, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatDuration, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspCardStatus } from "@oh-my-pi/pi-wire";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
 import { jobDisplayLabel } from "../../async/job-label";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session-types";
 import { isSettledJobFrame } from "../../session/transcript/tool-execution";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
+import { getEditInputTarget } from "../../tools/details/edit";
 import { backgroundSpec } from "../../ui/dock/status";
 import { type WorkingSpec, workingMessage } from "../../ui/dock/working";
 import { keyLabel } from "../../ui/keys/hints";
+import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-hub-model";
+import { shortenPath } from "../../utils/render-utils";
 import { truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
 import { CompactFileDiff } from "../compact-file-diff";
-import {
-	type CompactPreviewState,
-	type CompactToolSnapshot,
-	CompactToolOutputPreview,
-} from "../compact-tool-output-preview";
 import { type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
+import { toolCallSummary } from "../view-model/overlays/agent-activity";
 import { type CompactDockSlot, type CompactRow, mountCompactDock } from "./compact-dock-view";
 import type { SessionStatusLine } from "./status-line";
 
@@ -47,8 +47,8 @@ const ACTION_WORDS: Record<ToolCategory, string> = {
 	prepare: "Preparing call",
 };
 
-/** Every tag {@link CompactDock} assigns; the block painter aligns all rows to the widest one. */
-const ROW_TAGS = ["think", "omp", "wait", "bg", "done", "failed", "cancel", "tool"] as const;
+/** Job and status tags align; tool rows have their own concise layout. */
+const ROW_TAGS = ["think", "omp", "wait", "bg", "done", "failed", "cancel"] as const;
 
 /** The tag cell the block painter reserves (`COMPACT_TAG_WIDTH` in its view pins the same width). */
 const TAG_WIDTH = Math.max(...ROW_TAGS.map(tag => visibleWidth(tag)));
@@ -60,7 +60,7 @@ function rowLead(width: number): number {
 
 /** Cut a row's text to the budget the painter leaves, so its own truncate never eats content. */
 function fitRow(row: CompactRow, width: number): CompactRow {
-	return row.text ? { ...row, text: truncateToWidth(row.text, width) } : row;
+	return row.text && !row.tool ? { ...row, text: truncateToWidth(row.text, width) } : row;
 }
 
 type TrackedCall = {
@@ -77,39 +77,94 @@ type TrackedCall = {
 type JobState = "running" | "completed" | "failed" | "cancelled";
 
 type JobGroup = {
-	kind: "job";
 	id: string;
 	label: string;
 	role: "wait" | "bg";
 	state: JobState;
 	active: boolean;
+	endedAt?: number;
 	seen: number;
 };
 
-/** Keep the current body plus the longest raw bodies seen, so short updates cannot shrink the block. */
-function retainToolTexts(previous: readonly string[], next: string): string[] {
-	if (!next) return [...previous];
-	const all = [...new Set([...previous, next])];
-	const lines = (text: string): number => text.split("\n").length;
-	const mostLines = all.reduce((best, text) => (lines(text) > lines(best) ? text : best), all[0]!);
-	const mostChars = all.reduce((best, text) => (text.length > best.length ? text : best), all[0]!);
-	return [...new Set([next, mostLines, mostChars])];
+type DatedRow = { row: CompactRow; at: number };
+
+function toolRow(
+	name: string,
+	args: unknown,
+	calledAt: number,
+	status: TspCardStatus,
+	details?: unknown,
+	startedAt?: number,
+	settledAt?: number,
+): DatedRow {
+	const meta = isRecord(details) ? details : undefined;
+	const asyncState = isRecord(meta?.async) ? meta.async.state : undefined;
+	if (status === "done" || status === "error") {
+		if (meta?.cancelled === true || asyncState === "cancelled") status = "cancelled";
+		else if (asyncState === "failed") status = "error";
+	}
+	const summary = toolCallSummary(name, args);
+	const gist = activitySummary(summary);
+	const file = summarizeCompactTool(name, args).file;
+	let target = file?.path;
+	let operation: "tool.delete" | "tool.move" | undefined;
+	if (name === "edit" || name === "apply_patch") {
+		const first = Array.isArray(meta?.perFileResults) ? meta.perFileResults[0] : undefined;
+		const result = isRecord(first) ? first : meta;
+		const editArgs = isRecord(args) ? args : undefined;
+		const input = editArgs?.input ?? editArgs?._input;
+		const request = editArgs && typeof input === "string" ? getEditInputTarget(editArgs, input) : undefined;
+		const source = typeof result?.sourcePath === "string" ? result.sourcePath : undefined;
+		const resultPath = typeof result?.path === "string" ? result.path : undefined;
+		const move =
+			request?.rename ?? (typeof result?.move === "string" ? result.move : source ? resultPath : undefined);
+		target ??= request?.path ?? source ?? resultPath;
+		if (target && move) {
+			target = `${shortenPath(target)} → ${shortenPath(move)}`;
+			operation = "tool.move";
+		} else if ((result?.op ?? request?.op) === "delete") {
+			operation = "tool.delete";
+		}
+	} else if (name === "write" && !target && typeof meta?.resolvedPath === "string") {
+		target = meta.resolvedPath;
+	}
+	if (target) {
+		if (operation !== "tool.move") target = shortenPath(target);
+		target += file?.countSuffix ?? "";
+	}
+	const intent = summary.summaryIsToolIntent ? gist : file?.intent;
+	const text = target ? (intent && intent !== target ? `${target} · ${intent}` : target) : gist;
+	const icon =
+		status === "done"
+			? (operation ?? "status.success")
+			: status === "error"
+				? "status.error"
+				: status === "running"
+					? undefined
+					: "status.pending";
+	const live = status === "running" || status === "pending";
+	const took =
+		startedAt !== undefined && settledAt !== undefined
+			? formatDuration(Math.max(0, settledAt - startedAt))
+			: undefined;
+	return {
+		at: settledAt ?? calledAt,
+		row: {
+			tag: "tool",
+			text: clean(text),
+			tone: status === "error" ? "error" : status === "cancelled" ? "warning" : live ? "accent" : "muted",
+			detailTone: live ? "text" : "dim",
+			icon,
+			iconRunning: status === "running",
+			tool: {
+				name: clean(name),
+				clock: activityClock(calledAt),
+				took,
+				startedAt: status === "running" ? startedAt : undefined,
+			},
+		},
+	};
 }
-
-type ToolGroup = {
-	kind: "tool";
-	id: string;
-	toolName: string;
-	target: string;
-	/** Current body; `texts` keeps the longer recent bodies so shrinking output cannot shrink the block. */
-	text: string;
-	texts: string[];
-	state: CompactPreviewState;
-	active: boolean;
-	seen: number;
-};
-
-type ContentGroup = JobGroup | ToolGroup;
 
 /** Only display facts; the session remains the owner of the full tool state. */
 export interface CompactDockContext {
@@ -126,6 +181,7 @@ export interface CompactDockContext {
 	readonly interruptFromPointer: InteractiveModeContext["interruptFromPointer"];
 	readonly keybindings: InteractiveModeContext["keybindings"];
 	readonly hyperlinks: () => boolean;
+	readonly transcriptEntry: InteractiveModeContext["transcriptEntry"];
 }
 
 function clean(value: string): string {
@@ -236,13 +292,12 @@ export function compactThinkingLine(
 	return line ? clean(line).trim() : "";
 }
 
-/** Owns the live-only five-row activity block without changing session or transcript facts. */
+/** Owns the live six-row activity block without changing session or transcript facts. */
 export class CompactDock {
 	readonly #active = signal(false);
-	readonly #output: CompactToolOutputPreview;
 	readonly #diff: CompactFileDiff;
 	readonly #calls = new Map<string, TrackedCall>();
-	readonly #groups = new Map<string, ContentGroup>();
+	readonly #jobs = new Map<string, JobGroup>();
 	#stage: ModelStage | null = null;
 	#started = false;
 	#summary = "";
@@ -267,17 +322,6 @@ export class CompactDock {
 			() => Math.max(0, this.#availableRows() - this.#activityHeight()),
 			invalidate,
 		);
-		this.#output = new CompactToolOutputPreview(
-			{
-				get viewSession() {
-					return ctx.viewSession;
-				},
-				get shell() {
-					return ctx.shell;
-				},
-			},
-			invalidate,
-		);
 		const repaint = mountCompactDock(
 			slot,
 			this.#active,
@@ -290,7 +334,6 @@ export class CompactDock {
 		// Wake-state refreshes arrive only as repaints; this is where a countdown
 		// rejected while work was pending gets armed once the dock settles.
 		this.invalidate = () => {
-			this.#output.reconcile();
 			this.#syncOmpTimer();
 			repaint();
 		};
@@ -304,7 +347,6 @@ export class CompactDock {
 			this.#syncJobs();
 			this.restore();
 		} else {
-			this.#output.clear();
 			this.#diff.close();
 			this.#stopOmpTimer();
 		}
@@ -314,8 +356,7 @@ export class CompactDock {
 		this.#stage = nextModelStage(this.#stage, event);
 		this.#trackCalls(event);
 		this.#trackThinking(event);
-		// Diffs stay current for a switch into compact mid-turn. Output comes
-		// from the session's retained live facts, so it survives this switch.
+		// Diffs stay current for a switch into compact mid-turn.
 		this.#diff.observe(event);
 		this.invalidate();
 	}
@@ -324,7 +365,6 @@ export class CompactDock {
 		if (!this.#active.peek()) return;
 		this.#syncJobs();
 		this.#seedPendingCalls();
-		this.#output.restore();
 		const messages = this.ctx.viewSession.agent.state.messages;
 		this.#diff.restore(messages);
 		this.#seedHistory(messages);
@@ -338,13 +378,12 @@ export class CompactDock {
 		this.#summary = "";
 		this.#summaryCache = undefined;
 		this.#outcome = undefined;
-		this.#groups.clear();
+		this.#jobs.clear();
 		this.#groupSeq = 0;
 		this.#stopOmpTimer();
 		this.#unsubscribeJobs?.();
 		this.#unsubscribeJobs = undefined;
 		this.#jobManager = undefined;
-		this.#output.clear();
 		this.#diff.clear();
 		this.#syncJobs();
 		this.invalidate();
@@ -357,7 +396,7 @@ export class CompactDock {
 		return this.#active.peek() && this.#diff.handleKey(key);
 	}
 
-	/** The rows this block paints at `width`: summary, OMP action, then up to three content rows. */
+	/** The rows this block paints at `width`: summary, OMP action, then up to four content rows. */
 	render(width: number): readonly CompactRow[] {
 		return this.#activityRows(width);
 	}
@@ -515,22 +554,8 @@ export class CompactDock {
 		}
 	}
 
-	/** Recover dispatched and background calls after a display or focus switch. */
+	/** Recover dispatched calls after a display or focus switch. */
 	#seedPendingCalls(): void {
-		for (const snapshot of this.ctx.viewSession.getLiveToolOutputSnapshot()) {
-			if (this.#calls.has(snapshot.toolCallId)) continue;
-			const details = isRecord(snapshot.result?.details) ? snapshot.result.details : undefined;
-			const job = isRecord(details?.async) ? details.async : undefined;
-			if (job?.state !== "running") continue;
-			this.#calls.set(snapshot.toolCallId, {
-				id: snapshot.toolCallId,
-				name: snapshot.toolName,
-				args: snapshot.args,
-				intent: snapshot.intent,
-				started: true,
-				background: true,
-			});
-		}
 		const state = this.ctx.viewSession.agent.state;
 		if (state.pendingToolCalls.size === 0) return;
 		const updates = this.ctx.viewSession.activeToolExecutionUpdates();
@@ -591,7 +616,7 @@ export class CompactDock {
 			this.#activityHeightCached = 0;
 			return [];
 		}
-		rows.push(...this.#contentRows(textWidth, Math.min(3, 5 - rows.length)));
+		rows.push(...this.#contentRows(textWidth, 4));
 		this.#activityHeightCached = rows.length + (this.ctx.shell.native() ? 0 : 2);
 		return rows.map(row => fitRow(row, textWidth));
 	}
@@ -724,65 +749,29 @@ export class CompactDock {
 	}
 
 	#upsertJob(id: string, item: AsyncJobSnapshotItem | undefined, role: JobGroup["role"], active: boolean): JobGroup {
-		const key = `job:${id}`;
-		const existing = this.#groups.get(key);
-		const state = item ? jobState(item.status) : existing?.kind === "job" ? existing.state : "running";
-		const label = item ? jobDisplayLabel(item) : existing?.kind === "job" ? existing.label : id;
-		if (existing?.kind === "job") {
-			Object.assign(existing, { label, state, role, active, seen: ++this.#groupSeq });
+		const existing = this.#jobs.get(id);
+		const state = item ? jobState(item.status) : (existing?.state ?? "running");
+		const label = item ? jobDisplayLabel(item) : (existing?.label ?? id);
+		if (existing) {
+			Object.assign(existing, { label, state, role, active, endedAt: item?.endTime, seen: ++this.#groupSeq });
 			return existing;
 		}
-		const group: JobGroup = { kind: "job", id, label, role, state, active, seen: ++this.#groupSeq };
-		this.#groups.set(key, group);
-		this.#trimGroups();
-		return group;
+		const job: JobGroup = { id, label, role, state, active, endedAt: item?.endTime, seen: ++this.#groupSeq };
+		this.#jobs.set(id, job);
+		this.#trimJobs();
+		return job;
 	}
 
-	#upsertTool(preview: CompactToolSnapshot): ToolGroup {
-		const key = `tool:${preview.call.toolCallId}`;
-		const existing = this.#groups.get(key);
-		const previousTexts = existing?.kind === "tool" ? existing.texts : [];
-		const texts = retainToolTexts(previousTexts, preview.text);
-		if (existing?.kind === "tool") {
-			Object.assign(existing, {
-				toolName: preview.call.toolName,
-				target: preview.target,
-				text: preview.text,
-				texts,
-				state: preview.state,
-				active: true,
-				seen: ++this.#groupSeq,
-			});
-			return existing;
-		}
-		const group: ToolGroup = {
-			kind: "tool",
-			id: preview.call.toolCallId,
-			toolName: preview.call.toolName,
-			target: preview.target,
-			text: preview.text,
-			texts,
-			state: preview.state,
-			active: true,
-			seen: ++this.#groupSeq,
-		};
-		this.#groups.set(key, group);
-		this.#trimGroups();
-		return group;
-	}
-
-	#trimGroups(): void {
-		if (this.#groups.size <= 8) return;
-		const inactive = [...this.#groups.entries()]
-			.filter(([, group]) => !group.active)
-			.sort(([, a], [, b]) => a.seen - b.seen);
-		for (const [key] of inactive) {
-			if (this.#groups.size <= 8) break;
-			this.#groups.delete(key);
+	#trimJobs(): void {
+		if (this.#jobs.size <= 8) return;
+		const inactive = [...this.#jobs.values()].filter(job => !job.active).sort((a, b) => a.seen - b.seen);
+		for (const job of inactive) {
+			if (this.#jobs.size <= 8) break;
+			this.#jobs.delete(job.id);
 		}
 	}
 
-	#currentGroups(width: number): readonly ContentGroup[] {
+	#currentJobs(): JobGroup[] {
 		const awaited = this.#wakeJobs();
 		const snapshot = this.ctx.viewSession.getAsyncJobSnapshot({ recentLimit: 50 });
 		const running = snapshot?.running ?? [];
@@ -799,65 +788,85 @@ export class CompactDock {
 			current.push(this.#upsertJob(item.id, item, "bg", true));
 			seen.add(item.id);
 		}
-		for (const group of this.#groups.values()) {
-			if (group.kind !== "job" || !group.active || seen.has(group.id)) continue;
-			const item = recent.find(job => job.id === group.id);
+		for (const job of this.#jobs.values()) {
+			if (!job.active || seen.has(job.id)) continue;
+			const item = recent.find(item => item.id === job.id);
 			if (item) {
-				Object.assign(group, {
-					label: jobDisplayLabel(item),
-					state: jobState(item.status),
-					active: false,
-					seen: ++this.#groupSeq,
-				});
-			} else {
-				group.active = false;
-				if (group.state === "running") group.state = "completed";
+				job.label = jobDisplayLabel(item);
+				job.state = jobState(item.status);
+			} else if (job.state === "running") {
+				job.state = "completed";
 			}
+			job.active = false;
+			job.endedAt = item?.endTime ?? Date.now();
+			job.seen = ++this.#groupSeq;
 		}
-		const preview = this.#output.snapshot();
-		if (preview) {
-			this.#upsertTool(preview);
-		} else {
-			for (const group of this.#groups.values()) {
-				if (group.kind !== "tool" || !group.active) continue;
-				group.active = false;
-				if (group.state === "running") group.state = "completed";
-			}
-		}
-		const out: ContentGroup[] = [...current];
-		if (preview) {
-			const group = this.#groups.get(`tool:${preview.call.toolCallId}`);
-			if (group?.kind === "tool") out.push(group);
-		}
-		const frozen = [...this.#groups.values()]
-			.filter(
-				group =>
-					!group.active &&
-					!(group.kind === "job" && seen.has(group.id)) &&
-					!(group.kind === "tool" && preview?.call.toolCallId === group.id),
-			)
-			.sort((a, b) => b.seen - a.seen);
-		out.push(...frozen);
-		return out;
+		return current;
 	}
 
-	#contentRows(width: number, max: number): CompactRow[] {
-		if (max <= 0) return [];
-		const groups = this.#currentGroups(width);
-		const planned = groups.flatMap(group =>
-			group.kind === "job" ? [this.#jobRow(group)] : this.#toolRows(group, width),
-		);
-		const rows = planned.slice(0, max);
-		const activeJobs = groups.filter(group => group.kind === "job" && group.active).length;
-		const shownJobs = rows.filter(row => row.tag === "wait" || row.tag === "bg").length;
-		const extra = activeJobs - shownJobs;
-		if (extra > 0) {
-			const index = rows.findLastIndex(row => row.tag === "wait" || row.tag === "bg");
-			if (index >= 0) {
-				const suffix = `  +${extra} (/jobs)`;
-				const room = Math.max(0, width - visibleWidth(suffix));
-				rows[index] = { ...rows[index]!, text: `${truncateToWidth(rows[index]!.text, room)}${suffix}` };
+	/** Project the same tool cards and grouped reads that concise shows, independent of their result text. */
+	#recentTools(limit: number): DatedRow[] {
+		const rows: DatedRow[] = [];
+		const blocks = this.ctx.shell.transcript.shownBlocks();
+		for (let index = blocks.length - 1; index >= 0 && rows.length < limit; index--) {
+			const entry = this.ctx.transcriptEntry(blocks[index]!);
+			if (entry?.kind !== "tool") continue;
+			const { call, group } = entry.tool;
+			if (call) {
+				const facts = call.facts;
+				if (call.hidesActivity() || facts.presentation() === "hidden") continue;
+				rows.push(
+					toolRow(
+						call.name,
+						facts.args(),
+						call.calledAt,
+						call.status(),
+						facts.result()?.details,
+						facts.startedAt(),
+						facts.settledAt(),
+					),
+				);
+			} else if (group) {
+				const entries = group.entries();
+				for (let i = entries.length - 1; i >= 0 && rows.length < limit; i--) {
+					const read = entries[i]!;
+					if (group.presentation(read) === "hidden") continue;
+					const status =
+						read.status === "pending"
+							? group.sealed()
+								? "cancelled"
+								: "pending"
+							: read.status === "error"
+								? "error"
+								: "done";
+					rows.push(toolRow("read", read.args, read.timestamp, status, read.result?.details));
+				}
 			}
+		}
+		return rows;
+	}
+
+	#contentRows(width: number, limit: number): CompactRow[] {
+		const current = this.#currentJobs();
+		const rows = current.slice(0, limit).map(job => this.#jobRow(job));
+		const extra = current.length - rows.length;
+		if (extra > 0) {
+			const suffix = `  +${extra} (/jobs)`;
+			const room = Math.max(0, width - visibleWidth(suffix));
+			const last = rows.length - 1;
+			rows[last] = { ...rows[last]!, text: `${truncateToWidth(rows[last]!.text, room)}${suffix}` };
+		}
+		if (rows.length === limit) return rows;
+		const tools = this.#recentTools(limit - rows.length);
+		const latest = tools.shift();
+		if (latest) rows.push(latest.row);
+		if (rows.length === limit) return rows;
+		const frozen = [...this.#jobs.values()].filter(job => !job.active).sort((a, b) => b.seen - a.seen);
+		for (const job of frozen) tools.push({ row: this.#jobRow(job), at: job.endedAt ?? 0 });
+		tools.sort((a, b) => b.at - a.at);
+		for (const { row } of tools) {
+			rows.push(row);
+			if (rows.length === limit) break;
 		}
 		return rows;
 	}
@@ -890,44 +899,13 @@ export class CompactDock {
 			animated: group.active && group.state === "running",
 			iconRunning: group.active && group.state === "running",
 			...(group.state === "completed"
-				? { icon: "success" as const }
+				? { icon: "status.success" as const }
 				: group.state === "failed"
-					? { icon: "error" as const }
+					? { icon: "status.error" as const }
 					: group.state === "cancelled"
-						? { icon: "pending" as const }
+						? { icon: "status.pending" as const }
 						: {}),
 		};
-	}
-
-	#toolRows(group: ToolGroup, width: number): CompactRow[] {
-		const state = group.state === "completed" ? "done" : group.state;
-		const title = [group.toolName, group.target, state].filter(Boolean).join(" · ");
-		const rows: CompactRow[] = [
-			{
-				tag: "tool",
-				text: title,
-				tone: group.state === "running" ? "accent" : "muted",
-				detailTone: group.state === "running" ? "text" : "dim",
-				animated: false,
-				iconRunning: group.state === "running",
-				...(group.state === "completed"
-					? { icon: "success" as const }
-					: group.state === "failed"
-						? { icon: "error" as const }
-						: group.state === "cancelled"
-							? { icon: "pending" as const }
-							: {}),
-			},
-		];
-		let body: string[] = [];
-		for (const text of group.texts.length > 0 ? group.texts : group.text ? [group.text] : []) {
-			const lines = wrapTextWithAnsi(replaceTabs(text), width).filter(line => line.trim().length > 0);
-			if (lines.length > body.length) body = lines;
-		}
-		for (const line of body.slice(-2)) {
-			rows.push({ tag: "", text: line.trimEnd(), tone: "muted", detailTone: "toolOutput", animated: false });
-		}
-		return rows;
 	}
 
 	#currentCall(): { call: TrackedCall; running: number } | undefined {
@@ -948,7 +926,7 @@ export class CompactDock {
 		return Math.max(0, this.ctx.shell.size().rows - 8 - draftLines);
 	}
 
-	/** Rows the five-row activity block takes, frame included; the diff gets the rest. */
+	/** Rows the compact activity block takes, frame included; the diff gets the rest. */
 	#activityHeight(): number {
 		return this.ctx.displayMode === "compact" ? this.#activityHeightCached : 0;
 	}

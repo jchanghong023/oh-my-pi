@@ -456,6 +456,12 @@ export class ToolCall {
 		return started ? "running" : "pending";
 	};
 
+	/** A wait skipped for steering input waited for nothing: it leaves no tool row. */
+	hidesActivity(): boolean {
+		const result = this.#result();
+		return this.name === "wait" && result !== undefined && !this.#partial() && isInterruptSkip(result);
+	}
+
 	/** @internal Facts the block node reads. */
 	get facts(): ToolCallFacts {
 		return {
@@ -808,10 +814,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			elapsedMs: state.elapsedMs,
 			sealedWithoutResult: facts.sealed() && (result === undefined || facts.partial()),
 			interruptSkip: result !== undefined && !facts.partial() && isInterruptSkip(result),
-			// A `wait` skipped for steering input waited for nothing: it leaves no card.
-			hidden:
-				!facts.activityVisible() ||
-				(call.name === "wait" && result !== undefined && !facts.partial() && isInterruptSkip(result)),
+			hidden: !facts.activityVisible() || call.hidesActivity(),
 			presentation: facts.presentation(),
 			activity: facts.activity(),
 			activityLine: activityLine(),

@@ -331,6 +331,8 @@ describe("libkitty end-to-end", () => {
 
 		// Tool visibility is a global input-controller action; it reads the live keybindings.
 		mode.keybindings.setUserBindings({ "app.tools.toggleVisibility": "alt+o" });
+		// Compact seeds its activity from the session's own messages; keep this turn there too.
+		session.agent.state.messages.push(toolCall, toolResult);
 		mode.renderSessionContext({
 			messages: [
 				toolCall,
@@ -354,7 +356,7 @@ describe("libkitty end-to-end", () => {
 		await term.waitFor(() => viewport().some(row => row.includes("LIVE_EDITOR_DRAFT")));
 
 		// Alt+O is the configured app.tools.toggleVisibility binding from this test's keybinding manager:
-		// detailed → concise (one row, the intent only) → clean → compact → detailed.
+		// detailed → concise (one status row) → clean → compact (one transcript row) → detailed.
 		for (const display of ["concise", "clean", "compact", "detailed"] as const) {
 			term.press("alt+o");
 			await term.waitFor(() => {
@@ -362,7 +364,8 @@ describe("libkitty end-to-end", () => {
 				return (
 					mode.displayMode === display &&
 					rows.some(row => row.includes(TOOL_MARKER)) === (display === "detailed") &&
-					(display === "detailed" || rows.some(row => row.includes(TOOL_INTENT)) === (display === "concise"))
+					(display === "detailed" ||
+						rows.some(row => row.includes(TOOL_INTENT)) === (display === "concise" || display === "compact"))
 				);
 			});
 			expect(mode.hideToolActivity).toBe(display === "clean" || display === "compact");
@@ -521,6 +524,142 @@ describe("libkitty end-to-end", () => {
 		expect(shortOk).toBe(true);
 	});
 
+	it("fills six compact rows from registered transcript tools without their output", async () => {
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await term.settle();
+		const compactRows = () => (mode.shell.rowsBelow("widgetsAbove") ?? 0) - (mode.shell.rowsBelow("compact") ?? 0);
+		const usage: Usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const summary = "Reviewing the fixture plan before acting.";
+		const thinking: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "thinking", thinking: summary }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet",
+			usage,
+			stopReason: "stop",
+			timestamp: Date.UTC(2026, 0, 1, 9, 5, 3),
+		};
+		const calls: Array<{
+			id: string;
+			name: string;
+			args: Record<string, unknown>;
+			details: Record<string, unknown>;
+			isError?: boolean;
+		}> = [
+			{
+				id: "read-input",
+				name: "read",
+				args: { path: "src/inputs.ts", i: "Inspect the input parser" },
+				details: {},
+			},
+			{
+				id: "write-output",
+				name: "write",
+				args: { path: "src/outputs.ts", i: "Write fixture results" },
+				details: {},
+				isError: true,
+			},
+			{
+				id: "delete-stale",
+				name: "edit",
+				args: { path: "src/obsolete.ts", i: "Remove obsolete fixture" },
+				details: { path: "src/obsolete.ts", op: "delete" },
+			},
+			{
+				id: "move-fixture",
+				name: "edit",
+				args: { path: "src/fixture.ts", i: "Move fixture beside peers" },
+				details: { sourcePath: "src/fixture.ts", path: "src/fixtures/core.ts" },
+			},
+		];
+		const messages: AgentMessage[] = [thinking];
+		for (const [index, call] of calls.entries()) {
+			const timestamp = thinking.timestamp + (index + 1) * 1000;
+			messages.push({
+				role: "assistant",
+				content: [{ type: "toolCall", id: call.id, name: call.name, arguments: call.args }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet",
+				usage,
+				stopReason: "toolUse",
+				timestamp,
+			});
+			messages.push({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [],
+				details: call.details,
+				isError: call.isError === true,
+				timestamp: timestamp + 1,
+			});
+		}
+
+		session.agent.state.messages.push(...messages);
+		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
+		const registered = mode.shell.transcript
+			.blocks()
+			.map(block => mode.transcriptEntry(block))
+			.filter(entry => entry?.kind === "tool");
+		expect(registered).toHaveLength(4);
+		const paths = ["src/inputs.ts", "src/outputs.ts", "src/obsolete.ts", "src/fixtures/core.ts"];
+		await term.waitFor(rows => paths.every(path => rows.some(row => row.includes(path))));
+		await term.settle();
+
+		// Six content rows: the thinking line, the OMP row, and one row per call; the
+		// frame adds two border rows. No call contributes an output or error body.
+		expect(compactRows()).toBe(8);
+		const rows = viewport();
+		const line = (needle: string): string => {
+			const found = rows.filter(row => row.includes(needle));
+			if (found.length !== 1) dump(`compact row for ${needle}`, rows);
+			expect(found).toHaveLength(1);
+			return found[0]!;
+		};
+		const shape = /\d{2}:\d{2}:\d{2} \S+ (?:read|write|edit) /;
+		const readRow = line("src/inputs.ts");
+		const writeRow = line("src/outputs.ts");
+		const deleteRow = line("src/obsolete.ts");
+		const moveRow = line("src/fixtures/core.ts");
+		for (const row of [readRow, writeRow, deleteRow, moveRow]) {
+			expect(row).toMatch(shape);
+			expect(row).not.toMatch(/\btool\b/);
+		}
+		expect(readRow).toContain(" · Inspect the input parser");
+		expect(writeRow).toContain(" · Write fixture results");
+		expect(deleteRow).toContain(" · Remove obsolete fixture");
+		expect(moveRow).toContain("src/fixture.ts → src/fixtures/core.ts · Move fixture beside peers");
+		expect(rows.filter(row => /\d{2}:\d{2}:\d{2}/.test(row))).toHaveLength(4);
+		expect(rows.some(row => row.includes("think") && row.includes(summary))).toBe(true);
+		expect(rows.some(row => row.includes("omp") && row.includes("Waiting for input"))).toBe(true);
+
+		// Upstream theme glyphs: success, failure, delete and move.
+		const glyph = (key: string): string => currentTheme().symbols.symbol(key);
+		expect(readRow).toContain(`${glyph("status.success")} read`);
+		expect(writeRow).toContain(`${glyph("status.error")} write`);
+		expect(deleteRow).toContain(`${glyph("tool.delete")} edit`);
+		expect(moveRow).toContain(`${glyph("tool.move")} edit`);
+
+		// Ended calls stay in the transcript: hiding and restoring compact rebuilds
+		// the same four rows instead of dropping the history.
+		mode.setToolActivity("clean");
+		await term.settle();
+		expect(compactRows()).toBe(0);
+		mode.setToolActivity("compact");
+		await term.waitFor(rows => paths.every(path => rows.some(row => row.includes(path))));
+		expect(compactRows()).toBe(8);
+	});
+
 	it("shows running tasks and tools, then freezes their rows at a settled height", async () => {
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
@@ -528,61 +667,67 @@ describe("libkitty end-to-end", () => {
 		const compactRows = () => (mode.shell.rowsBelow("widgetsAbove") ?? 0) - (mode.shell.rowsBelow("compact") ?? 0);
 		const delivery = { queued: 0, delivering: false, pendingJobIds: [] };
 		const job = { id: "job-1", type: "bash", status: "running", label: "bun run task", startTime: 1 };
-		const answer: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: "Task running." }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: 1,
+		const usage: Usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		};
-		session.agent.state.messages.push(answer);
+		const toolPath = "src/frozen.ts";
+		const toolIntent = "Inspect frozen history";
+		const messages: AgentMessage[] = [
+			{
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "freeze-call", name: "read", arguments: { path: toolPath, i: toolIntent } },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet",
+				usage,
+				stopReason: "toolUse",
+				timestamp: 1,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "freeze-call",
+				toolName: "read",
+				content: [],
+				isError: false,
+				timestamp: 2,
+			},
+		];
+		session.agent.state.messages.push(...messages);
 		const stub = (overrides: Record<string, unknown>): void => {
 			Object.assign(session as unknown as Record<string, unknown>, overrides);
 		};
-		const render = (): void => {
-			mode.renderSessionContext({ messages: [answer], models: {}, injectedTtsrRules: [], mode: "none" });
+		/** Repaint from the dock's own transcript blocks after a snapshot changed. */
+		const repaint = (): void => {
+			mode.renderSessionContext({ messages: [], models: {}, injectedTtsrRules: [], mode: "none" });
 		};
 
-		stub({
-			getAsyncJobSnapshot: () => ({ running: [job], recent: [], delivery }),
-			getLiveToolOutputPreview: () => undefined,
-		});
-		render();
+		stub({ getAsyncJobSnapshot: () => ({ running: [job], recent: [], delivery }) });
+		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
 		await term.waitFor(rows => rows.some(row => row.includes("bg") && row.includes("bun run task")));
+		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
 		const runningHeight = compactRows();
 
 		// The job settles: its row freezes with the terminal state and the block keeps its height.
 		stub({ getAsyncJobSnapshot: () => ({ running: [], recent: [{ ...job, status: "completed" }], delivery }) });
-		render();
+		repaint();
 		await term.waitFor(rows => rows.some(row => row.includes("done") && row.includes("bun run task")));
 		expect(compactRows()).toBe(runningHeight);
 
-		// The latest tool output replaces the task row.
-		stub({
-			getAsyncJobSnapshot: () => ({ running: [], recent: [], delivery }),
-			getLiveToolOutputPreview: () => ({
-				call: {
-					toolCallId: "call-1",
-					toolName: "bash",
-					args: { command: "echo hi" },
-					dispatchOrder: 1,
-					terminalAt: 2,
-				},
-				text: "TOOL_ROW_MARKER",
-			}),
-		});
-		render();
-		await term.waitFor(rows => rows.some(row => row.includes("TOOL_ROW_MARKER")));
+		// Ended transcript calls stay rows; leaving compact and returning replays them.
+		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
+		mode.setToolActivity("clean");
+		await term.settle();
+		expect(compactRows()).toBe(0);
+		mode.setToolActivity("compact");
+		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
+		expect(compactRows()).toBe(runningHeight);
 	});
 
 	it("asks for OSC 7501 support once per enabled period", async () => {

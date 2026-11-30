@@ -61,12 +61,8 @@ import {
 	type AgentViewSessionManager,
 	type AgentViewState,
 	isLocalAgentSession,
-	type LiveToolOutputPreview,
-	type LiveToolOutputProjection,
-	type LiveToolOutputSnapshot,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
-import { LiveToolOutputState } from "../session/live-tool-output";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -220,7 +216,6 @@ function emptyViewState(): SessionViewState {
 		ephemeralMaxTokensPreservesRequest: false,
 		settings: { base: null, layers: [] },
 		activeToolExecutionUpdates: [],
-		liveToolOutput: [],
 	};
 }
 
@@ -280,7 +275,6 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
-	readonly #liveToolOutput = new LiveToolOutputState();
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
 	/** Custom entries appended here and not yet echoed back by the home worker. */
@@ -530,14 +524,6 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[] {
 		return [...this.#activeUpdates.values()];
-	}
-
-	getLiveToolOutputPreview(project?: LiveToolOutputProjection): LiveToolOutputPreview | undefined {
-		return this.#liveToolOutput.preview(project);
-	}
-
-	getLiveToolOutputSnapshot(): readonly LiveToolOutputSnapshot[] {
-		return this.#liveToolOutput.snapshot();
 	}
 
 	settleInFlightMessagePersistence(): Promise<void> {
@@ -891,7 +877,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
 		for (const update of state.activeToolExecutionUpdates) this.#activeUpdates.set(update.toolCallId, update);
-		this.#liveToolOutput.restore(state.liveToolOutput, this.#state.runStartedAt !== undefined);
 		if (entries) this.applyEntries(entries);
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
@@ -944,7 +929,6 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
-		this.#liveToolOutput.setRunActive(state === "running", Date.now());
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#runStateListeners]) {
 			try {
@@ -975,7 +959,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 		if (wasRunning) this.applyRunState("idle");
 		this.#closed = reason;
-		this.#liveToolOutput.clear();
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
@@ -984,7 +967,6 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	/** Keep the event-derived mirror (stream message, running tool updates, tok/s meter) current. */
 	#trackEvent(event: AgentSessionEvent): void {
-		this.#liveToolOutput.observe(event, Date.now());
 		switch (event.type) {
 			case "message_start":
 				if (event.message.role !== "assistant") return;

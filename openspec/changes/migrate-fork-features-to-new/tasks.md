@@ -127,6 +127,11 @@
 - [x] 12.10 核对 `verification.md` 的实时差异默认可见与高度裁剪证据并如实记录未验证项（`USER_FEATURES.md` 的 UF-04 已按授权同步为新合同）。
 - [x] 12.11 在内容行标签前加上游工具卡片同款状态字形：运行中主题 spinner 帧、成功 `status.success`、失败 `status.error`、取消 `status.pending`，颜色随行 tone；摘要和 OMP 行不加，图标与标签间一个空格，保持对齐、边框宽度和五行上限；在 compact-dock 单测覆盖运行/成功/失败/取消状态，`bun run check` 与相关测试通过。
 
+12.1–12.11 保留五行版的实现与验收记录；它们不覆盖以下六行版的改动。
+
+- [x] 12.12 将 compact 内容区扩为最多四行（总计最多六行，边框另计），保留 `think`、`omp`、任务优先级、`+N (/jobs)` 和终态冻结。复用 `concise` 的工具可见性，不按输出筛选，彻底移除旧末尾输出预览及其会话缓存、计时器和同步字段。每次调用只显示一条摘要，保留可用的耗时，不显示输出或错误正文；有文件路径时同时显示路径和意图，`REM`／`MV` 成功分别复用上游删除／移动图标，`MV` 同时显示原路径和新路径。不改 `bash` 路径处理、`concise` 模式或独立实时差异区。
+- [x] 12.13 复用 `compact-dock.test.ts` 和真实 `InteractiveMode` 终端测试，验收六行满载、任务优先与溢出、与 `concise` 一致的工具可见性、工具行路径与意图、`REM`／`MV` 的成功及失败图标、无输出正文、短终端裁剪、冻结与切换恢复。实现后在 coding-agent 的 `[Unreleased]` 记录用户可见变更，并把新证据纳入 10.14 的紧凑相关审核。
+
 ## 13. 子代理委托默认值
 
 - [x] 13.1 只在 `packages/coding-agent/src/task/settings.ts` 复用 `isCompanyOffline()` 调整 `task.eager` 默认值：`OMP_OFFLINE` 公司内网模式默认 `always`，其他环境（含仅 `--offline`）默认 `preferred`；显式配置优先，`default` 仍可手动选择，不改提示词和工具逻辑。用隔离配置核对三种默认场景与显式覆盖，运行受影响的现有 task/eager 测试，并在 `packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]` 记录默认变化。（清单 UF-57）

@@ -23,7 +23,7 @@
 - Added `/generate-dt-files`, `/generate-dt-dir`, `/incremental-dt`, and `/cloud-dt-fix` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
 - Added `omp openwiki` for repository wiki generation, updates, and visualization; enable `openwiki.tools.enabled` for local wiki queries.
 - Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases, verify downloads, and record separate installer logs.
-- Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. `compact` is the default and shows current activity, recent tool output, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
+- Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. `compact` is the default and shows current activity, tool summaries, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
 - Search `/tree` by tool intent and open a stored tool call's input, result, and status with `Alt+Enter`.
 - Added `/workspace`, `/minimal`, `/jchime`, `/sketch`, and `/loopn` for write-scope reminders, scoped prompts, draft drawings, and ordered prompt loops.
 - Added `/goal-autopilot` for unattended goals with token budgets, pause and resume, and a 60-second timeout for unanswered forms.
@@ -35,7 +35,7 @@
 
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
 - `task.eager` now defaults to `always` in company intranet mode and `preferred` elsewhere; an explicit setting still wins, and `default` remains selectable.
-- Compact mode now draws a framed five-row activity block (persistent reasoning summary, OMP action, background-job and tool rows with upstream status glyphs) that grows only as content arrives and keeps its rows until a new session; the other display modes keep their own activity rows.
+- Compact mode now shows up to six rows above the composer, with background jobs first and one summary per tool call instead of tool output. File summaries show paths and intent; deletes and moves use the same icons as full tool cards.
 - Core keyboard defaults now use `Alt+E` for the thinking level (plus `F6` on macOS), `Alt+P` for the thinking toggle, `Ctrl+T` for the temporary model, and `Shift+Tab` for plan mode; explicit bindings still win.
 - OSC 7501 program status probes once each time reporting is enabled and sends status only after the terminal confirms support.
 - `omp update` downloads verified binaries with the runtime TLS policy while release metadata and redirects stay strictly verified, and TTY downloads show received and total bytes.
@@ -60,8 +60,6 @@
 - Linux x64 release binaries ship only the glibc 2.17 baseline addon, avoiding the newer-glibc AVX2 addon on CentOS 7; Windows x64 keeps the modern addon.
 - Company intranet mode no longer requests the public models.dev catalog during startup or background model refresh; bundled and cached models are used instead.
 - In company intranet mode, `read` keeps direct HTTP(S) access without sending the target URL to third-party readers.
-- Compact mode keeps the newest tool output through transcript rebuilds and display or focus switches, including its three-second retention.
-- Compact mode keeps a running background job visible as current work, filters startup notices, decoration and rows already shown in the file diff, and shows cancelled or failed calls instead of `Done`.
 - Windows JS Eval no longer drops output printed before a cancelled cell is killed; every output frame now reaches the session before the cancellation settles.
 - Marketplace plugin details shorten install paths to `~` on Windows instead of showing the absolute home directory.
 - Compact display mode now honors the session's own `display.toolActivity` setting instead of the process-wide default, so SDK and embedded sessions start in their configured mode

@@ -925,7 +925,11 @@ export const cfgDisplayToolActivity = register({
 				description: "One row per call: time, status, tool and intent; no arguments or output",
 			},
 			{ value: "clean", label: "Clean", description: "Hide tool activity and thinking" },
-			{ value: "compact", label: "Compact", description: "Clean transcript with live activity, output and diff" },
+			{
+				value: "compact",
+				label: "Compact",
+				description: "Clean transcript with live activity, tool summaries and diffs",
+			},
 		],
 	},
 });

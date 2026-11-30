@@ -1,4 +1,4 @@
-import { type EditInspection, editInspect } from "@oh-my-pi/pi-natives";
+import { editInspect } from "@oh-my-pi/pi-natives";
 import type { FileDiagnosticsResult } from "./lsp";
 import type { OutputMeta } from "../output-meta-format";
 import {
@@ -106,43 +106,8 @@ export function diffStats(diff: string): { added: number; removed: number } {
 // TUI Renderer
 // ═══════════════════════════════════════════════════════════════════════════
 
-/** Memoized native inspection of the streamed payload, tagged onto the args it came from. */
-const kInspectedInput = Symbol("edit.inspectedInput");
-
-type InspectedInput = { mode: EditMode; input: string } & (
-	| { entries: InspectedInputEntry[]; error?: undefined }
-	| { entries?: undefined; error: unknown }
-);
-
-interface EditRenderArgs {
-	path?: unknown;
-	file_path?: unknown;
-	oldText?: string;
-	newText?: string;
-	patch?: string;
-	input?: string;
-	_input?: string;
-	replace_all?: boolean;
-	// Patch mode fields
-	op?: Operation;
-	rename?: unknown;
-	diff?: string;
-	/**
-	 * Computed preview diff (used when tool args don't include a diff, e.g. hashline mode).
-	 */
-	previewDiff?: string;
-	__partialJson?: string;
-	// Hashline mode fields
-	edits?: EditRenderEntry[];
-	[kInspectedInput]?: InspectedInput;
-}
-
-type EditRenderEntry = {
-	path?: unknown;
-	rename?: unknown;
-	move?: unknown;
-	op?: Operation;
-};
+/** One inspection per tool args object; both valid and incomplete payloads are memoized. */
+const editInputTargets = new WeakMap<object, { input: string; target?: InspectedInputEntry }>();
 
 interface HashlineInputEntry {
 	path: string;
@@ -236,8 +201,7 @@ function getHashlineInputSections(input: string): HashlineInputEntry[] {
 	return entries;
 }
 
-/** Extract display targets using the existing parsers for supported freeform edit modes. */
-export function getEditInputPaths(input: string, resolvedMode?: EditMode): readonly string[] {
+function getEditInputEntries(input: string, resolvedMode?: EditMode): readonly InspectedInputEntry[] {
 	const mode =
 		resolvedMode ??
 		(/^\*\*\* (?:Add|Update|Delete) File:/m.test(input)
@@ -246,38 +210,33 @@ export function getEditInputPaths(input: string, resolvedMode?: EditMode): reado
 				? "sloppy"
 				: undefined);
 	try {
-		const entries =
-			mode && mode !== "hashline" ? inspectInputEntries({}, mode, input) : getHashlineInputSections(input);
-		const paths: string[] = [];
-		for (const entry of entries) {
-			if (entry.path) paths.push(entry.path);
-			if (entry.rename && entry.rename !== entry.path) paths.push(entry.rename);
-		}
-		return paths;
+		return mode && mode !== "hashline" ? inspectInputEntries(mode, input) : getHashlineInputSections(input);
 	} catch {
 		return [];
 	}
 }
 
-/**
- * Per-file entries of a possibly partial payload. The native inspect re-parses
- * the whole payload, and the call header and compact activity row both ask on
- * every frame, so the answer (or the parser's rejection) is memoized on `args`
- * for as long as `input` is unchanged.
- */
-function inspectInputEntries(args: EditRenderArgs, mode: EditMode, input: string): InspectedInputEntry[] {
-	const cached = args[kInspectedInput];
-	if (cached && cached.mode === mode && cached.input === input) {
-		if (cached.entries) return cached.entries;
-		throw cached.error;
+/** Extract the first file operation from a freeform edit for the single-line summary. */
+export function getEditInputTarget(args: object, input: string): InspectedInputEntry | undefined {
+	const cached = editInputTargets.get(args);
+	if (cached?.input === input) return cached.target;
+	const target = getEditInputEntries(input)[0];
+	editInputTargets.set(args, { input, target });
+	return target;
+}
+
+/** Extract display targets using the existing parsers for supported freeform edit modes. */
+export function getEditInputPaths(input: string, resolvedMode?: EditMode): readonly string[] {
+	const paths: string[] = [];
+	for (const entry of getEditInputEntries(input, resolvedMode)) {
+		if (entry.path) paths.push(entry.path);
+		if (entry.rename && entry.rename !== entry.path) paths.push(entry.rename);
 	}
-	let inspection: EditInspection;
-	try {
-		inspection = editInspect(mode, JSON.stringify({ input }));
-	} catch (error) {
-		args[kInspectedInput] = { mode, input, error };
-		throw error;
-	}
+	return paths;
+}
+
+function inspectInputEntries(mode: EditMode, input: string): InspectedInputEntry[] {
+	const inspection = editInspect(mode, JSON.stringify({ input }));
 	const entries = new Map<string, InspectedInputEntry>();
 	for (const path of inspection.paths) entries.set(path, { path });
 	for (const intent of inspection.fileOps) {
@@ -290,7 +249,5 @@ function inspectInputEntries(args: EditRenderArgs, mode: EditMode, input: string
 		}
 		entries.set(intent.path, entry);
 	}
-	const result = [...entries.values()];
-	args[kInspectedInput] = { mode, input, entries: result };
-	return result;
+	return [...entries.values()];
 }

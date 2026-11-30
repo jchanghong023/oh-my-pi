@@ -1,11 +1,8 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import { CompactDock, type CompactDockContext } from "@oh-my-pi/pi-coding-agent/modes/interactive/compact-dock";
+import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AsyncJobSnapshot, AsyncJobSnapshotItem } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import type {
-	LiveToolOutputPreview,
-	LiveToolOutputSnapshot,
-} from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { initTheme } from "../../src/ui/theme/service";
 
@@ -29,6 +26,9 @@ const assistant: AssistantMessage = {
 	timestamp: 1,
 };
 
+type TestContext = InteractiveModeContext;
+type TestTool = PendingTool;
+
 function job(id: string, status: AsyncJobSnapshotItem["status"] = "running"): AsyncJobSnapshotItem {
 	return {
 		id,
@@ -43,26 +43,14 @@ function snapshot(running: AsyncJobSnapshotItem[], recent: AsyncJobSnapshotItem[
 	return { running, recent, delivery: { queued: 0, delivering: false, pendingJobIds: [] } };
 }
 
-function liveTool(id: string, text: string, running = false): LiveToolOutputPreview {
-	const call: LiveToolOutputSnapshot = {
-		toolCallId: id,
-		toolName: "bash",
-		args: { command: "echo hi" },
-		dispatchOrder: 1,
-		...(running ? {} : { terminalAt: 2 }),
-		result: { content: [{ type: "text", text }], isError: false },
-	};
-	return { call, text };
-}
-
 function makeDock(options: {
 	jobs?: () => AsyncJobSnapshot;
-	preview?: () => LiveToolOutputPreview | undefined;
 	runActive?: boolean;
 	awaited?: string[];
 	abortedTail?: boolean;
 	messages?: readonly unknown[];
-}): { dock: CompactDock; context: ReturnType<typeof createInteractiveModeContext> } {
+	prepare?: (context: TestContext) => void;
+}): { dock: CompactDock; context: TestContext } {
 	const context = createInteractiveModeContext({
 		session: {
 			isRunActive: options.runActive ?? false,
@@ -70,8 +58,6 @@ function makeDock(options: {
 			wakeSources: options.awaited ? { jobs: options.awaited, agents: [], queued: false } : undefined,
 			getAsyncJobSnapshot: () => options.jobs?.() ?? snapshot([]),
 			hasAbortedToolCallTail: options.abortedTail ?? false,
-			getLiveToolOutputPreview: () => options.preview?.(),
-			getLiveToolOutputSnapshot: () => [],
 			activeToolExecutionUpdates: () => [],
 			agent: {
 				state: { messages: options.messages ?? [assistant], streamMessage: null, pendingToolCalls: new Set() },
@@ -79,6 +65,7 @@ function makeDock(options: {
 		} as never,
 	});
 	context.setToolActivity("compact");
+	options.prepare?.(context);
 	const statusLine = context.statusLine as unknown as {
 		activityState(): { running: boolean; awaiting: boolean };
 	};
@@ -88,122 +75,265 @@ function makeDock(options: {
 	return { dock, context };
 }
 
+let nextCall = 0;
+
+function presentTool(context: TestContext, name: string, args: unknown, timestamp = 1_700_000_000_000): TestTool {
+	return context.presentToolCall({
+		name,
+		args,
+		tool: undefined,
+		id: `call-${++nextCall}`,
+		cwd: process.cwd(),
+		timestamp,
+	});
+}
+
+/** Settle a tool call with a final result; output is optional and never part of the dock row. */
+function finish(pending: TestTool, options: { details?: unknown; isError?: boolean; text?: string } = {}): void {
+	const id = pending.call!.id;
+	pending.setExecutionStarted(id);
+	pending.updateResult(
+		{
+			content: options.text ? [{ type: "text", text: options.text }] : [],
+			isError: options.isError ?? false,
+			...(options.details === undefined ? {} : { details: options.details }),
+		},
+		false,
+		id,
+	);
+}
+
 beforeAll(() => {
 	initTheme();
 });
 
-describe("CompactDock five-row content", () => {
-	it("fills three job rows in wait/background order and reports the overflow", () => {
+describe("CompactDock six-row content", () => {
+	it("shows a thinking summary, the OMP row, and at most four tool summaries", () => {
+		const { dock, context } = makeDock({});
+		for (let index = 1; index <= 5; index++) {
+			finish(presentTool(context, "bash", { command: `echo ${index}` }));
+		}
+
+		const rows = dock.render(120);
+		expect(rows.map(row => row.tag)).toEqual(["think", "omp", "tool", "tool", "tool", "tool"]);
+		const tools = rows.filter(row => row.tag === "tool");
+		expect(tools).toHaveLength(4);
+		expect(rows.some(row => row.tag === "")).toBe(false);
+		for (const row of tools) {
+			expect(row.tool?.name).toBe("bash");
+			expect(row.tool?.clock).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+			expect(row.tool?.took).not.toBeUndefined();
+			expect(row.icon).toBe("status.success");
+			expect(row.iconRunning).toBe(false);
+			expect(row.text).toContain("echo");
+		}
+		expect(new Set(tools.map(row => row.text)).size).toBe(4);
+	});
+
+	it("lists awaited jobs first, then running jobs, and reports the overflow", () => {
 		const { dock } = makeDock({
 			runActive: true,
 			awaited: ["1", "2"],
-			jobs: () => snapshot([job("1"), job("2"), job("3"), job("4"), job("5")]),
+			jobs: () => snapshot([job("1"), job("2"), job("3"), job("4"), job("5"), job("6")]),
 		});
+
 		const rows = dock.render(120);
-		expect(rows.map(row => row.tag)).toEqual(["think", "omp", "wait", "wait", "bg"]);
+		expect(rows.map(row => row.tag)).toEqual(["think", "omp", "wait", "wait", "bg", "bg"]);
 		expect(rows.at(-1)?.text).toContain("+2 (/jobs)");
-		expect(rows.find(row => row.tag === "think")?.icon).toBeUndefined();
-		expect(rows.find(row => row.tag === "omp")?.icon).toBeUndefined();
 		expect(rows.find(row => row.tag === "wait")?.iconRunning).toBe(true);
 		expect(rows.find(row => row.tag === "bg")?.iconRunning).toBe(true);
 	});
 
-	it("freezes a settled job with a terminal tag and stops its sweep", () => {
-		let jobs = snapshot([job("7")]);
-		const { dock } = makeDock({ jobs: () => jobs });
-		const running = dock.render(120).find(row => row.tag === "bg");
-		expect(running?.text).toContain("bun run task-7");
-		expect(running?.animated).toBe(true);
-		expect(running?.iconRunning).toBe(true);
+	it("fills the remaining job slots with the current tool and its frozen predecessors", () => {
+		const { dock, context } = makeDock({
+			runActive: true,
+			awaited: ["1"],
+			jobs: () => snapshot([job("1"), job("2")]),
+		});
+		finish(presentTool(context, "bash", { command: "echo older-1" }));
+		finish(presentTool(context, "bash", { command: "echo older-2" }));
+		const running = presentTool(context, "bash", { command: "echo running" });
+		running.setExecutionStarted(running.call!.id);
 
-		jobs = snapshot([], [job("7", "completed")]);
-		const done = dock.render(120).find(row => row.tag === "done");
-		expect(done?.text).toContain("bun run task-7");
-		expect(done?.animated).toBe(false);
-		expect(done?.icon).toBe("success");
-		expect(done?.iconRunning).toBe(false);
-	});
-
-	it("projects one tool title and at most two effective body lines", () => {
-		const { dock } = makeDock({ preview: () => liveTool("call-1", "first\nsecond\nthird") });
 		const rows = dock.render(120);
-		const tool = rows.filter(row => row.tag === "tool" || row.tag === "");
-		expect(tool[0]?.text).toContain("bash · echo hi · done");
-		expect(tool[0]?.icon).toBe("success");
-		expect(tool.slice(1).map(row => row.text)).toEqual(["second", "third"]);
+		expect(rows.map(row => row.tag)).toEqual(["think", "omp", "wait", "bg", "tool", "tool"]);
+		const tools = rows.filter(row => row.tag === "tool");
+		expect(tools[0]?.text).toBe("echo running");
+		expect(tools[0]?.iconRunning).toBe(true);
+		expect(tools[0]?.icon).toBeUndefined();
+		expect(typeof tools[0]?.tool?.startedAt).toBe("number");
+		expect(tools[1]?.iconRunning).toBe(false);
+		expect(tools[1]?.icon).toBe("status.success");
 	});
 
-	it("keeps the tool group height when its final output is shorter", () => {
-		let preview: LiveToolOutputPreview | undefined = liveTool("call-1", "first\nsecond\nthird", true);
-		const { dock } = makeDock({ preview: () => preview });
-		const toolRows = () => dock.render(120).filter(row => row.tag === "tool" || row.tag === "");
-		expect(toolRows()).toHaveLength(3);
-
-		preview = liveTool("call-1", "done");
-		const after = toolRows();
-		expect(after).toHaveLength(3);
-		expect(after[0]?.text).toContain("done");
-
-		// Several short updates must not evict the long body that keeps the height.
-		for (let i = 0; i < 5; i++) {
-			preview = liveTool("call-1", `short ${i}`);
-			expect(toolRows()).toHaveLength(3);
+	it("keeps the four newest ended tools, including through a display-mode round trip", () => {
+		const { dock, context } = makeDock({});
+		for (let index = 1; index <= 5; index++) {
+			finish(presentTool(context, "bash", { command: `echo ${index}` }));
 		}
 
-		// The retained raw body is re-wrapped, never reused as over-wide rendered rows.
-		expect(dock.render(40).filter(row => row.tag === "tool" || row.tag === "")).toHaveLength(3);
+		const before = dock.render(120).filter(row => row.tag === "tool");
+		expect(before).toHaveLength(4);
+		expect(new Set(before.map(row => row.text))).toEqual(new Set(["echo 2", "echo 3", "echo 4", "echo 5"]));
+		expect(before.every(row => row.animated !== true && row.icon === "status.success")).toBe(true);
+
+		context.setToolActivity("detailed");
+		expect(dock.render(120)).toEqual([]);
+
+		context.setToolActivity("compact");
+		const after = dock.render(120).filter(row => row.tag === "tool");
+		expect(after.map(row => row.text)).toEqual(before.map(row => row.text));
+		expect(after.map(row => row.icon)).toEqual(before.map(row => row.icon));
 	});
 
-	it("keeps the tool row across a hidden mode and freezes it after expiry", () => {
-		let preview: LiveToolOutputPreview | undefined = liveTool("call-1", "retained line");
-		const { dock } = makeDock({ preview: () => preview });
-		expect(dock.render(120).some(row => row.text.includes("retained line"))).toBe(true);
-
+	it("rebuilds frozen tool rows from transcript history on restore", () => {
+		const { dock } = makeDock({
+			prepare: context => finish(presentTool(context, "bash", { command: "echo historical" })),
+		});
 		dock.setActive(false);
 		dock.setActive(true);
-		expect(dock.render(120).some(row => row.text.includes("retained line"))).toBe(true);
 
-		preview = undefined;
-		const frozenRows = dock.render(120);
-		expect(frozenRows.some(row => row.text.includes("retained line"))).toBe(true);
-		expect(frozenRows.find(row => row.tag === "tool")?.icon).toBe("success");
+		const row = dock.render(120).find(candidate => candidate.tag === "tool");
+		expect(row?.text).toBe("echo historical");
+		expect(row?.icon).toBe("status.success");
+		expect(row?.iconRunning).toBe(false);
 	});
 
-	it("keeps three content rows when old groups are trimmed", () => {
-		const ten = Array.from({ length: 10 }, (_, i) => job(String(i + 1)));
-		let jobs = snapshot(ten);
+	it("uses registered transcript entries and follows live ToolCall facts", () => {
+		const { dock, context } = makeDock({});
+		const pending = presentTool(context, "bash", { command: "echo before" });
+		finish(pending);
+
+		const block = pending.block;
+		expect(context.shell.transcript.shownBlocks()).toContain(block);
+		expect(context.transcriptEntry(block)?.kind).toBe("tool");
+		expect(dock.render(120).find(row => row.tag === "tool")?.text).toBe("echo before");
+
+		pending.updateArgs({ command: "echo after" }, pending.call!.id);
+		expect(dock.render(120).find(row => row.tag === "tool")?.text).toBe("echo after");
+	});
+});
+
+describe("CompactDock tool summaries", () => {
+	it("shows a read path and intent with no output", () => {
+		const { dock, context } = makeDock({});
+		const reads = context.presentReadGroup();
+		reads.updateArgs({ path: "/tmp/alpha.ts", i: "Trace the loader" }, "read-1");
+		reads.updateResult({ content: [], isError: false }, false, "read-1");
+		reads.seal();
+
+		const row = dock.render(120).find(candidate => candidate.tag === "tool");
+		expect(row?.tool?.name).toBe("read");
+		expect(row?.tool?.clock).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+		expect(row?.text).toContain("alpha.ts");
+		expect(row?.text).toContain("Trace the loader");
+		expect(row?.icon).toBe("status.success");
+	});
+
+	it("uses the delete and move glyphs for successful REM and MV calls without output", () => {
+		const { dock, context } = makeDock({});
+		const remove = presentTool(context, "edit", { path: "/tmp/old.ts" });
+		finish(remove, { details: { op: "delete", path: "/tmp/old.ts" } });
+
+		const move = presentTool(context, "edit", {
+			path: "/tmp/source.ts",
+			rename: "/tmp/destination.ts",
+			i: "Rename the module",
+		});
+		finish(move, {
+			details: { op: "update", path: "/tmp/destination.ts", sourcePath: "/tmp/source.ts" },
+		});
+
+		const rows = dock.render(120).filter(row => row.tag === "tool");
+		const removeRow = rows.find(row => row.text.includes("old.ts"));
+		expect(removeRow?.icon).toBe("tool.delete");
+		expect(removeRow?.text).not.toContain("deleted");
+
+		const moveRow = rows.find(row => row.text.includes("source.ts"));
+		expect(moveRow?.icon).toBe("tool.move");
+		expect(moveRow?.text).toContain("/tmp/source.ts → /tmp/destination.ts");
+		expect(moveRow?.text).toContain("Rename the module");
+		expect(moveRow?.text).not.toContain("moved");
+	});
+
+	it("keeps error and cancellation glyphs without copying output text", () => {
+		const { dock, context } = makeDock({});
+		const failed = presentTool(context, "edit", { path: "/tmp/old.ts" });
+		finish(failed, {
+			isError: true,
+			text: "cannot remove /tmp/old.ts",
+			details: { op: "delete", path: "/tmp/old.ts" },
+		});
+		const failedMove = presentTool(context, "edit", {
+			path: "/tmp/move-source.ts",
+			rename: "/tmp/move-destination.ts",
+			i: "Move the module",
+		});
+		finish(failedMove, {
+			isError: true,
+			text: "cannot move /tmp/move-source.ts",
+			details: { op: "update", path: "/tmp/move-destination.ts", sourcePath: "/tmp/move-source.ts" },
+		});
+		const cancelled = presentTool(context, "bash", { command: "sleep 30" });
+		cancelled.setExecutionStarted(cancelled.call!.id);
+		cancelled.seal();
+
+		const rows = dock.render(120).filter(row => row.tag === "tool");
+		const failedRow = rows.find(row => row.text.includes("old.ts"));
+		expect(failedRow?.icon).toBe("status.error");
+		expect(failedRow?.iconRunning).toBe(false);
+		expect(failedRow?.text).not.toContain("cannot remove");
+
+		const failedMoveRow = rows.find(row => row.text.includes("move-source.ts"));
+		expect(failedMoveRow?.icon).toBe("status.error");
+		expect(failedMoveRow?.text).toContain("/tmp/move-source.ts → /tmp/move-destination.ts");
+		expect(failedMoveRow?.text).not.toContain("cannot move");
+
+		const cancelledRow = rows.find(row => row.text.includes("sleep 30"));
+		expect(cancelledRow?.icon).toBe("status.pending");
+		expect(cancelledRow?.iconRunning).toBe(false);
+	});
+
+	it("shows an empty-output success while hidden presenters and interrupted waits stay out", () => {
+		const { dock, context } = makeDock({});
+		const visible = presentTool(context, "bash", { command: "echo kept" });
+		finish(visible);
+
+		const hidden = presentTool(context, "bash", { command: "echo hidden" });
+		finish(hidden);
+		hidden.call?.setPresentation("hidden");
+
+		const skippedWait = presentTool(context, "wait", {});
+		finish(skippedWait, { details: { source: "interrupt_skipped" } });
+
+		const tools = dock.render(120).filter(row => row.tag === "tool");
+		expect(tools).toHaveLength(1);
+		expect(tools[0]?.text).toBe("echo kept");
+		expect(tools[0]?.icon).toBe("status.success");
+	});
+
+	it("uses the same status glyph keys on job rows and stops their sweep at a terminal state", () => {
+		let jobs = snapshot([job("7"), job("8"), job("9")]);
 		const { dock } = makeDock({ jobs: () => jobs });
-		const contentRows = () => dock.render(120).filter(row => row.tag !== "think" && row.tag !== "omp");
-		expect(contentRows()).toHaveLength(3);
+		expect(dock.render(120).filter(row => row.tag === "bg")).toHaveLength(3);
 
-		jobs = snapshot(
-			[],
-			ten.map(item => ({ ...item, status: "completed" as const })),
-		);
-		expect(contentRows()).toHaveLength(3);
-
-		// A new group makes the dock trim the oldest inactive groups; the visible three stay.
-		jobs = snapshot(
-			[job("11")],
-			ten.map(item => ({ ...item, status: "completed" as const })),
-		);
-		expect(contentRows()).toHaveLength(3);
+		jobs = snapshot([], [job("7", "completed"), job("8", "failed"), job("9", "cancelled")]);
+		const rows = dock.render(120);
+		expect(rows.find(row => row.tag === "done")?.icon).toBe("status.success");
+		expect(rows.find(row => row.tag === "failed")?.icon).toBe("status.error");
+		expect(rows.find(row => row.tag === "cancel")?.icon).toBe("status.pending");
+		expect(rows.filter(row => row.iconRunning).length).toBe(0);
 	});
+});
 
-	it("leaves up/down to the composer even with an expanded diff", () => {
-		const user = { role: "user", content: [{ type: "text", text: "edit" }], timestamp: 0 };
-		const result = {
-			role: "toolResult",
-			toolCallId: "call-1",
-			toolName: "edit",
-			content: [{ type: "text", text: "" }],
-			isError: false,
-			details: { path: "/tmp/a.ts", diff: "-old\n+new" },
-			timestamp: 1,
-		};
-		const { dock } = makeDock({ messages: [user, result] });
-		expect(dock.handleKey("up")).toBe(false);
-		expect(dock.handleKey("down")).toBe(false);
+describe("CompactDock lifecycle", () => {
+	it("clears the summary, content rows, and retained tools", () => {
+		const { dock, context } = makeDock({});
+		finish(presentTool(context, "bash", { command: "echo kept" }));
+		expect(dock.render(120).length).toBeGreaterThan(0);
+
+		dock.clear();
+		expect(dock.render(120)).toEqual([]);
 	});
 
 	it("mirrors manual maintenance in the OMP row", () => {
@@ -213,29 +343,6 @@ describe("CompactDock five-row content", () => {
 		context.hud.status.row.set({ kind: "working", spec });
 		const omp = dock.render(120).find(row => row.tag === "omp");
 		expect(omp?.text).toContain("Opening worktree on feature");
-	});
-
-	it("does not repeat the tool name while preparing a call", () => {
-		const { dock } = makeDock({});
-		dock.observe({
-			type: "message_update",
-			message: {
-				role: "assistant",
-				content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "git status" } }],
-			},
-		} as never);
-		const omp = dock.render(120).find(row => row.tag === "omp");
-		expect(omp?.text).toContain("Preparing call");
-		expect(omp?.text).not.toContain("bash · bash");
-	});
-
-	it("sanitizes job labels before rendering", () => {
-		const labelled = { ...job("7"), label: "\u001b[31mred\nline" };
-		const { dock } = makeDock({ jobs: () => snapshot([labelled]) });
-		const row = dock.render(120).find(row => row.tag === "bg");
-		expect(row?.text).not.toContain("\u001b");
-		expect(row?.text).not.toContain("\n");
-		expect(row?.text).toContain("red line");
 	});
 
 	it("shows compaction in the OMP row and exposes the stop action", () => {
@@ -251,36 +358,6 @@ describe("CompactDock five-row content", () => {
 		const omp = dock.render(120).find(row => row.tag === "omp");
 		expect(omp?.text).toContain("Compacting context");
 		expect(omp?.action).toBe("interrupt");
-	});
-
-	it("uses error and pending glyphs for failed and cancelled jobs", () => {
-		let jobs = snapshot([job("8"), job("9")]);
-		const { dock } = makeDock({ jobs: () => jobs });
-		dock.render(120);
-		jobs = snapshot([], [job("8", "failed"), job("9", "cancelled")]);
-		const rows = dock.render(120);
-		expect(rows.find(row => row.tag === "failed")?.icon).toBe("error");
-		expect(rows.find(row => row.tag === "cancel")?.icon).toBe("pending");
-	});
-
-	it("uses a spinner icon for a running tool and a status glyph when it settles", () => {
-		let preview: LiveToolOutputPreview | undefined = liveTool("call-1", "working", true);
-		const { dock } = makeDock({ preview: () => preview });
-		const running = dock.render(120).find(row => row.tag === "tool");
-		expect(running?.iconRunning).toBe(true);
-		expect(running?.icon).toBeUndefined();
-
-		preview = liveTool("call-1", "done");
-		const done = dock.render(120).find(row => row.tag === "tool");
-		expect(done?.icon).toBe("success");
-		expect(done?.iconRunning).toBe(false);
-	});
-
-	it("resets every row and the retained groups on clear", () => {
-		const { dock } = makeDock({ preview: () => liveTool("call-1", "kept line") });
-		expect(dock.render(120).length).toBeGreaterThan(0);
-		dock.clear();
-		expect(dock.render(120)).toEqual([]);
 	});
 
 	it("reports a failed or interrupted run and the retry hint", () => {
@@ -301,5 +378,14 @@ describe("CompactDock five-row content", () => {
 			messages: [{ ...failed, stopReason: "aborted", errorMessage: undefined }],
 		} as never);
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Interrupted");
+	});
+
+	it("sanitizes job labels before rendering", () => {
+		const labelled = { ...job("7"), label: "\u001b[31mred\nline" };
+		const { dock } = makeDock({ jobs: () => snapshot([labelled]) });
+		const row = dock.render(120).find(row => row.tag === "bg");
+		expect(row?.text).not.toContain("\u001b");
+		expect(row?.text).not.toContain("\n");
+		expect(row?.text).toContain("red line");
 	});
 });

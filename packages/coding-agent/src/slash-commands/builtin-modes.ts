@@ -301,7 +301,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			{
 				name: "compact",
 				description:
-					"Hide tool history cards; show this turn's file diffs, two activity lines, and recent tool output above the composer",
+					"Hide tool history cards; show live activity, single-line tool summaries, and file diffs above the composer",
 			},
 		],
 		handleTui: (command, runtime) => {

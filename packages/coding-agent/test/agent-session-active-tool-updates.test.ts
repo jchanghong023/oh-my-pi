@@ -97,27 +97,6 @@ describe("AgentSession.activeToolExecutionUpdates cache lifecycle", () => {
 		expect(session.activeToolExecutionUpdates().map(event => event.toolCallId)).toEqual(["task-1"]);
 	});
 
-	it("retains the latest projected output for the compact dock", async () => {
-		session = await makeSession();
-
-		session.agent.emitExternalEvent({
-			type: "tool_execution_start",
-			toolCallId: "task-1",
-			toolName: "task",
-			args: {},
-		});
-		session.agent.emitExternalEvent(taskEnd("running"));
-		expect(session.getLiveToolOutputPreview()?.text).toBe("Task running");
-
-		session.agent.emitExternalEvent(taskUpdate("completed"));
-		const preview = session.getLiveToolOutputPreview();
-		expect(preview?.text).toBe("Task completed");
-		expect(preview?.call.expiresAt).toBeGreaterThan(Date.now());
-
-		await session.newSession();
-		expect(session.getLiveToolOutputPreview()).toBeUndefined();
-	});
-
 	it("clears snapshots across a new session", async () => {
 		session = await makeSession();
 

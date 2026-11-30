@@ -4,7 +4,14 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 
-/** One line of the compact five-row block. */
+export interface CompactToolLine {
+	readonly clock: string;
+	readonly name: string;
+	readonly took?: string;
+	readonly startedAt?: number;
+}
+
+/** One line of the compact activity block. */
 export interface CompactRow {
 	readonly tag: string;
 	readonly text: string;
@@ -14,8 +21,9 @@ export interface CompactRow {
 	readonly detailTone: string;
 	readonly animated?: boolean;
 	readonly action?: "interrupt";
-	/** Terminal status glyph key before the tag (`status.success`, …). */
-	readonly icon?: "success" | "error" | "pending";
+	readonly icon?: "status.success" | "status.error" | "status.pending" | "tool.delete" | "tool.move";
+	/** Tool rows use a clock/name instead of the aligned job tag. */
+	readonly tool?: CompactToolLine;
 	/** The row runs: draw the theme spinner frame instead of a static glyph. */
 	readonly iconRunning?: boolean;
 }
@@ -76,6 +84,7 @@ export function mountCompactDock(
 									animated: row.animated === true,
 									icon: row.icon,
 									iconRunning: row.iconRunning === true,
+									tool: row.tool,
 									head: headText || undefined,
 								};
 								const icon = row.iconRunning ? (
@@ -83,10 +92,11 @@ export function mountCompactDock(
 								) : row.icon ? (
 									<text
 										key="icon"
-										spans={[{ t: currentTheme().symbols.symbol(`status.${row.icon}`), s: row.tone }]}
+										spans={[{ t: currentTheme().symbols.symbol(row.icon), s: row.tone }]}
 										wrap="none"
 									/>
 								) : null;
+								const tool = row.tool;
 								return (
 									<row
 										key={`${index}-${row.tag}`}
@@ -97,15 +107,28 @@ export function mountCompactDock(
 											if (act === "interrupt") onInterrupt();
 										}}
 									>
-										{pad ? <text key="pad" text={pad} wrap="none" /> : null}
+										{tool ? (
+											<text key="clock" spans={[{ t: `${tool.clock} `, s: "dim" }]} wrap="none" />
+										) : pad ? (
+											<text key="pad" text={pad} wrap="none" />
+										) : null}
 										{icon ?? <text key="icon" text="  " wrap="none" />}
 										{icon ? <text key="iconGap" text=" " wrap="none" /> : null}
-										<text key="lead" spans={[{ t: tag, s: row.tone }]} wrap="none" />
+										<text
+											key="lead"
+											spans={[{ t: tool ? `${tool.name} ` : tag, s: tool ? "muted" : row.tone }]}
+											wrap="none"
+										/>
 										{row.animated ? (
 											<shimmer key="detail" spans={detail} mode="classic" />
 										) : (
 											<text key="detail" spans={detail} wrap="none" />
 										)}
+										{tool?.startedAt !== undefined ? (
+											<elapsed key="took" age={Math.max(0, Date.now() - tool.startedAt)} format="short" />
+										) : tool?.took ? (
+											<text key="took" spans={[{ t: ` ${tool.took}`, s: "dim" }]} wrap="none" />
+										) : null}
 									</row>
 								);
 							});

@@ -10,7 +10,6 @@
  */
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
-import type { ToolResult } from "../ui/tools/contract";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
@@ -248,28 +247,6 @@ export interface AgentViewState {
 /** Live `tool_execution_update` event replayed when the TUI attaches mid-tool. */
 export type ToolExecutionUpdateEvent = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
 
-/** Display-only facts retained from actual dispatch, independent of transcript card lifetime. */
-export interface LiveToolOutputSnapshot {
-	toolCallId: string;
-	toolName: string;
-	args?: unknown;
-	intent?: string;
-	dispatchOrder: number;
-	result?: ToolResult<unknown>;
-	terminalAt?: number;
-	/** Absolute dismissal time once both the source and its active run have ended. */
-	expiresAt?: number;
-}
-
-/** The selected live output and its normalized display text, retained through expiry. */
-export interface LiveToolOutputPreview {
-	readonly call: LiveToolOutputSnapshot;
-	readonly text: string;
-}
-
-/** Returns the text still visible in the current view, or empty if fully covered. */
-export type LiveToolOutputProjection = (preview: LiveToolOutputPreview) => string;
-
 /**
  * Whether `session` is homed on this thread. Thread bridges decode a handle
  * homed here to the local {@link AgentSession} object itself, so code running on
@@ -335,10 +312,6 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly hasInterruptibleInput: boolean;
 	/** Tool execution updates of tools still running, for mid-tool attach. */
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
-	/** Most recent projected Output, including its original dismissal deadline. */
-	getLiveToolOutputPreview(project?: LiveToolOutputProjection): LiveToolOutputPreview | undefined;
-	/** Dispatch facts for in-flight calls and retained Output candidates. */
-	getLiveToolOutputSnapshot(): readonly LiveToolOutputSnapshot[];
 	/** Await persistence of messages already emitted. */
 	settleInFlightMessagePersistence(): Promise<void>;
 	/** Session context for transcript rendering. */

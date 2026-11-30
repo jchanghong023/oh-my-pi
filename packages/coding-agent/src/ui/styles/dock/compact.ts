@@ -1,5 +1,5 @@
 /**
- * Terminal look of the compact five-row block (`col` role
+ * Terminal look of the compact activity block (`col` role
  * `omp.compact.activity`): the upstream tool frame around the rows, with the
  * block's live state choosing the border. Each row is a `row` role
  * `omp.compact.row`: its tag in its tone, two cells, then the text — swept
@@ -11,7 +11,9 @@ import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import type { CompactRow } from "../../../modes/interactive/compact-dock-view";
 import { termOf } from "../messages/fill";
+import { recentActivityRow } from "../pickers/agent-hub";
 import { frameInner, frameRows } from "../tools/frame";
 
 /** What the compact row's terminal look reads (`term` of `omp.compact.row`). */
@@ -25,8 +27,8 @@ export type CompactRowTerm = {
 	/** Theme token for the text. */
 	readonly detailTone: string;
 	readonly animated: boolean;
-	/** Terminal status glyph key before the tag (`status.success`, …). */
-	readonly icon?: "success" | "error" | "pending";
+	readonly icon?: CompactRow["icon"];
+	readonly tool?: CompactRow["tool"];
 	/** The row runs: draw the theme spinner frame instead of a static glyph. */
 	readonly iconRunning?: boolean;
 	/** The frame's top-edge label (the band trailer, when any). */
@@ -49,8 +51,24 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 		iconRunning && frames.length > 0
 			? frames[spinnerIndex(cx, frames.length)]!
 			: term.icon
-				? theme.symbols.symbol(`status.${term.icon}`)
+				? theme.symbols.symbol(term.icon)
 				: "";
+	if (term.tool) {
+		const { clock, name, took, startedAt } = term.tool;
+		const elapsed = startedAt === undefined ? took : `${Math.max(0, Math.floor((cx.now(true) - startedAt) / 1000))}s`;
+		const tail = elapsed ? theme.fg("dim", ` ${elapsed}`) : "";
+		const row = recentActivityRow(
+			theme,
+			{
+				clock,
+				title: name,
+				summary: textValue,
+				glyph: { text: icon, color: tone },
+			},
+			Math.max(1, cx.width - visibleWidth(tail)),
+		);
+		return { rows: [truncate(row + tail, cx.width)] };
+	}
 	const iconSlot = icon ? `${theme.fg(tone, icon)} ` : "  ";
 	const pad = term.pad === true ? " " : "";
 	const tag = tagText

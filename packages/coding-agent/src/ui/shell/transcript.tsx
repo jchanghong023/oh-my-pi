@@ -150,6 +150,9 @@ export class Transcript {
 	/** Blocks in order (reactive); while {@link stage}d, the staged ones. */
 	readonly blocks: Accessor<readonly TranscriptBlock[]> = () => this.#target().entries();
 
+	/** The displayed blocks; an incremental rebuild publishes them atomically on commit. */
+	readonly shownBlocks: Accessor<readonly TranscriptBlock[]> = () => this.#shown.entries();
+
 	/** The blocks' nodes, as the terminal draws them (reactive). */
 	readonly nodes: Accessor<readonly UiNode[]> = this.#shown.nodes;
 
