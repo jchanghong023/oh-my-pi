@@ -434,6 +434,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/** The brand's live state: the active clock runs, and an ask waits for the answer. */
 	activityState(): { running: boolean; awaiting: boolean } {
+		this.#revision();
 		return { running: this.#meter().since !== undefined, awaiting: this.#awaiting() };
 	}
 
@@ -537,7 +538,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	#attach(session: AgentViewSession): void {
 		this.#unsubscribe?.();
-		this.#unsubscribe = session.subscribe(event => {
+		const unsubscribeEvents = session.subscribe(event => {
 			// Every delta would rebuild the facts (account, context usage, compaction) hundreds of times a second.
 			if (event.type === "message_update") {
 				this.#queueStreamBump();
@@ -551,6 +552,14 @@ export class SessionStatusLine implements StatusLineModel {
 			else if (event.type === "agent_end") this.#settleVcs();
 			this.#queueBump("session");
 		});
+		// Closing a run can precede UI event dispatch or happen without an agent_end.
+		const unsubscribeRunState = session.subscribeRunState(state => {
+			if (state === "idle") this.markActivityEnd();
+		});
+		this.#unsubscribe = () => {
+			unsubscribeRunState();
+			unsubscribeEvents();
+		};
 		this.#quota.set(undefined);
 		this.#usageKey = "";
 	}
