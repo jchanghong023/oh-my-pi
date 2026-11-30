@@ -881,77 +881,41 @@ function Complete-InstallEnvironment {
     }
 }
 
-# Windows locks a running executable. Stop only processes whose executable path
-# matches the install target; unrelated omp.exe processes must remain untouched.
-function Stop-RunningOmp {
+# Windows cannot overwrite a running executable's image, but it does permit
+# renaming it, so an update moves the old binary aside and installs the new one.
+# Never end a user's process: when a rename is denied (antivirus, a handle
+# without delete sharing), retry briefly, then report the locked path and leave
+# the previous binary in place.
+function Move-InstallFileWithRetry {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$TargetPath
+        [string]$Source,
+        [Parameter(Mandatory = $true)]
+        [string]$Destination,
+        [Parameter(Mandatory = $true)]
+        [string]$EventPrefix,
+        [Parameter(Mandatory = $true)]
+        [string]$Action
     )
 
-    Set-InstallStage "kill_fallback"
-    Write-InstallLog WARN kill_fallback_started @{ target = "installed"; match_policy = "exact_executable_path"; timeout_ms = 10000 }
-    $running = @(Get-Process -Name "omp" -ErrorAction SilentlyContinue)
-    if (-not $running) {
-        Write-InstallLog INFO kill_fallback_completed @{ result = "absent"; matched_count = 0 }
-        return
-    }
-
-    $normalizedTarget = [System.IO.Path]::GetFullPath($TargetPath)
-    $matching = @()
-    $unreadableProcessIds = @()
-    foreach ($process in $running) {
+    $attempts = 5
+    for ($attempt = 1; ; $attempt++) {
         try {
-            $processPath = $process.Path
-            if ([string]::IsNullOrWhiteSpace($processPath)) {
-                throw "Executable path is unavailable."
-            }
-            $normalizedProcessPath = [System.IO.Path]::GetFullPath($processPath)
+            Move-InstallFile -Source $Source -Destination $Destination
+            return
         } catch {
-            Write-InstallLog WARN process_path_unavailable @{ peer_pid = $process.Id; result = "unreadable" }
-            $unreadableProcessIds += $process.Id
-            continue
-        }
-
-        if ([System.StringComparer]::OrdinalIgnoreCase.Equals($normalizedProcessPath, $normalizedTarget)) {
-            $matching += $process
-        }
-    }
-
-    if ($unreadableProcessIds) {
-        Write-InstallLog ERROR kill_fallback_failed @{ result = "unsafe_identity"; unreadable_count = $unreadableProcessIds.Count }
-        $processIds = $unreadableProcessIds -join ", "
-        throw "Cannot safely identify running omp processes because their executable paths are unavailable (PIDs: $processIds)."
-    }
-    if (-not $matching) {
-        Write-InstallLog INFO kill_fallback_completed @{ result = "no_matching_processes"; matched_count = 0 }
-        return
-    }
-
-    $processIds = ($matching | ForEach-Object { $_.Id }) -join ", "
-    Write-Host "[WARN] Force-stopping omp processes running from $normalizedTarget (PIDs: $processIds)." -ForegroundColor Yellow
-    $stopErrors = @()
-    $live = @($matching | Where-Object { -not $_.HasExited })
-    if ($live) {
-        $live | Stop-Process -Force -ErrorAction SilentlyContinue -ErrorVariable +stopErrors
-        # Wait only for processes that are still alive: Wait-Process throws for
-        # an already-exited handle and would report a false partial failure.
-        $live = @($live | Where-Object { -not $_.HasExited })
-        if ($live) {
-            $live | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue -ErrorVariable +stopErrors
+            $failure = $_
+            if ($attempt -lt $attempts) {
+                Write-InstallLog WARN "${EventPrefix}_retry" @{ result = "retry"; attempt = $attempt; attempts = $attempts }
+                Start-Sleep -Milliseconds (150 * $attempt)
+                continue
+            }
+            Write-InstallLog ERROR "${EventPrefix}_failed" @{ result = "locked"; attempts = $attempt }
+            throw ("Cannot {0}: source '{1}' or destination '{2}' is open in another program. " +
+                "No process was ended; close the program using it (or exclude the install directory from antivirus scanning), " +
+                "then retry the install. Last error: {3}") -f $Action, $Source, $Destination, $failure.Exception.Message
         }
     }
-
-    $remaining = @($matching | Where-Object { -not $_.HasExited })
-    if ($stopErrors.Count -and $remaining) {
-        Write-InstallLog WARN kill_fallback_partial @{ result = "partial"; error_count = $stopErrors.Count; matched_count = $matching.Count }
-    }
-    if ($remaining) {
-        Write-InstallLog ERROR kill_fallback_failed @{ result = "processes_remaining"; remaining_count = $remaining.Count }
-        $processIds = ($remaining | ForEach-Object { $_.Id }) -join ", "
-        throw "Failed to stop omp processes running from $normalizedTarget (PIDs: $processIds)."
-    }
-    Write-InstallLog INFO kill_fallback_completed @{ result = "stopped"; matched_count = $matching.Count }
 }
 
 function Clear-InstallAsides {
@@ -1134,8 +1098,8 @@ function Install-Binary {
     # not). Download to a unique same-directory temp file first so failed
     # downloads leave the old install working, then rename the old binary aside
     # so live sessions keep running, move the new one in, and roll back if that
-    # move fails. If the rename is blocked (e.g. by antivirus), fall back to
-    # force-stopping only processes running the install target.
+    # move fails. A locked path is reported after a short bounded retry; user
+    # processes are never ended.
     Write-Host "Downloading $BinaryName..."
     $TmpPath = Join-Path $InstallDir (".omp.tmp.{0}.{1}.exe" -f $PID, [System.Guid]::NewGuid().ToString("N"))
     $renamedAside = $false
@@ -1166,24 +1130,18 @@ function Install-Binary {
             [IO.File]::WriteAllText($rollbackGuard, "")
             try {
                 Write-InstallLog INFO old_binary_rename_started @{ target = "installed"; result = "started" }
-                Move-InstallFile -Source $OutPath -Destination $OldPath
+                Move-InstallFileWithRetry -Source $OutPath -Destination $OldPath -EventPrefix "old_binary_rename" -Action "move the installed binary aside"
                 $renamedAside = $true
                 Write-InstallLog INFO old_binary_rename_completed @{ result = "success"; old_image = "retained_aside" }
             } catch {
                 $renameFailure = $_
-                Write-InstallLog WARN old_binary_rename_failed (Get-InstallFailureFields $_)
-                Stop-RunningOmp -TargetPath $OutPath
-                Set-InstallStage "fallback_rename"
-                Write-InstallLog WARN old_binary_rename_started @{ result = "started"; reason = "after_kill_fallback"; attempt = 2 }
-                Move-InstallFile -Source $OutPath -Destination $OldPath
-                $renamedAside = $true
-                Write-InstallLog INFO old_binary_rename_completed @{ result = "success"; old_image = "retained_aside"; attempt = 2 }
+                throw
             }
         }
         try {
             Set-InstallStage "atomic_replace"
             Write-InstallLog INFO atomic_replace_started @{ target = "installed"; strategy = "move_candidate" }
-            Move-InstallFile -Source $TmpPath -Destination $OutPath
+            Move-InstallFileWithRetry -Source $TmpPath -Destination $OutPath -EventPrefix "atomic_replace" -Action "install the new binary"
             $installed = $true
             Write-InstallLog INFO atomic_replace_completed @{ result = "success" }
         } catch {
@@ -1194,7 +1152,7 @@ function Install-Binary {
                 try {
                     Set-InstallStage "rollback"
                     Write-InstallLog WARN rollback_started @{ target = "installed"; source = "old_image" }
-                    Move-InstallFile -Source $OldPath -Destination $OutPath
+                    Move-InstallFileWithRetry -Source $OldPath -Destination $OutPath -EventPrefix "rollback_restore" -Action "restore the previous binary"
                     $renamedAside = $false
                     Write-InstallLog INFO rollback_completed @{ result = "restored" }
                 } catch {
@@ -1287,7 +1245,7 @@ function Install-Binary {
                 if ($rollbackFailed -and (Test-Path -LiteralPath $OldPath -PathType Leaf)) {
                     $oldLiteral = "'" + $OldPath.Replace("'", "''") + "'"
                     Write-Host "Previous binary retained: $OldPath"
-                    Write-Host "To restore it only if the install target is still missing:"
+                    Write-Host "Close any program using the install target, then restore the previous binary:"
                     $guardLiteral = "'" + $rollbackGuard.Replace("'", "''") + "'"
                     Write-Host "try { [IO.File]::Move($oldLiteral, $targetLiteral); Remove-Item -LiteralPath $guardLiteral -Force } catch { throw }"
                 } elseif (-not $installed -and $verified -and (Test-Path -LiteralPath $OutPath -PathType Leaf)) {

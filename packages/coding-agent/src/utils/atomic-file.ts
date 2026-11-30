@@ -103,6 +103,77 @@ async function replaceAfterWindowsRenameFailure(
 	}
 }
 
+/** Windows denies `rename` over a mapped or running image but permits renaming the image itself. */
+function isWindowsReplaceDenial(error: unknown): boolean {
+	return (
+		process.platform === "win32" &&
+		(hasFsCode(error, "EPERM") || hasFsCode(error, "EACCES") || hasFsCode(error, "EBUSY") || isEexist(error))
+	);
+}
+
+function lockedTargetMessage(targetPath: string): string {
+	return (
+		`Cannot replace ${targetPath}: another program has it open. No process was ended; ` +
+		"close the program using it and retry."
+	);
+}
+
+/**
+ * Publish a staged executable over one that may still be running.
+ *
+ * Windows refuses to replace a running image in place (`EPERM`/`EBUSY`) but
+ * permits renaming the image, so after a short direct retry the destination is
+ * moved to `asidePath`, the staged file is published, and the aside is left for
+ * the caller to unlink best-effort once the image is gone. If publication still
+ * fails the aside is renamed back, so the destination is never missing. A
+ * process is never terminated. Returns whether the destination was moved aside.
+ */
+export async function replaceFileWithAside(
+	tempPath: string,
+	targetPath: string,
+	asidePath: string,
+): Promise<{ usedAside: boolean }> {
+	if (process.platform !== "win32") {
+		await fs.promises.rename(tempPath, targetPath);
+		return { usedAside: false };
+	}
+	const deadline = Date.now() + RENAME_RETRY_BUDGET_MS;
+	for (let attempts = 0; ; attempts++) {
+		try {
+			await fs.promises.rename(tempPath, targetPath);
+			return { usedAside: false };
+		} catch (error) {
+			if (!isWindowsReplaceDenial(error)) throw error;
+		}
+
+		try {
+			await fs.promises.rename(targetPath, asidePath);
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			if (!isWindowsReplaceDenial(error)) throw error;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) throw new Error(lockedTargetMessage(targetPath), { cause: error });
+			await Bun.sleep(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** attempts));
+			continue;
+		}
+
+		try {
+			await fs.promises.rename(tempPath, targetPath);
+			return { usedAside: true };
+		} catch (error) {
+			try {
+				await fs.promises.rename(asidePath, targetPath);
+			} catch (restoreError) {
+				throw new Error(
+					`${lockedTargetMessage(targetPath)} The previous executable could not be restored and is kept at ${asidePath}.`,
+					{ cause: toError(restoreError) },
+				);
+			}
+			throw new Error(`${lockedTargetMessage(targetPath)} The previous executable was restored.`, { cause: error });
+		}
+	}
+}
+
 /**
  * Write a file through a private temp sibling and publish it with a single
  * rename, so a reader never observes a half-written file and a failed write

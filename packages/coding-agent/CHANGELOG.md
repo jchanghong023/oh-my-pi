@@ -46,6 +46,7 @@
 - The built-in terminal UI uses English and retains Chinese tips, new-feature headings, and font reminders in the welcome area.
 - Unknown-model thinking probes are opt-in. Session memory defaults to multilingual embeddings, with the company service available when enabled and no explicit vector settings are supplied.
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
+- Windows installs and updates move a running `omp.exe` aside and never end the process using it.
 
 ### Fixed
 
@@ -76,6 +77,7 @@
 - Developer Test Agent batch commands wait for each queued file's background job to finish before starting the next file.
 - `omp superpowers` no longer fails to prepare the bundled Node launcher when two runs start at the same time.
 - `bun run local` no longer fails when another process still holds the native addon; it keeps the previous binary instead of leaving none.
+- `bun run local` replaces the installed executable and the native addon while older `omp` processes are still running; the old files are moved aside instead of blocking the build.
 
 ## [19.3.0] - 2026-11-28
 

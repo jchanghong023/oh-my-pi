@@ -4,7 +4,6 @@ import { randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { replaceFileAtomically } from "../packages/coding-agent/src/utils/atomic-file";
 
 const repoRoot = path.resolve(import.meta.dir, "..");
 
@@ -23,6 +22,30 @@ async function checkExistingTarget(target: string): Promise<void> {
 		throw error;
 	}
 	if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`Refusing to replace a non-regular file: ${target}`);
+}
+
+/**
+ * Remove asides left by earlier local installs once their image exited. A
+ * still-mapped image cannot be unlinked yet; the next run sweeps it.
+ */
+async function sweepStaleAsides(target: string): Promise<void> {
+	const dir = path.dirname(target);
+	const prefix = `${path.basename(target)}.old.`;
+	let entries: string[];
+	try {
+		entries = await fs.readdir(dir);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	for (const entry of entries) {
+		if (!entry.startsWith(prefix) || !/^\d+-\d+$/.test(entry.slice(prefix.length))) continue;
+		await fs.unlink(path.join(dir, entry)).catch(error => {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "EPERM" || code === "EACCES" || code === "EBUSY") return;
+			console.warn(`Could not remove previous omp image ${entry}: ${error}`);
+		});
+	}
 }
 
 async function main(): Promise<void> {
@@ -70,13 +93,26 @@ async function main(): Promise<void> {
 		console.log("Installing the local executable...");
 		await fs.mkdir(path.dirname(target), { recursive: true });
 		const installedPath = path.join(await fs.realpath(path.dirname(target)), path.basename(target));
+		await sweepStaleAsides(target);
 		await fs.copyFile(output, candidate, constants.COPYFILE_EXCL);
 		candidateCreated = true;
 		await checkExistingTarget(target);
-		// Publish over a running image without stopping it; failures restore the
-		// previous executable instead of leaving the install broken.
-		await replaceFileAtomically(candidate, target);
+		// Loaded here instead of at the top: `atomic-file` pulls the pi-utils barrel,
+		// whose eager re-exports (file-lock, sqlite, ptree, ...) map the natives
+		// addon. A top-level import would lock the addon this run is about to replace.
+		const { replaceFileWithAside } = await import("../packages/coding-agent/src/utils/atomic-file");
+		// Publish over a running image without stopping it: the old executable is
+		// moved aside and restored if the new one cannot be published.
+		const aside = `${target}.old.${process.pid}-${Date.now()}`;
+		const { usedAside } = await replaceFileWithAside(candidate, target, aside);
 		candidateCreated = false;
+		if (usedAside) {
+			await fs.unlink(aside).catch(error => {
+				console.warn(
+					`The previous omp image is still in use and stays at ${aside}; the next local install removes it (${error}).`,
+				);
+			});
+		}
 		console.log(
 			`Installed omp to ${installedPath} (total elapsed: ${((performance.now() - started) / 1000).toFixed(1)}s)`,
 		);
