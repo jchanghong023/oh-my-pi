@@ -12,7 +12,7 @@ import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
 import { SessionSelector } from "../src/ui/overlays/pickers/session-selector";
 import { TreeSelector } from "../src/ui/overlays/pickers/tree-selector";
-import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { firstOfKind, type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 const CTRL_N = "\x0e";
 const CTRL_P = "\x10";
@@ -378,6 +378,36 @@ describe("selector navigation keybindings", () => {
 
 		setKeybindings(KeybindingsManager.inMemory({ "app.tree.nextBranch": "ctrl+n" }));
 		expect(navigate([CTRL_N])).toEqual(["sibling-branch"]);
+	});
+
+	it("keeps branch navigation winning when a branch action claims Alt+Enter", () => {
+		setKeybindings(KeybindingsManager.inMemory({ "app.tree.nextBranch": "alt+enter" }));
+		const root = createMessageNode("root", null, "Root");
+		const active = createMessageNode("active", "root", "Active branch");
+		const result = createAgentMessageNode("result", "active", {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: [{ type: "text", text: "file.txt" }],
+			isError: false,
+			timestamp: 2,
+		} as AgentMessage);
+		active.children.push(result);
+		const sibling = createMessageNode("sibling", "root", "Sibling branch");
+		root.children.push(active, sibling);
+
+		const selected: string[] = [];
+		const selector = mountTree([root], "result", id => selected.push(id));
+
+		// Alt+Enter is claimed by branch navigation, so details fall back to Alt+I and the action stays listed.
+		const picker = firstOfKind(selector.term.surface.layer()[0]!, "picker")!;
+		const actions = (picker.props() as { actions?: readonly { id: string }[] }).actions ?? [];
+		expect(actions.map(action => action.id)).toContain("details");
+		selector.press("alt+i");
+		expect(selector.text()).toContain("Status: Success");
+
+		selector.press("alt+enter", "enter");
+		expect(selected).toEqual(["sibling"]);
 	});
 
 	it("recomputes branch targets after the filter changes", () => {

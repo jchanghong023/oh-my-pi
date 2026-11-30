@@ -397,8 +397,19 @@ async function runIpcSubprocessWorker<In, Out>(
 		shutdown();
 	}
 	const writeStdoutFrame = (message: Out): void => {
+		// Encoding and writing have different failure semantics: a payload that
+		// cannot be serialized is this call's error (the worker and its state
+		// survive), while a broken stdout transport means no frame can ever be
+		// delivered and the worker must be shut down.
+		let data: Buffer;
 		try {
-			const data = Buffer.from(encodeWorkerStdoutFrame(message));
+			data = Buffer.from(encodeWorkerStdoutFrame(message));
+		} catch (error) {
+			if (process.connected) throw error;
+			shutdown();
+			return;
+		}
+		try {
 			let offset = 0;
 			while (offset < data.length) {
 				const written = fs.writeSync(1, data, offset, data.length - offset);
@@ -433,7 +444,11 @@ async function runIpcSubprocessWorker<In, Out>(
 			return Promise.resolve();
 		}
 		if (options?.stdoutFrames) {
-			writeStdoutFrame(message);
+			try {
+				writeStdoutFrame(message);
+			} catch (error) {
+				return Promise.reject(error);
+			}
 			return Promise.resolve();
 		}
 		const { promise, resolve } = Promise.withResolvers<void>();

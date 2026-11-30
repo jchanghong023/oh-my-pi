@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	enumerateEvalPythonRuntimes,
 	enumeratePythonRuntimes,
 	filterEnv,
 	resolveExplicitPythonRuntime,
@@ -188,5 +189,64 @@ describe("enumeratePythonRuntimes", () => {
 
 		expect(enumeratePythonRuntimes(path.join(path.sep, "work"), {})).toEqual([]);
 		expect(() => resolvePythonRuntime(path.join(path.sep, "work"), {})).toThrow("Python executable not found");
+	});
+});
+
+describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
+	const originalOffline = process.env.OMP_OFFLINE;
+	afterEach(() => {
+		vi.restoreAllMocks();
+		if (originalOffline === undefined) delete process.env.OMP_OFFLINE;
+		else process.env.OMP_OFFLINE = originalOffline;
+	});
+
+	const companyPy = "/software/public/python/3.11.4/bin/python3.11";
+
+	it("cleans PATH candidates before dedup while the preset leads and venvs keep their env", () => {
+		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { ...platformDescriptor, value: "linux" });
+		process.env.OMP_OFFLINE = "1";
+		try {
+			const workDir = path.join(path.sep, "work");
+			const venvDir = path.join(workDir, ".venv");
+			const venvBin = path.join(venvDir, "bin");
+			const venvPy = path.join(venvBin, "python");
+			const systemPy = path.join(path.sep, "usr", "bin", "python3");
+			vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(path.join(path.sep, "home", "u", ".omp", "python-env"));
+			vi.spyOn(piUtils, "$whichAll").mockImplementation(bin =>
+				bin === "python3" || bin === "python" ? [systemPy] : [],
+			);
+			vi.spyOn(fs, "existsSync").mockImplementation(candidate => candidate === venvPy || candidate === companyPy);
+
+			const baseEnv = {
+				PATH: path.join(path.sep, "usr", "bin"),
+				VIRTUAL_ENV: venvDir,
+				CONDA_PREFIX: "/opt/conda",
+				CONDA_DEFAULT_ENV: "base",
+				PYTHONPATH: "/stale/py",
+				PYTHONHOME: "/stale/home",
+			};
+			const runtimes = enumerateEvalPythonRuntimes(workDir, baseEnv);
+
+			// Discovery's system candidate is now cleaned in place, so the dedup
+			// keeps it rather than skipping a cleaned PATH fallback by path.
+			expect(runtimes.map(runtime => runtime.pythonPath)).toEqual([companyPy, venvPy, systemPy]);
+			const [preset, venv, system] = runtimes;
+			for (const cleaned of [preset, system]) {
+				expect(cleaned.env.VIRTUAL_ENV).toBeUndefined();
+				expect(cleaned.env.CONDA_PREFIX).toBeUndefined();
+				expect(cleaned.env.CONDA_DEFAULT_ENV).toBeUndefined();
+				expect(cleaned.env.PYTHONPATH).toBeUndefined();
+				expect(cleaned.env.PYTHONHOME).toBeUndefined();
+				expect(cleaned.env.PATH).toBe(baseEnv.PATH);
+			}
+			// The detected venv keeps its activation environment.
+			expect(venv.venvPath).toBe(venvDir);
+			expect(venv.env.VIRTUAL_ENV).toBe(venvDir);
+			expect(venv.env.PYTHONPATH).toBe("/stale/py");
+			expect(venv.env.PATH).toBe(`${venvBin}${path.delimiter}${baseEnv.PATH}`);
+		} finally {
+			if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+		}
 	});
 });

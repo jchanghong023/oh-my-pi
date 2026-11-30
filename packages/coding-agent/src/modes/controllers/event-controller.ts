@@ -2494,7 +2494,7 @@ export class EventController {
 			const details = event.result.details as { op?: string; phases?: TodoPhase[] } | undefined;
 			if (details?.op !== "view" && details?.phases) this.ctx.setTodos(details.phases);
 		}
-		if (event.toolName === "bash" && this.ctx.cleanTranscript) {
+		if (event.toolName === "bash") {
 			const phases = lastBashTodoUpdate(event.result);
 			if (phases) this.ctx.setTodos(phases);
 		}

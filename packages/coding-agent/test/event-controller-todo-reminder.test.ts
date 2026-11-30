@@ -91,3 +91,28 @@ describe("EventController todo reminder", () => {
 		expect(ctx.setTodos).not.toHaveBeenCalled();
 	});
 });
+
+describe("EventController bash todo HUD", () => {
+	it("updates the HUD from a bash todo dispatch outside clean transcript mode", async () => {
+		const { ctx } = createContext();
+		const controller = new EventController(ctx);
+		// The fixture defaults to `detailed`, where `cleanTranscript` is false.
+		expect(ctx.cleanTranscript).toBe(false);
+		const phases = [{ name: "Implementation", tasks: [{ content: "ship", status: "completed" as const }] }];
+
+		await controller.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: "bash-todo-1",
+			toolName: "bash",
+			isError: false,
+			result: {
+				content: [{ type: "text", text: "" }],
+				details: {
+					toolCommands: [{ tool: "todo", mode: "execute", exitCode: 0, inner: { op: "set", phases } }],
+				},
+			},
+		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
+
+		expect(ctx.setTodos).toHaveBeenCalledWith(phases);
+	});
+});

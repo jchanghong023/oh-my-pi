@@ -2,21 +2,29 @@
 
 ## Purpose
 
-规定 fork 仓库的本地变更测试入口：以当前分支与 `upstream/main` 的 merge-base 为基准，使用 Bun 原生导入图选择受改动影响的 TypeScript 测试，并按需启用文件级并行。
+规定 fork 仓库的本地变更测试入口：以记录在根 `package.json` 的上游基线 SHA 为基准，使用 Bun 原生导入图选择受改动影响的 TypeScript 测试，并按需启用文件级并行。
 
 ## ADDED Requirements
 
-### Requirement: 按 merge-base 选择受影响的测试
+### Requirement: 按固定上游基线选择受影响的测试
 
-根 `package.json` MUST 提供 `test:changed` 脚本，以当前分支与 `upstream/main` 的 merge-base 作为 `bun test --changed` 的基准。
+根 `package.json` MUST 记录上游基线 SHA（`upstreamBaseline`），`test:changed` MUST 以该 SHA 作为 `bun test --changed` 的基准。命令 MUST 校验该 SHA 可解析为提交且是 `HEAD` 的祖先，并在启动测试前打印实际基线。基线缺失、无效或不是 `HEAD` 的祖先时，命令 MUST 以非零状态退出，MUST NOT 启动 `bun test`、回退到分支名或其他远端引用、或隐式联网解析。同步上游后 MUST 在同一提交中更新该字段。
 
 #### Scenario: 只运行受当前分支改动影响的测试
-- **WHEN** 当前分支相对 `upstream/main` 的 merge-base 有改动，且 Bun 的变更选择导入图识别到测试依赖这些改动
-- **THEN** `bun run test:changed` 只运行这些测试；仅在 `upstream/main` 一侧改动的测试不运行。
+- **WHEN** 当前分支相对记录的基线有改动，且 Bun 的变更选择导入图识别到测试依赖这些改动
+- **THEN** `bun run test:changed` 只运行这些测试；未合入当前 `HEAD` 的上游改动不运行。
+
+#### Scenario: 合并提交前的 fork 改动仍被选中
+- **WHEN** 同步上游时以合并提交接入新的上游基线，且 fork 改动分布在合并提交之前
+- **THEN** 基线是合入的上游提交，合并提交之前的 fork 改动仍属于选择范围。
 
 #### Scenario: 缺少有效的上游基准
-- **WHEN** `upstream/main` 不存在，或 merge-base 不能解析为有效提交
+- **WHEN** `package.json` 未记录基线、基线不能解析为提交，或基线不是 `HEAD` 的祖先
 - **THEN** 命令以非零状态退出，且 MUST NOT 启动 `bun test`、退回默认基准、隐式联网或改用其他远端引用。
+
+#### Scenario: 不依赖上游远端配置
+- **WHEN** 本机没有配置 `upstream` remote，或本地分支名与上游不同
+- **THEN** `test:changed` 仍使用记录的基线，结果与配置了 `upstream` 的环境一致。
 
 #### Scenario: 导入图之外的依赖
 - **WHEN** 测试与改动之间仅有子进程、运行时文件读取等依赖，或跨 workspace 包的依赖未出现在 Bun 的变更选择导入图中

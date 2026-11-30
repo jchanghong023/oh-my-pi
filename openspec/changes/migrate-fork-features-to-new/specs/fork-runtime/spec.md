@@ -102,6 +102,22 @@ OMP MUST 默认限制每个主会话同时运行至多 32 个后台任务，含�
 - **WHEN** 在 Linux 公司内网模式下首次实际运行 Python Eval
 - **THEN** 优先尝试预设的 Python 3.11 路径，不可用时再查找兼容解释器。
 
+#### Scenario: 回退解释器清理旧环境
+- **WHEN** Linux 公司内网模式使用预设或 PATH 回退解释器，且启动环境带有 `PYTHONPATH` 等变量
+- **THEN** 回退候选在去重前清除 `PYTHONPATH`、`PYTHONHOME`、`VIRTUAL_ENV`、`CONDA_PREFIX` 和 `CONDA_DEFAULT_ENV`；显式选择的 venv 候选保留其检测环境。
+
+### Requirement: JS Eval 输出帧与内核存活
+
+JS Eval 子进程的 stdout 帧 MUST 区分编码失败与传输失败。编码失败 MUST 只让本次调用报错，MUST NOT 关闭 worker 或丢失内核状态；写入 stdout 失败 MAY 关闭 worker。读取端 MUST 逐帧隔离错误；单帧处理失败 MUST NOT 停止读取后续帧；不可恢复的流失败 MUST 通知等待方并结束，MUST NOT 静默停止。
+
+#### Scenario: 编码失败后内核状态保留
+- **WHEN** 一次 Eval 调用向工具参数传入不可编码的值，stdout 帧编码失败
+- **THEN** 本次调用返回错误；worker 保持运行；下一次 Eval 仍能读取原有变量。
+
+#### Scenario: 单帧消费错误不中断后续帧
+- **WHEN** 读取端处理一帧时抛出可恢复错误
+- **THEN** 该帧按错误处理，读取循环继续；不可恢复的流错误通知等待方并结束，不静默停止读管道。
+
 ### Requirement: Windows 主进程代理
 
 Windows 主进程的 HTTP(S) 请求 MUST 支持系统静态代理及按公司地址规则直连内网站点。
@@ -109,6 +125,10 @@ Windows 主进程的 HTTP(S) 请求 MUST 支持系统静态代理及按公司地
 #### Scenario: 显式代理覆盖系统规则
 - **WHEN** 应用或环境变量显式配置代理
 - **THEN** 显式设置先于系统代理默认和公司地址规则。
+
+#### Scenario: 手动跟随重定向保留请求语义
+- **WHEN** 系统代理包装手动跟随重定向，且调用方传入 `Request` 或 `RequestInit`
+- **THEN** 重定向后的请求保留调用方实际使用的 Request 语义；跨域仍剥离敏感头，不可重放的请求体仍拒绝。
 
 ### Requirement: HTTPS 证书策略的适用范围
 
@@ -121,6 +141,10 @@ OMP 使用 Node 或托管 Git 发起的 HTTPS 请求 MUST 支持清单规定的�
 #### Scenario: 二进制下载与发行元数据
 - **WHEN** `omp update` 解析发行元数据或下载跳转，或下载经校验的二进制
 - **THEN** 元数据和跳转严格校验证书；二进制下载沿用运行期证书策略，且只有 SHA-256 校验通过后才安装或替换。
+
+#### Scenario: 系统 Git 配置探测失败后重试
+- **WHEN** 首次发现系统 Git 配置路径失败（Git 缺失、超时或返回非零）
+- **THEN** 不缓存失败结果；后续调用重新探测；成功结果可缓存；探测失败时保留 Git 原生证书校验默认。
 
 ### Requirement: 运行诊断日志
 

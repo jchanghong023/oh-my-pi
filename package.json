@@ -1,6 +1,7 @@
 {
 	"name": "omp",
 	"private": true,
+	"upstreamBaseline": "828ffec8b1",
 	"homepage": "https://omp.sh",
 	"license": "MIT",
 	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
@@ -82,7 +83,7 @@
 		"test": "bun scripts/ci-test-ts.ts local",
 		"test:ts": "bun scripts/ci-test-ts.ts local-ts",
 		"test:tern": "OMP_REQUIRE_TERN=1 bun test packages/coding-agent/test/tern-interactions.test.ts",
-		"test:changed": "base=$(git merge-base upstream/main HEAD 2>/dev/null || git merge-base origin/main HEAD 2>/dev/null || git merge-base upstream HEAD 2>/dev/null) && git cat-file -e \"$base\" 2>/dev/null || (bun -e 'console.error(\"test:changed: no upstream/main, origin/main, or local upstream branch to diff against\"); process.exit(1)'; exit 1) && PI_TEST_RUNTIME=1 BUN_JSC_useConcurrentGC=0 BUN_JSC_numberOfGCMarkers=1 bun test --changed=\"$base\" --parallel=8",
+		"test:changed": "base=$(bun -e 'process.stdout.write(require(\"./package.json\").upstreamBaseline ?? \"\")') && test -n \"$base\" && git cat-file -e \"$base^{commit}\" 2>/dev/null && git merge-base --is-ancestor \"$base\" HEAD 2>/dev/null || (bun -e 'console.error(\"test:changed: package.json upstreamBaseline must be a commit that is an ancestor of HEAD\"); process.exit(1)'; exit 1) && echo \"test:changed: baseline $base\" && PI_TEST_RUNTIME=1 BUN_JSC_useConcurrentGC=0 BUN_JSC_numberOfGCMarkers=1 bun test --changed=\"$base\" --parallel=8",
 		"test:rs": "bun scripts/run-rs-task.ts test:rs",
 		"check": "bun run --parallel check:ts check:rs",
 		"check:ts": "bun run check:tools && bun run --filter './packages/*' --sequential --if-present check:types",

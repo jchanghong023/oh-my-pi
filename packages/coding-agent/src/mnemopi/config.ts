@@ -85,9 +85,9 @@ export function resolveMnemopiEmbeddingOptions(
 	// other than the multilingual variant falls back to the English default.
 	const variantModel =
 		embeddingVariant === "multilingual" ? "intfloat/multilingual-e5-large" : "BAAI/bge-base-en-v1.5";
-	const embeddingApiUrl =
-		cfgMnemopiEmbeddingApiUrl.get(settings) ??
-		(Bun.env.MNEMOPI_EMBEDDING_API_URL || Bun.env.OPENROUTER_BASE_URL || undefined);
+	// A chat base URL is not an embedding configuration; only Mnemopi's own
+	// environment variable supplies a default endpoint.
+	const embeddingApiUrl = cfgMnemopiEmbeddingApiUrl.get(settings) ?? (Bun.env.MNEMOPI_EMBEDDING_API_URL || undefined);
 	const company = getCompanyEmbeddingDefaults(settings);
 	return {
 		noEmbeddings: cfgMnemopiNoEmbeddings.get(settings),
@@ -96,9 +96,11 @@ export function resolveMnemopiEmbeddingOptions(
 		embeddingApiUrl,
 		embeddingApiKey:
 			resolveKeyReference(cfgMnemopiEmbeddingApiKey.get(settings)) ??
-			// Let the managed OpenRouter resolver run before the environment fallback.
+			// Only explicit embedding credentials may accompany a custom endpoint; chat
+			// API keys are not embedding configuration. The official OpenRouter host
+			// stays unset so the managed OpenRouter resolver supplies its key.
 			(embeddingApiUrl && !hostMatchesUrl(embeddingApiUrl, "openrouter")
-				? Bun.env.MNEMOPI_EMBEDDING_API_KEY || Bun.env.OPENROUTER_API_KEY || Bun.env.OPENAI_API_KEY || undefined
+				? Bun.env.MNEMOPI_EMBEDDING_API_KEY || undefined
 				: undefined),
 		// Applied last: a company default never overrides an explicit setting.
 		...company,

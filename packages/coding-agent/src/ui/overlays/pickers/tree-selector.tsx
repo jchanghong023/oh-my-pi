@@ -228,7 +228,11 @@ function toolDetails(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tre
 	return undefined;
 }
 
-/** Candidate keys for opening a tool record, in order; navigation bindings win over it. */
+/**
+ * Candidate keys for opening a tool record, in order. `onKey` checks branch navigation first, and a
+ * candidate claimed by a branch action is skipped here, so a branch binding always wins; when every
+ * candidate is taken the details action keeps no key but stays in the action menu.
+ */
 const TREE_BRANCH_ACTIONS = ["app.tree.previousBranch", "app.tree.nextBranch"] as const;
 function treeDetailsKey(): string {
 	const keybindings = getKeybindings();

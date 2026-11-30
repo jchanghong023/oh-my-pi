@@ -15,16 +15,6 @@ import {
 
 const cachedCompanyToken: ApiKeyResolver = () => getCompanyConfig()?.token;
 
-/** Only the official host and its existing www alias use OpenRouter's default routing rules. */
-function isOpenRouterEmbeddingUrl(baseUrl: string): boolean {
-	try {
-		const { hostname } = new URL(baseUrl);
-		return hostname === "openrouter.ai" || hostname === "www.openrouter.ai";
-	} catch {
-		return false;
-	}
-}
-
 function skip(reason: string): undefined {
 	logger.info("Company embedding defaults skipped", { component: "company-embeddings", reason });
 	return undefined;
@@ -47,11 +37,8 @@ export function getCompanyEmbeddingDefaults(settings: Settings): Partial<Mnemopi
 	// Explicit vector configuration remains authoritative; never send company credentials to its URL.
 	const model = cfgMnemopiEmbeddingModel.get(settings)?.trim();
 	const modelConfigured = model ? true : settings.isConfigured(cfgMnemopiEmbeddingModel);
-	const genericApiUrl = Bun.env.OPENROUTER_BASE_URL;
-	const genericUrlRoutesToApi =
-		genericApiUrl !== undefined && genericApiUrl !== "" && !isOpenRouterEmbeddingUrl(genericApiUrl);
-	// Generic API keys are shared with other providers; only a custom generic URL or
-	// Mnemopi's explicit API-routing flag makes them embedding configuration here.
+	// Only Mnemopi's own embedding settings and environment variables count as vector
+	// configuration; generic chat API endpoints and keys are not embedding setup.
 	const overrideReason = modelConfigured
 		? "explicit_model"
 		: settings.isConfigured(cfgMnemopiEmbeddingApiUrl)
@@ -62,11 +49,9 @@ export function getCompanyEmbeddingDefaults(settings: Settings): Partial<Mnemopi
 					? "environment_url"
 					: Bun.env.MNEMOPI_EMBEDDING_API_KEY
 						? "environment_credentials"
-						: genericUrlRoutesToApi
-							? "generic_api_gateway"
-							: envTruthy("MNEMOPI_EMBEDDINGS_VIA_API")
-								? "generic_api_requested"
-								: undefined;
+						: envTruthy("MNEMOPI_EMBEDDINGS_VIA_API")
+							? "api_routing_requested"
+							: undefined;
 	if (overrideReason) return skip(overrideReason);
 	// An explicitly configured variant is a user-chosen local model too; only the
 	// schema default yields to the company lane.

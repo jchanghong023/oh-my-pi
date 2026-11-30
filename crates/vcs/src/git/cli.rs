@@ -245,12 +245,15 @@ async fn git_tls_config(cwd: &Path) -> Option<tempfile::NamedTempFile> {
 		return write_git_tls_config(&cwd.join(configured));
 	}
 
-	static SYSTEM_CONFIG: tokio::sync::OnceCell<Option<PathBuf>> =
-		tokio::sync::OnceCell::const_new();
+	// Cache only a successful discovery: a transient failure (git missing, older
+	// Git without `var GIT_CONFIG_SYSTEM`, timeout) must be retried on the next
+	// call, while a failed call still returns None to keep Git's native
+	// defaults.
+	static SYSTEM_CONFIG: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
 	let system = SYSTEM_CONFIG
-		.get_or_init(|| discover_git_system_config(cwd))
+		.get_or_try_init(|| async { discover_git_system_config(cwd).await.ok_or(()) })
 		.await
-		.as_deref()?;
+		.ok()?;
 	write_git_tls_config(system)
 }
 

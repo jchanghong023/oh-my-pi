@@ -48,7 +48,7 @@ export async function replaceFileAtomically(tempPath: string, targetPath: string
 			// Windows denials.
 			if (process.platform !== "win32" || !hasFsCode(error, "EBUSY")) {
 				if (!hasFsCode(error, "EPERM") && !isEexist(error)) throw error;
-				await replaceAfterWindowsRenameFailure(tempPath, targetPath, error);
+				await replaceAfterWindowsRenameFailure(tempPath, targetPath, error, deadline);
 				return;
 			}
 			const remaining = deadline - Date.now();
@@ -62,13 +62,17 @@ async function replaceAfterWindowsRenameFailure(
 	tempPath: string,
 	targetPath: string,
 	renameError: unknown,
+	deadline: number,
 ): Promise<void> {
 	const backupPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.bak`;
 	try {
 		await fs.promises.rename(targetPath, backupPath);
 	} catch (error) {
 		if (isEnoent(error)) {
-			await fs.promises.rename(tempPath, targetPath);
+			// The destination vanished between the failed replace and moving it
+			// aside, usually because a concurrent writer removed it. Publish the
+			// staged file within the same budget instead of a single bare rename.
+			await publishAfterVanishedDestination(tempPath, targetPath, renameError, deadline);
 			return;
 		}
 		throw renameError;
@@ -99,6 +103,37 @@ async function replaceAfterWindowsRenameFailure(
 				backupPath,
 				error: toError(error).message,
 			});
+		}
+	}
+}
+
+/**
+ * Publish the staged file after the destination disappeared mid-replacement.
+ * `ENOENT` from a rename is usually another writer racing the same directory,
+ * so retry with the same backoff as the other Windows rename failures; anything
+ * else is a real failure and propagates unchanged.
+ */
+async function publishAfterVanishedDestination(
+	tempPath: string,
+	targetPath: string,
+	renameError: unknown,
+	deadline: number,
+): Promise<void> {
+	for (let failures = 0; ; failures++) {
+		try {
+			await fs.promises.rename(tempPath, targetPath);
+			return;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) {
+				throw new Error(
+					`Cannot publish ${targetPath}: the destination disappeared during atomic replacement ` +
+						`(publish: ${toError(error).message}; replace: ${toError(renameError).message}).`,
+					{ cause: toError(renameError) },
+				);
+			}
+			await Bun.sleep(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** failures));
 		}
 	}
 }

@@ -87,3 +87,12 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 - 高度裁剪：`compact-file-diff.test.ts` 断言卡片按可用行裁剪（超高时显示 `+N more files`），e2e 在 120×10 下边框仍闭合、输入框可用。
 - CHANGELOG：`packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]` 已覆盖五行区块与模式隔离、状态字形、实时差异默认可见且裁剪、`Ctrl+O`／`Esc`／PageUp 等键、输入框 Up/Down，以及 11.14 的底栏默认变化；本轮补全五行区块「只按内容增长并保留到新会话」的表述。
 - 未验证：真实 PTY 中的滚动手感与逐帧动画观感、真实焦点／会话切换本身（仅覆盖共享 `restore` 路径）、原生渲染路径目测。10.14 的完整切换门槛仍被 11.10、11.12、11.13 和最终发行产物阻塞。
+
+## 第 14 节 cad32664e 复查收口
+
+- 基准：`cad32664ee` 的复查发现；固定上游基线 `828ffec8b1`。
+- 门禁：`bun run fmt`、`bun run check` exit 0（仅既有 `serde_json` unused 依赖警告）；`bun run test:changed` 打印基线 `828ffec8b1` 并运行 9690 pass / 241 skip / 0 fail（9931 tests / 912 files）；`bun run test:rs` 6774 passed / 21 skipped / 0 failed。
+- 定向测试：14 个文件 139 pass / 1 skip / 0 fail，覆盖 Eval 编码失败与取消输出、embedding 路由隔离、Python 回退环境、Todo HUD、原子替换 ENOENT 重试、代理重定向语义、tree 键冲突和子代理 recent output。
+- 14.11/14.14 已补验证：Windows x64 上 `atomic-file.test.ts` 2 pass；`task-recent-output.test.ts` 1 pass，真实 `[took 2.5s]`/`[exit code 0]` 保留，生成截断提示仍被剥离。
+- `USER_FEATURES.md` 已同步 UF-01、UF-05、UF-37、UF-43、UF-46、UF-47、UF-48、UF-58、UF-59。
+- 10.14 仍需在本节改动后的候选提交上重跑；11.10、11.12、11.13 仍未完成。普通用户 embedding 默认保持多语言，产品决定未变更。

@@ -360,6 +360,48 @@ describe("installGlobalProxyFetch", () => {
 		expect(calls[0].proxy).toBeUndefined();
 	});
 
+	it("carries Request semantics across manually followed redirect hops", async () => {
+		type HopInit = RequestInit & { proxy?: string | false };
+		const hops: HopInit[] = [];
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			hops.push(init ?? {});
+			return hops.length === 1
+				? new Response(null, { status: 302, headers: { location: "http://redirect.example.net/next" } })
+				: new Response("ok");
+		}) as typeof globalThis.fetch;
+		__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
+		installGlobalProxyFetch();
+
+		const request = new Request("http://api.example.com/start", {
+			method: "GET",
+			credentials: "include",
+			cache: "no-store",
+			mode: "cors",
+		});
+		// Bun's Request getters leave these empty, so pin them to prove the merge.
+		Object.defineProperty(request, "referrer", { value: "http://ref.example.com/page" });
+		Object.defineProperty(request, "referrerPolicy", { value: "no-referrer" });
+		Object.defineProperty(request, "integrity", { value: "sha256-abc" });
+		Object.defineProperty(request, "keepalive", { value: true });
+
+		const response = await fetch(request, { cache: "reload" });
+		expect(await response.text()).toBe("ok");
+		expect(hops).toHaveLength(2);
+		expect(hops[0].proxy).toBe(PROXY);
+		expect(hops[1].proxy).toBe(PROXY);
+		expect(hops[1]).toMatchObject({
+			method: "GET",
+			credentials: "include",
+			cache: "reload",
+			referrer: "http://ref.example.com/page",
+			referrerPolicy: "no-referrer",
+			mode: "cors",
+			integrity: "sha256-abc",
+			keepalive: true,
+			redirect: "manual",
+		});
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"reaches a Unix-socket service instead of sending it to PI_PROXY",
 		async () => {

@@ -15,6 +15,14 @@
 - **THEN** 终端更新显示，当前请求、工具执行和对话保持原状。
 - **AND** `clean` 收起常规工具活动、结果图片、思考内容和自动后台完成通知；`compact` 同样收起这些内容，但默认在输入框上方的实时区显示本轮文件差异。
 
+### Requirement: Todo 面板刷新
+
+Todo 面板刷新 MUST 与显示模式无关。Bash 结果携带的 todo 更新在 `detailed`、`concise`、`clean` 和 `compact` 下都 MUST 更新 HUD；`cleanTranscript` 只控制转录清理，MUST NOT 门控 HUD 更新。
+
+#### Scenario: Bash 派发的 todo 更新
+- **WHEN** 一次 Bash 调用修改了 todo，且当前处于任一显示模式
+- **THEN** HUD 显示最新 todo；转录清理行为不变。
+
 ### Requirement: 紧凑五行状态区
 
 `compact` MUST 在输入框上方使用唯一的五行状态区：摘要行（可选）、OMP 动作行、最多三行内容。终端 MUST 用与上游工具卡片一致的边框框住这五行；边框不计入五行内容，最多额外占两行。区块 MUST 从 0 行按内容增长到最多 5 行，不预留空行；已经长出的高度 MUST 只增不减，内容结束、冻结和显示模式切换 MUST NOT 让它收起。终态组可以被更高优先级内容替换，但高度 MUST 由保留组填充。只有新会话（含 `/clear`）、`/delete` 成功或切换查看的会话后归零。
@@ -120,6 +128,10 @@ OMP 行 MUST 显示实际动作：执行工具、压缩上下文、重试、等�
 #### Scenario: 搜索并打开工具记录
 - **WHEN** 用户搜索工具目的、选中记录，然后按 `Alt+Enter` 或界面提示的替代键
 - **THEN** 显示实际输入、结果和状态，`Shift+Up` 和 `Shift+Down` 滚动详情。
+
+#### Scenario: 自定义分支键与导航键冲突
+- **WHEN** 用户把 `app.tree.previousBranch` 或 `app.tree.nextBranch` 绑定到与工具记录打开键相同的按键
+- **THEN** 导航键保持优先，工具记录仍可从未绑定快捷键的动作菜单打开；默认导航键不变。
 
 ### Requirement: 输入框与底栏默认布局
 

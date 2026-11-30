@@ -293,6 +293,12 @@ export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string,
 	delete env.CONDA_DEFAULT_ENV;
 	delete env.PYTHONPATH;
 	delete env.PYTHONHOME;
+	// Discovery already added PATH interpreters carrying the dirty base env, and
+	// the dedup below would then skip their cleaned fallbacks by path. Clean them
+	// in place; venv and managed candidates keep their detected environment.
+	for (const runtime of runtimes) {
+		if (!runtime.venvPath) runtime.env = env;
+	}
 	if (fs.existsSync(COMPANY_OFFLINE_PYTHON)) {
 		const existing = runtimes.findIndex(runtime => runtime.pythonPath === COMPANY_OFFLINE_PYTHON);
 		if (existing !== -1) runtimes.splice(existing, 1);

@@ -109,6 +109,68 @@ describe("loadMnemopiConfig embedding input type", () => {
 	});
 });
 
+// A chat base URL or generic API key is not an embedding configuration: only Mnemopi's own
+// settings and environment variables may select an embedding route or credential.
+describe("loadMnemopiConfig embedding endpoint credentials", () => {
+	function withEnv<T>(env: Record<string, string | undefined>, run: () => T): T {
+		const previous = new Map<string, string | undefined>();
+		for (const key of Object.keys(env)) previous.set(key, Bun.env[key]);
+		try {
+			for (const [key, value] of Object.entries(env)) {
+				if (value === undefined) delete Bun.env[key];
+				else Bun.env[key] = value;
+			}
+			return run();
+		} finally {
+			for (const [key, value] of previous) {
+				if (value === undefined) delete Bun.env[key];
+				else Bun.env[key] = value;
+			}
+		}
+	}
+
+	it("does not adopt OPENROUTER_BASE_URL as an embedding endpoint", () => {
+		const embeddingApiUrl = withEnv(
+			{ OPENROUTER_BASE_URL: "https://chat-gateway.example/v1", MNEMOPI_EMBEDDING_API_URL: undefined },
+			() => mnemopiConfigFor({}).providerOptions.embeddingApiUrl,
+		);
+		expect(embeddingApiUrl).toBeUndefined();
+	});
+
+	it("ignores generic chat keys for an explicit custom embedding URL", () => {
+		const options = withEnv(
+			{
+				OPENROUTER_API_KEY: "sk-or-chat",
+				OPENAI_API_KEY: "sk-openai-chat",
+				MNEMOPI_EMBEDDING_API_KEY: undefined,
+			},
+			() => mnemopiConfigFor({ "mnemopi.embeddingApiUrl": "https://embeddings.example/v1" }).providerOptions,
+		);
+		expect(options.embeddingApiUrl).toBe("https://embeddings.example/v1");
+		expect(options.embeddingApiKey).toBeUndefined();
+	});
+
+	it("uses MNEMOPI_EMBEDDING_API_KEY for an explicit custom embedding URL", () => {
+		const embeddingApiKey = withEnv(
+			{ MNEMOPI_EMBEDDING_API_KEY: "sk-mnemopi-embedding", OPENROUTER_API_KEY: "sk-or-chat" },
+			() =>
+				mnemopiConfigFor({ "mnemopi.embeddingApiUrl": "https://embeddings.example/v1" }).providerOptions
+					.embeddingApiKey,
+		);
+		expect(embeddingApiKey).toBe("sk-mnemopi-embedding");
+	});
+
+	it("leaves the official OpenRouter endpoint to the managed resolver", () => {
+		const embeddingApiKey = withEnv(
+			{ OPENROUTER_API_KEY: "sk-or-chat", MNEMOPI_EMBEDDING_API_KEY: undefined },
+			() =>
+				mnemopiConfigFor({ "mnemopi.embeddingApiUrl": "https://openrouter.ai/api/v1" }).providerOptions
+					.embeddingApiKey,
+		);
+		expect(embeddingApiKey).toBeUndefined();
+	});
+});
+
 describe("loadMnemopiConfig database path resolution", () => {
 	it("resolves a blank dbPath to persistent agent storage", () => {
 		const agentDir = "/tmp/mnemopi-blank-db-path-test";

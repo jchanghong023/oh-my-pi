@@ -384,7 +384,18 @@ export function createWorkerSubprocess<Outbound>(options: {
 		const dispatch = (line: string): void => {
 			const frame = decodeWorkerStdoutFrame(line.replace(/\r$/, ""));
 			if (!frame) return;
-			for (const handler of inbound) handler(frame.message as Outbound);
+			for (const handler of inbound) {
+				try {
+					handler(frame.message as Outbound);
+				} catch (error) {
+					// A subscriber fault belongs to this frame alone: reporting it
+					// through `errors` would recycle the worker, so log it and keep
+					// reading (and delivering) subsequent frames.
+					logger.error(`${options.exitLabel}: stdout frame handler failed`, {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
 		};
 		void (async () => {
 			const reader = stdout.getReader();
@@ -402,8 +413,15 @@ export function createWorkerSubprocess<Outbound>(options: {
 				}
 				pending += decoder.decode();
 				if (pending) dispatch(pending);
-			} catch {
-				// The pipe closed; the exit path reports any worker failure.
+			} catch (error) {
+				// An unrecoverable stdout read means no later frame can reach a
+				// subscriber; surface it to waiters instead of silently stopping.
+				// A deliberate teardown (terminate/normal close) is reported by the
+				// close/exit path, so it is not a fault here.
+				if (!intentionalExit.value) {
+					const err = new Error(`${options.exitLabel}: stdout frame reader failed`, { cause: error });
+					for (const handler of errors) handler(err);
+				}
 			} finally {
 				reader.releaseLock();
 			}

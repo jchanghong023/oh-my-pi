@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createWorkerSubprocess, type SpawnedSubprocess } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import { encodeWorkerStdoutFrame } from "@oh-my-pi/pi-coding-agent/subprocess/stdout-frame";
 
 interface FakeWorkerOutbound {
 	type: "pong";
@@ -26,13 +27,15 @@ interface FakeWorker {
 /**
  * Stand in for the worker child at the `Bun.spawn` boundary. The contract under test is the
  * wrapper's: what it does with the stderr target and the exit Bun reports. A real child adds
- * only process start-up time, which under a loaded machine is unbounded.
+ * only process start-up time, which under a loaded machine is unbounded. `stdout` supplies the
+ * piped stream a `stdoutFrames` worker reads.
  */
-function fakeWorkerSpawn(): FakeWorker {
+function fakeWorkerSpawn(stdout?: ReadableStream<Uint8Array>): FakeWorker {
 	let options: Bun.SpawnOptions.OptionsObject<"ignore", "ignore", number> | undefined;
 	const exited = Promise.withResolvers<number>();
 	const proc = {
 		pid: 12345,
+		stdout,
 		exited: exited.promise,
 		kill(signal?: NodeJS.Signals) {
 			worker.exit(null, signal ?? "SIGTERM");
@@ -201,4 +204,61 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 		expect(exitCode).toBe(1);
 		expect(stdout).toBe("BEFORE_THROW");
 	}, 20_000);
+});
+
+describe("worker stdout frame dispatch", () => {
+	function pipedStdout(): {
+		stdout: ReadableStream<Uint8Array>;
+		controller: ReadableStreamDefaultController<Uint8Array>;
+	} {
+		let controller!: ReadableStreamDefaultController<Uint8Array>;
+		const stdout = new ReadableStream<Uint8Array>({
+			start(c) {
+				controller = c;
+			},
+		});
+		return { stdout, controller };
+	}
+
+	it("keeps delivering later frames after a frame handler throws", async () => {
+		const { stdout, controller } = pipedStdout();
+		fakeWorkerSpawn(stdout);
+		const sub = createWorkerSubprocess<FakeWorkerOutbound>({
+			spawnCommand,
+			env: {},
+			exitLabel: "stdout subprocess",
+			stdoutFrames: true,
+		});
+		const received: string[] = [];
+		const bothFrames = Promise.withResolvers<void>();
+		// Subscribed first so every frame reaches it before the collecting handler.
+		sub.inbound.add(() => {
+			throw new Error("handler boom");
+		});
+		sub.inbound.add(message => {
+			received.push(message.id);
+			if (received.length === 2) bothFrames.resolve();
+		});
+		const encoder = new TextEncoder();
+		controller.enqueue(encoder.encode(encodeWorkerStdoutFrame({ type: "pong", id: "one" })));
+		controller.enqueue(encoder.encode(encodeWorkerStdoutFrame({ type: "pong", id: "two" })));
+		await bothFrames.promise;
+		expect(received).toEqual(["one", "two"]);
+	});
+
+	it("surfaces an unrecoverable stdout read error to the error handlers", async () => {
+		const { stdout, controller } = pipedStdout();
+		fakeWorkerSpawn(stdout);
+		const sub = createWorkerSubprocess<FakeWorkerOutbound>({
+			spawnCommand,
+			env: {},
+			exitLabel: "stdout subprocess",
+			stdoutFrames: true,
+		});
+		const error = firstWorkerError(sub);
+		controller.error(new Error("pipe exploded"));
+		const err = await error;
+		expect(err.message).toContain("stdout subprocess: stdout frame reader failed");
+		expect((err.cause as Error).message).toBe("pipe exploded");
+	});
 });

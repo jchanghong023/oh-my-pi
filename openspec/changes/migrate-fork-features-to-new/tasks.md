@@ -128,3 +128,20 @@
 ## 13. 子代理委托默认值
 
 - [x] 13.1 只在 `packages/coding-agent/src/task/settings.ts` 复用 `isCompanyOffline()` 调整 `task.eager` 默认值：`OMP_OFFLINE` 公司内网模式默认 `always`，其他环境（含仅 `--offline`）默认 `preferred`；显式配置优先，`default` 仍可手动选择，不改提示词和工具逻辑。用隔离配置核对三种默认场景与显式覆盖，运行受影响的现有 task/eager 测试，并在 `packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]` 记录默认变化。（清单 UF-57）
+
+## 14. cad32664e 复查收口
+
+第 14 节会改变候选提交，10.14 必须在本节闭合后重跑；9.1 的 `upstream/main` 基准由 14.5 取代，首轮记录保留。复查编号 3、4、9 已由用户删除，不立项。普通用户 embedding 默认是否改为上游英文模型仍是产品决定，未纳入本节；当前 `UF-37` 和对应规格保持多语言默认。
+
+- [x] 14.1 在 `packages/coding-agent/src/cli.ts` 的 stdout 帧写入路径修复编码失败误关 worker：把编码失败与管道写入失败分开处理，编码失败只让本次调用报错并保留内核，写入失败才结束 worker。用同一内核先设置变量，再以不可编码参数触发失败，确认下一次 Eval 仍能读取该变量。（复查 1）
+- [x] 14.2 隔离 embedding 地址与凭据：聊天 base URL（如 `OPENROUTER_BASE_URL`）不得隐式决定 embedding 路由；自定义 embedding 地址只使用显式向量凭据，不回退通用聊天密钥；官方 OpenRouter 地址沿用现有托管解析。配置层 `packages/coding-agent/src/mnemopi/config.ts` 与公司默认 `packages/coding-agent/src/mnemopi/company-embeddings.ts` 一起修，显式向量设置优先、公司默认不覆盖。（复查 2）
+- [x] 14.5 把 `test:changed` 基准改为 `package.json` 记录的固定上游基线 SHA（当前 `828ffec8b1`）：校验其可解析为提交且是 `HEAD` 的祖先，打印实际基线后运行；缺失、无效或非祖先时非零退出，不回退 `upstream/main`、`origin/main`、本地 `upstream` 或联网解析。同步上游时更新该字段；用含合并提交的临时仓库验证合并前的 fork 改动仍被选中，并同步 `AGENTS.md` 的命令说明。9.1 的 `upstream/main` 方案由本项取代。（复查 5）
+- [x] 14.6 在 `packages/coding-agent/src/eval/py/runtime.ts` 的 Linux 公司内网 Python 回退候选去重前清理 `PYTHONPATH`、`PYTHONHOME`、`VIRTUAL_ENV`、`CONDA_PREFIX` 和 `CONDA_DEFAULT_ENV`；显式选择的 venv 保留检测环境。验证带旧 `PYTHONPATH` 时回退解释器不再继承，且不让带旧环境的 PATH 候选遮蔽已清理候选。（复查 6）
+- [x] 14.7 在 `packages/coding-agent/src/modes/controllers/event-controller.ts` 把 Bash 结果派发的 todo HUD 更新移出 `cleanTranscript` 门控，确保 `detailed`、`concise`、`clean`、`compact` 四种模式下同一次 todo 修改都刷新 HUD；`clean` 的转录清理行为不变。（复查 7）
+- [x] 14.8 在 `crates/vcs/src/git/cli.rs` 让系统 Git 配置探测只缓存成功结果：首次失败（Git 缺失、超时或非零）不写入缓存，后续调用重新探测；成功结果可缓存；失败仍保留 Git 原生证书校验默认。（复查 8）
+- [x] 14.10 在 `packages/coding-agent/src/subprocess/worker-client.ts` 修复 stdout 帧消费者静默停读：单帧处理错误按帧上报并继续读后续帧；不可恢复的流错误通知等待方并结束，不静默停止。（复查 10）
+- [x] 14.11 在 `packages/coding-agent/src/utils/atomic-file.ts` 把 Windows 原子替换 ENOENT 分支纳入统一 deadline/backoff，超时后明确报错并保留现有回滚和备份；在 `upstream-bugfixes` 补齐该上游基线记录的验证证据。（复查 11）
+- [x] 14.12 在 `packages/ai/src/utils/proxy.ts` 让 Windows 系统代理的手动重定向按实际调用方补齐必要选项（如 credentials、cache、referrer），保留其依赖的 Request 语义；不补齐调用方未使用的浏览器专有字段；保留跨域敏感头剥离和不可重放请求体保护。（复查 12）
+- [x] 14.13 在 `ui/overlays/pickers/tree-selector.tsx` 保持 `/tree` 导航键优先；补测试确认冲突时导航键生效，且工具记录仍可通过未绑定快捷键的动作菜单打开；不改变默认导航键。（复查 13）
+- [x] 14.14 在 `packages/coding-agent/src/ui/tools/task/rows.ts` 移除对 `[took Ns]`/`[exit code N]` 正文的正则剥离，保留 `stripGeneratedOutputNotice` 的结构化提示过滤；验证真实代理正文保留、已有生成提示仍隐藏；在 `upstream-bugfixes` 补齐该上游基线记录的验证证据。（复查 14）
+- [x] 14.15 单独撤销 `AGENTS.md` 相对上游的纯格式差异，保留全部实质 Fork Rules；与代码修复分开提交。（复查 15）

@@ -15,8 +15,8 @@
 ## Decisions
 
 1. **按用户合同筛选，不按提交筛选。** 对照 `new`、`main` 和共同上游基线：行为等价则复用；独立且依赖中没有清单外行为的实现直接移植；共享文件只引入必要变更；旧接入方式不适合 `new` 时沿上游接口重写。拒绝合并、整段拣选复杂提交或覆盖共享文件：`main` 的 `builtin-modes.ts` 把清单命令与 `/todoloop` 混在一起，还有独立的 `/crawl`，这些不应进入 `new`。每批复核相对实施时上游基线的生产文件差异，不以行数代替维护面判断。
-2. **先落运行设置和策略，再接模型。** 在 `packages/utils/src/dirs.ts` 的现有目录解析和现有 CLI、会话启动链路落实模式与目录；用已有设置定义表达默认值，硬边界和启动覆盖不写回用户配置。复用 `packages/ai/src/utils/proxy.ts` 一类共同 HTTP 入口和托管 Git 环境，Windows 系统代理属于非显式默认。宽松 TLS 仅限规格中的运行请求，安装器和 `omp update` 读取发行元数据走严格校验路径；内网凭据刷新禁令在实际刷新入口生效，不靠提示词阻止，显式配置的其他向量地址不得收到公司凭据。模型目录和策略沿用 `packages/catalog` 的描述符和 KDL；旧认证和向量实现仅移植必要的读取、注册、生命周期及错误处理，不另造模型路由表。逐入口打补丁或用进程全局开关替代明确优先级，都会扩大影响面。原生 addon 与 grammar 缓存沿用同一目录解析：addon 留在持久／XDG 缓存根，避开可能以 `noexec` 挂载的 `/dev/shm`；grammar 目录与 `pi-utils` 的 `getNativeGrammarsDir()` 指向同一位置。
-3. **TUI 采用现有状态的显示投影。** `new` 已有状态栏、`ToolArgsRevealController` / `decodeStreamedToolArgs`、`ui-helpers.ts` 的历史重建和转录渲染。紧凑活动、输出作为显示层；文件差异保留在输入框上方的实时区，复用上游编辑卡片（头部与编号 diff 行），默认可见并按可用高度裁剪/滚动；不写入转录，不因新消息重放历史。显示层不因更改显示模式而重建会话或修改转录；实时和历史路径共用参数解码。`/tree` 在现有选择器上扩展实际工具记录。单独评估 `main` 的 `compact-dock` 等局部实现，不覆盖包含多个功能的 `interactive-mode.ts`，也不为预览维护第二份完整工具状态。紧凑模式使用唯一的五行状态区：摘要行持久保留最后一条可显示的思考／推理摘要，OMP 行承担实际动作、维护动作和结果，最多三行内容按等待任务、运行任务、当前工具组、冻结组混合填充。其他三种显示模式沿用现有活动行和状态行，门控只按显示模式切换，不改变其代码路径。
+2. **先落运行设置和策略，再接模型。** 在 `packages/utils/src/dirs.ts` 的现有目录解析和现有 CLI、会话启动链路落实模式与目录；用已有设置定义表达默认值，硬边界和启动覆盖不写回用户配置。复用 `packages/ai/src/utils/proxy.ts` 一类共同 HTTP 入口和托管 Git 环境，Windows 系统代理属于非显式默认。宽松 TLS 仅限规格中的运行请求，安装器和 `omp update` 读取发行元数据走严格校验路径；内网凭据刷新禁令在实际刷新入口生效，不靠提示词阻止，显式配置的其他向量地址不得收到公司凭据。聊天服务的 base URL 不得隐式改写向量路由；自定义向量地址只使用显式向量凭据，不回退通用聊天密钥；官方 OpenRouter 地址沿用现有托管解析，配置解析与环境变量回退共用同一规则。模型目录和策略沿用 `packages/catalog` 的描述符和 KDL；旧认证和向量实现仅移植必要的读取、注册、生命周期及错误处理，不另造模型路由表。逐入口打补丁或用进程全局开关替代明确优先级，都会扩大影响面。原生 addon 与 grammar 缓存沿用同一目录解析：addon 留在持久／XDG 缓存根，避开可能以 `noexec` 挂载的 `/dev/shm`；grammar 目录与 `pi-utils` 的 `getNativeGrammarsDir()` 指向同一位置。
+3. **TUI 采用现有状态的显示投影。** `new` 已有状态栏、`ToolArgsRevealController` / `decodeStreamedToolArgs`、`ui-helpers.ts` 的历史重建和转录渲染。紧凑活动、输出作为显示层；文件差异保留在输入框上方的实时区，复用上游编辑卡片（头部与编号 diff 行），默认可见并按可用高度裁剪/滚动；不写入转录，不因新消息重放历史。显示层不因更改显示模式而重建会话或修改转录；实时和历史路径共用参数解码。`/tree` 在现有选择器上扩展实际工具记录。单独评估 `main` 的 `compact-dock` 等局部实现，不覆盖包含多个功能的 `interactive-mode.ts`，也不为预览维护第二份完整工具状态。紧凑模式使用唯一的五行状态区：摘要行持久保留最后一条可显示的思考／推理摘要，OMP 行承担实际动作、维护动作和结果，最多三行内容按等待任务、运行任务、当前工具组、冻结组混合填充。其他三种显示模式沿用现有活动行和状态行，门控只按显示模式切换，不改变其代码路径。Todo 面板刷新不随显示模式门控；`/tree` 导航键保持优先，自定义分支键被遮蔽时明确提示，不改变默认导航。
 
    底栏模型段已支持独立等级后缀和紧凑等级图标。`dev` 通过 fork 默认值将 `statusLine.compactThinkingLevel` 设为 `false`；在现有设置定义恢复这个默认值即可，保留用户显式覆盖和主题符号。不迁旧的默认值覆盖表，不改底栏分组、渲染器或紧凑五行活动区。
 
@@ -24,7 +24,7 @@
 5. **内置能力只保留产品入口及必要资源。** 沿 `new` 的 CLI、技能、插件和工具发现入口接入 JCH、OpenSpec、Superpowers、Developer Test Agent 和 OpenWiki。`main` 的 `vendor/` 资源、`openwiki-cli.ts`、`openwiki-resources.ts` 与已有运行入口是筛选来源，不照搬整棵依赖、测试或发布树；构建接线仅保留源码运行和独立产物交付确需的部分。OpenWiki 的写入／模型生成入口与查询、预览、浏览、导出分开，后者不经过模型凭据初始化；沿用检查点及既有 Wiki 格式，不引入数据迁移。只移动独立模块，避免为单一适配场景引入通用插件框架。
 6. **安装和更新保持有限的独立入口。** 用 `main` 的 `scripts/install.sh`、`scripts/install.ps1`、`cnb-release-contract.ts` 对照实际安装、日志和元数据合同，和 `new` 的现有更新命令衔接；集中渠道、平台和产物规则，不将 CNB 改造传播到上游通用 CI。先校验再替换；Windows 占用处理只作用于已核对映像路径的目标进程；PATH 和 Browser Relay 的部分失败不得伪报全成功或回滚已生效的更新。这比复刻整个发行流水线改动小，也比只改下载 URL 能覆盖真实安装合同。
 7. **草稿优化复用输入控制器和模型角色。** 在 `new` 的输入提交入口接入按需改写，不新增提示框架、独立模型通道或后台任务。改写使用现有 `smol` 角色；`OMP_OFFLINE` 或模型离线设置生效时，只从当前会话模型的提供者选取候选，无当前模型或同提供者候选时拒绝，不回退到全局模型池。空草稿、带图片或视频附件的草稿只提示原因，不发起改写；失败保留原草稿，不自动提交任务。
-8. **本地变更测试复用 Bun 原生选择与并行。** 根 `package.json` 的 `test:changed` 以当前分支与 `upstream/main` 的 merge-base 作为 `--changed` 基准，先校验该基准是有效提交，无效时不启动测试；支持 Bun 的文件级并行，附加参数原样传给末尾的 `bun test`，后出现的 `--parallel=N` 覆盖默认 worker 数。沿用现有 CI 测试入口的三个测试运行环境变量，不复制分块、超时或调度逻辑，也不改动 CI 和既有入口。不另建跨包选择器，超出 Bun 导入图的受影响测试按文件显式运行。
+8. **本地变更测试复用 Bun 原生选择与并行。** 根 `package.json` 记录上游基线 SHA（`upstreamBaseline`），`test:changed` 读取它并校验为 `HEAD` 的祖先，打印基线后作为 `--changed` 基准；缺失、无效或非祖先时直接失败，不回退到分支名或远端。同步上游时更新该字段。支持 Bun 的文件级并行，附加参数原样传给末尾的 `bun test`，后出现的 `--parallel=N` 覆盖默认 worker 数。沿用现有 CI 测试入口的三个测试运行环境变量，不复制分块、超时或调度逻辑，也不改动 CI 和既有入口。不另建跨包选择器，超出 Bun 导入图的受影响测试按文件显式运行。
 
 9. **快捷键与程序状态探测沿用现有显示层入口。** 复用现有 `app-keybindings.ts` 和 `YIELDING_DEFAULTS`，不新增第二套键位表；显式用户绑定优先，备用键让位。OSC 7501 沿用现有 `interceptInput`、`setProgramStatusSupported` 和 `terminal.programStatus` 设置；每次开启最多查询一次，重新开启时补查且在确认支持前不上报，多路复用器窗格不查询。
 10. **`-P` 复用现有 profile 引导。** 在 `extractProfileFlags` 和 `parseArgs` 的现有 `--profile` 分支同时接受 `-P <名称>`，沿用现有 `--` 与子命令边界；只补短参数，不迁 `main` 对命令分派、资源命令和 OpenWiki argv 的重构。
@@ -35,6 +35,8 @@
 16. **子代理委托默认值只改设置默认。** 在 `packages/coding-agent/src/task/settings.ts` 复用 `isCompanyOffline()`，把 `task.eager` 的默认值设为 `isCompanyOffline() ? "always" : "preferred"`。不改提示词、提醒注入或 task 工具分支；显式配置优先，`default` 保留为可手动选择的档位；仅 `--offline` 不改变该默认判断。
 
 15. **紧凑状态区以最小差异隔离在 compact。** 五行状态、冻结组栈、OMP 优先级和任务订阅都落在 `CompactDock` 与 compact view；`status` 只增加一个 compact 门控，非 compact 路径的代码和数据形状不变。OMP 维护文本复用 `workingMessage()`，native 停止 action 复用 `interruptFromPointer()`；结果行复用 event-controller 的结算，重试提示按 `hasAbortedToolCallTail` 显示。任务行来自会话的异步任务快照和 `wakeSources.jobs`；工具行来自会话保留的实时输出投影。终端用 `ui/styles/tools/frame.ts` 的 `frameRows` 框住五行（头部固定 `Compact`，运行中的行用 accent 边框、静止用 borderMuted），边框列宽从内容宽度扣除；native 保持满宽自有 chrome。内容行在标签前带上游同款状态字形：运行中 spinner 帧、成功 `status.success`、失败 `status.error`、取消 `status.pending`，颜色随行 tone；摘要和 OMP 行不显示图标，图标槽与标签对齐，运行中图标随终端时钟更新。短终端按可用高度裁剪，内部目标高度不回退；实时差异默认可见，超过可用高度时裁剪并滚动，不写历史。
+
+17. **JS Eval 输出帧区分编码与传输失败。** 编码失败是调用错误，不是 worker 故障，只有写管道失败才回收 worker；读取端逐帧隔离，避免一帧错误吞掉后续输出。
 
 ## Risks / Trade-offs
 

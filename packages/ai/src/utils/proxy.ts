@@ -390,7 +390,20 @@ async function fetchWithSystemProxyRedirects(
 	const request = input instanceof Request ? input : undefined;
 	let method = init?.method ?? request?.method ?? "GET";
 	let body = init?.body;
-	let options: RequestInit = { ...init, redirect: "manual" };
+	// Redirect hops are re-issued against a bare URL, so carry the semantics a
+	// `Request` input would otherwise lose. `init` stays authoritative.
+	const requestDefaults: RequestInit = request
+		? {
+				credentials: request.credentials,
+				cache: request.cache,
+				referrer: request.referrer,
+				referrerPolicy: request.referrerPolicy,
+				mode: request.mode,
+				integrity: request.integrity,
+				keepalive: request.keepalive,
+			}
+		: {};
+	let options: RequestInit = { ...requestDefaults, ...init, redirect: "manual" };
 	for (let hop = 0; ; hop++) {
 		const proxy = systemProxyForUrl(url, systemProxy);
 		const hopOptions: SystemProxyRequestInit = proxy === undefined ? options : { ...options, proxy };

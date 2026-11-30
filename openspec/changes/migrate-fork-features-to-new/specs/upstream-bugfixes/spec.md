@@ -25,6 +25,28 @@
 - 移除条件：
 -->
 
+##### 子代理近期输出预览误删真实退出码行
+
+- 基线：`828ffec8b1`（v19.3.0）
+- 分类：上游源码缺陷，本地修复保留。
+- 症状：子代理近期输出中真实包含 `[exit code 0]` 或 `[took 1.2s]` 的行被任务卡片当作运行器提示删除，用户看不到代理的原始输出。
+- 根因：`packages/coding-agent/src/ui/tools/task/rows.ts` 的 `recentOutputText` 只按行文本正则剥离尾部提示，未区分结构化运行器元数据与代理正文。
+- 本地修复：移除对 `[took Ns]`/`[exit code N]` 正文的正则剥离；保留 `stripGeneratedOutputNotice` 的结构化生成提示过滤，真实代理正文原样保留。
+- 验证：Windows x64、Bun 1.4.4 上 `bun test packages/coding-agent/test/ui/tools/task-recent-output.test.ts` 1 pass / 0 fail；真实 `[took 2.5s]` 和 `[exit code 0]` 保留，生成截断提示仍被剥离。
+- 上游状态：未提交
+- 移除条件：上游改为按结构化元数据过滤运行器提示后删除本地改动。
+
+##### Windows 原子替换的 ENOENT 分支没有重试时限
+
+- 基线：`828ffec8b1`（v19.3.0）
+- 分类：上游源码缺陷，本地修复保留。
+- 症状：Windows 上替换目标在移开旧文件后消失时，`replaceAfterWindowsRenameFailure` 直接重试一次 `rename`；持续 ENOENT 时没有统一 deadline/backoff，失败路径与前半段不一致。
+- 根因：`packages/coding-agent/src/utils/atomic-file.ts` 的 ENOENT 分支未复用 `RENAME_RETRY_BUDGET_MS` 的重试预算。
+- 本地修复：将该分支纳入统一 deadline/backoff，超时后明确报错，保留现有回滚和备份。
+- 验证：Windows x64、Bun 1.4.4 上 `bun test packages/coding-agent/test/utils/atomic-file.test.ts` 2 pass / 0 fail；通过 rename spy 注入 EPERM→ENOENT→瞬时/持续 ENOENT，确认重试成功与超时错误包含目标路径和原始 cause。
+- 上游状态：未提交
+- 移除条件：上游为该分支提供统一重试预算后删除本地改动。
+
 ##### CentOS 7 的 bash 4.2 无法导入 obash 导出的函数
 
 - 基线：`828ffec8b1`（v19.3.0；`upstream/main` `c1d4e56d48` 同样存在）
