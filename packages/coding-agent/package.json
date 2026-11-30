@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/pi-coding-agent",
-	"version": "19.3.0",
+	"version": "19.4.0",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"keywords": [
 		"agent",
@@ -73,6 +73,10 @@
 		"./async/*": {
 			"types": "./src/async/*.ts",
 			"import": "./src/async/*.ts"
+		},
+		"./autolearn/settings": {
+			"types": "./src/autolearn/settings.ts",
+			"import": "./src/autolearn/settings.ts"
 		},
 		"./autoresearch": {
 			"types": "./src/autoresearch/index.ts",
@@ -580,6 +584,7 @@
 		"deepagents": "1.13.2",
 		"langchain": "^1.5.10",
 		"puppeteer-core": "catalog:",
+		"yaml": "catalog:",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
@@ -589,8 +594,7 @@
 		"force-graph": "1.49.5",
 		"marked": "^18.0.11",
 		"mermaid": "11.16.0",
-		"openwiki-marked": "npm:marked@12.0.2",
-		"yaml": "^2.9.0"
+		"openwiki-marked": "npm:marked@12.0.2"
 	},
 	"engines": {
 		"bun": ">=1.4.4"

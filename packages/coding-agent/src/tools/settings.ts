@@ -626,6 +626,29 @@ export const cfgFindEnabled = register({
 	},
 });
 
+export const cfgActEnabled = register({
+	id: "act.enabled",
+	type: "enum",
+	values: ["auto", "on", "off"] as const,
+	default: "auto",
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Act (judge-picked clicks)",
+		description:
+			"Enable tab.act/tab.expect in browser use and win.act/win.expect in computer use: the judge model role picks the element an intent names, or checks the screen. Auto enables them when the first usable judge is native",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Enable when the first usable judge is native",
+			},
+			{ value: "on", label: "On", description: "Always enable, whichever model the judge role resolves to" },
+			{ value: "off", label: "Off", description: "Disable the act helpers" },
+		],
+	},
+});
+
 /**
  * Verified-passage probability at or above which `find` reports a file as a hit, and the floor for the
  * line ranges it lists. Unset keeps the cascade's built-in threshold (0.2), which suits TypeSafe Jev; other
@@ -986,7 +1009,7 @@ export const cfgGithubCacheEnabled = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub View Cache",
-		description: "Cache rendered issue/PR view output in ~/.omp/cache/github-cache.db so repeated reads are free",
+		description: "Cache forge overviews and diffs in ~/.omp/cache/github-cache.db",
 	},
 });
 
@@ -998,7 +1021,8 @@ export const cfgGithubCacheSoftTtlSec = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub Cache Soft TTL",
-		description: "Within this window, cached issue/PR view rows are returned directly (seconds; default 5 minutes)",
+		description:
+			"Revalidate cached forge overviews after this many seconds; diffs check revisions on every live read",
 	},
 });
 
@@ -1010,8 +1034,7 @@ export const cfgGithubCacheHardTtlSec = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub Cache Hard TTL",
-		description:
-			"Past the soft TTL the cached row is returned and refreshed in the background; past the hard TTL it is dropped (seconds; default 7 days)",
+		description: "Maximum age of cached forge rows and retained diff snapshots (seconds; default 7 days)",
 	},
 });
 

@@ -530,7 +530,7 @@ export interface BuildSystemPromptOptions {
 	customPrompt?: string;
 	/** Already-loaded custom system prompt text; bypasses path resolution. */
 	resolvedCustomPrompt?: string;
-	/** Raw Handlebars template rendered with the default prompt's live context. */
+	/** Raw template rendered with the default prompt's live context. */
 	systemPromptTemplate?: string;
 	/**
 	 * Compiled `systemPromptTemplates` setting, matched against `model`. The selected file replaces
@@ -667,9 +667,6 @@ export interface BuildSystemPromptResult {
 	toolCommandCatalogNames?: readonly string[];
 }
 
-/** Static wrapper; compiled (not rendered) so user-authored Markdown passes through byte-for-byte. */
-const renderUserAppend = prompt.compile(userAppendPromptTemplate.trimEnd());
-
 /**
  * Guidance block for company-intranet mode. OMP_OFFLINE is a deployment mode,
  * not the one-shot `--offline` model switch, so this never reacts to the flag.
@@ -735,14 +732,12 @@ function trackedSources(
  * section so it is not misclassified as MCP server-controlled instructions.
  */
 export function composeAppendPrompt(appendParts: readonly string[], appendSystemPrompt?: string): string | undefined {
-	const generated = appendParts.length > 0 ? appendParts.join("\n\n") : undefined;
-	if (!appendSystemPrompt || appendSystemPrompt.trim().length === 0) {
-		return generated;
-	}
-	if (!generated) {
-		return appendSystemPrompt;
-	}
-	return renderUserAppend({ generatedAppend: generated, userAppend: appendSystemPrompt });
+	if (!appendSystemPrompt?.trim()) return appendParts.join("\n\n") || undefined;
+	if (!appendParts.length) return appendSystemPrompt;
+	const document = prompt.doc(userAppendPromptTemplate, { userAppend: appendSystemPrompt });
+	const generated = document.block("generated");
+	for (const part of appendParts) generated.append(part);
+	return document.render();
 }
 
 /** Build the system prompt with tools, guidelines, and context */
@@ -806,6 +801,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
 	const resolvedCwd = cwd ?? getProjectDir();
 	let resolvedSystemPromptTemplate = options.systemPromptTemplate;
+	let templateFile: string | undefined;
 	let resolvedCustomPromptInput = providedResolvedCustomPrompt;
 	const hasExplicitCustomPrompt = customPrompt !== undefined || providedResolvedCustomPrompt !== undefined;
 	if (resolvedSystemPromptTemplate !== undefined && hasExplicitCustomPrompt) {
@@ -815,6 +811,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		const override = await discoverSystemPromptOverride(resolvedCwd);
 		if (override?.kind === "template" && override.content !== undefined) {
 			resolvedSystemPromptTemplate = override.content;
+			templateFile = override.path;
 		} else if (override?.content !== undefined) {
 			resolvedCustomPromptInput = override.content;
 		}
@@ -836,7 +833,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			? matchModelPattern(options.modelSystemPromptTemplates ?? [], model)
 			: undefined;
 	if (modelTemplatePath !== undefined) {
-		const templateFile = expandTilde(modelTemplatePath);
+		templateFile = expandTilde(modelTemplatePath);
 		try {
 			const content = await Bun.file(templateFile).text();
 			if (content.trim()) resolvedSystemPromptTemplate = content;
@@ -1044,7 +1041,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const toolListMode = !inlineToolDescriptors && nativeTools;
 	// Build tool descriptions for system prompt rendering.
 	const toolPromptNames = new Map<string, string>(toolNames.map(name => [name, tools?.get(name)?.wireName ?? name]));
-	// Mounted tool commands count as present for prompt gates ({{#has tools "lsp"}})
+	// Mounted tool commands count as present for prompt gates ({% if "lsp" in tools %})
 	// and are referred to by their bare name, which is also the command to run.
 	// The Tool Inventory list stays limited to tools with a top-level definition.
 	for (const mounted of mountedCommands) {
@@ -1116,8 +1113,11 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const injectedAlwaysApplyRules = dedupeAlwaysApplyRules(alwaysApplyRules, promptSources);
 
 	// A fence a file leaves open is closed at its end, so it never leaves the rest of the prompt unformatted.
-	const promptContextFiles = contextFiles.map(file => ({ ...file, content: prompt.closeCodeFence(file.content) }));
-	// Each `{{#each}}` iteration over a context file or skill records where that source landed.
+	const promptContextFiles = contextFiles.map(file => ({
+		...file,
+		content: prompt.format(prompt.closeCodeFence(file.content)),
+	}));
+	// Each `{% for %}` iteration over a context file or skill records where that source landed.
 	const sourceItems = [...promptContextFiles, ...filteredSkills];
 	const sourceIdentities: SourceIdentity[] = [
 		...promptContextFiles.map((file, index) => ({
@@ -1191,13 +1191,18 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	};
 	let rendered: prompt.TrackedRender;
 	try {
-		rendered = prompt.renderTracked(selectedTemplate, data, sourceItems);
+		// A user-authored template renders missing values as nothing; bundled ones are strict.
+		rendered = prompt.renderTracked(selectedTemplate, data, sourceItems, {
+			lenient: !resolvedCustomPrompt && resolvedSystemPromptTemplate !== undefined,
+			name: templateFile,
+		});
 	} catch (error) {
 		if (resolvedSystemPromptTemplate === undefined) throw error;
 		if (options.systemPromptTemplate !== undefined) {
 			throw new Error(`Invalid system prompt template: ${String(error)}`, { cause: error });
 		}
 		logger.warn("Ignoring invalid system prompt template file; using the bundled prompt", {
+			path: templateFile,
 			error: String(error),
 		});
 		resolvedSystemPromptTemplate = undefined;
@@ -1214,9 +1219,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// `<project-context>` block after every static block, so sessions in
 	// different directories share the static prefix and the Anthropic head
 	// cache breakpoint lands right before this block.
-	const projectPrompt = trimTracked(
-		prompt.renderTracked(projectPromptTemplate, { ...data, activeRepoContext: activeRepoContextPrompt }, sourceItems),
-	);
+	const project = prompt.doc(projectPromptTemplate, { ...data, activeRepoContext: activeRepoContextPrompt });
+	if (resolvedAppendPrompt) project.block("append").append(resolvedAppendPrompt);
+	const projectPrompt = trimTracked(prompt.renderDocumentTracked(project, sourceItems));
 	if (projectPrompt.text) {
 		sources.push(...trackedSources(projectPrompt, systemPrompt.length, sourceIdentities));
 		systemPrompt.push(projectPrompt.text);

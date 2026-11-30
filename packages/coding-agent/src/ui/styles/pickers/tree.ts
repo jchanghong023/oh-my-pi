@@ -113,10 +113,7 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	const inner = Math.max(1, width - 4);
 	const head = ["", truncate(theme.style("muted", help(theme, term.menu === true)), inner, theme.symbols.ellipsis)];
 	if (term.menu) head.push(truncate(theme.style("muted", "Actions"), inner, theme.symbols.ellipsis));
-	else
-		head.push(
-			caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner),
-		);
+	else head.push(caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner));
 	const body: string[] = [""];
 	const hits: Hit[] = [];
 	if (term.label) {

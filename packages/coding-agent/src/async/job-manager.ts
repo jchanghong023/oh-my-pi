@@ -498,6 +498,11 @@ function jobOutcome(job: AsyncJob, error?: unknown): AsyncJobOutcome {
 	return "unknown";
 }
 
+/** Trimmed, non-empty job ids from caller input, each once in first-seen order. */
+function distinctJobIds(jobIds: string[]): string[] {
+	return Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
+}
+
 export class AsyncJobManager implements AsyncJobManagerApi {
 	static #instance: AsyncJobManager | undefined;
 
@@ -808,24 +813,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		options: { id?: string; ownerId?: string; agentId?: string },
 	): string {
 		if (this.#disposed) throw new Error("Async job manager is disposed");
-		const id = this.#claimJobId(options.id);
-		const now = Date.now();
-		const job: AsyncJob = {
-			id,
+		return this.#publishSettled(
 			type,
-			status: "completed",
-			startTime: now,
-			endTime: now,
 			label,
-			abortController: new AbortController(),
-			promise: Promise.resolve(),
-			ownerId: options.ownerId,
-			agentId: options.agentId,
-			resultText: result.text,
-			structured: result.structured,
-			agentOutputPublished: result.agentOutputPublished,
-		};
-		return this.#publishSettled(job, result.text);
+			options,
+			{
+				status: "completed",
+				resultText: result.text,
+				structured: result.structured,
+				agentOutputPublished: result.agentOutputPublished,
+			},
+			result.text,
+		);
 	}
 
 	/**
@@ -838,13 +837,22 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		errorText: string,
 		options: { id?: string; ownerId?: string; agentId?: string },
 	): string {
+		return this.#publishSettled(type, label, options, { status: "failed", errorText }, errorText);
+	}
+
+	/** Record an already-settled job outside the running slots, then queue its delivery and eviction. */
+	#publishSettled(
+		type: AsyncJobType,
+		label: string,
+		options: { id?: string; ownerId?: string; agentId?: string },
+		settled: Pick<AsyncJob, "status" | "resultText" | "errorText" | "structured" | "agentOutputPublished">,
+		deliveryText: string,
+	): string {
 		if (this.#disposed) throw new Error("Async job manager is disposed");
-		const id = this.#claimJobId(options.id);
 		const now = Date.now();
 		const job: AsyncJob = {
-			id,
+			id: this.#claimJobId(options.id),
 			type,
-			status: "failed",
 			startTime: now,
 			endTime: now,
 			label,
@@ -852,12 +860,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			promise: Promise.resolve(),
 			ownerId: options.ownerId,
 			agentId: options.agentId,
-			errorText,
+			...settled,
 		};
-		return this.#publishSettled(job, errorText);
-	}
-
-	#publishSettled(job: AsyncJob, deliveryText: string): string {
 		this.#jobs.set(job.id, job);
 		this.#evicted.delete(job.id);
 		this.#recordAgentReply(job);
@@ -974,7 +978,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	watchJobs(jobIds: string[]): number {
-		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
+		const uniqueJobIds = distinctJobIds(jobIds);
 		for (const jobId of uniqueJobIds) {
 			this.#watchedJobs.add(jobId);
 		}
@@ -987,7 +991,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * and not consumed are re-enqueued.
 	 */
 	unwatchJobs(jobIds: string[]): number {
-		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
+		const uniqueJobIds = distinctJobIds(jobIds);
 		let removed = 0;
 		for (const jobId of uniqueJobIds) {
 			if (!this.#watchedJobs.delete(jobId)) continue;
@@ -1006,7 +1010,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	acknowledgeDeliveries(jobIds: string[]): number {
-		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
+		const uniqueJobIds = distinctJobIds(jobIds);
 		if (uniqueJobIds.length === 0) return 0;
 
 		for (const jobId of uniqueJobIds) {
@@ -1030,7 +1034,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * snapshots report execution state without replaying the same result.
 	 */
 	consumeJobResults(jobIds: string[]): number {
-		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
+		const uniqueJobIds = distinctJobIds(jobIds);
 		// Record the superseded push BEFORE acknowledging: acknowledgement drops
 		// the queued entry, so `isDeliveryPending` is false by the time the
 		// per-job consume below runs, and the delivery line could no longer tell a

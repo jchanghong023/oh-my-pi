@@ -20,7 +20,6 @@ export const GOAL_AUTO_ORCHESTRATE_CONTEXT_SOURCE = "goal-auto-orchestrate";
 export const GOAL_AUTO_ORCHESTRATE_CONTEXT_TYPE = "goal-auto-orchestrate-context";
 
 const orchestrateKeyword = MAGIC_KEYWORDS.find(keyword => keyword.id === "orchestrate")!;
-const renderGoalAutoOrchestrate = prompt.compile(goalAutoOrchestratePrompt.trim());
 
 /**
  * Tools whose availability changes the rendered orchestration rules. Keep in
@@ -59,7 +58,7 @@ export function buildGoalAutoOrchestrateMessage(
 		role: "custom",
 		customType: GOAL_AUTO_ORCHESTRATE_CONTEXT_TYPE,
 		// Preserve the saved objective verbatim, including whitespace and templates.
-		content: renderGoalAutoOrchestrate({
+		content: prompt.render(goalAutoOrchestratePrompt, {
 			objective: state.goal.objective,
 			orchestrateRules,
 		}),

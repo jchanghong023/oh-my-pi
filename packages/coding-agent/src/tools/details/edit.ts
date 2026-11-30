@@ -1,4 +1,4 @@
-import { editInspect } from "@oh-my-pi/pi-natives";
+import { type EditInspection, editInspect } from "@oh-my-pi/pi-natives";
 import type { FileDiagnosticsResult } from "./lsp";
 import type { OutputMeta } from "../output-meta-format";
 import {
@@ -117,7 +117,8 @@ interface HashlineInputEntry {
 	hasLineEdits?: boolean;
 }
 
-interface InspectedInputEntry {
+/** A file an edit input touches, with its file operation and rename target. */
+export interface InspectedInputEntry {
 	path: string;
 	op?: Operation;
 	rename?: string;
@@ -235,8 +236,8 @@ export function getEditInputPaths(input: string, resolvedMode?: EditMode): reado
 	return paths;
 }
 
-function inspectInputEntries(mode: EditMode, input: string): InspectedInputEntry[] {
-	const inspection = editInspect(mode, JSON.stringify({ input }));
+/** One entry per file of a native edit inspection, delete and move intents folded in; shared with the TUI presenter. */
+export function inspectionFileEntries(inspection: EditInspection): InspectedInputEntry[] {
 	const entries = new Map<string, InspectedInputEntry>();
 	for (const path of inspection.paths) entries.set(path, { path });
 	for (const intent of inspection.fileOps) {
@@ -250,4 +251,8 @@ function inspectInputEntries(mode: EditMode, input: string): InspectedInputEntry
 		entries.set(intent.path, entry);
 	}
 	return [...entries.values()];
+}
+
+function inspectInputEntries(mode: EditMode, input: string): InspectedInputEntry[] {
+	return inspectionFileEntries(editInspect(mode, JSON.stringify({ input })));
 }

@@ -4,16 +4,16 @@ Workspace reminder: you MUST obtain user authorization before writing outside th
 
 RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` and `AVOID` MUST be interpreted as aliases for `MUST NOT` and `SHOULD NOT` respectively.
 
-{{#if projectRoot}}
+{% if projectRoot %}
 Git project root: `{{projectRoot}}`.
-{{else}}
+{% else %}
 No Git project is available for this scope. The current directory and home directory are NOT fallback write roots; only the listed temporary areas are directly writable.
-{{/if}}
+{% endif %}
 
 Allowed write roots (each root and its descendants only):
-{{#each allowedRoots}}
-- `{{this}}`
-{{/each}}
+{% for root in allowedRoots %}
+- `{{ root }}`
+{% endfor %}
 
 These resolved paths cover the Git project when present, the system temporary directory, and the session `local://` directory. Other Git projects and additional directories are NOT automatically authorized. You MUST evaluate the actual target, including symlinks; a path alias does not authorize an external destination.
 

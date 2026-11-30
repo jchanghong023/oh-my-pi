@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { mockFetch } from "../helpers/fetch-mock";
+import { toolSession } from "../helpers/ucodingagen7";
 
 function makeSession(
 	fetch?: FetchImpl,
@@ -13,16 +14,13 @@ function makeSession(
 ): ToolSession {
 	const cwd = process.cwd();
 	const artifactsDir = path.join(cwd, ".fetch-http-status-artifacts");
-	return {
-		cwd,
-		hasUI: false,
+	return toolSession(cwd, {
 		getSessionFile: () => path.join(cwd, "session.jsonl"),
 		getArtifactsDir: () => artifactsDir,
-		getSessionSpawns: () => null,
 		allocateOutputArtifact: async () => ({ id: "test", path: path.join(artifactsDir, `test.log`) }),
 		settings,
 		fetch,
-	};
+	});
 }
 
 describe("read URL HTTP status without a body", () => {
@@ -173,9 +171,12 @@ describe("read URL answered by a bot wall", () => {
 		});
 		const result = await read(
 			() =>
-				new Response(`<html><body><article><h1>Calibration</h1><p>${article.repeat(4)}</p></article></body></html>`, {
-					headers: { "content-type": "text/html" },
-				}),
+				new Response(
+					`<html><body><article><h1>Calibration</h1><p>${article.repeat(4)}</p></article></body></html>`,
+					{
+						headers: { "content-type": "text/html" },
+					},
+				),
 			`Markdown Content:\n${POST_MARKDOWN}`,
 			{ intranet: true, settings },
 		);

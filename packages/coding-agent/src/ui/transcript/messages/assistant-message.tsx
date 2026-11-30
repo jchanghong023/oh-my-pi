@@ -63,6 +63,7 @@ import { ImageNode, InlineMedia } from "./image";
 import { rewriteLinkDestinations } from "./links";
 import { CacheMissMarker, ServedModelMarker } from "./markers";
 import { turnHoldEntries } from "./turn-actions";
+import type { FleetView } from "../../fleet/types";
 
 /** Wrapped rows an error keeps while collapsed. */
 export const ERROR_PREVIEW_ROWS = 8;
@@ -138,6 +139,8 @@ export interface AssistantMessageModel {
 	readonly thinkingRenderers?: Reactive<readonly AssistantThinkingRenderer[]>;
 	/** Index in the full reply of this segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
+	/** The session's fleet: names of its agents and jobs in the prose are live chips (`md` marks). */
+	readonly fleet?: FleetView;
 }
 
 /** Renderers that threw once: reported once, then their input is drawn. */
@@ -564,8 +567,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					: undefined;
 			}}
 			term={() => ({ thinkingDots: thinkingDots() })}
-			onAction={act => {
-				if (act === "copy-error") {
+			onAction={(act, event) => {
+				if (act === "fleet.thread") {
+					// A mention chip in the prose: open that item's thread.
+					if (event.value) model.fleet?.openThread(event.value);
+				} else if (act === "copy-error") {
 					const part = parts().get("error");
 					if (part?.kind === "error" && part.error.kind === "failed") model.onAction?.(act, part.error.text);
 				} else if (act === "copy-answer") {
@@ -597,6 +603,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						rate={() => read(model.thinkingRate) ?? 0}
 						tone={() => read(model.tone)}
 						thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
+						fleet={model.fleet}
 					/>
 				)}
 			</For>
@@ -678,6 +685,7 @@ function ReplyPart(props: {
 	rate: () => number;
 	tone: () => TspTone | undefined;
 	thinkingRenderers: () => readonly AssistantThinkingRenderer[];
+	fleet: FleetView | undefined;
 }): JSXNode {
 	const initial = untrack(props.part);
 	const kind = initial?.kind;
@@ -691,6 +699,8 @@ function ReplyPart(props: {
 			<md
 				key={slot}
 				text={() => text()?.native ?? ""}
+				// Settled prose only: a streaming tail would re-scan for names on every delta.
+				marks={() => (text()?.stream ? undefined : props.fleet?.marks(text()?.native ?? ""))}
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.
 				prepared={() => (text()?.stream ? true : undefined)}

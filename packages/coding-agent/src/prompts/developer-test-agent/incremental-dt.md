@@ -2,9 +2,9 @@
 
 ## 参数
 
-命令输入：`{{{rawArguments}}}`
+命令输入：`{{ rawArguments | verbatim }}`
 
-- `--base BRANCH` - 由命令入口解析；未传入时使用 `origin/当前分支名`。本次基准分支：`{{{base}}}`，若渲染为 `origin/当前分支名`，执行时替换为实际当前分支名。
+- `--base BRANCH` - 由命令入口解析；未传入时使用 `origin/当前分支名`。本次基准分支：`{{ base | verbatim }}`，若渲染为 `origin/当前分支名`，执行时替换为实际当前分支名。
 
 ## 执行流程
 
@@ -25,7 +25,7 @@
 |用户选择|数据来源|覆盖率模式|diff 命令|
 |---|---|---|---|
 |1（本地变更）|`git diff HEAD`|Java: class-level；Python: module-level|`git diff HEAD`|
-|2（分支对比）|`git diff {{{base}}}…HEAD`|incremental，目标分支: {{{base}}}|`git diff {{{base}}}…HEAD`|
+|2（分支对比）|`git diff {{ base | verbatim }}…HEAD`|incremental，目标分支: {{ base | verbatim }}|`git diff {{ base | verbatim }}…HEAD`|
 
 用 `git rev-parse --show-toplevel` 获取 `repoRoot`，后续 Git 查询都以该根目录为基准。下文的 `q(…)` 表示 MUST 将完整值编码为单个 Bash 参数：外层加单引号，内部单引号替换为 `'\''`。
 
@@ -79,7 +79,7 @@ git -C q(repoRoot) ls-files -z --others --exclude-standard -- "*.java" "*.py"
 
 #### 2.2 本地分支对比模式
 
-MUST 先用 `git -C q(repoRoot) status --porcelain --untracked-files=normal` 检查工作树。查询失败或输出非空则停止；请用户先提交或移出未提交工作，NEVER 自动 stash、checkout 或丢弃改动。用 `git -C q(repoRoot) rev-parse --verify --end-of-options q(ref)` 分别解析 `HEAD^{commit}` 和 `{{{base}}}^{commit}`，记为 `headCommit` 和 `baseCommit`。任一解析失败则停止；`baseRange` 使用完整的 `{baseCommit}…{headCommit}`。
+MUST 先用 `git -C q(repoRoot) status --porcelain --untracked-files=normal` 检查工作树。查询失败或输出非空则停止；请用户先提交或移出未提交工作，NEVER 自动 stash、checkout 或丢弃改动。用 `git -C q(repoRoot) rev-parse --verify --end-of-options q(ref)` 分别解析 `HEAD^{commit}` 和 `{{ base | verbatim }}^{commit}`，记为 `headCommit` 和 `baseCommit`。任一解析失败则停止；`baseRange` 使用完整的 `{baseCommit}…{headCommit}`。
 
 ```bash
 git -C q(repoRoot) diff -M --diff-filter=ACDMRT --name-status -z q(baseRange) -- "*.java" "*.py"
@@ -90,7 +90,7 @@ git -C q(repoRoot) diff -M --diff-filter=ACDMRT --name-status -z q(baseRange) --
 若无变更文件，输出以下提示并**终止执行**：
 
 ```
-本地分支对比（{{{base}}}...HEAD）未检测到 Java/Python 业务源码变更。
+本地分支对比（{{ base | verbatim }}...HEAD）未检测到 Java/Python 业务源码变更。
 ```
 
 ### 3. 分析变更详情
@@ -171,7 +171,7 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
   - OrderDTO.java - 数据传输对象，无业务逻辑
 
 覆盖率模式: {Java class-level / Python module-level / incremental}
-{目标分支: {{{base}}}（仅 incremental 模式）}
+{目标分支: {{ base | verbatim }}（仅 incremental 模式）}
 ```
 
 过滤后的文件列表作为步骤 5 创建任务的输入。跳过的文件仍需在步骤 7 执行报告中体现。
@@ -215,7 +215,7 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
 变更类型: {changeType}
 变更方法: {methods}
 覆盖率模式: incremental
-目标分支: {{{base}}}
+目标分支: {{ base | verbatim }}
 覆盖率阈值: 80%
 
 目标：测试设计场景完整，覆盖率达到80%，并且断言有效性检查无问题。
@@ -252,7 +252,7 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
 仓库根目录: {repoRoot}
 预期提交: {headCommit}
 基准提交: {baseCommit}
-目标分支: {{{base}}}
+目标分支: {{ base | verbatim }}
 变更类型: {changeType}
 精确变更对象: {pythonScope}
 变更新侧行: {changedLinesJson}
@@ -271,7 +271,7 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
 |`{sourcePath}`|`repoRoot` 和步骤 3 的文件路径|当前业务文件的绝对路径；统计和待办仍使用仓库根相对路径|
 |`{changeType}`|步骤 3 分析结果|A（新增）、M（修改）或 R（重命名且存在业务修改）|
 |`{methods}`|步骤 3 的 Java 分析结果|变更方法列表，逗号分隔|
-|`{{{base}}}`|步骤 1 确定的基准分支名|来自 `--base` 或默认远端分支（仅 incremental 模式）|
+|`{{ base | verbatim }}`|步骤 1 确定的基准分支名|来自 `--base` 或默认远端分支（仅 incremental 模式）|
 |`{headCommit}` / `{baseCommit}`|步骤 2 验证的完整提交 ID|Python 分支模式以 `baseCommit…headCommit` 绑定输入范围|
 |`{pythonScope}`|步骤 3 的 Python 分析结果|A 为「全文件」；M/R 为每个限定名及定义区间、函数体区间和命中新侧行|
 |`{changedLinesJson}`|步骤 3 的 Python 分析结果|当前文件的 1-based 新侧行 JSON 正整数数组，升序去重，空集为 `[]`|
@@ -337,7 +337,7 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
 
 模式: 本地变更分析（git diff HEAD）
 或
-模式: 本地分支对比（{{{base}}}...HEAD）
+模式: 本地分支对比（{{ base | verbatim }}...HEAD）
 
 覆盖率模式: Java class-level / Python module-level / incremental（按文件）
 默认阈值: 80%

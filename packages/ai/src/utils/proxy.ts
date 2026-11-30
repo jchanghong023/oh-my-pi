@@ -154,14 +154,18 @@ export function getProxyForProvider(provider: string): string | undefined {
 	return value;
 }
 
-/** Resolves provider-specific and standard proxy variables for a target URL, honoring NO_PROXY. */
-export function getProxyForUrl(provider: string, url: URL): string | undefined {
-	if (shouldBypassProxy(url)) return undefined;
+function getStandardProxyForUrl(url: URL): string | undefined {
 	const protocolProxy =
 		url.protocol === "https:" || url.protocol === "wss:"
 			? Bun.env.HTTPS_PROXY || Bun.env.https_proxy
 			: Bun.env.HTTP_PROXY || Bun.env.http_proxy;
-	return getProxyForProvider(provider) || protocolProxy || Bun.env.ALL_PROXY || Bun.env.all_proxy || undefined;
+	return protocolProxy || Bun.env.ALL_PROXY || Bun.env.all_proxy || undefined;
+}
+
+/** Resolves provider-specific and standard proxy variables for a target URL, honoring NO_PROXY. */
+export function getProxyForUrl(provider: string, url: URL): string | undefined {
+	if (shouldBypassProxy(url)) return undefined;
+	return getProxyForProvider(provider) || getStandardProxyForUrl(url);
 }
 
 /**
@@ -174,7 +178,8 @@ export function hasExplicitRequestRoute(init: RequestInit | undefined): boolean 
 }
 
 /**
- * Return `init` with `proxy: proxyUrl` set when the request should tunnel.
+ * Set `init.proxy` for a configured proxy, optionally falling back to standard
+ * proxy environment variables for the request URL.
  * A caller-supplied `init.proxy` always wins (the innermost, most specific
  * decision); Unix sockets, local/metadata hosts, NO_PROXY matches, and
  * unparseable URLs pass through unchanged.
@@ -182,16 +187,19 @@ export function hasExplicitRequestRoute(init: RequestInit | undefined): boolean 
 export function withProxyInit(
 	input: string | URL | Request,
 	init: RequestInit | undefined,
-	proxyUrl: string,
+	proxyUrl: string | undefined,
+	fallback?: "standard",
 ): RequestInit | undefined {
+	if (!proxyUrl && !fallback) return init;
 	if (hasExplicitRequestRoute(init)) return init;
-	const urlStr = input instanceof Request ? input.url : input.toString();
 	let urlObj: URL;
 	try {
-		urlObj = new URL(urlStr);
+		urlObj = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input);
 	} catch {
 		return init;
 	}
+	const proxy = proxyUrl || getStandardProxyForUrl(urlObj);
+	if (!proxy) return init;
 
 	if (shouldBypassProxy(urlObj)) {
 		// A NO_PROXY rule silencing a configured proxy is otherwise invisible
@@ -205,7 +213,7 @@ export function withProxyInit(
 		return init;
 	}
 
-	const proxied: RequestInit & { proxy: string } = { ...init, proxy: proxyUrl };
+	const proxied: RequestInit & { proxy: string } = { ...init, proxy };
 	return proxied;
 }
 

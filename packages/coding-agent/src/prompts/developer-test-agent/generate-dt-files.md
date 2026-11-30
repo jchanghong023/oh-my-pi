@@ -2,7 +2,7 @@
 
 ## 参数
 
-命令输入：`{{{rawArguments}}}`
+命令输入：`{{ rawArguments | verbatim }}`
 
 - `{files}` - 被测文件路径，多个文件通过空格分割（必需）
 

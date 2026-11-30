@@ -243,8 +243,8 @@ export declare class EditStore {
   recordSnapshot(absolutePath: string, text: string, seenLines?: Array<number> | undefined | null): string
   /**
    * Read `absolutePath` from disk and record it; null when the file is
-   * unreadable or larger than 64 MiB. Past 4 MiB only the tag is returned:
-   * no snapshot is retained.
+   * unreadable or larger than 64 MiB, or the store is closed. Past 4 MiB
+   * only the tag is returned: no snapshot is retained.
    */
   recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null): string | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
@@ -268,6 +268,8 @@ export declare class EditStore {
   invalidate(absolutePath: string): void
   relocate(from: string, to: string): void
   clear(): void
+  /** Empty the store and drop every later write: its owner released it. */
+  close(): void
 }
 
 /** Async reader/writer over a raw fd (pipe end). */
@@ -546,6 +548,34 @@ export declare class MacOSFrontApp {
 }
 export type MacosFrontApp = MacOSFrontApp
 
+/**
+ * Prices agent messages as the requests that carry them, one message per
+ * `count` call.
+ */
+export declare class MessageCounter {
+  constructor(options: MessageCounterOptions)
+  /**
+   * Tokens a request carrying `message` is charged for it.
+   *
+   * - `user`, `developer`, `custom`, `hookMessage`, `toolResult`: string
+   *   content, or each non-empty text block plus each image block.
+   * - `assistant`: text, tool-call names and JSON arguments, and thinking,
+   *   signatures, redacted payloads and server-tool blocks as `plan` says
+   *   they replay. Required for this role.
+   * - `branchSummary`, `compactionSummary`: the summary, plus a compaction's
+   *   text blocks and frames (or its legacy images, as frames).
+   * - `bashExecution`, `pythonExecution` (`!`/`$`): command or code, output
+   *   and a bash run's images; 0 when excluded from context (`!!`/`$$`). The
+   *   rendering's framing is not counted.
+   * - `fileMention` (`@file`): each file's path, content and image.
+   * - any other role, or content of the wrong shape: 0.
+   *
+   * Errors: a missing `plan` on an assistant message, or a throwing getter
+   * or hook.
+   */
+  count(message: { readonly role: string }, plan?: ReplayPlan | undefined | null): number
+}
+
 /** A transactional, process-owned native OAuth callback receiver. */
 export declare class NativeOAuthCallback {
   /** Create a receiver without touching the filesystem or OS registration. */
@@ -710,11 +740,12 @@ export declare class PtySession {
    *
    * `true` while echo is off (a password prompt such as `sudo`'s, or a
    * full-screen program like `less`) or, on Linux, while a foreground
-   * process is blocked reading the terminal (a `[y/N]` prompt). `false` when
-   * no session runs or, on Linux, no foreground process reads the terminal.
-   * `null` when an echoing line prompt cannot be told from a busy program:
-   * always on macOS and Windows, and on Linux when a foreground process
-   * cannot be inspected (one running setuid).
+   * process is blocked reading the terminal or polling it for input (a
+   * `[y/N]` prompt). `false` when no session runs or, on Linux, no
+   * foreground process reads the terminal. `null` when an echoing line
+   * prompt cannot be told from a busy program: always on macOS and Windows,
+   * and on Linux when a foreground process cannot be inspected (one running
+   * setuid, or memory a Yama ptrace scope hides).
    */
   awaitsInput(): boolean | null
   /**
@@ -1763,11 +1794,9 @@ export declare function cosineSimilarityPairs(vectors: Float64Array, count: numb
  * is available). Always returns a single token total — use this for any
  * aggregate budget question without paying a per-element napi crossing.
  *
- * Measures user/model content, not wire-protocol tokens: BPE encodings
- * use ordinary encoding (no special-token handling) and the Claude
- * encodings count message content without the fixed per-message frame.
- * Defaults to `o200k_base`; pass a `Claude*` encoding for exact Claude
- * counts, or the matching family encoding for Qwen/DeepSeek/Kimi/GLM/Jev.
+ * Measures text content without adding a chat template or BOS/EOS.
+ * Defaults to `o200k_base`; pass the model's encoding for a family-specific
+ * count.
  */
 export declare function countTokens(input: string | string[], encoding?: Encoding | undefined | null): number
 
@@ -2517,6 +2546,21 @@ export declare enum Encoding {
   KimiK2 = 'KimiK2',
   /** GLM-5.x exact; GLM-4.x near-exact. */
   Glm5 = 'Glm5',
+  /** Qwen 2 / 2.5 / 3.0 and Xiaomi `MiMo` (151k vocabulary). */
+  Qwen2 = 'Qwen2',
+  /** `MiniMax` Text-01 … M3.x. */
+  MiniMax = 'MiniMax',
+  /** Llama 4 and Meta's Muse Spark, Wonder, Ember and Glimmer. */
+  Llama4 = 'Llama4',
+  /** Gemma 3 `SentencePiece` (supported Gemini 2.x and 3.0 models). */
+  Gemma3 = 'Gemma3',
+  /** Gemma 4 E4B (supported Gemini 3.1 and 3.5 models, not Gemini 4). */
+  Gemma4 = 'Gemma4',
+  /**
+   * Gemini 4 Argon / Hydrogen / Carbon / Neon, approximate: reconstructed
+   * from billed counts, not Google's tokenizer.
+   */
+  Gemini4 = 'Gemini4',
   /** `TypeSafe` Jev 1.13 judgment `state` (request frame excluded). */
   Jev = 'Jev',
 }
@@ -3413,6 +3457,37 @@ export interface MermaidTheme {
   junction?: string
 }
 
+/** Construction options for `MessageCounter`. */
+export interface MessageCounterOptions {
+  /**
+   * Tokenizer family every string is counted in; `o200k_base` when
+   * omitted.
+   */
+  encoding?: Encoding
+  /** Price each string at `ceil(utf8Bytes / 4)` instead of tokenizing it. */
+  estimate?: boolean
+  /**
+   * Tokens for a value a message holds as an image (a content block typed
+   * `image`, a bash run's image, an `@file` image); 0 for one no request
+   * carries.
+   */
+  image: (image: unknown) => number
+  /** Tokens for one snapcompact frame, from its base64 data. */
+  frame: (data: string) => number
+  /**
+   * The visible text a `Demoted` thinking block is sent as; `undefined`
+   * when the request drops it.
+   */
+  demote: (thinking: string) => string | undefined
+  /** Whether a `SignatureGated` thinking block replays, by its signature. */
+  keepsThinking: (signature: string | undefined) => boolean
+  /**
+   * `JSON.stringify` text of a value the native writer leaves to JS (a
+   * `toJSON` method, a class instance, a bigint, a cycle).
+   */
+  json: (value: unknown) => string
+}
+
 /** N-API opt-in handle for the minimizer. */
 export interface MinimizerOptions {
   /** Master switch. Absent / false = disabled. */
@@ -4140,6 +4215,26 @@ export declare function renderSnapcompactPng(text: string, options: SnapcompactR
  */
 export declare function repairHeredocContinuations(script: string): string | null
 
+/** How one assistant turn reaches the reader, decided by pi-ai's replay rules. */
+export interface ReplayPlan {
+  thinking: ThinkingReplay
+  /** Charge a natively replayed thinking block's signature. */
+  signatures: boolean
+  /** Charge `redactedThinking` payloads. */
+  redacted: boolean
+  /** Charge native server-tool blocks as their JSON. */
+  serverTools: boolean
+  /** Replayed reasoning tokens, added as they are. */
+  reasoningTokens: number
+  /** When the turn carries signed reasoning, its count is at least this. */
+  outputFloor?: number
+  /**
+   * The turn keeps the signatures of tool calls it abandoned (the latest
+   * turn on the Claude API); otherwise they do not make it signed.
+   */
+  keepsAbandonedSignatures: boolean
+}
+
 /**
  * Select one installed face covering every supplied printable character. The
  * caller supplies distinct scalars, without synthetic markers or controls.
@@ -4694,6 +4789,11 @@ export interface ShellRunResult {
   /** Whether the command timed out before completion. */
   timedOut: boolean
   /**
+   * The command ended through `exit` or `set -e`: the termination path,
+   * not a claim about what was left; a trailing `exit` sets it too.
+   */
+  exited: boolean
+  /**
    * When the minimizer rewrote the captured output, this carries the
    * original buffer + telemetry so the session layer can persist it as
    * a spill and splice the spill's URL into the minimized text shown to
@@ -4987,6 +5087,11 @@ export interface SvgCell {
 export interface TaggedProcess {
   pid: number
   ppid: number
+  /**
+   * Session id; equal to `pid` for a session leader, `-1` when the kernel
+   * does not say.
+   */
+  sid: number
   /** ms since the epoch */
   startedAt: number
   /** full command line, args joined by spaces */
@@ -5011,6 +5116,26 @@ export interface TextPredictorOptions {
   modelDir?: string
   /** Show threshold override; omit for the engine's tuned default. */
   showThreshold?: number
+}
+
+/** What a reader receives of one assistant turn's thinking blocks. */
+export declare enum ThinkingReplay {
+  /**
+   * Replayed natively: the text, its signature when the plan charges
+   * signatures, and a signature marks the turn's reasoning as signed.
+   */
+  Native = 0,
+  /** Only the text, carried by a reasoning item the encoder rebuilds. */
+  Text = 1,
+  /** Nothing. */
+  Dropped = 2,
+  /** The visible text the `demote` hook renders. */
+  Demoted = 3,
+  /**
+   * `Native` for blocks whose signature passes `keepsThinking`, `Dropped`
+   * for the rest.
+   */
+  SignatureGated = 4,
 }
 
 /** A tool call with its result and the reasoning before it. */
@@ -5335,6 +5460,13 @@ export interface VcsCommitDetails {
   message: string
 }
 
+/** The session environment shared with shell tool calls. */
+export interface VcsCommitHookSession {
+  PI_SESSION_ID: string
+  PI_SESSION_FILE: string
+  PI_TOOL_CALL_ID: string
+}
+
 /** Commit creation options. */
 export interface VcsCommitOptions {
   author?: VcsCommitAuthor
@@ -5345,8 +5477,18 @@ export interface VcsCommitOptions {
   indexPath?: string
   /** Fail with `HeadMoved` unless HEAD resolves to this revision. */
   expectedHead?: string
-  /** Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`). */
+  /**
+   * Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`);
+   * with `hookSession`, `prepare-commit-msg` still runs, as under Git.
+   */
   noVerify?: boolean
+  /**
+   * Session identity exported only to the commit hooks. Also makes the
+   * commit behave as `git commit -m` for hooks: `prepare-commit-msg` runs,
+   * hooks get `GIT_EDITOR=:` and the agent markers, the stored message ends
+   * with a newline, and a message left blank by the hooks is refused.
+   */
+  hookSession?: VcsCommitHookSession
 }
 
 /** Detach copied Git metadata. */

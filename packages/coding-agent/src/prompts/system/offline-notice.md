@@ -6,7 +6,7 @@
 - MUST 遵循工具自身的命令语法；用户登录 Shell 不决定 `bash` 工具的执行语言。
 </system-notice>
 
-{{#if linux}}
+{% if linux %}
 <system-notice id="offline-linux">
 - 项目存储限 NFS 与 `/dev/shm`；MUST 将持久文件、原始材料及必要备份保存在获准且可写的 NFS 目录，避免占满 home 配额。
 - 临时文件和可重建缓存 SHOULD 使用当前用户的 `/dev/shm` 目录；易失，NEVER 作为持久数据的唯一副本。
@@ -14,9 +14,9 @@
 - MUST 复用已配置的 `OMP_CONFIG_ROOT`；NEVER 自动迁移数据或改写配置。
 - SHOULD 复用现有 Python/EDA 工具链；NEVER 假定有 sudo、独立计算 GPU 或新版系统工具。
 </system-notice>
-{{/if}}
+{% endif %}
 
-{{#if csh}}
+{% if csh %}
 <system-notice id="offline-csh">
 - 当前用户终端为 csh/tcsh；MUST 给用户提供 csh 语法：`setenv NAME value`、`unsetenv NAME`，不是 Bash 的 `export` 或前置赋值。
 - MUST 区分用户终端与工具执行器；NEVER 直接向 `bash` 工具提交 csh 专用语法。
@@ -24,4 +24,4 @@
 - 任务确需 csh 初始化？MUST 先确认 Shell 与初始化入口，再显式通过 csh/tcsh 执行；NEVER 用 Bash source `.cshrc`，或为普通命令反复加载整套环境。
 - 虚拟环境激活 MUST 使用对应 csh 脚本；也可直接调用已确认的项目解释器。
 </system-notice>
-{{/if}}
+{% endif %}

@@ -1,7 +1,7 @@
 基于 MR、CodeCov 报告或版本 testcodecheck 链接修复 Java 云端 UT 问题。MR/CodeCov 中的 Python job 缺少已确认的云端验证协议，其他非 Java job 不支持；版本 testcodecheck 仅处理 Java 断言类告警。
 
 ## 参数
-命令输入原文：{{{rawArguments}}}
+命令输入原文：{{ rawArguments | verbatim }}
 - `{url}` - 链接（必填），支持以下三种格式：
   - **MR 链接**：如 `https://codehub-g.huawei.com/GDDRDTools/LightIDE/CodeCovService/merge_requests/5`
   - **codecov 报告链接**：如 `https://codecov.rnd.huawei.com/code-cov-web/dtReport/CodeCCP20-157f9fa53c1245e08220657a06cc5d47`
@@ -46,7 +46,7 @@
 
 ### Step 0: 检查本机 codecovcli
 
-按 `{{pluginRoot}}/skills/fix-ut/references/java/codecovcli-check.md` 检查。本机不可用时报缺项并停止门禁修复，NEVER 自动安装、升级或修改 npm 配置；JaCoCo 不能替代云门禁数据。
+按 `{{ pluginRoot }}/skills/fix-ut/references/java/codecovcli-check.md` 检查。本机不可用时报缺项并停止门禁修复，NEVER 自动安装、升级或修改 npm 配置；JaCoCo 不能替代云门禁数据。
 
 ### Step 1: 获取分析数据
 
@@ -199,7 +199,7 @@ Job ID: {jobId}
 在创建、委托修复任务和修改任何项目文件之前，MUST 在当前工作目录获取 `git rev-parse --show-toplevel` 的仓库根目录，并执行：
 
 ```bash
-node q({{pluginRoot}}/scripts/local-gitbranch.js) q(sourceBranch) q(targetBranch) q(gitPath)
+node q({{ pluginRoot }}/scripts/local-gitbranch.js) q(sourceBranch) q(targetBranch) q(gitPath)
 ```
 
 在 `bash` 中把 `cwd` 固定为该仓库根目录。只在脚本返回 `ok: true` 时继续；记录 `remoteTracking`。失败按下表处理后重查；无法修正则不得修复该 job。NEVER 自动切换分支或工作树。每次委托（含澄清后重新委托）及 Step 5 验证前在同一工作树重查。
@@ -286,7 +286,7 @@ node q({{pluginRoot}}/scripts/local-gitbranch.js) q(sourceBranch) q(targetBranch
 #### Step 5.2: 执行增量覆盖率分析
 
 **Maven 配置提取**：
-- 执行 `node q({{pluginRoot}}/skills/fix-ut/scripts/java/extract-maven-config.js) q(projectDir)`，解析 `settingsPath`、`mavenProperties`、`vmOptions`。无输出、返回 `{}` 或三项均为空 → 读取目标项目 AGENTS.md/DT_AGENTS.md；均无配置才使用默认命令。
+- 执行 `node q({{ pluginRoot }}/skills/fix-ut/scripts/java/extract-maven-config.js) q(projectDir)`，解析 `settingsPath`、`mavenProperties`、`vmOptions`。无输出、返回 `{}` 或三项均为空 → 读取目标项目 AGENTS.md/DT_AGENTS.md；均无配置才使用默认命令。
 - 仅在字段非空时使用 `--settings` 或 `--param`。把 `mavenProperties` 数组的各个 `-Dkey=value` 参数以空格连接为 `propertyArg`，整个值用 `q(propertyArg)` 编码。若某项含空白且无法确认当前 CodeCov CLI 的无损编码，停止验证并报告；NEVER 拆分或丢弃该参数。
 - 有 `vmOptions` 时，在 `codecovcli` 命令前加 `MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }"q(vmOptions)`，让其启动的 Maven 从环境继承 JVM 选项，并保留已有 `MAVEN_OPTS`；否则不设置该变量。
 
@@ -370,7 +370,7 @@ MR/CodeCov 门禁修复报告
 
 ### Step 1: 检查 codecheck 是否可用
 
-`/dt` 入口已在 PATH 上预检 codecheck：缺失时入口直接报缺项并停止，本流程不会启动。本流程只读取 `{{pluginRoot}}/skills/fix-ut/references/java/codecheck-check.md` 了解检查方式并确认 codecheck 可用；NEVER 自动安装、升级或修改 npm 配置。此处仍缺失时报缺项并停止，不执行后续步骤。
+`/dt` 入口已在 PATH 上预检 codecheck：缺失时入口直接报缺项并停止，本流程不会启动。本流程只读取 `{{ pluginRoot }}/skills/fix-ut/references/java/codecheck-check.md` 了解检查方式并确认 codecheck 可用；NEVER 自动安装、升级或修改 npm 配置。此处仍缺失时报缺项并停止，不执行后续步骤。
 
 ### Step 2: 下载告警数据文件，获取告警数据
 

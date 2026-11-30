@@ -2,7 +2,7 @@
 
 ## 参数
 
-命令输入：`{{{rawArguments}}}`
+命令输入：`{{ rawArguments | verbatim }}`
 
 - `{dir}` - 源码目录路径（必填，支持绝对路径和相对路径），如：
   - Java 绝对路径：`D:\workspaceGree\codecov\CodeCovService\src\main\java\com\huawei\codecov\freeresolver\service\reportconfig`

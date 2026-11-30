@@ -1,41 +1,33 @@
 import { describe, expect, it, type Mock, vi } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgDisplayToolActivity } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { contextDisplay, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 describe("InputController tool output expansion", () => {
-	it("flips the reactive expansion flag in the detailed and concise modes", () => {
+	it.each([
+		["flips the reactive expansion flag", "detailed" as const, false, true, "Tool output expansion: enabled"],
+		[
+			"does not expand hidden tool activity and explains why",
+			"clean" as const,
+			true,
+			false,
+			expect.stringContaining("/settings"),
+		],
+	])("%s", (_name, displayMode, hidden, expanded, status) => {
 		const showStatus = vi.fn();
 		const ctx = {
-			displayMode: "detailed",
-			hideToolActivity: false,
-			toolOutputExpanded: false,
-			showStatus,
-		} as unknown as InteractiveModeContext;
-
-		new InputController(ctx).toggleToolOutputExpansion();
-
-		expect(ctx.toolOutputExpanded).toBe(true);
-		expect(showStatus).toHaveBeenCalledWith("Tool output expansion: enabled");
-	});
-
-	it("does not expand hidden tool activity and explains why", () => {
-		const showStatus = vi.fn();
-		const ctx = {
-			displayMode: "clean",
-			hideToolActivity: true,
+			displayMode,
+			hideToolActivity: hidden,
 			toolOutputExpanded: false,
 			keybindings: KeybindingsManager.inMemory(),
 			showStatus,
 		} as unknown as InteractiveModeContext;
-
 		new InputController(ctx).toggleToolOutputExpansion();
-
-		expect(ctx.toolOutputExpanded).toBe(false);
-		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("/settings"));
+		expect(ctx.toolOutputExpanded).toBe(expanded);
+		expect(showStatus).toHaveBeenCalledWith(status);
 	});
 
 	it("routes Ctrl+O to compact details instead of expanding transcript blocks", () => {
@@ -72,7 +64,6 @@ describe("InputController display mode cycle", () => {
 		for (const [index, mode] of (["concise", "clean", "compact", "detailed"] as const).entries()) {
 			ctx.toolOutputExpanded = true;
 			controller.cycleToolActivity();
-
 			expect(ctx.displayMode).toBe(mode);
 			expect(ctx.cleanTranscript).toBe(mode === "clean" || mode === "compact");
 			expect(ctx.hideToolActivity).toBe(mode === "clean" || mode === "compact");

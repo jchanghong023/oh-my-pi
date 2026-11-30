@@ -157,27 +157,54 @@ export async function resolveGatewayApiKey(
 	peer: string,
 	serviceTier?: ServiceTier,
 ): Promise<ResolvedApiKey | GatewayErrorClassification> {
+	// An in-process host selects the credential itself. Scoped clients never
+	// do: the host resolver has no client scope, so it cannot enforce their
+	// account restrictions.
+	const credentials = opts.credentials && !opts.client ? opts.credentials : undefined;
+	return resolveGatewayProviderKey(
+		opts,
+		model.provider,
+		sessionId,
+		peer,
+		modelKeyOptions(model, signal, serviceTier),
+		credentials ? () => credentials.resolve(model, sessionId, signal, serviceTier) : undefined,
+	);
+}
+
+/**
+ * {@link resolveGatewayApiKey} for a route that names a provider rather than a
+ * model (a service the provider's login authorizes). `keyOptions` carries the
+ * request's abort signal; `selectCredential` selects the bearer instead of
+ * storage for a model whose credential the host already owns.
+ */
+export async function resolveGatewayProviderKey(
+	opts: AuthGatewayCredentialOptions,
+	provider: string,
+	sessionId: string,
+	peer: string,
+	keyOptions: AuthApiKeyOptions,
+	selectCredential?: () => Promise<ResolvedApiKey | undefined>,
+): Promise<ResolvedApiKey | GatewayErrorClassification> {
 	let apiKey: ResolvedApiKey | undefined;
 	try {
-		apiKey =
-			opts.credentials && !opts.client
-				? await opts.credentials.resolve(model, sessionId, signal, serviceTier)
-				: await opts.storage.keys.getWithCredential(
-						model.provider,
-						gatewayCredentialSessionId(opts, model, sessionId),
-						modelKeyOptions(model, signal, serviceTier),
-					);
+		apiKey = selectCredential
+			? await selectCredential()
+			: await opts.storage.keys.getWithCredential(
+					provider,
+					gatewayCredentialSessionId(opts, provider, sessionId),
+					keyOptions,
+				);
 	} catch (error) {
 		const classified = classifyGatewayError(error);
-		logger.warn("auth-gateway getApiKey threw", { provider: model.provider, peer, error: classified.message });
+		logger.warn("auth-gateway getApiKey threw", { provider, peer, error: classified.message });
 		return classified;
 	}
 	if (apiKey) return apiKey;
-	if (getProviderDefinition(model.provider)?.allowsMissingApiKey) return { apiKey: NO_AUTH_SENTINEL };
+	if (getProviderDefinition(provider)?.allowsMissingApiKey) return { apiKey: NO_AUTH_SENTINEL };
 	return {
 		status: 401,
 		type: "authentication_error",
-		message: `No credential available for provider ${model.provider}`,
+		message: `No credential available for provider ${provider}`,
 	};
 }
 
@@ -297,7 +324,7 @@ export function buildGatewayApiKeyResolver(
 		if (!lastChance) {
 			const refreshed = await storage.keys.getWithCredential(
 				model.provider,
-				gatewayCredentialSessionId(opts, model, sessionId),
+				gatewayCredentialSessionId(opts, model.provider, sessionId),
 				{
 					...modelKeyOptions(model, sig, serviceTier),
 					forceRefresh: true,
@@ -313,7 +340,7 @@ export function buildGatewayApiKeyResolver(
 		const next = await refreshGatewayApiKeyAfterAuthError(
 			storage,
 			model,
-			gatewayCredentialSessionId(opts, model, sessionId),
+			gatewayCredentialSessionId(opts, model.provider, sessionId),
 			model.provider,
 			previousKey ?? lastKey,
 			error,
@@ -335,8 +362,8 @@ export function buildGatewayApiKeyResolver(
  * once per request, so a retry after the client's restriction is lifted fails
  * instead of resolving unrestricted.
  */
-function gatewayCredentialSessionId(opts: AuthGatewayCredentialOptions, model: Model<Api>, sessionId: string): string {
-	return opts.client?.credentialSessionId(model.provider, sessionId) ?? sessionId;
+function gatewayCredentialSessionId(opts: AuthGatewayCredentialOptions, provider: string, sessionId: string): string {
+	return opts.client?.credentialSessionId(provider, sessionId) ?? sessionId;
 }
 
 /**
@@ -362,19 +389,4 @@ export function recordGatewayUsage(
 		costUsd: usage.cost.total,
 		client,
 	});
-}
-
-/**
- * An `AbortController` that follows the inbound request's abort signal. Routes
- * abort it themselves when the response body is cancelled mid-stream, which
- * `req.signal` alone does not observe.
- */
-export function mirrorRequestAbort(req: Request): AbortController {
-	const controller = new AbortController();
-	if (req.signal.aborted) {
-		controller.abort(req.signal.reason);
-	} else {
-		req.signal.addEventListener("abort", () => controller.abort(req.signal.reason), { once: true });
-	}
-	return controller;
 }

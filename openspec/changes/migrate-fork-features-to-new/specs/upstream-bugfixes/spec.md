@@ -25,6 +25,16 @@
 - 移除条件：
 -->
 
+##### v19.4.0 的 `timeout` 导致 Windows Rust 门禁失败
+
+- 基线：`b28a3d938d`（v19.4.0）。
+- 症状：Windows 上 `bun run check` 的 Rust 半边退出 101，阻止默认开发门禁通过。
+- 根因：`timeout` 收尾在非 Unix 目标上调用空的 `SpawnLog::sweep`；Clippy 分别报告调用者可为 `const fn` 和空方法未使用 `self`。
+- 本地修复：`crates/shell/src/tools/{timeout,mod}.rs` 仅在 Unix 编译收尾清扫，删除非 Unix 空方法，不改变任一平台的清扫行为。
+- 验证：Windows x64 上 `bun run check` 修复前复现 `missing_const_for_fn` / `unused_self`（退出 101），修复后退出 0。
+- 上游状态：未提交。
+- 移除条件：上游版本通过 Windows Rust 门禁且保留原有 Unix 收尾清扫。
+
 ##### 会话已空闲时状态栏仍转圈和计时
 
 - 基线：`828ffec8b1`（v19.3.0）。
