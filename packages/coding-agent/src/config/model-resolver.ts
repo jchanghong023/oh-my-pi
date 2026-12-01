@@ -54,6 +54,7 @@ import {
 	resolveThinkingLevelForModel,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
+import { COMPANY_PROVIDER_ID, companyModelCredentialError, getCompanyConfigError } from "./company-provider";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "./model-registry";
 import {
 	DEFAULT_MODEL_ROLE_ALIAS,
@@ -1492,6 +1493,19 @@ export function resolveConfiguredModelPatterns(
 		return resolved ?? [];
 	});
 }
+
+/** A missing company snapshot stops an ordered selection at its first company target. */
+export function findUnavailableCompanySelector(
+	selectors: readonly string[],
+): { index: number; error: string } | undefined {
+	const error = getCompanyConfigError();
+	if (!error) return undefined;
+	const index = selectors.findIndex(
+		selector => parseModelString(selector)?.provider.trim().toLowerCase() === COMPANY_PROVIDER_ID,
+	);
+	return index < 0 ? undefined : { index, error };
+}
+
 export interface AgentModelPatternResolutionOptions {
 	/** Highest-priority request selector, when supplied by a caller. */
 	requestModel?: string | string[];
@@ -2097,7 +2111,18 @@ export async function resolveModelOverrideWithAuthFallback(
 			);
 		lookupRegistry = { getAvailable: () => enabledModels };
 	}
-	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
+	const configuredPatterns = options?.exactOnly
+		? modelPatterns
+		: resolveConfiguredModelPatterns(modelPatterns, settings);
+	const companyBlock = findUnavailableCompanySelector(configuredPatterns);
+	const usablePatterns = companyBlock ? configuredPatterns.slice(0, companyBlock.index) : configuredPatterns;
+	const primary = resolveModelOverride(
+		companyBlock ? usablePatterns : modelPatterns,
+		lookupRegistry,
+		settings,
+		options,
+	);
+	if (!primary.model && companyBlock) throw new Error(companyBlock.error);
 	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
@@ -2110,16 +2135,21 @@ export async function resolveModelOverrideWithAuthFallback(
 	if (primaryKey === kNoAuth || isAuthenticated(primaryKey)) {
 		return { ...primary, authFallbackUsed: false };
 	}
+	const companyError = companyModelCredentialError(primary.model.provider);
+	if (companyError) throw new Error(companyError);
 	// The ordered override list is the caller's own fallback chain: an
 	// authenticated later entry beats the parent's model.
-	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
+	for (const pattern of usablePatterns) {
 		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
 		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
 		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
 			return { ...candidate, authFallbackUsed: false };
 		}
+		const candidateCompanyError = companyModelCredentialError(candidate.model.provider);
+		if (candidateCompanyError) throw new Error(candidateCompanyError);
 	}
+	if (companyBlock) throw new Error(companyBlock.error);
 
 	const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 	if (!fallback.model) {

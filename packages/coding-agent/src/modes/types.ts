@@ -136,8 +136,8 @@ export type SubmittedUserInput = {
 	display?: boolean;
 	/** Queue intent if the session is (or becomes) busy when this submission is
 	 *  dispatched: "steer" (interrupt the active turn) or "followUp" (process after
-	 *  it). Normal user Enter carries "steer" to match the streaming-branch Enter;
-	 *  background/continuation submits omit it and default to "followUp". */
+	 *  it). Enter carries "followUp" during an active Autopilot goal, and "steer"
+	 *  otherwise. Background/continuation submits default to "followUp". */
 	streamingBehavior?: "steer" | "followUp";
 	/** False sends the text literally: no extension command, template or skill rewrite. */
 	expandPromptTemplates?: boolean;
@@ -413,6 +413,8 @@ export interface RenderSessionContextOptions {
 export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
+	/** The active conversation changed, so compact activity must use the committed records. */
+	resetCompactActivity?: boolean;
 	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.

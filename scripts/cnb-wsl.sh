@@ -13,18 +13,20 @@ stage=$(wslpath -u "$1")
 shift
 cache="$HOME/.cache/omp-cnb"
 mkdir -p "$cache"
-lock="$cache/lock"
-if ! mkdir "$lock" 2>/dev/null; then
-  pid=$(cat "$lock/pid" 2>/dev/null || true)
-  if [[ $pid =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$pid" 2>/dev/null; then
-    rm -rf "$lock"
-    mkdir "$lock" 2>/dev/null || { echo 'CNB WSL worktree is locked' >&2; exit 1; }
-  else
-    if [[ -n $pid ]]; then echo "CNB WSL worktree is locked (PID $pid)" >&2; else echo 'CNB WSL worktree is locked' >&2; fi
-    exit 1
+exec {lock_fd}>>"$cache/build.lock"
+flock --exclusive --nonblock --conflict-exit-code 75 "$lock_fd" || {
+  status=$?
+  if [ "$status" -eq 75 ]; then echo 'CNB WSL worktree is locked' >&2; fi
+  exit "$status"
+}
+# An older coordinator can pull this script during its build. Honor its live
+# PID marker without removing or taking over its directory.
+if [ -d "$cache/lock" ]; then
+  pid=$(cat "$cache/lock/pid" 2>/dev/null || true)
+  if [[ ! $pid =~ ^[1-9][0-9]*$ || -d /proc/$pid ]]; then
+    echo 'CNB WSL worktree is locked or the legacy build lock has no valid owner' >&2
+    exit 75
   fi
 fi
-echo $$ > "$lock/pid" || { rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null || true; exit 1; }
-trap 'rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null || true' EXIT
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/omp-cargo-target}"
 bun scripts/cnb-build.ts "$stage" "$@"

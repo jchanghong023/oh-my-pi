@@ -157,12 +157,11 @@ describe("runUpdateCommand version source", () => {
 				expect(urlsOf(requests)).toEqual([metadataUrl, downloadUrl, signedUrl]);
 				const [metadata, download, artifact] = requests;
 				expect(metadata?.init?.redirect).toBe("manual");
-				expect((metadata?.init as BunFetchRequestInit | undefined)?.tls).toEqual({ rejectUnauthorized: true });
 				expect(new Headers(metadata?.init?.headers).get("accept")).toBe("application/vnd.cnb.api+json");
 				expect(download?.init?.redirect).toBe("manual");
-				expect((download?.init as BunFetchRequestInit | undefined)?.tls).toEqual({ rejectUnauthorized: true });
 				expect(artifact?.init?.redirect).toBe("error");
 				for (const request of requests) {
+					expect((request.init as BunFetchRequestInit | undefined)?.tls).toEqual({ rejectUnauthorized: false });
 					expect(request.signal).toBeInstanceOf(AbortSignal);
 					expect(request.url).not.toContain("registry.npmjs.org");
 				}
@@ -191,6 +190,9 @@ describe("runUpdateCommand version source", () => {
 			await runUpdateCommand({ force: false, check: false });
 
 			expect(urlsOf(requests)).toEqual([check, "https://r2.test/omp"]);
+			for (const request of requests) {
+				expect((request.init as BunFetchRequestInit | undefined)?.tls).toEqual({ rejectUnauthorized: false });
+			}
 			expect(requests.some(request => request.url.includes("registry.npmjs.org"))).toBe(false);
 			expect(await Bun.file(ompPath).text()).toBe(next);
 			expect(logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);

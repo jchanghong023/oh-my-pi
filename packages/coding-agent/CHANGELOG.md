@@ -40,7 +40,7 @@
 - Compact mode now shows up to six rows above the composer, with background jobs first and one summary per tool call instead of tool output. Running subagents the main agent isn't waiting for stay in the dedicated subagent list so they don't crowd out tool summaries. File summaries show paths and intent; deletes and moves use the same icons as full tool cards.
 - Core keyboard defaults now use `Alt+E` for the thinking level (plus `F6` on macOS), `Alt+P` for the thinking toggle, `Ctrl+T` for the temporary model, and `Shift+Tab` for plan mode; explicit bindings still win.
 - OSC 7501 program status probes once each time reporting is enabled and sends status only after the terminal confirms support.
-- `omp update` downloads verified binaries with the runtime TLS policy while release metadata and redirects stay strictly verified, and TTY downloads show received and total bytes.
+- Standalone installation and updates skip TLS certificate verification for release metadata, redirects, and package downloads. Existing artifact checks still run before replacement, and TTY downloads show received and total bytes.
 - The startup wizard, LSP, and AI-assisted commits are off by default; Python is checked only when Python Eval starts.
 - A root session runs at most 32 background jobs, including its subagents' jobs; `async.maxJobs` can lower the limit.
 - `/wt <branch>` reuses an existing checkout or creates one from committed state without transferring local changes.
@@ -58,11 +58,12 @@
 - Compact mode's composer receives Up/Down again for history and cursor movement; the file-diff panel keeps PageUp/PageDown/Home/End and Esc.
 - obash `export -f` now reaches child `bash` on CentOS 7 by exporting both `BASH_FUNC_name%%` and the bash 4.2 `BASH_FUNC_name()` spelling.
 - `/fast` and `/ultrafast` show their live on/off state again in slash-command autocomplete.
-- `bun run local` reports the recovery file path if the previous executable cannot be restored.
+- `bun run local` rechecks the install target after the build, reports the recovery copy when rollback fails, and preserves it on later attempts.
+- CNB publishing stays exclusive per checkout and releases the lock when its process exits.
 - CodeAgent distinguishes authentication rejection without exposing the response body.
 - Running `omp openwiki visualize` from a repository subdirectory uses the Wiki at the repository root by default; explicit paths are unchanged.
 - Linux x64 release binaries ship only the glibc 2.17 baseline addon, avoiding the newer-glibc AVX2 addon on CentOS 7; Windows x64 keeps the modern addon.
-- Company intranet mode no longer requests the public models.dev catalog during startup or background model refresh; bundled and cached models are used instead.
+- Company intranet mode uses the bundled and statically configured model catalogs without refreshing or loading the remote catalog cache. A failed company-model sign-in keeps its original model choice during session recovery, subagent startup, and retry.
 - In company intranet mode, `read` keeps direct HTTP(S) access without sending the target URL to third-party readers.
 - Windows JS Eval no longer drops output printed before a cancelled cell is killed; every output frame now reaches the session before the cancellation settles.
 - Marketplace plugin details shorten install paths to `~` on Windows instead of showing the absolute home directory.
@@ -70,13 +71,14 @@
 - Python discovery on Windows skips Microsoft Store execution aliases instead of selecting a `WindowsApps` stub that only opens the Store
 - Compact mode's activity rows keep their full text and the `+N (/jobs)` marker inside the frame.
 - A backgrounded command no longer occupies compact mode's action line while it also shows as a job row.
+- Compact mode keeps running tools visible ahead of completed ones, preserves the dock on replay of the same branch, and recomputes it after a `/tree` jump. Compaction, retry, and interruption report their state on the OMP row.
 - Compact mode's live diff keeps its `+N more files` marker when the visible cards fill the dock.
 - Composer status rows that wrap inside the box keep the left and right border.
 - `Alt+U` no longer replaces a draft that was edited, cleared, or sent while the rewrite was running.
-- `/dt` treats a missing `--base` value as an error instead of swallowing the next option, and leaves quoted `--lang` text inside the request.
+- `/dt` treats a missing `--base` value as an error instead of swallowing the next option, and leaves quoted `--lang` text inside the request. Batch command descriptions in the slash-command picker are in English.
 - `omp openwiki code --init|--update` records the wiki in the repository `AGENTS.md` only after generation succeeds.
 - `/collab2` no longer reports a relay reconnect when the service repeats `host-ready` on the same connection.
-- `/goal-autopilot` no longer discards text or attachments typed while the command is starting.
+- `/goal-autopilot` keeps startup drafts, delivers follow-up input after the current tool batch, and identifies form recommendations it adopts automatically.
 - Developer Test Agent batch commands wait for each queued file's background job to finish before starting the next file.
 - `omp superpowers` no longer fails to prepare the bundled Node launcher when two runs start at the same time.
 - `bun run local` no longer fails when another process still holds the native addon; it keeps the previous binary instead of leaving none.

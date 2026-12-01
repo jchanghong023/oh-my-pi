@@ -41,6 +41,10 @@ async function setupModels(temp: TempDir, url: URL, includeLocal = false): Promi
 }
 
 function spawnCli(temp: TempDir, ...args: string[]) {
+	return spawnCliWithEnv(temp, {}, ...args);
+}
+
+function spawnCliWithEnv(temp: TempDir, env: Record<string, string>, ...args: string[]) {
 	const home = temp.join("home");
 	return Bun.spawn([process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", "--no-tools", ...args], {
 		cwd: temp.path(),
@@ -51,12 +55,62 @@ function spawnCli(temp: TempDir, ...args: string[]) {
 			TMPDIR: Bun.env.TMPDIR,
 			NO_COLOR: "1",
 			PI_TEST_RUNTIME: "1",
+			...env,
 		},
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
 	});
 }
+
+test("intranet authentication rejection fails without sending the turn to a fallback provider", async () => {
+	using tempDir = TempDir.createSync("@omp-company-auth-");
+	const requests: string[] = [];
+	using server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			const pathname = new URL(request.url).pathname;
+			requests.push(pathname);
+			return Response.json(
+				{ type: "error", error: { type: "authentication_error", message: "Invalid company token" } },
+				{ status: 401 },
+			);
+		},
+	});
+	await setupModels(tempDir, server.url);
+	const claudeDir = tempDir.join("claude");
+	await Bun.write(
+		path.join(claudeDir, "settings.json"),
+		JSON.stringify({
+			env: { ANTHROPIC_BASE_URL: `${server.url.origin}/company`, ANTHROPIC_AUTH_TOKEN: "test-token" },
+		}),
+	);
+	await Bun.write(
+		tempDir.join("home", ".omp", "agent", "config.yml"),
+		JSON.stringify({
+			retry: { enabled: true, modelFallback: true, fallbackChains: { default: ["other/default-model"] } },
+			compaction: { enabled: false },
+		}),
+	);
+	const proc = spawnCliWithEnv(
+		tempDir,
+		{ CLAUDE_CONFIG_DIR: claudeDir, OMP_OFFLINE: "1" },
+		"--no-session",
+		"-p",
+		"Continue the task.",
+	);
+	try {
+		proc.stdin.end();
+		const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+		expect(exitCode).toBe(1);
+		expect(stderr).toMatch(/401|authentication/i);
+		expect(requests).toEqual(["/company/v1/messages"]);
+	} finally {
+		proc.kill();
+		await proc.exited;
+	}
+}, 30_000);
 
 async function writeTranscript(file: string, cwd: string, id: string, model: string, withReply = false): Promise<void> {
 	const timestamp = "2026-06-01T00:00:00.000Z";

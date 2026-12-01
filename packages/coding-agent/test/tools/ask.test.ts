@@ -12,6 +12,11 @@ import type {
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import {
+	attachGoalAutopilotRequest,
+	GoalAutopilotRequest,
+	type GoalAutopilotRun,
+} from "@oh-my-pi/pi-coding-agent/goals/request-context";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool, recoverAskHtml } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -101,6 +106,23 @@ function ask(ui: PromptUi, html = DB_FORM, overrides: Partial<ToolSession> = {})
 	return new AskTool(createSession(overrides)).execute("ask", { html }, undefined, undefined, createContext(ui));
 }
 
+function askInAutopilot(
+	html: string,
+	ui: PromptUi,
+	run: GoalAutopilotRun = { goalId: "autopilot-ask", sessionGeneration: 0 },
+) {
+	const context = createContext(ui);
+	attachGoalAutopilotRequest(
+		context,
+		new GoalAutopilotRequest(
+			run,
+			() => true,
+			async () => {},
+		),
+	);
+	return new AskTool(createSession()).execute("ask", { html }, undefined, undefined, context);
+}
+
 function label(option: ExtensionUISelectItem | undefined): string | undefined {
 	return typeof option === "string" ? option : option?.label;
 }
@@ -176,6 +198,59 @@ describe("AskTool form dialog", () => {
 		);
 		expect(text(result)).toContain("no answer was given");
 		expect(result.details).toEqual({ answers: [], timedOut: true });
+	});
+
+	it("reports Autopilot's validated recommendation without including unsubmitted changes", async () => {
+		const result = await askInAutopilot(DB_FORM, {
+			formDialog: async () => ({
+				data: { store: "redis", ttl: 7 },
+				notes: [{ name: "store", question: "Session store", option: "Redis", value: "redis", text: "draft" }],
+				timedOut: true,
+			}),
+		});
+
+		expect(text(result)).toContain("Autopilot applied the form's explicit recommendation without a user submission");
+		expect(text(result)).toContain(JSON.stringify({ store: "sqlite", ttl: 30 }, null, 2));
+		expect(text(result)).not.toContain("draft");
+		expect(result.details).toEqual({
+			answers: [
+				{ name: "store", question: "Session store", answer: "SQLite" },
+				{ name: "ttl", question: "Lifetime (days)", answer: "30" },
+			],
+			timedOut: true,
+			usedRecommendation: true,
+		});
+	});
+
+	it.each([
+		["an implicit select default", '<form><select name="store"><option value="redis">Redis</option></select></form>'],
+		["an invalid recommendation", DB_FORM.replace('value="30"', 'value="30" min="50" required')],
+	])("lets Autopilot continue without an answer after %s", async (_case, html) => {
+		const formDialog = vi.fn(async () => ({ data: { store: "redis", ttl: 75 }, timedOut: true }));
+		const abort = vi.fn();
+		const result = await askInAutopilot(html, { formDialog, abort });
+
+		expect(text(result)).toContain("自主决策并推进当前目标，不要重复提问");
+		expect(result.details).toEqual({ answers: [], timedOut: true });
+		expect(formDialog).toHaveBeenCalledTimes(1);
+		expect(abort).not.toHaveBeenCalled();
+	});
+
+	it("does not reopen the same unanswered form within one Autopilot authorization", async () => {
+		const run: GoalAutopilotRun = { goalId: "ask-retry", sessionGeneration: 0 };
+		const form = '<form><input name="setting" required></form>';
+		const differentForm = '<form><input name="other_setting" required></form>';
+		const formDialog = vi.fn(async () => ({ data: {}, timedOut: true }));
+
+		await askInAutopilot(form, { formDialog }, run);
+		const repeated = await askInAutopilot(form, { formDialog }, run);
+		expect(text(repeated)).toContain("同一表单在本次授权内已经超时");
+		expect(repeated.details).toEqual({ answers: [], timedOut: true });
+		expect(formDialog.mock.calls).toHaveLength(1);
+
+		await askInAutopilot(differentForm, { formDialog }, run);
+		await askInAutopilot(form, { formDialog }, { ...run });
+		expect(formDialog.mock.calls).toHaveLength(3);
 	});
 
 	it("aborts the turn when the user cancels the form", async () => {

@@ -30,6 +30,60 @@ describe("composed startup catalog", () => {
 		);
 	};
 
+	test("intranet mode uses static models and leaves discovery and its cache untouched", async () => {
+		await Bun.write(
+			config(),
+			JSON.stringify({
+				providers: {
+					intranet: {
+						baseUrl: "https://intranet.test/v1",
+						api: "openai-completions",
+						auth: "none",
+						models: [{ id: "user-configured" }],
+						discovery: { type: "openai-models-list" },
+					},
+				},
+			}),
+		);
+		cacheRow("cached-only", Date.now());
+		const cachePath = fx.dir.join("models.db");
+		const cacheBefore = await Bun.file(cachePath).bytes();
+		const previousOffline = process.env.OMP_OFFLINE;
+		try {
+			process.env.OMP_OFFLINE = "1";
+			let fetches = 0;
+			const registry = new ModelRegistry(fx.auth, config(), {
+				fetch: async () => {
+					fetches++;
+					throw new Error("unexpected model discovery");
+				},
+			});
+			registry.registerProvider("extension-discovery", {
+				api: "openai-completions",
+				fetchDynamicModels: async () => {
+					fetches++;
+					return [];
+				},
+			});
+			registry.refreshInBackground();
+			await registry.awaitInitialBackgroundRefresh();
+			await registry.hydrateCredentialScopedModelCaches();
+			await registry.refresh("online");
+			await registry.refreshProvider("intranet", "online");
+			await registry.refreshRuntimeProviders("online");
+
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("intranet", "user-configured")).toBeDefined();
+			expect(registry.getProviderModels("anthropic").length).toBeGreaterThan(0);
+			expect(registry.find("zai", "snapshot-probe")).toBeUndefined();
+			expect(fetches).toBe(0);
+			expect(await Bun.file(cachePath).bytes()).toEqual(cacheBefore);
+		} finally {
+			if (previousOffline === undefined) delete process.env.OMP_OFFLINE;
+			else process.env.OMP_OFFLINE = previousOffline;
+		}
+	});
+
 	test("a cache hit preserves order, tiers and current headers without persisting credentials", async () => {
 		const secret = "snapshot-test-header-never-store-1734";
 		await Bun.write(config(), `providers:\n  anthropic:\n    headers:\n      X-Gateway-Token: ${secret}\n`);

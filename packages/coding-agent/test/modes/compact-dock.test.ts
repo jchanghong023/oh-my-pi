@@ -183,10 +183,12 @@ describe("CompactDock six-row content", () => {
 			awaited: ["1"],
 			jobs: () => snapshot([job("1"), job("2")]),
 		});
-		finish(presentTool(context, "bash", { command: "echo older-1" }));
-		finish(presentTool(context, "bash", { command: "echo older-2" }));
-		const running = presentTool(context, "bash", { command: "echo running" });
+		const running = presentTool(context, "bash", { command: "echo running" }, 1);
 		running.setExecutionStarted(running.call!.id);
+		context.viewSession.agent.state.pendingToolCalls.add(running.call!.id);
+		for (let index = 0; index < 4; index++) {
+			finish(presentTool(context, "bash", { command: `echo newer-${index}` }));
+		}
 
 		const rows = dock.render(120);
 		expect(rows.map(row => row.tag)).toEqual(["think", "omp", "wait", "bg", "tool", "tool"]);
@@ -391,6 +393,16 @@ describe("CompactDock lifecycle", () => {
 		const omp = dock.render(120).find(row => row.tag === "omp");
 		expect(omp?.text).toContain("Compacting context");
 		expect(omp?.action).toBe("interrupt");
+
+		context.clearWorking("compaction");
+		context.hud.status.row.set(undefined);
+		dock.observe({ type: "manual_compaction_end", aborted: true });
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Compaction cancelled");
+
+		dock.observe({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Provider unavailable" });
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Failed: Provider unavailable");
+		dock.observe({ type: "auto_retry_end", success: true, attempt: 2 });
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Waiting for input");
 	});
 
 	it("reports a failed or interrupted run and the retry hint", () => {

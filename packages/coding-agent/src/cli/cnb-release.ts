@@ -4,13 +4,13 @@
  * Standalone installs on this fork's supported hosts read the rolling release
  * from CNB instead of the upstream build service. The default source is
  * `jchanghong/bin@omp`; `PI_UPDATE_REPOSITORY=owner/repository[@tag]` selects a
- * compatible public mirror. Strict TLS protects the release metadata and
- * download redirect. The platform asset supplies its own modification time,
- * exact size, and SHA-256.
+ * compatible public mirror. The installer uses HTTPS without certificate
+ * verification. The platform asset supplies its modification time, exact
+ * size, and SHA-256.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
-import { type BuildAnswer, type BuildHost, type Fetch, currentBuildHost, withStrictReleaseTls } from "./build-service";
+import { type BuildAnswer, type BuildHost, type Fetch, currentBuildHost, withReleaseTls } from "./build-service";
 import {
 	CNB_DEFAULT_RELEASE,
 	CNB_RELEASE_ARCH,
@@ -115,11 +115,14 @@ export async function cnbBinaryNameForHost(host?: BuildHost): Promise<string | u
 function fetchCnbEndpoint(url: string, fetchImpl: Fetch = fetch): Promise<Response> {
 	return fetchImpl(
 		url,
-		withStrictReleaseTls({
-			headers: { Accept: CNB_MEDIA_TYPE },
-			redirect: "manual",
-			signal: withTimeoutSignal(METADATA_TIMEOUT_MS),
-		}),
+		withReleaseTls(
+			{
+				headers: { Accept: CNB_MEDIA_TYPE },
+				redirect: "manual",
+				signal: withTimeoutSignal(METADATA_TIMEOUT_MS),
+			},
+			false,
+		),
 	);
 }
 

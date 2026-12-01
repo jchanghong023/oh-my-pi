@@ -38,7 +38,11 @@ async function readStartupConfig(): Promise<CompanySnapshot> {
 			cached_terminal: true,
 			elapsed_ms: performance.now() - startedAt,
 		});
-		return { error, failureCategory: category, diagnosticOperationId: operationId };
+		return {
+			error: `${error} Restart OMP after fixing Claude settings.`,
+			failureCategory: category,
+			diagnosticOperationId: operationId,
+		};
 	};
 	// Claude Code's active config directory (honors `CLAUDE_CONFIG_DIR`), the same
 	// source OMP's `.claude` settings, skills, and session stores read.
@@ -47,11 +51,7 @@ async function readStartupConfig(): Promise<CompanySnapshot> {
 	try {
 		text = await Bun.file(settingsPath).text();
 	} catch {
-		return unavailable(
-			`Company provider unavailable: cannot read ${settingsPath}. Restart OMP after fixing it.`,
-			"unreadable",
-			"read",
-		);
+		return unavailable(`Company provider unavailable: cannot read ${settingsPath}.`, "unreadable", "read");
 	}
 	logger.info("Company startup snapshot read completed", {
 		...fields,
@@ -64,11 +64,7 @@ async function readStartupConfig(): Promise<CompanySnapshot> {
 	try {
 		parsed = JSON.parse(text);
 	} catch {
-		return unavailable(
-			`Company provider unavailable: ${settingsPath} is not valid JSON. Restart OMP after fixing it.`,
-			"json",
-			"parse",
-		);
+		return unavailable(`Company provider unavailable: ${settingsPath} is not valid JSON.`, "json", "parse");
 	}
 	logger.info("Company startup snapshot validation started", {
 		...fields,
@@ -252,10 +248,22 @@ export function isCompanyLaneActive(): boolean {
 	return companyLaneActive();
 }
 
+/** Whether a model provider is the process's fixed intranet lane. */
+export function usesCompanyModelLane(provider: string | undefined): boolean {
+	return provider === COMPANY_PROVIDER_ID && companyLaneActive();
+}
+
 export function getCompanyConfig(): Readonly<CompanyConfig> | undefined {
 	return companyLaneActive() ? ensureStartupSnapshot().config : undefined;
 }
 
 export function getCompanyConfigError(): string | undefined {
 	return companyLaneActive() ? ensureStartupSnapshot().error : undefined;
+}
+
+export function companyModelCredentialError(provider: string): string | undefined {
+	if (!usesCompanyModelLane(provider)) return undefined;
+	return (
+		getCompanyConfigError() ?? "Company model authentication is unavailable. Check Claude settings and restart OMP."
+	);
 }

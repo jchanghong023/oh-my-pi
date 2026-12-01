@@ -683,6 +683,7 @@ export class ModelRegistry {
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
+	readonly #staticCatalogOnly = isCompanyOffline();
 	#suppressedSelectors: Map<string, number> = new Map();
 	#backgroundRefresh?: Promise<void>;
 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
@@ -788,7 +789,7 @@ export class ModelRegistry {
 		let learned = models;
 		for (let index = 0; index < models.length; index++) {
 			const model = models[index];
-			if (!model.thinking?.unverified) continue;
+			if (this.#staticCatalogOnly || !model.thinking?.unverified) continue;
 			const projected = withThinkingCapability(model, this.#cacheDbPath);
 			if (projected === model) continue;
 			if (learned === models) learned = models.slice();
@@ -975,7 +976,7 @@ export class ModelRegistry {
 		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
-		if (!hasRuntimeProviderRules()) {
+		if (!this.#staticCatalogOnly && !hasRuntimeProviderRules()) {
 			this.#startupCatalog = {
 				descriptor: readComposedCatalogDescriptor(this.#cacheDbPath),
 				providers: [...this.#pendingStandardCacheProviders],
@@ -1214,7 +1215,7 @@ export class ModelRegistry {
 		// as a background reconcile, and must not spawn `!command` helpers.
 		this.#reloadStaticModelsForRefresh(options);
 		if (!options?.keepSuppressedSelectors) this.#suppressedSelectors.clear();
-		if (strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
+		if (!this.#staticCatalogOnly && strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
 		await this.#refreshRuntimeDiscoveries(strategy);
 	}
 
@@ -1245,7 +1246,7 @@ export class ModelRegistry {
 		providers?: ReadonlySet<string>,
 		launch?: StartupModelCacheLaunch,
 	): Promise<void> {
-		if (providers?.size === 0) return;
+		if (this.#staticCatalogOnly || providers?.size === 0) return;
 		if (this.#owner) {
 			const owner = this.#owner;
 			return launch
@@ -1354,6 +1355,10 @@ export class ModelRegistry {
 		options?: ModelRegistryRefreshOptions,
 		hydrateOffline?: () => Promise<void>,
 	): void {
+		if (this.#staticCatalogOnly) {
+			this.#markInitialRefreshSettled();
+			return;
+		}
 		const previousRefresh = this.#backgroundRefresh;
 		if (previousRefresh && !hydrateOffline) return;
 		// `refresh()` synchronously reloads static config, which can reset startup
@@ -1867,22 +1872,24 @@ export class ModelRegistry {
 		this.#configError = configError;
 		this.#keylessProviders = keylessProviders;
 		if (this.#includesCodeAgent()) this.#keylessProviders.add(CODEAGENT_PROVIDER_ID);
-		this.#discoverableProviders = discoverableProviders;
+		this.#discoverableProviders = this.#staticCatalogOnly ? [] : discoverableProviders;
 		this.#customModelOverlays = customModels;
 		this.#providerOverrides = this.#internProviderOverrides(overrides);
 		this.#modelOverrides = modelOverrides;
 
-		this.#addImplicitDiscoverableProviders(configuredProviders);
-		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(provider => provider.provider));
-		this.#pendingStandardCacheProviders = new Set(
-			STARTUP_MODEL_CACHE_PROVIDER_IDS.filter(
-				providerId =>
-					!configuredDiscoveryProviders.has(providerId) && !isCredentialScopedModelCacheProvider(providerId),
-			),
-		);
-		this.#cachedDiscoverableModels = logger.time("modelRegistry:loadDiscoverableModels", () =>
-			this.#applyHardcodedModelPolicies(this.#loadCachedDiscoverableModels()),
-		);
+		if (!this.#staticCatalogOnly) {
+			this.#addImplicitDiscoverableProviders(configuredProviders);
+			const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(provider => provider.provider));
+			this.#pendingStandardCacheProviders = new Set(
+				STARTUP_MODEL_CACHE_PROVIDER_IDS.filter(
+					providerId =>
+						!configuredDiscoveryProviders.has(providerId) && !isCredentialScopedModelCacheProvider(providerId),
+				),
+			);
+			this.#cachedDiscoverableModels = logger.time("modelRegistry:loadDiscoverableModels", () =>
+				this.#applyHardcodedModelPolicies(this.#loadCachedDiscoverableModels()),
+			);
+		}
 		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
 		this.#syncLiteLLMUsage();
 	}
@@ -3156,6 +3163,7 @@ export class ModelRegistry {
 		providerFilter?: ReadonlySet<string>,
 		credentialScoped?: CredentialScopedCacheDiscovery,
 	): Promise<void> {
+		if (this.#staticCatalogOnly) return;
 		try {
 			await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped);
 		} finally {
@@ -4828,6 +4836,7 @@ export class ModelRegistry {
 	async canRuleOutNativeJudgeAtStartup(isNativeApi: (api: Api) => boolean): Promise<boolean> {
 		if (
 			this.#owner ||
+			this.#staticCatalogOnly ||
 			(await this.#pollStartupCacheCredentials()) !== false ||
 			this.#backgroundRefresh ||
 			this.#configuredDiscoveryInFlight.size > 0 ||
@@ -4933,6 +4942,7 @@ export class ModelRegistry {
 		// A newly adopted login could also have invalidated the startup cache
 		// scope that landed the named provider; let the full pass revalidate it.
 		if (this.#owner) return "conservative:mirror";
+		if (this.#staticCatalogOnly) return "conservative:static-catalog";
 		const changed = await this.#pollStartupCacheCredentials();
 		if (changed !== false)
 			return changed ? "conservative:credentials-changed" : "conservative:credential-poll-failed";
@@ -5834,7 +5844,7 @@ export class ModelRegistry {
 			if (!config.fetchDynamicModels) return;
 		}
 
-		if (config.fetchDynamicModels) {
+		if (!this.#staticCatalogOnly && config.fetchDynamicModels) {
 			const fetcher = config.fetchDynamicModels;
 			const providerBaseUrl = config.baseUrl ?? "";
 			const providerApi = config.api;

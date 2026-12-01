@@ -72,11 +72,12 @@ import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldEnableAppendOnlyContext } from "./config/append-only-context-mode";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
-import { canUseCompanyModels, initializeModelLane } from "./config/company-models";
-import { COMPANY_PROVIDER_ID, getCompanyConfigError } from "./config/company-provider";
+import { canUseCompanyModels, COMPANY_OFFLINE_ROLE_DEFAULTS, initializeModelLane } from "./config/company-models";
+import { COMPANY_PROVIDER_ID, companyModelCredentialError, usesCompanyModelLane } from "./config/company-provider";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
+	findUnavailableCompanySelector,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	getStartupModelRoleSelector,
@@ -2325,12 +2326,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Saved model selectors use exact provider lookup, unlike configured model
 	// patterns, which can also be raw aggregator IDs or resolve through aliases.
-	const sessionModelStrings =
+	const savedModelStrings =
 		!hasExplicitModel && hasExistingSession
 			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
 			: [];
+	const companyRestoreBlock = findUnavailableCompanySelector(savedModelStrings);
+	const sessionModelStrings = companyRestoreBlock
+		? savedModelStrings.slice(0, companyRestoreBlock.index)
+		: savedModelStrings;
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
+	const companyDefaultBlock =
+		!hasExplicitModel && !disabledProviderIds(settings).has(COMPANY_PROVIDER_ID)
+			? findUnavailableCompanySelector(
+					defaultRoleValue?.trim() && defaultRoleValue.trim() !== "default"
+						? resolveConfiguredModelPatterns(defaultRoleValue, settings)
+						: [COMPANY_OFFLINE_ROLE_DEFAULTS.default],
+				)
+			: undefined;
+	const canAdoptDefaultRole = (resolved: ResolvedModelRoleValue) =>
+		(!companyDefaultBlock || (resolved.matchedPatternIndex ?? 0) < companyDefaultBlock.index) && !companyRestoreBlock;
 	const hasModelScope = cfgEnabledModels.get(settings).length > 0;
 	const defaultSelector =
 		!hasExplicitModel && !hasModelScope ? getStartupModelRoleSelector(defaultRoleValue, settings) : undefined;
@@ -2418,7 +2433,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// If still no model, try settings default.
 	// Skip settings fallback when an explicit model was requested.
-	if (!hasExplicitModel && !model && defaultRoleSpec.model) {
+	if (!hasExplicitModel && !model && defaultRoleSpec.model && canAdoptDefaultRole(defaultRoleSpec)) {
 		const settingsDefaultModel = defaultRoleSpec.model;
 		logger.time("resolveSettingsDefaultModel", () => {
 			// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
@@ -3454,6 +3469,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		// Exhaust persisted candidates (including configured and extension discovery)
 		// before permitting a settings-default or first-available substitution.
+		if (restoredSessionModelIndex < 0 && companyRestoreBlock) {
+			throw new Error(companyRestoreBlock.error);
+		}
 		if (
 			sessionModelStrings.length > 0 &&
 			restoredSessionModelIndex < 0 &&
@@ -3591,25 +3609,31 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}));
 				}),
 			);
-			const resolutionModels = expandedModelPatterns.some(
+			const companyPatternBlock = findUnavailableCompanySelector(
+				expandedModelPatterns.map(({ pattern }) => pattern),
+			);
+			const selectablePatterns = companyPatternBlock
+				? expandedModelPatterns.slice(0, companyPatternBlock.index)
+				: expandedModelPatterns;
+			const resolutionModels = selectablePatterns.some(
 				({ pattern }) => parseModelPattern(pattern, availableModels, matchPreferences).model,
 			)
 				? availableModels
 				: allEnabledModels;
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
-			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
+			for (let patternIndex = 0; patternIndex < selectablePatterns.length; patternIndex += 1) {
+				const { pattern, retryFallback } = selectablePatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
 				let hasUsageFallbackCandidate = false;
 				for (
 					let candidateIndex = patternIndex + 1;
-					candidateIndex < expandedModelPatterns.length;
+					candidateIndex < selectablePatterns.length;
 					candidateIndex += 1
 				) {
 					const candidate = parseModelPattern(
-						expandedModelPatterns[candidateIndex].pattern,
+						selectablePatterns[candidateIndex].pattern,
 						resolutionModels,
 						matchPreferences,
 					);
@@ -3619,7 +3643,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
-				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
+				const modelFallbackEnabled =
+					cfgRetryModelFallback.get(settings) && !usesCompanyModelLane(primary.model.provider);
 				if (
 					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
 						usageReservePolicy === "fail-closed") &&
@@ -3693,6 +3718,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (options.modelPatternParentFallback) {
 					const primaryKey = await modelRegistry.getApiKey(primary.model);
 					if (primaryKey !== kNoAuth && !isAuthenticated(primaryKey)) {
+						const companyError = companyModelCredentialError(primary.model.provider);
+						if (companyError) throw new Error(companyError);
+						if (companyPatternBlock) continue;
 						const fallback = parseModelPattern(
 							options.modelPatternParentFallback,
 							resolutionModels,
@@ -3716,7 +3744,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					);
 					const seenSelectors = new Set<string>([primarySelector]);
 					const fallbackSelectors: string[] = [];
-					for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
+					for (const fallbackEntry of selectablePatterns.slice(patternIndex + 1)) {
 						const fallback = parseModelPattern(fallbackEntry.pattern, resolutionModels, matchPreferences);
 						if (!fallback.model) continue;
 						const fallbackSelector = formatModelSelectorValue(
@@ -3760,7 +3788,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				void prewarmModelConnection(selectedModel);
 				break;
 			}
-			if (!model) {
+			if (!model && companyPatternBlock) {
+				modelFallbackMessage = companyPatternBlock.error;
+			} else if (!model) {
 				const requested =
 					deferredModelPatterns.length === 1
 						? `"${deferredModelPatterns[0]}"`
@@ -3810,7 +3840,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					settings,
 					matchPreferences: modelMatchPreferences,
 				});
-				if (!reResolvedRoleSpec.model) return false;
+				if (!reResolvedRoleSpec.model || !canAdoptDefaultRole(reResolvedRoleSpec)) return false;
 				defaultRoleSpec = reResolvedRoleSpec;
 				const resolvedDefaultModel = reResolvedRoleSpec.model;
 				model = resolvedDefaultModel;
@@ -3901,25 +3931,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			await tryResolveDefaultRole();
 
-			const companyError =
-				!hasExplicitModel && !disabledProviderIds(settings).has(COMPANY_PROVIDER_ID)
-					? getCompanyConfigError()
-					: undefined;
-			const unavailableCompanyDefault =
-				companyError !== undefined &&
-				(() => {
-					const selector = settings.getModelRole("default");
-					return (
-						!selector ||
-						resolveConfiguredModelPatterns(selector, settings).some(
-							pattern => parseModelString(pattern)?.provider.trim().toLowerCase() === COMPANY_PROVIDER_ID,
-						)
-					);
-				})();
 			// A broken company target fails with its own reason; never substitute an
 			// unrelated public account in place of the configured intranet lane.
-			if (!model && !unavailableCompanyDefault) {
-				let fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
+			if (!model && (!companyDefaultBlock || companyDefaultBlock.index > 0)) {
+				let fallbackCandidates = companyDefaultBlock
+					? []
+					: await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
 				let pick = pickDefaultAvailableModel(fallbackCandidates.filter(hasModelAuth), provider =>
 					modelRegistry.hasConcreteAuth(provider),
 				);
@@ -3939,7 +3956,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					modelRegistry.getDiscoverableProviders().length > 0
 				) {
 					await logger.time("resolveModelDiscoveryFallback", () => modelRegistry.refresh("online-if-uncached"));
-					if (!(await tryResolveDefaultRole()) && !model) {
+					if (!(await tryResolveDefaultRole()) && !model && !companyDefaultBlock) {
 						fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
 						pick = pickDefaultAvailableModel(fallbackCandidates.filter(hasModelAuth), provider =>
 							modelRegistry.hasConcreteAuth(provider),
@@ -3947,7 +3964,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 
-				if (!model && !tryResolveDefaultRoleFallback(fallbackCandidates) && pick) {
+				if (!model && !companyDefaultBlock && !tryResolveDefaultRoleFallback(fallbackCandidates) && pick) {
 					model = pick;
 					adoptThinkingForModel(pick);
 					// A configured default that no longer resolves (a renamed or retired
@@ -3976,8 +3993,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			} else {
 				const patterns = cfgEnabledModels.get(settings);
-				modelFallbackMessage = unavailableCompanyDefault
-					? companyError
+				modelFallbackMessage = companyDefaultBlock
+					? companyDefaultBlock.error
 					: patterns && patterns.length > 0
 						? `No model available matching enabledModels (${patterns.join(", ")}) with usable credentials. Configure auth for an allowed provider or adjust enabledModels.`
 						: "No default model selected. Use /login, set an API key environment variable, or select a local model with /model or --model.";

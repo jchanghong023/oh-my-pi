@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { dlopen, FFIType } from "bun:ffi";
 import {
 	CNB_ASSET_NAMES,
 	CNB_DEFAULT_RELEASE,
@@ -272,6 +273,64 @@ async function upload(repo: string, release: Release, file: string, name: CnbAss
 	console.log(`Confirmed ${name}; upload elapsed: ${((performance.now() - started) / 1000).toFixed(1)}s`);
 }
 
+function acquirePublicationLock(file: string): () => void {
+	// The coordinator cannot load the addon from the checkout it is rebuilding.
+	// An exclusive Windows file handle releases automatically when its owner exits.
+	const kernel32 = dlopen("kernel32.dll", {
+		CreateFileW: {
+			args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr],
+			returns: FFIType.i64,
+		},
+		CloseHandle: { args: [FFIType.i64], returns: FFIType.i32 },
+		GetLastError: { args: [], returns: FFIType.u32 },
+	});
+	const filename = Buffer.from(`${path.toNamespacedPath(file)}\0`, "utf16le");
+	const genericReadWrite = 0xc0000000;
+	const openAlways = 4;
+	const fileAttributeNormal = 0x80;
+	const handle = kernel32.symbols.CreateFileW(
+		filename,
+		genericReadWrite,
+		0,
+		null,
+		openAlways,
+		fileAttributeNormal,
+		null,
+	);
+	if (handle === -1n) {
+		const code = kernel32.symbols.GetLastError();
+		kernel32.close();
+		const sharingViolation = 32;
+		if (code === sharingViolation) throw new Error("CNB publication is already running for this worktree.");
+		throw new Error(`Could not acquire the CNB publication lock (Windows error ${code}).`);
+	}
+	return () => {
+		kernel32.symbols.CloseHandle(handle);
+		kernel32.close();
+	};
+}
+
+async function checkLegacyPublicationLock(cache: string): Promise<void> {
+	// An older coordinator can pull this script while it is still publishing.
+	// Respect a live legacy lock during that upgrade without deleting it.
+	const legacyLock = path.join(cache, "lock");
+	try {
+		await fs.access(legacyLock);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	const pid = Number(await fs.readFile(path.join(legacyLock, "pid"), "utf8").catch(() => ""));
+	if (Number.isSafeInteger(pid) && pid > 0) {
+		try {
+			process.kill(pid, 0);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+		}
+	}
+	throw new Error("CNB publication is already running or the legacy publication lock has no valid owner.");
+}
+
 async function main(): Promise<void> {
 	const started = performance.now();
 	const { repo, tag, assets } = target();
@@ -282,43 +341,17 @@ async function main(): Promise<void> {
 	const linuxAssets = assets.filter(name => name === linuxPlatform.binary || name === linuxPlatform.sdk);
 	const wsl = linuxAssets.length ? (Bun.which("wsl.exe") ?? undefined) : undefined;
 	if (linuxAssets.length && !wsl) throw new Error("WSL is required for the Linux assets.");
+	const worktree = await fs.realpath(root);
 	const cache = path.join(
 		process.env.LOCALAPPDATA ?? os.tmpdir(),
 		"omp-cnb",
-		createHash("sha256").update(root.toLowerCase()).digest("hex").slice(0, 16),
+		createHash("sha256").update(worktree.toLowerCase()).digest("hex").slice(0, 16),
 	);
 	await fs.mkdir(cache, { recursive: true });
-	const lock = path.join(cache, "lock");
-	const busy = (pid?: number) =>
-		new Error(`CNB publication is already running for this worktree${pid === undefined ? "" : ` (PID ${pid})`}.`);
-	try {
-		await fs.mkdir(lock);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		const recorded = Number(await fs.readFile(path.join(lock, "pid"), "utf8").catch(() => ""));
-		if (!Number.isSafeInteger(recorded) || recorded <= 0) throw busy();
-		let alive = true;
-		try {
-			process.kill(recorded, 0);
-		} catch (error) {
-			alive = (error as NodeJS.ErrnoException).code !== "ESRCH";
-		}
-		if (alive) throw busy(recorded);
-		await fs.rm(lock, { recursive: true, force: true });
-		try {
-			await fs.mkdir(lock);
-		} catch {
-			throw busy(recorded);
-		}
-	}
-	try {
-		await fs.writeFile(path.join(lock, "pid"), `${process.pid}\n`);
-	} catch (error) {
-		await fs.rmdir(lock).catch(() => {});
-		throw error;
-	}
+	const releasePublicationLock = acquirePublicationLock(path.join(cache, "publish.lock"));
 	let temp: string | undefined;
 	try {
+		await checkLegacyPublicationLock(cache);
 		const [windows, linux] = await timed("Git synchronization", () =>
 			Promise.allSettled([
 				windowsAssets.length ? pullHost(wsl, "Windows") : undefined,
@@ -416,8 +449,7 @@ async function main(): Promise<void> {
 		try {
 			if (temp) await fs.rm(temp, { recursive: true, force: true });
 		} finally {
-			await fs.rm(path.join(lock, "pid"), { force: true });
-			await fs.rmdir(lock);
+			releasePublicationLock();
 		}
 	}
 }

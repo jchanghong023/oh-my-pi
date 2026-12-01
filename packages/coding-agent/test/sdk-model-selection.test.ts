@@ -61,6 +61,9 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 const RUNTIME = "runtime-provider/runtime-model";
 const RUNTIME_FALLBACK = "runtime-provider/runtime-fallback-model";
 const SONNET = "anthropic/claude-sonnet-4-5";
+const COMPANY = "company/GLM-5.3-public";
+const COMPANY_AUTH_ERROR =
+	"Company provider unavailable: invalid Claude configuration. Restart OMP after fixing Claude settings.";
 const MISSING = "missing-provider/missing-model";
 const RESTORE_FAILED = `Could not restore model ${MISSING}`;
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -1196,6 +1199,46 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(session.model)).toBe(SONNET);
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
 		expect(getApiKey).not.toHaveBeenCalled();
+	});
+
+	test("fails a company resume before substituting a saved or configured public model", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
+		const env = authed(["anthropic"]);
+		const target = await writeSession([SONNET], { smol: COMPANY, message: true });
+		const settings = withRoles({ default: SONNET }, { "retry.modelFallback": true });
+		const savedSession = await SessionManager.open(target);
+		try {
+			await expect(start({ ...env, settings, hasUI: true, sessionManager: savedSession })).rejects.toThrow(
+				COMPANY_AUTH_ERROR,
+			);
+		} finally {
+			await savedSession.close();
+		}
+
+		const { session } = await start({
+			...env,
+			settings,
+			hasUI: true,
+			model: sonnet(),
+			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions")),
+		});
+		const previousFile = session.sessionFile;
+		await expect(session.switchSession(target)).rejects.toThrow(COMPANY_AUTH_ERROR);
+		expect(session.sessionFile).toBe(previousFile);
+		expect(session.messages).toEqual([]);
+		await expect(session.switchSession(target, { model: sonnet() })).resolves.toBe(true);
+		expect(modelKey(session.model)).toBe(SONNET);
+	});
+
+	test("fails a deferred company subagent selection before inheriting a public parent model", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
+		const settings = withRoles({ task: `${COMPANY}, ${RUNTIME_FALLBACK}` });
+		const { session, modelFallbackMessage } = await deferred("@task", {
+			settings,
+			modelPatternParentFallback: RUNTIME,
+		});
+		expect(session.model).toBeUndefined();
+		expect(modelFallbackMessage).toBe(COMPANY_AUTH_ERROR);
 	});
 
 	test.each(["resume", "provider default", "raw default selector"] as const)(

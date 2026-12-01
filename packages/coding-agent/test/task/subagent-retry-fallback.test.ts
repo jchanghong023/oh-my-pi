@@ -8,6 +8,7 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import * as companyProvider from "@oh-my-pi/pi-coding-agent/config/company-provider";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -232,6 +233,18 @@ describe("subagent runtime model resolution", () => {
 		expect(result.modelOverride).toEqual([PRIMARY, FALLBACK]);
 		expect(result.resolvedModel).toBe(FALLBACK);
 		expect(result.resolvedModelIsFallback).toBe(true);
+	});
+
+	it("fails a subagent's company selection before dispatching on its public fallback", async () => {
+		const companyError = "Company provider unavailable: invalid Claude configuration.";
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(companyError);
+		const { result, options } = await spawnChild("company-auth-unavailable", [model("fallback", "working-model")], {
+			modelOverride: ["company/Qwen3.8-27B", FALLBACK],
+			parentActiveModelPattern: FALLBACK,
+		});
+
+		expect(result.error).toContain(companyError);
+		expect(options).toBeUndefined();
 	});
 
 	it("persists the installed subagent fallback role for cold revival", async () => {

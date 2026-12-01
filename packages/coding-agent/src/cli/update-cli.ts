@@ -42,7 +42,7 @@ import {
 	type Fetch,
 	fetchBuild,
 	type UpdateChannel,
-	withStrictReleaseTls,
+	withReleaseTls,
 } from "./build-service";
 import {
 	type CnbReleaseInfo,
@@ -613,7 +613,7 @@ async function fetchLatestManifest(
 	const origin = registry.url === DEFAULT_NPM_REGISTRY ? "" : ` from ${registry.url} (${registry.source})`;
 	const get = async (url: string): Promise<Response> => {
 		try {
-			return await fetch(url, withStrictReleaseTls({ headers, signal: withTimeoutSignal(timeoutMs) }));
+			return await fetch(url, withReleaseTls({ headers, signal: withTimeoutSignal(timeoutMs) }, false));
 		} catch (err) {
 			if (isTimeoutError(err)) {
 				throw new Error(
@@ -1792,6 +1792,7 @@ async function installFromPatch(
 			size: patch.size,
 			sha256: patch.sha256,
 			fetchImpl: options.fetchImpl,
+			skipCertificateCheck: true,
 			onProgress: received =>
 				options.onProgress?.({ phase: "downloading", version: build.version, received, total: patch.size }),
 		});
@@ -1838,6 +1839,7 @@ async function downloadBuild(
 		size: build.file.size,
 		sha256: build.file.sha256,
 		fetchImpl: options.fetchImpl,
+		skipCertificateCheck: true,
 		onProgress: received =>
 			options.onProgress?.({ phase: "downloading", version: build.version, received, total: build.file.size }),
 	});

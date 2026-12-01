@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as fsAsync from "node:fs/promises";
-import { hasFsCode, isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import * as logger from "@oh-my-pi/pi-utils/logger";
+import { toError } from "@oh-my-pi/pi-utils/type-guards";
 
 const RENAME_RETRY_BUDGET_MS = 2_000;
 const RENAME_RETRY_INITIAL_MS = 5;
@@ -130,8 +132,9 @@ function lockedTargetMessage(targetPath: string): string {
  * permits renaming the image, so after a short direct retry the destination is
  * moved to `asidePath`, the staged file is published, and the aside is left for
  * the caller to unlink best-effort once the image is gone. If publication still
- * fails the aside is renamed back, so the destination is never missing. A
- * process is never terminated. Returns whether the destination was moved aside.
+ * fails the aside is renamed back when possible. If rollback fails, the error
+ * identifies the recovery file. A process is never terminated. Returns whether
+ * the destination was moved aside.
  */
 export async function replaceFileWithAside(
 	tempPath: string,

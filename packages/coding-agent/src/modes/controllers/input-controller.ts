@@ -394,13 +394,25 @@ export class InputController {
 		this.ctx.showError(error instanceof Error ? error.message : String(error));
 	}
 
+	#enterQueueMode(): "steer" | "followUp" {
+		const state = this.ctx.session.getLocalGoalModeState();
+		// The session promotes follow-ups at the end of each active Autopilot batch.
+		return state?.autoOrchestrate === true &&
+			state.enabled &&
+			state.mode === "active" &&
+			state.goal.status === "active"
+			? "followUp"
+			: "steer";
+	}
+
 	/**
-	 * Dispatches `text` as a steering prompt (queued behind a running turn, sent directly when idle).
+	 * Dispatches `text` as a prompt (queued while streaming, sent directly when idle).
 	 * The forwarding callback shares the draft recovery path with dispatch. `literal` suppresses
 	 * prompt-template expansion for a LoopN item that must go out as typed.
 	 */
-	async #promptSteer(
+	async #dispatchMainPrompt(
 		text: string,
+		streamingBehavior: "steer" | "followUp",
 		images: ImageContent[] | undefined,
 		imageLinks: readonly (string | undefined)[] | undefined,
 		onForwarded: (forwarded: boolean) => void,
@@ -412,7 +424,7 @@ export class InputController {
 				text,
 				() =>
 					this.ctx.session.prompt(text, {
-						streamingBehavior: "steer",
+						streamingBehavior,
 						images,
 						...(literal ? { expandPromptTemplates: false } : {}),
 					}),
@@ -1501,8 +1513,8 @@ export class InputController {
 				return;
 			}
 
-			// Handle skill commands (/skill:name [args]). Enter ⇒ steer (matches the
-			// free-text Enter semantics below); Ctrl+Enter routes through `handleFollowUp`.
+			const streamingBehavior = this.#enterQueueMode();
+			// Skill commands follow the same Enter queueing rules as free text.
 			// During compaction, queue immediately so bash/python/loop-mode branches do
 			// not consume the skill before the compaction-resume path re-parses it.
 			if (!loopNEntry && text && isKnownSkillCommand(this.ctx, text)) {
@@ -1513,10 +1525,10 @@ export class InputController {
 				}
 				if (this.ctx.session.isCompacting) {
 					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-					this.ctx.queueCompactionMessage(text, "steer", images);
+					this.ctx.queueCompactionMessage(text, streamingBehavior, images);
 					return;
 				}
-				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks)) {
+				if (await this.#invokeSkillCommand(text, streamingBehavior, inputImages, inputImageLinks)) {
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -1574,7 +1586,12 @@ export class InputController {
 				// LoopN's first item is literal: arm it now and mark the queued entry so
 				// the drain sends it as prompt text instead of running it as a command.
 				if (loopNEntry) this.ctx.setLoopPrompt(text);
-				this.ctx.queueCompactionMessage(text, "steer", images, loopNEntry ? { loopNEntry: true } : undefined);
+				this.ctx.queueCompactionMessage(
+					text,
+					streamingBehavior,
+					images,
+					loopNEntry ? { loopNEntry: true } : undefined,
+				);
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -1606,8 +1623,7 @@ export class InputController {
 				return;
 			}
 
-			// If streaming, use prompt() with steer behavior
-			// This handles extension commands (execute immediately), prompt template expansion, and queueing
+			// prompt() expands templates and queues into the active turn.
 			if (this.ctx.session.isStreaming) {
 				this.ctx.composer.addToHistory(text);
 				// Enter already cleared the editor synchronously. A later clear here
@@ -1618,8 +1634,9 @@ export class InputController {
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
 				// the streaming/queue path.
-				await this.#promptSteer(
+				await this.#dispatchMainPrompt(
 					text,
+					streamingBehavior,
 					images,
 					inputImageLinks,
 					forwarded => {
@@ -1660,17 +1677,14 @@ export class InputController {
 				this.#setPendingImages([]);
 
 				// Render user message immediately, then let session events catch up.
-				// Tag the submission as "steer": this is a normal Enter the controller
-				// believed was idle, but a background turn can start in the gap before
-				// `submitInteractiveInput` dispatches it. Steering matches the
-				// streaming-branch Enter (above) and keeps the message from throwing
-				// AgentBusyError on that race.
+				// A background turn can start before submitInteractiveInput dispatches
+				// this message. Keep the same queueing behavior as a streaming Enter.
 				const submission = this.ctx.startPendingSubmission(
 					{
 						text,
 						images,
 						imageLinks: inputImageLinks,
-						streamingBehavior: "steer",
+						streamingBehavior,
 						...(loopNEntry ? { expandPromptTemplates: false } : {}),
 					},
 					{ clearEditor: false },
@@ -1681,16 +1695,16 @@ export class InputController {
 				// epilogue, retry backoff, or a scheduled continue) with the agent
 				// momentarily idle. The editor already cleared itself on Enter, so
 				// falling through here would silently swallow the message. Submit a
-				// real prompt directly; if a background turn starts in the gap,
-				// `streamingBehavior: "steer"` preserves the typed-message queueing
-				// semantics instead of throwing AgentBusyError.
+				// real prompt directly and keep the same queueing behavior if a
+				// background turn starts in the gap.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.#setPendingImages([]);
 				const parkLoop = () => {
 					if (this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 				};
-				await this.#promptSteer(
+				await this.#dispatchMainPrompt(
 					text,
+					streamingBehavior,
 					images,
 					inputImageLinks,
 					forwarded => {
@@ -2448,9 +2462,8 @@ export class InputController {
 		// continue the sequence after this turn yields.
 		if (loopNEntry) this.ctx.setLoopPrompt(text);
 
-		// Skill commands invoke through the custom-message path regardless of
-		// which keybinding submitted them. Enter routes them as `steer`;
-		// Ctrl+Enter (this handler) routes them as `followUp`.
+		// Skill commands invoke through the custom-message path. Ctrl+Enter
+		// always routes them as `followUp`.
 		if (!loopNEntry && text && (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, true))) {
 			return;
 		}

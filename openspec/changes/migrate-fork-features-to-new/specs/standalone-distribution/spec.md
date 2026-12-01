@@ -10,9 +10,9 @@
 
 OMP MUST 提供从公开 CNB 来源安装 Linux glibc x64 或 Windows x64 独立版的入口。默认来源为 `jchanghong/bin` 的 `omp` 发布，允许指定其他公开来源，无需预装 Bun。
 
-#### Scenario: 校验产物和同版本安装
-- **WHEN** 用户安装或更新独立版，或目标版本与当前安装相同
-- **THEN** 安装或更新校验文件和版本；同版本跳过下载，但仍检查 PATH。
+#### Scenario: 校验产物和跳过未更新的附件
+- **WHEN** 用户安装或更新独立版，且已有安装时比较平台附件的更新时间和本地可执行文件的修改时间
+- **THEN** 首次安装或附件较新时下载并校验产物后再替换；附件未更新时跳过下载，但安装器仍检查 PATH。同一标签下重新上传的较新附件可触发更新。
 
 ### Requirement: 安装占用与部分失败
 
@@ -20,7 +20,7 @@ OMP MUST 提供从公开 CNB 来源安装 Linux glibc x64 或 Windows x64 独立
 
 #### Scenario: 旧会话或旧程序仍在运行
 - **WHEN** Linux 检测到旧会话运行，或 Windows 遇到目标程序占用
-- **THEN** Linux 提示重启；Windows 先尝试移开旧程序，只有核对占用进程的映像路径后才可结束该进程。
+- **THEN** Linux 提示重启；Windows 先尝试移开旧程序并替换，保留运行中的进程；无法替换时提示退出占用程序后重试。
 
 #### Scenario: 替换失败或 Windows PATH 写入失败
 - **WHEN** 文件替换失败，或 Windows 安装器尝试写入 PATH 但未成功

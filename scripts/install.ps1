@@ -10,8 +10,8 @@
 # supported. Set $env:PI_UPDATE_REPOSITORY = "owner/repository[@tag]" to install
 # from another public CNB source. The binary is verified against the SHA-256 in
 # the release metadata and must report a stable OMP version before replacement.
-# The asset's update time is preserved on disk. Release metadata uses strict
-# TLS. The checksum-verified binary download may relax TLS on old runtimes.
+# The asset's update time is preserved on disk. CNB requests use HTTPS without
+# certificate verification.
 # -Source installs the package via bun and needs no CNB artifacts.
 #
 # Installer progress is logged separately from omp's application logs. The
@@ -491,9 +491,8 @@ function New-InstallHttpFailure {
     return $failure
 }
 
-# Only downloads may bypass certificate validation: their bytes are checked
-# against the digest from trusted release metadata before execution. Isolate
-# legacy TLS settings so neither request changes the caller's host settings.
+# Isolate certificate policy to each CNB request. Windows PowerShell 5.1 uses
+# a dedicated child process so legacy TLS settings cannot affect the caller.
 function Invoke-InstallWebRequest {
     param([Uri]$Uri, [int]$TimeoutSec, [string]$OutFile, [hashtable]$Headers = @{}, [switch]$Redirect)
 
@@ -503,11 +502,12 @@ function Invoke-InstallWebRequest {
             return
         }
 
-        # Use verified TLS and do not follow metadata or signed asset redirects.
+        # Do not follow metadata or signed asset redirects.
         $status = "unavailable"
         try {
             $handler = [Net.Http.HttpClientHandler]::new()
             $handler.AllowAutoRedirect = $false
+            $handler.ServerCertificateCustomValidationCallback = [Net.Http.HttpClientHandler]::DangerousAcceptAnyServerCertificateValidator
             $client = [Net.Http.HttpClient]::new($handler)
             try {
                 $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
@@ -601,9 +601,8 @@ function Invoke-InstallWebRequest {
             }
 
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            if ($OutFile) {
-                # A PowerShell scriptblock cannot run on the TLS worker thread.
-                Add-Type -TypeDefinition @'
+            # A PowerShell scriptblock cannot run on the TLS worker thread.
+            Add-Type -TypeDefinition @'
 namespace Omp {
     public static class InstallerTls {
         public static readonly System.Net.Security.RemoteCertificateValidationCallback Callback =
@@ -611,7 +610,8 @@ namespace Omp {
     }
 }
 '@
-                [Net.ServicePointManager]::ServerCertificateValidationCallback = [Omp.InstallerTls]::Callback
+            [Net.ServicePointManager]::ServerCertificateValidationCallback = [Omp.InstallerTls]::Callback
+            if ($OutFile) {
                 Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0
                 @{ success = $true }
             } else {

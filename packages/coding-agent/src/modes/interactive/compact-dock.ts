@@ -87,6 +87,9 @@ type JobGroup = {
 };
 
 type DatedRow = { row: CompactRow; at: number };
+type CompactToolRow = DatedRow & { id: string };
+
+const isLiveTool = (status: TspCardStatus): boolean => status === "running" || status === "pending";
 
 function toolRow(
 	name: string,
@@ -142,7 +145,7 @@ function toolRow(
 				: status === "running"
 					? undefined
 					: "status.pending";
-	const live = status === "running" || status === "pending";
+	const live = isLiveTool(status);
 	const took =
 		startedAt !== undefined && settledAt !== undefined
 			? formatDuration(Math.max(0, settledAt - startedAt))
@@ -298,6 +301,7 @@ export class CompactDock {
 	readonly #diff: CompactFileDiff;
 	readonly #calls = new Map<string, TrackedCall>();
 	readonly #jobs = new Map<string, JobGroup>();
+	#frozenTools: readonly CompactToolRow[] = [];
 	#stage: ModelStage | null = null;
 	#started = false;
 	#summary = "";
@@ -362,7 +366,7 @@ export class CompactDock {
 	}
 
 	restore(): void {
-		if (!this.#active.peek()) return;
+		if (!this.#active.peek() || this.ctx.shell.transcript.staged) return;
 		this.#syncJobs();
 		this.#seedPendingCalls();
 		const messages = this.ctx.viewSession.agent.state.messages;
@@ -371,16 +375,22 @@ export class CompactDock {
 		this.invalidate();
 	}
 
-	clear(): void {
+	resetActivity(): void {
 		this.#calls.clear();
 		this.#stage = null;
 		this.#started = false;
 		this.#summary = "";
 		this.#summaryCache = undefined;
 		this.#outcome = undefined;
+		this.#activityHeightCached = 0;
+		this.#frozenTools = [];
 		this.#jobs.clear();
 		this.#groupSeq = 0;
 		this.#stopOmpTimer();
+	}
+
+	clear(): void {
+		this.resetActivity();
 		this.#unsubscribeJobs?.();
 		this.#unsubscribeJobs = undefined;
 		this.#jobManager = undefined;
@@ -425,7 +435,7 @@ export class CompactDock {
 				break;
 			}
 		}
-		if (this.#outcome !== undefined || this.ctx.session.isRunActive) return;
+		if (this.#outcome !== undefined || this.#viewRunActive()) return;
 		const last = messages.at(-1);
 		if (last?.role === "assistant") this.#outcome = outcomeOf([last]);
 		else if (this.ctx.viewSession.hasAbortedToolCallTail) this.#outcome = "Interrupted";
@@ -476,13 +486,37 @@ export class CompactDock {
 				}
 				return;
 			case "agent_end":
-				// A superseded end (or a focused worker's, while main runs) owns no
-				// teardown here; the live run keeps its rows.
-				if (this.ctx.session.isRunActive) return;
+				// A superseded end owns no teardown; the viewed live run keeps its rows.
+				if (this.#viewRunActive()) return;
 				this.#outcome =
-					outcomeOf(event.messages) ?? (this.ctx.viewSession.hasAbortedToolCallTail ? "Interrupted" : undefined);
+					outcomeOf(event.messages) ??
+					(this.ctx.viewSession.hasAbortedToolCallTail ? "Interrupted" : this.#outcome);
 				this.#calls.clear();
 				this.#stage = null;
+				return;
+			case "auto_compaction_start":
+			case "manual_compaction_start":
+			case "auto_retry_start":
+				this.#started = true;
+				this.#outcome = undefined;
+				return;
+			case "auto_compaction_end":
+			case "manual_compaction_end": {
+				const canSucceedWithoutResult =
+					event.type === "auto_compaction_end" && (event.action === "handoff" || event.action === "shake");
+				this.#outcome = undefined;
+				if (event.aborted) this.#outcome = "Compaction cancelled";
+				else if (!event.skipped && !event.result && (event.errorMessage || !canSucceedWithoutResult)) {
+					this.#outcome = `Failed: ${clean(event.errorMessage ?? "compaction")}`;
+				}
+				return;
+			}
+			case "auto_retry_end":
+				this.#outcome = event.success
+					? undefined
+					: event.finalError === "Retry cancelled"
+						? event.finalError
+						: `Failed: ${clean(event.finalError ?? "retry")}`;
 				return;
 			case "tool_execution_start": {
 				const call = this.#calls.get(event.toolCallId);
@@ -611,7 +645,8 @@ export class CompactDock {
 				animated: activity.running && !activity.awaiting,
 			});
 		}
-		if (this.#started) rows.push(this.#ompRow(activity));
+		const maintenance = this.#maintenance();
+		if (this.#started || maintenance) rows.push(this.#ompRow(activity, maintenance));
 		if (rows.length === 0) {
 			this.#activityHeightCached = 0;
 			return [];
@@ -621,7 +656,7 @@ export class CompactDock {
 		return rows.map(row => fitRow(row, textWidth));
 	}
 
-	#ompRow(activity: { running: boolean; awaiting: boolean }): CompactRow {
+	#ompRow(activity: { running: boolean; awaiting: boolean }, maintenance: WorkingSpec | undefined): CompactRow {
 		if (activity.awaiting) {
 			return {
 				tag: "omp",
@@ -631,7 +666,6 @@ export class CompactDock {
 				animated: false,
 			};
 		}
-		const maintenance = this.#maintenance();
 		if (maintenance) {
 			const text = clean(workingMessage(maintenance, Date.now(), key => keyLabel(currentTheme(), key)));
 			return {
@@ -687,7 +721,7 @@ export class CompactDock {
 				animated: false,
 			};
 		}
-		if (this.ctx.session.isRunActive) {
+		if (this.#viewRunActive()) {
 			return {
 				tag: "omp",
 				text: MODEL_WORDS.waiting,
@@ -740,6 +774,13 @@ export class CompactDock {
 		if (!this.#ompTimer) return;
 		clearInterval(this.#ompTimer);
 		this.#ompTimer = undefined;
+	}
+
+	#viewRunActive(): boolean {
+		const { session, viewSession } = this.ctx;
+		return viewSession === session
+			? session.isRunActive
+			: viewSession.isStreaming || viewSession.runStartedAt !== undefined;
 	}
 
 	#wakeJobs(): readonly string[] {
@@ -807,32 +848,45 @@ export class CompactDock {
 	}
 
 	/** Project the same tool cards and grouped reads that concise shows, independent of their result text. */
-	#recentTools(limit: number): DatedRow[] {
-		const rows: DatedRow[] = [];
+	#recentTools(limit: number): { live: CompactToolRow[]; frozen: readonly CompactToolRow[] } {
+		const live: CompactToolRow[] = [];
+		const frozen: CompactToolRow[] = [];
+		const retained = new Map(this.#frozenTools.map(row => [row.id, row]));
+		const unfinished = new Set(this.ctx.viewSession.agent.state.pendingToolCalls);
+		for (const call of this.#calls.values()) {
+			if (!call.background) unfinished.add(call.id);
+		}
 		const blocks = this.ctx.shell.transcript.shownBlocks();
-		for (let index = blocks.length - 1; index >= 0 && rows.length < limit; index--) {
+		for (let index = blocks.length - 1; index >= 0; index--) {
+			if (frozen.length >= limit && (unfinished.size === 0 || live.length >= limit)) break;
 			const entry = this.ctx.transcriptEntry(blocks[index]!);
 			if (entry?.kind !== "tool") continue;
 			const { call, group } = entry.tool;
 			if (call) {
+				unfinished.delete(call.id);
+				retained.delete(call.id);
+				const status = call.status();
+				const rows = isLiveTool(status) ? live : frozen;
 				const facts = call.facts;
-				if (call.hidesActivity() || facts.presentation() === "hidden") continue;
-				rows.push(
-					toolRow(
+				if (rows.length >= limit || call.hidesActivity() || facts.presentation() === "hidden") continue;
+				rows.push({
+					id: call.id,
+					...toolRow(
 						call.name,
 						facts.args(),
 						call.calledAt,
-						call.status(),
+						status,
 						facts.result()?.details,
 						facts.startedAt(),
 						facts.settledAt(),
 					),
-				);
+				});
 			} else if (group) {
 				const entries = group.entries();
-				for (let i = entries.length - 1; i >= 0 && rows.length < limit; i--) {
+				for (let i = entries.length - 1; i >= 0; i--) {
 					const read = entries[i]!;
-					if (group.presentation(read) === "hidden") continue;
+					unfinished.delete(read.id);
+					retained.delete(read.id);
 					const status =
 						read.status === "pending"
 							? group.sealed()
@@ -841,11 +895,29 @@ export class CompactDock {
 							: read.status === "error"
 								? "error"
 								: "done";
-					rows.push(toolRow("read", read.args, read.timestamp, status, read.result?.details));
+					const rows = isLiveTool(status) ? live : frozen;
+					if (rows.length >= limit || group.presentation(read) === "hidden") continue;
+					rows.push({ id: read.id, ...toolRow("read", read.args, read.timestamp, status, read.result?.details) });
 				}
 			}
 		}
-		return rows;
+		if (retained.size > 0 && frozen.length < limit) {
+			// A view rebuild may collapse committed cards. Keep only rows whose
+			// calls still belong to the active branch, never a withdrawn or replaced card.
+			for (const entry of this.ctx.viewSession.sessionManager.getBranch()) {
+				if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+				for (const part of entry.message.content) {
+					if (part.type !== "toolCall") continue;
+					const row = retained.get(part.id);
+					if (!row) continue;
+					frozen.push(row);
+					retained.delete(part.id);
+				}
+				if (retained.size === 0) break;
+			}
+		}
+		this.#frozenTools = frozen.sort((a, b) => b.at - a.at).slice(0, limit);
+		return { live, frozen: this.#frozenTools };
 	}
 
 	#contentRows(width: number, limit: number): CompactRow[] {
@@ -859,14 +931,14 @@ export class CompactDock {
 			rows[last] = { ...rows[last]!, text: `${truncateToWidth(rows[last]!.text, room)}${suffix}` };
 		}
 		if (rows.length === limit) return rows;
-		const tools = this.#recentTools(limit - rows.length);
-		const latest = tools.shift();
-		if (latest) rows.push(latest.row);
+		const { live, frozen: tools } = this.#recentTools(limit);
+		for (const { row } of live.slice(0, limit - rows.length)) rows.push(row);
 		if (rows.length === limit) return rows;
-		const frozen = [...this.#jobs.values()].filter(job => !job.active).sort((a, b) => b.seen - a.seen);
-		for (const job of frozen) tools.push({ row: this.#jobRow(job), at: job.endedAt ?? 0 });
-		tools.sort((a, b) => b.at - a.at);
-		for (const { row } of tools) {
+		const frozen: DatedRow[] = [...tools];
+		const jobs = [...this.#jobs.values()].filter(job => !job.active).sort((a, b) => b.seen - a.seen);
+		for (const job of jobs) frozen.push({ row: this.#jobRow(job), at: job.endedAt ?? 0 });
+		frozen.sort((a, b) => b.at - a.at);
+		for (const { row } of frozen) {
 			rows.push(row);
 			if (rows.length === limit) break;
 		}

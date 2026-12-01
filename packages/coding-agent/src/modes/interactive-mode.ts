@@ -7091,8 +7091,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A focus switch replays another session's transcript: claim that session's link schemes first.
 		this.#applyExtensionLinks();
 		this.#applyTranscriptPresenters();
-		await this.#uiHelpers.renderInitialMessages(options);
-		this.#compactDock.restore();
+		await this.#uiHelpers.renderInitialMessages({
+			...options,
+			onCommit: context => {
+				if (options?.resetCompactActivity) this.#compactDock.resetActivity();
+				this.#compactDock.restore();
+				options?.onCommit?.(context);
+			},
+		});
 		void this.#btwController.placeNotes();
 		this.syncRetryHintRow();
 		// A switch or tree move that replays the transcript strands a `/compact` queued for the old position.
@@ -7104,7 +7110,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
-		return this.#uiHelpers.truncateTranscriptFromMessage(message);
+		if (!this.#uiHelpers.truncateTranscriptFromMessage(message)) return false;
+		this.#compactDock.resetActivity();
+		this.#compactDock.restore();
+		return true;
 	}
 
 	findLastAssistantMessage(): AssistantMessage | undefined {

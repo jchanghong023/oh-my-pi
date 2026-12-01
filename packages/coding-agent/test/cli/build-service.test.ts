@@ -195,6 +195,49 @@ describe("downloadBuildFile", () => {
 		expect(await Bun.file(targetPath).text()).toBe(content);
 	});
 
+	it("bypasses certificate checks for an HTTPS release redirect and its verified artifact", async () => {
+		const targetPath = await target();
+		const assetUrl = "https://assets.test/omp-linux-x64";
+		const requests: string[] = [];
+		await downloadBuildFile({
+			url,
+			targetPath,
+			size: Buffer.byteLength(content),
+			sha256,
+			skipCertificateCheck: true,
+			fetchImpl: async (input, init) => {
+				requests.push(String(input));
+				expect(init?.redirect).toBe("manual");
+				expect((init as BunFetchRequestInit | undefined)?.tls?.rejectUnauthorized).toBe(false);
+				return input === url
+					? new Response(null, { status: 302, headers: { location: assetUrl } })
+					: new Response(content);
+			},
+		});
+		expect(requests).toEqual([url, assetUrl]);
+		expect(await Bun.file(targetPath).text()).toBe(content);
+	});
+
+	it("refuses an HTTP release redirect without fetching it or writing an artifact", async () => {
+		const targetPath = await target();
+		const requests: string[] = [];
+		await expect(
+			downloadBuildFile({
+				url,
+				targetPath,
+				size: Buffer.byteLength(content),
+				sha256,
+				skipCertificateCheck: true,
+				fetchImpl: async input => {
+					requests.push(String(input));
+					return new Response(null, { status: 302, headers: { location: "http://assets.test/omp-linux-x64" } });
+				},
+			}),
+		).rejects.toThrow("unsafe redirect URL");
+		expect(requests).toEqual([url]);
+		expect(await Bun.file(targetPath).exists()).toBe(false);
+	});
+
 	it("reports cumulative bytes per chunk, ending at the full size", async () => {
 		const chunks = ["verified ", "binary"];
 		const received: number[] = [];

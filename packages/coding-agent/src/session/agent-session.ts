@@ -140,9 +140,11 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import { shouldEnableAppendOnlyContext } from "../config/append-only-context-mode";
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { companyModelCredentialError } from "../config/company-provider";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
+	findUnavailableCompanySelector,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
@@ -10480,8 +10482,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!apiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))) {
 				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
-					`No API key found for ${model.provider}.\n\n` +
-						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
+					companyModelCredentialError(model.provider) ??
+						`No API key found for ${model.provider}.\n\nUse /login, set an API key environment variable, or create ${getAgentDbPath()}`,
 				);
 			}
 
@@ -15635,8 +15637,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * once and retry.
 	 */
 	async #resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
+		const companyBlock = findUnavailableCompanySelector(selectors);
+		const restorable = companyBlock ? selectors.slice(0, companyBlock.index) : selectors;
 		const resolve = (): Model | undefined => {
-			for (const selector of selectors) {
+			for (const selector of restorable) {
 				const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
 				if (restored) return restored.model;
 			}
@@ -15646,12 +15650,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (restored) return restored;
 		const providers = sessionModelDiscoveryProviders(
 			this.#modelRegistry,
-			selectors,
+			restorable,
 			disabledProviderIds(this.settings),
 		);
-		if (providers.size === 0) return undefined;
-		await this.#modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached");
-		return resolve();
+		if (providers.size > 0) {
+			await this.#modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached");
+			const refreshed = resolve();
+			if (refreshed) return refreshed;
+		}
+		if (companyBlock) throw new Error(companyBlock.error);
+		return undefined;
 	}
 
 	/**

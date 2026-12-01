@@ -29,17 +29,12 @@ export type UpdateChannel = "stable" | "canary";
 export type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 /**
- * Release metadata and artifacts never use the relaxed runtime TLS default:
- * the updater must not act on bytes it could not authenticate, even when
- * `NODE_TLS_REJECT_UNAUTHORIZED=0` or a runtime `fetch` wrapper is relaxed.
- * Bun applies the per-request `tls.rejectUnauthorized` over the process
- * default; the field lives only on `BunFetchRequestInit`, not lib DOM's
- * `RequestInit`, which is why injected {@link Fetch} implementations still
- * receive it at runtime.
+ * Set certificate verification on the individual request independently
+ * of the runtime fetch policy and process-wide TLS settings.
  */
-export function withStrictReleaseTls(init: RequestInit): BunFetchRequestInit {
+export function withReleaseTls(init: RequestInit, rejectUnauthorized: boolean): BunFetchRequestInit {
 	const tls = (init as BunFetchRequestInit).tls;
-	return { ...init, tls: { ...tls, rejectUnauthorized: true } };
+	return { ...init, tls: { ...tls, rejectUnauthorized } };
 }
 
 /** Build service origin used when `PI_BUILD_URL` is unset. */
@@ -49,6 +44,8 @@ const BUILD_CHECK_TIMEOUT_MS = 30_000;
 
 /** Ceiling of one build file download ({@link downloadBuildFile}); a temp file older than this is abandoned. */
 export const BUILD_DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
+const RELEASE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_RELEASE_REDIRECTS = 20;
 
 /** Build service origin: `PI_BUILD_URL` without trailing slashes, else {@link DEFAULT_BUILD_URL}. */
 export function buildServiceUrl(): string {
@@ -272,10 +269,13 @@ export async function fetchBuild(selector: BuildSelector, options: FetchBuildOpt
 	try {
 		response = await (options.fetchImpl ?? fetch)(
 			url,
-			withStrictReleaseTls({
-				headers: { Accept: "application/json", "User-Agent": `${APP_NAME}/${VERSION}` },
-				signal: withTimeoutSignal(timeoutMs),
-			}),
+			withReleaseTls(
+				{
+					headers: { Accept: "application/json", "User-Agent": `${APP_NAME}/${VERSION}` },
+					signal: withTimeoutSignal(timeoutMs),
+				},
+				product !== OMP_BUILD,
+			),
 		);
 		try {
 			body = await response.json();
@@ -307,6 +307,8 @@ export interface BuildFileDownloadOptions {
 	/** Lowercase hex SHA-256 the build service answered for the file. */
 	sha256: string;
 	fetchImpl?: Fetch;
+	/** OMP binary updates bypass certificate verification and only follow HTTPS redirects. */
+	skipCertificateCheck?: boolean;
 	/** Bytes received so far, after each chunk. */
 	onProgress?: (received: number) => void;
 }
@@ -316,6 +318,23 @@ async function unlinkIfExists(filePath: string): Promise<void> {
 		await fs.promises.unlink(filePath);
 	} catch (err) {
 		if (!isEnoent(err)) throw err;
+	}
+}
+
+async function fetchReleaseDownload(url: string, fetchImpl: Fetch, signal: AbortSignal): Promise<Response> {
+	const init = withReleaseTls({ redirect: "manual", signal }, false);
+	for (let redirects = 0; ; redirects++) {
+		const response = await fetchImpl(url, init);
+		if (!RELEASE_REDIRECT_STATUSES.has(response.status)) return response;
+		void response.body?.cancel().catch(() => {});
+		if (redirects === MAX_RELEASE_REDIRECTS) throw new Error("Too many build download redirects");
+
+		const location = response.headers.get("location");
+		const next = location && URL.parse(location, url);
+		if (!next || next.protocol !== "https:" || next.username || next.password) {
+			throw new Error("Build download returned an unsafe redirect URL");
+		}
+		url = next.href;
 	}
 }
 
@@ -331,10 +350,11 @@ export async function downloadBuildFile(options: BuildFileDownloadOptions): Prom
 
 	let response: Response;
 	try {
-		response = await (options.fetchImpl ?? fetch)(options.url, {
-			redirect: "follow",
-			signal: withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS),
-		});
+		const fetchImpl = options.fetchImpl ?? fetch;
+		const signal = withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS);
+		response = options.skipCertificateCheck
+			? await fetchReleaseDownload(options.url, fetchImpl, signal)
+			: await fetchImpl(options.url, { redirect: "follow", signal });
 	} catch (err) {
 		throw mapFetchError(err, timeoutMessage);
 	}

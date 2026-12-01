@@ -644,6 +644,11 @@ describe("libkitty end-to-end", () => {
 		};
 		const toolPath = "src/frozen.ts";
 		const toolIntent = "Inspect frozen history";
+		session.sessionManager.appendMessage({
+			role: "user",
+			content: "Before the frozen tool call",
+			timestamp: 0,
+		});
 		const messages: AgentMessage[] = [
 			{
 				role: "assistant",
@@ -666,6 +671,10 @@ describe("libkitty end-to-end", () => {
 				timestamp: 2,
 			},
 		];
+		for (const message of messages) {
+			if (message.role === "assistant" || message.role === "toolResult")
+				session.sessionManager.appendMessage(message);
+		}
 		session.agent.state.messages.push(...messages);
 		const stub = (overrides: Record<string, unknown>): void => {
 			Object.assign(session as unknown as Record<string, unknown>, overrides);
@@ -687,6 +696,18 @@ describe("libkitty end-to-end", () => {
 		await term.waitFor(rows => rows.some(row => row.includes("done") && row.includes("bun run task")));
 		expect(compactRows()).toBe(runningHeight);
 
+		// A compaction can hide the call in the transcript while its record remains on this branch.
+		const kept = session.sessionManager.appendMessage({
+			role: "user",
+			content: "Kept after compaction",
+			timestamp: 3,
+		});
+		session.sessionManager.appendCompaction("Earlier history summarized", undefined, kept, 100);
+		mode.rebuildChatFromMessages();
+		await term.waitFor(rows => rows.some(row => row.includes("Kept after compaction")));
+		expect(viewport().some(row => row.includes(toolPath) && row.includes(toolIntent))).toBe(true);
+		expect(compactRows()).toBe(runningHeight);
+
 		// Ended transcript calls stay rows; leaving compact and returning replays them.
 		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
 		mode.setToolActivity("clean");
@@ -695,6 +716,16 @@ describe("libkitty end-to-end", () => {
 		mode.setToolActivity("compact");
 		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
 		expect(compactRows()).toBe(runningHeight);
+
+		term.type("/tree");
+		term.press("enter");
+		await term.waitFor(rows => rows.some(row => row.includes("Session Tree")));
+		term.type("Before the frozen tool call");
+		await term.settle();
+		term.press("enter");
+		await term.waitFor(rows => rows.some(row => row.includes("Navigated to selected point")), 1000);
+		expect(viewport().some(row => row.includes(toolPath))).toBe(false);
+		expect(compactRows()).toBeLessThan(runningHeight);
 	});
 
 	it("keeps a reply above an open ask form in scrollback or on screen", async () => {

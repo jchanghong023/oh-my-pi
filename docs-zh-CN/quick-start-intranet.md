@@ -24,7 +24,7 @@ Windows x64（PowerShell）：
 
 默认使用 CNB 的 `omp` 发布；也可用 Linux `--ref <tag>` 或 Windows `-Ref <tag>` 指定已有版本标签。独立二进制可用 `omp update --check` 检查，再用 `omp update` 更新；设置 `OMP_OFFLINE` 时两者均不可用。包管理器安装需改用 fork 安装器。完成后用 `omp --version` 核对 PATH 实际命中的版本。
 
-安装器和更新器严格校验 CNB 元数据的 TLS 证书，并在替换前比对资产 SHA-256 和完整版本号。缺少版本标记的发布不会安装或更新；需由发布者补齐元数据。企业代理拦截 TLS 时，元数据请求客户端必须信任代理 CA。其余运行时 TLS 边界见[运行规格](../openspec/changes/migrate-fork-features-to-new/specs/fork-runtime/spec.md#requirement-https-证书策略的适用范围)。
+安装器和更新器发起的 CNB 发行元数据、下载跳转和安装包下载均跳过 TLS 证书校验。替换前继续校验安装包和适用的校验和。其余运行时 TLS 边界见[运行规格](../openspec/changes/migrate-fork-features-to-new/specs/fork-runtime/spec.md#requirement-https-证书策略的适用范围)。
 
 ### 嵌入式 SDK
 

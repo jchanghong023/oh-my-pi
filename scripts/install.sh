@@ -21,8 +21,8 @@ set -e
 #
 # The standalone binary is verified against the SHA-256 in the release
 # metadata and must report a stable OMP version before replacement. The
-# asset's update time is preserved on disk. Release metadata uses strict TLS.
-# The checksum-verified binary download may relax TLS on old runtimes.
+# asset's update time is preserved on disk. CNB requests use HTTPS without
+# certificate verification.
 # Installer progress is logged separately from omp's application logs.
 
 REPO="can1357/oh-my-pi"
@@ -1063,8 +1063,8 @@ install_binary() {
     RELEASE_ENDPOINT=release_tag
     echo "Fetching CNB release $RELEASE_TAG..."
     install_log INFO http_request_started "method=GET host=$CNB_HOST endpoint=$RELEASE_ENDPOINT timeout_ms=60000 attempt=1"
-    # Strict TLS; do not follow redirects or inherit settings from .curlrc.
-    if RELEASE_RESPONSE=$(curl -q -fgsS --proto '=https' --connect-timeout 10 --max-time 60 \
+    # Do not follow redirects or inherit settings from .curlrc.
+    if RELEASE_RESPONSE=$(curl -q -fgsS --proto '=https' --insecure --connect-timeout 10 --max-time 60 \
         --header 'Accept: application/vnd.cnb.api+json' --write-out '\n%{http_code}' "$RELEASE_URL"); then
         RELEASE_HTTP_STATUS="${RELEASE_RESPONSE##*
 }"
@@ -1139,12 +1139,11 @@ install_binary() {
         exit 1
     fi
 
-    # Resolve CNB's signed download with verified TLS before relaxing
-    # certificate checks for the checksum-verified binary itself.
+    # Resolve CNB's signed download separately to validate its HTTPS URL.
     INSTALL_STAGE=download_url
     INSTALL_STAGE_MS="$(install_now_ms)"
     install_log INFO http_request_started "method=GET host=$CNB_HOST endpoint=release_asset_url timeout_ms=60000 attempt=1"
-    if ASSET_RESPONSE=$(curl -q -fgsS --proto '=https' --connect-timeout 10 --max-time 60 \
+    if ASSET_RESPONSE=$(curl -q -fgsS --proto '=https' --insecure --connect-timeout 10 --max-time 60 \
         --output /dev/null --write-out '%{http_code}\n%{redirect_url}' "$CNB_RELEASES/download/$REF_PATH/$BINARY"); then
         ASSET_HTTP_STATUS="${ASSET_RESPONSE%%[!0-9]*}"
         BINARY_URL="${ASSET_RESPONSE#*
@@ -1168,8 +1167,7 @@ install_binary() {
     esac
     install_log INFO http_request_completed "result=success host=$CNB_HOST endpoint=release_asset_url http_status=302"
 
-    # Keep compatibility flags on the asset download only. --ssl-no-revoke
-    # requires curl 7.44 or newer and only applies to Schannel.
+    # --ssl-no-revoke requires curl 7.44 or newer and only applies to Schannel.
     CURL_INFO="$(curl --version 2>/dev/null)" || CURL_INFO=""
     CURL_VERSION="$(printf '%s\n' "$CURL_INFO" | awk 'NR==1 {print $2}')"
     CURL_VERSION="${CURL_VERSION%%-*}"

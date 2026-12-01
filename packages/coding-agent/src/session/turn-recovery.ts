@@ -30,6 +30,7 @@ import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-cat
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { usesCompanyModelLane } from "../config/company-provider";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
@@ -1756,6 +1757,7 @@ export class TurnRecovery {
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
 		const id = this.#classifyRetryMessage(message);
+		if (usesCompanyModelLane(message.provider) && AIError.is(id, AIError.Flag.AuthFailed)) return false;
 		// Context overflow is handled by compaction, not retry.
 		const contextWindow = this.#host.model()?.contextWindow ?? 0;
 		if (AIError.isContextOverflow(message, contextWindow)) return false;
@@ -2163,8 +2165,8 @@ export class TurnRecovery {
 			currentModel,
 			options,
 		);
-		if (!cfgOffline.get(this.#host.settings)) return candidates;
 		const provider = this.#host.model()?.provider;
+		if (!cfgOffline.get(this.#host.settings) && !usesCompanyModelLane(provider)) return candidates;
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
 	}
 
@@ -2279,7 +2281,7 @@ export class TurnRecovery {
 	async applyMissingCredentialFallback(signal: AbortSignal): Promise<boolean> {
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 		const currentModel = this.#host.model();
-		if (!currentModel) return false;
+		if (!currentModel || usesCompanyModelLane(currentModel.provider)) return false;
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
 		if (!fallback) return false;
@@ -2707,6 +2709,7 @@ export class TurnRecovery {
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
 		if (this.isClassifierRefusal(message)) return false;
 		const id = this.#classifyRetryMessage(message);
+		if (usesCompanyModelLane(message.provider) && AIError.is(id, AIError.Flag.AuthFailed)) return false;
 		if (AIError.is(id, AIError.Flag.Abort) || AIError.is(id, AIError.Flag.UserInterrupt)) return false;
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit))) return false;
 		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).
