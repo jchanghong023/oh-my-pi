@@ -31,6 +31,7 @@ import { resolveAgentModelSelection } from "../config/model-resolver";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
+import vibeProgressReminder from "../prompts/tools/vibe-progress-reminder.md" with { type: "text" };
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -84,6 +85,7 @@ const TURN_TRACE_CAP = 40;
 const TRACE_LINE_MAX = 120;
 /** Default `vibe_wait` window when no timeout was given (ms). */
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
+const PROGRESS_INTERVAL_MS = 10 * 60_000;
 /** Response text cap inside a delivered turn result; full output stays at agent://<id>. */
 const RESPONSE_PREVIEW_MAX = 6000;
 /** Grace period for Vibe cancellation/release cleanup before teardown detaches (ms). */
@@ -1381,6 +1383,17 @@ export class VibeSessionRegistry {
 				record.state = "running";
 				record.turnCount = turnIndex;
 				record.lastActivityAt = Date.now();
+				const progressTimer = setInterval(() => {
+					if (signal.aborted || record.turn !== turn || record.state !== "running") return;
+					const live = this.#registeredAgent(record)?.session;
+					if (!live?.isStreaming) return;
+					void live.steer(vibeProgressReminder.trim(), undefined, { attribution: "agent" }).catch(error => {
+						logger.warn("vibe: failed to request worker progress", { id: record.id, error });
+					});
+				}, PROGRESS_INTERVAL_MS);
+				progressTimer.unref();
+				const stopProgressTimer = () => clearInterval(progressTimer);
+				signal.addEventListener("abort", stopProgressTimer, { once: true });
 				try {
 					const turnStartedPersisted = await this.#appendLifecycleEvent(
 						session,
@@ -1416,6 +1429,9 @@ export class VibeSessionRegistry {
 					throw new VibeTurnError(
 						`[vibe:${record.id} cli=${record.cli} turn=${turnIndex}] turn failed: ${reason}`,
 					);
+				} finally {
+					stopProgressTimer();
+					signal.removeEventListener("abort", stopProgressTimer);
 				}
 			},
 			{ id: `${record.id}-t${turnIndex}`, agentId: record.id, ownerId: record.ownerId },

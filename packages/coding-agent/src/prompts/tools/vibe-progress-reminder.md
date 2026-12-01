@@ -1,0 +1,1 @@
+Use `write` to send the parent one line of progress (at most 120 characters) at `agent://parent?progress`. Say what is done, what you are doing or waiting for, and what comes next. Then continue the current task.
