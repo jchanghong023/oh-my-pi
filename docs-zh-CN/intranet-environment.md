@@ -10,10 +10,10 @@
 | CPU | 2 × Xeon Gold 6278C，52 核 52 线程（未开超线程），AVX-512 可用 |
 | 内存 / Swap | 503 GB / 249 GB |
 | GPU | 无独立计算 GPU（仅管理 VGA），无 `nvidia-smi`、无 ROCm |
-| OS | CentOS Linux 7 (Core)，内核 3.10 |
-| 默认 Shell | `/bin/csh`（tcsh 语法，`.cshrc` 驱动环境） |
+| OS | CentOS Linux 7.9，内核 3.10，glibc 2.17 |
+| 默认 Shell | `/bin/csh` 链接到 `/bin/tcsh`，用户环境由 `~/.cshrc` 初始化 |
 | 权限 | LDAP 集中认证，无可用 sudo |
-| 网络 | 内网 DNS，无互联网、不能访问公网；有内部局域网和浏览器；LDAP autofs 按需挂载 `/home`、`/software` |
+| 网络 | 内网 DNS 和 HTTP(S)，无公网访问 |
 | 显示 | 无本地桌面，X11 转发到 Windows 侧 X Server，固定 1706×865，软件渲染 |
 
 - glibc 2.17：Linux 产物须保持该基线（与 `docs-zh-CN/quick-start-intranet.md` 的安装包约定一致）。
@@ -24,7 +24,7 @@
 
 ### 网络与分发
 
-- 无互联网：不能访问 CNB、npm、模型目录等公网源；内网 DNS 只解析内部地址。
+- 内网 DNS 只解析内部地址。软件依赖从现有模块、NFS 软件目录或离线包获取。
 - 二进制由人工从外网传入内网，在目标机上直接运行；内网不执行在线安装或自更新。
 - 内网有内部局域网和浏览器，浏览器只能访问内网 HTTP(S) 服务。
 - `OMP_OFFLINE=1` 关闭的是 OMP 的 Web Search/Browser 工具和自动更新，不影响机器浏览器访问内网系统。
@@ -43,7 +43,9 @@
 | `/tmp` | 本地 xfs | 500 GB | 系统临时目录，非项目存储 |
 
 - 持久数据、原始副本、一致性备份一律放有写权限的 NFS 目录。
-- `/dev/shm` 断电即丢，页面可能换出到 Swap；只放可重建内容。
+- `/home` 和 `/tmpdata` 由 LDAP/autofs 按需挂载。节点由多人共用，私人文件和凭据放在访问权限受限的目录。
+- NFS 挂载使用 `local_lock=none`。跨节点互斥要验证实际 NFS 挂载和锁服务的行为。
+- EDA 和仿真的大体积可重建中间文件优先放 `/dev/shm`。它是易失存储，页面可能换出到 Swap。需要保留或跨节点访问的产物写入 `/tmpdata`。
 - 运行中的 SQLite 迁往 shm 前须停止写入并用 Online Backup API 生成一致快照；不能直接 `rsync` 热文件。
 
 ### 性能参考
@@ -65,13 +67,25 @@
 - `OMP_CONFIG_ROOT`：指向个人 NFS 目录，存放配置、凭据、会话。
 - 性能数据使用 `/dev/shm/omp-<UID>`（模型目录缓存、统计、日志）。
 
+用户的 `~/.cshrc` 由 tcsh 读取。OMP 的内嵌 Bash 按下文初始化 Modules。从已初始化的 tcsh 启动 OMP 时，工具通常能继承模块导出的 `PATH` 等变量。
+
 ## 工具链
 
-模块系统为 environment-modules，`.cshrc` 中 `ma` = `module add`；链式加载后最终生效的是 Anaconda 2024.06_1。
+EDA 和编译工具通过 Environment Modules 加载，软件安装在共享 NFS，如 `/software/public` 和 `/software/cadence`。先用 `mav`（`module avail`）查可用版本，再用 `ma <模块>`（`module load <模块>`）加载。脚本使用已初始化的 `module` 命令，非交互环境先确认初始化入口。
+
+每个 OMP Bash 工具会话只需在首次使用 Modules 前执行一次：
+
+```bash
+source /software/hicad/modules/1.0/lnx/3.2.6/init/bash
+```
+
+同一会话会跨调用保留 `module` 函数和已加载模块的环境，后续直接用 `module avail`、`module load` 和 `module list`。新建会话或重启 OMP 后需要重新初始化。显式启动 `bash -c` 时，子 shell 可继承已导出的变量。子 shell 若要调用 `module`，默认需要在其中单独初始化。
+
+用户的 `~/.cshrc` 可预载 VCS、Verdi、GCC 和 `python/3.13.1`。Sailor/DDF 需加载对应模块后才能定位 `ddf`。旧项目使用 Anaconda Python 3.6，选解释器时以项目要求为准。
 
 | 工具 | 版本 | 路径 / 说明 |
 | --- | --- | --- |
-| Python（默认） | 3.12.4 | `/software/public/anaconda/2024.06_1/bin/python3.12` |
+| Python（Anaconda 快照） | 3.12.4 | `/software/public/anaconda/2024.06_1/bin/python3.12` |
 | Python 3.11.4 | 3.11.4，185 个包 | `/software/public/python/3.11.4/bin/python3.11`，科学计算/EDA 包最全 |
 | Python 3.6 系列 | 3.6.1–3.6.10 | Anaconda 4.4.0_3 / 5.0.1 / 5.2.0_3 与源码编译版；3.6.4 缺 shared lib 不可用 |
 | pytest | 7.4.4（py3.12）/ 8.4.1（py3.11）/ 3.x（py3.6） | 按解释器选版本；pytest ≥7.1 不支持 3.6 |
@@ -87,7 +101,7 @@ Python 3.6 项目的质量门禁边界：
 
 ## 对本项目开发的影响
 
-1. 安装、更新、文档命令使用 csh/tcsh 语法，不用 bash 专有写法。
+1. 给红区用户的终端命令使用 csh/tcsh 语法。提交给 OMP Bash 工具的命令使用 Bash 语法。
 2. 验收以 CentOS 7 真机/同版本 WSL2 为准；任何依赖新 glibc、GPU、Wayland 的方案不可行。
 3. 构建与测试的临时目录优先指向 NFS 或 `/dev/shm`，不要写入 home、`/local`、`/tmp`。
 4. 离线环境无公网依赖：安装、模型拉取、遥测、更新都必须能在 `OMP_OFFLINE=1` 下失败可控。
