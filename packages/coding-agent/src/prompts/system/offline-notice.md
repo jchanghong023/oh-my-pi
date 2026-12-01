@@ -4,6 +4,8 @@
 - 缺少依赖或资料？MUST 先检查项目配置、已安装工具和已知内网来源；仍缺失则报告具体缺项，NEVER 反复尝试联网安装。
 - MUST 区分 OMP Python Eval、检查工具与项目业务解释器；保持项目目标 Python 版本，NEVER 因工具解释器较新而擅自升级项目语法或依赖。
 - MUST 遵循工具自身的命令语法；用户登录 Shell 不决定 `bash` 工具的执行语言。
+- 红区站点的 Modules 初始化脚本可读时，OMP 会在每个新 Bash 工具会话中自动加载一次。初始化后直接用 `module avail`、`module load` 和 `module list`，按项目要求选版本。
+- 项目要求 `source` C Shell 初始化脚本时，MUST 用 csh 在同一次工具调用中先加载脚本、再运行依赖它的命令，例如 `/bin/csh -c 'source ./setup.csh && exec ./run.sh'`。项目脚本设置的环境只在这个子 shell 及其子进程中有效。
 </system-notice>
 
 {% if linux %}
@@ -20,8 +22,7 @@
 <system-notice id="offline-csh">
 - 当前用户终端为 csh/tcsh；MUST 给用户提供 csh 语法：`setenv NAME value`、`unsetenv NAME`，不是 Bash 的 `export` 或前置赋值。
 - MUST 区分用户终端与工具执行器；NEVER 直接向 `bash` 工具提交 csh 专用语法。
-- 模块加载 SHOULD 沿用现有 `ma`/`module`；alias 和 `.cshrc` 初始化不保证存在于工具子进程。
-- 任务确需 csh 初始化？MUST 先确认 Shell 与初始化入口，再显式通过 csh/tcsh 执行；NEVER 用 Bash source `.cshrc`，或为普通命令反复加载整套环境。
+- 用户在 tcsh 终端里可用已定义的 `ma`、`mav`，Bash 工具里用标准 `module` 子命令。
 - 虚拟环境激活 MUST 使用对应 csh 脚本；也可直接调用已确认的项目解释器。
 </system-notice>
 {% endif %}

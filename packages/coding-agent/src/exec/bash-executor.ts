@@ -4,6 +4,7 @@
  * Uses the embedded bash engine through native bindings for shell
  * execution.
  */
+import * as fs from "node:fs/promises";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	type HeldProcess,
@@ -18,7 +19,7 @@ import {
 	type ShellSpeech,
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
 import { formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
@@ -47,6 +48,8 @@ import {
 	cfgShellPath,
 	type ShellMinimizerSettings,
 } from "./settings";
+
+const OFFLINE_MODULES_INIT = "/software/hicad/modules/1.0/lnx/3.2.6/init/bash";
 
 /**
  * Environment naming the agent session a command runs for: `PI_SESSION_ID` and
@@ -815,8 +818,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
+	const userSnapshot = () => (bashShell ? getOrCreateSnapshot(shell, shellEnv) : null);
+	// The embedded shell sources the selected file when it initializes a new session.
+	const shellSnapshot =
+		isCompanyOffline() && (options?.useUserShell !== true || bashShell)
+			? fs.access(OFFLINE_MODULES_INIT, fs.constants.R_OK).then(() => OFFLINE_MODULES_INIT, userSnapshot)
+			: userSnapshot();
 	const [snapshotPath, preflight] = await Promise.all([
-		bashShell ? getOrCreateSnapshot(shell, shellEnv) : null,
+		shellSnapshot,
 		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
 			callerEnv: options?.env,
 			signal: options?.signal,
