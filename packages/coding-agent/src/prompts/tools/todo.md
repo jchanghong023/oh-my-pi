@@ -1,11 +1,12 @@
 For `start` or `done`, copy the exact task title from the latest todo result into `task`, without the checkbox or status label. NEVER paraphrase it or use an ID.
 If the exact title is unknown or the update reports "not found", call {"op":"view"} and wait for its result before retrying.
 `todo` NEVER takes a turn of its own: emit it in the same response as your next real tool call (parallel tool calls), `init` beside the first read or action, `done`/`start` beside the next action or check. A response whose only call is `todo` wastes a full model round trip.
-Params: `op` plus `list`, `items`, `task`, `phase` only (no `tasks` field). Examples:
+Set `op` to the operation name. Other fields are `list`, `items`, `task`, and `phase`. Examples:
 - `{"op":"init","list":[{"phase":"Investigate","items":["Read config","Reproduce bug"]},{"phase":"Fix","items":["Patch parser"]}]}`
 - `{"op":"init","items":["Read config","Patch parser"]}`
+- `{"op":"append","items":["Run smoke check"]}`
 - `{"op":"done","task":"Read config"}`
 Tasks identified by verbatim content, NEVER generated IDs (task-1). Unique, stable task/phase names; lost text: view, NEVER guess.
 `append` requires `items`; omitted `phase` uses the in-progress task's phase, else the first pending task's phase, else the last phase, else a new `Tasks` phase. Supply `phase` to target another phase; an empty name is invalid.
-Before work, init for 3+ steps, requested task sets, or new instructions. MUST list EVERY user item separately (phased/numbered/bulleted/N); NEVER omit or remember leftovers.
+Initialize a list before work for 3+ steps or requested task sets. Use `append` when new instructions add work to the current plan. Use `init` to build or replace the whole list, including any completed items. MUST list EVERY user item separately (phased/numbered/bulleted/N); NEVER omit or remember leftovers.
 After successful mutation: no active means earliest pending starts (phase order); multiple active means only earliest stays. Done out of order may rewind pointer but NEVER reopen completed. Mark done immediately; follow phase order.

@@ -359,6 +359,7 @@ function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean
 
 const INIT_SHAPE_HINT =
 	'init wants list: [{"phase": "Name", "items": ["task", ...]}] or flat items: ["task", ...] (JSON arrays, not strings)';
+const APPEND_SHAPE_HINT = 'Use {"op":"append","items":["Task title"]} with a non-empty array of strings in "items".';
 
 const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
 
@@ -409,7 +410,7 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 		return phases;
 	}
 	if (!entry.items || entry.items.length === 0) {
-		errors.push("Missing items for append operation");
+		errors.push(`Missing items for append operation. ${APPEND_SHAPE_HINT}`);
 		return phases;
 	}
 	if (rejectNonTextTasks(entry.items, errors)) return phases;
@@ -538,7 +539,7 @@ function resolveTodoParams(raw: unknown, hasExistingPhases: boolean): TodoOpEntr
 		const unknown = Object.keys(raw).filter(key => !TODO_FIELDS.has(key));
 		if (unknown.length > 0) {
 			const names = unknown.map(key => `"${key}"`).join(", ");
-			return `Invalid todo arguments: unknown field ${names}; ${raw.op === "init" ? INIT_SHAPE_HINT : 'append wants items: ["task", ...] and optional phase'}`;
+			return `Invalid todo arguments: unknown field ${names}. ${raw.op === "init" ? INIT_SHAPE_HINT : APPEND_SHAPE_HINT}`;
 		}
 	}
 	const direct = todoSchema(raw);
@@ -550,7 +551,8 @@ function resolveTodoParams(raw: unknown, hasExistingPhases: boolean): TodoOpEntr
 			if (!(repaired instanceof type.errors)) return repaired;
 		}
 	}
-	return `Invalid todo arguments: ${direct.summary}`;
+	const hint = isRecord(raw) && raw.op === "append" ? `\n${APPEND_SHAPE_HINT}` : "";
+	return `Invalid todo arguments: ${direct.summary}${hint}`;
 }
 
 function applyParams(phases: TodoPhase[], params: TodoOpEntryValue): { phases: TodoPhase[]; errors: string[] } {
