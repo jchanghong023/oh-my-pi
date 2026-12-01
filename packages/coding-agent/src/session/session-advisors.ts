@@ -96,6 +96,7 @@ import type { Settings } from "../config/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import { estimateContextToolSchemaTokens } from "./context-usage";
 import type { PlanModeState } from "../plan-mode/state";
+import advisorAcceptancePrompt from "../prompts/advisor/acceptance.md" with { type: "text" };
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -259,6 +260,16 @@ export function planAdvisorUsageLimitWait(args: AdvisorUsageLimitWaitArgs): numb
  */
 const ADVISOR_BOUNDARY_GUIDANCE = advisorBoundaryGuidance.trim();
 const ADVISOR_BOUNDARY_GUIDANCE_TURNS = 50;
+
+const DEFAULT_ADVISOR: AdvisorConfig = { name: "default", includeReasoning: false };
+const ACCEPTANCE_ADVISOR: AdvisorConfig = {
+	name: "Acceptance",
+	reviewMode: "agent-end",
+	includeReasoning: false,
+};
+const BUILTIN_ADVISORS = [DEFAULT_ADVISOR, ACCEPTANCE_ADVISOR];
+// User-defined slugs cannot contain underscores; keep review state separate on roster changes.
+const ACCEPTANCE_ADVISOR_SLUG = "builtin_acceptance";
 
 /**
  * Last genuine user-turn initiator in the transcript. Agent-attributed
@@ -1165,8 +1176,7 @@ export class SessionAdvisors {
 	}
 
 	#resolveAdvisorRuntimeDescriptors(emitWarnings: boolean): AdvisorRuntimeDescriptor[] {
-		const legacy = !this.#advisorConfigs?.length;
-		const roster: AdvisorConfig[] = legacy ? [{ name: "default" }] : this.#advisorConfigs!;
+		const roster = this.#advisorConfigs?.length ? this.#advisorConfigs : BUILTIN_ADVISORS;
 		const descriptors: AdvisorRuntimeDescriptor[] = [];
 		const usedSlugs = new Set<string>();
 		const sessionKind = this.#host.agentKind?.() ?? "main";
@@ -1177,7 +1187,12 @@ export class SessionAdvisors {
 			) {
 				continue;
 			}
-			let slug = legacy ? "" : slugifyAdvisorName(config.name);
+			const isDefault = config === DEFAULT_ADVISOR;
+			let slug = isDefault
+				? ""
+				: config === ACCEPTANCE_ADVISOR
+					? ACCEPTANCE_ADVISOR_SLUG
+					: slugifyAdvisorName(config.name);
 			if (slug) {
 				let candidate = slug;
 				let n = 2;
@@ -1191,15 +1206,14 @@ export class SessionAdvisors {
 				this.#advisorStatuses.set(slug, { name: config.name, status: "paused" });
 				continue;
 			}
-			// Roster entries default to every-turn review; the roster-less default
-			// advisor leaves both unset and follows the cadence settings live.
-			const reviewMode: AdvisorReviewMode | undefined = legacy
+			// Only the original default advisor follows the live cadence settings.
+			const reviewMode: AdvisorReviewMode | undefined = isDefault
 				? undefined
 				: config.reviewMode === "agent-end"
 					? "agent-end"
 					: "turn";
 			const configuredReviewInterval = config.reviewInterval;
-			const reviewInterval = legacy
+			const reviewInterval = isDefault
 				? undefined
 				: typeof configuredReviewInterval === "number" &&
 					  Number.isSafeInteger(configuredReviewInterval) &&
@@ -1406,7 +1420,11 @@ export class SessionAdvisors {
 				emissionGuard,
 			);
 
-			const systemPrompt = [prompt.render(advisorSystemPrompt, { max_notes_per_update: budgetPerUpdate })];
+			const systemPrompt = [
+				config === ACCEPTANCE_ADVISOR
+					? advisorAcceptancePrompt
+					: prompt.render(advisorSystemPrompt, { max_notes_per_update: budgetPerUpdate }),
+			];
 			if (this.#advisorContextPrompt) systemPrompt.push(this.#advisorContextPrompt);
 			if (this.#advisorMemoryPrompt) systemPrompt.push(this.#advisorMemoryPrompt);
 			if (this.#advisorWatchdogPrompt) systemPrompt.push(this.#advisorWatchdogPrompt);
@@ -1856,7 +1874,7 @@ export class SessionAdvisors {
 	 * emitted, so a deferred flush replays the backlog without re-filtering.
 	 */
 	#routeAdvice(advisor: ActiveAdvisor, note: string, severity?: AdvisorSeverity, turn?: number): void {
-		// The implicit single ("default") advisor stamps no source name, so its
+		// The original default advisor stamps no source name, so its
 		// agent-facing `<advisory>` bytes stay identical to the pre-multi-advisor path.
 		const source = advisor.slug ? advisor.name : undefined;
 		// Inside a terminal-boundary callback (deferred flush + catch-up wait) the
@@ -3215,7 +3233,7 @@ export class SessionAdvisors {
 	 */
 	formatAdvisorStatus(): string {
 		const stats = this.getAdvisorStats();
-		if (!stats.active && stats.advisors.length === 0) {
+		if (!stats.active && (stats.advisors.length === 0 || !this.#advisorConfigs?.length)) {
 			return stats.configured
 				? "Advisor setting is enabled, but no model is assigned to the 'advisor' role."
 				: "Advisor is disabled.";

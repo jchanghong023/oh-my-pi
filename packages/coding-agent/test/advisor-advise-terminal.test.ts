@@ -69,6 +69,7 @@ describe("advisor advise-only turn terminates the review", () => {
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			advisorConfigs: [{ name: "Reviewer" }],
 			advisorTools: fixedAdvisorTools(readTool),
 			advisorStreamFn: advisorMock.stream,
 		});

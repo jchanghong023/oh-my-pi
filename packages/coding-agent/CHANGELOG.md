@@ -33,6 +33,7 @@
 
 ### Changed
 
+- When Advisor is enabled without a custom roster, a second built-in advisor checks acceptance and scope. Neither built-in advisor receives the main agent's reasoning; custom rosters are unchanged.
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
 - `task.eager` now defaults to `always` in company intranet mode and `preferred` elsewhere; an explicit setting still wins, and `default` remains selectable.

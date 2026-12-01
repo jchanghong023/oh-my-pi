@@ -149,11 +149,15 @@ describe("advisor tool-call loop guard", () => {
 				...Array.from({ length: 3 }, () => ({ content: ["primary complete"] })),
 			],
 		});
-		const advisorMock = createMockModel({ provider: "anthropic" });
+		const advisorMock = createMockModel({ provider: "anthropic", handler: { content: [] } });
 		const contexts: Context[] = [];
 		const reviewStarts: Context[] = [];
 		let turn = 0;
-		const advisorStreamFn: StreamFn = (_model, context) => {
+		const advisorStreamFn: StreamFn = (model, context, streamOptions) => {
+			// Keep the acceptance advisor from consuming the scripted review under test.
+			if (!options.configs?.length && streamOptions?.sessionId !== session?.getAdvisorAgent()?.sessionId) {
+				return advisorMock.stream(model, context, streamOptions);
+			}
 			contexts.push(context);
 			const isReviewStart = context.messages.at(-1)?.role === "user";
 			if (isReviewStart) reviewStarts.push(context);

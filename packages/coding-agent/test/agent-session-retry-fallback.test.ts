@@ -197,7 +197,7 @@ function advisorRun(h: RetryFallbackHarness, setup: AdvisorSetup) {
 		chains: setup.chains,
 		settings: { "advisor.syncBacklog": "1", ...setup.settings },
 		roles: setup.roles,
-		session: { advisorStreamFn: advisor.agent.streamFn },
+		session: { advisorConfigs: [{ name: "Reviewer" }], advisorStreamFn: advisor.agent.streamFn },
 	});
 	run.session.setAdvisorEnabled(true);
 	return { ...run, advisor };

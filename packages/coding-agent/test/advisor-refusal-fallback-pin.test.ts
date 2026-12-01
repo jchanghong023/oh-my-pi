@@ -106,6 +106,7 @@ describe("advisor classifier-refusal fallback", () => {
 			settings,
 			modelRegistry,
 			extensionRunner,
+			advisorConfigs: [{ name: "Reviewer" }],
 			advisorStreamFn: (model, context, options) => {
 				advisorRequests.push(model.id);
 				const refuses =
