@@ -302,33 +302,12 @@ function acquirePublicationLock(file: string): () => void {
 		kernel32.close();
 		const sharingViolation = 32;
 		if (code === sharingViolation) throw new Error("CNB publication is already running for this worktree.");
-		throw new Error(`Could not acquire the CNB publication lock (Windows error ${code}).`);
+		throw new Error(`Could not acquire the CNB publication lock at ${file} (Windows error ${code}).`);
 	}
 	return () => {
 		kernel32.symbols.CloseHandle(handle);
 		kernel32.close();
 	};
-}
-
-async function checkLegacyPublicationLock(cache: string): Promise<void> {
-	// An older coordinator can pull this script while it is still publishing.
-	// Respect a live legacy lock during that upgrade without deleting it.
-	const legacyLock = path.join(cache, "lock");
-	try {
-		await fs.access(legacyLock);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-		throw error;
-	}
-	const pid = Number(await fs.readFile(path.join(legacyLock, "pid"), "utf8").catch(() => ""));
-	if (Number.isSafeInteger(pid) && pid > 0) {
-		try {
-			process.kill(pid, 0);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
-		}
-	}
-	throw new Error("CNB publication is already running or the legacy publication lock has no valid owner.");
 }
 
 async function main(): Promise<void> {
@@ -349,9 +328,12 @@ async function main(): Promise<void> {
 	);
 	await fs.mkdir(cache, { recursive: true });
 	const releasePublicationLock = acquirePublicationLock(path.join(cache, "publish.lock"));
+	let releaseLegacyLock: (() => void) | undefined;
 	let temp: string | undefined;
 	try {
-		await checkLegacyPublicationLock(cache);
+		// Reserve the legacy mkdir path as a file. A running older publisher
+		// holds a directory there, and older scripts refuse the reserved path.
+		releaseLegacyLock = acquirePublicationLock(path.join(cache, "lock"));
 		const [windows, linux] = await timed("Git synchronization", () =>
 			Promise.allSettled([
 				windowsAssets.length ? pullHost(wsl, "Windows") : undefined,
@@ -449,6 +431,7 @@ async function main(): Promise<void> {
 		try {
 			if (temp) await fs.rm(temp, { recursive: true, force: true });
 		} finally {
+			releaseLegacyLock?.();
 			releasePublicationLock();
 		}
 	}

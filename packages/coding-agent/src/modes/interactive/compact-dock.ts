@@ -375,7 +375,7 @@ export class CompactDock {
 		this.invalidate();
 	}
 
-	resetActivity(): void {
+	resetActivity(preserveBranchTools = false): void {
 		this.#calls.clear();
 		this.#stage = null;
 		this.#started = false;
@@ -383,7 +383,9 @@ export class CompactDock {
 		this.#summaryCache = undefined;
 		this.#outcome = undefined;
 		this.#activityHeightCached = 0;
-		this.#frozenTools = [];
+		this.#frozenTools = preserveBranchTools
+			? this.#frozenToolsOnBranch(new Map(this.#frozenTools.map(row => [row.id, row])))
+			: [];
 		this.#jobs.clear();
 		this.#groupSeq = 0;
 		this.#stopOmpTimer();
@@ -902,22 +904,27 @@ export class CompactDock {
 			}
 		}
 		if (retained.size > 0 && frozen.length < limit) {
-			// A view rebuild may collapse committed cards. Keep only rows whose
-			// calls still belong to the active branch, never a withdrawn or replaced card.
-			for (const entry of this.ctx.viewSession.sessionManager.getBranch()) {
-				if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-				for (const part of entry.message.content) {
-					if (part.type !== "toolCall") continue;
-					const row = retained.get(part.id);
-					if (!row) continue;
-					frozen.push(row);
-					retained.delete(part.id);
-				}
-				if (retained.size === 0) break;
-			}
+			// A view rebuild may collapse committed cards.
+			frozen.push(...this.#frozenToolsOnBranch(retained));
 		}
 		this.#frozenTools = frozen.sort((a, b) => b.at - a.at).slice(0, limit);
 		return { live, frozen: this.#frozenTools };
+	}
+
+	#frozenToolsOnBranch(rows: Map<string, CompactToolRow>): CompactToolRow[] {
+		const kept: CompactToolRow[] = [];
+		for (const entry of this.ctx.viewSession.sessionManager.getBranch()) {
+			if (rows.size === 0) break;
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			for (const part of entry.message.content) {
+				if (part.type !== "toolCall") continue;
+				const row = rows.get(part.id);
+				if (!row) continue;
+				kept.push(row);
+				rows.delete(part.id);
+			}
+		}
+		return kept;
 	}
 
 	#contentRows(width: number, limit: number): CompactRow[] {

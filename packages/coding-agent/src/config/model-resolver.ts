@@ -30,7 +30,7 @@ import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { cascadeRulesRevision, catalogAxisProviders } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { providerEntry, seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { collapseVariantId, stripThinkingVariantSuffix } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
@@ -1497,13 +1497,26 @@ export function resolveConfiguredModelPatterns(
 /** A missing company snapshot stops an ordered selection at its first company target. */
 export function findUnavailableCompanySelector(
 	selectors: readonly string[],
-): { index: number; error: string } | undefined {
+	options: { settings?: Settings; allowedProvider?: string | null; scopeCatalog?: () => Model<Api>[] } = {},
+): { index: number; selector: string; error: string } | undefined {
 	const error = getCompanyConfigError();
-	if (!error) return undefined;
+	if (!error || disabledProviderIds(options.settings).has(COMPANY_PROVIDER_ID)) return undefined;
+	if (options.allowedProvider !== undefined && options.allowedProvider !== COMPANY_PROVIDER_ID) return undefined;
+	const patterns = options.settings && cfgEnabledModels.get(options.settings);
+	const scopedCompanyModels =
+		patterns?.length && options.scopeCatalog
+			? filterAvailableModelsByEnabledPatterns(
+					[...options.scopeCatalog(), ...seedModels(COMPANY_PROVIDER_ID).map(spec => buildModel(spec))],
+					patterns,
+					options.settings,
+				).filter(model => model.provider === COMPANY_PROVIDER_ID)
+			: undefined;
 	const index = selectors.findIndex(
-		selector => parseModelString(selector)?.provider.trim().toLowerCase() === COMPANY_PROVIDER_ID,
+		selector =>
+			parseModelString(selector)?.provider.trim().toLowerCase() === COMPANY_PROVIDER_ID &&
+			(!scopedCompanyModels || parseModelPattern(selector, scopedCompanyModels).model !== undefined),
 	);
-	return index < 0 ? undefined : { index, error };
+	return index < 0 ? undefined : { index, selector: selectors[index]!, error };
 }
 
 export interface AgentModelPatternResolutionOptions {
@@ -2114,7 +2127,10 @@ export async function resolveModelOverrideWithAuthFallback(
 	const configuredPatterns = options?.exactOnly
 		? modelPatterns
 		: resolveConfiguredModelPatterns(modelPatterns, settings);
-	const companyBlock = findUnavailableCompanySelector(configuredPatterns);
+	const companyBlock = findUnavailableCompanySelector(configuredPatterns, {
+		settings,
+		allowedProvider: options?.allowedProvider,
+	});
 	const usablePatterns = companyBlock ? configuredPatterns.slice(0, companyBlock.index) : configuredPatterns;
 	const primary = resolveModelOverride(
 		companyBlock ? usablePatterns : modelPatterns,

@@ -25,7 +25,7 @@ import { registerToolPresenter } from "./registry";
 import { NoteText } from "./run";
 
 /** Ask result details. */
-export interface AskDetails extends Pick<AskToolDetails, "timedOut" | "usedRecommendation"> {
+export interface AskDetails extends Pick<AskToolDetails, "timedOut" | "usedRecommendation" | "repeatSkipped"> {
 	readonly answers?: unknown;
 	readonly notes?: unknown;
 }
@@ -199,13 +199,15 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 		}
 		const notes = detailsNotes(result.details);
 		const passwords = passwordNames(form);
-		const timeoutNotice = result.details?.timedOut
-			? answers.length === 0
-				? "timed out without an answer"
-				: result.details.usedRecommendation
-					? "Autopilot applied the recommendation after timeout — not a user choice"
-					: TIMED_OUT_NOTE
-			: undefined;
+		const timeoutNotice = result.details?.repeatSkipped
+			? "Autopilot skipped the repeated unanswered form"
+			: result.details?.timedOut
+				? answers.length === 0
+					? "timed out without an answer"
+					: result.details.usedRecommendation
+						? "Autopilot applied the recommendation after timeout — not a user choice"
+						: TIMED_OUT_NOTE
+				: undefined;
 		const notesOf = (answer: FormAnswer): OptionNote[] =>
 			notes.filter(note => note.name === answer.name && note.question === answer.question);
 		return {

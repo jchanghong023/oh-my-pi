@@ -717,14 +717,32 @@ describe("libkitty end-to-end", () => {
 		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
 		expect(compactRows()).toBe(runningHeight);
 
+		for (const content of ["Jump here after compaction", "Latest after compaction"]) {
+			session.sessionManager.appendMessage({ role: "user", content, timestamp: 4 });
+		}
+		mode.rebuildChatFromMessages();
+		await term.waitFor(rows => rows.some(row => row.includes("Latest after compaction")));
+		term.type("/tree");
+		term.press("enter");
+		await term.waitFor(rows => rows.some(row => row.includes("Session Tree")));
+		term.type("Jump here after compaction");
+		await term.settle();
+		term.press("enter");
+		await term.waitFor(rows => rows.some(row => row.includes("Navigated to selected point")), 1000);
+		expect(viewport().some(row => row.includes(toolPath) && row.includes(toolIntent))).toBe(true);
+
+		mode.composer.clearDraft();
 		term.type("/tree");
 		term.press("enter");
 		await term.waitFor(rows => rows.some(row => row.includes("Session Tree")));
 		term.type("Before the frozen tool call");
 		await term.settle();
 		term.press("enter");
-		await term.waitFor(rows => rows.some(row => row.includes("Navigated to selected point")), 1000);
-		expect(viewport().some(row => row.includes(toolPath))).toBe(false);
+		await term.waitFor(
+			rows =>
+				rows.some(row => row.includes("Navigated to selected point")) && !rows.some(row => row.includes(toolPath)),
+			1000,
+		);
 		expect(compactRows()).toBeLessThan(runningHeight);
 	});
 

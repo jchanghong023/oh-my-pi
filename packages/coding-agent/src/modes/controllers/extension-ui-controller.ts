@@ -1,3 +1,4 @@
+import { canBuildGoalAutoOrchestrateNotice } from "../../goals/autopilot-session";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createRoot, effect, type JSXNode, onCleanup, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
@@ -745,12 +746,11 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * What the composer shows about the ask waiting above it: `pending` while one waits, `skip` while
-	 * sending its draft would skip it; undefined with no ask or with the composer talking to a `/btw` note.
+	 * How the waiting ask affects the composer's current draft.
 	 */
-	composerAsk(): "pending" | "skip" | undefined {
+	composerAsk(): "pending" | "skip" | "queue" | undefined {
 		if (!this.#ask() || this.ctx.isBtwFocused) return undefined;
-		return this.#draftSkipsAsk() ? "skip" : "pending";
+		return this.#draftAskAction() ?? "pending";
 	}
 
 	/** Whether an ask waits above the composer while the keys are away from the composer (it draws faint). */
@@ -783,19 +783,21 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * Whether sending the composer's draft now skips the ask shown: a plain message, which reaches the
-	 * agent as the user's and closes the ask, not a command, a shell run or a `/btw` follow-up.
+	 * Plain messages can queue behind an unattended ask or close an ordinary one.
 	 */
-	#draftSkipsAsk(): boolean {
+	#draftAskAction(): "skip" | "queue" | undefined {
 		if (!this.#ask() || this.ctx.isBtwFocused || this.ctx.isBashMode || this.ctx.isPythonMode || this.ctx.isBtwMode)
-			return false;
+			return undefined;
 		const draft = this.ctx.composer.text().trim();
-		return draft.length > 0 && !draft.startsWith("/");
+		if (!draft || draft.startsWith("/")) return undefined;
+		return canBuildGoalAutoOrchestrateNotice(this.ctx.session.getLocalGoalModeState()) ? "queue" : "skip";
 	}
 
 	/** The ask's warning while sending the composer's draft would skip it, with the key back to it. */
 	#skipNotice(): string | undefined {
-		if (!this.#draftSkipsAsk()) return undefined;
+		const action = this.#draftAskAction();
+		if (!action) return undefined;
+		if (action === "queue") return "Sending this message queues it until the tool batch finishes.";
 		const back = this.ctx.keybindings.keysFor("app.thinking.cycle")[0];
 		return this.#composerFocused() && back
 			? `${ASK_SKIP_NOTICE} · ${formatKeyHint(back)} answers them`

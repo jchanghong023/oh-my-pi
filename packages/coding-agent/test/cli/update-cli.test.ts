@@ -288,7 +288,9 @@ describe("getLatestRelease configured registry", () => {
 
 		const release = await getLatestRelease({ registries: feed });
 
-		expect(requests).toMatchObject([{ url: SHORTCUT, authorization: "Bearer s3cret" }]);
+		expect(requests).toMatchObject([
+			{ url: SHORTCUT, authorization: "Bearer s3cret", init: { tls: { rejectUnauthorized: true } } },
+		]);
 		expect(release.registry).toBe(FEED);
 	});
 

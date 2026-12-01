@@ -8,6 +8,7 @@ export interface AskToolDetails {
 	notes?: OptionNote[];
 	/** The deadline elapsed without a user submission. */
 	timedOut?: boolean;
+	repeatSkipped?: true;
 	/** Autopilot used the form's validated recommendation after the deadline. */
 	usedRecommendation?: true;
 }

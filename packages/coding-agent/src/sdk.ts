@@ -2330,23 +2330,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		!hasExplicitModel && hasExistingSession
 			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
 			: [];
-	const companyRestoreBlock = findUnavailableCompanySelector(savedModelStrings);
+	const companyRestoreBlock = findUnavailableCompanySelector(savedModelStrings, { settings });
 	const sessionModelStrings = companyRestoreBlock
 		? savedModelStrings.slice(0, companyRestoreBlock.index)
 		: savedModelStrings;
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
-	const companyDefaultBlock =
-		!hasExplicitModel && !disabledProviderIds(settings).has(COMPANY_PROVIDER_ID)
-			? findUnavailableCompanySelector(
-					defaultRoleValue?.trim() && defaultRoleValue.trim() !== "default"
-						? resolveConfiguredModelPatterns(defaultRoleValue, settings)
-						: [COMPANY_OFFLINE_ROLE_DEFAULTS.default],
-				)
-			: undefined;
+	const hasModelScope = cfgEnabledModels.get(settings).length > 0;
+	const companyDefaultBlock = !hasExplicitModel
+		? findUnavailableCompanySelector(
+				defaultRoleValue?.trim()
+					? resolveConfiguredModelPatterns(defaultRoleValue, settings)
+					: [COMPANY_OFFLINE_ROLE_DEFAULTS.default],
+				{ settings, scopeCatalog: () => modelRegistry.getAvailable() },
+			)
+		: undefined;
 	const canAdoptDefaultRole = (resolved: ResolvedModelRoleValue) =>
 		(!companyDefaultBlock || (resolved.matchedPatternIndex ?? 0) < companyDefaultBlock.index) && !companyRestoreBlock;
-	const hasModelScope = cfgEnabledModels.get(settings).length > 0;
 	const defaultSelector =
 		!hasExplicitModel && !hasModelScope ? getStartupModelRoleSelector(defaultRoleValue, settings) : undefined;
 	if (options.model) {
@@ -3470,7 +3470,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Exhaust persisted candidates (including configured and extension discovery)
 		// before permitting a settings-default or first-available substitution.
 		if (restoredSessionModelIndex < 0 && companyRestoreBlock) {
-			throw new Error(companyRestoreBlock.error);
+			throw new SessionModelRestoreError(companyRestoreBlock.selector, companyRestoreBlock.error);
 		}
 		if (
 			sessionModelStrings.length > 0 &&
@@ -3611,6 +3611,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			);
 			const companyPatternBlock = findUnavailableCompanySelector(
 				expandedModelPatterns.map(({ pattern }) => pattern),
+				{ settings },
 			);
 			const selectablePatterns = companyPatternBlock
 				? expandedModelPatterns.slice(0, companyPatternBlock.index)

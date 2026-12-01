@@ -27,6 +27,7 @@ import {
 import {
 	type CreateAgentSessionOptions,
 	createAgentSession,
+	SessionModelRestoreError,
 	type ExtensionFactory,
 	loadSessionExtensions,
 } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -1208,9 +1209,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const settings = withRoles({ default: SONNET }, { "retry.modelFallback": true });
 		const savedSession = await SessionManager.open(target);
 		try {
-			await expect(start({ ...env, settings, hasUI: true, sessionManager: savedSession })).rejects.toThrow(
-				COMPANY_AUTH_ERROR,
-			);
+			const restoring = start({ ...env, settings, hasUI: true, sessionManager: savedSession });
+			await expect(restoring).rejects.toBeInstanceOf(SessionModelRestoreError);
+			await expect(restoring).rejects.toThrow(COMPANY_AUTH_ERROR);
 		} finally {
 			await savedSession.close();
 		}
@@ -1226,7 +1227,21 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await expect(session.switchSession(target)).rejects.toThrow(COMPANY_AUTH_ERROR);
 		expect(session.sessionFile).toBe(previousFile);
 		expect(session.messages).toEqual([]);
-		await expect(session.switchSession(target, { model: sonnet() })).resolves.toBe(true);
+		await expect(session.switchSession(target, { keepModel: true })).resolves.toBe(true);
+		await expect(session.reload()).resolves.toBeUndefined();
+		expect(modelKey(session.model)).toBe(SONNET);
+	});
+
+	test("honors an explicit automatic default even without company credentials", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
+		const { session } = await start({ ...authed(["anthropic"]), settings: withRoles({ default: "default" }) });
+		expect(session.model?.provider).toBe("anthropic");
+	});
+
+	test("continues to an allowed default when the company candidate is outside the model scope", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
+		const settings = withRoles({ default: `${COMPANY}, ${SONNET}` }, { enabledModels: [SONNET] });
+		const { session } = await start({ ...authed(["anthropic"]), settings });
 		expect(modelKey(session.model)).toBe(SONNET);
 	});
 
@@ -1239,6 +1254,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 		expect(session.model).toBeUndefined();
 		expect(modelFallbackMessage).toBe(COMPANY_AUTH_ERROR);
+	});
+
+	test("skips a disabled company candidate during deferred selection", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
+		const settings = withRoles({ task: `${COMPANY}, ${RUNTIME_FALLBACK}` }, { disabledProviders: ["company"] });
+		const { session } = await deferred("@task", { settings });
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
 	});
 
 	test.each(["resume", "provider default", "raw default selector"] as const)(

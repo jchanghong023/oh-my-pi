@@ -75,13 +75,13 @@ const NO_NAMED_CONTROLS_ERROR =
 const ASK_TIMED_OUT_UNANSWERED = "The ask timed out before the user answered its required fields; no answer was given.";
 const INVALID_ASK_ERROR = "Error: ask takes one `html` string holding a <form>.";
 
-// Retain exact matches only, for the lifetime of this goal's unattended authorization.
+// Scope repeated unanswered forms to the lifetime of one unattended authorization.
 const unansweredAutopilotForms = new WeakMap<GoalAutopilotRun, Set<string>>();
 
 function autopilotUnansweredResult(repeated = false): AgentToolResult<AskToolDetails> {
 	return {
 		content: [{ type: "text", text: prompt.render(autopilotAskTimeout, { repeated }) }],
-		details: { answers: [], timedOut: true },
+		details: { answers: [], ...(repeated ? { repeatSkipped: true } : { timedOut: true }) },
 	};
 }
 
@@ -725,7 +725,13 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 			throw new ToolAbortError("Ask tool was cancelled by the user");
 		};
 
-		if (unattended && unansweredAutopilotForms.get(unattended.run)?.has(html)) {
+		const recommendation = unattended ? explicitRecommendationData(form) : undefined;
+		const unansweredKey = unattended && recommendation === undefined ? JSON.stringify(form) : undefined;
+		if (
+			unattended &&
+			unansweredKey !== undefined &&
+			unansweredAutopilotForms.get(unattended.run)?.has(unansweredKey)
+		) {
 			if (!(await unattended.currentAfterUsage()) || dialogSignal.aborted) throw abortError();
 			return autopilotUnansweredResult(true);
 		}
@@ -772,11 +778,12 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		const usedRecommendation = answered.timedOut === true && unattended !== undefined;
 		if (usedRecommendation) {
 			if (!(await unattended.currentAfterUsage()) || dialogSignal.aborted) throw abortError();
-			const recommendation = explicitRecommendationData(form);
 			if (recommendation === undefined) {
-				const unanswered = unansweredAutopilotForms.get(unattended.run) ?? new Set<string>();
-				unanswered.add(html);
-				unansweredAutopilotForms.set(unattended.run, unanswered);
+				if (unansweredKey !== undefined) {
+					const unanswered = unansweredAutopilotForms.get(unattended.run) ?? new Set<string>();
+					unanswered.add(unansweredKey);
+					unansweredAutopilotForms.set(unattended.run, unanswered);
+				}
 				return autopilotUnansweredResult();
 			}
 			answered = { data: recommendation, timedOut: true };

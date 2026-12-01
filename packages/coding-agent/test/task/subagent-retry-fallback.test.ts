@@ -247,6 +247,18 @@ describe("subagent runtime model resolution", () => {
 		expect(options).toBeUndefined();
 	});
 
+	it("skips the company target when an offline subagent is restricted to the parent's provider", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue("Invalid company configuration");
+		const { result } = await spawnChild("company-outside-parent-scope", [model("fallback", "working-model")], {
+			settings: settingsWith({ "models.offline": true }, FALLBACK),
+			modelOverride: ["company/Qwen3.8-27B", FALLBACK],
+			parentActiveProvider: "fallback",
+			parentActiveModelPattern: FALLBACK,
+		});
+		expect(result.resolvedModel).toBe(FALLBACK);
+		expect(result.error).toBeUndefined();
+	});
+
 	it("persists the installed subagent fallback role for cold revival", async () => {
 		let persisted: RetryFallbackRole | undefined;
 		await spawnChild(

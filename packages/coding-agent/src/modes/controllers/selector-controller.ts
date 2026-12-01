@@ -1643,7 +1643,10 @@ export class SelectorController {
 				await this.#rebuildEditedTranscript();
 			} else {
 				if (!fastRewind)
-					await this.ctx.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: true });
+					await this.ctx.renderInitialMessages({
+						clearTerminalHistory: true,
+						resetCompactActivity: isUserTarget ? "branch" : "session",
+					});
 				await this.ctx.reloadTodos();
 			}
 			this.ctx.statusLine.refresh();
@@ -1752,7 +1755,7 @@ export class SelectorController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
-		await this.ctx.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: true });
+		await this.ctx.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
 		await this.ctx.reloadTodos();
 		this.ctx.statusLine.refresh();
 		this.ctx.showStatus(
@@ -1946,7 +1949,10 @@ export class SelectorController {
 							this.ctx.sessionManager.getLeafId() === treeRewind.expectedLeafId &&
 							this.ctx.truncateTranscriptFromMessage(treeRewind.message);
 						if (!fastRewind) {
-							await this.ctx.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: true });
+							await this.ctx.renderInitialMessages({
+								clearTerminalHistory: true,
+								resetCompactActivity: "branch",
+							});
 						}
 						await this.ctx.reloadTodos();
 						if (result.editorText && !this.ctx.composer.text().trim()) {

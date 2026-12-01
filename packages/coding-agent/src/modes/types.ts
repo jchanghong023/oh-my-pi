@@ -413,8 +413,8 @@ export interface RenderSessionContextOptions {
 export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
-	/** The active conversation changed, so compact activity must use the committed records. */
-	resetCompactActivity?: boolean;
+	/** On a branch change, keep only frozen tools that still belong to the committed branch. */
+	resetCompactActivity?: "branch" | "session";
 	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.

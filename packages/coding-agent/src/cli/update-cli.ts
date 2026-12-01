@@ -613,7 +613,7 @@ async function fetchLatestManifest(
 	const origin = registry.url === DEFAULT_NPM_REGISTRY ? "" : ` from ${registry.url} (${registry.source})`;
 	const get = async (url: string): Promise<Response> => {
 		try {
-			return await fetch(url, withReleaseTls({ headers, signal: withTimeoutSignal(timeoutMs) }, false));
+			return await fetch(url, withReleaseTls({ headers, signal: withTimeoutSignal(timeoutMs) }, true));
 		} catch (err) {
 			if (isTimeoutError(err)) {
 				throw new Error(

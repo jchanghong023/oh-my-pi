@@ -15180,7 +15180,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async reload(): Promise<void> {
 		const sessionFile = this.sessionFile;
 		if (!sessionFile) return;
-		const switched = await this.switchSession(sessionFile);
+		const switched = await this.switchSession(sessionFile, { keepModel: this.model !== undefined });
 		if (!switched) throw new Error("Session reload cancelled");
 	}
 	/**
@@ -15637,7 +15637,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * once and retry.
 	 */
 	async #resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
-		const companyBlock = findUnavailableCompanySelector(selectors);
+		const companyBlock = findUnavailableCompanySelector(selectors, { settings: this.settings });
 		const restorable = companyBlock ? selectors.slice(0, companyBlock.index) : selectors;
 		const resolve = (): Model | undefined => {
 			for (const selector of restorable) {

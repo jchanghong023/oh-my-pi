@@ -52,6 +52,10 @@
 
 ### Fixed
 
+- Package-manager update checks verify registry certificates before sending credentials.
+- Unavailable company models respect model selection restrictions, and sessions keep their current model on reload or report why a saved model could not be restored.
+- Autopilot shows when a draft is queued behind a form and skips equivalent unanswered forms during the same run. Compact mode keeps tool summaries from the selected branch when navigating with `/tree`.
+- CNB publishing reserves the lock path shared with older scripts before building or uploading.
 - CNB standalone installers and `omp update` detect overwritten binaries under the same tag by their asset timestamps. `bun run cnb` overwrites selected existing attachments without changing the release title or tag.
 - The status spinner and active-time counter stop when the session becomes idle, even if the terminal misses the run-end event.
 - Compact mode now shows the current turn's file diff card in the live dock by default (capped to the screen and scrollable, Ctrl+O toggles it), without touching transcript history.

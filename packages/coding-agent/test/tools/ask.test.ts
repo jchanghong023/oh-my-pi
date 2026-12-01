@@ -243,9 +243,9 @@ describe("AskTool form dialog", () => {
 		const formDialog = vi.fn(async () => ({ data: {}, timedOut: true }));
 
 		await askInAutopilot(form, { formDialog }, run);
-		const repeated = await askInAutopilot(form, { formDialog }, run);
+		const repeated = await askInAutopilot(` \n${form}\n `, { formDialog }, run);
 		expect(text(repeated)).toContain("同一表单在本次授权内已经超时");
-		expect(repeated.details).toEqual({ answers: [], timedOut: true });
+		expect(repeated.details).toEqual({ answers: [], repeatSkipped: true });
 		expect(formDialog.mock.calls).toHaveLength(1);
 
 		await askInAutopilot(differentForm, { formDialog }, run);

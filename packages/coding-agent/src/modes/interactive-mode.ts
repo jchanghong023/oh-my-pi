@@ -3824,6 +3824,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#composerHintRevision.set(this.#composerHintRevision.peek() + 1);
 		const draft = untrack(this.composer.text).trimStart();
 		const viewing = this.#viewingLineage();
+		const askAction = untrack(() => this.#extensionUiController.composerAsk());
 		this.composer.setState({
 			running: this.#working.kind !== undefined || this.session.isStreaming,
 			...(this.isBashMode
@@ -3835,7 +3836,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						: {}),
 			...(untrack(() => this.isBtwFocused) ? { btw: true } : {}),
 			...(viewing ? { viewing } : {}),
-			...(untrack(() => this.#extensionUiController.composerAsk()) === "skip" ? { skipsAsk: true } : {}),
+			...(askAction === "skip" || askAction === "queue" ? { askAction } : {}),
 		});
 	}
 
@@ -7094,7 +7095,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#uiHelpers.renderInitialMessages({
 			...options,
 			onCommit: context => {
-				if (options?.resetCompactActivity) this.#compactDock.resetActivity();
+				if (options?.resetCompactActivity)
+					this.#compactDock.resetActivity(options.resetCompactActivity === "branch");
 				this.#compactDock.restore();
 				options?.onCommit?.(context);
 			},
@@ -7111,7 +7113,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
 		if (!this.#uiHelpers.truncateTranscriptFromMessage(message)) return false;
-		this.#compactDock.resetActivity();
+		this.#compactDock.resetActivity(true);
 		this.#compactDock.restore();
 		return true;
 	}

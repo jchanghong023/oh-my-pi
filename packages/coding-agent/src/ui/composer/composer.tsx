@@ -127,16 +127,13 @@ export interface ComposerState {
 	 * session. Natively the viewing header (`omp.composer.focus`) names it over the draft.
 	 */
 	readonly viewing?: readonly string[];
-	/**
-	 * Sending the draft skips the ask waiting above the composer: natively a `skips ask` chip leads
-	 * the input and Send reads Skip & send (`omp.composer.skip`).
-	 */
-	readonly skipsAsk?: boolean;
+	/** The effect of sending the draft while an ask is waiting. */
+	readonly askAction?: "skip" | "queue";
 }
 
 /** Whether two composer states draw the same composer (see {@link ComposerState}). */
 function sameComposerState(a: ComposerState, b: ComposerState): boolean {
-	if (a.running !== b.running || a.btw !== b.btw || a.skipsAsk !== b.skipsAsk) return false;
+	if (a.running !== b.running || a.btw !== b.btw || a.askAction !== b.askAction) return false;
 	if (a.viewing?.length !== b.viewing?.length || a.viewing?.some((id, i) => id !== b.viewing?.[i])) return false;
 	if (a.shell === b.shell) return true;
 	return (
@@ -2196,7 +2193,8 @@ export class Composer {
 					</row>
 				);
 			}
-			if (!s && this.#state().skipsAsk) {
+			const askAction = this.#state().askAction;
+			if (!s && askAction) {
 				return (
 					<row
 						key="mode"
@@ -2204,9 +2202,17 @@ export class Composer {
 						tone="warning"
 						align="center"
 						gap="xs"
-						title="Sending this message skips the questions above"
+						title={
+							askAction === "skip"
+								? "Sending this message skips the questions above"
+								: "Sends after the tool batch finishes"
+						}
 					>
-						<text key="label" spans={[{ s: "warning", t: "skips ask" }]} wrap="none" />
+						<text
+							key="label"
+							spans={[{ s: "warning", t: askAction === "skip" ? "skips ask" : "queues message" }]}
+							wrap="none"
+						/>
 					</row>
 				);
 			}
@@ -2295,14 +2301,19 @@ export class Composer {
 				</row>
 			);
 		};
-		const submitControl = (): JSXNode =>
-			this.#state().skipsAsk ? (
+		const submitControl = (): JSXNode => {
+			const askAction = this.#state().askAction;
+			return askAction ? (
 				<text
-					key="skip"
+					key={askAction}
 					actions={{ click: "submit" }}
-					role="omp.composer.skip"
-					text="Skip & send"
-					title="Send this message instead of answering the questions  ⏎"
+					role={askAction === "skip" ? "omp.composer.skip" : "omp.composer.send"}
+					text={askAction === "skip" ? "Skip & send" : "Queue message"}
+					title={
+						askAction === "skip"
+							? "Send this message instead of answering the questions  ⏎"
+							: "Send after the tool batch finishes  ⏎"
+					}
 					tone="warning"
 				/>
 			) : this.#state().running ? (
@@ -2324,6 +2335,7 @@ export class Composer {
 					title={this.#options.dictating?.() ? "Finish dictation before sending" : "Send  ⏎"}
 				/>
 			);
+		};
 		const popup = (): JSXNode => {
 			const open = this.#completion();
 			if (!open) return null;

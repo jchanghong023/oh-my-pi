@@ -1,3 +1,4 @@
+import { canBuildGoalAutoOrchestrateNotice } from "../../goals/autopilot-session";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -395,14 +396,8 @@ export class InputController {
 	}
 
 	#enterQueueMode(): "steer" | "followUp" {
-		const state = this.ctx.session.getLocalGoalModeState();
 		// The session promotes follow-ups at the end of each active Autopilot batch.
-		return state?.autoOrchestrate === true &&
-			state.enabled &&
-			state.mode === "active" &&
-			state.goal.status === "active"
-			? "followUp"
-			: "steer";
+		return canBuildGoalAutoOrchestrateNotice(this.ctx.session.getLocalGoalModeState()) ? "followUp" : "steer";
 	}
 
 	/**
