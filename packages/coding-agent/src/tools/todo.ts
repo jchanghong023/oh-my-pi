@@ -359,7 +359,8 @@ function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean
 
 const INIT_SHAPE_HINT =
 	'init wants list: [{"phase": "Name", "items": ["task", ...]}] or flat items: ["task", ...] (JSON arrays, not strings)';
-const APPEND_SHAPE_HINT = 'Use {"op":"append","items":["Task title"]} with a non-empty array of strings in "items".';
+const APPEND_SHAPE_HINT =
+	'Use {"op":"append","items":["Task title"]} with a non-empty array of strings in "items". Add "phase" to target a specific phase.';
 
 const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
 
