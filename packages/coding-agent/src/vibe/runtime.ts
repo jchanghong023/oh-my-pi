@@ -1278,6 +1278,7 @@ export class VibeSessionRegistry {
 		message: string,
 		signal: AbortSignal,
 		onProgress: (progress: AgentProgress) => void,
+		progressReminder: ExecutorOptions["progressReminder"],
 	): Promise<ExecutorOptions> {
 		const sessionFile = session.getSessionFile();
 		const sessionArtifactsDir = sessionFile ? sessionFile.slice(0, -6) : null;
@@ -1308,6 +1309,7 @@ export class VibeSessionRegistry {
 			artifactsDir,
 			enableLsp: session.enableLsp ?? true,
 			signal,
+			progressReminder,
 			eventBus: session.eventBus,
 			subagentEventBus: session.subagentEventBus,
 			onProgress,
@@ -1359,6 +1361,10 @@ export class VibeSessionRegistry {
 			trace: [],
 			toolCount: 0,
 		};
+		const progressReminder = {
+			intervalMs: PROGRESS_INTERVAL_MS,
+			text: prompt.render(vibeProgressReminder, { parentId: record.ownerId }).trim(),
+		};
 		const onProgress = (progress: AgentProgress): void => {
 			mergeTrace(turn, progress);
 			record.resolvedModel = progress.resolvedModel ?? record.resolvedModel;
@@ -1383,17 +1389,6 @@ export class VibeSessionRegistry {
 				record.state = "running";
 				record.turnCount = turnIndex;
 				record.lastActivityAt = Date.now();
-				const progressTimer = setInterval(() => {
-					if (signal.aborted || record.turn !== turn || record.state !== "running") return;
-					const live = this.#registeredAgent(record)?.session;
-					if (!live?.isStreaming) return;
-					void live.steer(vibeProgressReminder.trim(), undefined, { attribution: "agent" }).catch(error => {
-						logger.warn("vibe: failed to request worker progress", { id: record.id, error });
-					});
-				}, PROGRESS_INTERVAL_MS);
-				progressTimer.unref();
-				const stopProgressTimer = () => clearInterval(progressTimer);
-				signal.addEventListener("abort", stopProgressTimer, { once: true });
 				try {
 					const turnStartedPersisted = await this.#appendLifecycleEvent(
 						session,
@@ -1408,13 +1403,16 @@ export class VibeSessionRegistry {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before its turn started.`);
 					}
 					const result = options.first
-						? await runSubprocess(await this.#buildSpawnOptions(session, record, message, signal, onProgress))
+						? await runSubprocess(
+								await this.#buildSpawnOptions(session, record, message, signal, onProgress, progressReminder),
+							)
 						: await runSubagentFollowUpTurn({
 								id: record.id,
 								agent: record.agent,
 								message,
 								description: `vibe ${record.cli} session`,
 								signal,
+								progressReminder,
 								onProgress,
 								eventBus: session.eventBus,
 								subagentEventBus: session.subagentEventBus,
@@ -1429,9 +1427,6 @@ export class VibeSessionRegistry {
 					throw new VibeTurnError(
 						`[vibe:${record.id} cli=${record.cli} turn=${turnIndex}] turn failed: ${reason}`,
 					);
-				} finally {
-					stopProgressTimer();
-					signal.removeEventListener("abort", stopProgressTimer);
 				}
 			},
 			{ id: `${record.id}-t${turnIndex}`, agentId: record.id, ownerId: record.ownerId },

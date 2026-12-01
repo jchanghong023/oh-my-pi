@@ -588,6 +588,8 @@ export interface ExecutorOptions {
 	 */
 	restrictToolNames?: boolean;
 	signal?: AbortSignal;
+	/** Periodic reminder attached only to model requests made by this assignment. */
+	progressReminder?: ProgressReminder;
 	onProgress?: (progress: AgentProgress) => void;
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
 	onToolResult?: (result: SubagentToolResult) => void;
@@ -2895,6 +2897,11 @@ const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
 
 class PromptDispatchError extends Error {}
 
+interface ProgressReminder {
+	intervalMs: number;
+	text: string;
+}
+
 /** Failures no retry, reminder or notice turn can recover: they end the run. */
 function endsRun(err: unknown): boolean {
 	return err instanceof PromptDispatchError || err instanceof CostCapError;
@@ -2938,11 +2945,32 @@ async function driveSessionToResult(
 		steps?: StepProgress;
 		/** Where what each prompt before the last delivered goes; unset, the reports go nowhere. */
 		stepReports?: StepReportRoute;
+		progressReminder?: ProgressReminder;
 	} = {},
 ): Promise<DriveOutcome> {
-	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports } = options;
+	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports, progressReminder } = options;
 	const structured = options.structured !== false;
 	const abortSignal = monitor.abortSignal;
+	let progressDue = false;
+	let promptAdmitted = false;
+	const progressTimer = progressReminder
+		? setInterval(() => {
+				progressDue = true;
+			}, progressReminder.intervalMs)
+		: undefined;
+	progressTimer?.unref();
+	// Use a request-local message so a pending reminder cannot wake an idle
+	// session or survive into another assignment's queue or transcript.
+	const removeProgressHook = progressReminder
+		? session.agent.addBeforeModelCall((context, signal) => {
+				if (!progressDue || !promptAdmitted || abortSignal.aborted || signal?.aborted) return;
+				progressDue = false;
+				context.messages = [
+					...context.messages,
+					{ role: "user", content: progressReminder.text, timestamp: Date.now() },
+				];
+			})
+		: undefined;
 	let exitCode = 0;
 	let error: string | undefined;
 	let aborted = false;
@@ -2980,10 +3008,24 @@ async function driveSessionToResult(
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
 			if (forceFinalYield) monitor.markFinalYieldForced(true);
 			try {
-				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
+				await awaitAbortable(
+					session.prompt(text, {
+						...promptOptions,
+						runCommands: false,
+						throwOnDrop: true,
+						onPromptAdmitted: progressReminder
+							? () => {
+									promptAdmitted = true;
+									promptOptions.onPromptAdmitted?.();
+								}
+							: promptOptions.onPromptAdmitted,
+					}),
+				);
 				return;
 			} catch (err) {
 				if (!(err instanceof PromptDroppedError)) throw err;
+			} finally {
+				promptAdmitted = false;
 			}
 			const refusal = costCapRefusal();
 			if (refusal) throw new CostCapError(refusal);
@@ -3302,6 +3344,8 @@ async function driveSessionToResult(
 			}
 		}
 	} finally {
+		clearInterval(progressTimer);
+		removeProgressHook?.();
 		error ??= monitor.terminalError();
 		if (abortSignal.aborted && (!monitor.yieldCalled() || monitor.runtimeLimitExceeded())) {
 			aborted = monitor.isAbortedRun();
@@ -4287,6 +4331,7 @@ export interface FollowUpTurnOptions {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
 	signal?: AbortSignal;
+	progressReminder?: ProgressReminder;
 	onProgress?: (progress: AgentProgress) => void;
 	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
@@ -4476,6 +4521,7 @@ async function driveFollowUpTurn(
 				continuing: options.continuing,
 				steps: options.steps,
 				stepReports: parentId ? { from: id, to: parentId } : undefined,
+				progressReminder: options.progressReminder,
 				onPromptBusy: async () => {
 					attemptUnsubscribe();
 					logger.debug("Subagent follow-up lost the prompt race to an IRC wake; backing off", { id });
@@ -5848,6 +5894,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				structured,
 				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
+				progressReminder: options.progressReminder,
 			});
 			// Acceptance boundary (#11079): the run's final result is settled, so
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
