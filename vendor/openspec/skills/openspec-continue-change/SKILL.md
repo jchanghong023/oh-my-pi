@@ -64,7 +64,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
    **If all planning artifacts are complete (`isPlanningComplete: true`, or legacy `isComplete: true`)**:
    - Congratulate the user
    - Show final status including the schema used
-   - Suggest: "Planning is complete! You can now implement this change. Once implementation and any tracked work are complete, archive it."
+   - Suggest: "Planning is complete! The plan is ready for review. When you’re ready, ask me to apply it."
    - STOP
 
    ---

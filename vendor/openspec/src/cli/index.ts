@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync, promises as fs } from 'fs';
 import type { ArchiveOptions } from '../core/archive.js';
+import type { LifecycleActionsOptions } from '../commands/lifecycle.js';
 import { registerSpecCommand } from './commands/spec.js';
 import { registerConfigCommand } from './commands/config.js';
 import { registerSchemaCommand } from './commands/schema.js';
@@ -409,6 +410,10 @@ changeCmd
 program
   .command('archive [change-name]')
   .description('Archive a completed change and update main specs')
+  .addHelpText(
+    'after',
+    "\nWhen working with an AI agent, use the archive skill. The CLI's deterministic spec merge is in maintenance mode. Existing CLI workflows remain supported.\nSee https://github.com/Fission-AI/OpenSpec/issues/2033."
+  )
   .option('-y, --yes', 'Skip confirmation prompts')
   .option('--skip-specs', 'Skip spec update operations (useful for infrastructure, tooling, or doc-only changes)')
   .option('--no-validate', 'Skip validation (not recommended, requires confirmation)')
@@ -595,16 +600,24 @@ program
 // Instructions command
 program
   .command('instructions [artifact]')
-  .description('Output enriched instructions for artifacts, apply, or archive')
+  .description('Output enriched instructions for artifacts, create, apply, or archive')
   .option('--change <id>', 'Change name')
   .option('--schema <name>', 'Schema override (auto-detected from config.yaml)')
   .option('--json', 'Output as JSON')
   .action(async (artifactId: string | undefined, options: InstructionsOptions) => {
     try {
-      const { applyInstructionsCommand, archiveInstructionsCommand, instructionsCommand } =
-        await import('../commands/workflow/instructions.js');
+      const {
+        applyInstructionsCommand,
+        archiveInstructionsCommand,
+        createInstructionsCommand,
+        instructionsCommand,
+      } = await import('../commands/workflow/instructions.js');
       // Workflow instruction surfaces are reserved command branches, not artifacts.
-      if (artifactId === 'apply') {
+      // `create` takes no --change or --schema, so with either flag it stays an
+      // artifact read (custom schemas may define an artifact named `create`).
+      if (artifactId === 'create' && !options.change && !options.schema) {
+        await createInstructionsCommand(options);
+      } else if (artifactId === 'apply') {
         await applyInstructionsCommand(options);
       } else if (artifactId === 'archive') {
         await archiveInstructionsCommand(options);
@@ -613,6 +626,30 @@ program
       }
     } catch (error) {
       await failWithError(error, { enabled: options.json, fallbackCode: 'change_error' });
+      process.exit(1);
+    }
+  });
+
+// Lifecycle command group
+const lifecycleCmd = program
+  .command('lifecycle')
+  .description('Inspect lifecycle actions configured for workflow hooks');
+
+lifecycleCmd
+  .command('actions')
+  .description('List lifecycle actions by hook (read-only; runs nothing)')
+  .option('--at <hook>', 'Show the actions for one hook, in trigger order')
+  .option('--json', 'Output as JSON')
+  .action(async (options: LifecycleActionsOptions) => {
+    try {
+      const { lifecycleActionsCommand } = await import('../commands/lifecycle.js');
+      await lifecycleActionsCommand(options);
+    } catch (error) {
+      await failWithError(error, {
+        enabled: options.json,
+        payload: options.at !== undefined ? { hook: options.at } : undefined,
+        fallbackCode: 'lifecycle_error',
+      });
       process.exit(1);
     }
   });

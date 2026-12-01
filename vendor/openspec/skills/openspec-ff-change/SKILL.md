@@ -33,11 +33,18 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
 
    **IMPORTANT**: Do NOT proceed without understanding what the user wants to build.
 
-2. **Create the change directory**
+2. **Create the change if needed**
+
+   If the user is continuing an existing change, skip to step 3.
+
+   Use `omp openspec instructions create --json` as the **Project check** for creation. Follow the root and error rules above. If an older CLI returns JSON without a `root` field, use `omp openspec list --json` for the check and continue without lifecycle actions.
+
+   If `lifecycleError` is present, report its `issues` and `fix` and stop before creating any files. If `lifecycle.before` is present, handle those actions once following `lifecycle.handling`.
+
    ```bash
    omp openspec new change "<name>"
    ```
-   This creates a scaffolded change in the planning home resolved by the CLI.
+   If `omp openspec new change` fails, report the error and stop. Otherwise, handle `lifecycle.completed` once from the earlier response, following `lifecycle.handling`, before writing any planning artifacts. If an action fails, keep the change and report what happened. If the user asks to retry, check what the action already did.
 
 3. **Get the artifact build order**
    ```bash

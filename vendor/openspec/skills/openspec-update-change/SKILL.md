@@ -22,7 +22,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
 
 **Input**: Optionally specify a change name. If omitted, check if it can be inferred from conversation context. If vague or ambiguous you MUST prompt for available changes.
 
-This workflow revises artifacts that already exist; `/skill:openspec-continue-change` is what creates the ones that do not.
+Revise existing artifacts. `/skill:openspec-continue-change` creates the ones that do not exist; if an artifact is missing, identify it and show the next ready artifact from `omp openspec status --change "<name>" --json`.
 
 **Steps**
 
@@ -84,8 +84,8 @@ This workflow revises artifacts that already exist; `/skill:openspec-continue-ch
 
 6. **Point to the next step (guidance only - NEVER act on it)**
    - Artifacts with empty `existingOutputPaths` and status `ready` or `blocked` -> suggest `/skill:openspec-continue-change` to create them.
-   - Change already implemented (tasks checked off / already applied) -> the code may no longer match the revised plan; suggest `/skill:openspec-apply-change` to carry the delta into code.
-   - Everything done and implemented -> suggest `/skill:openspec-archive-change`.
+   - Change already implemented (tasks checked off / already applied) -> the code may no longer match the revised plan; tell the user which implementation tasks need revisiting.
+   - Everything done and implemented -> Review the completed work, then ask to archive this change.
 
 **Output**
 
@@ -96,9 +96,9 @@ After each invocation, show:
 - Where the change stands and the recommended next skill
 
 **Guardrails**
-- Planning artifacts only - NEVER edit implementation code. If the revised plan implies code changes, stop and point to `/skill:openspec-apply-change`.
+- Planning artifacts only - NEVER edit implementation code. If the revised plan implies code changes, stop after revising the plan, identify any code changes it calls for, and point to `/skill:openspec-apply-change` when implementation is requested.
 - Use the artifact ids and paths reported by `omp openspec status`; never branch on hardcoded artifact names.
 - Edit only the concrete files in `existingOutputPaths`, plus any confirmed concrete path allowed under a partly populated glob artifact (step 4); never write to a glob `resolvedOutputPath`.
-- Do not advance the build frontier: if an artifact has empty `existingOutputPaths` and status `ready` or `blocked`, that is `/skill:openspec-continue-change`'s job. Leave `skipped` artifacts untouched. The only new-file scope is a confirmed concrete path under a glob artifact whose `existingOutputPaths` is non-empty.
+- Do not advance the build frontier: if an artifact has empty `existingOutputPaths` and status `ready` or `blocked`, create missing artifacts in a separate step. Leave `skipped` artifacts untouched. The only new-file scope is a confirmed concrete path under a glob artifact whose `existingOutputPaths` is non-empty.
 - Confirm every edit with the user before writing.
-- If the request changes the change's *intent* rather than refining it, recommend starting fresh with `/skill:openspec-new-change` (the "Update vs. Start Fresh" heuristic).
+- If the request changes the change's *intent* rather than refining it, ask for a distinct unused name and recommend `/skill:openspec-new-change`.

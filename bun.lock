@@ -317,7 +317,7 @@
     },
     "vendor/openspec": {
       "name": "@fission-ai/openspec",
-      "version": "2.0.0",
+      "version": "2.2.0",
       "dependencies": {
         "@inquirer/core": "^12.0.0",
         "@inquirer/prompts": "^8.5.2",

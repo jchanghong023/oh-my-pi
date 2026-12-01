@@ -1,10 +1,12 @@
 # OMP built-in OpenSpec skills
 
-OMP discovers all 12 `openspec-*/SKILL.md` workflows natively. No standalone
-OpenSpec CLI, skill installation, or generated slash-command files are required.
-The bundled skills and OpenSpec implementation update with OMP releases.
+OMP discovers all 13 bundled OpenSpec skills natively: the 12 `openspec-*/SKILL.md`
+workflows plus the `openspec` router skill. No standalone OpenSpec CLI, skill
+installation, or generated slash-command files are required. The bundled skills
+and OpenSpec implementation update with OMP releases.
 
-Invoke a workflow with `/skill:openspec-propose` (or another bundled skill).
+Invoke a workflow with `/skill:openspec-propose` (or another bundled skill); the
+`openspec` router skill picks the right workflow when the request is ambiguous.
 Executable OpenSpec commands use `omp openspec ...`; `openspec/` remains the
 project artifact directory.
 

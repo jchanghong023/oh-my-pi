@@ -24,7 +24,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
 
 ## Preflight
 
-OpenSpec and all 12 workflow skills are built into OMP and updated with OMP releases. Do not install a standalone CLI or skills. Follow the **Project check** above before writing: initialization is explicit (`omp openspec init`) and creates only project configuration, not skill or command files.
+OpenSpec and all workflow skills are built into OMP and updated with OMP releases. Do not install a standalone CLI or skills. Follow the **Project check** above before writing: initialization is explicit (`omp openspec init`) and creates only project configuration, not skill or command files.
 
 ---
 
@@ -160,6 +160,8 @@ Now let's create a change to hold our work.
 
 ## Phase 4: Create the Change
 
+If the user is continuing an existing change, skip this phase and use its status to resume the tutorial.
+
 **EXPLAIN:**
 ```
 ## Creating a Change
@@ -169,26 +171,18 @@ A "change" in OpenSpec is a container for all the thinking and planning around a
 Let me create one for our task.
 ```
 
-**DO:** Create the change with a derived kebab-case name:
+**DO:** Use `omp openspec instructions create --json` as the **Project check** for creation. Follow the root and error rules above. If an older CLI returns JSON without a `root` field, use `omp openspec list --json` for the check and continue without lifecycle actions.
+
+If `lifecycleError` is present, report its `issues` and `fix` and stop before creating any files. If `lifecycle.before` is present, handle those actions once following `lifecycle.handling`.
+
+Create the change with a derived kebab-case name:
 ```bash
-omp openspec new change "<derived-name>"
+omp openspec new change "<name>"
 ```
 
-**SHOW:**
-```
-Created: <changeRoot from status JSON>
+If `omp openspec new change` fails, report the error and stop. Otherwise, handle `lifecycle.completed` once from the earlier response, following `lifecycle.handling`, before writing any planning artifacts. If an action fails, keep the change and report what happened. If the user asks to retry, check what the action already did.
 
-The folder structure:
-```
-<changeRoot>/
-├── proposal.md    ← Why we're doing this (empty, we'll fill it)
-├── design.md      ← How we'll build it (empty)
-├── specs/         ← Detailed requirements (empty)
-└── tasks.md       ← Implementation checklist (empty)
-```
-
-Now let's fill in the first artifact—the proposal.
-```
+**SHOW:** Run `omp openspec status --change "<name>" --json`. Show the user the new `changeRoot` and its `.openspec.yaml`. Use the schema's artifact list to explain which files you'll create during planning.
 
 ---
 
@@ -408,28 +402,11 @@ Then ask:
 Now we implement each task, checking them off as we go. I'll announce each one and occasionally note how the specs/design informed the approach.
 ```
 
-**DO:** For each task:
+**DO:** Follow the bundled `/skill:openspec-apply-change` workflow for this change. As it works, announce each task and briefly point out where a spec or design decision guides the implementation.
 
-1. Announce: "Working on task N: [description]"
-2. Implement the change in the codebase
-3. Reference specs/design naturally: "The spec says X, so I'm doing Y"
-4. Mark complete in tasks.md: `- [ ]` → `- [x]`
-5. Brief status: "✓ Task N complete"
+If Apply pauses or is blocked, show where it stopped and wait. If Apply is unavailable, pause the tutorial here and explain that all OpenSpec skills ship with OMP.
 
-Keep narration light—don't over-explain every line of code.
-
-After all tasks:
-
-```
-## Implementation Complete
-
-All tasks done:
-- [x] Task 1
-- [x] Task 2
-- [x] ...
-
-The change is implemented! One more step—let's archive it.
-```
+Once Apply reports completion, summarize the work and introduce Archive.
 
 ---
 
@@ -439,7 +416,7 @@ The change is implemented! One more step—let's archive it.
 ```
 ## Archiving
 
-When a change is complete, we archive it. The archive path is derived from `planningHome.changesDir` and the date.
+When a change is complete, we archive it. The archive workflow offers to merge its spec updates into your main specs, then moves the change to the archive folder.
 
 Archived changes become your project's decision history—you can always find them later to understand why something was built a certain way.
 ```
@@ -460,10 +437,12 @@ The change is now part of your project's history. The code is in your codebase, 
 
 ## Phase 11: Recap & Next Steps
 
+Summarize the steps completed and explain what remains, using the example below as a guide.
+
 ```
 ## Congratulations!
 
-You just completed a full OpenSpec cycle:
+You just went through the OpenSpec cycle:
 
 1. **Explore** - Thought through the problem
 2. **New** - Created a change container
@@ -482,16 +461,21 @@ This same rhythm works for any size change—a small fix or a major feature.
 
 **The skills OMP discovers natively:**
 
- | Skill            | What it does                               |
- |------------------|--------------------------------------------|
- | `/skill:openspec-propose` | Create a change and generate all artifacts |
- | `/skill:openspec-explore` | Think through problems before/during work  |
- | `/skill:openspec-apply-change`   | Implement tasks from a change              |
- | `/skill:openspec-archive-change` | Archive a completed change                 |
- | `/skill:openspec-new-change`     | Start a new change, one artifact at a time |
- | `/skill:openspec-continue-change` | Continue working on an existing change    |
- | `/skill:openspec-ff-change`      | Fast-forward: create all artifacts at once |
- | `/skill:openspec-verify-change`  | Verify implementation matches artifacts    |
+ | Skill                              | What it does                                      |
+ |------------------------------------|---------------------------------------------------|
+ | `/skill:openspec`                  | Starting point when unsure which workflow to use  |
+ | `/skill:openspec-explore`          | Think through problems before/during work         |
+ | `/skill:openspec-propose`          | Create a change and generate all artifacts        |
+ | `/skill:openspec-new-change`       | Start a new change, one artifact at a time        |
+ | `/skill:openspec-continue-change`  | Continue working on an existing change            |
+ | `/skill:openspec-ff-change`        | Fast-forward: create all artifacts at once        |
+ | `/skill:openspec-update-change`    | Revise an existing change's plan                  |
+ | `/skill:openspec-apply-change`     | Implement tasks from a change                     |
+ | `/skill:openspec-verify-change`    | Verify implementation matches artifacts           |
+ | `/skill:openspec-sync-specs`       | Update main specs without archiving               |
+ | `/skill:openspec-archive-change`   | Archive a completed change                        |
+ | `/skill:openspec-bulk-archive-change` | Archive several completed changes at once      |
+ | `/skill:openspec-onboard`          | Guided first run through OpenSpec                 |
 
 ---
 
@@ -529,16 +513,21 @@ If the user says they just want to see the skills or skip the tutorial:
 
 **The skills OMP discovers natively:**
 
- | Skill                    | What it does                               |
- |--------------------------|--------------------------------------------|
- | `/skill:openspec-propose <idea>`  | Create a change and generate all artifacts |
- | `/skill:openspec-explore`         | Think through problems (no code changes)   |
- | `/skill:openspec-apply-change <name>`    | Implement tasks                            |
- | `/skill:openspec-archive-change <name>`  | Archive when done                          |
- | `/skill:openspec-new-change <name>`      | Start a new change, step by step           |
- | `/skill:openspec-continue-change <name>` | Continue an existing change                |
- | `/skill:openspec-ff-change <name>`       | Fast-forward: all artifacts at once        |
- | `/skill:openspec-verify-change <name>`   | Verify implementation                      |
+ | Skill                              | What it does                                      |
+ |------------------------------------|---------------------------------------------------|
+ | `/skill:openspec`                  | Starting point when unsure which workflow to use  |
+ | `/skill:openspec-explore`          | Think through problems before/during work         |
+ | `/skill:openspec-propose <idea>`   | Create a change and generate all artifacts        |
+ | `/skill:openspec-new-change <name>` | Start a new change, one artifact at a time       |
+ | `/skill:openspec-continue-change <name>` | Continue an existing change                 |
+ | `/skill:openspec-ff-change <name>` | Fast-forward: create all artifacts at once        |
+ | `/skill:openspec-update-change <name>` | Revise an existing change's plan              |
+ | `/skill:openspec-apply-change <name>` | Implement tasks from a change                  |
+ | `/skill:openspec-verify-change <name>` | Verify implementation matches artifacts       |
+ | `/skill:openspec-sync-specs <name>` | Update main specs without archiving              |
+ | `/skill:openspec-archive-change <name>` | Archive a completed change                   |
+ | `/skill:openspec-bulk-archive-change` | Archive several completed changes at once     |
+ | `/skill:openspec-onboard`          | Guided first run through OpenSpec                 |
 
 Try `/skill:openspec-propose` to start your first change.
 ```
