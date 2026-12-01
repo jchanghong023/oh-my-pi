@@ -25,8 +25,3 @@ const { win32, linux } = CNB_RELEASE_PLATFORMS;
 export const CNB_BINARY_NAMES = [win32.binary, linux.binary] as const;
 export const CNB_ASSET_NAMES = [...CNB_BINARY_NAMES, win32.sdk, linux.sdk] as const;
 export type CnbAssetName = (typeof CNB_ASSET_NAMES)[number];
-
-// Releases mark their published version in the title as " [omp:vX.Y.Z]";
-// the consumers share the marker, not their version validation policies.
-export const CNB_TITLE_VERSION_PREFIX = " [omp:";
-export const CNB_TITLE_VERSION_PATTERN_PREFIX = String.raw` \[omp:`;

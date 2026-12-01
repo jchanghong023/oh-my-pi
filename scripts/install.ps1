@@ -9,9 +9,9 @@
 # release repository `jchanghong/bin`, release `omp`; only Windows x64 is
 # supported. Set $env:PI_UPDATE_REPOSITORY = "owner/repository[@tag]" to install
 # from another public CNB source. The binary is verified against the SHA-256 in
-# the release metadata and must report the requested version before it replaces
-# an existing install. Release metadata is fetched with strict TLS; only the
-# checksum-verified binary download may relax TLS on old runtimes.
+# the release metadata and must report a stable OMP version before replacement.
+# The asset's update time is preserved on disk. Release metadata uses strict
+# TLS. The checksum-verified binary download may relax TLS on old runtimes.
 # -Source installs the package via bun and needs no CNB artifacts.
 #
 # Installer progress is logged separately from omp's application logs. The
@@ -248,8 +248,7 @@ $CnbDefaultRepo = 'jchanghong/bin'
 $CnbDefaultTag = 'omp'
 $BinaryName = 'omp-windows-x64.exe'
 $CnbPlatform = 'windows-x64'
-$CnbTitlePattern = ' \[omp:v([^][]*)\]\z'
-$VersionPattern = '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+$VersionPattern = '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
 
 Set-InstallLogVersion $Ref
 
@@ -710,46 +709,27 @@ function Get-InstallFileSha256 {
     }
 }
 
-# True when the binary at the install target already matches a release tag.
-# `omp --version` starts with `omp/<version>` and release tags start with `v`.
-function Test-InstalledBinaryVersion {
-    param(
-        [string]$TargetPath,
-        [string]$ReleaseTag
-    )
-    $script:InstallProbeDetail = "The binary is missing: $TargetPath"
-
-    $probeTarget = if ([IO.Path]::GetFileName($TargetPath).StartsWith(".omp.tmp.")) { "candidate" } else { "installed" }
-    Set-InstallStage "${probeTarget}_version"
-    Write-InstallLog INFO binary_probe_started @{ target = $probeTarget; argument = "version" }
-    if (-not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) {
-        Write-InstallLog INFO binary_probe_completed @{ target = $probeTarget; result = "absent" }
-        return $false
-    }
+# Check that the downloaded executable starts and reports a stable OMP version.
+function Get-CandidateBinaryVersion {
+    param([string]$TargetPath)
+    Set-InstallStage "candidate_version"
+    Write-InstallLog INFO binary_probe_started @{ target = "candidate"; argument = "version" }
 
     try {
         $versionOutput = @(Invoke-Native { & $TargetPath --version 2>&1 })
         $exitCode = $LASTEXITCODE
         $stdout = @($versionOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
-        $expectedVersion = $ReleaseTag -creplace '\Av', ''
-        $script:InstallProbeDetail = "Expected omp/$expectedVersion; exit code: $exitCode; output:`n$(($versionOutput | Out-String).Trim())"
         $versionMatch = if ($stdout.Count -eq 1) { [regex]::Match([string]$stdout[0], "\Aomp/($VersionPattern)\z") }
         if ($exitCode -ne 0 -or -not $versionMatch -or -not $versionMatch.Success) {
-            $probeLevel = if ($probeTarget -eq "candidate") { "ERROR" } else { "INFO" }
-            Write-InstallLog $probeLevel binary_probe_failed @{ target = $probeTarget; result = "invalid_or_failed"; exit_code = $exitCode }
-            return $false
+            throw "The downloaded binary did not report a stable OMP version. Exit code: $exitCode. Output:`n$(($versionOutput | Out-String).Trim())"
         }
-        $matchesRelease = $versionMatch.Groups[1].Value -ceq $expectedVersion
-        $probeLevel = if (-not $matchesRelease -and $probeTarget -eq "candidate") { "ERROR" } else { "INFO" }
-        Write-InstallLog $probeLevel binary_probe_completed @{ target = $probeTarget; result = $(if ($matchesRelease) { "matches" } else { "mismatch" }); exit_code = $exitCode }
-        return $matchesRelease
+        Write-InstallLog INFO binary_probe_completed @{ target = "candidate"; result = "success"; exit_code = $exitCode }
+        return $versionMatch.Groups[1].Value
     } catch {
-        $probeLevel = if ($probeTarget -eq "candidate") { "ERROR" } else { "INFO" }
         $fields = Get-InstallFailureFields $_
-        $fields.target = $probeTarget
-        Write-InstallLog $probeLevel binary_probe_failed $fields
-        $script:InstallProbeDetail = $_.Exception.Message
-        return $false
+        $fields.target = "candidate"
+        Write-InstallLog ERROR binary_probe_failed $fields
+        throw
     }
 }
 
@@ -1018,35 +998,40 @@ function Install-Binary {
         Write-InstallLog ERROR release_metadata_invalid @{ result = "draft_or_prerelease" }
         throw "CNB release $ReleaseTag is a draft or prerelease. Only published stable releases are supported."
     }
-    $semver = "\Av?$VersionPattern\z"
-    $tagVersion = if ($ReleaseTag -cmatch $semver) { $ReleaseTag -creplace '\Av', '' }
-    $titleVersion = if ($Release.name -is [string]) {
-        if ($Release.name -cmatch $semver) { $Release.name -creplace '\Av', '' }
-        elseif ($Release.name -cmatch $CnbTitlePattern) {
-            $declared = $Matches[1]
-            if ($declared -cmatch "\A$VersionPattern\z") { $declared -creplace '\Av', '' }
-            else {
-                Write-InstallLog ERROR release_metadata_invalid @{ result = "invalid_version" }
-                throw "CNB release $ReleaseTag contains invalid binary version metadata."
-            }
-        }
+    Set-InstallStage "release_asset_metadata"
+    $assets = @($Release.assets | Where-Object { $_.name -is [string] -and [string]::Equals($_.name, $BinaryName, [StringComparison]::Ordinal) })
+    if ($assets.Count -ne 1) {
+        Write-InstallLog ERROR release_metadata_invalid @{ result = "asset_missing_or_ambiguous"; asset = $BinaryName }
+        throw "Expected exactly one $BinaryName asset in release $ReleaseTag."
     }
-    if ((-not $tagVersion -and -not $titleVersion) -or ($tagVersion -and $titleVersion -and $tagVersion -cne $titleVersion)) {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "invalid_version" }
-        throw "CNB release $ReleaseTag has no unambiguous binary version. Ask the release owner to republish with version metadata."
+    $asset = $assets[0]
+    $expectedHash = $asset.hash_value
+    if ($asset.hash_algo -isnot [string] -or $asset.hash_algo -notmatch '\Asha-?256\z' -or
+        $expectedHash -isnot [string] -or $expectedHash -cnotmatch '\A[0-9a-fA-F]{64}\z') {
+        Write-InstallLog ERROR release_metadata_invalid @{ result = "invalid_asset_digest"; asset = $BinaryName }
+        throw "Release $ReleaseTag does not provide a valid SHA-256 digest for $BinaryName."
     }
-    $Latest = if ($titleVersion) { $titleVersion } else { $tagVersion }
-    $versionCore = $Latest.Split([char]'+', 2)[0]
-    if ($versionCore.Contains("-")) {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "unstable_version" }
-        throw "CNB release $Latest is not a stable build."
-    }
-    Write-Host "Using version: $Latest"
-    Set-InstallLogVersion $Latest
-    Write-InstallLog INFO release_selected @{ result = "selected" }
 
-    if (Test-InstalledBinaryVersion -TargetPath $OutPath -ReleaseTag $Latest) {
-        Write-Host "omp $Latest is already installed at $OutPath"
+    $updatedAt = [DateTime]::MinValue
+    $timeFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+    $dateStyles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+    # Newer ConvertFrom-Json versions may have already converted the ISO value.
+    if ($asset.updated_at -is [DateTime]) {
+        $updatedAt = $asset.updated_at.ToUniversalTime()
+    } elseif ($asset.updated_at -isnot [string] -or -not [DateTime]::TryParseExact(
+        $asset.updated_at, $timeFormat, [Globalization.CultureInfo]::InvariantCulture, $dateStyles, [ref]$updatedAt
+    )) {
+        Write-InstallLog ERROR release_metadata_invalid @{ result = "invalid_asset_time"; asset = $BinaryName }
+        throw "Release $ReleaseTag does not provide a valid update time for $BinaryName."
+    }
+    $publishedTime = $updatedAt.ToString($timeFormat, [Globalization.CultureInfo]::InvariantCulture)
+    Write-Host "Published binary time: $publishedTime"
+    Write-InstallLog INFO release_selected @{ result = "selected"; asset_updated_at = $publishedTime }
+
+    Set-InstallStage "installed_time"
+    if ((Test-Path -LiteralPath $OutPath -PathType Leaf) -and
+        [IO.File]::GetLastWriteTimeUtc($OutPath) -ge $updatedAt) {
+        Write-Host "omp is already up to date at $OutPath"
         # A previous update can leave its old image locked by a live session.
         # Retry cleanup even when no new download is needed.
         Clear-InstallAsides
@@ -1058,20 +1043,6 @@ function Install-Binary {
         }
         return
     }
-
-    Set-InstallStage "release_asset_digest"
-    $assets = @($Release.assets | Where-Object { $_.name -is [string] -and [string]::Equals($_.name, $BinaryName, [StringComparison]::Ordinal) })
-    if ($assets.Count -ne 1) {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "asset_missing_or_ambiguous"; asset = $BinaryName }
-        throw "Expected exactly one $BinaryName asset in release $Latest."
-    }
-    $digest = $assets[0].hash_value
-    if ($assets[0].hash_algo -isnot [string] -or $assets[0].hash_algo -notmatch '\Asha-?256\z' -or
-        $digest -isnot [string] -or $digest -cnotmatch '\A[0-9a-fA-F]{64}\z') {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "invalid_asset_digest"; asset = $BinaryName }
-        throw "Release $Latest does not provide a valid SHA-256 digest for $BinaryName."
-    }
-    $expectedHash = $digest
 
     Set-InstallStage "download_url"
     Write-InstallLog INFO http_request_started @{ method = "GET"; host = $CnbHost; endpoint = "release_asset_url"; timeout_ms = 60000; attempt = 1 }
@@ -1114,12 +1085,12 @@ function Install-Binary {
         Set-InstallStage "candidate_sha256"
         $actualHash = Get-InstallFileSha256 -Path $TmpPath
         if (-not [string]::Equals($actualHash, $expectedHash, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "The downloaded $BinaryName SHA-256 digest does not match release $Latest; the existing install was not changed."
+            throw "The downloaded $BinaryName SHA-256 digest does not match release $ReleaseTag; the existing install was not changed."
         }
 
-        if (-not (Test-InstalledBinaryVersion -TargetPath $TmpPath -ReleaseTag $Latest)) {
-            throw "The downloaded omp binary failed validation; the existing install was not changed.`n$script:InstallProbeDetail"
-        }
+        $candidateVersion = Get-CandidateBinaryVersion -TargetPath $TmpPath
+        Set-InstallLogVersion $candidateVersion
+        [IO.File]::SetLastWriteTimeUtc($TmpPath, $updatedAt)
         $verified = $true
 
         Set-InstallStage "old_binary_rename"

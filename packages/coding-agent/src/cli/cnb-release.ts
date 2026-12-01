@@ -4,32 +4,28 @@
  * Standalone installs on this fork's supported hosts read the rolling release
  * from CNB instead of the upstream build service. The default source is
  * `jchanghong/bin@omp`; `PI_UPDATE_REPOSITORY=owner/repository[@tag]` selects a
- * compatible public mirror. Metadata and artifacts are authenticated by strict
- * TLS, and the release is checked before anything is installed: exact tag and
- * stable version, a single asset for this host with an exact size and SHA-256,
- * and an HTTPS download redirect without credentials.
+ * compatible public mirror. Strict TLS protects the release metadata and
+ * download redirect. The platform asset supplies its own modification time,
+ * exact size, and SHA-256.
  */
-import { compareVersions, isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
 import { type BuildAnswer, type BuildHost, type Fetch, currentBuildHost, withStrictReleaseTls } from "./build-service";
 import {
 	CNB_DEFAULT_RELEASE,
 	CNB_RELEASE_ARCH,
 	CNB_RELEASE_PLATFORMS,
-	CNB_TITLE_VERSION_PATTERN_PREFIX,
 	CNB_WEB_ORIGIN,
 	cnbReleasePath,
 } from "./cnb-release-contract";
 
 const CNB_MEDIA_TYPE = "application/vnd.cnb.api+json";
 const METADATA_TIMEOUT_MS = 30_000;
-const CNB_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
-const annotatedVersionPattern = new RegExp(String.raw`${CNB_TITLE_VERSION_PATTERN_PREFIX}(v[^\]]+)\]$`);
-const FORK_RUN = /\+fork\.(\d+)$/;
+const CNB_ASSET_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 
 /** A release's single asset for the requested host. */
 export interface CnbReleaseAsset {
-	version: string;
+	updatedAt: Date;
 	size: number;
 	sha256: string;
 }
@@ -55,44 +51,10 @@ export interface CnbBuild extends BuildAnswer {
 	downloadUrl: string;
 }
 
-function semver(value: string): string | undefined {
-	const version = value.startsWith("v") ? value.slice(1) : value;
-	return version.length <= 128 && CNB_VERSION.test(version) ? version : undefined;
-}
-
-/**
- * Compare SemVer precedence, then the fork build counter (absent means zero).
- * CNB publishes fork builds as `x.y.z+fork.N`, which plain SemVer ignores.
- */
-export function compareCnbVersions(left: string, right: string): number {
-	const precedence = compareVersions(left, right);
-	if (precedence !== 0) return precedence;
-	const leftRun = BigInt(FORK_RUN.exec(left)?.[1] ?? "0");
-	const rightRun = BigInt(FORK_RUN.exec(right)?.[1] ?? "0");
-	return leftRun < rightRun ? -1 : leftRun > rightRun ? 1 : 0;
-}
-
 /** Validate the release and require its single asset for this platform. */
 export function parseCnbRelease(body: unknown, tag: string, binaryName: string): CnbReleaseAsset {
 	if (!isRecord(body) || body.tag_name !== tag || body.draft === true || body.prerelease === true) {
 		throw new Error("CNB returned a mismatched, draft, or prerelease release.");
-	}
-	const name = typeof body.name === "string" ? body.name : "";
-	const annotated = annotatedVersionPattern.exec(name)?.[1];
-	const titleVersion = semver(annotated ?? name);
-	const tagVersion = semver(tag);
-	const version = titleVersion ?? tagVersion;
-	if (
-		!version ||
-		(annotated !== undefined && !titleVersion) ||
-		(tagVersion && titleVersion && tagVersion !== titleVersion)
-	) {
-		throw new Error(
-			"CNB release has no matching OMP version. Ask the release maintainer to publish version metadata.",
-		);
-	}
-	if ((version.split("+", 1)[0] ?? "").includes("-")) {
-		throw new Error(`CNB release ${version} is not a stable build.`);
 	}
 	let asset: Record<string, unknown> | undefined;
 	for (const entry of Array.isArray(body.assets) ? body.assets : []) {
@@ -101,7 +63,7 @@ export function parseCnbRelease(body: unknown, tag: string, binaryName: string):
 		asset = entry;
 	}
 	if (!asset) throw new Error(`CNB release does not contain ${binaryName}.`);
-	const { size, hash_algo: algorithm, hash_value: hash } = asset;
+	const { size, hash_algo: algorithm, hash_value: hash, updated_at: timestamp } = asset;
 	if (
 		typeof size !== "number" ||
 		!Number.isSafeInteger(size) ||
@@ -113,7 +75,11 @@ export function parseCnbRelease(body: unknown, tag: string, binaryName: string):
 	) {
 		throw new Error(`CNB release asset ${binaryName} lacks a valid SHA-256 digest or size.`);
 	}
-	return { version, size, sha256: hash.toLowerCase() };
+	const updatedAt = new Date(typeof timestamp === "string" && CNB_ASSET_TIMESTAMP.test(timestamp) ? timestamp : NaN);
+	if (!Number.isFinite(updatedAt.getTime()) || updatedAt.toISOString().replace(".000Z", "Z") !== timestamp) {
+		throw new Error(`CNB release asset ${binaryName} lacks a valid update time.`);
+	}
+	return { updatedAt, size, sha256: hash.toLowerCase() };
 }
 
 /** Parse `PI_UPDATE_REPOSITORY` (`owner/repository[@tag]`) or use the default release. */
@@ -183,7 +149,8 @@ export async function resolveCnbBuild(info: CnbReleaseInfo, fetchImpl?: Fetch): 
 		throw new Error("CNB returned an unsafe download URL.");
 	}
 	return {
-		version: info.version,
+		// The shared download progress uses this label until the verified binary reports its version.
+		version: info.updatedAt.toISOString(),
 		file: { name: info.binaryName, size: info.size, sha256: info.sha256 },
 		download: info.releaseUrl,
 		downloadUrl: url.href,

@@ -48,7 +48,6 @@ import {
 	type CnbReleaseInfo,
 	cnbBinaryNameForHost,
 	cnbDownloadFetch,
-	compareCnbVersions,
 	fetchCnbReleaseInfo,
 	resolveCnbBuild,
 } from "./cnb-release";
@@ -1178,19 +1177,12 @@ export async function sweepStaleUpdateArtifacts(targetPath: string): Promise<voi
 	const now = Date.now();
 	for (const entry of entries) {
 		if (!entry.startsWith(`${base}.`)) continue;
-		const suffix = entry.endsWith(".bak")
-			? ".bak"
-			: entry.endsWith(".new")
-				? ".new"
-				: entry.endsWith(".patch")
-					? ".patch"
-					: undefined;
+		const suffix = /\.(?:new(?:\.exe)?|bak|patch)$/.exec(entry)?.[0];
 		if (!suffix) continue;
 		// Legacy "<base><suffix>" → empty middle; new "<base>.<timestamp>.<pid><suffix>"
-		// → dot-separated numeric run. Anything else is an unrelated file; patches
-		// never had a legacy name, so a bare "<base>.patch" is not ours either.
+		// → dot-separated numeric run. Only .bak and .new had legacy names.
 		const middle = entry.slice(base.length + 1, entry.length - suffix.length);
-		if (middle.length > 0 ? !/^\d+(\.\d+)*$/.test(middle) : suffix === ".patch") continue;
+		if (middle.length > 0 ? !/^\d+(\.\d+)*$/.test(middle) : suffix !== ".bak" && suffix !== ".new") continue;
 		const full = path.join(dir, entry);
 		if (suffix !== ".bak") {
 			// A temp file may belong to a concurrent update still downloading, so
@@ -1757,6 +1749,7 @@ export interface BuildDownloadOptions {
 	fetchImpl?: Fetch;
 	applyPatch?: BinaryPatchApplier;
 	onProgress?: UpdateProgressListener;
+	cnb?: { updatedAt: Date; validateVersion?: (version: string) => void };
 }
 
 /** Size and lowercase hex SHA-256 of a file, streamed. */
@@ -1836,8 +1829,8 @@ async function downloadBuild(
 	build: BuildAnswer,
 	paths: { basePath: string; patchPath: string; tempPath: string },
 	options: BuildDownloadOptions,
-): Promise<void> {
-	if (build.patch && (await installFromPatch(build, build.patch, paths, options))) return;
+): Promise<string> {
+	if (build.patch && (await installFromPatch(build, build.patch, paths, options))) return build.version;
 	console.log(chalk.dim(`Downloading ${build.file.name} (${formatBytes(build.file.size)})…`));
 	await downloadBuildFile({
 		url: build.download,
@@ -1850,6 +1843,19 @@ async function downloadBuild(
 	});
 	await fs.promises.chmod(paths.tempPath, 0o755);
 	console.log(chalk.dim(`Verified sha256:${build.file.sha256}`));
+	if (!options.cnb) return build.version;
+
+	try {
+		const version = await reportedVersionAtPath(paths.tempPath);
+		if (!version || version.split("+", 1)[0]?.includes("-")) {
+			throw new Error("The downloaded CNB binary did not report a stable OMP version.");
+		}
+		options.cnb.validateVersion?.(version);
+		return version;
+	} catch (error) {
+		await unlinkIfExists(paths.tempPath).catch(() => {});
+		throw error;
+	}
 }
 
 /**
@@ -1864,7 +1870,7 @@ export async function updateViaBinaryAt(
 		validateExistingTarget?: boolean;
 		verifyInstalledVersion?: typeof verifyInstalledVersion;
 	} = {},
-): Promise<void> {
+): Promise<string> {
 	if (options.validateExistingTarget) await validateExistingUpdateTarget(targetPath);
 	// Unique per attempt so two overlapping `omp update` runs never share a temp
 	// or backup path. A fixed temp name (`<binary>.new`) let the second run's
@@ -1876,10 +1882,14 @@ export async function updateViaBinaryAt(
 	// the move-aside rename to overwrite it. pid, timestamp, and a process-local
 	// counter keep two updates started in the same millisecond from colliding.
 	const attempt = `${Date.now()}.${process.pid}.${updateAttemptSeq++}`;
-	const tempPath = `${targetPath}.${attempt}.new`;
+	const tempPath = `${targetPath}.${attempt}.new${options.cnb && process.platform === "win32" ? ".exe" : ""}`;
 	const backupPath = `${targetPath}.${attempt}.bak`;
-	await downloadBuild(build, { basePath: targetPath, patchPath: `${targetPath}.${attempt}.patch`, tempPath }, options);
-	options.onProgress?.({ phase: "installing", version: build.version });
+	const version = await downloadBuild(
+		build,
+		{ basePath: targetPath, patchPath: `${targetPath}.${attempt}.patch`, tempPath },
+		options,
+	);
+	options.onProgress?.({ phase: "installing", version });
 
 	// Serialize the target swap and stale-artifact sweep per target so two
 	// overlapping `omp update` runs never replace the same binary concurrently
@@ -1887,11 +1897,12 @@ export async function updateViaBinaryAt(
 	// to a unique temp path and is safe to overlap; only the swap is shared.
 	const verification = await withFileLock(targetPath, async () => {
 		console.log(chalk.dim("Installing update..."));
+		if (options.cnb) await fs.promises.utimes(tempPath, options.cnb.updatedAt, options.cnb.updatedAt);
 		const result = await replaceBinaryForUpdate({
 			targetPath,
 			tempPath,
 			backupPath,
-			expectedVersion: build.version,
+			expectedVersion: version,
 			verifyInstalledVersion: options.verifyInstalledVersion ?? (version => verifyBinaryAtPath(targetPath, version)),
 		});
 		// The launcher is no longer bun-managed: drop bun's metadata sidecar so
@@ -1908,8 +1919,9 @@ export async function updateViaBinaryAt(
 		await sweepStaleUpdateArtifacts(targetPath);
 		return result;
 	});
-	await finishVerifiedUpdate({ ...verification, path: verification.path ?? targetPath }, build.version);
+	await finishVerifiedUpdate({ ...verification, path: verification.path ?? targetPath }, version);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
+	return version;
 }
 
 /**
@@ -1945,13 +1957,17 @@ export async function updateViaShimTakeover(
 	shimPath: string,
 	build: BuildAnswer,
 	options: BuildDownloadOptions & { verifyBinary?: typeof verifyBinaryAtPath } = {},
-): Promise<void> {
+): Promise<string> {
 	const launcherDir = path.dirname(shimPath);
 	const exePath = path.join(launcherDir, `${APP_NAME}.exe`);
 	const attempt = `${Date.now()}.${process.pid}.${updateAttemptSeq++}`;
-	const tempPath = `${exePath}.${attempt}.new`;
-	await downloadBuild(build, { basePath: exePath, patchPath: `${exePath}.${attempt}.patch`, tempPath }, options);
-	options.onProgress?.({ phase: "installing", version: build.version });
+	const tempPath = `${exePath}.${attempt}.new${options.cnb && process.platform === "win32" ? ".exe" : ""}`;
+	const version = await downloadBuild(
+		build,
+		{ basePath: exePath, patchPath: `${exePath}.${attempt}.patch`, tempPath },
+		options,
+	);
+	options.onProgress?.({ phase: "installing", version });
 	const forwarded: Array<{ launcher: string; original: string }> = [];
 	const stuck: string[] = [];
 	// Serialize the launcher swap and artifact sweep so two overlapping updates
@@ -1959,6 +1975,7 @@ export async function updateViaShimTakeover(
 	// verification can roll it back.
 	const verification = await withFileLock(exePath, async () => {
 		console.log(chalk.dim(`Installing ${APP_NAME}.exe beside the script launcher...`));
+		if (options.cnb) await fs.promises.utimes(tempPath, options.cnb.updatedAt, options.cnb.updatedAt);
 		await fs.promises.rename(tempPath, exePath);
 		// Retire the shims so PATH resolution lands on the new exe. Renamed, not
 		// deleted: restorable on verification failure, and Windows permits
@@ -1990,7 +2007,7 @@ export async function updateViaShimTakeover(
 		// the update target was resolved, and the shim was just renamed away, so
 		// a PATH re-resolution here would test a file that no longer exists.
 		const verify = options.verifyBinary ?? verifyBinaryAtPath;
-		const verification = await verify(exePath, build.version);
+		const verification = await verify(exePath, version);
 		if (!verification.ok) {
 			for (const { launcher, backup } of retired) {
 				try {
@@ -2003,9 +2020,7 @@ export async function updateViaShimTakeover(
 				} catch {}
 			}
 			await unlinkIfExists(exePath);
-			throw new Error(
-				`${formatVerificationFailure(verification, build.version)}; restored previous ${APP_NAME} launcher`,
-			);
+			throw new Error(`${formatVerificationFailure(verification, version)}; restored previous ${APP_NAME} launcher`);
 		}
 		for (const { backup } of retired) {
 			await removeBackupBestEffort(backup);
@@ -2026,8 +2041,9 @@ export async function updateViaShimTakeover(
 			),
 		);
 	}
-	await finishVerifiedUpdate({ ...verification, path: exePath }, build.version);
+	await finishVerifiedUpdate({ ...verification, path: exePath }, version);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
+	return version;
 }
 
 /**
@@ -2091,6 +2107,8 @@ export type UpdateOutcome =
 	| { kind: "current" }
 	/** `--check` found `version`; nothing was installed. */
 	| { kind: "available"; version: string }
+	/** `--check` found a newer CNB binary. */
+	| { kind: "available"; updatedAt: string }
 	/** This install cannot update itself (a managing app, Nix, a channel its installer lacks). */
 	| { kind: "unsupported"; reason: string }
 	/** The installer ran for `version`; whether the launcher now reports it was printed, not checked. */
@@ -2141,12 +2159,16 @@ function announceOffer(version: string, request: UpdateRequest, currentVersion: 
 }
 
 /**
- * Print how a CNB release relates to the installed build. A CNB update never
- * downgrades: an older release (or a same-version `--check`) is reported as
- * current, while `--force` can reinstall the same version.
+ * Compare the selected asset with the executable's on-disk modification time.
+ * CNB timestamps have second precision. Force can reinstall the same build.
  */
-function announceCnbOffer(version: string, currentVersion: string, request: UpdateRequest): boolean {
-	const comparison = compareCnbVersions(version, currentVersion);
+async function announceCnbOffer(
+	updatedAt: Date,
+	targetPath: string | undefined,
+	request: UpdateRequest,
+): Promise<boolean> {
+	const localTime = targetPath ? Math.floor((await fs.promises.stat(targetPath)).mtimeMs / 1000) * 1000 : -Infinity;
+	const comparison = updatedAt.getTime() - localTime;
 	if (comparison < 0 || (comparison === 0 && (!request.force || request.check))) {
 		const icon = currentTheme().symbols.symbol("status.success");
 		console.log(chalk.green(`${icon} Already up to date`));
@@ -2154,8 +2176,8 @@ function announceCnbOffer(version: string, currentVersion: string, request: Upda
 	}
 	console.log(
 		comparison > 0
-			? chalk.cyan(`New version available: ${version}`)
-			: chalk.yellow(`Forcing reinstall of ${version}`),
+			? chalk.cyan(`New binary available: ${updatedAt.toISOString()}`)
+			: chalk.yellow(`Forcing reinstall of binary from ${updatedAt.toISOString()}`),
 	);
 	return true;
 }
@@ -2187,26 +2209,35 @@ type StandaloneCandidate = { source: "cnb"; release: CnbReleaseInfo } | { source
  * everywhere else. A channel only exists on the build service; CNB publishes
  * the single rolling `omp` tag.
  */
-async function checkStandaloneBuild(channel: UpdateChannel, fromVersion: string): Promise<StandaloneCandidate> {
+async function checkStandaloneBuild(channel: UpdateChannel, targetPath?: string): Promise<StandaloneCandidate> {
 	const binaryName = await cnbBinaryNameForHost();
-	if (!binaryName) return { source: "build", build: await fetchBuild({ channel }, { fromVersion }) };
+	if (!binaryName) {
+		const fromVersion = targetPath ? await installedBuildVersion(targetPath) : VERSION;
+		return { source: "build", build: await fetchBuild({ channel }, { fromVersion }) };
+	}
 	if (channel === "canary") {
 		throw new Error("Canary updates are unavailable for standalone OMP binaries; use `omp update --stable`.");
 	}
 	return { source: "cnb", release: await fetchCnbReleaseInfo(binaryName) };
 }
 
-function standaloneVersion(candidate: StandaloneCandidate): string {
-	return candidate.source === "cnb" ? candidate.release.version : candidate.build.version;
-}
-
 /** Resolve a candidate's asset and the fetch wrapper that keeps its signed URL private. */
 async function resolveStandaloneAnswer(
 	candidate: StandaloneCandidate,
-): Promise<{ build: BuildAnswer; downloadFetch?: Fetch }> {
-	if (candidate.source === "build") return { build: candidate.build };
+	validateVersion?: (version: string) => void,
+): Promise<{ build: BuildAnswer; downloadOptions: BuildDownloadOptions }> {
+	if (candidate.source === "build") {
+		validateVersion?.(candidate.build.version);
+		return { build: candidate.build, downloadOptions: {} };
+	}
 	const build = await resolveCnbBuild(candidate.release);
-	return { build, downloadFetch: cnbDownloadFetch(build) };
+	return {
+		build,
+		downloadOptions: {
+			fetchImpl: cnbDownloadFetch(build),
+			cnb: { updatedAt: candidate.release.updatedAt, validateVersion },
+		},
+	};
 }
 
 /** Install a checked candidate through the shared replacement/verification path. */
@@ -2217,48 +2248,49 @@ async function installStandaloneBuild(
 		validateExistingTarget?: boolean;
 		verifyInstalledVersion?: typeof verifyInstalledVersion;
 	},
-): Promise<void> {
-	const { build, downloadFetch } = await resolveStandaloneAnswer(candidate);
-	await updateViaBinaryAt(targetPath, build, {
-		...options,
-		fetchImpl: downloadFetch ?? options.fetchImpl,
-	});
+	validateVersion?: (version: string) => void,
+): Promise<string> {
+	const { build, downloadOptions } = await resolveStandaloneAnswer(candidate, validateVersion);
+	return await updateViaBinaryAt(targetPath, build, { ...options, ...downloadOptions });
 }
 
 /**
  * Update a standalone binary install: CNB on supported platforms, else the
- * upstream build service. The installed launcher's own reported version is
- * the comparison base, so a source CLI updating a PATH standalone, or a stale
- * launcher, still checks the binary that will actually be replaced.
+ * upstream build service. The comparison uses the executable being replaced,
+ * even when a source CLI is updating the standalone binary found on PATH.
  */
 async function runBinaryUpdate(
 	target: BinaryUpdateTarget | undefined,
 	targetError: unknown,
 	request: UpdateRequest,
 ): Promise<UpdateOutcome> {
-	const currentVersion = target ? ((await reportedVersionAtPath(target.path)) ?? VERSION) : VERSION;
 	let candidate: StandaloneCandidate;
+	let offered: boolean;
 	try {
-		const fromVersion = target ? await installedBuildVersion(target.path) : VERSION;
-		candidate = await checkStandaloneBuild(request.channel, fromVersion);
+		candidate = await checkStandaloneBuild(request.channel, target?.path);
+		if (candidate.source === "cnb") {
+			if (target) warnOnPathConflict(target.path);
+			offered = await announceCnbOffer(candidate.release.updatedAt, target?.path, request);
+		} else {
+			const currentVersion = target ? ((await reportedVersionAtPath(target.path)) ?? VERSION) : VERSION;
+			offered = announceOffer(candidate.build.version, request, currentVersion);
+		}
 	} catch (err) {
 		throw updateError("Failed to check for updates", err);
 	}
-	if (candidate.source === "cnb" && target) warnOnPathConflict(target.path);
-	const version = standaloneVersion(candidate);
-	const offered =
-		candidate.source === "cnb"
-			? announceCnbOffer(version, currentVersion, request)
-			: announceOffer(version, request, currentVersion);
 	if (!offered) {
 		if (request.isChannelSwitch && request.persistChannel && !request.check) persistChannel(request.channel);
 		return { kind: "current" };
 	}
-	if (request.check) return { kind: "available", version };
+	if (request.check)
+		return candidate.source === "cnb"
+			? { kind: "available", updatedAt: candidate.release.updatedAt.toISOString() }
+			: { kind: "available", version: candidate.build.version };
 
+	let version: string;
 	try {
 		if (!target) throw targetError;
-		await installStandaloneBuild(target.path, candidate, {
+		version = await installStandaloneBuild(target.path, candidate, {
 			validateExistingTarget: target.validateExistingTarget,
 			onProgress: request.onProgress,
 		});
@@ -2287,37 +2319,42 @@ async function updateToStandaloneBinary(
 	onProgress?: UpdateProgressListener,
 ): Promise<string> {
 	const target = await resolveUpdateTarget({ allowPackageManagers: false });
-	const fromVersion = target.method === "binary" ? await installedBuildVersion(target.path) : VERSION;
-	const candidate = await checkStandaloneBuild(channel, fromVersion);
-	const buildVersion = standaloneVersion(candidate);
-	if (compareVersions(buildVersion, release.version) < 0 && compareVersions(buildVersion, VERSION) <= 0) {
-		throw new Error(
-			`${release.version} ships as a standalone binary, but the newest ${channel} build of it published for this platform is ${buildVersion}; retry in a few minutes once it finishes uploading, or reinstall with: ${installerHint()}`,
-		);
-	}
-	if (buildVersion !== release.version) {
-		console.log(chalk.dim(`Installing the newest published ${channel} build, ${buildVersion}.`));
-	}
+	const candidate = await checkStandaloneBuild(channel, target.method === "binary" ? target.path : undefined);
+	const validateVersion = (version: string): void => {
+		if (compareVersions(version, release.version) < 0 && compareVersions(version, VERSION) <= 0) {
+			throw new Error(
+				`${release.version} ships as a standalone binary, but the newest ${channel} build of it published for this platform is ${version}; retry in a few minutes once it finishes uploading, or reinstall with: ${installerHint()}`,
+			);
+		}
+		if (version !== release.version) {
+			console.log(chalk.dim(`Installing the newest published ${channel} build, ${version}.`));
+		}
+	};
 	const unmanaged = `This install is no longer managed by ${manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`;
 	if (target.method === "binary") {
 		if (target.replacesSymlink) {
 			console.log(chalk.dim("Replacing the package-manager launcher with the standalone binary."));
 		}
-		await installStandaloneBuild(target.path, candidate, {
-			validateExistingTarget: target.validateExistingTarget,
-			onProgress,
-		});
+		const version = await installStandaloneBuild(
+			target.path,
+			candidate,
+			{
+				validateExistingTarget: target.validateExistingTarget,
+				onProgress,
+			},
+			validateVersion,
+		);
 		if (target.replacesSymlink) console.log(chalk.yellow(unmanaged));
-		return buildVersion;
+		return version;
 	}
 	// Without package-manager routing only a Windows script launcher resolves
 	// to a manager (the bun/npm bin-dir probes are skipped), so its path is known.
 	if (target.method !== "npm" || !target.path) throw new Error(`Could not resolve ${APP_NAME} launcher path in PATH`);
 	console.log(chalk.dim("This release ships as a standalone binary; replacing the script launcher."));
-	const { build, downloadFetch } = await resolveStandaloneAnswer(candidate);
-	await updateViaShimTakeover(target.path, build, { onProgress, fetchImpl: downloadFetch });
+	const { build, downloadOptions } = await resolveStandaloneAnswer(candidate, validateVersion);
+	const version = await updateViaShimTakeover(target.path, build, { onProgress, ...downloadOptions });
 	console.log(chalk.yellow(unmanaged));
-	return buildVersion;
+	return version;
 }
 
 /**

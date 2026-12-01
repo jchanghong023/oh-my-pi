@@ -52,6 +52,7 @@
 
 ### Fixed
 
+- CNB standalone installers and `omp update` detect overwritten binaries under the same tag by their asset timestamps. `bun run cnb` overwrites selected existing attachments without changing the release title or tag.
 - The status spinner and active-time counter stop when the session becomes idle, even if the terminal misses the run-end event.
 - Compact mode now shows the current turn's file diff card in the live dock by default (capped to the screen and scrollable, Ctrl+O toggles it), without touching transcript history.
 - Compact mode's composer receives Up/Down again for history and cursor movement; the file-diff panel keeps PageUp/PageDown/Home/End and Esc.

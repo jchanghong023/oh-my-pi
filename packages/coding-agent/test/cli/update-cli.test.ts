@@ -123,6 +123,8 @@ describe("runUpdateCommand version source", () => {
 			const binaryName = await cnbBinaryNameForHost(host);
 
 			if (binaryName) {
+				const installedAt = new Date("2026-10-01T00:00:00Z");
+				await fs.utimes(ompPath, installedAt, installedAt);
 				process.env.PI_UPDATE_REPOSITORY = "jchanghong/bin@omp";
 				const metadataUrl = "https://cnb.cool/jchanghong/bin/-/releases/tags/omp";
 				const downloadUrl = `https://cnb.cool/jchanghong/bin/-/releases/download/omp/${binaryName}`;
@@ -135,6 +137,7 @@ describe("runUpdateCommand version source", () => {
 							assets: [
 								{
 									name: binaryName,
+									updated_at: "2026-10-02T00:00:00Z",
 									size: Buffer.byteLength(next),
 									hash_algo: "sha256",
 									hash_value: Bun.SHA256.hash(next, "hex"),

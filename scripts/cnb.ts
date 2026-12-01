@@ -5,14 +5,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	CNB_ASSET_NAMES,
-	CNB_BINARY_NAMES,
 	CNB_DEFAULT_RELEASE,
 	CNB_RELEASE_ARCH,
 	CNB_RELEASE_PLATFORMS,
 	type CnbAssetName,
 } from "../packages/coding-agent/src/cli/cnb-release-contract";
 import type { Source } from "./cnb-build";
-import { publicationTitle, releaseVersionFrom } from "./cnb-version";
+import { releaseVersionFrom } from "./cnb-version";
 
 const root = path.resolve(import.meta.dir, "..");
 const distro = "Ubuntu-24.04";
@@ -107,8 +106,7 @@ function target(): { repo: string; tag: string; assets: CnbAssetName[] } {
 				`Usage: bun run cnb [--repo owner/repository] [--tag tag] [--asset exact-name]...\n` +
 					`Defaults: ${CNB_DEFAULT_RELEASE.repo}, existing tag ${CNB_DEFAULT_RELEASE.tag}, and these four assets:\n  ${CNB_ASSET_NAMES.join("\n  ")}\n` +
 					"Only selected hosts are synchronized and built. Linux builds in Ubuntu-24.04 WSL (/root/oh-my-pi). " +
-					"Selecting both hosts requires identical Git and Bun identities. Only selected attachments are overwritten. " +
-					"Changing a shared rolling version requires both existing platform binaries to remain compatible.",
+					"Selecting both hosts requires identical Git and Bun identities. Only selected existing attachments are overwritten.",
 			);
 			process.exit(0);
 		}
@@ -184,19 +182,22 @@ async function cnb(args: string[]): Promise<unknown> {
 	}
 }
 
-type Release = { id: string; name: string; tag_name?: string; assets?: unknown };
-async function getRelease(repo: string, tag: string): Promise<Release> {
+type Release = { id: string; tag_name?: unknown; assets?: unknown };
+async function getRelease(repo: string, tag: string, assets: readonly CnbAssetName[]): Promise<Release> {
 	const value = await cnb(["releases", "get-release-by-tag", "--repo", repo, "--tag", tag, "--verbose"]);
 	if (!value || typeof value !== "object")
 		throw new Error("CNB release not found or response invalid; create the release separately first.");
 	const release = value as Release;
-	if (
-		typeof release.id !== "string" ||
-		!release.id ||
-		typeof release.name !== "string" ||
-		(release.tag_name && release.tag_name !== tag)
-	)
-		throw new Error("CNB release response lacks a valid ID, title or tag; refusing to publish.");
+	if (typeof release.id !== "string" || !release.id || release.tag_name !== tag || !Array.isArray(release.assets))
+		throw new Error("CNB release response lacks a valid ID, tag or asset list; refusing to publish.");
+	const existingNames = release.assets.map((asset: unknown) =>
+		asset && typeof asset === "object" && "name" in asset ? asset.name : undefined,
+	);
+	const missing = assets.filter(name => existingNames.filter(existing => existing === name).length !== 1);
+	if (missing.length)
+		throw new Error(
+			`Expected one existing CNB attachment for each selected asset. Missing or ambiguous: ${missing.join(", ")}.`,
+		);
 	return release;
 }
 
@@ -343,8 +344,7 @@ async function main(): Promise<void> {
 			).version as unknown;
 		const releaseVersion = releaseVersionFrom(process.env.RELEASE_VERSION || (await packageVersion()));
 		const updateRepository = `${repo}@${tag}`;
-		const release = await getRelease(repo, tag);
-		const nextTitle = publicationTitle(release, tag, releaseVersion, assets);
+		const release = await getRelease(repo, tag, assets);
 		temp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cnb-"));
 		const stage = temp;
 		const builds: Promise<void>[] = [];
@@ -409,20 +409,6 @@ async function main(): Promise<void> {
 		const unconfirmed = assets.filter((_, index) => uploads[index]!.status === "rejected");
 		console.log(`Confirmed CNB assets: ${confirmed.join(", ") || "none"}.`);
 		if (unconfirmed.length) console.error(`Unconfirmed CNB assets: ${unconfirmed.join(", ")}.`);
-		if (nextTitle && CNB_BINARY_NAMES.every(name => !assets.includes(name) || confirmed.includes(name))) {
-			await cnb([
-				"releases",
-				"patch-release",
-				"--repo",
-				repo,
-				"--release-id",
-				release.id,
-				"--name",
-				nextTitle,
-				"--verbose",
-			]);
-			console.log(`Updated CNB release title for ${tag} (v${releaseVersion}).`);
-		}
 		const uploadFailure = uploads.find((result): result is PromiseRejectedResult => result.status === "rejected");
 		if (uploadFailure) throw uploadFailure.reason;
 	} finally {

@@ -20,9 +20,9 @@ set -e
 #   --purge        Uninstall and delete omp's state without asking
 #
 # The standalone binary is verified against the SHA-256 in the release
-# metadata, and must report the requested version, before it replaces an
-# existing install. Release metadata is fetched with strict TLS; only the
-# checksum-verified binary download may relax TLS on old runtimes.
+# metadata and must report a stable OMP version before replacement. The
+# asset's update time is preserved on disk. Release metadata uses strict TLS.
+# The checksum-verified binary download may relax TLS on old runtimes.
 # Installer progress is logged separately from omp's application logs.
 
 REPO="can1357/oh-my-pi"
@@ -38,9 +38,7 @@ CNB_DEFAULT_REPO='jchanghong/bin'
 CNB_DEFAULT_TAG='omp'
 CNB_BINARY='omp-linux-x64'
 CNB_PLATFORM='linux-x64'
-CNB_TITLE_PATTERN=' \[omp:v[^][]*\]$'
-CNB_TITLE_OFFSET=6
-VERSION_PATTERN='v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
+VERSION_PATTERN='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
 
 # Standalone bootstrap diagnostics: no Bun/omp dependency, no command output or
 # untrusted release text. Fixed-size events bound each attempt; keep at most 20
@@ -568,14 +566,6 @@ resolve_release_source() {
     CNB_RELEASES="https://$CNB_HOST/$install_repo/-/releases"
 }
 
-# `omp --version` reports omp/<version>.
-installed_binary_matches() {
-    target="${INSTALL_DIR}/omp"
-    [ -x "$target" ] || return 1
-    installed_output=$("$target" --version 2>/dev/null) || return 1
-    [ "$installed_output" = "omp/$1" ]
-}
-
 # Detect sessions using the installed Linux binary before atomically replacing
 # its directory entry. Existing processes keep their old inode and must never
 # be terminated by the installer.
@@ -627,8 +617,7 @@ warn_running_omp() {
 # Read only top-level release fields and the named asset in the top-level
 # assets array. Scan JSON tokens so nested fields cannot spoof them.
 release_asset_metadata() {
-    VERSION_PATTERN="$VERSION_PATTERN" CNB_TITLE_PATTERN="$CNB_TITLE_PATTERN" CNB_TITLE_OFFSET="$CNB_TITLE_OFFSET" \
-        LC_ALL=C awk -v binary="$1" '
+    LC_ALL=C awk -v binary="$1" '
         function next_token(    first) {
             sub(/^[ \t\r\n]+/, "", json)
             first = substr(json, 1, 1)
@@ -643,7 +632,7 @@ release_asset_metadata() {
             json = substr(json, length(token) + 1)
         }
 
-        function value(scope, depth,    key, child, names, algorithms, hashes, name, algorithm, hash) {
+        function value(scope, depth,    key, child, names, algorithms, hashes, timestamps, name, algorithm, hash, timestamp) {
             if (depth > 64 || (scope == "release" && token != "{")) exit 1
             if ((scope == "assets" && token != "[") || (scope == "asset" && token != "{"))
                 invalid_assets = 1
@@ -662,16 +651,10 @@ release_asset_metadata() {
                             tags++
                             if (token ~ /^"[^\\[:space:]]+"$/)
                                 tag = substr(token, 2, length(token) - 2)
-                        } else if (scope == "release" && key == "name") {
-                            titles++
-                            if (substr(token, 1, 1) == "\"")
-                                title = substr(token, 2, length(token) - 2)
                         } else if (scope == "release" && key == "assets") {
                             asset_arrays++
                             child = "assets"
                         } else if (scope == "release" && (key == "draft" || key == "prerelease")) {
-                            # The updater refuses drafts and prereleases before
-                            # reading any version or asset metadata.
                             if (token == "true") {
                                 if (key == "draft") draft = 1
                                 else prerelease = 1
@@ -687,6 +670,10 @@ release_asset_metadata() {
                             hashes++
                             if (length(token) == 66 && token ~ /^"[[:xdigit:]]+"$/)
                                 hash = tolower(substr(token, 2, 64))
+                        } else if (scope == "asset" && key == "updated_at") {
+                            timestamps++
+                            if (length(token) == 22 && token ~ /^"[0-9]+-[0-9]+-[0-9]+T[0-9]+:[0-9]+:[0-9]+Z"$/)
+                                timestamp = substr(token, 2, 20)
                         }
                         value(child, depth + 1)
                         if (token == "}") break
@@ -700,6 +687,7 @@ release_asset_metadata() {
                         matches++
                         if (algorithms == 1 && hashes == 1 && (algorithm == "\"sha256\"" || algorithm == "\"sha-256\""))
                             asset_digest = hash
+                        if (timestamps == 1) asset_timestamp = timestamp
                     }
                 }
             } else if (token == "[") {
@@ -722,26 +710,9 @@ release_asset_metadata() {
         END {
             next_token()
             value("release", 0)
-            if (token != "" || tags != 1 || tag == "" || titles > 1) exit 1
-            exact = "^" ENVIRON["VERSION_PATTERN"] "$"
-            if (tag ~ exact) version = tag
-            if (title ~ exact) titled_version = title
-            else if (match(title, ENVIRON["CNB_TITLE_PATTERN"])) {
-                offset = ENVIRON["CNB_TITLE_OFFSET"] + 0
-                titled_version = substr(title, RSTART + offset, RLENGTH - offset - 1)
-                if (titled_version !~ exact) version = ""
-            }
-            if (titled_version ~ exact) {
-                tag_version = version
-                sub(/^v/, "", tag_version)
-                sub(/^v/, "", titled_version)
-                if (tag_version == "" || tag_version == titled_version) version = titled_version
-                else version = ""
-            }
-            sub(/^v/, "", version)
-            if (draft || prerelease) exit 1
+            if (token != "" || tags != 1 || tag == "" || draft || prerelease) exit 1
             if (invalid_assets || asset_arrays != 1 || matches != 1) asset_digest = ""
-            print tag, (version == "" ? "-" : version), asset_digest
+            print tag, (asset_timestamp == "" ? "-" : asset_timestamp), asset_digest
         }
     '
 }
@@ -1124,52 +1095,41 @@ install_binary() {
         exit 1
     fi
     METADATA_TAG="${RELEASE_META%% *}"
-    VERSION_AND_DIGEST="${RELEASE_META#* }"
-    LATEST="${VERSION_AND_DIGEST%% *}"
-    EXPECTED_DIGEST="${VERSION_AND_DIGEST#* }"
+    TIME_AND_DIGEST="${RELEASE_META#* }"
+    UPDATED_AT="${TIME_AND_DIGEST%% *}"
+    EXPECTED_DIGEST="${TIME_AND_DIGEST#* }"
 
     if [ "$METADATA_TAG" != "$RELEASE_TAG" ]; then
         install_log ERROR release_metadata_invalid 'result=unexpected_tag'
         echo "CNB metadata did not match the requested release tag." >&2
         exit 1
     fi
-    if [ "$LATEST" = - ]; then
-        install_log ERROR release_metadata_invalid 'result=invalid_version'
-        echo "CNB release $RELEASE_TAG has no unambiguous binary version. Ask the release owner to republish with version metadata." >&2
-        exit 1
-    fi
-    # Match the updater: only the core version decides stability, so
-    # `x.y.z+fork.N` is stable while a hyphen before `+` is a prerelease.
-    case "${LATEST%%+*}" in
-        *-*)
-            install_log ERROR release_metadata_invalid 'result=unstable_version'
-            echo "CNB release $LATEST is not a stable build." >&2
-            exit 1
-            ;;
-    esac
-    echo "Using version: $LATEST"
-    install_log_version "$LATEST"
-    install_log INFO release_selected 'result=selected'
-    INSTALL_STAGE=installed_version
-    INSTALL_STAGE_MS="$(install_now_ms)"
-    install_log INFO binary_probe_started 'target=installed argument=version'
-
-    if installed_binary_matches "$LATEST"; then
-        install_log INFO binary_probe_completed 'target=installed result=matches'
-        INSTALL_RESULT=already_installed
-        echo "omp $LATEST is already installed at ${INSTALL_DIR}/omp"
-        report_path_hint
-        return
-    fi
-    install_log INFO binary_probe_completed 'target=installed result=absent_or_mismatch'
-    INSTALL_STAGE=prepare_candidate
-    INSTALL_STAGE_MS="$(install_now_ms)"
-
     if [ -z "$EXPECTED_DIGEST" ]; then
         install_log ERROR release_metadata_invalid 'result=invalid_asset_digest'
         echo "Missing, invalid, or ambiguous SHA-256 digest for ${BINARY} in CNB release metadata." >&2
         exit 1
     fi
+    if ! UPDATED_EPOCH=$(LC_ALL=C date -u -d "$UPDATED_AT" '+%s' 2>/dev/null) ||
+        [ "$(LC_ALL=C date -u -d "@$UPDATED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ')" != "$UPDATED_AT" ]; then
+        install_log ERROR release_metadata_invalid 'result=invalid_asset_time'
+        echo "Missing or invalid update time for ${BINARY} in CNB release metadata." >&2
+        exit 1
+    fi
+    echo "Published binary time: $UPDATED_AT"
+    install_log INFO release_selected "result=selected asset_updated_at=$UPDATED_AT"
+    INSTALL_STAGE=installed_time
+    INSTALL_STAGE_MS="$(install_now_ms)"
+    if [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
+        INSTALLED_EPOCH=$(stat -Lc '%Y' -- "${INSTALL_DIR}/omp")
+        if [ "$UPDATED_EPOCH" -le "$INSTALLED_EPOCH" ]; then
+            INSTALL_RESULT=already_installed
+            echo "omp is already up to date at ${INSTALL_DIR}/omp"
+            report_path_hint
+            return
+        fi
+    fi
+    INSTALL_STAGE=prepare_candidate
+    INSTALL_STAGE_MS="$(install_now_ms)"
     if command -v sha256sum >/dev/null 2>&1; then
         set -- sha256sum
     elif command -v shasum >/dev/null 2>&1; then
@@ -1286,12 +1246,14 @@ install_binary() {
     fi
     INSTALL_STAGE=candidate_version
     INSTALL_STAGE_MS="$(install_now_ms)"
-    if [ "$SMOKE_OUTPUT" != "omp/$LATEST" ]; then
-        install_log ERROR binary_version_failed 'target=candidate result=mismatch'
-        echo "Downloaded binary reports an unexpected version: $SMOKE_OUTPUT" >&2
-        echo "Expected: omp/$LATEST; existing install was not changed." >&2
+    if [ "${SMOKE_OUTPUT#*'
+'}" != "$SMOKE_OUTPUT" ] || ! printf '%s\n' "$SMOKE_OUTPUT" | grep -Exq "omp/($VERSION_PATTERN)"; then
+        install_log ERROR binary_version_failed 'target=candidate result=invalid'
+        echo "The downloaded binary did not report a stable OMP version." >&2
         exit 1
     fi
+    install_log_version "${SMOKE_OUTPUT#omp/}"
+    touch -m -d "@$UPDATED_EPOCH" -- "$TMP_BINARY"
     CANDIDATE_VERIFIED=true
     install_log INFO binary_version_completed 'target=candidate result=matches'
     INSTALL_STAGE=atomic_replace
