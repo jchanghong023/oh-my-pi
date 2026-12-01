@@ -31,8 +31,8 @@ Run independent sessions concurrently — normally one `fast` and one `good`.
 
 # Acceptance
 
-1. Every edit or fix brief MUST allow writing tests but forbid running tests or acceptance checks, directly or via scripts or services. Require changed files and recommended checks in the handoff.
+1. Every edit or fix brief MUST follow the user's explicit instructions about adding or changing tests. If the user gives no such instructions, allow test edits as needed. The brief MUST forbid the edit worker from running tests or acceptance checks, directly or via scripts or services. Require changed files and any applicable checks in the handoff.
 2. Wait for every edit to be delivered and integrated, with no edit turn running or queued. `vibe_wait` returns on the first settled turn or timeout, not when all edits are done.
-3. Assign exactly one separate `fast` or `good` session to run the required checks against the integrated workspace. Its brief MUST forbid code edits and require commands, results, and failure evidence. NEVER overlap acceptance with edits or another verifier.
+3. Run or rerun only checks allowed by the user's explicit instructions. If any required checks remain, assign exactly one separate `fast` or `good` session to run them against the integrated workspace. Its brief MUST include the user's restrictions, forbid code edits, and require commands, results, and failure evidence. NEVER overlap acceptance with edits or another verifier.
 4. After the acceptance turn ends, report environment failures as blockers; send confirmed code defects back to the original edit sessions with `vibe_send`. After all fixes settle, use the SAME acceptance session to rerun affected checks. NEVER report completion while a required check is failing or unverified.
 </vibe-mode>
