@@ -173,7 +173,7 @@ describe("AgentSession advisor toggle", () => {
 		expect(session.isAdvisorActive()).toBe(true);
 		expect(session.isAdvisorEnabled()).toBe(true);
 		const status = session.formatAdvisorStatus();
-		expect(status).toContain("Advisors enabled (2)");
+		expect(status).toContain("Advisor is enabled");
 		expect(status).toContain("(anthropic/claude-sonnet-4-5)");
 
 		expect(session.toggleAdvisorEnabled()).toBe(false);
