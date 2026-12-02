@@ -200,12 +200,12 @@ export function toLifecycleError(
   return {
     message: `Invalid lifecycle config in ${read.filePath} (${read.issues.length} ${read.issues.length === 1 ? 'problem' : 'problems'}). Lifecycle actions were not loaded.`,
     issues: read.issues,
-    fix: `Fix lifecycle: in ${read.filePath}, then check it with omp openspec lifecycle actions.`,
+    fix: `Fix lifecycle: in ${read.filePath}, then check an affected hook with the openspec tool's lifecycle action.`,
   };
 }
 
 // -----------------------------------------------------------------------------
-// Delivery on built-in operation reads (openspec instructions <operation>)
+// Delivery on built-in operation instruction reads
 // -----------------------------------------------------------------------------
 
 export type LifecycleOperation = 'create' | 'apply' | 'archive';
@@ -233,7 +233,7 @@ function describeHandling(
   if (completed) {
     parts.push(
       operation === 'create'
-        ? 'Handle `completed` actions once after `omp openspec new change` succeeds, before writing any planning artifacts.'
+        ? 'Handle `completed` actions once after the openspec tool’s `new_change` action succeeds, before writing any planning artifacts.'
         : 'Handle `completed` actions once, after the operation finishes.'
     );
   }

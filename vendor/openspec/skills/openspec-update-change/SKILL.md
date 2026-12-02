@@ -1,7 +1,7 @@
 ---
 name: openspec-update-change
-description: Update an OpenSpec change by revising its existing planning artifacts and keeping them coherent with one another. Use when the user wants to revise a change's plan, fold new decisions into it, or reconcile its artifacts after an edit. Also use when the user says "openspec update change" or "opsx update". OpenSpec is built into OMP and updates with OMP releases; do not install skills or run a separate update command. Never edits code.
-allowed-tools: Bash(omp openspec:*)
+description: Revise an OpenSpec change's planning artifacts and keep them coherent. Use when the user requests a plan revision, asks to reconcile artifacts, or says "openspec update change" or "opsx update". Never edits implementation code.
+allowed-tools: openspec
 license: MIT
 compatibility: Requires OMP with built-in OpenSpec; skills are discovered natively and updated with OMP releases.
 metadata:
@@ -9,96 +9,29 @@ metadata:
   version: "1.0"
 ---
 
-Revise a change's existing planning artifacts and keep them coherent. Never edit code.
+Revise a change's existing planning artifacts and keep them coherent. NEVER edit implementation code or advance the artifact build order.
 
-**Project check:** Before entering this workflow, run `omp openspec context --json` from the current working directory. Use its `root.path`: the nearest ancestor project directory containing `openspec/`, not `openspec/` itself or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, stop and report the error before writing; NEVER fall back to another root.
+**Project check:** Call `openspec` with `{ "action": "context" }`. Its `root.path` is the authoritative project root, not the `openspec/` directory or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, report the tool's diagnostic and stop before writing. NEVER fall back to another root.
 
-With no local root:
+- **Auto-selected workflow, no local root:** Continue the request without OpenSpec; do not mention setup.
+- **Explicit OpenSpec request, no local root:** Report that no OpenSpec project was found. If the request includes initialization, call `openspec` with `{ "action": "init" }` and repeat the project check. Otherwise offer initialization or continuation without OpenSpec; those are different work.
 
-- **Auto-selected**: you chose this workflow yourself, without the user naming OpenSpec, naming this skill, or invoking this skill by name. Stop using OpenSpec and answer the request normally, as you would in a project without OpenSpec. Do not ask them to set anything up and do not mention OpenSpec setup.
-- **Explicit OpenSpec request**: the user named OpenSpec, named this skill, or invoked this skill by name. Stop before writing and offer `omp openspec init` or continuing without OpenSpec. Wait for explicit initialization authorization before running init; an OpenSpec workflow request alone does not authorize it.
+NEVER create `openspec/` or scaffold a change by hand.
 
-In both branches, NEVER create `openspec/` or planning materials implicitly, by hand, or through another command. After authorized initialization, rerun the project check before continuing.
+1. **Select the change.** Use the supplied name or infer it from the conversation. Otherwise call `openspec` with `{ "action": "list", "kind": "changes" }`; select the sole active change if there is one. If none exist, report that. If several are plausible, ask which to update, presenting up to four most recently modified with their name, task status, and `lastModified`. Mark the most recent as recommended. Announce the selected change and how to override it with `/skill:openspec-update-change <other>`.
 
-**Input**: Optionally specify a change name. If omitted, check if it can be inferred from conversation context. If vague or ambiguous you MUST prompt for available changes.
+2. **Identify editable artifacts.** Call `openspec` with `{ "action": "status", "change": "<name>" }`. Use `schemaName`, `artifacts`, `planningHome`, `changeRoot`, `artifactPaths`, and `actionContext`. Artifact IDs and paths come from the schema; NEVER hardcode them or assume repo-local paths. Edit only `artifactPaths.<id>.existingOutputPaths`. The sole exception is a missing file needed for coherence within an already populated glob artifact, as described below. NEVER write to a glob pattern.
 
-Revise existing artifacts. `/skill:openspec-continue-change` creates the ones that do not exist; if an artifact is missing, identify it and show the next ready artifact from `omp openspec status --change "<name>" --json`.
+3. **Reconcile before writing.**
+   - Start from the requested revision. If the request is simply “update” or “make this coherent,” review all existing artifacts for contradictions, gaps, and duplication. If the request would replace the change's intent rather than refine it, recommend a distinct unused name and `/skill:openspec-new-change` instead.
+   - Read the affected and other existing artifacts, then work out the revisions before writing. Reconcile dependencies in both directions: revising a later artifact may require changing an earlier one. Edit only what the user requested and what is needed for coherence; leave unrelated files and content unchanged. Ask only if a material choice is unresolved. If the artifacts are coherent and no revision is needed, say so and stop.
+   - Leave `skipped` artifacts untouched. For `ready` or `blocked` artifacts without existing files, report them and show the next ready artifact for `/skill:openspec-continue-change`; do not create them here.
+   - If reconciliation requires adding a file to an already populated glob artifact, get its `instructions` and re-read current dependency files from disk. If instructions report `skipped`, do not create the file. If a required non-skipped dependency is missing, report the blocker and stop.
 
-**Steps**
+4. **Apply the revisions one artifact at a time.**
+   - For a substantial rewrite or a new file, call `openspec` with `{ "action": "instructions", "change": "<name>", "artifact": "<artifact-id>" }` if you have not already read its instructions. Follow `instruction` and `template`; apply `context` and `rules` without copying them. Write Simplified Chinese prose, preserving schema-required headings, identifiers, and structure.
+   - Immediately before creating or editing a file in a glob artifact, call `openspec` with `{ "action": "artifact_path", "change": "<name>", "artifact": "<artifact-id>", "path": "<relative-file>" }`. Pass the concrete path relative to `changeRoot` and use the returned absolute `path`. If a planned new file already exists or the draft no longer fits the artifacts, stop and reconcile rather than overwriting it or choosing another path.
+   - Use native `edit` for existing files and native `write` for a new in-scope file only when `artifact_path` reports `exists: false`.
+   - If the schema delegates drafting to a skill, use it only if it can write through native tools at the checked paths; report any required command as unsupported. On a failed tool call, report its diagnostic and stop before dependent writes. NEVER use the shell for OpenSpec operations or artifact writes.
 
-1. **Select the change**
-
-   If a name is provided, use it. Otherwise:
-   - Infer from conversation context if the user mentioned a change
-   - Auto-select if only one active change exists
-   - If ambiguous, run `omp openspec list --json` to get available changes sorted by most recently modified, and ask the user to select one
-
-   When prompting, present the top 3-4 most recently modified changes as options, showing:
-   - Change name
-   - Status (e.g., "0/5 tasks", "complete", "no tasks")
-   - How recently it was modified (from `lastModified` field)
-
-   Mark the most recently modified change as "(Recommended)" since it's likely what the user wants to update.
-
-   Always announce: "Using change: <name>" and how to override (e.g., `/skill:openspec-update-change <other>`).
-
-2. **Get the change's artifacts**
-   ```bash
-   omp openspec status --change "<name>" --json
-   ```
-   Parse the JSON to understand current state. The response includes:
-   - `schemaName`: The workflow schema being used (e.g., "spec-driven")
-   - `artifacts`: Array of artifacts with their status ("done", "skipped", "ready", "blocked")
-   - `isPlanningComplete`: Boolean indicating if all planning artifacts are complete. Older CLI versions expose the same value as `isComplete`.
-   - `planningHome`, `changeRoot`, `artifactPaths`, and `actionContext`: path and scope context. Use these instead of assuming repo-local paths.
-
-   The artifact ids and paths come from the active schema - do NOT assume them, and do NOT branch on hardcoded artifact names. Custom schemas must work unchanged.
-
-   The files to edit are `artifactPaths.<id>.existingOutputPaths` - the concrete files that exist on disk, already glob-expanded for glob artifacts (e.g. `specs/**/*.md`), plus any confirmed concrete path allowed under a partly populated glob artifact (step 4). Do NOT write to `resolvedOutputPath`: for a glob artifact it is still the glob pattern, not a real file.
-
-3. **Understand the request**
-   - If the user asked for a specific revision ("the design now uses X"), that is the starting edit.
-   - If they only said "update" / "make this coherent", treat it as a coherence review: read the existing artifacts and check them against each other for contradictions, gaps, and duplication.
-
-4. **Read and reconcile**
-   - Read the artifact(s) the request touches and the change's other existing artifacts.
-   - Draft the requested edit in the conversation, not in files. Work out exactly what it changes; step 5 owns every write. Then check every other existing artifact against the drafted edit - in ANY direction: an edit to a later artifact may require revising an earlier one, not only the other way around. Build order is a useful reading order, not a constraint on which artifacts may be revised.
-   - Note everything that is now inconsistent, missing, or contradictory.
-   - Propose revisions to files that already exist (`existingOutputPaths`). If an artifact has no existing output files and status `ready` or `blocked`, note it and point the user to `/skill:openspec-continue-change` to create them. Leave `skipped` artifacts untouched; do not treat them as missing or defer them to the continue workflow.
-   - A glob artifact (e.g. `specs/**/*.md`) is marked `done` after at least one file matches, and the continue workflow only handles `ready` artifacts. When reconciliation identifies a missing file for a glob artifact whose `existingOutputPaths` is non-empty:
-     1. Run `omp openspec instructions "<artifact-id>" --change "<name>" --json` and use its `instruction` and `template`. Treat `context` and `rules` as constraints; do not copy them into the file. If instructions report `skipped: true`, do not create the file. Read current dependency files from disk; if a required non-skipped dependency is missing, stop and ask the user to restore it first.
-     2. Choose a concrete path inside `changeRoot` that matches `artifactPaths.<id>.outputPath` and does not already exist. Verify it remains inside `changeRoot` after resolving any symlinked parent directories. The glob `resolvedOutputPath` is not a valid target.
-     3. Include the new file in step 5's proposed revisions and create it only after the user confirms.
-     4. After confirmation, immediately before creation, refresh status and instructions. Verify the artifact is still in scope, not skipped, and partially populated; repeat the concrete-path checks above.
-     5. Use a create operation that fails if the target already exists. If `instruction` delegates creation to another skill or command, invoke it only if it can honor the confirmed path and these guardrails; otherwise stop. If any check fails or the confirmed draft is no longer valid, stop and reconcile with the user rather than replacing existing content or choosing a different path.
-   - If the change is already coherent, say so and propose no revisions.
-
-5. **Confirm and apply, one artifact at a time**
-   - This step performs every artifact write in this workflow; no earlier step edits an artifact.
-   - Show each proposed revision and why - including the requested edit drafted in step 4. Write only after the user confirms.
-   - If the user rejects a revision, do not write it - leave that artifact unchanged.
-   - When a substantial rewrite is needed, get that artifact's rules and template first:
-     ```bash
-     omp openspec instructions "<artifact-id>" --change "<name>" --json
-     ```
-
-6. **Point to the next step (guidance only - NEVER act on it)**
-   - Artifacts with empty `existingOutputPaths` and status `ready` or `blocked` -> suggest `/skill:openspec-continue-change` to create them.
-   - Change already implemented (tasks checked off / already applied) -> the code may no longer match the revised plan; tell the user which implementation tasks need revisiting.
-   - Everything done and implemented -> Review the completed work, then ask to archive this change.
-
-**Output**
-
-After each invocation, show:
-- Which artifacts were revised (and which proposed revisions were rejected)
-- Any file created under a glob artifact that was already partially populated
-- Anything deferred to `/skill:openspec-continue-change` (artifacts with no files yet and status `ready` or `blocked`, never `skipped` artifacts)
-- Where the change stands and the recommended next skill
-
-**Guardrails**
-- Planning artifacts only - NEVER edit implementation code. If the revised plan implies code changes, stop after revising the plan, identify any code changes it calls for, and point to `/skill:openspec-apply-change` when implementation is requested.
-- Use the artifact ids and paths reported by `omp openspec status`; never branch on hardcoded artifact names.
-- Edit only the concrete files in `existingOutputPaths`, plus any confirmed concrete path allowed under a partly populated glob artifact (step 4); never write to a glob `resolvedOutputPath`.
-- Do not advance the build frontier: if an artifact has empty `existingOutputPaths` and status `ready` or `blocked`, create missing artifacts in a separate step. Leave `skipped` artifacts untouched. The only new-file scope is a confirmed concrete path under a glob artifact whose `existingOutputPaths` is non-empty.
-- Confirm every edit with the user before writing.
-- If the request changes the change's *intent* rather than refining it, ask for a distinct unused name and recommend `/skill:openspec-new-change`.
+**Output:** Report what changed and why, including any file added to an already populated glob. Note missing artifacts for `/skill:openspec-continue-change`, excluding `skipped` artifacts. If code may no longer match, identify the implementation tasks to revisit and point to `/skill:openspec-apply-change`; if planning and implementation are complete, suggest review before using `/skill:openspec-archive-change`. Do not start the next workflow.

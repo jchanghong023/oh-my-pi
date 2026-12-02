@@ -28,8 +28,6 @@ import type { PlanningHome } from '../planning-home.js';
 import type { ChangeMetadata } from '../change-metadata/index.js';
 import type { Artifact, CompletedSet } from './types.js';
 
-// Session-level cache for validation warnings (avoid repeating same warnings)
-const shownWarnings = new Set<string>();
 const artifactLanguageContext = bundledArtifactLanguage.trim();
 
 /**
@@ -126,12 +124,11 @@ export interface ArtifactInstructions {
 
 /**
  * Warning attached to instructions for an artifact skipped via skip_specs.
- * Carried in the JSON payload too, so agents driving the CLI with --json see
- * the same do-not-create signal as the text output.
+ * Carried in the structured payload so agents receive the do-not-create signal.
  */
 export const SKIP_SPECS_INSTRUCTIONS_WARNING =
   'This change declares skip_specs: true in .openspec.yaml (no spec-level behavior changes), so this artifact is skipped.\n' +
-  'Do not create spec files - they will conflict with that marker. If requirements now change, remove skip_specs from .openspec.yaml and rerun this command.';
+  'Do not create spec files - they will conflict with that marker. If requirements now change, remove skip_specs from .openspec.yaml and request instructions again.';
 
 /**
  * Dependency information including path and description.
@@ -363,27 +360,19 @@ export function generateInstructions(
   const effectiveProjectRoot = projectRoot ?? context.projectRoot;
 
   // Use the pre-read config when provided; otherwise read it here.
-  let projectConfig = options.projectConfig ?? null;
-  if (options.projectConfig === undefined && effectiveProjectRoot) {
-    projectConfig = readProjectConfig(effectiveProjectRoot);
-  }
+  const warnings = [...(context.warnings ?? [])];
+  const projectConfig =
+    options.projectConfig === undefined
+      ? readProjectConfig(effectiveProjectRoot, (warning) => warnings.push(warning))
+      : options.projectConfig;
 
-  // Validate rules artifact IDs if config has rules (only once per session).
   // The rules map is global while each change can use a different schema, so a
-  // key is only "unknown" when it matches no artifact in ANY available schema.
+  // key is unknown only when it matches no artifact in any available schema.
   if (projectConfig?.rules) {
     const validArtifactIds = new Set(
-      listSchemasWithInfo(effectiveProjectRoot ?? undefined).flatMap((s) => s.artifacts)
+      listSchemasWithInfo(effectiveProjectRoot).flatMap((s) => s.artifacts)
     );
-    const warnings = validateConfigRules(projectConfig.rules, validArtifactIds);
-
-    // Show each unique warning only once per session
-    for (const warning of warnings) {
-      if (!shownWarnings.has(warning)) {
-        console.warn(warning);
-        shownWarnings.add(warning);
-      }
-    }
+    warnings.push(...validateConfigRules(projectConfig.rules, validArtifactIds));
   }
 
   // Extract context and rules as separate fields (not prepended to template)
@@ -410,7 +399,7 @@ export function generateInstructions(
     instruction: artifact.instruction,
     context: configContext,
     rules: configRules,
-    ...(context.warnings ? { warnings: context.warnings } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     ...(context.skippedArtifacts?.has(artifact.id)
       ? { skipped: true, warning: SKIP_SPECS_INSTRUCTIONS_WARNING }
       : {}),
@@ -475,7 +464,7 @@ export function formatChangeStatus(context: ChangeContext): ChangeStatus {
   const ready = new Set(context.graph.getNextArtifacts(context.completed));
   const blocked = context.graph.getBlocked(context.completed);
 
-  const artifactPaths: Record<string, ArtifactPathSummary> = {};
+  const artifactPaths: Record<string, ArtifactPathSummary> = Object.create(null);
   const artifactStatuses: ArtifactStatus[] = artifacts.map(artifact => {
     artifactPaths[artifact.id] = {
       outputPath: artifact.generates,

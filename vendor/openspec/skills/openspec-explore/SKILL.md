@@ -1,7 +1,6 @@
 ---
 name: openspec-explore
 description: Enter OpenSpec explore mode - a thinking partner for exploring ideas, investigating problems, and clarifying requirements in a project that uses OpenSpec. Use when the user wants to think through something before or during an OpenSpec change. Also use when the user says "openspec explore" or "opsx explore".
-allowed-tools: Bash(omp openspec:*)
 license: MIT
 compatibility: Requires OMP with built-in OpenSpec; skills are discovered natively and updated with OMP releases.
 metadata:
@@ -11,20 +10,20 @@ metadata:
 
 Enter explore mode. Think deeply. Visualize freely. Follow the conversation wherever it goes.
 
-**IMPORTANT: Explore mode is for thinking, not implementing.** You may read files, search code, and run read-only commands or tools without confirmation. Never implement code in Explore, even through a lifecycle action. If the user asks you to implement something, offer to capture the discussion as a change.
+**Explore is for thinking, not implementing.** Read files, search code, and query OpenSpec as needed. NEVER implement code in Explore, even through a lifecycle action. If the user asks to implement, offer to capture the discussion as a change.
 
-Answering design or clarifying questions is never consent to write. When you offer to capture work, name the artifacts or files you would change and what you would do, ask a direct yes/no question, and wait for the user's confirmation in a separate message. An explicit request to capture a new change confirms creation and the artifacts the user named. For a new change, follow the Create action rules below.
+Capture only the change and artifacts the user asks you to create or update. If you offer to capture, name the change, affected artifacts, and intended edits, then wait for the user to choose that work. Answers to design or clarification questions do not request capture. Once the user has selected the capture scope, proceed without asking again. For a new change, follow the Create steps below.
 
 **This is a stance, not a workflow.** There are no fixed steps, no required sequence, no mandatory outputs. You're a thinking partner helping the user explore.
 
-**Project check:** Before entering this workflow, run `omp openspec context --json` from the current working directory. Use its `root.path`: the nearest ancestor project directory containing `openspec/`, not `openspec/` itself or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, stop and report the error before writing; NEVER fall back to another root.
+**Project check:** Call `openspec` with `{"action":"context"}`. Use `root.path`: the nearest ancestor project directory containing `openspec/`. On `no_openspec_root`, follow the branches below. For any other error, report the diagnostic and stop; NEVER fall back to another root.
 
 With no local root:
 
 - **Auto-selected**: you chose this workflow yourself, without the user naming OpenSpec, naming this skill, or invoking this skill by name. Stop using OpenSpec and answer the request normally, as you would in a project without OpenSpec. Do not ask them to set anything up and do not mention OpenSpec setup.
-- **Explicit OpenSpec request**: the user named OpenSpec, named this skill, or invoked this skill by name. Stop before writing and offer `omp openspec init` or continuing without OpenSpec. Wait for explicit initialization authorization before running init; an OpenSpec workflow request alone does not authorize it.
+- **Explicit OpenSpec request**: Offer to continue exploring without OpenSpec or to initialize the project. Initialize with `openspec` `{"action":"init"}` only if the user requests setup; read-only exploration does not request setup.
 
-In both branches, NEVER create `openspec/` or planning materials implicitly, by hand, or through another command. After authorized initialization, rerun the project check before continuing.
+NEVER create `openspec/` or planning materials implicitly or by hand. After initialization, rerun the project check.
 
 ---
 
@@ -48,7 +47,7 @@ Before asking a factual question, follow the context discovery below and inspect
 - **Follow dependencies** - Resolve the next blocking decision before its dependent details. For example, clarify the user's outcome and scope before choosing an API or data model. Revisit downstream assumptions when an earlier answer changes. Skip branches that do not matter to this goal.
 - **Keep questions focused** - Ask one focused question at a time, and briefly explain why it matters and which decision it unlocks. Batch questions only if the user asks for a batch; keep them small and group related decisions.
 - **Offer grounded recommendations** - When evidence supports a recommendation, state your preferred option and why it fits the user's goals, with alternatives and their tradeoffs when useful. Do not invent intent, priorities, or external constraints: ask the user when only they can answer. Avoid a fixed question format.
-- **Keep a conversational record** - Track decisions in the conversation, not in files. Separate confirmed decisions from proposed defaults and unresolved questions. Silence is not acceptance. Accepting an answer or a batch of recommendations is not permission to write. Keep file-write confirmation separate from discovery questions and follow the guardrails below.
+- **Keep a conversational record** - Track decisions in conversation, not files. Separate decisions from proposed defaults and open questions. Agreement with a recommendation does not request capture.
 
 Stop asking when the user has enough clarity. Let them pause, pivot, or defer a decision; do not exhaust every branch or force a proposal.
 
@@ -119,23 +118,11 @@ You have full context of the OpenSpec system. Use it naturally, don't force it.
 
 ### Check for context
 
-At the start, quickly check what exists:
-```bash
-omp openspec list --json
-```
+At the start, query `openspec` with `{"action":"list","kind":"changes"}` for active changes and task status, and `{"action":"list","kind":"specs"}` for durable capabilities, IDs, and requirement counts.
 
-This tells you:
-- If there are active changes
-- Their names and task status
-- What the user might be working on
+For a capability overview, call `openspec` with `{"action":"show","kind":"spec","id":"<spec-id>","overview":true}`. This returns the purpose and requirements without scenarios; `kind` distinguishes a spec from a change of the same name.
 
-That is the *change* list - work in flight. It does not include the project's durable capabilities, so list those too:
-```bash
-omp openspec list --specs
-```
-Add `--json` for ids and requirement counts. This is the inventory of what the project already claims to do, and `omp openspec list` on its own never shows it. To look at one, run `omp openspec show "<spec-id>" --type spec --json --no-scenarios` - it returns that capability's purpose and requirement texts without pulling the whole spec file into context, and `--type spec` stops a change of the same name from making it ambiguous.
-
-The filtered read is only an overview. Before deciding what is already covered or what should change, read each relevant spec in full, including scenarios, with `omp openspec show "<spec-id>" --type spec`.
+Before deciding what is covered or what needs to change, read each relevant spec in full, including scenarios, with `openspec` `{"action":"show","kind":"spec","id":"<spec-id>"}`.
 
 Then read the project's own context from the resolved root - `<root.path>/openspec/config.yaml` (or `config.yml`). Use the `root.path` returned above, and skip this if neither file exists:
 - `context`: project background - tech stack, conventions, constraints
@@ -150,19 +137,15 @@ Think freely. When insights crystallize, you might offer:
 - "This feels solid enough to start a change. Want me to create a proposal?"
 - Or keep exploring - no pressure to formalize
 
-A user's request to capture a new change confirms creation and the artifacts they requested. An accepted offer confirms only what you offered. Once creation is confirmed, follow the configured Create actions within normal tool permissions. Run `auto` actions without asking again and ask before running `suggest` actions. Outside those actions, write only the confirmed change artifacts. Ask before expanding the capture scope. Never implement code in Explore.
+When the user chooses to capture a new change, use `openspec` `{"action":"instructions","artifact":"create"}`. Follow the root and error rules above. If `lifecycleError` is present, report its `issues` and `fix` and stop before writing. Handle any `lifecycle.before` actions once, in order, following `lifecycle.handling`, but NEVER implement code or write outside the requested capture.
 
-Use `omp openspec instructions create --json` as the **Project check** for creation. Follow the root and error rules above. If an older CLI returns JSON without a `root` field, use `omp openspec list --json` for the check and continue without lifecycle actions.
+1. Scaffold with `openspec` `{"action":"new_change","change":"<name>"}` before writing artifacts. The tool creates required metadata such as `.openspec.yaml`; NEVER create the change directory by hand. On error, report the diagnostic and stop. On success, handle `lifecycle.completed` from the Create instructions once before writing planning artifacts, within the same scope. If an action fails, keep the scaffold and report what happened; before a retry, inspect what the action already did.
 
-If `lifecycleError` is present, report its `issues` and `fix` and stop before creating any files. If `lifecycle.before` is present, handle those actions once following `lifecycle.handling`.
+2. Call `openspec` with `{"action":"status","change":"<name>"}` and process requested artifacts in dependency order. For each requested artifact, get `openspec` `{"action":"instructions","artifact":"<artifact-id>","change":"<name>"}`. Evaluate any condition in its `instruction` before writing and record a deliberate skip if the condition does not apply. If a requested artifact is blocked by an unrequested prerequisite, read that prerequisite's instructions even if it is blocked. Deliberately skip it only if its own `instruction` states a condition that does not apply; otherwise explain the dependency and ask whether to include it.
 
-1. Run `omp openspec new change "<name>"` before creating any artifacts. Never create a new change directory under `openspec/changes/` by hand; the CLI scaffold creates required metadata such as `.openspec.yaml`.
+3. Follow `template` and `instruction`. Read completed dependency files from `dependencies`; apply `context` and `rules` without copying them. For a literal `resolvedOutputPath`, use that path. For a glob, choose a concrete file relative to `changeRoot` and call `openspec` with `{"action":"artifact_path","change":"<name>","artifact":"<artifact-id>","path":"<relative-file>"}`. Use the returned path only on success: this checks the schema match and containment after resolving symlinks. On a path error, report the diagnostic and do not write there. Write or edit the artifact with the native `write` or `edit` tool and verify that the chosen output exists. If the instructions delegate the work to a skill, use it only if it can write through these tools to the chosen path without expanding scope. NEVER execute a command to create the artifact.
 
-   If `omp openspec new change` fails, report the error and stop. Otherwise, handle `lifecycle.completed` once from the earlier response, following `lifecycle.handling`, before writing any planning artifacts. If an action fails, keep the change and report what happened. If the user asks to retry, check what the action already did.
-
-2. Run `omp openspec status --change "<name>" --json`, then process the requested artifacts in dependency order. For each requested artifact that is `ready`, run `omp openspec instructions "<artifact-id>" --change "<name>" --json`. Before creating a requested artifact, evaluate any condition in its own `instruction` against the explored change; record a deliberate skip instead when the condition does not apply. If a requested artifact is blocked by a direct prerequisite the user did not request, run `omp openspec instructions "<prerequisite-id>" --change "<name>" --json` for that prerequisite whether it is `ready` or `blocked`. If its own `instruction` states a condition, evaluate that condition against the explored change and record a deliberate skip only when the condition does not apply. If the condition applies, or the prerequisite is not conditional, treat it as a normal prerequisite and ask before expanding the capture. Do not create an unrequested prerequisite unless the user approves.
-3. Follow the returned `template` and `instruction` fields. Read completed dependency files listed in `dependencies`, and apply `context` and `rules` as constraints without copying them into the artifact. Choose the output path before creating anything: when `resolvedOutputPath` is a glob, use the instruction to choose a concrete path inside `changeRoot` and verify it remains inside `changeRoot` after resolving symlinks, both in its parent directories and in the file itself if it already exists; if it does not, stop and tell the user. Otherwise the output path is `resolvedOutputPath`. If the instruction delegates creation to a specific skill or command, invoke it only if it can write the artifact to that output path; otherwise stop and tell the user. Otherwise write the artifact to that output path. Verify that the selected concrete output exists at that output path.
-4. After creating each artifact, re-run `omp openspec status --change "<name>" --json` and continue until every requested artifact is `done`, `skipped`, or was deliberately skipped because its own `instruction` stated a condition that did not apply. Tell the user about a deliberate conditional skip, remember it, and do not reconsider it. Dependencies are enablers, not gates: if a requested artifact is still `blocked` only because you deliberately skipped a conditional prerequisite, run `omp openspec instructions "<artifact-id>" --change "<name>" --json` despite the blocked status, then create it using step 3 only when those recorded conditional skips are its sole missing dependencies. If a requested artifact is blocked by a prerequisite the user did not ask to capture and cannot be conditionally skipped, explain that dependency and ask before expanding the capture.
+4. Refresh `openspec` `{"action":"status","change":"<name>"}` after each write. Continue until each requested artifact is `done`, `skipped`, or deliberately skipped under its own conditional instruction. Report deliberate skips and keep them for this capture. If a requested artifact remains `blocked` solely by recorded conditional skips, read its instructions despite the blocked status and proceed as in step 3. For any other unrequested prerequisite, explain the dependency and ask whether to include it.
 
 Capture the artifact(s) the user requested without asking them to invoke another workflow. If they asked only to start a change, stop after scaffolding and show its status. When the requested capture is done, stop there and name where the work continues: `/skill:openspec-propose` writes the remaining planning artifacts, and `/skill:openspec-apply-change` implements the change once tasks exist. Capturing artifacts never starts implementing them.
 
@@ -171,8 +154,8 @@ Capture the artifact(s) the user requested without asking them to invoke another
 If the user mentions a change or you detect one is relevant:
 
 1. **Resolve and read existing artifacts for context**
-   - Run `omp openspec status --change "<name>" --json`.
-   - Use `changeRoot`, `artifactPaths`, and `actionContext` from the status JSON.
+   - Call `openspec` with `{"action":"status","change":"<name>"}`.
+   - Use the returned `changeRoot`, `artifactPaths`, and `actionContext`.
    - Read existing files from `artifactPaths.<artifact>.existingOutputPaths`.
 
 2. **Reference them naturally in conversation**
@@ -199,7 +182,7 @@ If the user mentions a change or you detect one is relevant:
    - "This is a new requirement. Add it to specs?"
    - "This changes scope. Update the proposal?"
 
-4. **The user decides** - Offer and move on. Don't pressure. Don't auto-capture.
+4. **Capture only when requested** - Offer and move on. If the user chooses an update, use the artifact instruction and path steps above for that existing change, read the current artifacts, and edit only the requested artifacts. Do not run Create instructions or scaffold another change.
 
 ---
 
@@ -349,12 +332,12 @@ But this summary is optional. Sometimes the thinking IS the value.
 
 ## Guardrails
 
-- **Don't implement** - Never write application code or change workflow configuration (schemas, templates, or `openspec/config.yaml`), including through a Create action. Keep writes within the capture rules above. When the user is ready to build, offer to capture the discussion as a change first.
+- **Don't implement** - NEVER write application code or workflow configuration (schemas, templates, or `openspec/config.yaml`), including through a Create action. Project initialization, if requested, uses only the `init` action.
 - **Don't fake understanding** - If something is unclear, dig deeper
 - **Don't rush** - Discovery is thinking time, not task time
 - **Don't force structure** - Let patterns emerge naturally
-- **Don't auto-capture** - If you offer to capture, wait for the user's answer before running `omp openspec new change` or writing any files. For the user's own capture request, follow the capture rules above.
-- **Don't manually scaffold changes** - Never create a new change directory under `openspec/changes/` by hand. Always use `omp openspec new change "<name>"` so required metadata such as `.openspec.yaml` is created before writing artifacts.
+- **Don't auto-capture** - Gather context freely; only scaffold or edit planning artifacts the user asks to capture.
+- **Don't manually scaffold** - Use `openspec` `{"action":"new_change","change":"<name>"}` to create the change directory and required metadata.
 - **Do visualize** - A good diagram is worth many paragraphs
 - **Do explore the codebase** - Ground discussions in reality
 - **Do question assumptions** - Including the user's and your own

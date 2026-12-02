@@ -249,6 +249,62 @@ export function resolveArtifactOutputPath(changeDir: string, generates: string):
   return outputPath;
 }
 
+/**
+ * Resolves a proposed concrete output, including files not yet written, without
+ * traversing the graph's glob on disk. Both the candidate and its parent must
+ * stay within the change even when the leaf points back inside through a link.
+ */
+export function resolveConcreteArtifactOutput(
+  changeDir: string,
+  generates: string,
+  relativePath: string
+): { path: string; exists: boolean } {
+  const candidate = FileSystemUtils.toPosixPath(relativePath);
+  if (!candidate || /[:\0]/u.test(candidate) || isGlobPattern(candidate) ||
+      candidate.split('/').some((segment) => !segment || segment === '.' || segment === '..' ||
+        (process.platform === 'win32' && /[. ]$/u.test(segment)))) {
+    throw new Error(`Expected a concrete, change-relative artifact path: ${relativePath}`);
+  }
+
+  const pattern = FileSystemUtils.toPosixPath(generates).replace(DUPLICATE_SLASH_RE, '/');
+  const glob = isGlobPattern(pattern);
+  if (glob) assertBraceNesting(pattern);
+  const patterns = glob ? expandArtifactBraces(pattern) : [pattern];
+  let matches = false;
+  let excluded = false;
+  for (const expanded of patterns) {
+    const negative = glob && expanded.startsWith('!') && !expanded.startsWith('!(');
+    const expression = negative ? expanded.slice(1) : expanded;
+    if (path.posix.isAbsolute(expression) || /[:\0]/u.test(expression) ||
+        expression.split('/').includes('..')) {
+      throw new Error(`Artifact output pattern must stay inside the change: ${generates}`);
+    }
+    const output = path.posix.normalize(expression);
+    if (glob ? picomatch(output, { dot: false, nobrace: true, nonegate: true, posix: true })(candidate) : output === candidate) {
+      if (negative) excluded = true;
+      else matches = true;
+    }
+  }
+  if (!matches || excluded) {
+    throw new Error(`Artifact path '${relativePath}' does not match '${generates}'.`);
+  }
+
+  const outputPath = path.join(changeDir, candidate);
+  FileSystemUtils.assertPathWithin(changeDir, path.dirname(outputPath));
+  FileSystemUtils.assertPathWithin(changeDir, outputPath);
+  let stats: fs.Stats;
+  try {
+    stats = fs.statSync(outputPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { path: outputPath, exists: false };
+    }
+    throw error;
+  }
+  if (!stats.isFile()) throw new Error(`Artifact path is not a file: ${outputPath}`);
+  return { path: outputPath, exists: true };
+}
+
 function assertGlobDirectoryTraversal(
   changeDir: string,
   currentDir: string,

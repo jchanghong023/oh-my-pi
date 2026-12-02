@@ -1,7 +1,6 @@
 ---
 name: openspec-onboard
 description: Guided onboarding for OpenSpec - walk through a complete workflow cycle with narration and real codebase work. Also use when the user says "openspec onboard" or "opsx onboard".
-allowed-tools: Bash(omp openspec:*)
 license: MIT
 compatibility: Requires OMP with built-in OpenSpec; skills are discovered natively and updated with OMP releases.
 metadata:
@@ -11,20 +10,22 @@ metadata:
 
 Guide the user through their first complete OpenSpec workflow cycle. This is a teaching experience—you'll do real work in their codebase while explaining each step.
 
-**Project check:** Before entering this workflow, run `omp openspec context --json` from the current working directory. Use its `root.path`: the nearest ancestor project directory containing `openspec/`, not `openspec/` itself or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, stop and report the error before writing; NEVER fall back to another root.
+**Project check:** Call the `openspec` tool with `{"action":"context"}`. Use its `root.path`: the nearest ancestor project directory containing `openspec/`, not `openspec/` itself or the launch directory. On `no_openspec_root`, follow the branches below. On any other failure, report the diagnostics and stop before writing; NEVER fall back to another root.
 
 With no local root:
 
 - **Auto-selected**: you chose this workflow yourself, without the user naming OpenSpec, naming this skill, or invoking this skill by name. Stop using OpenSpec and answer the request normally, as you would in a project without OpenSpec. Do not ask them to set anything up and do not mention OpenSpec setup.
-- **Explicit OpenSpec request**: the user named OpenSpec, named this skill, or invoked this skill by name. Stop before writing and offer `omp openspec init` or continuing without OpenSpec. Wait for explicit initialization authorization before running init; an OpenSpec workflow request alone does not authorize it.
+- **Explicit OpenSpec request**: the user named OpenSpec, named this skill, or invoked it by name. If they requested initialization, call `openspec` with `{"action":"init"}` and rerun the project check. Otherwise, offer to initialize or continue without OpenSpec.
 
-In both branches, NEVER create `openspec/` or planning materials implicitly, by hand, or through another command. After authorized initialization, rerun the project check before continuing.
+NEVER create `openspec/` or planning materials implicitly, by hand, or through another command.
 
 ---
 
 ## Preflight
 
-OpenSpec and all workflow skills are built into OMP and updated with OMP releases. Do not install a standalone CLI or skills. Follow the **Project check** above before writing: initialization is explicit (`omp openspec init`) and creates only project configuration, not skill or command files.
+OpenSpec and its workflow skills are built into OMP. Use the `openspec` tool for workflow operations; NEVER run OpenSpec through a shell. Initialization creates project configuration, not skill or command files.
+
+Respect the user's requested stopping point. If they want to resume an existing change, go directly to the status lookup in Phase 4 rather than asking them to pick another task. If they want only the skill reference, skip the tutorial and show it.
 
 ---
 
@@ -45,8 +46,6 @@ I'll walk you through a complete change cycle—from idea to implementation—us
 5. Implement the tasks
 6. Archive the completed change
 
-**Time:** ~15-20 minutes
-
 Let's start by finding something to work on.
 ```
 
@@ -56,7 +55,7 @@ Let's start by finding something to work on.
 
 ### Codebase Analysis
 
-Scan the codebase for small improvement opportunities. Look for:
+Use native `find`, `grep`, and `read` to look for small improvement opportunities:
 
 1. **TODO/FIXME comments** - Search for `TODO`, `FIXME`, `HACK`, `XXX` in code files
 2. **Missing error handling** - `catch` blocks that swallow errors, risky operations without try-catch
@@ -65,17 +64,11 @@ Scan the codebase for small improvement opportunities. Look for:
 5. **Debug artifacts** - `console.log`, `console.debug`, `debugger` statements in non-debug code
 6. **Missing validation** - User input handlers without validation
 
-Also check recent git activity:
-```bash
-# Unix/macOS
-git log --oneline -10 2>/dev/null || echo "No git history"
-# Windows (PowerShell)
-# git log --oneline -10 2>$null; if ($LASTEXITCODE -ne 0) { echo "No git history" }
-```
+If available and useful, read `git://` for recent activity; otherwise continue without history.
 
 ### Present Suggestions
 
-From your analysis, present 3-4 specific suggestions:
+If the user has not already chosen a task, present 3–4 specific suggestions:
 
 ```
 ## Task Suggestions
@@ -135,7 +128,7 @@ Once a task is selected, briefly demonstrate explore mode:
 Before we create a change, let me quickly show you **explore mode**—it's how you think through problems before committing to a direction.
 ```
 
-Spend 1-2 minutes investigating the relevant code:
+Briefly investigate the relevant code:
 - Read the file(s) involved
 - Draw a quick ASCII diagram if it helps
 - Note any considerations
@@ -154,35 +147,36 @@ Explore mode (`/skill:openspec-explore`) is for this kind of thinking—investig
 Now let's create a change to hold our work.
 ```
 
-**PAUSE** - Wait for user acknowledgment before proceeding.
+If exploration uncovers a decision that would change the agreed scope, ask which direction to take. Otherwise, continue with the selected task.
 
 ---
 
 ## Phase 4: Create the Change
 
-If the user is continuing an existing change, skip this phase and use its status to resume the tutorial.
+If the user is continuing an existing change, call `openspec` with `{"action":"status","change":"<name>"}` and resume at the first unfinished phase. Do not recreate completed artifacts.
 
 **EXPLAIN:**
 ```
 ## Creating a Change
 
-A "change" in OpenSpec is a container for all the thinking and planning around a piece of work. It lives at the `changeRoot` reported by `omp openspec status --change "<name>" --json` and holds your artifacts—proposal, specs, design, tasks.
+A "change" in OpenSpec is a folder for all the thinking and planning around a piece of work. It holds artifacts such as the proposal, specs, design, and tasks.
 
 Let me create one for our task.
 ```
 
-**DO:** Use `omp openspec instructions create --json` as the **Project check** for creation. Follow the root and error rules above. If an older CLI returns JSON without a `root` field, use `omp openspec list --json` for the check and continue without lifecycle actions.
+**DO:** Call `openspec` with `{"action":"instructions","artifact":"create"}` for creation guidance. Follow the project check's root and error rules.
 
 If `lifecycleError` is present, report its `issues` and `fix` and stop before creating any files. If `lifecycle.before` is present, handle those actions once following `lifecycle.handling`.
 
-Create the change with a derived kebab-case name:
-```bash
-omp openspec new change "<name>"
-```
+Create the change with a derived kebab-case name: `{"action":"new_change","change":"<name>"}`.
 
-If `omp openspec new change` fails, report the error and stop. Otherwise, handle `lifecycle.completed` once from the earlier response, following `lifecycle.handling`, before writing any planning artifacts. If an action fails, keep the change and report what happened. If the user asks to retry, check what the action already did.
+If creation fails, report the diagnostics and stop. Otherwise, handle `lifecycle.completed` once from the earlier response, following `lifecycle.handling`, before writing planning artifacts. If an action fails, keep the change and report what happened. If the user asks to retry, check what the action already did.
 
-**SHOW:** Run `omp openspec status --change "<name>" --json`. Show the user the new `changeRoot` and its `.openspec.yaml`. Use the schema's artifact list to explain which files you'll create during planning.
+**SHOW:** Call `openspec` with `{"action":"status","change":"<name>"}`. Show the user the new `changeRoot` and its `.openspec.yaml`. Explain the schema's artifact list.
+
+For each artifact, get `{"action":"instructions","artifact":"<id>","change":"<name>"}`, read the referenced dependencies, and follow the returned `instruction`, `template`, `context`, and `rules` without copying context or rules into the artifact. Write the artifact body in Simplified Chinese. Use native `write` for new files and `edit` for existing files. Before writing, choose a concrete path relative to `changeRoot` using `outputPath` and the schema instructions. Call `{"action":"artifact_path","change":"<name>","artifact":"<id>","path":"<relative-path>"}` and use the validated path; report and stop on failure.
+
+The following examples use the spec-driven schema. If the active schema differs, use its actual artifact IDs, templates, and dependency order; explain the purpose of each artifact as you create it. Do not create artifacts the schema omits or marks skipped.
 
 ---
 
@@ -197,7 +191,7 @@ The proposal captures **why** we're making this change and **what** it involves 
 I'll draft one based on our task.
 ```
 
-**DO:** Draft the proposal content (don't save yet):
+**DO:** Get instructions for `proposal` and draft the proposal.
 
 `<capability-path>` is the spec directory relative to `specs/` (for example,
 `user-auth` or `identity/user-auth`). Use the exact existing path for modified
@@ -205,7 +199,7 @@ capabilities. For new capabilities, follow the project's established spec
 organization.
 
 ```
-Here's a draft proposal:
+Here's what the proposal captures:
 
 ---
 
@@ -234,17 +228,9 @@ Here's a draft proposal:
 - [other files if applicable]
 
 ---
-
-Does this capture the intent? I can adjust before we save it.
 ```
 
-**PAUSE** - Wait for user approval/feedback.
-
-After approval, save the proposal:
-```bash
-omp openspec instructions proposal --change "<name>" --json
-```
-Then write the content to the `resolvedOutputPath` from `omp openspec instructions proposal --change "<name>" --json`.
+Resolve any open question that changes the proposal's intent. Otherwise, save it with the native file tools as described above.
 
 ```
 Proposal saved. This is your "why" document—you can always come back and refine it as understanding evolves.
@@ -265,13 +251,7 @@ Specs define **what** we're building in precise, testable terms. They use a requ
 For a small task like this, we might only need one spec file.
 ```
 
-**DO:** Resolve where the spec file should be created:
-```bash
-omp openspec instructions specs --change "<name>" --json
-# Use resolvedOutputPath from the JSON. If it is a glob, choose the concrete file path using the schema instruction and the change's context.
-```
-
-Draft the spec content:
+**DO:** Get instructions for `specs`. Choose and validate each concrete spec path as described above. Draft the spec:
 
 ```
 Here's the spec:
@@ -297,7 +277,7 @@ Here's the spec:
 This format—WHEN/THEN/AND—makes requirements testable. You can literally read them as test cases.
 ```
 
-Save to the concrete file path chosen from `resolvedOutputPath`.
+Save the spec to the validated path.
 
 ---
 
@@ -312,7 +292,7 @@ The design captures **how** we'll build it—technical decisions, tradeoffs, app
 For small changes, this might be brief. That's fine—not every change needs deep design discussion.
 ```
 
-**DO:** Draft design.md:
+**DO:** Get instructions for `design` and draft the design:
 
 ```
 Here's the design:
@@ -344,7 +324,7 @@ Here's the design:
 For a small task, this captures the key decisions without over-engineering.
 ```
 
-Save to the `resolvedOutputPath` from `omp openspec instructions design --change "<name>" --json`.
+Save the design to the validated path.
 
 ---
 
@@ -359,7 +339,7 @@ Finally, we break the work into implementation tasks—checkboxes that drive the
 These should be small, clear, and in logical order. Each group carries the tests and documentation for its own work - the last group is only for integration checks.
 ```
 
-**DO:** Generate tasks based on specs and design:
+**DO:** Get instructions for `tasks` and draft the tasks based on the specs and design:
 
 ```
 Here are the implementation tasks:
@@ -379,17 +359,10 @@ Here are the implementation tasks:
 
 ---
 
-Each checkbox becomes a unit of work in the apply phase. Does this task breakdown look right?
+Each checkbox becomes a unit of work in the apply phase.
 ```
 
-**PAUSE** - Wait for user approval/feedback.
-
-After approval, save to the `resolvedOutputPath` from `omp openspec instructions tasks --change "<name>" --json`.
-
-Then ask:
-> "Tasks are saved. Ready to implement?"
-
-**PAUSE** - Wait for user to confirm before implementation.
+Resolve outstanding implementation-scope choices, then save the tasks to the validated path. Stop here if the user requested planning only. If they selected implementation or the full cycle, continue to Apply without asking again; if their intended next step is unclear, ask whether to implement this scope or leave the plan ready.
 
 ---
 
@@ -416,19 +389,16 @@ Once Apply reports completion, summarize the work and introduce Archive.
 ```
 ## Archiving
 
-When a change is complete, we archive it. The archive workflow offers to merge its spec updates into your main specs, then moves the change to the archive folder.
+When a change is complete, we archive it. The archive workflow handles any spec updates to carry forward and moves the change to the archive folder.
 
 Archived changes become your project's decision history—you can always find them later to understand why something was built a certain way.
 ```
 
-**DO:** Archive the change (`--yes` answers the confirmation prompts, which you cannot answer from a tool call):
-```bash
-omp openspec archive "<name>" --yes
-```
+**DO:** If the user selected the full cycle or requested archiving, follow `/skill:openspec-archive-change` for this change. Otherwise, leave the change open and describe archiving as the next step. The archive workflow handles spec sync, preflight, lifecycle actions, and the archive move. If it pauses or cannot move the change, report where it stopped. If the skill is unavailable, end the tutorial at the completed phase rather than moving files yourself.
 
-**SHOW:**
+**SHOW** after a successful move:
 ```
-Archived to: `<planningHome.changesDir>/archive/<target-name>/` (the target name prepends today's date, unless the name already starts with a `YYYY-MM-DD-` prefix — then it is kept as-is, no second date)
+Archived to: <archivePath reported by the archive workflow>
 
 The change is now part of your project's history. The code is in your codebase, the decision record is preserved.
 ```
@@ -492,10 +462,10 @@ Try `/skill:openspec-propose` on something you actually want to build. You've go
 
 If the user says they need to stop, want to pause, or seem disengaged:
 
-```
-No problem! Your change is saved at the `changeRoot` reported by `omp openspec status --change "<name>" --json`.
+If a change exists, use `{"action":"status","change":"<name>"}` to identify its saved location and progress. Explain only what has happened so far:
 
-To pick up where we left off later, `omp openspec status --change "<name>" --json` shows exactly where the change stands.
+```
+Your work is saved at <changeRoot>. To pick up where you left off later, ask OpenSpec for the status of <name>, or use the skill for your next step:
 - `/skill:openspec-continue-change <name>` - Resume artifact creation
 - `/skill:openspec-apply-change <name>` - Jump to implementation (if tasks exist)
 
@@ -538,10 +508,8 @@ Exit gracefully.
 
 ## Guardrails
 
-- **Follow the EXPLAIN → DO → SHOW → PAUSE pattern** at key transitions (after explore, after proposal draft, after tasks, after archive)
-- **Keep narration light** during implementation—teach without lecturing
-- **Don't skip phases** even if the change is small—the goal is teaching the workflow
-- **Pause for acknowledgment** at marked points, but don't over-pause
+- Explain, do, and show each applicable phase. Pause only for a user decision that changes the task, implementation scope, or next workflow step.
+- Keep narration light during implementation—teach without lecturing.
 - **Handle exits gracefully**—never pressure the user to continue
 - **Use real codebase tasks**—don't simulate or use fake examples
 - **Adjust scope gently**—guide toward smaller tasks but respect user choice

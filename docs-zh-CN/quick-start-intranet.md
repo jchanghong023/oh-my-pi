@@ -67,7 +67,7 @@ omp
 - **内网协作**：`/collab2 1234` 开房，`/collab2 join 1234` 加入。仅在可信隔离内网使用。`OMP_OFFLINE` 为 `1`、`true`、`yes` 或 `on` 时连接 `10.239.93.104:9333`（忽略首尾空白及大小写），否则连接 `127.0.0.1:9333`。双方须连接同一服务器。
 - **画布**：`/sketch` 手绘或贴图标注。红区按提示手动打开本机地址；结果作为 PNG 加入草稿，手动发送，附加前可按 `Esc` 取消。
 - **隔离与确认**：`omp -P work` 隔离配置与会话；`omp --approval-mode always-ask` 要求确认工具标记的危险操作；`/workspace` 仅提醒写入范围，不是沙箱。
-- **需求与知识**：获授权后用 `omp openspec init` 初始化，再用 `/skill:openspec-propose` 起草变更。内置 OpenSpec 工作流遵循上游 schema，并按普通技能发现规则列出。`omp openwiki code --init` 生成仓库 Wiki；要让 Agent 查询已有 Wiki，先运行 `omp config set openwiki.tools.enabled true`。
+- **需求与知识**：在项目目录启动 OMP，用 `/skill:openspec-propose` 起草变更。项目尚未初始化时，可在会话中请 Agent 初始化 OpenSpec。内置技能默认直接调用 `openspec` 工具，关闭 Bash 后仍可使用；工作流遵循上游 schema，并按普通技能发现规则列出。`omp openwiki code --init` 生成仓库 Wiki；要让 Agent 查询已有 Wiki，先运行 `omp config set openwiki.tools.enabled true`。
 - **编排**：用 `/loopn` 循环提交一条或多条指令；[Goal Autopilot](../openspec/changes/migrate-fork-features-to-new/specs/spec-driven-orchestration/spec.md#requirement-无人值守目标的生命周期) 用于无人值守长任务。
 
 更多见[个人命令规格](../openspec/changes/migrate-fork-features-to-new/specs/personal-commands/spec.md)、[已批准需求](../openspec/changes/migrate-fork-features-to-new/specs/)与[上游快捷键](../docs/keybindings.md)；fork 绑定以上述差异为准。

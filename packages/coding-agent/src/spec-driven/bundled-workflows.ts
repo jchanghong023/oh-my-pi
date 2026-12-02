@@ -27,34 +27,9 @@ import { embeddedBundledWorkflowArchive } from "./bundled-workflows-archive";
 export const BUNDLED_WORKFLOW_NAMES = ["openspec", "superpowers", "developer-test-agent"] as const;
 export type BundledWorkflowName = (typeof BUNDLED_WORKFLOW_NAMES)[number];
 
-/** Files that prove a checkout's vendored root is complete before it is used. */
-export const BUNDLED_WORKFLOW_SOURCE_MARKERS: Record<BundledWorkflowName, readonly string[]> = {
-	openspec: [
-		"LICENSE",
-		"package.json",
-		"schemas/spec-driven/schema.yaml",
-		"skills/openspec-new-change/SKILL.md",
-		"src/cli/index.ts",
-	],
-	superpowers: ["LICENSE", "skills/using-superpowers/SKILL.md"],
-	"developer-test-agent": [
-		"package.json",
-		"scripts/local-gitbranch.js",
-		"skills/SKILL.md",
-		"skills/generate-ut/SKILL.md",
-	],
-};
-
-/** Files that prove an extracted archive root is complete and usable. */
-export const BUNDLED_WORKFLOW_PACKAGED_MARKERS: Record<BundledWorkflowName, readonly string[]> = {
-	openspec: [
-		"LICENSE",
-		"bin/openspec.js",
-		"dist/core/artifact-graph/omp-cli.js",
-		"dist/package.json",
-		"schemas/spec-driven/schema.yaml",
-		"skills/openspec-new-change/SKILL.md",
-	],
+/** Files that prove a vendored or extracted workflow tree is complete before use. */
+export const BUNDLED_WORKFLOW_MARKERS: Record<BundledWorkflowName, readonly string[]> = {
+	openspec: ["LICENSE", "schemas/spec-driven/schema.yaml", "skills/openspec-new-change/SKILL.md"],
 	superpowers: ["LICENSE", "skills/using-superpowers/SKILL.md"],
 	"developer-test-agent": [
 		"package.json",
@@ -87,8 +62,8 @@ function isBundledWorkflowName(value: string): value is BundledWorkflowName {
 }
 
 /**
- * Resolve the absolute directory holding a workflow's `skills` (and OpenSpec's
- * CLI files or the Developer Test Agent's runtime scripts).
+ * Resolve the absolute directory holding a workflow's `skills`, OpenSpec's
+ * schemas, or the Developer Test Agent's runtime scripts.
  *
  * In a checkout this is `vendor/<name>`. In a compiled or bundled artifact it
  * is a verified extraction under `<agentDir>/cache/bundled-workflows/<digest>`.
@@ -114,7 +89,7 @@ function cacheRootFor(agentDir: string | undefined): string {
 
 async function resolveSourceRoot(name: BundledWorkflowName, agentDir: string | undefined): Promise<string> {
 	const root = path.join(SOURCE_PACKAGE_ROOT, "vendor", name);
-	const missing = await firstMissingMarker(root, BUNDLED_WORKFLOW_SOURCE_MARKERS[name]);
+	const missing = await firstMissingMarker(root, BUNDLED_WORKFLOW_MARKERS[name]);
 	if (!missing) return fs.realpath(root);
 
 	// npm ships `src` but not `vendor/`; the release build emits the same single
@@ -186,7 +161,7 @@ function resolveArchiveRoot(
 		resolved = extraction
 			.then(async base => {
 				const root = path.join(base, name);
-				const missing = await firstMissingMarker(root, BUNDLED_WORKFLOW_PACKAGED_MARKERS[name]);
+				const missing = await firstMissingMarker(root, BUNDLED_WORKFLOW_MARKERS[name]);
 				if (missing) throw new Error(`Bundled ${name} resources are incomplete (${missing})`);
 				return fs.realpath(root);
 			})
@@ -228,10 +203,7 @@ async function extractArchive(archivePath: string, digest: string, cacheRoot: st
 					}
 				}
 				for (const name of BUNDLED_WORKFLOW_NAMES) {
-					const missing = await firstMissingMarker(
-						path.join(temporary, name),
-						BUNDLED_WORKFLOW_PACKAGED_MARKERS[name],
-					);
+					const missing = await firstMissingMarker(path.join(temporary, name), BUNDLED_WORKFLOW_MARKERS[name]);
 					if (missing) throw new Error(`Bundled workflow archive is incomplete (${missing})`);
 				}
 				await fs.writeFile(path.join(temporary, COMPLETE_MARKER), digest, { flag: "wx" });
@@ -316,7 +288,7 @@ async function isPublished(root: string, marker: string, digest: string): Promis
 		return false;
 	}
 	for (const name of BUNDLED_WORKFLOW_NAMES) {
-		if (await firstMissingMarker(path.join(root, name), BUNDLED_WORKFLOW_PACKAGED_MARKERS[name])) return false;
+		if (await firstMissingMarker(path.join(root, name), BUNDLED_WORKFLOW_MARKERS[name])) return false;
 	}
 	return true;
 }

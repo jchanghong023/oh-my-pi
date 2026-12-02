@@ -11,12 +11,9 @@ export const MAX_WHY_SECTION_LENGTH = 1000;
 export const MAX_REQUIREMENT_TEXT_LENGTH = 500;
 export const MAX_DELTAS_PER_CHANGE = 10;
 
-// The Purpose `omp openspec archive` writes into a main spec it creates when the
-// delta introduced the capability without a usable `## Purpose`. Named here, and
-// composed from these two halves at the write site, so validation recognises the
-// placeholder through the same definition that produces it: a second, hand-copied
-// spelling would stop matching the day the wording changed, and a check that
-// matches nothing looks exactly like a check that found nothing.
+// Canonical fallback Purpose for a new main spec whose delta has no usable
+// `## Purpose`. Generation and validation share these exact strings so the
+// validator also recognizes placeholders already written to existing specs.
 export const PURPOSE_PLACEHOLDER_PREFIX = 'TBD - created by archiving change ';
 export const PURPOSE_PLACEHOLDER_SUFFIX = '. Update Purpose after archive.';
 
@@ -48,17 +45,17 @@ export const VALIDATION_MESSAGES = {
   // Warnings
   PURPOSE_TOO_BRIEF: `Purpose section is too brief (less than ${MIN_PURPOSE_LENGTH} characters)`,
   PURPOSE_IS_PLACEHOLDER:
-    'Purpose section is still a placeholder rather than a Purpose anyone wrote (the sentence `omp openspec archive` ' +
-    'writes for a new capability, or a `TBD`/`TODO` marker left in its place). Replace it with what this ' +
-    'capability is for, editing the main spec directly: a `## Purpose` in a delta is read only when the ' +
-    'capability is created, so it cannot replace this one.',
+    'Purpose section is still a placeholder rather than a Purpose anyone wrote (the fallback used when ' +
+    'creating a main spec during archive, or a `TBD`/`TODO` marker left in its place). Replace it with ' +
+    'what this capability is for, editing the main spec directly: a `## Purpose` in a delta is read ' +
+    'only when the capability is created, so it cannot replace this one.',
   REQUIREMENT_TOO_LONG: `Requirement text is very long (>${MAX_REQUIREMENT_TEXT_LENGTH} characters). Move examples and edge cases into scenarios, or split it into separate requirements that each state one behavior.`,
   DELTA_DESCRIPTION_TOO_BRIEF: 'Delta description is too brief',
   DELTA_MISSING_REQUIREMENTS: 'Delta should include requirements',
   
   // Guidance snippets (appended to primary messages for remediation)
   GUIDE_NO_DELTAS:
-    'No deltas found. Ensure your change has a specs/ directory with capability folders (e.g. specs/http-server/spec.md) containing .md files that use delta headers (## ADDED/MODIFIED/REMOVED/RENAMED Requirements) and that each requirement includes at least one "#### Scenario:" block. If this change intentionally modifies no specs (pure refactor, tooling, docs), set "skip_specs: true" in the change\'s .openspec.yaml instead. Tip: run "omp openspec change show <change-id> --json --deltas-only" to inspect parsed deltas.',
+    'No deltas found. Ensure your change has a specs/ directory with capability folders (e.g. specs/http-server/spec.md) containing .md files that use delta headers (## ADDED/MODIFIED/REMOVED/RENAMED Requirements) and that each requirement includes at least one "#### Scenario:" block. If this change intentionally modifies no specs (pure refactor, tooling, docs), set "skip_specs: true" in the change\'s .openspec.yaml instead. To inspect parsed deltas, call the `openspec` tool with `{"action":"show","kind":"change","id":"<change-id>"}`.',
   GUIDE_MISSING_SPEC_SECTIONS:
     'Missing required sections. Expected headers: "## Purpose" and "## Requirements". Example:\n## Purpose\n[brief purpose]\n\n## Requirements\n### Requirement: Clear requirement statement\nUsers SHALL ...\n\n#### Scenario: Descriptive name\n- **WHEN** ...\n- **THEN** ...',
   GUIDE_MISSING_CHANGE_SECTIONS:

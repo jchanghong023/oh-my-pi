@@ -5,13 +5,14 @@ import {
   resolveCurrentPlanningHomeSync,
   type PlanningHome,
 } from './planning-home.js';
-import { readProjectConfig } from './project-config.js';
+import { readProjectConfig, type ProjectConfig } from './project-config.js';
 
 export type OpenSpecRootSource = 'nearest' | 'implicit';
 
 export interface ResolveOpenSpecRootOptions {
   startPath?: string;
   allowImplicitRoot?: boolean;
+  includeProjectConfig?: boolean;
 }
 
 export interface ResolvedOpenSpecRoot {
@@ -21,6 +22,8 @@ export interface ResolvedOpenSpecRoot {
   archiveDir: string;
   defaultSchema: 'spec-driven';
   source: OpenSpecRootSource;
+  projectConfig?: ProjectConfig | null;
+  configWarnings?: string[];
 }
 
 export type RootSelectionDiagnostic = OpenSpecDiagnostic;
@@ -45,12 +48,16 @@ export async function resolveOpenSpecRoot(
     throw new RootSelectionError(
       'No OpenSpec root found from the current directory.',
       'no_openspec_root',
-      { target: 'openspec.root', fix: 'Run omp openspec init to create a root here.' }
+      { target: 'openspec.root', fix: 'Use the OpenSpec tool with action "init" to create a root here.' }
     );
   }
   const rootPath = nearestRoot ?? resolveCurrentPlanningHomeSync({ startPath }).root;
+  const configWarnings: string[] = [];
+  let projectConfig: ProjectConfig | null;
   try {
-    readProjectConfig(rootPath);
+    projectConfig = readProjectConfig(rootPath, options.includeProjectConfig
+      ? (message) => configWarnings.push(message)
+      : undefined);
   } catch (error) {
     if (error instanceof OpenSpecError) {
       throw new RootSelectionError(error.message, error.diagnostic.code, {
@@ -68,6 +75,8 @@ export async function resolveOpenSpecRoot(
     archiveDir: path.join(changesDir, 'archive'),
     defaultSchema: 'spec-driven',
     source: nearestRoot ? 'nearest' : 'implicit',
+    ...(options.includeProjectConfig ? { projectConfig } : {}),
+    ...(configWarnings.length > 0 ? { configWarnings } : {}),
   };
 }
 

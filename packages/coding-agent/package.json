@@ -39,9 +39,11 @@
 		"dist/*.node",
 		"dist/*.json-*.zst",
 		"dist/bundled-workflows.tar*.gz",
+		"dist/openspec-vendor.js",
 		"dist/openwiki-vendor.js",
 		"dist/openwiki-resources.generated.txt",
 		"scripts",
+		"!scripts/openspec-vendor-entry.ts",
 		"!scripts/openwiki-vendor-entry.ts",
 		"examples",
 		"README.md",
@@ -52,6 +54,7 @@
 	"main": "./src/index.ts",
 	"types": "./src/index.ts",
 	"imports": {
+		"#openspec-vendor": "./scripts/openspec-vendor-selector.js",
 		"#openwiki-vendor": {
 			"types": "./scripts/openwiki-vendor-types.d.ts",
 			"default": "./scripts/openwiki-vendor-selector.js"

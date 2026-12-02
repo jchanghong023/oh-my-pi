@@ -110,8 +110,6 @@ export const joinHelp = { description: "Join a shared collab session (same as /j
 
 export const modelsHelp = { description: "List, search, and refresh available models" } satisfies CommandMetadata;
 
-export const openspecHelp = { description: "Run the bundled OpenSpec CLI" } satisfies CommandMetadata;
-
 export const openwikiHelp = {
 	description: "Generate and manage repository OpenWiki documentation",
 } satisfies CommandMetadata;

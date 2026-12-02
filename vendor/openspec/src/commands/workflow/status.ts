@@ -28,8 +28,6 @@ import {
   validateChangeExists,
   validateSchemaExists,
   getAvailableChanges,
-  getStatusIndicator,
-  getStatusColor,
 } from './shared.js';
 
 // -----------------------------------------------------------------------------
@@ -276,5 +274,35 @@ export function printStatusText(status: ChangeStatus): void {
 
   if (nextStep) {
     console.log(`Next: ${nextStep.command}`);
+  }
+}
+
+function getStatusColor(status: ChangeStatus['artifacts'][number]['status']): (text: string) => string {
+  if (process.env.NO_COLOR === '1' || process.env.NO_COLOR === 'true') {
+    return (text) => text;
+  }
+  switch (status) {
+    case 'done':
+      return chalk.green;
+    case 'skipped':
+      return chalk.gray;
+    case 'ready':
+      return chalk.yellow;
+    case 'blocked':
+      return chalk.red;
+  }
+}
+
+function getStatusIndicator(status: ChangeStatus['artifacts'][number]['status']): string {
+  const color = getStatusColor(status);
+  switch (status) {
+    case 'done':
+      return color('[x]');
+    case 'skipped':
+      return color('[~]');
+    case 'ready':
+      return color('[ ]');
+    case 'blocked':
+      return color('[-]');
   }
 }

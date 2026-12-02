@@ -59,11 +59,10 @@ import { captureProgramResumeToken } from "./utils/program-resume-token";
 import {
 	commands,
 	isHelpOrVersion,
-	resolveBundledWorkflowInvocation,
 	resolveCliArgv,
+	resolveSuperpowersInvocation,
 	resolveTopLevelCommand,
 } from "./cli-commands";
-import type * as OpenSpecCli from "./spec-driven/openspec-cli";
 import type * as SuperpowersCli from "./spec-driven/superpowers";
 
 // Capture OSC7577_TOKEN into memory and remove it from process.env before any
@@ -605,23 +604,15 @@ export async function runCli(argv: string[]): Promise<void> {
 	// Also before anything is spawned: a startup-enabled JSC jitdump stays this process's.
 	if (isProcessEntry) adoptJitDump();
 
-	// These bundled workflows own all subcommand flags, including nested --help.
-	// Resolve the command behind leading launch flags too (`omp --cwd <dir>
-	// openspec list`), keeping the leading `--cwd` as the child's actual cwd.
-	// Only scan for the passthrough when one of its command names is present.
-	if (resolvedArgv.includes("openspec") || resolvedArgv.includes("superpowers")) {
-		const invocation = resolveBundledWorkflowInvocation(resolvedArgv, invocationCwd);
+	// Superpowers owns all of its arguments, including nested --help. Resolve it
+	// behind leading launch flags too (`omp --cwd <dir> superpowers ...`), keeping
+	// the leading `--cwd` as the script's actual cwd.
+	if (resolvedArgv.includes("superpowers")) {
+		const invocation = resolveSuperpowersInvocation(resolvedArgv, invocationCwd);
 		if (invocation) {
-			runningCommand = invocation.command;
-			const cwd = invocation.cwd ?? invocationCwd;
-			if (invocation.command === "openspec") {
-				const { runOpenSpecCli }: typeof OpenSpecCli = require("./spec-driven/openspec-cli");
-				const result = await runOpenSpecCli(invocation.args, { cwd, stdio: "inherit" });
-				process.exitCode = result.exitCode;
-			} else {
-				const { runSuperpowersCommand }: typeof SuperpowersCli = require("./spec-driven/superpowers");
-				process.exitCode = await runSuperpowersCommand(invocation.args, cwd);
-			}
+			runningCommand = "superpowers";
+			const { runSuperpowersCommand }: typeof SuperpowersCli = require("./spec-driven/superpowers");
+			process.exitCode = await runSuperpowersCommand(invocation.args, invocation.cwd ?? invocationCwd);
 			return;
 		}
 	}

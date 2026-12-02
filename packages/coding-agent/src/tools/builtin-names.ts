@@ -2,6 +2,7 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 
 export const BUILTIN_TOOL_NAMES = [
 	"read",
+	"openspec",
 	"bash",
 	"edit",
 	"ast_grep",
@@ -63,6 +64,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	read: { summary: "Read files, directories, URLs, archives, and databases", defaultState: "on" },
 	edit: { summary: "Edit files in place", defaultState: "on" },
 	write: { summary: "Create or overwrite files", defaultState: "on" },
+	openspec: { summary: "Inspect and manage OpenSpec changes and specifications", defaultState: "on" },
 	bash: { summary: "Execute shell commands", defaultState: "on" },
 	grep: { summary: "Search file contents by regex", defaultState: "on" },
 	glob: { summary: "Find files by glob pattern", defaultState: "on" },

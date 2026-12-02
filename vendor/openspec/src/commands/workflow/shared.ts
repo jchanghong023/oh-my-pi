@@ -5,16 +5,16 @@
  * multiple artifact workflow commands.
  */
 
-import chalk from 'chalk';
 import path from 'path';
 import {
   describeNestedChange,
   findNestedChangesIn,
 } from '../../utils/nested-change.js';
 import * as fs from 'fs';
+import { OpenSpecError } from '../../core/errors.js';
+import { FileSystemUtils } from '../../utils/file-system.js';
 import { getSchemaDir, listSchemas } from '../../core/artifact-graph/index.js';
 import type { OperationLifecycleFields } from '../../core/lifecycle.js';
-import { isRootSelectionError } from '../../core/root-selection.js';
 
 // -----------------------------------------------------------------------------
 // Types
@@ -75,6 +75,7 @@ export interface ArchiveInstructions extends OperationLifecycleFields {
   context?: string;
   /** Current advisory guidance for archive. */
   operationGuidance?: string[];
+  warnings?: string[];
 }
 
 export interface CreateInstructions extends OperationLifecycleFields {
@@ -97,8 +98,8 @@ export function printJson(payload: unknown): void {
 }
 
 export function statusFromError(error: unknown): ChangeCommandStatus {
-  if (isRootSelectionError(error)) {
-    return { ...error.diagnostic };
+  if (error instanceof OpenSpecError) {
+    return { ...error.diagnostic, severity: 'error' };
   }
 
   return {
@@ -106,49 +107,6 @@ export function statusFromError(error: unknown): ChangeCommandStatus {
     code: 'change_error',
     message: error instanceof Error ? error.message : String(error),
   };
-}
-
-/**
- * Checks if color output is disabled via NO_COLOR env or --no-color flag.
- */
-export function isColorDisabled(): boolean {
-  return process.env.NO_COLOR === '1' || process.env.NO_COLOR === 'true';
-}
-
-/**
- * Gets the color function based on status.
- */
-export function getStatusColor(status: 'done' | 'skipped' | 'ready' | 'blocked'): (text: string) => string {
-  if (isColorDisabled()) {
-    return (text: string) => text;
-  }
-  switch (status) {
-    case 'done':
-      return chalk.green;
-    case 'skipped':
-      return chalk.gray;
-    case 'ready':
-      return chalk.yellow;
-    case 'blocked':
-      return chalk.red;
-  }
-}
-
-/**
- * Gets the status indicator for an artifact.
- */
-export function getStatusIndicator(status: 'done' | 'skipped' | 'ready' | 'blocked'): string {
-  const color = getStatusColor(status);
-  switch (status) {
-    case 'done':
-      return color('[x]');
-    case 'skipped':
-      return color('[~]');
-    case 'ready':
-      return color('[ ]');
-    case 'blocked':
-      return color('[-]');
-  }
 }
 
 /**
@@ -208,22 +166,26 @@ export async function validateChangeExists(
   projectRoot: string,
   changesDir = path.join(projectRoot, 'openspec', 'changes')
 ): Promise<string> {
-  const newChangeHint = 'omp openspec new change <name>';
+  const newChangeHint = 'Call the openspec tool with {"action":"new_change","change":"<name>"}.';
 
   if (!changeName) {
     const available = await getAvailableChanges(projectRoot, changesDir);
     if (available.length === 0) {
-      throw new Error(`No changes found. Create one with: ${newChangeHint}`);
+      throw new OpenSpecError('No changes found.', 'missing_change', { target: 'change', fix: newChangeHint });
     }
-    throw new Error(
-      `Missing required option --change. Available changes:\n  ${available.join('\n  ')}`
+    throw new OpenSpecError(
+      `Missing required field 'change'. Available changes:\n  ${available.join('\n  ')}`,
+      'missing_change',
+      { target: 'change' }
     );
   }
 
   // Validate change name format to prevent path traversal
   const lookupError = validateChangeLookupName(changeName);
   if (lookupError) {
-    throw new Error(`Invalid change name '${changeName}': ${lookupError}`);
+    throw new OpenSpecError(`Invalid change name '${changeName}': ${lookupError}`, 'invalid_change', {
+      target: changeName,
+    });
   }
 
   // Check directory existence directly
@@ -233,13 +195,26 @@ export async function validateChangeExists(
   if (!exists) {
     const available = await getAvailableChanges(projectRoot, changesDir);
     if (available.length === 0) {
-      throw new Error(
-        `Change '${changeName}' not found. No changes exist. Create one with: ${newChangeHint}`
-      );
+      throw new OpenSpecError(`Change '${changeName}' not found. No changes exist.`, 'change_not_found', {
+        target: changeName,
+        fix: newChangeHint,
+      });
     }
-    throw new Error(
-      `Change '${changeName}' not found. Available changes:\n  ${available.join('\n  ')}`
+    throw new OpenSpecError(
+      `Change '${changeName}' not found. Available changes:\n  ${available.join('\n  ')}`,
+      'change_not_found',
+      { target: changeName }
     );
+  }
+
+  // Check against changesDir itself so a project-owned linked OpenSpec tree
+  // stays supported, but a child cannot redirect the lookup outside it.
+  try {
+    FileSystemUtils.assertPathWithin(changesDir, changePath);
+  } catch (error) {
+    throw new OpenSpecError(error instanceof Error ? error.message : String(error), 'invalid_change_path', {
+      target: changeName,
+    });
   }
 
   // The directory exists but is a namespace folder wrapping nested change
@@ -247,7 +222,7 @@ export async function validateChangeExists(
   // work that is in fact there, so say what is actually wrong instead (#1846).
   const nested = await findNestedChangesIn(changesDir, changeName);
   if (nested) {
-    throw new Error(describeNestedChange(nested));
+    throw new OpenSpecError(describeNestedChange(nested), 'nested_change', { target: changeName });
   }
 
   return changeName;
@@ -263,8 +238,10 @@ export function validateSchemaExists(schemaName: string, projectRoot?: string): 
   const schemaDir = getSchemaDir(schemaName, projectRoot);
   if (!schemaDir) {
     const availableSchemas = listSchemas(projectRoot);
-    throw new Error(
-      `Schema '${schemaName}' not found. Available schemas:\n  ${availableSchemas.join('\n  ')}`
+    throw new OpenSpecError(
+      `Schema '${schemaName}' not found. Available schemas:\n  ${availableSchemas.join('\n  ')}`,
+      'schema_not_found',
+      { target: schemaName }
     );
   }
   return schemaName;

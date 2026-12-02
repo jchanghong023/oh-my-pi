@@ -1,7 +1,7 @@
 ---
 name: openspec-new-change
-description: Start a new OpenSpec change using the experimental artifact workflow. Use when the user wants to create a new feature, fix, or modification with a structured step-by-step approach. Also use when the user says "omp openspec new change" or "opsx new".
-allowed-tools: Bash(omp openspec:*)
+description: Start a new OpenSpec change by scaffolding it and showing the first artifact instructions. Use when the user requests structured step-by-step planning, "openspec new change", or "opsx new".
+allowed-tools: openspec
 license: MIT
 compatibility: Requires OMP with built-in OpenSpec; skills are discovered natively and updated with OMP releases.
 metadata:
@@ -9,85 +9,19 @@ metadata:
   version: "1.0"
 ---
 
-Start a new change using the experimental artifact-driven approach.
+Scaffold a change and show its first artifact instructions. NEVER write artifact bodies or edit project code in this workflow.
 
-**Project check:** Before entering this workflow, run `omp openspec context --json` from the current working directory. Use its `root.path`: the nearest ancestor project directory containing `openspec/`, not `openspec/` itself or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, stop and report the error before writing; NEVER fall back to another root.
+**Project check:** Call `openspec` with `{ "action": "context" }`. Its `root.path` is the authoritative project root, not the `openspec/` directory or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, report the tool's diagnostic and stop before writing. NEVER fall back to another root.
 
-With no local root:
+- **Auto-selected workflow, no local root:** Continue the request without OpenSpec; do not mention setup.
+- **Explicit OpenSpec request, no local root:** Report that no OpenSpec project was found. If the request includes initialization, call `openspec` with `{ "action": "init" }` and repeat the project check. Otherwise offer initialization or continuation without OpenSpec; those are different work.
 
-- **Auto-selected**: you chose this workflow yourself, without the user naming OpenSpec, naming this skill, or invoking this skill by name. Stop using OpenSpec and answer the request normally, as you would in a project without OpenSpec. Do not ask them to set anything up and do not mention OpenSpec setup.
-- **Explicit OpenSpec request**: the user named OpenSpec, named this skill, or invoked this skill by name. Stop before writing and offer `omp openspec init` or continuing without OpenSpec. Wait for explicit initialization authorization before running init; an OpenSpec workflow request alone does not authorize it.
+NEVER create `openspec/` or scaffold a change by hand.
 
-In both branches, NEVER create `openspec/` or planning materials implicitly, by hand, or through another command. After authorized initialization, rerun the project check before continuing.
+1. **Identify the change.** Accept a kebab-case name or derive one from the description (e.g. “add user authentication” → `add-user-auth`). If the request does not specify what to build or fix, ask for a description. If the supplied name is invalid, ask for a valid one.
+2. **Choose the schema.** Use the configured default unless the user selects a specific schema. If they ask which workflows exist, call `openspec` with `{ "action": "schemas" }` and show the options; let them choose when the choice determines which workflow to create.
+3. **Read creation instructions.** Skip to step 5 if continuing an existing change. Otherwise call `openspec` with `{ "action": "instructions", "artifact": "create" }`. On a root diagnostic, follow the project check; on any other failure, report the diagnostic and stop. If `lifecycleError` is present, report its `issues` and `fix` and stop. Use lifecycle actions only from these instructions: handle `lifecycle.before` once before creation, following `lifecycle.handling` and each action's `instructions`. A decision about a configured action is not approval to create the change. NEVER use the shell for OpenSpec operations.
+4. **Scaffold the change.** Call `openspec` with `{ "action": "new_change", "change": "<name>" }`; include `"schema": "<schema-name>"` only if selected. If the tool reports a name collision, suggest continuing the existing change or choosing a different name; on any other failure, report the diagnostic and stop. After success, handle `lifecycle.completed` once from the same instructions, following the same handling. If an action fails, keep the scaffold and report the failure; before retrying, inspect what it already did.
+5. **Show the first ready artifact.** Call `openspec` with `{ "action": "status", "change": "<name>" }`. Use `planningHome`, `changeRoot`, `artifactPaths`, and `nextSteps` instead of assuming repo-local paths. For the first artifact marked `ready`, call `openspec` with `{ "action": "instructions", "change": "<name>", "artifact": "<artifact-id>" }`. If none are ready, report status and any blockers. On tool failure, report the diagnostic.
 
-**Input**: The user's request should include a change name (kebab-case) OR a description of what they want to build.
-
-**Steps**
-
-1. **If no clear input provided, ask what they want to build**
-
-   Ask the user (open-ended, no preset options):
-   > "What change do you want to work on? Describe what you want to build or fix."
-
-   From their description, derive a kebab-case name (e.g., "add user authentication" → `add-user-auth`).
-
-   **IMPORTANT**: Do NOT proceed without understanding what the user wants to build.
-
-2. **Determine the workflow schema**
-
-   Use the default schema (omit `--schema`) unless the user explicitly requests a different workflow.
-
-   **Use a different schema only if the user mentions:**
-   - A specific schema name → use `--schema <name>`
-   - "show workflows" or "what workflows" → run `omp openspec schemas --json` and let them choose
-
-   **Otherwise**: Omit `--schema` to use the default.
-
-3. **Create the change directory**
-
-   If the user is continuing an existing change, skip this step and use its status.
-
-   Use `omp openspec instructions create --json` as the **Project check** for creation. Follow the root and error rules above. If an older CLI returns JSON without a `root` field, use `omp openspec list --json` for the check and continue without lifecycle actions.
-
-   If `lifecycleError` is present, report its `issues` and `fix` and stop before creating any files. If `lifecycle.before` is present, handle those actions once following `lifecycle.handling`.
-
-   ```bash
-   omp openspec new change "<name>"
-   ```
-   Add `--schema <name>` only if the user requested a specific workflow.
-   This creates a scaffolded change in the planning home resolved by the CLI.
-
-   If `omp openspec new change` fails, report the error and stop. Otherwise, handle `lifecycle.completed` once from the earlier response, following `lifecycle.handling`, before writing any planning artifacts. If an action fails, keep the change and report what happened. If the user asks to retry, check what the action already did.
-
-4. **Show the artifact status**
-   ```bash
-   omp openspec status --change "<name>" --json
-   ```
-   Use the returned `planningHome`, `changeRoot`, `artifactPaths`, and `nextSteps` instead of assuming repo-local paths.
-
-5. **Get instructions for the first artifact**
-   The first artifact depends on the schema (e.g., `proposal` for spec-driven).
-   Check the status output to find the first artifact with status "ready".
-   ```bash
-   omp openspec instructions <first-artifact-id> --change "<name>"
-   ```
-   This outputs the template and context for creating the first artifact.
-
-6. **STOP and wait for user direction**
-
-**Output**
-
-After completing the steps, summarize:
-- Change name and location
-- Schema/workflow being used and its artifact sequence
-- Current status (0/N artifacts complete)
-- The template for the first artifact
-- Prompt: "Ready to create the first artifact? Just describe what this change is about and I'll draft it, or ask me to continue."
-
-**Guardrails**
-- Do NOT create any artifacts yet - just show the instructions
-- Do NOT advance beyond showing the first artifact template
-- If the name is invalid (not kebab-case), ask for a valid name
-- If a change with that name already exists, suggest continuing that change instead
-- Pass --schema if using a non-default workflow
-- Take lifecycle actions only from the step 3 read, never from `omp openspec lifecycle actions`. What an action does, including pausing for input, comes from its own `instructions`
+**Output:** Report the change name and location, schema and artifact sequence, progress (N/M complete), and the first ready artifact's template if available. Point to `/skill:openspec-continue-change` to draft it. Stop without writing artifacts.

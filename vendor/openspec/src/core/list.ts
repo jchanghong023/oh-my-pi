@@ -1,21 +1,26 @@
 import { promises as fs } from 'fs';
 import path from 'path';
-import { getTaskProgressForChange, formatTaskStatus } from '../utils/task-progress.js';
-import { readFileSync, type Dirent } from 'fs';
+import { formatTaskStatus, getTaskProgressDetailForChange, type SchemaGlobCache } from '../utils/task-progress.js';
+import type { Dirent } from 'fs';
 import { MarkdownParser } from './parsers/markdown-parser.js';
 import type { RootOutput } from './root-selection.js';
-import { discoverSpecFiles } from '../utils/spec-discovery.js';
+import { discoverSpecFiles, type DiscoveredSpec } from '../utils/spec-discovery.js';
 import {
   describeNestedChange,
   findNestedChanges,
   type NestedChangeFinding,
 } from '../utils/nested-change.js';
 
-interface ChangeInfo {
+export interface ChangeListInfo {
   name: string;
   completedTasks: number;
   totalTasks: number;
   lastModified: Date;
+  status: 'no-tasks' | 'complete' | 'in-progress';
+  unreadableTaskFiles?: string[];
+}
+
+interface ChangeInfo extends ChangeListInfo {
   archived: boolean;
   /** Set when the entry is a namespace folder rather than a change (#1846). */
   nested?: string[];
@@ -99,6 +104,29 @@ async function getLastModified(dirPath: string, archived: boolean = false): Prom
   return latest;
 }
 
+export async function getChangeListInfo(
+  changesDir: string,
+  name: string,
+  projectRoot: string,
+  schemaCache: SchemaGlobCache,
+  archived = false,
+): Promise<ChangeListInfo> {
+  const { total, completed, unreadable } = await getTaskProgressDetailForChange(changesDir, name, projectRoot, schemaCache);
+  return {
+    name,
+    completedTasks: completed,
+    totalTasks: total,
+    lastModified: await getLastModified(path.join(changesDir, name), archived),
+    status: total === 0 ? 'no-tasks' : completed === total ? 'complete' : 'in-progress',
+    ...(unreadable.length ? { unreadableTaskFiles: unreadable } : {}),
+  };
+}
+
+export async function getSpecRequirementCount({ id, specFile }: DiscoveredSpec): Promise<number> {
+  const content = await fs.readFile(specFile, 'utf-8');
+  return new MarkdownParser(content).parseSpec(id).requirements.length;
+}
+
 /**
  * Format a date as relative time (e.g., "2 hours ago", "3 days ago")
  */
@@ -171,15 +199,10 @@ export class ListCommand {
         nestedFindings.map((finding) => [finding.name, finding])
       );
 
+      const schemaCache: SchemaGlobCache = new Map();
       for (const changeDir of changeDirs) {
-        const progress = await getTaskProgressForChange(changeDir.parent, changeDir.name, targetPath);
-        const changePath = path.join(changeDir.parent, changeDir.name);
-        const lastModified = await getLastModified(changePath, changeDir.archived);
         changes.push({
-          name: changeDir.name,
-          completedTasks: progress.completed,
-          totalTasks: progress.total,
-          lastModified,
+          ...await getChangeListInfo(changeDir.parent, changeDir.name, targetPath, schemaCache, changeDir.archived),
           archived: changeDir.archived,
           ...(!changeDir.archived && nestedByName.has(changeDir.name)
             ? { nested: nestedByName.get(changeDir.name)!.nested }
@@ -201,7 +224,7 @@ export class ListCommand {
           completedTasks: c.completedTasks,
           totalTasks: c.totalTasks,
           lastModified: c.lastModified.toISOString(),
-          status: c.totalTasks === 0 ? 'no-tasks' : c.completedTasks === c.totalTasks ? 'complete' : 'in-progress',
+          status: c.status,
           ...(includeArchived ? { archived: c.archived } : {}),
           ...(c.nested ? { nested: c.nested } : {})
         }));
@@ -272,15 +295,12 @@ export class ListCommand {
 
     type SpecInfo = { id: string; requirementCount: number };
     const specs: SpecInfo[] = [];
-    for (const { id, specFile } of discovered) {
+    for (const spec of discovered) {
       try {
-        const content = readFileSync(specFile, 'utf-8');
-        const parser = new MarkdownParser(content);
-        const spec = parser.parseSpec(id);
-        specs.push({ id, requirementCount: spec.requirements.length });
+        specs.push({ id: spec.id, requirementCount: await getSpecRequirementCount(spec) });
       } catch {
         // If spec cannot be read or parsed, include with 0 count
-        specs.push({ id, requirementCount: 0 });
+        specs.push({ id: spec.id, requirementCount: 0 });
       }
     }
 

@@ -90,9 +90,9 @@ function resolveTrustedSpecPath(
     const root = FileSystemUtils.canonicalizeExistingPath(path.dirname(specPath));
     // An external capability link is deliberate and supported (see
     // assertDiscoveredSpecPath), so it is not refused here. What was wrong is
-    // that the write was silent: the CLI reported the in-project path while
-    // writing somewhere else entirely, so a link swapped underneath a repo
-    // left nothing on screen to notice. Name the real destination instead.
+    // that the write was silent: it reported the in-project path while writing
+    // somewhere else entirely, so a link swapped underneath a repo left
+    // nothing on screen to notice. Name the real destination instead.
     if (projectRoot && !isLexicallyWithin(FileSystemUtils.canonicalizeExistingPath(projectRoot), root)) {
       process.emitWarning(
         `Capability '${path.basename(path.dirname(specPath))}' links outside the project; writing to ${root}`,
@@ -433,11 +433,11 @@ export async function buildUpdatedSpec(
       );
     } else if (overview && overview.length < MIN_PURPOSE_LENGTH) {
       // The placeholder always cleared this threshold, so a carried Purpose is
-      // the first way archive can leave a spec that `validate --strict` fails.
+      // the first way archive can leave a spec that fails strict validation.
       // Measured on the parsed overview, which is what the validator reads.
       warn(
         `${specName} - carried Purpose is under ${MIN_PURPOSE_LENGTH} characters; ` +
-          `omp openspec validate --strict reports it as too brief.`
+          `the openspec tool's validate action with strict: true reports it as too brief.`
       );
     }
   }

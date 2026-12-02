@@ -9,23 +9,24 @@ import type { Ora } from 'ora';
 import path from 'path';
 import * as fs from 'fs';
 import {
-  loadChangeContext,
   generateInstructions,
-  resolveSchema,
+  loadChangeContext,
   resolveArtifactOutputs,
+  resolveSchema,
+  TemplateLoadError,
   type ArtifactInstructions,
+  type ChangeContext,
 } from '../../core/artifact-graph/index.js';
 import { isSpecsArtifactPath } from '../../core/artifact-graph/outputs.js';
-import { findUnreadDeltaFiles } from '../../utils/spec-discovery.js';
-import {
-  getChangeDir,
-  resolveCurrentPlanningHomeSync,
-  type PlanningHome,
-} from '../../core/planning-home.js';
+import { describeInstructionsCall } from '../../core/change-status-policy.js';
+import { OpenSpecError } from '../../core/errors.js';
+import { getChangeDir } from '../../core/planning-home.js';
 import {
   resolveRootForCommand,
   toPlanningHome,
   toRootOutput,
+  type ResolvedOpenSpecRoot,
+  type RootOutput,
 } from '../../core/root-selection.js';
 import {
   escapeEnvelopeAttribute,
@@ -33,21 +34,18 @@ import {
   sanitizeInline,
 } from '../../utils/text.js';
 import { loadOperationLifecycle, type OperationLifecycleFields } from '../../core/lifecycle.js';
-import {
-  loadOperationInputs,
-  readProjectConfig,
-  type ProjectConfig,
-} from '../../core/project-config.js';
+import { loadOperationInputs, readProjectConfig, type ProjectConfig } from '../../core/project-config.js';
 import {
   validateChangeExists,
   validateSchemaExists,
-  type TaskItem,
   type ApplyInstructions,
   type ArchiveInstructions,
   type CreateInstructions,
+  type TaskItem,
 } from './shared.js';
 import { parseLocatedTaskLines, type ParsedTask } from '../../utils/task-progress.js';
 import { METADATA_FILENAME } from '../../utils/change-metadata.js';
+import { findUnreadDeltaFiles } from '../../utils/spec-discovery.js';
 
 // -----------------------------------------------------------------------------
 // Types
@@ -67,9 +65,76 @@ export interface ApplyInstructionsOptions {
 
 export type ArchiveInstructionsOptions = ApplyInstructionsOptions;
 
+interface RootedInstructions {
+  root: RootOutput;
+  warnings?: string[];
+}
+
+function readInstructionConfig(root: ResolvedOpenSpecRoot) {
+  if (root.projectConfig !== undefined) {
+    return { projectConfig: root.projectConfig, warnings: root.configWarnings };
+  }
+  const warnings: string[] = [];
+  const projectConfig = readProjectConfig(root.path, (warning) => warnings.push(warning));
+  return { projectConfig, warnings };
+}
+
+function withInstructionRoot<T extends object>(
+  root: ResolvedOpenSpecRoot,
+  configWarnings: string[] | undefined,
+  instructions: T & { warnings?: string[] }
+): T & RootedInstructions {
+  const warnings = configWarnings?.length
+    ? [...configWarnings, ...(instructions.warnings ?? [])]
+    : instructions.warnings;
+  return { ...instructions, root: toRootOutput(root), ...(warnings?.length ? { warnings } : {}) };
+}
+
+async function loadInstructionChange(root: ResolvedOpenSpecRoot, change?: string, schema?: string) {
+  const changeName = await validateChangeExists(change, root.path, root.changesDir);
+  if (schema) validateSchemaExists(schema, root.path);
+  const { projectConfig, warnings } = readInstructionConfig(root);
+  const planningHome = toPlanningHome(root);
+  const context = loadChangeContext(root.path, changeName, schema, {
+    changeDir: getChangeDir(planningHome, changeName),
+    planningHome,
+    projectConfig,
+  });
+  return { context, projectConfig, warnings };
+}
+
 // -----------------------------------------------------------------------------
 // Artifact Instructions Command
 // -----------------------------------------------------------------------------
+
+export async function loadArtifactInstructions(
+  root: ResolvedOpenSpecRoot,
+  artifact?: string,
+  change?: string,
+  schema?: string
+): Promise<ArtifactInstructions & RootedInstructions> {
+  const { context, projectConfig, warnings } = await loadInstructionChange(root, change, schema);
+  if (!artifact || !context.graph.getArtifact(artifact)) {
+    const validIds = context.graph.getAllArtifacts().map((item) => item.id).join(', ');
+    const problem = artifact
+      ? `Artifact '${artifact}' not found in schema '${context.schemaName}'.`
+      : "Missing required field 'artifact'.";
+    throw new OpenSpecError(
+      `${problem} Valid artifacts: ${validIds}`,
+      artifact ? 'artifact_not_found' : 'missing_artifact',
+      { target: 'artifact' }
+    );
+  }
+
+  try {
+    return withInstructionRoot(root, warnings, generateInstructions(context, artifact, root.path, { projectConfig }));
+  } catch (error) {
+    if (error instanceof TemplateLoadError) {
+      throw new OpenSpecError(error.message, 'artifact_template_error', { target: error.templatePath });
+    }
+    throw error;
+  }
+}
 
 export async function instructionsCommand(
   artifactId: string | undefined,
@@ -87,64 +152,14 @@ export async function instructionsCommand(
     spinner = ora('Generating instructions...').start();
   }
 
-  try {
-    const planningHome = toPlanningHome(root);
-    const projectRoot = root.path;
-    const changeName = await validateChangeExists(
-      options.change,
-      projectRoot,
-      root.changesDir
-    );
-
-    // Validate schema if explicitly provided
-    if (options.schema) {
-      validateSchemaExists(options.schema, projectRoot);
-    }
-
-    const projectConfig = readProjectConfig(projectRoot);
-
-    // loadChangeContext will auto-detect schema from metadata if not provided
-    const context = loadChangeContext(projectRoot, changeName, options.schema, {
-      changeDir: getChangeDir(planningHome, changeName),
-      planningHome,
-      projectConfig,
-    });
-
-    if (!artifactId) {
-      spinner?.stop();
-      const validIds = context.graph.getAllArtifacts().map((a) => a.id);
-      throw new Error(
-        `Missing required argument <artifact>. Valid artifacts:\n  ${validIds.join('\n  ')}`
-      );
-    }
-
-    const artifact = context.graph.getArtifact(artifactId);
-
-    if (!artifact) {
-      spinner?.stop();
-      const validIds = context.graph.getAllArtifacts().map((a) => a.id);
-      throw new Error(
-        `Artifact '${artifactId}' not found in schema '${context.schemaName}'. Valid artifacts:\n  ${validIds.join('\n  ')}`
-      );
-    }
-
-    const instructions = generateInstructions(context, artifactId, projectRoot, {
-      projectConfig,
-    });
-    const isBlocked = instructions.dependencies.some((d) => !d.done);
-
-    spinner?.stop();
-
-    if (options.json) {
-      console.log(JSON.stringify({ ...instructions, root: toRootOutput(root) }, null, 2));
-      return;
-    }
-
-    printInstructionsText(instructions, isBlocked);
-  } catch (error) {
-    spinner?.stop();
-    throw error;
+  const instructions = await loadArtifactInstructions(root, artifactId, options.change, options.schema)
+    .finally(() => spinner?.stop());
+  if (options.json) {
+    console.log(JSON.stringify(instructions, null, 2));
+    return;
   }
+
+  printInstructionsText(instructions, instructions.dependencies.some((d) => !d.done));
 }
 
 export function printInstructionsText(instructions: ArtifactInstructions, isBlocked: boolean): void {
@@ -324,7 +339,7 @@ function parseLocatedTasks(content: string, sourcePath: string): LocatedTask[] {
  * agent to act on and tick off, and a bare `- [ ]` gives it nothing to match.
  * It still counts toward progress, which is taken from every parsed line, so
  * this list can be shorter than the totals beside it but never disagrees with
- * `omp openspec list` or archive about how much work is left. An empty list is also
+ * the change list or archive about how much work is left. An empty list is also
  * what puts apply in its "nothing to work on" state, so a file of nothing but
  * text-less checkboxes asks to be rewritten instead of being called done.
  */
@@ -346,11 +361,7 @@ function toTaskItems(parsed: LocatedTask[]): TaskItem[] {
 }
 
 /**
- * The command that builds one artifact.
- *
- * Every earlier remedy here named the `openspec-continue-change` skill, which
- * the `core` profile never installs - the advice was a dead end for the default
- * install. The CLI verb exists on every profile and is what the skill runs.
+ * Describe how to read the schema instructions before writing an artifact.
  */
 function describeArtifactRemedy(
   changeName: string,
@@ -358,11 +369,10 @@ function describeArtifactRemedy(
   options: { many?: boolean } = {}
 ): string {
   const target = artifactId ?? '<artifact>';
-  const verb = options.many ? 'Create each with' : 'Create it with';
-  return (
-    `${verb} \`omp openspec instructions ${target} --change ${changeName}\`` +
-    ` (\`omp openspec status --change ${changeName}\` shows what is left).`
-  );
+  const subject = options.many ? 'each artifact' : 'the artifact';
+  const status = JSON.stringify({ action: 'status', change: changeName });
+  return `Before creating ${subject}, call ${describeInstructionsCall(target, changeName)}. ` +
+    `Use the openspec tool with ${status} to see what is left.`;
 }
 
 /**
@@ -384,7 +394,7 @@ function findArtifactIdFor(
  * takes that literally writes the tracking file straight from the proposal and
  * skips the artifacts in between - the failure reported in #834 and #869.
  * Walking `requires` names the whole chain, the same set and order
- * `omp openspec status` already prints, without changing what apply blocks on.
+ * change status already reports, without changing what apply blocks on.
  */
 function collectMissingPrerequisites(input: {
   requiredArtifactIds: string[];
@@ -421,7 +431,7 @@ function collectMissingPrerequisites(input: {
  *
  * Apply gates on the schema's `apply.requires` only, so a change whose tasks
  * file was written ahead of its specs reads as ready even though no delta spec
- * exists - the state `omp openspec validate` rejects. Blocking here would be a
+ * exists - a state change validation rejects. Blocking here would be a
  * policy change; naming the gap is not, and it is what keeps apply from being
  * the one surface that green-lights a change every other surface flags.
  *
@@ -439,9 +449,10 @@ async function collectApplyWarnings(input: {
   schema: { artifacts: { id: string; generates: string }[] };
   changeDir: string;
   changeName: string;
+  contextFiles: Record<string, string[]>;
   skippedArtifacts?: Set<string>;
 }): Promise<string[]> {
-  const { state, schema, changeDir, changeName, skippedArtifacts } = input;
+  const { state, schema, changeDir, changeName, contextFiles, skippedArtifacts } = input;
   if (state === 'blocked') return [];
 
   const specArtifacts = schema.artifacts.filter((artifact) =>
@@ -451,33 +462,21 @@ async function collectApplyWarnings(input: {
   if (specArtifacts.some((artifact) => skippedArtifacts?.has(artifact.id))) return [];
   const warnings = (await findUnreadDeltaFiles(path.join(changeDir, 'specs'))).map(
     (file) =>
-      `specs/${file.path} is not a capability's spec.md, so \`omp openspec validate ${changeName}\` rejects it and archive never merges it. ` +
+      `specs/${file.path} is not a capability's spec.md, so validation rejects it and spec sync does not read it. ` +
       `Move its requirements into specs/${file.expected}.`
   );
-  const hasDeltas = specArtifacts.some(
-    (artifact) => resolveArtifactOutputs(changeDir, artifact.generates).length > 0
-  );
-  if (hasDeltas) return warnings;
+  if (specArtifacts.some((artifact) => contextFiles[artifact.id]?.length)) return warnings;
 
   const metadataPath = path.join(changeDir, METADATA_FILENAME);
-  // The command names the artifact this schema actually declares, never the
-  // literal `specs`. A schema whose spec-producing artifact is `contracts` was
-  // told to run `omp openspec instructions specs`, an artifact it does not have,
-  // so the warning dead-ended at the exact step meant to resolve it. With more
-  // than one such artifact there is no single right answer, so the id becomes
-  // a placeholder rather than a guess.
+  // Name the artifact this schema declares. With several candidates the
+  // consumer needs to pick the applicable ID instead of being given a guess.
   const specTarget = specArtifacts.length === 1 ? specArtifacts[0].id : '<artifact-id>';
   return [
     ...warnings,
-    `This change has no delta specs and does not declare \`skip_specs: true\`, so \`omp openspec validate ${changeName}\` fails on it. ` +
-      `Write the delta specs before implementing (\`omp openspec instructions ${specTarget} --change ${changeName}\`), ` +
-      `or add \`skip_specs: true\` to ${metadataPath} if this change really changes no specified behavior.`,
+    `This change has no delta specs and does not declare \`skip_specs: true\`, so validation fails on it. ` +
+      `Write the delta specs before implementing (see ${describeInstructionsCall(specTarget, changeName)}), ` +
+      `or add \`skip_specs: true\` to ${metadataPath} if this change changes no specified behavior.`,
   ];
-}
-
-export interface GenerateApplyInstructionsOptions {
-  planningHome?: PlanningHome;
-  projectConfig?: ProjectConfig | null;
 }
 
 /**
@@ -485,21 +484,11 @@ export interface GenerateApplyInstructionsOptions {
  * Schema-aware: reads apply phase configuration from schema to determine
  * required artifacts, tracking file, and instruction.
  */
-export async function generateApplyInstructions(
-  projectRoot: string,
-  changeName: string,
-  schemaName?: string,
-  options: GenerateApplyInstructionsOptions = {}
+async function generateApplyInstructions(
+  context: ChangeContext,
+  projectConfig: ProjectConfig | null
 ): Promise<ApplyInstructions> {
-  const planningHome =
-    options.planningHome ?? resolveCurrentPlanningHomeSync({ startPath: projectRoot });
-  // loadChangeContext will auto-detect schema from metadata if not provided
-  const context = loadChangeContext(projectRoot, changeName, schemaName, {
-    changeDir: getChangeDir(planningHome, changeName),
-    planningHome,
-    projectConfig: options.projectConfig,
-  });
-  const changeDir = context.changeDir;
+  const { changeDir, changeName, projectRoot } = context;
 
   // Get the full schema to access the apply phase configuration
   const schema = resolveSchema(context.schemaName, projectRoot);
@@ -510,21 +499,14 @@ export async function generateApplyInstructions(
   const requiredArtifactIds = applyConfig?.requires ?? schema.artifacts.map((a) => a.id);
   const tracksFile = applyConfig?.tracks ?? null;
   const schemaInstruction = applyConfig?.instruction ?? null;
-  const operationInputs = loadOperationInputs(options.projectConfig ?? null, 'apply');
+  const operationInputs = loadOperationInputs(projectConfig, 'apply');
 
   // Check which required artifacts are missing. Artifacts the change skips
   // via skip_specs count as present - their files must not exist, and
   // status already reports them complete, so apply cannot block on them.
-  const missingArtifacts: string[] = [];
-  for (const artifactId of requiredArtifactIds) {
-    if (context.skippedArtifacts?.has(artifactId)) {
-      continue;
-    }
-    const artifact = schema.artifacts.find((a) => a.id === artifactId);
-    if (artifact && resolveArtifactOutputs(changeDir, artifact.generates).length === 0) {
-      missingArtifacts.push(artifactId);
-    }
-  }
+  const missingArtifacts = requiredArtifactIds.filter(
+    (id) => context.graph.getArtifact(id) && !context.completed.has(id)
+  );
 
   // Everything still to build, not just the first hop apply blocks on.
   const missingPrerequisites = collectMissingPrerequisites({
@@ -535,7 +517,7 @@ export async function generateApplyInstructions(
   });
 
   // Build context files from all existing artifacts in schema
-  const contextFiles: Record<string, string[]> = {};
+  const contextFiles: Record<string, string[]> = Object.create(null);
   for (const artifact of schema.artifacts) {
     const outputs = resolveArtifactOutputs(changeDir, artifact.generates);
     if (outputs.length > 0) {
@@ -546,7 +528,7 @@ export async function generateApplyInstructions(
   // Parse every concrete file matched by apply.tracks. A tracking path may be
   // a glob owned by an artifact with any ID, so treating it as one literal
   // path loses task evidence for valid custom schemas.
-  let parsedTasks: LocatedTask[] = [];
+  const parsedTasks: LocatedTask[] = [];
   const unavailableTrackingFiles: Array<{ path: string; reason: string }> = [];
   let tracksFileExists = false;
   if (tracksFile) {
@@ -569,7 +551,7 @@ export async function generateApplyInstructions(
   const tasks = toTaskItems(parsedTasks);
 
   // Calculate progress over every checkbox in the file, listed or not, so these
-  // numbers match `omp openspec list` and archive's incomplete-task check.
+  // numbers match the change list and archive's incomplete-task check.
   const total = parsedTasks.length;
   const complete = parsedTasks.filter((task) => task.done).length;
   const remaining = total - complete;
@@ -643,6 +625,7 @@ export async function generateApplyInstructions(
       schema,
       changeDir,
       changeName,
+      contextFiles,
       skippedArtifacts: context.skippedArtifacts,
     })),
   ];
@@ -665,6 +648,18 @@ export async function generateApplyInstructions(
   };
 }
 
+export async function loadApplyInstructions(
+  root: ResolvedOpenSpecRoot,
+  change?: string,
+  schema?: string
+): Promise<ApplyInstructions & RootedInstructions> {
+  const { context, projectConfig, warnings } = await loadInstructionChange(root, change, schema);
+  return withInstructionRoot(root, warnings, {
+    ...(await generateApplyInstructions(context, projectConfig)),
+    ...loadOperationLifecycle(root, 'apply'),
+  });
+}
+
 export async function applyInstructionsCommand(options: ApplyInstructionsOptions): Promise<void> {
   // Resolve the local project before starting progress output.
   const root = await resolveRootForCommand({ json: options.json });
@@ -678,42 +673,14 @@ export async function applyInstructionsCommand(options: ApplyInstructionsOptions
     spinner = ora('Generating apply instructions...').start();
   }
 
-  try {
-    const planningHome = toPlanningHome(root);
-    const projectRoot = root.path;
-    const changeName = await validateChangeExists(
-      options.change,
-      projectRoot,
-      root.changesDir
-    );
-
-    // Validate schema if explicitly provided
-    if (options.schema) {
-      validateSchemaExists(options.schema, projectRoot);
-    }
-
-    // One parsed config snapshot supplies schema fallback, context, and operation guidance.
-    const projectConfig = readProjectConfig(projectRoot);
-    const instructions: ApplyInstructions = {
-      ...(await generateApplyInstructions(projectRoot, changeName, options.schema, {
-        planningHome,
-        projectConfig,
-      })),
-      ...loadOperationLifecycle(root, 'apply'),
-    };
-
-    spinner?.stop();
-
-    if (options.json) {
-      console.log(JSON.stringify({ ...instructions, root: toRootOutput(root) }, null, 2));
-      return;
-    }
-
-    printApplyInstructionsText(instructions);
-  } catch (error) {
-    spinner?.stop();
-    throw error;
+  const instructions = await loadApplyInstructions(root, options.change, options.schema)
+    .finally(() => spinner?.stop());
+  if (options.json) {
+    console.log(JSON.stringify(instructions, null, 2));
+    return;
   }
+
+  printApplyInstructionsText(instructions);
 }
 
 export function printApplyInstructionsText(instructions: ApplyInstructions): void {
@@ -790,14 +757,17 @@ export function printApplyInstructionsText(instructions: ApplyInstructions): voi
   printLifecycleText(instructions);
 }
 
-export function generateArchiveInstructions(
-  changeName: string,
-  projectConfig: ProjectConfig | null
-): ArchiveInstructions {
-  return {
+export async function loadArchiveInstructions(
+  root: ResolvedOpenSpecRoot,
+  change?: string
+): Promise<ArchiveInstructions & RootedInstructions> {
+  const changeName = await validateChangeExists(change, root.path, root.changesDir);
+  const { projectConfig, warnings } = readInstructionConfig(root);
+  return withInstructionRoot(root, warnings, {
     changeName,
     ...loadOperationInputs(projectConfig, 'archive'),
-  };
+    ...loadOperationLifecycle(root, 'archive'),
+  });
 }
 
 export async function archiveInstructionsCommand(
@@ -814,42 +784,35 @@ export async function archiveInstructionsCommand(
     spinner = ora('Loading archive inputs...').start();
   }
 
-  try {
-    const changeName = await validateChangeExists(
-      options.change,
-      root.path,
-      root.changesDir
-    );
-    const projectConfig = readProjectConfig(root.path);
-    const instructions: ArchiveInstructions = {
-      ...generateArchiveInstructions(changeName, projectConfig),
-      ...loadOperationLifecycle(root, 'archive'),
-    };
-
-    spinner?.stop();
-
-    if (options.json) {
-      console.log(JSON.stringify({ ...instructions, root: toRootOutput(root) }, null, 2));
-      return;
-    }
-
-    printArchiveInstructionsText(instructions);
-  } catch (error) {
-    spinner?.stop();
-    throw error;
+  const instructions = await loadArchiveInstructions(root, options.change)
+    .finally(() => spinner?.stop());
+  if (options.json) {
+    console.log(JSON.stringify(instructions, null, 2));
+    return;
   }
+
+  printArchiveInstructionsText(instructions);
 }
 
 export function printArchiveInstructionsText(instructions: ArchiveInstructions): void {
   console.log(`## Archive Inputs: ${instructions.changeName}`);
   console.log();
+  printWarnings(instructions.warnings);
   printOperationInputsText(instructions);
   printLifecycleText(instructions);
 }
 
+export function loadCreateInstructions(root: ResolvedOpenSpecRoot): CreateInstructions & RootedInstructions {
+  const { projectConfig, warnings } = readInstructionConfig(root);
+  const context = projectConfig?.context;
+  return withInstructionRoot(root, warnings, {
+    ...(context?.trim() ? { context } : {}),
+    ...loadOperationLifecycle(root, 'create'),
+  });
+}
+
 /**
- * `openspec instructions create`: inputs for creating a new change. Needs no
- * change, only the resolved root's context and Create lifecycle actions.
+ * Creation inputs need no change, only the project's context and lifecycle.
  */
 export async function createInstructionsCommand(
   options: Pick<InstructionsOptions, 'json'>
@@ -865,22 +828,25 @@ export async function createInstructionsCommand(
     return;
   }
 
-  // Create has no operation guidance; it shares only the project context.
-  const context = readProjectConfig(root.path)?.context;
-  const instructions: CreateInstructions = {
-    ...(context !== undefined && context.trim().length > 0 ? { context } : {}),
-    ...loadOperationLifecycle(root, 'create'),
-  };
+  const instructions = loadCreateInstructions(root);
 
   if (options.json) {
-    console.log(JSON.stringify({ ...instructions, root: toRootOutput(root) }, null, 2));
+    console.log(JSON.stringify(instructions, null, 2));
     return;
   }
 
   console.log('## Create Inputs');
   console.log();
+  printWarnings(instructions.warnings);
   printOperationInputsText(instructions);
   printLifecycleText(instructions);
+}
+
+function printWarnings(warnings?: string[]): void {
+  if (!warnings?.length) return;
+  console.log('### Warnings');
+  for (const warning of warnings) console.log(`- ${warning}`);
+  console.log();
 }
 
 function printLifecycleText(fields: OperationLifecycleFields): void {

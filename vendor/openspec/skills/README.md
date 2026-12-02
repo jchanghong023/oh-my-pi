@@ -7,14 +7,12 @@ and OpenSpec implementation update with OMP releases.
 
 Invoke a workflow with `/skill:openspec-propose` (or another bundled skill); the
 `openspec` router skill picks the right workflow when the request is ambiguous.
-Executable OpenSpec commands use `omp openspec ...`; `openspec/` remains the
-project artifact directory.
+Workflows call the built-in `openspec` tool with a structured `action`. They use
+`read`, `write`, and `edit` for artifact contents. The `openspec/` directory holds
+project planning files.
 
-For a project that has not initialized OpenSpec, explicitly request:
-
-```bash
-omp openspec init
-```
+To initialize a project, ask OMP to initialize OpenSpec. It calls the tool with
+`{"action":"init"}`.
 
 Initialization creates project configuration only; it does not install skills.
 Workflows check for an existing project root and never initialize implicitly.

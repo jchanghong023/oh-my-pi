@@ -12,6 +12,7 @@ import {
   toRootOutput,
   type ResolvedOpenSpecRoot,
 } from './root-selection.js';
+import { OpenSpecError, type OpenSpecDiagnostic } from './errors.js';
 import {
   findSpecUpdates,
   buildUpdatedSpec,
@@ -187,13 +188,6 @@ export interface ArchiveOptions {
   json?: boolean;
 }
 
-interface ArchiveDiagnostic {
-  severity: 'error';
-  code: string;
-  message: string;
-  fix?: string;
-}
-
 interface ArchiveResult {
   change: string;
   archivedAs: string;
@@ -211,18 +205,10 @@ interface ArchiveResult {
  * could answer it (#1479). Either way it carries a machine-readable
  * diagnostic and exits non-zero.
  */
-class ArchiveBlockedError extends Error {
-  readonly diagnostic: ArchiveDiagnostic;
-
+class ArchiveBlockedError extends OpenSpecError {
   constructor(code: string, message: string, fix?: string) {
-    super(message);
+    super(message, code, fix ? { fix } : {});
     this.name = 'ArchiveBlockedError';
-    this.diagnostic = {
-      severity: 'error',
-      code,
-      message,
-      ...(fix ? { fix } : {}),
-    };
   }
 }
 
@@ -327,7 +313,7 @@ async function confirmOrBlock(
   }
 }
 
-function toArchiveDiagnostic(error: unknown): ArchiveDiagnostic {
+function toArchiveDiagnostic(error: unknown): OpenSpecDiagnostic {
   if (error instanceof ArchiveBlockedError) {
     return error.diagnostic;
   }
@@ -746,24 +732,37 @@ async function moveDirectory(
   }
 }
 
+async function archiveEntryStat(entryPath: string) {
+  try {
+    return await fs.lstat(entryPath);
+  } catch (error) {
+    if (!isMissingPathError(error)) throw error;
+    return undefined;
+  }
+}
+
 async function assertArchiveDestinationAvailable(
   archivePath: string,
   archiveName: string
 ): Promise<void> {
-  try {
-    await fs.lstat(archivePath);
+  if (await archiveEntryStat(archivePath)) {
     throw new ArchiveBlockedError(
       'archive_target_exists',
       `Archive '${archiveName}' already exists.`
     );
-  } catch (error: any) {
-    if (error instanceof ArchiveBlockedError) throw error;
-    if (error.code !== 'ENOENT') throw error;
   }
 }
 
-function archiveClaimPath(archivePath: string, _archiveName: string): string {
+function archiveClaimPath(archivePath: string): string {
   return path.join(path.dirname(archivePath), '.openspec-archive.lock');
+}
+
+function archiveClaimBlocked(archiveName: string, claimPath: string): ArchiveBlockedError {
+  return new ArchiveBlockedError(
+    'archive_target_exists',
+    `Archive '${archiveName}' is already being created. If no archive process is running, ` +
+      `remove the stale claim at ${claimPath} and rerun.`
+  );
 }
 
 interface ArchiveClaim {
@@ -816,7 +815,7 @@ async function claimArchiveDestination(
   archivePath: string,
   archiveName: string
 ): Promise<ArchiveClaim> {
-  const claimPath = archiveClaimPath(archivePath, archiveName);
+  const claimPath = archiveClaimPath(archivePath);
   try {
     const handle = await fs.open(claimPath, 'wx');
     const claim = {
@@ -833,13 +832,136 @@ async function claimArchiveDestination(
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new ArchiveBlockedError(
-        'archive_target_exists',
-        `Archive '${archiveName}' is already being created. If no archive process is running, ` +
-          `remove the stale claim at ${claimPath} and rerun.`
-      );
+      throw archiveClaimBlocked(archiveName, claimPath);
     }
     throw error;
+  }
+}
+
+function assertManagedArchivePath(
+  allowedDirectory: string,
+  managedDir: string,
+  allowLinkedLeaf: boolean
+): void {
+  try {
+    if (allowLinkedLeaf) {
+      FileSystemUtils.assertPathWithinAllowingLinkedLeaf(allowedDirectory, managedDir);
+    } else {
+      FileSystemUtils.assertPathWithin(allowedDirectory, managedDir);
+    }
+  } catch {
+    throw new ArchiveBlockedError(
+      'archive_path_outside_root',
+      `Refusing to archive through a path outside the OpenSpec root: ${managedDir}`
+    );
+  }
+}
+
+function assertArchivePaths(root: ResolvedOpenSpecRoot): void {
+  const openspecDir = path.dirname(root.changesDir);
+  // openspec/ and changes/ may be project-owned symlinks. archive/ may not
+  // leave its changes directory.
+  assertManagedArchivePath(root.path, openspecDir, true);
+  assertManagedArchivePath(openspecDir, root.changesDir, true);
+  assertManagedArchivePath(root.changesDir, root.archiveDir, false);
+}
+
+async function assertArchiveChangeDirectory(
+  changesDir: string,
+  changeName: string,
+  changeDir: string
+): Promise<void> {
+  try {
+    const stat = await fs.lstat(changeDir);
+    if (stat.isSymbolicLink()) {
+      throw new ArchiveBlockedError(
+        'archive_change_symlink',
+        `Change '${changeName}' is a symbolic link. Replace it with a real directory before archiving.`
+      );
+    }
+    if (stat.isDirectory()) return;
+  } catch (error) {
+    if (error instanceof ArchiveBlockedError) throw error;
+  }
+  const available = await listActiveChangeNames(changesDir);
+  throw new ArchiveBlockedError(
+    'archive_change_not_found',
+    available.length > 0
+      ? `Change '${changeName}' not found. Available changes: ${available.join(', ')}`
+      : `Change '${changeName}' not found. No active changes exist in this root.`
+  );
+}
+
+async function resolveArchiveChange(changesDir: string, changeName: string): Promise<string> {
+  const problem = folderStyleNameProblem(changeName, 'Change name');
+  if (problem) {
+    throw new ArchiveBlockedError('archive_change_name_invalid', problem);
+  }
+  const changeDir = path.join(changesDir, changeName);
+  await assertArchiveChangeDirectory(changesDir, changeName, changeDir);
+
+  // Archiving a namespace folder moves an active, unfinished change into the
+  // archive under a name nobody will look for, and never applies its deltas.
+  // That is silent data loss, so it is refused outright rather than warned
+  // about (#1846).
+  const nested = await findNestedChangesIn(changesDir, changeName);
+  if (nested) {
+    throw new ArchiveBlockedError(
+      'archive_change_is_namespace_folder',
+      `Cannot archive '${changeName}': ${describeNestedChange(nested)}`,
+      `Rename openspec/changes/${nested.nested[0]}/ to a flat change directory, then archive it.`
+    );
+  }
+  return changeDir;
+}
+
+function resolveArchiveDestination(archiveDir: string, changeName: string) {
+  const archiveName = ARCHIVE_DATE_PREFIX_PATTERN.test(changeName)
+    ? changeName
+    : `${formatLocalDate()}-${changeName}`;
+  return { archiveName, archivePath: path.join(archiveDir, archiveName) };
+}
+
+/** Preflight or move an active change without validating or merging spec bodies. */
+export async function archiveOpenSpecChange(
+  root: ResolvedOpenSpecRoot,
+  change: string,
+  preview = false
+): Promise<{ archivePath: string; changeRoot: string; changed: boolean }> {
+  try {
+    if (process.platform === 'win32' && /[<>:"|?*]|[. ]$/u.test(change)) {
+      throw new ArchiveBlockedError('archive_change_name_invalid', 'Change name is not a valid Windows directory name.');
+    }
+    if (change.toLowerCase() === 'archive') {
+      throw new ArchiveBlockedError('archive_change_name_invalid', 'The archive directory is not an active change.');
+    }
+    assertArchivePaths(root);
+    const changeRoot = await resolveArchiveChange(root.changesDir, change);
+    const { archiveName, archivePath } = resolveArchiveDestination(root.archiveDir, change);
+    await assertArchiveDestinationAvailable(archivePath, archiveName);
+
+    const claimPath = archiveClaimPath(archivePath);
+    if (preview) {
+      if (await archiveEntryStat(claimPath)) throw archiveClaimBlocked(archiveName, claimPath);
+      return { archivePath, changeRoot, changed: false };
+    }
+
+    assertArchivePaths(root);
+    await fs.mkdir(root.archiveDir, { recursive: true });
+    const claim = await claimArchiveDestination(archivePath, archiveName);
+    try {
+      assertArchivePaths(root);
+      await assertArchiveChangeDirectory(root.changesDir, change, changeRoot);
+      await assertArchiveDestinationAvailable(archivePath, archiveName);
+      await moveDirectory(changeRoot, archivePath);
+    } finally {
+      await releaseArchiveClaim(claim, claimPath).catch(() => undefined);
+    }
+    return { archivePath, changeRoot, changed: true };
+  } catch (error) {
+    if (error instanceof OpenSpecError) throw error;
+    const diagnostic = toArchiveDiagnostic(error);
+    throw new OpenSpecError(diagnostic.message, diagnostic.code, { fix: diagnostic.fix });
   }
 }
 
@@ -1317,7 +1439,7 @@ export class ArchiveCommand {
     await this.run(changeName, options, root, false);
   }
 
-  private printJsonFailure(root: ResolvedOpenSpecRoot | undefined, diagnostic: ArchiveDiagnostic): void {
+  private printJsonFailure(root: ResolvedOpenSpecRoot | undefined, diagnostic: OpenSpecDiagnostic): void {
     console.log(
       JSON.stringify(
         {
@@ -1347,29 +1469,8 @@ export class ArchiveCommand {
     const archiveDir = root.archiveDir;
     const mainSpecsDir = root.specsDir;
 
-    const openspecDir = path.dirname(changesDir);
-
-    // openspec/, changes/ and specs/ may be project-owned symlinks to another
-    // directory; archive/ may not leave the changes directory it lives in.
-    for (const [allowedDirectory, managedDir, allowLinkedLeaf] of [
-      [root.path, openspecDir, true],
-      [openspecDir, changesDir, true],
-      [changesDir, archiveDir, false],
-      [openspecDir, mainSpecsDir, true],
-    ] as const) {
-      try {
-        if (allowLinkedLeaf) {
-          FileSystemUtils.assertPathWithinAllowingLinkedLeaf(allowedDirectory, managedDir);
-        } else {
-          FileSystemUtils.assertPathWithin(allowedDirectory, managedDir);
-        }
-      } catch {
-        throw new ArchiveBlockedError(
-          'archive_path_outside_root',
-          `Refusing to archive through a path outside the OpenSpec root: ${managedDir}`
-        );
-      }
-    }
+    assertArchivePaths(root);
+    assertManagedArchivePath(path.dirname(changesDir), mainSpecsDir, true);
 
     // Get change name interactively if not provided
     if (!changeName) {
@@ -1388,48 +1489,7 @@ export class ArchiveCommand {
       changeName = selectedChange;
     }
 
-    const changeNameProblem = folderStyleNameProblem(changeName, 'Change name');
-    if (changeNameProblem) {
-      throw new ArchiveBlockedError('archive_change_name_invalid', changeNameProblem);
-    }
-
-    const changeDir = path.join(changesDir, changeName);
-
-    // Verify change exists
-    try {
-      const stat = await fs.lstat(changeDir);
-      if (stat.isSymbolicLink()) {
-        throw new ArchiveBlockedError(
-          'archive_change_symlink',
-          `Change '${changeName}' is a symbolic link. Replace it with a real directory before archiving.`
-        );
-      }
-      if (!stat.isDirectory()) {
-        throw new Error(`Change '${changeName}' not found.`);
-      }
-    } catch (error) {
-      if (error instanceof ArchiveBlockedError) throw error;
-      const available = await listActiveChangeNames(changesDir);
-      throw new ArchiveBlockedError(
-        'archive_change_not_found',
-        available.length > 0
-          ? `Change '${changeName}' not found. Available changes: ${available.join(', ')}`
-          : `Change '${changeName}' not found. No active changes exist in this root.`
-      );
-    }
-
-    // Archiving a namespace folder moves an active, unfinished change into the
-    // archive under a name nobody will look for, and never applies its deltas.
-    // That is silent data loss, so it is refused outright rather than warned
-    // about (#1846).
-    const nested = await findNestedChangesIn(changesDir, changeName);
-    if (nested) {
-      throw new ArchiveBlockedError(
-        'archive_change_is_namespace_folder',
-        `Cannot archive '${changeName}': ${describeNestedChange(nested)}`,
-        `Rename openspec/changes/${nested.nested[0]}/ to a flat change directory, then archive it.`
-      );
-    }
+    const changeDir = await resolveArchiveChange(changesDir, changeName);
 
     const unknownMetadataKeys = readUnknownChangeMetadataKeys(changeDir);
     const unknownMetadataWarning =
@@ -1644,14 +1704,7 @@ export class ArchiveCommand {
     // only on the change, and a collision is routine (archiving twice in a day,
     // a restored change), so discovering it after the merge would leave specs
     // rewritten - or a capability retired - for an archive that never happened.
-    //
-    // Names that already carry a date prefix keep it: re-prefixing would stutter
-    // the name, and when the archive runs on a later day the folder would sort
-    // under a day on which the change did not happen (#1309).
-    const archiveName = ARCHIVE_DATE_PREFIX_PATTERN.test(changeName)
-      ? changeName
-      : `${formatLocalDate()}-${changeName}`;
-    const archivePath = path.join(archiveDir, archiveName);
+    const { archiveName, archivePath } = resolveArchiveDestination(archiveDir, changeName);
 
     // Read once, before any spec is touched: whether this change is allowed to
     // retire a capability at all. An unhonorable marker counts as undeclared,
@@ -1665,7 +1718,7 @@ export class ArchiveCommand {
 
     await assertArchiveDestinationAvailable(archivePath, archiveName);
     await fs.mkdir(archiveDir, { recursive: true });
-    const claimPath = archiveClaimPath(archivePath, archiveName);
+    const claimPath = archiveClaimPath(archivePath);
     let archiveClaim: ArchiveClaim | undefined;
 
     try {

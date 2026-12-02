@@ -78,6 +78,7 @@ import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
+import { OpenSpecTool } from "./openspec";
 import { OPENWIKI_QUERY_TOOLS } from "./openwiki";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
@@ -181,6 +182,8 @@ export interface FileChangeReport {
 export interface ToolSession {
 	/** Current working directory */
 	cwd: string;
+	/** Resolved agent directory, including any SDK override. */
+	agentDir?: string;
 	/** Agent-owned database references, released independently from other sessions. */
 	[DSM_REFERENCES]?: DsmReferenceOwner;
 	/** Cost gate of the session tree, forwarded to subagents. */
@@ -599,6 +602,7 @@ export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool |
 export const BUILTIN_TOOLS: Record<BuiltinToolName | OptionalBuiltinToolName, ToolFactory> = {
 	...OPENWIKI_QUERY_TOOLS,
 	read: s => new ReadTool(s),
+	openspec: s => new OpenSpecTool(s),
 	security_scan: s => new SecurityScanTool(s),
 	bash: s => new BashTool(s),
 	edit: s => new EditTool(s),

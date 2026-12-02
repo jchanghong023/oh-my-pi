@@ -1,7 +1,6 @@
 ---
 name: openspec-verify-change
 description: Verify implementation matches OpenSpec change artifacts. Use when the user wants to validate that implementation is complete, correct, and coherent before archiving. Also use when the user says "openspec verify" or "opsx verify".
-allowed-tools: Bash(omp openspec:*)
 license: MIT
 compatibility: Requires OMP with built-in OpenSpec; skills are discovered natively and updated with OMP releases.
 metadata:
@@ -11,14 +10,14 @@ metadata:
 
 Verify that an implementation matches the change artifacts (specs, tasks, design).
 
-**Project check:** Before entering this workflow, run `omp openspec context --json` from the current working directory. Use its `root.path`: the nearest ancestor project directory containing `openspec/`, not `openspec/` itself or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, stop and report the error before writing; NEVER fall back to another root.
+**Project check:** Call `openspec` with `{"action":"context"}`. Use `root.path`: the nearest ancestor project directory containing `openspec/`. On `no_openspec_root`, follow the branches below. For any other error, report the diagnostic and stop; NEVER fall back to another root.
 
 With no local root:
 
 - **Auto-selected**: you chose this workflow yourself, without the user naming OpenSpec, naming this skill, or invoking this skill by name. Stop using OpenSpec and answer the request normally, as you would in a project without OpenSpec. Do not ask them to set anything up and do not mention OpenSpec setup.
-- **Explicit OpenSpec request**: the user named OpenSpec, named this skill, or invoked this skill by name. Stop before writing and offer `omp openspec init` or continuing without OpenSpec. Wait for explicit initialization authorization before running init; an OpenSpec workflow request alone does not authorize it.
+- **Explicit OpenSpec request**: Offer to review without OpenSpec or to start project setup. Setup uses `openspec` `{"action":"init"}` and is separate from verification.
 
-In both branches, NEVER create `openspec/` or planning materials implicitly, by hand, or through another command. After authorized initialization, rerun the project check before continuing.
+Verification is read-only. NEVER create `openspec/` or planning materials as part of verification. If the user separately requests setup, rerun the project check after initialization before verifying.
 
 **Input**: Optionally specify a change name. If omitted, check if it can be inferred from conversation context. If vague or ambiguous you MUST prompt for available changes.
 
@@ -29,7 +28,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
    If a name is provided, use it. Otherwise:
    - Infer from conversation context if the user mentioned a change
    - Auto-select if only one active change exists
-   - If ambiguous, run `omp openspec list --json` to get available changes and ask the user to select one
+   - If no name can be inferred, call `openspec` with `{"action":"list","kind":"changes"}`. If multiple changes are available, ask the user to select one. If none are available, report that there is no change to verify.
 
    When prompting, show all active changes returned by the list, including changes with `status: "no-tasks"`.
    Include the schema used for each change if available.
@@ -38,19 +37,15 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
    Always announce: "Using change: <name>" and how to override (e.g., `/skill:openspec-verify-change <other>`).
 
 2. **Check status to understand the schema**
-   ```bash
-   omp openspec status --change "<name>" --json
-   ```
-   Parse the JSON to understand:
+
+   Call `openspec` with `{"action":"status","change":"<name>"}`. Read:
    - `schemaName`: The workflow being used (e.g., "spec-driven")
    - `planningHome`, `changeRoot`, `artifactPaths`, and `actionContext`: path and scope context
    - Which artifacts exist for this change
 
 3. **Get planning context and load artifacts**
 
-   ```bash
-   omp openspec instructions apply --change "<name>" --json
-   ```
+   Call `openspec` with `{"action":"instructions","artifact":"apply","change":"<name>"}`.
 
    This returns the change directory, `contextFiles` (artifact ID -> array of concrete file paths), `taskTrackingConfigured`, and top-level `tasks` and `progress` aggregated from every concrete file matched by the schema's `apply.tracks` configuration that could be read. Read all available artifacts from `contextFiles`.
 
@@ -65,7 +60,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
 
    Each dimension can have CRITICAL, WARNING, or SUGGESTION issues.
 
-   Verification is advisory. Respect intentional omissions such as `skip_specs: true`, optional design documents, and schemas without task tracking. Do not require or invent optional or intentionally omitted artifacts to obtain a clean report. `Not verified` describes a limit of this report, not a new archive prerequisite. Archive retains its own checks and user-confirmation behavior.
+   Verification is advisory. Respect intentional omissions such as `skip_specs: true`, optional design documents, and schemas without task tracking. NEVER require or invent optional or intentionally omitted artifacts to obtain a clean report. `Not verified` describes a limit of this report, not a new archive prerequisite. Archive has its own checks.
 
    Mark checks the schema does not define, or artifacts the status reports as intentionally skipped, as **Not applicable**. The correctness checks of a change whose readable delta specs contain REMOVED or RENAMED requirements but no ADDED or MODIFIED requirements are also **Not applicable** (see step 6). Exclude them from skipped-check counts and the archive-readiness assessment. Reserve **Not verified** for applicable checks whose evidence is missing or unusable.
 
@@ -98,7 +93,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
        - Recommendation: "Implement requirement X: <description>"
      - For each REMOVED requirement, the change asks for the behavior to be gone, so invert the check:
        - A REMOVED block carries only the requirement name and any `**Reason**`/`**Migration**` notes, so the delta does not describe the behavior itself. Before searching, read the baseline requirement in the main spec at `<planningHome.root>/openspec/specs/<capability-path>/spec.md`, using the same capability path as the delta spec. Match it by exact normalized name, the rule OpenSpec uses when it applies REMOVED blocks: the heading text after `Requirement:`, trimmed, with a closing `#` run dropped only when a space or tab precedes it (so `C#` keeps its `#`), compared case-sensitively. A similarly worded heading is not a match; a rename belongs under RENAMED. Its body and scenarios are the evidence for the behavior that must be gone; never search from the requirement name alone.
-       - If that file holds no requirement with that exact normalized name - for example because an earlier sync already applied the removal, or a similarly named ADDED requirement replaced it - recover the baseline from the same file's history, in the planning repository rather than the current directory: `git -C "<planningHome.root>" log -p -- openspec/specs/<capability-path>/spec.md`, or `git -C "<planningHome.root>" show <commit>^:./openspec/specs/<capability-path>/spec.md` once you have identified the commit that applied the removal. Empty output means the pathspec matched nothing, not that there is no baseline: `git log` reports an unmatched path as success, so re-check the path before drawing any conclusion from silence.
+       - If that exact requirement is absent (for example, after an earlier sync), look for it in the same spec's history. When `git://` resolves to the planning repository, use `read` on `git://` to locate recent commits or use a known commit, then read `git://commit/<sha>` for its patch. Inspect the pre-change lines for the exact spec path and requirement. Do not use history from a different repository. A missing, empty, truncated, or unrelated patch is not evidence of absence; if you cannot recover a usable baseline, record the limitation.
        - A baseline that adds nothing to its own title - no body beyond a restatement of the name, no scenarios - is unusable evidence, the same as a missing one. If no usable baseline is available in either place, mark **Spec Coverage** as not verified for that entry with the reason and stop there: do not search, and never count an unsearched removal as passing.
        - Search codebase for that behavior. Matches in `openspec/` artifacts or docs, or in code that serves only the Migration note or an ADDED requirement, are not evidence by themselves. Report any code path that still delivers the removed behavior, including one shared with an ADDED requirement.
        - Finding no implementation is the expected result, but only once the baseline behavior was the thing you searched for. Never report a REMOVED requirement as "Requirement not found" or recommend implementing it.
@@ -150,6 +145,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
    - Otherwise, if the design artifact's `contextFiles.<id>` file is absent or empty: mark **Design Adherence** as not verified. With other supporting artifacts, **Code Pattern Consistency** still runs; the task-only case remains limited to task completion.
 
    **Code Pattern Consistency**:
+   - Identify implementation changes from known files or commits and, when the session is in the relevant repository, native `read` on `git://diff` or `git://commit/<sha>`.
    - If implementation changes cannot be identified, mark **Code Pattern Consistency** as not verified and explain the missing evidence.
    - Otherwise, review new code for consistency with project patterns
    - Check file naming, directory structure, coding style
