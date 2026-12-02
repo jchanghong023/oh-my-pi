@@ -7470,10 +7470,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#commandController.handleClearCommand();
 	}
 
-	/** User-initiated `/new`: {@link handleClearCommand}, then `plan.defaultOnStartup` as at launch. */
+	/** User-initiated `/new` reapplies `plan.defaultOnStartup` after opening the new session. */
 	async handleNewCommand(): Promise<void> {
 		const previousSessionId = this.sessionManager.getSessionId();
-		await this.handleClearCommand();
+		await this.#transitionAfterVibeExit(() => this.#commandController.handleClearCommand());
 		if (this.sessionManager.getSessionId() === previousSessionId) return;
 		await this.#applyPlanModeDefault();
 	}
@@ -7487,9 +7487,16 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handleDeleteCommand(): Promise<void> {
-		if (this.#vibeSessionTransitionBlocked()) return;
-		await this.prepareSessionSwitch();
-		await this.#commandController.handleDeleteCommand();
+		await this.#transitionAfterVibeExit(() => this.#commandController.handleDeleteCommand());
+	}
+
+	async #transitionAfterVibeExit(transition: () => Promise<void>): Promise<void> {
+		await this.session.withQueueDrainPaused(async () => {
+			if (this.#vibeModeEntry) await this.#vibeModeEntry.promise;
+			await this.#exitVibeMode();
+			await this.prepareSessionSwitch();
+			await transition();
+		});
 	}
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {

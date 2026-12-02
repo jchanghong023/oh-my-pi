@@ -414,12 +414,50 @@ describe("InteractiveMode vibe mode toggle", () => {
 		const sessionFile = await persistVibe();
 		const warning = vi.spyOn(h.mode, "showWarning");
 		await h.mode.handleClearCommand();
-		await h.mode.handleDeleteCommand();
 		await h.mode.handleForkCommand();
 		await h.mode.handleMoveCommand(path.join(h.dir, "other-project"));
-		expect(warning.mock.calls).toEqual(Array(4).fill(["Exit vibe mode first."]));
+		expect(warning.mock.calls).toEqual(Array(3).fill(["Exit vibe mode first."]));
 		expect(h.session.sessionFile).toBe(sessionFile);
 		expect(h.mode.vibeModeEnabled).toBe(true);
+	});
+
+	it.each([undefined, "team", "requirements"] as const)(
+		"/delete exits %s mode before removing the current session",
+		async workModeId => {
+			const sessionFile = await persistVibe(h, undefined, workModeId);
+			const sessionId = h.session.sessionId;
+
+			await submitCommand("/delete");
+
+			expect(await Bun.file(sessionFile).exists()).toBe(false);
+			expect(h.session.sessionId).not.toBe(sessionId);
+			expect(h.session.getVibeModeState()).toBeUndefined();
+		},
+	);
+
+	it("/delete does not leave Vibe active when mode entry is still in progress", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		await h.session.sessionManager.ensureOnDisk();
+		const sessionFile = h.session.sessionFile!;
+		const activation = Promise.withResolvers<void>();
+		const activate = h.session.activateVibeTools.bind(h.session);
+		vi.spyOn(h.session, "activateVibeTools").mockImplementation(async (...args) => {
+			await activation.promise;
+			await activate(...args);
+		});
+
+		const entering = h.mode.handleVibeModeCommand();
+		const deleting = h.mode.handleDeleteCommand();
+		try {
+			await ticks();
+			expect(await Bun.file(sessionFile).exists()).toBe(true);
+		} finally {
+			activation.resolve();
+			await Promise.all([entering, deleting]);
+		}
+
+		expect(await Bun.file(sessionFile).exists()).toBe(false);
+		expect(h.session.getVibeModeState()).toBeUndefined();
 	});
 
 	it("keeps vibe mode and tools active after a real storage failure, then allows a retry", async () => {
