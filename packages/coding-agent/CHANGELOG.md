@@ -112,6 +112,34 @@
 - Subagent recent output keeps bracketed assistant lines such as `[Showing …]` and `[took …]` instead of treating them as runner notices.
 - Session memory no longer uses chat gateway models or API keys for embeddings.
 - Windows local installs stop retrying when replacing a running executable times out.
+- Uninstalling with `--purge` preserves state under a custom `OMP_CONFIG_ROOT`.
+- Installing an explicitly selected CNB release no longer depends on the timestamp of a different local binary.
+- Selective commits preserve unrelated staged rename content.
+- An invalid `cut` cannot paste a block from an earlier edit.
+- Timeout escalation no longer signals unrelated processes.
+- Overlong shell stdin is rejected instead of executing an incomplete command.
+- File opens retain permission checks and independent offsets.
+- Enter submits every image in a pasted batch; if a video preview fails, the original path is sent in the same message.
+- Shift+Tab navigates an empty `@` picker before toggling Plan mode.
+- Resume refreshes typo matches when the full session listing arrives.
+- Worktree replay reports reftable patches it cannot represent without data loss instead of silently corrupting or skipping changes.
+- Company mode keeps direct HTTP reads without hosted site readers and skips automatic marketplace refresh.
+- OpenWiki reads and searches respect file and folder approvals.
+- Persistent XDG broker snapshots remain usable in company mode, and processes with different `OMP_CONFIG_ROOT` values cannot both claim the same transcript.
+- Company chat requests stay on the configured origin.
+- Company vector embeddings use `OMP_COMPANY_EMBEDDING_API_URL` and `OMP_COMPANY_EMBEDDING_API_KEY` when configured; otherwise they use the local multilingual default.
+- CodeAgent no longer captures raw responses.
+- Public Spotlight uses `STENCIL_CLOUD_API_KEY` or cloud OAuth; custom gateways continue to use `STENCIL_API_KEY`.
+- Ascend requests use verified HTTPS.
+- Browser Act refuses stale targets after a tab navigates or another snapshot replaces the judged snapshot.
+- With linked ancestors, LSP rename reports that the link moved rather than its target.
+- JS Eval completes when native code writes stdout without a trailing newline.
+- MCP reconnects established HTTP event listeners even when they have no event ID.
+- Autopilot starts fresh runs only when authorized, and cancelled LoopN prompts stay cancelled.
+- Scheduled prompts persist durably, and interrupted subagents restore correctly.
+- Workpool refusals are reported, and shared `/wt` operations preserve safety checks.
+- Anthropic replay preserves signed content alongside workspace and goal reminders.
+- Acceptance Advisor reviews use active-task evidence and retry inconclusive results.
 - Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
 
 ## [19.4.1] - 2026-12-01

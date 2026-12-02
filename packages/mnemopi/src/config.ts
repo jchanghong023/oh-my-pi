@@ -20,6 +20,27 @@ export const DEFAULT_DB_FILENAME = "mnemopi.db";
 
 export const DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5";
 export const DEFAULT_EMBEDDING_API_URL = "https://openrouter.ai/api/v1";
+const OPENROUTER_EMBEDDING_ORIGIN = new URL(DEFAULT_EMBEDDING_API_URL).origin;
+
+/** Only this origin is eligible for the host's managed OpenRouter credential. */
+export function isOfficialOpenRouterEmbeddingUrl(value: string): boolean {
+	try {
+		const url = new URL(value);
+		return url.origin === OPENROUTER_EMBEDDING_ORIGIN && !url.username && !url.password;
+	} catch {
+		return false;
+	}
+}
+
+/** Whether an embedding model uses HTTP instead of the local model runtime. */
+export function usesEmbeddingApi(model: string, baseUrl: string | undefined, requested: boolean): boolean {
+	return (
+		requested ||
+		model.startsWith("openai/") ||
+		model.includes("text-embedding") ||
+		(!!baseUrl && !isOfficialOpenRouterEmbeddingUrl(baseUrl))
+	);
+}
 
 export type VecType = "float32" | "int8" | "bit";
 

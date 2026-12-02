@@ -8,7 +8,7 @@
  * every gateway client's 30-day sticky row resident.
  */
 import * as os from "node:os";
-import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { getAppName, getInstallId, isCompanyOffline, logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialStore } from "../auth/store";
 import {
 	type AuthCredential,
@@ -22,6 +22,7 @@ import {
 	type StoredCredentialBlock,
 } from "../auth/types";
 import * as AIError from "../error";
+import { offlineOAuthRefresh, throwOfflineOAuthExchange } from "../registry/oauth";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
@@ -1351,12 +1352,14 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * the `refresh` slot.
 	 */
 	async refreshOAuthCredential(
-		_provider: Provider,
+		provider: Provider,
 		credentialId: number,
-		_credential: OAuthCredential,
+		credential: OAuthCredential,
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials> {
+		const offline = offlineOAuthRefresh(provider, credential, reason);
+		if (offline) return offline;
 		this.#noteActivity();
 		const refreshed = await this.#refreshThroughBroker(credentialId, signal, reason);
 		if (!this.#streamingActive) {
@@ -1387,6 +1390,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		reason?: OAuthRefreshReason,
 	): Promise<RemoteOAuthCredential> {
 		const local = () => this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
+		if (isCompanyOffline()) throwOfflineOAuthExchange(local()?.provider ?? "auth broker");
 		const before = JSON.stringify(local()?.credential);
 		let { entry } = await this.#client.refreshCredential(credentialId, signal, reason);
 		const current = JSON.stringify(local()?.credential);

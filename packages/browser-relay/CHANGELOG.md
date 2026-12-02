@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Page overlay Stop and Open now target the chat that currently owns the tab after a new chat takes it over.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

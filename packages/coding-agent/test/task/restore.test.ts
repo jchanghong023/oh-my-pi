@@ -139,7 +139,6 @@ describe("restoreSession (omp --restore)", () => {
 		await writeSubagent(mainFile, cwd, "Done", finished);
 		const killed = await writeSubagent(mainFile, cwd, "Killed", cutOff);
 		await Bun.write(getAgentTombstonePath(killed), "");
-		recordSessionActivation(main);
 		await main.ensureOnDisk();
 		await main.close();
 		const active = await SessionManager.open(mainFile);
@@ -194,8 +193,6 @@ describe("restoreSession (omp --restore)", () => {
 		await writeSubagent(mainFile, cwd, "Done", finished);
 		setSystemTime(new Date("2026-10-11T00:01:00Z"));
 		await writeSubagent(mainFile, cwd, "Fresh", cutOff);
-		setSystemTime(new Date("2026-10-22T00:00:00Z"));
-		recordSessionActivation(main);
 		await main.ensureOnDisk();
 		await main.close();
 		const active = await SessionManager.open(mainFile);
@@ -240,7 +237,6 @@ describe("restoreSession (omp --restore)", () => {
 		setSystemTime(new Date("2026-10-12T00:01:00Z"));
 		const cut = await writeSubagent(mainFile, cwd, "Cut", cutOff, undefined, "call_cut");
 		await writeSubagent(cut, cwd, "Kid", cutOff, undefined, "call_kid");
-		recordSessionActivation(main);
 		await main.ensureOnDisk();
 		await main.close();
 		const active = await SessionManager.open(mainFile);
@@ -266,7 +262,7 @@ describe("restoreSession (omp --restore)", () => {
 		await active.close();
 	});
 
-	it("recovers a revived subagent when another process exits before its turn is written", async () => {
+	it("keeps the full revival set if recovery stops between child registrations", async () => {
 		tempDir = TempDir.createSync("@pi-restore-revival-crash-");
 		const cwd = tempDir.path();
 		setSystemTime(new Date("2026-10-09T00:00:00Z"));
@@ -277,12 +273,12 @@ describe("restoreSession (omp --restore)", () => {
 		const mainFile = original.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
 		setSystemTime(new Date("2026-10-09T00:01:00Z"));
-		await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		const cut = await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		await writeSubagent(cut, cwd, "Later", cutOff);
 		await original.close();
 
 		setSystemTime(new Date("2026-10-22T00:00:00Z"));
 		const first = await SessionManager.open(mainFile);
-		recordSessionActivation(first);
 		const result = taskResult("Cut", "Cut", { agentSource: "user", task: "Cut task", output: "done" });
 		const pending = Promise.withResolvers<typeof result>();
 		const followUp = vi
@@ -290,6 +286,11 @@ describe("restoreSession (omp --restore)", () => {
 			.mockImplementationOnce(() => pending.promise)
 			.mockResolvedValue(result);
 		manager = new AsyncJobManager({});
+		const register = manager.register.bind(manager);
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) => {
+			if (label === "Later") throw new Error("Interrupted before second registration");
+			return register(type, label, run, options);
+		});
 		const firstRun = {
 			sessionManager: first,
 			asyncJobManager: manager,
@@ -297,7 +298,7 @@ describe("restoreSession (omp --restore)", () => {
 			restoreInterruptedTurn: async () => false,
 		} as unknown as AgentSession;
 		try {
-			expect((await restoreSession(firstRun)).subagents).toEqual(["Cut"]);
+			await expect(restoreSession(firstRun)).rejects.toThrow("Interrupted before second registration");
 			expect(followUp).toHaveBeenCalledTimes(1);
 			await manager.dispose({ timeoutMs: 0 });
 			await first.close();
@@ -305,7 +306,6 @@ describe("restoreSession (omp --restore)", () => {
 			setSystemTime(new Date("2026-10-23T00:00:00Z"));
 			const second = await SessionManager.open(mainFile);
 			try {
-				recordSessionActivation(second);
 				manager = new AsyncJobManager({});
 				const secondRun = {
 					sessionManager: second,
@@ -313,11 +313,9 @@ describe("restoreSession (omp --restore)", () => {
 					settings: Settings.isolated(),
 					restoreInterruptedTurn: async () => false,
 				} as unknown as AgentSession;
-				expect((await restoreSession(secondRun)).subagents).toEqual(["Cut"]);
-				const job = manager.getJob("Cut");
-				if (!job) throw new Error("Expected restored subagent job");
-				await job.promise;
-				expect(followUp).toHaveBeenCalledTimes(2);
+				expect((await restoreSession(secondRun)).subagents).toEqual(["Cut", "Later"]);
+				await Promise.all([manager.getJob("Cut")!.promise, manager.getJob("Later")!.promise]);
+				expect(followUp).toHaveBeenCalledTimes(3);
 			} finally {
 				await second.close();
 			}
@@ -339,8 +337,6 @@ describe("restoreSession (omp --restore)", () => {
 
 		setSystemTime(new Date(Date.now() + 60_000));
 		await writeSubagent(newFile, cwd, "Fresh", cutOff);
-		setSystemTime(new Date(Date.now() + 60_000));
-		recordSessionActivation(current);
 
 		expect(await recoverSubagents()).toEqual(["Fresh"]);
 	});
@@ -364,8 +360,6 @@ describe("restoreSession (omp --restore)", () => {
 		expect(await active.switchSession(targetFile)).toBe(true);
 		setSystemTime(new Date("2026-10-11T00:01:00Z"));
 		await writeSubagent(targetFile, cwd, "Fresh", cutOff);
-		setSystemTime(new Date("2026-10-22T00:00:00Z"));
-		recordSessionActivation(current);
 
 		expect(await recoverSubagents()).toEqual(["Fresh"]);
 	});
@@ -377,16 +371,21 @@ describe("restoreSession (omp --restore)", () => {
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
 		await writeSubagent(mainFile, cwd, "Cut", cutOff);
-		recordSessionActivation(main);
+		await main.ensureOnDisk();
 		await main.close();
+		const reopened = await SessionManager.open(mainFile);
 
 		manager = new AsyncJobManager({});
 		const session = {
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => main.getEntries() },
+			sessionManager: reopened,
 			asyncJobManager: manager,
 			restoreInterruptedTurn: async () => true,
 		} as unknown as AgentSession;
 
-		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+		try {
+			expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+		} finally {
+			await reopened.close();
+		}
 	});
 });

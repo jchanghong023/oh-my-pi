@@ -47,7 +47,7 @@ use bstr::{BString, ByteSlice};
 use omp_builtins::extras::{CommandRunner, CommandStatus, EnvChange, Fd, ShellCommand};
 use tokio_util::sync::CancellationToken;
 
-use super::{Child, ToolConfig, Turn, signal_os};
+use super::{Child, ToolConfig, Turn};
 use crate::{
 	bash::{
 		CallOutcome, IntrinsicId, Lineage, ModeId, Platform, RunId, RunStdio, Script, ShellApi,
@@ -273,10 +273,9 @@ fn signal_tree(turn: &Turn<'_>, label: u32, signal: Signal) {
 	// The tree's live externals get the signal from the engine; those it
 	// already abandoned are reached here, but only by the uncatchable `KILL`
 	// (a trapped signal must not run its handler twice).
+	#[cfg(unix)]
 	if signal == Signal::Kill {
-		for pid in turn.log.live(&group) {
-			signal_os(pid, signal, true);
-		}
+		turn.log.kill_live(&group, true);
 	}
 }
 

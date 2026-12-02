@@ -883,8 +883,31 @@ describe("commitToBranch preserves agent commits", () => {
 		expect(await subjects(branch, expected.length)).toEqual([...expected]);
 	});
 
-	it("returns null when nothing changed in isolation", async () => {
-		expect(await commitToBranch(isolation, await captureBaseline(parent), "empty", undefined)).toBeNull();
+	it("returns null for an empty task delta but rejects a failed replay diff", async () => {
+		const baseline = await captureBaseline(parent);
+		expect(await commitToBranch(isolation, baseline, "empty", undefined)).toBeNull();
+
+		// A reftable isolation can supply the committed patch while the files
+		// backend in the parent handles synthetic indexes.
+		const reftable = await tmp("commit-reftable-iso");
+		try {
+			await runGit(reftable, ["init", "-q", "-b", "main", "--ref-format=reftable"]);
+		} catch (error) {
+			if (error instanceof Error && /unknown option.*ref-format/.test(error.message)) return;
+			throw error;
+		}
+		await fs.appendFile(path.join(reftable, ".git", "config"), REPO_CONFIG);
+		await runGit(reftable, ["fetch", "-q", parent, "HEAD"]);
+		await runGit(reftable, ["checkout", "-q", "-B", "main", "FETCH_HEAD"]);
+		await fs.writeFile(path.join(reftable, ".gitattributes"), `${FIXTURE} -text diff\n`);
+		await fs.writeFile(path.join(reftable, FIXTURE), Buffer.from([0xff, 0x0a]));
+		await runGit(reftable, ["add", "--", ".gitattributes", FIXTURE]);
+		await runGit(reftable, ["commit", "-qm", "non-UTF-8 text edit"]);
+
+		await expect(commitToBranch(reftable, baseline, "unsafe-delta", undefined)).rejects.toThrow(
+			"git diff: patch is not valid UTF-8 and cannot be replayed",
+		);
+		expect(await runGit(parent, ["branch", "--list", "omp/task/unsafe-delta"])).toBe("");
 	});
 
 	// #3842: merged commits keep the agent's exact messages, not an AI summary.

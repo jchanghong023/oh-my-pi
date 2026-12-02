@@ -421,6 +421,43 @@ describe("WorkPool dispatch", () => {
 		await finishPool(session, workpool);
 		expect(workpool.peek().pending).toBe(0);
 	});
+
+	it("fails the refused batch without touching or reusing an unrelated worker at its reserved id", async () => {
+		const session = makeSession([], 1);
+		const manager = session.asyncJobManager!;
+		const register = manager.register.bind(manager);
+		const registry = AgentRegistry.global();
+		const consume = vi.spyOn(manager, "consumeJobResults");
+		let unrelatedYield = ["its own item"];
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) => {
+			if (label === "admission-1-b1") {
+				registry.register({
+					id: "admission-1",
+					displayName: "Unrelated",
+					kind: "sub",
+					status: "idle",
+					session: {
+						setWorkPoolYieldItems: async () => {
+							unrelatedYield = [];
+						},
+					} as unknown as AgentSession,
+				});
+				register("task", label, async () => "unrelated job", { id: label, ownerId: "Elsewhere" });
+				throw new Error("Background job limit reached");
+			}
+			return register(type, label, run, options);
+		});
+		const follow = stubFollowUps();
+		stubFirstTurns();
+		const workpool = pool(session, "admission");
+		workpool.push(["refused", "remaining"]);
+		await finishPool(session, workpool);
+
+		expect(workpool.items.map(item => item.status)).toEqual(["failed", "completed"]);
+		expect(follow).not.toHaveBeenCalled();
+		expect(unrelatedYield).toEqual(["its own item"]);
+		expect(consume).not.toHaveBeenCalledWith(expect.arrayContaining(["admission-1-b1"]));
+	});
 });
 
 describe("WorkPool model selection", () => {

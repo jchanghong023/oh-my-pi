@@ -160,6 +160,8 @@ export interface SessionEntryBase {
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
+	/** Identifies the scheduled prompt admitted by this user message. */
+	scheduledPromptId?: number;
 }
 
 /**

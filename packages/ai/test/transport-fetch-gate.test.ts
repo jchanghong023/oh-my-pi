@@ -54,3 +54,40 @@ it.each(["init", "request"])("rejects an already-aborted %s signal before admiss
 		expect(send).toHaveBeenCalledTimes(1);
 	}
 });
+
+it("keeps configured company inference on the authorized origin with redirects disabled", async () => {
+	const model = modelFixture({
+		id: "chat",
+		api: "anthropic-messages",
+		provider: "company",
+		baseUrl: "http://company.test",
+	});
+	const send = mock(async (_input: string | URL | Request, _init?: RequestInit) => new Response("ok"));
+	const response = await transportFetch(model, send)("http://company.test/v1/messages", { method: "POST" });
+	expect(await response.text()).toBe("ok");
+	expect(send).toHaveBeenCalledWith("http://company.test/v1/messages", expect.objectContaining({ redirect: "error" }));
+});
+
+it("requires verified HTTPS for Ascend before dispatch and keeps TLS enabled despite relaxed runtime defaults", async () => {
+	const model = modelFixture({
+		id: "chat",
+		api: "anthropic-messages",
+		provider: "ascend",
+		baseUrl: "https://ascend.test",
+	});
+	const send = mock(async (_input: string | URL | Request, _init?: RequestInit) => new Response("ok"));
+	const plaintext = { ...model, baseUrl: "http://ascend.test" };
+	await expect(transportFetch(plaintext, send)("http://ascend.test/v1/messages")).rejects.toThrow(
+		"requires an HTTPS endpoint",
+	);
+	expect(send).not.toHaveBeenCalled();
+
+	await transportFetch(model, send)("https://ascend.test/v1/messages", {
+		method: "POST",
+		tls: { rejectUnauthorized: false },
+	} as RequestInit);
+	expect(send).toHaveBeenCalledWith(
+		"https://ascend.test/v1/messages",
+		expect.objectContaining({ tls: { rejectUnauthorized: true, serverName: "ascend.test" }, redirect: "error" }),
+	);
+});

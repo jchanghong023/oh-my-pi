@@ -599,6 +599,7 @@ export interface SessionAdvisorsHost {
 	dropPendingAdvisorCards(): void;
 	preserveAdvisorCard(card: CustomMessage): void;
 	hasPendingNextTurnMessages(): boolean;
+	primaryRunActive(): boolean;
 	canReviewAcceptance(): boolean;
 	deliverAcceptanceReminder(content: string, details: AdvisorMessageDetails, commit: () => boolean): Promise<boolean>;
 	convertToLlmForSideRequest(messages: AgentMessage[], reader: Model): Message[];
@@ -1925,17 +1926,25 @@ export class SessionAdvisors {
 			this.#attachAdvisorRecorderFeed(advisorRef);
 			const held = carried?.get(slug)?.held;
 			if (held) runtime.adoptHeld(held);
-			else if (seedToCurrent) runtime.seedTo(this.#host.agent.state.messages.length);
+			else if (seedToCurrent) {
+				const messages = this.#host.agent.state.messages;
+				const objective =
+					acceptance && this.#host.primaryRunActive()
+						? messages.findLastIndex(
+								message =>
+									(message.role === "user" && message.attribution !== "agent" && !message.steering) ||
+									(message.role === "custom" && isUserTurnInitiator(message)),
+							)
+						: -1;
+				runtime.seedTo(objective >= 0 ? objective : messages.length);
+				if (objective >= 0) {
+					this.#acceptanceTask ??= {};
+					// Capture evidence now, before the next maintenance boundary can prune it.
+					runtime.onTurnEnd(messages, { dispatch: false });
+				}
+			}
 			this.#advisorStatuses.set(slug, { name: advisorName, status: "running" });
 			this.#advisors.push(advisorRef);
-			if (
-				acceptance &&
-				!this.#acceptanceTask &&
-				this.#host.agent.state.isStreaming &&
-				lastPrimaryUserMessage(this.#host.agent.state.messages)
-			) {
-				this.#acceptanceTask = {};
-			}
 		}
 
 		// One shared non-blocking aside channel for all advisors; the build callback
@@ -1980,7 +1989,7 @@ export class SessionAdvisors {
 				() => {},
 			);
 		} else if (this.#advisorEnabled && !this.#advisorConfigs?.length) {
-			this.#buildAdvisorRuntime(false, true, undefined, true);
+			this.#buildAdvisorRuntime(true, true, undefined, true);
 		}
 	}
 
@@ -2107,7 +2116,11 @@ export class SessionAdvisors {
 				if (message.content.some(block => block.type === "toolCall" && block.name === advisor.adviseTool.name)) {
 					return;
 				}
-				silent = message.stopReason === "stop" && !message.content.some(block => block.type === "toolCall");
+				silent =
+					message.stopReason === "stop" &&
+					!message.content.some(
+						block => block.type === "toolCall" || (block.type === "text" && block.text.trim().length > 0),
+					);
 			}
 			if (!silent) return;
 			review.decided = true;

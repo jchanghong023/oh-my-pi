@@ -15,7 +15,7 @@ use parking_lot::{Mutex, MutexGuard};
 use tokio::{runtime::Handle, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::{changes::Changes, error::cancelled, pool::Pool};
+use crate::{changes::Changes, error::cancelled};
 
 /// Runs a provider future to completion on the calling (synchronous) thread.
 ///
@@ -88,28 +88,15 @@ pub(crate) struct Scope {
 	/// Mode bits cleared from host creations; see
 	/// [`crate::Fs::with_creation_mask`].
 	pub(crate) creation_mask: Option<u32>,
-	/// The host files a unit of work shares; see [`crate::Fs::begin_changes`].
-	pub(crate) pool:          Option<Arc<Pool>>,
 	/// See [`crate::Fs::with_change_sink`].
 	pub(crate) changes:       Changes,
 }
 
 impl Scope {
 	/// Before host `path` changes (written, renamed, removed; a directory
-	/// with everything below it): see [`Self::release`], and the change scope
-	/// remembers what it holds ([`Changes::touch`]).
+	/// with everything below it), remember what it holds ([`Changes::touch`]).
 	pub(crate) fn touch(&self, path: &Path) {
-		self.release(path);
 		self.changes.touch(path);
-	}
-
-	/// The pool lets go of the files it holds at or below host `path`, which
-	/// is about to change: a file removed or renamed over is freed now, not
-	/// when the unit of work ends.
-	pub(crate) fn release(&self, path: &Path) {
-		if let Some(pool) = &self.pool {
-			pool.forget_below(path);
-		}
 	}
 
 	/// Races `fut` against the scope's cancellation token.

@@ -8,6 +8,13 @@
 - On Windows, runtime HTTP requests support the system static proxy when no explicit proxy applies.
 - Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Standalone install and update release requests also skip certificate verification while retaining applicable artifact checks.
 
+### Fixed
+
+- Company chat stays on its configured origin, and CodeAgent no longer writes raw request or response debug dumps.
+- Direct broker credential recovery cannot start an OAuth refresh in company offline mode. Reading the broker snapshot still works.
+- Windows system proxy routing now honors `ProxyOverride`, including `<local>`, without changing explicit proxy routes.
+- The Spotlight gateway uses a Stencil Cloud login or `STENCIL_CLOUD_API_KEY`. Generic Stencil and inbound gateway keys are not sent to Stencil Cloud.
+
 ## [19.4.1] - 2026-12-01
 
 ### Added

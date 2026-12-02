@@ -1285,6 +1285,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planModeReminderAwaitingProgress = false;
 	readonly #todo: TodoTracker;
 	readonly #scheduledPrompts: PromptScheduler;
+	readonly #scheduledPromptMessages = new WeakMap<AgentMessage, ScheduledPrompt>();
+	readonly #scheduledPromptAttempts = new WeakMap<
+		ScheduledPrompt,
+		{ inFlight: boolean; queued?: readonly AgentMessage[]; persisted?: true }
+	>();
 	readonly #leftoverProcesses: LeftoverProcessTracker;
 	readonly #autoParallel: AutoParallelCoordinator;
 	readonly #modelMentions: ModelMentionRegistry;
@@ -2639,6 +2644,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			},
 			deliver: prompt => this.#deliverScheduledPrompt(prompt),
+			cancelDelivery: prompt => {
+				const queued = this.#scheduledPromptAttempts.get(prompt)?.queued;
+				if (queued) this.dropQueuedMessages(queued);
+			},
 		});
 		this.#disposers.push(() => this.#scheduledPrompts.stop());
 		this.#leftoverProcesses = new LeftoverProcessTracker({
@@ -3323,6 +3332,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
 			canReviewAcceptance: () => this.#canReviewAcceptance(),
+			primaryRunActive: () => this.isRunActive || this.agent.state.isStreaming,
 			deliverAcceptanceReminder: (content, details, commit) =>
 				this.#deliverAcceptanceReminder(content, details, commit),
 			extractQueuedAdvisorCards: () => this.#extractQueuedAdvisorCards(),
@@ -3521,8 +3531,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				context.messages = this.#advisors.applyAcceptanceAuthorization(context.messages);
 			}),
 		);
-		// Runs after workspace reminders so a native compaction summary stays the
-		// provider's opening message and carries the directive right behind it.
+		// The Autopilot directive uses the same request-local replay placement as workspace.
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((_signal, context) => {
 				context.messages = this.#goalAutopilot.applyNotice(context.messages);
@@ -4579,39 +4588,60 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#scheduledPrompts;
 	}
 
-	/**
-	 * Send a due scheduled prompt as the user's turn, queued behind a running one. A prompt the
-	 * session refuses before taking it goes back to the host like any dropped prompt.
-	 */
+	/** Keep the schedule until the exact user message, not a volatile queue claim, reaches disk. */
 	async #deliverScheduledPrompt(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
-		if (this.#isDisposed) return "busy";
-		if (this.isCompacting) return "busy";
+		if (this.#isDisposed || this.isCompacting) return "busy";
+		const previous = this.#scheduledPromptAttempts.get(scheduled);
+		if (previous?.persisted) return this.#confirmScheduledAdmission(scheduled);
+		if (previous?.inFlight) return "busy";
+		if (previous?.queued) {
+			const queue = this.agent.peekFollowUpQueue();
+			const delivering = this.agent.peekUndeliveredQueuedMessages();
+			if (previous.queued.some(message => queue.includes(message) || delivering.includes(message))) return "busy";
+		}
+		const attempt: { inFlight: boolean; queued?: readonly AgentMessage[]; persisted?: true } = { inFlight: true };
+		this.#scheduledPromptAttempts.set(scheduled, attempt);
 		const admitted = Promise.withResolvers<void>();
-		let taken = false;
-		const run = this.prompt(scheduled.text, {
-			streamingBehavior: "followUp",
-			userInitiated: true,
-			onPromptAdmitted: () => {
-				taken = true;
-				admitted.resolve();
-			},
-		});
-		try {
-			await Promise.race([admitted.promise, run]);
-		} catch (error) {
-			if (error instanceof AgentBusyError) return "busy";
-			this.#promptDropped?.({
-				text: scheduled.text,
-				reason: `Scheduled prompt #${scheduled.id} was not sent: ${toError(error).message}`,
+		const run = this.#admitSubmission(() =>
+			this.#prompt(
+				scheduled.text,
+				{
+					streamingBehavior: "followUp",
+					userInitiated: true,
+					runCommands: false,
+					isStillCurrent: () => !this.#isDisposed && this.#scheduledPrompts.isPending(scheduled),
+					onPromptAdmitted: admitted.resolve,
+					onPromptQueued: queued => {
+						attempt.queued = queued;
+						const message = queued.at(-1);
+						if (message?.role === "user") this.#scheduledPromptMessages.set(message, scheduled);
+					},
+				},
+				scheduled,
+			),
+		)
+			.catch((error: unknown) => {
+				if (!(error instanceof AgentBusyError)) {
+					logger.debug("Scheduled prompt could not be sent", { id: scheduled.id, error: String(error) });
+				}
+			})
+			.finally(() => {
+				attempt.inFlight = false;
 			});
+		await Promise.race([admitted.promise, run]);
+		return "busy";
+	}
+
+	async #confirmScheduledAdmission(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
+		try {
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.flush();
+			this.#scheduledPrompts.complete(scheduled);
 			return "done";
+		} catch (error) {
+			logger.warn("Failed to confirm scheduled prompt admission", { id: scheduled.id, error: String(error) });
+			return "busy";
 		}
-		if (taken) {
-			run.catch((error: unknown) =>
-				this.emitNotice("error", `Scheduled prompt #${scheduled.id} failed: ${toError(error).message}`, "schedule"),
-			);
-		}
-		return "done";
 	}
 
 	/**
@@ -5053,7 +5083,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
 		// A digest entry carries no persistence key, so the memo stays valid across it.
 		if (message.role === "assistant") this.#tools.recordReplyPrompt(message);
-		const entryId = this.sessionManager.appendMessage(message);
+		const scheduled = this.#scheduledPromptMessages.get(message);
+		const entryId = this.sessionManager.appendMessage(message, scheduled?.id);
+		if (scheduled) {
+			const attempt = this.#scheduledPromptAttempts.get(scheduled);
+			if (attempt) attempt.persisted = true;
+			void this.#confirmScheduledAdmission(scheduled);
+		}
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
 		}
@@ -5075,7 +5111,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		if (this.#sessionMessageAlreadyPersisted(message)) return;
+		const scheduled = this.#scheduledPromptMessages.get(message);
+		if (
+			scheduled
+				? this.#scheduledPromptAttempts.get(scheduled)?.persisted
+				: this.#sessionMessageAlreadyPersisted(message)
+		) {
+			return;
+		}
 		if (message.role === "assistant") {
 			const assistantMsg = message as AssistantMessage;
 			if (this.#recovery.isClassifierRefusal(assistantMsg)) return;
@@ -9193,10 +9236,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const cwd = this.sessionManager.getCwd();
 		const reminder = buildWorkspaceModeReminder(resolveWorkspaceModeScope(cwd, this.#localProtocolOptions()));
 		this.#workspaceModeReminders.add(reminder);
-		const first = retained[0];
-		// Native replay must open with the signed summary; the reminder follows it.
-		if (first?.role === "compactionSummary" && first.providerPayload?.type === "anthropicCompaction") {
-			return [first, reminder, ...retained.slice(1)];
+		markPerCallContextMessage(reminder);
+		// Insert outside the retained history so files metadata and the first
+		// retained assistant still meet the native block at their original boundary.
+		if (retained[0]?.role === "compactionSummary" && retained[0].providerPayload?.type === "anthropicCompaction") {
+			return [...retained, reminder];
 		}
 		return [reminder, ...retained];
 	}
@@ -9257,6 +9301,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	bindGoalAutopilotToolContext(context: AgentToolContext, toolCall?: ToolCallContext): void {
 		if (this.#agentKind !== "main") return;
 		this.#goalAutopilot.bindToolContext(context, toolCall);
+	}
+
+	reserveGoalAutopilotLaunch(token: object): void {
+		this.#goalAutopilot.reserveLaunch(token);
+	}
+
+	releaseGoalAutopilotLaunch(token: object): void {
+		this.#goalAutopilot.releaseLaunch(token);
 	}
 
 	setGoalModeState(state: GoalModeState | undefined): void {
@@ -9893,7 +9945,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
 	}
 
-	async #prompt(text: string, options?: PromptOptions): Promise<boolean> {
+	async #prompt(text: string, options?: PromptOptions, scheduled?: ScheduledPrompt): Promise<boolean> {
 		// Stamp the operator's submission instant before ANY async preprocessing —
 		// command execution, image normalization, vision-model description — so the
 		// prompt→yield delta includes the whole wait, whatever path the prompt takes.
@@ -9919,9 +9971,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, scheduled);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, scheduled);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -9950,7 +10002,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		scheduled?: ScheduledPrompt,
 	): Promise<boolean> {
+		if (options?.isStillCurrent?.() === false) return false;
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
@@ -10065,9 +10119,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
+				isStillCurrent: options?.isStillCurrent,
 			});
 			outcome.sessionClaimed = queued;
-			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
+			if (!queued && !scheduled) this.#reportDroppedPrompt(typedText, options, followUps);
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -10103,9 +10158,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// would dispatch a brand-new turn as if the abort never happened. Drop the
 		// prompt here instead — same contract as #promptWithMessage's own
 		// generation-race checks further down.
+		if (options?.isStillCurrent?.() === false) return false;
 		if (this.#promptGeneration !== preflightGeneration) {
 			outcome.sessionClaimed = false;
-			this.#reportDroppedPrompt(typedText, options, followUps);
+			if (!scheduled) this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -10132,9 +10188,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preprocessed: { images: normalizedImages },
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				isStillCurrent: options?.isStillCurrent,
 			});
 			outcome.sessionClaimed = queued;
-			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
+			if (!queued && !scheduled) this.#reportDroppedPrompt(typedText, options, followUps);
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -10156,6 +10213,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			: { role: "user" as const, content: userContent, attribution: promptAttribution, timestamp: submittedAt };
 
+		if (scheduled) this.#scheduledPromptMessages.set(message, scheduled);
 		if (this.activeVoiceCall) markDuringLiveCall(message);
 
 		const preludeMessages: AgentMessage[] = [];
@@ -10195,7 +10253,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		} catch (error) {
 			turnError = error;
-			if (error instanceof AgentStartPolicyChangedError || error instanceof PromptPreflightError) {
+			if (!scheduled && (error instanceof AgentStartPolicyChangedError || error instanceof PromptPreflightError)) {
 				this.#reportDroppedPrompt(typedText, options, followUps);
 			}
 			throw error;
@@ -10209,7 +10267,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		outcome.sessionClaimed = dispatched;
 		const refusal = this.#costCapRefusal !== refusalBeforeDispatch ? this.#costCapRefusal : undefined;
-		if (!dispatched) {
+		if (!dispatched && !scheduled) {
 			// An abort (Esc), preflight denial or the cost cap raced turn setup: the
 			// prompt never reached the agent or the session file. Hand it back to the
 			// host so the user can edit/resubmit instead of losing it (tree/branch
@@ -10661,11 +10719,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * response's tool batch in `bindGoalAutopilotToolContext`; the admission
 	 * scope ends with the call, so later turns and child agents inherit nothing.
 	 */
-	#bindGoalAutopilot<T>(operation: () => T, signal?: AbortSignal): T {
+	#bindGoalAutopilot<T>(operation: () => T, signal?: AbortSignal, launch?: object): T {
 		// A subagent can be dispatched from inside the main prompt's async chain.
 		// Give it an empty admission so it never reads the parent's prompt owner.
 		if (this.#agentKind !== "main") return this.#goalAutopilot.withoutAdmission(operation);
-		return this.#goalAutopilot.bindPrompt(operation, signal);
+		return this.#goalAutopilot.bindPrompt(operation, signal, launch);
 	}
 
 	async #promptWithMessage(
@@ -10673,7 +10731,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			| "toolChoice"
+			| "images"
+			| "skipCompactionCheck"
+			| "solutionSpace"
+			| "onPromptAdmitted"
+			| "isStillCurrent"
+			| "goalAutopilotLaunch"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -10897,6 +10961,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (eager >= 0) messages.splice(eager, 1);
 				}
 			}
+			if (options?.isStillCurrent?.() === false) return false;
+
 			// Consume the mount notice only when its previewed revision still holds.
 			// A mount delta or catalog rebuild during the await invalidates it: any
 			// additions carried by the delivered base are recorded as announced,
@@ -10961,25 +11027,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// nothing delivered, so the retry skipped re-injection and the executor
 			// lost the approved plan (issue #4094). The compaction-success resets
 			// (issue #1246) still clear it for re-injection on the next turn.
-			if (planReferenceMessage) {
-				this.#planReferenceSent = true;
-			}
 			try {
-				if (userTask) this.#advisors.onAcceptanceUserInput(true);
-				const run = this.#bindGoalAutopilot(
-					() =>
-						this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-							// `agent.prompt` claims streaming synchronously before its
-							// first await: this callback fires exactly when THIS
-							// client-owned run goes live (never on a busy-retry that
-							// waits behind an autonomous run) — wake steers parked on
-							// the dispatch so they admit into the run they targeted.
-							this.#wakeDispatchLiveWaiters();
-							options?.followUpBatch?.release();
-						}),
-					setupAbort.signal,
+				const dispatched = await this.#recovery.promptAgentWithIdleRetry(
+					() => {
+						if (this.#promptGeneration !== generation || options?.isStillCurrent?.() === false) return;
+						if (!this.agent.state.isStreaming) {
+							if (userTask) this.#advisors.onAcceptanceUserInput(true);
+							if (planReferenceMessage) this.#planReferenceSent = true;
+						}
+						return this.#bindGoalAutopilot(
+							() => this.agent.prompt(messages, agentPromptOptions),
+							setupAbort.signal,
+							options?.goalAutopilotLaunch,
+						);
+					},
+					() => {
+						this.#wakeDispatchLiveWaiters();
+						options?.followUpBatch?.release();
+					},
 				);
-				await run;
+				if (!dispatched) return false;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
 			}
@@ -11483,6 +11550,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			isStillCurrent?: () => boolean;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -11513,6 +11581,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) {
 			return false;
 		}
+		if (options?.isStillCurrent?.() === false) return false;
 		// `joinActiveTurn` admission: after every await above, the run that was
 		// live at call time may have settled — or `abort()` may have started
 		// (its `#abortInProgress` flag is raised synchronously at entry, while
@@ -11631,12 +11700,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "synthetic" | "isStillCurrent"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
-		if (options?.synthetic) return;
+		if (options?.synthetic || options?.isStillCurrent?.() === false) return;
 		this.#promptDropped?.({
 			text,
 			images: options?.images,

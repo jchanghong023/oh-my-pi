@@ -5,9 +5,8 @@ import { deserialize, serialize } from "bun:jsc";
  *
  * JS-eval output frames must survive a hard kill: `process.send` queues in the
  * child's runtime and is lost when the parent SIGKILLs an aborted cell, while a
- * pipe write is already in the kernel buffer. The prefix keeps unrelated child
- * stdout (user `fs.writeSync`, stray library prints) from being parsed as a
- * frame.
+ * pipe write is already in the kernel buffer. The leading newline ends any
+ * unterminated raw/native stdout before the frame prefix.
  *
  * Two line formats share the channel. Control frames (`ready`, `init-failed`,
  * `text`, `display`, `log`, `closed`) are JSON after the prefix. Frames that
@@ -38,9 +37,9 @@ export function encodeWorkerStdoutFrame(message: unknown): string {
 	const type = frameType(message);
 	if (type !== undefined && VALUE_BEARING_FRAME_TYPES.has(type)) {
 		const body = serialize(message, { binaryType: "nodebuffer" }).toString("base64");
-		return `${WORKER_STDOUT_BINARY_FRAME_PREFIX}${body}\n`;
+		return `\n${WORKER_STDOUT_BINARY_FRAME_PREFIX}${body}\n`;
 	}
-	return `${WORKER_STDOUT_FRAME_PREFIX}${JSON.stringify(message)}\n`;
+	return `\n${WORKER_STDOUT_FRAME_PREFIX}${JSON.stringify(message)}\n`;
 }
 
 export function decodeWorkerStdoutFrame(line: string): WorkerStdoutFrame | undefined {

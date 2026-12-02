@@ -60,6 +60,7 @@ function tabCaller(session: ToolSession, name: string, timeoutMs: number, signal
 async function tabScreen(
 	session: ToolSession,
 	call: (callChain: TabCallStep[]) => Promise<unknown>,
+	snapshotId: string,
 	viewport: { width: number; height: number },
 ): Promise<PickScreen | undefined> {
 	const shot = await call([{ method: "screenshot", args: [{ silent: true }] }]);
@@ -71,7 +72,7 @@ async function tabScreen(
 		rectOf: async ({ ref, box }) => {
 			if (!box) return undefined;
 			const live = await call([
-				{ method: "ref", args: [ref] },
+				{ method: "ref", args: [ref, snapshotId] },
 				{ method: "boundingBox", args: [] },
 			]);
 			if (!live || typeof live !== "object" || !("x" in live && "y" in live && "width" in live && "height" in live))
@@ -110,7 +111,8 @@ export async function actInTab(
 	signal?: AbortSignal,
 ): Promise<ActDecision> {
 	const call = tabCaller(session, name, timeoutMs, signal);
-	const snapshot = await call([{ method: "ariaSnapshot", args: [{ boxes: true }] }]);
+	const snapshotId = crypto.randomUUID();
+	const snapshot = await call([{ method: "ariaSnapshot", args: [{ boxes: true, snapshotId }] }]);
 	if (typeof snapshot !== "string") throw new ToolError("tab.act() needs a text ARIA snapshot of the tab");
 	const page = await call([
 		{
@@ -128,7 +130,7 @@ export async function actInTab(
 	const { url, title, width, height } = page;
 	const screen =
 		typeof width === "number" && width > 0 && typeof height === "number" && height > 0 && seesScreens(session)
-			? () => tabScreen(session, call, { width, height })
+			? () => tabScreen(session, call, snapshotId, { width, height })
 			: undefined;
 	const decision = await pickTarget(
 		session,
@@ -145,7 +147,7 @@ export async function actInTab(
 		signal,
 	);
 	if (options.dryRun) return decision;
-	const handle: TabCallStep = { method: "ref", args: [decision.ref] };
+	const handle: TabCallStep = { method: "ref", args: [decision.ref, snapshotId] };
 	if (options.fill !== undefined) {
 		await call([handle, { method: "fill", args: [options.fill] }]);
 		return { ...decision, acted: "fill" };

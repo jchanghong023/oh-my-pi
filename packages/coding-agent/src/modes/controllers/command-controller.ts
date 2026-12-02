@@ -1794,7 +1794,10 @@ export class CommandController {
 	 * An actual move interrupts a running turn and leaves a transcript notice.
 	 * Returns the worktree only when the session lives in it.
 	 */
-	async handleWorktreeCommand(branch?: string): Promise<SessionWorktreeResult | undefined> {
+	async handleWorktreeCommand(
+		branch: string | undefined,
+		ownedWorktrees?: readonly SessionWorktreeResult[],
+	): Promise<SessionWorktreeResult | undefined> {
 		let selected: SessionWorktreeResult | undefined;
 		await this.#withSessionMove(async () => {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
@@ -1807,6 +1810,7 @@ export class CommandController {
 			try {
 				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, {
 					session: this.ctx.sessionManager.getSessionId(),
+					ownedWorktrees,
 				});
 			} catch (err) {
 				this.ctx.showError(`Worktree creation failed: ${err instanceof Error ? err.message : String(err)}`);

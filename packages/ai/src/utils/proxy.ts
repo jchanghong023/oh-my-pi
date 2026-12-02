@@ -252,6 +252,8 @@ export interface WindowsSystemProxy {
 	http?: string;
 	/** Proxy URL for `https:`/`wss:` targets, when configured. */
 	https?: string;
+	/** Semicolon-separated WinInet ProxyOverride patterns, normalized at read time. */
+	bypass?: string[];
 }
 
 function normalizeProxyUrl(hostPort: string): string {
@@ -265,26 +267,37 @@ function normalizeProxyUrl(hostPort: string): string {
  * applying to every protocol or a `http=h:p;https=h:p;…` per-protocol list,
  * where only the http/https entries map to proxies Bun's fetch can drive —
  * `socks=` entries are dropped, not silently applied to the wrong protocol.
+ * `ProxyOverride` applies to the system proxy only, never explicit routes.
  */
 export function parseInternetSettingsProxy(regQueryOutput: string): WindowsSystemProxy | undefined {
 	let enabled = false;
 	let server: string | undefined;
+	let bypass: string[] | undefined;
 	for (const line of regQueryOutput.split(/\r?\n/)) {
-		const match = line.match(/^\s*(ProxyEnable|ProxyServer)\s+REG_(DWORD|SZ)\s+(.+?)\s*$/i);
+		const match = line.match(/^\s*(ProxyEnable|ProxyServer|ProxyOverride)\s+REG_(DWORD|SZ)\s+(.+?)\s*$/i);
 		if (!match) continue;
-		if (match[1].toLowerCase() === "proxyenable") {
+		const name = match[1].toLowerCase();
+		if (name === "proxyenable") {
 			const raw = match[3];
 			enabled = Number.parseInt(raw, raw.toLowerCase().startsWith("0x") ? 16 : 10) !== 0;
-		} else {
+		} else if (name === "proxyserver") {
 			// `reg.exe` pads an empty REG_SZ, so whitespace here means no server.
 			server = match[3].trim();
+		} else {
+			const patterns = match[3]
+				.toLowerCase()
+				.split(";")
+				.map(pattern => pattern.trim())
+				.filter(Boolean);
+			if (patterns.length > 0) bypass = patterns;
 		}
 	}
 	if (!enabled || !server) return undefined;
 	if (!server.includes("=")) {
-		return { http: normalizeProxyUrl(server), https: normalizeProxyUrl(server) };
+		const proxyUrl = normalizeProxyUrl(server);
+		return { http: proxyUrl, https: proxyUrl, ...(bypass && { bypass }) };
 	}
-	const proxy: WindowsSystemProxy = {};
+	const proxy: WindowsSystemProxy = bypass ? { bypass } : {};
 	for (const entry of server.split(";")) {
 		const eq = entry.indexOf("=");
 		if (eq <= 0) continue;
@@ -340,7 +353,54 @@ function isHttpProxy(value: string | undefined): value is string {
 	return !!value && value !== '""' && value !== "''" && !/^(?!https?:\/\/)[a-z][a-z\d+.-]*:\/\//i.test(value);
 }
 
-/** Env proxies outrank the static system proxy; only the static tier observes the fork intranet list. */
+/** WinInet permits `*` anywhere in a bypass host pattern. */
+function matchesProxyOverridePattern(pattern: string, target: string): boolean {
+	let p = 0;
+	let t = 0;
+	let star = -1;
+	let retry = 0;
+	while (t < target.length) {
+		if (pattern[p] === "*") {
+			star = p++;
+			retry = t;
+		} else if (pattern[p] === target[t]) {
+			p++;
+			t++;
+		} else if (star !== -1) {
+			p = star + 1;
+			t = ++retry;
+		} else {
+			return false;
+		}
+	}
+	while (pattern[p] === "*") p++;
+	return p === pattern.length;
+}
+
+function matchesProxyOverride(url: URL, rules: readonly string[]): boolean {
+	const host = url.hostname;
+	const protocol = url.protocol;
+	for (let rule of rules) {
+		if (rule === "<local>") {
+			if (!host.includes(".") && !host.includes(":")) return true;
+			continue;
+		}
+		const scheme = rule.indexOf("://");
+		if (scheme !== -1) {
+			if (rule.slice(0, scheme + 1) !== protocol) continue;
+			rule = rule.slice(scheme + 3);
+		}
+		if (rule.indexOf(":", rule.lastIndexOf("]") + 1) === -1) {
+			if (matchesProxyOverridePattern(rule, host)) return true;
+		} else {
+			const port = url.port || (protocol === "https:" || protocol === "wss:" ? "443" : "80");
+			if (matchesProxyOverridePattern(rule, `${host}:${port}`)) return true;
+		}
+	}
+	return false;
+}
+
+/** Env proxies outrank the static system proxy and its bypass lists. */
 function systemProxyForUrl(
 	url: URL,
 	systemProxy: WindowsSystemProxy,
@@ -358,11 +418,10 @@ function systemProxyForUrl(
 	if (envProxy && !includeEnvProxy && !unsupportedProtocolProxy) return undefined;
 	if (shouldBypassProxy(url)) return !includeEnvProxy && unsupportedProtocolProxy ? false : undefined;
 	if (envProxy) return envProxy;
-	const fallback = matchesForkSystemProxyBypass(url.hostname)
-		? undefined
-		: https
-			? systemProxy.https
-			: systemProxy.http;
+	const bypass =
+		matchesForkSystemProxyBypass(url.hostname) ||
+		(systemProxy.bypass && matchesProxyOverride(url, systemProxy.bypass));
+	const fallback = bypass ? undefined : https ? systemProxy.https : systemProxy.http;
 	return fallback ?? (unsupportedProtocolProxy ? false : undefined);
 }
 
@@ -597,7 +656,7 @@ export function __resetGlobalProxyFetch(): void {
  *
  * A per-request `proxy` (including `false` and a `PI_PROXY_<PROVIDER>`
  * value injected by {@link wrapFetchForProxy}) still wins. The static tier
- * honors loopback, private-range, `NO_PROXY`, and the fork intranet bypass list
+ * honors loopback, private-range, `NO_PROXY`, WinInet `ProxyOverride`, and the fork intranet bypass list
  * ({@link matchesForkSystemProxyBypass}). Idempotent; a no-op when `PI_PROXY`
  * is unset and no usable system proxy is enabled.
  */

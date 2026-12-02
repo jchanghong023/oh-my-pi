@@ -1,19 +1,19 @@
-import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
-import { envTruthy } from "@oh-my-pi/pi-mnemopi/util/env";
-import { logger } from "@oh-my-pi/pi-utils";
+import { $flag, logger } from "@oh-my-pi/pi-utils";
 import { COMPANY_RETRIEVAL_MODELS } from "../config/company-models";
 import { COMPANY_PROVIDER_ID, getCompanyConfig, isCompanyLaneActive } from "../config/company-provider";
 import { cfgDisabledProviders } from "../config/model-settings";
 import type { Settings } from "../config/settings";
+import { cfgMemoryBackend } from "../memory-backend/settings";
 import type { MnemopiProviderOptions } from "./config";
 import {
 	cfgMnemopiEmbeddingApiKey,
 	cfgMnemopiEmbeddingApiUrl,
+	cfgMnemopiEmbeddingInputType,
 	cfgMnemopiEmbeddingModel,
+	cfgMnemopiEmbeddingQueryPrefix,
 	cfgMnemopiEmbeddingVariant,
+	cfgMnemopiNoEmbeddings,
 } from "./settings";
-
-const cachedCompanyToken: ApiKeyResolver = () => getCompanyConfig()?.token;
 
 function skip(reason: string): undefined {
 	logger.info("Company embedding defaults skipped", { component: "company-embeddings", reason });
@@ -21,19 +21,17 @@ function skip(reason: string): undefined {
 }
 
 /**
- * Company-lane embedding defaults: the text embedding model and gateway of the
- * startup company snapshot, used only when the user configured no vector
- * endpoint, model, credentials, variant, or generic API route. Explicit vector
- * configuration stays authoritative, so company credentials are never sent to
- * a user-provided address.
+ * Use the independently configured vector service in the startup company
+ * snapshot only when Mnemopi embeddings are enabled and unconfigured.
+ * The chat endpoint and bearer never participate in vector routing.
  */
 export function getCompanyEmbeddingDefaults(settings: Settings): Partial<MnemopiProviderOptions> | undefined {
-	const laneActive = isCompanyLaneActive();
-	if (!laneActive) return undefined;
+	if (!isCompanyLaneActive() || cfgMemoryBackend.get(settings) !== "mnemopi") return undefined;
+	if (cfgMnemopiNoEmbeddings.get(settings) || Bun.env.MNEMOPI_NO_EMBEDDINGS) return undefined;
 	const companyAllowed = () => !cfgDisabledProviders.get(settings).includes(COMPANY_PROVIDER_ID);
 	if (!companyAllowed()) return skip("provider_disabled");
-	const config = getCompanyConfig();
-	if (!config) return skip("company_unavailable");
+	const embedding = getCompanyConfig()?.embeddings;
+	if (!embedding) return skip("company_embedding_unavailable");
 	// Explicit vector configuration remains authoritative; never send company credentials to its URL.
 	const model = cfgMnemopiEmbeddingModel.get(settings)?.trim();
 	const modelConfigured = model ? true : settings.isConfigured(cfgMnemopiEmbeddingModel);
@@ -49,13 +47,21 @@ export function getCompanyEmbeddingDefaults(settings: Settings): Partial<Mnemopi
 					? "environment_url"
 					: Bun.env.MNEMOPI_EMBEDDING_API_KEY
 						? "environment_credentials"
-						: envTruthy("MNEMOPI_EMBEDDINGS_VIA_API")
+						: $flag("MNEMOPI_EMBEDDINGS_VIA_API")
 							? "api_routing_requested"
 							: undefined;
 	if (overrideReason) return skip(overrideReason);
 	// An explicitly configured variant is a user-chosen local model too; only the
 	// schema default yields to the company lane.
 	if (settings.isConfigured(cfgMnemopiEmbeddingVariant)) return skip("explicit_variant");
+	if (
+		settings.isConfigured(cfgMnemopiEmbeddingInputType) ||
+		settings.isConfigured(cfgMnemopiEmbeddingQueryPrefix) ||
+		Bun.env.MNEMOPI_EMBEDDING_INPUT_TYPE ||
+		Bun.env.MNEMOPI_EMBEDDING_QUERY_PREFIX
+	) {
+		return skip("explicit_embedding_options");
+	}
 	const embeddingModel = COMPANY_RETRIEVAL_MODELS[0].id;
 	logger.info("Company embedding defaults applied", {
 		component: "company-embeddings",
@@ -64,10 +70,10 @@ export function getCompanyEmbeddingDefaults(settings: Settings): Partial<Mnemopi
 	});
 	return {
 		embeddingModel,
-		embeddingApiUrl: config.embeddingBaseUrl,
-		embeddingApiKey: cachedCompanyToken,
+		embeddingApiUrl: embedding.baseUrl,
+		embeddingApiKey: () => embedding.apiKey,
 		embeddings: {
-			allowRemote: companyAllowed,
+			allowRemote: baseUrl => baseUrl === embedding.baseUrl && companyAllowed(),
 			// The automatic company lane must not leave its configured gateway.
 			requestRedirect: () => "error",
 			requestMaxAttempts: 4,

@@ -212,7 +212,9 @@ pub struct DiffOptions {
 	/// Include binary patch blocks (`GIT binary patch`) instead of the
 	/// "Binary files differ" placeholder, and carry text that is not UTF-8 in
 	/// such a block too: a text hunk of it would not survive the `String`
-	/// patch, so only the block applies byte-exact.
+	/// patch, so only the block applies byte-exact. When the reftable Git
+	/// fallback emits a patch containing non-UTF-8 bytes, it returns an
+	/// error instead of a lossy patch.
 	pub binary:    bool,
 	/// Refuse with [`crate::Error::OutputTooLarge`] once the rendered patch
 	/// exceeds this many bytes. Rendering stops at the first change that

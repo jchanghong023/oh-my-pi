@@ -15,7 +15,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, createCompactionSummaryMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -219,6 +219,33 @@ describe("AgentSession mid-run threshold compaction", () => {
 
 		expect(compactSpy).toHaveBeenCalledTimes(compacts ? 1 : 0);
 		if (compacts) expect(nextContext()).toContain(SUMMARY);
+	});
+
+	it("preserves a signed summary's adjacent retained reply with both request reminders on", async () => {
+		const { session, observedContexts } = createHarness({ "compaction.enabled": false });
+		const now = Date.now();
+		session.agent.replaceMessages([
+			createCompactionSummaryMessage(SUMMARY, 1_000, new Date(now).toISOString(), {
+				providerPayload: {
+					type: "anthropicCompaction",
+					provider: "anthropic",
+					content: SUMMARY,
+					signature: "SAVED-SIGNATURE",
+					exactTail: true,
+				},
+				historyRewriteAt: now - 2,
+			}),
+			{ ...createAssistantMessage("RETAINED-ADJACENT-REPLY"), timestamp: now - 1 },
+		]);
+		session.setWorkspaceModeEnabled(true);
+		await session.goalRuntime.createGoal({ objective: "Keep the replay intact", autoOrchestrate: true });
+		await session.prompt("Continue from the saved history");
+
+		const messages = observedContexts[0]!;
+		expect(messages[0]).toContain("SAVED-SIGNATURE");
+		expect(messages[1]).toContain("RETAINED-ADJACENT-REPLY");
+		expect(messages.slice(2).join("\n")).toContain("Keep the replay intact");
+		expect(messages.slice(2).join("\n")).toContain("Allowed write roots");
 	});
 
 	it("delivers an Autopilot Enter only after all tools complete and the goal survives compaction", async () => {

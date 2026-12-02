@@ -30,6 +30,7 @@ import { waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
 import { OUTPUT_FALLBACK_BUFFER } from "../stream";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
+import { transportFetch } from "../utils/transport-fetch";
 import type {
 	AnthropicCompactionFiles,
 	AnthropicCompactionPayload,
@@ -3056,7 +3057,11 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// Disable Bun's native ~300s pre-response fetch timeout (#2422): the client arms its own.
 	const fetchOptions: AnthropicFetchOptions = { ...buildClaudeCodeTlsFetchOptions(model, baseUrl), timeout: false };
 	// Compression sits beneath the cch rewriter, which must hash the uncompressed body.
-	const baseFetch = wrapFetchForRequestCompression(args.fetch ?? fetch, model);
+	const fetchImpl =
+		model.provider === "company" || model.provider === "ascend"
+			? transportFetch(model, args.fetch)
+			: (args.fetch ?? fetch);
+	const baseFetch = wrapFetchForRequestCompression(fetchImpl, model);
 	// Only OAuth requests carry the CC billing header.
 	const cchFetch = oauthToken ? wrapFetchForCch(baseFetch) : baseFetch;
 	const result = (

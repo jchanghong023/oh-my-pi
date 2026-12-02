@@ -9,8 +9,43 @@ export const COMPANY_PROVIDER_ID = "company";
 /** Startup Claude credentials for the company intranet gateway. Never logged or serialized. */
 export interface CompanyConfig {
 	readonly baseUrl: string;
-	readonly embeddingBaseUrl: string;
+	readonly embeddings?: Readonly<CompanyEmbeddingConfig>;
 	readonly token: string;
+}
+
+interface CompanyEmbeddingConfig {
+	readonly baseUrl: string;
+	readonly apiKey: string;
+}
+
+function parseServiceBaseUrl(value: string): string | undefined {
+	try {
+		const endpoint = new URL(value);
+		if (
+			(endpoint.protocol === "http:" || endpoint.protocol === "https:") &&
+			!endpoint.username &&
+			!endpoint.password &&
+			!/[?#]/.test(endpoint.href)
+		) {
+			return endpoint.href.replace(/\/+$/, "");
+		}
+	} catch {
+		// An invalid service URL is unavailable.
+	}
+	return undefined;
+}
+
+function readEmbeddingConfig(environment: Record<string, unknown>): Readonly<CompanyEmbeddingConfig> | undefined {
+	const url = environment.OMP_COMPANY_EMBEDDING_API_URL;
+	const apiKey = environment.OMP_COMPANY_EMBEDDING_API_KEY;
+	if (typeof url !== "string" || typeof apiKey !== "string" || !apiKey.trim() || /[\r\n]/.test(apiKey)) {
+		return undefined;
+	}
+	const baseUrl = parseServiceBaseUrl(url);
+	if (!baseUrl) return undefined;
+	const embeddings = { baseUrl, apiKey: apiKey.trim() };
+	Object.defineProperty(embeddings, "apiKey", { enumerable: false });
+	return Object.freeze(embeddings);
 }
 
 type CompanySnapshot = ({ config: Readonly<CompanyConfig>; error?: never } | { config?: never; error: string }) & {
@@ -98,28 +133,16 @@ async function readStartupConfig(): Promise<CompanySnapshot> {
 			"validate",
 		);
 	}
-	let baseUrl: string;
-	try {
-		const endpoint = new URL(url.trim());
-		if (
-			!["http:", "https:"].includes(endpoint.protocol) ||
-			endpoint.username ||
-			endpoint.password ||
-			/[?#]/.test(endpoint.href)
-		) {
-			throw new Error("Invalid endpoint");
-		}
-		// The Anthropic transport handles the final chat `/v1` itself.
-		baseUrl = endpoint.href.replace(/\/+$/, "");
-	} catch {
+	// The Anthropic transport handles the final chat `/v1` itself.
+	const baseUrl = parseServiceBaseUrl(url);
+	if (!baseUrl) {
 		return unavailable(
 			"Company provider unavailable: env.ANTHROPIC_BASE_URL must be an HTTP(S) base URL without credentials, query or fragment.",
 			"url",
 			"validate",
 		);
 	}
-	const embeddingBaseUrl = baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
-	const config: CompanyConfig = { baseUrl, embeddingBaseUrl, token: token.trim() };
+	const config: CompanyConfig = { baseUrl, token: token.trim(), embeddings: readEmbeddingConfig(environment) };
 	// Non-enumerable credentials keep accidental config/debug serialization safe.
 	Object.defineProperty(config, "token", { enumerable: false });
 	logger.info("Company startup snapshot completed", {
@@ -150,6 +173,10 @@ function ensureStartupSnapshot(): CompanySnapshot {
 			if (!snapshot) throw new Error("Company worker startup snapshot is not ready or was not inherited");
 			if (snapshot.config) {
 				Object.defineProperty(snapshot.config, "token", { enumerable: false });
+				if (snapshot.config.embeddings) {
+					Object.defineProperty(snapshot.config.embeddings, "apiKey", { enumerable: false });
+					Object.freeze(snapshot.config.embeddings);
+				}
 				Object.freeze(snapshot.config);
 			}
 			workerSnapshot = snapshot;
@@ -198,7 +225,17 @@ function companyLaneActive(): boolean {
 }
 
 function snapshotForTransport(snapshot: CompanySnapshot): CompanySnapshot {
-	return snapshot.config ? { ...snapshot, config: { ...snapshot.config, token: snapshot.config.token } } : snapshot;
+	const { config } = snapshot;
+	if (!config) return snapshot;
+	const embeddings = config.embeddings;
+	return {
+		...snapshot,
+		config: {
+			...config,
+			token: config.token,
+			embeddings: embeddings && { ...embeddings, apiKey: embeddings.apiKey },
+		},
+	};
 }
 
 /** Enables or disables the company lane; await before starting dependent consumers or workers. */

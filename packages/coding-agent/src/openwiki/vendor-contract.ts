@@ -61,6 +61,15 @@ export interface OpenWikiVendor {
 	searchWiki(root: string, request: Search, options?: StorageOptions): Promise<unknown>;
 	readWikiSections(root: string, request: Read, options?: StorageOptions): Promise<unknown>;
 	listWikiWorkspaces(root: string, wiki?: string, options?: StorageOptions): Promise<unknown>;
+	normalizeWikiPagePath(page: string): string;
+	readWikiWorkspaceRegistry(options?: StorageOptions): Promise<unknown>;
+	resolveReadableWiki(root: string, wikiId?: string, options?: StorageOptions): Promise<{ root: string }>;
+	resolveWikiSearchScope(
+		root: string,
+		workspace?: string,
+		options?: StorageOptions,
+	): Promise<{ status: "workspace_required" } | { status: "ready"; wikis: readonly { root: string }[] }>;
+	WIKI_WORKSPACES_FILE: string;
 	listWorkspaceWikis(root: string, workspace: string, options?: StorageOptions): Promise<unknown>;
 	startEmbeddedVisualizeServer(options: {
 		wikiRoot: string;

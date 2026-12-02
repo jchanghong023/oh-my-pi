@@ -957,12 +957,12 @@ fn take(mut file: &File, n: usize) -> String {
 	String::from_utf8(buf).unwrap()
 }
 
-/// `cat f f`, `paste f f`: the opens a unit of work shares one file between
-/// keep their own positions and access, as separate opens would.
+/// `cat f f`, `paste f f`: opens within one unit of work keep their own
+/// positions and access, and use the requested creation and truncation flags.
 #[cfg(unix)]
 #[test]
-fn opens_sharing_a_pooled_file_keep_their_own_positions_and_access() {
-	let dir = TempDir::new("pool-opens");
+fn scoped_opens_keep_their_own_positions_and_access() {
+	let dir = TempDir::new("scoped-opens");
 	let path = dir.0.join("file");
 	std::fs::write(&path, "abcdef").unwrap();
 	let fs = BlockingFs::native().begin_changes();
@@ -973,18 +973,16 @@ fn opens_sharing_a_pooled_file_keep_their_own_positions_and_access() {
 	assert_eq!(take(&second, 2), "ab");
 	assert_eq!(take(&first, 3), "def");
 
-	// A truncating writer needs more access than the readers' file has.
 	let writer = fs
 		.open_with(&path, OpenOptions::new().write(true).truncate(true))
 		.unwrap();
 	(&writer).write_all(b"xyz").unwrap();
 	assert_eq!(take(&second, 1), "z");
-	// A reader served by the writer's file still cannot write.
+	// A read-only open still cannot write even when a writer is held.
 	let reader = fs.open(&path).unwrap();
 	let denied = (&reader).write(b"!").unwrap_err();
 	assert_eq!(denied.raw_os_error(), Some(libc::EBADF));
 	assert_eq!(take(&reader, 3), "xyz");
-	// A truncating open the writer's file serves truncates it too.
 	let again = fs
 		.open_with(&path, OpenOptions::new().write(true).truncate(true))
 		.unwrap();
@@ -994,14 +992,14 @@ fn opens_sharing_a_pooled_file_keep_their_own_positions_and_access() {
 	assert_eq!(std::fs::read_to_string(&path).unwrap(), "1");
 }
 
-/// `tail -F` after a rotation: a path that names another file by now, or
-/// whose mode changed, opens as a fresh open would.
+/// Fresh opens check the current path and permissions; changing either
+/// does not revoke an already-open file.
 #[cfg(unix)]
 #[test]
-fn a_pooled_path_replaced_or_made_unreadable_opens_afresh() {
+fn scoped_opens_use_current_path_and_permissions() {
 	use std::os::unix::fs::PermissionsExt;
 
-	let dir = TempDir::new("pool-stale");
+	let dir = TempDir::new("scoped-reopen");
 	let path = dir.0.join("log");
 	std::fs::write(&path, "old").unwrap();
 	let fs = BlockingFs::native().begin_changes();
@@ -1012,33 +1010,80 @@ fn a_pooled_path_replaced_or_made_unreadable_opens_afresh() {
 	assert_eq!(fs.read_to_string(&path).unwrap(), "new");
 	assert_eq!(take(&held, 3), "old");
 
+	let current = fs.open(&path).unwrap();
 	std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
-	// SAFETY: plain ID query.
+	if let Err(denied) = std::fs::File::open(&path) {
+		assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+		assert_eq!(fs.open(&path).unwrap_err().kind(), denied.kind());
+	}
+	assert_eq!(take(&current, 3), "new");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn scoped_open_rechecks_acl_without_a_mode_change() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let dir = TempDir::new("scoped-acl");
+	let path = dir.0.join("file");
+	std::fs::write(&path, "still held").unwrap();
+	let fs = BlockingFs::native().begin_changes();
+	let held = fs.open(&path).unwrap();
+	let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+	let acl = std::process::Command::new("/bin/chmod")
+		.args(["+a", "everyone deny read"])
+		.arg(&path)
+		.output()
+		.unwrap();
+	assert!(acl.status.success(), "{}", String::from_utf8_lossy(&acl.stderr));
+	assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode(), mode);
+	// SAFETY: plain ID query; elevated tests can bypass the ACL.
 	if unsafe { libc::geteuid() } != 0 {
+		assert_eq!(std::fs::File::open(&path).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 		assert_eq!(fs.open(&path).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+	}
+	assert_eq!(take(&held, 10), "still held");
+}
+
+/// Exporting a descriptor after rename or unlink must not make independent
+/// opens share an offset, and both still address the original file.
+#[cfg(unix)]
+#[test]
+fn scoped_native_descriptors_keep_independent_offsets_after_rename_or_unlink() {
+	let dir = TempDir::new("scoped-native-offsets");
+	let fs = BlockingFs::native().begin_changes();
+	for unlink in [false, true] {
+		let path = dir.0.join("file");
+		std::fs::write(&path, "abcdef").unwrap();
+		let first = fs.open(&path).unwrap();
+		let second = fs.open(&path).unwrap();
+		assert_eq!(take(&first, 2), "ab");
+		assert_eq!(take(&second, 1), "a");
+		if unlink {
+			std::fs::remove_file(&path).unwrap();
+		} else {
+			std::fs::rename(&path, dir.0.join("moved")).unwrap();
+			std::fs::write(&path, "replacement").unwrap();
+		}
+		let mut first = first.into_native().unwrap();
+		let mut second = second.native().unwrap();
+		let mut next = [0];
+		first.read_exact(&mut next).unwrap();
+		assert_eq!(&next, b"c");
+		second.read_exact(&mut next).unwrap();
+		assert_eq!(&next, b"b");
+		first.read_exact(&mut next).unwrap();
+		assert_eq!(&next, b"d");
 	}
 }
 
-/// A child's stdio or a `flock` gets a descriptor of its own: it continues
-/// from the open's position, moves no other open, and its lock ends when the
-/// file closes, though the pool still holds the path.
 #[cfg(unix)]
 #[test]
-fn the_descriptor_of_a_pooled_open_is_its_own() {
-	let dir = TempDir::new("pool-native");
+fn closing_a_scoped_native_file_releases_its_lock() {
+	let dir = TempDir::new("scoped-native-lock");
 	let path = dir.0.join("file");
 	std::fs::write(&path, "abcdef").unwrap();
 	let fs = BlockingFs::native().begin_changes();
-
-	let reader = fs.open(&path).unwrap();
-	assert_eq!(take(&reader, 2), "ab");
-	let other = fs.open(&path).unwrap();
-	let mut native = reader.into_native().unwrap();
-	let mut rest = String::new();
-	native.read_to_string(&mut rest).unwrap();
-	assert_eq!(rest, "cdef");
-	assert_eq!(take(&other, 6), "abcdef");
-
 	let locker = fs
 		.open_with(&path, OpenOptions::new().read(true).write(true))
 		.unwrap();
@@ -1046,51 +1091,6 @@ fn the_descriptor_of_a_pooled_open_is_its_own() {
 	drop(locker);
 	let _reopened = fs.open(&path).unwrap();
 	std::fs::File::open(&path).unwrap().try_lock().unwrap();
-}
-
-/// `sort`'s spill files: a pooled file removed through the view closes at
-/// once, so its space is freed while the command still runs.
-#[cfg(unix)]
-#[test]
-fn a_pooled_file_removed_through_the_view_closes_at_once() {
-	use std::os::unix::fs::MetadataExt;
-
-	let dir = TempDir::new("pool-removed");
-	let path = dir.0.join("spill");
-	let fs = BlockingFs::native().begin_changes();
-	let spill = fs
-		.open_with(&path, OpenOptions::new().write(true).create_new(true))
-		.unwrap();
-	(&spill).write_all(b"chunk").unwrap();
-	spill.close().unwrap();
-	let meta = std::fs::metadata(&path).unwrap();
-	// The process's descriptors open on the file.
-	let descriptors = || {
-		let fds: Vec<i32> = std::fs::read_dir("/dev/fd")
-			.unwrap()
-			.flatten()
-			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-			.collect();
-		fds.into_iter()
-			.filter(|&fd| {
-				let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-				// SAFETY: `stat` is valid for writes of one `struct stat`; a
-				// descriptor closed since the listing just fails.
-				if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-					return false;
-				}
-				// SAFETY: a successful `fstat` filled the whole struct.
-				let stat = unsafe { stat.assume_init() };
-				#[allow(clippy::unnecessary_cast, reason = "`dev_t` is `i32` on macOS")]
-				let dev = stat.st_dev as u64;
-				(dev, stat.st_ino) == (meta.dev(), meta.ino())
-			})
-			.count()
-	};
-	assert_eq!(descriptors(), 1, "the pool holds the closed file");
-
-	fs.remove_file(&path).unwrap();
-	assert_eq!(descriptors(), 0);
 }
 
 #[test]

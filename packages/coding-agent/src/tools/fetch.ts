@@ -363,15 +363,17 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	url = repairCollapsedScheme(url);
 	if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
 
+	const hostedReaders = !raw && !isCompanyOffline();
+
 	const output = await readUrl(url, {
 		raw,
 		hidden: "reachable",
 		browser: !raw,
-		sites: !raw,
+		sites: hostedReaders,
 		apiUserAgent: USER_AGENT,
 		nowMs: Date.now(),
-		...(!raw && (await siteReaderOptions(url, ctx))),
-		...(!raw && !isCompanyOffline() && (await remoteReaderOptions(session.settings))),
+		...(hostedReaders && (await siteReaderOptions(url, ctx))),
+		...(hostedReaders && (await remoteReaderOptions(session.settings))),
 		timeoutMs: timeout * 1000,
 		signal,
 		fetch: session.fetch,

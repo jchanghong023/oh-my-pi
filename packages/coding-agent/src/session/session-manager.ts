@@ -3915,8 +3915,14 @@ export class SessionManager {
 			| BashExecutionMessage
 			| PythonExecutionMessage
 			| FileMentionMessage,
+		scheduledPromptId?: number,
 	): string {
-		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
+		const entry: SessionMessageEntry = {
+			type: "message",
+			...this.#freshEntryFields(),
+			message,
+			...(scheduledPromptId === undefined ? {} : { scheduledPromptId }),
+		};
 		this.#recordEntry(entry);
 		return entry.id;
 	}

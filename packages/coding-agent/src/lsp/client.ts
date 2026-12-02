@@ -931,9 +931,13 @@ export async function realPathOf(filePath: string): Promise<string> {
  * references there), nested worktrees and checkouts included. Only servers that
  * accept `workspace/didChangeWorkspaceFolders` get one.
  */
-async function workspaceFolderToAdd(client: LspClient, filePath: string): Promise<string | undefined> {
+async function workspaceFolderToAdd(
+	client: LspClient,
+	filePath: string,
+	canonical = false,
+): Promise<string | undefined> {
 	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
-	return foreignCheckout(client, filePath);
+	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
 }
 
 /**
@@ -978,11 +982,12 @@ export async function ensureWorkspaceFolders(
 	client: LspClient,
 	filePaths: readonly string[],
 	signal?: AbortSignal,
+	options?: { canonical?: boolean },
 ): Promise<void> {
 	const wanted = new Set<string>();
 	for (const filePath of filePaths) {
 		throwIfAborted(signal);
-		const folder = await workspaceFolderToAdd(client, filePath);
+		const folder = await workspaceFolderToAdd(client, filePath, options?.canonical);
 		if (folder) wanted.add(folder);
 	}
 	if (wanted.size === 0) return;

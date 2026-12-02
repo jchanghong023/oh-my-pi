@@ -91,7 +91,6 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 		timestamp: Date.now(),
 	});
 	await child.close();
-	recordSessionActivation(main);
 	await main.ensureOnDisk();
 	await main.close();
 	const active = await SessionManager.open(mainFile);

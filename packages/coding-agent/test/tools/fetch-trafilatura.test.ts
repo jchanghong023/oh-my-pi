@@ -227,6 +227,36 @@ describe("URL site handlers use their session settings", () => {
 		expect(readUrlSpy).toHaveBeenLastCalledWith(YOUTUBE, expect.objectContaining({ sites: false }));
 	});
 
+	it("reads a site URL directly in company mode without resolving its hosted credentials", async () => {
+		const settings = Settings.isolated({ "fetch.enabled": true, "providers.fetch": "jina" });
+		settings.setModelRole("web", "xai/grok-4.7");
+		cfgRetryFallbackChains.set(settings, { web: [] });
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("xai", "test-xai-key");
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		const resolveKey = vi.spyOn(modelRegistry, "resolver");
+		const url = "https://x.com/jack/status/20";
+		const article = "The internal reading fixture was fetched from its original URL.";
+		const requested: string[] = [];
+		const fetch = mockFetch(input => {
+			const target = String(input);
+			requested.push(target);
+			return target === url ? typed(article, "text/plain") : new Response(null, { status: 404 });
+		});
+		const previousOffline = process.env.OMP_OFFLINE;
+		process.env.OMP_OFFLINE = "1";
+		try {
+			const result = await fetchReadUrl({ ...session(settings), modelRegistry, fetch }, { path: url });
+			expect(result.content).toContain(article);
+			expect(requested).toEqual([url]);
+			expect(resolveKey).not.toHaveBeenCalled();
+		} finally {
+			if (previousOffline === undefined) delete process.env.OMP_OFFLINE;
+			else process.env.OMP_OFFLINE = previousOffline;
+		}
+	});
+
 	describe("under --offline", () => {
 		const url = "https://x.com/jack/status/20";
 

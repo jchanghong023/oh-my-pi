@@ -191,7 +191,7 @@ describe("worker stdout frame dispatch", () => {
 		return { stdout, controller };
 	}
 
-	it("keeps delivering later frames after a frame handler throws", async () => {
+	it("delivers later frames after unterminated raw output and a throwing frame handler", async () => {
 		const { stdout, controller } = pipedStdout();
 		fakeWorkerSpawn(stdout);
 		const sub = createWorkerSubprocess<FakeWorkerOutbound>({
@@ -211,8 +211,11 @@ describe("worker stdout frame dispatch", () => {
 			if (received.length === 2) bothFrames.resolve();
 		});
 		const encoder = new TextEncoder();
+		controller.enqueue(encoder.encode("native output without a newline"));
 		controller.enqueue(encoder.encode(encodeWorkerStdoutFrame({ type: "pong", id: "one" })));
-		controller.enqueue(encoder.encode(encodeWorkerStdoutFrame({ type: "pong", id: "two" })));
+		controller.enqueue(encoder.encode("more native output"));
+		controller.enqueue(encoder.encode(encodeWorkerStdoutFrame({ type: "result", id: "two" })));
+		controller.close();
 		await bothFrames.promise;
 		expect(received).toEqual(["one", "two"]);
 	});

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The built-in Windows Ascend endpoint requires HTTPS with certificate verification; it no longer sends a bearer over plain HTTP.
+- Cursor protocol generation retains message codecs referenced through namespace imports.
+
 ## [19.4.1] - 2026-12-01
 
 ### Breaking Changes

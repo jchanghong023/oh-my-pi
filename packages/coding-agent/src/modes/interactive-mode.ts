@@ -823,6 +823,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	get loopNActive(): boolean {
 		return this.#loopNPrompts !== undefined;
 	}
+	get loopNCycle(): readonly string[] | undefined {
+		return this.#loopNPrompts;
+	}
+	#pendingAutopilotLaunch: object | undefined;
 	loopModePaused = false;
 	loopPrompt: string | undefined = undefined;
 	loopLimit: LoopLimitRuntime | undefined = undefined;
@@ -2269,6 +2273,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#idleMaintenanceActivity.scheduledTurn = target =>
 			target === this.session &&
 			(this.#goalContinuationTimer !== undefined ||
+				this.#pendingAutopilotLaunch !== undefined ||
 				this.#pendingGoalContinuationTurns > 0 ||
 				this.#loopAutoSubmitTimer !== undefined ||
 				this.#pendingLoopIterations > 0);
@@ -2803,6 +2808,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Goal continuation may submit: an idle prompt with an active goal, no pending input and an empty composer. */
 	#goalContinuationReady(): boolean {
 		if (!this.onInputCallback || !this.goalModeEnabled || this.goalModePaused) return false;
+		if (this.#pendingAutopilotLaunch) return false;
 		if (this.#pendingSubmittedInput) return false;
 		if (this.composer.text().trim().length > 0 || this.composer.pendingImages.length > 0) return false;
 		const state = this.session.getGoalModeState();
@@ -3002,6 +3008,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.loopCondition = undefined;
 		this.#loopNPrompts = undefined;
 		this.#loopNIndex = 0;
+		this.#uiHelpers.cancelQueuedLoopN();
 	}
 
 	disableLoopMode(message = "Loop mode disabled."): void {
@@ -4302,6 +4309,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			this.goalModeEnabled = event.state?.enabled === true;
 			this.goalModePaused = event.state?.enabled !== true && event.state?.goal?.status === "paused";
+			if (!event.state?.enabled && this.#pendingAutopilotLaunch) {
+				this.#finishAutopilotLaunch(this.#pendingAutopilotLaunch);
+			}
 			if (!event.state?.enabled) this.cancelGoalContinuation();
 			this.#updateGoalModeStatus();
 			return;
@@ -4773,6 +4783,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		silent?: boolean;
 		autoOrchestrate?: boolean;
 		streamingBehavior?: GoalCommandOptions["streamingBehavior"];
+		isCurrent?: () => boolean;
 	}): Promise<void> {
 		using _hold = this.#holdModeChanges();
 		if (this.goalModeEnabled) return;
@@ -4790,11 +4801,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			state = options.resume
 				? await this.session.goalRuntime.resumeGoal()
-				: await this.session.goalRuntime.createGoal({
-						objective: options.objective ?? "",
-						tokenBudget: options.tokenBudget,
-						autoOrchestrate: options.autoOrchestrate,
-					});
+				: await this.session.goalRuntime.createGoal(
+						{
+							objective: options.objective ?? "",
+							tokenBudget: options.tokenBudget,
+							autoOrchestrate: options.autoOrchestrate,
+						},
+						options.isCurrent,
+					);
+			if (!state) return;
 			await this.session.setActiveToolsByName(goalTools);
 		} catch (error) {
 			this.#goalToolAddedByMode = ownedGoalTool;
@@ -4807,13 +4822,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			throw error;
 		}
+		if (options.isCurrent?.() === false) return;
 		this.goalModePaused = false;
 		this.session.setGoalModeState(state);
 		this.goalModeEnabled = true;
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
-		// Autopilot's scoped directive rides the objective's own prompt; a separate
-		// steer would run ahead of the follow-up that starts the goal.
+		// Pending Autopilot objectives acquire scope through their fresh admission.
 		if (this.session.isStreaming && !options.autoOrchestrate) {
 			await this.session.sendGoalModeContext({ deliverAs: "steer" });
 		}
@@ -5917,15 +5932,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		input?: ModePromptInput,
 		options?: GoalCommandOptions,
 	): Promise<boolean> {
-		await this.#enterGoalMode({
-			objective,
-			silent: true,
-			autoOrchestrate: options?.autoOrchestrate,
-			streamingBehavior: options?.streamingBehavior,
-		});
-		if (!this.goalModeEnabled) return false;
-		this.#resetGoalContinuationSuppression();
-		return await this.#submitGoalObjective(objective, input, options);
+		const launch = options?.autoOrchestrate ? this.#reserveAutopilotLaunch() : undefined;
+		let submitted = false;
+		try {
+			await this.#enterGoalMode({
+				objective,
+				silent: true,
+				autoOrchestrate: options?.autoOrchestrate,
+				streamingBehavior: options?.streamingBehavior,
+				isCurrent: launch ? () => this.#pendingAutopilotLaunch === launch : undefined,
+			});
+			if (!this.goalModeEnabled || (launch && this.#pendingAutopilotLaunch !== launch)) return false;
+			this.#resetGoalContinuationSuppression();
+			submitted = await this.#submitGoalObjective(objective, input, options, launch);
+			return submitted;
+		} finally {
+			if (launch && !submitted) this.#finishAutopilotLaunch(launch);
+		}
 	}
 
 	async #replaceGoalFromObjective(
@@ -5933,34 +5956,98 @@ export class InteractiveMode implements InteractiveModeContext {
 		input?: ModePromptInput,
 		options?: GoalCommandOptions,
 	): Promise<boolean> {
-		const state = await this.session.goalRuntime.replaceGoal({
-			objective,
-			autoOrchestrate: options?.autoOrchestrate,
-		});
-		this.session.setGoalModeState(state);
-		this.goalModeEnabled = true;
-		this.goalModePaused = false;
-		this.#resetGoalContinuationSuppression();
-		this.#updateGoalModeStatus();
-		if (this.session.isStreaming && !options?.autoOrchestrate) {
-			await this.session.sendGoalModeContext({ deliverAs: "steer" });
+		const launch = options?.autoOrchestrate ? this.#reserveAutopilotLaunch() : undefined;
+		let submitted = false;
+		try {
+			const state = await this.session.goalRuntime.replaceGoal(
+				{ objective, autoOrchestrate: options?.autoOrchestrate },
+				launch ? () => this.#pendingAutopilotLaunch === launch : undefined,
+			);
+			if (!state || (launch && this.#pendingAutopilotLaunch !== launch)) return false;
+			this.session.setGoalModeState(state);
+			this.goalModeEnabled = true;
+			this.goalModePaused = false;
+			this.#resetGoalContinuationSuppression();
+			this.#updateGoalModeStatus();
+			if (this.session.isStreaming && !launch) {
+				await this.session.sendGoalModeContext({ deliverAs: "steer" });
+			}
+			submitted = await this.#submitGoalObjective(objective, input, options, launch);
+			return submitted;
+		} finally {
+			if (launch && !submitted) this.#finishAutopilotLaunch(launch);
 		}
-		return await this.#submitGoalObjective(objective, input, options);
 	}
 
-	/**
-	 * Start the goal's first turn through the normal submission path. An autopilot
-	 * goal already running must start as a follow-up: a steer would join a run
-	 * that began before the goal existed and carries no authorization.
-	 */
+	#reserveAutopilotLaunch(): object {
+		const launch = {};
+		this.#pendingAutopilotLaunch = launch;
+		this.session.reserveGoalAutopilotLaunch(launch);
+		this.cancelGoalContinuation();
+		this.syncIdleMaintenanceView();
+		return launch;
+	}
+
+	#finishAutopilotLaunch(launch: object): void {
+		this.session.releaseGoalAutopilotLaunch(launch);
+		if (this.#pendingAutopilotLaunch !== launch) return;
+		this.#pendingAutopilotLaunch = undefined;
+		this.#scheduleGoalContinuation();
+		this.syncIdleMaintenanceView();
+	}
+
+	/** The first Autopilot objective must open its own run, never join an old tool loop. */
 	async #submitGoalObjective(
 		objective: string,
 		input?: ModePromptInput,
 		options?: GoalCommandOptions,
+		launch?: object,
 	): Promise<boolean> {
-		// Autopilot launches behind the current run so its own continuation binds
-		// the authorization; ordinary /goal keeps the caller's queue intent.
-		const streamingBehavior = options?.autoOrchestrate ? "followUp" : (options?.streamingBehavior ?? "steer");
+		if (launch) {
+			const goalId = this.session.getGoalModeState()?.goal.id;
+			const sessionId = this.sessionManager.getSessionId();
+			const images = input?.images?.length ? input.images : undefined;
+			const isStillCurrent = () => {
+				const state = this.session.getGoalModeState();
+				return (
+					this.#pendingAutopilotLaunch === launch &&
+					!this.#isShuttingDown &&
+					this.sessionManager.getSessionId() === sessionId &&
+					state?.enabled === true &&
+					state.goal.id === goalId &&
+					state.goal.status === "active"
+				);
+			};
+			void (async () => {
+				while (isStillCurrent()) {
+					// Do not claim a submission while waiting on the open run: that
+					// would itself keep the run from closing. prompt() owns the separate
+					// compaction handoff when there is no live run.
+					await this.session.waitForRunEnd();
+					if (!isStillCurrent()) return;
+					const dispose = this.recordLocalSubmission(objective, images?.length ?? 0);
+					try {
+						await this.session.prompt(objective, {
+							images,
+							expandPromptTemplates: false,
+							isStillCurrent,
+							goalAutopilotLaunch: launch,
+						});
+						return;
+					} catch (error) {
+						if (!(error instanceof AgentBusyError)) throw error;
+					} finally {
+						dispose();
+					}
+				}
+			})()
+				.catch((error: unknown) => {
+					if (isStillCurrent()) this.showError(error instanceof Error ? error.message : String(error));
+				})
+				.finally(() => this.#finishAutopilotLaunch(launch));
+			return true;
+		}
+		const streamingBehavior = options?.streamingBehavior ?? "steer";
 		if (this.session.isStreaming || this.session.isCompacting || !this.onInputCallback) {
 			const images = input?.images?.length ? input.images : undefined;
 			await this.withLocalSubmission(
@@ -6392,6 +6479,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	stop(): void {
 		this.#cancelStartupBackground?.();
+		if (this.#pendingAutopilotLaunch) this.session.releaseGoalAutopilotLaunch(this.#pendingAutopilotLaunch);
+		this.#pendingAutopilotLaunch = undefined;
 		this.#frame.releaseStartupKeys();
 		this.#closeAttempt?.abort();
 		this.syncIdleMaintenanceView(null);
@@ -7418,8 +7507,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async handleWorktreeCommand(branch?: string): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
-		const worktree = await this.#commandController.handleWorktreeCommand(branch);
-		if (!worktree) return;
+		const worktree = await this.#commandController.handleWorktreeCommand(branch, this.#ownedWorktrees);
+		if (!worktree || worktree.created === false) return;
 		this.#ownedWorktrees.push(worktree);
 		this.#worktreesInHook.add(worktree);
 		try {

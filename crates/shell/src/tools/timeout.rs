@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bstr::{BString, ByteSlice};
 
-use super::{Child, Out, Turn, nanos, signal_os};
+use super::{Child, Out, Turn, nanos};
 use crate::bash::{CallOutcome, Platform, ShellApi, SigTarget, Signal, ToolCall};
 
 /// GNU timeout's exit status for its own usage or internal errors.
@@ -314,10 +314,9 @@ impl Timeout {
 		// The tree's live externals get the signal from the engine; those it
 		// already abandoned are reached here, but only by the uncatchable
 		// `KILL` (a trapped signal must not run its handler twice).
+		#[cfg(unix)]
 		if signal == Signal::Kill {
-			for pid in turn.log.live(turn.group) {
-				signal_os(pid, signal, !opts.foreground);
-			}
+			turn.log.kill_live(turn.group, !opts.foreground);
 		}
 	}
 
@@ -362,8 +361,16 @@ impl Timeout {
 					give_up = Some(now.saturating_add(nanos(REAP_AFTER_KILL)));
 				}
 				let killed = opts.signal == Signal::Kill || give_up.is_some();
-				let ended =
-					self.child.status.is_some() && !turn.live && turn.log.live(turn.group).is_empty();
+				let ended = self.child.status.is_some() && !turn.live && {
+					#[cfg(unix)]
+					{
+						!turn.log.has_live(turn.group)
+					}
+					#[cfg(not(unix))]
+					{
+						true // The Job Object takes care of externals.
+					}
+				};
 				if ended || give_up.is_some_and(|at| now >= at) {
 					#[cfg(unix)]
 					finish(turn, &opts);

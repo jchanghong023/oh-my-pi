@@ -496,6 +496,10 @@ export interface PromptOptions {
 	 *  an in-flight tool batch, injecting at the next step boundary instead (see
 	 *  AgentSession.sendUserMessage's `deliverAs: "aside"`). */
 	streamingBehavior?: "steer" | "followUp" | "aside";
+	/** A deferred submission may be superseded before it reaches the agent. */
+	isStillCurrent?: () => boolean;
+	/** The fresh prompt reserved by an Autopilot goal launch. */
+	goalAutopilotLaunch?: object;
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
 	/** Send as a developer/system message instead of user. */

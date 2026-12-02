@@ -1145,12 +1145,14 @@ export class UiHelpers {
 		images?: ImageContent[],
 		options?: { preserveDraft?: boolean; loopNEntry?: true },
 	): void {
+		const cycle = options?.loopNEntry ? this.ctx.loopNCycle : undefined;
+		if (options?.loopNEntry && !cycle) return;
 		const queuedImages = images && images.length > 0 ? images : undefined;
 		this.ctx.compactionQueuedMessages.push({
 			text,
 			mode,
 			images: queuedImages,
-			...(options?.loopNEntry ? { loopNEntry: true } : {}),
+			...(cycle ? { loopNCycle: cycle } : {}),
 		});
 		if (options?.preserveDraft) this.ctx.composer.addToHistory(text);
 		else {
@@ -1161,6 +1163,35 @@ export class UiHelpers {
 		this.ctx.showStatus(
 			queuedImages ? "Queued message with image for after compaction" : "Queued message for after compaction",
 		);
+	}
+
+	#queuedLoopN: readonly AgentMessage[] | undefined;
+
+	cancelQueuedLoopN(): void {
+		if (this.#queuedLoopN) this.ctx.session.dropQueuedMessages(this.#queuedLoopN);
+		this.#queuedLoopN = undefined;
+		const pending = this.ctx.compactionQueuedMessages;
+		if (pending.some(message => !this.#isCurrentQueuedMessage(message))) {
+			this.ctx.compactionQueuedMessages = pending.filter(message => this.#isCurrentQueuedMessage(message));
+			this.ctx.updatePendingMessagesDisplay();
+		}
+	}
+
+	#isCurrentQueuedMessage(message: CompactionQueuedMessage): boolean {
+		return message.loopNCycle === undefined || message.loopNCycle === this.ctx.loopNCycle;
+	}
+
+	#recordQueuedLoopN(
+		cycle: readonly string[],
+		messages: readonly AgentMessage[],
+		onQueued: (queued: readonly AgentMessage[]) => void,
+	): void {
+		if (cycle !== this.ctx.loopNCycle) {
+			this.ctx.session.dropQueuedMessages(messages);
+			return;
+		}
+		this.#queuedLoopN = messages;
+		onQueued(messages);
 	}
 
 	/**
@@ -1177,8 +1208,11 @@ export class UiHelpers {
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
 	): Promise<void> {
+		if (!this.#isCurrentQueuedMessage(message)) return;
 		// A LoopN item is literal prompt text even when it starts with `/`.
-		if (message.loopNEntry) {
+		const cycle = message.loopNCycle;
+		if (cycle) {
+			const isStillCurrent = () => cycle === this.ctx.loopNCycle;
 			try {
 				const forwarded = await this.ctx.withLocalSubmission(
 					message.text,
@@ -1187,21 +1221,26 @@ export class UiHelpers {
 							streamingBehavior: message.mode,
 							images: message.images,
 							expandPromptTemplates: false,
-							onPromptQueued: onQueued,
+							isStillCurrent,
+							onPromptQueued: queued => this.#recordQueuedLoopN(cycle, queued, onQueued),
 						}),
 					{ imageCount: message.images?.length ?? 0 },
 				);
-				if (!forwarded) this.#parkLoopOnLocalConsume(message.text, false);
+				if (!forwarded && isStillCurrent()) this.#parkLoopOnLocalConsume(message.text, false);
 			} catch (error) {
-				this.#parkLoopOnLocalConsume(message.text, false);
+				if (isStillCurrent()) this.#parkLoopOnLocalConsume(message.text, false);
 				throw error;
 			}
 			return;
 		}
-		const builtin = await executeBuiltinSlashCommand(message.text, {
+		const handling = executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
 			input: message.images ? { images: message.images } : undefined,
 		});
+		// `/loopn` enters synchronously, but awaiting its result lets Esc or a
+		// new `/loopn` replace the cycle before the body is handed to the session.
+		const executedCycle = this.ctx.loopNCycle;
+		const builtin = await handling;
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
 			return;
@@ -1209,15 +1248,18 @@ export class UiHelpers {
 		if (typeof builtin === "string") {
 			// `/loopn` queued behind compaction returns its first item here; arm the
 			// cycle and keep that item literal, like the direct submit path.
-			const loopNEntry = this.ctx.loopNActive;
-			if (loopNEntry) this.ctx.setLoopPrompt(builtin);
+			if (executedCycle && executedCycle !== this.ctx.loopNCycle) return;
+			const cycle = executedCycle;
+			if (cycle) this.ctx.setLoopPrompt(builtin);
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
-				...(loopNEntry ? { expandPromptTemplates: false } : {}),
-				onPromptQueued: onQueued,
+				...(cycle ? { expandPromptTemplates: false, isStillCurrent: () => cycle === this.ctx.loopNCycle } : {}),
+				onPromptQueued: cycle ? queued => this.#recordQueuedLoopN(cycle, queued, onQueued) : onQueued,
 			});
-			this.#parkLoopOnLocalConsume(loopNEntry ? builtin : message.text, forwarded);
+			if (!cycle || cycle === this.ctx.loopNCycle) {
+				this.#parkLoopOnLocalConsume(cycle ? builtin : message.text, forwarded);
+			}
 			return;
 		}
 		if (
@@ -1281,11 +1323,7 @@ export class UiHelpers {
 			return;
 		}
 
-		// A stopped LoopN owns no queued item: its first prompt must not run later
-		// as a plain prompt after the cycle ended.
-		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])].filter(
-			message => !message.loopNEntry || this.ctx.loopNActive,
-		);
+		const queuedMessages = this.ctx.compactionQueuedMessages.filter(message => this.#isCurrentQueuedMessage(message));
 		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
 		this.ctx.updatePendingMessagesDisplay();
 		// On failure the batch goes back to the compaction queue, so the messages this flush pushed
@@ -1322,7 +1360,9 @@ export class UiHelpers {
 			restored = true;
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
-			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
+			const batch = queuedMessages.filter(
+				message => this.#isCurrentQueuedMessage(message) && (!firstLeftOut || message !== firstPrompt),
+			);
 			this.ctx.compactionQueuedMessages = batch;
 			reportFailure(batch.length, error);
 		};
@@ -1338,7 +1378,7 @@ export class UiHelpers {
 
 			let firstPromptIndex = -1;
 			for (let i = 0; i < queuedMessages.length; i++) {
-				if (queuedMessages[i].loopNEntry || !this.ctx.isKnownSlashCommand(queuedMessages[i].text)) {
+				if (queuedMessages[i].loopNCycle || !this.ctx.isKnownSlashCommand(queuedMessages[i].text)) {
 					firstPromptIndex = i;
 					break;
 				}
@@ -1389,7 +1429,8 @@ export class UiHelpers {
 			};
 			const onFirstFailed = (error: unknown) => {
 				firstFailed = true;
-				if (first.loopNEntry) this.#parkLoopOnLocalConsume(first.text, false);
+				if (!this.#isCurrentQueuedMessage(first)) return;
+				if (first.loopNCycle) this.#parkLoopOnLocalConsume(first.text, false);
 				if (!firstLeftOut) {
 					restoreQueue(error);
 					return;
@@ -1404,7 +1445,8 @@ export class UiHelpers {
 			// the batch, or puts it back if one already left it out.
 			const onFirstDropped = () => {
 				firstAdmitted = undefined;
-				if (first.loopNEntry) this.#parkLoopOnLocalConsume(first.text, false);
+				if (!this.#isCurrentQueuedMessage(first)) return;
+				if (first.loopNCycle) this.#parkLoopOnLocalConsume(first.text, false);
 				if (!firstLeftOut) return;
 				putFirstBack();
 				this.ctx.updatePendingMessagesDisplay();
@@ -1416,7 +1458,9 @@ export class UiHelpers {
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
 			let promptPromise: Promise<unknown>;
-			if (!first.loopNEntry && isKnownSkillCommand(this.ctx, first.text)) {
+			if (!this.#isCurrentQueuedMessage(first)) {
+				promptPromise = Promise.resolve();
+			} else if (!first.loopNCycle && isKnownSkillCommand(this.ctx, first.text)) {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
 				promptPromise = built
 					? this.ctx.session
@@ -1435,9 +1479,20 @@ export class UiHelpers {
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
-						...(first.loopNEntry ? { expandPromptTemplates: false } : {}),
-						onPromptQueued: onFirstQueued,
+						...(first.loopNCycle
+							? { expandPromptTemplates: false, isStillCurrent: () => this.#isCurrentQueuedMessage(first) }
+							: {}),
+						onPromptQueued: queued => {
+							if (first.loopNCycle) this.#recordQueuedLoopN(first.loopNCycle, queued, onFirstQueued);
+							else onFirstQueued(queued);
+						},
 						onPromptAdmitted: onFirstAdmitted,
+					})
+					.then(sent => {
+						if (first.loopNCycle && !sent) {
+							disposeFirstPrompt();
+							onFirstDropped();
+						}
 					})
 					.catch((error: unknown) => {
 						disposeFirstPrompt();

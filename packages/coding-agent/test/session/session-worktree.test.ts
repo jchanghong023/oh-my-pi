@@ -230,6 +230,28 @@ describe("session worktree helpers (real git)", () => {
 		expect(await inspectSessionWorktree(wt)).toEqual({ ...clean, dirty: true });
 	});
 
+	it("keeps a worktree when a different session reuses it from inside the checkout", async () => {
+		const wt = await create();
+		const cwd = path.join(wt.path, "nested");
+		await fs.mkdir(cwd);
+		const settings = Settings.isolated(NO_OVNFS);
+		const owned = await createSessionWorktree(cwd, settings, branch, { ownedWorktrees: [wt] });
+		expect(owned.path).toBe(cwd);
+		expect(
+			await planWorktreeExit(
+				[wt],
+				"force",
+				async () => false,
+				() => {},
+			),
+		).toHaveLength(1);
+
+		const other = await createSessionWorktree(cwd, settings, branch);
+		expect(other.path).toBe(cwd);
+		await expect(removeSessionWorktree(wt, false)).rejects.toThrow("another session reused it");
+		expect(await exists(wt.path)).toBe(true);
+	});
+
 	it("plans newest first and removes from inside the newest worktree", async () => {
 		const older = await create("wt/older");
 		const newer = await create("wt/newer");

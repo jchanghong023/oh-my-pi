@@ -497,6 +497,8 @@ class DirResolver {
 	#offline = isCompanyOffline();
 	/** Cache root for executable helpers; /dev/shm may be mounted noexec. */
 	readonly executableCacheRoot: string;
+	/** Cross-process lease namespace, independent of the active configuration. */
+	readonly sessionOwnersDir: string;
 
 	// XDG overrides captured at construction. Without XDG, paths fall back to
 	// configRoot / agentDir; the `cache` category additionally depends on the
@@ -536,10 +538,10 @@ class DirResolver {
 		let xdgData: string | undefined;
 		let xdgState: string | undefined;
 		let xdgCache: string | undefined;
-		// An explicit OMP root owns data, cache, and runtime paths even when XDG is set.
-		const xdgPlatform =
-			(process.platform === "linux" || process.platform === "darwin") && !resolveConfigRootOverride();
-		if (xdgPlatform && isDefault) {
+		const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
+		// An explicit OMP root owns profile data and caches, but not the shared session leases.
+		const useXdg = xdgPlatform && !resolveConfigRootOverride();
+		if (useXdg && isDefault) {
 			const resolveIf = (envVar: string) => {
 				const value = process.env[envVar];
 				if (!value) return undefined;
@@ -559,11 +561,7 @@ class DirResolver {
 			xdgCache = resolveIf("XDG_CACHE_HOME");
 		}
 
-		// XDG choice for machine-global paths (daemon scopes shared by every
-		// process): keyed only on the base app root, independent of both the
-		// profile and any agent-dir override, so every omp process on the machine
-		// agrees on one location. These hold process-scoped runtime state
-		// (sockets, tokens), so there is no migration to protect.
+		// Machine-global paths use the base XDG app root, never a profile or agent-dir override.
 		const resolveBase = (envVar: string) => {
 			if (!xdgPlatform) return undefined;
 			const value = process.env[envVar];
@@ -581,10 +579,13 @@ class DirResolver {
 		// Executable helpers stay off /dev/shm, which may be mounted noexec.
 		this.executableCacheRoot = xdgCache ?? this.configRoot;
 		const baseRoot = getBaseConfigRoot();
+		const xdgBaseState = resolveBase("XDG_STATE_HOME");
+		const sessionOwnersRoot = xdgBaseState ?? path.join(os.homedir(), getConfigDirName());
+		this.sessionOwnersDir = path.join(sessionOwnersRoot, "run", "session-owners");
 		this.#baseRootDirs = {
-			data: resolveBase("XDG_DATA_HOME") ?? baseRoot,
-			state: resolveBase("XDG_STATE_HOME") ?? baseRoot,
-			cache: resolveBase("XDG_CACHE_HOME") ?? baseRoot,
+			data: (useXdg ? resolveBase("XDG_DATA_HOME") : undefined) ?? baseRoot,
+			state: (useXdg ? xdgBaseState : undefined) ?? baseRoot,
+			cache: (useXdg ? resolveBase("XDG_CACHE_HOME") : undefined) ?? baseRoot,
 		};
 	}
 
@@ -1145,14 +1146,13 @@ export function getLegacyPiExtensionCacheDbPath(): string {
  * Honors the `OMP_AUTH_BROKER_SNAPSHOT_CACHE` env var when set so tests and
  * operators can isolate or relocate the cache file.
  *
- * The snapshot is credential material: in company intranet mode it stays on the
- * persistent root instead of the shared-memory cache root.
+ * The snapshot is credential material: it keeps its persistent config or XDG
+ * cache location even when intranet mode moves runtime caches to shared memory.
  */
 export function getAuthBrokerSnapshotCachePath(): string {
 	const override = process.env.OMP_AUTH_BROKER_SNAPSHOT_CACHE;
 	if (override) return override;
-	if (dirs.cacheRoot) return path.join(dirs.configRoot, "cache", "auth-broker-snapshot.enc");
-	return dirs.rootSubdir(path.join("cache", "auth-broker-snapshot.enc"), "cache");
+	return path.join(dirs.executableCacheRoot, "cache", "auth-broker-snapshot.enc");
 }
 
 /**
@@ -1411,11 +1411,11 @@ export function getDaemonRuntimeDir(projectDir: string): string {
 
 /**
  * Directory naming session ownership leases (~/.omp/run/session-owners; XDG
- * default: $XDG_STATE_HOME/omp/run/session-owners). Shared across profiles:
- * every omp process that opens a session must meet the same lease.
+ * default: $XDG_STATE_HOME/omp/run/session-owners). Shared across profiles and
+ * OMP_CONFIG_ROOT overrides: every omp process opening a session must meet the same lease.
  */
 export function getSessionOwnersDir(): string {
-	return dirs.baseRootSubdir(path.join("run", "session-owners"), "state");
+	return dirs.sessionOwnersDir;
 }
 
 /** Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json). Adopts a legacy registry on first XDG resolution. */

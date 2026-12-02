@@ -350,7 +350,7 @@ export const KEYBINDINGS = {
 	},
 	"app.plan.toggle": {
 		defaultKeys: "shift+tab",
-		description: "Toggle plan mode",
+		description: "Toggle plan mode (Shift+Tab first navigates an empty @ mention picker)",
 	},
 	"app.history.search": {
 		defaultKeys: "ctrl+r",

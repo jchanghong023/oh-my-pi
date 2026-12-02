@@ -4,6 +4,7 @@ import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { SUPPRESS_RAW_REQUEST_DEBUG } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
@@ -129,7 +130,8 @@ export function streamCodeAgent(
 				headers.delete("api-key");
 				headers.delete("x-auth-token");
 				if (token) headers.set("x-auth-token", token);
-				return baseFetch(input, { ...init, headers, redirect: "error" });
+				const request = { ...init, headers, redirect: "error" as const, [SUPPRESS_RAW_REQUEST_DEBUG]: true };
+				return baseFetch(input, request);
 			},
 		});
 		for await (const event of inner) {

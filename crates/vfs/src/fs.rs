@@ -37,7 +37,6 @@ use crate::{
 	native,
 	options::{CanonicalizeOptions, DirOptions, OpenOptions, TempOptions},
 	path::{is_virtual_path, join_path},
-	pool::{Access, Pool},
 	provider::FileSystem,
 	runtime::{CloseTracker, Scope, block_on, offload},
 	types::{FileId, FileTime, NodeKind, Permissions, StatFs, SymlinkKind},
@@ -263,53 +262,12 @@ fn plan_scoped_open(scope: &Scope, path: &Path, options: &OpenOptions) -> Scoped
 	ScopedOpen::Plain
 }
 
-/// Serves an open from `pool` when the file it holds for `path` still stands
-/// ([`Pool::find`]): as it is when it allows `access`, else opened again for
-/// both accesses, which replaces it. `None` on a miss, and for an exclusive
-/// create, which must reach the filesystem.
-fn reuse(
-	scope: &Scope,
-	pool: &Arc<Pool>,
-	path: &Path,
-	options: &OpenOptions,
-	access: Access,
-) -> io::Result<Option<File>> {
-	if options.is_create_new() {
-		return Ok(None);
-	}
-	let Some(pooled) = pool.find(path) else {
-		return Ok(None);
-	};
-	if pooled.access().covers(access) {
-		if options.is_truncate() {
-			pooled.truncate()?;
-		}
-		return Ok(Some(File::pooled(pooled, access, scope.cancel.clone())));
-	}
-	let held = pooled.access().union(access);
-	let (file, held) = match native_open(scope, path, &held.options(options)) {
-		Ok(file) => (file, held),
-		// A file this process may write but not read, say.
-		Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-			(native_open(scope, path, options)?, access)
-		},
-		Err(error) => return Err(error),
-	};
-	Ok(Some(file.bind(scope).share(pool, path, held, access)))
-}
-
 /// Opens a host path for a facade and binds the file to the facade's scope,
-/// so its reads observe the scope's cancellation (see [`File`]); in a unit of
-/// work, through its pool. For blocking callers; async callers use
-/// [`native_open_scoped_async`].
+/// so its reads observe the scope's cancellation (see [`File`]). Every path
+/// open goes through the host, which checks current permissions and creates
+/// a new open file description. Async callers use [`native_open_scoped_async`].
 fn native_open_scoped(scope: &Scope, path: &Path, options: &OpenOptions) -> io::Result<File> {
-	let pooled = scope.pool.as_ref().zip(Access::of(options));
-	if let Some((pool, access)) = pooled
-		&& let Some(file) = reuse(scope, pool, path, options, access)?
-	{
-		return Ok(file);
-	}
-	let file = match plan_scoped_open(scope, path, options) {
+	Ok(match plan_scoped_open(scope, path, options) {
 		#[cfg(unix)]
 		ScopedOpen::Typed { token, poll } => native_open(scope, path, options)?.bind_host(token, poll),
 		#[cfg(unix)]
@@ -317,10 +275,6 @@ fn native_open_scoped(scope: &Scope, path: &Path, options: &OpenOptions) -> io::
 			.wait(&token)?
 			.bind_host(token, true),
 		ScopedOpen::Plain => native_open(scope, path, options)?.bind(scope),
-	};
-	Ok(match pooled {
-		Some((pool, access)) => file.share(pool, path, access, access),
-		None => file,
 	})
 }
 
@@ -336,13 +290,7 @@ async fn native_open_scoped_async(
 	path: &Path,
 	options: &OpenOptions,
 ) -> io::Result<File> {
-	let pooled = scope.pool.as_ref().zip(Access::of(options));
-	if let Some((pool, access)) = pooled
-		&& let Some(file) = reuse(scope, pool, path, options, access)?
-	{
-		return Ok(file);
-	}
-	let file = match plan_scoped_open(scope, path, options) {
+	Ok(match plan_scoped_open(scope, path, options) {
 		#[cfg(unix)]
 		ScopedOpen::Typed { token, poll } => native_open(scope, path, options)?.bind_host(token, poll),
 		#[cfg(unix)]
@@ -351,10 +299,6 @@ async fn native_open_scoped_async(
 			.await?
 			.bind_host(token, true),
 		ScopedOpen::Plain => native_open(scope, path, options)?.bind(scope),
-	};
-	Ok(match pooled {
-		Some((pool, access)) => file.share(pool, path, access, access),
-		None => file,
 	})
 }
 
@@ -599,10 +543,9 @@ fn may_access(path: &Path, mode: libc::c_int) -> bool {
 
 /// Reads a whole host file. Under a cancellable scope the read goes through
 /// [`File`], so it stops when the token fires instead of draining the file
-/// (`/dev/zero`, a large sparse file), and in a unit of work through its
-/// pool; otherwise it is `std::fs::read`.
+/// (`/dev/zero`, a large sparse file); otherwise it is `std::fs::read`.
 fn native_read(scope: &Scope, path: &Path) -> io::Result<Vec<u8>> {
-	if scope.cancel.is_none() && scope.pool.is_none() {
+	if scope.cancel.is_none() {
 		return std::fs::read(path);
 	}
 	let mut file = native_open_scoped(scope, path, &read_options())?;
@@ -890,17 +833,9 @@ impl Fs {
 	/// written, renamed or removed through it and its clones are compared
 	/// with what they held before, and the ones that differ are reported to
 	/// the installed [`ChangeSink`] once the last clone is dropped.
-	///
-	/// On Unix the regular host files opened through the view stay open
-	/// while it lives (the latest 32), and opening one again reuses it for
-	/// the cost of a `stat`. Each open still keeps its own position and
-	/// access; see [`File::native`] for the descriptor of such a file. A
-	/// file removed or renamed over through the view (or declared with
-	/// [`Fs::note_change`]) is let go of at once.
 	pub fn begin_changes(&self) -> Self {
 		let mut fs = self.clone();
 		fs.scope.changes = self.scope.changes.begin();
-		fs.scope.pool = cfg!(unix).then(Arc::default);
 		fs
 	}
 
@@ -924,10 +859,7 @@ impl Fs {
 	pub fn changing(&self, path: impl AsRef<Path>) -> Option<ChangeGuard> {
 		let path = path.as_ref();
 		matches!(self.route(path), Ok(Route::Native))
-			.then(|| {
-				self.scope.release(path);
-				self.scope.changes.guard(path)
-			})
+			.then(|| self.scope.changes.guard(path))
 			.flatten()
 	}
 

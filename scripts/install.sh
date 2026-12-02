@@ -18,6 +18,7 @@ set -e
 #   -r <tag>       Shorthand for --ref
 #   --uninstall    Remove omp; keep state unless confirmed interactively
 #   --purge        Uninstall and delete omp's state without asking
+#                  State is preserved when OMP_CONFIG_ROOT names a directory.
 #
 # The standalone binary is verified against the SHA-256 in the release
 # metadata and must report a stable OMP version before replacement. The
@@ -836,9 +837,15 @@ assert_safe_state_root() {
 # root ($HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that
 # `omp config init-xdg` moved state to.
 remove_state() {
-    set --
     state_root="$(explicit_config_root)"
-    state_root="${state_root:-$(normalize_absolute_path "$HOME/${PI_CONFIG_DIR:-.omp}")}"
+    if [ -n "$state_root" ]; then
+        # XDG paths can also overlap the custom root (including via aliases).
+        # Do not recursively purge state when directory ownership is ambiguous.
+        echo "Keeping state for custom OMP_CONFIG_ROOT: $state_root"
+        return 0
+    fi
+    set --
+    state_root="$(normalize_absolute_path "$HOME/${PI_CONFIG_DIR:-.omp}")"
     if [ -d "$state_root" ]; then
         assert_safe_state_root "$state_root"
         set -- "$state_root"
@@ -889,8 +896,9 @@ remove_state() {
 uninstall_omp() {
     removed=""
     brewed=""
-    if path_exists "${INSTALL_DIR}/omp"; then
-        remove_path "${INSTALL_DIR}/omp"
+    if [ -f "${INSTALL_DIR}/omp" ] || [ -L "${INSTALL_DIR}/omp" ]; then
+        echo "Removing ${INSTALL_DIR}/omp"
+        rm -f -- "${INSTALL_DIR}/omp"
         removed=1
     fi
     remove_update_leftovers "${INSTALL_DIR}/omp"
@@ -1117,26 +1125,41 @@ install_binary() {
     fi
     echo "Published binary time: $UPDATED_AT"
     install_log INFO release_selected "result=selected asset_updated_at=$UPDATED_AT"
-    INSTALL_STAGE=installed_time
-    INSTALL_STAGE_MS="$(install_now_ms)"
-    if [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
-        INSTALLED_EPOCH=$(stat -Lc '%Y' -- "${INSTALL_DIR}/omp")
-        if [ "$UPDATED_EPOCH" -le "$INSTALLED_EPOCH" ]; then
-            INSTALL_RESULT=already_installed
-            echo "omp is already up to date at ${INSTALL_DIR}/omp"
-            report_path_hint
-            return
+    already_installed=false
+    if [ -z "$REF" ]; then
+        INSTALL_STAGE=installed_time
+        INSTALL_STAGE_MS="$(install_now_ms)"
+        if [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
+            INSTALLED_EPOCH=$(stat -Lc '%Y' -- "${INSTALL_DIR}/omp")
+            if [ "$UPDATED_EPOCH" -le "$INSTALLED_EPOCH" ]; then
+                already_installed=true
+            fi
         fi
     fi
-    INSTALL_STAGE=prepare_candidate
-    INSTALL_STAGE_MS="$(install_now_ms)"
-    if command -v sha256sum >/dev/null 2>&1; then
-        set -- sha256sum
-    elif command -v shasum >/dev/null 2>&1; then
-        set -- shasum -a 256
-    else
-        echo "sha256sum or shasum is required to verify the downloaded omp binary." >&2
-        exit 1
+    if [ "$already_installed" != true ]; then
+        INSTALL_STAGE=prepare_candidate
+        INSTALL_STAGE_MS="$(install_now_ms)"
+        if command -v sha256sum >/dev/null 2>&1; then
+            set -- sha256sum
+        elif command -v shasum >/dev/null 2>&1; then
+            set -- shasum -a 256
+        else
+            echo "sha256sum or shasum is required to verify the downloaded omp binary." >&2
+            exit 1
+        fi
+        if [ -n "$REF" ] && [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
+            INSTALL_STAGE=installed_sha256
+            INSTALL_STAGE_MS="$(install_now_ms)"
+            if CHECKSUM="$("$@" 2>/dev/null < "${INSTALL_DIR}/omp")" && [ "${CHECKSUM%% *}" = "$EXPECTED_DIGEST" ]; then
+                already_installed=true
+            fi
+        fi
+    fi
+    if [ "$already_installed" = true ]; then
+        INSTALL_RESULT=already_installed
+        echo "omp is already up to date at ${INSTALL_DIR}/omp"
+        report_path_hint
+        return
     fi
 
     # Resolve CNB's signed download separately to validate its HTTPS URL.

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { rankSessionSearchMatches } from "./helpers/session-selector";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { SessionSelector } from "../src/ui/overlays/pickers/session-selector";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { SessionSelector, type SessionSelectorProps } from "../src/ui/overlays/pickers/session-selector";
 import { firstOfKind, type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 // Literal matches show per keystroke; fuzzy typo matches and the debounced prompt-history lookup follow a pause.
@@ -33,7 +34,7 @@ const makeCorpus = (): SessionInfo[] =>
 const ids = (sessions: SessionInfo[]): string[] => sessions.map(s => s.id);
 const open: LayerTerminal[] = [];
 
-function makeHarness(sessions: SessionInfo[], history?: Record<string, string>) {
+function makeHarness(sessions: SessionInfo[], history?: Record<string, string>, props?: Partial<SessionSelectorProps>) {
 	const calls: string[] = [];
 	const matches = new Map(Object.entries(history ?? {}));
 	const historyMatcher = history
@@ -48,6 +49,7 @@ function makeHarness(sessions: SessionInfo[], history?: Record<string, string>) 
 			onSelect: () => {},
 			onCancel: () => {},
 			...(historyMatcher ? { historyMatcher } : {}),
+			...props,
 		}),
 	);
 	open.push(selector);
@@ -61,8 +63,9 @@ function makeHarness(sessions: SessionInfo[], history?: Record<string, string>) 
 		filtered: (): string[] => {
 			const layer = selector.term.surface.layer()[0];
 			const picker = layer ? firstOfKind(layer, "picker") : null;
-			const order = (picker?.props() as { order?: readonly string[] } | undefined)?.order ?? [];
-			return order.map(path => path.replace(/\.jsonl$/, ""));
+			const order = (picker?.props() as TspPickerProps | undefined)?.order ?? [];
+			// The all-projects view interleaves project headings with its selectable session paths.
+			return order.filter(entry => typeof entry === "string").map(path => path.replace(/\.jsonl$/, ""));
 		},
 	};
 }
@@ -92,6 +95,58 @@ describe("session picker search", () => {
 		const fuzzy = ids(rankSessionSearchMatches(sessions, "zzmarkr"));
 		expect(fuzzy).toHaveLength(80);
 		expect(harness.filtered()).toEqual(fuzzy);
+	});
+
+	it.each(["folder during fuzzy scan", "all projects after fuzzy scan"])(
+		"fuzzy-matches the completed %s listing without another keystroke",
+		async phase => {
+			const seed = makeSession("old", { title: "zzmarker" });
+			const fresh = makeSession("new", { title: "zzmarker new" });
+			const listing = Promise.withResolvers<SessionInfo[]>();
+			const allProjects = phase.startsWith("all projects");
+			const harness = allProjects
+				? makeHarness([seed], undefined, {
+						loadAllSessions: async () => ({ sessions: [seed], complete: listing.promise }),
+					})
+				: makeHarness([seed], undefined, { completeSessions: listing.promise });
+			harness.type("zzmarkr");
+			if (allProjects) {
+				harness.selector.press("tab");
+				await Promise.resolve();
+				vi.runAllTimers();
+				expect(harness.filtered()).toEqual(["old"]);
+			} else {
+				let clock = 0;
+				const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 5));
+				try {
+					vi.advanceTimersByTime(150);
+					expect(harness.filtered()).toEqual([]);
+				} finally {
+					now.mockRestore();
+				}
+			}
+			listing.resolve([seed, fresh]);
+			await listing.promise;
+			vi.runAllTimers();
+
+			expect(harness.filtered()).toEqual(ids(rankSessionSearchMatches([seed, fresh], "zzmarkr")));
+			expect(harness.filtered()).toContain("new");
+		},
+	);
+
+	it("does not restart a canceled search when a full listing arrives under a manually selected row", async () => {
+		const first = makeSession("first", { title: "zzmarkr" });
+		const second = makeSession("second", { title: "zzmarkr notes" });
+		const fresh = makeSession("late", { title: "zzmarker" });
+		const listing = Promise.withResolvers<readonly SessionInfo[]>();
+		const harness = makeHarness([first, second], undefined, { completeSessions: listing.promise });
+		harness.type("zzmarkr");
+		harness.selector.handleInput("\x1b[B");
+		listing.resolve([first, second, fresh]);
+		await listing.promise;
+		vi.runAllTimers();
+
+		expect(harness.filtered()).toEqual(["first", "second"]);
 	});
 
 	it("follows the latest query when it changes mid-typing", () => {

@@ -604,7 +604,14 @@ FAKE_SERVER = textwrap.dedent(
                 )
                 continue
             if message == "needs form":
-                print(json.dumps({"type": "extension_ui_request", "id": "ui-form", "method": "form", "html": "<form></form>"}), flush=True)
+                form = (
+                    '<form><booldeck>'
+                    '<card name="enable"><p>Enable it?</p></card>'
+                    '<card name="delete"><p>Delete it?</p></card>'
+                    '<card name="skip"><p>Change it?</p></card>'
+                    '</booldeck></form>'
+                )
+                print(json.dumps({"type": "extension_ui_request", "id": "ui-form", "method": "form", "html": form}), flush=True)
                 continue
             if message == "side frames":
                 print(json.dumps({"type": "available_commands_update", "commands": [{"name": "plan", "source": "builtin"}]}), flush=True)
@@ -1192,21 +1199,22 @@ class RpcClientTests(unittest.TestCase):
             client.prompt("needs form")
             request = client.next_ui_request(timeout=2.0)
             self.assertTrue(request.requires_response())
-            client.send_ui_data(request.id, {"target": "prod", "checks": ("lint", "smoke"), "replicas": 3})
+            client.send_ui_data(
+                request.id,
+                {"target": "prod", "checks": ("lint", "smoke"), "replicas": 3, "enable": True, "delete": False},
+            )
             client.wait_for_idle(timeout=2.0)
+            response = client.request_raw("debug_last_ui_response")
             self.assertEqual(
-                client.request_raw("debug_last_ui_response"),
+                response,
                 {
                     "type": "extension_ui_response",
                     "id": "ui-form",
-                    "data": {"target": "prod", "checks": ["lint", "smoke"], "replicas": 3},
+                    "data": {"target": "prod", "checks": ["lint", "smoke"], "replicas": 3, "enable": True, "delete": False},
                 },
             )
-
-    def test_form_data_rejects_booleans_before_sending(self) -> None:
-        with self.make_client() as client:
-            with self.assertRaises(TypeError):
-                client.send_ui_data("ui-form", {"agree": True})
+            self.assertIs(response["data"]["enable"], True)
+            self.assertIs(response["data"]["delete"], False)
 
     def test_form_data_rejects_non_finite_numbers_before_sending(self) -> None:
         with self.make_client() as client:

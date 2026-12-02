@@ -32,10 +32,12 @@ import { createPromptActionAutocompleteProvider } from "../../src/autocomplete/p
 import * as ghCommon from "../../src/tools/gh-common";
 import { KeybindingsManager } from "../../src/config/keybindings/keybindings";
 import type { MeshPeer } from "../../src/irc/mesh-protocol";
+import { InputController } from "../../src/modes/controllers/input-controller";
 import * as sessionIndex from "../../src/session/session-index";
 import * as sessionPaths from "../../src/session/session-paths";
 import * as githubCache from "../../src/tools/github-cache";
 import { Composer } from "../../src/ui/composer/composer";
+import { attachTerminal, createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { key, sendKey } from "../ui/composer/harness";
 
 type Category = MentionItem["category"];
@@ -484,10 +486,9 @@ describe("mention scope bar in Composer", () => {
 		querySync: query => (query.query === "" ? source.querySync(query) : res(source.id, [])),
 	});
 
-	/** A composer over `sources`: by default one file, one model with thinking levels, and an empty Chat scope. */
-	function mentionComposer(sources: readonly MentionSource[] = [fileSource, modelSource, chatSource]) {
+	function mentionAutocomplete(sources: readonly MentionSource[] = [fileSource, modelSource, chatSource]) {
 		const noop = () => {};
-		const provider = createPromptActionAutocompleteProvider({
+		return createPromptActionAutocompleteProvider({
 			commands: [],
 			basePath: process.cwd(),
 			unifiedMentions: new UnifiedMentionEngine({ getBasePath: () => process.cwd(), sources }),
@@ -500,7 +501,11 @@ describe("mention scope bar in Composer", () => {
 			moveCursorToLineStart: noop,
 			moveCursorToLineEnd: noop,
 		});
-		const composer = new Composer({ autocomplete: provider });
+	}
+
+	/** A composer over `sources`: by default one file, one model with thinking levels, and an empty Chat scope. */
+	function mentionComposer(sources?: readonly MentionSource[]) {
+		const composer = new Composer({ autocomplete: mentionAutocomplete(sources) });
 		const env = corpusEnvironment("dark");
 		paintNode(env, composer.node, 80);
 		const picker = (): TspPickerProps | undefined => findPicker(composer.node)?.props();
@@ -578,6 +583,33 @@ describe("mention scope bar in Composer", () => {
 			ui.shiftTab();
 			expect(ui.state()).toEqual({ text: "@chat:", scope: "chat" });
 		});
+	});
+
+	it("gives an empty mention scope first refusal on the global Plan shortcut", () => {
+		const togglePlan = vi.fn(async () => true);
+		const ctx = createInteractiveModeContext({
+			handlePlanModeCommand: togglePlan,
+			session: { prewarmModelConnection: () => {} },
+		});
+		ctx.composer.setAutocomplete(mentionAutocomplete());
+		new InputController(ctx).setupKeyHandlers();
+		const term = attachTerminal(ctx);
+		try {
+			term.press("shift+tab");
+			expect(togglePlan).toHaveBeenCalledTimes(1);
+			term.type("@");
+			term.press("shift+tab");
+			expect(ctx.composer.text()).toBe("@chat:");
+			term.press("shift+tab");
+			expect(ctx.composer.text()).toBe("@m:");
+			expect(togglePlan).toHaveBeenCalledTimes(1);
+			term.type("c");
+			term.press("shift+tab");
+			expect(ctx.composer.text()).toBe("@m:c");
+			expect(togglePlan).toHaveBeenCalledTimes(2);
+		} finally {
+			term.dispose();
+		}
 	});
 
 	it("picks with Tab once a row is highlighted by hand, though nothing is typed", () => {

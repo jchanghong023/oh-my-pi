@@ -96,6 +96,20 @@ describe("queued builtins", () => {
 		await helpers.flushCompactionQueue({ willRetry: false });
 		expect(requests.map(r => r.text)).toEqual(["investigate"]);
 	});
+
+	test("drops the old LoopN prompt when its cycle is replaced during a preceding queued command", async () => {
+		let cycle = ["old objective"];
+		const { ctx, helpers, requests } = makeBuiltinCtx([
+			{ text: "/new", mode: "followUp" },
+			{ text: cycle[0]!, mode: "steer", loopNCycle: cycle },
+		]);
+		Object.defineProperty(ctx, "loopNCycle", { get: () => cycle });
+		ctx.handleNewCommand = async () => {
+			cycle = ["new objective"];
+		};
+		await helpers.flushCompactionQueue({ willRetry: false });
+		expect(requests).toEqual([]);
+	});
 });
 
 describe("flushCompactionQueue loop parking", () => {

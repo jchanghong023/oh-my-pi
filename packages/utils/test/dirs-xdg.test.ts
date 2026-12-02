@@ -4,10 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	__resetProfileSnapshotForTests,
+	__saveDirsForTests,
 	getAgentDir,
+	getAuthBrokerSnapshotCachePath,
 	getDaemonDir,
 	getPredictStateDir,
+	getSessionOwnersDir,
 	getSkillDescriptionsDbPath,
+	refreshDirsFromEnv,
 	setAgentDir,
 	setProfile,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -28,13 +32,29 @@ describe("XDG-aware runtime paths", () => {
 	beforeEach(async () => {
 		originalAgentDir = getAgentDir();
 		originalProfile = process.env.OMP_PROFILE ?? process.env.PI_PROFILE;
-		restoreEnv = saveEnv("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", ...XDG_KEYS);
+		restoreEnv = saveEnv(
+			"OMP_PROFILE",
+			"PI_PROFILE",
+			"PI_CONFIG_DIR",
+			"PI_CODING_AGENT_DIR",
+			"OMP_CONFIG_ROOT",
+			"OMP_OFFLINE",
+			"OMP_AUTH_BROKER_SNAPSHOT_CACHE",
+			...XDG_KEYS,
+		);
 		tempRoot = path.join(os.tmpdir(), "pi-utils-dirs-xdg", Snowflake.next());
 		configDir = `.omp-dirs-xdg-${Snowflake.next()}`;
 		defaultAgentDir = path.join(os.homedir(), configDir, "agent");
 		await fs.mkdir(tempRoot, { recursive: true });
 		process.env.PI_CONFIG_DIR = configDir;
-		for (const key of ["PI_CODING_AGENT_DIR", ...XDG_KEYS]) delete process.env[key];
+		for (const key of [
+			"PI_CODING_AGENT_DIR",
+			"OMP_CONFIG_ROOT",
+			"OMP_OFFLINE",
+			"OMP_AUTH_BROKER_SNAPSHOT_CACHE",
+			...XDG_KEYS,
+		])
+			delete process.env[key];
 		__resetProfileSnapshotForTests();
 	});
 
@@ -47,7 +67,7 @@ describe("XDG-aware runtime paths", () => {
 		await fs.rm(path.join(os.homedir(), configDir), { recursive: true, force: true });
 	});
 
-	async function setupXdg(key: "XDG_DATA_HOME" | "XDG_STATE_HOME", name: string) {
+	async function setupXdg(key: (typeof XDG_KEYS)[number], name: string) {
 		const home = path.join(tempRoot, name);
 		const app = path.join(home, "omp");
 		await fs.mkdir(app, { recursive: true });
@@ -95,6 +115,40 @@ describe("XDG-aware runtime paths", () => {
 		setProfile(undefined);
 		setAgentDir(path.join(tempRoot, "custom-agent"));
 		expect(getDaemonDir()).toBe(shared);
+	});
+
+	it.skipIf(!xdgPlatform)("keeps the persistent XDG auth snapshot when company offline mode changes", async () => {
+		const app = await setupXdg("XDG_CACHE_HOME", "cache");
+		setAgentDir(defaultAgentDir);
+		const snapshot = path.join(app, "cache", "auth-broker-snapshot.enc");
+		expect(getAuthBrokerSnapshotCachePath()).toBe(snapshot);
+
+		process.env.OMP_OFFLINE = "1";
+		expect(getAuthBrokerSnapshotCachePath()).toBe(snapshot);
+		refreshDirsFromEnv();
+		expect(getAuthBrokerSnapshotCachePath()).toBe(snapshot);
+
+		const override = path.join(tempRoot, "broker.enc");
+		process.env.OMP_AUTH_BROKER_SNAPSHOT_CACHE = override;
+		expect(getAuthBrokerSnapshotCachePath()).toBe(override);
+	});
+
+	it("keeps the session ownership namespace when switching persistent config roots", async () => {
+		const app = await setupXdg("XDG_STATE_HOME", "state");
+		const expected = path.join(xdgPlatform ? app : path.dirname(defaultAgentDir), "run", "session-owners");
+		const restoreDirs = __saveDirsForTests();
+		try {
+			setProfile(undefined);
+			expect(getSessionOwnersDir()).toBe(expected);
+			for (const name of ["custom-a", "custom-b"]) {
+				process.env.OMP_CONFIG_ROOT = path.join(tempRoot, name);
+				refreshDirsFromEnv();
+				expect(getSessionOwnersDir()).toBe(expected);
+				expect(getDaemonDir()).toBe(path.join(tempRoot, name, "run", "daemon"));
+			}
+		} finally {
+			restoreDirs();
+		}
 	});
 
 	it("keeps paths under an explicit custom agent dir, ignoring XDG", async () => {

@@ -1,4 +1,5 @@
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { ConfigurationError } from "../error";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 
@@ -16,6 +17,11 @@ import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
+
+/** Set by wrappers adding sensitive credentials, before any transport-level debug tap. */
+export const SUPPRESS_RAW_REQUEST_DEBUG = Symbol("omp.suppressRawRequestDebug");
+
+type DebugRequestInit = RequestInit & { [SUPPRESS_RAW_REQUEST_DEBUG]?: true };
 
 type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
 
@@ -46,6 +52,10 @@ export function transportFetch(
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
+	const company = model.provider === "company";
+	const ascend = model.provider === "ascend";
+	const suppressDebug = model.provider === "codeagent";
+	const pinnedOrigin = company || ascend ? new URL(model.baseUrl).origin : undefined;
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
 
@@ -54,6 +64,21 @@ export function transportFetch(
 		// when the caller aborts; a fetch that ignores the signal would send anyway.
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
+		if (pinnedOrigin !== undefined) {
+			const url = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input);
+			if (url.origin !== pinnedOrigin || url.username || url.password) {
+				throw new ConfigurationError(`${model.provider} requests must stay on the configured origin`);
+			}
+			if (ascend && (url.protocol !== "https:" || (init && "unix" in init && init.unix))) {
+				throw new ConfigurationError("Ascend requires an HTTPS endpoint with a trusted certificate");
+			}
+			// Do not delegate redirect following to a transport that can leave this origin.
+			init = { ...init, redirect: "error" };
+			if (ascend) {
+				const tls = (init as RequestInit & { tls?: { rejectUnauthorized?: boolean; serverName?: string } }).tls;
+				init = { ...init, tls: { ...tls, rejectUnauthorized: true, serverName: url.hostname } } as RequestInit;
+			}
+		}
 		beforeDispatch?.();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
@@ -62,7 +87,13 @@ export function transportFetch(
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
-		if (!isRequestDebugEnabled()) return base(input, init);
+		if (
+			suppressDebug ||
+			(init as DebugRequestInit | undefined)?.[SUPPRESS_RAW_REQUEST_DEBUG] ||
+			!isRequestDebugEnabled()
+		) {
+			return base(input, init);
+		}
 		const session = await createFetchRequestDebugSession(input, init);
 		return session.wrapResponse(await base(input, init));
 	};

@@ -27,6 +27,7 @@ describe("built-in acceptance advisor continuation", () => {
 	let acceptance: ReturnType<typeof createMockModel>;
 	let ordinary: ReturnType<typeof createMockModel>;
 	let verdict: MockHandler;
+	let readEvidence: string | undefined;
 	let releases: Array<() => void>;
 
 	function hold<T>(result: T) {
@@ -47,6 +48,7 @@ describe("built-in acceptance advisor continuation", () => {
 
 	beforeEach(async () => {
 		releases = [];
+		readEvidence = undefined;
 		registry = new AgentRegistry();
 		primary = createMockModel({ handler: HANDOFF });
 		ordinary = createMockModel({ handler: SILENT });
@@ -63,7 +65,7 @@ describe("built-in acceptance advisor continuation", () => {
 			label: "Read",
 			description: "Read test evidence",
 			parameters: type({}),
-			execute: async () => ({ content: [] }),
+			execute: async () => ({ content: readEvidence ? [{ type: "text", text: readEvidence }] : [] }),
 		};
 		const settings = Settings.isolated({
 			"advisor.syncBacklog": "off",
@@ -229,6 +231,42 @@ describe("built-in acceptance advisor continuation", () => {
 		expect(acceptance.calls).toHaveLength(0);
 		expect(primary.calls).toHaveLength(1);
 		expect(cards()).toHaveLength(0);
+	});
+
+	it("reviews the active objective and evidence when enabled mid-run, without replaying old tasks", async () => {
+		await prompt("Unrelated completed request Z2-OLD.");
+		const end = hold(HANDOFF);
+		const evidence = "rollback completed with receipt Z7-LIVE";
+		readEvidence = evidence;
+		await h.session.setActiveToolsByName(["read"]);
+		primary.push({ content: [{ type: "toolCall", name: "read", arguments: {} }] });
+		primary.push(end.respond);
+		const run = h.session.prompt("Inspect rollback for request Z7-CURRENT.");
+		await end.started;
+		await h.mode.handleVibeModeCommand();
+		end.release();
+		await run;
+		await settle();
+
+		const reviewed = JSON.stringify(acceptance.calls[0]?.context.messages);
+		expect(reviewed).toContain("Z7-CURRENT");
+		expect(reviewed).toContain(evidence);
+		expect(reviewed).not.toContain("Z2-OLD");
+	});
+
+	it("retries an inconclusive review without treating it as advice", async () => {
+		await h.mode.handleVibeModeCommand();
+		const advance = clock();
+		verdict = { content: ["I cannot determine the acceptance outcome."] };
+		await prompt("Implement and verify rollback.");
+		expect(cards()).toHaveLength(0);
+		expect(primary.calls).toHaveLength(1);
+
+		verdict = advise();
+		await advance(GAP);
+		await settle();
+		expect(cards()).toEqual([expect.stringContaining(GAP_NOTE)]);
+		expect(primary.calls).toHaveLength(2);
 	});
 
 	it("delivers immediately, retries the identical gap after ten minutes from delivery, then stops on silence", async () => {

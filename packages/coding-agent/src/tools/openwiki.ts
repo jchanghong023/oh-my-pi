@@ -1,16 +1,20 @@
-import { stat } from "node:fs/promises";
-import path from "node:path";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { Static, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, sanitizeText, TempDir } from "@oh-my-pi/pi-utils";
 import { getOpenWikiConfigDirectory } from "../openwiki/home";
+import type { OpenWikiVendor } from "../openwiki/vendor-contract";
 import { loadOpenWikiVendor } from "../openwiki/vendor-loader";
 import wikisDescription from "../prompts/tools/openwiki-list-wikis.md" with { type: "text" };
 import workspacesDescription from "../prompts/tools/openwiki-list-workspaces.md" with { type: "text" };
 import readDescription from "../prompts/tools/openwiki-read.md" with { type: "text" };
 import searchDescription from "../prompts/tools/openwiki-search.md" with { type: "text" };
 import type { Tool, ToolSession } from ".";
+import { approvalCacheKeyForPath, approvalDirectoryKey } from "./approval-cache";
+import { getToolApprovalScope } from "./approval-scope";
+import { approvalTreeSearchKey } from "./approval-targets";
 import { OPTIONAL_BUILTIN_TOOL_NAMES } from "./builtin-names";
 import { cfgOpenWikiToolsEnabled } from "./settings";
 import { ToolError } from "./tool-errors";
@@ -121,20 +125,71 @@ function formatValidationError(error: Error, schema: { props: readonly PropertyS
 	return lines.join("\n");
 }
 
-async function runQuery(session: ToolSession, query: Query, signal?: AbortSignal) {
-	signal?.throwIfAborted();
-	// A request may retain a wrapped tool from before the roster was reconciled.
+type WikiApprovalTarget = { path: string; key: string; recursive?: true };
+type PreparedQuery = {
+	targets: readonly WikiApprovalTarget[];
+	run(): Promise<unknown>;
+};
+
+function wikiApprovalTarget(absolutePath: string, recursive?: true): WikiApprovalTarget {
+	return recursive
+		? { path: absolutePath, key: approvalTreeSearchKey(approvalDirectoryKey(absolutePath)), recursive }
+		: { path: absolutePath, key: approvalCacheKeyForPath(absolutePath) };
+}
+
+function assertToolsEnabled(session: ToolSession): void {
 	if (!cfgOpenWikiToolsEnabled.get(session.settings)) {
 		throw new ToolError("invalid_state: OpenWiki query tools are disabled (openwiki.tools.enabled).");
 	}
-	// Capture the profile per call: concurrent sessions must not share mutable home state.
-	const options = { configDirectory: getOpenWikiConfigDirectory(session.settings.getAgentDir()) };
-	const vendor = await loadOpenWikiVendor();
-	const { resolveRepositoryRoot } = vendor;
-	const root = await resolveRepositoryRoot(path.resolve(session.cwd));
+}
+
+async function preparePinnedQuery(
+	vendor: OpenWikiVendor,
+	configDirectory: string,
+	signal: AbortSignal | undefined,
+	prepare: (options: { configDirectory: string }) => Promise<PreparedQuery>,
+): Promise<PreparedQuery & { directory: TempDir }> {
+	// Retrieval resolves the registry again internally. Use the same private snapshot for
+	// resolution and retrieval so a registry edit while approval is pending cannot retarget it.
+	const snapshot = await vendor.readWikiWorkspaceRegistry({ configDirectory });
 	signal?.throwIfAborted();
-	if (query.kind === "search" || (query.kind === "read" && !query.params.wiki)) {
-		const wiki = await stat(path.join(root, "openwiki")).catch((error: NodeJS.ErrnoException) => {
+	const directory = await TempDir.create("@omp-openwiki-approval-");
+	try {
+		await fs.writeFile(directory.join(vendor.WIKI_WORKSPACES_FILE), JSON.stringify(snapshot), { mode: 0o600 });
+		signal?.throwIfAborted();
+		const prepared = await prepare({ configDirectory: directory.path() });
+		signal?.throwIfAborted();
+		return { ...prepared, directory };
+	} catch (error) {
+		await directory.remove();
+		throw error;
+	}
+}
+
+async function prepareQuery(
+	session: ToolSession,
+	query: Query,
+	signal?: AbortSignal,
+): Promise<PreparedQuery & { directory?: TempDir }> {
+	signal?.throwIfAborted();
+	assertToolsEnabled(session);
+	const configDirectory = getOpenWikiConfigDirectory(session.settings.getAgentDir());
+	const vendor = await loadOpenWikiVendor();
+	const root = await vendor.resolveRepositoryRoot(path.resolve(session.cwd));
+	signal?.throwIfAborted();
+	const options = { configDirectory };
+	const registryTarget = () => wikiApprovalTarget(path.join(configDirectory, vendor.WIKI_WORKSPACES_FILE));
+	const input = { ...query.params, root };
+	if (query.kind === "workspaces") {
+		const request = vendor.ListWorkspacesInput.parse(input);
+		return { targets: [registryTarget()], run: () => vendor.listWikiWorkspaces(root, request.wiki, options) };
+	}
+	if (query.kind === "wikis") {
+		const request = vendor.ListWikisInput.parse(input);
+		return { targets: [registryTarget()], run: () => vendor.listWorkspaceWikis(root, request.workspace, options) };
+	}
+	if (query.kind === "search" || !query.params.wiki) {
+		const wiki = await fs.stat(path.join(root, "openwiki")).catch((error: NodeJS.ErrnoException) => {
 			if (error.code !== "ENOENT") throw error;
 			return undefined;
 		});
@@ -144,63 +199,69 @@ async function runQuery(session: ToolSession, query: Query, signal?: AbortSignal
 			);
 		}
 	}
-	let result: unknown;
-	switch (query.kind) {
-		case "search": {
-			const request = vendor.SearchInput.parse({ root, ...query.params });
-			result = await vendor.searchWiki(root, request, options);
-			break;
-		}
-		case "read": {
-			const request = vendor.ReadInput.parse({ root, ...query.params });
-			result = await vendor.readWikiSections(root, request, options);
-			break;
-		}
-		case "workspaces": {
-			const request = vendor.ListWorkspacesInput.parse({ root, ...query.params });
-			result = await vendor.listWikiWorkspaces(root, request.wiki, options);
-			break;
-		}
-		case "wikis": {
-			const request = vendor.ListWikisInput.parse({ root, ...query.params });
-			result = await vendor.listWorkspaceWikis(root, request.workspace, options);
-			break;
-		}
+
+	if (query.kind === "search") {
+		const request = vendor.SearchInput.parse(input);
+		return preparePinnedQuery(vendor, configDirectory, signal, async pinned => {
+			const scope = await vendor.resolveWikiSearchScope(root, request.workspace, pinned);
+			if (scope.status === "ready" && scope.wikis.length === 0) {
+				throw new ToolError("invalid_state: Could not determine the OpenWiki search scope.");
+			}
+			return {
+				targets:
+					scope.status === "ready"
+						? scope.wikis.map(wiki => wikiApprovalTarget(path.join(wiki.root, "openwiki"), true))
+						: [registryTarget()],
+				run: () => vendor.searchWiki(root, request, pinned),
+			};
+		});
 	}
-	signal?.throwIfAborted();
-	return {
-		content: [{ type: "text" as const, text: JSON.stringify(result) }],
-	};
+
+	const request = vendor.ReadInput.parse(input);
+	let page: string;
+	try {
+		page = vendor.normalizeWikiPagePath(request.page);
+	} catch {
+		throw new ToolError("invalid_input: Use a readable Markdown page from openwiki_search, without its anchor.");
+	}
+	if (page.split("/").some(segment => segment.startsWith("."))) {
+		throw new ToolError("invalid_input: Hidden OpenWiki pages are not readable.");
+	}
+	const read = (wikiRoot: string, storage: { configDirectory: string }): PreparedQuery => ({
+		targets: [wikiApprovalTarget(path.join(wikiRoot, page.slice(1)))],
+		run: () => vendor.readWikiSections(root, request, storage),
+	});
+	if (!request.wiki) return read(root, options);
+	return preparePinnedQuery(vendor, configDirectory, signal, async pinned => {
+		const wiki = await vendor.resolveReadableWiki(root, request.wiki, pinned);
+		return read(wiki.root, pinned);
+	});
 }
 
-async function executeQuery(session: ToolSession, query: Query, signal?: AbortSignal) {
-	try {
-		return await runQuery(session, query, signal);
-	} catch (error) {
-		if (signal?.aborted || !(error instanceof Error) || error instanceof ToolError) throw error;
-		if (validationIssues(error) && (query.kind === "search" || query.kind === "read")) {
-			const schema = query.kind === "search" ? searchSchema : readSchema;
-			throw new ToolError(`invalid_input: ${formatValidationError(error, schema)}`);
-		}
-		if (validationIssues(error) || error.name === "WikiRetrievalError") {
-			throw new ToolError(`invalid_input: ${error.message}`);
-		}
-		if (error.name === "ClaimsPageMissingError") {
-			throw new ToolError(
-				`invalid_input: ${error.message}. Search again with openwiki_search; use the page before '#' in a returned ref and preserve its wiki ID when present.`,
-			);
-		}
-		if (error.name === "WikiWorkspaceError") {
-			throw new ToolError(`invalid_state: ${workspaceRepairMessage(error.message)}`);
-		}
-		if (error.name.startsWith("Claims")) {
-			throw new ToolError(`invalid_state: ${error.message}`);
-		}
-		if (error.name === "HostIntegrationError" && "code" in error) {
-			throw new ToolError(`${String(error.code)}: ${error.message}`);
-		}
-		throw error;
+function rethrowQueryError(error: unknown, query: Query, signal?: AbortSignal): never {
+	if (signal?.aborted || !(error instanceof Error) || error instanceof ToolError) throw error;
+	if (validationIssues(error) && (query.kind === "search" || query.kind === "read")) {
+		const schema = query.kind === "search" ? searchSchema : readSchema;
+		throw new ToolError(`invalid_input: ${formatValidationError(error, schema)}`);
 	}
+	if (validationIssues(error) || error.name === "WikiRetrievalError") {
+		throw new ToolError(`invalid_input: ${error.message}`);
+	}
+	if (error.name === "ClaimsPageMissingError") {
+		throw new ToolError(
+			`invalid_input: ${error.message}. Search again with openwiki_search; use the page before '#' in a returned ref and preserve its wiki ID when present.`,
+		);
+	}
+	if (error.name === "WikiWorkspaceError") {
+		throw new ToolError(`invalid_state: ${workspaceRepairMessage(error.message)}`);
+	}
+	if (error.name.startsWith("Claims")) {
+		throw new ToolError(`invalid_state: ${error.message}`);
+	}
+	if (error.name === "HostIntegrationError" && "code" in error) {
+		throw new ToolError(`${String(error.code)}: ${error.message}`);
+	}
+	throw error;
 }
 
 abstract class OpenWikiQueryTool<T extends TSchema, Name extends OpenWikiQueryName> implements AgentTool<T> {
@@ -209,6 +270,7 @@ abstract class OpenWikiQueryTool<T extends TSchema, Name extends OpenWikiQueryNa
 	readonly strict = true;
 	readonly summary: string;
 	readonly description: string;
+	readonly #bindings = new WeakMap<object, PreparedQuery & { args: unknown; keys: readonly string[] }>();
 
 	constructor(
 		private readonly session: ToolSession,
@@ -223,6 +285,37 @@ abstract class OpenWikiQueryTool<T extends TSchema, Name extends OpenWikiQueryNa
 
 	abstract query(params: Static<T>): Query;
 
+	readonly bindApprovalTargets = async (args: unknown, signal?: AbortSignal): Promise<AsyncDisposable> => {
+		const scope = getToolApprovalScope();
+		if (!scope || !isRecord(args)) throw new ToolError("invalid_state: OpenWiki approval scope is unavailable.");
+		const query = this.query(args as Static<T>);
+		try {
+			const prepared = await prepareQuery(this.session, query, signal);
+			this.#bindings.set(scope, { ...prepared, args, keys: prepared.targets.map(target => target.key) });
+			return {
+				[Symbol.asyncDispose]: async () => {
+					this.#bindings.delete(scope);
+					await prepared.directory?.remove();
+				},
+			};
+		} catch (error) {
+			rethrowQueryError(error, query, signal);
+		}
+	};
+
+	#bindingFor(args: unknown) {
+		const scope = getToolApprovalScope();
+		const binding = scope && this.#bindings.get(scope);
+		return binding && binding.args === args ? binding : undefined;
+	}
+
+	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => this.#bindingFor(args)?.keys;
+
+	readonly formatApprovalDetails = (args: unknown): string[] | undefined =>
+		this.#bindingFor(args)?.targets.map(
+			target => `${target.recursive ? "Search tree" : "Read"}: ${sanitizeText(target.path)}`,
+		);
+
 	async execute(
 		_id: string,
 		params: Static<T>,
@@ -230,7 +323,20 @@ abstract class OpenWikiQueryTool<T extends TSchema, Name extends OpenWikiQueryNa
 		_onUpdate?: AgentToolUpdateCallback,
 		_context?: AgentToolContext,
 	) {
-		return executeQuery(this.session, this.query(params), signal);
+		signal?.throwIfAborted();
+		assertToolsEnabled(this.session);
+		const binding = this.#bindingFor(params);
+		if (!binding) throw new ToolError("invalid_state: OpenWiki query targets have not been approved.");
+		if (binding.targets.some(target => wikiApprovalTarget(target.path, target.recursive).key !== target.key)) {
+			throw new ToolError("invalid_state: OpenWiki query targets changed during approval.");
+		}
+		try {
+			const result = await binding.run();
+			signal?.throwIfAborted();
+			return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+		} catch (error) {
+			rethrowQueryError(error, this.query(params), signal);
+		}
 	}
 }
 

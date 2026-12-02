@@ -150,6 +150,11 @@ export function offlineOAuthRefresh<T extends OAuthCredentials>(
 	if (!isCompanyOffline()) return undefined;
 	const current = normalizeOAuthCredentialExpiry(provider, credentials);
 	if (reason !== "auth-recovery" && Date.now() < current.expires) return current;
+	throwOfflineOAuthExchange(provider);
+}
+
+/** Refuse a known exchange, including transports that only receive a credential id. */
+export function throwOfflineOAuthExchange(provider: OAuthProviderId): never {
 	throw new AIError.OAuthRefreshUnavailableError(
 		provider,
 		new AIError.OAuthError(

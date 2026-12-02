@@ -98,6 +98,18 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 		expect(await fs.readdir(tempDir)).toEqual([]);
 	});
 
+	it("does not copy any raw CodeAgent response into diagnostics before provider normalization", async () => {
+		const model = testModel("openai-completions", "codeagent", "codeagent-debug-test", {
+			baseUrl: "https://codeagent.test",
+		});
+		const fetchImpl = transportFetch(
+			model,
+			async () => new Response("provider's sensitive response", { status: 401 }),
+		);
+		await (await fetchImpl(`${model.baseUrl}/v1/chat/completions`, { method: "POST" })).text();
+		expect(await fs.readdir(tempDir)).toEqual([]);
+	});
+
 	it("records every fetch while the env flag is enabled", async () => {
 		let calls = 0;
 		const fetchImpl: FetchImpl = async () => {

@@ -14,6 +14,7 @@ import {
 	type RemoteAuthCredentialStoreOptions,
 	type SnapshotResponse,
 } from "@oh-my-pi/pi-ai/auth-broker";
+import { REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth/types";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { decodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import { removeWithRetries } from "../../utils/src/temp";
@@ -491,6 +492,50 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		expect(store.getCache("oversized")).toBeNull();
 		expect(store.getCache("third")).toBe(payload);
 	});
+});
+
+test("offline OAuth recovery is blocked without blocking broker reads", async () => {
+	const now = Date.now();
+	const credential = {
+		type: "oauth" as const,
+		access: "saved",
+		refresh: REMOTE_REFRESH_SENTINEL,
+		expires: now + 300_000,
+	};
+	const snapshot: SnapshotResponse = {
+		generation: 1,
+		generatedAt: now,
+		serverNowMs: now,
+		refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: 0 },
+		credentials: [{ id: 1, provider: "anthropic", credential, identityKey: null, rotatesInMs: null }],
+	};
+	const client = {
+		fetchSnapshot: vi.fn(async () => ({ status: 200, snapshot, generation: 1 })),
+		refreshCredential: vi.fn(async () => {
+			throw new Error("unexpected OAuth exchange");
+		}),
+	};
+	const store = new RemoteAuthCredentialStore({
+		client: client as unknown as AuthBrokerClient,
+		initialSnapshot: snapshot,
+		streamSnapshots: false,
+		backgroundIdleMs: 0,
+	});
+	try {
+		await withEnv({ OMP_OFFLINE: "1" }, async () => {
+			await store.refreshSnapshot();
+			expect(client.fetchSnapshot).toHaveBeenCalled();
+			expect(store.listAuthCredentials("anthropic")[0]?.credential).toMatchObject({ access: "saved" });
+			expect(await store.refreshOAuthCredential("anthropic", 1, credential)).toMatchObject({ access: "saved" });
+			await expect(store.markCredentialSuspect(1)).rejects.toThrow("OMP_OFFLINE");
+			await expect(
+				store.refreshOAuthCredential("anthropic", 1, credential, undefined, "auth-recovery"),
+			).rejects.toThrow("OMP_OFFLINE");
+			expect(client.refreshCredential).not.toHaveBeenCalled();
+		});
+	} finally {
+		store.close();
+	}
 });
 
 test("pollExternalChanges detects a replaced credential even when the broker generation repeats", async () => {

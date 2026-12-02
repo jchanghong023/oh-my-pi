@@ -223,12 +223,12 @@ describe("AgentSession scheduled prompts", () => {
 
 		session.scheduledPrompts.add("scheduled hello", Date.now() - 1);
 		session.scheduledPrompts.start();
-		while (session.scheduledPrompts.prompts.length > 0) await eventLoop.yield();
-		expect(session.getQueuedMessages().followUp).toEqual(["scheduled hello"]);
+		while (session.getQueuedMessages().followUp.length === 0) await eventLoop.yield();
+		expect(session.scheduledPrompts.prompts.map(prompt => prompt.text)).toEqual(["scheduled hello"]);
 
 		gate.resolve();
 		await running;
-		while (session.isStreaming) await eventLoop.yield();
+		while (session.isStreaming || session.scheduledPrompts.prompts.length > 0) await eventLoop.yield();
 		const turns = session.messages
 			.filter(message => message.role === "user" || message.role === "assistant")
 			.map(message => {
@@ -238,5 +238,59 @@ describe("AgentSession scheduled prompts", () => {
 					: content.map(part => ("text" in part ? part.text : "")).join("");
 			});
 		expect(turns).toEqual(["first", "first answer", "scheduled hello", "second answer"]);
+	});
+
+	it("keeps a due prompt across reopen when the previous run never admitted it", async () => {
+		const held = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const { session, sessionManager } = createTestSession({
+			sessionManager: "persisted",
+			responses: [
+				async () => {
+					started.resolve();
+					await held.promise;
+					return { content: ["interrupted answer"] };
+				},
+			],
+		});
+		const file = sessionManager.getSessionFile()!;
+		const running = session.prompt("previous task");
+		await started.promise;
+		session.scheduledPrompts.add("survive the exit", Date.now() - 1);
+		session.scheduledPrompts.start();
+		while (session.getQueuedMessages().followUp.length === 0) await eventLoop.yield();
+		session.scheduledPrompts.stop();
+		const abort = session.abort({ deliverQueuedMessages: false });
+		held.resolve();
+		await Promise.all([running, abort]);
+		await session.dispose();
+
+		const reopened = createTestSession({
+			sessionManager: await SessionManager.open(file),
+			responses: [{ content: ["scheduled answer"] }],
+		});
+		expect(reopened.session.scheduledPrompts.prompts.map(prompt => prompt.text)).toEqual(["survive the exit"]);
+		reopened.session.scheduledPrompts.start();
+		while (reopened.session.scheduledPrompts.prompts.length > 0) await eventLoop.yield();
+		await reopened.session.waitForRunEnd();
+		expect(reopened.mock.calls).toHaveLength(1);
+		expect(JSON.stringify(reopened.mock.calls[0]?.context.messages)).toContain("survive the exit");
+	});
+
+	it("reconciles a durable user message even when the removal snapshot was not written", async () => {
+		const first = createTestSession({ sessionManager: "persisted" });
+		const dueAt = Date.now() + HOUR;
+		const completed = first.session.scheduledPrompts.add("already delivered", dueAt);
+		first.sessionManager.appendMessage(
+			{ role: "user", content: completed.text, timestamp: Date.now() },
+			completed.id,
+		);
+		await first.sessionManager.flush();
+		first.session.scheduledPrompts.add("still pending", dueAt);
+		await first.sessionManager.flush();
+		const file = first.sessionManager.getSessionFile()!;
+		await first.session.dispose();
+		const second = createTestSession({ sessionManager: await SessionManager.open(file) });
+		expect(second.session.scheduledPrompts.prompts.map(prompt => prompt.text)).toEqual(["still pending"]);
 	});
 });

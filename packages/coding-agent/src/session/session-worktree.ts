@@ -187,8 +187,18 @@ async function findBranchCheckout(
 	branch: string,
 	branchRef: string,
 	baseCommit: string,
+	ownedWorktrees: readonly SessionWorktreeResult[] | undefined,
 ): Promise<SessionWorktreeResult | undefined> {
 	if ((await repository.currentBranch()) === branch) {
+		if (repository.linkedWorktree()) {
+			const { repoRoot, gitDir } = repository.info();
+			const root = await fs.realpath(repoRoot);
+			// Already being inside a checkout does not establish ownership.
+			// Only this launch's creations are eligible for exit cleanup.
+			if (!ownedWorktrees?.some(worktree => worktree.path === root)) {
+				await markSessionWorktreeShared(gitDir);
+			}
+		}
 		// The session already lives on the branch, possibly in a subdirectory: keep
 		// its exact cwd so `/wt` does not relocate it to the repository root.
 		return {
@@ -237,9 +247,8 @@ async function findBranchCheckout(
 			) {
 				throw new Error("Directory is not a checkout of the requested branch in this repository.");
 			}
-			// Reusing a `/wt` checkout makes it belong to no single session.
-			if (!primary && (await readSessionWorktreeMarker(info.gitDir)) === "owned") {
-				await fs.writeFile(sessionWorktreeMarker(info.gitDir), "shared");
+			if (!primary && !ownedWorktrees?.some(worktree => worktree.path === reusedPath)) {
+				await markSessionWorktreeShared(info.gitDir);
 			}
 			return {
 				path: reusedPath,
@@ -259,6 +268,12 @@ async function findBranchCheckout(
 	}
 	if (invalidRegistration) throw invalidRegistration;
 	return undefined;
+}
+
+async function markSessionWorktreeShared(gitDir: string): Promise<void> {
+	if ((await readSessionWorktreeMarker(gitDir)) === "owned") {
+		await fs.writeFile(sessionWorktreeMarker(gitDir), "shared");
+	}
 }
 
 /** Create a linked Git worktree, always from committed state. */
@@ -333,7 +348,7 @@ export async function createSessionWorktree(
 	cwd: string,
 	settings: Settings,
 	branch: string,
-	options: { session?: string } = {},
+	options: { session?: string; ownedWorktrees?: readonly SessionWorktreeResult[] } = {},
 ): Promise<SessionWorktreeResult> {
 	try {
 		await settings.flush();
@@ -358,7 +373,14 @@ export async function createSessionWorktree(
 				throw new Error(`Cannot create a worktree: ${cwd} has no commits.`);
 			}
 			if (!createdBranch) {
-				const reused = await findBranchCheckout(repository, cwd, branch, branchRef, baseCommit);
+				const reused = await findBranchCheckout(
+					repository,
+					cwd,
+					branch,
+					branchRef,
+					baseCommit,
+					options.ownedWorktrees,
+				);
 				if (reused) return reused;
 			}
 			// Use the same selection as every other creation path: the shared Git backend

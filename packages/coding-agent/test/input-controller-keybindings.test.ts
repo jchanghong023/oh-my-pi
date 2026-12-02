@@ -157,6 +157,18 @@ describe("InputController keybinding setup", () => {
 		expect(fn.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
 	});
 
+	it("toggles Plan from unclaimed focus and keeps the user's remapped binding", () => {
+		const { fn, press, setFocused, setKeys } = wired();
+		setFocused(fakeNode("input"));
+		expect(press("shift+tab")).toBe("global");
+		expect(fn.handlePlanModeCommand).toHaveBeenCalledTimes(1);
+
+		setKeys({ "app.plan.toggle": "alt+shift+p" });
+		expect(press("shift+tab")).toBe("unhandled");
+		expect(press("alt+shift+p")).toBe("global");
+		expect(fn.handlePlanModeCommand).toHaveBeenCalledTimes(2);
+	});
+
 	it("enters Python mode once whitespace follows a typed sigil, but not for pasted shell prompts", () => {
 		const { ctx, editor } = wired();
 		for (const draft of ["$", "$H", "$$", "$$a", "$ cd ~/project && sudo ./build.sh 2>&1 | tail -4"]) {
@@ -350,6 +362,34 @@ describe("InputController keybinding setup", () => {
 		});
 		return { ...t, handleCompactCommand, queueCompactionMessage };
 	}
+
+	it("only queues the current LoopN cycle's first prompt during compaction", async () => {
+		let cycle: readonly string[] | undefined;
+		const setLoopPrompt = vi.fn();
+		const { ctx, editor, queueCompactionMessage } = withCompactionQueue({
+			ctx: {
+				handleLoopNCommand(args: string) {
+					if (args === "") {
+						cycle = undefined;
+						return undefined;
+					}
+					cycle = [args];
+					return args;
+				},
+				setLoopPrompt,
+			},
+			session: { isCompacting: true },
+		});
+		Object.defineProperty(ctx, "loopNCycle", { get: () => cycle });
+		new InputController(ctx).setupEditorSubmitHandler();
+		const old = editor.onSubmit?.("/loopn old prompt");
+		const stop = editor.onSubmit?.("/loopn");
+		const current = editor.onSubmit?.("/loopn new prompt");
+		await Promise.all([old, stop, current]);
+
+		expect(queueCompactionMessage.mock.calls).toEqual([["new prompt", "steer", undefined, { loopNEntry: true }]]);
+		expect(setLoopPrompt.mock.calls).toEqual([["new prompt"]]);
+	});
 
 	it("queues a follow-up /compact for the next yield instead of interrupting the run", async () => {
 		// Session queues popped like `AgentSession.popLastQueuedMessage`: steering first, then follow-ups.

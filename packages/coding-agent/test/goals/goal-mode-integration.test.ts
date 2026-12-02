@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as path from "node:path";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -174,6 +175,50 @@ describe("InteractiveMode goal mode integration", () => {
 
 		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer" });
 		expect(session.getGoalModeState()?.goal.status).toBe("active");
+	});
+
+	it("starts only the latest Autopilot objective after the run it arrived in has ended", async () => {
+		await initMode();
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const enteredAutopilot = Promise.withResolvers<boolean>();
+		let ended = false;
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_end") ended = true;
+		});
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					started.resolve();
+					await release.promise;
+					return { content: ["Old run finished."] };
+				},
+				() => {
+					enteredAutopilot.resolve(ended);
+					return { content: ["Goal run answered."] };
+				},
+			],
+		});
+		session.agent.streamFn = mock.stream;
+		const running = session.prompt("Previous unrelated task");
+		try {
+			await started.promise;
+			await mode.handleGoalModeCommand("Obsolete objective", undefined, { autoOrchestrate: true });
+			await mode.handleGoalModeCommand("Current objective", undefined, { autoOrchestrate: true });
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			release.resolve();
+			await running;
+		}
+		try {
+			expect(await enteredAutopilot.promise).toBe(true);
+			const request = JSON.stringify(mock.calls[1]?.context.messages);
+			expect(request).toContain("Current objective");
+			expect(request).not.toContain("Obsolete objective");
+			await session.waitForRunEnd();
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	type DraftInput = Pick<SubmittedUserInput, "images" | "imageLinks">;

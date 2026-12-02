@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentMessage, AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { MAGIC_KEYWORDS, renderOrchestrateNotice } from "../modes/magic-keywords";
 import goalAutoOrchestratePrompt from "../prompts/goals/goal-auto-orchestrate.md" with { type: "text" };
@@ -179,6 +180,7 @@ export class GoalAutopilotSession {
 	#admission = new AsyncLocalStorage<GoalAutopilotAdmission | undefined>();
 	/** The admission whose prompt may currently mint batches; older async owners are stale. */
 	#currentAdmission: GoalAutopilotAdmission | undefined;
+	#launch: { token: object; previousGoalId?: string; sessionGeneration: number } | undefined;
 	/** One request per tool-batch array identity; a stale hit stays stale. */
 	readonly #batchRequests = new WeakMap<object, BatchRequest>();
 	/**
@@ -189,16 +191,42 @@ export class GoalAutopilotSession {
 
 	constructor(private readonly host: GoalAutopilotSessionHost) {}
 
+	/** Only the new objective may claim its goal while a UI launch is waiting. */
+	reserveLaunch(token: object): void {
+		const previous = this.#reservedLaunch() ? this.#launch?.previousGoalId : this.host.getState()?.goal.id;
+		this.#launch = {
+			token,
+			previousGoalId: previous,
+			sessionGeneration: this.host.sessionGeneration(),
+		};
+	}
+
+	releaseLaunch(token: object): void {
+		if (this.#launch?.token === token) this.#launch = undefined;
+	}
+
+	#reservedLaunch(): object | undefined {
+		const launch = this.#launch;
+		if (
+			launch?.sessionGeneration === this.host.sessionGeneration() &&
+			this.host.getState()?.goal.id !== launch.previousGoalId
+		) {
+			return launch.token;
+		}
+	}
+
 	/**
 	 * Admit one real prompt/continuation. The admission owns the run and is the
 	 * only scope allowed to mint batch requests; starting a new prompt clears the
 	 * prior run's current request so every older batch is stale immediately.
 	 */
-	bindPrompt<T>(operation: () => T, signal?: AbortSignal): T {
-		const admission = this.#admit(signal);
+	bindPrompt<T>(operation: () => T, signal?: AbortSignal, launch?: object): T {
+		const reserved = this.#reservedLaunch();
+		const admission = reserved && reserved !== launch ? undefined : this.#admit(signal);
 		if (!admission) {
 			return this.#admission.getStore() === undefined ? operation() : this.#admission.run(undefined, operation);
 		}
+		if (launch) this.releaseLaunch(launch);
 		return this.#admission.run(admission, operation);
 	}
 
@@ -381,12 +409,12 @@ export class GoalAutopilotSession {
 	 */
 	applyNotice(messages: AgentMessage[]): AgentMessage[] {
 		const retained = messages.filter(message => !isGoalAutoOrchestrateContext(message));
+		if (this.#reservedLaunch()) return retained.length === messages.length ? messages : retained;
 		const notice = this.#buildNotice();
 		if (!notice) return retained.length === messages.length ? messages : retained;
-		const first = retained[0];
-		// Native replay must open with the signed summary; the directive follows it.
-		if (first?.role === "compactionSummary" && first.providerPayload?.type === "anthropicCompaction") {
-			return [first, notice, ...retained.slice(1)];
+		// Never insert into the signed retained replay after a native summary.
+		if (retained[0]?.role === "compactionSummary" && retained[0].providerPayload?.type === "anthropicCompaction") {
+			return [...retained, notice];
 		}
 		return [notice, ...retained];
 	}
@@ -411,6 +439,7 @@ export class GoalAutopilotSession {
 			return cached.message;
 		}
 		const message = buildGoalAutoOrchestrateMessage(state, tools);
+		if (message) markPerCallContextMessage(message);
 		this.#notice = message ? { goalId: state.goal.id, orchestrationAvailable, toolMask, message } : undefined;
 		return message;
 	}

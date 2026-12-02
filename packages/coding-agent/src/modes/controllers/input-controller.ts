@@ -338,14 +338,14 @@ export class InputController {
 	 */
 	#pendingLargePaste: { readonly text: string; readonly lineCount: number } | undefined;
 	/**
-	 * Main-editor destination of one paste: each image becomes an attachment whose chip shows at
-	 * once, loading, which ends the paste's `hold` on later input.
+	 * Main-editor destination of one paste: a loading chip can release the hold on later input
+	 * unless more parts of the same paste still need to take their places in the draft.
 	 */
-	#editorImageSink(hold: PasteHold): ImagePasteSink {
+	#editorImageSink(hold?: PasteHold): ImagePasteSink {
 		return {
 			attach: (image, unsupportedMessage, sourcePath) => {
 				const load = this.#beginComposerAttachment("image");
-				hold.release();
+				hold?.release();
 				return this.#loadPastedImage(load, image, unsupportedMessage, sourcePath);
 			},
 			pasteText: text => this.#pasteIntoComposer(text),
@@ -629,6 +629,7 @@ export class InputController {
 			this.handleCopyPrompt();
 			return true;
 		}
+		if (this.#onPlanKey(key)) return true;
 		// Custom bindings keep precedence over retry so the default Alt+R does not steal them.
 		const custom = this.#customKeyHandler(key);
 		if (custom) {
@@ -646,7 +647,6 @@ export class InputController {
 	#customKeyHandler(key: KeyEvent): (() => void) | undefined {
 		const km = this.ctx.keybindings;
 		const actions: [Keybinding, () => void][] = [
-			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
 			["app.session.new", () => void this.ctx.handleNewCommand()],
 			["app.session.tree", () => void this.ctx.showTreeSelector()],
 			["app.session.fork", () => void this.ctx.showUserMessageSelector()],
@@ -662,6 +662,15 @@ export class InputController {
 		];
 		for (const [action, handler] of actions) if (km.matches(key, action)) return handler;
 		return key.kind === "release" ? undefined : this.#extensionShortcuts.get(key.id);
+	}
+
+	#onPlanKey(key: KeyEvent): boolean {
+		if (!this.ctx.keybindings.matches(key, "app.plan.toggle")) return false;
+		// Shift+Tab belongs to a focused empty mention query before it toggles Plan.
+		if (key.id === "shift+tab" && this.#composerFocused() && this.ctx.composer.cycleMentionScopeBackward())
+			return true;
+		void this.ctx.handlePlanModeCommand();
+		return true;
 	}
 
 	/** Vim keeps Esc while it means "leave Insert/Visual mode"; a quiet Normal mode gives it back. */
@@ -722,6 +731,7 @@ export class InputController {
 			return true;
 		}
 		if (this.ctx.shell.overlays.open()) return false;
+		if (this.#onPlanKey(key)) return true;
 		if (km.matches(key, "app.prompt.enhance")) {
 			if (!this.#composerFocused()) return false;
 			void this.#togglePromptEnhancement();
@@ -798,9 +808,8 @@ export class InputController {
 		}
 		const paths = extractImagePastePathsFromText(content);
 		if (paths) {
-			void (async () => {
-				for (const path of paths) await this.handleImagePathPaste(path);
-			})();
+			if (paths.length === 1) void this.handleImagePathPaste(paths[0]!);
+			else void this.#pasteImageIntoFocus(sink => this.#pasteImagePaths(paths, sink), { holdUntilSettled: true });
 			return true;
 		}
 		const text = content.replace(/\r\n?/g, "\n");
@@ -824,7 +833,7 @@ export class InputController {
 	readonly #holdInput = (event: InputEvent): boolean => {
 		if (event.type !== "key" && event.type !== "paste") return false;
 		const composer = this.ctx.composer;
-		if (this.#imagePastes === 0 && !composer.waitingForAttachments()) return false;
+		if (this.#imagePastes === 0 && !composer.waitingForAttachments() && this.#heldInput.length === 0) return false;
 		this.#heldInput.push(event);
 		if (this.#imagePastes === 0 && this.#heldInput.length === 1) {
 			void composer.whenAttached().then(() => this.#replayHeldInput());
@@ -1476,8 +1485,12 @@ export class InputController {
 						? { images: inputImages, imageLinks: inputImageLinks }
 						: undefined;
 				let slashResult: string | boolean;
+				let loopNCycle: InteractiveModeContext["loopNCycle"];
 				try {
-					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
+					const execution = executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
+					// The handler starts the cycle synchronously; its result crosses an await.
+					if (submittedMode === "loopn") loopNCycle = this.ctx.loopNCycle;
+					slashResult = await execution;
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
@@ -1494,7 +1507,8 @@ export class InputController {
 				if (remaining === undefined) return;
 				// `/loopn` returns its first item as a literal prompt; remember the entry
 				// so the branches below skip slash/bash/python reinterpretation.
-				if (typeof slashResult === "string") loopNEntry = submittedMode === "loopn";
+				loopNEntry = submittedMode === "loopn" && typeof slashResult === "string";
+				if (loopNEntry && this.ctx.loopNCycle !== loopNCycle) return;
 				text = remaining;
 			}
 
@@ -2888,10 +2902,10 @@ export class InputController {
 	 * failure) degrades to a text paste with an actionable status; ENOENT
 	 * propagates to the caller's clipboard-fallback handling.
 	 */
-	async #attachPastedVideo(pastedPath: string, hold: PasteHold): Promise<void> {
+	async #attachPastedVideo(pastedPath: string, hold?: PasteHold): Promise<void> {
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
 		const load = this.#beginComposerAttachment("video");
-		hold.release();
+		hold?.release();
 		try {
 			const meta = await probeVideo(absolutePath);
 			load.progress(0.2);
@@ -2907,12 +2921,14 @@ export class InputController {
 			}
 			await this.#landAttachment(load, preview, { path: absolutePath, kind: "video" });
 		} catch (error) {
-			load.fail();
 			if (error instanceof VideoError) {
 				this.ctx.composer.insertText(pastedPath);
+				// Failing the last load can synchronously submit this draft.
+				load.fail();
 				this.ctx.showStatus(error.message);
 				return;
 			}
+			load.fail();
 			throw error;
 		}
 	}
@@ -2969,11 +2985,14 @@ export class InputController {
 	}
 
 	/** Route an image paste to the focused destination; a dialog that can't take the image refuses it (#6057). */
-	#pasteImageIntoFocus(paste: (sink: ImagePasteSink) => Promise<unknown>): Promise<void> {
-		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, hold));
+	#pasteImageIntoFocus(
+		paste: (sink: ImagePasteSink) => Promise<unknown>,
+		{ holdUntilSettled = false } = {},
+	): Promise<void> {
+		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, holdUntilSettled ? undefined : hold));
 	}
 
-	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold: PasteHold): Promise<void> {
+	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold?: PasteHold): Promise<void> {
 		if (this.#composerTakesPaste()) {
 			await paste(this.#editorImageSink(hold));
 			return;
@@ -3042,6 +3061,11 @@ export class InputController {
 
 	handleImagePathPaste(path: string): Promise<void> {
 		return this.#pasteImageIntoFocus(sink => this.#pasteImagePath(path, sink));
+	}
+
+	async #pasteImagePaths(paths: readonly string[], sink: ImagePasteSink): Promise<void> {
+		// The fallback for one path (a clipboard image or literal text) must land before the next path.
+		for (const path of paths) await this.#pasteImagePath(path, sink);
 	}
 
 	async #pasteImagePath(path: string, sink: ImagePasteSink): Promise<void> {
@@ -3134,7 +3158,6 @@ export class InputController {
 			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
 			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
 			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
-			const sink = promptPaste?.sink ?? this.#editorImageSink(hold);
 			// #8769: On macOS, Finder `Cmd+C` on an image file puts BOTH a
 			// `public.file-url` representation and a generated 1024x1024
 			// file-icon bitmap on the pasteboard. `arboard::get_image()`
@@ -3155,15 +3178,18 @@ export class InputController {
 			// `readMacFileUrls` returns an empty list off Darwin, so on every
 			// other platform this is a no-op and the bitmap read below still
 			// runs first.
-			const fileUrls = textOnlyFocus ? [] : ((await this.clipboard.readMacFileUrls?.()) ?? []);
-			let attachedFromFileUrls = false;
-			for (const url of fileUrls) {
-				const candidate = extractImagePathFromText(url);
-				if (!candidate) continue;
-				await this.#pasteImagePath(candidate, sink);
-				attachedFromFileUrls = true;
+			const paths: string[] = [];
+			if (!textOnlyFocus) {
+				for (const url of (await this.clipboard.readMacFileUrls?.()) ?? []) {
+					const candidate = extractImagePathFromText(url);
+					if (candidate) paths.push(candidate);
+				}
 			}
-			if (attachedFromFileUrls) return true;
+			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? undefined : hold);
+			if (paths.length > 0) {
+				await this.#pasteImagePaths(paths, sink);
+				return true;
+			}
 			// No usable image-file URL (pure bitmap pasteboard: screenshots,
 			// browser copies, or a non-image Finder selection). Fall to the
 			// image representation. The text bridge starts alongside the image

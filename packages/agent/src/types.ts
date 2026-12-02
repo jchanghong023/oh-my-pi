@@ -1339,10 +1339,13 @@ export interface AgentTool<
 
 	/**
 	 * Capture per-invocation targets after extension preflight, before final approval and execution.
-	 * The coding-agent wrapper calls this once with the final approval args, even without a prompt
-	 * or restricted folders. Restriction queries and approval details may then read the binding.
+	 * The wrapper waits for this hook and disposes the returned binding after the call, including
+	 * when it is denied or cancelled. Restriction queries and approval details may read the binding.
 	 */
-	bindApprovalTargets?: (args: unknown) => void;
+	bindApprovalTargets?: (
+		args: unknown,
+		signal?: AbortSignal,
+	) => void | AsyncDisposable | Promise<void | AsyncDisposable>;
 
 	/**
 	 * Query paths a call reads beyond its working directory, matched against restricted folders when

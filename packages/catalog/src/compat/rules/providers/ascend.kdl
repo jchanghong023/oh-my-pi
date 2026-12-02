@@ -19,7 +19,8 @@ provider "ascend" {
 	}
 
 	// Runtime-synthesized only on Windows ordinary mode; never bundled for other platforms.
-	seed api="anthropic-messages" base-url="http://models.ascend.huawei.com" precedence="seed" bundle="never" {
+	// Require verified TLS; never fall back to the legacy plaintext endpoint.
+	seed api="anthropic-messages" base-url="https://models.ascend.huawei.com" precedence="seed" bundle="never" {
 		model "minimax2.7" name="minimax2.7" {
 			reasoning #true
 			supports-tools #true

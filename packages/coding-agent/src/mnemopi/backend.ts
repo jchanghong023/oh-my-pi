@@ -1,13 +1,16 @@
 import { rm } from "node:fs/promises";
 import * as path from "node:path";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
-import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { DEFAULT_EMBEDDING_API_URL } from "@oh-my-pi/pi-mnemopi/config";
+import {
+	DEFAULT_EMBEDDING_API_URL,
+	isOfficialOpenRouterEmbeddingUrl,
+	usesEmbeddingApi,
+} from "@oh-my-pi/pi-mnemopi/config";
 import type { MnemopiLlmCompleteOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import type * as MnemopiDiagnoseNs from "@oh-my-pi/pi-mnemopi/diagnose";
 import type { DiagnosticSummary } from "@oh-my-pi/pi-mnemopi/diagnose";
-import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { $flag, logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
@@ -496,7 +499,7 @@ async function openrouterKeyResolver(
 	sessionId: string,
 	baseUrl: string | undefined,
 ): Promise<ApiKeyResolver | undefined> {
-	if (baseUrl !== undefined && !hostMatchesUrl(baseUrl, "openrouter")) return undefined;
+	if (baseUrl !== undefined && !isOfficialOpenRouterEmbeddingUrl(baseUrl)) return undefined;
 	const key = await modelRegistry.getApiKeyForProvider("openrouter", sessionId);
 	if (key === undefined || key === "") return undefined;
 	return modelRegistry.resolver("openrouter", { sessionId });
@@ -516,6 +519,14 @@ async function resolveMnemopiProviderOptions(
 	// OpenRouter credential is only attached to the official host.
 	const embeddingBaseUrl =
 		config.providerOptions.embeddingApiUrl ?? (Bun.env.MNEMOPI_EMBEDDING_API_URL || DEFAULT_EMBEDDING_API_URL);
+	const { embeddingModel, embeddingApiKey, noEmbeddings } = config.providerOptions;
+	const managedApiKey =
+		embeddingApiKey === undefined &&
+		!noEmbeddings &&
+		embeddingModel &&
+		usesEmbeddingApi(embeddingModel, embeddingBaseUrl, $flag("MNEMOPI_EMBEDDINGS_VIA_API"))
+			? await openrouterKeyResolver(modelRegistry, sessionId, embeddingBaseUrl)
+			: undefined;
 	const base: MnemopiProviderOptions = {
 		noEmbeddings: config.providerOptions.noEmbeddings,
 		embeddings: {
@@ -526,10 +537,12 @@ async function resolveMnemopiProviderOptions(
 			// the cache initially appears complete. Reuse only an already loaded model.
 			allowLocalLoad: () => !cfgOffline.get(settings),
 			allowRemote: baseUrl => {
-				if (configuredEmbeddings?.allowRemote?.(baseUrl) === false) return false;
+				const companyDefault = configuredEmbeddings?.allowRemote?.(baseUrl);
+				if (companyDefault === false) return false;
 				if (!cfgOffline.get(settings)) return true;
 				const model = session.model;
 				if (!model?.provider || !model.baseUrl) return false;
+				if (companyDefault === true) return model.provider === "company";
 				try {
 					const endpoint = new URL(baseUrl);
 					const sessionEndpoint = new URL(model.baseUrl);
@@ -542,11 +555,9 @@ async function resolveMnemopiProviderOptions(
 				}
 			},
 		},
-		embeddingModel: config.providerOptions.embeddingModel,
+		embeddingModel,
 		embeddingApiUrl: embeddingBaseUrl,
-		embeddingApiKey:
-			config.providerOptions.embeddingApiKey ??
-			(await openrouterKeyResolver(modelRegistry, sessionId, embeddingBaseUrl)),
+		embeddingApiKey: embeddingApiKey ?? managedApiKey,
 		llm: false,
 	};
 

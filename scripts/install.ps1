@@ -4,6 +4,7 @@
 #        .\scripts\install.ps1 -Source [-Ref <tag|commit|branch>]
 #
 # Uninstall: .\scripts\install.ps1 -Uninstall [-Purge]
+# Explicit OMP_CONFIG_ROOT directories are preserved.
 #
 # -Binary installs this fork's prebuilt standalone binary from its public CNB
 # release repository `jchanghong/bin`, release `omp`; only Windows x64 is
@@ -1033,9 +1034,24 @@ function Install-Binary {
     Write-Host "Published binary time: $publishedTime"
     Write-InstallLog INFO release_selected @{ result = "selected"; asset_updated_at = $publishedTime }
 
-    Set-InstallStage "installed_time"
-    if ((Test-Path -LiteralPath $OutPath -PathType Leaf) -and
-        [IO.File]::GetLastWriteTimeUtc($OutPath) -ge $updatedAt) {
+    $alreadyInstalled = $false
+    if ($Ref) {
+        Set-InstallStage "installed_sha256"
+        if (Test-Path -LiteralPath $OutPath -PathType Leaf) {
+            try {
+                $installedHash = Get-InstallFileSha256 -Path $OutPath
+                $alreadyInstalled = [string]::Equals($installedHash, $expectedHash, [StringComparison]::OrdinalIgnoreCase)
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                # If the current contents cannot be verified, attempt replacement.
+                Write-InstallLog WARN installed_digest_unavailable (Get-InstallFailureFields $_)
+            }
+        }
+    } else {
+        Set-InstallStage "installed_time"
+        $alreadyInstalled = (Test-Path -LiteralPath $OutPath -PathType Leaf) -and
+            [IO.File]::GetLastWriteTimeUtc($OutPath) -ge $updatedAt
+    }
+    if ($alreadyInstalled) {
         Write-Host "omp is already up to date at $OutPath"
         # A previous update can leave its old image locked by a live session.
         # Retry cleanup even when no new download is needed.
@@ -1380,7 +1396,11 @@ function Uninstall-NpmPackage {
 function Remove-OmpState {
     $dirName = if ($env:PI_CONFIG_DIR) { $env:PI_CONFIG_DIR } else { ".omp" }
     $explicitRoot = Get-ExplicitConfigRoot $env:USERPROFILE
-    $stateRoot = [System.IO.Path]::GetFullPath($(if ($explicitRoot) { $explicitRoot } else { Join-Path $env:USERPROFILE $dirName }))
+    if ($explicitRoot) {
+        Write-Host "Keeping state for custom OMP_CONFIG_ROOT: $explicitRoot"
+        return
+    }
+    $stateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE $dirName))
     if (-not (Test-Path -LiteralPath $stateRoot -PathType Container)) {
         return
     }

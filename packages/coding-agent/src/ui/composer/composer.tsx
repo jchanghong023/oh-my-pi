@@ -1822,6 +1822,12 @@ export class Composer {
 		return this.#setMentionScope(open, palette.scopes[next]!.id);
 	}
 
+	/** Give backward scope navigation first refusal over a conflicting app shortcut. */
+	cycleMentionScopeBackward(): boolean {
+		const open = this.#completion();
+		return open !== null && this.#cycleMentionScope(open, -1);
+	}
+
 	/** After an edit from the field: open, refresh or leave the popup. */
 	#afterEdit(insert: string, deleted: boolean, force = false, previous?: Completion | null): void {
 		const provider = this.#autocomplete;
@@ -2011,8 +2017,11 @@ export class Composer {
 			}
 			// Nothing typed after a mention's `@` or scope token: Tab and Shift+Tab walk its scopes, until
 			// a row is highlighted by hand, which Tab then picks.
-			if (((tab && !open.chosen) || key.id === "shift+tab") && this.#cycleMentionScope(open, tab ? 1 : -1))
+			if (key.id === "shift+tab") {
+				if (this.cycleMentionScopeBackward()) return true;
+			} else if (tab && !open.chosen && this.#cycleMentionScope(open, 1)) {
 				return true;
+			}
 		}
 		// A scope that lists nothing has no row to move to or accept: its other keys are the draft's.
 		if (open && open.items.length > 0) {

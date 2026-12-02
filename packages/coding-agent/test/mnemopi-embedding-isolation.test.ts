@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as companyProvider from "@oh-my-pi/pi-coding-agent/config/company-provider";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
+import { loadMnemopiConfig, resolveMnemopiEmbeddingOptions } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { available, embed, resetEmbeddingProviderForTests } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
@@ -12,6 +13,9 @@ const ENV_KEYS = [
 	"MNEMOPI_EMBEDDING_MODEL",
 	"MNEMOPI_EMBEDDING_API_URL",
 	"MNEMOPI_EMBEDDING_API_KEY",
+	"MNEMOPI_EMBEDDINGS_VIA_API",
+	"MNEMOPI_EMBEDDING_INPUT_TYPE",
+	"MNEMOPI_EMBEDDING_QUERY_PREFIX",
 	"OPENROUTER_BASE_URL",
 	"OPENROUTER_API_KEY",
 	"OPENAI_API_KEY",
@@ -62,6 +66,55 @@ afterEach(() => {
 });
 
 describe("mnemopi embedding isolation", () => {
+	it("uses only independent company vector defaults and gives explicit routes precedence", async () => {
+		const lane = vi.spyOn(companyProvider, "isCompanyLaneActive").mockReturnValue(true);
+		const chat = { baseUrl: "http://company-chat.test", token: "chat-key" };
+		const snapshot = vi.spyOn(companyProvider, "getCompanyConfig").mockReturnValue(chat);
+		const settings = settingsFor({ "memory.backend": "mnemopi" });
+		try {
+			await withEnv(
+				{
+					MNEMOPI_NO_EMBEDDINGS: undefined,
+					MNEMOPI_EMBEDDING_MODEL: undefined,
+					MNEMOPI_EMBEDDING_API_URL: undefined,
+					MNEMOPI_EMBEDDING_API_KEY: undefined,
+					MNEMOPI_EMBEDDINGS_VIA_API: undefined,
+					MNEMOPI_EMBEDDING_INPUT_TYPE: undefined,
+					MNEMOPI_EMBEDDING_QUERY_PREFIX: undefined,
+					OPENAI_API_KEY: "generic-chat-key",
+				},
+				async () => {
+					expect(resolveMnemopiEmbeddingOptions(settings)).toMatchObject({
+						embeddingModel: "intfloat/multilingual-e5-large",
+						embeddingApiUrl: undefined,
+						embeddingApiKey: undefined,
+					});
+					snapshot.mockReturnValue({
+						...chat,
+						embeddings: { baseUrl: "https://company-vector.test/v1", apiKey: "company-vector-key" },
+					});
+					const company = resolveMnemopiEmbeddingOptions(settings);
+					expect(company).toMatchObject({
+						embeddingModel: "Qwen3-Embedding-8B",
+						embeddingApiUrl: "https://company-vector.test/v1",
+					});
+					const key = company.embeddingApiKey;
+					const resolvedKey = typeof key === "function" ? await key({ error: undefined, lastChance: false }) : key;
+					expect(resolvedKey).toBe("company-vector-key");
+					await withEnv({ MNEMOPI_EMBEDDING_API_URL: "https://custom-vector.test/openrouter.ai/v1" }, () => {
+						expect(resolveMnemopiEmbeddingOptions(settings)).toMatchObject({
+							embeddingApiUrl: "https://custom-vector.test/openrouter.ai/v1",
+							embeddingApiKey: undefined,
+						});
+					});
+				},
+			);
+		} finally {
+			snapshot.mockRestore();
+			lane.mockRestore();
+		}
+	});
+
 	it("keeps local defaults and non-rerouted API models off the chat base URL", async () => {
 		let chatRequests = 0;
 		const chat = Bun.serve({

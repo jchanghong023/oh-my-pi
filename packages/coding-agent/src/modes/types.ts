@@ -102,8 +102,8 @@ export type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
-	/** First LoopN item is a prompt even when its text looks like a slash command. */
-	loopNEntry?: true;
+	/** A LoopN item is literal text and belongs only to the cycle that queued it. */
+	loopNCycle?: readonly string[];
 };
 
 /**
@@ -1196,6 +1196,7 @@ export interface InteractiveModeContext {
 	isGuidedGoalInterviewActive(): boolean;
 	/** `/loopn` holds an ordered prompt cycle. */
 	readonly loopNActive: boolean;
+	readonly loopNCycle: readonly string[] | undefined;
 	handleLoopCommand(args?: string): Promise<string | undefined>;
 	handleLoopNCommand(args?: string): string | undefined;
 	setLoopPrompt(prompt: string): void;

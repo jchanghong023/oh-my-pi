@@ -1,4 +1,4 @@
-import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
 
 type MarketplaceAutoUpdateMode = "off" | "notify" | "auto";
 
@@ -10,7 +10,7 @@ export interface MarketplaceAutoUpdateOptions {
 }
 
 export function scheduleMarketplaceAutoUpdate(options: MarketplaceAutoUpdateOptions): void {
-	if (options.autoUpdate === "off") {
+	if (options.autoUpdate === "off" || isCompanyOffline()) {
 		return;
 	}
 

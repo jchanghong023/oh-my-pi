@@ -40,9 +40,9 @@ export interface ScheduledPromptsEntryData {
 
 /** What happened to a due prompt handed to the session. */
 export type ScheduledPromptDelivery =
-	/** The session took it (started a turn or queued it), or refused it and handed the text back. */
+	/** Its admission is durable (or another attempt already delivered it). */
 	| "done"
-	/** The session cannot take a prompt right now; try again shortly. */
+	/** No durable admission yet; try again shortly. */
 	| "busy";
 
 export interface SchedulerClock {
@@ -56,6 +56,7 @@ export interface PromptSchedulerHost {
 	entries(): readonly SessionEntry[];
 	persist(data: ScheduledPromptsEntryData): void;
 	deliver(prompt: ScheduledPrompt): Promise<ScheduledPromptDelivery>;
+	cancelDelivery?(prompt: ScheduledPrompt): void;
 	clock?: SchedulerClock;
 }
 
@@ -81,16 +82,21 @@ function isScheduledPrompt(value: unknown): value is ScheduledPrompt {
 
 /** The newest scheduled-prompt snapshot among `entries`; malformed prompts are dropped. */
 export function readScheduledPrompts(entries: readonly SessionEntry[]): ScheduledPromptsEntryData {
+	const delivered = new Set<number>();
+	let snapshot: ScheduledPromptsEntryData | undefined;
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		if (entry.type !== "custom" || entry.customType !== SCHEDULED_PROMPTS_CUSTOM_TYPE) continue;
+		if (entry.type === "message" && entry.scheduledPromptId !== undefined) delivered.add(entry.scheduledPromptId);
+		if (snapshot || entry.type !== "custom" || entry.customType !== SCHEDULED_PROMPTS_CUSTOM_TYPE) continue;
 		const data = entry.data as { nextId?: unknown; prompts?: unknown } | undefined;
 		const prompts = Array.isArray(data?.prompts) ? data.prompts.filter(isScheduledPrompt) : [];
 		const highest = prompts.reduce((max, prompt) => Math.max(max, prompt.id), 0);
 		const nextId = Number.isSafeInteger(data?.nextId) ? Math.max(data?.nextId as number, highest + 1) : highest + 1;
-		return { nextId, prompts };
+		snapshot = { nextId, prompts };
+		if (prompts.length === 0) return snapshot;
 	}
-	return { nextId: 1, prompts: [] };
+	if (!snapshot) return { nextId: 1, prompts: [] };
+	return { nextId: snapshot.nextId, prompts: snapshot.prompts.filter(prompt => !delivered.has(prompt.id)) };
 }
 
 /**
@@ -153,20 +159,35 @@ export class PromptScheduler {
 
 	/** Drop prompt `id`; false when no pending prompt has it. */
 	cancel(id: number): boolean {
-		const remaining = this.#prompts.filter(prompt => prompt.id !== id);
-		if (remaining.length === this.#prompts.length) return false;
-		this.#prompts = remaining;
-		this.#persist();
+		const prompt = this.#prompts.find(prompt => prompt.id === id);
+		if (!prompt) return false;
+		this.#remove(prompt);
+		this.#host.cancelDelivery?.(prompt);
 		return true;
+	}
+
+	isPending(prompt: ScheduledPrompt): boolean {
+		return this.#prompts.includes(prompt);
+	}
+
+	/** The transcript entry for exactly this delivery is now durable. */
+	complete(prompt: ScheduledPrompt): void {
+		if (this.isPending(prompt)) this.#remove(prompt);
+	}
+
+	#remove(prompt: ScheduledPrompt): void {
+		this.#prompts = this.#prompts.filter(pending => pending !== prompt);
+		this.#persist();
 	}
 
 	/** Drop every pending prompt; returns how many there were. */
 	cancelAll(): number {
-		const count = this.#prompts.length;
-		if (count === 0) return 0;
+		const pending = this.#prompts;
+		if (pending.length === 0) return 0;
 		this.#prompts = [];
 		this.#persist();
-		return count;
+		for (const prompt of pending) this.#host.cancelDelivery?.(prompt);
+		return pending.length;
 	}
 
 	/** Called after every change to the pending list; returns the unsubscribe. */
@@ -201,22 +222,14 @@ export class PromptScheduler {
 		this.#firing = true;
 		const generation = this.#generation;
 		try {
-			for (;;) {
-				const due = this.#prompts[0];
-				if (!due || due.dueAt > this.#clock.now()) break;
+			this.#retryAt = 0;
+			for (const due of this.#prompts) {
+				if (!this.#started || due.dueAt > this.#clock.now()) break;
+				if (!this.isPending(due)) continue;
 				const delivery = await this.#host.deliver(due);
 				if (generation !== this.#generation) return;
-				if (delivery === "busy") {
-					this.#retryAt = this.#clock.now() + BUSY_RETRY_MS;
-					break;
-				}
-				this.#retryAt = 0;
-				// Cancelled while the session took it: the session already has it either way.
-				if (this.#prompts.includes(due)) {
-					this.#prompts = this.#prompts.filter(prompt => prompt !== due);
-					this.#host.persist({ nextId: this.#nextId, prompts: this.#prompts });
-					for (const listener of this.#listeners) listener();
-				}
+				if (delivery === "done") this.complete(due);
+				else if (this.isPending(due)) this.#retryAt = this.#clock.now() + BUSY_RETRY_MS;
 			}
 		} finally {
 			this.#firing = false;

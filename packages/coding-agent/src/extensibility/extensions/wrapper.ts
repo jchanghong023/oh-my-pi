@@ -26,7 +26,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
-import { withToolApprovalScope } from "../../tools/approval-scope";
+import { getToolApprovalScope, withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
@@ -259,7 +259,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
-		return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
+		if (this.tool.bindApprovalTargets) {
+			return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
+		}
+		return this.#execute(toolCallId, params, signal, onUpdate, context);
 	}
 
 	async #execute(
@@ -378,12 +381,23 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Compare against `acpApprovedArgs` before `resolveApproval` runs: `EditTool.#inspect`
 		// caches a non-wire `Symbol(edit.inspection)` property on `resolvedArgs`, which
 		// makes `Bun.deepEquals` return `false` even when no extension rewrote the input.
+		// A delegated approval made before an opt-in binding cannot authorize its resolved targets.
 		const acpBypass =
+			this.tool.bindApprovalTargets === undefined &&
 			context !== undefined &&
 			Object.hasOwn(context, "acpApprovedArgs") &&
 			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
 		const resolvedArgs = approvalArgs(effectiveParams, context);
-		this.tool.bindApprovalTargets?.(resolvedArgs);
+		if (this.tool.bindApprovalTargets) {
+			const scope = getToolApprovalScope()!;
+			try {
+				scope.binding = (await this.tool.bindApprovalTargets(resolvedArgs, signal)) ?? undefined;
+				signal?.throwIfAborted();
+			} catch (error) {
+				cancelPreflight();
+				throw error;
+			}
+		}
 		const resolved = resolveApproval(
 			this.tool,
 			resolvedArgs,

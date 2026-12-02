@@ -115,6 +115,21 @@ describe("a JavaScript cell aborted while its output is still queued", () => {
 	});
 });
 
+it("completes a JS subprocess cell after raw stdout and keeps its variables for the next cell", async () => {
+	const session = toolSession(process.cwd());
+	const sessionId = `js-raw-stdout:${crypto.randomUUID()}`;
+	const first = await executeJs(
+		'const rawFs = await import("node:fs"); const preserved = 42; console.log("normal output"); rawFs.writeSync(1, "unterminated native output");',
+		{ session, sessionId, timeoutMs: 2_000 },
+	);
+	expect(first.exitCode).toBe(0);
+	expect(first.output).toContain("normal output");
+
+	const second = await executeJs("console.log(preserved);", { session, sessionId, timeoutMs: 2_000 });
+	expect(second.exitCode).toBe(0);
+	expect(second.output).toContain("42");
+});
+
 interface StoppedRun {
 	/** Whether the host operation saw its cancellation. */
 	aborted: boolean;

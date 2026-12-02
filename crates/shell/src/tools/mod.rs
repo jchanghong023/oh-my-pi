@@ -51,8 +51,6 @@ use std::{
 use bstr::{BStr, BString, ByteSlice};
 use parking_lot::Mutex;
 
-#[cfg(unix)]
-use crate::bash::{ExitStatus, ProcEvent, Signal};
 use crate::{
 	bash::{
 		CallId, CallOutcome, ControlHandle, Cx, ExtProc, IoPoll, Lineage, NativeRef, ProcUsage,
@@ -62,6 +60,11 @@ use crate::{
 	extras::{ExtrasGate, ReportedError, Speech},
 	git::{GitLayers, flag_on},
 	vfs::VfsFs,
+};
+#[cfg(unix)]
+use crate::{
+	bash::{ExitStatus, ProcEvent, Signal},
+	sys::proc,
 };
 
 const TIMEOUT: ToolRef = ToolRef(1);
@@ -236,7 +239,7 @@ struct LogState {
 }
 
 /// One recorded external.
-#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix sweep reads the scope"))]
+#[cfg_attr(not(unix), expect(dead_code, reason = "only Unix watches external processes"))]
 struct Spawn {
 	label:    u32,
 	pid:      u32,
@@ -245,47 +248,72 @@ struct Spawn {
 	group:    Option<u32>,
 	/// Spawned in a `nohup` tree ([`Lineage::detached`]).
 	detached: bool,
+	/// Kernel start time captured while this child cannot be reaped.
+	/// Cleared on observed exit so adoption cannot make it live again.
+	#[cfg(unix)]
+	start:    Option<u64>,
 	/// [`crate::sys::proc::now`] when the engine let go of it, read while it
 	/// was still unreaped ([`Tracked`]); `None` while the engine holds it.
 	released: Option<u64>,
 }
 
+#[cfg(unix)]
+impl Spawn {
+	fn live(&self) -> Option<proc::ProcInfo> {
+		let start = self.start?;
+		let current = proc::info(i32::try_from(self.pid).ok()?)?;
+		(current.start == start && current.state != proc::ProcState::Zombie).then_some(current)
+	}
+}
+
 impl SpawnLog {
 	/// Record `child`, spawned with `lineage`, and hand it back: on Unix a
-	/// labeled external outside `nohup` comes back [`Tracked`].
+	/// labeled external comes back [`Tracked`].
 	pub fn track(&self, lineage: Lineage, child: Box<dyn ExtProc>) -> Box<dyn ExtProc> {
 		if lineage.label == 0 {
 			return child;
 		}
+		let pid = child.pid();
+		#[cfg(unix)]
+		let start = i32::try_from(pid)
+			.ok()
+			.and_then(proc::info)
+			.map(|p| p.start);
 		self.0.lock().spawns.push(Spawn {
-			label:    lineage.label,
-			pid:      child.pid(),
-			group:    child.pgid(),
+			label: lineage.label,
+			pid,
+			group: child.pgid(),
 			detached: lineage.detached,
+			#[cfg(unix)]
+			start,
 			released: None,
 		});
 		#[cfg(unix)]
-		if !lineage.detached {
-			return Box::new(Tracked { child, log: self.clone(), released: false });
+		{
+			Box::new(Tracked { child, log: self.clone(), released: false })
 		}
+		#[cfg(not(unix))]
 		child
 	}
 
 	/// The tracked external `pid` is about to be reaped or let go of.
 	#[cfg(unix)]
-	fn release(&self, pid: u32) {
-		// 0 when the clock cannot be read: no member predates it, so a sweep
-		// leaves the scope alone.
-		let at = crate::sys::proc::now().unwrap_or(0);
+	fn release(&self, pid: u32, completed: bool) {
 		// Unique: every other unreleased record is of an unreaped process.
 		if let Some(spawn) = self
 			.0
 			.lock()
 			.spawns
 			.iter_mut()
-			.find(|s| s.pid == pid && !s.detached && s.released.is_none())
+			.find(|s| s.pid == pid && s.released.is_none())
 		{
-			spawn.released = Some(at);
+			// Take the cutoff under the scan lock so a concurrent scan cannot
+			// move it earlier than the final surviving member's start.
+			// If the clock fails, no member predates 0.
+			spawn.released = Some(proc::now().unwrap_or(0));
+			if completed {
+				spawn.start = None;
+			}
 		}
 	}
 
@@ -296,16 +324,43 @@ impl SpawnLog {
 		label != 0 && self.0.lock().measured.contains(&label)
 	}
 
-	/// The recorded externals of `labels` that are still running.
-	fn live(&self, labels: &[u32]) -> Vec<u32> {
+	/// Whether a recorded external of `labels` is still running.
+	#[cfg(unix)]
+	fn has_live(&self, labels: &[u32]) -> bool {
 		self
 			.0
 			.lock()
 			.spawns
 			.iter()
-			.filter(|s| labels.contains(&s.label) && running(s.pid))
-			.map(|s| s.pid)
-			.collect()
+			.any(|s| labels.contains(&s.label) && s.live().is_some())
+	}
+
+	/// Escalation for externals the engine may already have abandoned.
+	#[cfg(unix)]
+	fn kill_live(&self, labels: &[u32], groups: bool) {
+		let log = self.0.lock();
+		let mut table = None;
+		let me = std::process::id() as i32;
+		for spawn in log.spawns.iter().filter(|s| labels.contains(&s.label)) {
+			let Some(leader) = spawn.live() else {
+				continue;
+			};
+			if groups && spawn.group == Some(spawn.pid) && leader.pgid == leader.pid {
+				// Recheck the leader after the scan, then pin the members at
+				// delivery. Never signal a bare group ID from the log.
+				if let Ok(members) = table.get_or_insert_with(proc::list)
+					&& spawn.live().is_some_and(|p| p.pgid == leader.pid)
+				{
+					proc::signal_each(
+						members
+							.iter()
+							.filter(|p| p.pgid == leader.pid && p.pid != me && p.pid != leader.pid),
+						libc::SIGKILL,
+					);
+				}
+			}
+			let _ = proc::signal_pinned(&leader, Signal::Kill);
+		}
 	}
 
 	fn forget(&self, labels: &[u32]) {
@@ -337,18 +392,15 @@ impl SpawnLog {
 	/// pid takes the pid counter a full wrap.
 	#[cfg(unix)]
 	fn sweep(&self, labels: &[u32]) {
-		use crate::sys::proc;
-
-		// (pid, whether it leads its group, released)
-		let spawns: Vec<(i32, bool, Option<u64>)> = self
-			.0
-			.lock()
-			.spawns
-			.iter()
-			.filter(|s| !s.detached && labels.contains(&s.label))
-			.filter_map(|s| Some((i32::try_from(s.pid).ok()?, s.group == Some(s.pid), s.released)))
-			.collect();
-		if spawns.is_empty() {
+		// Hold the log through the scan: a tracked child cannot be reaped
+		// until its release is recorded.
+		let log = self.0.lock();
+		let spawns = || {
+			log.spawns
+				.iter()
+				.filter(|s| !s.detached && labels.contains(&s.label))
+		};
+		if spawns().next().is_none() {
 			return;
 		}
 		let Ok(table) = proc::list() else {
@@ -361,7 +413,12 @@ impl SpawnLog {
 				.filter(move |p| p.pid != me && (p.sid == id || p.pgid == id))
 		};
 		let mut doomed: Vec<&proc::ProcInfo> = Vec::new();
-		for (pid, leads, released) in spawns {
+		for spawn in spawns() {
+			let Ok(pid) = i32::try_from(spawn.pid) else {
+				continue;
+			};
+			let leads = spawn.group == Some(spawn.pid);
+			let released = spawn.released;
 			if leads {
 				if released.is_none_or(|at| scope(pid).any(|p| p.start <= at)) {
 					doomed.extend(scope(pid));
@@ -372,6 +429,7 @@ impl SpawnLog {
 				doomed.extend(table.iter().filter(|p| p.pid == pid));
 			}
 		}
+		drop(log);
 		doomed.sort_unstable_by_key(|p| p.pid);
 		doomed.dedup_by_key(|p| p.pid);
 		proc::signal_each(doomed, libc::SIGKILL);
@@ -403,9 +461,9 @@ struct Tracked {
 
 #[cfg(unix)]
 impl Tracked {
-	fn release(&mut self) {
+	fn release(&mut self, completed: bool) {
 		if !std::mem::replace(&mut self.released, true) {
-			self.log.release(self.child.pid());
+			self.log.release(self.child.pid(), completed);
 		}
 	}
 }
@@ -441,7 +499,7 @@ impl ExtProc for Tracked {
 	}
 
 	fn usage(&mut self) -> Option<ProcUsage> {
-		self.release();
+		self.release(true);
 		self.child.usage()
 	}
 }
@@ -449,41 +507,9 @@ impl ExtProc for Tracked {
 #[cfg(unix)]
 impl Drop for Tracked {
 	fn drop(&mut self) {
-		self.release();
+		self.release(false);
 	}
 }
-
-/// Whether `pid` runs (exited but unreaped counts as gone).
-#[cfg(unix)]
-fn running(pid: u32) -> bool {
-	i32::try_from(pid)
-		.ok()
-		.and_then(crate::sys::proc::info)
-		.is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
-}
-
-/// Externals off Unix are not watched: their process tree is the Job
-/// Object's, which the spawner ends with the subshell.
-#[cfg(not(unix))]
-const fn running(_pid: u32) -> bool {
-	false
-}
-
-/// Send `signal` to `pid`'s process group (each external leads its own),
-/// or to `pid` alone.
-#[cfg(unix)]
-fn signal_os(pid: u32, signal: crate::bash::Signal, group: bool) {
-	let Ok(pid) = i32::try_from(pid) else {
-		return;
-	};
-	let number = i32::from(signal.number(crate::bash::Platform::current()));
-	let target = if group { -pid } else { pid };
-	// SAFETY: plain syscall without pointer arguments.
-	unsafe { libc::kill(target, number) };
-}
-
-#[cfg(not(unix))]
-const fn signal_os(_pid: u32, _signal: crate::bash::Signal, _group: bool) {}
 
 /// Lineage labels handed out to tool subshells, and which label each was
 /// started under (a `timeout` inside another one's command).
@@ -874,6 +900,34 @@ mod tests {
 		assert_eq!(labels.group(other), [other]);
 		labels.release(&labels.group(inner));
 		assert_eq!(labels.group(outer), [outer]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn adopted_completed_spawns_are_not_live_signal_targets() {
+		// Use only liveness queries against our own identity; never send a
+		// signal or try to make a PID get recycled.
+		let pid = std::process::id();
+		let start = proc::info(i32::try_from(pid).unwrap()).unwrap().start;
+		for (identity, completed, expected) in [
+			(Some(start), true, false),
+			(Some(start.wrapping_add(1)), false, false),
+			(None, false, false),
+			(Some(start), false, true),
+		] {
+			let log = SpawnLog::default();
+			log.0.lock().spawns.push(Spawn {
+				label: 2,
+				pid,
+				group: None,
+				detached: false,
+				start: identity,
+				released: None,
+			});
+			log.release(pid, completed);
+			log.adopt(&[2], 1);
+			assert_eq!(log.has_live(&[1]), expected);
+		}
 	}
 
 	#[test]
