@@ -1,12 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import type { VibeCli } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
+import { createVibeTools, VibeSpawnTool } from "@oh-my-pi/pi-coding-agent/tools/vibe";
+import { persistedVibeChildIds, VIBE_LIFECYCLE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import type { WorkModeId } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
 
@@ -75,5 +83,115 @@ describe("vibe worker spawn options", () => {
 	])("sanitizes a custom worker name (%s), falling back when empty", async (name, id) => {
 		vi.spyOn(nameGenerator, "generateTaskName").mockReturnValue("GeneratedWorker");
 		expect((await spawnAndCaptureOptions("good", Settings.isolated(), name)).id).toBe(id);
+	});
+
+	it.each([
+		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
+		{ mode: "requirements", workers: { scout: "scout" } },
+		{ mode: "proposal", workers: { scout: "scout", reviewer: "reviewer" } },
+		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", reviewer: "reviewer" } },
+	] satisfies { mode: WorkModeId | undefined; workers: Partial<Record<VibeCli, string>> }[])(
+		"advertises and dispatches only the $mode worker profiles",
+		async ({ mode, workers }) => {
+			const jobs = new AsyncJobManager({ onJobComplete: () => {} });
+			try {
+				const parent = vibeParent(jobs);
+				const tool = createVibeTools(parent, mode).find(tool => tool instanceof VibeSpawnTool);
+				if (!tool) throw new Error("Missing Vibe spawn tool");
+				const run = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+					return finishedVibeRun(options);
+				});
+
+				for (const cli of ["fast", "good", "scout", "reviewer"] as const) {
+					const args = { cli, name: `${cli}Worker`, prompt: "Inspect this project." };
+					const profile = workers[cli];
+					if (!profile) {
+						await expect(tool.execute(`spawn-${cli}`, args)).rejects.toThrow("cli");
+						continue;
+					}
+					tool.parameters.assert(args);
+					const { details } = await tool.execute(`spawn-${cli}`, args);
+					const worker = details?.spawned;
+					if (!worker) throw new Error(`The ${cli} worker did not start`);
+					await jobs.getJob(worker.jobId)!.promise;
+					expect(run).toHaveBeenLastCalledWith(
+						expect.objectContaining({ agent: expect.objectContaining({ name: profile }), task: args.prompt }),
+					);
+				}
+				expect(run).toHaveBeenCalledTimes(Object.keys(workers).length);
+			} finally {
+				await jobs.dispose({ timeoutMs: 100 });
+			}
+		},
+	);
+
+	it("rehydrates persisted Vibe workers from old and new profiles", async () => {
+		using temp = TempDir.createSync("@omp-vibe-rehydrate-");
+		const manager = SessionManager.create(temp.path(), temp.path());
+		try {
+			await manager.ensureOnDisk();
+			const parentFile = manager.getSessionFile()!;
+			const artifacts = parentFile.slice(0, -6);
+			await fs.mkdir(artifacts, { recursive: true });
+			const base = { version: 1, ownerId: MAIN_AGENT_ID, parentSessionId: manager.getSessionId() };
+			const fixtures = [
+				{ id: "TeamReviewer", cli: "reviewer", agent: "reviewer" },
+				{ id: "LegacyFast", cli: "fast", agent: "sonic" },
+			] as const;
+			for (const fixture of fixtures) {
+				const childSessionFile = `${fixture.id}.jsonl`;
+				manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, {
+					...base,
+					action: "spawn",
+					id: fixture.id,
+					cli: fixture.cli,
+					agent: fixture.agent,
+					childSessionFile,
+					createdAt: Date.now(),
+				});
+				manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, {
+					...base,
+					action: "turn-settled",
+					id: fixture.id,
+					turn: 1,
+				});
+				await Bun.write(
+					path.join(artifacts, childSessionFile),
+					[
+						{
+							type: "session",
+							version: CURRENT_SESSION_VERSION,
+							id: fixture.id,
+							cwd: temp.path(),
+							timestamp: new Date().toISOString(),
+							parentSession: parentFile,
+						},
+						{
+							type: "session_init",
+							id: "init",
+							parentId: null,
+							timestamp: new Date().toISOString(),
+							systemPrompt: [],
+							task: "Review",
+							tools: ["read"],
+							agent: fixture.agent,
+						},
+					]
+						.map(entry => JSON.stringify(entry))
+						.join("\n") + "\n",
+				);
+			}
+			const parent = vibeParent(new AsyncJobManager({ onJobComplete: () => {} }), {
+				sessionManager: manager,
+				getSessionId: () => manager.getSessionId(),
+				getSessionFile: () => parentFile,
+			});
+			const registry = VibeSessionRegistry.global();
+			expect(await registry.rehydrate(parent)).toBe(2);
+			expect(registry.listIds(parent).sort()).toEqual(["LegacyFast", "TeamReviewer"]);
+			expect(persistedVibeChildIds(manager.getEntries())).toEqual(new Set(fixtures.map(fixture => fixture.id)));
+		} finally {
+			await manager.close();
+		}
 	});
 });

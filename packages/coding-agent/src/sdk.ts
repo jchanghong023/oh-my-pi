@@ -402,6 +402,9 @@ import { VibeSessionRegistry } from "./vibe/runtime";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { shutdownTinyTitleClient } from "./tiny/title-client";
 import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
+import { WORK_MODES, type WorkModeId } from "./work-modes/definitions";
+import { createProposalWriter } from "./work-modes/proposal-writer";
+import { createRequirementWriter } from "./work-modes/requirements-writer";
 
 import {
 	cfgArchiveEnabled,
@@ -5726,9 +5729,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			createThinkTool: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
 			createVibeTools:
 				(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix
-					? () => {
+					? (mode?: WorkModeId): Tool[] => {
 							const { createVibeTools } = require("./tools/vibe") as typeof import("./tools/vibe");
-							return createVibeTools(toolSession);
+							const tools = createVibeTools(toolSession, mode);
+							const writer = mode && WORK_MODES[mode].writer;
+							if (writer === "requirement_write") tools.push(createRequirementWriter(toolSession));
+							else if (writer === "openspec_plan") tools.push(createProposalWriter(toolSession));
+							return tools;
 						}
 					: undefined,
 			builtInToolNames: builtInRegistryToolNames,

@@ -30,6 +30,7 @@ import type { AgentSession } from "../session/agent-session";
 import { modelMentionSelector } from "../session/model-mention-syntax";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
+import { WORK_MODE_IDS, type WorkModeId, WORK_MODES } from "../work-modes/definitions";
 import { WORKSPACE_SLASH_COMMANDS } from "../workspace-mode";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { usage } from "./helpers/parse";
@@ -227,6 +228,31 @@ const GOAL_MODE_SLASH_COMMAND: SlashCommandSpec = {
 	handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
 };
 
+function vibeModeToggle(workModeId?: WorkModeId): SlashCommandSpec {
+	const label = workModeId === undefined ? "Vibe" : `/${workModeId}`;
+	return {
+		name: workModeId ?? "vibe",
+		icon: "wave",
+		description: workModeId
+			? WORK_MODES[workModeId].description
+			: "Toggle vibe mode (direct persistent fast/good worker sessions; read-only toolset)",
+		inlineHint: "[prompt]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: ({ ctx }) => {
+			const state = ctx.session.getVibeModeState();
+			if (state?.enabled && state.workModeId === workModeId) return `${label}: on`;
+			if (ctx.planModeEnabled) return `${label}: blocked by plan mode`;
+			if (ctx.goalModeEnabled) return `${label}: blocked by goal mode`;
+			return `${label}: off`;
+		},
+		handleTui: draftModeHandler((ctx, prompt, input) =>
+			workModeId === undefined
+				? ctx.handleVibeModeCommand(prompt, input)
+				: ctx.handleVibeModeCommand(prompt, input, workModeId),
+		),
+	};
+}
+
 export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "security",
@@ -323,20 +349,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			runtime.ctx.planModeEnabled ? "Plan review: available" : "Plan review: plan mode inactive",
 		handleTui: thenClear(ctx => ctx.openPlanReview()),
 	},
-	{
-		name: "vibe",
-		icon: "wave",
-		description: "Toggle vibe mode (direct persistent fast/good worker sessions; read-only toolset)",
-		inlineHint: "[prompt]",
-		allowArgs: true,
-		getTuiAutocompleteDescription: runtime => {
-			if (runtime.ctx.vibeModeEnabled) return "Vibe: on";
-			if (runtime.ctx.planModeEnabled) return "Vibe: blocked by plan mode";
-			if (runtime.ctx.goalModeEnabled) return "Vibe: blocked by goal mode";
-			return "Vibe: off";
-		},
-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleVibeModeCommand(prompt, input)),
-	},
+	vibeModeToggle(),
+	...WORK_MODE_IDS.map(vibeModeToggle),
 	GOAL_MODE_SLASH_COMMAND,
 	{
 		...GOAL_MODE_SLASH_COMMAND,

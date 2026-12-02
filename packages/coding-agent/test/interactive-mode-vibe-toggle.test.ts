@@ -7,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -19,9 +21,10 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import type { WorkModeId } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createModeTerminal } from "./helpers/mode-terminal";
+import { createModeTerminal, type ModeTerminal, pressKey } from "./helpers/mode-terminal";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 function stubTool(name: string): AgentTool {
@@ -41,7 +44,10 @@ function stubTool(name: string): AgentTool {
 const toolConfig = (tools: string[], builtIns = tools): Partial<AgentSessionConfig> => ({
 	toolRegistry: new Map(tools.map(name => [name, stubTool(name)])),
 	builtInToolNames: builtIns,
-	createVibeTools: () => VIBE_TOOL_NAMES.map(stubTool),
+	createVibeTools: mode => {
+		const writer = mode === "requirements" ? "requirement_write" : mode === "proposal" ? "openspec_plan" : undefined;
+		return [...VIBE_TOOL_NAMES.map(stubTool), ...(writer ? [stubTool(writer)] : [])];
+	},
 });
 
 const vibeEntryCount = (manager: SessionManager): number =>
@@ -52,9 +58,22 @@ async function ticks(): Promise<void> {
 	for (let index = 0; index < 5; index++) await Promise.resolve();
 }
 
+const workModes = [
+	{ command: "requirements", prefix: "/req", writer: "requirement_write", other: "proposal" },
+	{ command: "proposal", prefix: "/prop", writer: "openspec_plan", other: "team" },
+	{ command: "team", prefix: "/te", writer: undefined, other: "requirements" },
+] as const;
+
+function showsMode(rows: readonly string[], command: WorkModeId | "vibe"): boolean {
+	// Ignore the mode notices and the warning shown when another mode is requested.
+	const label = command === "vibe" ? /\bVibe\b(?! mode\b)/ : new RegExp(`(?<!Exit )/${command}\\b`);
+	return rows.some(row => label.test(row));
+}
+
 interface Fixture {
 	session: AgentSession;
 	mode: InteractiveMode;
+	term: ModeTerminal;
 }
 
 describe("InteractiveMode vibe mode toggle", () => {
@@ -86,6 +105,20 @@ describe("InteractiveMode vibe mode toggle", () => {
 		VibeSessionRegistry.resetGlobalForTests();
 	});
 
+	/** Route a decoded Enter and observe its async handler separately. */
+	function submitCommand(text: string): Promise<void> {
+		const { composer } = h.mode;
+		composer.setCollapsedText(text);
+		const submit = composer.onSubmit!;
+		const finished = Promise.withResolvers<void>();
+		composer.onSubmit = text => {
+			composer.onSubmit = submit;
+			finished.resolve(Promise.resolve(submit(text)));
+		};
+		pressKey(h.mode.shell, "enter");
+		return finished.promise;
+	}
+
 	/** Another session over stub `tools` (built-in: `builtIns`), with its own mode. */
 	function openMode(tools: string[], builtIns = tools): Fixture {
 		const session = new AgentSession({
@@ -95,9 +128,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 			modelRegistry: h.modelRegistry,
 			...toolConfig(tools, builtIns),
 		});
-		const frame = createModeTerminal().frame;
-		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, new EventBus(), frame);
-		const fixture = { session, mode };
+		const term = createModeTerminal();
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, new EventBus(), term.frame);
+		const fixture = { session, mode, term };
 		fixtures.push(fixture);
 		return fixture;
 	}
@@ -105,14 +138,20 @@ describe("InteractiveMode vibe mode toggle", () => {
 	async function close(fixture: Fixture): Promise<void> {
 		fixtures.splice(fixtures.indexOf(fixture), 1);
 		fixture.mode.stop();
+		await fixture.mode.shell.stop();
+		fixture.term.dispose();
 		await fixture.session.dispose();
 	}
 
-	/** Inits `fixture`, activates `active`, enters vibe and persists the session; returns its file. */
-	async function persistVibe({ session, mode }: Fixture = h, active?: string[]): Promise<string> {
+	/** Inits `fixture`, activates `active`, enters the mode and persists the session; returns its file. */
+	async function persistVibe(
+		{ session, mode }: Fixture = h,
+		active?: string[],
+		workModeId?: WorkModeId,
+	): Promise<string> {
 		await mode.init({ suppressWelcomeIntro: true });
 		if (active) await session.setActiveToolsByName(active);
-		await mode.handleVibeModeCommand();
+		await mode.handleVibeModeCommand(undefined, undefined, workModeId);
 		await session.sessionManager.ensureOnDisk();
 		const file = session.sessionFile;
 		if (!file) throw new Error("Expected persisted session file");
@@ -132,15 +171,16 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 	/**
 	 * Provider calls record whether they carried the Vibe directive and their tool names; call
-	 * number `hang` streams until aborted, the rest finish at once.
+	 * number `hang` streams until aborted; all other calls finish at once.
 	 */
 	function scriptStream(hang?: number) {
-		const calls: { vibe: boolean; tools: string[] }[] = [];
+		const calls: { vibe: boolean; tools: string[]; messages: Message[] }[] = [];
 		const hung = Promise.withResolvers<void>();
 		streamFn = (_model, context, options) => {
 			calls.push({
 				vibe: JSON.stringify(context).includes("<vibe-mode>"),
 				tools: (context.tools ?? []).map(tool => tool.name),
+				messages: [...context.messages],
 			});
 			const hanging = calls.length === hang;
 			const stream = new AssistantMessageEventStream();
@@ -509,4 +549,178 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(order.map(text => text.split(" ")[0])).toEqual(prompts.map(text => text.split(" ")[0]));
 		expect(performance.now() - startedAt).toBeLessThan(1500);
 	});
+
+	it("rejects another mode's task while plain /vibe is entering", async () => {
+		const { mode, session } = h;
+		const warning = vi.spyOn(mode, "showWarning");
+		const { calls } = scriptStream();
+		void mode.getUserInput();
+		const waiter = mode.onInputCallback;
+		const activating = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const activate = session.activateVibeTools.bind(session);
+		vi.spyOn(session, "activateVibeTools").mockImplementation(async (...args) => {
+			activating.resolve();
+			await gate.promise;
+			await activate(...args);
+		});
+
+		const entering = mode.handleVibeModeCommand();
+		await activating.promise;
+		const rejected = mode.handleVibeModeCommand("Must not run", undefined, "requirements");
+		gate.resolve();
+		await entering;
+
+		expect(await rejected).toBe(false);
+		expect(warning).toHaveBeenCalledWith("Exit /vibe first.");
+		expect(session.getVibeModeState()).toEqual({ enabled: true });
+		expect(mode.onInputCallback).toBe(waiter);
+		expect(session.queuedMessageCount).toBe(0);
+		expect(calls).toEqual([]);
+	});
+
+	it("toggles /vibe off while entry is still steering its context, without submitting the exit's task", async () => {
+		const { mode, session } = h;
+		await session.setActiveToolsByName(["read"]);
+		const { calls, hung } = scriptStream(1);
+		const prompt = session.prompt("Start normally");
+		await hung;
+		const abort = vi.spyOn(session, "abort");
+
+		const sending = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const sendContext = session.sendVibeModeContext.bind(session);
+		vi.spyOn(session, "sendVibeModeContext").mockImplementation(async options => {
+			sending.resolve();
+			await release.promise;
+			await sendContext(options);
+		});
+
+		const entering = mode.handleVibeModeCommand();
+		await sending.promise;
+		const exiting = mode.handleVibeModeCommand("Do not run this task");
+		const abortedBeforeEntryFinished = abort.mock.calls.length > 0;
+		release.resolve();
+
+		try {
+			expect(await Promise.all([entering, exiting])).toEqual([false, false]);
+			expect(abortedBeforeEntryFinished).toBe(false);
+			expect(mode.vibeModeEnabled).toBe(false);
+			expect(session.getVibeModeState()).toBeUndefined();
+			expect(session.getActiveToolNames()).toEqual(["read"]);
+			expect(session.sessionManager.buildSessionContext().mode).toBe("none");
+		} finally {
+			if (session.isStreaming) await session.abort();
+			await prompt;
+		}
+		await session.waitForIdle();
+		expect(session.queuedMessageCount).toBe(0);
+		expect(calls).toHaveLength(1);
+	});
+
+	it.each([...workModes, { command: "vibe", prefix: "/vi", writer: undefined, other: "requirements" }] as const)(
+		"completes /$command, blocks /$other, and toggles only with /$command",
+		async ({ command, prefix, writer, other }) => {
+			const { mode, session, term } = h;
+			const label = command === "vibe" ? "Vibe" : `/${command}`;
+			let provider: AutocompleteProvider | undefined;
+			const setAutocomplete = mode.composer.setAutocomplete.bind(mode.composer);
+			vi.spyOn(mode.composer, "setAutocomplete").mockImplementation(value => {
+				provider = value as AutocompleteProvider | undefined;
+				setAutocomplete(value);
+			});
+			await mode.init({ suppressWelcomeIntro: true });
+			await mode.refreshSlashCommandState(h.dir, []);
+			const suggestion = async (name: string, query: string) =>
+				(await provider?.getSuggestions([query], 0, query.length))?.items.find(item => item.value === name);
+			expect((await suggestion(command, prefix))?.description).toBe(`${label}: off`);
+
+			const ordinary = ["bash", "read", "todo"];
+			await session.refreshRpcHostTools([stubTool("bash")]);
+			await session.setActiveToolsByName(ordinary);
+			const { calls } = scriptStream();
+			const warning = vi.spyOn(mode, "showWarning");
+			void mode.getUserInput();
+			const waiter = mode.onInputCallback;
+			await submitCommand(`/${command}`);
+			const state = command === "vibe" ? { enabled: true } : { enabled: true, workModeId: command };
+			expect(session.getVibeModeState()).toEqual(state);
+			expect((await suggestion(command, prefix))?.description).toBe(`${label}: on`);
+			expect((await suggestion(other, `/${other}`))?.description).toBe(`/${other}: off`);
+			await term.waitFor(rows => showsMode(rows, command));
+			if (command !== "vibe") expect(showsMode(term.screen(), "vibe")).toBe(false);
+			expect(session.getActiveToolNames().toSorted()).toEqual(
+				["read", "todo", ...VIBE_TOOL_NAMES, ...(writer ? [writer] : [])].toSorted(),
+			);
+
+			await submitCommand(`/${other} Must not run`);
+			expect(warning).toHaveBeenCalledWith(`Exit /${command} first.`);
+			expect(session.getVibeModeState()).toEqual(state);
+			expect(mode.onInputCallback).toBe(waiter);
+
+			await submitCommand(`/${command} Must not run either`);
+			expect(session.getVibeModeState()).toBeUndefined();
+			expect(session.getActiveToolNames().toSorted()).toEqual(ordinary);
+			expect((await suggestion(command, prefix))?.description).toBe(`${label}: off`);
+			await term.waitFor(rows => !showsMode(rows, command));
+			if (writer) expect(session.getToolByName(writer)).toBeUndefined();
+			expect(mode.onInputCallback).toBe(waiter);
+			expect(session.queuedMessageCount).toBe(0);
+			expect(calls).toEqual([]);
+		},
+	);
+
+	it.each(workModes)("sends the optional /$command task exactly once", async ({ command, writer }) => {
+		const { mode, session } = h;
+		await mode.init({ suppressWelcomeIntro: true });
+		const { calls } = scriptStream();
+		const task = "Explore how access requests should work";
+		const pending = mode.getUserInput();
+		await submitCommand(`/${command} ${task}`);
+		expect(mode.onInputCallback).toBeUndefined();
+		const input = await pending;
+		expect(input.text).toBe(task);
+		expect(mode.markPendingSubmissionStarted(input)).toBe(true);
+		try {
+			await session.prompt(input.text, {
+				images: input.images,
+				streamingBehavior: input.streamingBehavior ?? "followUp",
+			});
+		} finally {
+			mode.finishPendingSubmission(input);
+		}
+		await session.waitForIdle();
+
+		expect(calls).toHaveLength(1);
+		const [call] = calls;
+		expect(call!.tools.toSorted()).toEqual(
+			["read", "todo", ...VIBE_TOOL_NAMES, ...(writer ? [writer] : [])].toSorted(),
+		);
+		expect(call!.messages.filter(message => message.role === "user").map(message => message.content)).toEqual([
+			[{ type: "text", text: task }],
+		]);
+	});
+
+	it.each(workModes)(
+		"restores /$command when switching to a saved session and exits with the same command",
+		async ({ command, writer }) => {
+			const target = openMode(["read", "todo"]);
+			const file = await persistVibe(target, ["read", "todo"], command);
+			await close(target);
+			await h.mode.init({ suppressWelcomeIntro: true });
+			await h.mode.handleVibeModeCommand();
+
+			expect(await h.session.switchSession(file)).toBe(true);
+			expect(h.session.getVibeModeState()).toEqual({ enabled: true, workModeId: command });
+			await h.term.waitFor(rows => showsMode(rows, command));
+			expect(showsMode(h.term.screen(), "vibe")).toBe(false);
+			expect(h.session.getActiveToolNames().toSorted()).toEqual(
+				["read", "todo", ...VIBE_TOOL_NAMES, ...(writer ? [writer] : [])].toSorted(),
+			);
+			expect(vibeEntryCount(h.session.sessionManager)).toBe(1);
+			await h.mode.handleVibeModeCommand(undefined, undefined, command);
+			expect(h.session.getVibeModeState()).toBeUndefined();
+			expect(h.session.getActiveToolNames().toSorted()).toEqual(["read", "todo"]);
+		},
+	);
 });

@@ -218,3 +218,4 @@ Todo 提示词 MUST 引导模型使用现有任务的精确标题执行 `start`�
 #### Scenario: append 参数不合法
 - **WHEN** `append` 缺少非空有效任务数组
 - **THEN** 工具说明所需的 `items` 和可选 `phase`，并返回可用示例；不改变合法追加的行为。
+

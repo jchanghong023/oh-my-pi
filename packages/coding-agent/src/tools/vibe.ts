@@ -2,7 +2,7 @@
  * Vibe mode tools: the director's non-read surface over {@link VibeSessionRegistry}. Spawns and sends return
  * immediately; turn results self-deliver through the async job manager.
  */
-import { type } from "@oh-my-pi/omptype";
+import { type, type Type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { prompt } from "@oh-my-pi/pi-utils";
 import vibeKillDescription from "../prompts/tools/vibe-kill.md" with { type: "text" };
@@ -11,7 +11,8 @@ import vibeSendDescription from "../prompts/tools/vibe-send.md" with { type: "te
 import vibeSpawnDescription from "../prompts/tools/vibe-spawn.md" with { type: "text" };
 import vibeWaitDescription from "../prompts/tools/vibe-wait.md" with { type: "text" };
 import { VibeSessionRegistry } from "../vibe/runtime";
-import type { VibeScreenSnapshot, VibeToolDetails, VibeWaitOutcome } from "./details/vibe";
+import { WORK_MODES, type WorkModeId } from "../work-modes/definitions";
+import type { VibeCli, VibeScreenSnapshot, VibeToolDetails, VibeWaitOutcome } from "./details/vibe";
 import type { Tool, ToolSession } from "./index";
 import { ToolError } from "./tool-errors";
 
@@ -29,13 +30,20 @@ function vibeRegistry(session: ToolSession): VibeSessionRegistry {
 	return VibeSessionRegistry.global();
 }
 
-const vibeSpawnSchema = type({
-	cli: type("'fast' | 'good'").describe(
-		"worker flavor: fast = low-latency model for mechanical work; good = strong model for hard work",
-	),
+const vibeSpawnFields = {
 	"name?": type("string <= 48").describe("optional session name; generated when omitted"),
 	prompt: type("string > 0").describe("first instruction; the worker starts with no other context"),
-});
+};
+
+function spawnSchema(cli: Type<VibeCli>) {
+	return type({ cli, ...vibeSpawnFields });
+}
+
+const vibeSpawnSchema = spawnSchema(
+	type("'fast' | 'good'").describe(
+		"worker flavor: fast = low-latency model for mechanical work; good = strong model for hard work",
+	),
+);
 
 const vibeSendSchema = type({
 	session: type("string > 0").describe("session id from vibe_spawn / vibe_list"),
@@ -86,14 +94,29 @@ export class VibeSpawnTool implements AgentTool<typeof vibeSpawnSchema, VibeTool
 	readonly name = "vibe_spawn";
 	readonly approval = "exec" as const;
 	readonly label = "Vibe Spawn";
-	readonly summary = "Start a persistent fast/good worker session";
-	readonly description = prompt.render(vibeSpawnDescription);
-	readonly parameters = vibeSpawnSchema;
+	readonly summary: string;
+	readonly description: string;
+	readonly parameters: typeof vibeSpawnSchema;
 	readonly strict = true;
-	constructor(readonly session: ToolSession) {}
+	constructor(
+		readonly session: ToolSession,
+		mode?: WorkModeId,
+	) {
+		if (mode === undefined) {
+			this.summary = "Start a persistent fast/good worker session";
+			this.description = prompt.render(vibeSpawnDescription);
+			this.parameters = vibeSpawnSchema;
+		} else {
+			this.summary = "Start a persistent bundled worker session";
+			this.description =
+				"Start a persistent worker session with this assignment. Include relevant context and constraints. " +
+				"Returns the session ID immediately and delivers the result asynchronously. Follow up with vibe_send on the same session.";
+			this.parameters = spawnSchema(type.enumerated(...WORK_MODES[mode].workers).describe("worker flavor"));
+		}
+	}
 
 	async execute(_toolCallId: string, params: typeof vibeSpawnSchema.infer): Promise<AgentToolResult<VibeToolDetails>> {
-		const { id, jobId } = await vibeRegistry(this.session).spawn(this.session, params);
+		const { id, jobId } = await vibeRegistry(this.session).spawn(this.session, this.parameters.assert(params));
 		return textResult(
 			`Spawned ${params.cli} session \`${id}\` (turn job \`${jobId}\`). The turn result will be delivered when it finishes — keep directing other sessions meanwhile. Continue this one with vibe_send \`${id}\`.`,
 			{ op: "spawn", ...wallOf(this.session), spawned: { id, cli: params.cli, jobId } },
@@ -250,9 +273,9 @@ export class VibeListTool implements AgentTool<typeof vibeListSchema, VibeToolDe
 }
 
 /** Creates the ephemeral tools installed while `/vibe` mode is active. */
-export function createVibeTools(session: ToolSession): Tool[] {
+export function createVibeTools(session: ToolSession, mode?: WorkModeId): Tool[] {
 	return [
-		new VibeSpawnTool(session),
+		new VibeSpawnTool(session, mode),
 		new VibeSendTool(session),
 		new VibeWaitTool(session),
 		new VibeKillTool(session),

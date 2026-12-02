@@ -87,6 +87,7 @@ import type { EventBus } from "../utils/event-bus";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { BlockedKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
+import type { WorkModeId } from "../work-modes/definitions";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
@@ -1180,6 +1181,7 @@ export interface InteractiveModeContext {
 	handleVibeModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		workModeId?: WorkModeId,
 	): Promise<boolean>;
 	handleGoalModeCommand(
 		rest?: string,

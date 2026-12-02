@@ -330,6 +330,7 @@ import {
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { VibeModeState } from "../vibe/state";
+import { WORK_MODES, type WorkModeId } from "../work-modes/definitions";
 import {
 	buildWorkspaceModeReminder,
 	isWorkspaceModeContext,
@@ -8312,8 +8313,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Installs and activates the ephemeral vibe tool set. */
-	activateVibeTools(baseToolNames: string[]): Promise<void> {
-		return this.#tools.activateVibeTools(baseToolNames);
+	activateVibeTools(baseToolNames: string[], mode?: WorkModeId): Promise<void> {
+		return this.#tools.activateVibeTools(baseToolNames, mode);
 	}
 
 	/** Uninstalls vibe tools and activates the replacement set. */
@@ -9416,11 +9417,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#buildVibeModeMessage(): CustomMessage | null {
-		if (!this.#vibeModeState?.enabled) return null;
+		const state = this.#vibeModeState;
+		if (!state?.enabled) return null;
+		const template = state.workModeId ? WORK_MODES[state.workModeId].prompt : vibeModeActivePrompt;
 		return {
 			role: "custom",
 			customType: VIBE_MODE_CONTEXT_MESSAGE_TYPE,
-			content: prompt.render(vibeModeActivePrompt, {
+			content: prompt.render(template, {
 				todoAvailable: this.getActiveToolNames().includes("todo"),
 			}),
 			display: false,

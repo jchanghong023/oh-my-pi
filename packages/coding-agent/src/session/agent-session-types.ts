@@ -54,6 +54,7 @@ import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
+import type { WorkModeId } from "../work-modes/definitions";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
@@ -325,7 +326,7 @@ export interface AgentSessionConfig {
 	/** Tool registry for LSP and settings. */
 	toolRegistry?: Map<string, AgentTool>;
 	/** Creates tools registered only while vibe mode is active. */
-	createVibeTools?: () => AgentTool[];
+	createVibeTools?: (mode?: WorkModeId) => AgentTool[];
 	/** Names whose current registry entry is the built-in implementation. */
 	builtInToolNames?: Iterable<string>;
 	/**

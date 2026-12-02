@@ -99,7 +99,7 @@ interface ActiveMeter {
 export interface StatusModes {
 	plan?: { enabled: boolean; paused: boolean };
 	goal?: { enabled: boolean; paused: boolean };
-	vibe?: boolean;
+	vibe?: StatusFacts["vibe"];
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
 	vim?: StatusFacts["vim"];
 	stream?: { viewers: number };
@@ -749,7 +749,7 @@ export class SessionStatusLine implements StatusLineModel {
 						},
 					}
 				: {}),
-			...(modes.vibe ? { vibe: true } : {}),
+			...(modes.vibe ? { vibe: modes.vibe } : {}),
 			...(modes.loop ? { loop: modes.loop } : {}),
 			...(modes.vim ? { vim: modes.vim } : {}),
 			...(collab ? { collab: { role: collab.role, participantCount: collab.participantCount } } : {}),

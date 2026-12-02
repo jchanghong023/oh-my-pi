@@ -96,6 +96,7 @@ import {
 } from "../tools/settings";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
+import type { WorkModeId } from "../work-modes/definitions";
 
 /**
  * Registered tools a mode may activate mid-session that `active` leaves out, for {@link Agent.setStandbyTools}:
@@ -194,7 +195,7 @@ export type SystemPromptRebuilder = (
 interface SessionToolsOptions {
 	autoApprove?: boolean;
 	toolRegistry?: Map<string, AgentTool>;
-	createVibeTools?: () => AgentTool[];
+	createVibeTools?: (mode?: WorkModeId) => AgentTool[];
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */
 	createThinkTool?: () => Promise<AgentTool | null>;
 	builtInToolNames?: Iterable<string>;
@@ -459,7 +460,7 @@ export class SessionTools {
 	readonly #host: SessionToolsHost;
 	#autoApprove: boolean;
 	#toolRegistry: Map<string, AgentTool>;
-	#createVibeTools: (() => AgentTool[]) | undefined;
+	#createVibeTools: SessionToolsOptions["createVibeTools"];
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
 	#installedVibeToolNames = new Set<string>();
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
@@ -1144,14 +1145,14 @@ export class SessionTools {
 	}
 
 	/** Installs and activates the ephemeral vibe tool set. */
-	activateVibeTools(baseToolNames: string[]): Promise<void> {
+	activateVibeTools(baseToolNames: string[], mode?: WorkModeId): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			const createVibeTools = this.#createVibeTools;
 			if (!createVibeTools) {
 				throw new Error("Vibe tools are unavailable in this session.");
 			}
 
-			const tools = createVibeTools();
+			const tools = createVibeTools(mode);
 			const vibeToolNames = tools.map(tool => tool.name);
 			if (new Set(vibeToolNames).size !== vibeToolNames.length) {
 				throw new Error("Vibe tool names must be unique.");

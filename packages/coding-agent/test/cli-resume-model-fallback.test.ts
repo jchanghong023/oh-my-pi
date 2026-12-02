@@ -41,12 +41,12 @@ async function setupModels(temp: TempDir, url: URL, includeLocal = false): Promi
 }
 
 function spawnCli(temp: TempDir, ...args: string[]) {
-	return spawnCliWithEnv(temp, {}, ...args);
+	return spawnCliWithEnv(temp, {}, "--no-tools", ...args);
 }
 
 function spawnCliWithEnv(temp: TempDir, env: Record<string, string>, ...args: string[]) {
 	const home = temp.join("home");
-	return Bun.spawn([process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", "--no-tools", ...args], {
+	return Bun.spawn([process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", ...args], {
 		cwd: temp.path(),
 		env: {
 			PATH: Bun.env.PATH,
@@ -96,6 +96,7 @@ test("intranet authentication rejection fails without sending the turn to a fall
 	const proc = spawnCliWithEnv(
 		tempDir,
 		{ CLAUDE_CONFIG_DIR: claudeDir, OMP_OFFLINE: "1" },
+		"--no-tools",
 		"--no-session",
 		"-p",
 		"Continue the task.",
@@ -112,7 +113,16 @@ test("intranet authentication rejection fails without sending the turn to a fall
 	}
 }, 30_000);
 
-async function writeTranscript(file: string, cwd: string, id: string, model: string, withReply = false): Promise<void> {
+type SavedVibeMode = "active" | "exited";
+
+async function writeTranscript(
+	file: string,
+	cwd: string,
+	id: string,
+	model: string,
+	withReply = false,
+	mode?: SavedVibeMode,
+): Promise<void> {
 	const timestamp = "2026-06-01T00:00:00.000Z";
 	const [provider, modelId] = model.split("/");
 	const user = { role: "user", content: "Remember ZEBRA-42.", timestamp: Date.parse(timestamp) };
@@ -140,6 +150,18 @@ async function writeTranscript(file: string, cwd: string, id: string, model: str
 			timestamp: Date.parse(timestamp),
 		};
 		entries.push({ type: "message", id: "assistant", parentId: "user", timestamp, message: assistant });
+	}
+	if (mode) {
+		entries.push({
+			type: "mode_change",
+			id: "work-mode",
+			parentId: withReply ? "assistant" : "user",
+			timestamp,
+			mode: "vibe",
+		});
+	}
+	if (mode === "exited") {
+		entries.push({ type: "mode_change", id: "mode-exit", parentId: "work-mode", timestamp, mode: "none" });
 	}
 	await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
 }
@@ -213,6 +235,39 @@ describe("headless startup resume", () => {
 				}
 			} finally {
 				server.stop(true);
+			}
+		},
+		30_000,
+	);
+});
+
+describe("headless Vibe resume", () => {
+	test.each(["active", "exited"] as const)(
+		"still sends a prompt after resuming %s Vibe in print mode",
+		async mode => {
+			using temp = TempDir.createSync("@omp-work-mode-legacy-");
+			const requests: string[] = [];
+			using server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(request) {
+					requests.push(await request.text());
+					return Response.json({ error: { message: "Loopback provider" } }, { status: 400 });
+				},
+			});
+			await setupModels(temp, server.url, true);
+			const file = temp.join("saved.jsonl");
+			await writeTranscript(file, temp.path(), "saved", "local/renamed-model", true, mode);
+			const proc = spawnCliWithEnv(temp, { OMP_OFFLINE: "1" }, "--resume", file, "--print", "Continue.");
+			try {
+				proc.stdin.end();
+				await proc.exited;
+				expect(requests).toHaveLength(1);
+				expect(requests[0]).toContain("Remember ZEBRA-42.");
+				expect(requests[0]).toContain("Continue.");
+			} finally {
+				proc.kill();
+				await proc.exited;
 			}
 		},
 		30_000,

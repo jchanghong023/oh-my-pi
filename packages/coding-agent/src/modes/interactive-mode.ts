@@ -211,6 +211,7 @@ import {
 	type VibeParentSession,
 	VibeSessionRegistry,
 } from "../vibe/runtime";
+import { parseWorkModeId, type WorkModeId } from "../work-modes/definitions";
 
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
 import {
@@ -1324,8 +1325,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#guidedGoalInterviewActive = false;
 	#vibeModePreviousTools: string[] | undefined;
 	#vibeModeOwnerScope: VibeOwnerScope | undefined;
-	// In-flight #enterVibeMode: loop resets treat it as active, a concurrent /vibe awaits it.
-	#vibeModeEntry: Promise<void> | undefined;
+	// Loop resets treat entry as active; a concurrent request for the same mode awaits it.
+	#vibeModeEntry: { workModeId: WorkModeId | undefined; promise: Promise<void> } | undefined;
 	// FIFO tail + synchronous count for concurrent /vibe skill dispatches, so later prompts cannot overtake.
 	#vibeSkillTail: Promise<void> = Promise.resolve();
 	#vibeSkillInFlight = 0;
@@ -4150,7 +4151,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#updateVibeModeStatus(): void {
-		this.statusLine.setModes({ vibe: this.vibeModeEnabled });
+		const state = this.session.getVibeModeState();
+		this.statusLine.setModes({ vibe: state?.enabled ? (state.workModeId ?? "vibe") : undefined });
 		this.#notifyModeChanged();
 	}
 
@@ -4364,11 +4366,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#vibeScopeSuspendedForSwitch = false;
 		this.#guidedGoalInterviewActive = false;
 		const sessionContext = this.sessionManager.buildSessionContext();
+		const workModeId =
+			sessionContext.mode === "vibe" ? parseWorkModeId(sessionContext.modeData?.workModeId) : undefined;
 		const vibeSession = this.#vibeParentSession();
 		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
 		const preserveVibe =
 			this.vibeModeEnabled &&
 			sessionContext.mode === "vibe" &&
+			this.session.getVibeModeState()?.workModeId === workModeId &&
 			this.#vibeModeOwnerScope?.ownerId === targetVibeScope.ownerId &&
 			this.#vibeModeOwnerScope.parentSessionId === targetVibeScope.parentSessionId &&
 			this.#vibeModeOwnerScope.parentSessionFile === targetVibeScope.parentSessionFile;
@@ -4417,6 +4422,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (!preserveVibe) {
 				await this.#enterVibeMode({
 					persistModeChange: false,
+					workModeId,
 					previousTools: vibeToolsetLostToTeardown
 						? readPersistedToolNames(sessionContext.modeData?.previousTools)
 						: undefined,
@@ -5399,10 +5405,22 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * `/vibe` toggle. Entering reduces the toolset to `read`, optional `todo` and the vibe tools with the director
-	 * context; exiting restores the previous toolset and kills every worker session.
+	 * Vibe toggle. Entering reduces the toolset to `read`, optional `todo` and the selected Vibe tools
+	 * with the director context; only the same command exits, restoring the previous tools and killing workers.
 	 */
-	async handleVibeModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+	async handleVibeModeCommand(
+		initialPrompt?: string,
+		input?: ModePromptInput,
+		workModeId?: WorkModeId,
+	): Promise<boolean> {
+		const inFlight = this.#vibeModeEntry;
+		if (inFlight || this.vibeModeEnabled) {
+			const current = inFlight ? inFlight.workModeId : this.session.getVibeModeState()?.workModeId;
+			if (current !== workModeId) {
+				this.showWarning(`Exit /${current ?? "vibe"} first.`);
+				return false;
+			}
+		}
 		if (this.vibeModeEnabled) {
 			await this.#exitVibeMode();
 			return false;
@@ -5415,7 +5433,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Exit goal mode first.");
 			return false;
 		}
-		await this.#enterVibeMode();
+		await this.#enterVibeMode({ workModeId });
 		if (!initialPrompt) return false;
 		if (isKnownSkillCommand(this, initialPrompt)) {
 			// Claim synchronously: the skill's file read yields before the turn reserves.
@@ -5473,14 +5491,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #enterVibeMode(options?: { persistModeChange?: boolean; previousTools?: string[] }): Promise<void> {
-		if (this.vibeModeEnabled) return;
-		// A concurrent /vibe joins the in-flight entry (and its failure) instead of dispatching on stale tools.
+	async #enterVibeMode(options?: {
+		persistModeChange?: boolean;
+		previousTools?: string[];
+		workModeId?: WorkModeId;
+	}): Promise<void> {
+		// A concurrent request joins the entry (and its failure) instead of dispatching on stale tools.
 		const inFlight = this.#vibeModeEntry;
-		if (inFlight) return inFlight;
+		if (inFlight) return inFlight.promise;
+		if (this.vibeModeEnabled) return;
 		if (this.planModeEnabled || this.planModePaused) return this.#warnPlanModeBlocks();
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
 
+		const workModeId = options?.workModeId;
 		const vibeRegistry = VibeSessionRegistry.global();
 		const ownerScope = vibeRegistry.ownerScope(this.#vibeParentSession());
 		vibeRegistry.activateScope(ownerScope);
@@ -5489,30 +5512,39 @@ export class InteractiveMode implements InteractiveModeContext {
 		const vibeBaseTools = ["read"];
 		if (this.session.hasBuiltInTool("todo")) vibeBaseTools.push("todo");
 		const entry = (async () => {
-			await this.session.activateVibeTools(vibeBaseTools);
+			await this.session.activateVibeTools(vibeBaseTools, workModeId);
 			this.#vibeModePreviousTools = previousTools;
 			this.#vibeModeOwnerScope = ownerScope;
 			this.vibeModeEnabled = true;
 			// The injected context changes: suppress the predictable cache-miss marker on the next turn.
 			this.lastAssistantUsage = undefined;
-			this.session.setVibeModeState({ enabled: true });
+			this.session.setVibeModeState(workModeId ? { enabled: true, workModeId } : { enabled: true });
 			if (this.session.isStreaming) await this.session.sendVibeModeContext({ deliverAs: "steer" });
 			this.#updateVibeModeStatus();
-			if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("vibe", { previousTools });
+			if (options?.persistModeChange !== false) {
+				this.sessionManager.appendModeChange("vibe", {
+					previousTools,
+					...(workModeId ? { workModeId } : {}),
+				});
+			}
 			this.showStatus(
-				"Vibe mode enabled. You direct fast/good worker sessions; toolset is read + optional parent Todo + vibe tools.",
+				`Vibe mode enabled. You direct ${workModeId ? "worker sessions" : "fast/good worker sessions"}; toolset is read + optional parent Todo + vibe tools.`,
 			);
 		})();
-		this.#vibeModeEntry = entry;
+		this.#vibeModeEntry = { workModeId, promise: entry };
 		try {
 			await entry;
 		} finally {
-			if (this.#vibeModeEntry === entry) this.#vibeModeEntry = undefined;
+			if (this.#vibeModeEntry?.promise === entry) this.#vibeModeEntry = undefined;
 		}
 	}
 
 	async #exitVibeMode(): Promise<void> {
 		if (!this.vibeModeEnabled) return;
+		// Entry marks the mode active before steering its context and recording the mode change.
+		// Finish both before aborting the turn and recording the exit.
+		const inFlight = this.#vibeModeEntry;
+		if (inFlight) await inFlight.promise;
 		// Drain paused: a queued message must not restart on the still-live vibe tools (#8326).
 		let killed = 0;
 		await this.session.withQueueDrainPaused(async () => {

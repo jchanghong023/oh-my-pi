@@ -70,7 +70,15 @@ import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides } from "../task/se
 export const VIBE_CLI_AGENT: Record<VibeCli, string> = {
 	fast: "sonic",
 	good: "task",
+	scout: "scout",
+	reviewer: "reviewer",
 };
+
+function reviewerOutput(record: VibeRecord) {
+	return record.cli === "reviewer"
+		? { outputSchema: record.agent.output, outputSchemaSource: "agent" as const }
+		: undefined;
+}
 
 /** One completed tool call in the per-turn activity trace. */
 interface VibeTraceEntry {
@@ -1304,6 +1312,7 @@ export class VibeSessionRegistry {
 			modelRole: record.modelRole,
 			parentActiveModelPattern: session.getActiveModelString?.(),
 			thinkingLevel: record.agent.thinkingLevel,
+			...reviewerOutput(record),
 			sessionFile,
 			persistArtifacts: Boolean(sessionFile),
 			artifactsDir,
@@ -1411,6 +1420,7 @@ export class VibeSessionRegistry {
 								agent: record.agent,
 								message,
 								description: `vibe ${record.cli} session`,
+								...reviewerOutput(record),
 								signal,
 								progressReminder,
 								onProgress,

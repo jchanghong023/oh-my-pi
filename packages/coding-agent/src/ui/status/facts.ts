@@ -11,6 +11,7 @@ import type { LoopConditionConfig, LoopLimitRuntime } from "../../modes/view-mod
 import type { PromptCacheStatus, SessionTreePosition } from "../../modes/view-model/status-line/host";
 import type { AiuTotals } from "../../session/aiu-billing";
 import type { SessionSpend } from "../../session/session-entries";
+import type { WorkModeId } from "../../work-modes/definitions";
 
 export type { StatusLineSettings };
 
@@ -145,7 +146,7 @@ export interface StatusFacts {
 		/** `statusLine.goalStatusInFooter`: show the token budget. */
 		readonly showBudget?: boolean;
 	};
-	readonly vibe?: boolean;
+	readonly vibe?: "vibe" | WorkModeId;
 	readonly loop?: {
 		readonly state: "waiting" | "running" | "paused";
 		readonly limit?: LoopLimitRuntime;

@@ -324,12 +324,13 @@ function modeSeg(input: SegInput): SegView | null {
 		);
 	}
 	if (facts.vibe) {
+		const label = facts.vibe === "vibe" ? "Vibe" : `/${facts.vibe}`;
 		return view(
 			input,
-			[span("Vibe", nativeAccent(input, "accent"))],
+			[span(label, nativeAccent(input, "accent"))],
 			[
 				{ icon: "agents", s: accent },
-				{ t: "Vibe", s: accent },
+				{ t: label, s: accent },
 			],
 			"agents",
 		);

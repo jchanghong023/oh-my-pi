@@ -151,7 +151,7 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 ### 10.14 运行与范围复核
 
 - Windows x64 和 WSL2 CentOS 7（x86_64、glibc 2.17）均实际执行上述独立产物的 `--version`、`--smoke-test`、`openwiki --help`，全部退出 0，版本为 `omp/19.4.0`，烟测返回 `smoke-test: ok`。CentOS 仅复制已构建的二进制到独立临时目录，SHA-256 与 Windows 留存的 Linux 候选一致；烟测临时目录已清理。
-- 本地 `upstream@828ffec8b125` 正确跟踪 `upstream/main`，远端地址符合仓库规则。针对已提交候选的生产差异，排除 vendor、测试、夹具、基准及示例后列出 1,380 个源码／脚本路径和 262 个其他路径，并交叉检查 59 条功能清单；仅对选定入口完成静态追踪，没有完成全部差异的逐行批准。
+- 本地 `upstream@828ffec8b125` 正确跟踪 `upstream/main`，远端地址符合仓库规则。针对已提交候选的生产差异，排除 vendor、测试、夹具、基准及示例后列出 1,380 个源码／脚本路径和 262 个其他路径，并交叉检查 59 条功能清单；仅对选定入口完成静态追踪，没有完成全部差异的逐行批准。独立的工作模式变更不因并行存在而认定为迁移越界。
 - **实际失败：** 同一 Windows 独立产物、隔离配置、`OMP_OFFLINE=1` 下，`update --check` 返回 1 并报告离线禁止；`update --plugins --check` 却返回 0 和 `[dry-run] All marketplace plugins are up to date`。插件分支在 `commands/update.ts` 先分派，未进入普通更新的离线门控。该观察不证明访问了公网，但证明整个命令没有按内网禁令停用。本轮只记录缺陷，未修改实现。
 - **文档不一致：** 当前 `USER_FEATURES.md` 的 UF-52 仍声称隐藏思考会过滤摘要，与已验收的 12.15 合同冲突；未在本轮擅改受保护的功能清单。
 - 已提交候选的静态复核另提出需对最终源码确认的事项：Modules 初始化选择可能替代用户 shell snapshot、Claude 用户技能默认和内置双顾问未进入功能清单、Vibe 运行时提醒与原提示词限定的范围不一致、UF-58 编码失败保留内核缺少明确 changelog 条目。这些不是本轮新增的运行复现结果，不以此宣称完成根因验证或修复。
@@ -197,7 +197,7 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 - **内网更新禁令。** 在插件分派前拒绝公司内网更新。更新命令与插件 dry-run 的相关测试 29 pass、0 fail；测试参数类型修正后，3 个分派回归用例再次全部通过。最终两平台 CLI 的 `update --check`、`update --plugins`、`update --plugins --check` 在 `OMP_OFFLINE=1` 下均以退出 1 明确拒绝；普通模式 `update --plugins --check` 均退出 0。负向场景的非零退出是预期结果。
 - **Modules 与用户 Bash 状态共存。** 用户快照不再被站点初始化脚本替代。Windows shell snapshot／Bash executor 相关测试 48 pass、0 fail；35 个既有 POSIX 限定用例在 Windows 跳过，不计为 POSIX 通过证据。CentOS 7 实际运行最终 Modules 探针：先预热普通快照，再加载含引号路径的初始化脚本，验证模块函数与用户函数、别名、shell 选项、环境和 PATH 共存；另经实际 Bash executor 验证无站点脚本时保留用户状态。两条路径均通过。
 - **Windows curl 主通道。** 系统代理返回空 URI 时不再传入空 `--proxy`。PowerShell 7.6.10 的真实系统代理解析场景和 Windows PowerShell 5.1.26100.9818 的可控空代理场景均经实际 curl HTTPS 下载取得 200，未走备用通道。另注入一次 HTTP 503，确认 curl 退出 22 后实际 Invoke-WebRequest 回退取得 200。记录为 `install/curl-repair-result.log`，不再用回退成功冒充主通道通过。
-- **功能范围与用户文档。** UF-01／52／54 区分摘要和思考正文；UF-60／61 补记 Claude 用户技能和内置双顾问；UF-58 补记编码失败保留 Eval 内核。独立提交的既有 Vibe worker 周期提示保留实现，另记 UF-62，与 4.9 的提示词调整区分。
+- **功能范围与用户文档。** UF-01／52／54 区分摘要和思考正文；UF-60／61 补记 Claude 用户技能和内置双顾问；UF-58 补记编码失败保留 Eval 内核。独立提交的既有 Vibe worker 周期提示保留实现，另记 UF-62，与 4.9 的提示词调整区分，不覆盖并行工作模式变更。
 
 ### 最终运行结果与证据边界
 
@@ -220,7 +220,7 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 ### 全范围核对与第 17 节修复
 
 - 比较基线保持为本地 `upstream@828ffec8b1250c7da95df78d6ce27857ae9a8df7`；本地 `upstream/main@b28a3d938dfc2dc51a94c4e068e7f5041f77379a` 仅用于识别原样继承的上游 blob，没有替换比较基线。完整路径归类见前一冻结目录的 `runtime-path-coverage.json` 和 `remaining-production-path-coverage.json`。继承代码按身份归类，fork 残差按功能合同核对；未逐行审查所有上游代码，也未审查 vendor 内容。
-- 运行时范围记录 1,298 个生产路径，其中 1,003 个原样继承、295 个残差；其他范围 ledger 记录 3,755 个范围路径，并区分继承、fork、验收资源、native 输入和删除。
+- 运行时范围记录 1,298 个生产路径，其中 1,003 个原样继承、295 个残差；其他范围 ledger 记录 3,755 个范围路径，并区分继承、fork、验收资源、native 输入和删除。独立工作模式 UF-63–65 与迁移范围分开。
 - 六个具体缺陷及 Todo 指引范围缺口已按第 17 节闭合，不再沿用旧候选的 incorrect 结论作为最终状态：前置启动参数后的子命令原样转发；`/tree` 不残留旧轮 Diff；实时和历史都收集成功的 Bash 嵌套文件编辑；共享发行目标恢复且 CNB ISA 选择保持独立；Native 恢复副本跨失败重试保留；AI changelog 不再错误承诺发行元数据严格校验证书；独立 Todo 指引另记 UF-66。
 
 | 定向检查 | 实际结果 |
@@ -256,4 +256,5 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 
 ### 整仓门禁边界
 
-整仓 `test:changed` 不作为本次迁移的通过证据；以上结论仅覆盖记录中的定向测试和两平台验收。
+并行工作模式会话另行报告：宿主 Alibaba Token Plan 凭据影响 `sdk-model-selection` 的自动默认模型用例，整仓 changed-scope 门禁仍有该失败。本轮没有将其计为通过，没有改宿主凭据、环境或上游基线测试，也没有宣称整仓测试全绿。该独立门禁与本次编号房、发行及第 17 节定向验收分开。
+

@@ -87,5 +87,5 @@ export interface VibeWaitOutcome {
 	timedOut: boolean;
 }
 
-/** The two worker CLI flavors the director drives. */
-export type VibeCli = "fast" | "good";
+/** Bundled worker profiles; each Vibe mode exposes its own subset. */
+export type VibeCli = "fast" | "good" | "scout" | "reviewer";

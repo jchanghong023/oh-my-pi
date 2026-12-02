@@ -20,6 +20,10 @@
 - For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
 - Bundled OpenSpec, Superpowers skills and scripts, and the `/dt` Developer Test Agent in standalone builds.
+- Added `/requirements`, `/proposal`, and `/team` as terminal modes with the same toggle, optional inline task, and continuation behavior as `/vibe`. Each mode has its own tools, prompt, and set of available subagents. The status line and slash-command autocomplete identify the active mode by name.
+  - `/requirements` uses `scout` to research local materials and available read-only MCP sources before the interview. Its document tool saves `requirement.md` under `docs/requirements/` only after you confirm the draft and target path.
+  - `/proposal` follows the bundled OpenSpec skills for exploration and planning. It uses `scout` and `reviewer` without requiring a requirements document, and its OpenSpec tool permits planning commands and declared artifact writes, not implementation.
+  - `/team` offers `fast`, `good`, `scout`, and `reviewer`. You can add, revise, or cancel work in flight; the prompt directs parallel implementation, reviews without switching models, and separate acceptance testing after final review.
 - Added `/generate-dt-files`, `/generate-dt-dir`, `/incremental-dt`, and `/cloud-dt-fix` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
 - Added `omp openwiki` for repository wiki generation, updates, and visualization; enable `openwiki.tools.enabled` for local wiki queries.
 - Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases, verify downloads, and record separate installer logs.
@@ -54,6 +58,7 @@
 
 ### Fixed
 
+- Restored `/vibe` toggling during entry, enabled structured review reports in `/proposal` and `/team`, and made both document writers honor configured folder restrictions.
 - Package-manager update checks verify registry certificates before sending credentials.
 - Company intranet mode rejects `omp update --plugins` and its update check without reporting a crash.
 - A failed JS Eval argument encoding no longer discards kernel state; subsequent calls can still use existing variables.

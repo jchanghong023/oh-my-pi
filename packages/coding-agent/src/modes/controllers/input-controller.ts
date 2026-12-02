@@ -67,6 +67,7 @@ import { truncateToWidth } from "../../utils/text-width";
 import { commandUsage, hintUsage } from "../../utils/usage-counter";
 import { buildVideoContactSheetPng, probeVideo, VideoError } from "../../utils/video";
 import { isVideoPath } from "../../utils/video-preview";
+import { WORK_MODE_IDS } from "../../work-modes/definitions";
 import { openLocalFileInEditor } from "../local-file-editor";
 import { createModelBrowserSource } from "../model-browser-source";
 import {
@@ -181,6 +182,7 @@ const FOCUSED_VIEW_COMMAND_LIST = Object.keys(FOCUSED_VIEW_COMMANDS)
 const DETACHED_DRAFT_COMMANDS = new Set([
 	"plan",
 	"vibe",
+	...WORK_MODE_IDS,
 	"goal",
 	"goal-autopilot",
 	"guided-goal",
