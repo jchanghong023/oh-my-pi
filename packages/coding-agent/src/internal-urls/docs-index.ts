@@ -20,8 +20,10 @@ import { promisify } from "node:util";
 import type * as Zlib from "node:zlib";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { Glob } from "bun";
+import requirementsInterview from "../work-modes/requirements-interview.md" with { type: "text" };
 
 const docsEmbed = process.env.PI_DOCS_EMBED ?? "";
+const REQUIREMENTS_INTERVIEW_DOC = "requirements-interview.md";
 
 /** Repo `docs/` tree backing a monorepo checkout; unreachable from an installed package (see `getIndex`). */
 const DOCS_DIR = path.resolve(import.meta.dir, "../../../../docs");
@@ -167,9 +169,17 @@ function getIndex(): DocsIndex {
 	return index;
 }
 
-/** Sorted list of available documentation file names (relative to `docs/`). */
+let docFilenames: readonly string[] | undefined;
+
+/** Sorted list of available documentation file names. */
 export function getDocFilenames(): readonly string[] {
-	return getIndex().filenames;
+	if (docFilenames === undefined) {
+		const { filenames } = getIndex();
+		docFilenames = filenames.includes(REQUIREMENTS_INTERVIEW_DOC)
+			? filenames
+			: [...filenames, REQUIREMENTS_INTERVIEW_DOC].sort();
+	}
+	return docFilenames;
 }
 
 /**
@@ -187,5 +197,6 @@ export function getDocsDiskRoot(): string | null {
 
 /** Resolve a documentation file's content, or `undefined` when not found. */
 export function getEmbeddedDoc(relativePath: string): Promise<string | undefined> {
+	if (relativePath === REQUIREMENTS_INTERVIEW_DOC) return Promise.resolve(requirementsInterview);
 	return getIndex().getBody(relativePath);
 }

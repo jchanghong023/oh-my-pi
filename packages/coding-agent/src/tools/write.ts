@@ -60,7 +60,7 @@ import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { outputMeta } from "./output-meta";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
 import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
-import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
+import { enforcePlanModeWrite, isRequirementsMode, REQUIREMENTS_WRITE_ERROR, resolvePlanPath } from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
 import {
@@ -595,6 +595,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
 		const path = recovered.path;
 		const target = router.writeTarget(path);
+		if (target && isRequirementsMode(this.session)) throw new ToolError(REQUIREMENTS_WRITE_ERROR);
 		const policy = target?.spec.write;
 		// Coordination writes and replies touch no files, so neither file gate applies to them.
 		const touchesNoFiles =

@@ -147,6 +147,8 @@ interface VibeTurn {
 interface VibeRecord {
 	id: string;
 	cli: VibeCli;
+	/** Requirements worker policy, captured on admission before the first turn job starts. */
+	requirementsScout?: boolean;
 	ownerId: string;
 	parentSessionId: string;
 	parentSessionFile: string | null;
@@ -827,6 +829,8 @@ export class VibeSessionRegistry {
 		}
 		const manager = this.#manager(session);
 		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
+		const mode = session.getVibeModeState?.();
+		const requirementsScout = args.cli === "scout" && mode?.enabled === true && mode.workModeId === "requirements";
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				settings: session.settings,
@@ -845,6 +849,7 @@ export class VibeSessionRegistry {
 		const record: VibeRecord = {
 			id,
 			cli: args.cli,
+			requirementsScout,
 			ownerId: scope.ownerId,
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
@@ -1297,6 +1302,7 @@ export class VibeSessionRegistry {
 		// Same exact-name pool task dispatch and persisted revival apply, so a
 		// worker is restricted from its first turn, not only after a revive.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
+		const { requirementsScout } = record;
 		return {
 			cwd: session.cwd,
 			costGate: session.costGate,
@@ -1316,7 +1322,10 @@ export class VibeSessionRegistry {
 			sessionFile,
 			persistArtifacts: Boolean(sessionFile),
 			artifactsDir,
-			enableLsp: session.enableLsp ?? true,
+			enableLsp: !requirementsScout && (session.enableLsp ?? true),
+			...(requirementsScout
+				? { restrictToolNames: true, allowReadOnlyMCP: true, enableMCP: session.enableMCP }
+				: undefined),
 			signal,
 			progressReminder,
 			eventBus: session.eventBus,
@@ -1327,7 +1336,7 @@ export class VibeSessionRegistry {
 			settings: session.settings,
 			asyncJobManager: session.asyncJobManager,
 			inheritedSessionAgents: session.getSessionAgents?.(),
-			mcpManager: session.mcpManager ?? MCPManager.instance(),
+			mcpManager: requirementsScout ? session.mcpManager : (session.mcpManager ?? MCPManager.instance()),
 			mcpToolScope: session.mcpToolScope,
 			contextFiles: session.contextFiles,
 			noContextFiles: session.noContextFiles,

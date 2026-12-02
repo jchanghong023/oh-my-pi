@@ -402,16 +402,18 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: spawnModelPattern;
 	const artifactManager = spec.artifactManager;
 	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
-	// A restricted persisted contract must not consult process-global MCP
-	// state: same-name MCP tools are untrusted capability sources.
+	// A restricted contract may only reopen MCP access through the explicitly
+	// granted read-only follower; the SDK still cannot discover its own tools.
 	const restrictToolNames = init.restrictToolNames === true;
-	const mcpManager = restrictToolNames ? undefined : MCPManager.instance();
+	const allowReadOnlyMCP = restrictToolNames && init.allowReadOnlyMCP === true;
+	const mcpManager = !restrictToolNames || allowReadOnlyMCP ? MCPManager.instance() : undefined;
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.
 	const mcpFollower = mcpManager
 		? followMCPTools(mcpManager, {
 				scope: reopened.getSessionId(),
+				readOnly: allowReadOnlyMCP,
 				grants: expectedRef.history?.mcpToolGrants,
 				onClose: recordMCPToolGrants(ref.id),
 			})
@@ -477,9 +479,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			...(restrictToolNames
 				? {
 						enableIrc: false,
+						allowReadOnlyMCP,
 						enableMCP: false,
 						preloadedExtensionPaths: [],
 						preloadedCustomToolPaths: [],
+						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 					}
 				: {
 						enableMCP: !mcpManager,
@@ -515,7 +519,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// Clamp the active set to the persisted list: createAgentSession's
 	// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
 	// the original run didn't carry. Unknown/missing names are ignored.
-	await session.setActiveToolsByName([...init.tools, ...session.getMountedToolCommandNames()]);
+	const currentReadOnlyMcpNames = allowReadOnlyMCP
+		? mcpProxyTools.filter(tool => tool.hidden !== true).map(tool => tool.name)
+		: [];
+	await session.setActiveToolsByName([
+		...init.tools,
+		...currentReadOnlyMcpNames,
+		...session.getMountedToolCommandNames(),
+	]);
 	// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
 	if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
 	// Wire the extension runtime exactly as the live executor does. Without

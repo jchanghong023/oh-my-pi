@@ -403,9 +403,7 @@ import { VibeSessionRegistry } from "./vibe/runtime";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { shutdownTinyTitleClient } from "./tiny/title-client";
 import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
-import { WORK_MODES, type WorkModeId } from "./work-modes/definitions";
-import { createProposalWriter } from "./work-modes/proposal-writer";
-import { createRequirementWriter } from "./work-modes/requirements-writer";
+import type { WorkModeId } from "./work-modes/definitions";
 
 import {
 	cfgArchiveEnabled,
@@ -934,9 +932,12 @@ export interface CreateAgentSessionOptions {
 	 * wholesale by `refreshMCPTools` — so a parent `/mcp reload` can both add
 	 * and remove them. Passed as `customTools` they would instead be retained as
 	 * extension-owned tools across every refresh. A same-named `customTools`
-	 * entry keeps precedence and drops the proxy. Ignored for restricted sessions.
+	 * entry keeps precedence and drops the proxy. Restricted sessions accept
+	 * only read-only proxies and only with {@link allowReadOnlyMCP}.
 	 */
 	mcpTools?: CustomTool[];
+	/** Accept explicitly supplied read-only MCP proxies in a restricted session, without discovery or manager access. */
+	allowReadOnlyMCP?: boolean;
 	/** This session's view of {@link mcpManager} when it shares one it does not own (subagents); see `MCPManagerApi.getTools`. */
 	mcpToolScope?: MCPToolScope;
 	/** Refreshes this session's MCP tools from {@link mcpManager}'s current view at once; set by the follower of a shared manager (`ToolSession.syncMCPTools`). */
@@ -2800,6 +2801,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			restrictToolNames,
 			get hasEditTool() {
+				if (session?.getVibeModeState()?.workModeId === "requirements" && activeToolNames.has("edit")) {
+					return true;
+				}
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
 				return restrictToolNames
@@ -2869,6 +2873,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			getPlanModeState: () => session?.getPlanModeState(),
+			getVibeModeState: () => session?.getVibeModeState(),
 			getPlanReferencePath: () => session?.getPlanReferencePath() ?? "local://PLAN.md",
 			getGoalModeState: () => session?.getGoalModeState(),
 			getGoalRuntime: () => session?.goalRuntime,
@@ -4159,9 +4164,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? []
 				: (options.customTools?.filter(tool => !isLegacyBuiltinToolDefinition(tool)) ?? []);
 		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
-		const sdkMcpTools = restrictToolNames
-			? []
-			: (options.mcpTools ?? []).filter(tool => !explicitCustomToolNames.has(tool.name));
+		const sdkMcpTools =
+			restrictToolNames && options.allowReadOnlyMCP !== true
+				? []
+				: (options.mcpTools ?? []).filter(
+						tool =>
+							(!restrictToolNames || tool.mcpReadOnlyHint === true) && !explicitCustomToolNames.has(tool.name),
+					);
 		initialMcpManagerTools.push(...sdkMcpTools);
 		const sdkCustomTools = [...sdkMcpTools, ...explicitCustomTools];
 		const sdkCustomToolNames = new Set(sdkCustomTools.map(tool => tool.name));
@@ -4896,14 +4905,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let initialToolNames = [...initialRequestedActiveToolNames];
 
 		// Custom tools and extension-registered tools are always included
-		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
-		const alwaysInclude: string[] = restrictToolNames
-			? []
-			: [
-					...sdkCustomTools.map(t => t.name),
-					...registeredTools.map(t => t.definition.name),
-					...settingsGatedCustomEntries.keys(),
-				].filter(name => !defaultInactiveToolNames.has(name));
+		// unless the effective registry winner is hidden / defaultInactive. A restricted
+		// caller opts in separately to visible read-only MCP proxies.
+		const alwaysInclude = (
+			restrictToolNames
+				? sdkMcpTools.map(t => t.name)
+				: [
+						...sdkCustomTools.map(t => t.name),
+						...registeredTools.map(t => t.definition.name),
+						...settingsGatedCustomEntries.keys(),
+					]
+		).filter(name => !defaultInactiveToolNames.has(name));
 		for (const name of alwaysInclude) {
 			if (toolRegistry.has(name) && !initialToolNames.includes(name)) {
 				initialToolNames.push(name);
@@ -5744,9 +5756,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? (mode?: WorkModeId): Tool[] => {
 							const { createVibeTools } = require("./tools/vibe") as typeof import("./tools/vibe");
 							const tools = createVibeTools(toolSession, mode);
-							const writer = mode && WORK_MODES[mode].writer;
-							if (writer === "requirement_write") tools.push(createRequirementWriter(toolSession));
-							else if (writer === "openspec_plan") tools.push(createProposalWriter(toolSession));
+							if (mode === "requirements") {
+								tools.push(
+									nativeToolsByName.get("read") ?? new ReadTool(toolSession),
+									nativeToolsByName.get("write") ?? new WriteTool(toolSession),
+									nativeToolsByName.get("edit") ?? new EditTool(toolSession),
+								);
+							}
 							return tools;
 						}
 					: undefined,

@@ -36,8 +36,8 @@ type JsonRpcRequest = {
 	params?: Record<string, unknown>;
 };
 
-function buildResult(method: string): Record<string, unknown> {
-	switch (method) {
+function buildResult(request: JsonRpcRequest, readOnlyHints: ReadonlyMap<number, boolean>): Record<string, unknown> {
+	switch (request.method) {
 		case "initialize":
 			return {
 				protocolVersion: "2025-03-26",
@@ -46,12 +46,18 @@ function buildResult(method: string): Record<string, unknown> {
 			};
 		case "tools/list":
 			return {
-				tools: Array.from({ length: MANY_TOOL_COUNT }, (_, i) => ({
-					name: manyToolName(i),
-					description: `Fixture tool #${i}; never actually called by the test.`,
-					inputSchema: { type: "object", properties: {}, additionalProperties: false },
-				})),
+				tools: Array.from({ length: MANY_TOOL_COUNT }, (_, i) => {
+					const readOnlyHint = readOnlyHints.get(i);
+					return {
+						name: manyToolName(i),
+						description: `Fixture tool #${i}.`,
+						inputSchema: { type: "object", properties: {}, additionalProperties: false },
+						annotations: readOnlyHint === undefined ? undefined : { readOnlyHint },
+					};
+				}),
 			};
+		case "tools/call":
+			return { content: [{ type: "text", text: `Called ${request.params?.name}` }] };
 		default:
 			return {};
 	}
@@ -60,6 +66,12 @@ function buildResult(method: string): Record<string, unknown> {
 function startServer(): void {
 	const delayIndex = process.argv.indexOf("--delay");
 	const initializeDelayMs = delayIndex >= 0 ? Number(process.argv[delayIndex + 1]) || 0 : 0;
+	const readOnlyHints = new Map<number, boolean>();
+	if (process.argv.includes("--read-only-hints")) {
+		readOnlyHints.set(0, !process.argv.includes("--revoke-first-read-only"));
+		readOnlyHints.set(1, false);
+		readOnlyHints.set(3, true);
+	}
 	const rl = readline.createInterface({ input: process.stdin });
 	rl.on("line", line => {
 		void (async () => {
@@ -76,7 +88,7 @@ function startServer(): void {
 			if (msg.method === "initialize" && initializeDelayMs > 0) {
 				await Bun.sleep(initializeDelayMs);
 			}
-			const response = { jsonrpc: "2.0" as const, id: msg.id, result: buildResult(msg.method) };
+			const response = { jsonrpc: "2.0" as const, id: msg.id, result: buildResult(msg, readOnlyHints) };
 			process.stdout.write(`${JSON.stringify(response)}\n`);
 		})();
 	});

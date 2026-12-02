@@ -4432,13 +4432,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#vibeScopeSuspendedForSwitch = false;
 		this.#guidedGoalInterviewActive = false;
 		const sessionContext = this.sessionManager.buildSessionContext();
-		const workModeId =
-			sessionContext.mode === "vibe" ? parseWorkModeId(sessionContext.modeData?.workModeId) : undefined;
+		const persistedWorkModeId = sessionContext.mode === "vibe" ? sessionContext.modeData?.workModeId : undefined;
+		const workModeId = parseWorkModeId(persistedWorkModeId);
+		const unsupportedWorkMode = persistedWorkModeId !== undefined && workModeId === undefined;
 		const vibeSession = this.#vibeParentSession();
 		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
 		const preserveVibe =
 			this.vibeModeEnabled &&
 			sessionContext.mode === "vibe" &&
+			!unsupportedWorkMode &&
 			this.session.getVibeModeState()?.workModeId === workModeId &&
 			this.#vibeModeOwnerScope?.ownerId === targetVibeScope.ownerId &&
 			this.#vibeModeOwnerScope.parentSessionId === targetVibeScope.parentSessionId &&
@@ -4485,6 +4487,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.session.goalRuntime.clearAccounting();
 		if (sessionContext.mode === "vibe") {
+			if (unsupportedWorkMode) {
+				// A retired work mode must not restore ordinary Vibe's worker permissions.
+				this.sessionManager.appendModeChange("none");
+				return;
+			}
 			if (!preserveVibe) {
 				await this.#enterVibeMode({
 					persistModeChange: false,

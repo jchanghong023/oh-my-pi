@@ -44,10 +44,7 @@ function stubTool(name: string): AgentTool {
 const toolConfig = (tools: string[], builtIns = tools): Partial<AgentSessionConfig> => ({
 	toolRegistry: new Map(tools.map(name => [name, stubTool(name)])),
 	builtInToolNames: builtIns,
-	createVibeTools: mode => {
-		const writer = mode === "requirements" ? "requirement_write" : mode === "proposal" ? "openspec_plan" : undefined;
-		return [...VIBE_TOOL_NAMES.map(stubTool), ...(writer ? [stubTool(writer)] : [])];
-	},
+	createVibeTools: mode => [...VIBE_TOOL_NAMES, ...(mode === "requirements" ? ["write", "edit"] : [])].map(stubTool),
 });
 
 const vibeEntryCount = (manager: SessionManager): number =>
@@ -59,10 +56,9 @@ async function ticks(): Promise<void> {
 }
 
 const workModes = [
-	{ command: "requirements", prefix: "/req", writer: "requirement_write", other: "proposal" },
-	{ command: "proposal", prefix: "/prop", writer: "openspec_plan", other: "team" },
-	{ command: "team", prefix: "/te", writer: undefined, other: "requirements" },
-] as const;
+	{ command: "requirements", prefix: "/req", extraTools: ["write", "edit"], other: "team" } as const,
+	{ command: "team", prefix: "/te", extraTools: [], other: "requirements" } as const,
+];
 
 function showsMode(rows: readonly string[], command: WorkModeId | "vibe"): boolean {
 	// Ignore the mode notices and the warning shown when another mode is requested.
@@ -618,9 +614,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(calls).toHaveLength(1);
 	});
 
-	it.each([...workModes, { command: "vibe", prefix: "/vi", writer: undefined, other: "requirements" }] as const)(
+	it.each([...workModes, { command: "vibe", prefix: "/vi", extraTools: [], other: "requirements" } as const])(
 		"completes /$command, blocks /$other, and toggles only with /$command",
-		async ({ command, prefix, writer, other }) => {
+		async ({ command, prefix, extraTools, other }) => {
 			const { mode, session, term } = h;
 			const label = command === "vibe" ? "Vibe" : `/${command}`;
 			let provider: AutocompleteProvider | undefined;
@@ -650,7 +646,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await term.waitFor(rows => showsMode(rows, command));
 			if (command !== "vibe") expect(showsMode(term.screen(), "vibe")).toBe(false);
 			expect(session.getActiveToolNames().toSorted()).toEqual(
-				["read", "todo", ...VIBE_TOOL_NAMES, ...(writer ? [writer] : [])].toSorted(),
+				["read", "todo", ...VIBE_TOOL_NAMES, ...extraTools].toSorted(),
 			);
 
 			await submitCommand(`/${other} Must not run`);
@@ -663,14 +659,14 @@ describe("InteractiveMode vibe mode toggle", () => {
 			expect(session.getActiveToolNames().toSorted()).toEqual(ordinary);
 			expect((await suggestion(command, prefix))?.description).toBe(`${label}: off`);
 			await term.waitFor(rows => !showsMode(rows, command));
-			if (writer) expect(session.getToolByName(writer)).toBeUndefined();
+			for (const tool of extraTools) expect(session.getToolByName(tool)).toBeUndefined();
 			expect(mode.onInputCallback).toBe(waiter);
 			expect(session.queuedMessageCount).toBe(0);
 			expect(calls).toEqual([]);
 		},
 	);
 
-	it.each(workModes)("sends the optional /$command task exactly once", async ({ command, writer }) => {
+	it.each(workModes)("sends the optional /$command task exactly once", async ({ command, extraTools }) => {
 		const { mode, session } = h;
 		await mode.init({ suppressWelcomeIntro: true });
 		const { calls } = scriptStream();
@@ -693,9 +689,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 		expect(calls).toHaveLength(1);
 		const [call] = calls;
-		expect(call!.tools.toSorted()).toEqual(
-			["read", "todo", ...VIBE_TOOL_NAMES, ...(writer ? [writer] : [])].toSorted(),
-		);
+		expect(call!.tools.toSorted()).toEqual(["read", "todo", ...VIBE_TOOL_NAMES, ...extraTools].toSorted());
 		expect(call!.messages.filter(message => message.role === "user").map(message => message.content)).toEqual([
 			[{ type: "text", text: task }],
 		]);
@@ -703,7 +697,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 	it.each(workModes)(
 		"restores /$command when switching to a saved session and exits with the same command",
-		async ({ command, writer }) => {
+		async ({ command, extraTools }) => {
 			const target = openMode(["read", "todo"]);
 			const file = await persistVibe(target, ["read", "todo"], command);
 			await close(target);
@@ -715,7 +709,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await h.term.waitFor(rows => showsMode(rows, command));
 			expect(showsMode(h.term.screen(), "vibe")).toBe(false);
 			expect(h.session.getActiveToolNames().toSorted()).toEqual(
-				["read", "todo", ...VIBE_TOOL_NAMES, ...(writer ? [writer] : [])].toSorted(),
+				["read", "todo", ...VIBE_TOOL_NAMES, ...extraTools].toSorted(),
 			);
 			expect(vibeEntryCount(h.session.sessionManager)).toBe(1);
 			await h.mode.handleVibeModeCommand(undefined, undefined, command);

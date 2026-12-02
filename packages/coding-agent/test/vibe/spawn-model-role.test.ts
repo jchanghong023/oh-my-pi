@@ -88,7 +88,6 @@ describe("vibe worker spawn options", () => {
 	it.each([
 		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
 		{ mode: "requirements", workers: { scout: "scout" } },
-		{ mode: "proposal", workers: { scout: "scout", reviewer: "reviewer" } },
 		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", reviewer: "reviewer" } },
 	] satisfies { mode: WorkModeId | undefined; workers: Partial<Record<VibeCli, string>> }[])(
 		"advertises and dispatches only the $mode worker profiles",

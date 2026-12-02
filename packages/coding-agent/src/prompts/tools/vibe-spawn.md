@@ -1,9 +1,14 @@
+{% if specialist %}
+Starts a persistent worker session with the tools of its selected worker flavor.
+
+{% else %}
 Starts persistent conversational coding-agent worker session (edit, bash, grep, everything).
 
 CLI flavor by task:
 - `fast`: low-latency model; mechanical, well-specified work (renames, boilerplate, running tests, data collection).
 - `good`: strong model; hard work (design, debugging, multi-file changes, judgment calls).
 
+{% endif %}
 `prompt`: first session instruction. Worker starts with NO context beyond it; include files, constraints, acceptance criteria.
 `name`: optional session label; otherwise generated.
 

@@ -14,6 +14,7 @@ import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capabili
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -76,6 +77,7 @@ function fakeMcpManager(getTools: () => Array<{ name: string; label: string }>):
 		openToolScope: () => true,
 		closeToolScope: () => [],
 		grantToolScope: () => {},
+		trackToolCall: () => () => {},
 	} as unknown as MCPManager;
 }
 
@@ -479,6 +481,54 @@ describe("persisted subagent revival", () => {
 		expect([options?.mcpManager, options?.customTools, options?.mcpTools]).toEqual([undefined, undefined, undefined]);
 		expect(hostileMcpGetTools).not.toHaveBeenCalled();
 		expect(created.activeToolNames).toEqual([["read", "yield"]]);
+	});
+
+	it.each([
+		{ policy: "requirements scout", allowReadOnlyMCP: true },
+		{ policy: "legacy restricted session", allowReadOnlyMCP: undefined },
+	])("cold-revives a $policy with only authorized MCP tools", async ({ allowReadOnlyMCP }) => {
+		const mcpTool = (name: string, mcpReadOnlyHint?: boolean): CustomTool => ({
+			name: `mcp__knowledge_${name}`,
+			label: `knowledge/${name}`,
+			description: `Knowledge fixture: ${name}`,
+			parameters: type({}),
+			mcpServerName: "knowledge",
+			mcpToolName: name,
+			...(mcpReadOnlyHint !== undefined ? { mcpReadOnlyHint } : {}),
+			approval: "write",
+			async execute() {
+				return { content: [{ type: "text", text: `Knowledge result: ${name}` }] };
+			},
+		});
+		const lookup = mcpTool("lookup", true);
+		const denied = [mcpTool("update", false), mcpTool("read_notes")];
+		MCPManager.setInstance(fakeMcpManager(() => [lookup, ...denied]));
+		const { revive } = await realReviver(makeTempDir(), {
+			agent: "scout",
+			modelRole: "default",
+			restrictToolNames: true,
+			...(allowReadOnlyMCP ? { allowReadOnlyMCP } : {}),
+			// Current annotations win over saved names, including a newly available lookup.
+			tools: ["read", "yield", ...denied.map(tool => tool.name), ...(allowReadOnlyMCP ? [] : [lookup.name])],
+		});
+
+		const revived = await revive();
+		const enabled = revived.getEnabledToolNames();
+		expect(enabled.filter(name => name.startsWith("mcp__"))).toEqual(allowReadOnlyMCP ? [lookup.name] : []);
+		expect(revived.getActiveToolNames()).toEqual(
+			expect.arrayContaining(allowReadOnlyMCP ? ["read", "yield", lookup.name] : ["read", "yield"]),
+		);
+		for (const name of ["write", "edit", "bash"]) expect(enabled).not.toContain(name);
+		for (const tool of denied) expect(revived.getToolByName(tool.name)).toBeUndefined();
+
+		const restoredLookup = revived.getToolByName(lookup.name);
+		if (!allowReadOnlyMCP) {
+			expect(restoredLookup).toBeUndefined();
+			return;
+		}
+		if (!restoredLookup) throw new Error("Missing revived read-only MCP lookup");
+		const result = await restoredLookup.execute("lookup", {});
+		expect(result.content).toEqual([{ type: "text", text: "Knowledge result: lookup" }]);
 	});
 
 	it("preserves explicitly writable cold-revival contracts", async () => {

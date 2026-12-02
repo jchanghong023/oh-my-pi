@@ -22,10 +22,9 @@
 - For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
 - Bundled OpenSpec, Superpowers skills and scripts, and the `/dt` Developer Test Agent in standalone builds.
-- Added `/requirements`, `/proposal`, and `/team` as terminal modes with the same toggle, optional inline task, and continuation behavior as `/vibe`. Each mode has its own tools, prompt, and set of available subagents. The status line and slash-command autocomplete identify the active mode by name.
-  - `/requirements` uses `scout` to research local materials and available read-only MCP sources before the interview. Its document tool saves `requirement.md` under `docs/requirements/` only after you confirm the draft and target path.
-  - `/proposal` follows the bundled OpenSpec skills for exploration and planning. It uses `scout` and `reviewer` without requiring a requirements document, and its OpenSpec tool permits planning commands and declared artifact writes, not implementation.
-  - `/team` offers `fast`, `good`, `scout`, and `reviewer`. You can add, revise, or cancel work in flight; the prompt directs parallel implementation, reviews without switching models, and separate acceptance testing after final review.
+- Added `/requirements` and `/team` as terminal modes with the same toggle, optional inline task, and continuation behavior as `/vibe`. The status line and slash-command autocomplete identify the active mode by name.
+  - `/requirements` researches independent questions in parallel using available local materials, authorized read-only MCP, and permitted web sources. It refers to interview examples as needed and uses native file tools to save `requirements/<topic>/requirement.md` only after you confirm the draft and path.
+  - `/team` prioritizes fast, high-quality delivery: workers take independent tasks in parallel, and you can add, revise, or cancel work in flight. Review is limited to risky changes, followed by separate acceptance testing for code.
 - Added `/generate-dt-files`, `/generate-dt-dir`, `/incremental-dt`, and `/cloud-dt-fix` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
 - Added `omp openwiki` for repository wiki generation, updates, and visualization; enable `openwiki.tools.enabled` for local wiki queries.
 - Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases, verify downloads, and record separate installer logs.
@@ -40,7 +39,8 @@
 
 ### Changed
 
-- When Advisor is enabled without a custom roster, `/vibe` adds an acceptance advisor that reminds the director to continue unfinished tasks unattended, at most once every ten minutes. Tool permissions and independent approvals are unchanged.
+- With Advisor enabled and no non-empty custom roster, `/vibe` and `/team` use the two built-in advisors. The second, the acceptance advisor, reminds the director to continue unfinished work at most once every ten minutes; it does not run tests or replace the independent acceptance worker. `/requirements` does not add this advisor by default.
+- Removed the fork's `/proposal` mode. For OpenSpec planning, use the standard skills such as `/skill:openspec-propose`.
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
 - `task.eager` now defaults to `always` in company intranet mode and `preferred` elsewhere; an explicit setting still wins, and `default` remains selectable.
@@ -60,7 +60,7 @@
 
 ### Fixed
 
-- Restored `/vibe` toggling during entry, enabled structured review reports in `/proposal` and `/team`, and made both document writers honor configured folder restrictions.
+- Restored `/vibe` toggling during entry and enabled structured review reports in `/team`.
 - `omp mv` skips abandoned session draft markers, including partially written ones.
 - Package-manager update checks verify registry certificates before sending credentials.
 - Company intranet mode rejects `omp update --plugins` and its update check without reporting a crash.

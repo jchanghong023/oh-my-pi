@@ -579,6 +579,8 @@ export interface ExecutorOptions {
 	 * process-global MCP manager. Defaults to `true`.
 	 */
 	enableMCP?: boolean;
+	/** Allow annotated read-only MCP proxies from the parent's scoped manager in a restricted child. */
+	allowReadOnlyMCP?: boolean;
 	/** Kernel-defined tools explicitly exposed by the parent eval session. */
 	customTools?: CustomTool[];
 	/** Workpool items accepted by the child yield tool during this turn. */
@@ -1127,11 +1129,13 @@ function getUsageTokens(usage: unknown): number {
  * including timeout=0; a second Task deadline would silently cap longer calls.
  * The proxy only races caller cancellation around source execution.
  */
-export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolScope): CustomTool[] {
-	return mcpManager.getTools(scope).map(tool => {
+export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolScope, readOnly = false): CustomTool[] {
+	const tools: CustomTool[] = [];
+	for (const tool of mcpManager.getTools(scope)) {
+		if (readOnly && tool.mcpReadOnlyHint !== true) continue;
 		const serverName = tool.mcpServerName ?? "";
 		const mcpToolName = tool.mcpToolName ?? "";
-		return {
+		tools.push({
 			name: tool.name,
 			label: tool.label ?? tool.name,
 			description: tool.description ?? "",
@@ -1139,6 +1143,16 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 			strict: tool.strict,
 			mcpServerName: serverName,
 			mcpToolName,
+			...(readOnly
+				? {
+						mcpReadOnlyHint: true,
+						hidden: tool.hidden,
+						legacyName: tool.legacyName,
+						approval: tool.approval,
+						approvalCacheTargets: tool.approvalCacheTargets,
+						formatApprovalDetails: tool.formatApprovalDetails,
+					}
+				: undefined),
 			execute: async (toolCallId, params, onUpdate, ctx, signal) => {
 				if (signal?.aborted) {
 					throw new ToolAbortError();
@@ -1148,7 +1162,7 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 				const source = mcpManager
 					.getTools(scope)
 					.find(t => t.mcpServerName === serverName && t.mcpToolName === mcpToolName);
-				if (!source?.execute) {
+				if (!source?.execute || (readOnly && source.mcpReadOnlyHint !== true)) {
 					return {
 						content: [{ type: "text" as const, text: `MCP error: tool ${mcpToolName} no longer available` }],
 						details: { serverName, mcpToolName, isError: true },
@@ -1183,8 +1197,9 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 					release();
 				}
 			},
-		};
-	});
+		});
+	}
+	return tools;
 }
 
 /** Session surface {@link followMCPTools} drives: the child's MCP rebind plus its teardown hook. */
@@ -1214,6 +1229,8 @@ export interface MCPToolView {
 	scope: MCPToolScope;
 	/** View a newly opened one starts from: the spawning session's (default: the owner's). */
 	seed?: MCPToolScope;
+	/** Admit only tools whose current MCP annotation explicitly declares read-only behavior. */
+	readOnly?: boolean;
 	/**
 	 * The view's grants when its session last closed, from the agent's registry record: a revive opens
 	 * the view with no seed and grants exactly these back, since they hold what the seed gave it too.
@@ -1265,7 +1282,8 @@ export function followMCPTools(
 	view: MCPToolView,
 	reservedNames?: ReadonlySet<string>,
 ): MCPToolFollower {
-	const { scope, grants, onClose } = view;
+	const { scope, readOnly, grants, onClose } = view;
+	const proxyTools = () => createMCPProxyTools(mcpManager, scope, readOnly);
 	let opened: boolean;
 	if (grants) {
 		opened = mcpManager.openToolScope(scope, null);
@@ -1279,7 +1297,7 @@ export function followMCPTools(
 	let scheduled = false;
 	const refresh = (target: MCPToolFollowerSession): Promise<void> => {
 		pending = false;
-		const proxies = createMCPProxyTools(mcpManager, scope);
+		const proxies = proxyTools();
 		return target.refreshMCPTools(
 			reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies,
 		);
@@ -1304,7 +1322,7 @@ export function followMCPTools(
 	});
 	return {
 		scope,
-		proxyTools: () => createMCPProxyTools(mcpManager, scope),
+		proxyTools,
 		bind(next) {
 			session = next;
 			next.addDisposer(() => {
@@ -4936,6 +4954,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 					mcpManager,
 					{
 						scope: reopened.getSessionId(),
+						readOnly: capture.spec.options.allowReadOnlyMCP,
 						grants: expectedAgentRef.history?.mcpToolGrants,
 						onClose: recordMCPToolGrants(id),
 					},
@@ -5581,7 +5600,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 
 			const enableMCP = !restrictToolNames && (options.enableMCP ?? true);
-			const mcpManager = enableMCP ? options.mcpManager : undefined;
+			const allowReadOnlyMCP = restrictToolNames && options.allowReadOnlyMCP === true && options.enableMCP !== false;
+			const mcpManager = enableMCP || allowReadOnlyMCP ? options.mcpManager : undefined;
 
 			if (options.parentTelemetry && subagentAgentIdentity) {
 				const parentTelemetryHandle = resolveTelemetry(
@@ -5677,6 +5697,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					enableLsp: lspEnabled,
 					enableIrc: options.enableIrc,
 					enableMCP,
+					allowReadOnlyMCP,
 					mcpManager,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
 					customTools: options.customTools,
@@ -5717,6 +5738,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						{
 							scope: sessionManager.getSessionId(),
 							seed: options.mcpToolScope,
+							readOnly: allowReadOnlyMCP,
 							onClose: recordMCPToolGrants(id),
 						},
 						explicitSubagentToolNames(sessionSpec),
@@ -5893,6 +5915,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
+				allowReadOnlyMCP: allowReadOnlyMCP || undefined,
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only
 				// even when the workspace was retained for recovery.

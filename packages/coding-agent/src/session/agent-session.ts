@@ -9295,7 +9295,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	setVibeModeState(state: VibeModeState | undefined): void {
 		this.#vibeModeState = state;
-		this.#advisors.setAcceptanceVibeEnabled(state?.enabled === true);
+		this.#advisors.setAcceptanceVibeEnabled(
+			state?.enabled === true && (state.workModeId === undefined || state.workModeId === "team"),
+		);
 		if (state?.enabled) return;
 		this.#dropModeContext(VIBE_MODE_CONTEXT_MESSAGE_TYPE, "vibe-mode-exit");
 	}

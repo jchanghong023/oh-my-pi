@@ -102,17 +102,15 @@ export class VibeSpawnTool implements AgentTool<typeof vibeSpawnSchema, VibeTool
 		readonly session: ToolSession,
 		mode?: WorkModeId,
 	) {
-		if (mode === undefined) {
-			this.summary = "Start a persistent fast/good worker session";
-			this.description = prompt.render(vibeSpawnDescription);
-			this.parameters = vibeSpawnSchema;
-		} else {
-			this.summary = "Start a persistent bundled worker session";
-			this.description =
-				"Start a persistent worker session with this assignment. Include relevant context and constraints. " +
-				"Returns the session ID immediately and delivers the result asynchronously. Follow up with vibe_send on the same session.";
-			this.parameters = spawnSchema(type.enumerated(...WORK_MODES[mode].workers).describe("worker flavor"));
-		}
+		this.description = prompt.render(vibeSpawnDescription, { specialist: mode !== undefined });
+		this.summary =
+			mode === undefined
+				? "Start a persistent fast/good worker session"
+				: "Start a persistent bundled worker session";
+		this.parameters =
+			mode === undefined
+				? vibeSpawnSchema
+				: spawnSchema(type.enumerated(...WORK_MODES[mode].workers).describe("worker flavor"));
 	}
 
 	async execute(_toolCallId: string, params: typeof vibeSpawnSchema.infer): Promise<AgentToolResult<VibeToolDetails>> {

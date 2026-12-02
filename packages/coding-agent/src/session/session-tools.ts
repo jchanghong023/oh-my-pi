@@ -467,6 +467,8 @@ export class SessionTools {
 	#createVibeTools: SessionToolsOptions["createVibeTools"];
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
 	#installedVibeToolNames = new Set<string>();
+	#displacedVibeTools: Map<string, AgentTool> | undefined;
+	#vibeRequirements = false;
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
 	#builtInToolNames: Set<string>;
@@ -1179,14 +1181,26 @@ export class SessionTools {
 				throw new Error("Vibe tool names must be unique.");
 			}
 
-			for (const tool of tools) {
-				if (this.#toolRegistry.has(tool.name)) continue;
-				this.#toolRegistry.set(tool.name, this.#wrapRuntimeTool(tool));
-				this.#builtInToolNames.add(tool.name);
-				this.#installedVibeToolNames.add(tool.name);
-			}
+			this.#vibeRequirements = mode === "requirements";
+			try {
+				for (const tool of tools) {
+					const registered = this.#toolRegistry.get(tool.name);
+					if (registered) {
+						if (!this.#vibeRequirements || this.#builtInToolNames.has(tool.name)) continue;
+						// Requirements must run the native writer, not a same-named extension tool.
+						(this.#displacedVibeTools ??= new Map()).set(tool.name, registered);
+					} else {
+						this.#installedVibeToolNames.add(tool.name);
+					}
+					this.#toolRegistry.set(tool.name, this.#wrapRuntimeTool(tool));
+					this.#builtInToolNames.add(tool.name);
+				}
 
-			await this.#applyActiveToolsByName([...new Set([...baseToolNames, ...vibeToolNames])]);
+				await this.#applyActiveToolsByName([...new Set([...baseToolNames, ...vibeToolNames])]);
+			} catch (error) {
+				if (this.#vibeRequirements) this.#uninstallVibeTools();
+				throw error;
+			}
 		});
 	}
 
@@ -1222,6 +1236,14 @@ export class SessionTools {
 			this.#builtInToolNames.delete(name);
 		}
 		this.#installedVibeToolNames.clear();
+		if (this.#displacedVibeTools) {
+			for (const [name, tool] of this.#displacedVibeTools) {
+				this.#toolRegistry.set(name, tool);
+				this.#builtInToolNames.delete(name);
+			}
+			this.#displacedVibeTools = undefined;
+		}
+		this.#vibeRequirements = false;
 	}
 
 	#getEditModeSession() {
@@ -1640,7 +1662,7 @@ export class SessionTools {
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
 		}
-		if (!commandTransportActive) {
+		if (!commandTransportActive && !this.#vibeRequirements) {
 			const planModeEnabled = this.#host.planModeEnabled();
 			for (const name of SPECIAL_TOOL_NAMES) {
 				const special = this.#toolRegistry.get(name);
@@ -2711,6 +2733,7 @@ export class SessionTools {
 
 	#setThinkToolActive(enabled: boolean): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
+			if (this.#vibeRequirements) return true;
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
 				if (active.includes("think")) {
@@ -2756,7 +2779,7 @@ export class SessionTools {
 			}
 			for (const { name, builtIn, activate } of delta.added) {
 				this.setToolBuiltIn(name, builtIn);
-				if (activate) enabled.add(name);
+				if (activate && !this.#vibeRequirements) enabled.add(name);
 			}
 			const toolCommandChanged = delta.toolCommands !== this.#toolCommands;
 			if (toolCommandChanged) {

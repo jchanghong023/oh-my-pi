@@ -152,6 +152,30 @@ describe("built-in acceptance advisor continuation", () => {
 			.flatMap(entry => (entry.type === "custom_message" && entry.customType === "advisor" ? [entry.content] : []));
 	const lastRequest = () => JSON.stringify(primary.calls.at(-1)?.context);
 
+	it.each([
+		{ command: "vibe", workModeId: undefined, reviews: true },
+		{ command: "team", workModeId: "team", reviews: true },
+		{ command: "requirements", workModeId: "requirements", reviews: false },
+	] as const)("/$command acceptance review: $reviews", async ({ workModeId, reviews }) => {
+		await h.mode.handleVibeModeCommand(undefined, undefined, workModeId);
+		verdict = advise();
+
+		await prompt("Implement rollback and verify it before handing off.");
+
+		expect(ordinary.calls.length).toBeGreaterThan(0);
+		if (reviews) {
+			expect(cards()).toEqual([expect.stringContaining(GAP_NOTE)]);
+			expect(primary.calls).toHaveLength(2);
+			expect(lastRequest()).toContain(GAP_NOTE);
+			expect(lastRequest()).toContain(AUTHORIZATION);
+		} else {
+			expect(acceptance.calls).toHaveLength(0);
+			expect(cards()).toHaveLength(0);
+			expect(primary.calls).toHaveLength(1);
+			expect(lastRequest()).not.toContain(AUTHORIZATION);
+		}
+	});
+
 	it("reviews captured tool evidence only once the full Vibe run stops waiting", async () => {
 		await prompt("Give me an ordinary handoff outside Vibe.");
 		expect(ordinary.calls.length).toBeGreaterThan(0);
@@ -286,10 +310,11 @@ describe("built-in acceptance advisor continuation", () => {
 		expect(lastRequest()).toContain(fresh);
 	});
 
-	it.each(["Vibe exit", "Advisor off", "custom roster"] as const)(
+	it.each(["Vibe exit", "Team exit", "Advisor off", "custom roster"] as const)(
 		"cancels an in-flight timed review on %s and does not replay authorization",
 		async change => {
-			await h.mode.handleVibeModeCommand();
+			const workModeId = change === "Team exit" ? "team" : undefined;
+			await h.mode.handleVibeModeCommand(undefined, undefined, workModeId);
 			const advance = clock();
 			verdict = advise();
 			await prompt("Implement and verify rollback.");
@@ -300,7 +325,8 @@ describe("built-in acceptance advisor continuation", () => {
 			await stale.started;
 			switch (change) {
 				case "Vibe exit":
-					await h.mode.handleVibeModeCommand();
+				case "Team exit":
+					await h.mode.handleVibeModeCommand(undefined, undefined, workModeId);
 					break;
 				case "Advisor off":
 					h.session.setAdvisorEnabled(false);

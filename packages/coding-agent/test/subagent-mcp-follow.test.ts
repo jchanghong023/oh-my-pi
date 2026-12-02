@@ -16,8 +16,8 @@ import { manyToolName } from "./fixtures/many-tools-mcp";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "many-tools-mcp.ts");
 
-function fixtureConfig(): MCPStdioServerConfig {
-	return { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
+function fixtureConfig(...args: string[]): MCPStdioServerConfig {
+	return { type: "stdio", command: process.execPath, args: [FIXTURE_PATH, ...args] };
 }
 
 function serversOf(session: AgentSession): string[] {
@@ -49,14 +49,19 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		await dir.remove();
 	});
 
-	async function reload(...servers: string[]): Promise<void> {
+	async function reload(servers: string[], ...fixtureArgs: string[]): Promise<void> {
 		await manager.disconnectAll();
-		await manager.connectServers(Object.fromEntries(servers.map(name => [name, fixtureConfig()])), {}, undefined, 0);
+		await manager.connectServers(
+			Object.fromEntries(servers.map(name => [name, fixtureConfig(...fixtureArgs)])),
+			{},
+			undefined,
+			0,
+		);
 		for (const session of sessions) await session.runToolRegistryMutation(async () => undefined);
 	}
 
-	async function spawnChild(scope: string, customTools: CustomTool[] = []) {
-		const follower = followMCPTools(manager, { scope }, new Set(customTools.map(tool => tool.name)));
+	async function spawnChild(scope: string, customTools: CustomTool[] = [], readOnly = false) {
+		const follower = followMCPTools(manager, { scope, readOnly }, new Set(customTools.map(tool => tool.name)));
 		const { session } = await createAgentSession({
 			cwd: dir.path(),
 			agentDir: dir.path(),
@@ -72,6 +77,7 @@ describe("subagent session MCP tools follow the shared manager", () => {
 			enableLsp: false,
 			mcpManager: manager,
 			mcpTools: follower.proxyTools(),
+			...(readOnly ? { toolNames: ["read"], restrictToolNames: true, allowReadOnlyMCP: true } : {}),
 			parentTaskPrefix: scope,
 			customTools,
 		});
@@ -81,21 +87,21 @@ describe("subagent session MCP tools follow the shared manager", () => {
 	}
 
 	it("adds and removes a live child's MCP tools across parent reloads", async () => {
-		await reload("alpha");
+		await reload(["alpha"]);
 		const child = await spawnChild("Follow-1");
 		expect(serversOf(child)).toEqual(["alpha"]);
 
 		// Parent: `/mcp add bravo`, then `/mcp reload`.
-		await reload("alpha", "bravo");
+		await reload(["alpha", "bravo"]);
 		expect(serversOf(child)).toEqual(["alpha", "bravo"]);
 
 		// Parent: remove alpha, then `/mcp reload`. Its proxies must leave the child too.
-		await reload("bravo");
+		await reload(["bravo"]);
 		expect(serversOf(child)).toEqual(["bravo"]);
 	}, 20_000);
 
 	it("keeps a child's explicitly supplied same-name tool over the MCP proxy, before and after a reload", async () => {
-		await reload("alpha");
+		await reload(["alpha"]);
 		const collidingName = `mcp__alpha_${manyToolName(0)}`;
 		const KERNEL_RESULT = "kernel-defined tool ran";
 		const kernelTool: CustomTool = {
@@ -115,9 +121,39 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		expect(await runColliding()).toBe(KERNEL_RESULT);
 
 		// Parent `/mcp reload`: the rebind must not hand the name back to the MCP proxy.
-		await reload("alpha");
+		await reload(["alpha"]);
 		expect(await runColliding()).toBe(KERNEL_RESULT);
 		// The rest of alpha's proxies still follow the reload.
 		expect(child.getEnabledToolNames()).toContain(`mcp__alpha_${manyToolName(1)}`);
+	}, 20_000);
+
+	it("only exposes explicitly read-only MCP tools to a restricted follower and revokes stale calls", async () => {
+		await reload(["alpha"], "--read-only-hints");
+		const child = await spawnChild("Scout", [], true);
+		const toolName = (index: number) => `mcp__alpha_${manyToolName(index)}`;
+		const revokedName = toolName(0);
+		const retainedName = toolName(3);
+
+		expect(child.getEnabledToolNames().sort()).toEqual([revokedName, retainedName, "read"]);
+		expect(child.getToolByName(toolName(1))).toBeUndefined();
+		expect(child.getToolByName(toolName(2))).toBeUndefined();
+		const revoked = child.getToolByName(revokedName);
+		if (!revoked) throw new Error(`${revokedName} missing from the child`);
+		expect((await revoked.execute("before-reload", {})).content).toEqual([
+			{ type: "text", text: `Called ${manyToolName(0)}` },
+		]);
+
+		await reload(["alpha"], "--read-only-hints", "--revoke-first-read-only");
+		expect(manager.getTools().find(tool => tool.name === revokedName)?.mcpReadOnlyHint).toBe(false);
+		expect(child.getEnabledToolNames().sort()).toEqual([retainedName, "read"]);
+		expect(child.getToolByName(revokedName)).toBeUndefined();
+		// A reference captured before the rebind must not dispatch to the now-mutating tool.
+		expect((await revoked.execute("after-reload", {})).details).toMatchObject({ isError: true });
+
+		const retained = child.getToolByName(retainedName);
+		if (!retained) throw new Error(`${retainedName} missing after the reload`);
+		expect((await retained.execute("still-read-only", {})).content).toEqual([
+			{ type: "text", text: `Called ${manyToolName(3)}` },
+		]);
 	}, 20_000);
 });

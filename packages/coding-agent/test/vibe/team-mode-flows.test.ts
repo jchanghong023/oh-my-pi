@@ -10,7 +10,7 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
 
-it("runs a queued Vibe message on the same worker after its current turn settles", async () => {
+it("runs a queued Team message on the same worker after its current turn settles", async () => {
 	const ownerId = "vibe-queued-parent";
 	const manager = new AsyncJobManager({ onJobComplete: () => {} });
 	const parent = vibeParent(manager, { getAgentId: () => ownerId });
@@ -33,7 +33,7 @@ it("runs a queued Vibe message on the same worker after its current turn settles
 			finishedVibeRun({ ...options, index: options.index ?? 0, task: options.message }),
 		);
 	try {
-		const spawned = await new VibeSpawnTool(parent).execute("spawn", { cli: "fast", prompt: "Start work" });
+		const spawned = await new VibeSpawnTool(parent, "team").execute("spawn", { cli: "fast", prompt: "Start work" });
 		const { id, jobId } = spawned.details!.spawned!;
 		const message = "Apply the revised requirement";
 		const sent = await new VibeSendTool(parent).execute("send", { session: id, message });
@@ -87,14 +87,14 @@ describe("Vibe reviewer reports", () => {
 		});
 		try {
 			const registry = VibeSessionRegistry.global();
-			const {
-				details: { spawned },
-			} = await new VibeSpawnTool(parent, "team").execute("spawn", {
+			const result = await new VibeSpawnTool(parent, "team").execute("spawn", {
 				name: "Review",
 				cli: "reviewer",
 				prompt: "Review the change.",
 			});
-			const { id } = spawned!;
+			const spawned = result.details?.spawned;
+			if (!spawned) throw new Error("Team did not spawn a reviewer.");
+			const { id } = spawned;
 			const first = await registry.wait(parent, { sessions: [id] });
 			expect(first.settled[0]?.resultText).toContain(JSON.stringify(verdict, null, 2));
 

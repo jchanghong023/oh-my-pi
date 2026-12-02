@@ -1,5 +1,7 @@
+import { lstatSync, realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
@@ -7,6 +9,33 @@ import type { ToolSession } from ".";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { resolveToCwd } from "./path-utils";
 import { ToolError } from "./tool-errors";
+
+export const REQUIREMENTS_WRITE_ERROR =
+	"Requirements mode: only creating or updating files under the project's requirements/ directory is allowed.";
+
+export function isRequirementsMode(session: ToolSession): boolean {
+	const state = session.getVibeModeState?.();
+	return state?.enabled === true && state.workModeId === "requirements";
+}
+
+/** `undefined` outside requirements mode; `null` when its write root cannot safely be used. */
+export function resolveRequirementsWriteRoot(session: ToolSession): string | null | undefined {
+	if (!isRequirementsMode(session)) return undefined;
+	try {
+		const cwd = realpathSync(session.cwd);
+		const gitRoot = vcs.gitInfo(cwd)?.repoRoot;
+		const root = path.join(gitRoot && gitRoot !== cwd ? realpathSync(gitRoot) : cwd, "requirements");
+		try {
+			// Never adopt a symlink or junction as the writable root itself.
+			return lstatSync(root).isDirectory() && realpathSync(root) === root ? root : null;
+		} catch (error) {
+			if (isEnoent(error)) return root;
+			throw error;
+		}
+	} catch {
+		return null;
+	}
+}
 
 /** Where a write lands: its deepest existing ancestor realpathed plus the missing tail; `undefined`
  *  through a dangling symlink (the write would follow it somewhere unknowable) or on inspect failure. */
@@ -27,6 +56,37 @@ async function canonicalWritePath(absolutePath: string): Promise<string | undefi
 		if (path.dirname(current) === current) return undefined;
 		tail.unshift(path.basename(current));
 	}
+}
+
+/** Refuse a target before writing (or, in a batch, before applying any of its edits). */
+export async function enforceRequirementsWrite(
+	session: ToolSession,
+	root: string | null,
+	targetPath: string,
+): Promise<void> {
+	if (root !== null) {
+		const router = InternalUrlRouter.instance();
+		const normalized = router.normalize(unwrapHashlineHeaderPath(targetPath));
+		if (!router.canHandle(normalized)) {
+			let resolved: string | undefined;
+			try {
+				resolved = resolveToCwd(normalized, session.cwd);
+			} catch {
+				// A target unavailable to the filesystem path resolver is not writable.
+			}
+			if (resolved !== undefined && path.isAbsolute(resolved)) {
+				const win = process.platform === "win32";
+				const parts = resolved.slice(path.parse(resolved).root.length).split(win ? /[/\\]/u : "/");
+				// Do not check a lexically collapsed path if the writer could traverse a link before `..`.
+				// Windows also interprets trailing dots/spaces and NTFS stream suffixes specially.
+				if (!parts.some(part => part === ".." || (win && part !== "." && /:|[. ]$/u.test(part)))) {
+					const target = await canonicalWritePath(path.resolve(resolved));
+					if (target?.startsWith(`${root}${path.sep}`)) return;
+				}
+			}
+		}
+	}
+	throw new ToolError(REQUIREMENTS_WRITE_ERROR);
 }
 
 /** True when `targetPath` resolves (via {@link resolvePlanPath}, like the eventual write) into the
@@ -64,12 +124,18 @@ export async function resolvePlanPath(session: ToolSession, targetPath: string, 
 	return resolveToCwd(normalized, session.cwd);
 }
 
-/** Plan mode: only writes into the `local://` artifact sandbox pass; working-tree writes, renames and deletes throw. */
+/** Execution guard shared by write targets: requirements stay in the project, plans in the artifact sandbox. */
 export async function enforcePlanModeWrite(
 	session: ToolSession,
 	targetPath: string,
 	options?: { move?: string; op?: "create" | "update" | "delete"; signal?: AbortSignal },
 ): Promise<void> {
+	const requirementsRoot = resolveRequirementsWriteRoot(session);
+	if (requirementsRoot !== undefined) {
+		if (options?.move || options?.op === "delete") throw new ToolError(REQUIREMENTS_WRITE_ERROR);
+		await enforceRequirementsWrite(session, requirementsRoot, targetPath);
+		return;
+	}
 	if (!session.getPlanModeState?.()?.enabled) return;
 	if (options?.move) throw new ToolError("Plan mode: renaming files is not allowed.");
 	if (options?.op === "delete") throw new ToolError("Plan mode: deleting files is not allowed.");
