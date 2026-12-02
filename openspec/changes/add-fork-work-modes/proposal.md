@@ -8,9 +8,9 @@
 
 - `/requirements`、`/proposal` 和 `/team` 复用上游 `/vibe` 的主代理、用法、执行流程和界面。模式配置只保留提示词、可派的子代理和必要的工具选择；原 `/vibe`、`/plan` 和其他模式行为不变。
 - `/vibe`、`/requirements`、`/proposal`、`/team` 四种模式在同一会话内互斥，任一时刻最多启用一种。
-- 移除 `requirement_write` 和 `openspec_plan`，不新增替代工具。两个文档模式使用原生 `write` / `edit`，参考 `/plan` 在模式提示词中说明限制，并复用其执行层目录检查：只允许新建或修改当前项目 `openspec/` 下的文件。目录固定，不提供配置，不改变工具描述、参数和界面。
-- `/requirements` 先调研，再用 `jch-grill-me` 澄清业务需求。访谈不要求已有代码或 OpenSpec；保存时，主代理展示完整正文和实际目标，用户确认后保存到当前项目的 `openspec/`，不重复确认。
-- `/proposal` 用现有文件工具调研并编写 OpenSpec 规划工件，不执行 OpenSpec 命令，不要求先有需求稿，不额外确认。对同一稿并行审查，只重试未完成项，汇总后至多修订一轮。
+- 移除 `requirement_write` 和 `openspec_plan`。两个文档模式使用原生 `write` / `edit`，参考 `/plan` 复用执行层的目录检查。需求稿只写入当前项目的 `requirements/`，方案工件只写入当前项目的 `openspec/`。
+- `/requirements` 并行派 `scout` 查文档、知识库或网络资料，再用 `jch-grill-me` 帮用户澄清核心业务需求。需求调研、访谈和审阅可以独立于源码和 OpenSpec 进行。用户确认正文和路径后保存到 `requirements/<议题>/requirement.md`，并按需创建目录。
+- `/proposal` 自动加载 `openspec-explore`，并行派 `scout` 核实可独立调查的项目背景。用户明确要求记录时，用内置 `openspec` 和原生 `write` / `edit` 写入 `openspec/`。完整方案写完后，可由用户选择是否安排三个 `reviewer` 并行审查。
 - `/team` 的主代理通过现有 Vibe 派工拆分任务并随用户指令调整分工。调整明确就直接派工。缺少事实时，将可独立调查的问题并行派给默认 `scout`，每项依据足够后就把对应调整发给合适的现有或新工作者。实现者和审查者均不运行任何测试。全部代码修改汇合并经 `reviewer` 最终审查通过后，才派一名独立测试工作者统一验收。
 
 ## Capabilities
