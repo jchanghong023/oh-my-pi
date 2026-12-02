@@ -56,7 +56,13 @@ import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbou
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import { encodeWorkerStdoutFrame } from "./subprocess/stdout-frame";
 import { captureProgramResumeToken } from "./utils/program-resume-token";
-import type * as CliCommands from "./cli-commands";
+import {
+	commands,
+	isHelpOrVersion,
+	resolveBundledWorkflowInvocation,
+	resolveCliArgv,
+	resolveTopLevelCommand,
+} from "./cli-commands";
 import type * as OpenSpecCli from "./spec-driven/openspec-cli";
 import type * as SuperpowersCli from "./spec-driven/superpowers";
 
@@ -142,8 +148,7 @@ async function installNetworkBootstrap(runtimeTls: boolean): Promise<void> {
  * to rewrite argv), so `omp --cwd <dir> update` cannot be mistaken for a
  * launch before the subcommand is hoisted.
  */
-async function allowsRuntimeTls(argv: readonly string[]): Promise<boolean> {
-	const { resolveTopLevelCommand } = await import("./cli-commands");
+function allowsRuntimeTls(argv: readonly string[]): boolean {
 	const command = resolveTopLevelCommand(argv);
 	return command !== "update" && command !== "install";
 }
@@ -603,10 +608,8 @@ export async function runCli(argv: string[]): Promise<void> {
 	// These bundled workflows own all subcommand flags, including nested --help.
 	// Resolve the command behind leading launch flags too (`omp --cwd <dir>
 	// openspec list`), keeping the leading `--cwd` as the child's actual cwd.
-	// Only a candidate token loads cli-commands metadata; the ordinary startup
-	// path never evaluates the command table here.
+	// Only scan for the passthrough when one of its command names is present.
 	if (resolvedArgv.includes("openspec") || resolvedArgv.includes("superpowers")) {
-		const { resolveBundledWorkflowInvocation }: typeof CliCommands = require("./cli-commands");
 		const invocation = resolveBundledWorkflowInvocation(resolvedArgv, invocationCwd);
 		if (invocation) {
 			runningCommand = invocation.command;
@@ -629,12 +632,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		process.stdout.write(formatLicenseOutput());
 		return;
 	}
-	const helpOrVersion =
-		resolvedArgv[0] === "--help" ||
-		resolvedArgv[0] === "-h" ||
-		resolvedArgv[0] === "--version" ||
-		resolvedArgv[0] === "-v" ||
-		resolvedArgv[0] === "help";
+	const helpOrVersion = isHelpOrVersion(resolvedArgv[0]);
 	// Before any store opens (the prepaint composer's cache included): SQLite's POSIX
 	// locks would be released by any other close of the same file in this process
 	// (issue #15586); OFD locks are not. Help and version open no store and load no addon.
@@ -656,7 +654,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	// produce that frame.
 	await Promise.all([
 		setFullProcessName(),
-		helpOrVersion ? Promise.resolve() : installNetworkBootstrap(await allowsRuntimeTls(resolvedArgv)),
+		helpOrVersion ? Promise.resolve() : installNetworkBootstrap(allowsRuntimeTls(resolvedArgv)),
 	]);
 
 	if (resolvedArgv[0] === "--smoke-test") {
@@ -665,10 +663,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	}
 
 	try {
-		const [{ run }, { commands, resolveCliArgv }] = await Promise.all([
-			import("@oh-my-pi/pi-utils/cli"),
-			import("./cli-commands"),
-		]);
+		const { run } = await import("@oh-my-pi/pi-utils/cli");
 		// --help and --version are handled by run() directly; --license returned above.
 		// Everything else that isn't a known subcommand routes to "launch".
 		const resolved = resolveCliArgv(resolvedArgv);

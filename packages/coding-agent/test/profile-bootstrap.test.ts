@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import { parseArgs } from "../src/cli/args";
 import { PROFILE_BOOTSTRAP_BOUNDARY_ARG } from "../src/cli/flag-tables";
 import { extractProfileFlags } from "../src/cli/profile-bootstrap";
+import { resolveBundledWorkflowInvocation, resolveCliArgv } from "../src/cli-commands";
 
 describe("extractProfileFlags", () => {
 	const profile = ["--profile", "work"];
@@ -20,7 +22,15 @@ describe("extractProfileFlags", () => {
 		["explicit ACP", ["acp", ...profile], ["acp"], "work"],
 		["subcommand-like text", ["launch", "grep", ...profile], ["launch", "grep"], "work"],
 		["positional launch text", ["hello", "grep", ...profile], ["hello", "grep"], "work"],
-		["implicit launch flag", ["--model", "opus", "grep", ...profile], ["--model", "opus", "grep"], "work"],
+		["subcommand-like string value", ["--model", "grep", ...profile], ["--model", "grep"], "work"],
+		["subcommand-like optional value", ["--resume", "grep", ...profile], ["--resume", "grep"], "work"],
+		["explicit ACP behind launch flags", ["--cwd=repo", "acp", ...profile], ["--cwd=repo", "acp"], "work"],
+		["top-level help before command-like text", ["--help", "grep", ...profile], ["--help", "grep"], "work"],
+		[
+			"end-of-options before command-like text",
+			["--cwd", "repo", "--", "grep", ...profile],
+			["--cwd", "repo", "--", "grep", ...profile],
+		],
 		["subcommand-like profile name", ["--profile", "config", "later"], ["later"], "config"],
 		["extension value", ["--ext", "config", ...profile], ["--ext", "config"], "work"],
 		["flag-looking extension successor", ["--ext", ...profile], ["--ext"], "work"],
@@ -29,6 +39,27 @@ describe("extractProfileFlags", () => {
 		["inline extension value", ["--ext=x", ...profile], ["--ext=x"], "work"],
 	])("handles %s", (_case, input, argv, profile = undefined, aliasName = undefined) => {
 		expect(extractProfileFlags(input)).toEqual({ argv, profile, aliasName });
+	});
+
+	it("forwards child-owned profile and alias options through a leading cwd", () => {
+		const args = ["list", "-P", "child", "--profile", "child profile", "--alias", "--", "", "--profile=literal"];
+		const input = ["--cwd", "repo", "openspec", ...args];
+		const extracted = extractProfileFlags(input);
+		expect(extracted).toEqual({ argv: input, profile: undefined, aliasName: undefined });
+		const cwd = path.resolve("invocation");
+		expect(resolveBundledWorkflowInvocation(extracted.argv, cwd)).toEqual({
+			command: "openspec",
+			args,
+			cwd: path.join(cwd, "repo"),
+		});
+	});
+
+	it("selects a leading global profile without losing a command after a bare optional flag", () => {
+		const args = ["-P", "child", "--profile=other", "--alias=child-alias"];
+		const extracted = extractProfileFlags(["--resume", "-P", "work", "grep", ...args]);
+		expect(extracted.profile).toBe("work");
+		expect(extracted.aliasName).toBeUndefined();
+		expect(resolveCliArgv(extracted.argv)).toEqual({ argv: ["grep", ...args] });
 	});
 
 	it.each([[["--resume", "id"]], [["--resume"]], [["--resume", ""]], [["--list-models", "@models.txt"]]])(

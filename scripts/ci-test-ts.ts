@@ -115,9 +115,15 @@ const nativeAndIntegrationPackages = [
 ];
 
 const projectToolTestCommand: TestCommand = {
-	label: ".omp/tests (project-local TUI debug tool)",
+	label: "project tooling (TUI debug tool and release routing)",
 	cwd: ".",
-	command: ["bun", "test", ...onlyFailuresArgs, "./.omp/tests/tui.test.ts"],
+	command: [
+		"bun",
+		"test",
+		...onlyFailuresArgs,
+		"./.omp/tests/tui.test.ts",
+		"./scripts/ci-release-build-binaries.test.ts",
+	],
 	parallel: 1,
 };
 

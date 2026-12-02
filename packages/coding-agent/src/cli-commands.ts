@@ -15,6 +15,7 @@ import {
 	EXTENSION_SHADOWABLE_STRING_FLAGS,
 	flagConsumesValue,
 	OPTIONAL_VALUE_FLAGS,
+	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
 	STRING_VALUE_FLAGS,
 	VALUELESS_FLAGS,
 } from "./cli/flag-tables";
@@ -444,17 +445,26 @@ export function reservedTopLevelWordMessage(argv: readonly string[]): string | u
 
 export type ResolvedCliArgv = { argv: string[] } | { error: string };
 
+export function isHelpOrVersion(arg: string | undefined): boolean {
+	return arg === "--help" || arg === "-h" || arg === "--version" || arg === "-v" || arg === "help";
+}
+
 /**
  * Index of the first argv token that names a registered subcommand, skipping
  * leading global option flags (and any value they consume) with the same
  * contract as the launch parser ({@link flagConsumesValue}). Returns -1 when
  * scanning hits a non-subcommand positional, an end-of-options `--`, or the end
- * of argv first.
+ * of argv first, or when a top-level meta action takes precedence.
  */
-function leadingSubcommandIndex(argv: readonly string[]): number {
+export function leadingSubcommandIndex(argv: readonly string[]): number {
+	const first = argv[0];
+	if (isHelpOrVersion(first) || first === "--license" || first === "--smoke-test") return -1;
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index];
 		if (arg === "--") return -1;
+		// The bootstrap leaves this marker to keep the preceding option from
+		// absorbing a token after a removed profile flag. It takes no value itself.
+		if (arg === PROFILE_BOOTSTRAP_BOUNDARY_ARG) continue;
 		if (!arg.startsWith("-")) return isSubcommand(arg) ? index : -1;
 		if (flagConsumesValue(arg, argv[index + 1])) index += 1;
 	}
@@ -478,6 +488,7 @@ export function resolveTopLevelCommand(argv: readonly string[]): string {
 
 /** Whether `arg` names a flag from the launch surface (bare or `--flag=value`). */
 function isLaunchGlobalFlag(arg: string): boolean {
+	if (arg === PROFILE_BOOTSTRAP_BOUNDARY_ARG) return true;
 	const eq = arg.indexOf("=");
 	const name = arg.startsWith("--") && eq !== -1 ? arg.slice(0, eq) : arg;
 	return (
@@ -545,18 +556,6 @@ export function resolveBundledWorkflowInvocation(
 	argv: readonly string[],
 	invocationCwd: string = process.cwd(),
 ): BundledWorkflowInvocation | undefined {
-	const first = argv[0];
-	if (
-		first === "--help" ||
-		first === "-h" ||
-		first === "--version" ||
-		first === "-v" ||
-		first === "help" ||
-		first === "--license" ||
-		first === "--smoke-test"
-	) {
-		return undefined;
-	}
 	const commandIndex = leadingSubcommandIndex(argv);
 	if (commandIndex < 0) return undefined;
 	const command = argv[commandIndex];
@@ -604,10 +603,7 @@ export function resolveCliArgv(argv: string[]): ResolvedCliArgv {
 	const first = argv[0];
 	const reservedMessage = reservedTopLevelWordMessage(argv);
 	if (reservedMessage) return { error: reservedMessage };
-	if (first === "--help" || first === "-h" || first === "--version" || first === "-v" || first === "help") {
-		return { argv };
-	}
-	if (isSubcommand(first)) return { argv };
+	if (isHelpOrVersion(first)) return { argv };
 	// A subcommand can hide behind leading global option flags
 	// (`omp --approval-mode=yolo acp`). `run` dispatches strictly on argv[0], so
 	// hoist the subcommand to the front. Launch-shaped commands share the launch
@@ -616,6 +612,7 @@ export function resolveCliArgv(argv: string[]): ResolvedCliArgv {
 	// it (`omp --cwd <dir> update`) are stripped rather than forwarded into a
 	// crash (#8891). Genuine launch prompts (no trailing subcommand) are untouched.
 	const subIndex = leadingSubcommandIndex(argv);
+	if (subIndex === 0) return { argv };
 	if (subIndex >= 0) {
 		const sub = argv[subIndex];
 		const leading = argv.slice(0, subIndex);

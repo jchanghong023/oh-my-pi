@@ -361,6 +361,64 @@ describe("CompactDock tool summaries", () => {
 	});
 });
 
+describe("CompactDock thinking summary", () => {
+	const reasoning = (thinking: string): AssistantMessage => ({
+		...assistant,
+		content: [{ type: "thinking", thinking }],
+	});
+
+	it("keeps only valid streamed summaries while thinking bodies are hidden", () => {
+		const { dock } = makeDock({
+			messages: [],
+			prepare(context) {
+				context.hideThinkingBlock = true;
+				context.proseOnlyThinking = true;
+			},
+		});
+		const update = (thinking: string) => {
+			const message = reasoning(thinking);
+			dock.observe({
+				type: "message_update",
+				message,
+				assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: thinking, partial: message },
+			});
+		};
+		const summary = () => dock.render(120).find(row => row.tag === "think")?.text;
+		const codeOnly = "```ts\nconst filtered = true;\n```";
+
+		dock.observe({ type: "agent_start" });
+		for (const invalid of ["…", "<!-- -->", codeOnly]) {
+			update(invalid);
+			expect(dock.render(120).map(row => row.tag)).toEqual(["omp"]);
+		}
+		update("Checking the initial facts.");
+		expect(summary()).toBe("Checking the initial facts.");
+		update("Checking the initial facts.\nReviewing the results.");
+		expect(summary()).toBe("Reviewing the results.");
+		dock.observe({ type: "message_end", message: reasoning("The results are consistent.") });
+		expect(summary()).toBe("The results are consistent.");
+		dock.observe({ type: "message_end", message: reasoning(codeOnly) });
+		expect(summary()).toBe("The results are consistent.");
+	});
+
+	it("restores the latest valid summary on the current history path with thinking bodies hidden", () => {
+		const history = [assistant, reasoning("Newest on the original path."), reasoning("<!-- -->")];
+		const { dock } = makeDock({
+			messages: history,
+			prepare(context) {
+				context.hideThinkingBlock = true;
+			},
+		});
+		const summary = () => dock.render(120).find(row => row.tag === "think")?.text;
+		expect(summary()).toBe("Newest on the original path.");
+
+		history.splice(1);
+		dock.resetActivity(true);
+		dock.restore();
+		expect(summary()).toBe("Inspecting the compact state.");
+	});
+});
+
 describe("CompactDock lifecycle", () => {
 	it("clears the summary, content rows, and retained tools", () => {
 		const { dock, context } = makeDock({});

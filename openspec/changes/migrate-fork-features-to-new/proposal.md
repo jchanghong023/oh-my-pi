@@ -17,6 +17,8 @@
 - 增加 `task.eager` 的模式默认值：公司内网模式（`OMP_OFFLINE`）默认 `always`，其他环境（含仅 `--offline`）默认 `preferred`；显式配置优先，`default` 仍可手动选择；不改提示词、提醒注入和 task 工具逻辑。
 - 收口 UF-38 的内网 URL 读取：设置 `OMP_OFFLINE` 时保留可用的 HTTP(S) 直读，不把目标 URL 交给第三方远程阅读器；普通模式及仅指定 `--offline` 时的读取行为不变。在根 `AGENTS.md` 的 Fork Rules 说明两种离线设置不可互相替代。
 - 在同一变更中单独调整上游已有的 `/vibe`：主代理委派调查和执行，负责整合与验收。仅调整该模式的提示词，不迁移新命令，不改变工具权限或其他模式。
+- 单独登记已由独立提交引入的 `/vibe` worker 周期进度提示，保留现有请求内提示与进度入口；这不是扩大 4.9 的提示词调整，也不在本轮重写运行时机制。
+- 单独登记已由独立提交引入的 Todo 操作指引：精确标题、查看后重试、追加／移除修订与初始化重置说明，以及无效追加参数的示例反馈；保留现有合法操作，不混同 UF-01 的 HUD 刷新。
 - 新增根 `package.json` 的 `test:changed` 开发入口：读取记录在 `package.json` 的固定上游基线 SHA，校验其为 `HEAD` 的祖先后交给 Bun 原生选择；缺失或无效时不回退、不联网；不保证覆盖导入图外或 Bun 未识别的跨包依赖；支持文件级并行，可透传 `--parallel=N` 覆盖 worker 数；不改 CI、现有 TypeScript 测试入口和 Rust 入口。
 - 不迁移 `main` 的测试和测试基础设施。优先用 `new` 已有的相关检查及实际入口逐项验收；仅当有明确的用户可见回归风险且现有检查无法覆盖时，才新增最小测试并说明理由。Developer Test Agent 是清单中的产品功能，不属于被排除的仓库测试。
 - 原计划在清单逐项验收后，将日常使用和维护从当时的 `main` 切到 `new`；迁移方案本身不删除分支，也不修改远端默认分支。
@@ -33,7 +35,7 @@
 - `numbered-room-collaboration`：可信隔离内网中的编号房开房、加入、实时协作、离开和关房。
 - `openwiki`：内置仓库 Wiki 生成和更新、只读查询、可视化及静态导出。
 - `model-providers`：Windows CodeAgent 和 Ascend、内网公司模型及角色默认和限额、未知模型思考探测、会话记忆向量默认与内网回退。
-- `fork-runtime`：内网模式和凭据隔离、配置与运行数据目录、原生产物缓存位置、启动与子代理委托默认值、后台任务上限、按需 Python 探测、Windows 代理与 OMP 的 HTTPS 策略、运行诊断日志、profile 短参数和内网知识 MCP。
+- `fork-runtime`：内网模式和凭据隔离、配置与运行数据目录、原生产物缓存位置、启动与子代理委托默认值、后台任务上限、按需 Python 探测、Windows 代理与 OMP 的 HTTPS 策略、运行诊断日志、profile 短参数、内网知识 MCP 和 Todo 操作指引。
 - `standalone-distribution`：Windows x64 和 Linux glibc x64 的 CNB 独立安装、更新检查和原位更新、Browser Relay 同步、二进制下载证书边界、TTY 字节进度及安装日志。
 - `fork-release-tooling`：Windows 本地安装、CNB 发布和 Windows/Linux SDK 打包入口。
 - `local-change-testing`：以当前分支与 `upstream/main` 的 merge-base 为基准，复用 Bun 的变更选择和文件级并行；不改变 CI、现有测试入口和 Rust 入口。

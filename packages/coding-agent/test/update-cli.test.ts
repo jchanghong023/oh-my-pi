@@ -8,7 +8,8 @@ import * as pluginCli from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
-import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
+import * as piUtils from "@oh-my-pi/pi-utils";
+import { type CliConfig, run as runCliCommand } from "@oh-my-pi/pi-utils/cli";
 
 const miseBinary = Bun.env.MISE_BIN ?? $which("mise");
 const npmBinary = $which("npm");
@@ -123,6 +124,7 @@ async function linkAlias(alias: string, target: string, relative = false): Promi
 
 describe("update command plugin dispatch", () => {
 	it("routes -l to plugin upgrade and other flags to the app updater", async () => {
+		spyOn(piUtils, "isCompanyOffline").mockReturnValue(false);
 		const config: CliConfig = { bin: "omp", version: "0.0.0-test", commands: new Map() };
 		const pluginSpy = spyOn(pluginCli, "runPluginCommand").mockResolvedValue(undefined);
 		const updateSpy = spyOn(updateCli, "runUpdateCommand").mockResolvedValue({ kind: "current" });
@@ -136,6 +138,32 @@ describe("update command plugin dispatch", () => {
 		expect(updateSpy).toHaveBeenCalledWith({ force: true, check: true, channel: undefined });
 		expect(pluginSpy).not.toHaveBeenCalled();
 	});
+
+	it.each([{ args: ["--plugins"] }, { args: ["--plugins", "--check"] }])(
+		"rejects intranet plugin updates before reading or changing plugin state (%j)",
+		async ({ args }) => {
+			spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
+			const pluginSpy = spyOn(pluginCli, "runPluginCommand").mockResolvedValue(undefined);
+			const updateSpy = spyOn(updateCli, "runUpdateCommand").mockResolvedValue({ kind: "current" });
+
+			const stderr = spyOn(console, "error").mockImplementation(() => {});
+			const previousExitCode = process.exitCode;
+			try {
+				await runCliCommand({
+					bin: "omp",
+					version: "0.0.0-test",
+					argv: ["update", ...args],
+					commands: [{ name: "update", load: async () => Update }],
+				});
+				expect(process.exitCode).toBe(1);
+				expect(stderr).toHaveBeenCalledWith(expect.stringContaining("offline mode"));
+			} finally {
+				process.exitCode = previousExitCode;
+			}
+			expect(pluginSpy).not.toHaveBeenCalled();
+			expect(updateSpy).not.toHaveBeenCalled();
+		},
+	);
 });
 
 describe("parseReportedVersion", () => {

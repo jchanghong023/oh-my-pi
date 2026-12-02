@@ -10,6 +10,7 @@ import type { TspCardStatus } from "@oh-my-pi/pi-wire";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
 import { jobDisplayLabel } from "../../async/job-label";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
+import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session-types";
 import { isSettledJobFrame } from "../../session/transcript/tool-execution";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
@@ -175,7 +176,6 @@ export interface CompactDockContext {
 	readonly viewSession: InteractiveModeContext["viewSession"];
 	readonly shell: InteractiveModeContext["shell"];
 	readonly composer: InteractiveModeContext["composer"];
-	readonly effectiveHideThinkingBlock: boolean;
 	readonly proseOnlyThinking: boolean;
 	readonly hud: InteractiveModeContext["hud"];
 	readonly statusLine: SessionStatusLine;
@@ -273,21 +273,10 @@ function categoryOf(name: string, summary: CompactToolSummary, started: boolean)
 	return name === "bash" ? "exec" : "call";
 }
 
-/**
- * Newest displayable prose line of the thinking block, unfitted. Empty when
- * thinking is hidden, the message carries no thinking, or only placeholder
- * text is left.
- */
-export function compactThinkingLine(
-	message: AgentMessage | null | undefined,
-	proseOnly: boolean,
-	hidden: boolean,
-): string {
-	if (hidden || message?.role !== "assistant") return "";
-	const block = message.content.findLast(item => item.type === "thinking");
-	if (!block) return "";
-	const formatted = formatThinkingForDisplay(block.thinking, proseOnly);
-	if (!hasDisplayableThinking(block.thinking, formatted)) return "";
+/** Newest displayable line of the thinking block, unfitted; empty for placeholder-only content. */
+function compactThinkingLine(source: string, proseOnly: boolean): string {
+	const formatted = formatThinkingForDisplay(source, proseOnly);
+	if (!hasDisplayableThinking(source, formatted)) return "";
 	const line = formatted.split("\n").findLast(row => {
 		const value = clean(row).trim();
 		return !!value && !/^[.…\s]+$/.test(value);
@@ -324,6 +313,10 @@ export class CompactDock {
 		this.#diff = new CompactFileDiff(
 			ctx,
 			() => Math.max(0, this.#availableRows() - this.#activityHeight()),
+			() => {
+				const view = ctx.viewSession;
+				return isLocalAgentSession(view) ? view.sessionManager.branchNavigationRevision : null;
+			},
 			invalidate,
 		);
 		const repaint = mountCompactDock(
@@ -354,6 +347,10 @@ export class CompactDock {
 			this.#diff.close();
 			this.#stopOmpTimer();
 		}
+	}
+
+	noteDiffArrival(event: AgentSessionEvent): void {
+		this.#diff.noteResultArrival(event);
 	}
 
 	observe(event: AgentSessionEvent): void {
@@ -427,7 +424,7 @@ export class CompactDock {
 
 	#seedHistory(messages: readonly AgentMessage[]): void {
 		if (messages.length > 0) this.#started = true;
-		if (!this.#summary && !this.ctx.effectiveHideThinkingBlock) {
+		if (!this.#summary) {
 			for (let index = messages.length - 1; index >= 0; index--) {
 				const message = messages[index]!;
 				if (message.role !== "assistant") continue;
@@ -444,22 +441,19 @@ export class CompactDock {
 	}
 
 	#trackThinking(event: AgentSessionEvent): void {
-		if (this.ctx.effectiveHideThinkingBlock) return;
 		if (event.type !== "message_update" && event.type !== "message_end") return;
 		if (event.message.role !== "assistant") return;
 		const line = this.#thinkingLine(event.message);
 		if (line) this.#summary = line;
 	}
 
-	#thinkingLine(message: AgentMessage): string {
-		const source =
-			message.role === "assistant"
-				? message.content.findLast(item => item.type === "thinking")?.thinking
-				: undefined;
+	#thinkingLine(message: AssistantMessage): string {
+		const source = message.content.findLast(item => item.type === "thinking")?.thinking;
+		if (!source) return "";
 		const cached = this.#summaryCache;
 		if (cached && cached.source === source && cached.proseOnly === this.ctx.proseOnlyThinking) return cached.line;
-		const line = compactThinkingLine(message, this.ctx.proseOnlyThinking, false);
-		this.#summaryCache = { source: source ?? "", proseOnly: this.ctx.proseOnlyThinking, line };
+		const line = compactThinkingLine(source, this.ctx.proseOnlyThinking);
+		this.#summaryCache = { source, proseOnly: this.ctx.proseOnlyThinking, line };
 		return line;
 	}
 
@@ -637,7 +631,7 @@ export class CompactDock {
 		const textWidth = Math.max(1, contentWidth - rowLead(width));
 		const activity = this.ctx.statusLine.activityState();
 		const rows: CompactRow[] = [];
-		const summary = this.ctx.effectiveHideThinkingBlock ? "" : fitThinkingLine(this.#summary, textWidth);
+		const summary = fitThinkingLine(this.#summary, textWidth);
 		if (summary) {
 			rows.push({
 				tag: "think",

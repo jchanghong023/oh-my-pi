@@ -460,6 +460,7 @@ export class EventController {
 		private ctx: InteractiveModeContext,
 		private readonly observeCompact?: (event: AgentSessionEvent) => void,
 		private readonly refreshCompact?: () => void,
+		readonly noteCompactDiffArrival?: (event: AgentSessionEvent) => void,
 	) {
 		// Enhanced speech (`speech.enhanced`) rewrites blocks through the
 		// tiny/smol role with this session's registry and credentials; the
@@ -1183,6 +1184,7 @@ export class EventController {
 				return;
 			}
 		}
+		if (event.type === "tool_execution_end") this.noteCompactDiffArrival?.(event);
 		await this.runSerialized(async () => {
 			await this.handleEvent(event);
 		});
@@ -1384,6 +1386,7 @@ export class EventController {
 	}
 
 	async handleEvent(event: AgentSessionEvent): Promise<void> {
+		if (event.type === "tool_execution_end") this.noteCompactDiffArrival?.(event);
 		if (!this.ctx.isInitialized) {
 			await this.ctx.init();
 		}

@@ -11,6 +11,8 @@ target/
 .xwin-cache/
 *.tsbuildinfo
 *.node
+# Windows native addon recovery copies: <addon>.node.old.<pid>.<timestamp>
+/packages/natives/native/pi_natives.win32-*.node.old.[0-9]*.[0-9]*
 *.b64.js
 /result
 /result-*

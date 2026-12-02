@@ -121,7 +121,7 @@ describe("getOrCreateSnapshot", () => {
 		await fs.rm(testRoot, { recursive: true, force: true });
 	});
 
-	const env = () => ({ ...process.env, HOME: testRoot });
+	const env = (): NodeJS.ProcessEnv => ({ ...process.env, HOME: testRoot });
 
 	/**
 	 * Bash symlinked under the per-test root: a unique path misses the process-wide snapshot
@@ -183,6 +183,38 @@ describe("getOrCreateSnapshot", () => {
 		expect((await fs.stat(snapshotPath)).mode & 0o077).toBe(0);
 		expect((await fs.stat(path.dirname(snapshotPath))).mode & 0o077).toBe(0);
 		expect(path.dirname(snapshotPath)).toBe(snapshotDirIn(testRoot));
+	});
+
+	it.skipIf(posixBash)("replays the initializer alongside the user's Bash startup state", async () => {
+		await snapshotOf([
+			`export PATH="/omp-user's-bin:$PATH"`,
+			`export OMP_USER_VALUE=from-bashrc`,
+			`omp_user_fn () { printf '%s\\n' "$OMP_USER_VALUE"; }`,
+			`alias omp_user_alias='printf "%s\\n" user-alias'`,
+			`shopt -s nullglob`,
+		]);
+		const initFile = path.join(testRoot, "Modules' init.sh");
+		await fs.writeFile(
+			initFile,
+			[
+				`export PATH="/omp-modules-bin:$PATH"`,
+				`export OMP_MODULES_VALUE=from-modules`,
+				`module () { printf '%s\\n' "$OMP_MODULES_VALUE"; }`,
+			].join("\n"),
+		);
+		// A warm plain snapshot must not prevent the same shell from initializing Modules.
+		const snapshotPath = await getOrCreateSnapshot(path.join(testRoot, "bash-omp"), env(), undefined, initFile);
+		if (!snapshotPath) throw new Error("Expected a snapshot");
+		expect(
+			await replay(
+				snapshotPath,
+				`omp_user_fn && module\nomp_user_alias && shopt -q nullglob && printf '%s\\n' "$PATH"`,
+			),
+		).toEqual({
+			stdout: `from-bashrc\nfrom-modules\nuser-alias\n/omp-modules-bin:/omp-user's-bin:${env().PATH}\n`,
+			stderr: "",
+			exitCode: 0,
+		});
 	});
 
 	it.skipIf(posixBash)(

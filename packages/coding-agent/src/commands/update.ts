@@ -2,7 +2,7 @@
  * Check for and install updates.
  */
 
-import { formatBytes } from "@oh-my-pi/pi-utils";
+import { formatBytes, isCompanyOffline } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { updateHelp as commandHelp } from "../cli/command-help";
@@ -28,6 +28,11 @@ export default class Update extends Command {
 		initTheme();
 		if (flags.canary && flags.stable) throw new CliUsageError("--canary and --stable are mutually exclusive");
 		if (flags.plugins) {
+			if (isCompanyOffline()) {
+				console.error(chalk.red("OMP cannot check for or install updates in offline mode."));
+				process.exitCode = 1;
+				return;
+			}
 			await pluginCli.runPluginCommand({ action: "upgrade", args: [], flags: flags.check ? { dryRun: true } : {} });
 		} else {
 			const tty = process.stdout.isTTY === true;

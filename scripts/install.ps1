@@ -755,8 +755,13 @@ function Save-InstallBinary {
         if (-not $environmentProxy -and -not $env:ALL_PROXY) {
             $systemProxy = [System.Net.WebRequest]::DefaultWebProxy
             if ($systemProxy -and -not $systemProxy.IsBypassed($Uri)) {
-                $proxyArguments = @("--proxy", $systemProxy.GetProxy($Uri).AbsoluteUri)
-                Write-Host "Using Windows system proxy for binary download."
+                # The Windows proxy resolver can return null for a direct connection
+                # even when IsBypassed returns false.
+                $proxyUri = $systemProxy.GetProxy($Uri)
+                if ($proxyUri) {
+                    $proxyArguments = @("--proxy", $proxyUri.AbsoluteUri)
+                    Write-Host "Using Windows system proxy for binary download."
+                }
             }
         }
         Set-InstallStage "download_curl"

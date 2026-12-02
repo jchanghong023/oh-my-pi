@@ -6,7 +6,7 @@
 
 - Company intranet mode continues to use valid saved credentials without refreshing them over the public network.
 - On Windows, runtime HTTP requests support the system static proxy when no explicit proxy applies.
-- Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Install and update release metadata always uses strict checks.
+- Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Standalone install and update release requests also skip certificate verification while retaining applicable artifact checks.
 
 ## [19.4.0] - 2026-11-30
 

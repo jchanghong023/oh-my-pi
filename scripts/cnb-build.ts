@@ -21,6 +21,16 @@ const root = path.resolve(import.meta.dir, "..");
 const linux = process.platform === "linux";
 const host = linux ? "Linux" : "Windows";
 
+export function cnbBinaryBuildArgs(platform: keyof typeof CNB_RELEASE_PLATFORMS): string[] {
+	return [
+		"scripts/ci-release-build-binaries.ts",
+		"--targets",
+		CNB_RELEASE_PLATFORMS[platform].target,
+		"--x64-variant",
+		platform === "linux" ? "baseline" : "modern",
+	];
+}
+
 async function capture(command: string[], env: NodeJS.ProcessEnv): Promise<string> {
 	const proc = Bun.spawn(command, { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 	const [out, err, code] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -52,7 +62,8 @@ async function verifySource(env: NodeJS.ProcessEnv, source: Source): Promise<voi
 }
 
 async function buildCnbHost({ stage, source, releaseVersion, updateRepository, assets }: Build): Promise<void> {
-	const { binary, sdk, target: binaryTarget } = CNB_RELEASE_PLATFORMS[linux ? "linux" : "win32"];
+	const platform = linux ? "linux" : "win32";
+	const { binary, sdk } = CNB_RELEASE_PLATFORMS[platform];
 	if (!assets.length || assets.some(name => name !== binary && name !== sdk)) {
 		throw new Error(`Invalid ${host} asset selection.`);
 	}
@@ -68,7 +79,7 @@ async function buildCnbHost({ stage, source, releaseVersion, updateRepository, a
 	await runBun({ ...env, OMP_SKIP_OPENWIKI_POSTINSTALL: "1" }, "install", "--frozen-lockfile");
 	await runBun(env, "scripts/build-release-native.ts");
 	if (assets.includes(binary)) {
-		await runBun(env, "scripts/ci-release-build-binaries.ts", "--targets", binaryTarget);
+		await runBun(env, ...cnbBinaryBuildArgs(platform));
 		await fs.copyFile(path.join(root, "packages/coding-agent/binaries", binary), path.join(stage, binary));
 	}
 	if (assets.includes(sdk)) await runBun(env, "scripts/pack-sdk.ts", path.join(stage, sdk));

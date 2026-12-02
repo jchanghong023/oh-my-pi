@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -23,6 +24,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
@@ -80,6 +82,14 @@ function mockShellConfig(shell: string, env: Record<string, string>, args = ["-l
 		env: { PATH: Bun.env.PATH ?? "", ...env },
 		prefix: undefined,
 	});
+}
+
+function mockReadableModulesInit(): void {
+	vi.spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
+	const access = fsPromises.access;
+	vi.spyOn(fsPromises, "access").mockImplementation((target, mode) =>
+		target === "/software/hicad/modules/1.0/lnx/3.2.6/init/bash" ? Promise.resolve() : access(target, mode),
+	);
 }
 
 function pinShell(shell: string, env: Record<string, string>, args?: string[]): void {
@@ -772,6 +782,63 @@ describe("executeBash", () => {
 			const result = await run("shout\necho $PI_SNAPSHOT_TEST", { sessionKey: "snapshot-test" });
 			expect(result).toMatchObject({ cancelled: false, exitCode: 0 });
 			expect(result.output.trim().split("\n")).toEqual(["ONE", "TWO", "done", "from_snapshot"]);
+		},
+	);
+
+	itUnix("keeps a live Modules shell when a later session can use the recovered Bash snapshot", async () => {
+		mockReadableModulesInit();
+		mockShellConfig(snapshotBash, { HOME: tempDir });
+		const snapshotPath = path.join(tempDir, "recovered.sh");
+		fs.writeFileSync(snapshotPath, "export OMP_RECOVERED_SNAPSHOT=loaded\n");
+		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(snapshotPath).mockResolvedValueOnce(null);
+		const original = `modules-original-${crypto.randomUUID()}`;
+		const fresh = `modules-fresh-${crypto.randomUUID()}`;
+		try {
+			expect(await run("export OMP_LIVE_STATE=kept", { sessionKey: original })).toMatchObject({ exitCode: 0 });
+			expect(await run('printf "%s\\n" "$OMP_RECOVERED_SNAPSHOT"', { sessionKey: fresh })).toMatchObject({
+				exitCode: 0,
+				output: "loaded\n",
+			});
+			expect(await run('printf "%s\\n" "$OMP_LIVE_STATE"', { sessionKey: original })).toMatchObject({
+				exitCode: 0,
+				output: "kept\n",
+			});
+		} finally {
+			releaseShellSessions(original);
+			releaseShellSessions(fresh);
+		}
+	});
+
+	it.skipIf(!unix).each(["abort", "timeout"] as const)(
+		"stops waiting for a cold Modules snapshot on %s without starting the command",
+		async reason => {
+			mockReadableModulesInit();
+			mockShellConfig(snapshotBash, { HOME: tempDir });
+			const captureStarted = Promise.withResolvers<void>();
+			const capture = Promise.withResolvers<string | null>();
+			vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockImplementation(() => {
+				captureStarted.resolve();
+				return capture.promise;
+			});
+			const controller = new AbortController();
+			const running = run("printf unexpected", {
+				signal: controller.signal,
+				timeout: reason === "timeout" ? 25 : 0,
+				sessionKey: `modules-${reason}-${crypto.randomUUID()}`,
+			});
+			try {
+				if (reason === "abort") {
+					await captureStarted.promise;
+					controller.abort();
+				}
+				const result = await Promise.race([running, Bun.sleep(750).then(() => undefined)]);
+				expect(result).toMatchObject({ cancelled: true, exitCode: undefined });
+				expect(result?.timedOut === true).toBe(reason === "timeout");
+				expect(result?.output).not.toContain("unexpected");
+			} finally {
+				capture.resolve(null);
+				await running;
+			}
 		},
 	);
 

@@ -20,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
+import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
@@ -811,6 +812,32 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	if (virtualCwd && (usePty || !options?.filesystem)) {
 		throw new Error(`Working directory ${commandCwd} needs the embedded shell with an injected filesystem`);
 	}
+
+	// The embedded shell reads its builtin switches from the session env; a
+	// different env also keys a separate persistent session.
+	const sessionEnv = options?.gitGuard
+		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
+		: shellEnv;
+	const modulesInit =
+		isCompanyOffline() && (options?.useUserShell !== true || bashShell)
+			? await fs.access(OFFLINE_MODULES_INIT, fs.constants.R_OK).then(
+					() => OFFLINE_MODULES_INIT,
+					() => undefined,
+				)
+			: undefined;
+	// Key by the site initializer, not the generated file: a recovered snapshot
+	// is for new shells, not a reason to replace a live shell with user state.
+	const modulesSessionKey = modulesInit
+		? buildSessionKey(shell, prefix, modulesInit, sessionEnv, options?.sessionKey, minimizer)
+		: undefined;
+	const captureModules = bashShell && modulesSessionKey !== undefined && !shellSessions.has(modulesSessionKey);
+	const requestedTimeoutMs = options?.timeout;
+	const deadlineTimeoutMs = requestedTimeoutMs === 0 ? undefined : Math.max(1_000, requestedTimeoutMs ?? 300_000);
+	const startupBudgetMs =
+		requestedTimeoutMs !== undefined && requestedTimeoutMs > 0 ? requestedTimeoutMs : deadlineTimeoutMs;
+	const modulesDeadline =
+		captureModules && startupBudgetMs !== undefined ? performance.now() + startupBudgetMs : undefined;
+
 	// Fold the repo's direnv/devenv env into the command + env so devenv tools
 	// land on PATH; the caller's explicit `env` still wins. Thread the caller's
 	// signal + timeout so an aborted / short-timeout call can't hang on a cold
@@ -818,31 +845,35 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
-	const userSnapshot = () => (bashShell ? getOrCreateSnapshot(shell, shellEnv) : null);
-	// The embedded shell sources the selected file when it initializes a new session.
-	const shellSnapshot =
-		isCompanyOffline() && (options?.useUserShell !== true || bashShell)
-			? fs.access(OFFLINE_MODULES_INIT, fs.constants.R_OK).then(() => OFFLINE_MODULES_INIT, userSnapshot)
-			: userSnapshot();
-	const [snapshotPath, preflight] = await Promise.all([
-		shellSnapshot,
-		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
-			callerEnv: options?.env,
-			signal: options?.signal,
-			timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
-			callerTimeoutMs: options?.timeout,
-			direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
-			commandPrefix: prefix,
-		}),
-	]);
-	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
-	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
-	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
-	// paths, and the embedded shell runs the POSIX line better directly.
-	const finalCommand =
-		options?.useUserShell === true && !bashShell && !isCmdShell(shell) && !runCdInPersistentShell
-			? buildUserShellCommand(shell, args, preflight.command)
-			: preflight.command;
+	const prepare = (signal: AbortSignal | undefined) =>
+		Promise.all([
+			bashShell && (modulesInit === undefined || captureModules)
+				? getOrCreateSnapshot(shell, shellEnv, undefined, modulesInit).then(path => path ?? modulesInit ?? null)
+				: (modulesInit ?? null),
+			applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
+				callerEnv: options?.env,
+				signal,
+				timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
+				callerTimeoutMs: requestedTimeoutMs,
+				direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
+				commandPrefix: prefix,
+			}),
+		] as const);
+	const userSignal = options?.signal;
+	let prepared: Awaited<ReturnType<typeof prepare>> | undefined;
+	if (captureModules) {
+		const startupTimeout = startupBudgetMs === undefined ? undefined : AbortSignal.timeout(startupBudgetMs);
+		const startupSignal =
+			userSignal && startupTimeout ? AbortSignal.any([userSignal, startupTimeout]) : (userSignal ?? startupTimeout);
+		try {
+			// Cancel only this wait; the snapshot creation can be shared with other calls.
+			prepared = await untilAborted(startupSignal, () => prepare(startupSignal));
+		} catch (error) {
+			if (!(error instanceof AbortError)) throw error;
+		}
+	} else {
+		prepared = await prepare(userSignal);
+	}
 
 	// Create output sink for truncation and artifact handling
 	const graphics = new TerminalGraphicsDecoder();
@@ -890,13 +921,26 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		};
 	};
 
-	if (options?.signal?.aborted) {
+	const remainingMs = modulesDeadline === undefined ? undefined : Math.ceil(modulesDeadline - performance.now());
+	const cancelled = userSignal?.aborted === true;
+	if (!prepared || cancelled || (remainingMs !== undefined && remainingMs <= 0)) {
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await dump("cancelled")),
+			...(!cancelled ? { timedOut: true } : {}),
+			...(await dump(cancelled ? "cancelled" : formatTimeoutNotice(startupBudgetMs))),
 		};
 	}
+
+	const [snapshotPath, preflight] = prepared;
+	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
+	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
+	// paths, and the embedded shell runs the POSIX line better directly.
+	const finalCommand =
+		options?.useUserShell === true && !bashShell && !isCmdShell(shell) && !runCdInPersistentShell
+			? buildUserShellCommand(shell, args, preflight.command)
+			: preflight.command;
 
 	if (usePty && ptyRequest) {
 		const requestedMs = options?.timeout;
@@ -919,17 +963,13 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}
 	}
 
-	// The embedded shell reads its builtin switches from the session env; a
-	// different env also keys a separate persistent session.
-	const sessionEnv = options?.gitGuard
-		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
-		: shellEnv;
 	const shellOptions = {
 		sessionEnv,
 		snapshotPath: snapshotPath ?? undefined,
 		minimizer,
 	};
-	const sessionKey = buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer);
+	const sessionKey =
+		modulesSessionKey ?? buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer);
 
 	// A persistent Shell runs one command at a time (the native session is a
 	// mutex-guarded queue and `abort()` kills every in-flight run on it). When
@@ -945,7 +985,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			options?.seedSessionKey === undefined
 				? undefined
 				: shellSessions.get(
-						buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options.seedSessionKey, minimizer),
+						buildSessionKey(
+							shell,
+							prefix,
+							modulesInit ?? snapshotPath,
+							sessionEnv,
+							options.seedSessionKey,
+							minimizer,
+						),
 					);
 		shellSession = seed?.fork() ?? new Shell(shellOptions);
 		shellSessions.set(sessionKey, shellSession);
@@ -963,7 +1010,6 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const jobs = await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
 		return { fork: { carried, jobs } };
 	};
-	const userSignal = options?.signal;
 	const runAbortController = new AbortController();
 	let abortCleanupPromise: Promise<void> | undefined;
 	const abortShell = (): Promise<void> => {
@@ -987,14 +1033,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	let timeoutTimer: NodeJS.Timeout | undefined;
 	const timeoutDeferred = Promise.withResolvers<"timeout">();
-	const requestedTimeoutMs = options?.timeout;
-	const deadlineTimeoutMs = requestedTimeoutMs === 0 ? undefined : Math.max(1_000, requestedTimeoutMs ?? 300_000);
-	const nativeTimeoutMs = requestedTimeoutMs !== undefined && requestedTimeoutMs > 0 ? requestedTimeoutMs : undefined;
+	const nativeTimeoutMs =
+		requestedTimeoutMs !== undefined && requestedTimeoutMs > 0 ? (remainingMs ?? requestedTimeoutMs) : undefined;
 	const nativeOwnsTimeout = nativeTimeoutMs !== undefined;
 	if (deadlineTimeoutMs !== undefined) {
-		const fallbackTimeoutMs = nativeOwnsTimeout
-			? deadlineTimeoutMs + NATIVE_TIMEOUT_FALLBACK_GRACE_MS
-			: deadlineTimeoutMs;
+		const fallbackTimeoutMs =
+			(remainingMs ?? deadlineTimeoutMs) + (nativeOwnsTimeout ? NATIVE_TIMEOUT_FALLBACK_GRACE_MS : 0);
 		const fallbackAt = performance.now() + fallbackTimeoutMs;
 		const onDeadline = (): void => {
 			// A timer can fire early by the clock the deadline and wall time use: after the

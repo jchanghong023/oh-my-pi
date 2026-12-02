@@ -10,15 +10,19 @@ import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { isUserAuthoredMessage } from "../session/messages";
 import { diffStats, type Operation } from "../tools/details/edit";
+import { toolCommandDispatches } from "../tools/tool-commands";
 import type { EditBodyPart, EditCard, EditTerm } from "../ui/tools/edit";
 import "../ui/styles/tools/block";
 import "../ui/styles/tools/edit";
 import { shortenPath } from "../utils/render-utils";
 import type { InteractiveModeContext } from "./types";
 
-/** A file change reported by a successful tool call in the current turn. */
-export interface TurnToolDiff {
+interface ResultOrigin {
 	readonly toolCallId: string;
+}
+
+/** A file change reported by a successful tool call in the current turn. */
+export interface TurnToolDiff extends ResultOrigin {
 	/** Result path, which is the destination for a rename. */
 	readonly path: string;
 	readonly diff: string;
@@ -28,10 +32,26 @@ export interface TurnToolDiff {
 	readonly move?: string;
 }
 
+interface TurnOwner {
+	manager: CompactDiffContext["viewSession"]["sessionManager"];
+	sessionId: string;
+	navigationRevision: number | null;
+	leafId: string | null;
+	prompt: AgentMessage | undefined;
+}
+
+type ToolResultEvent = Extract<AgentSessionEvent, { type: "tool_execution_end" }>;
+
 /** Display facts the dock reads; the transcript keeps the full tool state. */
 export interface CompactDiffContext {
 	readonly displayMode: string;
-	readonly viewSession: Pick<InteractiveModeContext["viewSession"], "sessionManager">;
+	readonly viewSession: {
+		readonly sessionManager: Pick<
+			InteractiveModeContext["viewSession"]["sessionManager"],
+			"getCwd" | "getSessionId" | "getLeafId" | "getBranch"
+		>;
+		readonly agent: { readonly state: { readonly messages: readonly AgentMessage[] } };
+	};
 	readonly shell: Pick<InteractiveModeContext["shell"], "size" | "focused">;
 	readonly composer: Pick<InteractiveModeContext["composer"], "field" | "completing">;
 	/** Effective `tui.hyperlinks` (the setting, else the terminal capability). */
@@ -59,6 +79,17 @@ function isAuthoredPrompt(message: AgentMessage): boolean {
 	return !(message.role === "user" && (message.attribution === "agent" || message.synthetic === true));
 }
 
+function turnStart(messages: readonly AgentMessage[]): number {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		if (isAuthoredPrompt(messages[index]!)) return index;
+	}
+	return -1;
+}
+
+function isFileTool(name: string): boolean {
+	return name === "edit" || name === "apply_patch" || name === "write";
+}
+
 /**
  * Editor chrome: its rows can never be retired into terminal history. The turn's
  * diffs are live content: the upstream edit cards (`Edit: <path> [+N/-M]`, numbered
@@ -67,6 +98,9 @@ function isAuthoredPrompt(message: AgentMessage): boolean {
  */
 export class CompactFileDiff {
 	#turn: TurnToolDiff[] = [];
+	#calls = new Map<string, "live" | "replay">();
+	#owner?: TurnOwner;
+	#resultOrigins = new WeakMap<ToolResultEvent, TurnOwner>();
 	#expanded = false;
 	#offset = 0;
 	#maxOffset = 0;
@@ -86,22 +120,39 @@ export class CompactFileDiff {
 	constructor(
 		private readonly ctx: CompactDiffContext,
 		private readonly availableRows: () => number,
+		/** Local journal revision; a worker mirror exposes its selected path instead. */
+		private readonly localNavigationRevision: () => number | null,
 		private readonly onChange: () => void = () => {},
 	) {}
+
+	/** Bind a live result to the turn that emitted it, before serialized UI work can lag behind. */
+	noteResultArrival(event: AgentSessionEvent): void {
+		if (event.type !== "tool_execution_end" || (event.toolName !== "bash" && !isFileTool(event.toolName))) return;
+		if (!this.#resultOrigins.has(event)) this.#resultOrigins.set(event, this.#currentTurn());
+	}
 
 	/** Keep only successful file reports of the current turn; never streamed previews. */
 	observe(event: AgentSessionEvent): void {
 		if (event.type === "message_start" && isAuthoredPrompt(event.message)) {
-			this.#turn = [];
-			this.#expanded = false;
-			this.#offset = 0;
-			this.#maxOffset = 0;
-			this.#cards = new WeakMap();
-			this.onChange();
+			if (!this.#matchTurn(this.#turnOwner(event.message))) {
+				this.#resetPreview();
+				this.onChange();
+			}
 			return;
 		}
 		if (event.type !== "tool_execution_end") return;
-		if (this.#collectResult(event.toolCallId, event.toolName, event.result, event.isError)) this.onChange();
+		const origin = this.#resultOrigins.get(event);
+		if (!origin) return;
+		this.#resultOrigins.delete(event);
+		const current = this.#currentTurn();
+		if (!this.#sameTurn(origin, current)) return;
+		const sameTurn = this.#matchTurn(current);
+		if (!sameTurn) this.#resetPreview();
+		const changed =
+			!this.#calls.has(event.toolCallId) &&
+			this.#collectResult(event.toolCallId, event.toolName, event.result, event.isError);
+		if (changed) this.#calls.set(event.toolCallId, "live");
+		if (changed || !sameTurn) this.onChange();
 	}
 
 	/**
@@ -110,67 +161,112 @@ export class CompactFileDiff {
 	 * touches transcript state; only reads since the last authored user prompt.
 	 */
 	restore(messages: readonly AgentMessage[]): void {
+		const start = turnStart(messages);
+		const sameTurn = this.#matchTurn(this.#turnOwner(messages[start]));
 		const previous = this.#turn;
-		this.#turn = [];
-		let start = -1;
-		for (let index = messages.length - 1; index >= 0; index--) {
-			if (isAuthoredPrompt(messages[index]!)) {
-				start = index;
-				break;
-			}
+		const previousCalls = this.#calls;
+		if (sameTurn) {
+			this.#turn = [];
+			this.#calls = new Map();
 		}
 		if (start >= 0) {
-			for (let index = start; index < messages.length; index++) {
+			for (let index = start + 1; index < messages.length; index++) {
 				const message = messages[index]!;
-				if (message.role !== "toolResult" || message.isError) continue;
-				this.#collectResult(message.toolCallId, message.toolName, message.details, message.isError);
-			}
-		}
-		// Keep live reports that arrived before their result message was recorded.
-		if (start >= 0) {
-			for (const change of previous) {
 				if (
-					!this.#turn.some(
-						entry =>
-							entry.toolCallId === change.toolCallId && entry.path === change.path && entry.move === change.move,
-					)
+					message.role !== "toolResult" ||
+					(message.toolName !== "bash" && !isFileTool(message.toolName)) ||
+					this.#calls.has(message.toolCallId)
 				)
+					continue;
+				this.#calls.set(message.toolCallId, "replay");
+				this.#collectResult(message.toolCallId, message.toolName, message, message.isError);
+			}
+			// Only carry reports still awaiting a result message on this exact path.
+			if (sameTurn) {
+				for (const change of previous) {
+					const id = change.toolCallId;
+					if (previousCalls.get(id) !== "live" || this.#calls.get(id) === "replay") continue;
 					this.#turn.push(change);
+					this.#calls.set(id, "live");
+				}
 			}
 		}
-		// The card preview is the default live view; only Esc/Ctrl+O changes that.
-		this.#expanded = false;
-		this.#offset = 0;
-		this.#maxOffset = 0;
-		this.#cards = new WeakMap();
+		this.#resetPreview();
 		this.onChange();
 	}
 
-	#collectResult(toolCallId: string, toolName: string, result: unknown, isError: boolean | undefined): boolean {
-		if (toolName !== "edit" && toolName !== "apply_patch" && toolName !== "write") return false;
-		if (isError || isToolDiffResultError(result)) return false;
-		const details = isRecord(result) ? (isRecord(result.details) ? result.details : result) : undefined;
-		return this.#collectDetails(toolCallId, toolName, details);
+	#currentTurn(): TurnOwner {
+		const messages = this.ctx.viewSession.agent.state.messages;
+		return this.#turnOwner(messages[turnStart(messages)]);
 	}
 
-	#collectDetails(toolCallId: string, toolName: string, details: unknown): boolean {
+	#turnOwner(prompt: AgentMessage | undefined): TurnOwner {
+		const manager = this.ctx.viewSession.sessionManager;
+		return {
+			manager,
+			sessionId: manager.getSessionId(),
+			navigationRevision: this.localNavigationRevision(),
+			leafId: manager.getLeafId(),
+			prompt,
+		};
+	}
+
+	#sameTurn(owner: TurnOwner, { manager, sessionId, navigationRevision, leafId, prompt }: TurnOwner): boolean {
+		return (
+			owner.manager === manager &&
+			owner.sessionId === sessionId &&
+			owner.prompt === prompt &&
+			owner.navigationRevision === navigationRevision &&
+			(navigationRevision !== null ||
+				owner.leafId === leafId ||
+				owner.leafId === null ||
+				(leafId !== null && manager.getBranch(leafId).some(entry => entry.id === owner.leafId)))
+		);
+	}
+
+	#matchTurn(current: TurnOwner): boolean {
+		if (this.#owner && this.#sameTurn(this.#owner, current)) {
+			this.#owner.leafId = current.leafId;
+			return true;
+		}
+		this.#owner = current;
+		this.#turn = [];
+		this.#calls.clear();
+		return false;
+	}
+
+	#collectResult(toolCallId: string, toolName: string, result: unknown, isError: boolean | undefined): boolean {
+		if (toolName === "bash") {
+			// A shell can fail after a child has already changed a file.
+			let changed = false;
+			for (const dispatch of toolCommandDispatches(toolName, result)) {
+				if (dispatch.mode !== "execute" || dispatch.exitCode !== 0 || !isFileTool(dispatch.tool)) continue;
+				if (this.#collectDetails({ toolCallId }, dispatch.tool, dispatch.inner)) changed = true;
+			}
+			return changed;
+		}
+		if (isError || isToolDiffResultError(result) || !isRecord(result)) return false;
+		return this.#collectDetails({ toolCallId }, toolName, result.details);
+	}
+
+	#collectDetails(origin: ResultOrigin, toolName: string, details: unknown): boolean {
 		if (!isRecord(details) || details.cancelled === true || details.touchesNoFiles === true) return false;
 		if (toolName === "write" && Array.isArray(details.conflictChanges)) {
 			let changed = false;
-			for (const file of details.conflictChanges) changed = this.#append(toolCallId, file) || changed;
+			for (const file of details.conflictChanges) changed = this.#append(origin, file) || changed;
 			return changed;
 		}
 		if (isToolDiffResultError(details)) return false;
-		if (toolName === "write") return this.#append(toolCallId, details, details.resolvedPath);
+		if (toolName === "write") return this.#append(origin, details, details.resolvedPath);
 		if (Array.isArray(details.perFileResults)) {
 			let changed = false;
-			for (const file of details.perFileResults) changed = this.#append(toolCallId, file) || changed;
+			for (const file of details.perFileResults) changed = this.#append(origin, file) || changed;
 			return changed;
 		}
-		return this.#append(toolCallId, details);
+		return this.#append(origin, details);
 	}
 
-	#append(toolCallId: string, file: unknown, resolvedPath?: unknown): boolean {
+	#append(origin: ResultOrigin, file: unknown, resolvedPath?: unknown): boolean {
 		if (!isRecord(file) || file.isError === true || file.cancelled === true) return false;
 		const filePath = typeof file.path === "string" ? file.path : resolvedPath;
 		const { diff, firstChangedLine, op, sourcePath, move } = file;
@@ -178,7 +274,7 @@ export class CompactFileDiff {
 		const rename = typeof move === "string" && move ? move : undefined;
 		if (!diff && op !== "delete" && !rename) return false;
 		const change: TurnToolDiff = {
-			toolCallId,
+			...origin,
 			path: filePath,
 			diff,
 			firstChangedLine: typeof firstChangedLine === "number" ? firstChangedLine : undefined,
@@ -200,11 +296,17 @@ export class CompactFileDiff {
 
 	clear(): void {
 		this.#turn = [];
+		this.#calls.clear();
+		this.#owner = undefined;
+		this.#resetPreview();
+		this.onChange();
+	}
+
+	#resetPreview(): void {
 		this.#expanded = false;
 		this.#offset = 0;
 		this.#maxOffset = 0;
 		this.#cards = new WeakMap();
-		this.onChange();
 	}
 
 	toggle(): boolean {

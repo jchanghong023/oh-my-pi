@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgDisplayToolActivity, cfgTerminalProgramStatus } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { MULTIPLEXER_ENV_KEYS } from "@oh-my-pi/pi-tui/driver/mux/detect";
@@ -418,39 +418,295 @@ describe("libkitty end-to-end", () => {
 		expect(buffer().join("\n")).not.toContain("TAIL_MARKER");
 	});
 
+	it("keeps only the selected branch's compact diff after /tree navigation", async () => {
+		const { mode, term, session } = fixture;
+		const journal = session.sessionManager;
+		const answer = (text: string) => journal.appendMessage(assistant([{ type: "text", text }]));
+		const persistedEdit = (file: string) => {
+			const toolCallId = `call-${file}`;
+			journal.appendMessage(
+				assistant([{ type: "toolCall", id: toolCallId, name: "edit", arguments: { path: file } }], "toolUse"),
+			);
+			journal.appendMessage({
+				role: "toolResult",
+				toolCallId,
+				toolName: "edit",
+				content: [],
+				details: { path: file, op: "update", diff: "@@ -1 +1 @@\n-old\n+historical\n" },
+				isError: false,
+				timestamp: 2,
+			});
+		};
+		journal.appendMessage({ role: "user", content: "Historical request", timestamp: 1 });
+		persistedEdit("older-turn.ts");
+		const olderLeaf = answer("Historical tree destination");
+		const sharedPrompt = journal.appendMessage({ role: "user", content: "Shared branch request", timestamp: 3 });
+		persistedEdit("sibling.ts");
+		const siblingLeaf = answer("Sibling tree destination");
+		journal.branch(sharedPrompt);
+		answer("Latest branch response");
+		session.replaceMessagesFromSessionContext(journal.buildSessionContext().messages);
+
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await mode.renderInitialMessages({ clearTerminalHistory: true });
+
+		const showsCard = (rows: readonly string[], file: string) =>
+			rows.some(row => row.includes("Edit:") && row.includes(file));
+		const liveEdit = async (file: string) => {
+			await mode.eventController.handleEvent({
+				type: "tool_execution_end",
+				toolCallId: `call-${file}`,
+				toolName: "edit",
+				result: { content: [], details: { path: file, op: "update", diff: "@@ -1 +1 @@\n-old\n+live\n" } },
+				isError: false,
+			});
+			await term.waitFor(rows => showsCard(rows, file));
+		};
+		const jump = async (label: string, leaf: string, file: string) => {
+			term.type("/tree");
+			term.press("enter");
+			await term.waitFor(rows => rows.some(row => row.includes("Session Tree")));
+			term.type(label);
+			await term.settle();
+			term.press("enter");
+			await term.waitFor(
+				rows =>
+					journal.getLeafId() === leaf &&
+					rows.some(row => row.includes("Navigated to selected point")) &&
+					showsCard(rows, file),
+			);
+		};
+
+		await liveEdit("abandoned-branch.ts");
+		await jump("Sibling tree destination", siblingLeaf, "sibling.ts");
+		expect(showsCard(viewport(), "abandoned-branch.ts")).toBe(false);
+		expect(viewport().join("\n")).not.toContain("more file");
+
+		await liveEdit("abandoned-turn.ts");
+		await jump("Historical tree destination", olderLeaf, "older-turn.ts");
+		expect(showsCard(viewport(), "abandoned-turn.ts")).toBe(false);
+		expect(viewport().join("\n")).not.toContain("more file");
+	});
+
+	it("shows Bash-dispatched diffs live and once after a same-turn restore", async () => {
+		const { mode, term, session } = fixture;
+		const prompt = { role: "user", content: "Edit files through Bash", timestamp: 1 } as const;
+		const command = assistant(
+			[{ type: "toolCall", id: "bash-diff", name: "bash", arguments: { command: "edit; edit; false" } }],
+			"toolUse",
+		);
+		for (const message of [prompt, command]) {
+			session.sessionManager.appendMessage(message);
+			session.agent.appendMessage(message);
+		}
+
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await mode.renderInitialMessages({ clearTerminalHistory: true });
+		const result: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "bash-diff",
+			toolName: "bash",
+			content: [{ type: "text", text: "Shell exited with status 1" }],
+			isError: true,
+			timestamp: 2,
+			details: {
+				exitCode: 1,
+				toolCommands: [
+					{
+						tool: "edit",
+						mode: "execute",
+						exitCode: 0,
+						inner: { path: "nested-success.ts", op: "update", diff: "@@ -1 +1 @@\n-old\n+success\n" },
+					},
+					{
+						tool: "edit",
+						mode: "execute",
+						exitCode: 1,
+						inner: { path: "nested-failure.ts", op: "update", diff: "@@ -1 +1 @@\n-old\n+failure\n" },
+					},
+				],
+			},
+		};
+		await mode.eventController.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: result.toolCallId,
+			toolName: result.toolName,
+			result: { content: result.content, details: result.details },
+			isError: result.isError,
+		});
+
+		const editRows = (rows: readonly string[], file: string) =>
+			rows.filter(row => row.includes("Edit:") && row.includes(file));
+		const expectOneEdit = async () => {
+			await term.waitFor(rows => editRows(rows, "nested-success.ts").length > 0);
+			expect(editRows(viewport(), "nested-success.ts")).toHaveLength(1);
+			expect(editRows(viewport(), "nested-failure.ts")).toHaveLength(0);
+			expect(viewport().join("\n")).not.toContain("more file");
+		};
+		await expectOneEdit();
+
+		// The first repaint sees no recorded tool result yet.
+		await mode.renderInitialMessages({ clearTerminalHistory: true });
+		await expectOneEdit();
+
+		session.sessionManager.appendMessage(result);
+		session.agent.appendMessage(result);
+		await mode.renderInitialMessages({ clearTerminalHistory: true });
+		await expectOneEdit();
+	});
+
+	it("does not carry a delayed edit completion into the next authored turn", async () => {
+		const { mode, session, term } = fixture;
+		const oldPrompt = { role: "user", content: "Change the old file", timestamp: 1 } as const;
+		const newPrompt = { role: "user", content: "Start a separate task", timestamp: 3 } as const;
+		const oldFile = "previous-turn.ts";
+		const call = assistant(
+			[{ type: "toolCall", id: "previous-edit", name: "edit", arguments: { path: oldFile } }],
+			"toolUse",
+		);
+		const append = (message: Message) => {
+			session.agent.appendMessage(message);
+			session.sessionManager.appendMessage(message);
+		};
+		append(oldPrompt);
+		append(call);
+		await mode.init({ suppressWelcomeIntro: true });
+		mode.setToolActivity("compact");
+		await mode.renderInitialMessages({ clearTerminalHistory: true });
+
+		const release = Promise.withResolvers<void>();
+		const controller = mode.eventController;
+		const waiting = controller.runSerialized(() => release.promise);
+		const result: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "previous-edit",
+			toolName: "edit",
+			content: [],
+			details: { path: oldFile, op: "update", diff: "@@ -1 +1 @@\n-old\n+changed\n" },
+			isError: false,
+			timestamp: 2,
+		};
+		const completion = controller.dispatchSessionEvent({
+			type: "tool_execution_end",
+			toolCallId: result.toolCallId,
+			toolName: result.toolName,
+			result: { content: result.content, details: result.details },
+			isError: result.isError,
+		});
+		append(result);
+		append(newPrompt);
+		const nextStart = controller.dispatchSessionEvent({ type: "message_start", message: newPrompt });
+		release.resolve();
+		await Promise.all([waiting, completion, nextStart]);
+		await term.waitFor(rows => rows.some(row => row.includes(newPrompt.content)));
+		await term.settle();
+		const showsOldDiff = () => viewport().some(row => row.includes("Edit:") && row.includes(oldFile));
+		expect(showsOldDiff()).toBe(false);
+
+		await mode.renderInitialMessages({ clearTerminalHistory: true });
+		await term.settle();
+		expect(showsOldDiff()).toBe(false);
+	});
+
+	it("keeps the compact summary current through Alt+P without revealing the thinking body", async () => {
+		const { mode, session, term } = fixture;
+		session.setThinkingLevel(ThinkingLevel.High);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		mode.expandThinkingBlocks = true;
+		await term.settle();
+
+		const body = "Reasoning body marker.";
+		const first = "First focused summary.";
+		const latest = "Second focused summary.";
+		const reply = "The reply is complete.";
+		const hasSummary = (text: string) => viewport().some(row => row.includes("think") && row.includes(text));
+		const seesBody = () => buffer().some(row => row.includes(body));
+		const toggleThinking = async (hidden: boolean) => {
+			term.press("alt+p");
+			await term.waitFor(() => mode.hideThinkingBlock === hidden);
+			await term.settle();
+		};
+		const dispatch = mode.eventController.dispatchSessionEvent.bind(mode.eventController);
+		let thinking = "";
+		const streamThinking = (delta: string) => {
+			thinking += delta;
+			const message = assistant([{ type: "thinking", thinking }]);
+			return dispatch({
+				type: "message_update",
+				message,
+				assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta, partial: message },
+			});
+		};
+
+		await toggleThinking(true);
+		expect(viewport().some(row => row.includes("Compact"))).toBe(false);
+		await dispatch({ type: "agent_start" });
+		await dispatch({ type: "message_start", message: assistant([]) });
+		await streamThinking(`${body}\n${first}`);
+		await term.waitFor(() => hasSummary(first));
+		expect(seesBody()).toBe(false);
+
+		await toggleThinking(false);
+		expect(hasSummary(first)).toBe(true);
+		expect(seesBody()).toBe(false);
+		await toggleThinking(true);
+		expect(hasSummary(first)).toBe(true);
+		await streamThinking(`\n${latest}`);
+		await term.waitFor(() => hasSummary(latest));
+		expect(hasSummary(first)).toBe(false);
+		expect(seesBody()).toBe(false);
+
+		await dispatch({
+			type: "message_end",
+			message: assistant([
+				{ type: "thinking", thinking },
+				{ type: "text", text: reply },
+			]),
+		});
+		await term.waitFor(rows => rows.some(row => row.includes(reply)));
+		expect(hasSummary(latest)).toBe(true);
+
+		for (const display of ["detailed", "concise", "clean"] as const) {
+			mode.setToolActivity(display);
+			await term.settle();
+			expect(hasSummary(latest)).toBe(false);
+			expect(seesBody()).toBe(false);
+			await toggleThinking(false);
+			expect(seesBody()).toBe(display !== "clean");
+			await toggleThinking(true);
+			expect(seesBody()).toBe(false);
+		}
+
+		mode.setToolActivity("compact");
+		await term.waitFor(() => hasSummary(latest));
+		expect(seesBody()).toBe(false);
+	});
+
 	it("keeps the compact block compact-only and restores it across display modes", async () => {
 		const { mode, term } = fixture;
 		const session = fixture.session;
+		session.setThinkingLevel(ThinkingLevel.High);
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
 		await term.settle();
 		const compactRows = () => (mode.shell.rowsBelow("widgetsAbove") ?? 0) - (mode.shell.rowsBelow("compact") ?? 0);
-		const usage: Usage = {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
 		const summary = "Inspecting the compact state before acting.";
-		const assistant: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "thinking", thinking: summary }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet",
-			usage,
-			stopReason: "stop",
-			timestamp: 1,
-		};
+		const restored = assistant([{ type: "thinking", thinking: summary }]);
 
 		// A new session starts with no compact rows; the OMP row appears with activity.
 		expect(mode.hud.status.compact()).toBe(true);
 		expect(compactRows()).toBe(0);
-		session.agent.state.messages.push(assistant);
-		mode.renderSessionContext({ messages: [assistant], models: {}, injectedTtsrRules: [], mode: "none" });
-		await term.settle();
+		term.press("alt+p");
+		await term.waitFor(() => mode.hideThinkingBlock);
+		const prompt = { role: "user", content: "Resume the compact fixture.", timestamp: 0 } as const;
+		session.sessionManager.appendMessage(prompt);
+		session.sessionManager.appendMessage(restored);
+		session.agent.state.messages.push(prompt, restored);
+		await mode.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
+		await term.waitFor(rows => rows.some(row => row.includes("think") && row.includes(summary)));
 		expect(compactRows()).toBe(4);
 
 		mode.setToolActivity("clean");

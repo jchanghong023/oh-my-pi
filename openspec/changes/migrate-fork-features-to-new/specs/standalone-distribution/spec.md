@@ -28,7 +28,11 @@ OMP MUST 提供从公开 CNB 来源安装 Linux glibc x64 或 Windows x64 独立
 
 ### Requirement: 手动更新及内网禁用
 
-OMP MUST 不在启动时自动检查更新；普通模式支持手动检查和通过 `omp update` 从 CNB 原位更新独立安装，公司内网模式停用检查和更新。
+OMP MUST 不在启动时自动检查更新；普通模式支持手动检查和通过 `omp update` 从 CNB 原位更新独立安装，公司内网模式停用全部 `omp update` 入口，包括插件更新与插件更新检查。
+
+#### Scenario: 公司内网执行插件更新
+- **WHEN** 公司内网模式下执行 `omp update --plugins` 或 `omp update --plugins --check`
+- **THEN** 命令以非零状态拒绝，不查询插件更新、不下载或修改已安装插件；普通模式保持原有插件更新行为。
 
 #### Scenario: 更新后同步已安装的 Browser Relay
 - **WHEN** 普通模式成功更新独立安装，且 Browser Relay 已安装

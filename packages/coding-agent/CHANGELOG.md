@@ -14,7 +14,7 @@
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
 - Added `bun run local`, `bun run cnb`, and `bun run pack:sdk` for Windows local installs, CNB publishing, and SDK ZIPs.
 - Added `Alt+U` prompt optimization: rewrites the composer draft with the lightweight model, explains why an empty draft cannot be optimized, and stays on the session provider in company intranet or model-offline mode. Press again to cancel.
-- Compact mode shows the newest line of streamed thinking beside `Model thinking`; hidden thinking keeps the status word only.
+- Compact mode keeps the latest valid thinking summary visible and updating even when `Alt+P` hides the thinking body.
 - Company intranet sessions include Linux NFS/`/dev/shm` and csh/tcsh terminal guidance in the system prompt.
 - Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search and browser tools are unavailable, and enabled HTTP tools remain available.
 - For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
@@ -29,6 +29,7 @@
 - Added `/goal-autopilot` for unattended goals with token budgets, pause and resume, and a 60-second timeout for unanswered forms.
 - Added `/ultrathink`, `/orchestrate`, and `/workflowz` to send a task with an explicit working mode.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
+- `/vibe` workers receive periodic progress reminders during continued model requests and can report status through the existing progress channel.
 - On Windows, manually select CodeAgent with the current user's registry credentials or Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 
 ### Changed
@@ -37,6 +38,7 @@
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
 - `task.eager` now defaults to `always` in company intranet mode and `preferred` elsewhere; an explicit setting still wins, and `default` remains selectable.
+- Todo guidance now explains exact task titles, state-preserving plan revisions, initialization resets, and valid append arguments.
 - Compact mode now shows up to six rows above the composer, with background jobs first and one summary per tool call instead of tool output. Running subagents the main agent isn't waiting for stay in the dedicated subagent list so they don't crowd out tool summaries. File summaries show paths and intent; deletes and moves use the same icons as full tool cards.
 - Core keyboard defaults now use `Alt+E` for the thinking level (plus `F6` on macOS), `Alt+P` for the thinking toggle, `Ctrl+T` for the temporary model, and `Shift+Tab` for plan mode; explicit bindings still win.
 - OSC 7501 program status probes once each time reporting is enabled and sends status only after the terminal confirms support.
@@ -53,6 +55,13 @@
 ### Fixed
 
 - Package-manager update checks verify registry certificates before sending credentials.
+- Company intranet mode rejects `omp update --plugins` and its update check without reporting a crash.
+- A failed JS Eval argument encoding no longer discards kernel state; subsequent calls can still use existing variables.
+- Company intranet Bash keeps functions, aliases, options, and environment alongside Modules initialization, including after a failed startup; cancellation now works during startup.
+- Windows standalone downloads omit an empty system-proxy result instead of losing the curl download URL.
+- Leading launch flags no longer let subcommand-owned profile arguments select an OMP profile.
+- Compact file diffs follow the selected `/tree` turn and include successful Bash-dispatched edits, even when a tool result arrives late.
+- Shared release builds reject ambiguous GNU/musl addon inputs while retaining upstream targets, Windows baseline addon support, and CNB's platform-specific variants.
 - Unavailable company models respect model selection restrictions, and sessions keep their current model on reload or report why a saved model could not be restored.
 - Autopilot shows when a draft is queued behind a form and skips equivalent unanswered forms during the same run. Compact mode keeps tool summaries from the selected branch when navigating with `/tree`.
 - CNB publishing reserves the lock path shared with older scripts before building or uploading.
@@ -66,7 +75,7 @@
 - CNB publishing stays exclusive per checkout and releases the lock when its process exits.
 - CodeAgent distinguishes authentication rejection without exposing the response body.
 - Running `omp openwiki visualize` from a repository subdirectory uses the Wiki at the repository root by default; explicit paths are unchanged.
-- Linux x64 release binaries ship only the glibc 2.17 baseline addon, avoiding the newer-glibc AVX2 addon on CentOS 7; Windows x64 keeps the modern addon.
+- Linux x64 CNB release binaries ship only the glibc 2.17 baseline addon, avoiding the newer-glibc AVX2 addon on CentOS 7; Windows x64 CNB releases keep the modern addon.
 - Company intranet mode uses the bundled and statically configured model catalogs without refreshing or loading the remote catalog cache. A failed company-model sign-in keeps its original model choice during session recovery, subagent startup, and retry.
 - In company intranet mode, `read` keeps direct HTTP(S) access without sending the target URL to third-party readers.
 - Windows JS Eval no longer drops output printed before a cancelled cell is killed; every output frame now reaches the session before the cancellation settles.

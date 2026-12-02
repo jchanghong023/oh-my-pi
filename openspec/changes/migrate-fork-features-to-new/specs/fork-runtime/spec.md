@@ -66,6 +66,14 @@ OMP MUST 默认跳过启动设置向导、关闭语言服务和 AI 辅助提交�
 - **WHEN** 用户用默认设置启动，或显式开启语言服务或 AI 辅助提交
 - **THEN** 默认不自动进入向导或启用上述能力；AI 辅助提交的开关同时约束 `/commit` 和 Eval 的提交入口。
 
+### Requirement: Claude 用户技能默认发现
+
+OMP MUST 默认发现 Claude Code 用户目录中的技能；在 Claude Code 来源内部，同名项目技能 MUST 优先于用户技能。
+
+#### Scenario: 项目与用户技能同名
+- **WHEN** Claude Code 用户目录有可用技能，且项目目录中存在同名技能
+- **THEN** 使用项目技能；没有同名项目技能时仍可发现用户技能。
+
 ### Requirement: 子代理委托默认值
 
 用户未显式配置 `task.eager` 时，OMP MUST 按运行模式确定委托默认值：公司内网模式（`OMP_OFFLINE`）为 `always`，其他环境为 `preferred`。只指定 `--offline` MUST NOT 改变该默认值。显式配置的 `task.eager` MUST 优先，`default` MUST 仍可手动选择。该默认值 MUST NOT 改变提示词模板、提醒注入或 task 工具逻辑。
@@ -89,6 +97,11 @@ CLI MUST 接受 `-P <名称>` 作为 `--profile <名称>` 的等价短参数，�
 #### Scenario: 短参数与子命令边界
 - **WHEN** 用户使用 `-P work` 启动，或在 `--` 之后、或子命令的参数位置出现 `-P`
 - **THEN** 前者选择配置档 `work`；后者按普通参数处理，不改变 profile；缺少值时报告错误。
+
+#### Scenario: 启动参数之后的子命令
+- **WHEN** 用户在 `--cwd` 等启动参数之后调用 `openspec` 等子命令，且子命令参数含 `-P` 或 `--profile`
+- **THEN** bootstrap 与最终分派使用一致的子命令边界，子命令及其后全部参数原样转发，不把子命令参数解析为 OMP profile。
+
 
 ### Requirement: 内网默认知识 MCP
 
@@ -193,3 +206,15 @@ OMP MUST 保留 Advisor 的现有显式开关。Advisor 开启且没有非空自
 #### Scenario: 自定义名单原样生效
 - **WHEN** Advisor 已开启，且现有配置解析得到非空自定义 `advisors` 名单
 - **THEN** 只按上游规则使用该名单，保留各顾问的现有配置，包括 `includeReasoning` 的显式设置或上游默认值。
+
+### Requirement: Todo 操作指引
+
+Todo 提示词 MUST 引导模型使用现有任务的精确标题执行 `start`／`done`，标题未命中时先 `view` 再重试；修订计划时使用 `append`／`rm` 保留已完成任务。提示词 MUST 明确 `init` 替换清单并重置状态。无效 `append` 参数的反馈 MUST 说明非空 `items` 和可选 `phase`，并给出可用示例；合法操作的既有行为保持不变。
+
+#### Scenario: 修订而非重新初始化
+- **WHEN** 模型需要给已有计划追加任务、移除未完成任务或定位未命中的标题
+- **THEN** 指引分别使用 `append`／`rm` 或先 `view`，不把 `init` 误当作保留状态的更新。
+
+#### Scenario: append 参数不合法
+- **WHEN** `append` 缺少非空有效任务数组
+- **THEN** 工具说明所需的 `items` 和可选 `phase`，并返回可用示例；不改变合法追加的行为。

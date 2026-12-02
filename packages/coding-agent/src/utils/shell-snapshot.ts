@@ -54,7 +54,7 @@ function getShellConfigFile(shell: string, env: Record<string, string | undefine
  * This script sources the user's rc file and extracts functions, aliases, and options.
  * Matches Claude Code's snapshot generation logic.
  */
-function generateSnapshotScript(shell: string, snapshotPath: string, rcFile: string): string {
+function generateSnapshotScript(shell: string, snapshotPath: string, rcFile: string, initFile?: string): string {
 	const hasRcFile = fs.existsSync(rcFile);
 	const isZsh = shell.includes("zsh");
 	// Core tools whose user functions/aliases are dropped so the agent always runs
@@ -130,6 +130,15 @@ echo "unalias -a 2>/dev/null || true" >> "$SNAPSHOT_FILE"
 __omp_funcs=$(
 ${functionExtractor}
 )
+${fnEnvHelper}
+${
+	initFile
+		? `# Let Modules extend the user's captured PATH before restoring user definitions.
+printf 'export PATH=%s\\n' "$(__omp_sq_quote "\${PATH-}")" >> "$SNAPSHOT_FILE"
+printf '%s\\n' ${quotePosixArgument(`source ${quotePosixArgument(initFile)}`)} >> "$SNAPSHOT_FILE"`
+		: `echo "export PATH='$PATH'" >> "$SNAPSHOT_FILE"`
+}
+
 echo "# Functions" >> "$SNAPSHOT_FILE"
 printf '%s\\n' "$__omp_funcs" >> "$SNAPSHOT_FILE"
 
@@ -139,7 +148,6 @@ printf '%s\\n' "$__omp_funcs" >> "$SNAPSHOT_FILE"
 # var is lost (issue #3470). Helper definitions are POSIX-shell so the same
 # block works for both bash and zsh.
 echo "# Captured function environment" >> "$SNAPSHOT_FILE"
-${fnEnvHelper}
 printf '%s\\n' "$__omp_funcs" | __omp_emit_referenced_exports >> "$SNAPSHOT_FILE"
 unset -f __omp_sq_quote __omp_emit_export_for __omp_emit_referenced_exports 2>/dev/null
 unset __omp_funcs __omp_qbuf __omp_qout __omp_sq __omp_xv __omp_name 2>/dev/null
@@ -154,9 +162,6 @@ if [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "cygwin" ]]; then
 else
    alias 2>/dev/null | grep -vE '${commonAliasRegex}' | sed 's/^alias //g' | sed 's/^/alias -- /' | head -n 1000 >> "$SNAPSHOT_FILE"
 fi
-
-# Export PATH
-echo "export PATH='$PATH'" >> "$SNAPSHOT_FILE"
 
 # Verify snapshot was created
 if [ ! -f "$SNAPSHOT_FILE" ]; then
@@ -186,18 +191,21 @@ function rcFileStamp(rcFile: string): string {
  *
  * `timeoutMs` is configurable so callers exercising failure handling do not
  * have to wait out the production startup budget.
+ * `initFile`, if provided, is sourced on snapshot replay, before user functions,
+ * options, and aliases are restored.
  */
 export async function getOrCreateSnapshot(
 	shell: string,
 	env: Record<string, string | undefined>,
 	timeoutMs = SNAPSHOT_TIMEOUT_MS,
+	initFile?: string,
 ): Promise<string | null> {
 	// Skip on Windows (no .bashrc in standard location)
 	if (process.platform === "win32") {
 		return null;
 	}
 
-	const cacheKey = shell;
+	const cacheKey = initFile === undefined ? shell : `${shell}\0${initFile}`;
 	const cached = cachedSnapshots.get(cacheKey);
 	if (cached) {
 		// A cleaned-up snapshot must be recreated, never handed to the shell.
@@ -222,7 +230,7 @@ export async function getOrCreateSnapshot(
 	}
 
 	// Snapshot creation is best-effort: an unexpected throw counts as a failure.
-	const attempt = createSnapshot(shell, env, rcFile, timeoutMs).catch(() => null);
+	const attempt = createSnapshot(shell, env, rcFile, timeoutMs, initFile).catch(() => null);
 	const creation = attempt.then(snapshotPath => {
 		inflightSnapshots.delete(cacheKey);
 		if (snapshotPath) {
@@ -245,6 +253,7 @@ async function createSnapshot(
 	env: Record<string, string | undefined>,
 	rcFile: string,
 	timeoutMs: number,
+	initFile?: string,
 ): Promise<string | null> {
 	// Snapshot dir is per-uid. `os.tmpdir()` is shared between accounts on Linux and
 	// this dir is 0700 because the script may inline env-var values referenced by
@@ -284,7 +293,7 @@ async function createSnapshot(
 	}
 
 	// Generate and execute snapshot script
-	const script = generateSnapshotScript(shell, snapshotPath, rcFile);
+	const script = generateSnapshotScript(shell, snapshotPath, rcFile, initFile);
 
 	let succeeded = false;
 	try {

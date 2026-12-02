@@ -230,6 +230,7 @@ export class SessionFocusController {
 			let arrivals = 0;
 			let shown: ShownByRebuild | undefined;
 			this.ctx.unsubscribe = target.subscribe(event => {
+				if (event.type === "tool_execution_end") this.ctx.eventController.noteCompactDiffArrival?.(event);
 				const arrival = ++arrivals;
 				const streamMessage = target.agent.state.streamMessage;
 				return this.#runSerialized(generation, async () => {

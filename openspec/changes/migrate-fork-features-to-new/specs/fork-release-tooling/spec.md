@@ -38,6 +38,11 @@
 - **WHEN** 发布脚本补传所选附件
 - **THEN** 保留现有发布标题和标签。部分上传时分别报告已确认和未确认的附件，整次发布以失败结束。
 
+#### Scenario: 通用发行调用不受 CNB 限制
+- **WHEN** 原 GitHub 发行矩阵或 Metaharness 请求共享构建器已有的非 CNB 目标，或 Windows 通用发行仅提供 baseline addon
+- **THEN** 共享构建器支持原目标及对应 addon，不将 CNB 的双平台限制施加给这些调用；CNB 入口仍只选择 Linux x64 baseline 和 Windows x64 modern。
+
+
 ### Requirement: 原生核心包的发布内容
 
 发布原生核心包 MUST 包含加载链静态导入的全部 native 模块及类型声明，确保安装后的包可被导入。
@@ -57,3 +62,15 @@
 #### Scenario: 缺少前置条件
 - **WHEN** 没有受支持平台或架构、`vendor/openwiki` 未初始化、或原生 addon 缺失／版本不匹配
 - **THEN** 拒绝打包并指出缺少的前置条件，不产出不完整的 ZIP。
+
+### Requirement: 原生构建恢复副本
+
+本地原生 addon 构建 MUST 保留失败安装所需的恢复副本，MUST NOT 在下一次构建开始时删除尚未确认对应替换成功的旧副本。
+
+#### Scenario: 替换、回滚及下次构建均失败
+- **WHEN** addon 替换失败且无法回滚，随后重试构建也失败
+- **THEN** 错误报告的恢复副本仍存在，用户可以从该路径恢复原 addon。
+
+#### Scenario: 后续替换成功
+- **WHEN** 同一 addon 的后续替换成功
+- **THEN** 才可清理对应旧副本；其他尚未解决的恢复副本保留。

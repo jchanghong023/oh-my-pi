@@ -1820,6 +1820,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this,
 			event => this.#compactDock.observe(event),
 			() => this.#compactDock.invalidate(),
+			event => this.#compactDock.noteDiffArrival(event),
 		);
 		this.#compactDock = new CompactDock(
 			this,

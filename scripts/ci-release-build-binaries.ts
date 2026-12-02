@@ -2,23 +2,44 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { parseArgs } from "node:util";
 import { COMPILED_EXTERNAL_DEPENDENCIES, compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
+import type { NativeEmbedTarget } from "../packages/natives/scripts/embed-native";
 
-interface BinaryTarget {
+interface BinaryTarget extends NativeEmbedTarget {
 	id: string;
-	platform: string;
-	arch: string;
-	x64Variant?: "baseline" | "modern";
 	target: Bun.Build.CompileTarget;
 	outfile: string;
 }
 
 const repoRoot = path.join(import.meta.dir, "..");
 const binariesDir = path.join(repoRoot, "packages", "coding-agent", "binaries");
-const entrypoint = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
 // Worker threads re-enter the binary's single CLI host entry.
-const isDryRun = process.argv.includes("--dry-run");
+const entrypoint = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
+const { values: args } = parseArgs({
+	options: {
+		"dry-run": { type: "boolean" },
+		targets: { type: "string" },
+		"x64-variant": { type: "string" },
+	},
+});
+const isDryRun = args["dry-run"];
 const targets: BinaryTarget[] = [
+	{
+		id: "darwin-arm64",
+		platform: "darwin",
+		arch: "arm64",
+		target: "bun-darwin-arm64",
+		outfile: "packages/coding-agent/binaries/omp-darwin-arm64",
+	},
+	{
+		id: "darwin-x64",
+		platform: "darwin",
+		arch: "x64",
+		x64Variant: "baseline",
+		target: "bun-darwin-x64",
+		outfile: "packages/coding-agent/binaries/omp-darwin-x64",
+	},
 	{
 		id: "linux-x64",
 		platform: "linux",
@@ -28,21 +49,46 @@ const targets: BinaryTarget[] = [
 		outfile: "packages/coding-agent/binaries/omp-linux-x64",
 	},
 	{
+		id: "linux-arm64",
+		platform: "linux",
+		arch: "arm64",
+		target: "bun-linux-arm64",
+		outfile: "packages/coding-agent/binaries/omp-linux-arm64",
+	},
+	{
+		id: "linux-musl-x64",
+		platform: "linux",
+		arch: "x64",
+		x64Variant: "baseline",
+		target: "bun-linux-x64-baseline-musl",
+		outfile: "packages/coding-agent/binaries/omp-linux-musl-x64",
+	},
+	{
+		id: "linux-musl-arm64",
+		platform: "linux",
+		arch: "arm64",
+		target: "bun-linux-arm64-musl",
+		outfile: "packages/coding-agent/binaries/omp-linux-musl-arm64",
+	},
+	{
 		id: "win32-x64",
 		platform: "win32",
 		arch: "x64",
-		x64Variant: "modern",
-		target: "bun-windows-x64",
+		x64Variant: "baseline",
+		target: "bun-windows-x64-baseline",
 		outfile: "packages/coding-agent/binaries/omp-windows-x64.exe",
+	},
+	{
+		id: "win32-arm64",
+		platform: "win32",
+		arch: "arm64",
+		target: "bun-windows-arm64",
+		outfile: "packages/coding-agent/binaries/omp-windows-arm64.exe",
 	},
 ];
 
 function parseRequestedTargets(): Set<string> | null {
-	const flagIndex = process.argv.indexOf("--targets");
-	const flagValue =
-		flagIndex >= 0
-			? process.argv[flagIndex + 1]
-			: (process.argv.find(arg => arg.startsWith("--targets="))?.split("=", 2)[1] ?? Bun.env.RELEASE_TARGETS);
+	const flagValue = args.targets ?? Bun.env.RELEASE_TARGETS;
 
 	if (!flagValue) {
 		return null;
@@ -54,6 +100,18 @@ function parseRequestedTargets(): Set<string> | null {
 			.map(value => value.trim())
 			.filter(Boolean),
 	);
+}
+
+function withX64Variant(target: BinaryTarget, x64Variant: "baseline" | "modern"): BinaryTarget {
+	if (target.id !== "linux-x64" && target.id !== "win32-x64") {
+		throw new Error(`--x64-variant is not supported for ${target.id}. Select linux-x64 or win32-x64.`);
+	}
+	const platform = target.id === "win32-x64" ? "windows" : "linux";
+	return {
+		...target,
+		x64Variant,
+		target: x64Variant === "baseline" ? target.target : `bun-${platform}-x64`,
+	};
 }
 
 function shouldAdhocSignDarwinBinary(target: BinaryTarget): boolean {
@@ -75,8 +133,9 @@ async function runCommand(command: string[], cwd: string): Promise<void> {
 async function buildBinary(target: BinaryTarget): Promise<void> {
 	console.log(`Building ${target.outfile}...`);
 	if (isDryRun) {
+		const variant = target.x64Variant ?? "default";
 		console.log(
-			`DRY RUN Bun.build target=${target.target} outfile=${target.outfile} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")}`,
+			`DRY RUN Bun.build target=${target.target} outfile=${target.outfile} native=${target.platform}-${target.arch}:${variant} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")}`,
 		);
 		return;
 	}
@@ -142,12 +201,33 @@ async function main(): Promise<void> {
 		throw new Error("No release targets selected.");
 	}
 
-	await fs.mkdir(binariesDir, { recursive: true });
+	const variant = args["x64-variant"];
+	if (variant !== undefined && variant !== "baseline" && variant !== "modern") {
+		throw new Error(`Unknown x64 variant: ${variant}. Expected baseline or modern.`);
+	}
+	const buildTargets =
+		variant === undefined ? selectedTargets : selectedTargets.map(target => withX64Variant(target, variant));
+
+	// With no selection, a dry run lists the full matrix for discovery. A real
+	// build cannot resolve two libc variants from one canonical addon filename.
+	if (requestedTargets || !isDryRun) {
+		for (const arch of ["x64", "arm64"]) {
+			const gnu = `linux-${arch}`;
+			const musl = `linux-musl-${arch}`;
+			if (buildTargets.some(target => target.id === gnu) && buildTargets.some(target => target.id === musl)) {
+				throw new Error(
+					`Release targets ${gnu} and ${musl} share the same native addon filename. Stage and build them separately with --targets or RELEASE_TARGETS.`,
+				);
+			}
+		}
+	}
+
+	if (!isDryRun) await fs.mkdir(binariesDir, { recursive: true });
 	// Generate inside the try so resetArtifacts() always restores the empty
 	// checked-in placeholders, even if a generate or build step throws.
 	try {
 		await generateBundle();
-		for (const target of selectedTargets) {
+		for (const target of buildTargets) {
 			await buildBinary(target);
 		}
 	} finally {
