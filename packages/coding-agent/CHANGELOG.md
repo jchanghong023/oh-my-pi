@@ -11,6 +11,7 @@
 
 ### Added
 
+- Added `/minireview`, with the same menu as `/review`, to flag likely actionable defects and changes that can be safely simplified.
 - Added `-P <name>` as a short alias for `--profile`.
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
 - Added `bun run local`, `bun run cnb`, and `bun run pack:sdk` for Windows local installs, CNB publishing, and SDK ZIPs.

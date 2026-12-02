@@ -175,6 +175,12 @@ function loadBundledCommands(sharedApi: CustomCommandAPI): LoadedCustomCommand[]
 		source: "bundled",
 	});
 	bundled.push({
+		path: "bundled:minireview",
+		resolvedPath: "bundled:minireview",
+		command: new ReviewCommand(sharedApi, "minireview"),
+		source: "bundled",
+	});
+	bundled.push({
 		path: "bundled:annotate",
 		resolvedPath: "bundled:annotate",
 		command: new AnnotateCommand(sharedApi),
