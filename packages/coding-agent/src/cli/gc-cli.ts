@@ -858,7 +858,7 @@ async function runStaleGc(options: ResolvedGcOptions): Promise<StaleGcResult> {
 async function tryAcquireSessionFileLease(sessionFile: string): Promise<FileLockHandle | null | undefined> {
 	try {
 		const sessionId = await readSessionHeaderId(sessionFile);
-		return sessionId === undefined ? undefined : tryAcquireSessionLease(sessionId);
+		return sessionId === undefined ? undefined : tryAcquireSessionLease(sessionId, sessionFile);
 	} catch {
 		return null;
 	}
@@ -1950,7 +1950,7 @@ async function tryAcquireSessionTreeLeases(
 			if (sessionId === undefined) continue;
 			transcripts.add(file);
 			if (leasedIds.has(sessionId)) continue;
-			lease = tryAcquireSessionLease(sessionId);
+			lease = tryAcquireSessionLease(sessionId, file);
 			if (lease) leasedIds.add(sessionId);
 		} catch (error) {
 			if (codeOf(error) === "ENOENT") continue;

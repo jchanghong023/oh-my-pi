@@ -48,7 +48,7 @@ export type ScheduledPromptDelivery =
 export interface SchedulerClock {
 	now(): number;
 	/** Run `fire` after `delayMs`; the returned function cancels it. */
-	setTimer(fire: () => void, delayMs: number): () => void;
+	setTimer(fire: () => Promise<void>, delayMs: number): () => void;
 }
 
 export interface PromptSchedulerHost {
@@ -175,6 +175,12 @@ export class PromptScheduler {
 		if (this.isPending(prompt)) this.#remove(prompt);
 	}
 
+	/** The editor took these deliveries back; persist their removal without cancelling queues again. */
+	retireRestored(restored: ReadonlySet<ScheduledPrompt>): void {
+		this.#prompts = this.#prompts.filter(prompt => !restored.has(prompt));
+		this.#persist();
+	}
+
 	#remove(prompt: ScheduledPrompt): void {
 		this.#prompts = this.#prompts.filter(pending => pending !== prompt);
 		this.#persist();
@@ -213,7 +219,7 @@ export class PromptScheduler {
 		if (!this.#started || this.#firing || !next) return;
 		const now = this.#clock.now();
 		const delay = Math.min(MAX_TIMER_MS, Math.max(0, next.dueAt - now, this.#retryAt - now));
-		this.#cancelTimer = this.#clock.setTimer(() => void this.#fire(), delay);
+		this.#cancelTimer = this.#clock.setTimer(() => this.#fire(), delay);
 	}
 
 	async #fire(): Promise<void> {

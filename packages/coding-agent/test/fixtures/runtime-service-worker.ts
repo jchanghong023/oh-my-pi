@@ -107,6 +107,15 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			return true;
 		case "register":
 			return registerBody(manager(args[0]), String(args[1]), args[2] === true);
+		case "tryRegister": {
+			const jobs = manager(args[0]);
+			try {
+				return { accepted: true, id: registerBody(jobs, String(args[1]), false) };
+			} catch (error) {
+				// Observe the synchronous service rejection in the worker, then report it as data.
+				return { accepted: false, message: error instanceof Error ? error.message : String(error) };
+			}
+		}
 		case "progress":
 			await body(args[0]).report?.(String(args[1]), typeof args[2] === "string" ? args[2] : undefined);
 			return true;

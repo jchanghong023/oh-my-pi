@@ -1860,7 +1860,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Through the setter: the blocks read the synced signal, and its effective value needs the view session.
 		this.hideThinkingBlock = cfgHideThinkingBlock.get(settings);
 		this.syncDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(this.settings)));
-		this.#inputController = new InputController(this);
+		this.#inputController = new InputController(this, undefined, this.#uiHelpers);
 		this.collabController = new CollabController(this);
 		this.session.setPromptDropped?.(prompt => this.restoreDroppedPrompt(prompt));
 		this.#observerRegistry = new SessionObserverRegistry();

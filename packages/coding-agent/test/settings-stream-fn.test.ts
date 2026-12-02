@@ -1,17 +1,22 @@
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { type Context, Effort, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgProvidersMuseCodeStoreResponses } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgProvidersMuseCodeStoreResponses,
+	cfgProvidersThinkingProbe,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
 	createSettingsAwareStreamFn,
 	resolveWebsocketPreference,
 } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** Settings whose global (persisted) layer holds `storeResponses`; a runtime override would outrank the env var. */
 function persistedStore(value: boolean | undefined): Settings {
@@ -96,6 +101,48 @@ function replayedReasoningContext(producer: Model): Context {
 }
 
 describe("createSettingsAwareStreamFn", () => {
+	it("fork regression: unknown models send only inference unless thinking probes are enabled in settings", async () => {
+		using temp = TempDir.createSync("@omp-settings-thinking-probe-");
+		const model = buildModel({
+			id: "unlisted-settings-reasoner",
+			name: "Unlisted settings reasoner",
+			provider: "settings-thinking-probe-test",
+			api: "openai-completions",
+			baseUrl: "https://thinking-probe.example.test/v1",
+			input: ["text"],
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		const calls: Array<"probe" | "inference"> = [];
+		const fetch: FetchImpl = async (_url, init) => {
+			const request = JSON.parse(String(init?.body)) as { messages?: unknown };
+			calls.push(JSON.stringify(request.messages ?? "").includes("17 times 23") ? "probe" : "inference");
+			const chunk = { choices: [{ index: 0, delta: { content: "391" }, finish_reason: "stop" }] };
+			return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		const settings = Settings.isolated();
+		const send = createSettingsAwareStreamFn(settings);
+		const inference = async () => {
+			const stream = await send(
+				model,
+				{ messages: [{ role: "user", content: "the real task", timestamp: 0 }] },
+				{ apiKey: "test-key", fetch, reasoning: Effort.High, thinkingCapabilityDbPath: temp.join("models.db") },
+			);
+			expect((await stream.result()).stopReason).toBe("stop");
+		};
+
+		await inference();
+		expect(calls).toEqual(["inference"]);
+		calls.length = 0;
+		cfgProvidersThinkingProbe.set(settings, true);
+		await inference();
+		expect(calls).toContain("probe");
+		expect(calls.at(-1)).toBe("inference");
+	});
+
 	it("keeps the WebSocket setting exclusive to Codex", () => {
 		for (const setting of ["auto", "on", "off"] as const) {
 			const settings = Settings.isolated({ "providers.openaiWebsockets": setting });

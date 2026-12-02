@@ -2,7 +2,12 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
-import { getSessionOwnersDir, getSessionsDir, getTestTempDir } from "@oh-my-pi/pi-utils/dirs";
+import {
+	getLegacySessionOwnersDirs,
+	getSessionOwnersDir,
+	getSessionsDir,
+	getTestTempDir,
+} from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import {
 	acquireFileLockSync,
@@ -18,7 +23,8 @@ import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { readSessionHeaderIdSync } from "./session-header-id";
+import { readSessionHeaderIdSync, readSessionHeaderSync } from "./session-header-id";
+import { resolveManagedSessionRoot } from "./session-paths";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 
@@ -580,6 +586,7 @@ function publishLockPid(content: string): number | undefined {
 const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number; draftMarker?: string }>();
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
+const TEST_SESSION_TEMP_ENV = "PI_TEST_SESSION_OWNERS_TMP";
 const DRAFT_MARKER_SUFFIX = ".draft.json";
 
 /**
@@ -592,79 +599,255 @@ const DRAFT_MARKER_SUFFIX = ".draft.json";
  */
 function testSessionOwnersDir(): string | undefined {
 	const exported = process.env[TEST_SESSION_OWNERS_DIR_ENV];
-	if (exported || !isBunTestRuntime()) return exported;
+	if (exported) return exported;
+	// The compatibility fixture uses the normal namespace layout in a private test parent.
+	if (!isBunTestRuntime() || process.env[TEST_SESSION_TEMP_ENV]) return undefined;
 	const dir = getTestTempDir("omp-test-session-owners");
 	process.env[TEST_SESSION_OWNERS_DIR_ENV] = dir;
 	return dir;
 }
 testSessionOwnersDir();
 
-function sessionOwnersDir(): string {
-	return testSessionOwnersDir() ?? getSessionOwnersDir();
+// Linux uses a single host path, even when /tmp is restricted. Do not fall
+// back to TMPDIR, HOME, or another parent on a per-launch or per-lease basis.
+const SYSTEM_SESSION_TEMP = process.platform === "darwin" ? "/private/tmp" : "/var/tmp";
+
+function systemSessionTemp(): string {
+	return (isBunTestRuntime() && process.env[TEST_SESSION_TEMP_ENV]) || SYSTEM_SESSION_TEMP;
 }
 
-/**
- * The lock path of a session's ownership lease, shared by every acquirer and
- * prober so they cannot disagree on the name. Keyed by the session id from the
- * journal's header, not by the file's path, so every process that reaches the
- * journal (through a symlink, a hard link, or after a move) meets the same
- * lease. Ids read from a file are untrusted: anything but a plain token is
- * hashed so it cannot name a path outside the directory.
- */
-function sessionLeasePath(sessionId: string, createDir: boolean): string {
-	const name = /^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
+function sessionOwnersDir(): string {
+	return (
+		testSessionOwnersDir() ??
+		(process.platform === "win32"
+			? getSessionOwnersDir()
+			: path.join(systemSessionTemp(), `omp-session-owners-${process.geteuid!()}`))
+	);
+}
+
+function draftOwnersDir(): string {
+	return process.platform === "win32"
+		? (testSessionOwnersDir() ?? getLegacySessionOwnersDirs()[0])
+		: sessionOwnersDir();
+}
+
+/** Header IDs are untrusted. Keep the old filename and Windows/abstract-socket key encoding. */
+function sessionLeaseName(sessionId: string): string {
+	return /^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
 		? sessionId
 		: `h-${Bun.hash.wyhash(sessionId).toString(16).padStart(16, "0")}`;
-	const dir = sessionOwnersDir();
-	// Windows (named mutex) locks never touch the filesystem; elsewhere the lock
-	// is a sidecar in that directory. The sidecars are empty and never removed:
-	// unlinking a lock file can split one lease between a holder of the old inode
-	// and a creator of a new one.
-	if (process.platform !== "win32") {
-		if (createDir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-		// The test-run dir sits in the shared OS temp dir, where another local
-		// user could pre-create it or plant a symlink: refuse anything but a
-		// directory this user owns that nobody else can enter. A probe of a
-		// directory nobody created yet still goes to the lock, which on Linux
-		// also sees a lease an older build holds as an abstract socket.
-		let st: fs.Stats;
+}
+
+function assertUserDirectory(dir: string, stat: fs.Stats, privateDir = false): void {
+	if (stat.isDirectory()) {
+		if (process.platform === "win32") return;
+		const owned = stat.uid === process.geteuid!() || (!privateDir && stat.uid === 0);
+		if (owned && (stat.mode & (privateDir ? 0o077 : 0o022)) === 0) return;
+	}
+	throw new Error(`Unsafe session ownership directory: ${dir}`);
+}
+
+function preparePrimaryDirectory(dir: string, create: boolean): void {
+	if (process.platform === "win32") return; // Native mutex names are lexical; no filesystem lookup.
+	const testDir = testSessionOwnersDir();
+	if (!testDir) {
+		const temp = systemSessionTemp();
+		const parent = fs.lstatSync(temp);
+		if (temp !== SYSTEM_SESSION_TEMP) {
+			assertUserDirectory(temp, parent, true);
+		} else {
+			const sticky = (parent.mode & 0o1000) !== 0;
+			const linux = process.platform === "linux";
+			if (!parent.isDirectory() || parent.uid !== 0 || (!sticky && (linux || (parent.mode & 0o022) !== 0))) {
+				throw new Error(`Unsafe system session ownership parent: ${temp}`);
+			}
+			if (linux && create) fs.accessSync(temp, fs.constants.W_OK | fs.constants.X_OK);
+		}
+	}
+	if (create) {
 		try {
-			st = fs.lstatSync(dir);
-		} catch (err) {
-			if (!createDir && isEnoent(err)) return path.join(dir, name);
-			throw err;
-		}
-		const uid = process.getuid?.();
-		if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
-			throw new Error(`Session ownership lease directory ${dir} is not a private directory owned by this user`);
+			fs.mkdirSync(dir, { mode: 0o700, recursive: testDir !== undefined });
+		} catch (error) {
+			if (!hasFsCode(error, "EEXIST")) throw error;
 		}
 	}
-	return path.join(dir, name);
+	const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+	if (stat) assertUserDirectory(dir, stat, true);
 }
 
-/**
- * Take a session's ownership lease without waiting, or `null` while another
- * process holds it. A process writing the session holds it (see
- * `FileSessionStorage.claimSession`) until it exits; `omp gc` takes it to
- * delete a session no running process owns. Throws when the lock cannot be
- * probed.
- */
-export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null {
-	return tryAcquireFileLock(sessionLeasePath(sessionId, true));
+function readOnlyNamespace(error: unknown): boolean {
+	return hasFsCode(error, "EROFS") || hasFsCode(error, "EACCES") || hasFsCode(error, "EPERM");
 }
 
-/**
- * Whether a process, this one included, holds a session's ownership lease,
- * observed without taking it, so it never makes a concurrent claim fork the
- * session (see `isFileLockHeld`). `null` when
- * the lease cannot be probed. Never throws.
- */
-export function isSessionLeaseHeld(sessionId: string): boolean | null {
+/** Validate the ownership suffix and create it only for explicitly known legacy namespaces. */
+function legacyDirectoryExists(dir: string, create: boolean): boolean {
+	const run = path.dirname(dir);
+	const root = path.dirname(run);
+	let rootStat = fs.lstatSync(root, { throwIfNoEntry: false });
+	if (!rootStat && create) {
+		try {
+			fs.mkdirSync(root, { mode: 0o700 });
+		} catch (error) {
+			if (isEnoent(error) || readOnlyNamespace(error)) return false;
+			if (!hasFsCode(error, "EEXIST")) throw error;
+		}
+		rootStat = fs.lstatSync(root, { throwIfNoEntry: false });
+	}
+	if (!rootStat) return false;
+	assertUserDirectory(root, rootStat);
+	for (const step of [run, dir]) {
+		let stat = fs.lstatSync(step, { throwIfNoEntry: false });
+		if (!stat && create) {
+			try {
+				fs.mkdirSync(step, { mode: 0o700 });
+			} catch (error) {
+				if (readOnlyNamespace(error)) return false;
+				if (!hasFsCode(error, "EEXIST")) throw error;
+			}
+			stat = fs.lstatSync(step, { throwIfNoEntry: false });
+		}
+		if (!stat) return false;
+		assertUserDirectory(step, stat, step === dir);
+	}
+	return true;
+}
+
+function sessionLockFile(leasePath: string): string | undefined {
+	const file = `${leasePath}.lock`;
+	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (!stat) return undefined;
+	if (!stat.isFile() || stat.uid !== process.geteuid!() || (stat.mode & 0o022) !== 0) {
+		throw new Error(`Unsafe session ownership lock: ${file}`);
+	}
+	return file;
+}
+
+/** Discover only a recognized managed journal bucket and its fixed config layout, not arbitrary ancestors. */
+function journalOwnersDirs(file: string, cwd: string): string[] {
+	let physicalFile: string;
 	try {
-		return isFileLockHeld(sessionLeasePath(sessionId, false));
-	} catch {
-		return null;
+		physicalFile = fs.realpathSync(file);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
 	}
+	const bucket = path.dirname(physicalFile);
+	const sessions = path.dirname(bucket);
+	if (path.basename(sessions) !== "sessions") return [];
+	const agent = path.dirname(sessions);
+	if (path.basename(agent) !== "agent" || !resolveManagedSessionRoot(bucket, cwd)) return [];
+	const config = path.dirname(agent);
+	const profiles = path.dirname(config);
+	// A default config root can itself be named profiles/<name>. If both exact
+	// layouts are plausible, consider both; never enumerate surrounding roots.
+	const roots = path.basename(profiles) === "profiles" ? [path.dirname(profiles), config] : [config];
+	const dirs = roots.map(root => path.join(root, "run", "session-owners"));
+	return process.platform === "win32" ? dirs : dirs.filter(dir => fs.lstatSync(dir, { throwIfNoEntry: false }));
+}
+
+function legacySessionOwnersDirs(file?: string, cwd?: string): readonly string[] {
+	if (testSessionOwnersDir()) return [];
+	const known = getLegacySessionOwnersDirs();
+	if (!file || !cwd || !path.isAbsolute(cwd)) return known;
+	const origins = journalOwnersDirs(file, cwd).filter(dir => !known.includes(dir));
+	return origins.length > 0 ? [...known, ...origins] : known;
+}
+
+/** An old read-only namespace is observed, never taken as an independent fallback. */
+function canHoldLegacyLease(dir: string, leasePath: string, create: boolean): boolean {
+	if (!legacyDirectoryExists(dir, create)) return false;
+	const file = sessionLockFile(leasePath);
+	try {
+		fs.accessSync(file ?? dir, fs.constants.W_OK);
+		return true;
+	} catch (error) {
+		if (readOnlyNamespace(error)) return false;
+		throw error;
+	}
+}
+
+function acquireSessionLease(sessionId: string, file?: string, cwd?: string): FileLockHandle | null {
+	const name = sessionLeaseName(sessionId);
+	const legacy = legacySessionOwnersDirs(file, cwd);
+	const primary = sessionOwnersDir();
+	const leasePath = path.join(primary, name);
+	preparePrimaryDirectory(primary, true);
+	const windows = process.platform === "win32";
+	if (!windows) sessionLockFile(leasePath);
+	const lease = tryAcquireFileLock(leasePath);
+	if (!lease) return null;
+	if (legacy.length === 0) return lease;
+	const leases = [lease];
+	let acquired = false;
+	const release = () => {
+		for (let i = leases.length - 1; i >= 0; i--) leases[i].release();
+	};
+	try {
+		const heldDirs = new Set([windows ? primary : fs.realpathSync(primary)]);
+		for (const dir of legacy) {
+			if (dir === primary) continue;
+			const candidate = path.join(dir, name);
+			// A managed journal can reveal an existing legacy directory, but never
+			// authorizes creating the ownership directory hierarchy in that root.
+			const create = getLegacySessionOwnersDirs().includes(dir);
+			if (!windows && !canHoldLegacyLease(dir, candidate, create)) {
+				if (isFileLockHeld(candidate)) return null; // Includes pre-sidecar Linux owners.
+				continue;
+			}
+			const identity = windows ? dir : fs.realpathSync(dir);
+			if (heldDirs.has(identity)) continue;
+			const legacyLease = tryAcquireFileLock(candidate);
+			if (!legacyLease) return null;
+			heldDirs.add(identity);
+			leases.push(legacyLease);
+		}
+		acquired = true;
+		return { release };
+	} finally {
+		if (!acquired) release();
+	}
+}
+
+/** Take the session-ID lease without waiting. Maintenance may supply the journal it is about to touch. */
+export function tryAcquireSessionLease(sessionId: string, file?: string): FileLockHandle | null {
+	return acquireSessionLease(sessionId, file, file === undefined ? undefined : readSessionHeaderSync(file)?.cwd);
+}
+
+/** Observe without taking any lock; `null` means an applicable namespace could not be probed. */
+export function isSessionLeaseHeld(sessionId: string, file?: string): boolean | null {
+	return probeSessionLease(sessionId, file, file === undefined ? undefined : readSessionHeaderSync(file)?.cwd);
+}
+
+function probeSessionLease(sessionId: string, file?: string, cwd?: string): boolean | null {
+	const primary = sessionOwnersDir();
+	const name = sessionLeaseName(sessionId);
+	let unknown = false;
+	const observe = (dir: string, primaryNamespace: boolean) => {
+		try {
+			const leasePath = path.join(dir, name);
+			if (process.platform !== "win32") {
+				if (primaryNamespace) {
+					preparePrimaryDirectory(dir, false);
+					sessionLockFile(leasePath);
+				} else if (legacyDirectoryExists(dir, false)) {
+					sessionLockFile(leasePath);
+				}
+			}
+			return isFileLockHeld(leasePath);
+		} catch {
+			unknown = true;
+			return false;
+		}
+	};
+	if (observe(primary, true)) return true;
+	try {
+		for (const dir of legacySessionOwnersDirs(file, cwd)) {
+			if (dir !== primary && observe(dir, false)) return true;
+		}
+	} catch {
+		unknown = true;
+	}
+	return unknown ? null : false;
 }
 
 /** Session ids whose lease is held, and those whose lease could not be probed; the rest are free. */
@@ -711,7 +894,17 @@ function projectMoveLockPath(): string {
 
 /** Check draft ownership while the caller holds the project-move lock. */
 export function findActiveSessionDraft(affected: (cwd: string) => boolean): string | undefined {
-	const dir = sessionOwnersDir();
+	const primary = draftOwnersDir();
+	for (const dir of new Set([primary, ...legacySessionOwnersDirs()])) {
+		if (dir === primary && process.platform !== "win32") preparePrimaryDirectory(dir, false);
+		else if (!testSessionOwnersDir() && !legacyDirectoryExists(dir, false)) continue;
+		const draft = findActiveSessionDraftIn(dir, affected);
+		if (draft !== undefined) return draft;
+	}
+	return undefined;
+}
+
+function findActiveSessionDraftIn(dir: string, affected: (cwd: string) => boolean): string | undefined {
 	let names: string[];
 	try {
 		names = fs.readdirSync(dir);
@@ -725,11 +918,14 @@ export function findActiveSessionDraft(affected: (cwd: string) => boolean): stri
 		try {
 			// The marker's basename is the lease path's basename, including hashed IDs.
 			// A dead owner can leave a stale or partially written marker; don't open it.
-			if (!isFileLockHeld(file.slice(0, -DRAFT_MARKER_SUFFIX.length))) continue;
+			const leasePath = file.slice(0, -DRAFT_MARKER_SUFFIX.length);
+			if (process.platform !== "win32") sessionLockFile(leasePath);
+			if (!isFileLockHeld(leasePath)) continue;
 		} catch {
 			// An indeterminate probe must not let a move proceed past a live draft.
 		}
 		try {
+			if (!fs.lstatSync(file).isFile()) throw new Error(`Unsafe session draft marker: ${file}`);
 			const draft: { id?: unknown; cwd?: unknown; directories?: unknown } = JSON.parse(
 				fs.readFileSync(file, "utf-8"),
 			);
@@ -1448,46 +1644,59 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * The lease is an OS lock (named mutex on Windows, otherwise an OFD or
-	 * `flock` lock on a sidecar under ~/.omp/run/session-owners), so the kernel
-	 * drops a dead owner's claim.
-	 * Never throws: a lock that cannot be taken for another reason counts as
-	 * owned, so it never moves a session off its file.
+	 * The OS drops every lease when its holder dies. Existing journals with an
+	 * unavailable lease are treated as owned elsewhere, never as writable.
 	 */
 	claimSession(
 		sessionId: string,
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
 	): (() => void) | null {
-		const onDisk = readSessionHeaderIdSync(sessionPath);
-		if (onDisk !== undefined && onDisk !== sessionId) return null;
+		const onDisk = readSessionHeaderSync(sessionPath);
+		if (onDisk !== undefined && onDisk.id !== sessionId) return null;
 		let held = sessionLeases.get(sessionId);
 		let draftMarker: string | undefined;
 		if (!held) {
-			let lease: FileLockHandle | null;
+			let lease: FileLockHandle | null = null;
 			const draftCwd = onDisk === undefined ? options?.draftCwd : undefined;
 			const moveLock = draftCwd === undefined ? undefined : acquireDraftMoveLock();
 			try {
-				lease = tryAcquireSessionLease(sessionId);
+				lease = acquireSessionLease(sessionId, sessionPath, onDisk?.cwd);
 				if (lease && draftCwd !== undefined) {
-					const marker = `${sessionLeasePath(sessionId, true)}${DRAFT_MARKER_SUFFIX}`;
-					fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
+					const dir = draftOwnersDir();
+					if (process.platform === "win32") {
+						if (testSessionOwnersDir()) {
+							fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+						} else if (!legacyDirectoryExists(dir, true)) {
+							throw new Error(`Cannot register a session draft in ${dir}`);
+						}
+					}
+					const marker = path.join(dir, `${sessionLeaseName(sessionId)}${DRAFT_MARKER_SUFFIX}`);
+					const previous = fs.lstatSync(marker, { throwIfNoEntry: false });
+					if (previous && !previous.isFile()) throw new Error(`Unsafe session draft marker: ${marker}`);
+					const fd = fs.openSync(
+						marker,
+						fs.constants.O_CREAT |
+							fs.constants.O_WRONLY |
+							(previous ? fs.constants.O_TRUNC : fs.constants.O_EXCL) |
+							(fs.constants.O_NOFOLLOW ?? 0),
+						0o600,
+					);
 					try {
 						fs.writeFileSync(
-							marker,
+							fd,
 							JSON.stringify({ id: sessionId, cwd: draftCwd, directories: options?.draftDirectories }),
-							{ mode: 0o600 },
 						);
-					} catch (error) {
-						lease.release();
-						throw error;
+					} finally {
+						fs.closeSync(fd);
 					}
 					draftMarker = marker;
 				}
 			} catch (err) {
+				lease?.release();
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
 				if (draftCwd !== undefined) throw err;
-				return () => {};
+				return null;
 			} finally {
 				moveLock?.release();
 			}
@@ -1513,11 +1722,11 @@ export class FileSessionStorage implements SessionStorage {
 		};
 	}
 
-	/** A session this process holds, or whose lease cannot be probed, is not owned elsewhere. */
+	/** Fail closed for an existing journal when its ownership cannot be observed. */
 	isSessionOwnedElsewhere(sessionPath: string): boolean {
-		const sessionId = readSessionHeaderIdSync(sessionPath);
-		if (sessionId === undefined || sessionLeases.has(sessionId)) return false;
-		return isSessionLeaseHeld(sessionId) === true;
+		const header = readSessionHeaderSync(sessionPath);
+		if (!header || sessionLeases.has(header.id)) return false;
+		return probeSessionLease(header.id, sessionPath, header.cwd) !== false;
 	}
 
 	/**

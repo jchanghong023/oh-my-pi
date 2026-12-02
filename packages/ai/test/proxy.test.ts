@@ -310,7 +310,7 @@ describe("installGlobalProxyFetch", () => {
 		expect(calls[0].proxy).toBeUndefined();
 	});
 
-	it("honors WinInet host, port, and local bypass rules in the system tier only", async () => {
+	it("fork regression: company domains bypass only the system proxy, alongside WinInet bypass rules", async () => {
 		__setWindowsSystemProxyReader(() =>
 			parseInternetSettingsProxy(`
 				ProxyEnable    REG_DWORD    0x1
@@ -319,15 +319,24 @@ describe("installGlobalProxyFetch", () => {
 			`),
 		);
 		installGlobalProxyFetch();
-		for (const url of ["https://build.office.test", "https://fileserver", "https://dash.example.test"]) {
+		const company = "https://build.huawei.com";
+		for (const url of ["https://build.office.test", "https://fileserver", "https://dash.example.test", company]) {
 			await fetch(url);
 		}
 		await fetch("http://dash.example.test");
-		await fetch("https://build.office.test", { proxy: PROXY });
+		await fetch(company, { proxy: PROXY });
 		Bun.env.HTTPS_PROXY = "http://explicit-proxy.test:8080";
-		await fetch("https://build.office.test");
+		await fetch(company);
 		// The mock sees an unset proxy for standard env routes: Bun resolves the environment itself.
-		expect(calls.map(call => call.proxy)).toEqual([undefined, undefined, undefined, PROXY, PROXY, undefined]);
+		expect(calls.map(call => call.proxy)).toEqual([
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			PROXY,
+			PROXY,
+			undefined,
+		]);
 	});
 
 	it("carries Request semantics across manually followed redirect hops", async () => {

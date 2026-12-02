@@ -1,6 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai/types";
-import { CodeAgentTokenCache, getCodeAgentModels, streamCodeAgent } from "../../src/config/codeagent-provider";
+import {
+	CodeAgentTokenCache,
+	getCodeAgentModels,
+	readCodeAgentRegistryToken,
+	streamCodeAgent,
+} from "../../src/config/codeagent-provider";
+import { restoreEnvValue } from "../helpers/settings-test-state";
 
 const TOKEN_A = "synthetic-codeagent-token-a";
 const TOKEN_B = "synthetic-codeagent-token-b";
@@ -42,6 +48,41 @@ function errorEvent(events: AssistantMessageEvent[]): ErrorEvent {
 }
 
 describe("CodeAgent credentials", () => {
+	test.skipIf(process.platform !== "win32")(
+		"fork regression: CodeAgent reads the current user's registry rather than an inherited token",
+		() => {
+			const previousOffline = process.env.OMP_OFFLINE;
+			const envKey = "JCH_CODEAGENT3_X_AUTH_TOKEN";
+			const previousToken = process.env[envKey];
+			const registry = spyOn(Bun, "spawnSync");
+			try {
+				restoreEnvValue("OMP_OFFLINE", undefined);
+				restoreEnvValue(envKey, "untrusted-inherited-token");
+				registry.mockReturnValue({
+					stdout: Buffer.from(`\r\nHKEY_CURRENT_USER\\Environment\r\n    ${envKey}    REG_SZ    ${TOKEN_A}\r\n`),
+					exitCode: 0,
+					success: true,
+				} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
+				expect(readCodeAgentRegistryToken()).toBe(TOKEN_A);
+				expect(registry).toHaveBeenLastCalledWith(
+					["reg.exe", "query", "HKCU\\Environment", "/v", envKey],
+					expect.anything(),
+				);
+
+				registry.mockReturnValue({
+					stdout: Buffer.alloc(0),
+					exitCode: 1,
+					success: false,
+				} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
+				expect(readCodeAgentRegistryToken()).toBeUndefined();
+			} finally {
+				registry.mockRestore();
+				restoreEnvValue(envKey, previousToken);
+				restoreEnvValue("OMP_OFFLINE", previousOffline);
+			}
+		},
+	);
+
 	test("auth rejection reports a safe error, refreshes once and never replays", async () => {
 		let reads = 0;
 		const tokens: (string | null)[] = [];

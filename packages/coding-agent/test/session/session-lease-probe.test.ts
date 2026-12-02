@@ -1,19 +1,83 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_STORAGE_MODULE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
+const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../../src/session/session-manager.ts");
+const FILE_LOCK_MODULE = path.join(import.meta.dir, "../../../utils/src/file-lock.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
+
+type LeaseChild = Bun.Subprocess<"pipe", "pipe", "pipe">;
 
 const uniqueId = (label: string) => `lease-probe-${label}-${process.pid}-${Bun.nanoseconds()}`;
 
 /** Runs `body` in a subprocess; argv: id, session path. */
-async function spawnScript(tempDir: TempDir, name: string, sessionId: string, body: string, env = process.env) {
+async function spawnScript(
+	tempDir: TempDir,
+	name: string,
+	sessionId: string,
+	body: string,
+	env = process.env,
+	file = tempDir.join(`${name}.jsonl`),
+) {
 	const script = tempDir.join(`${name}.ts`);
 	await Bun.write(script, `import { FileSessionStorage } from ${JSON.stringify(SESSION_STORAGE_MODULE)};\n${body}`);
 	const io = { stdin: "pipe", stdout: "pipe", stderr: "pipe" } as const;
-	return Bun.spawn([process.execPath, script, sessionId, tempDir.join(`${name}.jsonl`)], { ...io, env });
+	return Bun.spawn([process.execPath, script, sessionId, file], { ...io, env });
+}
+
+/** Exercise the production namespace selection without touching real HOME or system temp sidecars. */
+function isolatedOwnershipEnv(temp: TempDir, configRoot: string, home = temp.join("home")) {
+	const systemTemp = temp.join("system-temp");
+	for (const dir of [home, configRoot, systemTemp]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	return {
+		...process.env,
+		HOME: home,
+		USERPROFILE: home,
+		OMP_CONFIG_ROOT: configRoot,
+		OMP_PROFILE: "",
+		PI_PROFILE: "",
+		PI_CONFIG_DIR: ".omp",
+		PI_CODING_AGENT_DIR: "",
+		XDG_STATE_HOME: "",
+		PI_TEST_RUNTIME: "1",
+		PI_TEST_SESSION_OWNERS_DIR: "",
+		PI_TEST_SESSION_OWNERS_TMP: systemTemp,
+	};
+}
+
+const TRY_LEASE = `
+import { isSessionLeaseHeld, tryAcquireSessionLease } from ${JSON.stringify(SESSION_STORAGE_MODULE)};
+const [id, file] = process.argv.slice(2);
+const held = isSessionLeaseHeld(id, file);
+const lock = tryAcquireSessionLease(id, file);
+lock?.release();
+const claim = new FileSessionStorage().claimSession(id, file);
+claim?.();
+process.stdout.write(JSON.stringify({ held, acquired: !!lock, claimed: !!claim }));`;
+
+async function outputOf(child: LeaseChild): Promise<string> {
+	child.stdin.end();
+	const [code, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]);
+	expect(code, stderr).toBe(0);
+	return stdout;
+}
+
+async function ownerReady(child: LeaseChild) {
+	const reader = child.stdout.getReader();
+	try {
+		const { value } = await reader.read();
+		expect(new TextDecoder().decode(value)).toBe("claimed\n");
+	} finally {
+		reader.releaseLock();
+	}
 }
 
 /** Another process that claims `sessionId` like a writing omp and holds it until stdin closes. */
@@ -134,4 +198,115 @@ process.stdout.write(String(failures));`,
 		}
 		expect(isSessionLeaseHeld(heldId)).toBe(false);
 	}, 60_000);
+
+	it.skipIf(process.platform === "win32" || process.geteuid?.() === 0)(
+		"persists a new session under the writable custom root when HOME is read-only",
+		async () => {
+			using temp = TempDir.createSync("@omp-lease-readonly-home-");
+			const config = temp.join("config");
+			const env = isolatedOwnershipEnv(temp, config);
+			const homeConfig = path.join(env.HOME, ".omp");
+			fs.mkdirSync(homeConfig, { mode: 0o500 });
+			fs.chmodSync(env.HOME, 0o500);
+			try {
+				const child = await spawnScript(
+					temp,
+					"create",
+					uniqueId("readonly-home"),
+					`import { SessionManager } from ${JSON.stringify(SESSION_MANAGER_MODULE)};
+const manager = SessionManager.create(${JSON.stringify(temp.path())});
+try {
+	await manager.ensureOnDisk();
+	process.stdout.write(JSON.stringify(manager.getSessionFile()));
+} finally {
+	await manager.close();
+}`,
+					env,
+				);
+				const file: string = JSON.parse(await outputOf(child));
+				expect(file).toStartWith(`${config}${path.sep}`);
+				expect(await Bun.file(file).exists()).toBe(true);
+				expect(fs.readdirSync(homeConfig)).toEqual([]);
+			} finally {
+				fs.chmodSync(env.HOME, 0o700);
+				fs.chmodSync(homeConfig, 0o700);
+			}
+		},
+	);
+
+	it("contends on the same absolute journal across distinct writable config roots and read-only HOME", async () => {
+		using temp = TempDir.createSync("@omp-lease-cross-root-");
+		const id = uniqueId("cross-root");
+		const file = temp.join("shared.jsonl");
+		await Bun.write(file, `${JSON.stringify({ type: "session", id, cwd: temp.path() })}\n`);
+		const envA = isolatedOwnershipEnv(temp, temp.join("a"));
+		const homeB = process.platform === "win32" ? envA.HOME : temp.join("other-home");
+		const envB = { ...isolatedOwnershipEnv(temp, temp.join("b"), homeB), TMPDIR: temp.join("b") };
+		const owner = await spawnScript(
+			temp,
+			"shared-owner",
+			id,
+			`const release = new FileSessionStorage().claimSession(process.argv[2], process.argv[3]);
+try {
+	process.stdout.write(release ? "claimed\\n" : "refused\\n");
+	for await (const _ of console) {}
+} finally { release?.(); }`,
+			envA,
+			file,
+		);
+		try {
+			await ownerReady(owner);
+			const blocked = async () =>
+				JSON.parse(await outputOf(await spawnScript(temp, "shared-contender", id, TRY_LEASE, envB, file)));
+			expect(await blocked()).toEqual({ held: true, acquired: false, claimed: false });
+			if (process.platform !== "win32" && process.geteuid?.() !== 0) {
+				fs.chmodSync(homeB, 0o500);
+				try {
+					expect(await blocked()).toEqual({ held: true, acquired: false, claimed: false });
+				} finally {
+					fs.chmodSync(homeB, 0o700);
+				}
+			}
+		} finally {
+			owner.stdin.end();
+			await owner.exited;
+		}
+	}, 15_000);
+
+	it.each(["home", "managed-root"])(
+		"blocks acquisition and probes on a live pre-upgrade lease at %s",
+		async legacy => {
+			using temp = TempDir.createSync("@omp-lease-legacy-root-");
+			const id = uniqueId("legacy");
+			const cwd = temp.path();
+			const root = temp.join("legacy-root");
+			const current = isolatedOwnershipEnv(temp, temp.join("current-root"));
+			const owners = path.join(legacy === "home" ? path.join(current.HOME, ".omp") : root, "run", "session-owners");
+			fs.mkdirSync(owners, { recursive: true, mode: 0o700 });
+			const session = path.join(sessionDirForCwd(cwd, path.join(root, "agent", "sessions")), "shared.jsonl");
+			await Bun.write(session, `${JSON.stringify({ type: "session", id, cwd })}\n`);
+			const old = await spawnScript(
+				temp,
+				"legacy-owner",
+				id,
+				`import { tryAcquireFileLock } from ${JSON.stringify(FILE_LOCK_MODULE)};
+const lock = tryAcquireFileLock(${JSON.stringify(path.join(owners, id))});
+try {
+	process.stdout.write(lock ? "claimed\\n" : "refused\\n");
+	for await (const _ of console) {}
+} finally { lock?.release(); }`,
+				current,
+			);
+			const observe = async () =>
+				JSON.parse(await outputOf(await spawnScript(temp, "legacy-contender", id, TRY_LEASE, current, session)));
+			try {
+				await ownerReady(old);
+				expect(await observe()).toEqual({ held: true, acquired: false, claimed: false });
+			} finally {
+				old.stdin.end();
+				await old.exited;
+			}
+			expect(await observe()).toEqual({ held: false, acquired: true, claimed: true });
+		},
+	);
 });

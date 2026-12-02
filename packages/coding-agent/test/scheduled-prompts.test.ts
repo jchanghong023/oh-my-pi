@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { scheduler as eventLoop } from "node:timers/promises";
 import type { UsageLimit } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	BUSY_RETRY_MS,
 	PromptScheduler,
@@ -14,11 +16,12 @@ import {
 	type ScheduledPrompt,
 	type ScheduledPromptDelivery,
 	type ScheduledPromptsEntryData,
+	type SchedulerClock,
 	resolveRateLimitResetAt,
 	resolveScheduleWhen,
 } from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
 
@@ -103,10 +106,30 @@ describe("resolveRateLimitResetAt", () => {
 	});
 });
 
+function manualClock(now = Date.now()) {
+	const timers = new Set<{ at: number; fire: () => Promise<void> }>();
+	const clock: SchedulerClock = {
+		now: () => now,
+		setTimer: (fire, delayMs) => {
+			const timer = { at: now + delayMs, fire };
+			timers.add(timer);
+			return () => timers.delete(timer);
+		},
+	};
+	return {
+		clock,
+		async advance(ms: number): Promise<void> {
+			now += ms;
+			for (const timer of [...timers].sort((a, b) => a.at - b.at)) {
+				if (timer.at <= now && timers.delete(timer)) await timer.fire();
+			}
+		},
+	};
+}
+
 /** Scheduler over an empty session and a clock that moves only through `advance`. */
 function fakeScheduler(deliver: (prompt: ScheduledPrompt) => ScheduledPromptDelivery) {
-	let now = 0;
-	const timers = new Set<{ at: number; fire: () => void }>();
+	const { clock, advance } = manualClock(0);
 	const snapshots: ScheduledPromptsEntryData[] = [];
 	const delivered: string[] = [];
 	const scheduler = new PromptScheduler({
@@ -119,23 +142,8 @@ function fakeScheduler(deliver: (prompt: ScheduledPrompt) => ScheduledPromptDeli
 			if (outcome === "done") delivered.push(prompt.text);
 			return outcome;
 		},
-		clock: {
-			now: () => now,
-			setTimer: (fire, delayMs) => {
-				const timer = { at: now + delayMs, fire };
-				timers.add(timer);
-				return () => timers.delete(timer);
-			},
-		},
+		clock,
 	});
-	const advance = async (ms: number): Promise<void> => {
-		now += ms;
-		for (const timer of [...timers].sort((a, b) => a.at - b.at)) {
-			if (timer.at > now || !timers.delete(timer)) continue;
-			timer.fire();
-			for (let i = 0; i < 10; i++) await eventLoop.yield();
-		}
-	};
 	return { scheduler, delivered, advance, persisted: () => snapshots.at(-1) };
 }
 
@@ -190,6 +198,44 @@ describe("PromptScheduler", () => {
 	});
 });
 
+function parkResponse(text: string) {
+	const entered = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	return {
+		entered: entered.promise,
+		release: gate.resolve,
+		respond: async (): Promise<MockResponse> => {
+			entered.resolve();
+			await gate.promise;
+			return { content: [text] };
+		},
+	};
+}
+
+async function queueDueSchedule(
+	session: AgentSession,
+	time: { clock: SchedulerClock; advance(ms: number): Promise<void> },
+	text: string,
+	onQueued?: () => void,
+): Promise<ScheduledPrompt> {
+	let published = false;
+	const unsubscribe = session.agent.onQueueChange(() => {
+		if (!session.getQueuedMessages().followUp.includes(text)) return;
+		published = true;
+		unsubscribe();
+		onQueued?.();
+	});
+	try {
+		const scheduled = session.scheduledPrompts.add(text, time.clock.now());
+		session.scheduledPrompts.start();
+		await time.advance(0);
+		expect(published).toBe(true);
+		return scheduled;
+	} finally {
+		unsubscribe();
+	}
+}
+
 describe("AgentSession scheduled prompts", () => {
 	it("survive reopening the session file, and ids keep counting", async () => {
 		const first = createTestSession({ sessionManager: "persisted" });
@@ -240,41 +286,166 @@ describe("AgentSession scheduled prompts", () => {
 		expect(turns).toEqual(["first", "first answer", "scheduled hello", "second answer"]);
 	});
 
+	it("does not redispatch a scheduled prompt promoted to steering before it reaches the transcript", async () => {
+		const time = manualClock();
+		const parked = parkResponse("first answer");
+		const { session, sessionManager } = createTestSession({
+			config: { scheduledPromptClock: time.clock },
+			responses: [parked.respond, { content: ["scheduled answer"] }],
+		});
+		onDispose(parked.release);
+		const running = session.prompt("previous task");
+		try {
+			await parked.entered;
+			const scheduled = await queueDueSchedule(session, time, "one promoted delivery");
+			expect(session.promoteQueuedMessage(scheduled.text)).toBe(true);
+			await time.advance(BUSY_RETRY_MS);
+			expect(session.getQueuedMessages()).toMatchObject({
+				steering: [scheduled.text],
+				followUp: [],
+			});
+
+			parked.release();
+			await running;
+			await session.waitForRunEnd();
+			expect(
+				sessionManager
+					.getEntriesView()
+					.filter(entry => entry.type === "message" && entry.scheduledPromptId === scheduled.id),
+			).toHaveLength(1);
+			expect(session.messages.filter(message => message.role === "user")).toHaveLength(2);
+		} finally {
+			parked.release();
+			session.scheduledPrompts.stop();
+		}
+	});
+
+	it("does not redispatch a scheduled prompt parked during an IRC wake", async () => {
+		const time = manualClock();
+		const parked = parkResponse("interrupted task");
+		const wake = parkResponse("peer reply");
+		const { session } = createTestSession({
+			config: { scheduledPromptClock: time.clock },
+			responses: [parked.respond, wake.respond],
+		});
+		onDispose(() => {
+			parked.release();
+			wake.release();
+		});
+		const running = session.prompt("previous task");
+		try {
+			await parked.entered;
+			const scheduled = await queueDueSchedule(session, time, "parked scheduled delivery");
+			const queued = session.agent.peekFollowUpQueue().at(-1)!;
+			expect(
+				await session.deliverIrcMessage({ id: "wake", from: "peer", to: "me", body: "ping", ts: Date.now() }),
+			).toBe("injected");
+			const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+			parked.release();
+			await Promise.all([running, aborting, wake.entered]);
+			expect(session.heldQueuedMessages.has(queued)).toBe(true);
+
+			await time.advance(BUSY_RETRY_MS);
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+			wake.release();
+			await session.waitForRunEnd();
+			expect(session.agent.peekFollowUpQueue().at(-1)).toBe(queued);
+			expect(session.getQueuedMessages().followUp).toEqual([scheduled.text]);
+		} finally {
+			parked.release();
+			wake.release();
+			session.scheduledPrompts.stop();
+		}
+	});
+
+	it("hands a queued schedule back on Esc only once and durably retires just that schedule", async () => {
+		const time = manualClock();
+		const parked = parkResponse("interrupted task");
+		const { session, sessionManager, mock } = createTestSession({
+			sessionManager: "persisted",
+			config: { scheduledPromptClock: time.clock },
+			responses: [parked.respond],
+		});
+		onDispose(parked.release);
+		const running = session.prompt("previous task");
+		try {
+			await parked.entered;
+			const text = "return to draft";
+			const later = session.scheduledPrompts.add(text, time.clock.now() + HOUR);
+			const restored: string[][] = [];
+			// The user message must own its schedule when first announced,
+			// even if a queue listener immediately takes it back on Esc.
+			await queueDueSchedule(session, time, text, () => {
+				const queue = session.clearQueue({ forInterrupt: true });
+				restored.push(queue.followUp.map(message => message.text));
+			});
+			const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+			parked.release();
+			await Promise.all([running, aborting]);
+			expect(restored).toEqual([[text]]);
+			expect(session.clearQueue({ forInterrupt: true })).toEqual({ steering: [], followUp: [] });
+
+			await time.advance(BUSY_RETRY_MS);
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+			expect(session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual([later.id]);
+
+			const reopened = createTestSession({
+				sessionManager: await SessionManager.open(sessionManager.getSessionFile()!),
+			});
+			expect(reopened.session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual([later.id]);
+		} finally {
+			parked.release();
+			session.scheduledPrompts.stop();
+		}
+	});
+
 	it("keeps a due prompt across reopen when the previous run never admitted it", async () => {
-		const held = Promise.withResolvers<void>();
-		const started = Promise.withResolvers<void>();
+		const time = manualClock();
+		const parked = parkResponse("interrupted answer");
 		const { session, sessionManager } = createTestSession({
 			sessionManager: "persisted",
-			responses: [
-				async () => {
-					started.resolve();
-					await held.promise;
-					return { content: ["interrupted answer"] };
-				},
-			],
+			config: { scheduledPromptClock: time.clock },
+			responses: [parked.respond],
 		});
+		onDispose(parked.release);
 		const file = sessionManager.getSessionFile()!;
 		const running = session.prompt("previous task");
-		await started.promise;
-		session.scheduledPrompts.add("survive the exit", Date.now() - 1);
-		session.scheduledPrompts.start();
-		while (session.getQueuedMessages().followUp.length === 0) await eventLoop.yield();
-		session.scheduledPrompts.stop();
-		const abort = session.abort({ deliverQueuedMessages: false });
-		held.resolve();
-		await Promise.all([running, abort]);
-		await session.dispose();
+		try {
+			await parked.entered;
+			await queueDueSchedule(session, time, "survive the exit");
+			session.scheduledPrompts.stop();
+			const aborting = session.abort({ deliverQueuedMessages: false });
+			parked.release();
+			await Promise.all([running, aborting]);
+			await session.dispose();
+		} finally {
+			parked.release();
+			session.scheduledPrompts.stop();
+		}
 
 		const reopened = createTestSession({
 			sessionManager: await SessionManager.open(file),
+			config: { scheduledPromptClock: time.clock },
 			responses: [{ content: ["scheduled answer"] }],
 		});
 		expect(reopened.session.scheduledPrompts.prompts.map(prompt => prompt.text)).toEqual(["survive the exit"]);
-		reopened.session.scheduledPrompts.start();
-		while (reopened.session.scheduledPrompts.prompts.length > 0) await eventLoop.yield();
-		await reopened.session.waitForRunEnd();
-		expect(reopened.mock.calls).toHaveLength(1);
-		expect(JSON.stringify(reopened.mock.calls[0]?.context.messages)).toContain("survive the exit");
+		const admitted = Promise.withResolvers<void>();
+		const unsubscribe = reopened.session.scheduledPrompts.subscribe(() => {
+			if (reopened.session.scheduledPrompts.prompts.length === 0) admitted.resolve();
+		});
+		try {
+			reopened.session.scheduledPrompts.start();
+			await time.advance(0);
+			await reopened.session.waitForAdmittedSubmissions();
+			await reopened.session.waitForRunEnd();
+			expect(reopened.mock.calls).toHaveLength(1);
+			expect(JSON.stringify(reopened.mock.calls[0]?.context.messages)).toContain("survive the exit");
+			await admitted.promise;
+		} finally {
+			unsubscribe();
+			reopened.session.scheduledPrompts.stop();
+		}
 	});
 
 	it("reconciles a durable user message even when the removal snapshot was not written", async () => {

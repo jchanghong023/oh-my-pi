@@ -189,8 +189,13 @@ export async function forgetTab(tabId: number): Promise<void> {
 /** What the overlay's controls reach in the rest of the worker. */
 export interface OverlayEventDeps {
 	emit(event: PanelEvent): void;
-	/** Whether this tab's window has a panel that could stop a collab turn. */
-	panelConnected(windowId: number): boolean;
+	emitTo(port: chrome.runtime.Port, event: PanelEvent): boolean;
+	hasPanel(windowId: number): boolean;
+	stopPanel(
+		tabId: number,
+		rpcSessionKey: string | undefined,
+	): { port: chrome.runtime.Port; sessionKey: string } | undefined;
+	showsRpcSession(port: chrome.runtime.Port, sessionKey: string): boolean;
 }
 
 function isOverlayEvent(message: unknown): message is OverlayEvent {
@@ -210,40 +215,56 @@ export function installOverlayEvents(
 	deps: OverlayEventDeps,
 ): {
 	takeOpen(windowId: number): Promise<RpcSessionInfo | null>;
-	acceptStop(request: PanelRequestMap["acceptOverlayStop"][0]): Promise<boolean>;
+	acceptStop(request: PanelRequestMap["acceptOverlayStop"][0], port: chrome.runtime.Port): Promise<boolean>;
 } {
 	// Open is consumed by a listening panel or during boot. Keep the tab, not the potentially stale owner.
 	const opened = new Map<number, number>();
-	const offers = new Map<string, { tabId: number; sessionKey: string; accept(): void }>();
-	const abort = async (tabId: number, windowId: number): Promise<boolean> => {
-		const sessionKey = await sessions.withTabOwner(tabId, session => session.sessionKey);
-		const panel = deps.panelConnected(windowId);
-		if (sessionKey === undefined) {
-			if (panel) deps.emit({ event: "overlay", windowId, tabId, action: "stop" });
-			return panel;
-		}
-		if (panel) {
+	const offers = new Map<string, { tabId: number; sessionKey: string; port: chrome.runtime.Port; accept(): void }>();
+	const abort = (tabId: number): Promise<boolean> =>
+		sessions.withTabOwner(tabId, async owner => {
+			const sessionKey = owner?.sessionKey;
+			const panel = deps.stopPanel(tabId, sessionKey);
+			if (sessionKey === undefined) {
+				return (
+					panel !== undefined &&
+					deps.emitTo(panel.port, {
+						event: "overlay",
+						tabId,
+						action: "stop",
+						owner: { kind: "collab", sessionKey: panel.sessionKey },
+					})
+				);
+			}
+			if (!panel) {
+				sessions.send(sessionKey, RPC_ABORT_LINE);
+				return true;
+			}
 			const token = crypto.randomUUID();
 			const ack = Promise.withResolvers<boolean>();
-			offers.set(token, { tabId, sessionKey, accept: () => ack.resolve(true) });
+			offers.set(token, { tabId, sessionKey, port: panel.port, accept: () => ack.resolve(true) });
 			const timer = setTimeout(() => {
 				offers.delete(token);
 				ack.resolve(false);
 			}, PANEL_STOP_ACK_MS);
 			try {
-				deps.emit({ event: "overlay", windowId, tabId, action: "stop", owner: { sessionKey, token } });
-				if (await ack.promise) return true;
+				const posted = deps.emitTo(panel.port, {
+					event: "overlay",
+					tabId,
+					action: "stop",
+					owner: { kind: "rpc", sessionKey, token },
+				});
+				if (posted && (await ack.promise)) return true;
 			} finally {
 				clearTimeout(timer);
 				offers.delete(token);
 			}
-		}
-		// The owner may have changed while the panel had its chance to stop it.
-		return (await sessions.withTabOwner(tabId, session => {
-			sessions.send(session.sessionKey, RPC_ABORT_LINE);
-			return true;
-		})) ?? false;
-	};
+			// The owner may have changed while the panel had its chance to stop it.
+			return await sessions.withTabOwner(tabId, session => {
+				if (!session) return false;
+				sessions.send(session.sessionKey, RPC_ABORT_LINE);
+				return true;
+			});
+		});
 	// Activity stored before a worker restart is still on screen.
 	void activities.get().then(reportWorking);
 	chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
@@ -257,13 +278,13 @@ export function installOverlayEvents(
 				opened.set(windowId, tabId);
 				// Called synchronously so the click in the page still counts as the user gesture `open` requires.
 				chrome.sidePanel.open({ windowId }).catch(() => {
-					if (!deps.panelConnected(windowId) && opened.get(windowId) === tabId) opened.delete(windowId);
+					if (!deps.hasPanel(windowId) && opened.get(windowId) === tabId) opened.delete(windowId);
 				});
 				deps.emit({ event: "overlay", windowId, tabId, action: "open" });
 				break;
 			}
 			case "stop": {
-				void abort(tabId, tab.windowId)
+				void abort(tabId)
 					.catch(() => false)
 					.then(delivered => overlayIfPresent(tabId, { omp: "overlay", op: "stopAck", delivered }, true))
 					.catch(() => {});
@@ -287,19 +308,21 @@ export function installOverlayEvents(
 			const tabId = opened.get(windowId);
 			if (tabId === undefined) return null;
 			opened.delete(windowId);
-			return (await sessions.withTabOwner(tabId, session => session)) ?? null;
+			return await sessions.withTabOwner(tabId, session => session ?? null);
 		},
-		async acceptStop({ token, sessionKey, commandId }) {
+		async acceptStop({ token, sessionKey, commandId }, port) {
 			const offer = offers.get(token);
-			if (offer?.sessionKey !== sessionKey) return false;
-			return (await sessions.withTabOwner(offer.tabId, owner => {
-				if (offers.get(token) !== offer || owner.sessionKey !== sessionKey) return false;
+			if (offer?.sessionKey !== sessionKey || offer.port !== port) return false;
+			return await sessions.withTabOwner(offer.tabId, owner => {
+				if (offers.get(token) !== offer || owner?.sessionKey !== sessionKey || !deps.showsRpcSession(port, sessionKey)) {
+					return false;
+				}
 				// Acknowledge only after posting the exact panel RPC to the owner's native port.
 				sessions.send(sessionKey, JSON.stringify({ id: commandId, type: "abort_and_restore_queue" }));
 				offers.delete(token);
 				offer.accept();
 				return true;
-			})) ?? false;
+			});
 		},
 	};
 }

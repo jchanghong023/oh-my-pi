@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { type AuthGatewayClient, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { withEnv } from "./helpers";
 import { type Gateway, GW_HEADERS, startGateway } from "./helpers/tai7";
 
 const REQUEST = {
@@ -133,4 +134,51 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(response.status).toBe(401);
 		expect(harness.calls).toHaveLength(0);
 	});
+
+	it.each([
+		{ issuer: "https://auth.stencil.so", status: 200 },
+		{ issuer: "https://issuer.example.test", status: 401 },
+	])(
+		"serves an account-bound client with OAuth from $issuer only if it is Stencil Cloud",
+		async ({ issuer, status }) => {
+			await withEnv(
+				{
+					OMP_OFFLINE: "1",
+					STENCIL_AUTH_URL: undefined,
+					STENCIL_CLOUD_API_KEY: undefined,
+					STENCIL_API_KEY: crypto.randomUUID(),
+					NODE_TLS_REJECT_UNAUTHORIZED: "0",
+				},
+				async () => {
+					const accountId = "spotlight-fixture";
+					const harness = await boot({
+						clients: [{ ...client(["stencil/*"]), accounts: { stencil: [`account:${accountId}`] } }],
+					});
+					const payload = Buffer.from(JSON.stringify({ iss: issuer })).toString("base64url");
+					const access = `fixture.${payload}.${crypto.randomUUID()}`;
+					await harness.storage.credentials.set("stencil", {
+						type: "oauth",
+						accountId,
+						access,
+						refresh: crypto.randomUUID(),
+						expires: Date.now() + 3_600_000,
+					});
+
+					const response = await asClient(harness, CLIENT_TOKEN);
+					expect(response.status).toBe(status);
+					if (status === 200) {
+						expect(harness.calls).toMatchObject([
+							{
+								url: DEFAULT_SPOTLIGHT_URL,
+								auth: `Bearer ${access}`,
+								init: { redirect: "error", tls: { rejectUnauthorized: true } },
+							},
+						]);
+					} else {
+						expect(harness.calls).toHaveLength(0);
+					}
+				},
+			);
+		},
+	);
 });

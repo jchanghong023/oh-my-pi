@@ -230,6 +230,31 @@ describe("session worktree helpers (real git)", () => {
 		expect(await inspectSessionWorktree(wt)).toEqual({ ...clean, dirty: true });
 	});
 
+	it("fork regression: reusing a worktree preserves both checkouts' staged, unstaged, and untracked content", async () => {
+		const target = await create();
+		for (const [cwd, label] of [
+			[repo, "source"],
+			[target.path, "target"],
+		] as const) {
+			await Bun.write(path.join(cwd, "tracked.txt"), `${label} staged\n`);
+			git(cwd, "add", "tracked.txt");
+			await Bun.write(path.join(cwd, "tracked.txt"), `${label} unstaged\n`);
+			await Bun.write(path.join(cwd, "scratch.txt"), `${label} untracked\n`);
+		}
+
+		expect(await create()).toMatchObject({ path: target.path, created: false });
+
+		for (const [cwd, label] of [
+			[repo, "source"],
+			[target.path, "target"],
+		] as const) {
+			expect(git(cwd, "status", "--porcelain").split(/\r?\n/)).toEqual(["MM tracked.txt", "?? scratch.txt"]);
+			expect(git(cwd, "show", ":tracked.txt")).toBe(`${label} staged`);
+			expect(await Bun.file(path.join(cwd, "tracked.txt")).text()).toBe(`${label} unstaged\n`);
+			expect(await Bun.file(path.join(cwd, "scratch.txt")).text()).toBe(`${label} untracked\n`);
+		}
+	});
+
 	it("keeps a worktree when a different session reuses it from inside the checkout", async () => {
 		const wt = await create();
 		const cwd = path.join(wt.path, "nested");

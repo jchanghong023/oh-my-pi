@@ -275,4 +275,72 @@ describe("InteractiveMode loop auto-submit", () => {
 		expect(resolved.map(input => input.text)).toEqual([prompt]);
 		expect(mode.addMessageToChat).toHaveBeenCalledTimes(rows);
 	});
+
+	it("fork regression: /loopn submits quoted prompts in order, waits for background work, and wraps without duplicating", async () => {
+		new InputController(mode).setupEditorSubmitHandler();
+		const inlineSkill = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(true);
+		const background = vi.spyOn(session, "hasUnsettledAsyncJobTree").mockReturnValue(true);
+		const status = vi.spyOn(mode.statusLine, "setHookStatus");
+		const inputs: SubmittedUserInput[] = [];
+		const waitForInput = () => {
+			pendingInput = mode.getUserInput();
+			void pendingInput.then(input => inputs.push(input));
+		};
+		const first = "/skill:recap go";
+		const second = "review the result";
+
+		waitForInput();
+		await mode.composer.onSubmit?.(`/loopn "${first}" "${second}"`);
+		expect(inputs.map(input => input.text)).toEqual([first]);
+		expect(inputs[0]?.expandPromptTemplates).toBe(false);
+		expect(inlineSkill).not.toHaveBeenCalled();
+		expect(status).toHaveBeenLastCalledWith("loopn", expect.stringContaining("1/2"));
+		mode.finishPendingSubmission(inputs[0]!);
+
+		waitForInput();
+		await tick();
+		await tick();
+		expect(inputs.map(input => input.text)).toEqual([first]);
+		expect(status).toHaveBeenLastCalledWith("loopn", expect.stringContaining("1/2"));
+
+		background.mockReturnValue(false);
+		await tick();
+		expect(inputs.map(input => input.text)).toEqual([first, second]);
+		expect(status).toHaveBeenLastCalledWith("loopn", expect.stringContaining("2/2"));
+		mode.finishPendingSubmission(inputs[1]!);
+
+		waitForInput();
+		await tick();
+		expect(inputs.map(input => input.text)).toEqual([first, second, first]);
+		expect(inputs[2]?.expandPromptTemplates).toBe(false);
+		expect(status).toHaveBeenLastCalledWith("loopn", expect.stringContaining("1/2"));
+		mode.finishPendingSubmission(inputs[2]!);
+
+		waitForInput();
+		await mode.composer.onSubmit?.("/loopn");
+		await tick();
+		expect(inputs.map(input => input.text)).toEqual([first, second, first]);
+		expect(status).toHaveBeenLastCalledWith("loopn", undefined);
+	});
+
+	it("fork regression: interrupting /loopn while it waits for a job prevents the next submission", async () => {
+		new InputController(mode).setupEditorSubmitHandler();
+		const background = vi.spyOn(session, "hasUnsettledAsyncJobTree").mockReturnValue(true);
+		const firstInput = mode.getUserInput();
+		pendingInput = firstInput;
+		await mode.composer.onSubmit?.('/loopn "first task" "second task"');
+		expect(mode.loopNActive).toBe(true);
+		mode.finishPendingSubmission(await firstInput);
+
+		const resumed = vi.fn();
+		pendingInput = mode.getUserInput();
+		void pendingInput.then(resumed);
+		await tick();
+		mode.interruptFromPointer();
+		background.mockReturnValue(false);
+		await tick();
+
+		expect(resumed).not.toHaveBeenCalled();
+		expect(mode.loopNActive).toBe(false);
+	});
 });

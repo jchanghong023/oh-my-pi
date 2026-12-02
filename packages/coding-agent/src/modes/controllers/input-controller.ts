@@ -89,7 +89,7 @@ import {
 	nextDisplayMode,
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
-import { materializeImageChipLinks } from "../utils/ui-helpers";
+import { materializeImageChipLinks, UiHelpers } from "../utils/ui-helpers";
 import { canOptimizePrompt, enhancePrompt } from "./prompt-enhancement";
 import { compactImageMarkers, formatVisionMarker, shiftImageMarkers } from "../view-model/prompt/composer-attachments";
 import { extractImagePastePathsFromText, extractImagePathFromText } from "../view-model/prompt/custom-editor";
@@ -272,6 +272,7 @@ export class InputController {
 			readMacFileUrls: readMacFileUrlsFromClipboard,
 			isTerminalLocal: isClipboardTerminalLocal,
 		},
+		private readonly uiHelpers = new UiHelpers(ctx),
 	) {}
 
 	/** Resolve the current tiny role at use time so project/session reloads cannot leave a stale model. */
@@ -407,8 +408,7 @@ export class InputController {
 
 	/**
 	 * Dispatches `text` as a prompt (queued while streaming, sent directly when idle).
-	 * The forwarding callback shares the draft recovery path with dispatch. `literal` suppresses
-	 * prompt-template expansion for a LoopN item that must go out as typed.
+	 * LoopN dispatch shares the compaction queue's admission and cancellation rules.
 	 */
 	async #dispatchMainPrompt(
 		text: string,
@@ -417,8 +417,9 @@ export class InputController {
 		imageLinks: readonly (string | undefined)[] | undefined,
 		onForwarded: (forwarded: boolean) => void,
 		onError?: () => void,
-		literal = false,
+		loopNCycle?: readonly string[],
 	): Promise<void> {
+		const loopN = loopNCycle && this.uiHelpers.loopNPromptOptions(loopNCycle);
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
@@ -426,12 +427,13 @@ export class InputController {
 					this.ctx.session.prompt(text, {
 						streamingBehavior,
 						images,
-						...(literal ? { expandPromptTemplates: false } : {}),
+						...loopN,
 					}),
 				{ imageCount: images?.length ?? 0 },
 			);
-			onForwarded(forwarded);
+			if (loopN?.isStillCurrent() !== false) onForwarded(forwarded);
 		} catch (error) {
+			if (loopN?.isStillCurrent() === false) return;
 			this.#restoreFailedSubmission(text, images, imageLinks, error);
 			onError?.();
 		}
@@ -1420,9 +1422,7 @@ export class InputController {
 				this.ctx.composer.pendingImageLinks.length > 0 ? [...this.ctx.composer.pendingImageLinks] : undefined;
 			let hasInputImages = (inputImages?.length ?? 0) > 0;
 			const submittedImages = inputImages;
-			// `/loopn` returns its first item as a literal prompt, even when it looks
-			// like a slash command, bash or Python.
-			let loopNEntry = false;
+			let loopNCycle: InteractiveModeContext["loopNCycle"];
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
 			// `/queue` placement behind a queued `/compact` must follow the order the user sent them.
@@ -1485,11 +1485,11 @@ export class InputController {
 						? { images: inputImages, imageLinks: inputImageLinks }
 						: undefined;
 				let slashResult: string | boolean;
-				let loopNCycle: InteractiveModeContext["loopNCycle"];
+				let startedCycle: InteractiveModeContext["loopNCycle"];
 				try {
 					const execution = executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
 					// The handler starts the cycle synchronously; its result crosses an await.
-					if (submittedMode === "loopn") loopNCycle = this.ctx.loopNCycle;
+					if (submittedMode === "loopn") startedCycle = this.ctx.loopNCycle;
 					slashResult = await execution;
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
@@ -1505,12 +1505,14 @@ export class InputController {
 				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
 				const remaining = this.#settleSlashCommand(text, slashResult);
 				if (remaining === undefined) return;
-				// `/loopn` returns its first item as a literal prompt; remember the entry
-				// so the branches below skip slash/bash/python reinterpretation.
-				loopNEntry = submittedMode === "loopn" && typeof slashResult === "string";
-				if (loopNEntry && this.ctx.loopNCycle !== loopNCycle) return;
+				if (submittedMode === "loopn" && typeof slashResult === "string") {
+					if (!startedCycle || startedCycle !== this.ctx.loopNCycle) return;
+					loopNCycle = startedCycle;
+				}
 				text = remaining;
 			}
+			// The first item of `/loopn` is literal even when it looks like a command.
+			const loopNEntry = loopNCycle !== undefined;
 
 			// Collab guest: prompts execute on the host; local slash/skill/bash/
 			// python execution is host-only (builtins are gated inside
@@ -1692,7 +1694,7 @@ export class InputController {
 					() => {
 						if (loopNEntry) this.ctx.pauseLoop();
 					},
-					loopNEntry,
+					loopNCycle,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -1750,7 +1752,7 @@ export class InputController {
 						if (!forwarded) parkLoop();
 					},
 					parkLoop,
-					loopNEntry,
+					loopNCycle,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 			}

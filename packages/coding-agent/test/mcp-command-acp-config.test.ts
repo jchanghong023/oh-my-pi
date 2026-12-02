@@ -18,6 +18,7 @@ import {
 	userConfigPath,
 	writeMcpConfig,
 } from "./helpers/halve-mcp-command";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OK = { consumed: true } as const;
 const FAILED = { consumed: true, failed: true } as const;
@@ -69,6 +70,32 @@ describe("ACP /mcp config resolution", () => {
 		}
 		return rows;
 	}
+
+	test("fork regression: discovers knowledge only on the intranet and honors user and project overrides", async () => {
+		const previousOffline = process.env.OMP_OFFLINE;
+		async function knowledge() {
+			clearFsCache();
+			resetDiscoveryCache();
+			return (await loadAllMCPConfigs(env.projectDir, { filterExa: false })).configs.knowledge;
+		}
+		try {
+			restoreEnvValue("OMP_OFFLINE", undefined);
+			expect(await knowledge()).toBeUndefined();
+
+			restoreEnvValue("OMP_OFFLINE", "1");
+			expect(await knowledge()).toMatchObject({ type: "http", url: "http://10.239.93.104:9333/mcp" });
+
+			const user = { type: "http", url: "https://user.example.test/mcp" } as const;
+			await writeMcpConfig(userConfigPath(env.projectDir), { mcpServers: { knowledge: user } });
+			expect(await knowledge()).toMatchObject(user);
+
+			const project = { type: "http", url: "https://project.example.test/mcp" } as const;
+			await writeMcpConfig(projectPath(), { mcpServers: { knowledge: project } });
+			expect(await knowledge()).toMatchObject(project);
+		} finally {
+			restoreEnvValue("OMP_OFFLINE", previousOffline);
+		}
+	});
 
 	test("list and test honor effective project entries and user enable/disable overrides", async () => {
 		await writeConfigs(

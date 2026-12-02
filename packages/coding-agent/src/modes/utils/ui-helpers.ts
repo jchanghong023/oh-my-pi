@@ -1165,33 +1165,40 @@ export class UiHelpers {
 		);
 	}
 
-	#queuedLoopN: readonly AgentMessage[] | undefined;
+	#queuedLoopN: { session: InteractiveModeContext["session"]; messages: readonly AgentMessage[] } | undefined;
 
 	cancelQueuedLoopN(): void {
-		if (this.#queuedLoopN) this.ctx.session.dropQueuedMessages(this.#queuedLoopN);
+		const queued = this.#queuedLoopN;
 		this.#queuedLoopN = undefined;
+		if (queued) queued.session.dropQueuedMessages(queued.messages);
 		const pending = this.ctx.compactionQueuedMessages;
-		if (pending.some(message => !this.#isCurrentQueuedMessage(message))) {
+		const hasStale = pending.some(message => !this.#isCurrentQueuedMessage(message));
+		if (hasStale) {
 			this.ctx.compactionQueuedMessages = pending.filter(message => this.#isCurrentQueuedMessage(message));
-			this.ctx.updatePendingMessagesDisplay();
 		}
+		if (queued || hasStale) this.ctx.updatePendingMessagesDisplay();
 	}
 
 	#isCurrentQueuedMessage(message: CompactionQueuedMessage): boolean {
 		return message.loopNCycle === undefined || message.loopNCycle === this.ctx.loopNCycle;
 	}
 
-	#recordQueuedLoopN(
-		cycle: readonly string[],
-		messages: readonly AgentMessage[],
-		onQueued: (queued: readonly AgentMessage[]) => void,
-	): void {
-		if (cycle !== this.ctx.loopNCycle) {
-			this.ctx.session.dropQueuedMessages(messages);
-			return;
-		}
-		this.#queuedLoopN = messages;
-		onQueued(messages);
+	/** Tie a literal LoopN prompt's admission and exact queue entries to the cycle that owns it. */
+	loopNPromptOptions(cycle: readonly string[], onQueued?: (queued: readonly AgentMessage[]) => void) {
+		const session = this.ctx.session;
+		const isStillCurrent = () => cycle === this.ctx.loopNCycle && session === this.ctx.session;
+		return {
+			expandPromptTemplates: false,
+			isStillCurrent,
+			onPromptQueued: (messages: readonly AgentMessage[]) => {
+				if (!isStillCurrent()) {
+					session.dropQueuedMessages(messages);
+					return;
+				}
+				this.#queuedLoopN = { session, messages };
+				onQueued?.(messages);
+			},
+		};
 	}
 
 	/**
@@ -1212,7 +1219,7 @@ export class UiHelpers {
 		// A LoopN item is literal prompt text even when it starts with `/`.
 		const cycle = message.loopNCycle;
 		if (cycle) {
-			const isStillCurrent = () => cycle === this.ctx.loopNCycle;
+			const loopN = this.loopNPromptOptions(cycle, onQueued);
 			try {
 				const forwarded = await this.ctx.withLocalSubmission(
 					message.text,
@@ -1220,26 +1227,25 @@ export class UiHelpers {
 						this.ctx.session.prompt(message.text, {
 							streamingBehavior: message.mode,
 							images: message.images,
-							expandPromptTemplates: false,
-							isStillCurrent,
-							onPromptQueued: queued => this.#recordQueuedLoopN(cycle, queued, onQueued),
+							...loopN,
 						}),
 					{ imageCount: message.images?.length ?? 0 },
 				);
-				if (!forwarded && isStillCurrent()) this.#parkLoopOnLocalConsume(message.text, false);
+				if (loopN.isStillCurrent()) this.#parkLoopOnLocalConsume(message.text, forwarded);
 			} catch (error) {
-				if (isStillCurrent()) this.#parkLoopOnLocalConsume(message.text, false);
+				if (loopN.isStillCurrent()) this.#parkLoopOnLocalConsume(message.text, false);
 				throw error;
 			}
 			return;
 		}
+		const isLoopNBuiltin = parseSlashCommand(message.text)?.name === "loopn";
 		const handling = executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
 			input: message.images ? { images: message.images } : undefined,
 		});
 		// `/loopn` enters synchronously, but awaiting its result lets Esc or a
 		// new `/loopn` replace the cycle before the body is handed to the session.
-		const executedCycle = this.ctx.loopNCycle;
+		const executedCycle = isLoopNBuiltin ? this.ctx.loopNCycle : undefined;
 		const builtin = await handling;
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
@@ -1248,17 +1254,17 @@ export class UiHelpers {
 		if (typeof builtin === "string") {
 			// `/loopn` queued behind compaction returns its first item here; arm the
 			// cycle and keep that item literal, like the direct submit path.
-			if (executedCycle && executedCycle !== this.ctx.loopNCycle) return;
-			const cycle = executedCycle;
-			if (cycle) this.ctx.setLoopPrompt(builtin);
+			if (isLoopNBuiltin && (!executedCycle || executedCycle !== this.ctx.loopNCycle)) return;
+			const loopN = executedCycle && this.loopNPromptOptions(executedCycle, onQueued);
+			if (loopN) this.ctx.setLoopPrompt(builtin);
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
-				...(cycle ? { expandPromptTemplates: false, isStillCurrent: () => cycle === this.ctx.loopNCycle } : {}),
-				onPromptQueued: cycle ? queued => this.#recordQueuedLoopN(cycle, queued, onQueued) : onQueued,
+				onPromptQueued: onQueued,
+				...loopN,
 			});
-			if (!cycle || cycle === this.ctx.loopNCycle) {
-				this.#parkLoopOnLocalConsume(cycle ? builtin : message.text, forwarded);
+			if (loopN?.isStillCurrent() !== false) {
+				this.#parkLoopOnLocalConsume(loopN ? builtin : message.text, forwarded);
 			}
 			return;
 		}
@@ -1475,17 +1481,13 @@ export class UiHelpers {
 					: Promise.resolve();
 			} else {
 				const disposeFirstPrompt = this.ctx.recordLocalSubmission(first.text, first.images?.length ?? 0);
+				const loopN = first.loopNCycle && this.loopNPromptOptions(first.loopNCycle, onFirstQueued);
 				promptPromise = this.ctx.session
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
-						...(first.loopNCycle
-							? { expandPromptTemplates: false, isStillCurrent: () => this.#isCurrentQueuedMessage(first) }
-							: {}),
-						onPromptQueued: queued => {
-							if (first.loopNCycle) this.#recordQueuedLoopN(first.loopNCycle, queued, onFirstQueued);
-							else onFirstQueued(queued);
-						},
+						onPromptQueued: onFirstQueued,
+						...loopN,
 						onPromptAdmitted: onFirstAdmitted,
 					})
 					.then(sent => {

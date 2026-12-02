@@ -134,6 +134,20 @@ describe("default keymap", () => {
 		expect(matchesAnyKey(key("\x1b[13;5u", true), appFollowUpKeys())).toBe(true);
 	});
 
+	it("fork regression: keeps Ctrl+T available to a legacy thinking binding instead of opening the model picker", () => {
+		const manager = inMemory();
+		const temporaryModel = ctrl("t");
+		const thinking = key("\x1bp");
+		expect(manager.matches(temporaryModel, "app.model.selectTemporary")).toBe(true);
+		expect(manager.matches(thinking, "app.thinking.toggle")).toBe(true);
+		expect(manager.matches(key("\x1be"), "app.thinking.cycle")).toBe(true);
+
+		manager.setUserBindings({ "app.thinking.toggle": "ctrl+t" });
+		expect(manager.matches(temporaryModel, "app.model.selectTemporary")).toBe(false);
+		expect(manager.matches(temporaryModel, "app.thinking.toggle")).toBe(true);
+		expect(manager.matches(thinking, "app.thinking.toggle")).toBe(false);
+	});
+
 	it("falls back to Ctrl+Enter and Ctrl+Q for follow-up when the user unbinds it", () => {
 		const manager = inMemory({ "app.message.followUp": [] });
 		expect(appFollowUpKeys(manager)).toEqual(["ctrl+enter", "ctrl+q"]);

@@ -46,8 +46,8 @@ afterEach(async () => {
 	fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-function newManager(): AsyncJobManager {
-	const manager = new AsyncJobManager({});
+function newManager(maxRunningJobs?: number): AsyncJobManager {
+	const manager = new AsyncJobManager({ maxRunningJobs });
 	managers.push(manager);
 	return manager;
 }
@@ -80,13 +80,28 @@ async function jobId(probe: Probe, manager: AsyncJobManager, ownerId: string, wi
 }
 
 describe("runtime thread services: async jobs", () => {
-	it("runs a worker-registered job in the worker, visible on main, delivering to a worker sink", async () => {
-		const manager = newManager();
+	it("fork regression: worker and main jobs share one running quota and worker results still reach their sink", async () => {
+		const manager = newManager(1);
 		const probe = await startWorker();
 		await probe("sink", manager, "Worker");
 
+		const releaseMain = Promise.withResolvers<string>();
+		const root = manager.register("task", "main job", () => releaseMain.promise, { ownerId: "Main" });
+		try {
+			expect(await probe("tryRegister", manager, "Worker")).toEqual({
+				accepted: false,
+				message: "Background job limit reached (1). Wait for running jobs to finish or cancel one.",
+			});
+			expect(manager.getRunningJobs().map(job => job.id)).toEqual([root]);
+		} finally {
+			releaseMain.resolve("main done");
+			await manager.getJob(root)?.promise;
+		}
+
 		const id = await jobId(probe, manager, "Worker");
-		expect(id).toBe("bg_1");
+		expect(() => manager.register("task", "second main job", async () => "not reached", { ownerId: "Main" })).toThrow(
+			/Background job limit reached/,
+		);
 		const job = manager.getJob(id);
 		expect(job?.status).toBe("running");
 		expect(job?.ownerId).toBe("Worker");

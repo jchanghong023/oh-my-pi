@@ -7,6 +7,7 @@ import * as pythonExecutor from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { PythonResult } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { PythonKernel as PythonKernelInstance } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
+import { cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import {
 	type CreateAgentSessionOptions,
@@ -284,6 +285,29 @@ describe("AgentSession python cleanup", () => {
 		expect(kernel.executeCalls).toEqual(["print('first')", "print('second')", "print('third')"]);
 		await secondSession.dispose();
 		expect(kernel.shutdownCalls).toBe(1);
+	});
+
+	it("fork regression: creates and restores a session without probing Python until a Python cell runs", async () => {
+		const probe = vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({
+			ok: false,
+			reason: "No working Python interpreter found in the fixture",
+		});
+		const target = SessionManager.create(cwd, tempDir.join("sessions"));
+		target.appendMessage({ role: "user", content: "restore target", timestamp: 1 });
+		await target.flush();
+		const targetFile = target.getSessionFile()!;
+		await target.close();
+
+		const session = await createSession({ persisted: true });
+		await session.switchSession(targetFile);
+		expect(session.sessionFile).toBe(targetFile);
+		expect(probe).not.toHaveBeenCalled();
+		cfgEvalPy.override(session.settings, true);
+		const cell = session.getToolByName("eval")!;
+		await expect(
+			cell.execute("python-probe", { language: "py", code: "print('probe')" }, undefined, undefined, undefined),
+		).rejects.toThrow("No working Python interpreter found in the fixture");
+		expect(probe).toHaveBeenCalledTimes(1);
 	});
 
 	it("aborts tracked eval execution during session dispose after warmup completes", async () => {

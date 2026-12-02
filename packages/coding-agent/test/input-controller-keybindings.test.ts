@@ -3,8 +3,11 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import * as promptEnhancement from "@oh-my-pi/pi-coding-agent/modes/controllers/prompt-enhancement";
 import {
 	cfgDisplayToolActivity,
+	cfgMagicKeyword,
+	cfgMagicKeywordsEnabled,
 	isCleanTranscript,
 	transcriptToolActivity,
 	type DisplayMode,
@@ -581,6 +584,50 @@ describe("InputController keybinding setup", () => {
 		expect(onInput).not.toHaveBeenCalled();
 		expect(session.prompt).toHaveBeenCalledWith("c", { streamingBehavior: "steer", images: undefined });
 	});
+
+	it("fork regression: /minimal preserves the task and submits the change and verification instructions once", async () => {
+		const { ctx, editor, session } = createContext();
+		new InputController(ctx).setupEditorSubmitHandler();
+		const task = "Preserve `a/b.ts` and fix the parser's empty input.";
+
+		await editor.onSubmit?.(`/minimal ${task}`);
+
+		expect(session.prompt).toHaveBeenCalledTimes(1);
+		expect(session.prompt.mock.calls[0]?.[0]).toContain("验证限于本次变更");
+		expect(session.prompt.mock.calls[0]?.[0]).toEndWith(task);
+	});
+
+	it("fork regression: workflow slash commands consume disabled requests and submit an enabled task once", async () => {
+		const tools: string[] = [];
+		const { ctx, editor, fn, session } = createContext({ session: { getEnabledToolNames: () => tools } });
+		new InputController(ctx).setupEditorSubmitHandler();
+		const command = "/workflowz Review the queue";
+
+		cfgMagicKeywordsEnabled.set(ctx.settings, false);
+		await editor.onSubmit?.(command);
+		expect(fn.showWarning).toHaveBeenLastCalledWith(expect.stringContaining("disabled"));
+
+		cfgMagicKeywordsEnabled.set(ctx.settings, true);
+		cfgMagicKeyword.workflow.set(ctx.settings, false);
+		await editor.onSubmit?.(command);
+		expect(fn.showWarning).toHaveBeenCalledTimes(2);
+
+		cfgMagicKeyword.workflow.set(ctx.settings, true);
+		tools.push("task");
+		await editor.onSubmit?.(command);
+		expect(fn.showWarning).toHaveBeenLastCalledWith(expect.stringContaining("eval"));
+		expect(session.prompt).not.toHaveBeenCalled();
+
+		tools.push("eval");
+		for (const keyword of ["ultrathink", "orchestrate", "workflowz"]) {
+			await editor.onSubmit?.(`/${keyword} Review the queue`);
+		}
+		expect(session.prompt.mock.calls.map(([text]) => text)).toEqual([
+			"ultrathink Review the queue",
+			"orchestrate Review the queue",
+			"workflowz Review the queue",
+		]);
+	});
 });
 
 describe("InputController image paste into an image-accepting prompt", () => {
@@ -955,6 +1002,75 @@ describe("InputController global editor actions", () => {
 		expect(t.press("alt+g")).toBe("global");
 		await Promise.resolve();
 		expect(t.ctx.showStatus).toHaveBeenCalledWith("/local is host-only during a collab session");
+	});
+});
+
+describe("InputController draft optimization", () => {
+	it("fork regression: draft optimization never sends an unfocused, blank, or attached draft for rewriting", () => {
+		const t = wired();
+		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockResolvedValue("replacement");
+		t.editor.setText("draft");
+		t.setFocused(fakeNode("input"));
+		t.press("alt+u");
+		expect(t.fn.showStatus).not.toHaveBeenCalled();
+
+		t.setFocused(t.editor.field);
+		t.editor.setText("  ");
+		t.press("alt+u");
+		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("non-empty draft"));
+
+		const image: ImageContent = { type: "image", mimeType: "image/png", data: TINY_PNG };
+		t.editor.pendingImages.push(image);
+		t.editor.setText("annotate this");
+		t.press("alt+u");
+		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("attachments"));
+		expect(t.editor.text()).toBe("annotate this");
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(enhance).not.toHaveBeenCalled();
+	});
+
+	it("fork regression: a second optimization keypress cancels the request and ignores its late reply", async () => {
+		const t = wired();
+		const reply = Promise.withResolvers<string>();
+		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockReturnValue(reply.promise);
+		t.editor.setText("original draft");
+
+		t.press("alt+u");
+		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Optimizing prompt"), expect.anything());
+		const signal = enhance.mock.calls[0]?.[2];
+		expect(signal?.aborted).toBe(false);
+
+		t.press("alt+u");
+		expect(signal?.aborted).toBe(true);
+		reply.resolve("late rewrite");
+		await reply.promise;
+
+		expect(enhance).toHaveBeenCalledTimes(1);
+		expect(t.editor.text()).toBe("original draft");
+		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("canceled"), expect.anything());
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("fork regression: draft optimization replaces the draft only on a changed successful reply", async () => {
+		const t = wired();
+		const draft = "Keep the configured path unchanged.";
+		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt");
+		enhance
+			.mockResolvedValueOnce(draft)
+			.mockRejectedValueOnce(new Error("Rewrite unavailable"))
+			.mockResolvedValueOnce("Keep the configured output path unchanged.");
+		t.editor.setText(draft);
+
+		for (const status of ["Prompt unchanged", "Rewrite unavailable"]) {
+			t.press("alt+u");
+			await Promise.resolve();
+			expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining(status), expect.anything());
+			expect(t.editor.text()).toBe(draft);
+		}
+		t.press("alt+u");
+		await Promise.resolve();
+		expect(t.editor.text()).toBe("Keep the configured output path unchanged.");
+		expect(t.session.prompt).not.toHaveBeenCalled();
 	});
 });
 

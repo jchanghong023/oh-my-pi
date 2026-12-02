@@ -158,25 +158,42 @@ describe("built-in acceptance advisor continuation", () => {
 		{ command: "vibe", workModeId: undefined, reviews: true },
 		{ command: "team", workModeId: "team", reviews: true },
 		{ command: "requirements", workModeId: "requirements", reviews: false },
-	] as const)("/$command acceptance review: $reviews", async ({ workModeId, reviews }) => {
-		await h.mode.handleVibeModeCommand(undefined, undefined, workModeId);
-		verdict = advise();
+	] as const)(
+		"fork regression: /$command keeps primary reasoning out of its active advisors",
+		async ({ workModeId, reviews }) => {
+			await h.mode.handleVibeModeCommand(undefined, undefined, workModeId);
+			verdict = advise();
 
-		await prompt("Implement rollback and verify it before handing off.");
+			const reasoning = "Private primary reasoning marker.";
+			primary.push({ content: [{ type: "thinking", thinking: reasoning }, ...HANDOFF.content!] });
+			const request = "Implement rollback and verify it before handing off.";
+			await prompt(request);
+			expect(h.session.messages).toContainEqual(
+				expect.objectContaining({
+					role: "assistant",
+					content: expect.arrayContaining([expect.objectContaining({ type: "thinking", thinking: reasoning })]),
+				}),
+			);
 
-		expect(ordinary.calls.length).toBeGreaterThan(0);
-		if (reviews) {
-			expect(cards()).toEqual([expect.stringContaining(GAP_NOTE)]);
-			expect(primary.calls).toHaveLength(2);
-			expect(lastRequest()).toContain(GAP_NOTE);
-			expect(lastRequest()).toContain(AUTHORIZATION);
-		} else {
-			expect(acceptance.calls).toHaveLength(0);
-			expect(cards()).toHaveLength(0);
-			expect(primary.calls).toHaveLength(1);
-			expect(lastRequest()).not.toContain(AUTHORIZATION);
-		}
-	});
+			expect(ordinary.calls.length).toBeGreaterThan(0);
+			for (const advisor of [ordinary, ...(reviews ? [acceptance] : [])]) {
+				const messages = JSON.stringify(advisor.calls.map(call => call.context.messages));
+				expect(messages).toContain(request);
+				expect(messages).not.toContain(reasoning);
+			}
+			if (reviews) {
+				expect(cards()).toEqual([expect.stringContaining(GAP_NOTE)]);
+				expect(primary.calls).toHaveLength(2);
+				expect(lastRequest()).toContain(GAP_NOTE);
+				expect(lastRequest()).toContain(AUTHORIZATION);
+			} else {
+				expect(acceptance.calls).toHaveLength(0);
+				expect(cards()).toHaveLength(0);
+				expect(primary.calls).toHaveLength(1);
+				expect(lastRequest()).not.toContain(AUTHORIZATION);
+			}
+		},
+	);
 
 	it("reviews captured tool evidence only once the full Vibe run stops waiting", async () => {
 		await prompt("Give me an ordinary handoff outside Vibe.");

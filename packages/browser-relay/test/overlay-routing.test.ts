@@ -1,15 +1,65 @@
 import { expect, test } from "bun:test";
-import type { FromNativeHost, OverlayCommand, OverlayEvent, PanelEvent, ToNativeHost } from "../extension/messages";
+import {
+	type FromNativeHost,
+	type OverlayCommand,
+	type OverlayEvent,
+	PANEL_PORT,
+	type PanelEvent,
+	type PanelRequest,
+	type PanelToWorker,
+	type ToNativeHost,
+	type WorkerToPanel,
+} from "../extension/messages";
 import { installOverlayEvents } from "../extension/worker/overlay-host";
+import { PanelHub } from "../extension/worker/panel-hub";
 import { RPC_ABORT_LINE, RpcSessions } from "../extension/worker/rpc-sessions";
 import { preserveChrome } from "./helpers/Ubrowserrel1";
 
 type StopOffer = Extract<PanelEvent, { event: "overlay"; action: "stop" }>;
 
-test("overlay routing handles takeovers and restores the queue only through the rightful panel", async () => {
+/** A connected panel port with its own window and active chat. */
+function connectPanel(hub: PanelHub, windowId: number, onStop: (event: StopOffer) => void = () => {}) {
+	const events: PanelEvent[] = [];
+	const replies = new Map<number, ReturnType<typeof Promise.withResolvers<unknown>>>();
+	let receive!: (frame: PanelToWorker) => void;
+	let nextId = 0;
+	hub.accept({
+		name: PANEL_PORT,
+		onMessage: {
+			addListener: (listener: typeof receive) => {
+				receive = listener;
+			},
+		},
+		onDisconnect: { addListener: () => {} },
+		postMessage(frame: WorkerToPanel) {
+			if (frame.kind === "event") {
+				const { event } = frame;
+				events.push(event);
+				if (event.event === "overlay" && event.action === "stop") onStop(event);
+			} else {
+				const reply = replies.get(frame.id);
+				replies.delete(frame.id);
+				if (frame.ok) reply?.resolve(frame.result);
+				else reply?.reject(new Error(frame.error));
+			}
+		},
+	} as unknown as chrome.runtime.Port);
+	receive({ kind: "hello", windowId });
+	return {
+		events,
+		request(request: PanelRequest): Promise<unknown> {
+			const id = ++nextId;
+			const reply = Promise.withResolvers<unknown>();
+			replies.set(id, reply);
+			receive({ kind: "request", id, request });
+			return reply.promise;
+		},
+	};
+}
+
+test("Stop follows RPC and collab owners across windows without granting the destination panel control", async () => {
 	const restoreChrome = preserveChrome();
 	const sent: ToNativeHost[][] = [];
-	const events: PanelEvent[] = [];
 	const windows: number[] = [];
 	let ack = Promise.withResolvers<{ tabId: number; delivered: boolean }>();
 	let offered = Promise.withResolvers<StopOffer>();
@@ -63,18 +113,19 @@ test("overlay routing handles takeovers and restores the queue only through the 
 		() => {},
 	);
 	try {
-		const overlay = installOverlayEvents(sessions, {
-			emit: event => {
-				events.push(event);
-				if (event.event === "overlay" && event.action === "stop") offered.resolve(event);
-			},
-			panelConnected: () => true,
-		});
-		const click = (op: "open" | "stop") =>
-			onOverlay({ omp: "overlay-event", op }, { id: "test-extension", tab: { id: 7, windowId: 3 } }, () => {});
+		const hub = new PanelHub(() => {});
+		const overlay = installOverlayEvents(sessions, hub);
+		hub.handle("acceptOverlayStop", (request, port) => overlay.acceptStop(request, port));
+		const driver = connectPanel(hub, 2, event => offered.resolve(event));
+		const distractor = connectPanel(hub, 3);
+		// The tab has moved from 2 to 3, but the panel driving its chat stayed in window 2.
+		const click = (op: "open" | "stop", id = 7) =>
+			onOverlay({ omp: "overlay-event", op }, { id: "test-extension", tab: { id, windowId: 3 } }, () => {});
 		const old = await sessions.open({ cwd: "old", title: "Old", tabIds: [7, 8] });
 		click("open");
 		const current = await sessions.open({ cwd: "new", title: "New", tabIds: [9, 7] });
+		await driver.request({ op: "setOverlayStopTarget", target: { kind: "rpc", sessionKey: current.sessionKey } });
+		await distractor.request({ op: "setOverlayStopTarget", target: { kind: "rpc", sessionKey: old.sessionKey } });
 		click("stop");
 
 		expect(await overlay.takeOpen(2)).toBeNull();
@@ -82,24 +133,27 @@ test("overlay routing handles takeovers and restores the queue only through the 
 		expect(await overlay.takeOpen(3)).toBeNull();
 
 		const stale = await offered.promise;
-		expect(stale.owner?.sessionKey).toBe(current.sessionKey);
-		const staleToken = stale.owner!.token;
-		expect(
-			await overlay.acceptStop({ token: staleToken, sessionKey: old.sessionKey, commandId: "stale-panel" }),
-		).toBe(false);
+		expect(stale.owner).toMatchObject({ kind: "rpc", sessionKey: current.sessionKey });
+		if (stale.owner.kind !== "rpc") throw new Error("Expected an RPC Stop offer");
+		const expired = {
+			op: "acceptOverlayStop",
+			token: stale.owner.token,
+			sessionKey: current.sessionKey,
+			commandId: "stale-panel",
+		} as const;
+		expect(await distractor.request(expired)).toBe(false);
 		expect(await ack.promise).toEqual({ tabId: 7, delivered: true });
-		expect(await overlay.acceptStop({ token: staleToken, sessionKey: current.sessionKey, commandId: "late" })).toBe(
-			false,
-		);
+		expect(await driver.request(expired)).toBe(false);
 
 		ack = Promise.withResolvers();
 		offered = Promise.withResolvers();
 		click("stop");
 		const rightful = await offered.promise;
-		expect(rightful.owner?.sessionKey).toBe(current.sessionKey);
-		const accepted = { token: rightful.owner!.token, sessionKey: current.sessionKey, commandId: "rightful-panel" };
-		expect(await overlay.acceptStop(accepted)).toBe(true);
-		expect(await overlay.acceptStop(accepted)).toBe(false);
+		expect(rightful.owner).toMatchObject({ kind: "rpc", sessionKey: current.sessionKey });
+		if (rightful.owner.kind !== "rpc") throw new Error("Expected an RPC Stop offer");
+		const accepted = { ...expired, token: rightful.owner.token, commandId: "rightful-panel" };
+		expect(await driver.request(accepted)).toBe(true);
+		expect(await driver.request(accepted)).toBe(false);
 		expect(await ack.promise).toEqual({ tabId: 7, delivered: true });
 
 		const stopCommands = (frames: ToNativeHost[]) =>
@@ -115,7 +169,34 @@ test("overlay routing handles takeovers and restores the queue only through the 
 			{ type: "abort_and_restore_queue", id: "rightful-panel" },
 		]);
 		expect(windows).toEqual([3]);
-		expect(events[0]).toEqual({ event: "overlay", windowId: 3, tabId: 7, action: "open" });
+		const open = { event: "overlay", windowId: 3, tabId: 7, action: "open" } satisfies PanelEvent;
+		expect(driver.events[0]).toEqual(open);
+		expect(distractor.events).toEqual([open]);
+
+		await driver.request({
+			op: "setOverlayStopTarget",
+			target: { kind: "collab", sessionKey: "driver", tabIds: [17] },
+		});
+		await distractor.request({
+			op: "setOverlayStopTarget",
+			target: { kind: "collab", sessionKey: "distractor", tabIds: [18] },
+		});
+		ack = Promise.withResolvers();
+		offered = Promise.withResolvers();
+		click("stop", 17);
+		expect(await offered.promise).toEqual({
+			event: "overlay",
+			action: "stop",
+			tabId: 17,
+			owner: { kind: "collab", sessionKey: "driver" },
+		});
+		expect(await ack.promise).toEqual({ tabId: 17, delivered: true });
+		expect(distractor.events).toEqual([open]);
+
+		await driver.request({ op: "setOverlayStopTarget", target: null });
+		ack = Promise.withResolvers();
+		click("stop", 17);
+		expect(await ack.promise).toEqual({ tabId: 17, delivered: false });
 	} finally {
 		const sessionKeys = (await sessions.list()).map(session => session.sessionKey);
 		for (const key of sessionKeys) await sessions.close(key);

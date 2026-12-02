@@ -153,6 +153,26 @@ describe("ModelRegistry", () => {
 		return new ModelRegistry(authStorage, modelsJsonPath, options);
 	}
 
+	test.skipIf(process.platform !== "win32")(
+		"fork regression: Windows Ascend models can be selected with ASCEND_API_KEY",
+		async () => {
+			const restore = clearEnv(["OMP_OFFLINE", "ASCEND_API_KEY"]);
+			try {
+				const registry = create();
+				const selector = "ascend/minimax2.7";
+				expect(resolveSessionModelSelector(registry, selector)).toBeUndefined();
+
+				Bun.env.ASCEND_API_KEY = "synthetic-ascend-key";
+				const selected = resolveSessionModelSelector(registry, selector);
+				expect(selected?.model).toMatchObject({ provider: "ascend", id: "minimax2.7" });
+				if (!selected) throw new Error("Ascend model was not selectable");
+				expect(await registry.getApiKey(selected.model)).toBe("synthetic-ascend-key");
+			} finally {
+				restore();
+			}
+		},
+	);
+
 	async function createFromYaml(providers: Providers): Promise<ModelRegistry> {
 		const modelsPath = path.join(tempDir, "models.yml");
 		await Bun.write(modelsPath, Bun.YAML.stringify({ providers }));

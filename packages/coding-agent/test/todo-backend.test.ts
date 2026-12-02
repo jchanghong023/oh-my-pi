@@ -1052,6 +1052,53 @@ describe("todo backend", () => {
 			expect(reminders()).toEqual([]);
 		});
 
+		it("fork regression: invalid todo append returns a usable correction and preserves completed work", async () => {
+			const retry: MockResponse = {};
+			const { session, results } = await vetoSession(
+				() => undefined,
+				[
+					{ content: [todoCall("init", { op: "init", phase: "Work", items: ["Review requirements"] })] },
+					{ content: [todoCall("finish", { op: "done", task: "Review requirements" })] },
+					{ content: ["Work reviewed."] },
+					{ content: [todoCall("bad-append", { op: "append", items: [] })] },
+					{ content: ["Append needs correction."] },
+					retry,
+					{ content: ["Updated the plan."] },
+				],
+			);
+			await session.prompt("Review the requirements.");
+			await session.prompt("Add the next step.");
+
+			const completed: TodoPhase = {
+				name: "Work",
+				tasks: [{ content: "Review requirements", status: "completed" }],
+			};
+			expect(session.getTodoPhases()).toEqual([completed]);
+			const failure = results().find(message => message.toolCallId === "bad-append");
+			expect(failure?.isError).toBe(true);
+			const feedback = failure?.content.find(block => block.type === "text")?.text ?? "";
+			expect(feedback).toMatch(/\bphase\b/);
+			const example = feedback.match(/\{[^{}\n]*"append"[^{}\n]*\}/u)?.[0];
+			if (!example) throw new Error("Todo append did not provide a JSON correction.");
+			const correction = JSON.parse(example) as { op: string; items: string[] };
+			expect(correction.op).toBe("append");
+			expect(correction.items.length).toBeGreaterThan(0);
+			retry.content = [todoCall("fixed-append", { ...correction, phase: "Follow-up" })];
+			await session.prompt("Use the correction.");
+
+			expect(results().find(message => message.toolCallId === "fixed-append")?.isError).toBe(false);
+			expect(session.getTodoPhases()).toEqual([
+				completed,
+				{
+					name: "Follow-up",
+					tasks: correction.items.map((content, index) => ({
+						content,
+						status: index === 0 ? "in_progress" : "pending",
+					})),
+				},
+			]);
+		});
+
 		it("a corrected retry the backend refuses clears the payload reminder of the failed call it retries", async () => {
 			const { session, results, reminders } = await vetoSession(
 				change => (change.op === "done" ? { block: true, reason: "not now" } : undefined),

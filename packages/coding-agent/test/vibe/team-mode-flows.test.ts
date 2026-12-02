@@ -4,6 +4,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { VibeListTool, VibeSendTool, VibeSpawnTool, VibeWaitTool } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -105,6 +106,161 @@ describe("Vibe reviewer reports", () => {
 		} finally {
 			VibeSessionRegistry.resetGlobalForTests();
 			authStorage.close();
+		}
+	});
+
+	it("fork regression: reports Vibe progress on the next worker request without interrupting its tool", async () => {
+		const director = "VibeProgressDirector";
+		const evidence = "Local review evidence: all records were retained.";
+		const readPath = "evidence.txt";
+		await Bun.write(workspace.join("home", "work", readPath), evidence);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const read = ReadTool.prototype.execute;
+		let readSignal: AbortSignal | undefined;
+		using _hold = vi.spyOn(ReadTool.prototype, "execute").mockImplementation(async function (
+			this: ReadTool,
+			...args
+		) {
+			if (args[1].path === readPath) {
+				readSignal = args[2];
+				entered.resolve();
+				await release.promise;
+			}
+			return read.apply(this, args);
+		});
+		const verdict = { overall_correctness: "correct", explanation: "Evidence checked", confidence: 0.9 };
+		const finish = {
+			content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: verdict } }],
+		} as const;
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", name: "read", id: "read-evidence", arguments: { path: readPath } }] },
+				finish,
+			],
+			// Unexpected requests are still counted, but must not start error recovery during teardown.
+			handler: finish,
+		});
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("mock", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, workspace.join("models.yml"));
+		using _model = vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([mock]);
+		const parent = vibeParent(workspace.manager, {
+			cwd: workspace.join("home", "work"),
+			getAgentId: () => director,
+			authStorage,
+			modelRegistry,
+			settings: quietWorkerSettings({
+				modelRoles: { default: "mock/mock-model", slow: "mock/mock-model" },
+				"task.workerThreads": 0,
+				"tools.approvalMode": "yolo",
+			}),
+		});
+		const registry = VibeSessionRegistry.global();
+		let workerId: string | undefined;
+		// Drive the reminder's tick without taking over worker startup, polling, or teardown clocks.
+		using intervals = vi.spyOn(globalThis, "setInterval");
+		try {
+			const result = await new VibeSpawnTool(parent, "team").execute("spawn", {
+				name: "ProgressReview",
+				cli: "reviewer",
+				prompt: "Read the local evidence and report the review verdict.",
+			});
+			const spawned = result.details?.spawned;
+			if (!spawned) throw new Error("Team did not spawn the progress reviewer.");
+			workerId = spawned.id;
+			const job = workspace.manager.getJob(spawned.jobId);
+			if (!job) throw new Error("The progress reviewer has no registered job.");
+			await Promise.race([
+				entered.promise,
+				job.promise.then(() => {
+					throw new Error(
+						`Reviewer settled before reading evidence: ${job.errorText ?? job.resultText ?? job.status}`,
+					);
+				}),
+			]);
+			const remindersAt = (index: number) =>
+				mock.calls[index]?.context.messages.filter(
+					message => message.role === "user" && JSON.stringify(message.content).includes(director),
+				);
+			expect(remindersAt(0)).toEqual([]);
+			const [tick] = intervals.mock.calls.find(([, delay]) => delay === 10 * 60_000) ?? [];
+			if (typeof tick !== "function")
+				throw new Error("The worker did not schedule its ten-minute progress reminder.");
+			tick();
+			await Promise.resolve();
+			expect(mock.calls).toHaveLength(1);
+			expect(readSignal?.aborted).toBe(false);
+			expect(workspace.manager.getJob(spawned.jobId)?.status).toBe("running");
+
+			release.resolve();
+			const settled = await registry.wait(parent, { sessions: [spawned.id] });
+			expect(settled.settled[0]?.resultText).toContain(verdict.explanation);
+			expect(mock.calls).toHaveLength(2);
+			expect(remindersAt(1)).toHaveLength(1);
+			expect(mock.calls[1]?.context.messages).toContainEqual(
+				expect.objectContaining({
+					role: "toolResult",
+					toolCallId: "read-evidence",
+					isError: false,
+					content: expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining(evidence) })]),
+				}),
+			);
+		} finally {
+			release.resolve();
+			try {
+				if (workerId) await registry.kill(parent, workerId);
+			} finally {
+				VibeSessionRegistry.resetGlobalForTests();
+				authStorage.close();
+			}
+		}
+	});
+
+	it("fork regression: cancelling one Team worker leaves its sibling running to completion", async () => {
+		const registry = VibeSessionRegistry.global();
+		const parent = vibeParent(workspace.manager, {
+			cwd: workspace.join("home", "work"),
+			getAgentId: () => "TeamCancellationDirector",
+		});
+		const cancelledStarted = Promise.withResolvers<void>();
+		const siblingStarted = Promise.withResolvers<AbortSignal>();
+		const release = Promise.withResolvers<void>();
+		const cancelledPrompt = "Inspect the imports.";
+		using _run = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
+			const { signal } = options;
+			if (!signal) throw new Error("A Team worker did not receive a cancellation signal.");
+			if (options.task === cancelledPrompt) {
+				await new Promise<void>(resolve => {
+					signal.addEventListener("abort", () => resolve(), { once: true });
+					cancelledStarted.resolve();
+				});
+				return { ...finishedVibeRun(options), aborted: true, exitCode: 1 };
+			}
+			siblingStarted.resolve(signal);
+			await release.promise;
+			return finishedVibeRun(options);
+		});
+		try {
+			const spawn = new VibeSpawnTool(parent, "team");
+			const cancelled = (
+				await spawn.execute("spawn-imports", { name: "Imports", cli: "fast", prompt: cancelledPrompt })
+			).details?.spawned;
+			const sibling = (
+				await spawn.execute("spawn-exports", { name: "Exports", cli: "good", prompt: "Inspect the exports." })
+			).details?.spawned;
+			if (!cancelled || !sibling) throw new Error("Team did not dispatch both workers.");
+			const [, siblingSignal] = await Promise.all([cancelledStarted.promise, siblingStarted.promise]);
+			const killed = await registry.kill(parent, cancelled.id);
+			expect(killed.cancelledTurn).toBe(true);
+			expect(siblingSignal.aborted).toBe(false);
+			expect(workspace.manager.getJob(sibling.jobId)?.status).toBe("running");
+			release.resolve();
+			const completed = await registry.wait(parent, { sessions: [sibling.id] });
+			expect(completed.settled).toMatchObject([{ id: sibling.id, jobId: sibling.jobId, status: "completed" }]);
+		} finally {
+			release.resolve();
+			VibeSessionRegistry.resetGlobalForTests();
 		}
 	});
 });

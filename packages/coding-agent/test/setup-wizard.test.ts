@@ -3,7 +3,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { runOnboardingSetup } from "@oh-my-pi/pi-coding-agent/commands/setup";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgSetupVersion, cfgSymbolPreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgSetupVersion, cfgStartupSetupWizard, cfgSymbolPreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	ALL_SCENES,
 	CURRENT_SETUP_VERSION,
@@ -89,9 +89,18 @@ describe("setup wizard scene selection", () => {
 		expect(await mounted(0, gates)).toEqual([]);
 	});
 
-	it("force bypasses version and user skip gates, not the TTY requirement", async () => {
-		const gates = { setupWizardEnabled: false, skipEnv: "1", resuming: true, force: true };
-		expect(await mounted(CURRENT_SETUP_VERSION, { ...gates, isTTY: true })).toEqual([...ALL_SCENES]);
+	it("fork regression: skips setup on default interactive startup but permits explicit and manual setup", async () => {
+		const startup = (settings: Settings) => ({
+			isTTY: true,
+			skipEnv: "0",
+			setupWizardEnabled: cfgStartupSetupWizard.get(settings),
+		});
+		const defaults = startup(Settings.isolated());
+		expect(await mounted(0, defaults)).toEqual([]);
+		expect(await mounted(0, startup(Settings.isolated({ "startup.setupWizard": true })))).toEqual([...ALL_SCENES]);
+
+		const gates = { ...defaults, skipEnv: "1", resuming: true, force: true };
+		expect(await mounted(CURRENT_SETUP_VERSION, gates)).toEqual([...ALL_SCENES]);
 		expect(await mounted(0, { ...gates, isTTY: false })).toEqual([]);
 	});
 

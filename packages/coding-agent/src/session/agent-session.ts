@@ -1290,6 +1290,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		ScheduledPrompt,
 		{ inFlight: boolean; queued?: readonly AgentMessage[]; persisted?: true }
 	>();
+	#scheduledPromptRestorationWrite: Promise<void> | undefined;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
 	readonly #autoParallel: AutoParallelCoordinator;
 	readonly #modelMentions: ModelMentionRegistry;
@@ -2633,6 +2634,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#todo = new TodoTracker(todoHost);
 		this.#scheduledPrompts = new PromptScheduler({
+			clock: config.scheduledPromptClock,
 			entries: () => this.sessionManager.getEntriesView(),
 			persist: data => {
 				this.sessionManager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
@@ -4594,10 +4596,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previous = this.#scheduledPromptAttempts.get(scheduled);
 		if (previous?.persisted) return this.#confirmScheduledAdmission(scheduled);
 		if (previous?.inFlight) return "busy";
-		if (previous?.queued) {
-			const queue = this.agent.peekFollowUpQueue();
-			const delivering = this.agent.peekUndeliveredQueuedMessages();
-			if (previous.queued.some(message => queue.includes(message) || delivering.includes(message))) return "busy";
+		const queuedUser = previous?.queued?.at(-1);
+		if (
+			queuedUser &&
+			(this.#heldQueuedMessages.has(queuedUser) ||
+				this.agent.peekFollowUpQueue().includes(queuedUser) ||
+				this.agent.peekSteeringQueue().includes(queuedUser) ||
+				this.agent.peekUndeliveredQueuedMessages().includes(queuedUser))
+		) {
+			return "busy";
 		}
 		const attempt: { inFlight: boolean; queued?: readonly AgentMessage[]; persisted?: true } = { inFlight: true };
 		this.#scheduledPromptAttempts.set(scheduled, attempt);
@@ -4611,11 +4618,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					runCommands: false,
 					isStillCurrent: () => !this.#isDisposed && this.#scheduledPrompts.isPending(scheduled),
 					onPromptAdmitted: admitted.resolve,
-					onPromptQueued: queued => {
-						attempt.queued = queued;
-						const message = queued.at(-1);
-						if (message?.role === "user") this.#scheduledPromptMessages.set(message, scheduled);
-					},
 				},
 				scheduled,
 			),
@@ -10120,6 +10122,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
 				isStillCurrent: options?.isStillCurrent,
+				scheduled,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued && !scheduled) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10189,6 +10192,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 				isStillCurrent: options?.isStillCurrent,
+				scheduled,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued && !scheduled) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -11551,6 +11555,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 */
 			promptGeneration?: number;
 			isStillCurrent?: () => boolean;
+			scheduled?: ScheduledPrompt;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -11623,6 +11628,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution,
 			timestamp ?? Date.now(),
 			rawText,
+			options?.scheduled,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -11646,6 +11652,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
+		scheduled?: ScheduledPrompt,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage =
@@ -11655,8 +11662,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
+		// Queue publication notifies listeners synchronously; an interrupt can
+		// take the user message back before prompt()'s onPromptQueued callback.
+		if (scheduled) {
+			this.#scheduledPromptMessages.set(userMessage, scheduled);
+			const attempt = this.#scheduledPromptAttempts.get(scheduled);
+			if (attempt) attempt.queued = group;
+		}
 		if (mode === "followUp") {
-			for (const message of group) this.agent.followUp(message);
+			for (const message of group) {
+				if (scheduled && !this.#scheduledPrompts.isPending(scheduled)) break;
+				this.agent.followUp(message);
+			}
 			return group;
 		}
 		for (const message of group) this.agent.steer(message);
@@ -12565,8 +12582,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const withdrawn = options?.forInterrupt ? this.agent.withdrawUndeliveredQueuedMessages() : undefined;
 		const steeringAll = [...(withdrawn?.steering ?? []), ...this.agent.peekSteeringQueue()];
 		const followUpAll = [...(withdrawn?.followUp ?? []), ...this.agent.peekFollowUpQueue()];
-		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
-		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
+		let restoredSchedules: Set<ScheduledPrompt> | undefined;
+		const restore = (messages: readonly AgentMessage[]): RestoredQueuedMessage[] => {
+			const restored: RestoredQueuedMessage[] = [];
+			for (const message of messages) {
+				if (!isUserAuthoredQueuedMessage(message)) continue;
+				if (options?.forInterrupt) {
+					// Withdrawal returns the same objects. Retire the schedule while it
+					// still owns this message, before handing its text back to the editor.
+					const scheduled = this.#scheduledPromptMessages.get(message);
+					if (scheduled) {
+						if (!this.#scheduledPrompts.isPending(scheduled) || restoredSchedules?.has(scheduled)) continue;
+						(restoredSchedules ??= new Set()).add(scheduled);
+					}
+				}
+				restored.push(toRestoredQueuedMessage(message));
+			}
+			return restored;
+		};
+		const steering = restore(steeringAll);
+		const followUp = restore(followUpAll);
+		if (restoredSchedules) {
+			this.#scheduledPrompts.retireRestored(restoredSchedules);
+			this.#scheduledPromptRestorationWrite = this.sessionManager
+				.ensureOnDisk()
+				.then(() => this.sessionManager.flush())
+				.catch(error => {
+					logger.warn("Failed to persist schedules returned by an interrupt", { error: String(error) });
+				});
+		}
 		const recordable = (m: AgentMessage): boolean =>
 			m.role !== "developer" && isDisplayableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m);
 		const recordedOnInterrupt = new Set<AgentMessage>();
@@ -13647,6 +13691,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		preserveCompaction?: boolean;
 	}): Promise<void> {
 		const userInterrupt = isInterruptReason(options?.reason);
+		const scheduledRestorationWrite = this.#scheduledPromptRestorationWrite;
+		this.#scheduledPromptRestorationWrite = undefined;
 		if (userInterrupt) this.#advisors.cancelAcceptanceTask();
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
@@ -13702,7 +13748,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
 			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
-			await Promise.all([postPromptDrain, computerControlRevocation]);
+			await Promise.all([postPromptDrain, computerControlRevocation, scheduledRestorationWrite]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();
 			// agent_end maintenance can enqueue a retry after the first cancellation.

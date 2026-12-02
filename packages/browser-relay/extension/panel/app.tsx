@@ -9,6 +9,7 @@ import { ImagePlus, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
 	GifFrame,
+	OverlayStopTarget,
 	PanelCollabHost,
 	PanelEvent,
 	PanelPastSession,
@@ -483,7 +484,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	const stopTarget = useCallback((target: PanelSession, overlayStopToken?: string): void => {
 		target.abort(overlayStopToken).then(
 			drafts => {
-				if (drafts.length > 0) composerRef.current?.restoreQueued(drafts);
+				if (sessionRef.current === target && drafts.length > 0) composerRef.current?.restoreQueued(drafts);
 			},
 			error => {
 				setStrip({
@@ -518,16 +519,14 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					setRpcSessions(event.sessions);
 					break;
 				case "overlay": {
-					if (event.windowId !== windowId) break;
 					if (event.action === "open") {
-						void openOverlayOwner();
+						if (event.windowId === windowId) void openOverlayOwner();
 					} else {
 						const current = sessionRef.current;
-						if (event.owner) {
-							if (current?.kind === "rpc" && current.id === event.owner.sessionKey) {
-								stopTarget(current, event.owner.token);
-							}
-						} else if (current?.kind === "collab" && conversationsRef.current[current.id]?.tabIds.includes(event.tabId)) {
+						if (current?.kind !== event.owner.kind || current.id !== event.owner.sessionKey) break;
+						if (event.owner.kind === "rpc") {
+							stopTarget(current, event.owner.token);
+						} else if (!current.getSnapshot().readOnly && conversationsRef.current[current.id]?.tabIds.includes(event.tabId)) {
 							stopTarget(current);
 						}
 					}
@@ -583,6 +582,22 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	const verb = working ? liveVerb(view) : "";
 	const waiting = view.uiRequest !== null;
 	const readOnly = view.readOnly;
+	const conversationTabIds = conversation?.tabIds;
+	useEffect(() => {
+		const target: OverlayStopTarget | null =
+			session?.kind === "rpc"
+				? { kind: "rpc", sessionKey: session.id }
+				: session && working && !waiting && !readOnly && conversationTabIds?.length
+					? { kind: "collab", sessionKey: session.id, tabIds: conversationTabIds }
+					: null;
+		const publish = () => {
+			void worker.request("setOverlayStopTarget", { target }).catch(() => undefined);
+		};
+		publish();
+		return worker.onConnection(connected => {
+			if (connected) publish();
+		});
+	}, [worker, session, working, waiting, readOnly, conversationTabIds]);
 	useEffect(() => {
 		if (session === null) return;
 		const activity: TabActivity = waiting

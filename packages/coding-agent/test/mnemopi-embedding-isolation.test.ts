@@ -66,7 +66,7 @@ afterEach(() => {
 });
 
 describe("mnemopi embedding isolation", () => {
-	it("uses only independent company vector defaults and gives explicit routes precedence", async () => {
+	it("fork regression: uses independent company vector credentials, caps overload retries, and honors explicit routes", async () => {
 		const lane = vi.spyOn(companyProvider, "isCompanyLaneActive").mockReturnValue(true);
 		const chat = { baseUrl: "http://company-chat.test", token: "chat-key" };
 		const snapshot = vi.spyOn(companyProvider, "getCompanyConfig").mockReturnValue(chat);
@@ -93,14 +93,31 @@ describe("mnemopi embedding isolation", () => {
 						...chat,
 						embeddings: { baseUrl: "https://company-vector.test/v1", apiKey: "company-vector-key" },
 					});
-					const company = resolveMnemopiEmbeddingOptions(settings);
-					expect(company).toMatchObject({
-						embeddingModel: "Qwen3-Embedding-8B",
-						embeddingApiUrl: "https://company-vector.test/v1",
-					});
-					const key = company.embeddingApiKey;
-					const resolvedKey = typeof key === "function" ? await key({ error: undefined, lastChance: false }) : key;
-					expect(resolvedKey).toBe("company-vector-key");
+					const requests: Request[] = [];
+					const serve = async (input: string | URL | Request, init?: RequestInit) => {
+						requests.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+						return new Response("temporarily overloaded", { status: 503, headers: { "retry-after": "0" } });
+					};
+					const transport = vi
+						.spyOn(globalThis, "fetch")
+						.mockImplementation(Object.assign(serve, { preconnect: () => {} }));
+					const db = new Database(":memory:");
+					const config = loadMnemopiConfig(settings, settings.getCwd());
+					const memory = new Mnemopi({ db, ...config.providerOptions });
+					try {
+						expect(await withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["hello"]))).toBeNull();
+						expect(requests.map(request => [request.url, request.headers.get("authorization")])).toEqual(
+							Array.from({ length: 4 }, () => [
+								"https://company-vector.test/v1/embeddings",
+								"Bearer company-vector-key",
+							]),
+						);
+						expect(await requests[0]?.json()).toMatchObject({ model: "Qwen3-Embedding-8B" });
+					} finally {
+						memory.close();
+						db.close();
+						transport.mockRestore();
+					}
 					await withEnv({ MNEMOPI_EMBEDDING_API_URL: "https://custom-vector.test/openrouter.ai/v1" }, () => {
 						expect(resolveMnemopiEmbeddingOptions(settings)).toMatchObject({
 							embeddingApiUrl: "https://custom-vector.test/openrouter.ai/v1",

@@ -5,11 +5,15 @@ import * as path from "node:path";
 import {
 	__resetProfileSnapshotForTests,
 	__saveDirsForTests,
+	getAgentDbPath,
 	getAgentDir,
 	getAuthBrokerSnapshotCachePath,
+	getConfigRootDir,
 	getDaemonDir,
+	getLegacySessionOwnersDirs,
 	getPredictStateDir,
 	getSessionOwnersDir,
+	getSessionsDir,
 	getSkillDescriptionsDbPath,
 	refreshDirsFromEnv,
 	setAgentDir,
@@ -133,18 +137,29 @@ describe("XDG-aware runtime paths", () => {
 		expect(getAuthBrokerSnapshotCachePath()).toBe(override);
 	});
 
-	it("keeps the session ownership namespace when switching persistent config roots", async () => {
+	it("fork regression: absolute and home-relative config roots relocate persisted data without splitting session ownership", async () => {
 		const app = await setupXdg("XDG_STATE_HOME", "state");
 		const expected = path.join(xdgPlatform ? app : path.dirname(defaultAgentDir), "run", "session-owners");
 		const restoreDirs = __saveDirsForTests();
 		try {
 			setProfile(undefined);
 			expect(getSessionOwnersDir()).toBe(expected);
-			for (const name of ["custom-a", "custom-b"]) {
-				process.env.OMP_CONFIG_ROOT = path.join(tempRoot, name);
+			const absolute = path.join(tempRoot, "custom");
+			const homeRelative = `~/${configDir}-alternate`;
+			for (const [override, root] of [
+				[absolute, absolute],
+				[homeRelative, path.join(os.homedir(), `${configDir}-alternate`)],
+			] as const) {
+				process.env.OMP_CONFIG_ROOT = override;
 				refreshDirsFromEnv();
+				expect(getConfigRootDir()).toBe(root);
+				expect(getAgentDbPath()).toBe(path.join(root, "agent", "agent.db"));
+				expect(getSessionsDir()).toBe(path.join(root, "agent", "sessions"));
 				expect(getSessionOwnersDir()).toBe(expected);
-				expect(getDaemonDir()).toBe(path.join(tempRoot, name, "run", "daemon"));
+				expect(getLegacySessionOwnersDirs()).toEqual(
+					expect.arrayContaining([expected, path.join(root, "run", "session-owners")]),
+				);
+				expect(getDaemonDir()).toBe(path.join(root, "run", "daemon"));
 			}
 		} finally {
 			restoreDirs();

@@ -38,12 +38,22 @@ type Scenario =
 	| "restorable"
 	| "override"
 	| "unrelated-error"
-	| "expired-deadline";
+	| "expired-deadline"
+	| "fork-model-offline"
+	| "fork-company"
+	| "fork-company-explicit";
 interface Observation {
 	error?: { name: string; message: string };
 	providerRequests?: number;
 	agentError?: unknown;
 	session?: { id: string; model?: string; messages: unknown[]; cacheKey?: string };
+	forkPolicy?: {
+		modelOffline: boolean;
+		eager: string;
+		roles: Record<string, string | undefined>;
+		context?: number;
+		credentialReused?: boolean;
+	};
 	/** Protocol frames the launch wrote to stdout, besides the fixture's observation line. */
 	notices: unknown[];
 }
@@ -52,6 +62,7 @@ interface Observation {
 async function runScenario(scenario: Scenario): Promise<Observation> {
 	using temp = TempDir.createSync("@omp-auto-resume-model-");
 	const extension = temp.join("provider.ts");
+	const claudeDir = temp.join("claude");
 	await Bun.write(
 		extension,
 		`export default pi => pi.registerProvider("resume-fixture", {
@@ -65,9 +76,16 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		import { runRootCommand } from ${JSON.stringify(path.join(sourceDir, "main.ts"))};
 		import { createAgentSession, SessionModelRestoreError } from ${JSON.stringify(path.join(sourceDir, "sdk.ts"))};
 		import { Settings } from ${JSON.stringify(path.join(sourceDir, "config/settings.ts"))};
+		import { cfgOffline } from ${JSON.stringify(path.join(sourceDir, "config/auxiliary-model-policy.ts"))};
+		import { resolveRoleChain } from ${JSON.stringify(path.join(sourceDir, "config/model-resolver.ts"))};
+		import { providerRoleCandidatePool } from ${JSON.stringify(path.join(sourceDir, "config/model-roles.ts"))};
+		import { cfgTaskEager } from ${JSON.stringify(path.join(sourceDir, "task/settings.ts"))};
 		import { AuthStorage } from ${JSON.stringify(path.join(sourceDir, "session/auth-storage.ts"))};
 		import { SessionManager } from ${JSON.stringify(path.join(sourceDir, "session/session-manager.ts"))};
 		const cwd = process.cwd();
+		const fork = scenario.startsWith("fork-");
+		const company = scenario.startsWith("fork-company");
+		const explicit = scenario === "fork-company-explicit";
 		let providerRequests = 0;
 		const providerServer = Bun.serve({
 			hostname: "127.0.0.1", port: 0,
@@ -102,7 +120,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 					usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } }
 		];
-		await Bun.write(file, rows.map(row => JSON.stringify(row)).join("\\n") + "\\n");
+		if (!fork) await Bun.write(file, rows.map(row => JSON.stringify(row)).join("\\n") + "\\n");
 		const args = ["--no-title", "--no-skills", "--no-rules", "--no-lsp",
 			"--no-prewalk", "--trusted-extension", ${JSON.stringify(extension)}];
 		if (scenario === "continue") args.push("-c");
@@ -111,9 +129,24 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		if (scenario === "headless") args.push("-p", "Continue.");
 		if (scenario === "override") args.push("--model", "resume-fixture/fresh");
 		if (scenario === "expired-deadline") args.push("--max-time", "30");
+		if (fork) args.push("--no-session");
+		if (scenario === "fork-model-offline" || explicit) args.push("--offline");
+		if (explicit) args.push("--model", "company/Qwen3.8-27B");
+		const claudeSettings = ${JSON.stringify(path.join(claudeDir, "settings.json"))};
+		const writeClaudeSettings = token => Bun.write(claudeSettings, JSON.stringify({
+			env: {
+				ANTHROPIC_BASE_URL: process.env.OMP_TEST_BASE_URL,
+				ANTHROPIC_AUTH_TOKEN: token,
+			},
+		}));
+		if (fork) await writeClaudeSettings("fixture-token");
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
 		const settings = Settings.isolated({
-			autoResume: true, modelRoles: { default: "resume-fixture/fresh" },
+			autoResume: !fork,
+			modelRoles: explicit
+				? { smol: "company/GLM-5.3-public" }
+				: company ? {} : { default: "resume-fixture/fresh" },
+			...(explicit ? { "task.eager": "default" } : {}),
 			retry: { enabled: false, modelFallback: false }, compaction: { enabled: false },
 			marketplace: { autoUpdate: "off" }, telemetry: { otlpExportEnabled: false }
 		});
@@ -129,7 +162,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 					if (scenario === "unrelated-error") throw new Error("UNRELATED_STARTUP_FAILURE");
 					let result;
 					try {
-						result = await createAgentSession(options);
+						result = await createAgentSession(fork ? { ...options, enableMCP: false } : options);
 					} catch (error) {
 						if (scenario === "expired-deadline" && error instanceof SessionModelRestoreError) {
 							if (options.deadline === undefined) throw new Error("Fixture did not receive a startup deadline");
@@ -150,6 +183,28 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 							messages: structuredClone(session.agent.state.messages),
 							cacheKey: session.sessionManager.getHeader()?.providerPromptCacheKey
 						};
+						if (fork) {
+							let credentialReused;
+							if (company && session.model) {
+								const before = await session.modelRegistry.getApiKey(session.model);
+								await writeClaudeSettings("edited-token");
+								const after = await session.modelRegistry.getApiKey(session.model);
+								credentialReused = before === "fixture-token" && after === before;
+							}
+							const roles = ["default", "plan", "slow", "smol", "task", "vision", "advisor", "tiny", "commit"];
+							observation.forkPolicy = {
+								modelOffline: cfgOffline.get(settings),
+								eager: cfgTaskEager.get(settings),
+								roles: Object.fromEntries(roles.map(role => {
+									if (!company) return [role, settings.getModelRole(role)];
+									const pool = providerRoleCandidatePool(role, settings, session.modelRegistry, "company");
+									const model = resolveRoleChain(role, settings, pool)[0]?.model;
+									return [role, model && model.provider + "/" + model.id];
+								})),
+								context: session.model?.contextWindow,
+								credentialReused,
+							};
+						}
 					} finally {
 						Date.now = readClock;
 						await session.dispose();
@@ -177,6 +232,8 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 			TEMP: process.env.TEMP,
 			SystemRoot: process.env.SystemRoot,
 			WINDIR: process.env.WINDIR,
+			CLAUDE_CONFIG_DIR: scenario.startsWith("fork-") ? claudeDir : undefined,
+			OMP_OFFLINE: scenario.startsWith("fork-company") ? "1" : undefined,
 			NO_COLOR: "1",
 		}),
 		stdin: "ignore",
@@ -204,6 +261,56 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		await proc.exited;
 	}
 }
+
+describe("fork model and delegation startup", () => {
+	test("fork regression: --offline alone leaves task delegation at the ordinary preferred default", async () => {
+		const result = await runScenario("fork-model-offline");
+		expect(result.error).toBeUndefined();
+		expect(result.session?.model).toBe("resume-fixture/fresh");
+		expect(result.forkPolicy).toMatchObject({ modelOffline: true, eager: "preferred" });
+		expect(result.forkPolicy?.roles.task).not.toBe("company/Qwen3.8-27B");
+	});
+
+	test("fork regression: intranet startup applies company roles and reuses the Claude credential snapshot", async () => {
+		const result = await runScenario("fork-company");
+		expect(result.error).toBeUndefined();
+		expect(result.session?.model).toBe("company/GLM-5.3-public");
+		expect(result.forkPolicy).toMatchObject({
+			modelOffline: false,
+			eager: "always",
+			context: 204_800,
+			credentialReused: true,
+			roles: {
+				default: "company/GLM-5.3-public",
+				plan: "company/GLM-5.3-public",
+				slow: "company/GLM-5.3-public",
+				smol: "company/Qwen3.8-27B",
+				task: "company/Qwen3.8-27B",
+				vision: "company/Qwen3.8-27B",
+				advisor: "company/Qwen3.8-27B",
+				tiny: "company/Qwen3.6-35B-A3B",
+				commit: "company/Qwen3.6-35B-A3B",
+			},
+		});
+	});
+
+	test("fork regression: explicit intranet roles, model and delegation setting win with both offline switches", async () => {
+		const result = await runScenario("fork-company-explicit");
+		expect(result.error).toBeUndefined();
+		expect(result.session?.model).toBe("company/Qwen3.8-27B");
+		expect(result.forkPolicy).toMatchObject({
+			modelOffline: true,
+			eager: "default",
+			context: 262_144,
+			roles: {
+				// --model replaces the effective default without rewriting other role selections.
+				default: "company/Qwen3.8-27B",
+				smol: "company/GLM-5.3-public",
+				plan: "company/GLM-5.3-public",
+			},
+		});
+	});
+});
 
 describe("implicit auto-resume model restoration", () => {
 	test("starts clean on the preloaded extension default without inheriting history or cache identity", async () => {

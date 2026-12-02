@@ -3,11 +3,13 @@ import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgEvalJs } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgBrowserEnabled, cfgBrowserRelay } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
-import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgCommitEnabled, cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { acpSlash } from "./helpers/codingagen-29";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const QUIET = { "archive.enabled": false, "commit.enabled": false, "disassembler.backend": "none" } as const;
@@ -139,6 +141,37 @@ describe("AgentSession eval preludes", () => {
 		const result = await session.executePython("print(computer is not None)");
 		expect(result.exitCode).toBe(0);
 		expect(result.output.trim()).toBe("True");
+	});
+
+	it("fork regression: commit is unavailable from both slash and Eval until enabled", async () => {
+		const settings = Settings.isolated({ "browser.enabled": false, "archive.enabled": false });
+		cfgEvalJs.override(settings, true);
+		const { session } = await start(settings);
+		const slash = acpSlash(session, { cwd: kit.dir.path(), sessionManager: session.sessionManager });
+		const evalTool = session.getToolByName("eval")!;
+		async function expectCommitBinding(expected: "undefined" | "function") {
+			const result = await evalTool.execute(
+				`commit-${expected}`,
+				{ language: "js", code: 'console.log(typeof commit === "undefined" ? "undefined" : typeof commit.draft);' },
+				undefined,
+				undefined,
+				undefined,
+			);
+			expect(result.details?.isError).not.toBe(true);
+			expect(result.content).toContainEqual(
+				expect.objectContaining({ type: "text", text: expect.stringContaining(expected) }),
+			);
+		}
+
+		expect(await slash.run("/commit")).toEqual({ consumed: true, failed: true });
+		expect(slash.printed()).toContain("`commit.enabled`");
+		await expectCommitBinding("undefined");
+
+		cfgCommitEnabled.set(settings, true);
+		await settle(session);
+		await expectCommitBinding("function");
+		expect(await slash.run("/commit")).toEqual({ consumed: true, failed: true });
+		expect(slash.output).toHaveBeenLastCalledWith(expect.stringContaining("Not inside a git repository"));
 	});
 
 	it("reconciles browser MCP filtering on live browser toggles", async () => {

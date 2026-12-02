@@ -497,8 +497,8 @@ class DirResolver {
 	#offline = isCompanyOffline();
 	/** Cache root for executable helpers; /dev/shm may be mounted noexec. */
 	readonly executableCacheRoot: string;
-	/** Cross-process lease namespace, independent of the active configuration. */
 	readonly sessionOwnersDir: string;
+	readonly legacySessionOwnersDirs: readonly string[];
 
 	// XDG overrides captured at construction. Without XDG, paths fall back to
 	// configRoot / agentDir; the `cache` category additionally depends on the
@@ -580,8 +580,10 @@ class DirResolver {
 		this.executableCacheRoot = xdgCache ?? this.configRoot;
 		const baseRoot = getBaseConfigRoot();
 		const xdgBaseState = resolveBase("XDG_STATE_HOME");
-		const sessionOwnersRoot = xdgBaseState ?? path.join(os.homedir(), getConfigDirName());
-		this.sessionOwnersDir = path.join(sessionOwnersRoot, "run", "session-owners");
+		const homeRoot = path.join(os.homedir(), getConfigDirName());
+		const ownersDir = (root: string) => path.join(root, "run", "session-owners");
+		this.sessionOwnersDir = ownersDir(xdgBaseState ?? homeRoot);
+		this.legacySessionOwnersDirs = [...new Set([ownersDir(baseRoot), this.sessionOwnersDir, ownersDir(homeRoot)])];
 		this.#baseRootDirs = {
 			data: (useXdg ? resolveBase("XDG_DATA_HOME") : undefined) ?? baseRoot,
 			state: (useXdg ? xdgBaseState : undefined) ?? baseRoot,
@@ -1410,12 +1412,16 @@ export function getDaemonRuntimeDir(projectDir: string): string {
 }
 
 /**
- * Directory naming session ownership leases (~/.omp/run/session-owners; XDG
- * default: $XDG_STATE_HOME/omp/run/session-owners). Shared across profiles and
- * OMP_CONFIG_ROOT overrides: every omp process opening a session must meet the same lease.
+ * The original HOME/XDG ownership namespace. Also the canonical Windows
+ * mutex key, where retaining the path spelling does not require a writable home.
  */
 export function getSessionOwnersDir(): string {
 	return dirs.sessionOwnersDir;
+}
+
+/** The previous config-root and HOME/XDG ownership locations, shared across profiles. */
+export function getLegacySessionOwnersDirs(): readonly string[] {
+	return dirs.legacySessionOwnersDirs;
 }
 
 /** Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json). Adopts a legacy registry on first XDG resolution. */

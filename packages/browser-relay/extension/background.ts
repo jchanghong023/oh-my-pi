@@ -69,12 +69,9 @@ setRelayHandlers({
 });
 installRelayEvents();
 installPanelHandlers(ctx, rpcSessions);
-const overlayEvents = installOverlayEvents(rpcSessions, {
-	emit: event => hub.emit(event),
-	panelConnected: windowId => hub.hasPanel(windowId),
-});
+const overlayEvents = installOverlayEvents(rpcSessions, hub);
 hub.handle("takeOverlayOpen", ({ windowId }) => overlayEvents.takeOpen(windowId));
-hub.handle("acceptOverlayStop", request => overlayEvents.acceptStop(request));
+hub.handle("acceptOverlayStop", (request, port) => overlayEvents.acceptStop(request, port));
 installSidePanel(windowId => hub.hasPanel(windowId));
 installSchedules(ctx);
 installTeach(ctx);

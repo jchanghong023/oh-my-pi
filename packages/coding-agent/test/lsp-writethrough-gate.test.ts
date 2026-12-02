@@ -21,7 +21,7 @@ function stubClients() {
 	return getActiveClients().filter(client => client.fileTypes.includes(FILE_TYPE));
 }
 
-function createSession(cwd: string, enabled: boolean): ToolSession {
+function createSession(cwd: string, enabled?: boolean): ToolSession {
 	const getArtifactsDir = () => path.join(cwd, "artifacts");
 	const getSessionId = () => "session-18205";
 	return {
@@ -37,7 +37,7 @@ function createSession(cwd: string, enabled: boolean): ToolSession {
 			"lsp.diagnosticsOnWrite": true,
 			"lsp.formatOnWrite": false,
 			"lsp.diagnosticsOnEdit": true,
-			"lsp.enabled": enabled,
+			...(enabled === undefined ? {} : { "lsp.enabled": enabled }),
 		}),
 	} as unknown as ToolSession;
 }
@@ -67,6 +67,14 @@ describe("lsp.enabled gates the write/edit writethrough (#18205)", () => {
 		await shutdownAll();
 		configCache.delete(cwd);
 		await removeWithRetries(cwd);
+	});
+
+	it("fork regression: write does not start LSP when the setting is absent", async () => {
+		const file = path.join(cwd, `sample${FILE_TYPE}`);
+		const content = "export const a = 1;\n";
+		await new WriteTool(createSession(cwd)).execute("write", { path: file, content });
+		expect(await Bun.file(file).text()).toBe(content);
+		expect(stubClients()).toEqual([]);
 	});
 
 	it.each([

@@ -450,9 +450,13 @@ export async function moveProject(source: string, destination: string): Promise<
 				if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
 			} else journals.delete(file);
 		}
-		for (const id of new Set([...journals.values()].map(journal => journal.prefix.header.id))) {
-			const lease = tryAcquireSessionLease(id);
+		const leasedIds = new Set<string>();
+		for (const { file, prefix } of journals.values()) {
+			const { id } = prefix.header;
+			if (leasedIds.has(id)) continue;
+			const lease = tryAcquireSessionLease(id, file);
 			if (!lease) throw new CliUsageError(`Close active OMP session ${id} before moving this directory`);
+			leasedIds.add(id);
 			locks.push(lease);
 		}
 

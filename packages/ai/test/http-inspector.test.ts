@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -103,6 +104,76 @@ describe("HTTP request dumps", () => {
 	it("skips errors without an HTTP status", () => {
 		expect(shouldDumpRejectedRequest(new Error("network reset"))).toBe(false);
 	});
+
+	it.skipIf(process.platform !== "win32")(
+		"fork regression: a rejected intranet request leaves no sensitive HTTP dump on disk",
+		async () => {
+			await using scratch = await TempDir.create("@omp-http-dump-");
+			const probe = scratch.join("probe.ts");
+			const request = { ...dump, body: { messages: [{ role: "user", content: "private request body sentinel" }] } };
+			const rejection = "400 rejected by fixture";
+			const inspector = new URL("../src/utils/http-inspector.ts", import.meta.url).href;
+			const utils = new URL("../../utils/src/index.ts", import.meta.url).href;
+			await Bun.write(
+				probe,
+				`import { finalizeErrorMessage } from ${JSON.stringify(inspector)};
+import { getLogsDir, isBunTestRuntime, isCompanyOffline } from ${JSON.stringify(utils)};
+const error = Object.assign(new Error(${JSON.stringify(rejection)}), { status: 400 });
+const message = await finalizeErrorMessage(error, ${JSON.stringify(request)});
+console.log(JSON.stringify({ message, logsDir: getLogsDir(), testRuntime: isBunTestRuntime(), offline: isCompanyOffline() }));
+`,
+			);
+
+			async function run(offline: boolean) {
+				const cwd = scratch.join(offline ? "intranet" : "ordinary");
+				await fs.mkdir(cwd);
+				const proc = Bun.spawn([process.execPath, probe], {
+					cwd,
+					env: {
+						SystemRoot: process.env.SystemRoot,
+						HOME: cwd,
+						USERPROFILE: cwd,
+						LOCALAPPDATA: cwd,
+						XDG_CONFIG_HOME: cwd,
+						TMP: cwd,
+						TEMP: cwd,
+						OMP_CONFIG_ROOT: cwd,
+						OMP_OFFLINE: offline ? "1" : "0",
+						PI_TEST_RUNTIME: "0",
+						BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+					},
+					stdin: "ignore",
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [exitCode, stdout, stderr] = await Promise.all([proc.exited, proc.stdout.text(), proc.stderr.text()]);
+				expect(exitCode, stderr).toBe(0);
+				const result = JSON.parse(stdout) as {
+					message: string;
+					logsDir: string;
+					testRuntime: boolean;
+					offline: boolean;
+				};
+				expect(result.testRuntime).toBe(false);
+				expect(result.offline).toBe(offline);
+				return { message: result.message, dumpDir: path.join(result.logsDir, "http-400-requests") };
+			}
+
+			const ordinary = await run(false);
+			const prefix = `${rejection}\nraw-http-request=`;
+			expect(ordinary.message.startsWith(prefix), ordinary.message).toBe(true);
+			const dumpPath = ordinary.message.slice(prefix.length);
+			expect(path.dirname(dumpPath)).toBe(ordinary.dumpDir);
+			expect(await Bun.file(dumpPath).json()).toMatchObject({
+				body: request.body,
+				errorResponse: { status: 400, message: rejection },
+			});
+
+			const intranet = await run(true);
+			expect(intranet.message).toBe(rejection);
+			expect(existsSync(intranet.dumpDir)).toBe(false);
+		},
+	);
 });
 
 describe("rewriteClinePassError", () => {

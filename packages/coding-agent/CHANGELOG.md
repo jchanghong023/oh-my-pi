@@ -136,7 +136,7 @@
 - JS Eval completes when native code writes stdout without a trailing newline.
 - MCP reconnects established HTTP event listeners even when they have no event ID.
 - Autopilot starts fresh runs only when authorized, and cancelled LoopN prompts stay cancelled.
-- Scheduled prompts persist durably, and interrupted subagents restore correctly.
+- Scheduled prompts persist durably, do not retry after Esc restores the draft, and interrupted subagents restore correctly.
 - Workpool refusals are reported, and shared `/wt` operations preserve safety checks.
 - Anthropic replay preserves signed content alongside workspace and goal reminders.
 - Acceptance Advisor reviews use active-task evidence and retry inconclusive results.

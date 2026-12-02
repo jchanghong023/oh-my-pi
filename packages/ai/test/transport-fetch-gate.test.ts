@@ -55,7 +55,7 @@ it.each(["init", "request"])("rejects an already-aborted %s signal before admiss
 	}
 });
 
-it("keeps configured company inference on the authorized origin with redirects disabled", async () => {
+it("allows only the configured company origin, without URL credentials or redirects", async () => {
 	const model = modelFixture({
 		id: "chat",
 		api: "anthropic-messages",
@@ -63,9 +63,19 @@ it("keeps configured company inference on the authorized origin with redirects d
 		baseUrl: "http://company.test",
 	});
 	const send = mock(async (_input: string | URL | Request, _init?: RequestInit) => new Response("ok"));
-	const response = await transportFetch(model, send)("http://company.test/v1/messages", { method: "POST" });
+	const fetch = transportFetch(model, send);
+	const response = await fetch("http://company.test/v1/messages", { method: "POST" });
 	expect(await response.text()).toBe("ok");
 	expect(send).toHaveBeenCalledWith("http://company.test/v1/messages", expect.objectContaining({ redirect: "error" }));
+
+	for (const url of [
+		new URL("http://company.test:8080/v1/messages"),
+		new URL("https://company.test/v1/messages"),
+		new URL("http://fixture@company.test/v1/messages"),
+	]) {
+		await expect(fetch(url, { method: "POST" })).rejects.toThrow("must stay on the configured origin");
+	}
+	expect(send).toHaveBeenCalledTimes(1);
 });
 
 it("requires verified HTTPS for Ascend before dispatch and keeps TLS enabled despite relaxed runtime defaults", async () => {

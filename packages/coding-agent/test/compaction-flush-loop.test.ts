@@ -97,6 +97,25 @@ describe("queued builtins", () => {
 		expect(requests.map(r => r.text)).toEqual(["investigate"]);
 	});
 
+	test("forwards another builtin's inline prompt even if the LoopN cycle changes during its handler", async () => {
+		let cycle = ["old objective"];
+		const { ctx, helpers, requests } = makeBuiltinCtx([{ text: "/loop 2 investigate", mode: "followUp" }]);
+		Object.defineProperty(ctx, "loopNCycle", { get: () => cycle });
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<string>();
+		ctx.handleLoopCommand = async () => {
+			started.resolve();
+			return finish.promise;
+		};
+		const flush = helpers.flushCompactionQueue({ willRetry: false });
+		await started.promise;
+		cycle = ["new objective"];
+		finish.resolve("investigate");
+		await flush;
+
+		expect(requests.map(request => request.text)).toEqual(["investigate"]);
+	});
+
 	test("drops the old LoopN prompt when its cycle is replaced during a preceding queued command", async () => {
 		let cycle = ["old objective"];
 		const { ctx, helpers, requests } = makeBuiltinCtx([

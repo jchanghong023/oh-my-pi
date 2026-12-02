@@ -85,6 +85,21 @@ describe("status line VCS refresh", () => {
 		expect(text).toContain("Changes: 2");
 	});
 
+	it("fork regression: the Git status segment counts a staged and unstaged path only once", async () => {
+		const cwd = "/repo/mixed-status";
+		vi.spyOn(utils, "getProjectDir").mockReturnValue(cwd);
+		mockRepos(
+			gitRepo(cwd, () => refHead("mixed-status"), undefined, {
+				statusPorcelain: async () => "MM tracked.ts\0?? untracked.ts\0",
+			}),
+		);
+		const line = statusLine(statusSession(), gitBar);
+
+		const text = await paint(line);
+		expect(text).toContain("mixed-status");
+		expect(text).toContain("Changes: 2");
+	});
+
 	it("reads nothing while the terminal shows the checkout itself", async () => {
 		const statusSummary = statuses({ staged: 1, unstaged: 0, untracked: 0 });
 		const { line } = gitLine("/repo/homed", "homed-branch", statusSummary);

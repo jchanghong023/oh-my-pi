@@ -6,7 +6,10 @@ import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createModeHarness } from "./helpers/tcodingagen19";
 
-it("pauses an armed loop after a terminal provider error instead of duplicating its @file attachment", async () => {
+it.each([
+	["pauses an armed loop after a terminal provider error instead of duplicating its @file attachment", false],
+	["fork regression: stops /loopn after a terminal provider error without sending the next prompt", true],
+] as const)("%s", async (_name, ordered) => {
 	const model = createMockModel({
 		responses: [
 			{
@@ -26,10 +29,23 @@ it("pauses an armed loop after a terminal provider error instead of duplicating 
 	let pendingInput: Promise<SubmittedUserInput> | undefined;
 	try {
 		await mode.init({ suppressWelcomeIntro: true });
-		await Bun.write(path.join(dir, "task.md"), "Implement the task.\n");
-		mode.loopModeEnabled = true;
-		mode.loopPrompt = "@task.md";
-		await session.prompt("@task.md");
+		if (ordered) {
+			pendingInput = mode.getUserInput();
+			await mode.composer.onSubmit?.('/loopn "Inspect the task" "Send the follow-up"');
+			expect(mode.loopNActive).toBe(true);
+			const input = await pendingInput;
+			expect(input.text).toBe("Inspect the task");
+			try {
+				await session.prompt(input.text, { expandPromptTemplates: input.expandPromptTemplates });
+			} finally {
+				mode.finishPendingSubmission(input);
+			}
+		} else {
+			await Bun.write(path.join(dir, "task.md"), "Implement the task.\n");
+			mode.loopModeEnabled = true;
+			mode.loopPrompt = "@task.md";
+			await session.prompt("@task.md");
+		}
 		await session.waitForIdle();
 
 		vi.useFakeTimers();
@@ -40,8 +56,14 @@ it("pauses an armed loop after a terminal provider error instead of duplicating 
 		await Promise.resolve();
 		await Promise.resolve();
 		expect(submitted).toHaveLength(0);
-		expect(mode.loopModePaused).toBe(true);
+		if (ordered) {
+			expect(mode.loopNActive).toBe(false);
+			expect(mode.loopModeEnabled).toBe(false);
+		} else {
+			expect(mode.loopModePaused).toBe(true);
+		}
 		expect(mode.loopPrompt).toBeUndefined();
+		if (ordered) return;
 		const mentions = session.sessionManager
 			.getBranch()
 			.filter(entry => entry.type === "message" && entry.message.role === "fileMention");

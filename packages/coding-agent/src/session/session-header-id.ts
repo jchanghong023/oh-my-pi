@@ -69,18 +69,18 @@ export function sessionIdFromContent(content: string): string | undefined {
 }
 
 /**
- * Synchronous session-header id reader shared by synchronous delete paths:
- * the session id in `filePath`'s header, read from a bounded prefix (title
- * slot plus the 1 MiB header budget), or `undefined` when there is no
- * readable file or no valid header. Never throws: `claimSession` and the
- * delete purge both promise not to fail on an unreadable transcript. Parses
- * like the async `readSessionHeaderId` in `./session-loader` (kept there to
- * avoid a storage/loader import cycle); change both together.
+ * Read the header from a bounded prefix, past the optional title slot. Returns
+ * undefined for missing, unreadable, or invalid journals. Kept here so lease
+ * lookup and synchronous deletion do not need the session loader.
  */
-export function readSessionHeaderIdSync(filePath: string): string | undefined {
+export function readSessionHeaderSync(filePath: string): SessionHeader | undefined {
 	try {
-		return peekFileSync(filePath, SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix);
+		return peekFileSync(filePath, SESSION_HEADER_READ_LIMIT, prefix => sessionHeaderFromPrefix(prefix)?.header);
 	} catch {
 		return undefined;
 	}
+}
+
+export function readSessionHeaderIdSync(filePath: string): string | undefined {
+	return readSessionHeaderSync(filePath)?.id;
 }

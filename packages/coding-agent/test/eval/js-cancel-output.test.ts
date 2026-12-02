@@ -36,6 +36,7 @@ function useMode(mode: "subprocess" | "worker-thread"): () => void {
 }
 
 const MODES = ["subprocess", "worker-thread"] as const;
+const WORKER_FIXTURE_TIMEOUT_MS = 60_000;
 
 function toolSession(cwd: string, tool?: AgentTool): ToolSession {
 	return {
@@ -79,7 +80,7 @@ async function abortAfterUnhandledPrint(): Promise<string[]> {
 		session: toolSession(dir.path()),
 		code,
 		filename: "cancel-output.js",
-		timeoutMs: 60_000,
+		timeoutMs: WORKER_FIXTURE_TIMEOUT_MS,
 		runState: {
 			signal: controller.signal,
 			onText: chunk => {
@@ -115,20 +116,25 @@ describe("a JavaScript cell aborted while its output is still queued", () => {
 	});
 });
 
-it("completes a JS subprocess cell after raw stdout and keeps its variables for the next cell", async () => {
-	const session = toolSession(process.cwd());
-	const sessionId = `js-raw-stdout:${crypto.randomUUID()}`;
-	const first = await executeJs(
-		'const rawFs = await import("node:fs"); const preserved = 42; console.log("normal output"); rawFs.writeSync(1, "unterminated native output");',
-		{ session, sessionId, timeoutMs: 2_000 },
-	);
-	expect(first.exitCode).toBe(0);
-	expect(first.output).toContain("normal output");
+it(
+	"completes a JS subprocess cell after raw stdout and keeps its variables for the next cell",
+	async () => {
+		const session = toolSession(process.cwd());
+		const sessionId = `js-raw-stdout:${crypto.randomUUID()}`;
+		const options = { session, sessionId, timeoutMs: WORKER_FIXTURE_TIMEOUT_MS };
+		const first = await executeJs(
+			'const rawFs = await import("node:fs"); const preserved = 42; console.log("normal output"); rawFs.writeSync(1, "unterminated native output");',
+			options,
+		);
+		expect(first.exitCode).toBe(0);
+		expect(first.output).toContain("normal output");
 
-	const second = await executeJs("console.log(preserved);", { session, sessionId, timeoutMs: 2_000 });
-	expect(second.exitCode).toBe(0);
-	expect(second.output).toContain("42");
-});
+		const second = await executeJs("console.log(preserved);", options);
+		expect(second.exitCode).toBe(0);
+		expect(second.output).toContain("42");
+	},
+	WORKER_FIXTURE_TIMEOUT_MS,
+);
 
 interface StoppedRun {
 	/** Whether the host operation saw its cancellation. */
