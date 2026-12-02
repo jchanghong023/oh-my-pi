@@ -9,8 +9,9 @@ import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-b
 import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
 import { COMPACT_MODES, findCompactMode, type ParsedCompactArgs, parseCompactArgs } from "../session/compact-modes";
-import { isInterruptReason } from "../session/messages";
+import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
+import { announceSessionMove } from "../session/session-move-notice";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
 import {
 	createSessionWorktree,
@@ -218,15 +219,13 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 }
 
 /** Re-scope the process to `cwd`; returns the memory warning for the caller to report once the move settled. */
-async function rescopeHeadlessToCwd(
+function rescopeHeadlessToCwd(
 	runtime: SlashCommandRuntime,
 	cwd: string,
 	options?: CwdRescopeOptions,
 ): Promise<string | undefined> {
 	setProjectDir(cwd);
-	const memoryWarning = await rescopeSessionToCwd(runtime.session, runtime.settings, cwd, options);
-	await runtime.refreshCommands?.();
-	return memoryWarning;
+	return rescopeSessionToCwd(runtime.session, runtime.settings, cwd, options);
 }
 
 /** A move rollback failed: re-align the workspace to wherever the session ended up and report it. */
@@ -242,6 +241,7 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
 		await runtime.session.dispose();
 		return commandConsumed();
 	}
+	await runtime.refreshCommands?.();
 	const result = await usage(
 		`Move failed and rollback failed: ${errorMessage(rollbackError)} (workspace remains at ${actual})`,
 		runtime,
@@ -251,9 +251,8 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
 }
 
 /**
- * Relocate the headless session to the existing directory `resolvedPath`, rolling back on failure;
- * returns a result only when the move did not complete. The memory warning is reported once the
- * move or its rollback settled, so a failed delivery cannot roll back a committed move.
+ * Relocate the headless session, rolling back if rebinding fails. Retained input stays parked
+ * until the move notice is recorded. Client notifications happen after the move settles.
  */
 async function relocateHeadlessSession(
 	runtime: SlashCommandRuntime,
@@ -264,36 +263,48 @@ async function relocateHeadlessSession(
 	} catch (err) {
 		return usage(`Failed to save pending settings: ${errorMessage(err)}`, runtime);
 	}
-	const previousState = runtime.sessionManager.captureState();
-	try {
-		await runtime.session.moveSession(resolvedPath);
-	} catch (err) {
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
-	}
-	try {
-		setProjectDir(resolvedPath);
-	} catch (err) {
-		try {
-			await runtime.sessionManager.rollbackMove(previousState);
-		} catch (rollbackError) {
-			return reportFailedRollback(runtime, rollbackError);
-		}
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
-	}
 	let memoryWarning: string | undefined;
 	let failure: SlashCommandResult | undefined;
-	try {
-		memoryWarning = await rescopeHeadlessToCwd(runtime, resolvedPath);
-	} catch (err) {
+	await runtime.session.withQueueDrainPaused(async () => {
+		if (runtime.session.isStreaming) await runtime.session.abort({ reason: USER_INTERRUPT_LABEL });
+		const previousState = runtime.sessionManager.captureState();
 		try {
-			await runtime.sessionManager.rollbackMove(previousState);
-			memoryWarning = await rescopeHeadlessToCwd(runtime, previousState.cwd, { restore: true });
-		} catch (rollbackError) {
-			return reportFailedRollback(runtime, rollbackError);
+			await runtime.session.moveSession(resolvedPath);
+		} catch (err) {
+			failure = await usage(`Move failed: ${errorMessage(err)}`, runtime);
+			return;
 		}
-		failure = await usage(`Move failed: ${errorMessage(err)}`, runtime);
-	}
+		try {
+			setProjectDir(resolvedPath);
+		} catch (err) {
+			try {
+				await runtime.sessionManager.rollbackMove(previousState);
+			} catch (rollbackError) {
+				failure = await reportFailedRollback(runtime, rollbackError);
+				return;
+			}
+			failure = await usage(`Move failed: ${errorMessage(err)}`, runtime);
+			return;
+		}
+		try {
+			memoryWarning = await rescopeHeadlessToCwd(runtime, resolvedPath);
+		} catch (err) {
+			try {
+				await runtime.sessionManager.rollbackMove(previousState);
+				memoryWarning = await rescopeHeadlessToCwd(runtime, previousState.cwd, { restore: true });
+			} catch (rollbackError) {
+				failure = await reportFailedRollback(runtime, rollbackError);
+				return;
+			}
+			await runtime.refreshCommands?.();
+			failure = await usage(`Move failed: ${errorMessage(err)}`, runtime);
+			return;
+		}
+		const cwd = runtime.sessionManager.getCwd();
+		if (cwd !== previousState.cwd) await announceSessionMove(runtime.session, { fromCwd: previousState.cwd, cwd });
+	});
 	if (!failure) {
+		await runtime.refreshCommands?.();
 		await runtime.notifyConfigChanged?.();
 		await runtime.notifyTitleChanged?.();
 	}
@@ -701,11 +712,11 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		inlineHint: "[<path>]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
-			if (runtime.session.isStreaming) return usage("Cannot move while streaming.", runtime);
 			if (!command.args) return usage("Usage: /move <path>", runtime);
 			const resolvedPath = resolveToCwd(command.args, runtime.cwd);
-			const failure =
-				(await requireDirectory(resolvedPath, runtime)) || (await relocateHeadlessSession(runtime, resolvedPath));
+			const missing = await requireDirectory(resolvedPath, runtime);
+			if (missing) return missing;
+			const failure = await relocateHeadlessSession(runtime, resolvedPath);
 			if (failure) return failure;
 			await runtime.output(`Moved to ${runtime.sessionManager.getCwd()}.`);
 		},
@@ -720,7 +731,6 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		inlineHint: "[<branch>]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
-			if (runtime.session.isStreaming) return usage("Cannot create a worktree while streaming.", runtime);
 			const branch = command.args.trim() || defaultSessionWorktreeBranch();
 			const sourceCwd = runtime.sessionManager.getCwd();
 			let worktree: SessionWorktreeResult;

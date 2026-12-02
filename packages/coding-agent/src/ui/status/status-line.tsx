@@ -157,6 +157,8 @@ export type StatusTopLook = {
 /** Terminal look facts of a bar (`omp.status`). */
 export type StatusBarLook = {
 	readonly groups: "both" | "left";
+	/** The configured separator style, drawn as the plain glyph for it (`plainSeparator`). */
+	readonly separator: StatusLineSeparatorStyle;
 	/** Segments of another bar to draw (the chrome's bars borrow the panel's). */
 	readonly segs?: readonly UiNode[];
 };
@@ -200,6 +202,8 @@ export function createStatusLine(props: StatusLineProps): {
 	);
 	let bar: UiNode | undefined;
 	const barSegs = () => bar?.children() ?? [];
+	const separator = (): StatusLineSeparatorStyle =>
+		effectiveStatusSettings(props.settings()).separator ?? "powerline-thin";
 	const top = (attachment: StatusAttachment): UiNode => {
 		const look = (): StatusTopLook => {
 			const settings = effectiveStatusSettings(props.settings());
@@ -207,7 +211,7 @@ export function createStatusLine(props: StatusLineProps): {
 			return {
 				attachment,
 				segs: barSegs(),
-				separator: settings.separator ?? "powerline-thin",
+				separator: separator(),
 				transparent: settings.transparent === true,
 				...(settings.contextLine ? { contextLine: settings.contextLine } : {}),
 				...(settings.sessionAccent !== false && facts.sessionName ? { accent: facts.sessionName } : {}),
@@ -225,7 +229,9 @@ export function createStatusLine(props: StatusLineProps): {
 		"top-rule-chip": top("top-rule-chip"),
 	};
 	const bottom = (groups: StatusBarLook["groups"]): UiNode =>
-		(<status role="omp.status" term={(): StatusBarLook => ({ groups, segs: barSegs() })} />) as UiNode;
+		(
+			<status role="omp.status" term={(): StatusBarLook => ({ groups, separator: separator(), segs: barSegs() })} />
+		) as UiNode;
 	const bottoms = { full: bottom("both"), left: bottom("left") };
 	const chrome: StatusChrome = {
 		composerStatus(cx, attachment, width) {
@@ -246,7 +252,10 @@ export function createStatusLine(props: StatusLineProps): {
 				}}
 				role="omp.status"
 				transparent={() => props.settings().transparent === true}
-				term={(): StatusBarLook => ({ groups: props.placement().bar === "left" ? "left" : "both" })}
+				term={(): StatusBarLook => ({
+					groups: props.placement().bar === "left" ? "left" : "both",
+					separator: separator(),
+				})}
 			>
 				<For each={keys}>
 					{key => {

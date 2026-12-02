@@ -11,9 +11,12 @@ const ENV_KEYS = [
 	"USERPROFILE",
 	"PI_NATIVES_DIR",
 	"XDG_CACHE_HOME",
-	"XDG_DATA_HOME",
-	"PI_NATIVE_VARIANT",
-	"__PI_NATIVE_VARIANT_CACHE",
+	"OMP_CONFIG_ROOT",
+	"OMP_OFFLINE",
+	"OMP_PROFILE",
+	"PI_PROFILE",
+	"PI_CONFIG_DIR",
+	"PI_CODING_AGENT_DIR",
 ];
 const tempDir = useTempDirs();
 const versionedDir = () => initLoaderContext({ isCompiledBinary: true }).versionedDir;
@@ -39,7 +42,6 @@ describe("native addon directory override", () => {
 		await fs.mkdir(path.join(xdgCache, "omp"), { recursive: true });
 		process.env.HOME = home;
 		process.env.USERPROFILE = home;
-		process.env.PI_NATIVE_VARIANT = "baseline";
 		vi.spyOn(os, "homedir").mockReturnValue(home);
 	});
 

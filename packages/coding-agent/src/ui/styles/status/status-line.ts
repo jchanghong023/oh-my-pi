@@ -1,7 +1,7 @@
 /**
  * Terminal look of the status line (`src/ui/status/status-line.tsx`): the
- * standalone bottom bar — no background, segments joined by the theme's
- * status separator, the groups at the row's edges — and the extension
+ * standalone bottom bar — no background, segments joined by the plain glyph
+ * of the configured separator, the groups at the row's edges — and the extension
  * statuses under it, each cut to the width with its own colors kept.
  *
  * - `omp.status.panel` (`col`): a blank row above the bar when the placement
@@ -30,6 +30,7 @@ function blendHex(from: string, to: string, t: number): string {
 	return out;
 }
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sanitizeInlineStatusText } from "../../../modes/view-model/chrome/shared";
 import { sessionAccentHex } from "../../status/accent";
 import { BRAND_FADE_MS } from "../../status/facts";
@@ -180,9 +181,29 @@ class LookPainter {
 	}
 }
 
-/** The theme's status separator between segments. */
-function separator(theme: Theme): string {
-	return theme.style("statusLineSep", theme.symbols.symbol("sep.dot").trim() || "·");
+/**
+ * The separator glyphs a plain (unfilled) bar joins each group's segments
+ * with under `style`. The powerline styles need a filled bar, so they keep
+ * the theme's `sep.dot`; `none` joins with spaces alone.
+ */
+export function plainSeparator(style: StatusLineSeparatorStyle, theme: Theme): { left: string; right: string } {
+	const sym = (key: string) => theme.symbols.symbol(key).trim();
+	switch (style) {
+		case "slash":
+			return { left: sym("sep.slash"), right: sym("sep.slash") };
+		case "pipe":
+			return { left: sym("sep.pipe"), right: sym("sep.pipe") };
+		case "block":
+			return { left: sym("sep.block"), right: sym("sep.block") };
+		case "none":
+			return { left: "", right: "" };
+		case "ascii":
+			return { left: sym("sep.asciiLeft"), right: sym("sep.asciiRight") };
+		default: {
+			const dot = sym("sep.dot") || "·";
+			return { left: dot, right: dot };
+		}
+	}
 }
 
 function paintSegLook(node: UiNode, cx: PaintContext): Block {
@@ -197,11 +218,15 @@ function paintBar(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as { term?: StatusBarLook };
 	const groups = props.term?.groups ?? "both";
 	const segs = (props.term?.segs ?? node.children()).filter(child => child.kind === "seg");
-	const mark = separator(cx.theme);
+	const sep = plainSeparator(props.term?.separator ?? "powerline-thin", cx.theme);
+	const separator = {
+		left: sep.left && cx.theme.style("statusLineSep", sep.left),
+		right: sep.right && cx.theme.style("statusLineSep", sep.right),
+	};
 	const fitted = groups === "left" ? segs.filter(seg => (seg.props() as { side?: string }).side !== "right") : segs;
-	const fit = fitStatus(cx, fitted, { separatorWidth: visibleWidth(mark) });
-	const { row, hits } = statusRow(cx, segs, { separator: mark, groups, fit });
-	const overflow = statusOverflow(cx, fitted, fit);
+	const fit = fitStatus(cx, fitted, { separatorWidth: Math.max(visibleWidth(sep.left), visibleWidth(sep.right)) });
+	const { row, hits } = statusRow(cx, fitted, { separator, fit });
+	const overflow = statusOverflow(cx, fitted, fit, sep);
 	if (!row && overflow.length === 0) return EMPTY_BLOCK;
 	return { rows: row ? [row, ...overflow] : overflow, ...(hits.length > 0 ? { hits } : {}) };
 }

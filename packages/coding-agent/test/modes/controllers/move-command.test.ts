@@ -24,6 +24,9 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		if (moved) state.completedBtwVisible = false;
 		return moved;
 	});
+	const sendCustomMessage = vi.fn(
+		async (_message: { customType?: string; content?: string; display?: boolean; details?: unknown }) => false,
+	);
 	const ctx = {
 		session: {
 			isStreaming: false,
@@ -31,6 +34,11 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 				state.cwd = cwd;
 				state.movedTo = cwd;
 			}),
+			abort: vi.fn(async () => {}),
+			withQueueDrainPaused: vi.fn(async (teardown: () => Promise<void>) => {
+				await teardown();
+			}),
+			sendCustomMessage,
 		},
 		sessionManager: {
 			getCwd: () => state.cwd,
@@ -93,7 +101,17 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		});
 		return gate;
 	};
-	return { ctx, state, captureState, restoreState, rollbackMove, withBtwSessionMove, expectUnmoved, trackGate };
+	return {
+		ctx,
+		state,
+		captureState,
+		restoreState,
+		rollbackMove,
+		withBtwSessionMove,
+		sendCustomMessage,
+		expectUnmoved,
+		trackGate,
+	};
 }
 
 /** Runs `body` with fresh source and existing target directories, cleaned up afterwards. */
@@ -177,12 +195,80 @@ describe("CommandController /wt", () => {
 	it("releases the gate without relocating when worktree creation fails", async () => {
 		await withDirs(async sourceDir => {
 			const { ctx, withBtwSessionMove, expectUnmoved } = createMoveContext(sourceDir);
+			Object.defineProperty(ctx.session, "isStreaming", { value: true });
 			vi.spyOn(sessionWorktree, "createSessionWorktree").mockRejectedValue(new Error("Branch already exists"));
 			await new CommandController(ctx).handleWorktreeCommand("feature");
 			expect(await withBtwSessionMove.mock.results[0]?.value).toBe(false);
 			expectUnmoved();
+			expect(ctx.session.abort).not.toHaveBeenCalled();
 			expect(ctx.working).toBeUndefined();
 			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("Branch already exists"));
+		});
+	});
+
+	it("reuses the current checkout without interrupting the turn or discarding BTW answers", async () => {
+		await withDirs(async sourceDir => {
+			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
+			Object.defineProperty(ctx.session, "isStreaming", { value: true });
+			ctx.working = "turn";
+			const reused = { ...worktree(sourceDir, sourceDir), created: false };
+			vi.spyOn(sessionWorktree, "createSessionWorktree").mockResolvedValue(reused);
+
+			expect(await new CommandController(ctx).handleWorktreeCommand("feature")).toEqual(reused);
+			expect(ctx.session.abort).not.toHaveBeenCalled();
+			expect(ctx.session.moveSession).not.toHaveBeenCalled();
+			expect(ctx.applyCwdChange).not.toHaveBeenCalled();
+			expect(sendCustomMessage).not.toHaveBeenCalled();
+			expect(state.completedBtwVisible).toBe(true);
+			expect(ctx.working).toBe("turn");
+		});
+	});
+
+	it("resolves the worktree before interrupting, then relocates before the queued turn resumes", async () => {
+		await withDirs(async (sourceDir, targetDir) => {
+			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
+			const order: string[] = [];
+			Object.defineProperty(ctx.session, "isStreaming", { value: true });
+			ctx.session.withQueueDrainPaused = vi.fn(async (teardown: () => Promise<void>) => {
+				order.push("pause");
+				await teardown();
+				order.push("resume");
+			});
+			ctx.session.abort = vi.fn(async () => {
+				order.push("abort");
+			});
+			vi.spyOn(sessionWorktree, "createSessionWorktree").mockImplementation(async () => {
+				order.push("create");
+				return worktree(targetDir, sourceDir);
+			});
+			ctx.session.moveSession = vi.fn(async (cwd: string) => {
+				order.push("move");
+				state.cwd = cwd;
+				state.movedTo = cwd;
+			});
+			ctx.applyCwdChange = vi.fn(async (cwd: string) => {
+				expect(state.cwd).toBe(cwd);
+				order.push("rebind");
+				return true;
+			});
+			sendCustomMessage.mockImplementation(async () => {
+				order.push("notice");
+				return false;
+			});
+
+			expect(await new CommandController(ctx).handleWorktreeCommand("feature")).toMatchObject({
+				path: targetDir,
+			});
+
+			expect(order).toEqual(["create", "pause", "abort", "move", "rebind", "notice", "resume"]);
+			expect(ctx.showWarning).not.toHaveBeenCalled();
+			expect(sendCustomMessage).toHaveBeenCalledWith(
+				expect.objectContaining({
+					customType: "session-move",
+					display: true,
+					details: { fromCwd: sourceDir, cwd: targetDir },
+				}),
+			);
 		});
 	});
 });
@@ -192,7 +278,7 @@ describe("CommandController /move", () => {
 
 	it("relocates the active session before re-scoping cwd-derived state", async () => {
 		await withDirs(async (sourceDir, targetDir) => {
-			const { ctx, state } = createMoveContext(sourceDir);
+			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
 			await new CommandController(ctx).handleMoveCommand(targetDir);
 			expect(state.movedTo).toBe(targetDir);
 			expect(state.completedBtwVisible).toBe(false);
@@ -202,6 +288,53 @@ describe("CommandController /move", () => {
 			expect(ctx.reloadTodos).toHaveBeenCalled();
 			expect(ctx.present).toHaveBeenCalled();
 			expect(ctx.showError).not.toHaveBeenCalled();
+			// The move is recorded for the model: the entry type persists, the text names both directories.
+			expect(sendCustomMessage).toHaveBeenCalledWith({
+				customType: "session-move",
+				content: expect.any(String),
+				display: true,
+				details: { fromCwd: sourceDir, cwd: targetDir },
+			});
+			const notice = sendCustomMessage.mock.calls[0]?.[0];
+			expect(notice?.content).toContain(sourceDir);
+			expect(notice?.content).toContain(targetDir);
+		});
+	});
+
+	it("interrupts a running turn and records the relocation before queued input resumes", async () => {
+		await withDirs(async (sourceDir, targetDir) => {
+			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
+			const order: string[] = [];
+			Object.defineProperty(ctx.session, "isStreaming", { value: true });
+			ctx.session.withQueueDrainPaused = vi.fn(async (teardown: () => Promise<void>) => {
+				order.push("pause");
+				await teardown();
+				order.push("resume");
+			});
+			ctx.session.abort = vi.fn(async () => {
+				order.push("abort");
+			});
+			ctx.session.moveSession = vi.fn(async (cwd: string) => {
+				order.push("move");
+				state.cwd = cwd;
+				state.movedTo = cwd;
+			});
+			ctx.applyCwdChange = vi.fn(async (cwd: string) => {
+				expect(state.cwd).toBe(cwd);
+				order.push("rebind");
+				return true;
+			});
+			sendCustomMessage.mockImplementation(async () => {
+				order.push("notice");
+				return false;
+			});
+
+			await new CommandController(ctx).handleMoveCommand(targetDir);
+
+			expect(order).toEqual(["pause", "abort", "move", "rebind", "notice", "resume"]);
+			expect(ctx.showWarning).not.toHaveBeenCalled();
+			expect(state.movedTo).toBe(targetDir);
+			expect(sendCustomMessage).toHaveBeenCalledTimes(1);
 		});
 	});
 
@@ -282,7 +415,7 @@ describe("CommandController /move", () => {
 		},
 	);
 
-	it.each(["cancelled picker", "empty path", "missing parent", "declined creation", "streaming"] as const)(
+	it.each(["cancelled picker", "empty path", "missing parent", "declined creation"] as const)(
 		"preserves the session and BTW state when /move is cancelled or rejected on %s",
 		async rejection => {
 			await withDirs(async sourceDir => {
@@ -293,10 +426,8 @@ describe("CommandController /move", () => {
 					"empty path": '""',
 					"missing parent": path.join(targetDir, "nested"),
 					"declined creation": targetDir,
-					streaming: targetDir,
 				}[rejection];
 				if (rejection === "declined creation") ctx.showHookConfirm = vi.fn(async () => false);
-				if (rejection === "streaming") Object.defineProperty(ctx.session, "isStreaming", { value: true });
 				await new CommandController(ctx).handleMoveCommand(targetPath);
 
 				if (rejection === "declined creation") expect(await withBtwSessionMove.mock.results[0]?.value).toBe(false);
