@@ -591,18 +591,15 @@ export async function selectReviewChoice(
 function reviewTargetPrompt(
 	ctx: HookCommandContext,
 	target: ResolvedReviewTarget,
-	instructions?: string,
+	instructions: string | undefined,
+	reviewer: string,
 ): string | undefined {
 	const issue = getReviewTargetIssue(target);
 	if (issue) {
 		if (ctx.hasUI) ctx.ui.notify(issue, "warning");
 		return undefined;
 	}
-	return buildReviewPrompt(target, instructions);
-}
-
-function buildHeadlessReviewPrompt(focus: string | undefined, repository: string | undefined): string {
-	return prompt.render(reviewHeadlessRequestTemplate, { focus, repository });
+	return buildReviewPrompt(target, instructions, reviewer);
 }
 
 /**
@@ -613,18 +610,19 @@ export function liveCommandCwd(api: CustomCommandAPI, ctx: HookCommandContext): 
 	return ctx.sessionManager?.getCwd?.() || api.cwd;
 }
 
-function buildCustomReviewPrompt(instructions: string, repository: string | undefined): string {
-	return prompt.render(reviewCustomRequestTemplate, { instructions, repository });
-}
-
 export class ReviewCommand implements CustomCommand {
-	name = "review";
-	description = "Launch interactive code review";
+	get description(): string {
+		return this.name === "minireview" ? "Launch focused code review" : "Launch interactive code review";
+	}
 
-	constructor(private readonly api: CustomCommandAPI) {}
+	constructor(
+		private readonly api: CustomCommandAPI,
+		readonly name: "review" | "minireview" = "review",
+	) {}
 
 	async execute(args: string[], ctx: HookCommandContext): Promise<string | undefined> {
 		const sessionCwd = liveCommandCwd(this.api, ctx);
+		const reviewer = this.name === "minireview" ? "minireviewer" : "reviewer";
 		let request: ReviewRequest;
 		try {
 			request = await resolveReviewRequest(args, sessionCwd);
@@ -639,7 +637,7 @@ export class ReviewCommand implements CustomCommand {
 		if (prRef) {
 			try {
 				const target = await resolvePrReviewTarget(request.cwd, ctx, prRef);
-				const result = target ? reviewTargetPrompt(ctx, target, extraInstructions) : undefined;
+				const result = target ? reviewTargetPrompt(ctx, target, extraInstructions, reviewer) : undefined;
 				return (
 					result ??
 					(ctx.hasUI ? undefined : `Unable to review ${formatReviewRefLabel(prRef)}: no diff content available.`)
@@ -649,7 +647,11 @@ export class ReviewCommand implements CustomCommand {
 			}
 		}
 		if (!ctx.hasUI) {
-			return buildHeadlessReviewPrompt(extraInstructions, reviewRepository(request.cwd, sessionCwd));
+			return prompt.render(reviewHeadlessRequestTemplate, {
+				focus: extraInstructions,
+				repository: reviewRepository(request.cwd, sessionCwd),
+				reviewer,
+			});
 		}
 		const selection = await selectReviewChoice(ctx, request.cwd, { includeCustom: !extraInstructions });
 		if (!selection) return undefined;
@@ -657,7 +659,7 @@ export class ReviewCommand implements CustomCommand {
 		const repository = reviewRepository(cwd, sessionCwd);
 		if (choice.kind === "pr") {
 			const target = await resolvePrReviewTarget(cwd, ctx, choice.ref);
-			return target ? reviewTargetPrompt(ctx, target, extraInstructions) : undefined;
+			return target ? reviewTargetPrompt(ctx, target, extraInstructions, reviewer) : undefined;
 		}
 		if (choice.kind === "custom") {
 			const instructions = await ctx.ui.editor(
@@ -672,12 +674,13 @@ export class ReviewCommand implements CustomCommand {
 				return buildReviewPrompt(
 					{ ...target, mode: `Custom review: ${instructions.split("\n")[0].slice(0, 60)}…`, repository },
 					instructions,
+					reviewer,
 				);
 			}
-			return buildCustomReviewPrompt(instructions, repository);
+			return prompt.render(reviewCustomRequestTemplate, { instructions, repository, reviewer });
 		}
 		const target = await resolveLocalReviewTarget(choice.kind, cwd, ctx.ui);
-		return target ? reviewTargetPrompt(ctx, { ...target, repository }, extraInstructions) : undefined;
+		return target ? reviewTargetPrompt(ctx, { ...target, repository }, extraInstructions, reviewer) : undefined;
 	}
 }
 

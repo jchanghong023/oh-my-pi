@@ -124,7 +124,7 @@ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
-import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
+import { type AdvisorMessageDetails, ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import { formatUsageResetWindow } from "./usage-display";
 import { loadAdvisorTranscriptCosts } from "../advisor/transcript-costs";
 import {
@@ -2882,6 +2882,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setProviderResponseInterceptor(this.#onResponse);
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
+			this.#advisors.stripAcceptanceAuthorization(messages);
 			// Detached: a memory release must never hold up the loop.
 			void this.#pythonMemory.onTurnEnd();
 			if (signal?.aborted) return;
@@ -3321,6 +3322,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
+			canReviewAcceptance: () => this.#canReviewAcceptance(),
+			deliverAcceptanceReminder: (content, details, commit) =>
+				this.#deliverAcceptanceReminder(content, details, commit),
 			extractQueuedAdvisorCards: () => this.#extractQueuedAdvisorCards(),
 			dropPendingAdvisorCards: () => {
 				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !isAdvisorCard(message));
@@ -3514,6 +3518,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((_signal, context) => {
 				context.messages = this.#applyWorkspaceModeReminder(context.messages);
+				context.messages = this.#advisors.applyAcceptanceAuthorization(context.messages);
 			}),
 		);
 		// Runs after workspace reminders so a native compaction summary stays the
@@ -5537,6 +5542,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// it could land behind the new message's first deltas and clear them.
 		if (event.type === "turn_start") this.#ttsr.onTurnStart();
 		if (event.type === "message_start" && event.message.role === "assistant") this.#ttsr.onAssistantMessageStart();
+		if (
+			event.type === "message_start" &&
+			isUserAuthoredMessage(event.message) &&
+			(event.message.role !== "user" || event.message.attribution !== "agent")
+		) {
+			this.#advisors.onAcceptanceUserInput();
+		}
 
 		// Meter generation per session: each session tracks its own stream, so a
 		// background subagent holds a live reading by the time it is focused and
@@ -6786,6 +6798,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the settle): nothing polls the queue any more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
 		void this.#notifyExtensionsLoopEnd(end.activeMessages);
+		if (
+			this.#vibeModeState?.enabled &&
+			end.event.messages.findLast(message => message.role === "assistant")?.stopReason === "stop"
+		) {
+			this.#advisors.onPrimaryRunSettled();
+		}
 	}
 
 	/** Whether the latest model turn ended on its own with an answer: no error, abort, or stop mid-tool-use. */
@@ -6793,6 +6811,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const last = this.getLastAssistantMessage();
 		if (!last || last.stopReason === "error" || last.stopReason === "aborted") return false;
 		return !last.content.some(content => content.type === "toolCall");
+	}
+
+	/** The full settled-run gate, also used by the idle retry and by reminder dispatch after preflight. */
+	#canReviewAcceptance(submissions = 0, preparingPrompts = 0): boolean {
+		return (
+			this.#vibeModeState?.enabled === true &&
+			!this.#runActive &&
+			!this.#isDisposed &&
+			!this.#abortInProgress &&
+			!this.#planModeState?.enabled &&
+			!this.#agentInitiatedTurnsSuppressed() &&
+			!this.#yieldTerminationPending &&
+			!this.agent.state.isStreaming &&
+			this.#promptInFlightCount === preparingPrompts &&
+			this.#admittedSubmissionCount === submissions &&
+			this.#postPromptTasks.size === 0 &&
+			this.#abortUnwinds.size === 0 &&
+			this.#settleCallbackFlushes === 0 &&
+			this.#unsubscribeAgent !== undefined &&
+			!this.isSessionTransitioning &&
+			!this.isCompacting &&
+			this.#activeAgentPromptGeneration === this.#promptGeneration &&
+			this.#idleDeliveryWindow === undefined &&
+			this.#queueDrainPauseDepth === 0 &&
+			this.#pendingNextTurnMessages.length === 0 &&
+			this.#lastTurnSettledCleanly() &&
+			!this.agent.hasQueuedMessages() &&
+			!this.#irc.hasPending() &&
+			!(this.#evalToolSession && hasLiveOwnedService(this.#evalToolSession)) &&
+			!this.#wakeSources()
+		);
 	}
 
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
@@ -9246,6 +9295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	setVibeModeState(state: VibeModeState | undefined): void {
 		this.#vibeModeState = state;
+		this.#advisors.setAcceptanceVibeEnabled(state?.enabled === true);
 		if (state?.enabled) return;
 		this.#dropModeContext(VIBE_MODE_CONTEXT_MESSAGE_TYPE, "vibe-mode-exit");
 	}
@@ -9828,6 +9878,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#noteUserTurn(): void {
 		this.#advisors.autoResumeSuppressed = false;
+		this.#advisors.onAcceptanceUserInput();
 		this.#planModeReminderCount = 0;
 		this.#planModeReminderAwaitingProgress = false;
 		// A user turn owns the next decision; drop a queued forced choice from
@@ -10456,6 +10507,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
+				this.#advisors.onAcceptanceUserInput(true);
 				const nudges = [this.#autoParallel.apply(plan), this.#prewalk.applyAuto(decision)].filter(
 					nudge => nudge !== undefined,
 				);
@@ -10906,6 +10958,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#planReferenceSent = true;
 			}
 			try {
+				if (userTask) this.#advisors.onAcceptanceUserInput(true);
 				const run = this.#bindGoalAutopilot(
 					() =>
 						this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
@@ -11911,13 +11964,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** The only B delivery path: drop stale reminders rather than enqueueing or preserving them. */
+	#deliverAcceptanceReminder(
+		content: string,
+		details: AdvisorMessageDetails,
+		commit: () => boolean,
+	): Promise<boolean> {
+		return this.#admitSubmission(async () => {
+			if (!this.#canReviewAcceptance(1)) return false;
+			return this.#promptAgentInitiatedMessage(
+				{
+					role: "custom",
+					customType: "advisor",
+					content,
+					display: true,
+					attribution: "agent",
+					details,
+					timestamp: Date.now(),
+				},
+				{ commit: () => this.#canReviewAcceptance(1, 1) && commit() },
+			);
+		});
+	}
+
 	/** @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
 	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean },
+		options?: { acceptTerminalEmptyStop?: boolean; commit?: () => boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
@@ -11932,6 +12008,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
+			if (options?.commit && (setupAbort.signal.aborted || !options.commit())) return false;
 			const run = this.#bindGoalAutopilot(
 				() => this.agent.prompt(prepared.length > 1 ? prepared : message),
 				setupAbort.signal,
@@ -13494,6 +13571,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		preserveCompaction?: boolean;
 	}): Promise<void> {
 		const userInterrupt = isInterruptReason(options?.reason);
+		if (userInterrupt) this.#advisors.cancelAcceptanceTask();
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session. A paused run counts:

@@ -11,6 +11,7 @@
 
 ### Added
 
+- Added `/minireview`, with the same menu as `/review`, to flag likely actionable defects and changes that can be safely simplified.
 - Added `-P <name>` as a short alias for `--profile`.
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
 - Added `bun run local`, `bun run cnb`, and `bun run pack:sdk` for Windows local installs, CNB publishing, and SDK ZIPs.
@@ -39,7 +40,7 @@
 
 ### Changed
 
-- When Advisor is enabled without a custom roster, a second built-in advisor checks acceptance and scope. Neither built-in advisor receives the main agent's reasoning; custom rosters are unchanged.
+- When Advisor is enabled without a custom roster, `/vibe` adds an acceptance advisor that reminds the director to continue unfinished tasks unattended, at most once every ten minutes. Tool permissions and independent approvals are unchanged.
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
 - `task.eager` now defaults to `always` in company intranet mode and `preferred` elsewhere; an explicit setting still wins, and `default` remains selectable.
