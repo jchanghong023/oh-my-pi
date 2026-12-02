@@ -88,12 +88,15 @@ export function loadOperationInputs(
   };
 }
 
-function parseOperations(raw: unknown): OperationsConfig | undefined {
+function parseOperations(
+  raw: unknown,
+  warn: ((message: string) => void) | undefined
+): OperationsConfig | undefined {
   if (raw === undefined) {
     return undefined;
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    console.warn(`Invalid 'operations' field in config (must be object)`);
+    warn?.(`Invalid 'operations' field in config (must be object)`);
     return undefined;
   }
 
@@ -102,7 +105,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
 
   for (const [operationId, value] of Object.entries(raw)) {
     if (!supported.has(operationId)) {
-      console.warn(
+      warn?.(
         `Unknown operation ID '${operationId}' in config. Supported operation IDs: ${OPERATION_IDS.join(', ')}`
       );
       continue;
@@ -110,7 +113,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
 
     const typedOperationId = operationId as OperationId;
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      console.warn(
+      warn?.(
         `Invalid 'operations.${operationId}' field in config (must be object), ignoring this operation`
       );
       continue;
@@ -119,7 +122,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
     const operation = value as Record<string, unknown>;
     const unknownFields = Object.keys(operation).filter((field) => field !== 'guidance');
     if (unknownFields.length > 0) {
-      console.warn(
+      warn?.(
         `Unknown field(s) in 'operations.${operationId}': ${unknownFields.join(', ')}. Supported fields: guidance`
       );
     }
@@ -130,7 +133,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
 
     const guidanceResult = z.array(z.string()).safeParse(operation.guidance);
     if (!guidanceResult.success) {
-      console.warn(
+      warn?.(
         `Guidance for operation '${operationId}' must be an array of strings, ignoring this operation's guidance`
       );
       continue;
@@ -138,7 +141,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
 
     const guidance = guidanceResult.data.filter((entry) => entry.length > 0);
     if (guidance.length < guidanceResult.data.length) {
-      console.warn(
+      warn?.(
         `Some guidance for operation '${operationId}' are empty strings, ignoring them`
       );
     }
@@ -254,7 +257,7 @@ function describeYamlType(value: unknown): string {
  * Read and parse openspec/config.yaml from project root.
  * Uses resilient parsing - validates each field independently using Zod safeParse.
  * Returns null if file doesn't exist.
- * Returns partial config if some fields are invalid (with warnings).
+ * Returns partial config if some fields are invalid; callers may collect warnings.
  *
  * Performance note (Jan 2025):
  * Benchmarks showed direct file reads are fast enough without caching:
@@ -267,9 +270,13 @@ function describeYamlType(value: unknown): string {
  * changes are reflected immediately without stale cache issues.
  *
  * @param projectRoot - The root directory of the project (where `openspec/` lives)
+ * @param warn - Optional receiver for non-fatal config diagnostics
  * @returns Parsed config or null if file doesn't exist
  */
-export function readProjectConfig(projectRoot: string): ProjectConfig | null {
+export function readProjectConfig(
+  projectRoot: string,
+  warn?: (message: string) => void
+): ProjectConfig | null {
   const configPath = resolveConfigFilePath(projectRoot);
   if (configPath === null) {
     return null; // No config is OK
@@ -280,7 +287,7 @@ export function readProjectConfig(projectRoot: string): ProjectConfig | null {
     const raw = parseConfigYaml(content);
 
     if (!raw || typeof raw !== 'object') {
-      console.warn(`openspec/config.yaml is not a valid YAML object`);
+      warn?.(`openspec/config.yaml is not a valid YAML object`);
       return null;
     }
 
@@ -294,7 +301,7 @@ export function readProjectConfig(projectRoot: string): ProjectConfig | null {
     if (schemaResult.success) {
       config.schema = schemaResult.data;
     } else if (raw.schema !== undefined) {
-      console.warn(`Invalid 'schema' field in config (must be non-empty string)`);
+      warn?.(`Invalid 'schema' field in config (must be non-empty string)`);
     }
 
     // Parse context field with size limit
@@ -305,22 +312,20 @@ export function readProjectConfig(projectRoot: string): ProjectConfig | null {
       if (contextResult.success) {
         const contextSize = Buffer.byteLength(contextResult.data, 'utf-8');
         if (contextSize > MAX_CONTEXT_SIZE) {
-          console.warn(
+          warn?.(
             `Context too large (${(contextSize / 1024).toFixed(1)}KB, limit: ${MAX_CONTEXT_SIZE / 1024}KB)`
           );
-          console.warn(`Ignoring context field`);
+          warn?.(`Ignoring context field`);
         } else {
           config.context = contextResult.data;
         }
       } else {
-        console.warn(`Invalid 'context' field in config (must be string)`);
+        warn?.(`Invalid 'context' field in config (must be string)`);
       }
     }
 
     // Parse rules field using Zod
     if (raw.rules !== undefined) {
-      const rulesField = z.record(z.string(), z.array(z.string()));
-
       // First check if it's an object structure (guard against null since typeof null === 'object')
       if (typeof raw.rules === 'object' && raw.rules !== null && !Array.isArray(raw.rules)) {
         // Artifact ids are intentionally not restricted to the built-in naming
@@ -341,12 +346,12 @@ export function readProjectConfig(projectRoot: string): ProjectConfig | null {
               hasValidRules = true;
             }
             if (validRules.length < rulesArrayResult.data.length) {
-              console.warn(
+              warn?.(
                 `Some rules for '${artifactId}' are empty strings, ignoring them`
               );
             }
           } else {
-            console.warn(describeRulesShapeError(artifactId, rules));
+            warn?.(describeRulesShapeError(artifactId, rules));
           }
         }
 
@@ -354,11 +359,11 @@ export function readProjectConfig(projectRoot: string): ProjectConfig | null {
           config.rules = parsedRules;
         }
       } else {
-        console.warn(`Invalid 'rules' field in config (must be object)`);
+        warn?.(`Invalid 'rules' field in config (must be object)`);
       }
     }
 
-    const operations = parseOperations(raw.operations);
+    const operations = parseOperations(raw.operations, warn);
     if (operations) {
       config.operations = operations;
     }
@@ -369,8 +374,8 @@ export function readProjectConfig(projectRoot: string): ProjectConfig | null {
     if (error instanceof OpenSpecError) {
       throw error;
     }
-    console.warn(
-      `Warning: could not parse ${configPathForWarnings(projectRoot)} (${error instanceof Error ? error.message.split('\n')[0] : String(error)}); ignoring it.`
+    warn?.(
+      `Warning: could not parse ${configPath} (${error instanceof Error ? error.message.split('\n')[0] : String(error)}); ignoring it.`
     );
     return null;
   }
@@ -402,10 +407,6 @@ export function readConfigParseError(
   } catch (error) {
     return { kind: 'parse', filePath, message: firstLine(error) };
   }
-}
-
-function configPathForWarnings(projectRoot: string): string {
-  return resolveConfigFilePath(projectRoot) ?? path.join(projectRoot, 'openspec', 'config.yaml');
 }
 
 /**

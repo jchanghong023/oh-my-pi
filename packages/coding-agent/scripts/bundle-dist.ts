@@ -98,6 +98,7 @@ async function cleanBundleOutputs(outDir: string): Promise<void> {
 				entry =>
 					entry === "cli.js" ||
 					entry === "docs-index.generated.txt" ||
+					entry === "openspec-vendor.js" ||
 					entry === "openwiki-vendor.js" ||
 					entry === "openwiki-resources.generated.txt" ||
 					entry.endsWith(".node") ||
@@ -126,7 +127,14 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 	// build-time embed) can still resolve omp:// docs (see src/internal-urls/docs-index.ts).
 	try {
 		const docsPayload = await buildDocsIndexPayload();
-		const [wiki, openWikiText, cliNotices] = await Promise.all([
+		const [openSpec, wiki, openWikiText, cliNotices] = await Promise.all([
+			Bun.build({
+				entrypoints: [path.join(packageDir, "scripts/openspec-vendor-entry.ts")],
+				outdir: outDir,
+				naming: "openspec-vendor.js",
+				target: "bun",
+				throw: false,
+			}),
 			Bun.build({
 				entrypoints: [path.join(packageDir, "scripts/openwiki-vendor-entry.ts")],
 				outdir: outDir,
@@ -138,6 +146,9 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 			buildOpenWikiResourceText(),
 			buildCliNoticesText(),
 		]);
+		if (!openSpec.success) {
+			throw new Error(`OpenSpec vendor bundle failed:\n${openSpec.logs.map(log => log.message).join("\n")}`);
+		}
 		if (!wiki.success) {
 			throw new Error(`OpenWiki vendor bundle failed:\n${wiki.logs.map(log => log.message).join("\n")}`);
 		}

@@ -20,7 +20,6 @@ import {
 	VALUELESS_FLAGS,
 } from "./cli/flag-tables";
 import type * as LaunchHelp from "./commands/launch-help";
-import type * as OpenSpecCommand from "./commands/openspec";
 import type * as OpenWikiCommand from "./commands/openwiki";
 import type * as SuperpowersCommand from "./commands/superpowers";
 
@@ -29,13 +28,8 @@ function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
 	return module.launchHelp;
 }
 
-// These three commands stay off the startup module graph: their runtimes load
-// only when the command is dispatched, not for root help or other commands.
-function loadOpenSpecCommand(): Promise<typeof OpenSpecCommand.default> {
-	const module: typeof OpenSpecCommand = require("./commands/openspec");
-	return Promise.resolve(module.default);
-}
-
+// These workflow commands stay off the startup module graph: their runtimes
+// load only when dispatched, not for root help or other commands.
 function loadOpenWikiCommand(): Promise<typeof OpenWikiCommand.default> {
 	const module: typeof OpenWikiCommand = require("./commands/openwiki");
 	return Promise.resolve(module.default);
@@ -206,11 +200,6 @@ export const commands: CommandEntry[] = [
 		name: "mv",
 		load: () => import("./commands/mv").then(m => m.default),
 		help: commandHelp.mvHelp,
-	},
-	{
-		name: "openspec",
-		load: loadOpenSpecCommand,
-		help: commandHelp.openspecHelp,
 	},
 	{
 		name: "openwiki",
@@ -529,10 +518,7 @@ function stripLaunchGlobalFlags(sub: string, leading: readonly string[]): string
 	return kept;
 }
 
-export type BundledWorkflowCommand = "openspec" | "superpowers";
-
-export interface BundledWorkflowInvocation {
-	readonly command: BundledWorkflowCommand;
+interface SuperpowersInvocation {
 	/** Arguments owned by the child CLI, in their original order. */
 	readonly args: string[];
 	/** Absolute cwd from the leading `--cwd` (last one wins), if any. */
@@ -540,26 +526,22 @@ export interface BundledWorkflowInvocation {
 }
 
 /**
- * Resolve a bundled passthrough workflow hidden behind leading launch-global
- * flags (`omp --cwd <dir> openspec list`). These commands own every argument
- * after their name, including `--help`, so only the leading segment is
- * classified: `--cwd` becomes the child cwd (resolved against the invocation
- * directory), other recognized launch-global flags are dropped, and unknown
- * leading tokens are preserved ahead of the raw suffix just as
- * {@link resolveCliArgv} does for a hoisted subcommand.
+ * Resolve Superpowers behind leading launch-global flags (`omp --cwd <dir>
+ * superpowers ...`). It owns every argument after its name, including `--help`,
+ * so only the leading segment is classified: `--cwd` becomes the child cwd
+ * (resolved against the invocation directory). Other recognized launch-global
+ * flags are dropped; unknown leading tokens are kept ahead of the raw suffix,
+ * just as {@link resolveCliArgv} does for a hoisted subcommand.
  *
- * Returns `undefined` for top-level meta actions and for anything that is not a
- * direct `openspec`/`superpowers` command, leaving prompt/command routing to
- * the existing resolver.
+ * Returns `undefined` for top-level meta actions and anything that is not a
+ * direct Superpowers command, leaving prompt/command routing to the resolver.
  */
-export function resolveBundledWorkflowInvocation(
+export function resolveSuperpowersInvocation(
 	argv: readonly string[],
 	invocationCwd: string = process.cwd(),
-): BundledWorkflowInvocation | undefined {
+): SuperpowersInvocation | undefined {
 	const commandIndex = leadingSubcommandIndex(argv);
-	if (commandIndex < 0) return undefined;
-	const command = argv[commandIndex];
-	if (command !== "openspec" && command !== "superpowers") return undefined;
+	if (commandIndex < 0 || argv[commandIndex] !== "superpowers") return undefined;
 
 	const forwarded: string[] = [];
 	let cwd: string | undefined;
@@ -585,7 +567,6 @@ export function resolveBundledWorkflowInvocation(
 		forwarded.push(arg);
 	}
 	return {
-		command,
 		args: [...forwarded, ...argv.slice(commandIndex + 1)],
 		cwd: cwd === undefined ? undefined : path.resolve(invocationCwd, cwd),
 	};

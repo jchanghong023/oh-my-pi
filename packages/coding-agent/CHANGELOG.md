@@ -7,6 +7,7 @@
 - Removed `worktree.cleanSource`; `/wt` always leaves staged, unstaged, and untracked changes in the source checkout.
 - Removed startup update checks and automatic app updates. Use `omp update --check` to check manually and `omp update` to install an update.
 - Removed the SDK `skipPythonPreflight` option. Python is now discovered only when Python Eval runs.
+- Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
 
 ### Added
 

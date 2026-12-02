@@ -1,7 +1,6 @@
 ---
 name: openspec
 description: The starting point for anything OpenSpec. Use when the user asks for OpenSpec work without naming a skill, is unsure how to do something in OpenSpec, asks where a change stands or what to do next, or asks for several OpenSpec steps at once. Also use when the user says "openspec" and no more specific OpenSpec skill fits.
-allowed-tools: Bash(omp openspec:*)
 license: MIT
 compatibility: Requires OMP with built-in OpenSpec; skills are discovered natively and updated with OMP releases.
 metadata:
@@ -23,7 +22,9 @@ You are the starting point for anything OpenSpec in this project. Work out what 
 
 If they ask where things stand or what to do next, read `references/where-things-stand.md` and follow it.
 
-If they ask how OpenSpec works or how to set something up, read `references/answers.md` and answer from it.
+If they ask how OpenSpec works, how to set it up, or what the built-in `openspec` tool supports, read `references/answers.md` and answer from it. Use the tool's structured actions for direct project queries; use the matching workflow for requests such as planning, applying, or archiving. Use `{"action":"init"}` when the user asks to initialize the project.
+
+NEVER run OpenSpec through a shell. Use native `read`, `write`, and `edit` for artifact bodies.
 
 **Pick the skill**
 
@@ -53,4 +54,4 @@ For requests with several steps, such as "implement this change, then archive it
 
 **If this project does not use OpenSpec**
 
-If you picked this skill yourself and `omp openspec list --json` reports `"root": null`, set OpenSpec aside and answer the request normally. If the user asked for OpenSpec, offer to set it up with `omp openspec init`.
+For project-specific requests, use `openspec` with `{"action":"context"}` or the matching workflow's project check. On `no_openspec_root`, set OpenSpec aside if you selected it yourself; if the user asked for OpenSpec, offer to initialize the project or continue without it. Do not initialize implicitly. On other errors, report the diagnostics and do not fall back to another root.

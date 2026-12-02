@@ -57,14 +57,11 @@ export function buildActionContext(input: ActionContextInput): ActionContext {
 }
 
 /**
- * The one next action for a change, in both the forms the CLI needs.
- *
- * `sentence` is what the JSON `nextSteps` contract publishes; `command` is the
- * bare command the text surface prints. Both are built here so the two
- * surfaces can never name a different next step.
+ * The next tool invocation and its explanation derive from the same input.
+ * `sentence` is the published `nextSteps` text.
  */
 export interface ChangeNextStep {
-  /** Ready-to-run command. */
+  /** Display form for the structured tool call. */
   command: string;
   /** Sentence form carried by the JSON `nextSteps` array. */
   sentence: string;
@@ -74,19 +71,23 @@ export function resolveNextStep(input: ChangeNextStepsInput): ChangeNextStep | u
   const readyArtifact = input.artifactStatuses.find((artifact) => artifact.status === 'ready');
 
   if (readyArtifact) {
-    const command = `omp openspec instructions ${readyArtifact.id} --change "${input.changeName}" --json`;
-    return { command, sentence: `Run ${command} before writing that artifact.` };
+    const command = describeInstructionsCall(readyArtifact.id, input.changeName);
+    return { command, sentence: `Call ${command} before writing that artifact.` };
   }
 
   if (input.allArtifactsComplete) {
-    const command = `omp openspec instructions apply --change "${input.changeName}" --json`;
+    const command = describeInstructionsCall('apply', input.changeName);
     return {
       command,
-      sentence: `All planning artifacts are complete. Run ${command} to inspect implementation progress.`,
+      sentence: `All planning artifacts are complete. Call ${command} to inspect implementation progress.`,
     };
   }
 
   return undefined;
+}
+
+export function describeInstructionsCall(artifact: string, change: string): string {
+  return `the openspec tool with ${JSON.stringify({ action: 'instructions', artifact, change })}`;
 }
 
 export function buildNextSteps(input: ChangeNextStepsInput): string[] {

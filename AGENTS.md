@@ -46,18 +46,18 @@ This repo contains multiple packages, but **`packages/coding-agent/`** is the pr
 
 ### Package Structure
 
-|Package|Description|
-|---|---|
-|`packages/ai`|Multi-provider LLM client with streaming support|
-|`packages/catalog`|Model catalog: bundled models.json, provider descriptors, model identity/classification|
-|`packages/agent`|Agent runtime with tool calling and state management|
-|`packages/coding-agent`|Main CLI application (primary focus)|
-|`packages/tui`|UI library: reactive JSX nodes, terminal and native (TSP) renderers, terminal driver, text, theme|
-|`packages/natives`|Bindings for native text/image/grep operations|
-|`packages/stats`|Local observability dashboard (`omp stats`)|
-|`packages/omptype`|ArkType-compatible schema validation with a lazy JIT runtime|
-|`packages/utils`|Shared utilities (logger, streams, temp files)|
-|`crates/natives`|Rust crate for performance-critical text/grep ops|
+| Package                 | Description                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------------------- |
+| `packages/ai`           | Multi-provider LLM client with streaming support                                                  |
+| `packages/catalog`      | Model catalog: bundled models.json, provider descriptors, model identity/classification           |
+| `packages/agent`        | Agent runtime with tool calling and state management                                              |
+| `packages/coding-agent` | Main CLI application (primary focus)                                                              |
+| `packages/tui`          | UI library: reactive JSX nodes, terminal and native (TSP) renderers, terminal driver, text, theme |
+| `packages/natives`      | Bindings for native text/image/grep operations                                                    |
+| `packages/stats`        | Local observability dashboard (`omp stats`)                                                       |
+| `packages/omptype`      | ArkType-compatible schema validation with a lazy JIT runtime                                      |
+| `packages/utils`        | Shared utilities (logger, streams, temp files)                                                    |
+| `crates/natives`        | Rust crate for performance-critical text/grep ops                                                 |
 
 **Catalog import convention**: code in this repo imports catalog _values_ (bundled models, model-thinking helpers, identity, descriptors, model manager/cache) from `@oh-my-pi/pi-catalog/<module>` — never via `@oh-my-pi/pi-ai`. The pi-ai barrel re-exports only the model/effort _types_ its own signatures use (`Model`, `Api`, `ThinkingConfig`, `Effort`, …); type-only imports of those from `@oh-my-pi/pi-ai` are fine.
 
@@ -93,8 +93,10 @@ When authorized to create or edit a contributor-submitted PR, follow the checkli
   import { workerHostEntry } from "@oh-my-pi/pi-utils";
   const hostEntry = workerHostEntry();
   const worker = hostEntry
-  	? new Worker(hostEntry, { type: "module", argv: ["__omp_worker_<name>"] })
-  	: new Worker(new URL("./<worker>.ts", import.meta.url).href, { type: "module" });
+    ? new Worker(hostEntry, { type: "module", argv: ["__omp_worker_<name>"] })
+    : new Worker(new URL("./<worker>.ts", import.meta.url).href, {
+        type: "module",
+      });
   ```
   When the process was started from the omp CLI — source `cli.ts`, npm-bundle `dist/cli.js`, or compiled binary — `workerHostEntry()` is `Bun.main` and the worker re-enters the single entry module, so no per-worker `--compile` entrypoints or bundle entries exist. Outside a CLI host (`bun test`, SDK embedding, standalone `omp-stats`) it returns `null` and the direct-module fallback loads the worker source. New worker kinds MUST add their selector to the dispatch table in `cli.ts` and keep the fallback branch.
   History: `with { type: "file" }` only copied the entry as a raw asset (workers crashed silently in compiled binaries — issues #1011, #1027), and the later literal-path + extra-entrypoint pattern required keeping spawn literals and two build scripts in sync (issue #1150). The smoke probe below is the live validation of this contract.
@@ -114,20 +116,20 @@ Use Bun APIs where they provide a cleaner alternative; fall back to `node:*` onl
 
 ### Quick reference
 
-|Operation|Use|Not|
-|---|---|---|
-|File read/write|`Bun.file()`, `Bun.write()`|`readFileSync`, `writeFileSync`|
-|Spawn process|`` $`cmd` ``, `Bun.spawn()`|`child_process`|
-|Sleep|`Bun.sleep(ms)`|`setTimeout` promise|
-|Binary lookup|`$which("git")` from `@oh-my-pi/pi-utils`|`spawnSync(["which", "git"])`|
-|HTTP server|`Bun.serve()`|`http.createServer()`|
-|SQLite|`bun:sqlite`|`better-sqlite3`|
-|Hashing|`Bun.hash()`, `Bun.password.*`, WebCrypto|`node:crypto`|
-|Path resolution|`import.meta.dir`, `import.meta.path`|`fileURLToPath` dance|
-|JSON5|`Bun.JSON5.parse()` / `.stringify()`|`json5` package|
-|JSONL|`Bun.JSONL.parse()` / `.parseChunk()`|`text.split("\n").map(JSON.parse)`|
-|String width|`Bun.stringWidth()`|`get-east-asian-width`, custom|
-|Text wrapping|`Bun.wrapAnsi()`|custom ANSI-aware wrappers|
+| Operation       | Use                                       | Not                                |
+| --------------- | ----------------------------------------- | ---------------------------------- |
+| File read/write | `Bun.file()`, `Bun.write()`               | `readFileSync`, `writeFileSync`    |
+| Spawn process   | `` $`cmd` ``, `Bun.spawn()`               | `child_process`                    |
+| Sleep           | `Bun.sleep(ms)`                           | `setTimeout` promise               |
+| Binary lookup   | `$which("git")` from `@oh-my-pi/pi-utils` | `spawnSync(["which", "git"])`      |
+| HTTP server     | `Bun.serve()`                             | `http.createServer()`              |
+| SQLite          | `bun:sqlite`                              | `better-sqlite3`                   |
+| Hashing         | `Bun.hash()`, `Bun.password.*`, WebCrypto | `node:crypto`                      |
+| Path resolution | `import.meta.dir`, `import.meta.path`     | `fileURLToPath` dance              |
+| JSON5           | `Bun.JSON5.parse()` / `.stringify()`      | `json5` package                    |
+| JSONL           | `Bun.JSONL.parse()` / `.parseChunk()`     | `text.split("\n").map(JSON.parse)` |
+| String width    | `Bun.stringWidth()`                       | `get-east-asian-width`, custom     |
+| Text wrapping   | `Bun.wrapAnsi()`                          | custom ANSI-aware wrappers         |
 
 ### Process execution
 
@@ -138,7 +140,7 @@ import { $ } from "bun";
 
 const result = await $`git status`.cwd(dir).quiet().nothrow();
 if (result.exitCode === 0) {
-	const text = result.text();
+  const text = result.text();
 }
 
 $`do-stuff ${tmpFile}`.quiet().nothrow(); // fire and forget
@@ -188,10 +190,10 @@ Use `node:fs/promises` for directory ops (`fs.mkdir`, `fs.rm`, `fs.readdir`) —
   ```typescript
   import { isEnoent } from "@oh-my-pi/pi-utils";
   try {
-  	return await Bun.file(path).json();
+    return await Bun.file(path).json();
   } catch (err) {
-  	if (isEnoent(err)) return null;
-  	throw err;
+    if (isEnoent(err)) return null;
+    throw err;
   }
   ```
 - Multiple `Bun.file(path)` handles for the same path (including across `checkX`/`loadX` helpers).
@@ -206,7 +208,7 @@ Prefer centralized helpers:
 import { readStream, readLines } from "./utils/stream";
 const text = await readStream(child.stdout);
 for await (const line of readLines(stream)) {
-	/* ... */
+  /* ... */
 }
 ```
 
@@ -306,17 +308,18 @@ For the bash tool specifically:
 - Rust 构建不要与时序敏感（子进程、5s 超时）的 TS 测试并发；Windows 句柄 EBUSY 用 `removeWithRetries()`，测试抖动先单文件复现。
 - `bun check`'s Rust half runs only when the branch changed a Rust-affecting file (`*.rs`, `crates/`, Cargo/toolchain files) since its merge base with `upstream/main` or `origin/main`, committed or not; it always runs in GitHub Actions, when that cannot be determined (e.g. shallow clone), or with `OMP_FORCE_RUST_TASKS=1`.
 - Merge commits (maintainer merges of PRs) follow: `Merge PR #<number>: <conventional PR subject> (@<author>)` — e.g. `Merge PR #6386: feat(catalog): add native Meta Model API provider (@eggpeat)`.
+
 ## Rust Build Profiles
 
 Profiles live in the root `Cargo.toml`; `.cargo/config.toml` carries the settings Cargo.toml cannot express. Both are committed, so no local `~/.cargo/config.toml` is required.
 
-|Profile|Use|
-|---|---|
-|`dev`|Default. Line tables for our crates, no debuginfo for deps, deps at `opt-level = 2`.|
-|`release`|Shipping build: fat LTO, 1 codegen unit, stripped.|
-|`local`|Fast local release iteration: thin LTO, 16 codegen units, incremental.|
-|`profiling`|`release` codegen with symbols kept, for `perf`/`samply`/Instruments.|
-|`ci`|Thin LTO, no debuginfo, stripped.|
+| Profile     | Use                                                                                  |
+| ----------- | ------------------------------------------------------------------------------------ |
+| `dev`       | Default. Line tables for our crates, no debuginfo for deps, deps at `opt-level = 2`. |
+| `release`   | Shipping build: fat LTO, 1 codegen unit, stripped.                                   |
+| `local`     | Fast local release iteration: thin LTO, 16 codegen units, incremental.               |
+| `profiling` | `release` codegen with symbols kept, for `perf`/`samply`/Instruments.                |
+| `ci`        | Thin LTO, no debuginfo, stripped.                                                    |
 
 **Never set `split-debuginfo = "off"` on a profile that has debuginfo.** On Mach-O the linker never merges DWARF into the executable — it writes a debug map (`N_OSO`) pointing at the `.o` files, and `"unpacked"` is what keeps those files. With `"off"` every backtrace frame in our own crates silently loses `file:line`; the `panicked at foo.rs:3` header still prints (that is `#[track_caller]`, not debuginfo), which makes the loss easy to miss. `ci` may use `"off"` only because it sets `debug = false`.
 

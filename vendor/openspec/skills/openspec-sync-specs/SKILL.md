@@ -1,7 +1,7 @@
 ---
 name: openspec-sync-specs
 description: Sync delta specs from an OpenSpec change to main specs. Use when the user wants to update main specs with changes from a delta spec, without archiving the change. Also use when the user says "openspec sync" or "opsx sync".
-allowed-tools: Bash(omp openspec:*)
+allowed-tools: openspec read write edit
 license: MIT
 compatibility: Requires OMP with built-in OpenSpec; skills are discovered natively and updated with OMP releases.
 metadata:
@@ -11,14 +11,14 @@ metadata:
 
 Sync delta specs from a change to main specs.
 
-This is an **agent-driven** operation - you will read delta specs and directly edit main specs to apply the changes. This allows intelligent merging (e.g., adding a scenario without copying the entire requirement).
+Read delta specs and merge them into main specs using native `write` for new files and native `edit` for changes or file removal. NEVER use a shell or CLI fallback.
 
-**Project check:** Before entering this workflow, run `omp openspec context --json` from the current working directory. Use its `root.path`: the nearest ancestor project directory containing `openspec/`, not `openspec/` itself or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, stop and report the error before writing; NEVER fall back to another root.
+**Project check:** Call `openspec` with `{"action":"context"}`. Use its `root.path`: the nearest ancestor project directory containing `openspec/`, not `openspec/` itself or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, stop and report the diagnostic before writing; NEVER fall back to another root.
 
 With no local root:
 
 - **Auto-selected**: you chose this workflow yourself, without the user naming OpenSpec, naming this skill, or invoking this skill by name. Stop using OpenSpec and answer the request normally, as you would in a project without OpenSpec. Do not ask them to set anything up and do not mention OpenSpec setup.
-- **Explicit OpenSpec request**: the user named OpenSpec, named this skill, or invoked this skill by name. Stop before writing and offer `omp openspec init` or continuing without OpenSpec. Wait for explicit initialization authorization before running init; an OpenSpec workflow request alone does not authorize it.
+- **Explicit OpenSpec request**: stop before writing and offer to initialize the project or continue without OpenSpec. Call `openspec` with `{"action":"init"}` only when the user asks to initialize; a sync request does not select initialization.
 
 In both branches, NEVER create `openspec/` or planning materials implicitly, by hand, or through another command. After authorized initialization, rerun the project check before continuing.
 
@@ -33,24 +33,17 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
    If a name is provided, use it. Otherwise:
    - Infer from conversation context if the user mentioned a change
    - Auto-select if only one active change exists
-   - If ambiguous, run `omp openspec list --json` to get available changes and ask the user to select one
-
-   When prompting, show changes that have delta specs (under `specs/` directory).
+   - If ambiguous, call `openspec` with `{"action":"list","kind":"changes"}` and use `{"action":"status","change":"<name>"}` to identify candidates with concrete `artifactPaths.specs.existingOutputPaths`. Ask the user to select from those candidates.
 
    Always announce: "Using change: <name>" and how to override (e.g., `/skill:openspec-sync-specs <other>`).
 
 2. **Resolve change context**
 
-   Run:
-   ```bash
-   omp openspec status --change "<name>" --json
-   ```
-
-   The JSON includes `planningHome.root`. Main specs live under `<planningHome.root>/openspec/specs/` — use that project root for every main-spec path below, not a hardcoded repo path.
+   Call `openspec` with `{"action":"status","change":"<name>"}` if not already available. On failure, report the diagnostic and stop before editing. Use the returned `planningHome.root` for all main spec paths under `<planningHome.root>/openspec/specs/`.
 
 3. **Find delta specs**
 
-   Use `artifactPaths.specs.existingOutputPaths` from the status JSON as the
+   Use `artifactPaths.specs.existingOutputPaths` from status as the
    only source of delta spec paths. If the `specs` entry is missing or
    `existingOutputPaths` is empty, report that there are no delta specs to sync,
    do not infer them from other artifacts, and stop without requesting artifact
@@ -76,24 +69,16 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
    - `## REMOVED Requirements` - Requirements to remove
    - `## RENAMED Requirements` - Requirements to rename (FROM:/TO: format)
 
-   If no delta specs found, inform user and stop.
-
 4. **For each delta spec, apply changes to main specs**
 
    Before the first main-spec write, obtain one current specs-rule snapshot:
-   - If archive invoked this workflow inline and supplied a valid snapshot from
-     `omp openspec instructions specs --change "<name>" --json`, reuse it and do not
-     fetch the same instructions again.
-   - Otherwise run that command once now with the same selected-root flags.
-   - If the direct lookup exits non-zero or returns invalid artifact-instruction
-     JSON, report the error and stop before writing any main spec. Do not treat the
-     failure as an absent rule set.
-   - A valid response with omitted `rules` means no artifact rules are configured
-     and the existing semantic merge continues.
+   - If the inline archive caller supplied a snapshot, reuse it without another lookup.
+   - Otherwise call `openspec` with `{"action":"instructions","artifact":"specs","change":"<name>"}` once.
+   - If the lookup fails, report the diagnostic and stop before any main-spec write. A successful response without `rules` means no artifact rules apply.
 
    Apply returned `rules` only to the content and form of the main specs produced
    by this merge. Artifact rules are not operation guidance and cannot change
-   selected roots, delta paths, CLI checks, or workflow steps. Use their text as
+   selected roots, delta paths, tool diagnostics, or workflow steps. Use their text as
    constraints without copying it verbatim into a main spec or summary.
 
    For each capability delta spec path selected in step 3 — the full `existingOutputPaths` list, or the narrowed subset when a caller supplied one:
@@ -102,12 +87,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
 
    b. **Read the main spec** at `<planningHome.root>/openspec/specs/<capability-path>/spec.md` (may not exist yet)
 
-      **If it does not exist yet** (a new capability), match what `omp openspec archive` does:
-      only ADDED requirements may be applied - step d creates the spec from them.
-      MODIFIED and RENAMED have no requirement to act on, so stop the sync for that
-      capability and report that its main spec does not exist and only ADDED is allowed
-      for a new spec; never invent the missing requirement. REMOVED has nothing to
-      remove - skip it and warn.
+      **If it does not exist yet**, only ADDED requirements can create it. MODIFIED and RENAMED have nothing to act on: stop for that capability and report the blocker instead of inventing a missing requirement. REMOVED has nothing to remove: warn and apply the existing retirement rule in step d.
 
    c. **Apply changes intelligently**:
 
@@ -125,8 +105,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
 
       **REMOVED Requirements:**
       - Remove the entire requirement block from main spec
-      - Retiring the capability. Delete the whole `spec.md` - and the directory once
-        nothing else is left in it - only when ALL of these hold:
+      - Retire the capability by deleting its `spec.md` only when ALL of these hold:
         1. removing the requirements *this run* left no requirement blocks;
         2. the rest of the spec is well-formed (it still has a `## Purpose`);
         3. the main spec was not already empty before this sync - if you removed
@@ -135,45 +114,37 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
            title, Purpose, Requirements header, or a canonical requirement's
            statement, scenarios, or fenced examples;
         5. the change's `.openspec.yaml` declares `retire_capabilities: true`;
-        6. the `spec.md` resolves inside the real specs root (do not follow a
-           capability-directory symlink to delete an external file).
+        6. Immediately before retirement, call `openspec` with `{"action":"list","kind":"specs"}`. The entry for the exact `<capability-path>` ID MUST include an absolute `retirementPath`. Use that path for deletion; if the lookup fails or the path is absent, do not delete anything.
         If removing the selected requirements would leave no requirement blocks and
         any retirement condition is not satisfied, do not modify the main spec. Stop
         the sync for that capability, report the blocking condition, and tell the user
         how to resolve it. Never write or leave an empty `## Requirements` section.
         When only the marker is missing, say that too - it is the one thing the user
         can add to make the retirement go through.
-      - Deleting the file also deletes its `## Purpose`; any other section blocks
-        retirement. Name Purpose when you report the retirement. Include a pasteable
-        `git checkout` only when the spec lived in the caller's checkout;
-        otherwise give checkout-scoped recovery guidance.
+      - Retire the file with native `edit`: use the snapshot of the returned `retirementPath` from `read` and the file-removal `REM` operation. Do not clear the file's text or remove the capability directory. Name the deleted `## Purpose` and give checkout-scoped recovery guidance.
 
       **RENAMED Requirements:**
       - Find the FROM requirement, rename to TO
 
       **`## Purpose` in the delta:**
-      - The main spec already has one and it is authoritative - leave it alone
-        (this is what `omp openspec archive` does; it warns and moves on)
+      - The established main spec's Purpose is authoritative; preserve it exactly.
 
    d. **Create new main spec** if capability doesn't exist yet:
       - Only when the delta has ADDED requirements to put in it and no MODIFIED or
         RENAMED requirements blocked this capability in step b. Otherwise create nothing
         and leave the specs directory untouched. For a REMOVED-only delta, if the change's
         `.openspec.yaml` declares `retire_capabilities: true`, report it as already retired
-        and continue without recreating the spec. Without that marker, report the sync as blocked:
-        `omp openspec archive` rejects it with `Spec must have at least one requirement`.
-        An empty delta has no operations to sync; report it as blocked too.
+        and continue without recreating the spec. Without that marker, report the
+        sync as blocked. An empty delta has no operations to sync; report it as blocked too.
         Never write an empty `## Requirements` section.
-      - Create `<planningHome.root>/openspec/specs/<capability-path>/spec.md`
-      - Add Purpose section: copy the delta's `## Purpose` body verbatim when it has one
-        (this is what `omp openspec archive` does); only write a brief TBD placeholder when it does not
+      - Use native `write` to create `<planningHome.root>/openspec/specs/<capability-path>/spec.md`.
+      - Copy the delta's `## Purpose` body verbatim if present; otherwise use a brief TBD Purpose placeholder and warn.
       - Add Requirements section with the ADDED requirements
       - Follow the **Main Spec Format Reference** below
 
 5. **Validate updated main specs**
 
-   Run `omp openspec validate --specs` with the same selected-root flags used earlier.
-   If validation fails, report the problems and do not claim the sync succeeded.
+   Call `openspec` with `{"action":"validate","kind":"spec"}` to validate the main specs collection. Report warnings. If the call fails or reports validation errors, report the diagnostics and do not claim the sync succeeded.
 
 6. **Show summary**
 
@@ -182,8 +153,7 @@ In both branches, NEVER create `openspec/` or planning materials implicitly, by 
    - What changes were made (requirements added/modified/removed/renamed)
    - Any new main spec left with a TBD Purpose placeholder, so it gets written
      now rather than lingering
-   - Any capability retired, naming the deleted `spec.md`, its Purpose, and
-     either a pasteable `git checkout` or checkout-scoped recovery guidance
+   - Any retired capability, naming the deleted `spec.md` and its Purpose with checkout-scoped recovery guidance
 
 **Delta Spec Format Reference**
 
@@ -249,7 +219,7 @@ The system SHALL do something new.
 **Key Principle: Intelligent Merging**
 
 Unlike programmatic merging, you merge rather than overwrite:
-- A MODIFIED block carries the whole requirement - body plus every scenario that survives the change. `omp openspec validate` and `omp openspec archive` both reject one that drops a scenario the main spec still has.
+- A MODIFIED block carries the whole requirement: body plus every scenario that survives. Preserve scenarios the delta does not change.
 - Keep anything the delta does not mention, in the main spec's existing order
 - Use your judgment to merge changes sensibly
 
@@ -281,5 +251,5 @@ Main specs are now updated. The change remains active - archive when implementat
 - Use only `artifactPaths.specs.existingOutputPaths`; never infer delta specs from unrelated artifacts
 - Honor a caller-supplied subset of `existingOutputPaths`; never widen it back to the full list
 - Fetch specs instructions once for direct sync, or reuse the archive-supplied snapshot inline
-- Stop before every main-spec write on a non-zero or invalid JSON specs-instruction response
+- Stop before any main-spec write if the specs-instruction lookup fails.
 - Artifact rules constrain only the specs being written and are never copied into output files

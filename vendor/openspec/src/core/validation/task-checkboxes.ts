@@ -37,8 +37,8 @@ const LIST_ITEM = /^\s*(?:[-*+]|\d{1,9}[.)])\s+\S/;
  *
  * The fence logic already treats four spaces as code; the list scan did not,
  * so a sample of terminal output written as `    - example output` was
- * reported as an uncheckboxed task list, and under `--strict` that false
- * positive failed validation on a correct file.
+ * reported as an uncheckboxed task list, and under strict validation that
+ * false positive failed a correct file.
  *
  * Genuine nested lists survive the cut, because this scan reports the *first*
  * list item it finds and a nested item always sits under a shallower parent.
@@ -88,10 +88,9 @@ const COMMENT_CLOSE = '-->';
  * instead of checkboxes (#354).
  *
  * Progress counts checkboxes and nothing else, so a tasks file written as a
- * bare list is worse than an empty one: `omp openspec list` prints "No tasks",
- * `omp openspec status` treats the change as having no work left, and
- * `omp openspec archive` has no incomplete task to warn about. The file looks
- * finished to the tool and unfinished to the reader.
+ * bare list is worse than an empty one: the `list` and `status` actions report
+ * no work, leaving nothing to flag as incomplete during archive. The file
+ * looks finished to the tool and unfinished to the reader.
  *
  * Reported only when the change's *whole* tracked set has zero checkboxes.
  * One nested tasks file of prose beside a real checklist is not the failure
@@ -121,8 +120,8 @@ export function findMissingTaskCheckboxIssues(
       line,
       message:
         'This change counts as 0 tasks: no line in its tracked task files is a checkbox, ' +
-        'so "omp openspec list" and "omp openspec status" report no work and "omp openspec archive" ' +
-        'has nothing to flag as incomplete. Write each task as "- [ ] 1.1 Description".',
+        'so the `openspec` tool’s `list` and `status` actions report no work and there is nothing ' +
+        'to flag as incomplete during archive. Write each task as "- [ ] 1.1 Description".',
     });
   }
 

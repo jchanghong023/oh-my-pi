@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { parseArgs } from "../src/cli/args";
 import { PROFILE_BOOTSTRAP_BOUNDARY_ARG } from "../src/cli/flag-tables";
 import { extractProfileFlags } from "../src/cli/profile-bootstrap";
-import { resolveBundledWorkflowInvocation, resolveCliArgv } from "../src/cli-commands";
+import { isSubcommand, resolveCliArgv, resolveSuperpowersInvocation } from "../src/cli-commands";
 
 describe("extractProfileFlags", () => {
 	const profile = ["--profile", "work"];
@@ -41,17 +41,27 @@ describe("extractProfileFlags", () => {
 		expect(extractProfileFlags(input)).toEqual({ argv, profile, aliasName });
 	});
 
-	it("forwards child-owned profile and alias options through a leading cwd", () => {
-		const args = ["list", "-P", "child", "--profile", "child profile", "--alias", "--", "", "--profile=literal"];
-		const input = ["--cwd", "repo", "openspec", ...args];
-		const extracted = extractProfileFlags(input);
-		expect(extracted).toEqual({ argv: input, profile: undefined, aliasName: undefined });
+	it("preserves Superpowers script options and resolves leading launch flags", () => {
+		const args = ["skills/example.js", "-P", "child", "--profile", "child profile", "--alias", "--help", "--", ""];
+		const leading = ["--cwd", "old-repo", "--cwd=repo", "--print", "--script-flag=leading"];
+		const extracted = extractProfileFlags([...profile, ...leading, "superpowers", ...args]);
+		expect(extracted).toEqual({ argv: [...leading, "superpowers", ...args], profile: "work", aliasName: undefined });
 		const cwd = path.resolve("invocation");
-		expect(resolveBundledWorkflowInvocation(extracted.argv, cwd)).toEqual({
-			command: "openspec",
-			args,
+		expect(resolveSuperpowersInvocation(extracted.argv, cwd)).toEqual({
+			args: ["--script-flag=leading", ...args],
 			cwd: path.join(cwd, "repo"),
 		});
+	});
+
+	it.each<[string, string[]]>([
+		["without leading flags", []],
+		["behind a leading cwd", ["--cwd=repo"]],
+	])("treats openspec as launch text %s", (_case, leading) => {
+		expect(isSubcommand("openspec")).toBe(false);
+		const extracted = extractProfileFlags([...leading, "openspec", "status", ...profile]);
+		expect(extracted.profile).toBe("work");
+		expect(resolveSuperpowersInvocation(extracted.argv)).toBeUndefined();
+		expect(resolveCliArgv(extracted.argv)).toEqual({ argv: ["launch", ...leading, "openspec", "status"] });
 	});
 
 	it("selects a leading global profile without losing a command after a bare optional flag", () => {

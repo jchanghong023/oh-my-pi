@@ -1,7 +1,7 @@
 ---
 name: openspec-continue-change
 description: Continue working on an OpenSpec change by creating the next artifact. Use when the user wants to progress their change, create the next artifact, or continue their workflow. Also use when the user says "openspec continue" or "opsx continue".
-allowed-tools: Bash(omp openspec:*)
+allowed-tools: openspec
 license: MIT
 compatibility: Requires OMP with built-in OpenSpec; skills are discovered natively and updated with OMP releases.
 metadata:
@@ -9,125 +9,29 @@ metadata:
   version: "1.0"
 ---
 
-Continue working on a change by creating the next artifact.
+Continue planning by creating ONE artifact, which may consist of multiple files. NEVER edit project code or start implementation here.
 
-**Project check:** Before entering this workflow, run `omp openspec context --json` from the current working directory. Use its `root.path`: the nearest ancestor project directory containing `openspec/`, not `openspec/` itself or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, stop and report the error before writing; NEVER fall back to another root.
+**Project check:** Call `openspec` with `{ "action": "context" }`. Its `root.path` is the authoritative project root, not the `openspec/` directory or the launch directory. On `no_openspec_root`, follow the branches below. For any other failure, report the tool's diagnostic and stop before writing. NEVER fall back to another root.
 
-With no local root:
+- **Auto-selected workflow, no local root:** Continue the request without OpenSpec; do not mention setup.
+- **Explicit OpenSpec request, no local root:** Report that no OpenSpec project was found. If the request includes initialization, call `openspec` with `{ "action": "init" }` and repeat the project check. Otherwise offer initialization or continuation without OpenSpec; those are different work.
 
-- **Auto-selected**: you chose this workflow yourself, without the user naming OpenSpec, naming this skill, or invoking this skill by name. Stop using OpenSpec and answer the request normally, as you would in a project without OpenSpec. Do not ask them to set anything up and do not mention OpenSpec setup.
-- **Explicit OpenSpec request**: the user named OpenSpec, named this skill, or invoked this skill by name. Stop before writing and offer `omp openspec init` or continuing without OpenSpec. Wait for explicit initialization authorization before running init; an OpenSpec workflow request alone does not authorize it.
+NEVER create `openspec/` or scaffold a change by hand.
 
-In both branches, NEVER create `openspec/` or planning materials implicitly, by hand, or through another command. After authorized initialization, rerun the project check before continuing.
+1. **Select the change.** Use the supplied name or infer it from the conversation. Otherwise call `openspec` with `{ "action": "list", "kind": "changes" }`; select the sole active change if there is one. If none exist, report that. If several are plausible, ask which to continue, presenting up to four most recently modified with their name, task status, and `lastModified`. Mark the most recent as recommended. Announce the selected change and how to override it with `/skill:openspec-continue-change <other>`.
 
-**Input**: Optionally specify a change name. If omitted, check if it can be inferred from conversation context. If vague or ambiguous you MUST prompt for available changes.
+2. **Read status.** Call `openspec` with `{ "action": "status", "change": "<name>" }`. Use `schemaName`, the artifact statuses (`done`, `skipped`, `ready`, `blocked`), `isPlanningComplete`, `planningHome`, `changeRoot`, `artifactPaths`, and `actionContext`. Use schema-defined paths and order; do not assume repo-local paths.
 
-**Steps**
+3. **Choose the next artifact.**
+   - First check for a partly written glob artifact: `done` means at least one file matches, not that every expected file exists. For each `done` glob artifact, get its instructions and read completed dependencies from disk to determine expected files. If instructions report `skipped`, leave it alone. For spec-driven `specs`, read the proposal and expect one `specs/<capability-path>/spec.md` for each listed capability, preserving nested capability paths.
+   - Check each expected path with `artifact_path` as described below. If any files are missing, use step 4 to write only the missing files of that artifact; that counts as the one artifact for this invocation. If it matters whether a file was intentionally omitted and the artifacts do not resolve that, ask.
+   - Otherwise, if `isPlanningComplete` is true, show status and schema, point to `/skill:openspec-apply-change` for implementation, and stop.
+   - Otherwise, choose the first `ready` artifact in status order. Leave `skipped` artifacts untouched. If none are ready, show status and report the blockers.
 
-1. **Select the change**
+4. **Write the selected artifact.**
+   - Call `openspec` with `{ "action": "instructions", "change": "<name>", "artifact": "<artifact-id>" }` if you have not already read the selected artifact's instructions. Use `instruction` and `template`; apply `context` and `rules` without copying them. Use `dependencies` to re-read completed dependency files from disk, excluding skipped dependencies. If instructions report `skipped`, do not write this artifact; use status to find the next ready one.
+   - Use a literal `resolvedOutputPath` as returned. For a glob, choose each concrete path relative to `changeRoot` from the schema and artifacts. Immediately before writing, call `openspec` with `{ "action": "artifact_path", "change": "<name>", "artifact": "<artifact-id>", "path": "<relative-file>" }`. Use its absolute `path` only if `exists` is false.
+   - Use native `write` for new artifact files. If the schema delegates drafting to a skill, use it only if it can write through native tools at the checked paths; report any required command as unsupported. Write artifacts in Simplified Chinese and preserve schema-required headings, identifiers, and structure. Verify each file exists at its intended path.
+   - Ask about material uncertainty before drafting, not for approval to create the selected artifact. On a failed tool call, report its diagnostic and stop before dependent writes. NEVER use the shell for OpenSpec operations or artifact writes.
 
-   If a name is provided, use it. Otherwise:
-   - Infer from conversation context if the user mentioned a change
-   - Auto-select if only one active change exists
-   - If ambiguous, run `omp openspec list --json` to get available changes sorted by most recently modified, and ask the user to select one
-
-   When prompting, present the top 3-4 most recently modified changes as options, showing:
-   - Change name
-   - Status (e.g., "0/5 tasks", "complete", "no tasks")
-   - How recently it was modified (from `lastModified` field)
-
-   Mark the most recently modified change as "(Recommended)" since it's likely what the user wants to continue.
-
-   Always announce: "Using change: <name>" and how to override (e.g., `/skill:openspec-continue-change <other>`).
-
-2. **Check current status**
-   ```bash
-   omp openspec status --change "<name>" --json
-   ```
-   Parse the JSON to understand current state. The response includes:
-   - `schemaName`: The workflow schema being used (e.g., "spec-driven")
-   - `artifacts`: Array of artifacts with their status ("done", "skipped", "ready", "blocked")
-   - `isPlanningComplete`: Boolean indicating if all planning artifacts are complete. Older CLI versions expose the same value as `isComplete`.
-   - `planningHome`, `changeRoot`, `artifactPaths`, and `actionContext`: path and scope context. Use these instead of assuming repo-local paths.
-
-3. **Act based on status**:
-
-   ---
-
-   **Before anything else, finish a partly written artifact**:
-   - An artifact whose output is a glob pattern (e.g. `specs/**/*.md`) reads `done` as soon as one matching file exists, so a run interrupted while writing its files leaves it `done` with some still missing
-   - For each such `done` artifact, first get its instructions and read any completed dependencies needed to determine the expected files. Then compare those files with `artifactPaths.<id>.existingOutputPaths`. For spec-driven's `specs`, read the proposal and check for one `specs/<capability-path>/spec.md` per capability it lists; resolve each expected path against `changeRoot` before comparing path identity, and verify each one remains inside `changeRoot` after resolving symlinks, both in its parent directories and in the file itself if it already exists
-   - Never write an expected path that fails that check; stop and tell the user. If any are missing, write only the missing files, each at its checked path - when the `instruction` field delegates creation to a skill or command, invoke it only if it can write each file to its checked path; otherwise stop and tell the user - and STOP - that counts as this invocation's ONE artifact. If you cannot tell whether a file was left out on purpose, ask the user
-
-   ---
-
-   **If all planning artifacts are complete (`isPlanningComplete: true`, or legacy `isComplete: true`)**:
-   - Congratulate the user
-   - Show final status including the schema used
-   - Suggest: "Planning is complete! The plan is ready for review. When you’re ready, ask me to apply it."
-   - STOP
-
-   ---
-
-   **If artifacts are ready to create** (status shows artifacts with `status: "ready"`):
-   - Pick the FIRST artifact with `status: "ready"` from the status output
-   - Get its instructions:
-     ```bash
-     omp openspec instructions <artifact-id> --change "<name>" --json
-     ```
-   - Parse the JSON. The key fields are:
-     - `context`: Project background (constraints for you - do NOT include in output)
-     - `rules`: Artifact-specific rules (constraints for you - do NOT include in output)
-     - `template`: The structure to use for your output file
-     - `instruction`: Schema-specific guidance
-     - `resolvedOutputPath`: Resolved path or pattern to write the artifact
-     - `dependencies`: Completed artifacts to read for context (entries with `skipped: true` have no files - do not look for them)
-     - `skipped`/`warning`: present when the change declares skip_specs and this artifact must NOT be created - pick another artifact
-   - **Create the artifact file**:
-     - Read any completed dependency files for context - always re-read them from disk, even if you saw them earlier in the conversation (the user may have edited them)
-     - Choose the output path before creating anything. If the `resolvedOutputPath` specified in instructions is a glob pattern, choose a concrete path inside `changeRoot` using the schema instruction and the change's context, and verify it remains inside `changeRoot` after resolving symlinks, both in its parent directories and in the file itself if it already exists; if it does not, stop and tell the user. Otherwise the output path is `resolvedOutputPath`
-     - If the `instruction` field delegates creation to a specific skill or command, invoke it only if it can write the artifact to that output path; otherwise stop and tell the user
-     - Otherwise, write it yourself:
-       - Use `template` as the structure - fill in its sections
-       - Apply `context` and `rules` as constraints when writing - but do NOT copy them into the file
-       - Write the file to that output path
-     - Either way, verify the artifact file exists at that output path
-   - Show what was created and what's now unlocked
-   - STOP after creating ONE artifact
-
-   ---
-
-   **If no artifacts are ready (all blocked)**:
-   - This shouldn't happen with a valid schema
-   - Show status and suggest checking for issues
-
-4. **After creating an artifact, show progress**
-   ```bash
-   omp openspec status --change "<name>"
-   ```
-
-**Output**
-
-After each invocation, show:
-- Which artifact was created
-- Schema workflow being used
-- Current progress (N/M complete)
-- What artifacts are now unlocked
-- Prompt: "Want to continue? Just ask me to continue or tell me what to do next."
-
-**Artifact Creation Guidelines**
-
-The artifact types and their purpose depend on the schema. The `instruction` field from the instructions output is the authoritative guidance for each artifact - follow it even when the artifact has a familiar name (proposal.md, tasks.md, etc.), since custom schemas may define different content or a different process for the same file names.
-
-If the `instruction` field directs you to use a specific skill or command to create the artifact, invoke it instead of writing the artifact directly - but only once you have chosen and checked the output path, and only if it can write there.
-
-**Guardrails**
-- Create ONE artifact per invocation
-- Always read dependency artifacts before creating a new one - re-read from disk, not from conversation memory (files may have changed since you last saw them)
-- Never skip artifacts or create out of order
-- If context is unclear, ask the user before creating
-- Verify the artifact file exists after writing before marking progress
-- Use the schema's artifact sequence, don't assume specific artifact names
-- **IMPORTANT**: `context` and `rules` are constraints for YOU, not content for the file
-  - Do NOT copy `<context>`, `<rules>`, `<project_context>` blocks into the artifact
-  - These guide what you write, but should never appear in the output
+5. **Report progress and stop.** Refresh status with `{ "action": "status", "change": "<name>" }`. Report the artifact and files created, schema, progress (N/M complete), and what is now unlocked. Stop after one artifact; `/skill:openspec-continue-change` handles the next one.

@@ -1,8 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+	BUNDLED_WORKFLOW_MARKERS,
 	BUNDLED_WORKFLOW_NAMES,
-	BUNDLED_WORKFLOW_SOURCE_MARKERS,
 	bundledWorkflowArchiveDigest,
 } from "../src/spec-driven/bundled-workflows";
 
@@ -45,12 +45,6 @@ async function generate(): Promise<Record<string, string | Uint8Array>> {
 	await collectDirectory(path.join(openSpecRoot, "skills"), "openspec/skills", files);
 	await collectDirectory(path.join(openSpecRoot, "schemas"), "openspec/schemas", files);
 	await copyFile(path.join(openSpecRoot, "LICENSE"), "openspec/LICENSE", files);
-	await copyFile(path.join(openSpecRoot, "package.json"), "openspec/dist/package.json", files);
-	files.set("openspec/dist/core/artifact-graph/omp-cli.js", await buildOpenSpecCli());
-	files.set(
-		"openspec/bin/openspec.js",
-		new TextEncoder().encode("import {runCli} from '../dist/core/artifact-graph/omp-cli.js';runCli();\n"),
-	);
 
 	await collectDirectory(path.join(vendorRoot, "superpowers", "skills"), "superpowers/skills", files);
 	await copyFile(path.join(vendorRoot, "superpowers", "LICENSE"), "superpowers/LICENSE", files);
@@ -90,27 +84,10 @@ async function generate(): Promise<Record<string, string | Uint8Array>> {
 
 async function assertVendoredRoot(name: (typeof BUNDLED_WORKFLOW_NAMES)[number]): Promise<void> {
 	const root = path.join(vendorRoot, name);
-	for (const marker of BUNDLED_WORKFLOW_SOURCE_MARKERS[name]) {
+	for (const marker of BUNDLED_WORKFLOW_MARKERS[name]) {
 		if (await Bun.file(path.join(root, ...marker.split("/"))).exists()) continue;
 		throw new Error(`Cannot embed bundled ${name} resources: missing ${path.join(root, marker)}`);
 	}
-}
-
-/** Build the single-file OpenSpec CLI once, preserving its package-relative lookups. */
-async function buildOpenSpecCli(): Promise<Uint8Array> {
-	const result = await Bun.build({
-		entrypoints: [path.join(openSpecRoot, "src/cli/index.ts")],
-		target: "bun",
-		format: "esm",
-		splitting: false,
-		define: { "process.env.NODE_ENV": JSON.stringify("production") },
-		throw: false,
-	});
-	if (!result.success || result.outputs.length !== 1) {
-		const logs = result.logs.map(log => log.message).join("\n");
-		throw new Error(`Bundled OpenSpec CLI build failed:\n${logs}`);
-	}
-	return new Uint8Array(await result.outputs[0]!.arrayBuffer());
 }
 
 async function copyFile(source: string, relative: string, files: Map<string, Uint8Array>): Promise<void> {

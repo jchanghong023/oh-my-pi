@@ -1,11 +1,7 @@
 /**
- * Shared subprocess supervisor for bundled spec-driven CLIs.
- *
- * Both `superpowers.ts` and `openspec-cli.ts` spawn a long-lived child, capture
- * or inherit its streams, and tear it down on abort, postmortem cleanup, or
- * parent exit. This module owns that lifecycle once; callers choose capture
- * mode, environment, stdin handling, and whether termination walks the child's
- * process tree.
+ * Supervises child processes for bundled Superpowers scripts. Captures or
+ * inherits their streams and tears them down on abort, postmortem cleanup,
+ * or parent exit.
  */
 import { Process } from "@oh-my-pi/pi-natives";
 import { postmortem } from "@oh-my-pi/pi-utils";
@@ -39,7 +35,7 @@ export interface ProcessSupervisorOptions {
 	 * only the direct child is signalled.
 	 */
 	readonly treeKill?: boolean;
-	/** Postmortem registration prefix, e.g. `openspec-process`. */
+	/** Postmortem registration prefix, e.g. `superpowers-process`. */
 	readonly cleanupKey: string;
 	/** Extra teardown after the child exits (e.g. stopping a detached server). */
 	readonly onStop?: () => Promise<void>;
