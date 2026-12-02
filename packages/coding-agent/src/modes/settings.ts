@@ -1010,7 +1010,7 @@ export const cfgDisplayShowTurnTime = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Show Turn Time",
-		description: "Show the total prompt-to-yield time (including tool calls) on assistant message usage rows",
+		description: "Show the total prompt-to-yield time (including tool calls) after each completed turn",
 	},
 });
 

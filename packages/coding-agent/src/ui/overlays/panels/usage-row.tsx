@@ -14,7 +14,7 @@ const MIN_RATE_DURATION_MS = 100;
 export type UsageRowUsage = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite">;
 
 export interface UsageRowProps {
-	readonly usage: UsageRowUsage;
+	readonly usage?: UsageRowUsage;
 	/** Whole-request duration (throughput). */
 	readonly durationMs?: number;
 	/** Time to first token. */
@@ -48,9 +48,9 @@ function stamp(ms: number, hour12: boolean | undefined): string {
 
 /** Output tokens per second over the request; undefined when too short to mean anything. */
 function throughput(props: UsageRowProps): number | undefined {
-	const { durationMs } = props;
-	if (!durationMs || durationMs <= MIN_RATE_DURATION_MS || props.usage.output <= 0) return undefined;
-	return (props.usage.output / durationMs) * 1000;
+	const { durationMs, usage } = props;
+	if (!usage || !durationMs || durationMs <= MIN_RATE_DURATION_MS || usage.output <= 0) return undefined;
+	return (usage.output / durationMs) * 1000;
 }
 
 function stamped(props: UsageRowProps): props is UsageRowProps & { timestamp: number } {
@@ -63,6 +63,7 @@ function sharedMetrics(props: UsageRowProps): (UsageMetric & { readonly label?: 
 	const metrics: (UsageMetric & { readonly label?: string })[] = [];
 	if (turnElapsedMs !== undefined && turnElapsedMs > 0)
 		metrics.push({ value: `Δ ${formatDuration(Math.round(turnElapsedMs))}` });
+	if (!usage) return metrics;
 	metrics.push({ label: "in", icon: "icon.input", value: formatNumber(usage.input + usage.cacheWrite) });
 	metrics.push({ label: "out", icon: "icon.output", value: formatNumber(usage.output) });
 	if (usage.cacheRead > 0) metrics.push({ label: "cache", icon: "icon.cache", value: formatNumber(usage.cacheRead) });

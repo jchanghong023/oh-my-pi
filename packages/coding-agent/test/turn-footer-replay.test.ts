@@ -48,7 +48,7 @@ afterAll(() => resetSettingsForTest());
 
 describe("rebuilt transcript turn footers", () => {
 	it("gives every turn's answer its footer, with that turn's totals", () => {
-		const ctx = createInteractiveModeContext();
+		const ctx = createInteractiveModeContext({ settings: Settings.isolated({ "display.showTokenUsage": true }) });
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
 		helpers.renderSessionContext({
@@ -86,5 +86,22 @@ describe("rebuilt transcript turn footers", () => {
 				answer: expect.stringContaining("Anytime."),
 			},
 		]);
+	});
+
+	it.each([
+		[{}, "This turn: 1.0s"],
+		[{ "display.showTurnTime": false, "display.showTokenUsage": true }, "This turn: 15 tokens (10 in · 5 out)"],
+		[{ "display.showTurnTime": false }, undefined],
+	] as const)("honors independent visibility in the native footer", (settings, title) => {
+		const ctx = createInteractiveModeContext({ settings: Settings.isolated(settings) });
+		const helpers = new UiHelpers(ctx);
+		helpers.renderSessionContext({
+			messages: [user("hello", AT), assistant("Hi.", 10, 5, AT)],
+		} as SessionContext);
+
+		const footers = ctx.shell.transcript.blocks().flatMap(block => withRole(block.node, "omp.turn.usage"));
+		expect(footers.map(footer => (footer.props() as { title?: unknown }).title)).toEqual(
+			title === undefined ? [] : [title],
+		);
 	});
 });

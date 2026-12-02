@@ -42,7 +42,6 @@ import {
 import { textContent } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
-	assistantUsageIsBilled,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
 import type { NotificationRule } from "../../session/transcript/ttsr-notification";
@@ -70,7 +69,7 @@ import {
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { displaceableBy } from "../utils/displaceable";
-import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
+import { transcriptUsageRow, TurnUsageTally, visibleTurnUsage } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { recapBlock, usageRowBlock } from "./event-blocks";
@@ -2215,38 +2214,42 @@ export class EventController {
 			}
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
-			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
+			const showTokens = cfgDisplayShowTokenUsage.get(this.ctx.settings);
+			const metrics = transcriptUsageRow(
+				event.message,
+				this.#turnStartedAt,
+				showTokens,
+				cfgDisplayShowTurnTime.get(this.ctx.settings),
+			);
+			const turnUsage = visibleTurnUsage(
+				this.#turnUsage.add(event.message, this.#turnStartedAt),
+				metrics?.turnElapsedMs,
+				showTokens,
+			);
 			if (turnUsage) lastAssistant.turnUsage.set(turnUsage);
-			if (cfgDisplayShowTokenUsage.get(settings) && assistantUsageIsBilled(event.message.usage)) {
-				const readCallIds = groupedReadUsageCallIds(event.message);
-				const turnElapsed = cfgDisplayShowTurnTime.get(settings)
-					? turnElapsedMs(this.#turnStartedAt, event.message)
-					: undefined;
+			// Native timing-only turns use the assistant footer, which the text painter omits.
+			if (metrics && (metrics.usage || !this.ctx.shell.native())) {
+				const { usage, durationMs, ttftMs, timestamp, turnElapsedMs } = metrics;
+				const readCallIds =
+					usage && (turnElapsedMs === undefined || this.ctx.toolActivity !== "hidden")
+						? groupedReadUsageCallIds(event.message)
+						: undefined;
 				const usageAttached =
+					usage !== undefined &&
 					readCallIds !== undefined &&
-					(this.#lastReadGroup?.group?.attachUsage(
+					this.#lastReadGroup?.group?.attachUsage(
 						readCallIds,
-						event.message.usage,
-						event.message.duration,
-						event.message.ttft,
-						event.message.timestamp,
-						turnElapsed,
-					) ??
-						false);
+						usage,
+						durationMs,
+						ttftMs,
+						timestamp,
+						turnElapsedMs,
+					);
 				if (!usageAttached) {
 					this.#resetReadGroup();
 					// A usage row below a waiting poll closes its displacement window: the poll stays as history.
 					this.#resolveDisplaceablePoll();
-					const { usage, duration, ttft, timestamp } = event.message;
-					this.ctx.present(() =>
-						usageRowBlock({
-							usage,
-							durationMs: duration,
-							ttftMs: ttft,
-							timestamp,
-							turnElapsedMs: turnElapsed,
-						}),
-					);
+					this.ctx.present(() => usageRowBlock(metrics));
 				}
 			}
 			if (displayMessage === event.message) this.ctx.transcriptBlocks.set(event.message, streaming.block);

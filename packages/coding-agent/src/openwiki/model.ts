@@ -1,13 +1,15 @@
 import { isIP } from "node:net";
 import * as path from "node:path";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
+import type { MessageContent } from "@langchain/core/messages";
 import { type AuthGatewayRouter, createAuthGatewayRouter } from "@oh-my-pi/pi-ai/auth-gateway";
 import type { ResolvedThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
-import { ChatOpenAI } from "@langchain/openai";
+import { ChatOpenAI, type ChatOpenAICallOptions, type ChatOpenAIFields } from "@langchain/openai";
 import { COMPANY_OFFLINE_ROLE_DEFAULTS, initializeModelLane } from "../config/company-models";
 import { COMPANY_PROVIDER_ID, getCompanyConfig, getCompanyConfigError } from "../config/company-provider";
 import { ModelRegistry } from "../config/model-registry";
@@ -32,6 +34,44 @@ import {
 	toReasoningEffort,
 } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+
+/** Keep LangChain's streamed usage estimate local, including on its delegated chat models. */
+export class OfflineOpenWikiChatModel extends ChatOpenAI {
+	readonly #tokenizer: Tokenizer | undefined;
+
+	constructor(fields: ChatOpenAIFields | undefined, tokenizer?: Tokenizer) {
+		super(fields);
+		this.#tokenizer = tokenizer;
+		// ChatOpenAI delegates generation; overriding only the outer model would still let
+		// the completions delegate download a tokenizer after each cold streamed invocation.
+		this.completions.getNumTokens = this.getNumTokens;
+		this.responses.getNumTokens = this.getNumTokens;
+	}
+
+	override withConfig(config: Partial<ChatOpenAICallOptions>): OfflineOpenWikiChatModel {
+		// bindTools calls withConfig. LangChain's implementation explicitly constructs
+		// a plain ChatOpenAI, discarding this subclass and the local delegate counters.
+		const model = new OfflineOpenWikiChatModel(this.fields, this.#tokenizer);
+		model.defaultOptions = { ...this.defaultOptions, ...config };
+		return model;
+	}
+
+	#countText(text: string): number {
+		return this.#tokenizer?.countTokens(text, "upperbound") ?? Buffer.byteLength(text);
+	}
+
+	override getNumTokens = async (content: MessageContent): Promise<number> => {
+		if (typeof content === "string") return this.#countText(content);
+		let tokens = 0;
+		for (const part of content) {
+			if (typeof part === "string") tokens += this.#countText(part);
+			else if (part.type === "text" && "text" in part && typeof part.text === "string") {
+				tokens += this.#countText(part.text);
+			}
+		}
+		return tokens;
+	};
+}
 
 type OpenWikiModelRole = "default" | "plan";
 type OpenWikiModelScope = { cwd: string; agentDir: string };
@@ -400,7 +440,7 @@ async function createRuntimeModel(
 			}
 		};
 		const reasoningEffort = shouldDisableReasoning(thinkingLevel) ? "none" : toReasoningEffort(thinkingLevel);
-		const model = new ChatOpenAI({
+		const fields: ChatOpenAIFields = {
 			model: modelId,
 			apiKey: "embedded",
 			configuration: { baseURL: "http://openwiki.internal/v1", fetch: inProcessFetch },
@@ -409,7 +449,10 @@ async function createRuntimeModel(
 			// OMP IDs are provider-qualified; bypass LangChain's model-name-based reasoning detection.
 			modelKwargs: reasoningEffort !== undefined ? { reasoning_effort: reasoningEffort } : undefined,
 			maxRetries: 0,
-		});
+		};
+		const model = offlineOrigin
+			? new OfflineOpenWikiChatModel(fields, selectedModel.tokenizer ? new Tokenizer(selectedModel) : undefined)
+			: new ChatOpenAI(fields);
 		let disposed = false;
 		return {
 			model,

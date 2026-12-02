@@ -279,6 +279,10 @@ export function formatTurnUsage(summary: TurnUsageSummary): {
 	text: string;
 	title: string;
 } {
+	if (summary.input === undefined) {
+		const elapsed = formatDuration(summary.elapsedMs);
+		return { text: `${elapsed} this turn`, title: `This turn: ${elapsed}` };
+	}
 	const tokens = summary.input + summary.output;
 	const cost = summary.cost > 0 ? (summary.cost < 0.005 ? "<$0.01" : `$${summary.cost.toFixed(2)}`) : undefined;
 	const seconds = summary.elapsedMs === undefined ? undefined : formatDuration(summary.elapsedMs);

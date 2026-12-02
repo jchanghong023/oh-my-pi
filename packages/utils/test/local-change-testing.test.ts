@@ -26,7 +26,7 @@ async function withRepository(run: (fixture: Repository) => Promise<void>) {
 		TMP: cwd,
 		TEMP: cwd,
 		XDG_CONFIG_HOME: cwd,
-		BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+		PI_TEST_RUNTIME: "0",
 		GIT_CONFIG_GLOBAL: gitConfig,
 		GIT_CONFIG_NOSYSTEM: "1",
 	};
@@ -47,7 +47,11 @@ async function withRepository(run: (fixture: Repository) => Promise<void>) {
 	await Bun.write(
 		dir.join("probe.test.ts"),
 		`import { test } from "bun:test";
-test("forwarded pattern with spaces", async () => { await Bun.write("runner-started", "yes"); });
+test("forwarded pattern with spaces", async () => {
+  await Bun.write("runner-started", "yes");
+  const child = Bun.spawnSync([process.execPath, "-e", 'process.exit(process.env.PI_TEST_RUNTIME === "1" ? 0 : 1)']);
+  if (child.exitCode !== 0) throw new Error("child did not inherit the test runtime marker");
+});
 test("unselected trap", () => { throw new Error("name filter did not reach Bun"); });
 `,
 	);

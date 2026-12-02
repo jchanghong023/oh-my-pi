@@ -125,6 +125,7 @@
 - Worktree replay reports reftable patches it cannot represent without data loss instead of silently corrupting or skipping changes.
 - Company mode keeps direct HTTP reads without hosted site readers and skips automatic marketplace refresh.
 - OpenWiki reads and searches respect file and folder approvals.
+- OpenWiki generation no longer requires downloading a public tokenizer.
 - Persistent XDG broker snapshots remain usable in company mode, and processes with different `OMP_CONFIG_ROOT` values cannot both claim the same transcript.
 - Company chat requests stay on the configured origin.
 - Company vector embeddings use `OMP_COMPANY_EMBEDDING_API_URL` and `OMP_COMPANY_EMBEDDING_API_KEY` when configured; otherwise they use the local multilingual default.

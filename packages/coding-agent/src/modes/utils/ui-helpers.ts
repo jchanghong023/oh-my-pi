@@ -32,13 +32,13 @@ import {
 } from "../../session/transcript/tool-execution";
 import {
 	assistantHasVisibleContent,
-	assistantUsageIsBilled,
 	normalizeToolArgs,
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
+import type { UsageRowProps } from "../../ui/overlays/panels/usage-row";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
@@ -66,7 +66,7 @@ import type {
 	RenderSessionContextOptions,
 	ShowStatusOptions,
 } from "../types";
-import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
+import { transcriptUsageRow, TurnUsageTally, visibleTurnUsage } from "../view-model/overlays/usage-row";
 import {
 	materializeImageReferenceLinks,
 	materializeImageReferenceLinksSync,
@@ -470,12 +470,8 @@ export class UiHelpers {
 		// Defer per-turn metrics until the turn's tool results have materialized.
 		// Read-only invisible turns attach the metrics to their shared compact
 		// group; every other turn keeps the standalone row below its tool blocks.
-		let pendingUsage: Usage | undefined;
-		let pendingUsageDuration: number | undefined;
-		let pendingUsageTtft: number | undefined;
-		let pendingUsageTimestamp: number | undefined;
+		let pendingUsage: UsageRowProps | undefined;
 		let pendingReadUsageCallIds: string[] | undefined;
-		let pendingUsageTurnElapsed: number | undefined;
 		let turnStartedAt: number | undefined;
 		// Rebuild-time mirror of the controller's turn tally: the message that ends
 		// a run gets the turn's totals, and with them the native footer under its
@@ -486,34 +482,20 @@ export class UiHelpers {
 		let runStartUnseen = sessionContext.clipped === true;
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
-			const usage = pendingUsage;
+			const metrics = pendingUsage;
+			const { usage, durationMs, ttftMs, timestamp, turnElapsedMs } = metrics;
 			const usageAttached =
+				usage !== undefined &&
 				pendingReadUsageCallIds !== undefined &&
-				(readGroup?.group?.attachUsage(
-					pendingReadUsageCallIds,
-					usage,
-					pendingUsageDuration,
-					pendingUsageTtft,
-					pendingUsageTimestamp,
-					pendingUsageTurnElapsed,
-				) ??
-					false);
+				readGroup?.group?.attachUsage(pendingReadUsageCallIds, usage, durationMs, ttftMs, timestamp, turnElapsedMs);
 			if (!usageAttached) {
 				sealReadGroup();
 				// A usage row closes the displacement window: the poll above it stays, sealed (#12248).
 				resolveWaitingPoll();
-				const durationMs = pendingUsageDuration;
-				const ttftMs = pendingUsageTtft;
-				const timestamp = pendingUsageTimestamp;
-				const turnElapsed = pendingUsageTurnElapsed;
-				ctx.present(() => usageRowBlock({ usage, durationMs, ttftMs, timestamp, turnElapsedMs: turnElapsed }));
+				ctx.present(() => usageRowBlock(metrics));
 			}
 			pendingUsage = undefined;
-			pendingUsageDuration = undefined;
-			pendingUsageTtft = undefined;
-			pendingUsageTimestamp = undefined;
 			pendingReadUsageCallIds = undefined;
-			pendingUsageTurnElapsed = undefined;
 		};
 		// Rebuild-time mirror of the event controller's displaceable-poll
 		// bookkeeping: a `wait` that found every watched job still running is
@@ -683,22 +665,27 @@ export class UiHelpers {
 						jsx(StrippedToolCalls, { count: strippedToolCalls, visible: () => ctx.toolActivity !== "hidden" }),
 					);
 				}
-				const turnSummary = turnUsage.add(message, turnStartedAt);
+				const showTokens = cfgDisplayShowTokenUsage.get(ctx.settings);
+				const metrics = transcriptUsageRow(
+					message,
+					turnStartedAt,
+					showTokens,
+					cfgDisplayShowTurnTime.get(ctx.settings),
+				);
+				const turnSummary = visibleTurnUsage(
+					turnUsage.add(message, turnStartedAt),
+					metrics?.turnElapsedMs,
+					showTokens,
+				);
 				if (turnSummary && !runStartUnseen) (lastSegment ?? assistant).turnUsage.set(turnSummary);
 				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
 				// marks its start (an agent-attributed custom message resets nothing below).
 				if (message.stopReason !== "toolUse") runStartUnseen = false;
-				pendingUsage =
-					cfgDisplayShowTokenUsage.get(ctx.settings) && assistantUsageIsBilled(message.usage)
-						? message.usage
+				pendingUsage = metrics && (metrics.usage || !native) ? metrics : undefined;
+				pendingReadUsageCallIds =
+					metrics?.usage && (metrics.turnElapsedMs === undefined || ctx.toolActivity !== "hidden")
+						? groupedReadUsageCallIds(message)
 						: undefined;
-				pendingUsageDuration = message.duration;
-				pendingUsageTtft = message.ttft;
-				pendingUsageTimestamp = message.timestamp;
-				pendingReadUsageCallIds = pendingUsage ? groupedReadUsageCallIds(message) : undefined;
-				pendingUsageTurnElapsed = cfgDisplayShowTurnTime.get(ctx.settings)
-					? turnElapsedMs(turnStartedAt, message)
-					: undefined;
 			} else if (message.role === "toolResult") {
 				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
 				const errored = erroredCalls.get(message.toolCallId);

@@ -6,7 +6,11 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { cfgDisplayShowTokenUsage, cfgDisplayShowTurnTime } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgDisplayShowTokenUsage,
+	cfgDisplayShowTurnTime,
+	type DisplayMode,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -93,14 +97,13 @@ describe("usage row turn elapsed", () => {
 });
 
 describe("transcript replay turn elapsed", () => {
-	/** Replay `messages` with token usage shown and the turn time on or off; returns the transcript text. */
-	function replay(messages: AgentMessage[], turnTime = true): string {
-		const ctx = createInteractiveModeContext({
-			settings: Settings.isolated({
-				"display.showTokenUsage": true,
-				"display.showTurnTime": turnTime,
-			}),
-		});
+	/** Replay the transcript under the selected settings; returns the painted text. */
+	function replay(
+		messages: AgentMessage[],
+		overrides: Record<string, unknown> = {},
+		displayMode: DisplayMode = "detailed",
+	): string {
+		const ctx = createInteractiveModeContext({ settings: Settings.isolated(overrides), displayMode });
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = message => helpers.addMessageToChat(message);
 		helpers.renderSessionContext({ messages } as SessionContext);
@@ -138,9 +141,45 @@ describe("transcript replay turn elapsed", () => {
 			2,
 		],
 	] satisfies Array<[string, AgentMessage[], boolean, number]>)("%s", (_name, messages, enabled, count) => {
-		const rendered = replay(messages, enabled);
+		const rendered = replay(messages, { "display.showTokenUsage": true, "display.showTurnTime": enabled });
 		if (_name === "enabled") expect(rendered).toContain(USAGE_LABEL);
 		expect(elapsedRows(rendered)).toEqual(Array.from({ length: count }, () => TURN_ELAPSED_LABEL));
+	});
+
+	it.each(["detailed", "concise", "clean", "compact"] as const)(
+		"shows only the completed turn's elapsed time by default in %s mode",
+		mode => {
+			const request = assistantMessage({
+				content: [{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "notes.txt" } }],
+				stopReason: "toolUse",
+				completedAt: PROMPT_AT + 10_000,
+			});
+			const result: AgentMessage = {
+				role: "toolResult",
+				toolCallId: "read-one",
+				toolName: "read",
+				content: [{ type: "text", text: "notes" }],
+				timestamp: PROMPT_AT + 20_000,
+				isError: false,
+			};
+			const rendered = replay([user, request, result, reply], {}, mode);
+			expect(elapsedRows(rendered)).toEqual([TURN_ELAPSED_LABEL]);
+			expect(rendered).not.toContain(USAGE_LABEL);
+		},
+	);
+
+	it("keeps the elapsed time but does not print zero counters for an unbilled reply", () => {
+		const rendered = replay([user, assistantMessage({ usage: createAssistantMessage("done").usage })], {
+			"display.showTokenUsage": true,
+		});
+		const metrics = rendered.split("\n").find(line => line.includes("Δ "));
+		expect(metrics?.trim()).toBe(TURN_ELAPSED_LABEL);
+	});
+
+	it("can show usage without elapsed time", () => {
+		const rendered = replay([user, reply], { "display.showTokenUsage": true, "display.showTurnTime": false });
+		expect(rendered).toContain(USAGE_LABEL);
+		expect(elapsedRows(rendered)).toEqual([]);
 	});
 });
 
@@ -206,6 +245,18 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		const { ctx, controller } = createFixture();
 		controller.resetTranscriptAnchors();
 		await driveAssistantTurn(controller, userPrompt("skill-prompt"));
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
+	it("shows the live elapsed time without token usage until the timing setting is turned off", async () => {
+		cfgDisplayShowTokenUsage.set(settings, false);
+		const { ctx, controller } = createFixture();
+		await driveAssistantTurn(controller, userMessage());
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+		expect(transcriptText(ctx)).not.toContain(USAGE_LABEL);
+
+		cfgDisplayShowTurnTime.set(settings, false);
+		await driveAssistantTurn(controller, userMessage());
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 });

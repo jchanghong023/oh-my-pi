@@ -1,4 +1,6 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { assistantUsageIsBilled } from "../../../session/transcript/transcript-render-helpers";
+import type { UsageRowProps } from "../../../ui/overlays/panels/usage-row";
 
 /**
  * Prompt→yield wall time for a turn, from pure local timestamps: the user
@@ -16,9 +18,28 @@ export function turnElapsedMs(
 	return elapsed > 0 ? Math.round(elapsed) : undefined;
 }
 
-/** A finished turn's totals, the native `omp.turn.usage` line under its last answer. */
-export interface TurnUsageSummary {
-	/** Prompt→yield wall time; undefined when either end is unknown. */
+/** Request metrics for the transcript; only the reply that ends a turn gets its wall time. */
+export function transcriptUsageRow(
+	message: AssistantMessage,
+	turnStartedAt: number | undefined,
+	showTokens: boolean,
+	showTime: boolean,
+): UsageRowProps | undefined {
+	const elapsed = showTime && message.stopReason !== "toolUse" ? turnElapsedMs(turnStartedAt, message) : undefined;
+	if (showTokens && assistantUsageIsBilled(message.usage)) {
+		return {
+			usage: message.usage,
+			durationMs: message.duration,
+			ttftMs: message.ttft,
+			timestamp: message.timestamp,
+			turnElapsedMs: elapsed,
+		};
+	}
+	return elapsed === undefined ? undefined : { turnElapsedMs: elapsed };
+}
+
+interface TurnUsageTotals {
+	/** Prompt→yield wall time; undefined when either end is unknown or timing is hidden. */
 	readonly elapsedMs: number | undefined;
 	/**
 	 * Prompt tokens: input, cache writes and orchestration input. Cache reads
@@ -30,6 +51,20 @@ export interface TurnUsageSummary {
 	readonly output: number;
 	/** Billed cost in dollars. */
 	readonly cost: number;
+}
+
+/** A finished turn's native footer may show only elapsed time, without token counters or cost. */
+export type TurnUsageSummary =
+	| TurnUsageTotals
+	| { readonly elapsedMs: number; readonly input?: never; readonly output?: never; readonly cost?: never };
+
+export function visibleTurnUsage(
+	total: TurnUsageTotals | undefined,
+	elapsedMs: number | undefined,
+	showTokens: boolean,
+): TurnUsageSummary | undefined {
+	if (showTokens && total) return total.elapsedMs === elapsedMs ? total : { ...total, elapsedMs };
+	return elapsedMs === undefined ? undefined : { elapsedMs };
 }
 
 /**
@@ -48,7 +83,7 @@ export class TurnUsageTally {
 		this.#cost = 0;
 	}
 
-	add(message: AssistantMessage, turnStartedAt: number | undefined): TurnUsageSummary | undefined {
+	add(message: AssistantMessage, turnStartedAt: number | undefined): TurnUsageTotals | undefined {
 		const { usage } = message;
 		this.#input += usage.input + usage.cacheWrite + (usage.orchestration?.input ?? 0);
 		this.#output += usage.output + (usage.orchestration?.output ?? 0);
