@@ -8,7 +8,8 @@
  * - `top-band` (band): the same, opened flush left by the soft band cap and
  *   without the session title (the working row carries it).
  * - `top-rule-chip` (claude, rule): the right group alone as a chip on the
- *   status background, joined by the status separator, no caps.
+ *   status background, joined by the plain glyph of the configured separator
+ *   (the theme's dot for the powerline styles), no caps.
  *
  * The gauge is a rule in the session accent up to the context share and in
  * the border color after it. With `contextLine: "embedded"` (default) the
@@ -29,7 +30,10 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sessionAccentHex } from "../../status/accent";
+import type { StatusContext } from "../../status/facts";
+import { compactionMark } from "../../status/format";
 import type { StatusTopLook } from "../../status/status-line";
+import { plainSeparator } from "./status-line";
 
 const RESET = "\x1b[0m";
 const BG_DEFAULT = "\x1b[49m";
@@ -74,25 +78,35 @@ function embeddedPercent(percent: number): string {
 	return `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
 }
 
+/** The gauge's window label: `1M`, `1M ×2` once compacted twice. */
+function windowLabelOf(context: StatusContext): string {
+	return formatNumber(context.window) + compactionMark(context);
+}
+
 /** Cells the embedded gauge needs for its labels (the window label alone while usage is unknown). */
-function embeddedWidth(percent: number | null, window: number): number {
-	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + formatNumber(window).length + 2;
+function embeddedWidth(context: StatusContext): number {
+	const { percent } = context;
+	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + windowLabelOf(context).length + 2;
 }
 
 /**
  * Wrap the segments the fitted row could not hold at their natural width,
- * joined by the bar's separator and cut only when one fills a row alone.
+ * joined by each segment's group separator and cut only when one fills a row alone.
  * Their own looks keep their colors and start-cut path tails.
  */
-export function statusOverflow(cx: PaintContext, segs: readonly UiNode[], fit: StatusFit): string[] {
+export function statusOverflow(cx: PaintContext, segs: readonly UiNode[], fit: StatusFit, sep: Separator): string[] {
 	const { theme, width } = cx;
 	if (width < 1 || fit.left.length + fit.right.length === segs.length) return [];
 	const shown = new Set<UiNode>();
 	for (const { node } of fit.left) shown.add(node);
 	for (const { node } of fit.right) shown.add(node);
 	const fg = theme.fgSgr("text");
-	const separator = ` ${theme.fg("statusLineSep", theme.symbols.symbol("sep.dot").trim() || "·")}${fg} `;
-	const separatorWidth = visibleWidth(separator);
+	const joinOf = (glyph: string) => {
+		const text = glyph ? ` ${theme.fg("statusLineSep", glyph)}${fg} ` : "  ";
+		return { text, width: visibleWidth(text) };
+	};
+	const leftJoin = joinOf(sep.left);
+	const rightJoin = sep.left === sep.right ? leftJoin : joinOf(sep.right);
 	const rows: string[] = [];
 	let row = "";
 	let used = 0;
@@ -108,9 +122,11 @@ export function statusOverflow(cx: PaintContext, segs: readonly UiNode[], fit: S
 			if (!text) continue;
 			cells = visibleWidth(text);
 		}
-		if (row && used + separatorWidth + cells <= width) {
-			row += separator + text;
-			used += separatorWidth + cells;
+		const props = seg.props();
+		const join = "side" in props && props.side === "right" ? rightJoin : leftJoin;
+		if (row && used + join.width + cells <= width) {
+			row += join.text + text;
+			used += join.width + cells;
 		} else {
 			if (row) rows.push(`${row}\x1b[39m`);
 			row = fg + text;
@@ -138,9 +154,9 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	let percentStart = -1;
 	let windowStart = -1;
 	let scale = width;
-	if (embedded && width >= embeddedWidth(percent, window)) {
+	if (embedded && width >= embeddedWidth(look.context)) {
 		percentLabel = percent === null ? "" : embeddedPercent(overflow ? percent : clamped);
-		windowLabel = formatNumber(window);
+		windowLabel = windowLabelOf(look.context);
 		if (overflow) {
 			percentStart = width - percentLabel.length;
 			windowStart = percentStart - 1 - windowLabel.length;
@@ -233,22 +249,21 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const { theme, width } = cx;
 	const chip = look.attachment === "top-rule-chip";
 	const band = look.attachment === "top-band";
-	const sep: Separator = chip ? { left: "·", right: "·" } : separatorOf(look.separator, theme);
+	const sep: Separator = chip ? plainSeparator(look.separator, theme) : separatorOf(look.separator, theme);
 	const bg = look.transparent ? BG_DEFAULT : bgSgr(theme, "statusLineBg");
 	const caps = sep.caps && !look.transparent ? sep.caps : undefined;
 	const bandCap = band && caps ? theme.symbols.symbol("sep.powerlineCapLeft") : "";
 
 	let segs = look.segs;
 	if (band) segs = segs.filter(seg => seg.key() !== "session_name");
-	const { percent, window } = look.context;
 	const embedded =
 		!chip &&
 		look.contextLine === "embedded" &&
-		window > 0 &&
+		look.context.window > 0 &&
 		segs.some(isContext) &&
 		segs.some(seg => !isContext(seg) && seg.key() !== "jobs");
 	if (embedded) segs = segs.filter(seg => !isContext(seg));
-	const gaugeWidth = embedded ? embeddedWidth(percent, window) : 0;
+	const gaugeWidth = embedded ? embeddedWidth(look.context) : 0;
 
 	const fit = fitStatus(cx, segs, {
 		separatorWidth: visibleWidth(sep.left),
@@ -265,7 +280,9 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const gap = Math.max(0, width - fit.leftWidth - fit.rightWidth);
 	// A boxed bar keeps its context labels and then wraps what the row could not hold.
 	const overflow =
-		look.attachment === "top-border" ? statusOverflow(cx, embedded && gap < gaugeWidth ? look.segs : segs, fit) : [];
+		look.attachment === "top-border"
+			? statusOverflow(cx, embedded && gap < gaugeWidth ? look.segs : segs, fit, sep)
+			: [];
 	if (fit.left.length === 0 && fit.right.length === 0 && overflow.length === 0) return EMPTY_BLOCK;
 
 	const fg = theme.fgSgr("text");

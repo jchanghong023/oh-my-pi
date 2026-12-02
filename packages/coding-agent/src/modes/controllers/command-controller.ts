@@ -45,6 +45,8 @@ import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
+import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { announceSessionMove } from "../../session/session-move-notice";
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
@@ -1346,6 +1348,7 @@ export class CommandController {
 					recallTagsMatch: state.recallTagsMatch,
 				},
 				config.scoping,
+				config.mentalModelMaxTokens,
 			);
 			if (seeds.length === 0) {
 				this.ctx.showStatus(`No built-in seeds apply to scoping=${config.scoping}.`);
@@ -1718,13 +1721,10 @@ export class CommandController {
 	 * If the target directory does not exist, the user is asked whether to create
 	 * it. The active session file and artifacts are moved into the target
 	 * directory's session bucket so `/resume` from that directory can find it.
+	 * A running turn is interrupted before relocation, and the move
+	 * leaves a notice in the transcript for the model.
 	 */
 	async handleMoveCommand(targetPath?: string): Promise<void> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before moving.");
-			return;
-		}
-
 		let input: string | undefined = targetPath?.trim() || undefined;
 
 		// No argument in TUI mode: open the path autocomplete overlay.
@@ -1782,30 +1782,27 @@ export class CommandController {
 					return false;
 				}
 			}
-			return this.#relocateSession(resolvedPath);
+			return this.#relocateWithNotice(resolvedPath);
 		});
-		if (moved) {
-			this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
-		}
+		if (moved) this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
 	}
 
 	/**
-	 * `/wt [<branch>]` — reuse the worktree already on `branch` (this checkout
-	 * included), or create a linked Git worktree beside the source checkout, then
-	 * relocate the session there like `/move`. New branches start from the source
-	 * `HEAD`; staged, unstaged, and untracked files stay in their own checkout.
-	 * Returns the worktree only when the session now lives in it.
+	 * `/wt [<branch>]` — reuse the branch's checkout or create one, then move
+	 * the session there like `/move`. New branches start from the source HEAD;
+	 * staged, unstaged, and untracked files stay in their own checkout.
+	 * An actual move interrupts a running turn and leaves a transcript notice.
+	 * Returns the worktree only when the session lives in it.
 	 */
 	async handleWorktreeCommand(branch?: string): Promise<SessionWorktreeResult | undefined> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before creating a worktree.");
-			return undefined;
-		}
-		let created: SessionWorktreeResult | undefined;
+		let selected: SessionWorktreeResult | undefined;
 		await this.#withSessionMove(async () => {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
 			const cwd = this.ctx.sessionManager.getCwd();
-			this.ctx.showWorking("maintenance", { label: `Opening worktree on ${branchName}…`, startedAt: Date.now() });
+			const shown = this.ctx.working === undefined;
+			if (shown) {
+				this.ctx.showWorking("maintenance", { label: `Opening worktree on ${branchName}…`, startedAt: Date.now() });
+			}
 			let worktree: SessionWorktreeResult;
 			try {
 				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, {
@@ -1815,7 +1812,7 @@ export class CommandController {
 				this.ctx.showError(`Worktree creation failed: ${err instanceof Error ? err.message : String(err)}`);
 				return false;
 			} finally {
-				this.ctx.clearWorking("maintenance");
+				if (shown) this.ctx.clearWorking("maintenance");
 			}
 			if (worktree.cloneError) {
 				logger.warn("worktree clone fell back to plain checkout", {
@@ -1824,14 +1821,16 @@ export class CommandController {
 				});
 			}
 			// A reused worktree can be the directory the session already lives in.
-			if (path.resolve(worktree.path) !== path.resolve(cwd) && !(await this.#relocateSession(worktree.path))) {
-				return false;
-			}
-			created = worktree;
-			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree)));
-			return true;
+			const staysPut = path.resolve(worktree.path) === path.resolve(cwd);
+			if (!staysPut && !(await this.#relocateWithNotice(worktree.path))) return false;
+			selected = worktree;
+			return !staysPut;
 		});
-		return created;
+		if (selected) {
+			const summary = formatSessionWorktreeSummary(selected);
+			this.ctx.present(() => successLineView(summary));
+		}
+		return selected;
 	}
 
 	/**
@@ -1864,6 +1863,21 @@ export class CommandController {
 		}
 
 		return this.ctx.withBtwSessionMove(operation);
+	}
+
+	/** Keep retained input parked until rebinding and the model's move notice are complete. */
+	async #relocateWithNotice(cwd: string): Promise<boolean> {
+		const fromCwd = this.ctx.sessionManager.getCwd();
+		if (path.resolve(fromCwd) === path.resolve(cwd)) return false;
+
+		let moved = false;
+		const session = this.ctx.session;
+		await session.withQueueDrainPaused(async () => {
+			if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			moved = await this.#relocateSession(cwd);
+			if (moved) await announceSessionMove(session, { fromCwd, cwd });
+		});
+		return moved;
 	}
 
 	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */

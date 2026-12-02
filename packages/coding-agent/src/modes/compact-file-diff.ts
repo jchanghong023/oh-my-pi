@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
+import { editDiffString } from "@oh-my-pi/pi-natives";
 import { UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
@@ -7,10 +8,12 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { normalizeToLF, stripBom } from "../edit/normalize";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { isUserAuthoredMessage } from "../session/messages";
+import { asyncJobState, isSettledJobFrame } from "../session/transcript/tool-execution";
 import { diffStats, type Operation } from "../tools/details/edit";
-import { toolCommandDispatches } from "../tools/tool-commands";
+import { bashFileChangeDispatches, type ToolCommandDispatch, toolCommandDispatches } from "../tools/tool-commands";
 import type { EditBodyPart, EditCard, EditTerm } from "../ui/tools/edit";
 import "../ui/styles/tools/block";
 import "../ui/styles/tools/edit";
@@ -42,6 +45,11 @@ interface TurnOwner {
 
 type ToolResultEvent = Extract<AgentSessionEvent, { type: "tool_execution_end" }>;
 
+function bashJobId(details: unknown): string | undefined {
+	if (!isRecord(details) || !isRecord(details.async)) return undefined;
+	return typeof details.async.jobId === "string" ? details.async.jobId : undefined;
+}
+
 /** Display facts the dock reads; the transcript keeps the full tool state. */
 export interface CompactDiffContext {
 	readonly displayMode: string;
@@ -51,6 +59,7 @@ export interface CompactDiffContext {
 			"getCwd" | "getSessionId" | "getLeafId" | "getBranch"
 		>;
 		readonly agent: { readonly state: { readonly messages: readonly AgentMessage[] } };
+		readonly activeToolExecutionUpdates: InteractiveModeContext["viewSession"]["activeToolExecutionUpdates"];
 	};
 	readonly shell: Pick<InteractiveModeContext["shell"], "size" | "focused">;
 	readonly composer: Pick<InteractiveModeContext["composer"], "field" | "completing">;
@@ -101,6 +110,10 @@ export class CompactFileDiff {
 	#calls = new Map<string, "live" | "replay">();
 	#owner?: TurnOwner;
 	#resultOrigins = new WeakMap<ToolResultEvent, TurnOwner>();
+	#bashLaunches = new Map<string, TurnOwner>();
+	// Once Bash returns, the job ID keeps its ownership independent of later tool-call IDs.
+	#bashJobs = new Map<string, TurnOwner>();
+	#notedBashStarts = new WeakSet<object>();
 	#expanded = false;
 	#offset = 0;
 	#maxOffset = 0;
@@ -125,10 +138,23 @@ export class CompactFileDiff {
 		private readonly onChange: () => void = () => {},
 	) {}
 
-	/** Bind a live result to the turn that emitted it, before serialized UI work can lag behind. */
+	/** Capture ownership before serialized UI work can lag behind the session. */
 	noteResultArrival(event: AgentSessionEvent): void {
+		if (event.type === "tool_execution_start" && event.toolName === "bash" && !this.#notedBashStarts.has(event)) {
+			this.#notedBashStarts.add(event);
+			this.#bashLaunches.set(event.toolCallId, this.#currentTurn());
+		}
 		if (event.type !== "tool_execution_end" || (event.toolName !== "bash" && !isFileTool(event.toolName))) return;
-		if (!this.#resultOrigins.has(event)) this.#resultOrigins.set(event, this.#currentTurn());
+		if (!this.#resultOrigins.has(event)) {
+			const launch = event.toolName === "bash" ? this.#bashLaunches.get(event.toolCallId) : undefined;
+			if (launch) {
+				this.#bashLaunches.delete(event.toolCallId);
+				const details = event.result.details;
+				const jobId = asyncJobState(details) === "running" ? bashJobId(details) : undefined;
+				if (jobId !== undefined) this.#bashJobs.set(jobId, launch);
+			}
+			this.#resultOrigins.set(event, launch ?? this.#currentTurn());
+		}
 	}
 
 	/** Keep only successful file reports of the current turn; never streamed previews. */
@@ -140,18 +166,34 @@ export class CompactFileDiff {
 			}
 			return;
 		}
+		if (event.type === "tool_execution_update") {
+			if (event.toolName !== "bash" || !isSettledJobFrame(event.partialResult.details)) return;
+			const jobId = bashJobId(event.partialResult.details);
+			if (jobId === undefined) return;
+			const launch = this.#bashJobs.get(jobId) ?? this.#bashLaunches.get(event.toolCallId);
+			if (!this.#bashJobs.delete(jobId)) this.#bashLaunches.delete(event.toolCallId);
+			const current = this.#currentTurn();
+			if (launch ? !this.#sameTurn(launch, current) : !this.#hasBackgroundResult(event.toolCallId, jobId)) return;
+			this.#observeResult(current, event.toolCallId, event.toolName, event.partialResult);
+			return;
+		}
 		if (event.type !== "tool_execution_end") return;
 		const origin = this.#resultOrigins.get(event);
 		if (!origin) return;
 		this.#resultOrigins.delete(event);
+		// The initial Bash return is only a running snapshot; the final job frame owns its changes.
+		if (event.toolName === "bash" && asyncJobState(event.result.details) === "running") return;
 		const current = this.#currentTurn();
-		if (!this.#sameTurn(origin, current)) return;
+		if (this.#sameTurn(origin, current)) {
+			this.#observeResult(current, event.toolCallId, event.toolName, event.result, event.isError);
+		}
+	}
+
+	#observeResult(current: TurnOwner, toolCallId: string, toolName: string, result: unknown, isError?: boolean): void {
 		const sameTurn = this.#matchTurn(current);
 		if (!sameTurn) this.#resetPreview();
-		const changed =
-			!this.#calls.has(event.toolCallId) &&
-			this.#collectResult(event.toolCallId, event.toolName, event.result, event.isError);
-		if (changed) this.#calls.set(event.toolCallId, "live");
+		const changed = !this.#calls.has(toolCallId) && this.#collectResult(toolCallId, toolName, result, isError);
+		if (changed) this.#calls.set(toolCallId, "live");
 		if (changed || !sameTurn) this.onChange();
 	}
 
@@ -170,6 +212,7 @@ export class CompactFileDiff {
 			this.#calls = new Map();
 		}
 		if (start >= 0) {
+			let updates: readonly Extract<AgentSessionEvent, { type: "tool_execution_update" }>[] | undefined;
 			for (let index = start + 1; index < messages.length; index++) {
 				const message = messages[index]!;
 				if (
@@ -178,10 +221,26 @@ export class CompactFileDiff {
 					this.#calls.has(message.toolCallId)
 				)
 					continue;
+				let result: unknown = message;
+				if (message.toolName === "bash" && asyncJobState(message.details) === "running") {
+					// As in the detailed transcript, only the cached final frame supersedes the
+					// persisted running snapshot. No final frame yet also means no replay claim.
+					const jobId = bashJobId(message.details);
+					if (jobId === undefined) continue;
+					updates ??= this.ctx.viewSession.activeToolExecutionUpdates();
+					const frame = updates.find(
+						update =>
+							update.toolCallId === message.toolCallId &&
+							update.toolName === "bash" &&
+							bashJobId(update.partialResult.details) === jobId,
+					)?.partialResult;
+					if (!isSettledJobFrame(frame?.details)) continue;
+					result = frame;
+				}
 				this.#calls.set(message.toolCallId, "replay");
-				this.#collectResult(message.toolCallId, message.toolName, message, message.isError);
+				this.#collectResult(message.toolCallId, message.toolName, result, message.isError);
 			}
-			// Only carry reports still awaiting a result message on this exact path.
+			// Keep live reports not yet represented by a final result in this exact turn.
 			if (sameTurn) {
 				for (const change of previous) {
 					const id = change.toolCallId;
@@ -193,6 +252,24 @@ export class CompactFileDiff {
 		}
 		this.#resetPreview();
 		this.onChange();
+	}
+
+	/** A focus switch can attach after launch; only the selected turn's own result can bind such a frame. */
+	#hasBackgroundResult(toolCallId: string, jobId: string): boolean {
+		const messages = this.ctx.viewSession.agent.state.messages;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index]!;
+			if (isAuthoredPrompt(message)) return false;
+			if (
+				message.role === "toolResult" &&
+				message.toolName === "bash" &&
+				message.toolCallId === toolCallId &&
+				asyncJobState(message.details) === "running" &&
+				bashJobId(message.details) === jobId
+			)
+				return true;
+		}
+		return false;
 	}
 
 	#currentTurn(): TurnOwner {
@@ -237,42 +314,79 @@ export class CompactFileDiff {
 
 	#collectResult(toolCallId: string, toolName: string, result: unknown, isError: boolean | undefined): boolean {
 		if (toolName === "bash") {
-			// A shell can fail after a child has already changed a file.
-			let changed = false;
-			for (const dispatch of toolCommandDispatches(toolName, result)) {
-				if (dispatch.mode !== "execute" || dispatch.exitCode !== 0 || !isFileTool(dispatch.tool)) continue;
-				if (this.#collectDetails({ toolCallId }, dispatch.tool, dispatch.inner)) changed = true;
-			}
-			return changed;
+			// A shell can fail after it or a child has already changed a file.
+			const origin = { toolCallId };
+			const first = this.#turn.length;
+			const changed = this.#collectDispatches(origin, toolCommandDispatches(toolName, result));
+			return (
+				this.#collectDispatches(origin, bashFileChangeDispatches(result), [first, this.#turn.length]) || changed
+			);
 		}
 		if (isError || isToolDiffResultError(result) || !isRecord(result)) return false;
 		return this.#collectDetails({ toolCallId }, toolName, result.details);
 	}
 
-	#collectDetails(origin: ResultOrigin, toolName: string, details: unknown): boolean {
+	#collectDispatches(
+		origin: ResultOrigin,
+		dispatches: readonly ToolCommandDispatch[],
+		filesystem?: readonly [nestedStart: number, nestedEnd: number],
+	): boolean {
+		let changed = false;
+		for (const dispatch of dispatches) {
+			if (dispatch.mode !== "execute" || dispatch.exitCode !== 0 || !isFileTool(dispatch.tool)) continue;
+			const nativeWriteContent = filesystem && dispatch.tool === "write" ? dispatch.args?.content : undefined;
+			if (this.#collectDetails(origin, dispatch.tool, dispatch.inner, filesystem, nativeWriteContent))
+				changed = true;
+		}
+		return changed;
+	}
+
+	#collectDetails(
+		origin: ResultOrigin,
+		toolName: string,
+		details: unknown,
+		nested?: readonly [start: number, end: number],
+		nativeWriteContent?: unknown,
+	): boolean {
 		if (!isRecord(details) || details.cancelled === true || details.touchesNoFiles === true) return false;
 		if (toolName === "write" && Array.isArray(details.conflictChanges)) {
 			let changed = false;
-			for (const file of details.conflictChanges) changed = this.#append(origin, file) || changed;
+			for (const file of details.conflictChanges) changed = this.#append(origin, file, nested) || changed;
 			return changed;
 		}
 		if (isToolDiffResultError(details)) return false;
-		if (toolName === "write") return this.#append(origin, details, details.resolvedPath);
+		if (toolName === "write") {
+			const file = details.resolvedPath;
+			if (typeof details.diff !== "string" && typeof file === "string" && typeof nativeWriteContent === "string") {
+				const { diff, firstChangedLine } = editDiffString(
+					"",
+					normalizeToLF(stripBom(nativeWriteContent).text),
+					file,
+				);
+				return this.#append(origin, { path: file, op: "create", diff, firstChangedLine }, nested);
+			}
+			return this.#append(origin, details, nested, file);
+		}
 		if (Array.isArray(details.perFileResults)) {
 			let changed = false;
-			for (const file of details.perFileResults) changed = this.#append(origin, file) || changed;
+			for (const file of details.perFileResults) changed = this.#append(origin, file, nested) || changed;
 			return changed;
 		}
-		return this.#append(origin, details);
+		return this.#append(origin, details, nested);
 	}
 
-	#append(origin: ResultOrigin, file: unknown, resolvedPath?: unknown): boolean {
+	#append(
+		origin: ResultOrigin,
+		file: unknown,
+		nested?: readonly [start: number, end: number],
+		resolvedPath?: unknown,
+	): boolean {
 		if (!isRecord(file) || file.isError === true || file.cancelled === true) return false;
 		const filePath = typeof file.path === "string" ? file.path : resolvedPath;
 		const { diff, firstChangedLine, op, sourcePath, move } = file;
 		if (typeof filePath !== "string" || !filePath || typeof diff !== "string") return false;
 		const rename = typeof move === "string" && move ? move : undefined;
-		if (!diff && op !== "delete" && !rename) return false;
+		if (!diff && op !== "delete" && op !== "create" && !rename) return false;
 		const change: TurnToolDiff = {
 			...origin,
 			path: filePath,
@@ -282,6 +396,21 @@ export class CompactFileDiff {
 			sourcePath: typeof sourcePath === "string" ? sourcePath : undefined,
 			move: rename,
 		};
+		// Keep the nested card when the shell also reports that same change.
+		// A shell edit omits `op` for updates, unlike some nested edit tools.
+		if (nested) {
+			for (let index = nested[0]; index < nested[1]; index++) {
+				const previous = this.#turn[index]!;
+				if (
+					previous.path === change.path &&
+					previous.diff === change.diff &&
+					(previous.op ?? "update") === (change.op ?? "update") &&
+					previous.sourcePath === change.sourcePath &&
+					previous.move === change.move
+				)
+					return false;
+			}
+		}
 		this.#turn.push(change);
 		return true;
 	}
@@ -297,6 +426,8 @@ export class CompactFileDiff {
 	clear(): void {
 		this.#turn = [];
 		this.#calls.clear();
+		this.#bashLaunches.clear();
+		this.#bashJobs.clear();
 		this.#owner = undefined;
 		this.#resetPreview();
 		this.onChange();
@@ -361,15 +492,14 @@ export class CompactFileDiff {
 		return true;
 	}
 
-	/** One upstream edit card per file; inline for a delete or a pure rename. */
+	/** One upstream edit card per file; changes without a body fit on one line. */
 	#editCard(change: TurnToolDiff, cwd: string): EditCard {
 		const origin = change.sourcePath ?? change.path;
 		const inline = !change.diff || change.op === "delete";
 		const body: EditBodyPart[] = inline ? [] : [{ k: "diff", diff: change.diff, path: origin }];
 		return {
 			kind: inline ? "inline" : "card",
-			// Upstream titles an inline file row `Move` unless the file is deleted.
-			title: inline ? (change.op === "delete" ? "Delete" : "Move") : operationTitle(change.op),
+			title: inline && change.move && change.op !== "delete" ? "Move" : operationTitle(change.op),
 			path: displayPath(cwd, origin),
 			rename: change.move ? displayPath(cwd, change.move) : undefined,
 			link: {

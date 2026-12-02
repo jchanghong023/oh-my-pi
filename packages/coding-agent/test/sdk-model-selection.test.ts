@@ -1235,7 +1235,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	test("honors an explicit automatic default even without company credentials", async () => {
 		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
 		const env = authed(["anthropic"]);
-		hideEnvAuth(env.authStorage);
+		const keys = env.authStorage.keys;
+		const source = keys.source.bind(keys);
+		vi.spyOn(keys, "source").mockImplementation(provider => source(provider, { env: "none" }));
 		const { session } = await start({ ...env, settings: withRoles({ default: "default" }) });
 		expect(session.model?.provider).toBe("anthropic");
 	});

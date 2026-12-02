@@ -79,6 +79,21 @@ function createRuntime() {
 		async moveSession(newCwd: string) {
 			await fakeSessionManager.moveTo(newCwd);
 		},
+		// Custom messages recorded by the session, e.g. a `/move` notice.
+		_sentMessages: [] as Array<{ customType?: string; content?: string; display?: boolean; details?: unknown }>,
+		async abort() {},
+		async withQueueDrainPaused(teardown: () => Promise<void>) {
+			await teardown();
+		},
+		async sendCustomMessage(message: {
+			customType?: string;
+			content?: string;
+			display?: boolean;
+			details?: unknown;
+		}) {
+			session._sentMessages.push(message);
+			return false;
+		},
 		exportToHtml: async (outputPath?: string) => outputPath ?? "/tmp/exported-session.html",
 		getTodoPhases: () => session._todoPhases,
 		commitTodoPhases(phases: TodoPhase[]) {
@@ -190,7 +205,6 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 			t.fakeSessionManager._sessionFile = "/tmp/session.jsonl";
 		},
 	},
-	{ cmd: "/move /tmp", failed: true, out: ["streaming"], setup: t => (t.session.isStreaming = true) },
 	{ cmd: "/move", failed: true, out: ["Usage: /move"] },
 	{ cmd: "/move /no/such/path/xyz", failed: true, out: ["does not exist"] },
 	{ cmd: "/export /tmp/out.html", out: ["Session exported to: /tmp/out.html"] },
@@ -790,6 +804,67 @@ describe("/move", () => {
 		}
 	});
 
+	it("interrupts a running turn instead of refusing, and records the move for the model", async () => {
+		using target = TempDir.createSync("@omp-acp-move-streaming-");
+		const targetDir = target.path();
+		const originalProjectDir = process.cwd();
+		const { runtime, fakeSessionManager, session, output } = createRuntime();
+		const order: string[] = [];
+		const abort = spyOn(session, "abort").mockImplementation(async () => {
+			order.push("abort");
+		});
+		spyOn(session, "withQueueDrainPaused").mockImplementation(async teardown => {
+			order.push("pause");
+			await teardown();
+			order.push("resume");
+			expect(fakeSessionManager.getCwd()).toBe(targetDir);
+			expect(getProjectDir()).toBe(path.resolve(targetDir));
+			expect(session._sentMessages[0]?.details).toEqual({ fromCwd: "/tmp/project", cwd: targetDir });
+		});
+		session.isStreaming = true;
+		try {
+			expect(await run(`/move ${targetDir}`, runtime)).toEqual(CONSUMED);
+			// At resume the retained input sees both the new scope and the notice.
+			expect(order).toEqual(["pause", "abort", "resume"]);
+			expect(abort).toHaveBeenCalledTimes(1);
+			expect(fakeSessionManager.getCwd()).toBe(targetDir);
+			expect(session._sentMessages).toEqual([
+				expect.objectContaining({
+					customType: "session-move",
+					display: true,
+					details: { fromCwd: "/tmp/project", cwd: targetDir },
+				}),
+			]);
+			expect(session._sentMessages[0]?.content).toContain(targetDir);
+			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+		} finally {
+			setProjectDir(originalProjectDir);
+		}
+	});
+
+	it("keeps the relocated session and notice when the ACP command update fails", async () => {
+		using target = TempDir.createSync("@omp-acp-move-notification-");
+		const targetDir = target.path();
+		const originalProjectDir = getProjectDir();
+		const { runtime, fakeSessionManager, session } = createRuntime();
+		runtime.refreshCommands = () => {
+			throw new Error("client disconnected");
+		};
+		try {
+			await expect(run(`/move ${targetDir}`, runtime)).rejects.toThrow("client disconnected");
+			expect(fakeSessionManager.getCwd()).toBe(targetDir);
+			expect(getProjectDir()).toBe(path.resolve(targetDir));
+			expect(session._sentMessages).toEqual([
+				expect.objectContaining({
+					customType: "session-move",
+					details: { fromCwd: "/tmp/project", cwd: targetDir },
+				}),
+			]);
+		} finally {
+			setProjectDir(originalProjectDir);
+		}
+	});
+
 	it("aborts when pending settings flush fails", async () => {
 		using target = TempDir.createSync("@omp-acp-move-");
 		const { output, fakeSessionManager, runtime } = createRuntime();
@@ -859,10 +934,13 @@ describe("/wt", () => {
 
 	it("refuses outside a git checkout", async () => {
 		using plain = TempDir.createSync("@omp-wt-plain-");
-		const { output, runtime, fakeSessionManager } = wtRuntime(plain.path());
+		const { output, runtime, fakeSessionManager, session } = wtRuntime(plain.path());
+		const abort = spyOn(session, "abort");
+		session.isStreaming = true;
 		expect(await run("/wt feature", runtime)).toEqual(FAILED);
 		expect(output[0]).toContain("Not inside a git repository");
 		expect(fakeSessionManager._movedTo).toBeUndefined();
+		expect(abort).not.toHaveBeenCalled();
 	});
 
 	it("checks out only committed content, leaves source changes in place, and reuses the worktree", () =>
@@ -879,7 +957,7 @@ describe("/wt", () => {
 			await Bun.write(path.join(repoDir, "unstaged.txt"), "unstaged edit\n");
 			await Bun.write(path.join(repoDir, "untracked.txt"), "new\n");
 			await Bun.write(path.join(repoDir, "build/out.txt"), "ignored\n");
-			const { output, runtime, fakeSessionManager } = wtRuntime(repoDir);
+			const { output, runtime, fakeSessionManager, session } = wtRuntime(repoDir);
 
 			expect(await run("/wt feature/x", runtime)).toEqual(CONSUMED);
 
@@ -905,8 +983,12 @@ describe("/wt", () => {
 
 			// A second `/wt` on the same branch reuses the worktree, leaving both sides dirty.
 			await Bun.write(path.join(movedTo, "worktree-local.txt"), "worktree edit\n");
+			const abort = spyOn(session, "abort");
+			session.isStreaming = true;
 			expect(await run("/wt feature/x", runtime)).toEqual(CONSUMED);
 			expect(fakeSessionManager._movedTo).toBe(movedTo);
+			expect(abort).not.toHaveBeenCalled();
+			expect(session._sentMessages).toHaveLength(1);
 			expect(output.at(-1)).toContain(`Reused worktree ${movedTo} on branch feature/x`);
 			expect(await Bun.file(path.join(movedTo, "worktree-local.txt")).text()).toBe("worktree edit\n");
 			expect(await Bun.file(path.join(repoDir, "untracked.txt")).text()).toBe("new\n");
@@ -964,6 +1046,38 @@ describe("/wt", () => {
 			expect(await git("branch", "--list", "feature/flush-fail")).toBe("");
 			expect(await git("worktree", "list", "--porcelain")).not.toContain("feature/flush-fail");
 			expect(await fs.readdir(path.join(root, "wt")).catch(() => [])).toEqual([]);
+		}));
+
+	it("interrupts a running turn instead of refusing, and records the move for the model", () =>
+		withRepo(async ({ repoDir, git }) => {
+			await git("commit", "-q", "--allow-empty", "-m", "init");
+			const { runtime, fakeSessionManager, session } = wtRuntime(repoDir);
+			const order: string[] = [];
+			spyOn(session, "withQueueDrainPaused").mockImplementation(async teardown => {
+				order.push("pause");
+				await teardown();
+				order.push("resume");
+				const cwd = fakeSessionManager.getCwd();
+				expect(cwd).not.toBe(repoDir);
+				expect(getProjectDir()).toBe(path.resolve(cwd));
+				expect(session._sentMessages[0]?.details).toEqual({ fromCwd: repoDir, cwd });
+			});
+			spyOn(session, "abort").mockImplementation(async () => {
+				order.push("abort");
+			});
+			session.isStreaming = true;
+
+			expect(await run("/wt feature/streaming", runtime)).toEqual(CONSUMED);
+
+			expect(order).toEqual(["pause", "abort", "resume"]);
+			const movedTo = fakeSessionManager._movedTo!;
+			expect(session._sentMessages).toEqual([
+				expect.objectContaining({
+					customType: "session-move",
+					display: true,
+					details: { fromCwd: repoDir, cwd: movedTo },
+				}),
+			]);
 		}));
 });
 

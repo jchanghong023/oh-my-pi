@@ -11,8 +11,8 @@ import { sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import type { JSXNode, UiEvent } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import { type BashAccess, shellToolCommands, stripBashNotices } from "../../tools/details/bash";
 import type { OutputMeta } from "../../tools/output-meta-format";
-import { isSoleToolInvocation, stripBashNotices } from "../../tools/details/bash";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -44,6 +44,10 @@ export interface BashDetails {
 	readonly cwd?: string;
 	readonly cdSeparator?: ";";
 	readonly toolCommands?: readonly ToolCommandDispatch[];
+	/** What the run did through the shell's filesystem. */
+	readonly access?: BashAccess;
+	/** Files the run changed, as `edit` (existed before) and `write` (created) dispatches. */
+	readonly changes?: readonly ToolCommandDispatch[];
 	readonly service?: {
 		readonly name: string;
 		readonly state: string;
@@ -109,6 +113,9 @@ export interface ShellConfig<TArgs> {
 	/** Draw the status line in the frame's top edge. */
 	readonly header: boolean;
 }
+
+/** Key prefix of the cards of the files a run changed (`details.changes`), which the terminal look draws under the output. */
+export const BASH_CHANGE_KEY = "change-";
 
 /** Collapsed output rows of a shell result. */
 const DEFAULT_PREVIEW_LINES = 10;
@@ -255,6 +262,7 @@ function footerStats(
 	isError: boolean,
 ): BashStat[] {
 	const stats: BashStat[] = [];
+	if (details?.access) stats.push({ text: details.access });
 	if (details?.async?.state === "running") stats.push({ icon: "icon.job", text: details.async.jobId });
 	const service = details?.service;
 	if (service) {
@@ -330,9 +338,20 @@ function shellHead(
 	};
 }
 
+/** Where a bash run ran: the directory the executor hoisted a leading `cd` into, and how that `cd` was joined. */
+export interface ShellRanIn {
+	readonly cwd?: string;
+	readonly cdSeparator?: ";";
+}
+
 /** The shell engine's presentation the transcript threads in (`bash` with shell visualization). */
 interface ShellContext {
 	readonly shellPresentation?: ShellVizPresentation;
+	/**
+	 * Set when the presentation is of the run's trace (the script after any hoisted leading `cd`, not the
+	 * raw command): where it ran, held across a later result without details (an abort).
+	 */
+	readonly shellRanIn?: ShellRanIn;
 	readonly shellReplayEpoch?: number;
 	readonly shellStep?: { readonly focus: readonly string[] };
 	/** Takes the `shell` node's events (its view toggle and menu: layers, split, inspect). */
@@ -435,6 +454,11 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
 			const shell = state.renderContext as ShellContext | undefined;
 			const presentation = shell?.shellPresentation;
+			// The traced script is the command after the executor hoisted any leading `cd`,
+			// so its directory comes from where the run ran; untraced, the raw command still carries it.
+			const ranIn = shell?.shellRanIn;
+			const scriptCwd = ranIn?.cwd ?? config.cwd?.(args);
+			const prefix = ranIn ? line(args, ranIn).prefix : cmd.prefix;
 			const runStateValue = runState(details, isError, isPartial, state.cancelled === true);
 			const elapsedMs = isPartial
 				? state.elapsedMs
@@ -442,9 +466,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					? undefined
 					: (details?.wallTimeMs ?? state.elapsedMs);
 			const meta = details?.meta;
-			const dispatches = details?.toolCommands ?? [];
-			const only = dispatches.length === 1 ? dispatches[0] : undefined;
-			const sole = only ? isSoleToolInvocation(config.command(args), only) : false;
+			const { dispatches, sole } = shellToolCommands(details, config.command(args));
 			const commandNodes = dispatches.map((dispatch, index) => {
 				const running = isPartial && index === dispatches.length - 1;
 				const nested: ToolViewState = {
@@ -462,6 +484,14 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					/>
 				);
 			});
+			// The files the run changed, each as the edit or write tool's own card, under the output.
+			const changeNodes = (details?.changes ?? []).map((dispatch, index) => (
+				<ToolCommandNode
+					nodeKey={`${BASH_CHANGE_KEY}${index}`}
+					input={{ dispatch, resolveMounted: context?.resolveToolCommandMounted }}
+					state={{ expanded, isPartial: false, argsComplete: true, executionStarted: true }}
+				/>
+			));
 			const body: JSXNode = (
 				<RunBox nodeKey="run" tone={RUN_BOX_TONE[runStateValue]}>
 					{presentation ? (
@@ -469,7 +499,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 							context={shell!}
 							presentation={presentation}
 							liveOrigin={state.executionStarted}
-							cwd={displayWorkdir(config.cwd?.(args))}
+							cwd={displayWorkdir(scriptCwd)}
 						/>
 					) : (
 						<RunInput source={cmd.text} role="omp.tool.bash.command" lang="bash" wrap />
@@ -478,6 +508,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					{!sole && output.trim().length > 0 && (
 						<RunOutput output={output} role="omp.tool.bash.output" previewLines={previewLines} />
 					)}
+					{changeNodes}
 					<RunFoot
 						state={runStateValue}
 						exitCode={details?.exitCode}
@@ -494,12 +525,13 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			return {
 				head: shellHead(config.title(args), cmd.text, callIntent(args), details, !isPartial),
 				body,
+				...(details?.access ? { access: details.access } : {}),
 				...(runStateValue === "timed-out" ? { tone: "warning" as const } : {}),
 				preview: "children",
 				inline: true,
 				term: {
 					look: "bash",
-					prefix: cmd.prefix,
+					prefix,
 					header: config.header,
 					...(callIntent(args) ? { intent: callIntent(args) } : {}),
 					result: true,

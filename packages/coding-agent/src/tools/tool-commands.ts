@@ -448,10 +448,10 @@ export async function dispatchToolCommand(
 		} catch {
 			tier = undefined;
 		}
-		// PR creation renders only its operation and repository. Keep the body
-		// in the validated execution input, not a second copy in result details.
-		const renderArgs =
-			name === "github" && validated.op === "pr_create" ? { op: validated.op, repo: validated.repo } : validated;
+		// PR creation/update records every argument but the body, so multi-KB markdown
+		// stays only in the validated execution input, not a second copy in result details.
+		const isGithubPrWrite = name === "github" && (validated.op === "pr_create" || validated.op === "pr_update");
+		const renderArgs = isGithubPrWrite ? { ...validated, body: undefined } : validated;
 		dispatch = { ...dispatch, args: renderArgs, tier };
 		if ("mcpReadOnlyHint" in canonical && canonical.mcpReadOnlyHint === true) dispatch.readOnlyHint = true;
 		const innerOnUpdate: AgentToolUpdateCallback | undefined = onUpdate
@@ -513,10 +513,18 @@ function isToolCommandDispatch(value: unknown): value is ToolCommandDispatch {
 	);
 }
 
+function resultDispatches(result: unknown, field: "toolCommands" | "changes"): ToolCommandDispatch[] {
+	if (!isRecord(result) || !isRecord(result.details)) return [];
+	const dispatches = result.details[field];
+	return Array.isArray(dispatches) ? dispatches.filter(isToolCommandDispatch) : [];
+}
+
 /** Dispatch records on a completed `bash` execution result, in invocation order; `[]` otherwise. */
 export function toolCommandDispatches(toolName: string, result: unknown): ToolCommandDispatch[] {
-	if (!Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, toolName) || !isRecord(result)) return [];
-	const details = result.details;
-	if (!isRecord(details) || !Array.isArray(details.toolCommands)) return [];
-	return details.toolCommands.filter(isToolCommandDispatch);
+	return Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, toolName) ? resultDispatches(result, "toolCommands") : [];
+}
+
+/** Settled filesystem changes reported by the embedded Bash shell. */
+export function bashFileChangeDispatches(result: unknown): ToolCommandDispatch[] {
+	return resultDispatches(result, "changes");
 }

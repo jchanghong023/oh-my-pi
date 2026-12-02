@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { containsLegacyVersionSentinel, containsVersionStamp } from "../packages/natives/native/version-sentinel.js";
+import { resolveLocalHostAddon } from "./host-detect";
 
 const root = path.resolve(import.meta.dir, "..");
 const nativePath = "packages/natives/native";
@@ -25,17 +26,31 @@ async function pack(out: string): Promise<void> {
 	}
 	const releaseNativeDir = process.env.OMP_RELEASE_NATIVE_DIR;
 	const addonDir = path.resolve(root, releaseNativeDir || nativePath);
+	const local = releaseNativeDir === undefined;
+	const { filename: canonical } = resolveLocalHostAddon({ platform, arch });
 	const baseline = `pi_natives.${platform}-${arch}-baseline.node`;
 	const modern = `pi_natives.${platform}-${arch}-modern.node`;
-	const candidates = platform === "linux" ? [baseline] : releaseNativeDir ? [modern] : [baseline, modern];
-	const present = new Set(await fs.readdir(addonDir));
-	const addons = candidates.filter(name => present.has(name));
-	if (!addons.length) throw new Error(`No SDK native addon in ${addonDir}. Expected ${candidates.join(" or ")}.`);
-	for (const name of addons) {
+	const variants = platform === "linux" ? [baseline] : local ? [baseline, modern] : [modern];
+	const expected = local ? [canonical, ...variants] : variants;
+	const present = await fs.readdir(addonDir);
+	let addonBytes: Uint8Array | undefined;
+	let mismatched: string | undefined;
+	for (const name of expected) {
+		if (!present.includes(name)) continue;
 		const bytes = await Bun.file(path.join(addonDir, name)).bytes();
-		if (!containsVersionStamp(bytes, natives.version) && !containsLegacyVersionSentinel(bytes, natives.version)) {
-			throw new Error(`${name} does not match pi-natives ${natives.version}; rebuild the addon before packing.`);
+		if (containsVersionStamp(bytes, natives.version) || containsLegacyVersionSentinel(bytes, natives.version)) {
+			addonBytes = bytes;
+			break;
 		}
+		mismatched ??= name;
+	}
+	if (!addonBytes) {
+		if (mismatched) {
+			throw new Error(
+				`${mismatched} does not match pi-natives ${natives.version}; rebuild the addon before packing.`,
+			);
+		}
+		throw new Error(`No SDK native addon in ${addonDir}. Expected ${expected.join(" or ")}.`);
 	}
 
 	// The build graph includes workspace-relative imports (browser relay, OpenWiki, and virtual modules).
@@ -64,7 +79,12 @@ async function pack(out: string): Promise<void> {
 		)
 	)
 		.split("\0")
-		.filter(name => name && !/^packages\/[^/]+\/(?:bench|test|examples)\//.test(name));
+		.filter(
+			name =>
+				name &&
+				!/^packages\/[^/]+\/(?:bench|test|examples)\//.test(name) &&
+				!(name.startsWith(`${nativePath}/pi_natives.`) && name.endsWith(".node")),
+		);
 	const vendor = path.join(root, vendorPath);
 	if (!(await Bun.file(path.join(vendor, "package.json")).exists())) {
 		throw new Error("Initialize vendor/openwiki before packaging the SDK.");
@@ -92,7 +112,8 @@ async function pack(out: string): Promise<void> {
 				files.slice(index, index + 64).map(name => fs.copyFile(path.join(root, name), path.join(stage, name))),
 			);
 		}
-		await Promise.all(addons.map(name => fs.copyFile(path.join(addonDir, name), path.join(stage, nativePath, name))));
+		// The SDK's source loader only probes the canonical filename.
+		await Bun.write(path.join(stage, nativePath, canonical), addonBytes);
 		const manifest = {
 			format: 1,
 			version: version.version,
@@ -100,7 +121,7 @@ async function pack(out: string): Promise<void> {
 			bun: Bun.version,
 			platform,
 			arch,
-			addons,
+			addons: [canonical],
 		};
 		await Bun.write(path.join(stage, "omp-sdk.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 		const command =

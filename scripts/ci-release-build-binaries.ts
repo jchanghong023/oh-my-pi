@@ -36,7 +36,6 @@ const targets: BinaryTarget[] = [
 		id: "darwin-x64",
 		platform: "darwin",
 		arch: "x64",
-		x64Variant: "baseline",
 		target: "bun-darwin-x64",
 		outfile: "packages/coding-agent/binaries/omp-darwin-x64",
 	},
@@ -44,7 +43,6 @@ const targets: BinaryTarget[] = [
 		id: "linux-x64",
 		platform: "linux",
 		arch: "x64",
-		x64Variant: "baseline",
 		target: "bun-linux-x64-baseline",
 		outfile: "packages/coding-agent/binaries/omp-linux-x64",
 	},
@@ -59,7 +57,6 @@ const targets: BinaryTarget[] = [
 		id: "linux-musl-x64",
 		platform: "linux",
 		arch: "x64",
-		x64Variant: "baseline",
 		target: "bun-linux-x64-baseline-musl",
 		outfile: "packages/coding-agent/binaries/omp-linux-musl-x64",
 	},
@@ -74,7 +71,6 @@ const targets: BinaryTarget[] = [
 		id: "win32-x64",
 		platform: "win32",
 		arch: "x64",
-		x64Variant: "baseline",
 		target: "bun-windows-x64-baseline",
 		outfile: "packages/coding-agent/binaries/omp-windows-x64.exe",
 	},
@@ -133,7 +129,8 @@ async function runCommand(command: string[], cwd: string): Promise<void> {
 async function buildBinary(target: BinaryTarget): Promise<void> {
 	console.log(`Building ${target.outfile}...`);
 	if (isDryRun) {
-		const variant = target.x64Variant ?? "default";
+		// Report the intended ISA; only an explicit override selects by filename suffix.
+		const variant = target.x64Variant ?? (target.arch === "x64" ? "baseline" : "default");
 		console.log(
 			`DRY RUN Bun.build target=${target.target} outfile=${target.outfile} native=${target.platform}-${target.arch}:${variant} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")}`,
 		);
@@ -169,11 +166,11 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 async function generateBundle(): Promise<void> {
 	if (isDryRun) {
 		console.log("DRY RUN bun run gen:stats");
-		console.log("DRY RUN bun --cwd=packages/collab-web run gen:export-viewer --check");
+		console.log("DRY RUN bun --cwd=packages/collab-web run gen:export-viewer");
 		return;
 	}
 	await runCommand(["bun", "run", "gen:stats"], repoRoot);
-	await runCommand(["bun", "--cwd=packages/collab-web", "run", "gen:export-viewer", "--check"], repoRoot);
+	await runCommand(["bun", "--cwd=packages/collab-web", "run", "gen:export-viewer"], repoRoot);
 }
 
 async function resetArtifacts(): Promise<void> {
