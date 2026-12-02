@@ -2294,6 +2294,8 @@ export interface EditApplyOutcome {
 export interface EditApplyRequest {
   lspBatchId?: string
   lspFlush: boolean
+  /** Enforce strict project-root containment against staged paths. */
+  requirementsMode?: boolean
 }
 
 /**

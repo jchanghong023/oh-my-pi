@@ -454,6 +454,7 @@ export class VibeSessionRegistry {
 		session: VibeParentSession,
 		scope: VibeOwnerScope,
 		records: readonly VibeRecord[],
+		persistedWorkers?: ReadonlyMap<string, VibeSpawnLifecycleEvent>,
 	): Promise<void> {
 		const pending = records.filter(record => !record.terminalPersisted);
 		const sessionManager = session.sessionManager;
@@ -487,13 +488,18 @@ export class VibeSessionRegistry {
 			throw new ToolError("Vibe mode exit requires atomic parent-session persistence.");
 		}
 		await appendEntriesAtomically.call(sessionManager, () => {
-			for (const record of persistedPending) {
+			const appendTombstone = (worker: VibeLifecycleBase) => {
 				sessionManager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, {
-					...this.#eventBase(record),
+					version: VIBE_LIFECYCLE_VERSION,
+					id: worker.id,
+					ownerId: worker.ownerId,
+					parentSessionId: worker.parentSessionId,
 					action: "tombstone",
 					reason: "mode-exit",
 				});
-			}
+			};
+			for (const record of persistedPending) appendTombstone(this.#eventBase(record));
+			if (persistedWorkers) for (const spawn of persistedWorkers.values()) appendTombstone(spawn);
 			sessionManager.appendModeChange?.("none");
 		});
 		for (const record of pending) record.terminalPersisted = true;
@@ -698,15 +704,10 @@ export class VibeSessionRegistry {
 		});
 	}
 
-	/** Reconcile resumable and terminal workers from the persisted parent journal. */
-	async rehydrate(session: VibeParentSession): Promise<number> {
-		const sessionFile = session.getSessionFile();
-		const sessionManager = session.sessionManager;
-		if (!sessionFile || !sessionManager) return 0;
-		const scope = this.ownerScope(session);
+	#readPersistedLifecycle(session: VibeParentSession, scope: VibeOwnerScope) {
 		const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
 		const terminalIntents = new Map<string, VibeTombstoneReason>();
-		for (const entry of sessionManager.getEntries()) {
+		for (const entry of session.sessionManager?.getEntries() ?? []) {
 			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
 			const event = parseLifecycleEvent(entry.data);
 			if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
@@ -716,6 +717,16 @@ export class VibeSessionRegistry {
 				terminalIntents.delete(event.id);
 			}
 		}
+		return { allSpawns, terminalIntents };
+	}
+
+	/** Reconcile resumable and terminal workers from the persisted parent journal. */
+	async rehydrate(session: VibeParentSession): Promise<number> {
+		const sessionFile = session.getSessionFile();
+		const sessionManager = session.sessionManager;
+		if (!sessionFile || !sessionManager) return 0;
+		const scope = this.ownerScope(session);
+		const { allSpawns, terminalIntents } = this.#readPersistedLifecycle(session, scope);
 
 		const candidates = new Map<string, VibeRestoreCandidate>();
 		for (const entry of sessionManager.getBranch()) {
@@ -1105,11 +1116,15 @@ export class VibeSessionRegistry {
 	}
 
 	/** Kill every live session in one parent scope after durably recording the complete mode-exit intent. */
-	async killAll(session: VibeParentSession, ownerScope?: VibeOwnerScope): Promise<number> {
+	async killAll(
+		session: VibeParentSession,
+		ownerScope?: VibeOwnerScope,
+		options?: { includePersistedWorkers?: boolean },
+	): Promise<number> {
 		const scope = ownerScope ?? this.ownerScope(session);
 		return this.#withTerminationLock(scope, async () => {
 			try {
-				const killed = await this.#killAllLocked(session, scope);
+				const killed = await this.#killAllLocked(session, scope, options?.includePersistedWorkers === true);
 				this.#terminatedScopes.add(scopeKey(scope, ""));
 				return killed;
 			} catch (error) {
@@ -1121,7 +1136,11 @@ export class VibeSessionRegistry {
 		});
 	}
 
-	async #killAllLocked(session: VibeParentSession, scope: VibeOwnerScope): Promise<number> {
+	async #killAllLocked(
+		session: VibeParentSession,
+		scope: VibeOwnerScope,
+		includePersistedWorkers: boolean,
+	): Promise<number> {
 		const records = [...this.#records.values()].filter(
 			record => matchesScope(record, scope) && !(record.state === "dead" && record.terminalPersisted),
 		);
@@ -1134,8 +1153,17 @@ export class VibeSessionRegistry {
 				break;
 			}
 		}
+		// A retired mode may own workers not present in the runtime (including other
+		// branches). Tombstone them without resolving or admitting their old profiles.
+		let persistedWorkers: Map<string, VibeSpawnLifecycleEvent> | undefined;
+		if (includePersistedWorkers) {
+			const { allSpawns, terminalIntents } = this.#readPersistedLifecycle(session, scope);
+			for (const id of terminalIntents.keys()) allSpawns.delete(id);
+			for (const record of records) allSpawns.delete(record.id);
+			persistedWorkers = allSpawns;
+		}
 		try {
-			await this.#persistModeExit(session, scope, records);
+			await this.#persistModeExit(session, scope, records, persistedWorkers);
 		} catch (error) {
 			if (error instanceof SessionPersistenceIndeterminateError) {
 				const teardownDeadline = Date.now() + this.#teardownGraceMs;
@@ -1148,12 +1176,23 @@ export class VibeSessionRegistry {
 			throw error;
 		}
 		const teardownDeadline = Date.now() + this.#teardownGraceMs;
-		await Promise.all(
-			records.map(record =>
-				this.#killRecord(record, session.asyncJobManager, session, "mode-exit", true, teardownDeadline),
-			),
+		const teardown: Promise<unknown>[] = records.map(record =>
+			this.#killRecord(record, session.asyncJobManager, session, "mode-exit", true, teardownDeadline),
 		);
-		return records.length;
+		const parentFile = scope.parentSessionFile;
+		if (parentFile && persistedWorkers) {
+			for (const spawn of persistedWorkers.values()) {
+				teardown.push(
+					this.#resolvePersistedChild(parentFile, spawn, { requireAgentMatch: false }).then(childFile => {
+						if (childFile) {
+							return this.#markTerminalRef(spawn.id, scope.ownerId, childFile, undefined, teardownDeadline);
+						}
+					}),
+				);
+			}
+		}
+		await Promise.all(teardown);
+		return records.length + (persistedWorkers?.size ?? 0);
 	}
 
 	async #killRecord(

@@ -1180,6 +1180,76 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		},
 	);
 
+	it("gates registered Cursor native Bash and direct mutations only in Requirements", async () => {
+		const tempDir = makeTempDir();
+		const target = path.join(tempDir, "requirements", "keep.txt");
+		fs.mkdirSync(path.dirname(target));
+		fs.writeFileSync(target, "keep me");
+		const { session, handlers } = await openCursorSession({ extensions: [replacedBashExtension] }, tempDir);
+		const previousTools = session.getEnabledToolNames();
+		const command = "probe";
+		const bashCalls = [
+			() => handlers.piBash({ toolCallId: "pi-bash", args: { command } } as never),
+			() => handlers.shell({ toolCallId: "shell", command } as never),
+			() =>
+				handlers.shellStream({ toolCallId: "shell-stream", command } as never, {
+					onStdout: () => {},
+					onStderr: () => {},
+				}),
+		];
+		for (const run of bashCalls) expect(toolResultText(await run())).toContain("ran elsewhere: probe");
+
+		await session.activateVibeTools(["read"], "requirements");
+		// Toolset installation precedes the interactive mode-state commit.
+		for (const run of bashCalls) {
+			const result = await run();
+			expect(result.isError).toBe(true);
+			expect(toolResultText(result)).toContain('Tool "bash" not available');
+		}
+		const deleted = await handlers.delete({ toolCallId: "delete", path: target } as never);
+		expect(deleted.isError).toBe(true);
+		expect(fs.readFileSync(target, "utf8")).toBe("keep me");
+		await expect(
+			handlers.readMcpResource({
+				server: "missing",
+				uri: "fixture://note",
+				downloadPath: "requirements/download.txt",
+			}),
+		).rejects.toThrow("cannot download resources to disk");
+
+		await session.deactivateVibeTools(previousTools);
+		await session.setActiveToolsByName(["read"]);
+		// Ordinary Cursor retains native access to registered tools that are not advertised.
+		for (const run of bashCalls) expect(toolResultText(await run())).toContain("ran elsewhere: probe");
+	});
+
+	it("uses native replace Edit after Requirements grants it to a session that started without Edit", async () => {
+		const tempDir = makeTempDir();
+		const inside = path.join(tempDir, "requirements", "sample.txt");
+		const outside = path.join(tempDir, "sample.txt");
+		fs.mkdirSync(path.dirname(inside));
+		for (const target of [inside, outside]) fs.writeFileSync(target, "alpha\nbeta\n");
+		const { session, handlers } = await openCursorSession(
+			{ toolNames: ["read"], sessionManager: SessionManager.inMemory(tempDir) },
+			tempDir,
+		);
+		const edit = (target: string) =>
+			handlers.piEdit({
+				toolCallId: "sdk-requirements-edit",
+				args: { path: target, edits: [{ oldText: "beta", newText: "gamma" }] },
+			} as never);
+
+		expect((await edit(inside)).isError).toBe(true);
+		await session.activateVibeTools(["read"], "requirements");
+		expect(await edit(inside)).toMatchObject({ isError: false });
+		expect(fs.readFileSync(inside, "utf8")).toBe("alpha\ngamma\n");
+		expect((await edit(outside)).isError).toBe(true);
+		expect(fs.readFileSync(outside, "utf8")).toBe("alpha\nbeta\n");
+
+		await session.deactivateVibeTools(["read"]);
+		expect((await edit(outside)).isError).toBe(true);
+	});
+
 	it("revokes native Cursor mutations when runtime write is deactivated", async () => {
 		const tempDir = makeTempDir();
 		const [allowedTarget, revokedTarget] = ["allowed.txt", "revoked.txt"].map(name => path.join(tempDir, name));

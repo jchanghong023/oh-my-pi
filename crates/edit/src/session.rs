@@ -87,8 +87,10 @@ pub trait EditWriter: Send + Sync {
 /// Apply-time knobs.
 #[derive(Debug, Clone, Default)]
 pub struct ApplyRequest {
-	pub lsp_batch_id: Option<String>,
-	pub lsp_flush:    bool,
+	pub lsp_batch_id:      Option<String>,
+	pub lsp_flush:         bool,
+	/// Require strict on-disk containment for every staged edit target.
+	pub requirements_mode: bool,
 }
 
 /// Per-file apply outcome.
@@ -354,7 +356,8 @@ impl Session {
 			self.files.enforce_write(
 				&file.display,
 				file.op,
-				file.move_to.as_ref().map(|m| m.display.as_str()),
+				file.move_to.is_some(),
+				request.requirements_mode.then_some(&file.location),
 			)?;
 		}
 

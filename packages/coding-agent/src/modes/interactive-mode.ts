@@ -1353,6 +1353,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#vibeModeOwnerScope: VibeOwnerScope | undefined;
 	// Loop resets treat entry as active; a concurrent request for the same mode awaits it.
 	#vibeModeEntry: { workModeId: WorkModeId | undefined; promise: Promise<void> } | undefined;
+	#pendingVibeModeRetirement: Promise<number> | undefined;
 	// FIFO tail + synchronous count for concurrent /vibe skill dispatches, so later prompts cannot overtake.
 	#vibeSkillTail: Promise<void> = Promise.resolve();
 	#vibeSkillInFlight = 0;
@@ -4259,6 +4260,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#vibeScopeSuspendedForSwitch = true;
 	}
 
+	#retireUnsupportedVibeMode(session: VibeParentSession, scope: VibeOwnerScope): Promise<number> {
+		const retirement = VibeSessionRegistry.global()
+			.killAll(session, scope, { includePersistedWorkers: true })
+			.finally(() => {
+				if (this.#pendingVibeModeRetirement === retirement) this.#pendingVibeModeRetirement = undefined;
+			});
+		this.#pendingVibeModeRetirement = retirement;
+		return retirement;
+	}
+
 	#updateGoalModeStatus(): void {
 		this.#setModeStatus("goal", this.goalModeEnabled, this.goalModePaused);
 	}
@@ -4435,12 +4446,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		const persistedWorkModeId = sessionContext.mode === "vibe" ? sessionContext.modeData?.workModeId : undefined;
 		const workModeId = parseWorkModeId(persistedWorkModeId);
 		const unsupportedWorkMode = persistedWorkModeId !== undefined && workModeId === undefined;
+		const restrictedWorkMode = workModeId !== undefined && this.session.restrictToolNames;
 		const vibeSession = this.#vibeParentSession();
-		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
+		const vibeRegistry = VibeSessionRegistry.global();
+		const targetVibeScope = vibeRegistry.ownerScope(vibeSession);
 		const preserveVibe =
 			this.vibeModeEnabled &&
 			sessionContext.mode === "vibe" &&
 			!unsupportedWorkMode &&
+			!restrictedWorkMode &&
 			this.session.getVibeModeState()?.workModeId === workModeId &&
 			this.#vibeModeOwnerScope?.ownerId === targetVibeScope.ownerId &&
 			this.#vibeModeOwnerScope.parentSessionId === targetVibeScope.parentSessionId &&
@@ -4453,7 +4467,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			vibeScopeAlreadySuspended,
 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
 		});
-		await VibeSessionRegistry.global().rehydrate(vibeSession);
+		if (unsupportedWorkMode) {
+			await this.#retireUnsupportedVibeMode(vibeSession, targetVibeScope);
+		} else if (!restrictedWorkMode) {
+			await vibeRegistry.rehydrate(vibeSession);
+		}
 		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
 			if (!cfgGoalEnabled.get(this.session.settings)) {
 				this.session.goalRuntime.clearAccounting();
@@ -4487,11 +4505,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.session.goalRuntime.clearAccounting();
 		if (sessionContext.mode === "vibe") {
-			if (unsupportedWorkMode) {
-				// A retired work mode must not restore ordinary Vibe's worker permissions.
-				this.sessionManager.appendModeChange("none");
-				return;
-			}
+			// Keep a supported named mode journaled if this session cannot activate its tools.
+			if (unsupportedWorkMode || restrictedWorkMode) return;
 			if (!preserveVibe) {
 				await this.#enterVibeMode({
 					persistModeChange: false,
@@ -5506,6 +5521,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Exit goal mode first.");
 			return false;
 		}
+		if (workModeId !== undefined && this.session.restrictToolNames) {
+			this.showWarning(`/${workModeId} is unavailable in a --no-tools session.`);
+			return false;
+		}
 		await this.#enterVibeMode({ workModeId });
 		if (!initialPrompt) return false;
 		if (isKnownSkillCommand(this, initialPrompt)) {
@@ -5578,13 +5597,28 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		const workModeId = options?.workModeId;
 		const vibeRegistry = VibeSessionRegistry.global();
-		const ownerScope = vibeRegistry.ownerScope(this.#vibeParentSession());
-		vibeRegistry.activateScope(ownerScope);
+		const vibeSession = this.#vibeParentSession();
+		const ownerScope = vibeRegistry.ownerScope(vibeSession);
 		// A vibe -> vibe switch passes the target's recorded pre-vibe toolset (the live one is already reduced).
 		const previousTools = options?.previousTools ?? this.session.getEnabledToolNames();
 		const vibeBaseTools = ["read"];
 		if (this.session.hasBuiltInTool("todo")) vibeBaseTools.push("todo");
-		const entry = (async () => {
+		const activate = async () => {
+			// The in-memory mode entry can already say "none" before the atomic exit is durable.
+			if (this.#pendingVibeModeRetirement) await this.#pendingVibeModeRetirement;
+			if (options?.persistModeChange !== false) {
+				// A session switch can succeed even if reconciliation failed to persist retirement.
+				// Never let a new mode inherit those workers or supersede the pending cleanup.
+				const saved = this.sessionManager.getBranch().findLast(entry => entry.type === "mode_change");
+				if (
+					saved?.mode === "vibe" &&
+					saved.data?.workModeId !== undefined &&
+					!parseWorkModeId(saved.data.workModeId)
+				) {
+					await this.#retireUnsupportedVibeMode(vibeSession, ownerScope);
+				}
+			}
+			vibeRegistry.activateScope(ownerScope);
 			await this.session.activateVibeTools(vibeBaseTools, workModeId);
 			this.#vibeModePreviousTools = previousTools;
 			this.#vibeModeOwnerScope = ownerScope;
@@ -5603,7 +5637,16 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showStatus(
 				`Vibe mode enabled. You direct ${workModeId ? "worker sessions" : "fast/good worker sessions"}; toolset is read + optional parent Todo + vibe tools.`,
 			);
-		})();
+		};
+		// Unlike Vibe and Team, Requirements changes the write boundary. Stop the old turn
+		// before it can retain its tool snapshot, and release queued user input on the new roster.
+		const entry =
+			workModeId === "requirements"
+				? this.session.withQueueDrainPaused(async () => {
+						if (this.session.isStreaming) await this.session.abort();
+						await activate();
+					})
+				: activate();
 		this.#vibeModeEntry = { workModeId, promise: entry };
 		try {
 			await entry;

@@ -556,6 +556,42 @@ async fn plan_mode_rejects_working_tree_writes_before_writing() {
 }
 
 #[tokio::test]
+async fn requirements_mode_checks_staged_recovery_targets() {
+	use omp_edit::{engine::Resolved, path_policy::canonical_key};
+
+	let mut ws = Workspace::new(EditMode::ApplyPatch);
+	ws.write("requirements/first.md", "one\n");
+	let recovered = ws.write("elsewhere/report.md", "one\n");
+	let root = canonical_key(&ws.cwd().join("requirements"));
+	ws.config.policy.plan_active = true;
+	ws.config.policy.plan_writable_roots = vec![root];
+	let mut session = ws.session();
+	session.set_args_json(
+		&serde_json::json!({
+			"input": "*** Begin Patch\n\
+				*** Update File: requirements/first.md\n@@\n-one\n+two\n\
+				*** Update File: report.md\n@@\n-one\n+two\n*** End Patch"
+		})
+		.to_string(),
+	);
+	session.finish();
+	assert_eq!(session.apply_recovery_misses(), ["report.md"]);
+	session.provide_recovery(
+		"report.md".into(),
+		Some(Resolved { location: recovered.into(), display: "requirements/report.md".into() }),
+	);
+	let writer = DiskWriter::default();
+	let err = session
+		.apply(ApplyRequest { requirements_mode: true, ..Default::default() }, &writer)
+		.await
+		.expect_err("the staged location, not its display path, is outside the requirements root");
+	assert_eq!(err.kind(), "plan_mode");
+	assert!(writer.requests.lock().is_empty());
+	assert_eq!(ws.read("requirements/first.md").as_deref(), Some("one\n"));
+	assert_eq!(ws.read("elsewhere/report.md").as_deref(), Some("one\n"));
+}
+
+#[tokio::test]
 async fn internal_url_targets_wait_for_host_answers() {
 	let mut ws = Workspace::new(EditMode::Replace);
 	ws.config.policy.url_schemes = vec!["local".into()];

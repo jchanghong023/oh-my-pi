@@ -389,6 +389,7 @@ import { imageGenTool } from "./tools/image-gen";
 import { isFindEnabled } from "./tools/jfind";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
 import { isFilesystemSourcePath } from "./tools/path-utils";
+import { isRequirementsMode } from "./tools/plan-mode-guard";
 import { isAutoQaEnabled } from "./tools/report-tool-issue";
 import { queueResolveHandler } from "./tools/resolve";
 import { ttsTool } from "./tools/tts";
@@ -1077,7 +1078,7 @@ export interface CreateAgentSessionOptions {
 	 * parent's tool-schema prefix; every call fails. Ignored for top-level sessions, which own the real
 	 * vibe tools.
 	 */
-	advertiseVibeTools?: boolean;
+	advertiseVibeTools?: ToolSession["advertiseVibeTools"];
 	/**
 	 * Whether `read` treats an edit tool as available (hashline output and description), overriding the
 	 * value derived from {@link toolNames}. A `/tan` clone passes its parent's value: a vibe-mode parent
@@ -2754,6 +2755,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeToolNames.add(name);
 			}
 		};
+		const requirementsToolMode = { enabled: true, workModeId: "requirements" } as const;
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -2769,7 +2771,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasUI: options.hasUI ?? false,
 			canPromptUser: options.interactivePrompts ?? options.hasUI ?? false,
 			advertiseHeadlessAsk: options.advertiseHeadlessAsk,
-			advertiseVibeTools: options.advertiseVibeTools === true && isSubagentSession,
+			advertiseVibeTools: isSubagentSession ? options.advertiseVibeTools : undefined,
 			settingsApproval: options.settingsApproval === true && !isSubagentSession,
 			tuiTranscript,
 			// Explicit resolvers retain their existing pass-through contract. Ordinary
@@ -2801,7 +2803,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			restrictToolNames,
 			get hasEditTool() {
-				if (session?.getVibeModeState()?.workModeId === "requirements" && activeToolNames.has("edit")) {
+				if (isRequirementsMode(toolSession) && activeToolNames.has("edit")) {
 					return true;
 				}
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
@@ -2873,7 +2875,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			getPlanModeState: () => session?.getPlanModeState(),
-			getVibeModeState: () => session?.getVibeModeState(),
+			getVibeModeState: () =>
+				session?.isRequirementsToolsetActive() ? requirementsToolMode : session?.getVibeModeState(),
 			getPlanReferencePath: () => session?.getPlanReferencePath() ?? "local://PLAN.md",
 			getGoalModeState: () => session?.getGoalModeState(),
 			getGoalRuntime: () => session?.goalRuntime,
@@ -4294,9 +4297,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// its own and serves it through `getEditReplaceTool` — not `getTool`,
 		// which doubles as the agent loop's fallback for unadvertised calls.
 		//
-		// The grant is captured here, independently of the session's provider:
-		// a session that starts on another provider can switch to Cursor later,
-		// and the roster is built once, at session creation.
+		// Keep the startup grant for existing bridge call paths. Native Requirements edit instead
+		// follows the live roster: its native writer may be installed after session creation.
 		const editWasGranted = toolRegistry.has("edit");
 		const grepWasGranted = toolRegistry.has("grep");
 
@@ -4456,13 +4458,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Built on first use rather than eagerly: a session that never reaches
 			// Cursor never constructs it.
 			let cursorBridgeEditTool: AgentTool | undefined;
-			const getCursorBridgeEditTool = (): AgentTool | undefined => {
-				// Only when the session actually granted `edit`. `createTools` omits
-				// it entirely for a restricted tool set, and the bridge answers native
-				// frames that arrive regardless of the advertised catalog — so
-				// building one unconditionally would hand a read-only agent a
-				// mutating tool it was denied (the issue #5680 escalation).
-				if (!editWasGranted) return undefined;
+			const getCursorBridgeEditTool = (native?: boolean): AgentTool | undefined => {
+				const granted = native && isRequirementsMode(toolSession) ? activeToolNames.has("edit") : editWasGranted;
+				if (!granted) return undefined;
 				cursorBridgeEditTool ??= createBridgeEditTool(toolSession, extensionRunner);
 				return cursorBridgeEditTool;
 			};
@@ -4478,6 +4476,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getCwd: () => sessionManager.getCwd(),
 				tools: toolRegistry,
 				getExecutableTool: resolveToolCommandTool,
+				isNativeToolAllowed: name => !isRequirementsMode(toolSession) || activeToolNames.has(name),
 				// `pi_edit` needs the `replace`-mode instance specifically, and the
 				// registry may still hold the session's own `edit` (any mode) when
 				// this session did not start on Cursor.
@@ -4494,13 +4493,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// it over the registry, so installing it unconditionally would let a
 				// session without `grep` search anyway.
 				createGrepTool: grepWasGranted ? createBridgeGrepFactory(toolSession, extensionRunner) : undefined,
-				// Native delete and resource-download frames mutate files without a
-				// registry tool. Resolve both the transactional active predicate and
-				// live access mode: Agent.state.tools commits only after prompt rebuilding,
-				// while this predicate revokes before the await and rolls back on failure.
+				// These frames bypass the native write/edit tools and their Requirements directory guard.
+				// Elsewhere, keep following the transactional writer grants (including pending removals).
 				allowDirectFileMutation: () =>
-					(editWasGranted && toolSession.isToolActive?.("edit") === true) ||
-					(toolSession.isToolActive?.("write") === true && toolRegistry.has("write")),
+					!isRequirementsMode(toolSession) &&
+					((editWasGranted && activeToolNames.has("edit")) ||
+						(activeToolNames.has("write") && toolRegistry.has("write"))),
 			});
 		};
 

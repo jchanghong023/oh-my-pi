@@ -163,6 +163,9 @@ export class TanCommandController {
 		const activeToolNames = session.getActiveToolNames();
 		const mountedToolNames = session.getMountedToolCommandNames();
 		const hasEditTool = session.hasEditTool;
+		const advertiseVibeTools = VIBE_TOOL_NAMES.some(name => toolNames.includes(name))
+			? { workModeId: session.getVibeModeState()?.workModeId }
+			: undefined;
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
 		const ownerTools = session.agent.normalizedTools();
 		const modelRegistry = session.modelRegistry;
@@ -269,7 +272,7 @@ export class TanCommandController {
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
-								advertiseVibeTools: VIBE_TOOL_NAMES.some(name => toolNames.includes(name)),
+								advertiseVibeTools,
 								hasEditTool,
 								providerSessionId: `${parentSessionId}:tan:${Snowflake.next()}`,
 								providerPromptCacheKey: parentPromptCacheKey,

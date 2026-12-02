@@ -8524,6 +8524,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.getAllToolInfos();
 	}
 
+	/** Whether the Requirements toolset is being installed or is already active. */
+	isRequirementsToolsetActive(): boolean {
+		return this.#tools.isRequirementsToolsetActive();
+	}
+
 	/** Installs and activates the ephemeral vibe tool set. */
 	activateVibeTools(baseToolNames: string[], mode?: WorkModeId): Promise<void> {
 		return this.#tools.activateVibeTools(baseToolNames, mode);

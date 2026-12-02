@@ -61,6 +61,9 @@
 ### Fixed
 
 - Restored `/vibe` toggling during entry and enabled structured review reports in `/team`.
+- `/requirements` honors an explicit tool allowlist, confines Cursor file mutations, and retains native edit path recovery. Retired work modes no longer leave workers available to a new mode.
+- `/team` stops canceled assignments without waiting for unrelated work, and `/requirements` retries scout assignments when background jobs free up.
+- `/tan` retains the current work mode's worker choices in its cloned tool schema.
 - `omp mv` skips abandoned session draft markers, including partially written ones.
 - Package-manager update checks verify registry certificates before sending credentials.
 - Company intranet mode rejects `omp update --plugins` and its update check without reporting a crash.

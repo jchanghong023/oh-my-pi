@@ -187,29 +187,35 @@ impl PathPolicy {
 	/// `urls` is plan-writable and for plain paths under
 	/// [`Self::plan_writable_roots`].
 	///
+	/// In requirements mode, only strict descendants of the project write
+	/// root are writable, checked against the staged location (after recovery).
+	///
 	/// # Errors
 	/// [`EditError::Plan`] carrying the model-facing refusal.
 	pub fn enforce_write(
 		&self,
 		display: &str,
 		op: FileOp,
-		move_to: Option<&str>,
+		renaming: bool,
 		urls: &HashMap<String, UrlAnswer>,
+		requirements_target: Option<&Location>,
 	) -> EditResult<()> {
-		if !self.plan_active {
+		if !self.plan_active && requirements_target.is_none() {
 			return Ok(());
 		}
-		if move_to.is_some() {
+		if renaming {
 			return Err(EditError::Plan("Plan mode: renaming files is not allowed.".into()));
 		}
 		if op == FileOp::Delete {
 			return Err(EditError::Plan("Plan mode: deleting files is not allowed.".into()));
 		}
 		let display = unwrap_hashline_header_path(display);
-		let writable = match self.address(display) {
-			Address::Url(url) => urls.get(url.as_ref()).is_some_and(UrlAnswer::plan_writable),
-			Address::Path => self.in_plan_writable_root(&self.resolve_path(display)),
-			Address::Refused(_) => false,
+		let writable = match (self.address(display), requirements_target) {
+			(Address::Path, Some(Location::Disk(path))) => self.in_requirements_root(path),
+			(_, Some(_)) => false,
+			(Address::Url(url), None) => urls.get(url.as_ref()).is_some_and(UrlAnswer::plan_writable),
+			(Address::Path, None) => self.in_plan_writable_root(&self.resolve_path(display)),
+			(Address::Refused(_), None) => false,
 		};
 		if writable {
 			return Ok(());
@@ -225,12 +231,37 @@ impl PathPolicy {
 	/// [`Self::plan_writable_roots`]: both sides are compared by
 	/// [`physical_path`], so a symlink under a root cannot lead outside it.
 	fn in_plan_writable_root(&self, absolute: &Path) -> bool {
-		let Some(target) = physical_path(&lexical_absolute(absolute, &self.cwd)) else {
+		let Some(target) = physical_path(&lexical_absolute(absolute, &self.cwd), false) else {
 			return false;
 		};
 		self.plan_writable_roots.iter().any(|root| {
-			physical_path(&lexical_absolute(root, &self.cwd))
+			physical_path(&lexical_absolute(root, &self.cwd), false)
 				.is_some_and(|root| is_within(&target, &root))
+		})
+	}
+
+	fn in_requirements_root(&self, absolute: &Path) -> bool {
+		if !absolute.is_absolute()
+			|| absolute.components().any(|part| match part {
+				Component::ParentDir => true,
+				// Windows may treat these as a different filename or an NTFS
+				// stream.
+				Component::Normal(name) if cfg!(windows) => {
+					let name = name.as_encoded_bytes();
+					name.contains(&b':') || name.ends_with(b".") || name.ends_with(b" ")
+				},
+				_ => false,
+			}) {
+			return false;
+		}
+		let Some(target) = physical_path(absolute, true) else {
+			return false;
+		};
+		self.plan_writable_roots.iter().any(|root| {
+			target != *root
+				&& target.starts_with(root)
+				// Do not adopt a substituted symlink or junction as the requirements root.
+				&& physical_path(root, true).as_ref() == Some(root)
 		})
 	}
 
@@ -313,7 +344,7 @@ pub fn canonical_key(absolute: &Path) -> PathBuf {
 	// `physical_path`: it canonicalizes the deepest existing ancestor and
 	// re-appends the missing tail, so a key computed before the write matches
 	// the one computed after it.
-	if let Some(real) = physical_path(absolute) {
+	if let Some(real) = physical_path(absolute, false) {
 		return real;
 	}
 	// `physical_path` returns `None` only when a missing tail component is a
@@ -334,17 +365,30 @@ pub fn canonical_key(absolute: &Path) -> PathBuf {
 /// prefix stripped) with the missing tail re-appended. `None` when a missing
 /// tail component is a dangling symlink (or otherwise unresolvable entry),
 /// whose destination cannot be judged.
-fn physical_path(path: &Path) -> Option<PathBuf> {
+/// Strict containment checks extrapolate only across missing entries, not other
+/// I/O errors.
+fn physical_path(path: &Path, strict: bool) -> Option<PathBuf> {
+	use std::io::ErrorKind::NotFound;
 	let mut existing = path;
 	let mut tail = Vec::new();
 	loop {
-		if let Ok(real) = std::fs::canonicalize(existing) {
-			let mut real = strip_windows_verbatim_path(real);
-			real.extend(tail.iter().rev());
-			return Some(real);
+		match std::fs::canonicalize(existing) {
+			Ok(real) => {
+				if strict && !tail.is_empty() && !std::fs::metadata(&real).ok()?.is_dir() {
+					return None;
+				}
+				let mut real = strip_windows_verbatim_path(real);
+				real.extend(tail.iter().rev());
+				return Some(real);
+			},
+			Err(err) if strict && err.kind() != NotFound => return None,
+			Err(_) => {},
 		}
-		if std::fs::symlink_metadata(existing).is_ok() {
-			return None;
+		// A dangling symlink or any inspect failure other than a missing entry
+		// makes the destination unsafe to infer from a parent.
+		match std::fs::symlink_metadata(existing) {
+			Err(err) if !strict || err.kind() == NotFound => {},
+			_ => return None,
 		}
 		tail.push(existing.file_name()?);
 		existing = existing.parent()?;
@@ -934,7 +978,7 @@ mod tests {
 		p.plan_active = true;
 		let urls = HashMap::new();
 		let refused = |target: PathBuf| {
-			p.enforce_write(target.to_str().unwrap(), FileOp::Create, None, &urls)
+			p.enforce_write(target.to_str().unwrap(), FileOp::Create, false, &urls, None)
 				.is_err()
 		};
 		assert!(refused(sandbox.join("link/escape.txt")));
@@ -1012,16 +1056,16 @@ mod tests {
 		]);
 		let sandboxed = tmp.path().join("sandbox/plan.md");
 		assert!(
-			p.enforce_write("sbx://plan.md", FileOp::Update, None, &urls)
+			p.enforce_write("sbx://plan.md", FileOp::Update, false, &urls, None)
 				.is_ok()
 		);
 		assert!(
-			p.enforce_write(sandboxed.to_str().unwrap(), FileOp::Create, None, &urls)
+			p.enforce_write(sandboxed.to_str().unwrap(), FileOp::Create, false, &urls, None)
 				.is_ok()
 		);
 		for refused in ["ro://a.md", "sbx://other.md", "a"] {
 			assert!(
-				p.enforce_write(refused, FileOp::Update, None, &urls)
+				p.enforce_write(refused, FileOp::Update, false, &urls, None)
 					.unwrap_err()
 					.to_string()
 					.contains("working tree is read-only"),
@@ -1029,13 +1073,13 @@ mod tests {
 			);
 		}
 		assert_eq!(
-			p.enforce_write("sbx://plan.md", FileOp::Delete, None, &urls)
+			p.enforce_write("sbx://plan.md", FileOp::Delete, false, &urls, None)
 				.unwrap_err()
 				.to_string(),
 			"Plan mode: deleting files is not allowed."
 		);
 		assert_eq!(
-			p.enforce_write(sandboxed.to_str().unwrap(), FileOp::Update, Some("b"), &urls)
+			p.enforce_write(sandboxed.to_str().unwrap(), FileOp::Update, true, &urls, None)
 				.unwrap_err()
 				.to_string(),
 			"Plan mode: renaming files is not allowed."

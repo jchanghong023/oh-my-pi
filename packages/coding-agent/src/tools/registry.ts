@@ -124,6 +124,7 @@ import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
+import type { WorkModeId } from "../work-modes/definitions";
 import type { TodoApplyOutcome, TodoPhase } from "./details/todo";
 
 /** Tool type (AgentTool from pi-ai) */
@@ -197,8 +198,8 @@ export interface ToolSession {
 	canPromptUser?: boolean;
 	/** Keep `ask` in a headless fork's roster; execution still requires UI. */
 	advertiseHeadlessAsk?: boolean;
-	/** Register the `vibe_*` tools in a `/tan` clone of a vibe-mode parent; every call fails. */
-	advertiseVibeTools?: boolean;
+	/** Register the parent's mode-specific `vibe_*` schemas in a `/tan` clone; every call fails. */
+	advertiseVibeTools?: { workModeId?: WorkModeId };
 	/** The user approves `cfg://` writes for this session (top-level TUI session only). */
 	settingsApproval?: boolean;
 	/**
@@ -980,7 +981,7 @@ export async function createTools(
 	if (session.advertiseVibeTools) {
 		// Lazy, like the vibe-mode activation in sdk.ts: only vibe sessions and their clones need it.
 		const { createVibeTools } = require("./vibe") as typeof VibeTools;
-		for (const tool of createVibeTools(session)) {
+		for (const tool of createVibeTools(session, session.advertiseVibeTools.workModeId)) {
 			const wrapped = wrapToolWithMetaNotice(tool);
 			tools.push(wrapped);
 			toolRegistry.set(wrapped.name, wrapped);
@@ -1007,7 +1008,7 @@ export async function createTools(
 		session.toolCommands = createToolCommandState(session, toolRegistry, builtInNames, mountedNames);
 		tools = kept;
 	}
-	if (!restrictToolNames) {
+	if (!restrictToolNames && session.advertiseVibeTools?.workModeId !== "requirements") {
 		// Special tools stay registered so the session can present them top-level
 		// whenever `bash` is off; while it is on they run as commands. They are
 		// host-native, so they share the built-in provenance of the factory tools.

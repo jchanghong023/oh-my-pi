@@ -721,10 +721,14 @@ export class EditTool implements AgentTool<TInput> {
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
 		if (this.#magic && "input" in params) {
 			const requirementsRoot = resolveRequirementsWriteRoot(this.session);
+			let targets: Map<string, string> | undefined;
 			if (requirementsRoot !== undefined) {
-				// Magic dispatches one native edit per file, so check the entire call before dispatch.
+				// Magic dispatches per file. Check the whole call first, then pin each dispatch to
+				// the checked path. File-URI encoding preserves the literal name through native expansion.
+				targets = new Map();
 				for (const path of magicEditPaths(params.input)) {
-					await enforceRequirementsWrite(this.session, requirementsRoot, path);
+					const target = await enforceRequirementsWrite(this.session, requirementsRoot, path);
+					targets.set(path, `file://${encodeURI(target)}`);
 				}
 			}
 			return runMagicEdit({
@@ -732,7 +736,13 @@ export class EditTool implements AgentTool<TInput> {
 				input: params.input,
 				signal,
 				apply: (path, edits, rawSnapshot) =>
-					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
+					this.#execute(
+						toolCallId,
+						{ path: targets ? targets.get(path)! : path, edits },
+						signal,
+						context,
+						rawSnapshot,
+					),
 			});
 		}
 		return this.#execute(toolCallId, params, signal, context);
@@ -776,33 +786,32 @@ export class EditTool implements AgentTool<TInput> {
 		const checkoutNotices = new Map<string, string>();
 		let outcome;
 		try {
-			if (requirementsRoot !== undefined) {
-				// Native checks every staged target; this additionally refuses the root itself
-				// as a file and fails closed where the filesystem path cannot be inspected.
-				for (const path of this.#inspect(params).paths) {
-					await enforceRequirementsWrite(this.session, requirementsRoot, path);
-				}
-			}
-			outcome = await editSession.apply(
-				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
-				async (_error, request) => {
-					if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
-						throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
-							path: request.path,
-						});
-					}
-					const response = await this.#write(request, current, signal);
-					const notice = resolveCheckoutNotice?.({
+			if (requirementsRoot === null) throw new ToolError(REQUIREMENTS_WRITE_ERROR);
+			const request = {
+				lspBatchId: batch?.id,
+				lspFlush: batch?.flush ?? false,
+				requirementsMode: requirementsRoot !== undefined,
+			};
+			outcome = await editSession.apply(request, async (_error, request) => {
+				if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
+					throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
 						path: request.path,
-						moveTo: request.moveTo,
-						followSymlinks: request.op !== "delete",
 					});
-					if (notice !== undefined) {
-						checkoutNotices.set(mutationKey(request.path, request.moveTo), notice);
-					}
-					return response;
-				},
-			);
+				}
+				const response = await this.#write(request, current, signal);
+				const notice = resolveCheckoutNotice?.({
+					path: request.path,
+					moveTo: request.moveTo,
+					followSymlinks: request.op !== "delete",
+				});
+				if (notice !== undefined) {
+					checkoutNotices.set(mutationKey(request.path, request.moveTo), notice);
+				}
+				return response;
+			});
+			if (requirementsRoot !== undefined && outcome.isError && outcome.errorKind === "plan_mode") {
+				throw new ToolError(REQUIREMENTS_WRITE_ERROR);
+			}
 			if (outcome.isError && batch?.flush) {
 				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
 			}
@@ -817,15 +826,7 @@ export class EditTool implements AgentTool<TInput> {
 
 		if (outcome.isError) {
 			return {
-				content: [
-					{
-						type: "text",
-						text:
-							requirementsRoot !== undefined && outcome.errorKind === "plan_mode"
-								? REQUIREMENTS_WRITE_ERROR
-								: outcome.text,
-					},
-				],
+				content: [{ type: "text", text: outcome.text }],
 				details: { diff: "", errorKind: outcome.errorKind },
 				isError: true,
 			};

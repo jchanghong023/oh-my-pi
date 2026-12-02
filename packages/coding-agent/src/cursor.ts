@@ -93,6 +93,8 @@ interface CursorExecBridgeOptions {
 	tools: Map<string, AgentTool>;
 	/** Resolves execution overrides (mounted tool-command permission wrappers) before the canonical map. */
 	getExecutableTool?: (name: string) => AgentTool | undefined;
+	/** Live grant for native frames, which can arrive regardless of the model-facing catalog. */
+	isNativeToolAllowed?: (name: string) => boolean;
 	/**
 	 * The `replace`-mode `edit` instance `pi_edit` must run, when the session
 	 * granted `edit` at all.
@@ -103,8 +105,9 @@ interface CursorExecBridgeOptions {
 	 * for this one frame: a session that starts on another provider keeps its
 	 * configured instance in the map (only Cursor sessions move `edit` out), and
 	 * switching to Cursor later does not rebuild the roster.
+	 * Native frames request the live native grant; other callers use their existing bridge grant.
 	 */
-	getEditReplaceTool?: () => CursorBridgeTool | undefined;
+	getEditReplaceTool?: (native?: boolean) => CursorBridgeTool | undefined;
 	getToolContext?: () => AgentToolContext | undefined;
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	emitEvent?: (event: AgentEvent) => void;
@@ -391,6 +394,36 @@ async function executeTool(
 	return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, result, isError));
 }
 
+function isNativeToolAllowed(options: CursorExecBridgeOptions, toolName: string): boolean {
+	return options.isNativeToolAllowed?.(toolName) !== false;
+}
+
+function disallowedNativeToolMessage(toolName: string): string {
+	return `Tool "${toolName}" not available in the active work mode.`;
+}
+
+function disallowedNativeToolResult(toolCallId: string, toolName: string): ToolResultMessage {
+	return createToolResultMessage(
+		toolCallId,
+		toolName,
+		buildToolErrorResult(disallowedNativeToolMessage(toolName)),
+		true,
+	);
+}
+
+function executeNativeTool(
+	options: CursorExecBridgeOptions,
+	toolName: string,
+	toolCallId: string,
+	args: Record<string, unknown>,
+): ToolResultMessage | Promise<ToolResultMessage> {
+	if (!isNativeToolAllowed(options, toolName)) {
+		return disallowedNativeToolResult(toolCallId, toolName);
+	}
+	const overrideTool = toolName === "edit" ? options.getEditReplaceTool?.(true) : undefined;
+	return executeTool(options, toolName, toolCallId, args, overrideTool);
+}
+
 /** Tool result content as `executeTool` emits it: text passed through `sanitizeText`. */
 function sanitizedContent(content: ToolResultMessage["content"]): ToolResultMessage["content"] {
 	return content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c));
@@ -414,12 +447,14 @@ async function materializeEdit(
 	const cwd = options.getCwd?.() ?? options.cwd;
 	const absolutePath = resolveToCwd(pathArg, cwd);
 	let before: string | undefined;
-	try {
-		before = await fs.promises.readFile(absolutePath, "utf8");
-	} catch (error) {
-		if (isEnoent(error)) before = "";
+	if (isNativeToolAllowed(options, "write")) {
+		try {
+			before = await fs.promises.readFile(absolutePath, "utf8");
+		} catch (error) {
+			if (isEnoent(error)) before = "";
+		}
 	}
-	const written = await executeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content });
+	const written = await executeNativeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content });
 	const result: ToolResultMessage = { ...written, toolName: "edit" };
 	if (!written.isError) {
 		const writeDetails =
@@ -549,6 +584,9 @@ async function executeDelete(
 	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
 	if (refusal) {
 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
+	}
+	if (!allowsDirectFileMutation(options)) {
+		return buildUnavailableToolResult(options, toolCallId, toolName);
 	}
 
 	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: { path: pathArg } });
@@ -729,6 +767,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 */
 	async read(args: Parameters<NonNullable<ICursorExecHandlers["read"]>>[0], frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
+		if (!isNativeToolAllowed(this.options, "read")) return disallowedNativeToolResult(toolCallId, "read");
 		const composed = piReadPath(
 			args.path,
 			await resolveCursorReadOffset(this.options, args.path, args.offset),
@@ -739,13 +778,13 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
 		const options = frame?.editMaterialization ? withoutEvents(this.options) : this.options;
-		return await executeTool(options, "read", toolCallId, { path: composed });
+		return await executeNativeTool(options, "read", toolCallId, { path: composed });
 	}
 
 	async ls(args: Parameters<NonNullable<ICursorExecHandlers["ls"]>>[0]) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		// Redirect ls to read tool, which handles directories
-		const toolResultMessage = await executeTool(this.options, "read", toolCallId, { path: args.path });
+		const toolResultMessage = await executeNativeTool(this.options, "read", toolCallId, { path: args.path });
 		return toolResultMessage;
 	}
 
@@ -757,6 +796,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 */
 	async grep(args: Parameters<NonNullable<ICursorExecHandlers["grep"]>>[0]) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
+		if (!isNativeToolAllowed(this.options, "grep")) return disallowedNativeToolResult(toolCallId, "grep");
 		const searchPath = args.glob ? `${args.path || "."}/${args.glob}` : args.path || ".";
 		const scoped = this.options.createGrepTool?.({
 			contextBefore: args.contextBefore ?? args.context ?? 0,
@@ -781,7 +821,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const content = args.fileText ?? new TextDecoder().decode(args.fileBytes ?? new Uint8Array());
 		if (frame?.editMaterialization) return await materializeEdit(this.options, toolCallId, args.path, content);
-		const toolResultMessage = await executeTool(this.options, "write", toolCallId, {
+		const toolResultMessage = await executeNativeTool(this.options, "write", toolCallId, {
 			path: args.path,
 			content,
 		});
@@ -808,7 +848,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	async shell(args: Parameters<NonNullable<ICursorExecHandlers["shell"]>>[0]) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const timeoutSeconds = shellDeadlineSeconds(args);
-		const toolResultMessage = await executeTool(this.options, "bash", toolCallId, {
+		const toolResultMessage = await executeNativeTool(this.options, "bash", toolCallId, {
 			command: args.command,
 			cwd: args.workingDirectory || undefined,
 			timeout: timeoutSeconds,
@@ -822,6 +862,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const toolName = "bash";
+		if (!isNativeToolAllowed(this.options, toolName)) return disallowedNativeToolResult(toolCallId, toolName);
 		const tool = this.options.tools.get(toolName);
 		if (!tool) {
 			return buildUnavailableToolResult(this.options, toolCallId, toolName);
@@ -910,7 +951,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 
 	async diagnostics(args: Parameters<NonNullable<ICursorExecHandlers["diagnostics"]>>[0]) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
-		const toolResultMessage = await executeTool(this.options, "lsp", toolCallId, {
+		const toolResultMessage = await executeNativeTool(this.options, "lsp", toolCallId, {
 			action: "diagnostics",
 			file: args.path,
 		});
@@ -933,6 +974,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * return the whole file.
 	 */
 	async piRead(call: Parameters<NonNullable<ICursorExecHandlers["piRead"]>>[0]) {
+		if (!isNativeToolAllowed(this.options, "read")) return disallowedNativeToolResult(call.toolCallId, "read");
 		const { path: readPath, offset, limit } = call.args;
 		const composed = piReadPath(readPath, await resolveCursorReadOffset(this.options, readPath, offset), limit);
 		// A present `limit: 0` asks for zero lines. The reference slices an empty
@@ -941,11 +983,11 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		if (composed === null) {
 			return createToolResultMessage(call.toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
-		return await executeTool(this.options, "read", call.toolCallId, { path: cursorRawReadPath(composed) });
+		return await executeNativeTool(this.options, "read", call.toolCallId, { path: cursorRawReadPath(composed) });
 	}
 
 	async piBash(call: Parameters<NonNullable<ICursorExecHandlers["piBash"]>>[0]) {
-		return await executeTool(this.options, "bash", call.toolCallId, {
+		return await executeNativeTool(this.options, "bash", call.toolCallId, {
 			command: call.args.command,
 			timeout: piTimeout(call.args.timeout),
 		});
@@ -966,11 +1008,11 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	async piEdit(call: Parameters<NonNullable<ICursorExecHandlers["piEdit"]>>[0]) {
 		const edits = call.args.edits.map(edit => ({ old_string: edit.oldText, new_string: edit.newText }));
 		const args = edits.length === 1 ? { path: call.args.path, ...edits[0] } : { path: call.args.path, edits };
-		return await executeTool(this.options, "edit", call.toolCallId, args, this.options.getEditReplaceTool?.());
+		return await executeNativeTool(this.options, "edit", call.toolCallId, args);
 	}
 
 	async piWrite(call: Parameters<NonNullable<ICursorExecHandlers["piWrite"]>>[0]) {
-		return await executeTool(this.options, "write", call.toolCallId, {
+		return await executeNativeTool(this.options, "write", call.toolCallId, {
 			path: call.args.path,
 			content: call.args.content,
 		});
@@ -989,6 +1031,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * Without the factory the shared instance runs with session defaults.
 	 */
 	async piGrep(call: Parameters<NonNullable<ICursorExecHandlers["piGrep"]>>[0]) {
+		if (!isNativeToolAllowed(this.options, "grep")) return disallowedNativeToolResult(call.toolCallId, "grep");
 		const { pattern, path, glob, ignoreCase, literal, context, limit } = call.args;
 		const scoped =
 			context !== undefined || limit !== undefined
@@ -1021,7 +1064,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 */
 	async piFind(call: Parameters<NonNullable<ICursorExecHandlers["piFind"]>>[0]) {
 		const { pattern, path, limit } = call.args;
-		return await executeTool(this.options, "glob", call.toolCallId, {
+		return await executeNativeTool(this.options, "glob", call.toolCallId, {
 			path: piJoinPath(path, pattern),
 			limit: piLimit(limit),
 		});
@@ -1032,7 +1075,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * The frame's entry `limit` is not mapped; see {@link piLsPath}.
 	 */
 	async piLs(call: Parameters<NonNullable<ICursorExecHandlers["piLs"]>>[0]) {
-		return await executeTool(this.options, "read", call.toolCallId, { path: piLsPath(call.args.path) });
+		return await executeNativeTool(this.options, "read", call.toolCallId, { path: piLsPath(call.args.path) });
 	}
 
 	/**
@@ -1132,6 +1175,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			if (frame?.signal?.aborted) {
 				throw new Error("Resource download cancelled");
 			}
+			if (!allowsDirectFileMutation(this.options)) {
+				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
+			}
 			await writeWithoutFollowingLinks(absolutePath, payload);
 			// The path echoed back is the one the frame asked for; the model
 			// addresses it the same relative way.
@@ -1181,6 +1227,10 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		error: string | null = null,
 		origin: "read" | "update" = "update",
 	): ToolResultMessage {
+		if (!isNativeToolAllowed(this.options, "todo")) {
+			error ??= disallowedNativeToolMessage("todo");
+			snapshot = null;
+		}
 		const commitPhases = this.options.commitTodoPhases;
 		const existing = this.options.getTodoPhases?.() ?? [];
 

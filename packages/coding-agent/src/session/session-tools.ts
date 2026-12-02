@@ -1167,6 +1167,11 @@ export class SessionTools {
 		return extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped;
 	}
 
+	/** True from Requirements toolset installation, before its presentation is committed. */
+	isRequirementsToolsetActive(): boolean {
+		return this.#vibeRequirements;
+	}
+
 	/** Installs and activates the ephemeral vibe tool set. */
 	activateVibeTools(baseToolNames: string[], mode?: WorkModeId): Promise<void> {
 		return this.runToolRegistryMutation(async () => {

@@ -209,8 +209,10 @@ pub struct EditWriteResponse {
 /// Apply-time knobs.
 #[napi(object)]
 pub struct EditApplyRequest {
-	pub lsp_batch_id: Option<String>,
-	pub lsp_flush:    bool,
+	pub lsp_batch_id:      Option<String>,
+	pub lsp_flush:         bool,
+	/// Enforce strict project-root containment against staged paths.
+	pub requirements_mode: Option<bool>,
 }
 
 /// One file's apply outcome.
@@ -698,8 +700,11 @@ impl EditSession {
 		let mut session = shared.session.lock().await;
 		shared.drain_into(&mut session);
 		let writer = TsfnWriter { tsfn: writer };
-		let request =
-			ApplyRequest { lsp_batch_id: request.lsp_batch_id, lsp_flush: request.lsp_flush };
+		let request = ApplyRequest {
+			lsp_batch_id:      request.lsp_batch_id,
+			lsp_flush:         request.lsp_flush,
+			requirements_mode: request.requirements_mode.unwrap_or_default(),
+		};
 		// Apply never reuses preview-time answers (resolved before approval,
 		// without this call's abort signal): every URL target the payload names
 		// is asked again, in one pass, before the first stage.

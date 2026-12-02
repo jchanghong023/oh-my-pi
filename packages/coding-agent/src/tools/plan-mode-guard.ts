@@ -58,12 +58,12 @@ async function canonicalWritePath(absolutePath: string): Promise<string | undefi
 	}
 }
 
-/** Refuse a target before writing (or, in a batch, before applying any of its edits). */
+/** Return the canonical target, or refuse it before any writes in the call. */
 export async function enforceRequirementsWrite(
 	session: ToolSession,
 	root: string | null,
 	targetPath: string,
-): Promise<void> {
+): Promise<string> {
 	if (root !== null) {
 		const router = InternalUrlRouter.instance();
 		const normalized = router.normalize(unwrapHashlineHeaderPath(targetPath));
@@ -81,7 +81,7 @@ export async function enforceRequirementsWrite(
 				// Windows also interprets trailing dots/spaces and NTFS stream suffixes specially.
 				if (!parts.some(part => part === ".." || (win && part !== "." && /:|[. ]$/u.test(part)))) {
 					const target = await canonicalWritePath(path.resolve(resolved));
-					if (target?.startsWith(`${root}${path.sep}`)) return;
+					if (target?.startsWith(`${root}${path.sep}`)) return target;
 				}
 			}
 		}

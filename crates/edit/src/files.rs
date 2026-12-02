@@ -225,8 +225,16 @@ impl FileCache {
 	///
 	/// # Errors
 	/// [`EditError::Plan`] when plan mode refuses the write.
-	pub fn enforce_write(&self, display: &str, op: FileOp, move_to: Option<&str>) -> EditResult<()> {
-		self.policy.enforce_write(display, op, move_to, &self.urls)
+	pub fn enforce_write(
+		&self,
+		display: &str,
+		op: FileOp,
+		renaming: bool,
+		requirements_target: Option<&Location>,
+	) -> EditResult<()> {
+		self
+			.policy
+			.enforce_write(display, op, renaming, &self.urls, requirements_target)
 	}
 
 	fn read_resolved(&mut self, resolved: &Resolved) -> EditResult<Option<Arc<FileRead>>> {
