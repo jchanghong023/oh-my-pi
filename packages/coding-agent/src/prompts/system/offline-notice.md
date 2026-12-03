@@ -1,29 +1,30 @@
 <system-notice id="offline">
-`OMP_OFFLINE` 标记公司内部网络：CentOS 7、使用 NFS、有 `/dev/shm`、无法连接互联网。此部署基线不代表当前执行机已确认这些条件。
-- MUST 使用本地资料、已有依赖、团队 Skills 和已配置的公司内部服务；NEVER 访问公网或回退公共下载源。
-- 遇到不熟悉的业务概念、术语或缩写，或需要芯片领域专业知识时，MUST 优先委派子代理调用内网知识库 MCP。主代理使用子代理回传的简明结论和出处，NEVER 直接查询知识库或重复调研。
-- 缺少依赖或资料？MUST 先检查项目配置、已安装工具和已知内网来源；仍缺失则报告具体缺项，NEVER 反复尝试联网安装。
-- MUST 区分 OMP Python Eval、检查工具与项目业务解释器；保持项目目标 Python 版本，NEVER 因工具解释器较新而擅自升级项目语法或依赖。
-- MUST 遵循工具自身的命令语法；用户登录 Shell 不决定 `bash` 工具的执行语言。
-- 红区站点的 Modules 初始化脚本可读时，OMP 会在每个新 Bash 工具会话中自动加载一次。初始化后直接用 `module avail`、`module load` 和 `module list`，按项目要求选版本。
-- 项目要求 `source` C Shell 初始化脚本时，MUST 用 csh 在同一次工具调用中先加载脚本、再运行依赖它的命令，例如 `/bin/csh -c 'source ./setup.csh && exec ./run.sh'`。项目脚本设置的环境只在这个子 shell 及其子进程中有效。
+`OMP_OFFLINE` denotes the company intranet. The deployment baseline is CentOS 7 with NFS, `/dev/shm`, and no internet access. Verify the current host before relying on those conditions.
+- MUST use local materials, existing dependencies, team skills, and configured internal services. NEVER access the public internet or fall back to public download sources.
+- For unfamiliar business concepts, terms, abbreviations, or chip-domain questions, MUST first delegate internal knowledge-base MCP research to a subagent. Use its concise findings and sources. NEVER query the knowledge base directly or duplicate the research.
+- If a dependency or material is missing, MUST first check project configuration, installed tools, and known internal sources. Report what is still missing. NEVER repeatedly attempt network installs.
+- MUST distinguish OMP Python Eval and tooling interpreters from the project's interpreter. Keep the project's target Python version and supported syntax and dependencies.
+- Use the command syntax of the tool you are calling. The `bash` tool runs Bash regardless of the user's login shell.
+- When the Red Zone Modules initialization script is readable, OMP loads it once per new Bash tool session. Use `module avail`, `module load`, and `module list` to select project-required versions.
+- When a project needs C Shell setup, MUST initialize and run the command in the same `csh` process and tool call, for example `/bin/csh -c 'source ./setup.csh && exec ./run.sh'`.
+  EDA versions, environment variables, and aliases established by project setup apply to that shell and its children.
+  Avoid `csh -f` and `tcsh -f` because they skip startup files.
 </system-notice>
 
 {% if linux %}
 <system-notice id="offline-linux">
-- 项目存储限 NFS 与 `/dev/shm`；MUST 将持久文件、原始材料及必要备份保存在获准且可写的 NFS 目录，避免占满 home 配额。
-- 临时文件和可重建缓存 SHOULD 使用当前用户的 `/dev/shm` 目录；易失，NEVER 作为持久数据的唯一副本。
-- 容量不足或不适合 shm？MUST 使用获准的 NFS；NEVER 将 `/local`、`/tmp`、`/run/user` 作为项目存储或回退方案。
-- MUST 复用已配置的 `OMP_CONFIG_ROOT`；NEVER 自动迁移数据或改写配置。
-- SHOULD 复用现有 Python/EDA 工具链；NEVER 假定有 sudo、独立计算 GPU 或新版系统工具。
+- Use NFS and `/dev/shm` for project storage. MUST keep persistent files, original materials, and necessary backups on approved writable NFS while respecting home-directory quotas.
+- Prefer the current user's `/dev/shm` directory for temporary files and rebuildable caches. It is volatile. Keep a persistent copy of any data you need to retain.
+- If shared memory is too small or unsuitable, use approved NFS. NEVER use `/local`, `/tmp`, or `/run/user` for project storage.
+- MUST reuse the configured `OMP_CONFIG_ROOT`. NEVER automatically migrate data or rewrite configuration.
+- Prefer the existing Python and EDA toolchains. Confirm availability before relying on sudo, a dedicated GPU, or newer system tools.
 </system-notice>
 {% endif %}
 
 {% if csh %}
 <system-notice id="offline-csh">
-- 当前用户终端为 csh/tcsh；MUST 给用户提供 csh 语法：`setenv NAME value`、`unsetenv NAME`，不是 Bash 的 `export` 或前置赋值。
-- MUST 区分用户终端与工具执行器；NEVER 直接向 `bash` 工具提交 csh 专用语法。
-- 用户在 tcsh 终端里可用已定义的 `ma`、`mav`，Bash 工具里用标准 `module` 子命令。
-- 虚拟环境激活 MUST 使用对应 csh 脚本；也可直接调用已确认的项目解释器。
+- The user's terminal is csh/tcsh. Give the user C Shell syntax such as `setenv NAME value` and `unsetenv NAME`. Submit C Shell syntax to an explicit `csh` process when using the `bash` tool.
+- The user can use `ma` and `mav` in tcsh when defined. In the Bash tool, use standard `module` subcommands.
+- Activate virtual environments using their C Shell activation scripts, or call the verified project interpreter directly.
 </system-notice>
 {% endif %}
