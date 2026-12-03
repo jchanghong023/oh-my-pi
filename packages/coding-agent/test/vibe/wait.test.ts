@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "../../src/async/job-manager";
+import { Settings } from "../../src/config/settings";
 import type { ToolSession } from "../../src/tools";
 import { VibeWaitTool } from "../../src/tools/vibe";
 import { VibeSessionRegistry } from "../../src/vibe/runtime";
@@ -8,6 +9,7 @@ import { vibeParent } from "../helpers/Ucodingagen20";
 
 const OWNER = "test-owner";
 const WORKER = "test-worker";
+const realSetImmediate = setImmediate;
 
 interface TestTurn {
 	jobId: string;
@@ -54,6 +56,47 @@ afterEach(async () => {
 });
 
 describe("vibe wait completion classification", () => {
+	it.each([
+		{ label: "named default", params: { sessions: [WORKER] }, maxTimeout: 0, seconds: 600 },
+		{ label: "unnamed default", params: {}, maxTimeout: 0, seconds: 30 },
+		{ label: "empty session list", params: { sessions: [] }, maxTimeout: 0, seconds: 30 },
+		{ label: "explicit timeout", params: { sessions: [WORKER], timeout: 60 }, maxTimeout: 0, seconds: 60 },
+		{ label: "tool timeout cap", params: { sessions: [WORKER] }, maxTimeout: 120, seconds: 120 },
+	])("expires at the $label without stopping the worker", async ({ params, maxTimeout, seconds }) => {
+		vi.useFakeTimers();
+		const turn = startTurn();
+		const parent = vibeParent(manager, {
+			getAgentId: () => OWNER,
+			getSessionId: () => "test-parent-session",
+			settings: Settings.isolated({ "tools.maxTimeout": maxTimeout }),
+		});
+		let returned = false;
+		const pending = new VibeWaitTool(parent)
+			.execute("wait-call", {
+				sessions: params.sessions && [...params.sessions],
+				timeout: params.timeout,
+			})
+			.then(result => {
+				returned = true;
+				return result;
+			});
+
+		vi.advanceTimersByTime(seconds * 1_000 - 1);
+		// Let any prematurely resolved wait settle without advancing the fake clock.
+		const flushed = Promise.withResolvers<void>();
+		realSetImmediate(flushed.resolve);
+		await flushed.promise;
+		expect(returned).toBe(false);
+
+		vi.advanceTimersByTime(1);
+		expect((await pending).details?.wait).toEqual({ settled: [], stillRunning: [WORKER], timedOut: true });
+		expect(manager.getJob(turn.jobId)?.status).toBe("running");
+
+		turn.complete("finished after the wait");
+		await manager.getJob(turn.jobId)?.promise;
+		expect(manager.getJob(turn.jobId)?.resultText).toBe("finished after the wait");
+	});
+
 	it("reports a true timer expiry as timed out", async () => {
 		vi.useFakeTimers();
 		startTurn();
@@ -68,8 +111,10 @@ describe("vibe wait completion classification", () => {
 	});
 
 	it("returns a settled worker result instead of timing out", async () => {
+		vi.useFakeTimers();
 		const turn = startTurn();
-		const pending = VibeSessionRegistry.global().wait(session, { timeoutMs: 1_000 });
+		const pending = VibeSessionRegistry.global().wait(session, { sessions: [WORKER] });
+		vi.advanceTimersByTime(60_000);
 		turn.complete("worker result");
 
 		const outcome = await pending;
@@ -100,7 +145,7 @@ describe("vibe wait completion classification", () => {
 		const turn = startTurn({ onDelivery: (jobId, text) => deliveries.push({ jobId, text }) });
 		const controller = new AbortController();
 		const pending = VibeSessionRegistry.global().wait(session, {
-			timeoutMs: 1_000,
+			sessions: [WORKER],
 			signal: controller.signal,
 		});
 		controller.abort();

@@ -45,6 +45,7 @@ import { type AgentDefinition } from "../task/types";
 import { type AgentProgress, oneLineLabel, type SingleResult } from "../task/task-details";
 import type { ToolSession } from "../tools";
 import { formatDuration } from "@oh-my-pi/pi-utils";
+import { cfgToolsMaxTimeout } from "../tools/settings";
 import { ToolError } from "../tools/tool-errors";
 import { calculateTokensPerSecond } from "../utils/token-rate";
 
@@ -92,8 +93,9 @@ interface VibeTraceEntry {
 const TURN_TRACE_CAP = 40;
 /** Cap on a single rendered trace line. */
 const TRACE_LINE_MAX = 120;
-/** Default `vibe_wait` window when no timeout was given (ms). */
+/** Default `vibe_wait` windows with and without explicit session IDs (ms). */
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
+const DEFAULT_NAMED_WAIT_TIMEOUT_MS = 10 * 60 * 1_000;
 const PROGRESS_INTERVAL_MS = 10 * 60_000;
 /** Response text cap inside a delivered turn result; full output stays at agent://<id>. */
 const RESPONSE_PREVIEW_MAX = 6000;
@@ -1008,11 +1010,18 @@ export class VibeSessionRegistry {
 
 		let waitEndedByTimeout = false;
 		if (runningJobs.length > 0 && collectSettled().length === 0) {
-			const timeoutMs = Math.max(1, Math.trunc(args.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS));
+			let timeoutMs = args.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
+			if (args.timeoutMs === undefined && args.sessions?.length) {
+				const maxTimeoutSeconds = cfgToolsMaxTimeout.get(session.settings);
+				timeoutMs =
+					maxTimeoutSeconds > 0
+						? Math.min(DEFAULT_NAMED_WAIT_TIMEOUT_MS, maxTimeoutSeconds * 1_000)
+						: DEFAULT_NAMED_WAIT_TIMEOUT_MS;
+			}
 			const watchedJobIds = runningJobs.map(job => job.id);
 			manager.watchJobs(watchedJobIds);
 			const { promise: timeoutPromise, resolve: timeoutResolve } = Promise.withResolvers<"timeout">();
-			const timeoutHandle = setTimeout(() => timeoutResolve("timeout"), timeoutMs);
+			const timeoutHandle = setTimeout(() => timeoutResolve("timeout"), Math.max(1, Math.trunc(timeoutMs)));
 			const racePromises: Array<Promise<"settled" | "timeout" | "aborted">> = [
 				...runningJobs.map(job => job.promise.then(() => "settled" as const)),
 				timeoutPromise,
