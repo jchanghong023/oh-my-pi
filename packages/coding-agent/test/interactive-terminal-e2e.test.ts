@@ -418,6 +418,55 @@ describe("libkitty end-to-end", () => {
 		expect(buffer().join("\n")).not.toContain("TAIL_MARKER");
 	});
 
+	it("keeps changed filenames visible when a large batch diff crowds the live preview", async () => {
+		fixture.start({ columns: 100, rows: 24 });
+		const { mode, session, term } = fixture;
+		const prompt = { role: "user", content: "Edit several files, then follow up", timestamp: 0 } as const;
+		session.agent.appendMessage(prompt);
+		session.sessionManager.appendMessage(prompt);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		const controller = mode.eventController;
+		const edit = async (id: string, details: ToolResultMessage["details"]) => {
+			const message = assistant([{ type: "toolCall", id, name: "edit", arguments: {} }], "toolUse");
+			await controller.dispatchSessionEvent({ type: "message_start", message });
+			await controller.dispatchSessionEvent({ type: "message_end", message });
+			await controller.dispatchSessionEvent({
+				type: "tool_execution_end",
+				toolCallId: id,
+				toolName: "edit",
+				result: { content: [], details },
+				isError: false,
+			});
+			await term.settle();
+		};
+		const diff = "@@ -1 +1 @@\n-old\n+new\n";
+		const firstBatch = ["first.ts", "second.ts", "third.ts"];
+		const changedFiles = () => viewport().flatMap(row => Bun.stripANSI(row).match(/Edit:.*?([\w-]+\.ts)/)?.[1] ?? []);
+
+		await edit("batch", {
+			perFileResults: firstBatch.map((path, index) => ({
+				path,
+				op: "update",
+				diff: index === 0 ? Array.from({ length: 40 }, (_, i) => `+line ${i + 1}| added\n`).join("") : diff,
+			})),
+		});
+		const afterBatch = changedFiles();
+		const thinking = "Checking whether one more file needs an edit.";
+		const message = assistant([{ type: "thinking", thinking }]);
+		await controller.dispatchSessionEvent({ type: "message_start", message });
+		await controller.dispatchSessionEvent({
+			type: "message_update",
+			message,
+			assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: thinking, partial: message },
+		});
+		await controller.dispatchSessionEvent({ type: "message_end", message });
+		await term.waitFor(rows => rows.some(row => row.includes(thinking)));
+		await edit("follow-up", { path: "last.ts", op: "update", diff });
+
+		expect([afterBatch, changedFiles()]).toEqual([firstBatch, [...firstBatch, "last.ts"]]);
+	});
+
 	it("keeps only the selected branch's compact diff after /tree navigation", async () => {
 		const { mode, term, session } = fixture;
 		const journal = session.sessionManager;

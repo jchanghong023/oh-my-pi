@@ -45,6 +45,8 @@ interface TurnOwner {
 
 type ToolResultEvent = Extract<AgentSessionEvent, { type: "tool_execution_end" }>;
 
+type CardView = "header" | "preview" | "expanded";
+
 function bashJobId(details: unknown): string | undefined {
 	if (!isRecord(details) || !isRecord(details.async)) return undefined;
 	return typeof details.async.jobId === "string" ? details.async.jobId : undefined;
@@ -122,7 +124,7 @@ export class CompactFileDiff {
 		TurnToolDiff,
 		{
 			width: number;
-			expanded: boolean;
+			view: CardView;
 			cwd: string;
 			theme: ResolvedTheme;
 			hyperlinks: boolean;
@@ -492,14 +494,14 @@ export class CompactFileDiff {
 		return true;
 	}
 
-	/** One upstream edit card per file; changes without a body fit on one line. */
-	#editCard(change: TurnToolDiff, cwd: string): EditCard {
+	/** Reuse the upstream card and its inline header style. */
+	#editCard(change: TurnToolDiff, cwd: string, headerOnly: boolean): EditCard {
 		const origin = change.sourcePath ?? change.path;
-		const inline = !change.diff || change.op === "delete";
+		const inline = headerOnly || !change.diff || change.op === "delete";
 		const body: EditBodyPart[] = inline ? [] : [{ k: "diff", diff: change.diff, path: origin }];
 		return {
 			kind: inline ? "inline" : "card",
-			title: inline && change.move && change.op !== "delete" ? "Move" : operationTitle(change.op),
+			title: change.move && !change.diff && change.op !== "delete" ? "Move" : operationTitle(change.op),
 			path: displayPath(cwd, origin),
 			rename: change.move ? displayPath(cwd, change.move) : undefined,
 			link: {
@@ -515,14 +517,14 @@ export class CompactFileDiff {
 	}
 
 	/** One file's card rows, hydrated from the upstream look; never reformatted. */
-	#cardRows(change: TurnToolDiff, width: number, expanded: boolean): readonly string[] {
+	#cardRows(change: TurnToolDiff, width: number, view: CardView): readonly string[] {
 		const cwd = this.ctx.viewSession.sessionManager.getCwd();
 		const theme = currentTheme();
 		const hyperlinks = this.ctx.hyperlinks();
 		const cached = this.#cards.get(change);
 		if (
 			cached?.width === width &&
-			cached.expanded === expanded &&
+			cached.view === view &&
 			cached.cwd === cwd &&
 			cached.theme === theme &&
 			cached.hyperlinks === hyperlinks
@@ -535,12 +537,12 @@ export class CompactFileDiff {
 			term: {
 				look: "edit",
 				margin: false,
-				expanded,
-				edit: { cards: [this.#editCard(change, cwd)] } satisfies EditTerm,
+				expanded: view === "expanded",
+				edit: { cards: [this.#editCard(change, cwd, view === "header")] } satisfies EditTerm,
 			},
 		});
 		const rows = renderBlock(node, width, { env: staticEnvironment(theme, { hyperlinks }) }).rows;
-		this.#cards.set(change, { width, expanded, cwd, theme, hyperlinks, rows });
+		this.#cards.set(change, { width, view, cwd, theme, hyperlinks, rows });
 		return rows;
 	}
 
@@ -549,49 +551,38 @@ export class CompactFileDiff {
 		const maxRows = width < 1 ? 0 : this.availableRows();
 		if (this.#turn.length === 0 || maxRows < 1) return [];
 		const bodyWidth = Math.max(1, width);
-		const theme = currentTheme();
-		if (!this.#expanded) {
-			const rows: string[] = [];
-			let hidden = 0;
-			for (let index = 0; index < this.#turn.length; index++) {
-				const card = this.#cardRows(this.#turn[index]!, bodyWidth, false);
-				const gap = rows.length > 0 ? 1 : 0;
-				// Files after this one still need their "+N more files" row: reserve it
-				// before a card, so an exactly filled budget cannot slice the marker away.
-				const reserve = index < this.#turn.length - 1 ? 1 : 0;
-				if (rows.length + gap + card.length > maxRows - reserve) {
-					hidden = this.#turn.length - index;
-					break;
-				}
-				if (gap > 0) rows.push("");
-				rows.push(...card);
-			}
-			if (hidden > 0) {
-				if (rows.length === 0) {
-					// Even the first card does not fit: show its head/top rows and count the
-					// other files, so a tall first file cannot hide them without a marker.
-					const first = this.#cardRows(this.#turn[0]!, bodyWidth, false);
-					const others = this.#turn.length - 1;
-					if (others > 0 && maxRows >= 2)
-						return [
-							...first.slice(0, maxRows - 2),
-							theme.fg("dim", "…"),
-							theme.fg("muted", `+${others} more file${others === 1 ? "" : "s"}`),
-						];
-					return [...first.slice(0, Math.max(0, maxRows - 1)), theme.fg("dim", "…")];
-				}
-				rows.push(theme.fg("muted", `+${hidden} more file${hidden === 1 ? "" : "s"}`));
-			}
-			return rows.slice(0, maxRows);
-		}
+		if (!this.#expanded) return this.#previewRows(bodyWidth, maxRows);
 		const rows: string[] = [];
 		for (const change of this.#turn) {
 			if (rows.length > 0) rows.push("");
-			rows.push(...this.#cardRows(change, bodyWidth, true));
+			rows.push(...this.#cardRows(change, bodyWidth, "expanded"));
 		}
 		this.#page = Math.min(maxRows, rows.length);
 		this.#maxOffset = Math.max(0, rows.length - this.#page);
 		this.#offset = Math.min(this.#offset, this.#maxOffset);
 		return rows.slice(this.#offset, this.#offset + this.#page);
+	}
+
+	#previewRows(width: number, maxRows: number): readonly string[] {
+		const count = this.#turn.length;
+		const hidden = count > maxRows ? count - Math.max(1, maxRows - 1) : 0;
+		const showOverflow = hidden > 0 && maxRows > 1;
+		const theme = currentTheme();
+		let remaining = maxRows - Number(showOverflow);
+		const rows: string[] = [];
+		// Budget one header per visible edit before allocating body rows, newest
+		// first. Reverse at the end to keep the visible edits in execution order.
+		for (let index = count - 1; index >= hidden; index--) {
+			const room = remaining - (index - hidden);
+			const card = this.#cardRows(this.#turn[index]!, width, room === 1 ? "header" : "preview");
+			const gap = rows.length > 0 && card.length < room;
+			if (gap) rows.push("");
+			const clipped = card.length > room;
+			if (clipped) rows.push(theme.fg("dim", "…"));
+			for (let row = (clipped ? room - 1 : card.length) - 1; row >= 0; row--) rows.push(card[row]!);
+			remaining -= Math.min(room, card.length) + Number(gap);
+		}
+		if (showOverflow) rows.push(theme.fg("muted", `+${hidden} more file${hidden === 1 ? "" : "s"}`));
+		return rows.reverse();
 	}
 }

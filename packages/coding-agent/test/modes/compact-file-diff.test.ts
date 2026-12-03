@@ -68,14 +68,18 @@ describe("CompactFileDiff live rendering", () => {
 		expect(diff.toggle()).toBe(true);
 
 		const long = `@@ -1,60 +1,60 @@\n${Array.from({ length: 60 }, (_, i) => `+line ${i}`).join("\n")}\n`;
-		const tall = makeDiff(() => 8);
+		let available = 8;
+		const tall = makeDiff(() => available);
 		deliver(tall, editEvent("2", path.resolve("b.ts"), long));
 		deliver(tall, editEvent("3", path.resolve("c.ts"), long));
-		const capped = tall.render(80);
-		expect(capped.length).toBeLessThanOrEqual(8);
-		// A first card taller than the dock still announces the other files.
-		const over = Bun.stripANSI(capped.join("\n"));
-		expect(over).toContain("+1 more file");
+		expect(tall.render(80).length).toBeLessThanOrEqual(available);
+		expect(text(tall)).toMatch(/Edit:.*b\.ts[\s\S]*Edit:.*c\.ts/);
+
+		deliver(tall, editEvent("4", path.resolve("d.ts"), long));
+		available = 2;
+		expect(text(tall)).toMatch(/\+2 more files\n.*Edit:.*d\.ts/);
+		available = 1;
+		expect(text(tall)).toMatch(/^[^\n]*Edit:.*d\.ts[^\n]*$/);
 	});
 
 	it("shows nested edits and Bash filesystem diffs once in live and rebuilt views", () => {
