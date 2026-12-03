@@ -88,7 +88,7 @@ describe("vibe worker spawn options", () => {
 	it.each([
 		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
 		{ mode: "requirements", workers: { scout: "scout" } },
-		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", reviewer: "reviewer" } },
+		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", minireviewer: "minireviewer" } },
 	] satisfies { mode: WorkModeId | undefined; workers: Partial<Record<VibeCli, string>> }[])(
 		"advertises and dispatches only the $mode worker profiles",
 		async ({ mode, workers }) => {
@@ -101,7 +101,7 @@ describe("vibe worker spawn options", () => {
 					return finishedVibeRun(options);
 				});
 
-				for (const cli of ["fast", "good", "scout", "reviewer"] as const) {
+				for (const cli of ["fast", "good", "scout", "reviewer", "minireviewer"] as const) {
 					const args = { cli, name: `${cli}Worker`, prompt: "Inspect this project." };
 					const profile = workers[cli];
 					if (!profile) {
@@ -134,6 +134,7 @@ describe("vibe worker spawn options", () => {
 			await fs.mkdir(artifacts, { recursive: true });
 			const base = { version: 1, ownerId: MAIN_AGENT_ID, parentSessionId: manager.getSessionId() };
 			const fixtures = [
+				{ id: "TeamMiniReviewer", cli: "minireviewer", agent: "minireviewer" },
 				{ id: "TeamReviewer", cli: "reviewer", agent: "reviewer" },
 				{ id: "LegacyFast", cli: "fast", agent: "sonic" },
 			] as const;
@@ -186,8 +187,8 @@ describe("vibe worker spawn options", () => {
 				getSessionFile: () => parentFile,
 			});
 			const registry = VibeSessionRegistry.global();
-			expect(await registry.rehydrate(parent)).toBe(2);
-			expect(registry.listIds(parent).sort()).toEqual(["LegacyFast", "TeamReviewer"]);
+			expect(await registry.rehydrate(parent)).toBe(3);
+			expect(registry.listIds(parent).sort()).toEqual(["LegacyFast", "TeamMiniReviewer", "TeamReviewer"]);
 			expect(persistedVibeChildIds(manager.getEntries())).toEqual(new Set(fixtures.map(fixture => fixture.id)));
 		} finally {
 			await manager.close();

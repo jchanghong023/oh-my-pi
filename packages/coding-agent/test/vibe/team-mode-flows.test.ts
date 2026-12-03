@@ -90,7 +90,7 @@ describe("Vibe reviewer reports", () => {
 			const registry = VibeSessionRegistry.global();
 			const result = await new VibeSpawnTool(parent, "team").execute("spawn", {
 				name: "Review",
-				cli: "reviewer",
+				cli: "minireviewer",
 				prompt: "Review the change.",
 			});
 			const spawned = result.details?.spawned;
@@ -163,7 +163,7 @@ describe("Vibe reviewer reports", () => {
 		try {
 			const result = await new VibeSpawnTool(parent, "team").execute("spawn", {
 				name: "ProgressReview",
-				cli: "reviewer",
+				cli: "minireviewer",
 				prompt: "Read the local evidence and report the review verdict.",
 			});
 			const spawned = result.details?.spawned;
