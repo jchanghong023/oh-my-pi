@@ -9,6 +9,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
@@ -18,6 +19,7 @@ import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent
 import { convertToLlm, VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
@@ -26,6 +28,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal, pressKey } from "./helpers/mode-terminal";
 import { useModeHarness } from "./helpers/tcodingagen19";
+import { finishedVibeRun, vibeParent } from "./helpers/Ucodingagen20";
 
 function stubTool(name: string): AgentTool {
 	return {
@@ -102,8 +105,8 @@ describe("InteractiveMode vibe mode toggle", () => {
 	});
 
 	/** Route a decoded Enter and observe its async handler separately. */
-	function submitCommand(text: string): Promise<void> {
-		const { composer } = h.mode;
+	function submitCommand(text: string, mode = h.mode): Promise<void> {
+		const { composer } = mode;
 		composer.setCollapsedText(text);
 		const submit = composer.onSubmit!;
 		const finished = Promise.withResolvers<void>();
@@ -111,18 +114,24 @@ describe("InteractiveMode vibe mode toggle", () => {
 			composer.onSubmit = submit;
 			finished.resolve(Promise.resolve(submit(text)));
 		};
-		pressKey(h.mode.shell, "enter");
+		pressKey(mode.shell, "enter");
 		return finished.promise;
 	}
 
 	/** Another session over stub `tools` (built-in: `builtIns`), with its own mode. */
-	function openMode(tools: string[], builtIns = tools, restrictToolNames = false): Fixture {
+	function openMode(
+		tools: string[],
+		builtIns = tools,
+		restrictToolNames = false,
+		ownedAsyncJobManager?: AsyncJobManager,
+	): Fixture {
 		const session = new AgentSession({
 			agent: new Agent({ initialState: { model: h.model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(h.dir, h.dir),
 			settings: Settings.isolated(),
 			modelRegistry: h.modelRegistry,
 			restrictToolNames,
+			ownedAsyncJobManager,
 			...toolConfig(tools, builtIns),
 		});
 		const term = createModeTerminal();
@@ -839,6 +848,60 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(call!.messages.filter(message => message.role === "user").map(message => message.content)).toEqual([
 			[{ type: "text", text: task }],
 		]);
+	});
+
+	it("keeps running and queued Team work until the user explicitly confirms exit", async () => {
+		const manager = new AsyncJobManager({});
+		const fixture = openMode(["read", "todo"], undefined, false, manager);
+		const { mode, session, term } = fixture;
+		const release = Promise.withResolvers<void>();
+		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
+			const { signal } = options;
+			const onAbort = () => release.resolve();
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
+			try {
+				await release.promise;
+			} finally {
+				signal?.removeEventListener("abort", onAbort);
+			}
+			return finishedVibeRun(options);
+		});
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			await session.sessionManager.ensureOnDisk();
+			await submitCommand("/team", mode);
+			const parent = vibeParent(manager, {
+				getAgentId: () => session.getAgentId() ?? null,
+				getSessionId: () => session.sessionManager.getSessionId(),
+				getSessionFile: () => session.sessionFile ?? null,
+				sessionManager: session.sessionManager,
+			});
+			const registry = VibeSessionRegistry.global();
+			const { id, jobId } = await registry.spawn(parent, { cli: "fast", prompt: "Run the job" });
+			await registry.send(parent, { session: id, message: "Verify the result" });
+			const waitForConfirmation = () => term.waitFor(rows => rows.some(row => row.includes("Exit /team?")));
+
+			const accidental = submitCommand("/team", mode);
+			await waitForConfirmation();
+			pressKey(mode.shell, "enter");
+			await accidental;
+			expect(mode.vibeModeEnabled).toBe(true);
+			expect(manager.getJob(jobId)?.status).toBe("running");
+			expect(registry.screens(parent)).toMatchObject([{ id, queued: 1 }]);
+
+			const intentional = submitCommand("/team", mode);
+			await waitForConfirmation();
+			pressKey(mode.shell, "up");
+			pressKey(mode.shell, "enter");
+			await intentional;
+			expect(mode.vibeModeEnabled).toBe(false);
+			expect(manager.getJob(jobId)?.status).toBe("cancelled");
+			expect(registry.screens(parent)).toMatchObject([{ id, queued: 0, state: "dead" }]);
+		} finally {
+			release.resolve();
+			await close(fixture);
+		}
 	});
 
 	it.each(workModes)(

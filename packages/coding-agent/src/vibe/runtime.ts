@@ -546,6 +546,14 @@ export class VibeSessionRegistry {
 		return this.#listIds(this.ownerScope(session));
 	}
 
+	hasActiveWork(scope: VibeOwnerScope): boolean {
+		for (const record of this.#records.values()) {
+			if (!matchesScope(record, scope) || record.state === "dead") continue;
+			if (record.state === "starting" || record.turn || record.queue.length > 0) return true;
+		}
+		return false;
+	}
+
 	/** Ids of every live worker owned by `ownerId`, across all parent scopes (status-line tok/s aggregation). */
 	listIdsByOwner(ownerId: string): string[] {
 		const ids: string[] = [];

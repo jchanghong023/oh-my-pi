@@ -69,6 +69,7 @@
 
 ### Fixed
 
+- `/team` asks before exiting while workers have running or queued work, and defaults to keeping the team running.
 - Vibe workers receive progress reminders at least ten minutes apart, even when a long tool call delays a reminder.
 - SDK packaging reports which native addon is needed when the addon directory is missing.
 

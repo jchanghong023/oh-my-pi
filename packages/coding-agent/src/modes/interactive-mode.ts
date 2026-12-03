@@ -5532,6 +5532,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 		}
 		if (this.vibeModeEnabled) {
+			const scope = this.#vibeModeOwnerScope;
+			if (workModeId === "team" && scope && VibeSessionRegistry.global().hasActiveWork(scope)) {
+				const confirmed = await this.showHookConfirm(
+					"Exit /team?",
+					"Exiting stops running workers and cancels their queued work.",
+					{ initialIndex: 1 },
+				);
+				if (!confirmed || this.#vibeModeOwnerScope !== scope) return false;
+			}
 			await this.#exitVibeMode();
 			return false;
 		}
