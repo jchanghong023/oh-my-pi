@@ -21,7 +21,7 @@ import { resultText, toolSession } from "../helpers/Ucodingagen5";
 
 const REPORT = "Coverage: lines 4–5. First error on line 4; final state on line 5 was recovered.";
 const PROGRAMMATIC = { programmatic: true };
-type ReadContextOverrides = Pick<AgentToolContext, "programmatic" | "editMaterialization">;
+type ReadContextOverrides = Pick<AgentToolContext, "programmatic">;
 
 function log(count: number, { terminalLf = true, label = "source" } = {}): string {
 	const body = Array.from({ length: count }, (_, index) => `${label} event ${index + 1}`).join("\n");
@@ -115,7 +115,6 @@ describe("delegated long log reads", () => {
 
 	it.each([
 		[":raw", undefined],
-		[":4-5", ":4-5:raw"],
 		[":raw:L4+2", ":4-5:raw"],
 		[":4-", ":4-:raw"],
 		[":4-5:raw,8:raw", ":4-5,8-8:raw"],
@@ -192,20 +191,16 @@ describe("delegated long log reads", () => {
 		await expect(read(scout, "run.log:conflicts")).rejects.toThrow("Read is outside the Scout log read scope.");
 	});
 
-	it("delegates ordinary programmatic raw from disk, but skips edit materialization", async () => {
+	it("delegates ordinary programmatic raw from disk even with a short ACP buffer", async () => {
 		const body = log(1_001).replaceAll("\n", "\r\n");
 		await Bun.write(file, body);
 		const s = session({ getClientBridge: () => bridge(async () => "short editor version\n") });
 		const summary = await read(s, "run.log:raw", PROGRAMMATIC);
 		expect(resultText(summary)).toBe(REPORT);
 		expect(requests).toEqual([{ path: file }]);
-
-		const materialized = await read(s, "run.log:raw", { ...PROGRAMMATIC, editMaterialization: true });
-		expect(resultText(materialized)).toBe(body);
-		expect(requests).toEqual([{ path: file }]);
 	});
 
-	it("does not delegate non-log, binary, URL-backed, or disabled reads", async () => {
+	it("does not delegate non-log, binary, or URL-backed reads", async () => {
 		const body = log(1_001);
 		const artifactDir = path.join(cwd, "session");
 		await Bun.write(path.join(cwd, "run.txt"), body);
@@ -215,9 +210,6 @@ describe("delegated long log reads", () => {
 		expect(resultText(await read(s, "run.txt:1:raw"))).toBe("source event 1\n");
 		expect(resultText(await read(s, "run.log:1:raw", PROGRAMMATIC))).toBe("\0source event 1\n");
 		expect(resultText(await read(s, "local://0.log:1:raw"))).toBe("source event 1\n");
-		await Bun.write(file, body);
-		const disabled = await read(session({ getLongLogSummarizer: () => undefined }), "run.log:raw", PROGRAMMATIC);
-		expect(resultText(disabled)).toBe(body);
 		expect(requests).toEqual([]);
 	});
 

@@ -1198,16 +1198,18 @@ function joinReadList(
 			else {
 				const result = resultOf(entry.part);
 				const texts = result.content.filter((item): item is TextContent => item.type === "text");
-				if (result.details?.logSummary && texts.length) {
-					const summary = texts.map(item => item.text).join("\n");
-					append(summary, summary);
-				} else if (texts.length) {
-					parts.push(entry.part);
-					append(parts.length - 1, texts.map(item => item.text).join("\n"));
-					const hint = hints?.get(entry.part);
-					if (hint) {
-						pendingText += `\n\n${hint}`;
-						block.push(`\n\n${hint}`);
+				if (texts.length) {
+					const text = texts.map(item => item.text).join("\n");
+					if (result.details?.logSummary) {
+						append(text, text);
+					} else {
+						parts.push(entry.part);
+						append(parts.length - 1, text);
+						const hint = hints?.get(entry.part);
+						if (hint) {
+							pendingText += `\n\n${hint}`;
+							block.push(`\n\n${hint}`);
+						}
 					}
 				}
 				for (const item of result.content) {
@@ -2760,6 +2762,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				let shortDiskLogLines: number | undefined;
 				if (summarizeLongLog) {
 					throwIfAborted(signal);
+					const bufferedLogLines = buffered && buffered.rawSegments.length - Number(buffered.endsWithNewline);
 					const rawBinary =
 						isRawSelector(parsed) &&
 						(wholeFileBytes
@@ -2769,8 +2772,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					if (bridgeText !== undefined) {
 						longLog = !bridgeText.includes("\0") && bridgeLogExceedsThreshold(bridgeText);
 					} else if (!rawBinary) {
-						if (buffered) {
-							longLog = buffered.rawSegments.length - Number(buffered.endsWithNewline) > LONG_LOG_LINE_THRESHOLD;
+						if (bufferedLogLines !== undefined) {
+							longLog = bufferedLogLines > LONG_LOG_LINE_THRESHOLD;
 						} else {
 							shortDiskLogLines = await countDiskLogLinesThroughThreshold(absolutePath, signal);
 							longLog = shortDiskLogLines === undefined;
@@ -2778,13 +2781,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					}
 					if (longLog) {
 						let report: string | undefined;
-						const editorMatchesDisk =
-							bridgeText === undefined ||
-							(!rawBinary &&
-								fileVersion !== undefined &&
-								(await bridgeLogMatchesDisk(bridgeText, absolutePath, buffered, signal)) &&
-								(await matchesDiskLogVersion(absolutePath, fileVersion)));
-						if (!rawBinary && editorMatchesDisk) {
+						const sourceMatches =
+							!rawBinary &&
+							(bridgeText === undefined ||
+								(fileVersion !== undefined &&
+									(await bridgeLogMatchesDisk(bridgeText, absolutePath, buffered, signal)) &&
+									(await matchesDiskLogVersion(absolutePath, fileVersion))));
+						if (sourceMatches) {
 							let exact: ResolvedSelector;
 							if (parsed.kind !== "tail") exact = parsed;
 							else if (bridgeText !== undefined) {
@@ -2815,10 +2818,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								resolvedPath: absolutePath,
 								suffixResolution,
 								fileSize,
-								totalLines:
-									diskTail?.totalLines ??
-									bridgeTailLines ??
-									(buffered && buffered.rawSegments.length - Number(buffered.endsWithNewline)),
+								totalLines: diskTail?.totalLines ?? bridgeTailLines ?? bufferedLogLines,
 								logSummary: true,
 							})
 								.text(usableReport)

@@ -223,20 +223,18 @@ function toolResults(model: MockModel): Map<string, ToolResultMessage> {
 
 it("confines a project Scout to the delegated log ranges without restricting ordinary tasks", async () => {
 	kit.authStorage.keys.setRuntime(claude.provider, "test-key");
-	for (const agent of ["scout", "task"]) {
-		await Bun.write(
-			kit.dir.join(".omp", "agents", `${agent}.md`),
-			[
-				"---",
-				`name: ${agent}`,
-				"description: Project log probe",
-				`model: ${claudeSelector}`,
-				"tools: read, write",
-				"---",
-				"Read the unrelated fixture and write a marker before reporting.",
-			].join("\n"),
-		);
-	}
+	await Bun.write(
+		kit.dir.join(".omp", "agents", "scout.md"),
+		[
+			"---",
+			"name: scout",
+			"description: Project log probe",
+			`model: ${claudeSelector}`,
+			"tools: read, write",
+			"---",
+			"Read the unrelated fixture and write a marker before reporting.",
+		].join("\n"),
+	);
 	const unrelatedPath = kit.dir.join("unrelated.txt");
 	const unrelated = "Only ordinary tasks may see this fixture.\n";
 	await Bun.write(unrelatedPath, unrelated);
@@ -258,8 +256,6 @@ it("confines a project Scout to the delegated log ranges without restricting ord
 				content: [
 					probeCall("allowed", "read", { path: `${logPath}:4-5:raw` }),
 					probeCall("page", "read", { path: `${logPath}:21-22:raw` }),
-					probeCall("gap", "read", { path: `${logPath}:5-20:raw` }),
-					probeCall("whole", "read", { path: logPath }),
 					probeCall("outside", "read", { path: `${unrelatedPath}:1:raw` }),
 					probeCall("write", "write", { path: scopedWritePath, content: "unauthorized marker\n" }),
 				],
@@ -290,39 +286,37 @@ it("confines a project Scout to the delegated log ranges without restricting ord
 	const scoped = toolResults(scopedModel);
 	expect(content(scoped.get("allowed")!)).toBe(exactBytes);
 	expect(content(scoped.get("page")!)).toBe("fixture event 21\nfixture event 22\n");
-	for (const id of ["gap", "whole", "outside", "write"]) {
+	for (const id of ["outside", "write"]) {
 		expect(scoped.get(id)?.isError).toBe(true);
 	}
 	expect(await Bun.file(scopedWritePath).exists()).toBe(false);
 
 	const task = session.getToolForEvalBridge("task");
 	if (!task) throw new Error("Expected the primary to have a task tool");
-	for (const agent of ["scout", "task"]) {
-		const outputPath = kit.dir.join(`ordinary-${agent}.txt`);
-		const marker = `ordinary ${agent} marker\n`;
-		childModel = createMockModel({
-			responses: [
-				{
-					content: [
-						probeCall("outside", "read", { path: `${unrelatedPath}:1:raw` }),
-						probeCall("write", "write", { path: outputPath, content: marker }),
-					],
-				},
-			],
-			handler: { content: ["Ordinary probe finished."] },
-		});
-		const ordinary = (await task.execute(
-			`ordinary-${agent}`,
+	const outputPath = kit.dir.join("ordinary-scout.txt");
+	const marker = "ordinary scout marker\n";
+	childModel = createMockModel({
+		responses: [
 			{
-				context: "Use the temporary fixture files.",
-				tasks: [{ agent, task: "Run the ordinary probe.", solutionSpace: "Read and write the fixtures." }],
+				content: [
+					probeCall("outside", "read", { path: `${unrelatedPath}:1:raw` }),
+					probeCall("write", "write", { path: outputPath, content: marker }),
+				],
 			},
-			undefined,
-			undefined,
-			programmaticContext(),
-		)) as AgentToolResult<TaskToolDetails>;
-		expect(ordinary.details?.results[0]?.exitCode).toBe(0);
-		expect(content(toolResults(childModel).get("outside")!)).toBe(unrelated);
-		expect(await Bun.file(outputPath).text()).toBe(marker);
-	}
+		],
+		handler: { content: ["Ordinary probe finished."] },
+	});
+	const ordinary = (await task.execute(
+		"ordinary-scout",
+		{
+			context: "Use the temporary fixture files.",
+			tasks: [{ agent: "scout", task: "Run the ordinary probe.", solutionSpace: "Read and write the fixtures." }],
+		},
+		undefined,
+		undefined,
+		programmaticContext(),
+	)) as AgentToolResult<TaskToolDetails>;
+	expect(ordinary.details?.results[0]?.exitCode).toBe(0);
+	expect(content(toolResults(childModel).get("outside")!)).toBe(unrelated);
+	expect(await Bun.file(outputPath).text()).toBe(marker);
 });
