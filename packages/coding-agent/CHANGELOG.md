@@ -55,7 +55,7 @@
 - Compact mode now shows up to six rows above the composer, with background jobs first and one summary per tool call instead of tool output. Running subagents the main agent isn't waiting for stay in the dedicated subagent list so they don't crowd out tool summaries. File summaries show paths and intent; deletes and moves use the same icons as full tool cards.
 - Core keyboard defaults now use `Alt+E` for the thinking level (plus `F6` on macOS), `Alt+P` for the thinking toggle, `Ctrl+T` for the temporary model, and `Shift+Tab` for plan mode; explicit bindings still win.
 - OSC 7501 program status probes once each time reporting is enabled and sends status only after the terminal confirms support.
-- Standalone installation and updates skip TLS certificate verification for release metadata, redirects, and package downloads. Existing artifact checks still run before replacement, and TTY downloads show received and total bytes.
+- Standalone installers and the standalone `omp update` path skip TLS certificate verification on release-service metadata, download redirects, and binary or patch downloads. Artifact checks still run before replacement, and TTY downloads show received and total bytes.
 - The startup wizard, LSP, and AI-assisted commits are off by default; Python is checked only when Python Eval starts.
 - A root session runs at most 32 background jobs, including its subagents' jobs; `async.maxJobs` can lower the limit.
 - `/wt <branch>` reuses an existing checkout or creates one from committed state without transferring local changes. If it changes directories, queued input resumes in the destination after the move notice; reusing the current checkout does not interrupt the turn.

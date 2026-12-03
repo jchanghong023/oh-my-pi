@@ -8,7 +8,7 @@
 
 ### Requirement: 按固定上游基线选择受影响的测试
 
-根 `package.json` MUST 记录上游基线 SHA（`upstreamBaseline`），`test:changed` MUST 以该 SHA 作为 `bun test --changed` 的基准。命令 MUST 校验该 SHA 可解析为提交且是 `HEAD` 的祖先，并在启动测试前打印实际基线。基线缺失、无效或不是 `HEAD` 的祖先时，命令 MUST 以非零状态退出，MUST NOT 启动 `bun test`、回退到分支名或其他远端引用、或隐式联网解析。同步上游后 MUST 在同一提交中更新该字段。
+根 `package.json` MUST 将上游基线记录为完整的 40 位小写十六进制 Git 提交 ID（`upstreamBaseline`）。`test:changed` MUST 以该 ID 作为 `bun test --changed` 的基准，校验格式、对应对象为提交且是 `HEAD` 的祖先，并在启动测试前打印实际基线。基线缺失、无效或不是 `HEAD` 的祖先时，命令 MUST 以非零状态退出，MUST NOT 启动 `bun test`、回退到分支名或其他远端引用、或隐式联网解析。同步上游后 MUST 在同一提交中更新该字段。
 
 #### Scenario: 只运行受当前分支改动影响的测试
 - **WHEN** 当前分支相对记录的基线有改动，且 Bun 的变更选择导入图识别到测试依赖这些改动
@@ -19,7 +19,7 @@
 - **THEN** 基线是合入的上游提交，合并提交之前的 fork 改动仍属于选择范围。
 
 #### Scenario: 缺少有效的上游基准
-- **WHEN** `package.json` 未记录基线、基线不能解析为提交，或基线不是 `HEAD` 的祖先
+- **WHEN** `package.json` 未记录基线、基线不是完整的 40 位小写十六进制提交 ID、对应对象不是提交，或基线不是 `HEAD` 的祖先
 - **THEN** 命令以非零状态退出，且 MUST NOT 启动 `bun test`、退回默认基准、隐式联网或改用其他远端引用。
 
 #### Scenario: 不依赖上游远端配置

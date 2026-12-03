@@ -258,28 +258,31 @@
 - 本地修复：`session-storage.ts` 先按标记文件名探测对应系统租约，仅跳过确认无持有者的标记；仍在使用或探测不明的标记保留原有检查，不删除文件。
 - 验证：Windows x64 上，共享目录含 1,943 个标记；8 路并行的对照中，草稿检查耗时由 1,228–1,306 ms 降至 126–158 ms。残缺的遗留标记使新增回归用例在修复前失败；修复后租约与迁移专项验证 45 通过、1 跳过。
 - 上游状态：未提交。
+- 本轮复核：保留。对照本地 `upstream/main@aa144e7187`，上游仍在读取标记后检查租约。本地在读取前跳过确认无持有者的标记，并继续检查探测不明的标记。本轮未在 Windows 重新实测。
 - 移除条件：上游在读标记前排除已结束的租约，或提供等效修复，且不放过活跃草稿。
 
 ##### Windows 上 ACP、规则、记忆与 Eval 测试删除临时目录失败
 
 - 基线：`b28a3d938d`（v19.4.0）。
+- 分类：历史 Windows 测试夹具适配，仅涉及测试资源清理。是否为验证 fork 自有行为所需，须逐处复核。
 - 症状：15 个用例在 Windows 清理时报告 `EBUSY` 或 hook 超时。
 - 根因：ACP 的 `agent.db`、规则和记忆测试重定向后的 `models.db`，以及 JS Eval 子进程的工作目录，在夹具删除临时目录时仍被占用。
 - 本地修复：`acp-lazy-startup.test.ts`、`helpers/sdk-lean-session.ts` 和 `advisor-memory.test.ts` 在删除目录前关闭对应的 SQLite 存储；`eval/completion-bridge.test.ts` 在每个用例结束后先停止该用例的 JS worker，再删除目录。不改生产代码或测试超时。
 - 验证：Windows x64 上 `bun run test:changed` 由 20 个失败降为 0 个，10,246 个通过，原有 274 个跳过未增加。
 - 上游状态：未提交。
-- 本轮复核：保留。上游的四处夹具仍未在删除前完成对应的存储或 worker 清理。Windows 实机待复验。
+- 本轮复核：本地上游仍有对应清理差异，历史验证保留为测试证据。后续按 `AGENTS.md` 逐处确认清理是否为验证 fork 自有行为所需。仅因基线夹具的 Windows 假设失败的差异应交上游处理，并复核本地保留理由。本轮未在 Windows 重新实测。
 - 移除条件：上游夹具在删除前释放这些资源，且对应 Windows 用例不跳过并通过。
 
 ##### 四组路径测试在 Windows 误报
 
 - 基线：`b28a3d938d`（v19.4.0）。
+- 分类：历史 Windows 测试夹具和断言适配。是否覆盖 fork 自有路径行为，须逐项复核。
 - 症状：记忆数据库路径、OSC 恢复报告、项目迁移和冒号前缀路径各有一个用例在 Windows 失败。
 - 根因：断言混用了 POSIX 路径格式、平台绝对路径及 JSON 中转义后的路径，未区分只转换分隔符、保留原始绝对路径和解析相对路径三种行为。
 - 本地修复：`mnemopi-config.test.ts` 按平台比较分隔符并保留 `..`；`program-resume.test.ts` 使用平台原生的绝对路径夹具；`project-move.test.ts` 比对未迁移日志的原始内容及解码后的工作目录；`tools/path-literal-colon-selector.test.ts` 区分原样保留的绝对路径和相对当前目录解析的路径。
 - 验证：Windows x64 上 `bun run test:changed` 通过，0 个失败，未新增跳过。
 - 上游状态：未提交。
-- 本轮复核：保留。上游仍用原有的 POSIX 字面量、文本包含或一律 resolve 的断言，四处没有等价适配。Windows 实机待复验。
+- 本轮复核：本地上游仍有对应断言差异，历史验证保留为测试证据。后续按 `AGENTS.md` 逐项确认改动是否覆盖 fork 自有的路径或序列化行为。仅修正基线测试平台假设的差异应交上游处理，并复核本地保留理由。本轮未在 Windows 重新实测。
 - 移除条件：上游断言不再依赖 POSIX 路径表示，且这些用例仍覆盖原有路径和序列化约定。
 
 ##### 原生托盘断言遗漏新增的 `hub` 字段
@@ -289,8 +292,8 @@
 - 根因：上游提交 `a1f8d76df5` 添加 `omp.tray.hub`，让不显示托盘的宿主仍可打开代理中心，但未同步精确属性断言。
 - 本地修复：`ui/dock/native.test.tsx` 在可见及隐藏两种状态均断言 `hub: true`，不改变协议或渲染行为。
 - 验证：Windows x64 上 `bun run test:changed` 通过，0 个失败，未新增跳过。
-- 上游状态：未提交。
-- 本轮复核：保留。上游 `native.test.tsx` 两个精确对象仍缺 `hub`，本地断言仍有差异。Windows 实机待复验。
+- 上游状态：本地 `main` 已包含 `87a1030d5f` 的两态断言。本地跟踪的 `upstream/main@aa144e7187` 尚未包含该提交。
+- 本轮复核：保留。对照本地 `upstream/main@aa144e7187`，`native.test.tsx` 的可见及隐藏状态断言均仍缺 `hub`。同步到含等效断言的上游基线后再复核移除。本轮未在 Windows 重新实测。
 - 移除条件：上游测试覆盖两种状态下的 `hub` 协议字段。
 
 ##### v19.4.0 的 `timeout` 导致 Windows Rust 门禁失败
@@ -401,10 +404,10 @@
   - `packages/coding-agent/test/model-registry.test.ts` 的 zhipu 凭据用例未隔离 `ZHIPU_API_KEY`；环境中的真实密钥在凭据级联中先于存储凭据，断言得到真实密钥（1 条）。
   - `packages/coding-agent/test/tools/browser-attach.test.ts` 的临时可执行文件目录、`test/fixtures/daemon-harness.ts` 的守护进程目录和 `test/debug/dap-config.test.ts` 的适配器目录在并行负载下删除时偶发 EBUSY（各 1 条）。
 - 根因：上游只覆盖与 home 同盘的默认 TEMP、无 provider 环境密钥的 CI 和 POSIX 即时句柄释放；探针文件清单早于 `offline-root.js` 导入。
-- 本地修复：探针复制清单补 `offline-root.js`（与 `loader-candidates.test.ts` 的 `LOADER_MODULES` 一致）；两个 stats 用例改用绝对 `OMP_CONFIG_ROOT` 并从临时根目录派生 agent 目录；`model-registry.test.ts` 在 `beforeEach`/`beforeAll` 保存并删除、在 `afterEach`/`afterAll` 恢复 `ZHIPU_API_KEY`；`browser-attach.test.ts` 的 `close()`、`daemon-harness.ts` 的 `dispose()` 和 `dap-config.test.ts` 的 `afterEach` 改用 `removeWithRetries()`。
+- 本地修复：探针复制清单补 `offline-root.js`（与 `loader-candidates.test.ts` 的 `LOADER_MODULES` 一致）。两个 stats 用例改用绝对 `OMP_CONFIG_ROOT` 并从临时根目录派生 agent 目录。`model-registry.test.ts` 在用例前隔离 `ZHIPU_API_KEY`，用例后恢复。当前保留的清理补丁让 `daemon-harness.ts` 的 `dispose()` 使用 `removeWithRetries()`。
 - 验证：上述文件单独通过（`addon-path-characters` 13、两个 stats 文件 3、`model-registry` 171、`browser-attach` 51 pass/2 skip、`dap-config`/`daemon-harness` 14）；全量 `bun run test:changed --parallel=8` 11255 pass / 278 skip / 0 fail（11533 tests，983 files）；`bun run check:ts` exit 0；`bun run check:rs` exit 0；`bun run test:rs` 6773 pass / 21 skip / 0 fail。16 并行在本机仍会因 Windows 句柄释放延迟与 5s 测试超时偶发失败，单文件均可通过。
 - 上游状态：未提交
-- 本轮复核：保留。上游仍缺 loader 复制项、跨盘配置根、Zhipu 环境隔离与 daemon/DAP 的清理适配。当前 `browser-attach` 的清理已与上游一致，历史验证结果仍保留。Windows 实机待复验。
+- 本轮复核：保留 loader 复制项、跨盘配置根、Zhipu 环境隔离与 daemon 清理差异。`browser-attach` 的清理已与本地上游一致。`dap-config.test.ts` 通过 `cleanupTempDirs()` 间接使用 `removeWithRetries()`，该调用及助手函数均已与本地上游一致。两项历史验证结果仍保留。本轮未在 Windows 重新实测。
 - 移除条件：上游测试在同盘与跨盘 TEMP、带 provider 环境密钥、完整 loader 复制清单及 Windows 句柄释放延迟下运行后，删除本地适配。
 
 ##### Rust 门禁在固定工具链下失败（rustfmt 与 clippy）
