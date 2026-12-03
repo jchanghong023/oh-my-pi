@@ -587,6 +587,7 @@ const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number; 
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 const TEST_SESSION_TEMP_ENV = "PI_TEST_SESSION_OWNERS_TMP";
+/** Suffix of the draft marker written beside a claimed session's lease. */
 const DRAFT_MARKER_SUFFIX = ".draft.json";
 
 /**

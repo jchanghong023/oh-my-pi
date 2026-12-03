@@ -10,7 +10,7 @@
  *    extension lifecycle handlers.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AgentToolCall, SpeculativeOperationSink } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolCall, SpeculativeLaunchAuthorizer } from "@oh-my-pi/pi-agent-core";
 import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/speculation/host";
@@ -20,11 +20,8 @@ import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manage
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import { mockDiscovery, taskResult, taskSession, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
 
-const sink: SpeculativeOperationSink = {
-	maxInFlight: 2,
-	admit: async () => undefined,
+const authorizer: SpeculativeLaunchAuthorizer = {
 	authorizeLaunch: async () => ({ allowed: true }),
-	close: () => {},
 };
 
 /** Observable lifecycle of one mocked subagent run, keyed by agent id. */
@@ -111,7 +108,7 @@ describe("task speculative launch", () => {
 				},
 			),
 		);
-		const session = await tool.speculation.stream?.open({ coordinator: sink, parentToolCallId: toolCall.id });
+		const session = await tool.speculation.stream.open({ coordinator: authorizer, parentToolCallId: toolCall.id });
 		if (!session) throw new Error("expected a task launch session");
 		return { tool, manager, session: session as TaskLaunchSession };
 	}
@@ -244,7 +241,7 @@ describe("speculative launch authorization", () => {
 			};
 			return createSpeculativeToolExecutionConfig(settings, session, {
 				hasHandlers: event => handlers && event === "tool_call",
-			}).host?.authorizeLaunch?.(launch);
+			}).host?.authorizeLaunch(launch);
 		};
 
 		expect(await authorize("yolo", false)).toMatchObject({ allowed: true });

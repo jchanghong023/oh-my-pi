@@ -107,12 +107,12 @@ describe("InteractiveMode vibe mode toggle", () => {
 	/** Route a decoded Enter and observe its async handler separately. */
 	function submitCommand(text: string, mode = h.mode): Promise<void> {
 		const { composer } = mode;
-		composer.setCollapsedText(text);
+		composer.setText(text);
 		const submit = composer.onSubmit!;
 		const finished = Promise.withResolvers<void>();
-		composer.onSubmit = text => {
+		composer.onSubmit = (...args) => {
 			composer.onSubmit = submit;
-			finished.resolve(Promise.resolve(submit(text)));
+			finished.resolve(Promise.resolve(submit(...args)));
 		};
 		pressKey(mode.shell, "enter");
 		return finished.promise;

@@ -593,12 +593,20 @@ export interface ExecutorOptions {
 	restrictToolNames?: boolean;
 	/** Host-only source grant for automatic log delegation. */
 	longLogReadScope?: LongLogReadScope;
+	/** With {@link restrictToolNames}, admit tools registered by the child's bound extensions. */
+	allowRestrictedExtensionTools?: boolean;
 	signal?: AbortSignal;
 	/** Periodic reminder attached only to model requests made by this assignment. */
 	progressReminder?: ProgressReminder;
 	onProgress?: (progress: AgentProgress) => void;
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
 	onToolResult?: (result: SubagentToolResult) => void;
+	/**
+	 * Receives the async job of each later turn of this kept-alive agent (a
+	 * parent message or IRC wake after the run ended): its progress, then its
+	 * outcome. Lets the `task` call that spawned the agent keep reporting it.
+	 */
+	onWakeJob?: (update: WakeJobUpdate) => void;
 	/**
 	 * Epochs (ms, `Date.now()`) bracketing the concurrency-semaphore wait:
 	 * `invokedAt` is stamped at the spawn boundary before `acquire()`,
@@ -645,6 +653,10 @@ export interface ExecutorOptions {
 	mcpToolScope?: MCPToolScope;
 	/** User-authorized model agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
+	/** Secret tokens the spawning session has authorized for this child. */
+	inheritedNamedSecrets?: CreateAgentSessionOptions["inheritedNamedSecrets"];
+	/** Match the parent registry's keyed placeholder scope. */
+	inheritedSecretKeyDir?: string;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -656,9 +668,10 @@ export interface ExecutorOptions {
 	 */
 	parentServiceTier?: ServiceTierByFamily | null;
 	/**
-	 * Exact-name `task.agentServiceTierOverrides` entry that task/eval dispatch
-	 * resolved for this agent, applied after model resolution. Spawns that keep
-	 * `tier.subagent` (Vibe workers) omit it.
+	 * Tier that task/eval dispatch resolved for this agent (its tagged
+	 * `serviceTier`, else its exact-name `task.agentServiceTierOverrides` entry),
+	 * applied after model resolution. Spawns that keep `tier.subagent` (Vibe
+	 * workers) omit it.
 	 */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name `task.agentCompactionThresholdOverrides` pair selected by dispatch. */
@@ -2418,6 +2431,27 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						}) === true;
 					const forcedFinalYield = event.toolName === "yield" && finalYieldForced && yieldCalled;
 					endsRun = wantsTerminate || forcedFinalYield;
+					if (
+						endsRun &&
+						event.toolName === "yield" &&
+						!forcedFinalYield &&
+						// An aborting run injects nothing more: keep the yield it already delivered.
+						!abortSignal.aborted &&
+						// A completed work pool has no item left to submit after a steer.
+						!(
+							isRecord(event.result) &&
+							isRecord(event.result.details) &&
+							event.result.details.complete === true
+						) &&
+						activeSession?.hasQueuedSteering() === true
+					) {
+						// A steer queued behind this yield is input the model has not seen. Ending the run would
+						// replay it after the abort as a turn nobody collects, while the owner sees a finished run on
+						// a still-streaming session (#16490). Let the loop inject it and settle on the next yield.
+						endsRun = false;
+						yieldCalled = false;
+						yieldAcceptedAt = undefined;
+					}
 					if (endsRun) {
 						if (
 							event.toolName === "yield" &&
@@ -3642,6 +3676,16 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	};
 }
 
+/** One report of the async job a kept-alive agent's later turn runs as; see {@link ExecutorOptions.onWakeJob}. */
+export interface WakeJobUpdate {
+	/** The turn's job, e.g. `<agentId>-2`. */
+	jobId: string;
+	state: "running" | "completed" | "failed";
+	/** Progress line while running; the delivered result or failure once settled. */
+	text: string;
+	progress: AgentProgress;
+}
+
 /** Inputs for {@link attachIrcWakeTurnMonitor}. */
 export interface IrcWakeTurnMonitorOptions {
 	/** Registry id of the kept-alive subagent whose undriven turns are monitored. */
@@ -3670,6 +3714,8 @@ export interface IrcWakeTurnMonitorOptions {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
 	artifactsDir?: string;
+	/** See {@link ExecutorOptions.onWakeJob}. */
+	onWakeJob?: (update: WakeJobUpdate) => void;
 }
 
 /** Sender + message id of one `irc:incoming` record that woke a turn. */
@@ -4021,13 +4067,32 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				manager.register(
 					"task",
 					id,
-					({ signal, reportProgress }) => {
+					({ jobId, signal, reportProgress }) => {
 						signal.addEventListener("abort", () => jobCancel.abort(signal.reason), { once: true });
+						const report = (state: WakeJobUpdate["state"], text: string, progress: AgentProgress): void => {
+							try {
+								options.onWakeJob?.({ jobId, state, text, progress });
+							} catch (error) {
+								logger.warn("IRC wake-turn job report failed", {
+									id,
+									error: error instanceof Error ? error.message : String(error),
+								});
+							}
+						};
+						const runningText = `Running background task ${id}...`;
 						// The progress record is what `wait` reads the turn's stage and estimate from.
 						reportJobProgress = progress => {
-							void reportProgress(`Running background task ${id}...`, { progress: [progress] });
+							void reportProgress(runningText, { progress: [progress] });
+							report("running", runningText, progress);
 						};
-						return untilAborted(signal, outcome.promise);
+						report("running", runningText, turnMonitor.progress);
+						const settled = untilAborted(signal, outcome.promise);
+						settled.then(
+							result => report("completed", result.text, turnMonitor.progress),
+							(error: unknown) =>
+								report("failed", error instanceof Error ? error.message : String(error), turnMonitor.progress),
+						);
+						return settled;
 					},
 					{
 						id,
@@ -5273,6 +5338,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		eventBus: options.eventBus,
 		subagentEventBus: options.subagentEventBus,
 		parentToolCallId: options.parentToolCallId,
+		onWakeJob: options.onWakeJob,
 		sessionFile: subtaskSessionFile,
 		maxRuntimeMs,
 		softRequestBudget,
@@ -5405,8 +5471,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.perCallModelGrants && model) {
 				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
 			}
-			// The exact-name `task.agentServiceTierOverrides` entry dispatch resolved
-			// for this agent. The session evaluates it against its final model —
+			// The tagged or exact-name override tier dispatch resolved for this
+			// agent. The session evaluates it against its final model —
 			// including patterns only it can resolve — so a concrete tier lands on
 			// exactly that model's family, and persists the result (even empty) so
 			// hot and cold revival restore it instead of re-deriving `tier.subagent`.
@@ -5635,6 +5701,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					credentialSourceSessionId: options.credentialSourceSessionId,
 					oauthAccountPools: options.oauthAccountPools,
 					inheritedSessionAgents: options.inheritedSessionAgents,
+					inheritedNamedSecrets: options.inheritedNamedSecrets,
+					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:
@@ -5669,6 +5737,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
 					longLogReadScope,
+					allowRestrictedExtensionTools: !longLogReadScope && options.allowRestrictedExtensionTools,
 					requireYieldTool: structured,
 					contextFiles: options.contextFiles,
 					noContextFiles: options.noContextFiles,

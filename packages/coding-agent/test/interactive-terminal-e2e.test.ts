@@ -4,14 +4,26 @@ import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgDisplayToolActivity, cfgTerminalProgramStatus } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { MULTIPLEXER_ENV_KEYS } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { interactiveFixture } from "./helpers/ucodingagen25";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 function dump(label: string, rows: readonly string[]): void {
 	console.log(`==== ${label} ====`);
 	for (const [i, row] of rows.entries()) console.log(String(i).padStart(3), JSON.stringify(row));
+}
+
+function directTerminalEnv(): Record<string, undefined> {
+	const overrides: Record<string, undefined> = {};
+	if (!insideMultiplexer(Bun.env)) return overrides;
+	// Grid-owning muxes are detected by standalone markers, including the TERM fallback.
+	for (const key of Object.keys(Bun.env)) {
+		const probeKey = process.platform === "win32" ? key.toUpperCase() : key;
+		if (insideMultiplexer({ [probeKey]: Bun.env[key] })) overrides[key] = undefined;
+	}
+	return overrides;
 }
 
 describe("libkitty end-to-end", () => {
@@ -1108,9 +1120,7 @@ describe("libkitty end-to-end", () => {
 		const QUERY = "\x1b]7501;?\x1b\\";
 		const reply = "\x1b]7501;?:states=working,blocked\x1b\\";
 		const count = (text: string) => term.memory.output.join("").split(text).length - 1;
-		const savedEnv = new Map(MULTIPLEXER_ENV_KEYS.map(key => [key, Bun.env[key]] as const));
-		for (const key of MULTIPLEXER_ENV_KEYS) delete Bun.env[key];
-		try {
+		await withEnv(directTerminalEnv(), async () => {
 			cfgTerminalProgramStatus.set(session.settings, true);
 			await mode.init({ suppressWelcomeIntro: true });
 			await term.settle();
@@ -1138,28 +1148,18 @@ describe("libkitty end-to-end", () => {
 			cfgTerminalProgramStatus.set(session.settings, true);
 			await term.settle();
 			expect(count(QUERY)).toBe(3);
-		} finally {
-			for (const [key, value] of savedEnv) {
-				if (value === undefined) delete Bun.env[key];
-				else Bun.env[key] = value;
-			}
-		}
+		});
 	});
 
 	it("skips the OSC 7501 query in a multiplexer pane", async () => {
 		const { mode, term } = fixture;
 		const session = fixture.session;
-		const savedTmux = Bun.env.TMUX;
-		Bun.env.TMUX = "/tmp/tmux-1,1,0";
-		try {
+		await withEnv({ ...directTerminalEnv(), TMUX: "/tmp/tmux-1,1,0" }, async () => {
 			cfgTerminalProgramStatus.set(session.settings, true);
 			await mode.init({ suppressWelcomeIntro: true });
 			await term.settle();
 			expect(term.memory.output.join("")).not.toContain("\x1b]7501;?");
-		} finally {
-			if (savedTmux === undefined) delete Bun.env.TMUX;
-			else Bun.env.TMUX = savedTmux;
-		}
+		});
 	});
 
 	it("shows the thinking level beside the model name and drops it for a model without thinking", async () => {

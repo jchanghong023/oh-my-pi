@@ -141,6 +141,7 @@
 		"dialog",
 		"handleDialog",
 		"setDialogs",
+		"pageDialogs",
 		"ariaSnapshot",
 		"a11y",
 		"webmcpList",
@@ -171,6 +172,7 @@
 		"drag",
 		"scrollIntoView",
 		"select",
+		"form",
 		"uploadFile",
 		"waitForUrl",
 		"text",
@@ -206,6 +208,7 @@
 		"initScripts",
 		"waitForDownload",
 		"downloads",
+		"fetchFile",
 		"clearConsole",
 		"traceStart",
 		"traceStop",
@@ -358,6 +361,7 @@
 		const element = {};
 		const renderedArgs = handleArgs.map(value => JSON.stringify(value)).join(", ");
 		element.toString = () => `<element tab.${handleMethod}(${renderedArgs}) on ${name}>`;
+		Object.defineProperty(element, inspectCustom, { value: element.toString });
 		for (const method of elementMethods) {
 			element[method] = (...args) =>
 				callValue(name, [
@@ -370,6 +374,7 @@
 	const makeFrame = (name, selector) => {
 		const frame = {};
 		frame.toString = () => `<frame tab.frame(${JSON.stringify(selector)}) on ${name}>`;
+		Object.defineProperty(frame, inspectCustom, { value: frame.toString });
 		for (const method of frameMethods) {
 			frame[method] = (...args) =>
 				callValue(name, [
@@ -388,6 +393,8 @@
 		const tab = {};
 		Object.defineProperty(tab, "name", { value: name, enumerable: true });
 		tab.toString = () => `<tab ${name}>`;
+		// `print(tab)` shows the handle, not its hundred-odd helper methods.
+		Object.defineProperty(tab, inspectCustom, { value: tab.toString });
 		for (const method of directMethods) {
 			tab[method] = (...args) => callValue(name, [{ method, args: encodeArgs("tab helper argument", args) }]);
 		}

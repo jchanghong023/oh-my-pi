@@ -13,7 +13,11 @@ import type { AgentSessionEvent } from "../session/agent-session-events";
 import { isUserAuthoredMessage } from "../session/messages";
 import { asyncJobState, isSettledJobFrame } from "../session/transcript/tool-execution";
 import { diffStats, type Operation } from "../tools/details/edit";
-import { bashFileChangeDispatches, type ToolCommandDispatch, toolCommandDispatches } from "../tools/tool-commands";
+import {
+	bashFileChangeDispatches as fileChangeDispatches,
+	type ToolCommandDispatch,
+	toolCommandDispatches,
+} from "../tools/tool-commands";
 import type { EditBodyPart, EditCard, EditTerm } from "../ui/tools/edit";
 import "../ui/styles/tools/block";
 import "../ui/styles/tools/edit";
@@ -47,7 +51,7 @@ type ToolResultEvent = Extract<AgentSessionEvent, { type: "tool_execution_end" }
 
 type CardView = "header" | "preview" | "expanded";
 
-function bashJobId(details: unknown): string | undefined {
+function jobIdFromDetails(details: unknown): string | undefined {
 	if (!isRecord(details) || !isRecord(details.async)) return undefined;
 	return typeof details.async.jobId === "string" ? details.async.jobId : undefined;
 }
@@ -101,6 +105,10 @@ function isFileTool(name: string): boolean {
 	return name === "edit" || name === "apply_patch" || name === "write";
 }
 
+function isSnapshotTool(name: string): boolean {
+	return name === "bash" || name === "eval";
+}
+
 /**
  * Editor chrome: its rows can never be retired into terminal history. The turn's
  * diffs are live content: the upstream edit cards (`Edit: <path> [+N/-M]`, numbered
@@ -112,10 +120,10 @@ export class CompactFileDiff {
 	#calls = new Map<string, "live" | "replay">();
 	#owner?: TurnOwner;
 	#resultOrigins = new WeakMap<ToolResultEvent, TurnOwner>();
-	#bashLaunches = new Map<string, TurnOwner>();
-	// Once Bash returns, the job ID keeps its ownership independent of later tool-call IDs.
-	#bashJobs = new Map<string, TurnOwner>();
-	#notedBashStarts = new WeakSet<object>();
+	#jobLaunches = new Map<string, TurnOwner>();
+	// Once the tool returns, the job ID keeps its ownership independent of later tool-call IDs.
+	#jobs = new Map<string, TurnOwner>();
+	#notedJobStarts = new WeakSet<object>();
 	#expanded = false;
 	#offset = 0;
 	#maxOffset = 0;
@@ -142,18 +150,19 @@ export class CompactFileDiff {
 
 	/** Capture ownership before serialized UI work can lag behind the session. */
 	noteResultArrival(event: AgentSessionEvent): void {
-		if (event.type === "tool_execution_start" && event.toolName === "bash" && !this.#notedBashStarts.has(event)) {
-			this.#notedBashStarts.add(event);
-			this.#bashLaunches.set(event.toolCallId, this.#currentTurn());
+		if (event.type === "tool_execution_start" && isSnapshotTool(event.toolName) && !this.#notedJobStarts.has(event)) {
+			this.#notedJobStarts.add(event);
+			this.#jobLaunches.set(event.toolCallId, this.#currentTurn());
 		}
-		if (event.type !== "tool_execution_end" || (event.toolName !== "bash" && !isFileTool(event.toolName))) return;
+		if (event.type !== "tool_execution_end" || (!isSnapshotTool(event.toolName) && !isFileTool(event.toolName)))
+			return;
 		if (!this.#resultOrigins.has(event)) {
-			const launch = event.toolName === "bash" ? this.#bashLaunches.get(event.toolCallId) : undefined;
+			const launch = isSnapshotTool(event.toolName) ? this.#jobLaunches.get(event.toolCallId) : undefined;
 			if (launch) {
-				this.#bashLaunches.delete(event.toolCallId);
+				this.#jobLaunches.delete(event.toolCallId);
 				const details = event.result.details;
-				const jobId = asyncJobState(details) === "running" ? bashJobId(details) : undefined;
-				if (jobId !== undefined) this.#bashJobs.set(jobId, launch);
+				const jobId = asyncJobState(details) === "running" ? jobIdFromDetails(details) : undefined;
+				if (jobId !== undefined) this.#jobs.set(jobId, launch);
 			}
 			this.#resultOrigins.set(event, launch ?? this.#currentTurn());
 		}
@@ -169,13 +178,18 @@ export class CompactFileDiff {
 			return;
 		}
 		if (event.type === "tool_execution_update") {
-			if (event.toolName !== "bash" || !isSettledJobFrame(event.partialResult.details)) return;
-			const jobId = bashJobId(event.partialResult.details);
+			if (!isSnapshotTool(event.toolName) || !isSettledJobFrame(event.partialResult.details)) return;
+			const jobId = jobIdFromDetails(event.partialResult.details);
 			if (jobId === undefined) return;
-			const launch = this.#bashJobs.get(jobId) ?? this.#bashLaunches.get(event.toolCallId);
-			if (!this.#bashJobs.delete(jobId)) this.#bashLaunches.delete(event.toolCallId);
+			const launch = this.#jobs.get(jobId) ?? this.#jobLaunches.get(event.toolCallId);
+			if (!this.#jobs.delete(jobId)) this.#jobLaunches.delete(event.toolCallId);
 			const current = this.#currentTurn();
-			if (launch ? !this.#sameTurn(launch, current) : !this.#hasBackgroundResult(event.toolCallId, jobId)) return;
+			if (
+				launch
+					? !this.#sameTurn(launch, current)
+					: !this.#hasBackgroundResult(event.toolCallId, event.toolName, jobId)
+			)
+				return;
 			this.#observeResult(current, event.toolCallId, event.toolName, event.partialResult);
 			return;
 		}
@@ -183,8 +197,8 @@ export class CompactFileDiff {
 		const origin = this.#resultOrigins.get(event);
 		if (!origin) return;
 		this.#resultOrigins.delete(event);
-		// The initial Bash return is only a running snapshot; the final job frame owns its changes.
-		if (event.toolName === "bash" && asyncJobState(event.result.details) === "running") return;
+		// The initial background return is only a running snapshot; the final job frame owns its changes.
+		if (isSnapshotTool(event.toolName) && asyncJobState(event.result.details) === "running") return;
 		const current = this.#currentTurn();
 		if (this.#sameTurn(origin, current)) {
 			this.#observeResult(current, event.toolCallId, event.toolName, event.result, event.isError);
@@ -219,22 +233,22 @@ export class CompactFileDiff {
 				const message = messages[index]!;
 				if (
 					message.role !== "toolResult" ||
-					(message.toolName !== "bash" && !isFileTool(message.toolName)) ||
+					(!isSnapshotTool(message.toolName) && !isFileTool(message.toolName)) ||
 					this.#calls.has(message.toolCallId)
 				)
 					continue;
 				let result: unknown = message;
-				if (message.toolName === "bash" && asyncJobState(message.details) === "running") {
+				if (isSnapshotTool(message.toolName) && asyncJobState(message.details) === "running") {
 					// As in the detailed transcript, only the cached final frame supersedes the
 					// persisted running snapshot. No final frame yet also means no replay claim.
-					const jobId = bashJobId(message.details);
+					const jobId = jobIdFromDetails(message.details);
 					if (jobId === undefined) continue;
 					updates ??= this.ctx.viewSession.activeToolExecutionUpdates();
 					const frame = updates.find(
 						update =>
 							update.toolCallId === message.toolCallId &&
-							update.toolName === "bash" &&
-							bashJobId(update.partialResult.details) === jobId,
+							update.toolName === message.toolName &&
+							jobIdFromDetails(update.partialResult.details) === jobId,
 					)?.partialResult;
 					if (!isSettledJobFrame(frame?.details)) continue;
 					result = frame;
@@ -257,17 +271,17 @@ export class CompactFileDiff {
 	}
 
 	/** A focus switch can attach after launch; only the selected turn's own result can bind such a frame. */
-	#hasBackgroundResult(toolCallId: string, jobId: string): boolean {
+	#hasBackgroundResult(toolCallId: string, toolName: string, jobId: string): boolean {
 		const messages = this.ctx.viewSession.agent.state.messages;
 		for (let index = messages.length - 1; index >= 0; index--) {
 			const message = messages[index]!;
 			if (isAuthoredPrompt(message)) return false;
 			if (
 				message.role === "toolResult" &&
-				message.toolName === "bash" &&
+				message.toolName === toolName &&
 				message.toolCallId === toolCallId &&
 				asyncJobState(message.details) === "running" &&
-				bashJobId(message.details) === jobId
+				jobIdFromDetails(message.details) === jobId
 			)
 				return true;
 		}
@@ -315,14 +329,13 @@ export class CompactFileDiff {
 	}
 
 	#collectResult(toolCallId: string, toolName: string, result: unknown, isError: boolean | undefined): boolean {
-		if (toolName === "bash") {
-			// A shell can fail after it or a child has already changed a file.
+		if (isSnapshotTool(toolName)) {
+			// The tool can fail after it or a child has already changed a file.
 			const origin = { toolCallId };
 			const first = this.#turn.length;
-			const changed = this.#collectDispatches(origin, toolCommandDispatches(toolName, result));
-			return (
-				this.#collectDispatches(origin, bashFileChangeDispatches(result), [first, this.#turn.length]) || changed
-			);
+			const changed =
+				toolName === "bash" && this.#collectDispatches(origin, toolCommandDispatches(toolName, result));
+			return this.#collectDispatches(origin, fileChangeDispatches(result), [first, this.#turn.length]) || changed;
 		}
 		if (isError || isToolDiffResultError(result) || !isRecord(result)) return false;
 		return this.#collectDetails({ toolCallId }, toolName, result.details);
@@ -428,8 +441,8 @@ export class CompactFileDiff {
 	clear(): void {
 		this.#turn = [];
 		this.#calls.clear();
-		this.#bashLaunches.clear();
-		this.#bashJobs.clear();
+		this.#jobLaunches.clear();
+		this.#jobs.clear();
 		this.#owner = undefined;
 		this.#resetPreview();
 		this.onChange();

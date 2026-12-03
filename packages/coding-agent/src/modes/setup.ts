@@ -5,7 +5,7 @@
  * application's settings, theme service and model registry.
  */
 import { type JSXNode, jsx, type PageProps, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
+import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 import { getAgentDir, VERSION } from "@oh-my-pi/pi-utils";
 import { cfgDisabledProviders, cfgModelRoleStorage } from "../config/model-settings";
 import type { Settings } from "../config/settings";
@@ -62,7 +62,7 @@ const TERMINAL_ONLY_SCENES: Record<string, true> = {
 /** Scenes whose question only applies on some installs. */
 const SCENE_APPLIES: Record<string, () => boolean | Promise<boolean>> = {
 	// A terminal serving Glyph Protocol draws omp's icons without a Nerd Font.
-	"glyph-mode": () => !terminalIdentity().glyphs,
+	"glyph-mode": () => !terminalCapabilities().glyphs,
 };
 
 /** Bind application preferences and runtime effects to the setup presentation. */

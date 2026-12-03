@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { MockHandler, MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
@@ -24,6 +24,7 @@ import { withTimeout } from "@oh-my-pi/pi-utils";
 import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { submitDraft } from "./helpers/tcodingagen16";
 
 const COLLAB_PROMPT_TYPE = "collab-prompt";
 const IMAGE_SOURCE_PATH = "/tmp/private-project/screenshot.png";
@@ -74,8 +75,11 @@ async function runWithYield<T>(session: AgentSession, fn: () => T | Promise<T>):
 	return result as T;
 }
 
-/** Installs a `pause` tool whose first execution blocks until released or aborted. */
-function pauseTool(session: AgentSession, options: { interruptible?: boolean; concurrency?: "exclusive" } = {}) {
+/**
+ * Installs a `pause` tool whose calls run one at a time (each gives up when aborted while waiting on the calls
+ * before it) and whose first execution blocks until released or aborted.
+ */
+function pauseTool(session: AgentSession, options: { interruptible?: boolean } = {}) {
 	const started = Promise.withResolvers<void>();
 	const released = Promise.withResolvers<void>();
 	const aborted = Promise.withResolvers<void>();
@@ -87,7 +91,9 @@ function pauseTool(session: AgentSession, options: { interruptible?: boolean; co
 		description: "Wait for release",
 		parameters: schema,
 		...options,
-		async execute(_id, params, signal) {
+		async execute(_id, params, signal, _onUpdate, context) {
+			await context!.toolCall!.earlierSettled!(() => true);
+			signal?.throwIfAborted();
 			executed.push(params.value ?? "pause");
 			if (executed.length === 1) {
 				signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
@@ -130,7 +136,11 @@ describe("AgentSession queued steer delivery", () => {
 	/** Strings are shorthand for a single-text-block response. */
 	function createSession(responses: Array<MockHandler | string>, promptTemplates: PromptTemplate[] = []) {
 		const mock = { responses: responses.map(r => (typeof r === "string" ? { content: [r] } : r)) };
-		const { session, mock: model } = harness.create({ mock, promptTemplates });
+		const { session, mock: model } = harness.create({
+			mock,
+			promptTemplates,
+			agent: { getToolContext: toolCall => ({ toolCall }) as AgentToolContext },
+		});
 		return { session, sessionManager: session.sessionManager, mock: model };
 	}
 
@@ -169,7 +179,7 @@ describe("AgentSession queued steer delivery", () => {
 		return {
 			ctx,
 			submit: async (text: string) => {
-				await ctx.composer.onSubmit?.(text);
+				await submitDraft(ctx.composer, text);
 			},
 		};
 	}
@@ -453,8 +463,8 @@ describe("AgentSession queued steer delivery", () => {
 					hasActiveOmfg: () => false,
 				});
 				new InputController(ctx).setupEditorSubmitHandler();
-				await ctx.composer.onSubmit?.("change direction");
-				await ctx.composer.onSubmit?.("");
+				await ctx.composer.onSubmit?.("change direction", ["change direction"]);
+				await ctx.composer.onSubmit?.("", []);
 			},
 		],
 		[
@@ -518,7 +528,9 @@ describe("AgentSession queued steer delivery", () => {
 		});
 
 		expect(queuedShape).toEqual(["ultrathink-notice", "user"]);
-		expect(cleared.steering).toEqual([{ text: "ultrathink fix it", images: undefined }]);
+		expect(cleared.steering).toEqual([
+			{ text: "ultrathink fix it", richText: ["ultrathink fix it"], images: undefined },
+		]);
 		expect(hasQueuedAfterClear).toBe(false);
 	});
 
@@ -584,7 +596,7 @@ describe("AgentSession queued steer delivery", () => {
 			return session.getQueuedMessages();
 		});
 
-		expect(queued).toEqual({ steering: [SKILL_INVOCATION], followUp: [], liveSteered: 0 });
+		expect(queued).toMatchObject({ steering: [SKILL_INVOCATION], followUp: [], liveSteered: 0 });
 		expect(session.messages.filter(m => m.role === "custom" && m.customType === "skill-prompt")).toMatchObject([
 			{ content: expect.stringContaining("focus on risks\nand correctness") },
 		]);
@@ -743,7 +755,7 @@ describe("AgentSession queued steer delivery", () => {
 			});
 
 			expect(promoted).toBe(true);
-			expect(queued).toEqual({
+			expect(queued).toMatchObject({
 				steering: ["existing", "duplicate"],
 				followUp: ["unrelated", "duplicate"],
 				liveSteered: 0,
@@ -789,7 +801,11 @@ describe("AgentSession queued steer delivery", () => {
 				// raw-text record must follow so the caller can still remove it by the
 				// exact "/cmd args" it originally submitted.
 				expect(session.promoteQueuedMessage("/cmd args")).toBe(true);
-				expect(session.getQueuedMessages()).toEqual({ steering: ["Expanded args"], followUp: [], liveSteered: 0 });
+				expect(session.getQueuedMessages()).toMatchObject({
+					steering: ["Expanded args"],
+					followUp: [],
+					liveSteered: 0,
+				});
 				expect(session.removeQueuedMessage("/cmd args", "steering")).toBe(true);
 				expect(session.getQueuedMessages().steering).toEqual([]);
 			} finally {
@@ -872,7 +888,7 @@ describe("AgentSession queued steer delivery", () => {
 		it("wakes an idle follow-up with one queue_update and rejects a stale promotion without replaying it", async () => {
 			const { session, mock } = createSession(["delivered"]);
 			await session.followUp("wake me");
-			expect(session.getQueuedMessages()).toEqual({ steering: [], followUp: ["wake me"], liveSteered: 0 });
+			expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: ["wake me"], liveSteered: 0 });
 			const delivered = nextUserMessage(session, "wake me");
 			const updates: object[] = [];
 			const unsubscribe = session.subscribe(event => {
@@ -898,7 +914,7 @@ describe("AgentSession queued steer delivery", () => {
 				const calls = ["first", "second"].map(value => ({ ...PAUSE_CALL, id: value, arguments: { value } }));
 				const { session } = createSession([{ content: calls }, "steered"]);
 				// "wait" mode spares only side-effecting work; interruptible waits are cut short in either mode.
-				const tool = pauseTool(session, { concurrency: "exclusive", interruptible: mode === "immediate" });
+				const tool = pauseTool(session, { interruptible: mode === "immediate" });
 				session.setInterruptMode(mode);
 				session.setSteeringMode("one-at-a-time");
 				session.setFollowUpMode("one-at-a-time");

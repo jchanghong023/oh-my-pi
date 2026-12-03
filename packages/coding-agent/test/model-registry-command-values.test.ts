@@ -298,26 +298,45 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		expect(await resolveConfigValue(config)).toBe("rotated");
 	});
 
-	test("refresh('online') re-runs a command-backed API key only when credentials refresh is requested", async () => {
-		const { registry, model, tokenFile, counterFile } = trackedProxy("stale-key", { authHeader: true });
-		expect(await registry.getApiKey(model)).toBe("stale-key");
-		expect(runs(counterFile)).toBe("1");
+	test.each(["apiKey", "header", "stored key"] as const)(
+		"online refresh only resolves a command-backed %s on opt-in",
+		async field => {
+			const tokenFile = file("token.txt", "stale-key");
+			const counterFile = file("counter.txt");
+			const command = tokenCommand(tokenFile, counterFile);
+			const { registry, model } = proxy({
+				...(field === "apiKey" && { apiKey: command, authHeader: true }),
+				...(field === "header" && { apiKey: "static-key", headers: { "x-tenant-token": command } }),
+				...(field === "stored key" && { auth: "none" }),
+			});
+			if (field === "stored key") {
+				await authStorage.credentials.set(model.provider, { type: "api_key", key: command });
+			}
+			await registry.refresh("online-if-uncached");
+			await registry.refresh("offline", { refreshCommandCredentials: true });
+			await registry.refresh("online");
+			expect(runs(counterFile)).toBe("");
 
-		fs.writeFileSync(tokenFile, "fresh-key");
-		// Background / policy reloads and passive online discovery must not spawn credential helpers.
-		await registry.refresh("online-if-uncached");
-		await registry.refresh("offline");
-		await registry.refresh("online");
-		expect(await registry.getApiKey(model)).toBe("stale-key");
-		expect(runs(counterFile)).toBe("1");
+			const header = field === "apiKey" ? "Authorization" : "x-tenant-token";
+			const requestCredential = async () => {
+				const current = registry.find(model.provider, model.id);
+				if (field === "stored key") return current && (await registry.getApiKey(current));
+				return current && (await registry.resolveModelHeaders(current))?.[header];
+			};
+			const prefix = field === "apiKey" ? "Bearer " : "";
+			expect(await requestCredential()).toBe(`${prefix}stale-key`);
+			expect(runs(counterFile)).toBe("1");
+			fs.writeFileSync(tokenFile, "fresh-key");
+			await registry.refresh("online");
+			expect(await requestCredential()).toBe(`${prefix}stale-key`);
+			expect(runs(counterFile)).toBe("1");
 
-		// User-facing recovery: `omp models refresh`, TUI F5.
-		await registry.refresh("online", { refreshCommandCredentials: true });
-		expect(await registry.getApiKey(model)).toBe("fresh-key");
-		expect(runs(counterFile)).toBe("11");
-		const refreshed = registry.find("custom-proxy", "custom-model");
-		expect(refreshed && (await registry.resolveModelHeaders(refreshed))?.Authorization).toBe("Bearer fresh-key");
-	});
+			// User-facing recovery: `omp models refresh`, TUI F5.
+			await registry.refresh("online", { refreshCommandCredentials: true });
+			expect(runs(counterFile)).toBe("11");
+			expect(await requestCredential()).toBe(`${prefix}fresh-key`);
+		},
+	);
 
 	test("failed commands back off until refresh('online') retries them", async () => {
 		const { registry, model, tokenFile, counterFile } = trackedProxy("FAIL", { authHeader: true });

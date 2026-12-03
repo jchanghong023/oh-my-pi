@@ -4,6 +4,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { submitDraft } from "./helpers/tcodingagen16";
 import { createModeHarness } from "./helpers/tcodingagen19";
 
 it.each([
@@ -31,7 +32,7 @@ it.each([
 		await mode.init({ suppressWelcomeIntro: true });
 		if (ordered) {
 			pendingInput = mode.getUserInput();
-			await mode.composer.onSubmit?.('/loopn "Inspect the task" "Send the follow-up"');
+			await submitDraft(mode.composer, '/loopn "Inspect the task" "Send the follow-up"');
 			expect(mode.loopNActive).toBe(true);
 			const input = await pendingInput;
 			expect(input.text).toBe("Inspect the task");

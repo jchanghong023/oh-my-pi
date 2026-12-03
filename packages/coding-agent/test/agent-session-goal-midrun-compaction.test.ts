@@ -22,6 +22,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { submitDraft } from "./helpers/tcodingagen16";
 
 const SUMMARY = "MID-RUN-COMPACTED";
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -259,7 +260,6 @@ describe("AgentSession mid-run threshold compaction", () => {
 			description: "Wait for the batch test to release the first call",
 			parameters: schema,
 			interruptible: true,
-			concurrency: "exclusive",
 			async execute(_id, { cmd }, signal) {
 				if (cmd === "first") {
 					firstStarted.resolve();
@@ -294,17 +294,27 @@ describe("AgentSession mid-run threshold compaction", () => {
 		mockCompaction();
 
 		const supplement = "Include the migration notes";
+		const completedAtDelivery: string[][] = [];
+		session.subscribe(event => {
+			if (event.type !== "message_start" || event.message.role !== "user") return;
+			const { content } = event.message;
+			const isSupplement =
+				typeof content === "string"
+					? content === supplement
+					: content.some(part => part.type === "text" && part.text === supplement);
+			if (isSupplement) completedAtDelivery.push([...completed].sort());
+		});
 		const run = session.prompt("Begin the release");
 		try {
 			expect(await settles(firstStarted.promise)).toBe(true);
-			await ctx.composer.onSubmit?.(supplement);
+			await submitDraft(ctx.composer, supplement);
 			expect(observedContexts).toHaveLength(1);
 		} finally {
 			releaseFirst.resolve();
 			await run;
 		}
 
-		expect(completed).toEqual(["first", "second"]);
+		expect(completedAtDelivery).toEqual([["first", "second"]]);
 		expect(nextContext()).toContain(SUMMARY);
 		expect(nextContext()).toContain(supplement);
 		expect(session.getLocalGoalModeState()).toMatchObject({ autoOrchestrate: true, goal: { id: goal.goal.id } });

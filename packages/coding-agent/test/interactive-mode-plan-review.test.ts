@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, AgentBusyError, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
@@ -25,6 +25,7 @@ import type { PlanReviewAnnotationState } from "@oh-my-pi/pi-coding-agent/modes/
 import { planSaveFileName } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-autosave";
 import { cfgPlanAutosave, cfgPlanAutosaveDir } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { FollowUpOptions, QueueAdmissionOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1257,11 +1258,25 @@ describe("InteractiveMode plan review rendering", () => {
 			if (streaming && !(options as { streamingBehavior?: string } | undefined)?.streamingBehavior) {
 				throw new AgentBusyError();
 			}
+			options?.onPromptAdmitted?.();
 			return true;
 		});
-		vi.spyOn(session, "followUp").mockImplementation(async (text, _images, options) => {
+		function followUp(
+			text: string,
+			images: ImageContent[] | undefined,
+			options: FollowUpOptions & QueueAdmissionOptions,
+		): Promise<boolean>;
+		function followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void>;
+		async function followUp(
+			text: string,
+			_images?: ImageContent[],
+			options?: FollowUpOptions & Partial<QueueAdmissionOptions>,
+		): Promise<boolean | void> {
+			if (options?.reportAdmission && options.isStillCurrent?.() === false) return false;
 			calls.push({ type: "followUp", text, options });
-		});
+			return options?.reportAdmission ? true : undefined;
+		}
+		vi.spyOn(session, "followUp").mockImplementation(followUp);
 		// `handleCompactCommand` gates on at least two session messages.
 		session.sessionManager.appendMessage({ role: "user", content: "seed one", timestamp: Date.now() - 2 });
 		session.sessionManager.appendMessage({ role: "user", content: "seed two", timestamp: Date.now() - 1 });
@@ -1383,6 +1398,26 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(session.isPlanInternalAbortPending).toBe(false);
 		},
 	);
+
+	it("executes on the pre-plan model when approve-and-compact finds nothing to compact", async () => {
+		await enterPlanMode({ default: SONNET, plan: OPUS });
+		// Two short messages pass the command's gate but fit the kept tail: session.compact() rejects as a no-op.
+		session.sessionManager.appendMessage({ role: "user", content: "seed one", timestamp: Date.now() - 2 });
+		session.sessionManager.appendMessage({ role: "user", content: "seed two", timestamp: Date.now() - 1 });
+		pick("compact");
+		let executedOn: string | undefined;
+		vi.spyOn(session, "prompt").mockImplementation(async () => {
+			executedOn = session.model?.id;
+			return undefined as never;
+		});
+		const error = vi.spyOn(mode, "showError");
+
+		await approve();
+
+		expect(error).not.toHaveBeenCalled();
+		expect(executedOn).toBe(SONNET_ID);
+		expect(session.model?.id).toBe(SONNET_ID);
+	});
 
 	it("surfaces a compaction throw and still clears the internal-abort flag", async () => {
 		await planReady();

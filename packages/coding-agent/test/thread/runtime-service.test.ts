@@ -102,6 +102,7 @@ describe("runtime thread services: async jobs", () => {
 		expect(() => manager.register("task", "second main job", async () => "not reached", { ownerId: "Main" })).toThrow(
 			/Background job limit reached/,
 		);
+		expect(id).toBe("fixture-job");
 		const job = manager.getJob(id);
 		expect(job?.status).toBe("running");
 		expect(job?.ownerId).toBe("Worker");

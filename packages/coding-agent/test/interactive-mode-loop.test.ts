@@ -8,6 +8,7 @@ import type { LoopConditionVerdict } from "@oh-my-pi/pi-coding-agent/modes/loop-
 import { cfgLoopMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { submitDraft } from "./helpers/tcodingagen16";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode loop auto-submit", () => {
@@ -254,7 +255,7 @@ describe("InteractiveMode loop auto-submit", () => {
 		mode.disableLoopMode();
 		const resolved = armLoop();
 
-		await mode.composer.onSubmit?.("/skill:recap go");
+		await mode.composer.onSubmit?.("/skill:recap go", ["/skill:recap go"]);
 		expect(promptCustomMessage).toHaveBeenCalledTimes(1);
 		expect(mode.loopPrompt).toBe("/skill:recap go");
 		expect(resolved).toHaveLength(0);
@@ -290,7 +291,7 @@ describe("InteractiveMode loop auto-submit", () => {
 		const second = "review the result";
 
 		waitForInput();
-		await mode.composer.onSubmit?.(`/loopn "${first}" "${second}"`);
+		await submitDraft(mode.composer, `/loopn "${first}" "${second}"`);
 		expect(inputs.map(input => input.text)).toEqual([first]);
 		expect(inputs[0]?.expandPromptTemplates).toBe(false);
 		expect(inlineSkill).not.toHaveBeenCalled();
@@ -317,7 +318,7 @@ describe("InteractiveMode loop auto-submit", () => {
 		mode.finishPendingSubmission(inputs[2]!);
 
 		waitForInput();
-		await mode.composer.onSubmit?.("/loopn");
+		await submitDraft(mode.composer, "/loopn");
 		await tick();
 		expect(inputs.map(input => input.text)).toEqual([first, second, first]);
 		expect(status).toHaveBeenLastCalledWith("loopn", undefined);
@@ -328,7 +329,7 @@ describe("InteractiveMode loop auto-submit", () => {
 		const background = vi.spyOn(session, "hasUnsettledAsyncJobTree").mockReturnValue(true);
 		const firstInput = mode.getUserInput();
 		pendingInput = firstInput;
-		await mode.composer.onSubmit?.('/loopn "first task" "second task"');
+		await submitDraft(mode.composer, '/loopn "first task" "second task"');
 		expect(mode.loopNActive).toBe(true);
 		mode.finishPendingSubmission(await firstInput);
 

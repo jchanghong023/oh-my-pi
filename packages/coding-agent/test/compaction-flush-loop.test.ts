@@ -61,6 +61,18 @@ function makeBuiltinCtx(queue: CompactionQueuedMessage[]) {
 	const helpers = new UiHelpers(ctx);
 	ctx.isKnownSlashCommand = text => helpers.isKnownSlashCommand(text);
 	let sessionId = "previous";
+	const returned: CompactionQueuedMessage[] = [];
+	Object.assign(ctx, {
+		sessionManager: {
+			getSessionId: () => sessionId,
+			getBranch: () => [{ id: "origin" }],
+			getLeafId: () => "origin",
+		},
+		compactionQueueOrigin: { sessionId, leafId: "origin" },
+		restoreCompactionQueueToEditor(_status?: string, detached?: readonly CompactionQueuedMessage[]) {
+			returned.push(...(detached ?? ctx.compactionQueuedMessages));
+		},
+	});
 	ctx.handleNewCommand = async () => {
 		sessionId = "new";
 	};
@@ -69,18 +81,21 @@ function makeBuiltinCtx(queue: CompactionQueuedMessage[]) {
 		requests.push({ sessionId, text });
 		return true;
 	});
-	return { ctx, helpers, requests, sessionId: () => sessionId };
+	return { ctx, helpers, requests, returned, sessionId: () => sessionId };
 }
 
 describe("queued builtins", () => {
-	test("queued /new starts a new session before the next prompt", async () => {
-		const { helpers, requests } = makeBuiltinCtx([
+	test("queued /new returns the remaining input instead of sending it in the new session", async () => {
+		const remaining = { text: "work in the original session", mode: "steer" } as const;
+		const { helpers, requests, returned, sessionId } = makeBuiltinCtx([
 			{ text: "/new", mode: "followUp" },
-			{ text: "work in the new session", mode: "steer" },
+			remaining,
 		]);
 		await helpers.flushCompactionQueue({ willRetry: false });
 		await tick();
-		expect(requests).toEqual([{ sessionId: "new", text: "work in the new session" }]);
+		expect(sessionId()).toBe("new");
+		expect(requests).toEqual([]);
+		expect(returned).toEqual([remaining]);
 	});
 
 	test("a queued builtin without a following prompt runs locally", async () => {
@@ -147,7 +162,7 @@ describe("flushCompactionQueue loop parking", () => {
 			const { flush, prompt, pauseLoop, getLoopPrompt } = makeCtx(queued, "/void-cmd");
 			await flush();
 			await tick();
-			expect(prompt).toHaveBeenCalledWith("/void-cmd");
+			expect(prompt).toHaveBeenCalledWith("/void-cmd", { images: undefined, richText: undefined });
 			expect(pauseLoop).toHaveBeenCalledTimes(1);
 			expect(getLoopPrompt()).toBeUndefined();
 		},

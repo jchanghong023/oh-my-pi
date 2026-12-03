@@ -10,11 +10,13 @@ import {
 	getAuthBrokerSnapshotCachePath,
 	getConfigRootDir,
 	getDaemonDir,
+	getForeignConfigReviewedPath,
 	getLegacySessionOwnersDirs,
 	getPredictStateDir,
 	getSessionOwnersDir,
 	getSessionsDir,
 	getSkillDescriptionsDbPath,
+	getTaskAgentsCachePath,
 	refreshDirsFromEnv,
 	setAgentDir,
 	setProfile,
@@ -106,6 +108,34 @@ describe("XDG-aware runtime paths", () => {
 		await Bun.write(path.join(legacy, "cursor.json"), JSON.stringify({ historyId: 7 }));
 		getPredictStateDir(defaultAgentDir, "ngram");
 		expect(await Bun.file(path.join(stateDir, "cursor.json")).json()).toEqual({ historyId: 42 });
+	});
+
+	it.skipIf(!xdgPlatform)("routes the foreign config review marker to XDG state", async () => {
+		setAgentDir(defaultAgentDir);
+		expect(getForeignConfigReviewedPath()).toBe(path.join(defaultAgentDir, "foreign-config-reviewed"));
+
+		const app = await setupXdg("XDG_STATE_HOME", "state");
+		setAgentDir(defaultAgentDir);
+		expect(getForeignConfigReviewedPath(defaultAgentDir)).toBe(path.join(app, "foreign-config-reviewed"));
+	});
+
+	it.skipIf(!xdgPlatform)("adopts the legacy foreign config review marker when XDG relocates it", async () => {
+		const legacy = path.join(defaultAgentDir, "foreign-config-reviewed");
+		await Bun.write(legacy, "already reviewed\n");
+		const app = await setupXdg("XDG_STATE_HOME", "state");
+		setAgentDir(defaultAgentDir);
+
+		getForeignConfigReviewedPath();
+		expect(await Bun.file(path.join(app, "foreign-config-reviewed")).text()).toBe("already reviewed\n");
+	});
+
+	it.skipIf(!xdgPlatform)("routes the task-agent cache to XDG cache", async () => {
+		setAgentDir(defaultAgentDir);
+		expect(getTaskAgentsCachePath()).toBe(path.join(defaultAgentDir, "cache", "task-agents.bin"));
+
+		const app = await setupXdg("XDG_CACHE_HOME", "cache");
+		setAgentDir(defaultAgentDir);
+		expect(getTaskAgentsCachePath(defaultAgentDir)).toBe(path.join(app, "cache", "task-agents.bin"));
 	});
 
 	it.skipIf(!xdgPlatform)("shares the daemon runtime dir across profiles and custom agent dirs", async () => {

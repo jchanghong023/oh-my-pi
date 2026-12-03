@@ -46,7 +46,7 @@ function setup(
 	readMacFileUrls: () => Promise<string[]> = async () => [],
 ) {
 	const ctx = createInteractiveModeContext({
-		settings: Settings.isolated({ "paste.largeMenuThreshold": 20, "images.autoResize": false }),
+		settings: Settings.isolated({ "paste.largeMenuThreshold": 20, "images.noAutoResize": true }),
 		session: { prewarmModelConnection: () => {} },
 	});
 	const submitted: string[] = [];
@@ -142,7 +142,9 @@ describe("Enter while a file attachment is loading", () => {
 
 				const submission = await sent.promise;
 				await Promise.resolve();
-				expect(submission.text).toMatch(/^\[Image #1[^\]]*\] \[Image #2[^\]]*\] $/);
+				expect(submission.text).toMatch(
+					/^<IMG id="1"(?: size="\d+x\d+")?(?: path="[^"]*")?\/> <IMG id="2"(?: size="\d+x\d+")?(?: path="[^"]*")?\/> $/,
+				);
 				expect(submission.paths.map(path => (path === undefined ? undefined : normalize(path)))).toEqual(paths);
 				expect(ctx.composer.text()).toBe("next draft");
 			} finally {
@@ -197,7 +199,7 @@ describe("an image the terminal pastes (OSC 5522)", () => {
 		expect(ctx.composer.attachmentProgress(chip!)).toBeNull();
 
 		term.type("hi");
-		expect(ctx.composer.text()).toBe(`${chip!.label} hi`);
+		expect(ctx.composer.richText()).toEqual([expect.objectContaining({ type: "image", n: 1 }), " hi"]);
 		enter(false);
 		term.type("x");
 		expect(submitted).toEqual([]);

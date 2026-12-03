@@ -20,7 +20,7 @@ async function spawnScript(
 	name: string,
 	sessionId: string,
 	body: string,
-	env = process.env,
+	env: Record<string, string | undefined> = process.env,
 	file = tempDir.join(`${name}.jsonl`),
 ) {
 	const script = tempDir.join(`${name}.ts`);

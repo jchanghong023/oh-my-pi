@@ -3,12 +3,13 @@ import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
-import type { TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { RichTextPart, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { CollabController } from "../collab/controller";
 import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import type { CollabSessionState } from "../collab/protocol";
 import type { KeyId } from "../config/keybindings/key-id";
+import type { ModelSpeed } from "../config/service-tier";
 import type { KeybindingsManager } from "../config/keybindings/keybindings";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 import type { Settings } from "../config/settings";
@@ -38,7 +39,7 @@ import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import type { DroppedPrompt } from "../session/agent-session-types";
+import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
 import type { CompactMode } from "../session/compact-modes";
 import type { DisplayMode, ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -100,6 +101,7 @@ import type { ContextUsage } from "./view-model/status-line/types";
 
 export type CompactionQueuedMessage = {
 	text: string;
+	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
 	/** A LoopN item is literal text and belongs only to the cycle that queued it. */
@@ -114,6 +116,9 @@ export type CompactionQueuedMessage = {
 export type YieldCompaction = ConversationPosition & {
 	/** The submitted command, restored to the editor when the request is dequeued. */
 	text: string;
+	richText?: readonly RichTextPart[];
+	images?: ImageContent[];
+	imageLinks?: (string | undefined)[];
 	instructions?: string;
 	mode?: CompactMode;
 };
@@ -126,6 +131,7 @@ export interface GoalCommandOptions {
 
 export type SubmittedUserInput = {
 	text: string;
+	richText?: readonly RichTextPart[];
 	/** Submission time shared by the optimistic prompt bubble and its persisted turn. */
 	submittedAt?: number;
 	images?: ImageContent[];
@@ -143,7 +149,7 @@ export type SubmittedUserInput = {
 	/** False sends the text literally: no extension command, template or skill rewrite. */
 	expandPromptTemplates?: boolean;
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
-	followUps?: string[];
+	followUps?: PromptFollowUp[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -476,8 +482,8 @@ export interface InteractiveModeContext {
 	 */
 	readonly shell: Shell;
 	/**
-	 * The prompt composer (`src/ui/composer`): draft (`text()`, `setText`, `clearDraft`,
-	 * `insertTextAttachment`, `insertAtom`, `pendingImages`, `chips()`), history (`addToHistory`),
+	 * The prompt composer (`src/ui/composer`): draft (`text()`, `setText`, `setRichText`,
+	 * `clearDraft`, `insertTextAttachment`, `attachImage`, `pendingImages`, `chips()`), history (`addToHistory`),
 	 * `submit()`, state (`setState`, `setFaint`, `setBorderColor`, `setDisableSubmit`, `setSlots`)
 	 * and extension hooks (`addKeyHandler` — runs before the composer's own bindings while it has
 	 * focus, the home of app editor actions —, `addPasteHandler` — runs before the composer types
@@ -566,7 +572,12 @@ export interface InteractiveModeContext {
 	 * revives; a busy one is steered), and record it as an `omp.fleet.sent` row. Throws a
 	 * user-displayable Error when the agent cannot take it.
 	 */
-	sendToAgent(id: string, text: string, images?: readonly ImageContent[]): Promise<void>;
+	sendToAgent(
+		id: string,
+		text: string,
+		images?: readonly ImageContent[],
+		richText?: readonly RichTextPart[],
+	): Promise<void>;
 	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
 	drawsFleetReceipts(): boolean;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */
@@ -821,6 +832,12 @@ export interface InteractiveModeContext {
 	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
 	 */
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool;
+	/**
+	 * Mount the files a settled call changed outside the edit tools (its result's `details.changes`),
+	 * each as the card of the edit or write call that would have made the change, after what the
+	 * transcript holds. `at` dates them (a replayed result's time; default now).
+	 */
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void;
 	/** Mount an empty read group (`read.toolResultPreview`, expansion and presenters wired); reads join via `updateArgs`. */
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool;
 	/**
@@ -866,13 +883,13 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; loopNEntry?: true },
+		options?: { preserveDraft?: boolean; loopNEntry?: true; richText?: readonly RichTextPart[] },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
 	runYieldCompaction(): void;
 	/** Hand a queued `/compact` and the input in the compaction queue back to the editor, saying why. */
-	restoreCompactionQueueToEditor(status?: string): void;
+	restoreCompactionQueueToEditor(status?: string, detached?: readonly CompactionQueuedMessage[]): void;
 	/** Resolves once submissions reached the session (admission or pending-submission hand-off) or finished locally. */
 	waitForSubmissionDispatches(): Promise<void>;
 	/** True while a foreground submission is accepted but not yet handed to the session. */
@@ -904,12 +921,13 @@ export interface InteractiveModeContext {
 	startPendingSubmission(
 		input: {
 			text: string;
+			richText?: readonly RichTextPart[];
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
-			followUps?: string[];
+			followUps?: PromptFollowUp[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -924,13 +942,17 @@ export interface InteractiveModeContext {
 	 * Returns a dispose function that removes the signature; call it on
 	 * delivery failure so a retry can be re-marked cleanly.
 	 */
-	recordLocalSubmission(text: string, imageCount?: number): () => void;
+	recordLocalSubmission(text: string, imageCount?: number, richText?: readonly RichTextPart[]): () => void;
 	/**
 	 * Wraps `fn` in a `recordLocalSubmission` marker that is automatically
 	 * removed if `fn` rejects. Use this for the common case where a thrown
 	 * delivery error should leave the signature set untouched.
 	 */
-	withLocalSubmission<T>(text: string, fn: () => Promise<T>, options?: { imageCount?: number }): Promise<T>;
+	withLocalSubmission<T>(
+		text: string,
+		fn: () => Promise<T>,
+		options?: { imageCount?: number; richText?: readonly RichTextPart[] },
+	): Promise<T>;
 	/** Clears bookkeeping for an optimistic local user message once the matching session event arrives. */
 	clearOptimisticUserMessage(): void;
 	/** Replaces the raw optimistic user render with the canonical message emitted by the session. */
@@ -1013,7 +1035,7 @@ export interface InteractiveModeContext {
 	handleChangelogCommand(args?: string): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleToolsCommand(): void;
-	handleContextCommand(): void;
+	handleContextCommand(): Promise<void>;
 	handleDumpCommand(): Promise<void>;
 	handleDumpAllCommand(): Promise<void>;
 	handleDumpAnonCommand(): Promise<void>;
@@ -1074,8 +1096,8 @@ export interface InteractiveModeContext {
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
 	showModelSelector(options?: { temporaryOnly?: boolean }): void;
-	/** Session-only switch to an already-resolved model (`/switch <selector>`); compacts first when over context. */
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
+	/** Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts first when over context. */
+	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;
 	showUserMessageSelector(startAt?: string): Promise<void>;
 	showCopySelector(): Promise<void>;
@@ -1113,7 +1135,7 @@ export interface InteractiveModeContext {
 	 */
 	handleQueueCommand(
 		message: string,
-		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
+		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
 	): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
@@ -1179,19 +1201,22 @@ export interface InteractiveModeContext {
 	toggleThinkingBlockVisibility(): void;
 	handlePlanModeCommand(
 		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;
 	handleVibeModeCommand(
 		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 		workModeId?: WorkModeId,
 	): Promise<boolean>;
 	handleGoalModeCommand(
 		rest?: string,
-		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 		options?: GoalCommandOptions,
 	): Promise<boolean>;
-	handleGuidedGoalCommand(rest?: string, input?: Pick<SubmittedUserInput, "images" | "imageLinks">): Promise<boolean>;
+	handleGuidedGoalCommand(
+		rest?: string,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+	): Promise<boolean>;
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
 	isGuidedGoalInterviewActive(): boolean;
 	/** `/loopn` holds an ordered prompt cycle. */
@@ -1233,7 +1258,12 @@ export interface InteractiveModeContext {
 		extra?: { kind?: BlockedKind },
 	): Promise<string | undefined>;
 	hideHookSelector(): void;
-	showHookInput(title: string, placeholder?: string): Promise<string | undefined>;
+	showHookInput(
+		title: string,
+		placeholder?: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<string | undefined>;
+	invalidateSecretsAutocomplete(): void;
 	hideHookInput(): void;
 	showHookEditor(
 		title: string,

@@ -214,7 +214,7 @@ describe("advisor tool-call loop guard", () => {
 		}
 	}
 
-	it("lets an advisor read observe an earlier shared writer's final state", async () => {
+	it("lets an advisor read observe an earlier writer's final state", async () => {
 		const { advisor } = createAdvisor({ repeats: 0 });
 		const readStarted = Promise.withResolvers<void>();
 		let bytes = "old";
@@ -254,8 +254,8 @@ describe("advisor tool-call loop guard", () => {
 					let result = bytes;
 					readStarted.resolve();
 					const call = (context as (AgentToolContext & { toolCall?: ToolCallContext }) | undefined)?.toolCall;
-					if (call?.earlierEffectsSettled) {
-						await call.earlierEffectsSettled;
+					if (call?.earlierSettled) {
+						await call.earlierSettled(earlier => earlier.effect !== "read");
 						result = bytes;
 					}
 					return { content: [{ type: "text", text: result }] };

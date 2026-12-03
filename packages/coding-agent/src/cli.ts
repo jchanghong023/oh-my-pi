@@ -38,24 +38,6 @@ import {
 	SHELL_PROCESS_SELECTOR,
 } from "@oh-my-pi/pi-utils/worker-host";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
-import { isNativeShell, runNativeShell } from "./cli/native-shell";
-import { extractProfileFlags } from "./cli/profile-bootstrap";
-import { scanPrepaintArgv } from "./cli/prepaint";
-import {
-	COMPUTER_WORKER_ARG,
-	PARENT_WATCHDOG_WORKER_ARG,
-	STATS_ACTIVITY_WORKER_ARG,
-	SUBAGENT_WORKER_ARG,
-	TRANSCRIPT_INDEX_WORKER_ARG,
-} from "./cli/worker-selectors";
-import { DAEMON_WORKER_ARG } from "./daemon/protocol";
-import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
-import { stopPendingStartupComposer } from "./modes/startup-frame";
-import type * as JsProcessEntry from "./eval/js/process-entry";
-import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
-import { startParentWatchdog } from "./subprocess/parent-watchdog";
-import { encodeWorkerStdoutFrame } from "./subprocess/stdout-frame";
-import { captureProgramResumeToken } from "./utils/program-resume-token";
 import {
 	commands,
 	isHelpOrVersion,
@@ -63,7 +45,29 @@ import {
 	resolveSuperpowersInvocation,
 	resolveTopLevelCommand,
 } from "./cli-commands";
+import type * as LaunchArgs from "./cli/args";
+import { isNativeShell, runNativeShell } from "./cli/native-shell";
+import { extractProfileFlags } from "./cli/profile-bootstrap";
+import { scanPrepaintArgv } from "./cli/prepaint";
+import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
+import {
+	COMPUTER_WORKER_ARG,
+	PARENT_WATCHDOG_WORKER_ARG,
+	STATS_ACTIVITY_WORKER_ARG,
+	SUBAGENT_WORKER_ARG,
+	TRANSCRIPT_INDEX_WORKER_ARG,
+} from "./cli/worker-selectors";
+import type * as JsProcessEntry from "./eval/js/process-entry";
+import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
+import { DAEMON_WORKER_ARG } from "./daemon/protocol";
+import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
+import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
+import { stopPendingStartupComposer } from "./modes/startup-frame";
+import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import type * as SuperpowersCli from "./spec-driven/superpowers";
+import { encodeWorkerStdoutFrame } from "./subprocess/stdout-frame";
+import type * as WorkerClient from "./subprocess/worker-client";
+import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
 
 // Capture OSC7577_TOKEN into memory and remove it from process.env before any
 // subprocess, worker, or tool can inherit it.
@@ -91,6 +95,7 @@ if (process.platform !== "win32") {
 // CLI builds are unaffected. A compiled binary's entry module is by definition
 // the process entry, so the define-folded PI_COMPILED marker stands in.
 const isProcessEntry = import.meta.main || process.env.PI_COMPILED === "true";
+const supervised = isProcessEntry && Bun.isMainThread && attachRestartSupervisor();
 
 /**
  * Worker inboxes must attach before this entry module reaches its first await,
@@ -510,6 +515,25 @@ async function runTinyWorker(): Promise<void> {
 /** Resolved top-level command name (never its arguments), for the unsettled-entry report. */
 let runningCommand: string | undefined;
 
+/** Whether this CLI route can enter the terminal UI and use `/restart`. */
+function canRestartFromTerminal(argv: string[]): boolean {
+	const routed = resolveCliArgv(argv);
+	if ("error" in routed) return false;
+	const [command, ...rest] = routed.argv;
+	if (command === "join" || command === "setup") return true;
+	if (command !== "launch" && command !== "acp") return false;
+	const { args, terminalAuth } = prepareAcpTerminalAuthArgs(rest);
+	if (command === "acp" && !terminalAuth) return false;
+	const { parseArgs }: typeof LaunchArgs = require("./cli/args");
+	try {
+		const parsed = parseArgs(args);
+		return !parsed.print && parsed.mode === undefined && !parsed.help && !parsed.version;
+	} catch {
+		// The command owns usage diagnostics and the corresponding exit status.
+		return false;
+	}
+}
+
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
 	// Relative `--cwd` values resolve against the directory the user invoked
@@ -591,6 +615,22 @@ export async function runCli(argv: string[]): Promise<void> {
 			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
 			process.exitCode = 1;
 		}
+		return;
+	}
+
+	if (
+		process.platform === "win32" &&
+		isProcessEntry &&
+		Bun.isMainThread &&
+		!supervised &&
+		process.stdin.isTTY === true &&
+		canRestartFromTerminal(resolvedArgv)
+	) {
+		const { resolveCliEntryCmd }: typeof WorkerClient = require("./subprocess/worker-client");
+		const cmd = resolveCliEntryCmd();
+		if (cmd.length > 1) cmd.splice(1, 0, ...process.execArgv);
+		cmd.push(...argv);
+		process.exitCode = await superviseRestarts(cmd, getProgramResumeToken());
 		return;
 	}
 

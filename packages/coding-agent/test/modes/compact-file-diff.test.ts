@@ -5,8 +5,9 @@ import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { CompactFileDiff, type CompactDiffContext } from "@oh-my-pi/pi-coding-agent/modes/compact-file-diff";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { UiNode } from "@oh-my-pi/pi-tui";
-import { fileChangeDispatch } from "../../src/tools/bash-access";
 import type { BashToolDetails } from "../../src/tools/details/bash";
+import type { EvalToolDetails } from "../../src/tools/details/eval";
+import { FileChanges } from "../../src/tools/file-changes";
 import { initTheme } from "../../src/ui/theme/service";
 
 type ToolUpdate = ReturnType<CompactDiffContext["viewSession"]["activeToolExecutionUpdates"]>[number];
@@ -51,6 +52,12 @@ function text(diff: CompactFileDiff): string {
 	return Bun.stripANSI(diff.render(80).join("\n"));
 }
 
+function fileChangeDispatch(file: string, before: string | null, after: string | null) {
+	const changes = new FileChanges();
+	changes.add({ path: path.resolve(file), before, after });
+	return changes.dispatches()![0]!;
+}
+
 describe("CompactFileDiff live rendering", () => {
 	it("draws the upstream card by default and caps it to the rows", () => {
 		initTheme();
@@ -82,7 +89,7 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(tall)).toMatch(/^[^\n]*Edit:.*d\.ts[^\n]*$/);
 	});
 
-	it("shows nested edits and Bash filesystem diffs once in live and rebuilt views", () => {
+	it("shows nested edits and Bash and Eval filesystem diffs once in live and rebuilt views", () => {
 		initTheme();
 		const prompt = { role: "user", content: "Edit through Bash", timestamp: 1 } as const;
 		const result: ToolResultMessage<BashToolDetails> = {
@@ -101,12 +108,21 @@ describe("CompactFileDiff live rendering", () => {
 					{ tool: "apply_patch", mode: "execute", exitCode: 0, inner: fileReport("SECOND_NESTED") },
 				],
 				changes: [
-					fileChangeDispatch(path.resolve("same-file.ts"), "old\n", "SHELL_CHANGE\n"),
+					fileChangeDispatch("same-file.ts", "old\n", "SHELL_CHANGE\n"),
 					{ tool: "edit", mode: "execute", exitCode: 0, inner: { ...fileReport("FIRST_NESTED"), op: undefined } },
-					fileChangeDispatch(path.resolve("old-file.ts"), "MOVED_CONTENT\n", null),
-					fileChangeDispatch(path.resolve("new-file.ts"), null, "MOVED_CONTENT\n"),
+					fileChangeDispatch("old-file.ts", "MOVED_CONTENT\n", null),
+					fileChangeDispatch("new-file.ts", null, "MOVED_CONTENT\n"),
 				],
 			},
+		};
+		const evalResult: ToolResultMessage<EvalToolDetails> = {
+			role: "toolResult",
+			toolCallId: "eval-1",
+			toolName: "eval",
+			content: [{ type: "text", text: "@@ -1 +1 @@\n-old\n+EVAL_STDOUT" }],
+			isError: false,
+			timestamp: 3,
+			details: { changes: [fileChangeDispatch("eval-file.ts", null, "EVAL_CHANGE\n")] },
 		};
 		function fileReport(marker: string) {
 			return { path: path.resolve("same-file.ts"), op: "update", diff: `@@ -1 +1 @@\n-old\n+${marker}\n` };
@@ -121,8 +137,17 @@ describe("CompactFileDiff live rendering", () => {
 			result: { content: result.content, details: result.details },
 			isError: result.isError,
 		};
+		const evalEvent = {
+			type: "tool_execution_end" as const,
+			toolCallId: evalResult.toolCallId,
+			toolName: evalResult.toolName,
+			result: evalResult,
+			isError: evalResult.isError,
+		};
 		deliver(live, event);
 		deliver(live, event);
+		deliver(live, evalEvent);
+		deliver(live, evalEvent);
 		const liveText = text(live);
 		expect(liveText.match(/Edit:/g)).toHaveLength(3);
 		expect(liveText).toContain("FIRST_NESTED");
@@ -130,17 +155,21 @@ describe("CompactFileDiff live rendering", () => {
 		expect(liveText).toContain("SHELL_CHANGE");
 		expect(liveText).toMatch(/Delete:.*old-file\.ts/);
 		expect(liveText).toMatch(/Create:.*new-file\.ts/);
+		expect(liveText.match(/Create:.*eval-file\.ts/g)).toHaveLength(1);
+		expect(liveText).toContain("EVAL_CHANGE");
 		expect(liveText).toContain("MOVED_CONTENT");
 		expect(liveText).not.toContain("Move:");
 		expect(liveText).not.toContain("FAILED_NESTED");
 		expect(liveText).not.toContain("HELP_ONLY");
 		expect(liveText).not.toContain("SHELL_STDOUT");
+		expect(liveText).not.toContain("EVAL_STDOUT");
 
 		live.restore(messages);
 		expect(text(live)).toBe(liveText);
-		messages.push(result);
+		messages.push(result, evalResult);
 		live.restore(messages);
 		deliver(live, event);
+		deliver(live, evalEvent);
 		expect(text(live)).toBe(liveText);
 
 		const replay = makeDiff(() => 30, messages);
@@ -148,42 +177,45 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(replay)).toBe(liveText);
 	});
 
-	it("shows only settled Bash frames live and rebuilds them from a persisted running return", () => {
-		initTheme();
-		const messages: AgentMessage[] = [{ role: "user", content: "Start a Bash job", timestamp: 1 }];
-		const updates: ToolUpdate[] = [];
-		const live = makeDiff(() => 30, messages, updates);
-		const { start, running, end, settled, progress } = backgroundBash("bash-1");
+	it.each(["bash", "eval"] as const)(
+		"shows only settled %s frames live and rebuilds them from a running return",
+		toolName => {
+			initTheme();
+			const messages: AgentMessage[] = [{ role: "user", content: "Start a job", timestamp: 1 }];
+			const updates: ToolUpdate[] = [];
+			const live = makeDiff(() => 30, messages, updates);
+			const { start, running, end, settled, progress } = backgroundJob(toolName);
 
-		deliver(live, start);
-		deliver(live, end);
-		messages.push(running);
-		updates.push(progress);
-		deliver(live, progress);
-		expect(text(live)).toBe("");
-		live.restore(messages);
-		expect(text(live)).toBe("");
+			deliver(live, start);
+			deliver(live, end);
+			messages.push(running);
+			updates.push(progress);
+			deliver(live, progress);
+			expect(text(live)).toBe("");
+			live.restore(messages);
+			expect(text(live)).toBe("");
 
-		updates[0] = settled;
-		deliver(live, settled);
-		const finalText = text(live);
-		expect(finalText).toContain("SETTLED_CHANGE");
-		expect(finalText).not.toContain("RUNNING_CHANGE");
-		expect(finalText.match(/Edit:/g)).toHaveLength(1);
-		live.restore(messages);
-		deliver(live, settled);
-		expect(text(live)).toBe(finalText);
+			updates[0] = settled;
+			deliver(live, settled);
+			const finalText = text(live);
+			expect(finalText).toContain("SETTLED_CHANGE");
+			expect(finalText).not.toContain("RUNNING_CHANGE");
+			expect(finalText.match(/Edit:/g)).toHaveLength(1);
+			live.restore(messages);
+			deliver(live, settled);
+			expect(text(live)).toBe(finalText);
 
-		const rebuilt = makeDiff(() => 30, messages, updates);
-		rebuilt.restore(messages);
-		expect(text(rebuilt)).toBe(finalText);
-	});
+			const rebuilt = makeDiff(() => 30, messages, updates);
+			rebuilt.restore(messages);
+			expect(text(rebuilt)).toBe(finalText);
+		},
+	);
 
 	it("preserves an early settled frame before the running return is persisted", () => {
 		initTheme();
 		const messages: AgentMessage[] = [{ role: "user", content: "Start a quick Bash job", timestamp: 1 }];
 		const live = makeDiff(() => 30, messages);
-		const { start, running, end, settled } = backgroundBash("bash-1");
+		const { start, running, end, settled } = backgroundJob("bash");
 		deliver(live, start);
 		deliver(live, settled);
 		deliver(live, end);
@@ -195,10 +227,10 @@ describe("CompactFileDiff live rendering", () => {
 		expect(finalText.match(/Edit:/g)).toHaveLength(1);
 	});
 
-	it("does not put a late Bash frame in a newer turn", () => {
+	it.each(["bash", "eval"] as const)("does not put a late %s frame in a newer turn", toolName => {
 		initTheme();
-		const messages: AgentMessage[] = [{ role: "user", content: "Start a Bash job", timestamp: 1 }];
-		const { start, running, end, settled } = backgroundBash("bash-1");
+		const messages: AgentMessage[] = [{ role: "user", content: "Start a job", timestamp: 1 }];
+		const { start, running, end, settled } = backgroundJob(toolName);
 		const updates: ToolUpdate[] = [];
 		const live = makeDiff(() => 30, messages, updates);
 		live.noteResultArrival(start);
@@ -218,10 +250,10 @@ describe("CompactFileDiff live rendering", () => {
 	});
 });
 
-function backgroundBash(toolCallId: string) {
-	const toolName = "bash";
+function backgroundJob(toolName: "bash" | "eval") {
+	const toolCallId = `${toolName}-1`;
 	const start = { type: "tool_execution_start", toolCallId, toolName, args: {} } as const;
-	const running: ToolResultMessage<BashToolDetails> = {
+	const running: ToolResultMessage = {
 		role: "toolResult",
 		toolCallId,
 		toolName,
@@ -229,8 +261,8 @@ function backgroundBash(toolCallId: string) {
 		isError: false,
 		timestamp: 2,
 		details: {
-			async: { jobId: "job-1", state: "running", type: "bash" },
-			changes: [fileChangeDispatch(path.resolve("job-file.ts"), "original\n", "RUNNING_CHANGE\n")],
+			async: { jobId: "job-1", state: "running", type: toolName },
+			changes: [fileChangeDispatch("job-file.ts", "original\n", "RUNNING_CHANGE\n")],
 		},
 	};
 	const end = { type: "tool_execution_end", toolCallId, toolName, result: running, isError: false } as const;
@@ -246,8 +278,8 @@ function backgroundBash(toolCallId: string) {
 		partialResult: {
 			content: [],
 			details: {
-				async: { jobId: "job-1", state: "completed", type: "bash" },
-				changes: [fileChangeDispatch(path.resolve("job-file.ts"), "original\n", "SETTLED_CHANGE\n")],
+				async: { jobId: "job-1", state: "completed", type: toolName },
+				changes: [fileChangeDispatch("job-file.ts", "original\n", "SETTLED_CHANGE\n")],
 			},
 		},
 	};

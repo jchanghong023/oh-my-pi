@@ -1,7 +1,8 @@
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import openspecDescription from "../prompts/tools/openspec.md" with { type: "text" };
 import { type OpenSpecRequest, runBundledOpenSpec } from "../spec-driven/openspec-core";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import type { ToolSession } from "./registry";
 import { ToolError } from "./tool-errors";
 
@@ -95,6 +96,10 @@ function validateAction(args: OpenSpecArgs): asserts args is OpenSpecArgs & Open
 	}
 }
 
+function mutatesWorkspace(action: unknown, preview: unknown): boolean {
+	return action === "init" || action === "new_change" || (action === "archive" && preview !== true);
+}
+
 export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 	readonly name = "openspec";
 	readonly label = "OpenSpec";
@@ -112,10 +117,28 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 
 	constructor(private readonly session: ToolSession) {}
 
-	async execute(_id: string, params: unknown, signal?: AbortSignal): Promise<AgentToolResult<unknown>> {
+	async execute(
+		_id: string,
+		params: unknown,
+		signal?: AbortSignal,
+		_onUpdate?: AgentToolUpdateCallback<unknown>,
+		context?: AgentToolContext,
+	): Promise<AgentToolResult<unknown>> {
 		const parsed = openSpecSchema(params);
 		if (parsed instanceof type.errors) invalidArgs(parsed.summary);
 		validateAction(parsed);
+		// OpenSpec resolves its project root and schema paths at runtime. Keep read approval, but also
+		// observe earlier OpenSpec mutations, which the batch classifies as reads.
+		const earlier = earlierCalls(
+			context,
+			signal,
+			mutatesWorkspace(parsed.action, parsed.preview)
+				? OBSERVED_BY.write
+				: call =>
+						OBSERVED_BY.read(call) ||
+						(call.tool instanceof OpenSpecTool && mutatesWorkspace(call.args.action, call.args.preview)),
+		);
+		if (earlier) await earlier;
 		signal?.throwIfAborted();
 		const details = await runBundledOpenSpec(this.session.cwd, this.session.agentDir, parsed);
 		return {

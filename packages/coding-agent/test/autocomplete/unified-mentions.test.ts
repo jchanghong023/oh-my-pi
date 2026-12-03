@@ -28,6 +28,7 @@ import {
 } from "../../src/autocomplete/mentions";
 import { type MentionMesh, PeerMentions } from "../../src/autocomplete/mentions/sources/agents";
 import { GithubMentionPart } from "../../src/autocomplete/mentions/sources/forge";
+import type { SlashCommand } from "../../src/autocomplete/autocomplete";
 import { createPromptActionAutocompleteProvider } from "../../src/autocomplete/prompt-actions";
 import * as ghCommon from "../../src/tools/gh-common";
 import { KeybindingsManager } from "../../src/config/keybindings/keybindings";
@@ -146,11 +147,28 @@ describe("parseMentionQuery", () => {
 
 	it.each<[string, Partial<MentionQuery>]>([
 		["ask @", { trigger: "@", prefix: "@", query: "" }],
-		["ask ^opus:h", { trigger: "^", prefix: "^opus:h", query: "opus", syntaxLock: "models", modelEffortSuffix: "h" }],
+		[
+			"ask ^opus:h",
+			{
+				trigger: "^",
+				prefix: "^opus:h",
+				query: "opus",
+				syntaxLock: "models",
+				modelSuffix: { typed: "h", literal: "opus:h" },
+			},
+		],
+		[
+			"ask ^opus:high:f",
+			{
+				query: "opus",
+				modelSuffix: { typed: "f", fixed: { kind: "effort", effort: Effort.High }, literal: "opus:high:f" },
+			},
+		],
+		["ask ^qwen3:8b:fa", { query: "qwen3:8b", modelSuffix: { typed: "fa", literal: "qwen3:8b:fa" } }],
 		["see #3164", { trigger: "#", prefix: "#3164", query: "3164", syntaxLock: "vcs", subKind: "github" }],
 		["see pr #42", { trigger: "#", prefix: "pr #42", query: "42", syntaxLock: "vcs", subKind: "pr" }],
 		["@chat:auth", { syntaxLock: "chat", query: "auth" }],
-		["@m:opus:high", { syntaxLock: "models", query: "opus", modelEffortSuffix: "high" }],
+		["@m:opus:high", { syntaxLock: "models", query: "opus", modelSuffix: { typed: "high", literal: "opus:high" } }],
 		["@git:main", { syntaxLock: "vcs", query: "main" }],
 		["@git:branch:feat/x", { syntaxLock: "vcs", subKind: "branch", query: "feat/x" }],
 		["@git:diff:", { syntaxLock: "vcs", subKind: "diff", query: "" }],
@@ -159,6 +177,9 @@ describe("parseMentionQuery", () => {
 		["@#99", { syntaxLock: "vcs", subKind: "github", query: "99" }],
 		["@mcp:notes", { syntaxLock: "mcp", query: "notes" }],
 		["@ssh:prod", { syntaxLock: "ssh", query: "prod" }],
+		["@s:", { syntaxLock: "secrets", query: "" }],
+		["see (@S:Demo", { prefix: "@S:Demo", syntaxLock: "secrets", query: "Demo" }],
+		['@"folder @s:demo', { syntaxLock: "files", query: "folder @s:demo" }],
 		["@composer.tsx:42-80", { syntaxLock: "files", query: "composer.tsx", fileLineSuffix: ":42-80" }],
 		["@a1b2c3d", { syntaxLock: "vcs", query: "a1b2c3d" }],
 		["@./x", { syntaxLock: "files", query: "./x" }],
@@ -186,6 +207,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 		{ id: "vcs", label: "Git" },
 		{ id: "mcp", label: "MCP" },
 		{ id: "ssh", label: "SSH" },
+		{ id: "secrets", label: "Secrets" },
 	];
 
 	it("lists what Files predicts on a bare @ without locking it, beside every registered scope", () => {
@@ -214,6 +236,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 			{ id: "git", label: "Git", icon: "git-branch" },
 			{ id: "mcp", label: "MCP", icon: "mcp" },
 			{ id: "ssh", label: "SSH", icon: "host" },
+			{ id: "secrets", label: "Secrets", icon: "lock" },
 		]);
 	});
 
@@ -228,6 +251,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 		expect(palette("^opus:h")).toEqual({ scope: "models", typed: "opus:h" });
 		expect(palette("see #3164")).toEqual({ scope: "git", typed: "3164" });
 		expect(palette("see issue #42")).toEqual({ scope: "git", typed: "42" });
+		expect(palette("@s:demo")).toEqual({ scope: "secrets", typed: "demo" });
 		// A category without a registered source has no scope to light.
 		expect(palette("^opus", [{ id: "files", label: "Files" }])).toEqual({ scope: undefined, typed: "opus" });
 
@@ -237,6 +261,18 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 			const { scope, scopes } = arbitrateMentions(ask(text), [git], metas).palette;
 			expect({ scope, count: scopes.find(view => view.id === "git")?.count }).toEqual({ scope: "git", count: 7 });
 		}
+	});
+
+	it("advertises the saved secret shortcut only when the Secrets source is enabled", () => {
+		const query = ask("@s");
+		const available = arbitrateMentions(query, [res("secrets", [])], metas);
+		expect(available.items).toMatchObject([
+			{ insertText: "@s:", description: "Tag a saved secret", isNamespaceShortcut: true },
+		]);
+
+		const unavailable = arbitrateMentions(query, [res("secrets", [], { available: false })], metas);
+		expect(unavailable.items).toEqual([]);
+		expect(unavailable.palette.scopes.map(scope => scope.id)).not.toContain("secrets");
 	});
 
 	it("suppresses weak cross-category noise and auto-focuses a clear winner", () => {
@@ -399,6 +435,19 @@ describe("McpMentionSource & SshMentionSource", () => {
 });
 
 describe("UnifiedMentionEngine async streaming", () => {
+	it("never dispatches a locked secret query to non-secret sources, even without a Secrets source", async () => {
+		const querySync = vi.fn(() => res("files", []));
+		const engine = new UnifiedMentionEngine({
+			getBasePath: () => process.cwd(),
+			sources: [{ id: "files", label: "Files", querySync }],
+		});
+		const text = "@S:unknown";
+		const result = await engine.queryAsync([text], 0, text.length, undefined);
+		expect(result?.mention.lockedScope).toBe("secrets");
+		expect(result?.items).toEqual([]);
+		expect(querySync).not.toHaveBeenCalled();
+	});
+
 	it("paints a continued query with the last hits that still match until the async pass refines them", async () => {
 		const files: MentionSource = {
 			id: "files",
@@ -486,10 +535,14 @@ describe("mention scope bar in Composer", () => {
 		querySync: query => (query.query === "" ? source.querySync(query) : res(source.id, [])),
 	});
 
-	function mentionAutocomplete(sources: readonly MentionSource[] = [fileSource, modelSource, chatSource]) {
+	/** A provider over one file, one model with thinking levels, and an empty Chat scope by default. */
+	function mentionAutocomplete(
+		sources: readonly MentionSource[] = [fileSource, modelSource, chatSource],
+		commands: SlashCommand[] = [],
+	) {
 		const noop = () => {};
 		return createPromptActionAutocompleteProvider({
-			commands: [],
+			commands,
 			basePath: process.cwd(),
 			unifiedMentions: new UnifiedMentionEngine({ getBasePath: () => process.cwd(), sources }),
 			keybindings: KeybindingsManager.inMemory(),
@@ -503,9 +556,12 @@ describe("mention scope bar in Composer", () => {
 		});
 	}
 
-	/** A composer over `sources`: by default one file, one model with thinking levels, and an empty Chat scope. */
-	function mentionComposer(sources?: readonly MentionSource[]) {
-		const composer = new Composer({ autocomplete: mentionAutocomplete(sources) });
+	function mentionComposer(sources?: readonly MentionSource[], commands?: SlashCommand[]) {
+		const composer = new Composer({ autocomplete: mentionAutocomplete(sources, commands) });
+		composer.setRichTextParser({
+			resolveModel: selector =>
+				selector.startsWith("anthropic/claude-opus-4-6") ? { name: "Claude Opus 4.6", selector } : undefined,
+		});
 		const env = corpusEnvironment("dark");
 		paintNode(env, composer.node, 80);
 		const picker = (): TspPickerProps | undefined => findPicker(composer.node)?.props();
@@ -622,6 +678,20 @@ describe("mention scope bar in Composer", () => {
 		});
 	});
 
+	it("inserts the secret row's structured ephemeral reference, not its visible label or text fallback", () => {
+		createRoot(() => {
+			const secretAtom = { type: "secret", id: "pasted-opaque", n: 7, ephemeral: true } as const;
+			const source = staticSource("secrets", "Secrets", [
+				{ ...fakeItem("secrets", "@s:pasted-opaque", "Ephemeral #7", MATCH_TIER.Exact), secretAtom },
+			]);
+			const ui = mentionComposer([fileSource, source]);
+			ui.type("@s:pasted");
+			ui.tab();
+			expect(ui.composer.richText()).toEqual([secretAtom, " "]);
+			expect(ui.composer.chips()).toEqual([]);
+		});
+	});
+
 	it("completes with Tab inside a scope once something is typed, stepping thinking effort first", () => {
 		createRoot(() => {
 			const ui = mentionComposer();
@@ -638,7 +708,30 @@ describe("mention scope bar in Composer", () => {
 			ui.press("shift+right");
 			expect(ui.popup().join("\n")).toContain("Thinking:");
 			ui.tab();
-			expect(ui.composer.text()).toBe("^anthropic/claude-opus-4-6:high ");
+			expect(ui.composer.richText()).toEqual([
+				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6:high" }),
+				" ",
+			]);
+		});
+	});
+
+	it("completes a /model or /switch argument from the model palette with the bare selector", () => {
+		createRoot(() => {
+			const ui = mentionComposer(undefined, [
+				{ name: "model", allowArgs: true, modelArgument: true },
+				{ name: "switch", allowArgs: true, modelArgument: true },
+			]);
+			ui.type("/switch c");
+			expect(ui.popup().join("\n")).toContain("Claude Opus 4.6");
+			// No scope bar: switching scope would rewrite the argument into an `@` token.
+			expect(ui.picker()?.scopes).toEqual([]);
+			ui.press("shift+right");
+			ui.press("shift+right");
+			ui.tab();
+			expect(ui.composer.text()).toBe("/switch anthropic/claude-opus-4-6:high ");
+			ui.retype("/model ^c");
+			ui.tab();
+			expect(ui.composer.text()).toBe("/model anthropic/claude-opus-4-6 ");
 		});
 	});
 
@@ -730,7 +823,10 @@ describe("mention scope bar in Composer", () => {
 			ui.retype("^");
 			expect(bar()).toEqual({ layout: "rows", search: "bar", scope: "models", query: "", placeholder: "Models" });
 			ui.tab();
-			expect(ui.composer.text()).toBe("^anthropic/claude-opus-4-6 ");
+			expect(ui.composer.richText()).toEqual([
+				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6" }),
+				" ",
+			]);
 		});
 	});
 

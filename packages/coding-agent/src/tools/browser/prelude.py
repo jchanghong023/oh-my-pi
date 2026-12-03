@@ -281,6 +281,9 @@ def _make_browser():
         async def setDialogs(self, *args, **kwargs):
             return await self._method("setDialogs", args, kwargs)
 
+        async def pageDialogs(self, *args, **kwargs):
+            return await self._method("pageDialogs", args, kwargs)
+
         async def observe(self, *args, **kwargs):
             return await self._method("observe", args, kwargs)
 
@@ -373,6 +376,9 @@ def _make_browser():
 
         async def select(self, *args, **kwargs):
             return await self._method("select", args, kwargs)
+
+        async def form(self, *args, **kwargs):
+            return await self._method("form", args, kwargs)
 
         async def uploadFile(self, *args, **kwargs):
             return await self._method("uploadFile", args, kwargs)
@@ -478,6 +484,9 @@ def _make_browser():
 
         async def downloads(self, *args, **kwargs):
             return await self._method("downloads", args, kwargs)
+
+        async def fetchFile(self, *args, **kwargs):
+            return await self._method("fetchFile", args, kwargs)
 
         async def console(self, *args, **kwargs):
             return await self._method("console", args, kwargs)

@@ -9,7 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $env, $whichAll, getPythonEnvDir } from "@oh-my-pi/pi-utils";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
-import { isWindowsStorePythonAlias } from "./venv";
+import { systemPythonCandidates } from "./venv";
 
 const DEFAULT_ENV_ALLOWLIST = new Set([
 	"PATH",
@@ -36,6 +36,7 @@ const DEFAULT_ENV_ALLOWLIST = new Set([
 	"CONDA_PREFIX",
 	"CONDA_DEFAULT_ENV",
 	"VIRTUAL_ENV",
+	"PROTO_HOME",
 	"PYTHONPATH",
 	"LD_LIBRARY_PATH",
 ]);
@@ -231,8 +232,8 @@ export function resolveExplicitPythonRuntime(
 
 /**
  * Enumerate candidate Python runtimes in priority order: an active/project venv,
- * the managed `~/.omp/python-env`, then every `python` and `python3` on PATH. Every
- * candidate that physically exists is returned so callers can probe each in turn
+ * the managed `~/.omp/python-env`, then eligible `python3` and `python` executables
+ * on PATH. Every eligible candidate that physically exists is returned so callers can probe each in turn
  * rather than committing to the first — a managed env left behind by a removed
  * `uv` install, or a version-manager shim with no version selected for the cwd,
  * no longer shadows a working system Python.
@@ -274,8 +275,7 @@ export function enumeratePythonRuntimes(
 		});
 	}
 
-	for (const systemPath of [...$whichAll("python3"), ...$whichAll("python")]) {
-		if (isWindowsStorePythonAlias(systemPath)) continue;
+	for (const systemPath of systemPythonCandidates()) {
 		push({ pythonPath: systemPath, env: { ...fallbackEnv } });
 	}
 
@@ -310,7 +310,6 @@ export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string,
 	const seen = new Set(runtimes.map(runtime => runtime.pythonPath));
 	for (const command of ["python3.15", "python3.14", "python3.13", "python3.12", "python3.11", "python3", "python"]) {
 		for (const pythonPath of $whichAll(command, { PATH: baseEnv.PATH })) {
-			if (isWindowsStorePythonAlias(pythonPath)) continue;
 			if (seen.has(pythonPath)) continue;
 			seen.add(pythonPath);
 			runtimes.push({ pythonPath, env });

@@ -4,14 +4,14 @@ import * as path from "node:path";
 import { createRoot, effect, untrack } from "@oh-my-pi/pi-tui";
 import { isSsh } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { errorMessage, isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
+import { compactImageAtoms } from "../atoms";
 import { materializeImageChipLinks } from "../modes/utils/ui-helpers";
-import { compactImageMarkers, formatVisionMarker } from "../modes/view-model/prompt/composer-attachments";
 import type { AgentSession } from "../session/agent-session";
 import { startSketchServer, type SketchServer } from "../sketch/server";
 import { copyToClipboard } from "../utils/clipboard";
 import { imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
 import { openPath } from "../utils/open";
-import { restoreDetachedDraft } from "./helpers/draft";
 import type { ParsedSlashCommand, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 
 interface SketchSessionState {
@@ -50,40 +50,46 @@ function restoreSketchDraft(command: ParsedSlashCommand, runtime: TuiSlashComman
 	// Enter may already have removed the command; never clear newer typing or
 	// turn the slash invocation itself back into ordinary prompt text.
 	if (!runtime.draftDetached && composer.expandedText().trim() === command.text.trim()) composer.setText("");
-	const images = runtime.input?.images;
+	const { images, imageLinks } = runtime.input ?? {};
 	if (!images?.length) return;
-	const missing = images.flatMap((image, index) =>
-		composer.pendingImages.includes(image) ? [] : [{ image, link: runtime.input?.imageLinks?.[index] }],
-	);
-	const currentText = composer.expandedText();
-	const refs = compactImageMarkers(currentText, composer.pendingImages.length);
-	const unreferenced = images.flatMap(image => {
-		const index = composer.pendingImages.indexOf(image);
-		return index >= 0 && refs && !refs.keep.includes(index)
-			? [formatVisionMarker(imageAttachmentSource(image)?.kind ?? "image", index + 1)]
-			: [];
+	const current = composer.richText();
+	const refs = compactImageAtoms(current, composer.pendingImages);
+	const missing: { image: (typeof images)[number]; link: string | undefined }[] = [];
+	const unreferenced: RichTextPart[] = [];
+	images.forEach((image, index) => {
+		const at = composer.pendingImages.indexOf(image);
+		if (at < 0) {
+			missing.push({ image, link: imageLinks?.[index] });
+		} else if (refs && !refs.keep.includes(at)) {
+			if (unreferenced.length) unreferenced.push(" ");
+			unreferenced.push({ type: imageAttachmentSource(image)?.kind ?? "image", n: at + 1 });
+		}
 	});
-	if (unreferenced.length)
-		composer.setCollapsedText([unreferenced.join(" "), currentText].filter(Boolean).join("\n\n"));
+	if (unreferenced.length) {
+		composer.insertRichText([unreferenced, current.length ? "\n\n" : ""], undefined, undefined, { at: 0 });
+	}
 	if (missing.length) {
-		restoreDetachedDraft(
-			composer,
-			missing
-				.map(({ image }, index) => formatVisionMarker(imageAttachmentSource(image)?.kind ?? "image", index + 1))
-				.join(" "),
+		const restored = missing.flatMap(({ image }, index): RichTextPart[] => {
+			const atom = { type: imageAttachmentSource(image)?.kind ?? "image", n: index + 1 };
+			return index === 0 ? [atom] : [" ", atom];
+		});
+		if (composer.text().length) restored.push("\n\n");
+		composer.insertRichText(
+			restored,
 			missing.map(item => item.image),
 			missing.map(item => item.link),
+			{ at: 0 },
 		);
 	}
 }
 
-/** Pixel dimensions for the image chip label; a bare marker when the header is unreadable. */
-async function imageDimensions(png: Buffer): Promise<{ width: number; height: number } | undefined> {
+/** Pixel dimensions for the image chip, omitted when the header is unreadable. */
+async function imageDimensions(png: Buffer): Promise<{ w: number; h: number } | undefined> {
 	try {
 		const { width, height } = await new Bun.Image(png).metadata();
-		if (width && height) return { width, height };
+		if (width && height) return { w: width, h: height };
 	} catch {
-		// Fall back to a bare `[Image #N]` marker.
+		// The chip can still show the attachment without dimensions.
 	}
 	return undefined;
 }
@@ -171,14 +177,9 @@ export const sketchCommands: ReadonlyArray<SlashCommandSpec> = [
 							"image",
 						);
 						const [link] = await materializeImageChipLinks([image], sessionManager);
-						const dims = await imageDimensions(png);
+						const size = await imageDimensions(png);
 						if (!ownsDraft()) return "stale";
-						const imageNum = composer.pendingImages.length + 1;
-						composer.insertAtom(
-							composer.chipLabel("image", imageNum),
-							formatVisionMarker("image", imageNum, dims),
-							{ kind: "image", image, link },
-						);
+						composer.attachImage(image, { size, link });
 						attached = true;
 						return "attached";
 					} catch (error) {

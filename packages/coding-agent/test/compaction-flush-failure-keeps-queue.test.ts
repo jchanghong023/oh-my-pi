@@ -6,7 +6,8 @@
  * discarded with the failed batch.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, mock, vi } from "bun:test";
-import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { Agent, AgentBusyError, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -15,6 +16,11 @@ import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type {
+	PromptOptions,
+	QueueAdmissionOptions,
+	SteerOptions,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -102,14 +108,33 @@ describe("flushCompactionQueue failure", () => {
 		});
 	}
 
+	/** Inject a delay or failure before delivery without changing either admission overload. */
+	function beforeSteer(live: AgentSession, before: () => Promise<void>) {
+		const steer = live.steer.bind(live);
+		function intercepted(
+			text: string,
+			images: ImageContent[] | undefined,
+			options: SteerOptions & QueueAdmissionOptions,
+		): Promise<boolean>;
+		function intercepted(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void>;
+		async function intercepted(
+			text: string,
+			images?: ImageContent[],
+			options?: SteerOptions | (SteerOptions & QueueAdmissionOptions),
+		): Promise<boolean | void> {
+			await before();
+			if (options && "reportAdmission" in options) return steer(text, images, options);
+			return steer(text, images, options);
+		}
+		vi.spyOn(live, "steer").mockImplementation(intercepted);
+	}
+
 	/** The `n`th steer throws; the others deliver after running `before`. */
 	function failNthSteer(live: AgentSession, n: number, before?: () => Promise<void>) {
-		const steer = live.steer.bind(live);
 		let steers = 0;
-		vi.spyOn(live, "steer").mockImplementation(async (text, images, options) => {
+		beforeSteer(live, async () => {
 			if (++steers === n) throw new Error("delivery failed");
 			await before?.();
-			return steer(text, images, options);
 		});
 	}
 
@@ -121,13 +146,11 @@ describe("flushCompactionQueue failure", () => {
 
 	/** Steers block until `release` resolves, then deliver. */
 	function gateSteer(live: AgentSession) {
-		const steer = live.steer.bind(live);
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		vi.spyOn(live, "steer").mockImplementation(async (text, images, options) => {
+		beforeSteer(live, async () => {
 			started.resolve();
 			await release.promise;
-			return steer(text, images, options);
 		});
 		return { started: started.promise, release: () => release.resolve() };
 	}
@@ -285,21 +308,37 @@ describe("flushCompactionQueue delivery against a streaming session", () => {
 		initTheme();
 	});
 
-	type PromptOpts = { streamingBehavior?: "steer" | "followUp" } | undefined;
 	const fail = () =>
 		mock(async () => {
 			throw new Error("delivery failed");
 		});
 
 	function makeFakeFlushContext(text: string, mode: CompactionQueuedMessage["mode"] = "steer") {
-		const steering: { text: string }[] = [];
-		const followUp: { text: string }[] = [];
+		type QueuedUser = AgentMessage & { role: "user"; content: string };
+		const steering: QueuedUser[] = [];
+		const followUp: QueuedUser[] = [];
+		const enqueue = (queue: QueuedUser[], content: string, options?: SteerOptions) => {
+			const message: QueuedUser = { role: "user", content, attribution: "user", timestamp: Date.now() };
+			queue.push(message);
+			options?.onPromptQueued?.([message]);
+		};
+		const queueInput = (queue: QueuedUser[]) =>
+			mock(
+				async (text: string, _images?: ImageContent[], options?: SteerOptions & Partial<QueueAdmissionOptions>) => {
+					if (options?.reportAdmission && options.isStillCurrent?.() === false) return false;
+					enqueue(queue, text, options);
+					return options?.reportAdmission ? true : undefined;
+				},
+			);
 		const session = {
 			isStreaming: true,
 			isCompacting: false,
 			extensionRunner: undefined,
 			customCommands: [],
-			getQueuedMessages: () => ({ steering: steering.map(e => e.text), followUp: followUp.map(e => e.text) }),
+			getQueuedMessages: () => ({
+				steering: steering.map(entry => entry.content),
+				followUp: followUp.map(entry => entry.content),
+			}),
 			dropQueuedMessages: (messages: Iterable<object>) => {
 				const dropped = new Set(messages);
 				for (const queue of [steering, followUp]) {
@@ -307,12 +346,14 @@ describe("flushCompactionQueue delivery against a streaming session", () => {
 				}
 			},
 			// Mirrors the real session: busy without streamingBehavior throws AgentBusyError.
-			prompt: mock(async (text: string, opts?: PromptOpts): Promise<void> => {
-				if (!opts?.streamingBehavior) throw new AgentBusyError();
-				(opts.streamingBehavior === "followUp" ? followUp : steering).push({ text });
+			prompt: mock(async (text: string, options?: PromptOptions) => {
+				if (!options?.streamingBehavior) throw new AgentBusyError();
+				enqueue(options.streamingBehavior === "followUp" ? followUp : steering, text, options);
+				options.onPromptAdmitted?.();
+				return true;
 			}),
-			steer: mock(async (text: string) => void steering.push({ text })),
-			followUp: mock(async (text: string) => void followUp.push({ text })),
+			steer: queueInput(steering),
+			followUp: queueInput(followUp),
 		};
 		const signatures = new Set<string>();
 		const ctx = {
@@ -354,14 +395,14 @@ describe("flushCompactionQueue delivery against a streaming session", () => {
 		const { ctx, steering, flush } = makeFakeFlushContext("address review feedback");
 		await flush(false);
 		// Alt+Up and the post-stream drain consult the steering queue; it must not stay stranded.
-		expect(steering).toEqual([{ text: "address review feedback" }]);
+		expect(steering.map(entry => entry.content)).toEqual(["address review feedback"]);
 		expect(ctx.compactionQueuedMessages).toEqual([]);
 	});
 
 	it("marks flushed compaction messages as local submissions before delivery", async () => {
 		const { session, signed, flush } = makeFakeFlushContext("draft-safe queued message");
 		session.isStreaming = false;
-		session.prompt = mock(async () => {});
+		session.prompt = mock(async () => true);
 		await flush(false);
 		expect(signed()).toBe(true);
 	});
