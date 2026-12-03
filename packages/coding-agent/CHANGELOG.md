@@ -12,6 +12,7 @@
 
 ### Added
 
+- Added the manual `/skill:jch-run-csh-serial` skill for running intranet C Shell scripts step by step in `/team`, with business-log verification and retries from the affected step.
 - Added `/minireview`, with the same menu as `/review`, to flag likely actionable defects and changes that can be safely simplified.
 - Added `-P <name>` as a short alias for `--profile`.
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
