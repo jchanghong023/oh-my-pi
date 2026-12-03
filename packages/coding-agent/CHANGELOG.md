@@ -12,6 +12,7 @@
 
 ### Added
 
+- Added the manual `/skill:jch-run-csh-serial` skill for running intranet C Shell scripts step by step in `/team`, with business-log verification and retries from the affected step.
 - Added `/minireview`, with the same menu as `/review`, to flag likely actionable defects and changes that can be safely simplified.
 - Added `-P <name>` as a short alias for `--profile`.
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
@@ -40,6 +41,7 @@
 
 ### Changed
 
+- The intranet system prompt now uses English and explains C Shell startup for EDA projects.
 - On Linux in company intranet mode, agent Bash defaults to `en_US.UTF-8` for csh script compatibility; explicit locale settings and manually entered `!` commands keep their existing behavior.
 - `/new` and `/delete` exit `/vibe`, `/team`, or `/requirements` and stop their workers before opening a new session. Only `/delete` removes the previous session.
 - With Advisor enabled and no non-empty custom roster, `/vibe` and `/team` use the two built-in advisors. The second, the acceptance advisor, reminds the director to continue unfinished work at most once every ten minutes; it does not run tests or replace the independent acceptance worker. `/requirements` does not add this advisor by default.

@@ -1,15 +1,15 @@
 /**
  * Bundled JCH Skills Provider
  *
- * Ships the two JCH skills as embedded markdown (`with { type: "text" }`), so a
+ * Ships JCH skills as embedded markdown (`with { type: "text" }`), so a
  * compiled binary carries them without the source tree. The instruction files
  * and the documents `jch-codebase-design` links relatively are materialized
  * under the agent cache on first discovery; `/skill:<name>` and `skill://` then
  * read them through the ordinary filesystem skill paths.
  *
  * Registered at the lowest skill priority so any authored user or project
- * skill with the same name overrides the bundled copy. `jch-grill-me` keeps its
- * `disable-model-invocation` frontmatter, so it stays manual-only, while
+ * skill with the same name overrides the bundled copy. `jch-grill-me` and
+ * `jch-run-csh-serial` are manual-only via their frontmatter, while
  * `jch-codebase-design` is listed to the main agent and sub-agents.
  */
 import * as fs from "node:fs/promises";
@@ -23,13 +23,14 @@ import codebaseDesignDeepening from "../spec-driven/vendor/resources/jch/skills/
 import codebaseDesignLicense from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/LICENSE" with { type: "text" };
 import codebaseDesignSkill from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/SKILL.md" with { type: "text" };
 import grillMeSkill from "../spec-driven/vendor/resources/jch/skills/jch-grill-me/SKILL.md" with { type: "text" };
+import runCshSerialSkill from "../spec-driven/vendor/resources/jch/skills/jch-run-csh-serial/SKILL.md" with { type: "text" };
 import { writeFileAtomically } from "../utils/atomic-file";
 import { createSourceMeta } from "./helpers";
 
 export const BUNDLED_JCH_SKILL_PROVIDER = "bundled-jch";
 
 const DISPLAY_NAME = "JCH Skills";
-const DESCRIPTION = "Bundled JCH design interview and deep-module design skills";
+const DESCRIPTION = "Bundled JCH design interview, deep-module design, and serial C Shell execution skills";
 // Lowest priority: any authored user/project skill with the same name wins.
 const PRIORITY = 1;
 
@@ -63,6 +64,12 @@ const SKILLS: readonly BundledJchSkill[] = [
 			{ path: "jch-codebase-design/DESIGN-IT-TWICE.md", content: codebaseDesignDesignItTwice },
 			{ path: "jch-codebase-design/LICENSE", content: codebaseDesignLicense },
 		],
+	},
+	{
+		name: "jch-run-csh-serial",
+		directory: "jch-run-csh-serial",
+		markdown: runCshSerialSkill,
+		resources: [{ path: "jch-run-csh-serial/SKILL.md", content: runCshSerialSkill }],
 	},
 ];
 
