@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { containsLegacyVersionSentinel, containsVersionStamp } from "../packages/natives/native/version-sentinel.js";
 import { resolveLocalHostAddon } from "./host-detect";
 
@@ -32,7 +33,10 @@ async function pack(out: string): Promise<void> {
 	const modern = `pi_natives.${platform}-${arch}-modern.node`;
 	const variants = platform === "linux" ? [baseline] : local ? [baseline, modern] : [modern];
 	const expected = local ? [canonical, ...variants] : variants;
-	const present = await fs.readdir(addonDir);
+	const present = await fs.readdir(addonDir).catch(error => {
+		if (!isEnoent(error)) throw error;
+		return [];
+	});
 	let addonBytes: Uint8Array | undefined;
 	let mismatched: string | undefined;
 	for (const name of expected) {
@@ -50,7 +54,10 @@ async function pack(out: string): Promise<void> {
 				`${mismatched} does not match pi-natives ${natives.version}; rebuild the addon before packing.`,
 			);
 		}
-		throw new Error(`No SDK native addon in ${addonDir}. Expected ${expected.join(" or ")}.`);
+		const action = local
+			? "Build the native addon before packing."
+			: "Set OMP_RELEASE_NATIVE_DIR to the directory containing the release addon.";
+		throw new Error(`No SDK native addon in ${addonDir}. Expected ${expected.join(" or ")}. ${action}`);
 	}
 
 	// The build graph includes workspace-relative imports (browser relay, OpenWiki, and virtual modules).

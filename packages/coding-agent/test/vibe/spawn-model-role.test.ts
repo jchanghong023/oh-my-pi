@@ -89,40 +89,37 @@ describe("vibe worker spawn options", () => {
 		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
 		{ mode: "requirements", workers: { scout: "scout" } },
 		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", minireviewer: "minireviewer" } },
-	])(
-		"advertises and dispatches only the $mode worker profiles",
-		async ({ mode, workers }) => {
-			const jobs = new AsyncJobManager({ onJobComplete: () => {} });
-			try {
-				const parent = vibeParent(jobs);
-				const tool = createVibeTools(parent, mode).find(tool => tool instanceof VibeSpawnTool);
-				if (!tool) throw new Error("Missing Vibe spawn tool");
-				const run = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-					return finishedVibeRun(options);
-				});
+	])("advertises and dispatches only the $mode worker profiles", async ({ mode, workers }) => {
+		const jobs = new AsyncJobManager({ onJobComplete: () => {} });
+		try {
+			const parent = vibeParent(jobs);
+			const tool = createVibeTools(parent, mode).find(tool => tool instanceof VibeSpawnTool);
+			if (!tool) throw new Error("Missing Vibe spawn tool");
+			const run = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				return finishedVibeRun(options);
+			});
 
-				for (const cli of ["fast", "good", "scout", "reviewer", "minireviewer"] as const) {
-					const args = { cli, name: `${cli}Worker`, prompt: "Inspect this project." };
-					const profile = workers[cli];
-					if (!profile) {
-						await expect(tool.execute(`spawn-${cli}`, args)).rejects.toThrow("cli");
-						continue;
-					}
-					tool.parameters.assert(args);
-					const { details } = await tool.execute(`spawn-${cli}`, args);
-					const worker = details?.spawned;
-					if (!worker) throw new Error(`The ${cli} worker did not start`);
-					await jobs.getJob(worker.jobId)!.promise;
-					expect(run).toHaveBeenLastCalledWith(
-						expect.objectContaining({ agent: expect.objectContaining({ name: profile }), task: args.prompt }),
-					);
+			for (const cli of ["fast", "good", "scout", "reviewer", "minireviewer"] as const) {
+				const args = { cli, name: `${cli}Worker`, prompt: "Inspect this project." };
+				const profile = workers[cli];
+				if (!profile) {
+					await expect(tool.execute(`spawn-${cli}`, args)).rejects.toThrow("cli");
+					continue;
 				}
-				expect(run).toHaveBeenCalledTimes(Object.keys(workers).length);
-			} finally {
-				await jobs.dispose({ timeoutMs: 100 });
+				tool.parameters.assert(args);
+				const { details } = await tool.execute(`spawn-${cli}`, args);
+				const worker = details?.spawned;
+				if (!worker) throw new Error(`The ${cli} worker did not start`);
+				await jobs.getJob(worker.jobId)!.promise;
+				expect(run).toHaveBeenLastCalledWith(
+					expect.objectContaining({ agent: expect.objectContaining({ name: profile }), task: args.prompt }),
+				);
 			}
-		},
-	);
+			expect(run).toHaveBeenCalledTimes(Object.keys(workers).length);
+		} finally {
+			await jobs.dispose({ timeoutMs: 100 });
+		}
+	});
 
 	it("rehydrates persisted Vibe workers from old and new profiles", async () => {
 		using temp = TempDir.createSync("@omp-vibe-rehydrate-");

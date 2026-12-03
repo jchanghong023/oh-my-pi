@@ -130,6 +130,17 @@ describe("CompactDock six-row content", () => {
 		expect(new Set(tools.map(row => row.text)).size).toBe(4);
 	});
 
+	it("hides the dock at five columns and redraws retained rows when width returns", () => {
+		const { dock, context } = makeDock({});
+		finish(presentTool(context, "bash", { command: "echo retained" }));
+
+		expect(dock.render(120).map(row => row.tag)).toEqual(["think", "omp", "tool"]);
+		expect(dock.render(5)).toEqual([]);
+		const restored = dock.render(120);
+		expect(restored.map(row => row.tag)).toEqual(["think", "omp", "tool"]);
+		expect(restored.at(-1)?.text).toContain("echo retained");
+	});
+
 	it("lists awaited jobs first, then running jobs, and reports the overflow", () => {
 		const { dock } = makeDock({
 			runActive: true,

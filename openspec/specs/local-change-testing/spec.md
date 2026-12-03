@@ -52,8 +52,8 @@
 
 ### Requirement: 不改变既有测试入口
 
-`test:changed` MUST 只新增根 `package.json` 的脚本入口；CI 配置、`test:ts` 等现有 TypeScript 测试入口、Rust 入口和现有测试分块与调度逻辑 MUST 保持原行为。Rust 测试仍通过 `bun run test:rs` 运行。
+`test:changed` MUST 作为根 `package.json` 的独立脚本入口。接入该脚本 MUST 保持 CI、`test:ts` 等现有 TypeScript 入口及 Rust 入口的分块、调度、超时、环境清理和运行范围。各入口可以独立新增测试用例。Rust 测试仍通过 `bun run test:rs` 运行。
 
 #### Scenario: 既有入口保持原行为
 - **WHEN** 使用 `bun run test:ts`、CI 测试任务或 `bun run test:rs`
-- **THEN** 这些入口的分块、超时、环境清理和运行范围与新增 `test:changed` 前相同。
+- **THEN** 这些入口按各自配置运行。新增 `test:changed` 的基线选择和并行配置仅在调用该脚本时生效。

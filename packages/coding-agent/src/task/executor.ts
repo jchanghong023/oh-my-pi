@@ -2973,20 +2973,16 @@ async function driveSessionToResult(
 	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports, progressReminder } = options;
 	const structured = options.structured !== false;
 	const abortSignal = monitor.abortSignal;
-	let progressDue = false;
 	let promptAdmitted = false;
-	const progressTimer = progressReminder
-		? setInterval(() => {
-				progressDue = true;
-			}, progressReminder.intervalMs)
-		: undefined;
-	progressTimer?.unref();
+	let lastProgressAt = progressReminder ? performance.now() : 0;
 	// Use a request-local message so a pending reminder cannot wake an idle
 	// session or survive into another assignment's queue or transcript.
 	const removeProgressHook = progressReminder
 		? session.agent.addBeforeModelCall((context, signal) => {
-				if (!progressDue || !promptAdmitted || abortSignal.aborted || signal?.aborted) return;
-				progressDue = false;
+				if (!promptAdmitted || abortSignal.aborted || signal?.aborted) return;
+				const now = performance.now();
+				if (now - lastProgressAt < progressReminder.intervalMs) return;
+				lastProgressAt = now;
 				context.messages = [
 					...context.messages,
 					{ role: "user", content: progressReminder.text, timestamp: Date.now() },
@@ -3366,7 +3362,6 @@ async function driveSessionToResult(
 			}
 		}
 	} finally {
-		clearInterval(progressTimer);
 		removeProgressHook?.();
 		error ??= monitor.terminalError();
 		if (abortSignal.aborted && (!monitor.yieldCalled() || monitor.runtimeLimitExceeded())) {

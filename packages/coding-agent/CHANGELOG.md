@@ -67,6 +67,9 @@
 
 ### Fixed
 
+- Vibe workers receive progress reminders at least ten minutes apart, even when a long tool call delays a reminder.
+- SDK packaging reports which native addon is needed when the addon directory is missing.
+
 - Compact mode prioritizes changed filenames over long diff previews, so later edits remain visible when the diff area fills up.
 - Restored `/vibe` toggling during entry and enabled structured review reports in `/team`.
 - `/requirements` honors an explicit tool allowlist, confines Cursor file mutations, and retains native edit path recovery. Retired work modes no longer leave workers available to a new mode.

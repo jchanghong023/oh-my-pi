@@ -8,11 +8,15 @@
 
 ### Requirement: 内置 JCH 技能
 
-OMP MUST 随应用提供 `/skill:jch-grill-me` 和 `/skill:jch-codebase-design`。
+OMP MUST 随应用提供 `/skill:jch-grill-me`、`/skill:jch-codebase-design` 和 `/skill:jch-run-csh-serial`。
 
 #### Scenario: 手动使用与子代理发现
 - **WHEN** 用户在普通会话手动调用 `jch-grill-me`，或主会话与子代理发现 `jch-codebase-design`
 - **THEN** 前者可调用，后者可被主会话和子代理用于审视代码组织。
+
+#### Scenario: 在内网 Team 会话中串行运行 C Shell 脚本
+- **WHEN** 用户在公司内网模式的 `/team` 会话中手动调用 `/skill:jch-run-csh-serial` 执行 C Shell 脚本
+- **THEN** 按依赖顺序逐步执行，使用正常的 C Shell 启动方式并核对业务日志。需要重试时从受影响的步骤继续。
 
 ### Requirement: 内置 OpenSpec 工具
 

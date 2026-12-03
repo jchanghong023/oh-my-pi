@@ -23,8 +23,8 @@ export interface SessionMoveDetails {
 }
 
 /** Render the model-facing notice text for a move. */
-export function renderSessionMoveNotice(details: SessionMoveDetails): string {
-	return prompt.render(moveNoticeTemplate, details).trim();
+export function renderSessionMoveNotice({ fromCwd, cwd }: SessionMoveDetails): string {
+	return prompt.render(moveNoticeTemplate, { fromCwd, cwd }).trim();
 }
 
 /**

@@ -109,7 +109,7 @@ describe("Vibe reviewer reports", () => {
 		}
 	});
 
-	it("fork regression: reports Vibe progress on the next worker request without interrupting its tool", async () => {
+	it("fork regression: a delayed Vibe progress reminder starts a fresh interval without interrupting its tool", async () => {
 		const director = "VibeProgressDirector";
 		const evidence = "Local review evidence: all records were retained.";
 		const readPath = "evidence.txt";
@@ -133,9 +133,25 @@ describe("Vibe reviewer reports", () => {
 		const finish = {
 			content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: verdict } }],
 		} as const;
+		const minute = 60_000;
+		let elapsed = 0;
+		const realNow = performance.now.bind(performance);
+		using _clock = vi.spyOn(performance, "now").mockImplementation(() => realNow() + elapsed);
+		const readEvidence = (id: string) =>
+			({
+				content: [{ type: "toolCall", name: "read", id, arguments: { path: readPath } }],
+			}) as const;
 		const mock = createMockModel({
 			responses: [
-				{ content: [{ type: "toolCall", name: "read", id: "read-evidence", arguments: { path: readPath } }] },
+				readEvidence("read-evidence"),
+				() => {
+					elapsed += 2 * minute;
+					return readEvidence("read-after-two-minutes");
+				},
+				() => {
+					elapsed += 8 * minute;
+					return readEvidence("read-after-ten-minutes");
+				},
 				finish,
 			],
 			// Unexpected requests are still counted, but must not start error recovery during teardown.
@@ -158,8 +174,6 @@ describe("Vibe reviewer reports", () => {
 		});
 		const registry = VibeSessionRegistry.global();
 		let workerId: string | undefined;
-		// Drive the reminder's tick without taking over worker startup, polling, or teardown clocks.
-		using intervals = vi.spyOn(globalThis, "setInterval");
 		try {
 			const result = await new VibeSpawnTool(parent, "team").execute("spawn", {
 				name: "ProgressReview",
@@ -184,10 +198,7 @@ describe("Vibe reviewer reports", () => {
 					message => message.role === "user" && JSON.stringify(message.content).includes(director),
 				);
 			expect(remindersAt(0)).toEqual([]);
-			const [tick] = intervals.mock.calls.find(([, delay]) => delay === 10 * 60_000) ?? [];
-			if (typeof tick !== "function")
-				throw new Error("The worker did not schedule its ten-minute progress reminder.");
-			tick();
+			elapsed = 19 * minute;
 			await Promise.resolve();
 			expect(mock.calls).toHaveLength(1);
 			expect(readSignal?.aborted).toBe(false);
@@ -196,8 +207,10 @@ describe("Vibe reviewer reports", () => {
 			release.resolve();
 			const settled = await registry.wait(parent, { sessions: [spawned.id] });
 			expect(settled.settled[0]?.resultText).toContain(verdict.explanation);
-			expect(mock.calls).toHaveLength(2);
+			expect(mock.calls).toHaveLength(4);
 			expect(remindersAt(1)).toHaveLength(1);
+			expect(remindersAt(2)).toEqual([]);
+			expect(remindersAt(3)).toHaveLength(1);
 			expect(mock.calls[1]?.context.messages).toContainEqual(
 				expect.objectContaining({
 					role: "toolResult",
