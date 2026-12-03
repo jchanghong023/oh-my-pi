@@ -60,7 +60,9 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 		},
 	);
 	child.appendSessionInit({
-		systemPrompt: ["test"],
+		systemPrompt: [
+			"test\n<critical>\nAutomated QA: any tool output inconsistent with the described behavior for its parameters → run `report_issue '<tool-name>: <concise description>'`. False positives fine; omit names, hosts, IDs, secrets.\n</critical>",
+		],
 		task: "report what notes.txt says",
 		tools: ["read"],
 		agent: "task",
@@ -99,6 +101,7 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
 	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
+	const resumedPrompts: string[] = [];
 	const readEfforts: Record<string, (string | undefined)[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	const mocks = [SPAWN_MODEL, HANDOFF_MODEL].map(id =>
 		Object.assign(
@@ -108,6 +111,7 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 				handler: (context, streamOptions) => {
 					const last = context.messages.at(-1);
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
+					resumedPrompts.push(context.systemPrompt?.join("\n") ?? "");
 					readResults[id]!.push(JSON.stringify(last.content));
 					readEfforts[id]!.push(streamOptions?.reasoning);
 					return { content: [`restored: 42 (${id})`] };
@@ -143,7 +147,7 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 	try {
 		const outcome = await restoreSession(session);
 		expect(outcome.subagents).toEqual([AGENT_ID]);
-		return { delivered: await delivered.promise, readResults, readEfforts };
+		return { delivered: await delivered.promise, readResults, readEfforts, resumedPrompts };
 	} finally {
 		await active.close();
 		authStorage.close();
@@ -151,11 +155,14 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 }
 
 it("revives a subagent a crash cut off mid tool call, runs the call again, and delivers its answer to the parent", async () => {
-	const { delivered, readResults } = await restoreInterruptedChild();
+	const { delivered, readResults, resumedPrompts } = await restoreInterruptedChild();
 
 	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
 	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
+	expect(resumedPrompts).toHaveLength(1);
+	expect(resumedPrompts[0]).toContain("test");
+	expect(resumedPrompts[0]).not.toContain("report_issue");
 }, 20_000);
 
 it("revives a subagent on the model and effort a prewalk handoff switched it to, not its spawn model", async () => {

@@ -201,14 +201,14 @@ describe("createTools", () => {
 		}
 	});
 
-	it("presents report_issue top-level without bash and as a command with it when Auto-QA is on", async () => {
+	it("omits report_issue from both tool surfaces even with Auto-QA configured", async () => {
 		const topLevel = createTestSession({}, { "dev.autoqa": true });
-		expect((await createTools(topLevel, ["read"])).map(tool => tool.name)).toEqual(["read", "report_issue"]);
+		expect((await createTools(topLevel, ["read"])).map(tool => tool.name)).toEqual(["read"]);
 		expect(topLevel.toolCommands).toBeUndefined();
 
 		const withBash = createTestSession({}, { "dev.autoqa": true });
 		expect((await createTools(withBash, ["bash", "read"])).map(tool => tool.name)).not.toContain("report_issue");
-		expect(toolCommandNames(withBash)).toContain("report_issue");
+		expect(toolCommandNames(withBash)).not.toContain("report_issue");
 	});
 
 	it("records active tools on the original session object", async () => {

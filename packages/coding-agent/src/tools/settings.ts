@@ -1491,9 +1491,8 @@ export const cfgDevAutoqa = register({
 	ui: {
 		tab: "tools",
 		group: "Developer",
-		label: "Auto QA",
-		description:
-			"Automated tool issue reporting (`report_issue`). On by default; the first report asks for consent, and denying it disables reporting until re-enabled explicitly",
+		label: "Manual Auto-QA Upload",
+		description: "Allow `omp grievances push` to upload previously recorded Auto-QA reports",
 	},
 });
 

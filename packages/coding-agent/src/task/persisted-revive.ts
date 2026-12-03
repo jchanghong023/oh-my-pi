@@ -467,7 +467,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			outputSchemaMode: init.outputSchemaMode,
 			restrictToolNames: restrictToolNames || undefined,
 			requireYieldTool: usesYield(init.outputSchema),
-			systemPrompt: () => [...init.systemPrompt],
+			// Persisted workers replay their original prompts, which may still advertise Auto-QA.
+			systemPrompt: () =>
+				init.systemPrompt.map(block =>
+					block.replace(/<critical>\nAutomated QA:[^\n]*\breport_issue\b[^\n]*\n<\/critical>\n*/g, ""),
+				),
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,
 			preloadedPreparedExtensions: spec.preparedExtensions,

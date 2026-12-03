@@ -98,6 +98,14 @@ OMP MUST 默认发现 Claude Code 用户目录中的技能；在 Claude Code 来
 - **WHEN** Claude Code 用户目录有可用技能，且项目目录中存在同名技能
 - **THEN** 使用项目技能；没有同名项目技能时仍可发现用户技能。
 
+### Requirement: 所有会话关闭自动问题上报
+
+OMP MUST 在所有会话、运行模式和子代理中关闭 `report_issue`，包括工具调用、Shell 工具命令和自动上报提示。显式配置 `dev.autoqa` 或 `PI_AUTO_QA` 也不能启用该工具。手动管理历史报告仍使用 `omp grievances`。
+
+#### Scenario: 显式开启 Auto-QA
+- **WHEN** 会话以 `dev.autoqa: true` 或 `PI_AUTO_QA=1` 启动、恢复或切换模式
+- **THEN** 模型收到的工具、Shell 工具命令和提示词均不提供 `report_issue`。
+
 ### Requirement: 子代理委托默认值
 
 用户未显式配置 `task.eager` 时，OMP MUST 按运行模式确定委托默认值：公司内网模式（`OMP_OFFLINE`）为 `always`，其他环境为 `preferred`。只指定 `--offline` MUST NOT 改变该默认值。显式配置的 `task.eager` MUST 优先，`default` MUST 仍可手动选择。该默认值 MUST NOT 改变提示词模板、提醒注入或 task 工具逻辑。

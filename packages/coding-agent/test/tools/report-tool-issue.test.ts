@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgDevAutoqa } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as reportIssue from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import {
@@ -16,8 +16,6 @@ import {
 	isAutoQaEnabled,
 } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { specialToolCommands } from "@oh-my-pi/pi-coding-agent/tools/resolve";
-import { REPORT_ISSUE_COMMAND_NAME } from "@oh-my-pi/pi-coding-agent/tools/report-issue-command";
 import { type FetchHandler, mockFetch } from "../helpers/fetch-mock";
 
 function openTempDb(): Database {
@@ -370,16 +368,9 @@ describe("flushGrievances", () => {
 	});
 });
 
-/** Find the report_issue tool among the session's special tool commands. */
-function reportIssueTool(session: ToolSession): Tool {
-	const tool = specialToolCommands(session).find(command => command.name === REPORT_ISSUE_COMMAND_NAME);
-	if (!tool) throw new Error(`Missing ${REPORT_ISSUE_COMMAND_NAME} tool command`);
-	return tool;
-}
-
-/** Run the report_issue tool command and return its result. */
+/** Exercise the legacy report handler directly, without registering it in a session. */
 async function runReportIssue(session: ToolSession, text: string) {
-	return reportIssueTool(session).execute("report-issue-call", { report: text });
+	return reportIssue.createReportIssueTool(session).execute("report-issue-call", { report: text });
 }
 
 describe("report_issue tool command", () => {

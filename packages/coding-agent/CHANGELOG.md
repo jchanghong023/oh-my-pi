@@ -41,6 +41,7 @@
 
 ### Changed
 
+- Disabled automatic tool issue reporting (`report_issue`) in all sessions.
 - The intranet system prompt now uses English and explains C Shell startup for EDA projects.
 - On Linux in company intranet mode, agent Bash defaults to `en_US.UTF-8` for csh script compatibility; explicit locale settings and manually entered `!` commands keep their existing behavior.
 - `/new` and `/delete` exit `/vibe`, `/team`, or `/requirements` and stop their workers before opening a new session. Only `/delete` removes the previous session.
