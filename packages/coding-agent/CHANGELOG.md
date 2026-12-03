@@ -40,6 +40,7 @@
 
 ### Changed
 
+- On Linux in company intranet mode, agent Bash defaults to `en_US.UTF-8` for csh script compatibility; explicit locale settings and manually entered `!` commands keep their existing behavior.
 - `/new` and `/delete` exit `/vibe`, `/team`, or `/requirements` and stop their workers before opening a new session. Only `/delete` removes the previous session.
 - With Advisor enabled and no non-empty custom roster, `/vibe` and `/team` use the two built-in advisors. The second, the acceptance advisor, reminds the director to continue unfinished work at most once every ten minutes; it does not run tests or replace the independent acceptance worker. `/requirements` does not add this advisor by default.
 - Increased the default advisor interruption cooldown from 3 to 10 primary turns.

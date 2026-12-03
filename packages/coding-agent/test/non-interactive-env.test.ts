@@ -1,12 +1,15 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildNonInteractiveEnv, NON_INTERACTIVE_ENV } from "@oh-my-pi/pi-coding-agent/exec/non-interactive-env";
+import * as piUtils from "@oh-my-pi/pi-utils";
 
 describe("buildNonInteractiveEnv", () => {
 	const utf8 = { LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
 	const legacy = { LANG: "de_DE.UTF-8", LC_ALL: "de_DE.UTF-8", PYTHONUTF8: "0" };
+
+	afterEach(() => vi.restoreAllMocks());
 
 	it("pins Windows UTF-8 for a child process without an inherited locale", () => {
 		expect(buildNonInteractiveEnv(undefined, { baseEnv: {}, platform: "win32" })).toMatchObject({
@@ -17,14 +20,30 @@ describe("buildNonInteractiveEnv", () => {
 	});
 
 	it.each(["linux", "win32"] as const)("pins the agent locale over inherited values on %s", platform => {
+		vi.spyOn(piUtils, "isCompanyOffline").mockReturnValue(platform === "win32");
 		const env = buildNonInteractiveEnv(undefined, { baseEnv: legacy, platform });
 		expect(env).toMatchObject(utf8);
 		expect(env.PYTHONIOENCODING).toBeUndefined();
 		expect(env.PYTHONUTF8).toBeUndefined();
 	});
 
+	it("pins en_US.UTF-8 over inherited locale for Linux intranet agent commands", () => {
+		vi.spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
+		const env = buildNonInteractiveEnv(undefined, { baseEnv: legacy, platform: "linux" });
+		expect(env).toMatchObject({ LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8" });
+	});
+
+	it("does not pin a default when a Linux intranet agent command sets a locale category", () => {
+		vi.spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
+		const env = buildNonInteractiveEnv({ LC_CTYPE: "C" }, { baseEnv: {}, platform: "linux" });
+		expect(env.LC_CTYPE).toBe("C");
+		expect(env).not.toHaveProperty("LANG");
+		expect(env).not.toHaveProperty("LC_ALL");
+	});
+
 	// macOS ships no `C.UTF-8`: `initdb` refused to start and `perl` warned on every run (#18540).
 	it("pins a locale macOS can load, C in every category but a UTF-8 LC_CTYPE", () => {
+		vi.spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
 		const baseEnv = { LANG: "de_DE.UTF-8", LC_ALL: "de_DE.UTF-8", LC_COLLATE: "de_DE.UTF-8", LC_NUMERIC: "de_DE" };
 		const env: Record<string, string> = {
 			...baseEnv,
@@ -47,11 +66,13 @@ describe("buildNonInteractiveEnv", () => {
 	});
 
 	it("preserves an inherited user-shell locale, defaulting only Windows to UTF-8", () => {
+		vi.spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
 		const windows = { baseEnv: {}, platform: "win32", inheritLocale: true } as const;
 		expect(buildNonInteractiveEnv(undefined, windows)).toMatchObject(utf8);
 		const inherited = buildNonInteractiveEnv(undefined, { ...windows, baseEnv: { LC_CTYPE: "en_US.UTF-8" } });
-		const posix = buildNonInteractiveEnv(undefined, { ...windows, platform: "darwin" });
-		for (const env of [inherited, posix]) {
+		const linux = buildNonInteractiveEnv(undefined, { ...windows, baseEnv: legacy, platform: "linux" });
+		const darwin = buildNonInteractiveEnv(undefined, { ...windows, platform: "darwin" });
+		for (const env of [inherited, linux, darwin]) {
 			expect(env).not.toHaveProperty("LANG");
 			expect(env).not.toHaveProperty("LC_ALL");
 		}

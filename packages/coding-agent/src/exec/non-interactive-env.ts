@@ -1,4 +1,4 @@
-import { $which } from "@oh-my-pi/pi-utils";
+import { $which, isCompanyOffline } from "@oh-my-pi/pi-utils";
 
 /** Portable command that rejects credential prompts without assuming an FHS layout. */
 export const REJECT_PROMPT_COMMAND = $which("false") ?? "false";
@@ -158,7 +158,12 @@ export function buildNonInteractiveEnv(
 	// on Windows when nothing names a locale.
 	const pinLocale = !inheritLocale || (platform === "win32" && !hasLocaleEnvValue(baseEnv, platform));
 	if (pinLocale && !hasLocaleEnvValue(overrides, platform)) {
-		Object.assign(env, platform === "darwin" ? DARWIN_AGENT_LOCALE_ENV : AGENT_LOCALE_ENV);
+		if (platform === "linux" && isCompanyOffline()) {
+			env.LANG = "en_US.UTF-8";
+			env.LC_ALL = "en_US.UTF-8";
+		} else {
+			Object.assign(env, platform === "darwin" ? DARWIN_AGENT_LOCALE_ENV : AGENT_LOCALE_ENV);
+		}
 	}
 
 	if (
