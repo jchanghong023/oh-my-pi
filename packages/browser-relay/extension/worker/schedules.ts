@@ -213,7 +213,12 @@ export function installSchedules(ctx: WorkerContext): void {
 					modelId: shortcut.model.slice(slash + 1),
 				});
 			}
-			await ctx.setActivity(tabId, { state: "working", session: session.sessionKey, canStop: true });
+			await ctx.setActivity(tabId, {
+				state: "working",
+				session: session.sessionKey,
+				canStop: true,
+				owner: { kind: "rpc", sessionKey: session.sessionKey },
+			});
 			void command(ctx, session.sessionKey, { type: "prompt", id: crypto.randomUUID(), message })
 				.then(
 					() => complete(shortcut, startedAt, tab),

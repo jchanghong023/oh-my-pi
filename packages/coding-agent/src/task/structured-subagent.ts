@@ -752,7 +752,7 @@ function buildExecutorOptions(
 	return {
 		cwd: session.cwd,
 		costGate: session.costGate,
-		additionalDirectories: session.additionalDirectories,
+		additionalDirectories: longLogReadScope ? [] : session.additionalDirectories,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		agent: policy.effectiveAgent,
@@ -819,13 +819,13 @@ function buildExecutorOptions(
 		enableMCP,
 		customTools: longLogReadScope ? undefined : request.customTools,
 		workPoolYieldItems: request.workPoolYieldItems,
-		contextFiles: session.contextFiles,
-		noContextFiles: session.noContextFiles,
+		contextFiles: longLogReadScope ? undefined : session.contextFiles,
+		noContextFiles: longLogReadScope ? true : session.noContextFiles,
 		skills,
 		autoloadSkills,
-		workspaceTree: session.workspaceTree,
+		workspaceTree: longLogReadScope ? undefined : session.workspaceTree,
 		promptTemplates: session.promptTemplates,
-		rules: session.rules,
+		rules: longLogReadScope ? [] : session.rules,
 		// Root policy and module paths have separate jobs: the live policy drives
 		// recursive sub-discovery; preloaded paths only avoid re-scanning/reusing
 		// parent-bound extension instances while constructing the child.

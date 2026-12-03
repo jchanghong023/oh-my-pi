@@ -13,7 +13,7 @@ import { ToolError } from "./tool-errors";
 export const REQUIREMENTS_WRITE_ERROR =
 	"Requirements mode: only creating or updating files under the project's requirements/ directory is allowed.";
 
-export function isRequirementsMode(session: ToolSession): boolean {
+export function isRequirementsMode(session: Pick<ToolSession, "getVibeModeState">): boolean {
 	const state = session.getVibeModeState?.();
 	return state?.enabled === true && state.workModeId === "requirements";
 }

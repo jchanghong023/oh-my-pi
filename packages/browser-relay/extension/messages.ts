@@ -79,12 +79,13 @@ export interface Capture {
 }
 
 /** What a panel conversation is doing in a tab; drives the page overlay's edge, tag and favicon. */
-export type TabActivity =
+export type TabActivity = (
 	| { state: "idle" }
 	/** `label` is the live verb shown in the tag (“Clicking”); `canStop` shows the Stop control. */
 	| { state: "working"; session: string; label?: string; canStop: boolean }
 	/** The agent asked a question or finished waiting on the user. */
-	| { state: "waiting"; session: string };
+	| { state: "waiting"; session: string }
+) & { owner?: OverlayStopOwner };
 
 /** Relay link status as the worker sees it. */
 export interface RelayStatus {
@@ -112,6 +113,9 @@ export interface RpcSessionInfo {
 	/** Set once the native host process exited. */
 	exited?: { code: number | null; stderr: string };
 }
+
+/** The conversation that published a tab's activity, not necessarily the tab's startup RPC owner. */
+export type OverlayStopOwner = { kind: "rpc" | "collab"; sessionKey: string };
 
 /** The live chat a panel can stop, independent of which window contains its tabs. */
 export type OverlayStopTarget =
@@ -302,7 +306,12 @@ export type OverlayCommand =
 	| { omp: "overlay"; op: "stopAck"; delivered: boolean };
 
 /** Overlay → worker (`chrome.runtime.sendMessage`); the sender tab identifies the tab. */
-export type OverlayEvent = { omp: "overlay-event"; op: "stop" | "open" | "dismiss" };
+export type OverlayEvent = {
+	omp: "overlay-event";
+	op: "stop" | "open" | "dismiss";
+	/** For Stop, the owner rendered by this page. An unowned tag cannot stop a chat. */
+	owner?: OverlayStopOwner;
+};
 
 // ---- worker ↔ Teach recorder ------------------------------------------------------------
 

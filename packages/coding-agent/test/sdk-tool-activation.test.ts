@@ -29,7 +29,7 @@ import {
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgSpeechgenEnabled, cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { resetYieldTurnState } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
@@ -1004,6 +1004,39 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expectVibeTools(false);
 		expect(session.getActiveToolNames()).toEqual(previousActive);
 	});
+
+	it.each(["direct exit", "switch to Team and back"] as const)(
+		"activates speech generation enabled in Requirements only on ordinary restoration (%s)",
+		async scenario => {
+			const settings = Settings.isolated({ "speechgen.enabled": false });
+			const session = await open({ settings });
+			const ordinaryTools = session.getEnabledToolNames();
+			await session.activateVibeTools(["read"], "requirements");
+
+			cfgSpeechgenEnabled.override(settings, true);
+			await session.reconcileBuiltinTools();
+			expect(session.getEnabledToolNames()).not.toContain("tts");
+
+			if (scenario === "switch to Team and back") {
+				for (const mode of ["team", "requirements"] as const) {
+					await session.removeVibeToolsPreservingActive(true);
+					expect(session.getEnabledToolNames()).not.toContain("tts");
+					await session.activateVibeTools(["read"], mode);
+					if (mode === "team") {
+						cfgSpeechgenEnabled.override(settings, false);
+						await session.reconcileBuiltinTools();
+						cfgSpeechgenEnabled.override(settings, true);
+						await session.reconcileBuiltinTools();
+						expect(session.getEnabledToolNames()).not.toContain("tts");
+					}
+				}
+				expect(session.getEnabledToolNames()).not.toContain("tts");
+			}
+
+			await session.deactivateVibeTools(ordinaryTools);
+			expect(session.getEnabledToolNames()).toContain("tts");
+		},
+	);
 
 	it("keeps MCP refreshes out of the vibe director toolset and applies them on exit", async () => {
 		const session = await open();

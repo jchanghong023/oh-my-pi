@@ -289,6 +289,7 @@ const ACCEPTANCE_AUTHORIZATION = [
 interface AcceptanceTask {
 	lastReminderAt?: number;
 	timer?: ReturnType<typeof setTimeout>;
+	pendingReminder?: AcceptanceReview;
 	completed?: boolean;
 }
 
@@ -2013,6 +2014,23 @@ export class SessionAdvisors {
 		this.#acceptanceTask = undefined;
 	}
 
+	cancelPendingAcceptanceTask(): boolean {
+		const task = this.#acceptanceTask;
+		if (!task || task.completed) return false;
+		const review = this.#acceptanceReview;
+		const reminder = task.pendingReminder;
+		if (
+			task.timer === undefined &&
+			!this.#acceptanceReviewPending &&
+			!(review && this.#isCurrentAcceptanceReview(review)) &&
+			!(reminder && this.#isCurrentAcceptanceReview(reminder))
+		) {
+			return false;
+		}
+		this.cancelAcceptanceTask();
+		return true;
+	}
+
 	#invalidateAcceptanceReview(): void {
 		this.#acceptanceReviewPending = false;
 		if (this.#acceptanceReview) this.#acceptanceReview.invalid = true;
@@ -2136,6 +2154,7 @@ export class SessionAdvisors {
 			return;
 		}
 		const details = { notes: review.notes };
+		task.pendingReminder = review;
 		// Dispatch is detached: the promise settles at the end of the next run,
 		// but the cooldown starts at the synchronous admission of the reminder.
 		void this.#host
@@ -2149,6 +2168,7 @@ export class SessionAdvisors {
 				) {
 					return false;
 				}
+				task.pendingReminder = undefined;
 				task.lastReminderAt = now;
 				clearTimeout(task.timer);
 				task.timer = undefined;
@@ -2163,6 +2183,7 @@ export class SessionAdvisors {
 				return false;
 			})
 			.then(delivered => {
+				if (task.pendingReminder === review) task.pendingReminder = undefined;
 				if (!delivered && this.#isCurrentAcceptanceReview(review) && this.#canReviewAcceptance()) {
 					this.#armAcceptanceRetry(task, Date.now() + ACCEPTANCE_REMINDER_INTERVAL_MS);
 				}

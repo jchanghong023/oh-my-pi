@@ -150,6 +150,8 @@ export class Overlay {
 
 		const presence = new Presence(op => {
 			const event: OverlayEvent = { omp: "overlay-event", op };
+			// Use the activity already applied in this document, not the worker's next overlay update.
+			if (op === "stop" && this.#activity.owner) event.owner = this.#activity.owner;
 			try {
 				// The worker answers `true`; a Stop it can't deliver comes back as `stopAck`, or as silence.
 				chrome.runtime.sendMessage(event).catch(() => {});

@@ -169,7 +169,10 @@ export class WorkPool {
 		try {
 			this.#ensurePoolJob();
 		} catch (error) {
-			for (const item of queued) item.status = "failed";
+			// The aggregate checks for pending items synchronously on registration.
+			// Roll back the staged items and their IDs if it cannot be admitted.
+			this.items.length -= queued.length;
+			this.#nextSeq -= queued.length;
 			throw error;
 		}
 		for (const item of queued) this.#queueDispatch(item);

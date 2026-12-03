@@ -10,7 +10,7 @@ import {
 	type ToNativeHost,
 	type WorkerToPanel,
 } from "../extension/messages";
-import { installOverlayEvents } from "../extension/worker/overlay-host";
+import { installOverlayEvents, setActivity } from "../extension/worker/overlay-host";
 import { PanelHub } from "../extension/worker/panel-hub";
 import { RPC_ABORT_LINE, RpcSessions } from "../extension/worker/rpc-sessions";
 import { preserveChrome } from "./helpers/Ubrowserrel1";
@@ -102,6 +102,7 @@ test("Stop follows RPC and collab owners across windows without granting the des
 			},
 		},
 		tabs: {
+			get: async () => ({ groupId: -1 }),
 			sendMessage: async (tabId: number, command: OverlayCommand) => {
 				if (command.op === "stopAck") ack.resolve({ tabId, delivered: command.delivered });
 				return true;
@@ -119,14 +120,16 @@ test("Stop follows RPC and collab owners across windows without granting the des
 		const driver = connectPanel(hub, 2, event => offered.resolve(event));
 		const distractor = connectPanel(hub, 3);
 		// The tab has moved from 2 to 3, but the panel driving its chat stayed in window 2.
-		const click = (op: "open" | "stop", id = 7) =>
-			onOverlay({ omp: "overlay-event", op }, { id: "test-extension", tab: { id, windowId: 3 } }, () => {});
+		const click = (event: Omit<OverlayEvent, "omp">, id = 7) =>
+			onOverlay({ omp: "overlay-event", ...event }, { id: "test-extension", tab: { id, windowId: 3 } }, () => {});
 		const old = await sessions.open({ cwd: "old", title: "Old", tabIds: [7, 8] });
-		click("open");
+		click({ op: "open" });
 		const current = await sessions.open({ cwd: "new", title: "New", tabIds: [9, 7] });
 		await driver.request({ op: "setOverlayStopTarget", target: { kind: "rpc", sessionKey: current.sessionKey } });
 		await distractor.request({ op: "setOverlayStopTarget", target: { kind: "rpc", sessionKey: old.sessionKey } });
-		click("stop");
+		const rpcOwner = { kind: "rpc", sessionKey: current.sessionKey } as const;
+		await setActivity(7, { state: "working", session: "New", canStop: true, owner: rpcOwner });
+		click({ op: "stop", owner: rpcOwner });
 
 		expect(await overlay.takeOpen(2)).toBeNull();
 		expect((await overlay.takeOpen(3))?.sessionKey).toBe(current.sessionKey);
@@ -147,7 +150,7 @@ test("Stop follows RPC and collab owners across windows without granting the des
 
 		ack = Promise.withResolvers();
 		offered = Promise.withResolvers();
-		click("stop");
+		click({ op: "stop", owner: rpcOwner });
 		const rightful = await offered.promise;
 		expect(rightful.owner).toMatchObject({ kind: "rpc", sessionKey: current.sessionKey });
 		if (rightful.owner.kind !== "rpc") throw new Error("Expected an RPC Stop offer");
@@ -181,9 +184,16 @@ test("Stop follows RPC and collab owners across windows without granting the des
 			op: "setOverlayStopTarget",
 			target: { kind: "collab", sessionKey: "distractor", tabIds: [18] },
 		});
+		const collabOwner = { kind: "collab", sessionKey: "driver" } as const;
+		await setActivity(17, {
+			state: "working",
+			session: "Driver",
+			canStop: true,
+			owner: collabOwner,
+		});
 		ack = Promise.withResolvers();
 		offered = Promise.withResolvers();
-		click("stop", 17);
+		click({ op: "stop", owner: collabOwner }, 17);
 		expect(await offered.promise).toEqual({
 			event: "overlay",
 			action: "stop",
@@ -195,7 +205,7 @@ test("Stop follows RPC and collab owners across windows without granting the des
 
 		await driver.request({ op: "setOverlayStopTarget", target: null });
 		ack = Promise.withResolvers();
-		click("stop", 17);
+		click({ op: "stop", owner: collabOwner }, 17);
 		expect(await ack.promise).toEqual({ tabId: 17, delivered: false });
 	} finally {
 		const sessionKeys = (await sessions.list()).map(session => session.sessionKey);

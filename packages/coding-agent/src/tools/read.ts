@@ -212,6 +212,7 @@ export const SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
 /** LF byte, scanned natively to find line boundaries in a buffered file. */
 const LF_BYTE = 0x0a;
 const LONG_LOG_LINE_THRESHOLD = 1_000;
+const LONG_LOG_TAIL_LINES = 5_000;
 
 /** Count exact lines through EOF, or return undefined as soon as the log exceeds the threshold. */
 async function countDiskLogLinesThroughThreshold(filePath: string, signal?: AbortSignal): Promise<number | undefined> {
@@ -273,11 +274,27 @@ function scoutLogSelector(sel: ResolvedSelector): string | undefined {
 	return `:${sel.ranges.map(({ startLine, endLine }) => `${startLine}-${endLine ?? ""}`).join(",")}:raw`;
 }
 
+function scoutLogCoverage(sel: ResolvedSelector, totalLines: number | undefined): string | undefined {
+	if (totalLines === undefined) {
+		return "Coverage: At most the last 5,000 selected lines; any earlier lines are outside this report.";
+	}
+	const selected =
+		sel.kind === "lines"
+			? sel.ranges.reduce(
+					(count, { startLine, endLine }) =>
+						count + Math.max(0, Math.min(endLine ?? totalLines, totalLines) - startLine + 1),
+					0,
+				)
+			: totalLines;
+	if (selected <= LONG_LOG_TAIL_LINES) return undefined;
+	return `Coverage: Limited to the last 5,000 selected lines; ${selected - LONG_LOG_TAIL_LINES} earlier selected lines are outside this report.`;
+}
+
 function scopedLogReadSelector(
 	readPath: string,
 	cwd: string,
 	scope: NonNullable<ToolSession["longLogReadScope"]>,
-): ParsedSelector {
+): { scopedSelector: ParsedSelector; scopedTailStart?: number } {
 	const denied = () => new ToolError("Read is outside the Scout log read scope.");
 	if (extractUriScheme(readPath) || isReadableUrlPath(readPath)) throw denied();
 	const { path: requestedPath, sel } = splitPathAndSel(readPath);
@@ -298,15 +315,25 @@ function scopedLogReadSelector(
 	) {
 		throw denied();
 	}
-	if (scope.selector === undefined) return parsed;
+	if (scope.selector === undefined) return { scopedSelector: parsed };
+	const granted = parseSel(scope.selector.slice(1));
+	if (granted.kind !== "lines" || !granted.raw) throw denied();
+	const lastGrant = granted.ranges.at(-1);
+	if (
+		lastGrant &&
+		lastGrant.endLine === undefined &&
+		parsed.kind === "tail" &&
+		parsed.raw &&
+		parsed.ranges === undefined &&
+		parsed.count <= LONG_LOG_TAIL_LINES
+	) {
+		return { scopedSelector: parsed, scopedTailStart: lastGrant.startLine };
+	}
 	// Display ranges can include surrounding context. A partial grant must be
 	// reopened as one exact raw page so its line numbers stay unambiguous.
 	if (parsed.kind !== "lines" || !parsed.raw) throw denied();
 	const [page] = parsed.ranges;
-	const granted = parseSel(scope.selector.slice(1));
 	if (
-		granted.kind !== "lines" ||
-		!granted.raw ||
 		!granted.ranges.some(
 			range =>
 				range.startLine <= page.startLine &&
@@ -315,7 +342,7 @@ function scopedLogReadSelector(
 	) {
 		throw denied();
 	}
-	return parsed;
+	return { scopedSelector: parsed };
 }
 
 /**
@@ -1028,6 +1055,8 @@ interface FilesystemReadOptions {
 	plainWindow?: boolean;
 	/** Scout's already-authorized selector; do not reinterpret its target or resolve aliases. */
 	scopedSelector?: ParsedSelector;
+	/** An open-ended grant's lower bound when Scout uses an EOF-relative raw selector. */
+	scopedTailStart?: number;
 }
 
 /**
@@ -1393,6 +1422,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	}
 	readonly parameters = readSchema;
 	readonly strict = true;
+	/** Reuse this Scout's version-checked tail offsets for subsequent absolute raw pages. */
+	#scopedTailSeekTo?: ResolvedFileTail["seekTo"];
 
 	constructor(
 		private readonly session: ToolSession,
@@ -1926,8 +1957,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (earlierEffects) await untilAborted(signal, earlierEffects);
 		const scope = this.session.longLogReadScope;
 		if (scope) {
-			const scopedSelector = scopedLogReadSelector(params.path, this.session.cwd, scope);
-			return this.#readFilesystemPath(scope.path, { scopedSelector, plainWindow: true, signal });
+			const selection = scopedLogReadSelector(params.path, this.session.cwd, scope);
+			return this.#readFilesystemPath(scope.path, { ...selection, plainWindow: true, signal });
 		}
 		const inner = await this.#executeInner(toolCallId, params, signal, onUpdate, toolContext);
 		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;
@@ -2195,7 +2226,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		options: FilesystemReadOptions,
 		effects: { mediaPath?: string },
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		const { located, questionPath, signal, toolContext, plainWindow, scopedSelector } = options;
+		const { located, questionPath, signal, toolContext, plainWindow, scopedSelector, scopedTailStart } = options;
 		let { question } = options;
 		const rawImages = toolContext?.rawImages === true;
 		const programmatic = toolContext?.programmatic === true;
@@ -2781,6 +2812,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					}
 					if (longLog) {
 						let report: string | undefined;
+						let coverage: string | undefined;
 						const sourceMatches =
 							!rawBinary &&
 							(bridgeText === undefined ||
@@ -2797,6 +2829,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								diskTail = await resolveFileTailSelector(parsed, absolutePath, buffered, signal);
 								exact = diskTail.sel;
 							}
+							// Only reports from the version-checked ACP source can use the parent's count.
+							coverage = scoutLogCoverage(
+								exact,
+								bridgeText === undefined ? undefined : (bridgeTailLines ?? bufferedLogLines),
+							);
 							const selector = scoutLogSelector(exact);
 							const request = { path: absolutePath, ...(selector !== undefined && { selector }) };
 							try {
@@ -2821,7 +2858,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								totalLines: diskTail?.totalLines ?? bridgeTailLines ?? bufferedLogLines,
 								logSummary: true,
 							})
-								.text(usableReport)
+								.text(coverage ? `${coverage}\n\n${usableReport}` : usableReport)
 								.done();
 						}
 					}
@@ -2871,12 +2908,24 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
 					}
 				}
-				const {
-					sel,
-					seekTo: tailSeekTo,
-					totalLines: diskTailLines,
-				} = diskTail ??
-				(await resolveFileTailSelector(parsed, absolutePath, buffered, summarizeLongLog ? signal : undefined));
+				const resolvedDisk =
+					diskTail ??
+					(await resolveFileTailSelector(
+						parsed,
+						absolutePath,
+						buffered,
+						summarizeLongLog || scopedSelector ? signal : undefined,
+					));
+				const { seekTo: tailSeekTo, totalLines: diskTailLines } = resolvedDisk;
+				let { sel } = resolvedDisk;
+				let scopedTailNotice: string | undefined;
+				if (scopedTailStart !== undefined && diskTailLines !== undefined && sel.kind === "lines") {
+					if (diskTailLines < scopedTailStart) throw new ToolError("The authorized log selection is past EOF.");
+					const first = Math.max(sel.ranges[0].startLine, scopedTailStart);
+					sel = { kind: "lines", raw: true, ranges: [{ startLine: first, endLine: diskTailLines }] };
+					this.#scopedTailSeekTo = tailSeekTo;
+					scopedTailNotice = `[Selected log tail: lines ${first}–${diskTailLines} (inclusive).]\n\n`;
+				}
 				const knownDiskLines = diskTailLines ?? shortDiskLogLines;
 				if (sel.kind === "lines" && sel.ranges.length > 1) {
 					const multiResult = await this.#readLocalFileMultiRange(
@@ -2942,7 +2991,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						const prefixWidth =
 							!rawSelector && displayMode.lineNumbers ? String(firstLine + lineCount).length + 1 : 0;
 						const prefixReserve = Math.min(lineCount * prefixWidth, Math.floor(threshold / 2));
-						return Math.min(scaled, threshold - prefixReserve);
+						const noticeReserve = scopedTailNotice ? Buffer.byteLength(scopedTailNotice) : 0;
+						return Math.min(scaled, threshold - prefixReserve - noticeReserve);
 					};
 					// Per-line column cap. Skipped in raw mode so `:raw` always returns
 					// verbatim bytes for paste-back-into-tool workflows. Numbered pages
@@ -2970,10 +3020,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 									lineCount,
 									maxBytes,
 									selectedLimit,
-									undefined,
+									scopedSelector ? signal : undefined,
 									{
 										stopScanAfterCollect: fileSize > SNAPSHOT_MAX_BYTES,
-										seek: tailSeekTo?.(firstLine),
+										seek: (tailSeekTo ?? this.#scopedTailSeekTo)?.(firstLine),
 										displayColumns,
 									},
 								);
@@ -3023,6 +3073,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 					// Check if offset is out of bounds - return graceful message instead of throwing
 					if (requestedStart >= totalFileLines) {
+						if (this.session.longLogReadScope?.selector !== undefined) {
+							throw new ToolError("The requested Scout log page is past EOF.");
+						}
 						const suggestion =
 							totalFileLines === 0
 								? "The file is empty."
@@ -3354,6 +3407,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						}
 					}
 
+					if (scopedTailNotice) outputText = scopedTailNotice + outputText;
 					content = [{ type: "text", text: outputText }];
 					if (
 						!rawSelector &&

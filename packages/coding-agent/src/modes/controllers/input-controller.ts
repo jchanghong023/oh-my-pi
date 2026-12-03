@@ -1018,6 +1018,9 @@ export class InputController {
 		} else if (this.ctx.cancelAsk()) {
 			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
 			this.ctx.lastEscapeTime = 0;
+		} else if (this.ctx.session.cancelPendingAcceptanceTask()) {
+			// Acceptance can still wake the primary even after its working row has gone idle.
+			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.composer.text().trim()) {
 			// Esc must not destroy an in-progress draft.
 			this.ctx.lastEscapeTime = 0;
@@ -2653,6 +2656,12 @@ export class InputController {
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();
 		}
+	}
+
+	restoreScheduledPromptToEditor(text: string): void {
+		this.#restoreEntriesToEditor([{ text }], {
+			queued: parseQueueShorthand(this.ctx.composer.text()) !== undefined,
+		});
 	}
 
 	/**

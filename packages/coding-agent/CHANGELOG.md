@@ -135,7 +135,7 @@
 - OpenWiki generation no longer requires downloading a public tokenizer.
 - Persistent XDG broker snapshots remain usable in company mode, and processes with different `OMP_CONFIG_ROOT` values cannot both claim the same transcript.
 - Company chat requests stay on the configured origin.
-- Company vector embeddings use `OMP_COMPANY_EMBEDDING_API_URL` and `OMP_COMPANY_EMBEDDING_API_KEY` when configured; otherwise they use the local multilingual default.
+- In company intranet mode, `OMP_COMPANY_EMBEDDING_API_URL` and `OMP_COMPANY_EMBEDDING_API_KEY` supply defaults only when Mnemopi memory and embeddings are enabled and no explicit embedding settings are supplied. Explicit settings take precedence; if the company defaults are unavailable and embeddings are otherwise unconfigured, the local multilingual model remains the default.
 - CodeAgent no longer captures raw responses.
 - Public Spotlight uses `STENCIL_CLOUD_API_KEY` or cloud OAuth; custom gateways continue to use `STENCIL_API_KEY`.
 - Ascend requests use verified HTTPS.
@@ -144,11 +144,16 @@
 - JS Eval completes when native code writes stdout without a trailing newline.
 - MCP reconnects established HTTP event listeners even when they have no event ID.
 - Autopilot starts fresh runs only when authorized, and cancelled LoopN prompts stay cancelled.
-- Scheduled prompts persist durably, do not retry after Esc restores the draft, and interrupted subagents restore correctly.
+- Scheduled prompts dequeue correctly and report hard-cap refusals; queued mode commands preserve drafts typed afterward.
+- `/requirements` disables `/tan` while active and applies deferred settings when you leave the mode.
+- Team respects user-configured limits on checks.
+- Long-log reads preserve the selected scope, coverage, and relevant context.
 - Workpool refusals are reported, and shared `/wt` operations preserve safety checks.
 - Anthropic replay preserves signed content alongside workspace and goal reminders.
-- Acceptance Advisor reviews use active-task evidence and retry inconclusive results.
+- Esc cancels Acceptance runs; reviews use active-task evidence and retry inconclusive results.
 - Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
+- Mnemopi respects environment flags when resolving memory and embedding configuration.
+
 
 ## [19.4.1] - 2026-12-01
 

@@ -3,6 +3,7 @@
  * routing to the handlers feature modules register, and event broadcast.
  */
 import {
+	type OverlayStopOwner,
 	type OverlayStopTarget,
 	PANEL_PORT,
 	type PanelEvent,
@@ -53,23 +54,15 @@ export class PanelHub {
 		return this.#ports.has(port) && send(port, { kind: "event", event });
 	}
 
-	/** Find the most recent eligible panel, using the RPC registry's owner when there is one. */
-	stopPanel(
-		tabId: number,
-		rpcSessionKey: string | undefined,
-	): { port: chrome.runtime.Port; sessionKey: string } | undefined {
-		let matchPort: chrome.runtime.Port | undefined;
-		let matchKey: string | undefined;
+	/** Find the most recent connected panel able to stop the conversation displayed in this tab. */
+	stopPanel(tabId: number, owner: OverlayStopOwner): chrome.runtime.Port | undefined {
+		let match: chrome.runtime.Port | undefined;
 		for (const [port, target] of this.#stopTargets) {
-			const matches =
-				rpcSessionKey === undefined
-					? target.kind === "collab" && target.tabIds.includes(tabId)
-					: target.kind === "rpc" && target.sessionKey === rpcSessionKey;
-			if (!matches) continue;
-			matchPort = port;
-			matchKey = target.sessionKey;
+			if (target.kind !== owner.kind || target.sessionKey !== owner.sessionKey) continue;
+			if (target.kind === "collab" && !target.tabIds.includes(tabId)) continue;
+			match = port;
 		}
-		return matchPort && matchKey !== undefined ? { port: matchPort, sessionKey: matchKey } : undefined;
+		return match;
 	}
 
 	showsRpcSession(port: chrome.runtime.Port, sessionKey: string): boolean {

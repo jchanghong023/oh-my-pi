@@ -84,6 +84,7 @@ function stubSession() {
 		followUp: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 		abort: vi.fn(async (_options?: unknown) => {}),
+		cancelPendingAcceptanceTask: vi.fn(() => false),
 		retry: vi.fn(async () => true),
 		abortBash: vi.fn(),
 		abortEval: vi.fn(),

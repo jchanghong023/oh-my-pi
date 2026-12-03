@@ -3500,6 +3500,12 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
+		if (prompt.acceptScheduledHandback) {
+			if (this.focusedAgentId || this.composer.address()) return;
+			this.#inputController.restoreScheduledPromptToEditor(prompt.text);
+			prompt.acceptScheduledHandback();
+			return;
+		}
 		this.clearOptimisticUserMessage();
 		this.#working.setMessage(undefined);
 		this.clearWorking("turn");
@@ -4401,6 +4407,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async #clearTransientModeState(options?: {
 		preserveVibe?: boolean;
+		preserveDeferredRequirementsTools?: boolean;
 		vibeScopeAlreadySuspended?: boolean;
 		restorePlanModel?: boolean;
 	}): Promise<void> {
@@ -4433,7 +4440,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.vibeModeEnabled && !options?.preserveVibe) {
 			const ownerScope = this.#vibeModeOwnerScope;
 			// The target session's tools are already restored; the snapshot belongs to the source: strip only vibe tools.
-			await this.session.removeVibeToolsPreservingActive();
+			await this.session.removeVibeToolsPreservingActive(options?.preserveDeferredRequirementsTools);
 			this.session.setVibeModeState(undefined);
 			this.vibeModeEnabled = false;
 			this.#vibeModePreviousTools = undefined;
@@ -4457,14 +4464,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		const workModeId = parseWorkModeId(persistedWorkModeId);
 		const unsupportedWorkMode = persistedWorkModeId !== undefined && workModeId === undefined;
 		const restrictedWorkMode = workModeId !== undefined && this.session.restrictToolNames;
+		const restoresVibe = sessionContext.mode === "vibe" && !unsupportedWorkMode && !restrictedWorkMode;
 		const vibeSession = this.#vibeParentSession();
 		const vibeRegistry = VibeSessionRegistry.global();
 		const targetVibeScope = vibeRegistry.ownerScope(vibeSession);
 		const preserveVibe =
 			this.vibeModeEnabled &&
-			sessionContext.mode === "vibe" &&
-			!unsupportedWorkMode &&
-			!restrictedWorkMode &&
+			restoresVibe &&
 			this.session.getVibeModeState()?.workModeId === workModeId &&
 			this.#vibeModeOwnerScope?.ownerId === targetVibeScope.ownerId &&
 			this.#vibeModeOwnerScope.parentSessionId === targetVibeScope.parentSessionId &&
@@ -4474,6 +4480,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A session recording no model keeps the live (transient plan-role) model: restore the pre-plan one.
 		await this.#clearTransientModeState({
 			preserveVibe,
+			preserveDeferredRequirementsTools: restoresVibe,
 			vibeScopeAlreadySuspended,
 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
 		});

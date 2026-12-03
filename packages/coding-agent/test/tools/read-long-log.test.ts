@@ -20,6 +20,7 @@ import { asGlobalFetch } from "../helpers/fetch-mock";
 import { resultText, toolSession } from "../helpers/Ucodingagen5";
 
 const REPORT = "Coverage: lines 4–5. First error on line 4; final state on line 5 was recovered.";
+const LIVE_REPORT = `Coverage: At most the last 5,000 selected lines; any earlier lines are outside this report.\n\n${REPORT}`;
 const PROGRAMMATIC = { programmatic: true };
 type ReadContextOverrides = Pick<AgentToolContext, "programmatic">;
 
@@ -88,7 +89,7 @@ describe("delegated long log reads", () => {
 		const result = await read(session());
 		if (delegated) {
 			expect(requests).toEqual([{ path: file }]);
-			expect(resultText(result)).toBe(REPORT);
+			expect(resultText(result)).toBe(LIVE_REPORT);
 		} else {
 			expect(requests).toEqual([]);
 			expect(resultText(result)).toContain("source event 1");
@@ -108,7 +109,7 @@ describe("delegated long log reads", () => {
 
 		await Bun.write(file, `${atThreshold}final event`);
 		const delegated = await read(s, "run.log:-1");
-		expect(resultText(delegated)).toBe(REPORT);
+		expect(resultText(delegated)).toBe(LIVE_REPORT);
 		expect(delegated.details?.totalLines).toBe(1_001);
 		expect(requests).toEqual([{ path: file, selector: ":1001-1001:raw" }]);
 	});
@@ -123,7 +124,7 @@ describe("delegated long log reads", () => {
 		await Bun.write(file, log(1_001));
 		const result = await read(session(), `run.log${suffix}`);
 		expect(requests).toEqual([selector === undefined ? { path: file } : { path: file, selector }]);
-		expect(resultText(result)).toBe(REPORT);
+		expect(resultText(result)).toBe(LIVE_REPORT);
 	});
 
 	it("lets Scout reopen only the exact selected lines, not adjacent context", async () => {
@@ -139,7 +140,7 @@ describe("delegated long log reads", () => {
 		});
 		const result = await read(s, "run.log:4-5");
 		expect(selected).toBe("source event 4\nsource event 5\n");
-		expect(resultText(result)).toBe(REPORT);
+		expect(resultText(result)).toBe(LIVE_REPORT);
 		expect(result.details?.logSummary).toBe(true);
 		expect(result.details?.fileSize).toBe(Buffer.byteLength(body));
 		expect(result.details?.totalLines).toBe(1_001);
@@ -196,7 +197,7 @@ describe("delegated long log reads", () => {
 		await Bun.write(file, body);
 		const s = session({ getClientBridge: () => bridge(async () => "short editor version\n") });
 		const summary = await read(s, "run.log:raw", PROGRAMMATIC);
-		expect(resultText(summary)).toBe(REPORT);
+		expect(resultText(summary)).toBe(LIVE_REPORT);
 		expect(requests).toEqual([{ path: file }]);
 	});
 

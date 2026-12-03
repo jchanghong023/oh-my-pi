@@ -23,6 +23,7 @@ import { generateTaskName } from "../../task/name-generator";
 import { AgentOutputManager } from "../../task/output-manager";
 import type { AgentDefinition, SubagentRunEnd } from "../../task/types";
 import { cleanTinyMessage, formatTitleConversationContext, MAX_TINY_MESSAGE_CHARS } from "../../tiny/message-preproc";
+import { isRequirementsMode } from "../../tools/plan-mode-guard";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { TodoPhase } from "../../tools/details/todo";
 import { VIBE_TOOL_NAMES } from "../../tools/vibe";
@@ -33,6 +34,7 @@ import { cfgTaskEnableLsp } from "../../task/settings";
 /** What a tan's observer frames name it: the registry's `tan` type, with the runtime-neutral source a revived tan reports. */
 const TAN_AGENT: Pick<AgentDefinition, "name" | "source"> = { name: "tan", source: "user" };
 const TAN_LABEL_PREVIEW_LENGTH = 80;
+const TAN_REQUIREMENTS_ERROR = "/tan is unavailable in Requirements mode.";
 const TAN_NAME_SYSTEM_PROMPT = prompt.render(tanNamePrompt);
 /** How long dispatch waits on the small model for a name before falling back to a random one. */
 const TAN_NAME_TIMEOUT_MS = 30_000;
@@ -118,8 +120,18 @@ async function removeCloneSession(cloneFile: string): Promise<void> {
 	]);
 }
 
+function requirementsBlocksTan(session: AgentSession): boolean {
+	return session.isRequirementsToolsetActive() || isRequirementsMode(session);
+}
+
 export class TanCommandController {
 	constructor(private readonly ctx: InteractiveModeContext) {}
+
+	#blockedByRequirements(session: AgentSession): boolean {
+		if (!requirementsBlocksTan(session)) return false;
+		this.ctx.showError(TAN_REQUIREMENTS_ERROR);
+		return true;
+	}
 
 	/** Dispatch `work` to a background clone of this session; resolves `false` when nothing was dispatched. */
 	async start(work: string, images?: ImageContent[]): Promise<boolean> {
@@ -130,6 +142,7 @@ export class TanCommandController {
 		}
 
 		const session = this.ctx.session;
+		if (this.#blockedByRequirements(session)) return false;
 
 		const model = session.model;
 		if (!model) {
@@ -219,6 +232,9 @@ export class TanCommandController {
 			session.agentOutputManager ?? new AgentOutputManager(() => sessionDir, { settings: this.ctx.settings });
 		await ids.reserve(agentRegistry.list().map(ref => ref.id));
 		const cloneId = await ids.allocate(name);
+		// Naming and ID allocation can yield while the parent enters Requirements.
+		if (this.#blockedByRequirements(session)) return false;
+
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
 
 		let jobId = "";
@@ -237,6 +253,9 @@ export class TanCommandController {
 				// parent's in-flight call as its own pending work (issue #11118).
 				repairInterruptedTail: true,
 			});
+			// Forking writes the transcript asynchronously. Do not register an ordinary job
+			// if the parent entered Requirements while the fork was being written.
+			if (requirementsBlocksTan(session)) throw new Error(TAN_REQUIREMENTS_ERROR);
 			cloneManager.appendCustomEntry(TAN_FORK_BOUNDARY_CUSTOM_TYPE, cloneManager.getSessionId());
 
 			jobId = manager.register(

@@ -147,6 +147,8 @@ function createContext(overrides: ContextOptions = {}) {
 		getActiveToolNames: vi.fn(() => activeToolNames),
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => []),
+		isRequirementsToolsetActive: vi.fn(() => false),
+		getVibeModeState: () => undefined,
 		modelRegistry: { authStorage: { marker: "auth" } },
 		preparedExtensions: overrides.preparedExtensions,
 		effectiveExtensionRoots: overrides.effectiveExtensionRoots,
@@ -252,6 +254,22 @@ describe("TanCommandController", () => {
 		expect(await new TanCommandController(harness.ctx).start("   ")).toBe(false);
 		expect(harness.fork).not.toHaveBeenCalled();
 		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Usage: /tan <work>");
+	});
+
+	it("removes the unstarted fork when Requirements activates during forking", async () => {
+		const harness = createContext({ activeToolNames: ["read", "write", "edit"] });
+		harness.fork.mockImplementationOnce(async (_source, _cwd, _dir, _storage, options) => {
+			const cloneFile = options?.sessionFile;
+			if (!cloneFile) throw new Error("Expected a clone transcript path");
+			await Bun.write(cloneFile, "forked transcript\n");
+			harness.session.isRequirementsToolsetActive.mockReturnValue(true);
+			return harness.cloneManager;
+		});
+
+		expect(await new TanCommandController(harness.ctx).start("update the release note")).toBe(false);
+		expect(harness.ctx.showError).toHaveBeenCalledWith("/tan is unavailable in Requirements mode.");
+		expect(harness.register).not.toHaveBeenCalled();
+		expect(await Bun.file(harness.fork.mock.calls[0]![4]!.sessionFile!).exists()).toBe(false);
 	});
 
 	it("forks with breadcrumb suppression, registers under Main, and dispatches after receiving the job id", async () => {

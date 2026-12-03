@@ -560,6 +560,8 @@ export interface DroppedPrompt {
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
 	followUps?: string[];
+	/** Scheduled handback only: acknowledge synchronously after preserving the text in the editor. */
+	acceptScheduledHandback?: () => void;
 }
 
 /** Options for AgentSession.followUp(). */

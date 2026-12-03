@@ -85,11 +85,11 @@ describe("vibe worker spawn options", () => {
 		expect((await spawnAndCaptureOptions("good", Settings.isolated(), name)).id).toBe(id);
 	});
 
-	it.each([
+	it.each<{ mode: WorkModeId | undefined; workers: Partial<Record<VibeCli, string>> }>([
 		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
 		{ mode: "requirements", workers: { scout: "scout" } },
 		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", minireviewer: "minireviewer" } },
-	] satisfies { mode: WorkModeId | undefined; workers: Partial<Record<VibeCli, string>> }[])(
+	])(
 		"advertises and dispatches only the $mode worker profiles",
 		async ({ mode, workers }) => {
 			const jobs = new AsyncJobManager({ onJobComplete: () => {} });

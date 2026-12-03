@@ -66,6 +66,11 @@ export class RpcSessions {
 		return () => this.#lineListeners.delete(listener);
 	}
 
+	/** Whether this exact session still has a native port. */
+	isLive(sessionKey: string): boolean {
+		return this.#live.has(sessionKey);
+	}
+
 	/** Look up and use the current owner in one worker turn, without yielding between lookup and dispatch. */
 	async withTabOwner<T>(tabId: number, use: (session: RpcSessionInfo | undefined) => T): Promise<Awaited<T>> {
 		const sessions = await this.list();

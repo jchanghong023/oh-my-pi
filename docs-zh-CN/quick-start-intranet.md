@@ -62,7 +62,7 @@ Windows 使用系统代理；Linux Bash 使用 `https_proxy` / `HTTPS_PROXY` 等
 
 #### Windows x64：打开终端
 
-1. 按 **Win + X**，选择 **终端（管理员）**，在确认窗口点「是」。较旧的 Windows 可能显示 **Windows PowerShell（管理员）**。默认安装到当前用户目录，不需要管理员权限；也可选择不带「管理员」的入口。
+1. 以准备使用 OMP 的 Windows 用户登录，按 **Win + X**，选择普通的 **终端**（较旧的 Windows 可能显示 **Windows PowerShell**），不要选择“管理员”入口。安装默认写入当前用户目录和该用户的 PATH；若用另一管理员账户的凭据提升权限，安装器配置的是管理员账户自己的安装目录和 PATH，不能替当前用户配置 PATH。
 2. 点击 Windows 终端标签栏 `+` 旁的下拉箭头，选择对应终端。找不到选项时，可按 **Win + R**，输入 `pwsh`（需已安装 PowerShell 7）、`powershell`（Windows PowerShell 5.1）或 `cmd`，再按回车。
 
 **Windows 升级不用先退出 OMP。** 有新版时，可以直接运行下面任一 Windows 安装命令。安装器不会结束正在运行的 OMP 进程：它会先移开旧的 `omp.exe`，再把校验后的新版放到原路径。已有会话继续运行旧版，从该安装路径新启动的 OMP 使用新版。如果文件占用导致无法移开旧文件，安装器会保留旧版并提示关闭占用程序后重试。

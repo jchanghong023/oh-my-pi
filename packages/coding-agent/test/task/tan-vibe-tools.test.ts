@@ -1,7 +1,6 @@
 /**
- * A `/tan` clone must send the same tool definitions as its work-mode parent
- * so its first request reuses the parent's prompt cache, without being able to
- * spawn or drive Vibe workers itself.
+ * A `/tan` clone reuses an ordinary Vibe or Team parent's tool schemas and prompt
+ * cache without driving workers itself. Requirements does not allow a clone.
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
@@ -33,7 +32,7 @@ it.each<[string, WorkModeId | undefined, string]>([
 	["requirements", "requirements", "scout"],
 	["team", "team", "reviewer"],
 ])(
-	"sends a /%s parent's tool schemas from its /tan clone, whose Vibe calls fail",
+	"preserves /%s's /tan policy",
 	async (_, mode, worker) => {
 		using dir = TempDir.createSync("@omp-tan-vibe-tools-");
 		const auth = await AuthStorage.create(dir.join("auth.db"));
@@ -106,19 +105,27 @@ it.each<[string, WorkModeId | undefined, string]>([
 					});
 				return "tan-test";
 			});
+			const showError = vi.fn<(message: string) => void>();
 			const context = {
 				session: parent,
 				sessionManager: parent.sessionManager,
 				showHookConfirm: async () => true,
 				rebuildChatFromMessages: () => {},
 				settings,
-				showError: (message: string) => {
-					throw new Error(message);
-				},
+				showError,
 				showWarning: () => {},
 				showStatus: () => {},
 			} as unknown as InteractiveModeContext;
-			await new TanCommandController(context).start("Check the deploy host");
+			const fork = vi.spyOn(SessionManager, "forkFrom");
+			const accepted = await new TanCommandController(context).start("Check the deploy host");
+			if (mode === "requirements") {
+				expect(accepted).toBe(false);
+				expect(showError).toHaveBeenCalledWith("/tan is unavailable in Requirements mode.");
+				expect(fork).not.toHaveBeenCalled();
+				expect(runJob).toBeUndefined();
+				expect(clone).toBeUndefined();
+				return;
+			}
 			if (!runJob) throw new Error("Tan did not register its job");
 			const requestsBeforeClone = requestTools.length;
 			await runJob();

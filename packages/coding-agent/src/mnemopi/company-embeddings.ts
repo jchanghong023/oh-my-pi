@@ -12,7 +12,6 @@ import {
 	cfgMnemopiEmbeddingModel,
 	cfgMnemopiEmbeddingQueryPrefix,
 	cfgMnemopiEmbeddingVariant,
-	cfgMnemopiNoEmbeddings,
 } from "./settings";
 
 function skip(reason: string): undefined {
@@ -22,12 +21,11 @@ function skip(reason: string): undefined {
 
 /**
  * Use the independently configured vector service in the startup company
- * snapshot only when Mnemopi embeddings are enabled and unconfigured.
+ * snapshot as a default for unconfigured Mnemopi embeddings.
  * The chat endpoint and bearer never participate in vector routing.
  */
 export function getCompanyEmbeddingDefaults(settings: Settings): Partial<MnemopiProviderOptions> | undefined {
 	if (!isCompanyLaneActive() || cfgMemoryBackend.get(settings) !== "mnemopi") return undefined;
-	if (cfgMnemopiNoEmbeddings.get(settings) || Bun.env.MNEMOPI_NO_EMBEDDINGS) return undefined;
 	const companyAllowed = () => !cfgDisabledProviders.get(settings).includes(COMPANY_PROVIDER_ID);
 	if (!companyAllowed()) return skip("provider_disabled");
 	const embedding = getCompanyConfig()?.embeddings;

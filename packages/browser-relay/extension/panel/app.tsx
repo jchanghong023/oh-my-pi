@@ -318,10 +318,11 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 
 	// ---- sessions ----
 	const idleTabs = useCallback(
-		(tabIds: readonly number[]): void => {
+		(session: PanelSession, tabIds: readonly number[]): void => {
+			const activity = { state: "idle", owner: { kind: session.kind, sessionKey: session.id } } as const;
 			for (const tabId of tabIds) {
 				if (!sentActivity.current.delete(tabId)) continue;
-				void worker.request("setActivity", { tabId, activity: { state: "idle" } }).catch(() => undefined);
+				void worker.request("setActivity", { tabId, activity }).catch(() => undefined);
 			}
 		},
 		[worker],
@@ -332,7 +333,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 			const previous = sessionRef.current;
 			if (previous !== null && previous !== next) {
 				// Nobody watches that session from here anymore, so nothing would ever clear its tags.
-				idleTabs(conversationsRef.current[previous.id]?.tabIds ?? []);
+				idleTabs(previous, conversationsRef.current[previous.id]?.tabIds ?? []);
 				previous.detach();
 			}
 			sessionRef.current = next;
@@ -600,11 +601,12 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	}, [worker, session, working, waiting, readOnly, conversationTabIds]);
 	useEffect(() => {
 		if (session === null) return;
+		const owner = { kind: session.kind, sessionKey: session.id };
 		const activity: TabActivity = waiting
-			? { state: "waiting", session: title }
+			? { state: "waiting", session: title, owner }
 			: working
-				? { state: "working", session: title, label: verb, canStop: !readOnly }
-				: { state: "idle" };
+				? { state: "working", session: title, label: verb, canStop: !readOnly, owner }
+				: { state: "idle", owner };
 		const key = JSON.stringify(activity);
 		for (const tabId of conversation?.tabIds ?? []) {
 			if (sentActivity.current.get(tabId) === key || (activity.state === "idle" && !sentActivity.current.has(tabId)))
@@ -999,7 +1001,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 				danger: true,
 				onSelect: () => {
 					const ending = session;
-					idleTabs(conversationsRef.current[ending.id]?.tabIds ?? []);
+					idleTabs(ending, conversationsRef.current[ending.id]?.tabIds ?? []);
 					show(null, null);
 					ending.close();
 				},

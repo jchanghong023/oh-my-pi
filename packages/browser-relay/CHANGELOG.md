@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Page overlay Stop and Open target the chat that currently owns the tab after a new chat takes it over; Stop also works after the tab moves to another window.
+- Page overlay Stop targets the displayed chat over RPC or collaboration, including after a tab is added or the relay reconnects; Open still targets the chat that currently owns the tab.
 
 ## [19.4.0] - 2026-11-30
 

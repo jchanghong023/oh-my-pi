@@ -3,7 +3,15 @@
  * and `input` pushes, panel activity (edge, tag, favicon, group pill), and the overlay's Stop/Open/Dismiss events.
  */
 import type { OverlayAction, OverlayInput } from "../../../coding-agent/src/tools/browser/relay/protocol";
-import type { OverlayCommand, OverlayEvent, PanelEvent, PanelRequestMap, RpcSessionInfo, TabActivity } from "../messages";
+import type {
+	OverlayCommand,
+	OverlayEvent,
+	OverlayStopOwner,
+	PanelEvent,
+	PanelRequestMap,
+	RpcSessionInfo,
+	TabActivity,
+} from "../messages";
 import { setBusy } from "./relay";
 import { RPC_ABORT_LINE, type RpcSessions } from "./rpc-sessions";
 import { SessionValue } from "./session-store";
@@ -128,6 +136,9 @@ export async function setActivity(tabId: number, activity: TabActivity): Promise
 			: (await chrome.tabs.query({ groupId: tab.groupId })).flatMap(peer =>
 					peer.id === undefined || peer.id === tabId ? [] : [peer.id],
 				);
+	// A panel switching away from a chat must not clear another chat's activity on the same tab.
+	const previous = stored[tabId]?.activity.owner;
+	if (activity.state === "idle" && activity.owner && previous && !sameOwner(activity.owner, previous)) return;
 	const deliveries: Promise<unknown>[] = [];
 	if (activity.state === "idle") {
 		delete stored[tabId];
@@ -191,11 +202,12 @@ export interface OverlayEventDeps {
 	emit(event: PanelEvent): void;
 	emitTo(port: chrome.runtime.Port, event: PanelEvent): boolean;
 	hasPanel(windowId: number): boolean;
-	stopPanel(
-		tabId: number,
-		rpcSessionKey: string | undefined,
-	): { port: chrome.runtime.Port; sessionKey: string } | undefined;
+	stopPanel(tabId: number, owner: OverlayStopOwner): chrome.runtime.Port | undefined;
 	showsRpcSession(port: chrome.runtime.Port, sessionKey: string): boolean;
+}
+
+function sameOwner(left: OverlayStopOwner, right: OverlayStopOwner): boolean {
+	return left.kind === right.kind && left.sessionKey === right.sessionKey;
 }
 
 function isOverlayEvent(message: unknown): message is OverlayEvent {
@@ -220,19 +232,34 @@ export function installOverlayEvents(
 	// Open is consumed by a listening panel or during boot. Keep the tab, not the potentially stale owner.
 	const opened = new Map<number, number>();
 	const offers = new Map<string, { tabId: number; sessionKey: string; port: chrome.runtime.Port; accept(): void }>();
-	const abort = (tabId: number): Promise<boolean> =>
-		sessions.withTabOwner(tabId, async owner => {
-			const sessionKey = owner?.sessionKey;
-			const panel = deps.stopPanel(tabId, sessionKey);
-			if (sessionKey === undefined) {
+	// The page may still show the previous tag while Chrome delivers the next activity update.
+	const withDisplayedStopOwner = async (
+		tabId: number,
+		owner: OverlayStopOwner,
+		use: () => boolean | Promise<boolean>,
+	): Promise<boolean> => {
+		const shown = (await activities.get())[tabId];
+		if (
+			shown?.role !== "main" ||
+			shown.activity.state !== "working" ||
+			!shown.activity.canStop ||
+			!shown.activity.owner ||
+			!sameOwner(shown.activity.owner, owner) ||
+			(owner.kind === "rpc" && !sessions.isLive(owner.sessionKey))
+		) {
+			return false;
+		}
+		return await use();
+	};
+	const abort = (tabId: number, owner: OverlayStopOwner | undefined): Promise<boolean> => {
+		if (!owner) return Promise.resolve(false);
+		return withDisplayedStopOwner(tabId, owner, async () => {
+			const { sessionKey } = owner;
+			const panel = deps.stopPanel(tabId, owner);
+			if (owner.kind === "collab") {
 				return (
 					panel !== undefined &&
-					deps.emitTo(panel.port, {
-						event: "overlay",
-						tabId,
-						action: "stop",
-						owner: { kind: "collab", sessionKey: panel.sessionKey },
-					})
+					deps.emitTo(panel, { event: "overlay", tabId, action: "stop", owner: { kind: "collab", sessionKey } })
 				);
 			}
 			if (!panel) {
@@ -241,13 +268,13 @@ export function installOverlayEvents(
 			}
 			const token = crypto.randomUUID();
 			const ack = Promise.withResolvers<boolean>();
-			offers.set(token, { tabId, sessionKey, port: panel.port, accept: () => ack.resolve(true) });
+			offers.set(token, { tabId, sessionKey, port: panel, accept: () => ack.resolve(true) });
 			const timer = setTimeout(() => {
 				offers.delete(token);
 				ack.resolve(false);
 			}, PANEL_STOP_ACK_MS);
 			try {
-				const posted = deps.emitTo(panel.port, {
+				const posted = deps.emitTo(panel, {
 					event: "overlay",
 					tabId,
 					action: "stop",
@@ -258,13 +285,13 @@ export function installOverlayEvents(
 				clearTimeout(timer);
 				offers.delete(token);
 			}
-			// The owner may have changed while the panel had its chance to stop it.
-			return await sessions.withTabOwner(tabId, session => {
-				if (!session) return false;
-				sessions.send(session.sessionKey, RPC_ABORT_LINE);
+			// A stale panel cannot accept the offer, and fallback must never stop a replacement chat.
+			return await withDisplayedStopOwner(tabId, owner, () => {
+				sessions.send(sessionKey, RPC_ABORT_LINE);
 				return true;
 			});
 		});
+	};
 	// Activity stored before a worker restart is still on screen.
 	void activities.get().then(reportWorking);
 	chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
@@ -284,7 +311,7 @@ export function installOverlayEvents(
 				break;
 			}
 			case "stop": {
-				void abort(tabId)
+				void abort(tabId, message.owner)
 					.catch(() => false)
 					.then(delivered => overlayIfPresent(tabId, { omp: "overlay", op: "stopAck", delivered }, true))
 					.catch(() => {});
@@ -313,8 +340,8 @@ export function installOverlayEvents(
 		async acceptStop({ token, sessionKey, commandId }, port) {
 			const offer = offers.get(token);
 			if (offer?.sessionKey !== sessionKey || offer.port !== port) return false;
-			return await sessions.withTabOwner(offer.tabId, owner => {
-				if (offers.get(token) !== offer || owner?.sessionKey !== sessionKey || !deps.showsRpcSession(port, sessionKey)) {
+			return await withDisplayedStopOwner(offer.tabId, { kind: "rpc", sessionKey }, () => {
+				if (offers.get(token) !== offer || !deps.showsRpcSession(port, sessionKey)) {
 					return false;
 				}
 				// Acknowledge only after posting the exact panel RPC to the owner's native port.

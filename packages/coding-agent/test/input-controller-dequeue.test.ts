@@ -56,6 +56,7 @@ function makeCtx(
 		focusedQueue,
 		texts,
 		dequeue: () => controller.handleDequeue(),
+		restoreScheduled: (text: string) => controller.restoreScheduledPromptToEditor(text),
 		getText: () => composer.text(),
 	};
 }
@@ -129,4 +130,11 @@ describe("InputController.handleDequeue (Alt+Up)", () => {
 		expect(t.getText()).toBe("=> compaction two");
 		expect(t.texts(t.ctx.compactionQueuedMessages)).toEqual(["compaction one"]);
 	});
+});
+
+test("merges multiple scheduled handbacks into an existing composer draft", () => {
+	const t = makeCtx({ draft: "new draft" });
+	t.restoreScheduled("first schedule");
+	t.restoreScheduled("second schedule");
+	expect(t.getText()).toBe("second schedule\n\nfirst schedule\n\nnew draft");
 });

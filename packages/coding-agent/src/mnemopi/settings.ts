@@ -192,6 +192,7 @@ export const cfgMnemopiNoEmbeddings = register({
 	id: "mnemopi.noEmbeddings",
 	type: "boolean",
 	default: false,
+	env: { name: "MNEMOPI_NO_EMBEDDINGS", fallback: true },
 	ui: {
 		tab: "memory",
 		group: "Mnemopi",

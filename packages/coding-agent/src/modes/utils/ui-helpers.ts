@@ -37,6 +37,7 @@ import {
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import type { UsageRowProps } from "../../ui/overlays/panels/usage-row";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
@@ -45,6 +46,7 @@ import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { normalizeBlobExtension } from "../../utils/image-format";
 import { imageAttachmentSource } from "../../utils/image-source";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { parseWorkModeId } from "../../work-modes/definitions";
 import { decodeStreamedToolArgs, streamingStringKeysForTool } from "../controllers/tool-args-reveal";
 import { recapBlock, usageRowBlock } from "../controllers/event-blocks";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
@@ -1201,6 +1203,7 @@ export class UiHelpers {
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
+		onWorkModeDispatched: (message: CompactionQueuedMessage) => void,
 	): Promise<void> {
 		if (!this.#isCurrentQueuedMessage(message)) return;
 		// A LoopN item is literal prompt text even when it starts with `/`.
@@ -1225,15 +1228,26 @@ export class UiHelpers {
 			}
 			return;
 		}
-		const isLoopNBuiltin = parseSlashCommand(message.text)?.name === "loopn";
+		const commandName = parseSlashCommand(message.text)?.name;
+		const isLoopNBuiltin = commandName === "loopn";
+		// A queued follow-up no longer owns the composer when its mode command runs.
+		const draftDetached = message.mode === "followUp" && parseWorkModeId(commandName) !== undefined;
+		if (draftDetached) onWorkModeDispatched(message);
 		const handling = executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
 			input: message.images ? { images: message.images } : undefined,
+			draftDetached,
 		});
 		// `/loopn` enters synchronously, but awaiting its result lets Esc or a
 		// new `/loopn` replace the cycle before the body is handed to the session.
 		const executedCycle = isLoopNBuiltin ? this.ctx.loopNCycle : undefined;
-		const builtin = await handling;
+		const builtin = await (draftDetached
+			? handling.catch((error: unknown) => {
+					restoreDetachedDraft(this.ctx.composer, message.text, message.images);
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+					return true;
+				})
+			: handling);
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
 			return;
@@ -1327,6 +1341,14 @@ export class UiHelpers {
 		const onDelivered = (queued: readonly AgentMessage[]) => {
 			deliveredByFlush.push(...queued);
 		};
+		// A dispatched work-mode toggle owns its submission (or hands it back to the
+		// composer on failure). A later queued message failing must not replay it.
+		let dispatchedWorkModes: Set<CompactionQueuedMessage> | undefined;
+		const onWorkModeDispatched = (message: CompactionQueuedMessage) => {
+			(dispatchedWorkModes ??= new Set()).add(message);
+		};
+		const deliver = (message: CompactionQueuedMessage) =>
+			this.#deliverQueuedMessage(message, onDelivered, onWorkModeDispatched);
 		let restored = false;
 		// The fire-and-forget first prompt belongs to the session once admitted (queued, or its turn
 		// started): a restore then leaves it out of the batch, and keeps its queued messages, instead
@@ -1354,7 +1376,10 @@ export class UiHelpers {
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = queuedMessages.filter(
-				message => this.#isCurrentQueuedMessage(message) && (!firstLeftOut || message !== firstPrompt),
+				message =>
+					this.#isCurrentQueuedMessage(message) &&
+					!dispatchedWorkModes?.has(message) &&
+					(!firstLeftOut || message !== firstPrompt),
 			);
 			this.ctx.compactionQueuedMessages = batch;
 			reportFailure(batch.length, error);
@@ -1363,7 +1388,7 @@ export class UiHelpers {
 		try {
 			if (options?.willRetry) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await deliver(message);
 				}
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -1378,7 +1403,7 @@ export class UiHelpers {
 			}
 			if (firstPromptIndex === -1) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await deliver(message);
 				}
 				return;
 			}
@@ -1392,7 +1417,7 @@ export class UiHelpers {
 				// preCommands are all slash commands; #deliverQueuedMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await deliver(message);
 			}
 
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
@@ -1490,7 +1515,7 @@ export class UiHelpers {
 			}
 
 			for (const message of rest) {
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await deliver(message);
 				// The first prompt failed while the rest was still being delivered: the whole batch is
 				// back in the compaction queue, so take back what was delivered since and stop.
 				if (restored) {

@@ -87,9 +87,10 @@ export function resolveMnemopiEmbeddingOptions(
 	// A chat base URL is not an embedding configuration; only Mnemopi's own
 	// environment variable supplies a default endpoint.
 	const embeddingApiUrl = cfgMnemopiEmbeddingApiUrl.get(settings) ?? (Bun.env.MNEMOPI_EMBEDDING_API_URL || undefined);
-	const company = getCompanyEmbeddingDefaults(settings);
+	const noEmbeddings = cfgMnemopiNoEmbeddings.get(settings);
+	const company = noEmbeddings ? undefined : getCompanyEmbeddingDefaults(settings);
 	return {
-		noEmbeddings: cfgMnemopiNoEmbeddings.get(settings),
+		noEmbeddings,
 		embeddingModel: embeddingOverride?.trim() || variantModel,
 		// Explicit settings (including empty strings) remain authoritative.
 		embeddingApiUrl,

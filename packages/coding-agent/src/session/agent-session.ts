@@ -1288,7 +1288,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #scheduledPromptMessages = new WeakMap<AgentMessage, ScheduledPrompt>();
 	readonly #scheduledPromptAttempts = new WeakMap<
 		ScheduledPrompt,
-		{ inFlight: boolean; queued?: readonly AgentMessage[]; persisted?: true }
+		{ inFlight: boolean; queued?: readonly AgentMessage[]; persisted?: true; costRefused?: true }
 	>();
 	#scheduledPromptRestorationWrite: Promise<void> | undefined;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
@@ -4336,7 +4336,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Records and announces a cost-cap refusal of the next model request; `undefined` lets it through. */
-	#refuseOverCostCap(): AgentPreModelCallStop | undefined {
+	#refuseOverCostCap(): (AgentPreModelCallStop & { reason: string }) | undefined {
 		const refusal = this.#costGate.check();
 		if (!refusal) return undefined;
 		this.reportCostCapRefusal(refusal);
@@ -4596,6 +4596,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previous = this.#scheduledPromptAttempts.get(scheduled);
 		if (previous?.persisted) return this.#confirmScheduledAdmission(scheduled);
 		if (previous?.inFlight) return "busy";
+		// An unclaimed handback stays scheduled, but don't submit it again through the same hard cap.
+		if (previous?.costRefused && this.#costGate.check()) return "busy";
 		const queuedUser = previous?.queued?.at(-1);
 		if (
 			queuedUser &&
@@ -4606,7 +4608,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return "busy";
 		}
-		const attempt: { inFlight: boolean; queued?: readonly AgentMessage[]; persisted?: true } = { inFlight: true };
+		const attempt = { inFlight: true };
 		this.#scheduledPromptAttempts.set(scheduled, attempt);
 		const admitted = Promise.withResolvers<void>();
 		const run = this.#admitSubmission(() =>
@@ -4632,6 +4634,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		await Promise.race([admitted.promise, run]);
 		return "busy";
+	}
+
+	#handBackCappedSchedule(scheduled: ScheduledPrompt, reason: string): void {
+		this.#promptDropped?.({
+			text: scheduled.text,
+			reason,
+			acceptScheduledHandback: () => {
+				if (this.#scheduledPrompts.isPending(scheduled)) {
+					void this.#retireRestoredSchedules(new Set([scheduled]));
+				}
+			},
+		});
 	}
 
 	async #confirmScheduledAdmission(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
@@ -8585,8 +8599,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Removes vibe tools without restoring a source-session snapshot. */
-	removeVibeToolsPreservingActive(): Promise<void> {
-		return this.#tools.removeVibeToolsPreservingActive();
+	removeVibeToolsPreservingActive(preserveDeferredRequirementsTools?: boolean): Promise<void> {
+		return this.#tools.removeVibeToolsPreservingActive(preserveDeferredRequirementsTools);
 	}
 
 	#resolveActiveEditMode(): EditModeSetting {
@@ -10245,9 +10259,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let dispatched = false;
 		const refusalBeforeDispatch = this.#costCapRefusal;
+		let scheduledRefusal: string | undefined;
 		try {
 			dispatched = await this.#promptWithMessage(message, expandedText, {
 				...options,
+				onCostCapRefused: scheduled
+					? reason => {
+							scheduledRefusal = reason;
+						}
+					: undefined,
 				followUpBatch: followUps,
 				images: normalizedImages,
 				prependMessages:
@@ -10271,7 +10291,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		outcome.sessionClaimed = dispatched;
 		const refusal = this.#costCapRefusal !== refusalBeforeDispatch ? this.#costCapRefusal : undefined;
-		if (!dispatched && !scheduled) {
+		if (!dispatched && scheduled) {
+			if (scheduledRefusal && this.#scheduledPrompts.isPending(scheduled)) {
+				const attempt = this.#scheduledPromptAttempts.get(scheduled)!;
+				attempt.costRefused = true;
+				this.#handBackCappedSchedule(scheduled, scheduledRefusal);
+			}
+		} else if (!dispatched) {
 			// An abort (Esc), preflight denial or the cost cap raced turn setup: the
 			// prompt never reached the agent or the session file. Hand it back to the
 			// host so the user can edit/resubmit instead of losing it (tree/branch
@@ -10746,6 +10772,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
+			onCostCapRefused?: (reason: string) => void;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
 		},
@@ -10773,7 +10800,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (userTask) await this.#prewalk.beginAutoTask(message);
 			// A capped session hands the prompt back rather than start a run whose first request it refuses; refusing
 			// before the judges spares their calls and keeps `escalate` from moving a task that will not run.
-			if (this.#refuseOverCostCap()) return false;
+			const refusal = this.#refuseOverCostCap();
+			if (refusal) {
+				options?.onCostCapRefused?.(refusal.reason);
+				return false;
+			}
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
@@ -12603,13 +12634,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const steering = restore(steeringAll);
 		const followUp = restore(followUpAll);
 		if (restoredSchedules) {
-			this.#scheduledPrompts.retireRestored(restoredSchedules);
-			this.#scheduledPromptRestorationWrite = this.sessionManager
-				.ensureOnDisk()
-				.then(() => this.sessionManager.flush())
-				.catch(error => {
-					logger.warn("Failed to persist schedules returned by an interrupt", { error: String(error) });
-				});
+			this.#scheduledPromptRestorationWrite = this.#retireRestoredSchedules(restoredSchedules);
 		}
 		const recordable = (m: AgentMessage): boolean =>
 			m.role !== "developer" && isDisplayableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m);
@@ -12645,6 +12670,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.replaceQueues(steeringAll.filter(keep), followUpAll.filter(keep));
 		this.#reconcileQueuedMessageDrain();
 		return { steering, followUp };
+	}
+
+	/** The editor now owns these prompts; retire their schedules even though no user turn was recorded. */
+	#retireRestoredSchedules(schedules: ReadonlySet<ScheduledPrompt>): Promise<void> {
+		this.#scheduledPrompts.retireRestored(schedules);
+		return this.sessionManager
+			.ensureOnDisk()
+			.then(() => this.sessionManager.flush())
+			.catch(error => {
+				logger.warn("Failed to persist schedules returned to the editor", { error: String(error) });
+			});
+	}
+
+	#retireDequeuedSchedule(message: AgentMessage): void {
+		const scheduled = this.#scheduledPromptMessages.get(message);
+		if (scheduled && this.#scheduledPrompts.isPending(scheduled)) {
+			void this.#retireRestoredSchedules(new Set([scheduled]));
+		}
 	}
 
 	/** Number of messages that can wake a session, plus advisor cards parked for abort replay.
@@ -12838,6 +12881,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (fromSteer >= 0) {
 			const removed = steering[fromSteer];
 			this.agent.replaceQueues(this.#withoutQueuedUserMessage(steering, fromSteer), followUp.slice());
+			this.#retireDequeuedSchedule(removed);
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "steering" };
 		}
@@ -12845,6 +12889,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (fromFollowUp >= 0) {
 			const removed = followUp[fromFollowUp];
 			this.agent.replaceQueues(steering.slice(), this.#withoutQueuedUserMessage(followUp, fromFollowUp));
+			this.#retireDequeuedSchedule(removed);
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "followUp" };
 		}
@@ -13666,6 +13711,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.clearAllQueues();
 			this.#toolChoiceQueue.clear();
 		});
+	}
+
+	/** Interrupt an idle Acceptance continuation without stopping unrelated work. */
+	cancelPendingAcceptanceTask(): boolean {
+		return this.#advisors.cancelPendingAcceptanceTask();
 	}
 
 	/**

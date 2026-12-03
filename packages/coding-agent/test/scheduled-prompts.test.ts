@@ -8,6 +8,7 @@ import { scheduler as eventLoop } from "node:timers/promises";
 import type { UsageLimit } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	BUSY_RETRY_MS,
@@ -237,6 +238,44 @@ async function queueDueSchedule(
 }
 
 describe("AgentSession scheduled prompts", () => {
+	it("retires only acknowledged hard-cap handbacks without repeatedly refusing an unclaimed schedule", async () => {
+		const time = manualClock();
+		const { session, mock } = createTestSession({
+			config: { scheduledPromptClock: time.clock },
+			settings: { "session.maxCost": 1 },
+		});
+		session.costGate.record(2);
+		const refusals: string[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "notice" && event.source === COST_GATE_NOTICE_SOURCE) refusals.push(event.message);
+		});
+		const accepted: string[] = [];
+		session.setPromptDropped(prompt => {
+			if (prompt.text !== "editor accepted this") return;
+			accepted.push(prompt.text);
+			prompt.acceptScheduledHandback?.();
+		});
+		const pending = session.scheduledPrompts.add("host did not accept this", time.clock.now());
+		session.scheduledPrompts.add("editor accepted this", time.clock.now() + BUSY_RETRY_MS);
+		session.scheduledPrompts.start();
+		try {
+			await time.advance(0);
+			await session.waitForAdmittedSubmissions();
+			await time.advance(BUSY_RETRY_MS);
+			await session.waitForAdmittedSubmissions();
+			await time.advance(2 * BUSY_RETRY_MS);
+			await session.waitForAdmittedSubmissions();
+
+			expect(accepted).toEqual(["editor accepted this"]);
+			expect(session.scheduledPrompts.prompts).toEqual([pending]);
+			expect(refusals).toHaveLength(2);
+			expect(mock.calls).toEqual([]);
+		} finally {
+			unsubscribe();
+			session.scheduledPrompts.stop();
+		}
+	});
+
 	it("survive reopening the session file, and ids keep counting", async () => {
 		const first = createTestSession({ sessionManager: "persisted" });
 		const dueAt = Date.now() + HOUR;

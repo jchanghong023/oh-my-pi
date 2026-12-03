@@ -238,10 +238,22 @@ it("confines a project Scout to the delegated log ranges without restricting ord
 	const unrelatedPath = kit.dir.join("unrelated.txt");
 	const unrelated = "Only ordinary tasks may see this fixture.\n";
 	await Bun.write(unrelatedPath, unrelated);
+	const inheritedContext = "Private explicit project instructions for ordinary tasks.";
+	const discoveredContext = "Private cwd instructions that must not be rediscovered.";
+	const additionalRootContext = "Private instructions in an additional workspace root.";
+	const additionalRoot = kit.dir.join("extra-root");
+	await Bun.write(kit.dir.join("CLAUDE.md"), discoveredContext);
+	await Bun.write(kit.dir.join("extra-root", "CLAUDE.md"), additionalRootContext);
 	const session = await open(
-		{ model: claude, toolNames: ["read", "write", "task"] },
+		{
+			model: claude,
+			toolNames: ["read", "write", "task"],
+			contextFiles: [{ path: kit.dir.join("explicit-context.md"), content: inheritedContext }],
+		},
 		{
 			"async.enabled": false,
+			includeWorkspaceTree: true,
+			"workspace.additionalDirectories": [additionalRoot],
 			"task.batch": true,
 			"task.structured": false,
 			"tools.approval": { read: "allow", task: "allow", write: "allow" },
@@ -282,6 +294,18 @@ it("confines a project Scout to the delegated log ranges without restricting ord
 	const targets = [`${logPath}:4-5:raw`, `${logPath}:20-22:raw`].map(target => JSON.stringify(target));
 	expect(delegation.task).toContain(targets.join("\n"));
 	expect(delegation.task).not.toContain(JSON.stringify(`${logPath}:4-5,20-22:raw`));
+	const firstTurn = scopedModel.calls[0]!.context;
+	const initialContext = JSON.stringify([firstTurn.systemPrompt, firstTurn.messages]);
+	for (const excluded of [
+		inheritedContext,
+		discoveredContext,
+		additionalRootContext,
+		"<workspace-roots>",
+		"<workspace-tree>",
+	]) {
+		expect(initialContext).not.toContain(excluded);
+	}
+	expect(JSON.stringify(firstTurn.messages)).toContain("You MUST treat every source identifier");
 
 	const scoped = toolResults(scopedModel);
 	expect(content(scoped.get("allowed")!)).toBe(exactBytes);
@@ -317,6 +341,10 @@ it("confines a project Scout to the delegated log ranges without restricting ord
 		programmaticContext(),
 	)) as AgentToolResult<TaskToolDetails>;
 	expect(ordinary.details?.results[0]?.exitCode).toBe(0);
+	const ordinaryPrompt = childModel.calls[0]!.context.systemPrompt!.join("\n");
+	expect(ordinaryPrompt).toContain(inheritedContext);
+	expect(ordinaryPrompt).toContain(additionalRootContext);
+	expect(ordinaryPrompt).toContain("<workspace-roots>");
 	expect(content(toolResults(childModel).get("outside")!)).toBe(unrelated);
 	expect(await Bun.file(outputPath).text()).toBe(marker);
 });

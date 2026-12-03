@@ -469,6 +469,8 @@ export class SessionTools {
 	#installedVibeToolNames = new Set<string>();
 	#displacedVibeTools: Map<string, AgentTool> | undefined;
 	#vibeRequirements = false;
+	/** Settings changes affect the ordinary roster without enabling new tools in Requirements. */
+	#requirementsDeferredToolSelection: Map<string, boolean> | undefined;
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
 	#builtInToolNames: Set<string>;
@@ -1213,26 +1215,36 @@ export class SessionTools {
 	deactivateVibeTools(nextToolNames: string[]): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			this.#uninstallVibeTools();
-			await this.#applyActiveToolsByName([
-				...nextToolNames,
-				...(this.#vibeDeferredMcpRefresh ? this.#mcpManagerToolNames : []),
-			]);
-			this.#vibeDeferredMcpRefresh = false;
+			await this.#applyToolsAfterVibe(nextToolNames);
 		});
 	}
 
 	/** Removes vibe tools without restoring a source-session snapshot. */
-	removeVibeToolsPreservingActive(): Promise<void> {
+	removeVibeToolsPreservingActive(preserveDeferredRequirementsTools = false): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			const removed = new Set(this.#installedVibeToolNames);
 			this.#uninstallVibeTools();
 			const nextEnabled = this.getEnabledToolNames().filter(name => !removed.has(name));
-			await this.#applyActiveToolsByName([
-				...nextEnabled,
-				...(this.#vibeDeferredMcpRefresh ? this.#mcpManagerToolNames : []),
-			]);
-			this.#vibeDeferredMcpRefresh = false;
+			await this.#applyToolsAfterVibe(nextEnabled, preserveDeferredRequirementsTools);
 		});
+	}
+
+	async #applyToolsAfterVibe(nextToolNames: string[], preserveDeferredRequirementsTools = false): Promise<void> {
+		const deferred = preserveDeferredRequirementsTools ? undefined : this.#requirementsDeferredToolSelection;
+		if (deferred) {
+			const enabled = new Set(nextToolNames);
+			for (const [name, activate] of deferred) {
+				if (activate) enabled.add(name);
+				else enabled.delete(name);
+			}
+			nextToolNames = [...enabled];
+		}
+		await this.#applyActiveToolsByName([
+			...nextToolNames,
+			...(this.#vibeDeferredMcpRefresh ? this.#mcpManagerToolNames : []),
+		]);
+		if (!preserveDeferredRequirementsTools) this.#requirementsDeferredToolSelection = undefined;
+		this.#vibeDeferredMcpRefresh = false;
 	}
 
 	#uninstallVibeTools(): void {
@@ -2778,13 +2790,22 @@ export class SessionTools {
 			// tool command state the reconcile may release.
 			const enabled = new Set(this.getEnabledToolNames());
 			const delta = await reconcile(name => this.#builtInToolNames.has(name));
+			const inRequirements = this.#vibeRequirements;
+			const deferred =
+				this.#requirementsDeferredToolSelection ??
+				(inRequirements && (delta.removed.length > 0 || delta.added.length > 0)
+					? (this.#requirementsDeferredToolSelection = new Map())
+					: undefined);
 			for (const name of delta.removed) {
 				enabled.delete(name);
+				if (inRequirements || deferred?.has(name)) deferred?.set(name, false);
 				this.#builtInToolNames.delete(name);
 			}
 			for (const { name, builtIn, activate } of delta.added) {
 				this.setToolBuiltIn(name, builtIn);
-				if (activate && !this.#vibeRequirements) enabled.add(name);
+				if (!activate) continue;
+				if (inRequirements || deferred?.has(name)) deferred?.set(name, true);
+				else enabled.add(name);
 			}
 			const toolCommandChanged = delta.toolCommands !== this.#toolCommands;
 			if (toolCommandChanged) {
