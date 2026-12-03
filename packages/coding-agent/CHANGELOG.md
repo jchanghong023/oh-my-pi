@@ -42,6 +42,7 @@
 
 - `/new` and `/delete` exit `/vibe`, `/team`, or `/requirements` and stop their workers before opening a new session. Only `/delete` removes the previous session.
 - With Advisor enabled and no non-empty custom roster, `/vibe` and `/team` use the two built-in advisors. The second, the acceptance advisor, reminds the director to continue unfinished work at most once every ten minutes; it does not run tests or replace the independent acceptance worker. `/requirements` does not add this advisor by default.
+- Increased the default advisor interruption cooldown from 3 to 10 primary turns.
 - Removed the fork's `/proposal` mode. For OpenSpec planning, use the standard skills such as `/skill:openspec-propose`.
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
