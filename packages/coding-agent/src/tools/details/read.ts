@@ -35,9 +35,9 @@ export interface ReadToolDetails {
 	method?: string;
 	notes?: string[];
 	meta?: OutputMeta;
-	/** Full on-disk byte size recorded before applying a file range. */
+	/** Full source size in bytes, before applying a file range. */
 	fileSize?: number;
-	/** Full source line count when the read reached EOF and the count is exact. */
+	/** Exact source line count, when established without an additional scan. */
 	totalLines?: number;
 	/**
 	 * Whether the text's rows carry line-number prefixes (`N:` hashline, `N|` line numbers). Set where a
@@ -53,6 +53,8 @@ export interface ReadToolDetails {
 		lineNumbers?: Array<number | null>;
 	};
 	summary?: { lines: number; elidedSpans: number; elidedLines: number };
+	/** Scout's semantic report, not the selected source lines or an editable snapshot. */
+	logSummary?: true;
 	/** Number of unresolved git conflicts surfaced by this read (TUI uses for inline `⚠ N` badge). */
 	conflictCount?: number;
 	/**

@@ -265,7 +265,10 @@ function createToolResultMessage(
  * the caller's context only, because a missing context is what lets the
  * extension wrapper fall back to the session's approval settings.
  */
-function createBridgeToolContext(options: CursorExecBridgeOptions): {
+function createBridgeToolContext(
+	options: CursorExecBridgeOptions,
+	editMaterialization?: boolean,
+): {
 	context: AgentToolContext | undefined;
 	attach(message: ToolResultMessage): ToolResultMessage;
 } {
@@ -275,6 +278,7 @@ function createBridgeToolContext(options: CursorExecBridgeOptions): {
 		context: base && {
 			...base,
 			rawImages: true,
+			editMaterialization,
 			addAdditionalContext: (value: string) => {
 				reported.push(value);
 			},
@@ -307,6 +311,7 @@ function runBridgedTool(
 	toolArgs: Record<string, unknown>,
 	onUpdate: AgentToolUpdateCallback<unknown> | undefined,
 	context: AgentToolContext | undefined,
+	signal?: AbortSignal,
 ): BridgedToolResult | Promise<BridgedToolResult> {
 	try {
 		const validatedArgs = validateAgentToolArguments(tool, {
@@ -315,7 +320,7 @@ function runBridgedTool(
 			name: toolName,
 			arguments: toolArgs,
 		});
-		return Promise.resolve(tool.execute(toolCallId, validatedArgs, undefined, onUpdate, context)).then(
+		return Promise.resolve(tool.execute(toolCallId, validatedArgs, signal, onUpdate, context)).then(
 			result => ({ result, isError: result.isError === true }),
 			bridgedToolFailure,
 		);
@@ -353,6 +358,7 @@ async function executeTool(
 	toolCallId: string,
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
+	frame?: CursorExecFrameContext,
 ): Promise<ToolResultMessage> {
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
@@ -381,8 +387,8 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options);
-	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+	const bridgeContext = createBridgeToolContext(options, frame?.editMaterialization);
+	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context, frame?.signal);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 	const sanitizedFinalResult: AgentToolResult<unknown> = {
@@ -416,12 +422,13 @@ function executeNativeTool(
 	toolName: string,
 	toolCallId: string,
 	args: Record<string, unknown>,
+	frame?: CursorExecFrameContext,
 ): ToolResultMessage | Promise<ToolResultMessage> {
 	if (!isNativeToolAllowed(options, toolName)) {
 		return disallowedNativeToolResult(toolCallId, toolName);
 	}
 	const overrideTool = toolName === "edit" ? options.getEditReplaceTool?.(true) : undefined;
-	return executeTool(options, toolName, toolCallId, args, overrideTool);
+	return executeTool(options, toolName, toolCallId, args, overrideTool, frame);
 }
 
 /** Tool result content as `executeTool` emits it: text passed through `sanitizeText`. */
@@ -630,7 +637,9 @@ async function resolveCursorReadOffset(
 	options: CursorExecBridgeOptions,
 	readPath: string,
 	offset?: number,
+	signal?: AbortSignal,
 ): Promise<number | undefined> {
+	signal?.throwIfAborted();
 	if (offset === undefined || offset >= 0) return offset;
 	try {
 		const cwd = options.getCwd?.() ?? options.cwd;
@@ -645,6 +654,7 @@ async function resolveCursorReadOffset(
 			let position = 0;
 			let endsWithNewline = false;
 			while (position < stat.size) {
+				signal?.throwIfAborted();
 				const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, stat.size - position), position);
 				if (bytesRead === 0) break;
 				for (let i = 0; i < bytesRead; i++) {
@@ -659,6 +669,7 @@ async function resolveCursorReadOffset(
 			await handle.close();
 		}
 	} catch {
+		signal?.throwIfAborted();
 		return offset;
 	}
 }
@@ -770,7 +781,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		if (!isNativeToolAllowed(this.options, "read")) return disallowedNativeToolResult(toolCallId, "read");
 		const composed = piReadPath(
 			args.path,
-			await resolveCursorReadOffset(this.options, args.path, args.offset),
+			await resolveCursorReadOffset(this.options, args.path, args.offset, frame?.signal),
 			args.limit,
 		);
 		// A present `limit: 0` asks for zero lines; no selector expresses that.
@@ -778,7 +789,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
 		const options = frame?.editMaterialization ? withoutEvents(this.options) : this.options;
-		return await executeNativeTool(options, "read", toolCallId, { path: composed });
+		return await executeNativeTool(options, "read", toolCallId, { path: composed }, frame);
 	}
 
 	async ls(args: Parameters<NonNullable<ICursorExecHandlers["ls"]>>[0]) {
@@ -973,17 +984,27 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * the range has to be composed onto the path or ranged reads silently
 	 * return the whole file.
 	 */
-	async piRead(call: Parameters<NonNullable<ICursorExecHandlers["piRead"]>>[0]) {
+	async piRead(call: Parameters<NonNullable<ICursorExecHandlers["piRead"]>>[0], frame?: CursorExecFrameContext) {
 		if (!isNativeToolAllowed(this.options, "read")) return disallowedNativeToolResult(call.toolCallId, "read");
 		const { path: readPath, offset, limit } = call.args;
-		const composed = piReadPath(readPath, await resolveCursorReadOffset(this.options, readPath, offset), limit);
+		const composed = piReadPath(
+			readPath,
+			await resolveCursorReadOffset(this.options, readPath, offset, frame?.signal),
+			limit,
+		);
 		// A present `limit: 0` asks for zero lines. The reference slices an empty
 		// string for it; no `read` selector expresses that, so answer directly
 		// rather than falling back to a whole-file read.
 		if (composed === null) {
 			return createToolResultMessage(call.toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
-		return await executeNativeTool(this.options, "read", call.toolCallId, { path: cursorRawReadPath(composed) });
+		return await executeNativeTool(
+			this.options,
+			"read",
+			call.toolCallId,
+			{ path: cursorRawReadPath(composed) },
+			frame,
+		);
 	}
 
 	async piBash(call: Parameters<NonNullable<ICursorExecHandlers["piBash"]>>[0]) {

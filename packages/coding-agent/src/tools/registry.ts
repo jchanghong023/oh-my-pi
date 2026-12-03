@@ -180,6 +180,13 @@ export interface FileChangeReport {
 	agent?: { agent: string; parent?: string };
 }
 
+/** The serializable source grant for one automatically spawned log Scout. */
+export interface LongLogReadScope {
+	readonly path: string;
+	/** Exact raw suffix for a range read; absent for a full log. */
+	readonly selector?: string;
+}
+
 /** Session context for tool factories */
 export interface ToolSession {
 	/** Current working directory */
@@ -216,6 +223,12 @@ export interface ToolSession {
 	 * orchestrating further spawns — so the nudge would only be noise.
 	 */
 	suppressSpawnAdvisory?: boolean;
+	/** Main-session only; resolves the live delegate before a read probes the log's line count. */
+	getLongLogSummarizer?: () =>
+		| ((request: LongLogReadScope, signal?: AbortSignal) => Promise<string | undefined>)
+		| undefined;
+	/** Immutable source grant for the scoped Scout's built-in read tool. */
+	readonly longLogReadScope?: LongLogReadScope;
 	/** Optional fetch implementation injected into the URL read pipeline (tests, proxies). Defaults to global fetch. */
 	fetch?: FetchImpl;
 	/** Provider credential resolver forwarded unchanged to restricted child sessions. */
@@ -738,6 +751,10 @@ async function buildBuiltinToolPlan(
 	toolNames?: string[],
 	resolveAutoFind?: CreateToolsOptions["resolveAutoFind"],
 ): Promise<BuiltinToolPlan> {
+	if (session.longLogReadScope) {
+		const names = session.requireYieldTool ? ["read", "yield"] : ["read"];
+		return { requestedTools: names, names, isAllowed: name => names.includes(name) };
+	}
 	const restrictToolNames = session.restrictToolNames === true;
 	const includeYield = session.requireYieldTool === true;
 	const enableLsp = session.enableLsp ?? true;

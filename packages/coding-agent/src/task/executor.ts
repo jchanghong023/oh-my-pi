@@ -115,6 +115,7 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
+import type { LongLogReadScope } from "../tools/registry";
 import { resolveEvalBackends } from "../tools/eval-backends";
 import { isIrcEnabled } from "../irc/messaging";
 import { LIST_STATUS_ORDER } from "../irc/irc-types";
@@ -590,6 +591,8 @@ export interface ExecutorOptions {
 	 * tool, suppressing discovered and always-included capabilities.
 	 */
 	restrictToolNames?: boolean;
+	/** Host-only source grant for automatic log delegation. */
+	longLogReadScope?: LongLogReadScope;
 	signal?: AbortSignal;
 	/** Periodic reminder attached only to model requests made by this assignment. */
 	progressReminder?: ProgressReminder;
@@ -5122,11 +5125,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		};
 	}
 
-	// Set up artifact paths and write input file upfront if artifacts dir provided
-	let subtaskSessionFile: string | undefined;
-	if (options.artifactsDir) {
-		subtaskSessionFile = path.join(options.artifactsDir, `${id}.jsonl`);
-	}
+	const { longLogReadScope } = options;
+	// Scoped Scouts are one-shot. A persisted contract could revive one
+	// without its admission-time source grant, so keep its transcript in memory.
+	const subtaskSessionFile =
+		options.artifactsDir && !longLogReadScope ? path.join(options.artifactsDir, `${id}.jsonl`) : undefined;
 
 	const settings = options.settings ?? Settings.isolated();
 	// Per-agent advisor: the agent definition's `advisor` frontmatter or the
@@ -5137,10 +5140,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// spawn's owner is its parent subagent) and lands on the child's
 	// `modelRoles.advisor`. The expanded pattern is also what the session
 	// contract persists, so cold revival under root settings reuses it.
-	const advisorSelection = resolveAgentAdvisorSelection({
-		settingsOverride: cfgTaskAgentAdvisor.get(settings)[agent.name],
-		agentAdvisor: agent.advisor,
-	});
+	const advisorSelection = longLogReadScope
+		? undefined
+		: resolveAgentAdvisorSelection({
+				settingsOverride: cfgTaskAgentAdvisor.get(settings)[agent.name],
+				agentAdvisor: agent.advisor,
+			});
 	const advisorRolePattern = advisorSelection?.model
 		? resolveAgentAdvisorRolePattern(advisorSelection.model, settings)
 		: undefined;
@@ -5173,7 +5178,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Add tools if specified. Unstructured runs never get `yield`, even when
 	// the frontmatter lists it.
 	let toolNames: string[] | undefined;
-	if (agent.tools) {
+	if (longLogReadScope) {
+		toolNames = ["read"];
+	} else if (agent.tools) {
 		toolNames = structured ? agent.tools : agent.tools.filter(name => name !== "yield");
 		// Auto-include task tool if spawns defined but task not in tools
 		if (agent.spawns !== undefined && !toolNames.includes("task") && !atMaxDepth) {
@@ -5211,13 +5218,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
 	const sessionFile = subtaskSessionFile ?? null;
-	const spawnsEnv = atMaxDepth
-		? ""
-		: agent.spawns === undefined
+	const spawnsEnv =
+		longLogReadScope || atMaxDepth
 			? ""
-			: agent.spawns === "*"
-				? "*"
-				: agent.spawns.join(",");
+			: agent.spawns === undefined
+				? ""
+				: agent.spawns === "*"
+					? "*"
+					: agent.spawns.join(",");
 
 	const lspEnabled = enableLsp ?? true;
 
@@ -5544,12 +5552,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const unconditionalPattern = perCallModelGrants
-				? undefined
-				: resolveAgentPrewalkPattern({
-						settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
-						agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
-					});
+			const unconditionalPattern =
+				longLogReadScope || perCallModelGrants
+					? undefined
+					: resolveAgentPrewalkPattern({
+							settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
+							agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
+						});
 			const autoEntry =
 				unconditionalPattern === undefined && !perCallModelGrants && !restrictToolNames
 					? cfgTaskAgentPrewalkAuto.get(settings)[agent.name]?.trim()
@@ -5662,6 +5671,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
+					longLogReadScope,
 					requireYieldTool: structured,
 					contextFiles: options.contextFiles,
 					noContextFiles: options.noContextFiles,
@@ -5677,6 +5687,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					preloadedCustomToolPaths: restrictToolNames ? [] : options.preloadedCustomToolPaths,
 					hasUI: false,
 					prewalk,
+					suppressAutoPrewalk: longLogReadScope ? true : undefined,
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
 					// The whole spawn tree shares the root session's observability bus,

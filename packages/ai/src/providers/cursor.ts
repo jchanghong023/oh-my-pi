@@ -2308,7 +2308,7 @@ async function runExecServerMessage(
 			const args = message.value;
 			const toolCallId = (args.toolCallId ||= crypto.randomUUID());
 			const editOwned = isEditOwnedToolCallId(state, output, toolCallId);
-			// Cursor numbers raw content itself and StrReplace writes it back: no gutters, no summarized bodies. A negative
+			// Cursor numbers raw content itself; StrReplace also needs the original bytes to write back. A negative
 			// offset resolves against the file length in the handler; positive windows compose before dispatch.
 			const negativeOffset = args.offset !== undefined && args.offset < 0;
 			const composed = negativeOffset
@@ -2334,10 +2334,15 @@ async function runExecServerMessage(
 				);
 			}
 			const read = execHandlers?.read?.bind(execHandlers);
+			const frame = signal
+				? { signal, editMaterialization: editOwned || undefined }
+				: editOwned
+					? EDIT_MATERIALIZATION
+					: undefined;
 			const ranged = args.offset !== undefined || args.limit !== undefined || piReadPathHasRange(args.path);
 			const { execResult, toolResult } = await resolveExecHandler(
 				handlerArgs,
-				read && editOwned ? (readArgs: typeof handlerArgs) => read(readArgs, EDIT_MATERIALIZATION) : read,
+				read && frame ? (readArgs: typeof handlerArgs) => read(readArgs, frame) : read,
 				editOwned ? undefined : onToolResult,
 				result => buildReadResultFromToolResult(args.path, result, ranged),
 				reason => buildReadRejectedResult(args.path, reason),
@@ -2595,13 +2600,14 @@ async function runExecServerMessage(
 		}
 		case "piReadArgs": {
 			const args = message.value;
+			const piRead = execHandlers?.piRead?.bind(execHandlers);
 			// The displayed block shows the range the bridge composes onto the path.
 			return runPiTool(
 				"piReadResult",
 				"read",
 				{ path: piReadDisplayPath(args.path, args.offset, args.limit) },
 				args,
-				execHandlers?.piRead?.bind(execHandlers),
+				piRead && signal ? call => piRead(call, { signal }) : piRead,
 				buildPiReadResult,
 				buildPiReadError,
 			);
@@ -3051,15 +3057,19 @@ function buildReadResultFromToolResult(path: string, toolResult: ToolResultMessa
 		}
 		return buildReadErrorResult(path, text || "Read failed");
 	}
-	// Under a composed window the payload's line count is the window's, which would tell a paginating server it hit the end.
-	const totalLines = readTotalLinesFromDetails(toolResult) ?? (rangeApplied ? 0 : text ? text.split("\n").length : 0);
+	const logSummary = asRecord(toolResult.details)?.logSummary === true;
+	// A window or report cannot supply the source line count. Zero is omitted on the wire.
+	const countPayloadLines = !rangeApplied && !logSummary;
+	const totalLines =
+		readTotalLinesFromDetails(toolResult) ?? (countPayloadLines && text ? text.split("\n").length : 0);
+	const fileSize = readFileSizeFromDetails(toolResult) ?? (logSummary ? 0 : Buffer.byteLength(text, "utf-8"));
 	return create(proto.ReadResultSchema, {
 		result: {
 			case: "success",
 			value: create(proto.ReadSuccessSchema, {
 				path,
 				totalLines,
-				fileSize: BigInt(readFileSizeFromDetails(toolResult) ?? Buffer.byteLength(text, "utf-8")),
+				fileSize: BigInt(fileSize),
 				truncated: toolResultWasTruncated(toolResult),
 				output: { case: "content", value: text },
 				// Describes what this client did: whether it composed the frame's window onto the read.

@@ -8,6 +8,7 @@
 - Removed startup update checks and automatic app updates. Use `omp update --check` to check manually and `omp update` to install an update.
 - Removed the SDK `skipPythonPreflight` option. Python is now discovered only when Python Eval runs.
 - Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
+- With the built-in `task` tool enabled, main-agent reads of local `.log` files over 1,000 lines can return a Scout summary in place of source text, including ordinary programmatic `:raw` reads. If no summary is available, `read` returns its usual result.
 
 ### Added
 

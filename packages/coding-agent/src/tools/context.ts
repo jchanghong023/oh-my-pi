@@ -3,6 +3,7 @@ import type { CustomToolContext } from "../extensibility/custom-tools/types";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
+import type { LongLogReadScope } from "./registry";
 
 declare module "@oh-my-pi/pi-agent-core" {
 	interface AgentToolContext extends CustomToolContext {
@@ -22,6 +23,10 @@ declare module "@oh-my-pi/pi-agent-core" {
 		rawImages?: boolean;
 		/** Eval's tool bridge: a program consumes the result, so no artifact spill or display notices; `:raw` reads whole. */
 		programmatic?: boolean;
+		/** Cursor edit preparation needs original source text, not a log summary. */
+		editMaterialization?: boolean;
+		/** Host grant for inline long-log delegation; never supplied by model arguments. */
+		longLogReadScope?: LongLogReadScope;
 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
 		parentToolCallId?: string;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
