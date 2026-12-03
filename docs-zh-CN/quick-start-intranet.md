@@ -54,6 +54,66 @@ omp
 
 ## 黄区
 
+### 从 CNB 一键安装最新版
+
+无需提前下载文件、克隆源码或安装 Bun。打开对应终端，复制下面**对应的一整块命令**，粘贴并按回车。命令从 CNB 下载并执行 fork 安装器；安装器从 [`omp` 发布](https://cnb.cool/jchanghong/bin/-/releases)下载当前平台的独立版，校验后安装。只运行下面需要的一个入口。
+
+Windows 使用系统代理；Linux Bash 使用 `https_proxy` / `HTTPS_PROXY` 等代理环境变量，`no_proxy` / `NO_PROXY` 指定直连地址。未配置代理时直接连接 CNB。若企业代理拦截 HTTPS，下载安装器前须配置系统信任的企业根证书。
+
+#### Windows x64：打开终端
+
+1. 按 **Win + X**，选择 **终端（管理员）**，在确认窗口点「是」。较旧的 Windows 可能显示 **Windows PowerShell（管理员）**。默认安装到当前用户目录，不需要管理员权限；也可选择不带「管理员」的入口。
+2. 点击 Windows 终端标签栏 `+` 旁的下拉箭头，选择对应终端。找不到选项时，可按 **Win + R**，输入 `pwsh`（需已安装 PowerShell 7）、`powershell`（Windows PowerShell 5.1）或 `cmd`，再按回车。
+
+**Windows 升级不用先退出 OMP。** 有新版时，可以直接运行下面任一 Windows 安装命令。安装器不会结束正在运行的 OMP 进程：它会先移开旧的 `omp.exe`，再把校验后的新版放到原路径。已有会话继续运行旧版，从该安装路径新启动的 OMP 使用新版。如果文件占用导致无法移开旧文件，安装器会保留旧版并提示关闭占用程序后重试。
+
+#### PowerShell 7
+
+```powershell
+& ([ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop 'https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1').Content)) -Binary
+```
+
+#### Windows PowerShell 5.1
+
+```powershell
+& {
+    $tls = [Net.ServicePointManager]::SecurityProtocol
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = $tls -bor [Net.SecurityProtocolType]::Tls12
+        & ([ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop 'https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1').Content)) -Binary
+    } finally {
+        [Net.ServicePointManager]::SecurityProtocol = $tls
+    }
+}
+```
+
+#### 命令提示符（CMD）
+
+这一行直接粘贴到 CMD，不需要先手动切换到 PowerShell：
+
+```bat
+powershell.exe -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; & ([ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop 'https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1').Content)) -Binary"
+```
+
+#### Linux Bash（glibc x64）
+
+打开 Bash 终端，粘贴整段（需要 `curl`）：
+
+```bash
+(
+    set -e
+    installer=$(mktemp)
+    trap 'rm -f -- "$installer"' EXIT
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
+        'https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.sh' -o "$installer"
+    bash "$installer" --binary
+)
+```
+
+安装完成后，新开一个终端运行 `omp --version`。Linux 如果提示安装目录不在 `PATH`，按安装器输出的命令设置后再检查版本。
+
+### 环境变量与认证
+
 - `OMP_CONFIG_ROOT`：可选，指定持久数据目录。
 - `ASCEND_API_KEY`：仅使用 Ascend 时设置。
 - Windows 上使用 CodeAgent 时，令牌从当前用户注册表读取。认证失败后 OMP 会重新读取一次，供后续请求使用，不会自动重试当前请求。见 [CodeAgent 认证规格](../openspec/changes/migrate-fork-features-to-new/specs/model-providers/spec.md#requirement-windows-codeagent-模型)。
