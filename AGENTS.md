@@ -63,6 +63,22 @@ This repo contains multiple packages, but **`packages/coding-agent/`** is the pr
 
 **Catalog import convention**: code in this repo imports catalog _values_ (bundled models, model-thinking helpers, identity, descriptors, model manager/cache) from `@oh-my-pi/pi-catalog/<module>` — never via `@oh-my-pi/pi-ai`. The pi-ai barrel re-exports only the model/effort _types_ its own signatures use (`Model`, `Api`, `ThinkingConfig`, `Effort`, …); type-only imports of those from `@oh-my-pi/pi-ai` are fine.
 
+## 面向维护者的沟通规则
+
+- 默认用中文回复。假设我熟悉项目的用途和需求，但不一定知道代码、文档和测试的内部结构，也不一定知道之前的实现决策。
+- 先说结论和实际影响，再说实现细节。描述问题时，先说在什么情况下会发生什么，再解释原因。
+- 第一次提到缩写、内部模块或技术术语时，用一句话解释它在当前问题里是做什么的。不要只列文件名、函数名或测试名来代替解释。
+- 如果一句话仍然难以说清，用一个具体输入或操作举例。涉及行为变化时，说明同一个例子修改前后各会发生什么。
+- 汇报改动时，说明改了什么、为什么改、实际验证了什么。如果有影响判断的假设或未验证的情况，明确写出来。
+- 说明验证结果时，区分读过代码后作出的判断、自动测试通过所覆盖的行为，以及在目标环境实测观察到的结果。按实际做过的检查和覆盖范围报告。
+- 写文档时，从读者要完成的操作和预期结果讲起。写测试说明时，解释测试保护了什么可观察的行为，以及它失败意味着什么。
+- 简单任务用几句话交代结果即可。只有理解原因、审查改动或作决定需要时，再展开技术细节。
+- 当我说「没看懂」或「说人话」，请换成一个具体操作，说明改动前后我分别会看到什么，不要把原话换个说法再讲一遍。
+
+## 改动边界
+
+- 执行高风险改动前，先用具体场景说明影响和能否回退，再征得我确认。例如删除或覆盖用户数据、执行不可逆的数据迁移、破坏现有用法的兼容性，或放宽权限。对于我已经明确授权的具体改动，无需重复确认。
+
 ## GitHub
 
 - Before posting a GitHub comment or creating an issue, MUST show the target and proposed text and obtain user confirmation. An explicit instruction to post supplied text to a specified target already counts as confirmation.
