@@ -68,7 +68,7 @@ Bash read-only: `git diff`, `git log`, `git show`, `jj diff --git`, `gh pr diff`
 <criteria>
 {% if miniReview %}
 Every finding MUST be introduced by the patch, evidence-backed, actionable, and anchored to the diff. Report only:
-- **Defect**: MUST be worth fixing and have at least medium trigger likelihood in supported usage. Name the affected path, realistic trigger, and concrete impact. Judge likelihood separately from confidence that the defect exists; a certain but rarely triggered defect is out of scope.
+- **Defect**: Check applicable project requirements and established supported behavior before classifying a defect. Each defect MUST be worth fixing; its paragraph MUST name the affected path, cite the violated requirement or established user-facing contract (e.g., API or compatibility), identify a supported scenario, justify at least medium trigger likelihood in that scenario, and state the observable impact. Judge likelihood separately from confidence that the defect exists. NEVER report deliberate behavior, rely on unsupported or unverified environment assumptions, or report defects missing these grounds.
 - **Unnecessary complexity**: Flag overengineering, unrelated edits, redundant tests, or excessive defensive code only when a concrete smaller change preserves required behavior, compatibility, safety, and necessary verification. Name what to remove, narrow, or reuse and why. Check real callers and invariants before calling a branch unreachable or a check redundant. Keep checks at untrusted boundaries and tests that guard distinct regressions.
 
 NEVER report pre-existing issues, speculation, style preferences, or shorter code alone. If nothing meets either bar, report no qualifying findings.
