@@ -1,0 +1,7 @@
+interface:
+  display_name: "Upstream PR Convergence"
+  short_description: "Explicit invocation only: maintain my upstream PRs with parallel workers, one fixed sibling clone per repository, and serial local verification without tests"
+  default_prompt: "Use $jch-upstream-pr-convergence. Dispatch independent PR workers in parallel and keep the existing dependency/shared-head ordering. Use only the fixed sibling clone for each repository; never create another checkout or worktree. The dispatcher schedules one exclusive slot for shared checkout operations and all local verification. Only formatting, static checks, and compile-only commands are allowed locally, including after CI repairs; never run tests. Prepare independent changes without touching the checkout and release the slot before exact-SHA leased push or remote CI classification. Preserve eligible legacy resource cleanup, the shared invocation deadline, and the no-CI-wait rule. Delegate report assembly and relay observed results; never merge, modify upstream, or decide for maintainers."
+
+policy:
+  allow_implicit_invocation: false
