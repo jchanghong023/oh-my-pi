@@ -251,6 +251,7 @@ describe.skipIf(process.platform === "win32")("write tool shebang execute bits u
 			getSessionSpawns: () => "*",
 			// Deduplication drops a clean late result, which the deferred test reads.
 			settings: Settings.isolated({
+				"lsp.enabled": true,
 				"lsp.diagnosticsOnWrite": true,
 				"lsp.diagnosticsDeduplicate": false,
 				...settings,

@@ -398,7 +398,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 			key?: string;
 			change?: (file: string, dir: string) => Promise<void>;
 			closes: boolean;
-			after?: Model;
+			savedModel?: Model;
 			sanitized?: boolean;
 			appended?: string;
 		}> = [
@@ -430,38 +430,46 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 				change: (file, dir) => editExternally(file, dir, sm => appendUser(sm, "Externally appended follow-up")),
 			},
 			{
-				label: "resets provider state when the file restores a different saved model",
-				closes: true,
-				after: openaiModel,
-				change: (file, dir) => editExternally(file, dir, sm => sm.appendModelChange(selector(openaiModel))),
+				label: "keeps the active Codex model and provider state when only the saved model changed",
+				closes: false,
+				savedModel: openaiModel,
 			},
 			{
-				label: "resets plain openai-responses state when the file restores a different saved model",
+				label: "keeps the active OpenAI model and provider state when only the saved model changed",
 				model: openaiModel,
 				key: OPENAI_KEY,
-				closes: true,
-				after: alternateOpenaiModel,
+				closes: false,
+				savedModel: alternateOpenaiModel,
 				sanitized: true,
-				change: (file, dir) =>
-					editExternally(file, dir, sm => sm.appendModelChange(selector(alternateOpenaiModel))),
 			},
 		];
 
 		it.each(rows)(
 			"$label",
-			async ({ model = codexModel, key = CODEX_KEY, change, closes, after, sanitized, appended }) => {
+			async ({ model = codexModel, key = CODEX_KEY, change, closes, savedModel, sanitized, appended }) => {
 				const { file, dir, session } = await resume(sm => {
 					sm.appendModelChange(selector(model));
 					appendStaleTurn(sm, TEXT, model === codexModel ? codexModel : copilotModel);
 				}, model);
 				const close = seedState(session, key);
+				const providerState = session.providerSessionState.get(key);
+				if (savedModel) {
+					await editExternally(file, dir, sm => sm.appendModelChange(selector(savedModel)));
+				}
 				await change?.(file, dir);
 
 				await session.reload();
 
 				expect(close).toHaveBeenCalledTimes(closes ? 1 : 0);
 				expect(session.providerSessionState.size).toBe(closes ? 0 : 1);
-				expect(session.model?.id).toBe((after ?? model).id);
+				if (!closes) expect(session.providerSessionState.get(key)).toBe(providerState);
+				expect(session.model).toMatchObject({ id: model.id, provider: model.provider, api: model.api });
+				if (savedModel) {
+					const latestModelChange = session.sessionManager
+						.getBranch()
+						.findLast(entry => entry.type === "model_change");
+					expect(latestModelChange?.model).toBe(selector(savedModel));
+				}
 				(sanitized ? expectSanitized : expectPreserved)(runtime(session, TEXT));
 				if (appended) findMessage(session.messages, "user", appended);
 			},

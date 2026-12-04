@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getManagedSkillsDir } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
+import { resolveClaudePaths } from "@oh-my-pi/pi-coding-agent/config/claude-paths";
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -69,7 +70,6 @@ describe("managed-skills discovery", () => {
 			{ enableClaudeProject: false },
 			"agents:user",
 		],
-		["never reads home claude skills as project skills", ["claudeHome", "agents"], {}, "agents:user"],
 		[
 			"preserves provider priority among enabled duplicates (#4648)",
 			["claudeProject", "agents"],
@@ -86,6 +86,21 @@ describe("managed-skills discovery", () => {
 		for (const location of locations) await writeSkill(location, "dup");
 		const { skills } = await load(options);
 		expect(skills.filter(skill => skill.name === "dup").map(skill => skill.source)).toEqual([source]);
+	});
+
+	it("discovers home Claude skills only as user skills", async () => {
+		const name = "claude-home-only";
+		await writeSkill("claudeHome", name);
+		const file = path.join(dirs.claudeHome, name, "SKILL.md");
+		const userSkills = path.join(resolveClaudePaths(home.path()).configDir, "skills");
+
+		const { skills } = await load();
+
+		// A configured Claude user directory can make ~/.claude/skills ineligible,
+		// but the ancestor walk must never load it as a project skill.
+		expect(skills.filter(skill => skill.filePath === file).map(skill => skill.source)).toEqual(
+			userSkills === dirs.claudeHome ? ["claude:user"] : [],
+		);
 	});
 
 	it("never lets a managed skill take the bare name of a collided authored skill", async () => {

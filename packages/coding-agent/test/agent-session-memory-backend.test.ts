@@ -471,17 +471,16 @@ describe("AgentSession memory backend lifecycle", () => {
 		});
 		const sourceDbPath = getMnemopiSessionState(current)!.memory.dbPath!;
 		let destinationDbPath: string | undefined;
-		const output = await move(current, destinationCwd, {
-			// The last rescope step: a failure here exercises rollback after the memory rebind.
-			refreshCommands: () => {
-				if (current.sessionManager.getCwd() !== destinationCwd) return;
-				destinationDbPath = getMnemopiSessionState(current)!.memory.dbPath!;
-				if (rollback) throw new Error("destination plugin rescope failed");
-			},
+		// Project rescoping happens after the memory rebind, but before the move commits.
+		current.setProjectScopeRefresher(async () => {
+			if (current.sessionManager.getCwd() !== destinationCwd) return;
+			destinationDbPath = getMnemopiSessionState(current)!.memory.dbPath!;
+			if (rollback) throw new Error("destination plugin rescope failed");
 		});
+		const output = await move(current, destinationCwd);
 		expect(current.sessionManager.getCwd()).toBe(rollback ? sourceCwd : destinationCwd);
 		expect(output).toContainEqual(
-			expect.stringContaining(rollback ? "destination plugin rescope failed" : destinationCwd),
+			expect.stringContaining(rollback ? "Move failed: destination plugin rescope failed" : destinationCwd),
 		);
 		expect(destinationDbPath).toBeDefined();
 		expect(destinationDbPath).not.toBe(sourceDbPath);
