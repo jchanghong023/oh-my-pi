@@ -125,6 +125,40 @@ test("creates schema metadata and counts custom tracked artifacts in the selecte
 	});
 });
 
+test("fast cannot start implementation with only a task list", async () => {
+	await withFixture(async project => {
+		await runOpenSpec(project, { action: "init" });
+		const change = "adjust-default";
+		const changeDir = path.join(project, "openspec", "changes", change);
+		expect(await runOpenSpec(project, { action: "new_change", change, schema: "fast" })).toMatchObject({
+			change: { schema: "fast" },
+		});
+		const apply = () => runOpenSpec(project, { action: "instructions", change, artifact: "apply" });
+		expect(await apply()).toMatchObject({ state: "blocked", missingArtifacts: ["specs", "tasks"] });
+
+		const taskPath = path.join(changeDir, "tasks.md");
+		await Bun.write(taskPath, "# Tasks\n\n## 1. Output\n\n- [ ] 1.1 Set and verify the default output format\n");
+		expect(await apply()).toMatchObject({ state: "blocked", missingArtifacts: ["specs"] });
+
+		const relativePath = "specs/cli/output/spec.md";
+		const specPath = path.join(changeDir, relativePath);
+		expect(
+			await runOpenSpec(project, { action: "artifact_path", change, artifact: "specs", path: relativePath }),
+		).toMatchObject({ path: specPath, exists: false });
+		await Bun.write(
+			specPath,
+			"# Spec Delta\n\n## ADDED Requirements\n\n### Requirement: Default output\n" +
+				"The CLI MUST output plain text by default.\n\n#### Scenario: No output flag\n" +
+				"- **WHEN** no output flag is supplied\n- **THEN** the CLI outputs plain text\n",
+		);
+		expect(await apply()).toMatchObject({
+			state: "ready",
+			contextFiles: { specs: [specPath], tasks: [taskPath] },
+			tasks: [{ done: false, sourcePath: taskPath, line: 5 }],
+		});
+	});
+});
+
 test("reads nested specs in full or as an overview and validates a selected collection", async () => {
 	await withFixture(async project => {
 		await runOpenSpec(project, { action: "init" });

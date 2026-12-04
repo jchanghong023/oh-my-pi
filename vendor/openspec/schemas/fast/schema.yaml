@@ -1,0 +1,31 @@
+name: fast
+version: 1
+description: Opt-in workflow for small changes with a spec delta and tasks
+artifacts:
+  - id: specs
+    generates: "specs/*/**/spec.md"
+    description: Spec delta for the agreed behavior change
+    template: spec.md
+    instruction: |
+      Record the agreed user-visible behavior. If there is no spec-level change, use another workflow.
+      Confirm the capability path with openspec list (kind: specs); read the relevant main spec in full. Preserve nested paths.
+      Write one specs/<capability-path>/spec.md per affected capability using artifact_path.
+      Use ADDED, MODIFIED, REMOVED, or RENAMED Requirements sections. For MODIFIED, keep the exact requirement name and the full updated block, including unchanged scenarios. For REMOVED, give the reason and migration; for RENAMED, use FROM:/TO: pairs.
+      Use ### Requirement: headings and SHALL/MUST; give each requirement a #### Scenario: with WHEN/GIVEN and THEN. Include a Purpose only when creating a main spec for a new capability.
+    requires: []
+
+  - id: tasks
+    generates: tasks.md
+    description: Short implementation and verification checklist
+    template: tasks.md
+    instruction: |
+      Read the spec delta. List only the implementation and verification needed for the agreed change.
+      Use numbered ## groups and - [ ] X.Y checkboxes. State how to verify completion in each task; add a separate verification task only for integration across tasks.
+    requires: [specs]
+
+apply:
+  requires: [specs, tasks]
+  tracks: tasks.md
+  instruction: |
+    Read the spec delta and tasks. Implement and verify each task before marking its checkbox complete.
+    Pause if you hit blockers or need clarification.
