@@ -628,13 +628,17 @@ export class CompactFileDiff {
 
 	render(width: number): readonly string[] {
 		if (this.ctx.displayMode !== "compact" || this.#batch.length === 0) return [];
-		const maxRows = width < 1 ? 0 : this.availableRows();
-		if (maxRows < 1) {
+		const availableRows = width < 1 ? 0 : this.availableRows();
+		if (availableRows < 1) {
 			this.#page = 0;
 			return [];
 		}
+		// Keep the header and one detail or overflow row in short terminals.
+		// A space survives the terminal renderer's trimming of empty leading dock rows.
+		const gap = !this.ctx.shell.native() && availableRows > 2 ? [" "] : [];
+		const maxRows = availableRows - gap.length;
 		const bodyWidth = Math.max(1, width);
-		if (!this.#expanded) return this.#previewRows(bodyWidth, maxRows);
+		if (!this.#expanded) return [...gap, ...this.#previewRows(bodyWidth, maxRows)];
 		const rows: string[] = [];
 		for (const change of this.#batch) {
 			if (rows.length > 0) rows.push("");
@@ -643,7 +647,7 @@ export class CompactFileDiff {
 		this.#page = Math.min(maxRows, rows.length);
 		this.#maxOffset = Math.max(0, rows.length - this.#page);
 		this.#offset = Math.min(this.#offset, this.#maxOffset);
-		return rows.slice(this.#offset, this.#offset + this.#page);
+		return [...gap, ...rows.slice(this.#offset, this.#offset + this.#page)];
 	}
 
 	#previewRows(width: number, maxRows: number): readonly string[] {
@@ -660,10 +664,9 @@ export class CompactFileDiff {
 			const card = this.#cardRows(this.#batch[index]!, width, room === 1 ? "header" : "preview");
 			const gap = rows.length > 0 && card.length < room;
 			if (gap) rows.push("");
-			const clipped = card.length > room;
-			if (clipped) rows.push(theme.fg("dim", "…"));
-			for (let row = (clipped ? room - 1 : card.length) - 1; row >= 0; row--) rows.push(card[row]!);
-			remaining -= Math.min(room, card.length) + Number(gap);
+			const shownRows = Math.min(room, card.length);
+			for (let row = shownRows - 1; row >= 0; row--) rows.push(card[row]!);
+			remaining -= shownRows + Number(gap);
 		}
 		if (showOverflow) rows.push(theme.fg("muted", `+${hidden} more file${hidden === 1 ? "" : "s"}`));
 		return rows.reverse();

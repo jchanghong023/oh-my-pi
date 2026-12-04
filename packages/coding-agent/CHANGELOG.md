@@ -79,6 +79,8 @@
 - Concurrent Eval calls can start from an empty file-tracking cache on Windows without one blocking the other.
 - On Windows, loading GitHub mention suggestions no longer locks the repository subdirectory you opened OMP from.
 - Compact mode keeps the names of files changed by Bash or Eval visible when their diffs are too large to preview.
+- Compact mode leaves a blank line above the live diff when the terminal has room.
+- Compact diff previews use the last visible row for file changes when the terminal clips a card.
 - A caller-chosen session ID cannot create a duplicate when a live draft is saved and closed during the session lookup.
 - `/team` asks before exiting while workers have running or queued work, and defaults to keeping the team running.
 - Vibe workers receive progress reminders at least ten minutes apart, even when a long tool call delays a reminder.

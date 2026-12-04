@@ -384,6 +384,9 @@ describe("libkitty end-to-end", () => {
 				expect(next).toBeGreaterThan(previous);
 				previous = next;
 			}
+			const header = rows.findIndex(row => row.includes("Edit:") && row.includes(file));
+			expect(header).toBeGreaterThan(0);
+			expect(Bun.stripANSI(rows[header - 1]!).trim()).toBe("");
 			// Include scrollback: the live card must not also be replayed into the transcript.
 			expect(buffer().filter(row => row.includes("Edit:") && row.includes(file))).toHaveLength(1);
 		};

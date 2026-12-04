@@ -106,6 +106,13 @@ describe("CompactFileDiff live rendering", () => {
 		expect(diff.toggle()).toBe(true);
 
 		const long = `@@ -1,60 +1,60 @@\n${Array.from({ length: 60 }, (_, i) => `+line ${i}`).join("\n")}\n`;
+		const clipped = makeDiff(() => 2);
+		deliver(clipped, editEvent("clipped", path.resolve("clipped.ts"), long));
+		const clippedRows = text(clipped).split("\n");
+		expect(clippedRows).toHaveLength(2);
+		expect(clippedRows[0]).toContain("Edit:");
+		expect(clippedRows[1]).toContain("line 0");
+
 		let available = 8;
 		const tall = makeDiff(() => available);
 		deliver(tall, editEvent("2", path.resolve("b.ts"), long));
