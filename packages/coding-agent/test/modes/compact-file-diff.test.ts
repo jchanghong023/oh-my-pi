@@ -111,7 +111,15 @@ describe("CompactFileDiff live rendering", () => {
 		const clippedRows = text(clipped).split("\n");
 		expect(clippedRows).toHaveLength(2);
 		expect(clippedRows[0]).toContain("Edit:");
-		expect(clippedRows[1]).toContain("line 0");
+
+		const wider = makeDiff(() => 3);
+		deliver(wider, editEvent("wider", path.resolve("clipped.ts"), long));
+		expect(clippedRows).toEqual(
+			text(wider)
+				.split("\n")
+				.filter(row => row.trim().length > 0)
+				.slice(0, 2),
+		);
 
 		let available = 8;
 		const tall = makeDiff(() => available);

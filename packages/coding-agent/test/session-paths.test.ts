@@ -91,7 +91,9 @@ describe("legacy session directory migration", () => {
 		);
 		expect(read.mock.calls.filter(([dir]) => dir === sessionsRoot)).toHaveLength(1);
 		expect(read.mock.calls.some(([dir]) => dir === oldDir)).toBe(true);
-		expect(syncRead).not.toHaveBeenCalled();
+		expect(
+			syncRead.mock.calls.filter(([dir]) => dir === sessionsRoot || dir === oldDir || dir === newDir),
+		).toHaveLength(0);
 		expect(fs.existsSync(oldDir)).toBe(false);
 		expect(readText(path.join(newDir, "active.jsonl"))).toBe("active\n");
 	});

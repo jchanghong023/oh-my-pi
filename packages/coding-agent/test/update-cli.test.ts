@@ -158,7 +158,7 @@ describe("update command plugin dispatch", () => {
 				expect(process.exitCode).toBe(1);
 				expect(stderr).toHaveBeenCalledWith(expect.stringContaining("offline mode"));
 			} finally {
-				process.exitCode = previousExitCode;
+				process.exitCode = previousExitCode ?? 0;
 			}
 			expect(pluginSpy).not.toHaveBeenCalled();
 			expect(updateSpy).not.toHaveBeenCalled();

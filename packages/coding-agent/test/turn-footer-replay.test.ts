@@ -89,9 +89,9 @@ describe("rebuilt transcript turn footers", () => {
 	});
 
 	it.each([
-		[{}, "This turn: 1.0s"],
+		[{ "display.showTurnTime": true, "display.showTokenUsage": false }, "This turn: 1.0s"],
 		[{ "display.showTurnTime": false, "display.showTokenUsage": true }, "This turn: 15 tokens (10 in · 5 out)"],
-		[{ "display.showTurnTime": false }, undefined],
+		[{}, undefined],
 	] as const)("honors independent visibility in the native footer", (settings, title) => {
 		const ctx = createInteractiveModeContext({ settings: Settings.isolated(settings) });
 		const helpers = new UiHelpers(ctx);

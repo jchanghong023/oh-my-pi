@@ -55,3 +55,45 @@ CentOS 7 首轮定向验证 322 通过、3 跳过、0 失败（另有按名称�
 ### Windows RPC 的 Bun 测试框架对照
 
 初次和定向复验均仍有两项超时：`rpc-progress-events.test.ts` 的第二次 `compact` 等不到响应，`rpc-client.restart.test.ts` 的 late same-id error 等不到初始 prompt 响应。最小对照复用实际 `RpcClient`、`test/fixtures/mock-rpc-agent.ts` 和 `MOCK_RPC_LATE_PROMPT_ERROR=1`；只改变等待方式：`rejectionOf(client.promptAndWait("prompt"))` 得到预期的 `skill file was deleted`（`plain: MATCHED`），`expect(...).rejects.toThrow(...)` 在 ready 后触发 watchdog（`matcher: WATCHDOG_AFTER_READY`）。见 `omp-v19.4.3-repair-rpc-control.log` 与 [Bun #45473](https://github.com/oven-sh/bun/issues/45473)。这直接确认 late same-id 用例的框架问题；压缩用例与同一机制相符，但没有运行等价对照。RPC 产品代码和两条上游测试均未修改。
+
+## 干净基线复测与新增归因
+
+复测使用干净的 fork `6583f71bfb`（对应上游 `95ebe3e61d`）及 Bun 1.4.4。Windows 使用实际 C 盘 HOME、F 盘 TEMP 及当前版原生包；WSL2 CentOS 7.9（glibc 2.17）仅通过 Git 获取同一基线，并重建原生 addon（`/tmp/omp-native-build.rLuVf6.log`）。两端 `OMP_FORCE_RUST_TASKS=1 bun run check` 均退出 0。下文未注绝对路径的验证日志均在 `F:\Temp\User\`。
+
+| 平台 | 官方测试入口与结果 |
+|---|---|
+| Windows | 默认 `bun run test` 在 utils 处遇错即停；池宽 2 的复测记录为 222/248 个命令通过，26 个未通过（25 个 TS/包命令、1 个 Rust 命令）。单例桶 600.3 秒后退出 137，未跑完，卡点未确认。Rust nextest：6924 通过、2 失败、23 跳过。日志：`baseline-win-check.log`、`baseline-win-test-pooled.log`。 |
+| CentOS 7 | 池宽 8 的 `bun run test` 记录为 243/248 个命令通过；4 个 TS 命令未通过，Rust 入口因 Windows/WSL 传递含空格 PATH 时的引用错误未能启动。修正引用后，通过 Bash stdin 确认可执行文件可解析，再单独运行官方 `test:rs`：8347 通过、4 失败、68 跳过，退出 100。日志：`baseline-centos-check.log`、`baseline-centos-test.log`、`baseline-centos-rs.log`。 |
+
+两端 nextest 失败后均未执行 doctest。四处测试修订后没有重跑完整套件或复跑未改动的基线失败组；已知失败仍未关闭，Windows 单例桶卡住的原因仍未确认，不能视为全量通过。
+
+**对[原归因表](#不应通过修改产品或更换测试环境掩盖的失败)的补充：**
+
+- Windows 根测试再次出现原表中的夹具问题。`foreign-config-migration` 的源夹具实际写入 `git/commit.md`；生成的逻辑名 `git:commit` 因目标文件名含冒号在 Windows 上被有说明地跳过，源文件名并不含冒号。Tern 回退仍没有可作为依据的浏览器本地化默认无障碍名称来处理未标注的输入控件；未硬编码翻译，也未改动规避机制。
+- Windows 两项 Rust 失败仍为非规范路径夹具与 `cancel_local_copy_reports_like_upstream`；已确认后者在上游 `95ebe3e61d` 存在。该次 rsync 返回码为 20、两条诊断断言通过，但目标文件约 82 秒写完。独立 8 KiB 临时文件探针中，写入后文件仍打开时 `DirEntry::metadata()` 长度为 0，而 `fs::metadata(path)` 和 `File::metadata()` 均为 8192；关闭后重新枚举为 8192。因此目录项长度不是 Windows 上传输中触发取消的可靠证据；未确定实际取消时刻。
+- CentOS TS 未通过的四个命令涉及 compact、footer、root 下的权限投影及 `native/tooling` 第 128/129 桶。修正 PATH 引用后，单次原样直跑该桶的 10 文件命令仍退出 1，但报告 283 通过、3 跳过、0 失败、1081 条断言；JUnit 的 `failures=0`，控制台无崩溃、关闭或其他诊断信息（`final-centos-chunk128.log`、`final-centos-chunk128-junit.xml`）。根因是 `packages/coding-agent/test/update-cli.test.ts:161` 的 `finally` 没有清掉内网拒绝用例设置的预期退出码。CentOS Bun 1.4.4 独立最小对照中，保存初始 `undefined`、设为 1 并断言后，恢复 `undefined` 仍读到 1；用例 1 通过、0 失败，进程却退出 1。对照改为显式恢复 0 后进程退出 0（`exit-code-restoration-proof.log`）。
+- CentOS 四项 Rust 失败中，旧系统缺少 `C.UTF-8`、OpenSSH 7.4 不支持 `ssh-keygen -Y sign`，以及 root 能读 `mode 000` 的索引，未走快照读取失败保护分支，随后原索引路径不存在；这不是快照保护失效。第四项 SIGHUP 夹具同样存在于上游基线。CentOS `/bin/sh`（Bash 4.2.46）的独立对照复现了 HUP 忽略位：普通进程 0、父进程 1、子进程 1（夹具预期子进程为 0）；同一 shell 内可设置及清除，嵌套 Bash 重置 trap 表却保留 `SIG_IGN`，所以失败发生在产品执行进程树终止之前。
+
+**仅修订四处 fork 测试：** compact 根据可用空间取得卡片实际行，比较前缀且允许可选的空白分隔行；footer 默认隐藏，显式启用时间或 token 时分别独立验证；会话迁移将同步 `readdir` spy 的断言限定在根目录和新旧会话目录，Windows 调用栈证实额外调用来自无关的 addon 缓存清理（`session-paths-readdir-stack-7019d7a2e37c4107932094920f2c1a55.log`）；`update-cli` 在 `finally` 用 `previousExitCode ?? 0` 恢复退出码，保留原先已设置的非零值，原先未设置时则显式清零。未改产品代码、上游夹具、changelog、TEMP、HOME、locale、profile 或测试跳过条件。
+
+| 定向验证 | 结果 |
+|---|---|
+| Windows | 原合跑 28 通过、1 跳过、1 失败，唯一失败是 compact，footer 和会话迁移通过且此后未改。最终 compact 修订并格式化后单独运行 13/13 通过（`final-win-compact-final.log`、`final-win-compact-format.log`，格式检查退出 0）；其余两文件先前已格式化。coding-agent `check:types` 检查 6084 个文件通过，此后只有空白改动（`final-win-types.log`）。 |
+| CentOS 7 | 用隔离 Git 索引将完全相同的三个 Git blob 检出到基线工作树，无需提交。合跑 1.58 秒，30 通过、0 失败、147 条断言（footer 4、会话迁移 13、compact 13 个用例）；三文件格式检查及 6084 文件类型检查均通过。日志：`final-centos-targeted-tests.log`、`final-centos-format.log`、`final-centos-types.log`。 |
+| Windows `update-cli` | 单文件退出 0，94 通过、6 跳过；格式检查通过（`final-win-update-cli.log`、`final-win-update-cli-format.log`）。 |
+| CentOS 7 `update-cli` | 使用与 Windows 相同的 Git blob，原样复跑第 128 桶的 10 文件命令，退出 0，283 通过、3 跳过、0 失败、1081 条断言；格式检查通过（`final-centos-update-cli-chunk128.log`、`final-centos-update-cli-chunk128-junit.xml`、`final-centos-update-cli-format.log`）。 |
+
+前三处的定向验证和两端类型门禁结果不变；第四处赋值仍符合原有的数值类型，未重跑类型检查。
+
+## Windows 单例桶超时与剩余失败归因
+
+此前两次 158 文件单例桶均在约 600.3 秒后退出 137。本轮单独运行 `bun run ci:test:coding-agent:singleton --full`，保持总 watchdog 600 秒、用例超时 30 秒；日志明确记录 watchdog 终止 Bun（137），外层命令在 601.52 秒退出 1。六项 archive 与一项 auth broker 的 `EBUSY` 已作为清理失败报告，随后仍有 `xproj` cwd 和 commit agent 输出，因此这七项不是日志停止的位置。
+
+最后可辨认的输出约在第 423 秒，是 `sdk-restricted-extension-provider.test.ts` 的 commit 凭据用例发出 `agent_end`；不是用例完成标记，也不是卡住的证据。随后约 178 秒无新增可见输出，但临近终止 CPU 计数仍在增长（累计约 179 CPU 秒，RSS 2.48 GB、私有内存 3.33 GB）。未获取进程栈，不能归因于 OOM、空闲死锁或某个具体用例；唯一确认的退出触发是总 watchdog。旧池化日志未保留可完整归因的 watchdog 尾段，Windows 无对应快照，本轮 `--full` 也没有逐项通过记录；小型 A/B 仅排除了 JUnit 参数本身会隐藏简单通过项。实际完成总数未知，不能记作 0 通过。证据：`singleton-diag-20261205-000101.{raw,timestamped,samples,meta}.log`。
+
+对上述具名用例加阶段探针单独运行，1.2 秒内 1 通过、0 失败，退出 0；内层、父层 `AgentSession.dispose` 和 `afterEach` 均完成，未复现单例运行卡住，整桶终止时正在执行的用例仍未知。见 `singleton-extension-case-22c1f9833f4845b684e9721bf9e03b39.log`、`singleton-extension-markers-22c1f9833f4845b684e9721bf9e03b39.log`。
+
+- **RPC compact：** 同一 Bun 测试进程内直接等待，2 毫秒返回 `Already compacted`，并收到 skipped 进度事件；用 `.rejects.toThrow` 等待后续等价请求却在 31 秒超时，stderr 为空。对照确认此前未单独验证的 compact 用例也受 matcher 问题影响，直接调用的产品路径正常（`rpc-progress-matcher-control.log`）。
+- **SQLite 清理：** `auth-storage-quarantine-salvage` 的首个上游用例在产品执行隔离前关闭夹具自己打开的原始 `Database`，Windows 上 1 通过、退出 0；同组其余用例源码采用相同的句柄生命周期，未逐项验证（`auth-storage-quarantine-close-control-1bde9a6094a3468a9d3c490808f810d6.log`）。archive 首个具名清理用例的额外关闭对照通过，但在探测的夹具路径未发现数据库，不能据此归因其锁定来源（`archive-prelude-control.log`）。
+
+以上日志均在 `F:\Temp\User\`。CentOS 剩余失败复核未发现新的未归类问题，未重跑；本轮仅做诊断并补记证据，未修改产品代码或上游测试，未重跑全量套件。
