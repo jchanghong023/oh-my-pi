@@ -37,7 +37,6 @@
 - Added `/goal-autopilot` for unattended goals with token budgets, pause and resume, and a 60-second timeout for unanswered forms.
 - Added `/ultrathink`, `/orchestrate`, and `/workflowz` to send a task with an explicit working mode.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
-- `/vibe` workers receive periodic progress reminders during continued model requests and can report status through the existing progress channel.
 - On Windows, manually select CodeAgent with the current user's registry credentials or Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 
 ### Changed
@@ -86,7 +85,6 @@
 - Compact diff previews use the last visible row for file changes when the terminal clips a card.
 - A caller-chosen session ID cannot create a duplicate when a live draft is saved and closed during the session lookup.
 - `/team` asks before exiting while workers have running or queued work, and defaults to keeping the team running.
-- Vibe workers receive progress reminders at least ten minutes apart, even when a long tool call delays a reminder.
 - SDK packaging reports which native addon is needed when the addon directory is missing.
 
 - Compact mode prioritizes changed filenames over long diff previews, so later edits remain visible when the diff area fills up.
@@ -178,6 +176,9 @@
 - Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
 - Mnemopi respects environment flags when resolving memory and embedding configuration.
 
+### Removed
+
+- `/vibe`, `/team`, and `/requirements` no longer prompt workers for periodic progress reports. Live activity and result delivery are unchanged.
 
 ## [19.4.3] - 2026-12-04
 

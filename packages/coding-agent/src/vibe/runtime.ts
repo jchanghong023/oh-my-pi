@@ -31,7 +31,6 @@ import { resolveAgentModelSelection } from "../config/model-resolver";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
-import vibeProgressReminder from "../prompts/tools/vibe-progress-reminder.md" with { type: "text" };
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -96,7 +95,6 @@ const TRACE_LINE_MAX = 120;
 /** Default `vibe_wait` windows with and without explicit session IDs (ms). */
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 const DEFAULT_NAMED_WAIT_TIMEOUT_MS = 10 * 60 * 1_000;
-const PROGRESS_INTERVAL_MS = 10 * 60_000;
 /** Response text cap inside a delivered turn result; full output stays at agent://<id>. */
 const RESPONSE_PREVIEW_MAX = 6000;
 /** Grace period for Vibe cancellation/release cleanup before teardown detaches (ms). */
@@ -1388,7 +1386,6 @@ export class VibeSessionRegistry {
 		message: string,
 		signal: AbortSignal,
 		onProgress: (progress: AgentProgress) => void,
-		progressReminder: ExecutorOptions["progressReminder"],
 	): Promise<ExecutorOptions> {
 		const sessionFile = session.getSessionFile();
 		const sessionArtifactsDir = sessionFile ? sessionFile.slice(0, -6) : null;
@@ -1424,7 +1421,6 @@ export class VibeSessionRegistry {
 				? { restrictToolNames: true, allowReadOnlyMCP: true, enableMCP: session.enableMCP }
 				: undefined),
 			signal,
-			progressReminder,
 			eventBus: session.eventBus,
 			subagentEventBus: session.subagentEventBus,
 			onProgress,
@@ -1476,10 +1472,6 @@ export class VibeSessionRegistry {
 			trace: [],
 			toolCount: 0,
 		};
-		const progressReminder = {
-			intervalMs: PROGRESS_INTERVAL_MS,
-			text: prompt.render(vibeProgressReminder, { parentId: record.ownerId }).trim(),
-		};
 		const onProgress = (progress: AgentProgress): void => {
 			mergeTrace(turn, progress);
 			record.resolvedModel = progress.resolvedModel ?? record.resolvedModel;
@@ -1518,9 +1510,7 @@ export class VibeSessionRegistry {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before its turn started.`);
 					}
 					const result = options.first
-						? await runSubprocess(
-								await this.#buildSpawnOptions(session, record, message, signal, onProgress, progressReminder),
-							)
+						? await runSubprocess(await this.#buildSpawnOptions(session, record, message, signal, onProgress))
 						: await runSubagentFollowUpTurn({
 								id: record.id,
 								agent: record.agent,
@@ -1528,7 +1518,6 @@ export class VibeSessionRegistry {
 								description: `vibe ${record.cli} session`,
 								...reviewerOutput(record),
 								signal,
-								progressReminder,
 								onProgress,
 								eventBus: session.eventBus,
 								subagentEventBus: session.subagentEventBus,

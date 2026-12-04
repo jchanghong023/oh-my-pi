@@ -109,7 +109,11 @@ describe("Vibe reviewer reports", () => {
 		}
 	});
 
-	it("fork regression: a delayed Vibe progress reminder starts a fresh interval without interrupting its tool", async () => {
+	it.each([
+		["vibe", undefined, "fast"],
+		["team", "team", "minireviewer"],
+		["requirements", "requirements", "scout"],
+	] as const)("returns long /%s worker results without prompting for progress", async (_, mode, cli) => {
 		const director = "VibeProgressDirector";
 		const evidence = "Local review evidence: all records were retained.";
 		const readPath = "evidence.txt";
@@ -117,44 +121,39 @@ describe("Vibe reviewer reports", () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const read = ReadTool.prototype.execute;
-		let readSignal: AbortSignal | undefined;
 		using _hold = vi.spyOn(ReadTool.prototype, "execute").mockImplementation(async function (
 			this: ReadTool,
 			...args
 		) {
 			if (args[1].path === readPath) {
-				readSignal = args[2];
 				entered.resolve();
 				await release.promise;
 			}
 			return read.apply(this, args);
 		});
-		const verdict = { overall_correctness: "correct", explanation: "Evidence checked", confidence: 0.9 };
-		const finish = {
-			content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: verdict } }],
-		} as const;
-		const minute = 60_000;
+		const summary = "Evidence checked";
+		const finish =
+			cli === "minireviewer"
+				? ({
+						content: [
+							{
+								type: "toolCall",
+								name: "yield",
+								arguments: {
+									type: "result",
+									data: { overall_correctness: "correct", explanation: summary, confidence: 0.9 },
+								},
+							},
+						],
+					} as const)
+				: { content: [summary] };
 		let elapsed = 0;
 		const realNow = performance.now.bind(performance);
 		using _clock = vi.spyOn(performance, "now").mockImplementation(() => realNow() + elapsed);
-		const readEvidence = (id: string) =>
-			({
-				content: [{ type: "toolCall", name: "read", id, arguments: { path: readPath } }],
-			}) as const;
 		const mock = createMockModel({
 			responses: [
-				readEvidence("read-evidence"),
-				() => {
-					elapsed += 2 * minute;
-					return readEvidence("read-after-two-minutes");
-				},
-				() => {
-					elapsed += 8 * minute;
-					return readEvidence("read-after-ten-minutes");
-				},
-				finish,
+				{ content: [{ type: "toolCall", name: "read", id: "read-evidence", arguments: { path: readPath } }] },
 			],
-			// Unexpected requests are still counted, but must not start error recovery during teardown.
 			handler: finish,
 		});
 		const authStorage = createInMemoryAuthStorage();
@@ -164,54 +163,43 @@ describe("Vibe reviewer reports", () => {
 		const parent = vibeParent(workspace.manager, {
 			cwd: workspace.join("home", "work"),
 			getAgentId: () => director,
+			getVibeModeState: () => ({ enabled: true, workModeId: mode }),
 			authStorage,
 			modelRegistry,
 			settings: quietWorkerSettings({
-				modelRoles: { default: "mock/mock-model", slow: "mock/mock-model" },
+				modelRoles: { default: "mock/mock-model", slow: "mock/mock-model", smol: "mock/mock-model" },
 				"task.workerThreads": 0,
 				"tools.approvalMode": "yolo",
 			}),
 		});
+		const delivery = Promise.withResolvers<{ id: string; text: string }>();
+		const unregister = workspace.manager.registerDeliverySink(director, (id, text) => delivery.resolve({ id, text }));
 		const registry = VibeSessionRegistry.global();
 		let workerId: string | undefined;
 		try {
-			const result = await new VibeSpawnTool(parent, "team").execute("spawn", {
-				name: "ProgressReview",
-				cli: "minireviewer",
-				prompt: "Read the local evidence and report the review verdict.",
+			const result = await new VibeSpawnTool(parent, mode).execute("spawn", {
+				cli,
+				prompt: "Read the local evidence and report the result.",
 			});
 			const spawned = result.details?.spawned;
-			if (!spawned) throw new Error("Team did not spawn the progress reviewer.");
+			if (!spawned) throw new Error("Vibe did not spawn a worker.");
 			workerId = spawned.id;
 			const job = workspace.manager.getJob(spawned.jobId);
-			if (!job) throw new Error("The progress reviewer has no registered job.");
+			if (!job) throw new Error("The worker has no registered job.");
 			await Promise.race([
 				entered.promise,
 				job.promise.then(() => {
-					throw new Error(
-						`Reviewer settled before reading evidence: ${job.errorText ?? job.resultText ?? job.status}`,
-					);
+					throw new Error(`Worker settled before reading evidence: ${job.errorText ?? job.resultText}`);
 				}),
 			]);
-			const remindersAt = (index: number) =>
-				mock.calls[index]?.context.messages.filter(
-					message => message.role === "user" && JSON.stringify(message.content).includes(director),
-				);
-			expect(remindersAt(0)).toEqual([]);
-			elapsed = 19 * minute;
-			await Promise.resolve();
-			expect(mock.calls).toHaveLength(1);
-			expect(readSignal?.aborted).toBe(false);
-			expect(workspace.manager.getJob(spawned.jobId)?.status).toBe("running");
-
+			elapsed = 11 * 60_000;
+			expect((await new VibeListTool(parent).execute()).details?.screens).toMatchObject([
+				{ id: spawned.id, state: "running" },
+			]);
 			release.resolve();
-			const settled = await registry.wait(parent, { sessions: [spawned.id] });
-			expect(settled.settled[0]?.resultText).toContain(verdict.explanation);
-			expect(mock.calls).toHaveLength(4);
-			expect(remindersAt(1)).toHaveLength(1);
-			expect(remindersAt(2)).toEqual([]);
-			expect(remindersAt(3)).toHaveLength(1);
-			expect(mock.calls[1]?.context.messages).toContainEqual(
+			expect(await delivery.promise).toEqual({ id: spawned.jobId, text: expect.stringContaining(summary) });
+			const continuation = mock.calls[1]?.context.messages;
+			expect(continuation).toContainEqual(
 				expect.objectContaining({
 					role: "toolResult",
 					toolCallId: "read-evidence",
@@ -219,8 +207,12 @@ describe("Vibe reviewer reports", () => {
 					content: expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining(evidence) })]),
 				}),
 			);
+			expect(continuation?.filter(message => message.role === "user").map(message => message.content)).toEqual(
+				mock.calls[0]?.context.messages.filter(message => message.role === "user").map(message => message.content),
+			);
 		} finally {
 			release.resolve();
+			unregister();
 			try {
 				if (workerId) await registry.kill(parent, workerId);
 			} finally {
