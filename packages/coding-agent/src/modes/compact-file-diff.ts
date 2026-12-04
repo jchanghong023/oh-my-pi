@@ -12,7 +12,7 @@ import { normalizeToLF, stripBom } from "../edit/normalize";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { isUserAuthoredMessage } from "../session/messages";
 import { asyncJobState, isSettledJobFrame } from "../session/transcript/tool-execution";
-import { diffStats, type Operation } from "../tools/details/edit";
+import { DIFF_OMITTED_NOTICE, diffStats, type Operation } from "../tools/details/edit";
 import {
 	bashFileChangeDispatches as fileChangeDispatches,
 	type ToolCommandDispatch,
@@ -33,6 +33,7 @@ export interface TurnToolDiff extends ResultOrigin {
 	/** Result path, which is the destination for a rename. */
 	readonly path: string;
 	readonly diff: string;
+	readonly diffOmitted?: boolean;
 	readonly firstChangedLine?: number;
 	readonly op?: Operation;
 	readonly sourcePath?: string;
@@ -398,14 +399,15 @@ export class CompactFileDiff {
 	): boolean {
 		if (!isRecord(file) || file.isError === true || file.cancelled === true) return false;
 		const filePath = typeof file.path === "string" ? file.path : resolvedPath;
-		const { diff, firstChangedLine, op, sourcePath, move } = file;
+		const { diff, diffOmitted, firstChangedLine, op, sourcePath, move } = file;
 		if (typeof filePath !== "string" || !filePath || typeof diff !== "string") return false;
 		const rename = typeof move === "string" && move ? move : undefined;
-		if (!diff && op !== "delete" && op !== "create" && !rename) return false;
+		if (!diff && diffOmitted !== true && op !== "delete" && op !== "create" && !rename) return false;
 		const change: TurnToolDiff = {
 			...origin,
 			path: filePath,
 			diff,
+			diffOmitted: diffOmitted === true || undefined,
 			firstChangedLine: typeof firstChangedLine === "number" ? firstChangedLine : undefined,
 			op: op === "create" || op === "delete" || op === "update" ? op : undefined,
 			sourcePath: typeof sourcePath === "string" ? sourcePath : undefined,
@@ -419,6 +421,7 @@ export class CompactFileDiff {
 				if (
 					previous.path === change.path &&
 					previous.diff === change.diff &&
+					previous.diffOmitted === change.diffOmitted &&
 					(previous.op ?? "update") === (change.op ?? "update") &&
 					previous.sourcePath === change.sourcePath &&
 					previous.move === change.move
@@ -510,8 +513,12 @@ export class CompactFileDiff {
 	/** Reuse the upstream card and its inline header style. */
 	#editCard(change: TurnToolDiff, cwd: string, headerOnly: boolean): EditCard {
 		const origin = change.sourcePath ?? change.path;
-		const inline = headerOnly || !change.diff || change.op === "delete";
-		const body: EditBodyPart[] = inline ? [] : [{ k: "diff", diff: change.diff, path: origin }];
+		const inline = headerOnly || (!change.diffOmitted && (!change.diff || change.op === "delete"));
+		const body: EditBodyPart[] = inline
+			? []
+			: change.diffOmitted
+				? [{ k: "note", text: DIFF_OMITTED_NOTICE }]
+				: [{ k: "diff", diff: change.diff, path: origin }];
 		return {
 			kind: inline ? "inline" : "card",
 			title: change.move && !change.diff && change.op !== "delete" ? "Move" : operationTitle(change.op),
@@ -523,7 +530,7 @@ export class CompactFileDiff {
 				line: change.firstChangedLine,
 			},
 			icon: change.op === "delete" ? "delete" : change.move ? "move" : "edit",
-			stats: diffStats(change.diff),
+			stats: change.diffOmitted ? undefined : diffStats(change.diff),
 			phase: "success",
 			body,
 		};

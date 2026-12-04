@@ -15,7 +15,10 @@
 		"url": "https://github.com/can1357/oh-my-pi/issues"
 	},
 	"license": "MIT",
-	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
+	"author": {
+		"name": "Stencil Labs, Inc.",
+		"url": "https://stencil.so"
+	},
 	"contributors": [
 		"Mario Zechner"
 	],
@@ -617,7 +620,8 @@
 		"force-graph": "1.49.5",
 		"marked": "^18.0.11",
 		"mermaid": "11.16.0",
-		"openwiki-marked": "npm:marked@12.0.2"
+		"openwiki-marked": "npm:marked@12.0.2",
+		"resedit": "3.1.1"
 	},
 	"engines": {
 		"bun": ">=1.4.4"

@@ -22,6 +22,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { splitMagicSections } from "../../edit/magic-sections";
 import { normalizeEditMode } from "../../edit/settings";
 import {
+	DIFF_OMITTED_NOTICE,
 	diffStats,
 	type EditMode,
 	type EditToolDetails,
@@ -649,6 +650,7 @@ function fileParts(
 
 	const body: JSXNode[] = [];
 	const checkoutNotice = details?.checkoutNotice && sanitizeText(details.checkoutNotice);
+	const diffNotice = details && "diffOmitted" in details && details.diffOmitted ? DIFF_OMITTED_NOTICE : undefined;
 	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
 	let errorText = "";
 	if (isError) {
@@ -657,6 +659,7 @@ function fileParts(
 			display || (details && "errorText" in details ? details.errorText : "") || resultText(result as ToolResult);
 		if (errorText) body.push(<ErrorText message={errorText} />);
 	} else if (diffText) body.push(<DiffNode diff={diffText} path={detailPath ?? rawPath} />);
+	else if (diffNotice) body.push(<NoteText message={diffNotice} />);
 	else if (preview?.error) body.push(<ErrorText message={preview.error} />);
 	else if (details && op !== "delete" && op !== "create" && !rename)
 		body.push(<NoteText message={`No changes were made${shown ? ` to ${shown}` : ""}.`} />);
@@ -667,6 +670,7 @@ function fileParts(
 		!isError &&
 		!checkoutNotice &&
 		!details?.diff &&
+		!diffNotice &&
 		!details?.diagnostics &&
 		(op === "delete" || rename !== undefined);
 	let card: EditCard;
@@ -688,6 +692,7 @@ function fileParts(
 		if (isError) {
 			if (errorText) parts.push({ k: "error", text: errorText });
 		} else if (details?.diff) parts.push({ k: "diff", diff: details.diff, path: rawPath });
+		else if (diffNotice) parts.push({ k: "note", text: diffNotice });
 		else if (details) {
 			if (op !== "delete" && op !== "create" && !rename) {
 				const noChange = detailPath ? displayPath(detailPath) : rawPath ? displayPath(sanitizeText(rawPath)) : "";

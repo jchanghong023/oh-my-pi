@@ -283,7 +283,7 @@
 - 根因：`packages/coding-agent/src/ui/tools/task/rows.ts` 的 `recentOutputText` 只按行文本正则剥离尾部提示，未区分结构化运行器元数据与代理正文。
 - 本地修复：当前 `recentOutputText` 不再解析近期输出中的运行器提示模式，保留正文（`ed72695226`）。结构化的最终任务结果仍由自己的渲染入口处理。
 - 验证：早期实现在 Windows x64、Bun 1.4.4 上 `bun test packages/coding-agent/test/ui/tools/task-recent-output.test.ts` 1 pass / 0 fail；真实 `[took 2.5s]` 和 `[exit code 0]` 保留，生成截断提示仍被剥离。
-- 上游状态：未提交
+- 上游状态：已提交 [PR #21405](https://github.com/can1357/oh-my-pi/pull/21405)。
 - 本轮复核：保留。上游 `recentOutputText` 仍按文本剥离尾部提示，未覆盖正文与提示长相相同的场景。当前候选待复验。
 - 移除条件：上游改为按结构化元数据过滤运行器提示后删除本地改动。
 
@@ -295,7 +295,7 @@
 - 根因：bash 4.3+ 用 `BASH_FUNC_name%%` 传递导出函数，bash 4.2 用 `BASH_FUNC_name()`；obash 的 `build_env` 只发 `%%`，且 `Shell::create`、嵌套 shell 和宿主环境过滤只识别 `%%`。
 - 本地修复：`crates/shell/src/bash/vm/command.rs` 的 `build_env` 为每个导出函数同时发 `BASH_FUNC_name%%` 与 `BASH_FUNC_name()`；`crates/shell/src/bash/vm/mod.rs` 新增 `exported_function_name()`，`Shell::create` 与 `nested.rs` 的 `fresh_shell` 同时接受两种后缀；`shell.rs` 的 `should_skip_env_var` 过滤两种拼写。
 - 验证：CentOS 7 WSL2 上 `cargo nextest run -p omp-shell -E 'test(background_commands_keep_fork_environment_and_cwd)'` 为 1 passed / 0 failed；`env` 同时包含两种拼写时，bash 4.2.46 与 bash 5.2.21 的 `bash -c f` 都输出 `hi`；`bun run fmt:rs` exit 0。
-- 上游状态：未提交
+- 上游状态：已提交 [PR #21402](https://github.com/can1357/oh-my-pi/pull/21402)。
 - 本轮复核：保留。上游导出及两处导入仍只识别 `BASH_FUNC_name%%`。CentOS 7 实机待复验。
 - 移除条件：上游 obash 同时导入/导出两种 BASH_FUNC 拼写，或在 CI 覆盖 bash 4.2 与 4.3+ 后删除本地适配。
 
@@ -338,11 +338,11 @@
 - 症状：`bash-failure-result` 以 `/tmp` 为 cwd；`glob` 断言根路径字面量 `/`；`browser-webkit-kind` 假设 POSIX 执行位；`ui/dock` 固定 macOS 按键字形；后台启动用例过早断言，原生加载、ovnfs 及若干并行用例也依赖 POSIX 路径或时序假设。
 - 根因：夹具按 POSIX 路径、执行位、进程启动与临时目录清理语义编写；低并发不能暴露相同的超时。
 - 本地修复：
-  - 测试：`bash-failure-result` cwd 改 `os.tmpdir()`；`glob` 期望根用 `path.parse(path.resolve(searchPath)).root`；`browser-webkit-kind` 用现有 `hostExecutableName(process.platform)` 命名夹具、仅在非 win32 断言无执行位的文件被拒；`ui/dock/{looks,native}.test.tsx` 用现有 `setKeyHintPlatform("darwin")` 固定复制来的字形夹具；`cli-completions-exit` 在 v19.3.0 前采用子进程端到端用例，上游 v19.3.0 已改为监视 `fs.writeSync(1)`，本地用例随本次同步移除；新增共享 `test/helpers/startup-background.ts`，让 `startup-cache`、`title-prewarm`、`history-picker-loader` 等待 `startupBackgroundWork`；`natives` 夹具补 `offline-root.js`、`versionedDir` 用 `path.resolve`、XDG 改用 `XDG_CACHE_HOME` 并按平台取期望；`session-worktree` 在 win32 额外写 `ovnfs.cmd`；`mcp-command-reauth`/`workspace`/`model-cache-rewrites`/`advisor-toggle`/`hindsight-outbox`/`read-truncation-metadata` 设 30s 预算；`utils/src/temp.ts` 的 Windows 删除重试窗口 2s→6s；`eval/agent-bridge-policy` 的共享 JS worker 改用 describe 级稳定 cwd，避免临时目录删除导致 worker 被终止。
-  - `compat-conformance.test.ts` 的 `RUNTIME_ONLY_PROVIDERS` 增加 fork 自有 `ascend`/`codeagent`/`company`（`bundle="never"` 种子，运行时由 `model-registry.ts`/`codeagent-provider.ts`/`company-models.ts` 提供），属 fork 适配，不计入上游缺陷。
+  - `bash-failure-result` cwd 改 `os.tmpdir()`；`glob` 用 `path.parse(path.resolve(searchPath)).root`；`browser-webkit-kind` 用现有 `hostExecutableName(process.platform)` 命名夹具、仅在非 Windows 断言执行位；`ui/dock/{looks,native}.test.tsx` 用 `setKeyHintPlatform("darwin")` 固定夹具字形。
+  - `test/helpers/startup-background.ts` 让 `title-prewarm` 和 `history-picker-loader` 等待 `startupBackgroundWork`；`natives` 夹具补 `offline-root.js`、用 `path.resolve` 比较 `versionedDir`、使用 `XDG_CACHE_HOME` 并按平台取期望；`session-worktree` 在 Windows 额外写 `ovnfs.cmd`。
+  - `mcp-command-reauth`、`workspace`、`model-cache-rewrites`、`advisor-toggle`、`hindsight-outbox` 和 `read-truncation-metadata` 的测试预算设为 30 秒；`utils/src/temp.ts` 将 Windows 删除重试窗口从 2 秒延长到 6 秒；`eval/agent-bridge-policy` 的共享 JS worker 使用 `describe` 级稳定工作目录。
 - 验证：Windows 相关文件历史专项通过；`bun run test:changed` 9669 pass / 241 skip / 0 fail（9910 tests，911 files），`bun run check` exit 0。
 - 上游状态：其余 Windows 夹具适配未确认有等效上游修复。
-- 本轮复核：保留 Windows glob/ovnfs 等仍有差异的夹具。已解决的产品问题和已移除的旧 `cli-completions-exit` 用例不再作为活动项跟踪。
 - 移除条件：上游夹具能在相同 Windows 路径、权限与时序条件下验证这些用例。
 
 ##### v19.3.0 同步后暴露的测试环境与夹具假设
@@ -353,12 +353,11 @@
   - `packages/natives/test/addon-path-characters.test.ts` 的探针目录只复制 `loader-state.js`、`embedded-addon.js`、`version-sentinel.js`，而 `loader-state.js` 已导入 `./offline-root.js`，13 条用例均以 `Cannot find module './offline-root.js'` 失败。
   - `packages/coding-agent/test/stats-activity-db-lock.test.ts`、`test/stats-cli-summary.test.ts` 把 `path.relative(os.homedir(), tempDir/config)` 写入 `PI_CONFIG_DIR` 再拼回 home；Windows 的 TEMP 位于另一磁盘（`F:\Temp\User`）时 `path.relative` 返回绝对路径，配置根变成 `C:\Users\<用户>\F:\Temp\…` 并 ENOENT（3 条）。
   - `packages/coding-agent/test/model-registry.test.ts` 的 zhipu 凭据用例未隔离 `ZHIPU_API_KEY`；环境中的真实密钥在凭据级联中先于存储凭据，断言得到真实密钥（1 条）。
-  - `packages/coding-agent/test/tools/browser-attach.test.ts` 的临时可执行文件目录、`test/fixtures/daemon-harness.ts` 的守护进程目录和 `test/debug/dap-config.test.ts` 的适配器目录在并行负载下删除时偶发 EBUSY（各 1 条）。
+  - `packages/coding-agent/test/fixtures/daemon-harness.ts` 的守护进程目录在并行清理时偶发 `EBUSY`。
 - 根因：上游只覆盖与 home 同盘的默认 TEMP、无 provider 环境密钥的 CI 和 POSIX 即时句柄释放；探针文件清单早于 `offline-root.js` 导入。
 - 本地修复：探针复制清单补 `offline-root.js`（与 `loader-candidates.test.ts` 的 `LOADER_MODULES` 一致）。两个 stats 用例改用绝对 `OMP_CONFIG_ROOT` 并从临时根目录派生 agent 目录。`model-registry.test.ts` 在用例前隔离 `ZHIPU_API_KEY`，用例后恢复。当前保留的清理补丁让 `daemon-harness.ts` 的 `dispose()` 使用 `removeWithRetries()`。
-- 验证：上述文件单独通过（`addon-path-characters` 13、两个 stats 文件 3、`model-registry` 171、`browser-attach` 51 pass/2 skip、`dap-config`/`daemon-harness` 14）；全量 `bun run test:changed --parallel=8` 11255 pass / 278 skip / 0 fail（11533 tests，983 files）；`bun run check:ts` exit 0；`bun run check:rs` exit 0；`bun run test:rs` 6773 pass / 21 skip / 0 fail。16 并行在本机仍会因 Windows 句柄释放延迟与 5s 测试超时偶发失败，单文件均可通过。
+- 验证：历史 Windows 专项覆盖原生探针、stats 路径、模型目录和 daemon 清理；`bun run test:changed --parallel=8` 11255 pass / 278 skip / 0 fail，`bun run check:ts` 和 `bun run check:rs` exit 0，`bun run test:rs` 6773 pass / 21 skip / 0 fail。
 - 上游状态：未提交
-- 本轮复核：保留 loader 复制项、跨盘配置根、Zhipu 环境隔离与 daemon 清理差异。`browser-attach` 的清理已与本地上游一致。`dap-config.test.ts` 通过 `cleanupTempDirs()` 间接使用 `removeWithRetries()`，该调用及助手函数均已与本地上游一致。两项历史验证结果仍保留。本轮未在 Windows 重新实测。
 - 移除条件：上游测试在同盘与跨盘 TEMP、带 provider 环境密钥、完整 loader 复制清单及 Windows 句柄释放延迟下运行后，删除本地适配。
 
 ##### Rust 门禁在固定工具链下失败（rustfmt 与 clippy）
@@ -370,7 +369,7 @@
 - 本地修复：`crates/shell/src/session.rs` 的 `Request::Run` 使用 `Box<Job>` 并在接收时拆箱。`crates/natives/src/ps.rs` 局部允许不能跨平台修复的 `missing_const_for_fn`。
 - 验证：`bun run check` exit 0（`check:ts` 与 `check:rs` 均通过，仅剩基线既有的 `omp-xfs` 未使用 `serde_json` 依赖警告，不阻断门禁）。
 - 上游状态：未提交
-- 本轮复核：部分等价。原记录的六个格式化文件和其他已比对的 Clippy 调整已与上游一致。剩余两处源码差异待运行 Rust 门禁确认。
+- 本轮复核：`Request::Run` 的装箱与 `process_output_files` 的 Clippy 豁免仍有本地差异，待 Windows Rust 门禁确认。
 - 移除条件：上游在固定工具链下通过 `cargo fmt --all --check` 与 `clippy -D warnings` 后删除本地改动。
 
 ##### Windows 下取消 JS Eval 丢失同步输出
@@ -391,7 +390,7 @@
 - 分类：上游测试问题，本地适配保留（已复跑的 EBUSY 用例均通过关闭句柄或调整清理顺序修复；完整 16 并行复跑 EBUSY 为 0）。
 - 症状：`archive-prelude`、`archive activity`、`acp-agent`、`mcp-connection-status-events`、`mcp-manager-notification-listeners`、`sdk-autolearn-skill-notice`、`config/settings-registry`、`startup-cache`、`model-availability-live-settings` 等测试断言通过后，`afterEach`/`afterAll` 的 `rm` 因 `EBUSY: resource busy or locked` 失败，整条测试记败；单测耗时被拖到 2s 以上。
 - 根因：测试进程仍持有模型目录缓存（`models.db`，`@oh-my-pi/pi-catalog/model-cache`）或 AgentStorage SQLite 句柄；Windows 拒绝删除被打开的文件，POSIX 允许。上游测试流水线只在 POSIX 运行，未在清理前关闭这些句柄。
-- 本地适配（保留）：`test/usage-cli-extension-usage.test.ts`、`test/main-cross-project-resume.test.ts` 在清理前调用 `closeModelCache()`。`test/startup-composer.test.ts` 在删除临时目录前释放模型缓存、`AgentStorage`、`HistoryStorage` 与 `AuthStorage`。`test/sdk-model-selection.test.ts` 关闭历史和模型存储，再用异步 `removeWithRetries()` 清理。
+- 本地适配（保留）：`test/usage-cli-extension-usage.test.ts`、`test/main-cross-project-resume.test.ts` 在清理前调用 `closeModelCache()`。`test/startup-composer.test.ts` 在删除临时目录前释放模型缓存、`AgentStorage` 与 `HistoryStorage`。`test/sdk-model-selection.test.ts` 关闭历史和模型存储，再用异步 `removeWithRetries()` 清理。
 - 验证：上述文件 `bun test` 全绿（各文件 91/91、24/24、11/11、5/5 等）；16 并行 `bun run test:changed` 复跑 EBUSY 为 0，剩余 48 条失败均属其他平台/基线问题。
 - 上游状态：未提交
 - 本轮复核：保留 usage、跨项目恢复、启动和 SDK 模型选择夹具仍在使用的清理。Windows 实机待复验。
@@ -412,12 +411,11 @@
 
 - 基线：`49dc75e819`
 - 分类：上游测试问题，本地适配保留。
-- 症状：`test/skills.test.ts` 的 collision 用例与 `test/cli/skill-list.test.ts` 在开发者真实 `~/.claude/skills`、`~/.agents/skills` 存在时失败（项目祖先扫描把真实 home 的 `.claude/skills` 当作项目技能）。
+- 症状：`test/skills.test.ts` 的碰撞用例在开发者真实 `~/.claude/skills`、`~/.agents/skills` 存在时失败（项目祖先扫描把真实 home 的 `.claude/skills` 当作项目技能）。
 - 根因：用例把 `os.homedir()` 指向临时 home，但夹具项目仍建在真实 home 的临时目录下；祖先扫描因此越过被 mock 的 home 并读取真实 home 的技能目录。
 - 本地适配（保留）：`test/skills.test.ts` 的 `projectWithProviderCopies` 和 displaced 夹具在隔离 home 内建项目，使祖先扫描在 mock home 停止。
-- 验证：`bun test test/skills.test.ts` 62 pass/1 skip；`bun test test/cli/skill-list.test.ts test/skillshare/pack.test.ts` 14 pass/1 skip。
+- 验证：`bun test test/skills.test.ts` 62 pass / 1 skip。
 - 上游状态：未提交
-- 本轮复核：部分等价。上游 `4e7f76dbd8` 已把 CLI 技能列表的项目置于隔离 home 下。本地仍需为 `skills.test.ts` 隔离碰撞夹具。当前候选待复验。
 - 移除条件：上游把夹具放在 mock home 下或显式传入 `repoRoot`/`home` 停止扫描。
 
 ##### skillshare 打包路径长度用例超过 Windows MAX_PATH

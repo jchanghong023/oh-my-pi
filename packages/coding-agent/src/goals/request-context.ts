@@ -61,6 +61,7 @@ export class GoalAutopilotRequest {
 				toolName,
 				approved: true,
 				reason: "goal-autopilot",
+				by: "local",
 			});
 		}
 	}

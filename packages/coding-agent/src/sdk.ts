@@ -21,7 +21,6 @@ import type {
 	AssistantMessageEventStream,
 	Context,
 	CredentialDisabledEvent,
-	Effort,
 	Message,
 	Model,
 	ModelUsageHealth,
@@ -345,6 +344,7 @@ import {
 	parseThinkingLevel,
 	resolveConfiguredThinkingLevel,
 	shouldDisableReasoning,
+	type ThinkingLevelCeiling,
 	toReasoningEffort,
 } from "./thinking/levels";
 import { type ConfiguredThinkingLevel } from "./utils/render-utils";
@@ -494,8 +494,9 @@ import {
 	cfgTuiRenderEmbeds,
 	cfgTuiRenderSvg,
 } from "./modes/settings";
-import { cfgLspEnabled, cfgLspLazy, cfgLspShared } from "./lsp/settings";
+import { cfgLspEnabled, cfgLspLazy, cfgLspShared, cfgOperatorLspSources } from "./lsp/settings";
 import {
+	cfgMcpAllowedServers,
 	cfgMcpEnableProjectConfig,
 	cfgMcpEvalNamespaces,
 	cfgMcpNotificationDebounceMs,
@@ -785,7 +786,7 @@ export interface CreateAgentSessionOptions {
 	/** Thinking selector. Default: from settings, else unset */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); retry-fallback recovery re-clamps to it. */
-	thinkingLevelCeiling?: Effort;
+	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** OpenAI service-tier override for this session. `null` omits `service_tier`. */
 	openAIServiceTier?: ServiceTier | null;
 	/**
@@ -2886,6 +2887,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get skills() {
 				return session?.skills ?? skills;
 			},
+			get hiddenSkillNames() {
+				return session?.hiddenSkillNames;
+			},
 			refreshSkills: () => session.reloadSkills(),
 			skillRediscoveryHost: () => session.skillRediscoveryHost(),
 			rules: allRules,
@@ -3211,6 +3215,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				evalActive: toolRegistry.has("eval") && activeToolNames.has("eval"),
 			}),
 			extensionRoots: buildSessionExtensionRoots(),
+			allowedServers: cfgMcpAllowedServers.get(settings),
 		};
 		if (enableMCP && !mcpManager && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
@@ -4239,6 +4244,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			autoApprove: options.autoApprove ?? false,
 			toolSecrets: toolSecretBoundary(),
 			spotlightShape,
+			approvalBroker: extensionRunner.approvalBroker,
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext, trackUserWait);
 		toolSession.getToolContext = () => toolContextStore.getContext();
@@ -4780,6 +4786,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						settings,
 						session,
 						taskDepth,
+						sessionManager,
 					)
 				: undefined;
 			// Advisors get the same memory block (sharpshooter decisions, mnemopi/
@@ -4927,6 +4934,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
+				hiddenSkills: session?.hiddenSkillNames,
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -4945,7 +4953,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				taskBatch: cfgTaskBatch.get(settings),
 				scoutAvailable: isScoutSpawnable(cfgTaskDisabledAgents.get(settings), options.spawns ?? "*"),
 				delegationBias: sessionDelegationBias(toolSession),
-				taskIrcEnabled: !restrictToolNames && isIrcEnabled(settings, options.taskDepth ?? 0),
+				taskIrcEnabled: !restrictToolNames && isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
 				ovnfs: ovnfsCommand(settings),
 				secretsEnabled: isSecretsPasteEnabled(cfgSecretsEnabled.get(settings)),
 				// Shaping needs `read` to bring cut lines back; without it nothing is shaped (`shapingExperiment`).
@@ -4962,6 +4970,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(settings),
 				personality: agentKind === "sub" ? "none" : cfgPersonality.get(settings),
 				subagent: agentKind === "sub",
+				agentMessaging: isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
 				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(settings),
 				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(settings),
 				renderEmbeds: tuiTranscript && cfgTuiRenderEmbeds.get(settings),
@@ -5729,8 +5738,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get skills() {
 				return toolSession.skills;
 			},
+			get hiddenSkillNames() {
+				return toolSession.hiddenSkillNames;
+			},
 			hasEditTool: true,
 			requireYieldTool: false,
+			// Subagent-only settings (e.g. `task.peerMessaging`) bind advisors too, though they share the primary's depth.
+			advisor: true,
 			getSessionId: () => {
 				const id = sessionManager.getSessionId?.();
 				return id ? `${id}-advisor` : null;
@@ -6643,8 +6657,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// `lsp.enabled: false` skips discovery and warmup entirely; `lspServers` stays undefined.
 		let lspServers: CreateAgentSessionResult["lspServers"];
 		if (enableLsp && cfgLspEnabled.get(settings) && options.hasUI) {
+			const lspSourcePolicy = cfgOperatorLspSources.get(settings);
 			const startupLspServers = discoverStartupLspServers(
 				cwd,
+				lspSourcePolicy,
 				cfgLspLazy.get(settings) ? "available" : "connecting",
 			);
 			lspServers = startupLspServers;
@@ -6655,7 +6671,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				for (const server of startupLspServers) server.status = "connecting";
 				void (async () => {
 					try {
-						const result = await logger.time("warmupLspServers", warmupLspServers, cwd);
+						const result = await logger.time("warmupLspServers", warmupLspServers, cwd, lspSourcePolicy);
 						const serversByName = new Map(result.servers.map(server => [server.name, server] as const));
 						for (const server of startupLspServers) {
 							const next = serversByName.get(server.name);

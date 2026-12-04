@@ -28,6 +28,7 @@ const OPTION_TIERS = {
 	disableReasoning: "client",
 	forceReasoningOff: "client",
 	hideThinkingSummary: "client",
+	thinkingProgressUpdates: "client",
 	thinkingBudgets: "client",
 	thinkingProbe: "client",
 	toolChoice: "client",
@@ -57,6 +58,8 @@ const OPTION_TIERS = {
 	openrouterVariant: "gateway",
 	codexAccessPrograms: "gateway",
 	cacheRetention: "gateway",
+	// Renewals spend the gateway owner's subscription.
+	anthropicCacheKeepalive: "gateway",
 	storeResponses: "gateway",
 	cachedContent: "gateway",
 	guardrailIdentifier: "gateway",

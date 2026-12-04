@@ -6,7 +6,7 @@ Set `op` to the operation name. Other fields are `list`, `items`, `task`, and `p
 - `{"op":"init","items":["Read config","Patch parser"]}`
 - `{"op":"append","items":["Run smoke check"]}`
 - `{"op":"done","task":"Read config"}`
-Tasks identified by verbatim content, NEVER generated IDs (task-1). Unique, stable task/phase names; lost text: view, NEVER guess.
+`task` is a task's verbatim text string (or array of them), NEVER a list index (1) or generated ID (task-1). Unique, stable task/phase names; lost text: view, NEVER guess.
 `append` requires `items`; omitted `phase` uses the in-progress task's phase, else the first pending task's phase, else the last phase, else a new `Tasks` phase. Supply `phase` to target another phase; an empty name is invalid.
 Initialize a list before work for 3+ steps or requested task sets. `init` replaces the current list and discards its task statuses. Every title supplied to `init` becomes a new open task. To revise the current plan while keeping completed tasks, use `append` to add work and `rm` with the exact `task` title to remove obsolete open tasks. MUST list EVERY user item separately (phased/numbered/bulleted/N). NEVER omit or remember leftovers.
 After successful mutation: no active means earliest pending starts (phase order); multiple active means only earliest stays. Done out of order may rewind pointer but NEVER reopen completed. Mark done immediately; follow phase order.

@@ -52,10 +52,10 @@ function text(diff: CompactFileDiff): string {
 	return Bun.stripANSI(diff.render(80).join("\n"));
 }
 
-function fileChangeDispatch(file: string, before: string | null, after: string | null) {
+async function fileChangeDispatch(file: string, before: string | null, after: string | null) {
 	const changes = new FileChanges();
 	changes.add({ path: path.resolve(file), before, after });
-	return changes.dispatches()![0]!;
+	return (await changes.dispatches())![0]!;
 }
 
 describe("CompactFileDiff live rendering", () => {
@@ -89,7 +89,35 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(tall)).toMatch(/^[^\n]*Edit:.*d\.ts[^\n]*$/);
 	});
 
-	it("shows nested edits and Bash and Eval filesystem diffs once in live and rebuilt views", () => {
+	it("shows a filename and an omission notice for oversized diffs live and on rebuild", async () => {
+		initTheme();
+		const prompt: AgentMessage = { role: "user", content: "Replace the file", timestamp: 1 };
+		const result: ToolResultMessage<BashToolDetails> = {
+			role: "toolResult",
+			toolCallId: "large-edit",
+			toolName: "bash",
+			isError: false,
+			content: [],
+			timestamp: 2,
+			details: { changes: [await fileChangeDispatch("large-file.ts", "old\n".repeat(130), "new\n".repeat(130))] },
+		};
+		const live = makeDiff(() => 10, [prompt]);
+		deliver(live, {
+			type: "tool_execution_end",
+			toolCallId: result.toolCallId,
+			toolName: result.toolName,
+			result,
+			isError: false,
+		});
+		const shown = text(live);
+		expect(shown).toContain("large-file.ts");
+		expect(shown).toContain("Diff preview omitted");
+		const rebuilt = makeDiff(() => 10, [prompt, result]);
+		rebuilt.restore([prompt, result]);
+		expect(text(rebuilt)).toBe(shown);
+	});
+
+	it("shows nested edits and Bash and Eval filesystem diffs once in live and rebuilt views", async () => {
 		initTheme();
 		const prompt = { role: "user", content: "Edit through Bash", timestamp: 1 } as const;
 		const result: ToolResultMessage<BashToolDetails> = {
@@ -108,10 +136,10 @@ describe("CompactFileDiff live rendering", () => {
 					{ tool: "apply_patch", mode: "execute", exitCode: 0, inner: fileReport("SECOND_NESTED") },
 				],
 				changes: [
-					fileChangeDispatch("same-file.ts", "old\n", "SHELL_CHANGE\n"),
+					await fileChangeDispatch("same-file.ts", "old\n", "SHELL_CHANGE\n"),
 					{ tool: "edit", mode: "execute", exitCode: 0, inner: { ...fileReport("FIRST_NESTED"), op: undefined } },
-					fileChangeDispatch("old-file.ts", "MOVED_CONTENT\n", null),
-					fileChangeDispatch("new-file.ts", null, "MOVED_CONTENT\n"),
+					await fileChangeDispatch("old-file.ts", "MOVED_CONTENT\n", null),
+					await fileChangeDispatch("new-file.ts", null, "MOVED_CONTENT\n"),
 				],
 			},
 		};
@@ -122,7 +150,7 @@ describe("CompactFileDiff live rendering", () => {
 			content: [{ type: "text", text: "@@ -1 +1 @@\n-old\n+EVAL_STDOUT" }],
 			isError: false,
 			timestamp: 3,
-			details: { changes: [fileChangeDispatch("eval-file.ts", null, "EVAL_CHANGE\n")] },
+			details: { changes: [await fileChangeDispatch("eval-file.ts", null, "EVAL_CHANGE\n")] },
 		};
 		function fileReport(marker: string) {
 			return { path: path.resolve("same-file.ts"), op: "update", diff: `@@ -1 +1 @@\n-old\n+${marker}\n` };
@@ -179,12 +207,12 @@ describe("CompactFileDiff live rendering", () => {
 
 	it.each(["bash", "eval"] as const)(
 		"shows only settled %s frames live and rebuilds them from a running return",
-		toolName => {
+		async toolName => {
 			initTheme();
 			const messages: AgentMessage[] = [{ role: "user", content: "Start a job", timestamp: 1 }];
 			const updates: ToolUpdate[] = [];
 			const live = makeDiff(() => 30, messages, updates);
-			const { start, running, end, settled, progress } = backgroundJob(toolName);
+			const { start, running, end, settled, progress } = await backgroundJob(toolName);
 
 			deliver(live, start);
 			deliver(live, end);
@@ -211,11 +239,11 @@ describe("CompactFileDiff live rendering", () => {
 		},
 	);
 
-	it("preserves an early settled frame before the running return is persisted", () => {
+	it("preserves an early settled frame before the running return is persisted", async () => {
 		initTheme();
 		const messages: AgentMessage[] = [{ role: "user", content: "Start a quick Bash job", timestamp: 1 }];
 		const live = makeDiff(() => 30, messages);
-		const { start, running, end, settled } = backgroundJob("bash");
+		const { start, running, end, settled } = await backgroundJob("bash");
 		deliver(live, start);
 		deliver(live, settled);
 		deliver(live, end);
@@ -227,10 +255,10 @@ describe("CompactFileDiff live rendering", () => {
 		expect(finalText.match(/Edit:/g)).toHaveLength(1);
 	});
 
-	it.each(["bash", "eval"] as const)("does not put a late %s frame in a newer turn", toolName => {
+	it.each(["bash", "eval"] as const)("does not put a late %s frame in a newer turn", async toolName => {
 		initTheme();
 		const messages: AgentMessage[] = [{ role: "user", content: "Start a job", timestamp: 1 }];
-		const { start, running, end, settled } = backgroundJob(toolName);
+		const { start, running, end, settled } = await backgroundJob(toolName);
 		const updates: ToolUpdate[] = [];
 		const live = makeDiff(() => 30, messages, updates);
 		live.noteResultArrival(start);
@@ -250,7 +278,7 @@ describe("CompactFileDiff live rendering", () => {
 	});
 });
 
-function backgroundJob(toolName: "bash" | "eval") {
+async function backgroundJob(toolName: "bash" | "eval") {
 	const toolCallId = `${toolName}-1`;
 	const start = { type: "tool_execution_start", toolCallId, toolName, args: {} } as const;
 	const running: ToolResultMessage = {
@@ -262,7 +290,7 @@ function backgroundJob(toolName: "bash" | "eval") {
 		timestamp: 2,
 		details: {
 			async: { jobId: "job-1", state: "running", type: toolName },
-			changes: [fileChangeDispatch("job-file.ts", "original\n", "RUNNING_CHANGE\n")],
+			changes: [await fileChangeDispatch("job-file.ts", "original\n", "RUNNING_CHANGE\n")],
 		},
 	};
 	const end = { type: "tool_execution_end", toolCallId, toolName, result: running, isError: false } as const;
@@ -279,7 +307,7 @@ function backgroundJob(toolName: "bash" | "eval") {
 			content: [],
 			details: {
 				async: { jobId: "job-1", state: "completed", type: toolName },
-				changes: [fileChangeDispatch("job-file.ts", "original\n", "SETTLED_CHANGE\n")],
+				changes: [await fileChangeDispatch("job-file.ts", "original\n", "SETTLED_CHANGE\n")],
 			},
 		},
 	};

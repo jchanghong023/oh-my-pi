@@ -133,6 +133,7 @@ class GoalAutopilotScopedRequest extends GoalAutopilotRequest {
 					toolName,
 					approved: true,
 					reason: "goal-autopilot",
+					by: "local",
 				});
 			}
 			return;
@@ -158,6 +159,7 @@ class GoalAutopilotScopedRequest extends GoalAutopilotRequest {
 				toolName,
 				approved: true,
 				reason: "goal-autopilot",
+				by: "local",
 			});
 		}
 	}

@@ -28,7 +28,9 @@ describe("eval Python availability contract", () => {
 		savedJs = Bun.env.PI_JS;
 		delete Bun.env.PI_PY;
 		delete Bun.env.PI_JS;
-		vi.spyOn(pyRuntime, "enumeratePythonRuntimes").mockReturnValue([{ pythonPath: "/tmp/broken-python", env: {} }]);
+		vi.spyOn(pyRuntime, "enumerateEvalPythonRuntimes").mockReturnValue([
+			{ pythonPath: "/tmp/broken-python", env: {} },
+		]);
 	});
 
 	afterEach(async () => {
@@ -51,14 +53,18 @@ describe("eval Python availability contract", () => {
 			aborted: false,
 			failures: [failure],
 		});
-		vi.spyOn(pythonBackend, "checkAvailability").mockImplementation((_session, options) =>
-			pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { ...options, forceProbe: true }),
+		vi.spyOn(pythonBackend, "checkAvailability").mockImplementation((session, options) =>
+			pyKernel.checkPythonKernelAvailability(session.cwd, undefined, {
+				...options,
+				forceProbe: true,
+				settings: session.settings,
+			}),
 		);
 		expect(languages(tool)).toEqual(["py", "js"]);
 		expect(candidateProbe).not.toHaveBeenCalled();
 		const execution = tool.execute("py-unavailable", { language: "py", code: "print(1)" });
 		await expect(execution).rejects.toThrow(failure);
-		await expect(execution).rejects.toThrow(/Python 3\.8\+.*PATH/);
+		await expect(execution).rejects.toThrow(/Python 3\.9\+.*PATH.*omp setup python --check/);
 		await expect(execution).rejects.not.toThrow("install the python kernel");
 		expect(languages(tool)).toEqual(["js"]);
 		expect(tool.description).not.toContain("Python:");
@@ -77,14 +83,23 @@ describe("eval Python availability contract", () => {
 			aborted: false,
 			failures: ["broken"],
 		});
-		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { forceProbe: true });
+		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, {
+			forceProbe: true,
+			settings: owner.settings,
+		});
 		expect(languages(tool)).toEqual(["js"]);
 		candidateProbe.mockResolvedValue({ ok: true, index: 0 });
-		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { forceProbe: true });
+		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, {
+			forceProbe: true,
+			settings: owner.settings,
+		});
 		expect(languages(tool)).toEqual(["py", "js"]);
 		expect(tool.description).toContain("Python:");
 		candidateProbe.mockResolvedValue({ ok: false, aborted: false, failures: ["broken again"] });
-		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { forceProbe: true });
+		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, {
+			forceProbe: true,
+			settings: owner.settings,
+		});
 		expect(languages(tool)).toEqual(["js"]);
 		expect(candidateProbe).toHaveBeenCalledTimes(3);
 	});
@@ -97,7 +112,10 @@ describe("eval Python availability contract", () => {
 			aborted: true,
 			failures: [],
 		});
-		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { forceProbe: true });
+		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, {
+			forceProbe: true,
+			settings: owner.settings,
+		});
 		expect(languages(tool)).toEqual(["py", "js"]);
 		candidateProbe.mockResolvedValue({
 			ok: false,
@@ -105,7 +123,10 @@ describe("eval Python availability contract", () => {
 			timedOut: true,
 			failures: ["/tmp/broken-python (probe timed out)"],
 		});
-		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { forceProbe: true });
+		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, {
+			forceProbe: true,
+			settings: owner.settings,
+		});
 		expect(languages(tool)).toEqual(["py", "js"]);
 	});
 
@@ -114,7 +135,10 @@ describe("eval Python availability contract", () => {
 		const tool = new EvalTool(owner);
 		expect(languages(tool)).toEqual(["py"]);
 		vi.spyOn(probe, "probeCandidates").mockResolvedValue({ ok: false, aborted: false, failures: ["broken"] });
-		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { forceProbe: true });
+		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, {
+			forceProbe: true,
+			settings: owner.settings,
+		});
 		expect(languages(tool)).toEqual([]);
 		expect(tool.description).not.toContain("Python:");
 		expect(tool.description).not.toContain("Python (kwargs)");
@@ -133,7 +157,10 @@ describe("eval Python availability contract", () => {
 		const owner = session();
 		const tool = new EvalTool(owner);
 		vi.spyOn(probe, "probeCandidates").mockResolvedValue({ ok: false, aborted: false, failures: ["broken"] });
-		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { forceProbe: true });
+		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, {
+			forceProbe: true,
+			settings: owner.settings,
+		});
 		expect(languages(tool)).toEqual(["js"]);
 		const previousPath = Bun.env.PATH;
 		try {
@@ -148,7 +175,10 @@ describe("eval Python availability contract", () => {
 		const owner = session();
 		const tool = new EvalTool(owner);
 		vi.spyOn(probe, "probeCandidates").mockResolvedValue({ ok: false, aborted: false, failures: ["startup failed"] });
-		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { forceProbe: true });
+		await pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, {
+			forceProbe: true,
+			settings: owner.settings,
+		});
 		expect(languages(tool)).toEqual(["js"]);
 		const previousPath = Bun.env.PYTHONPATH;
 		try {

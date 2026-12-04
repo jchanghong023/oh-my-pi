@@ -187,9 +187,11 @@ async function resolveBackend(
 	const availability = await pythonBackend.checkAvailability(session, probeOpts);
 	throwIfAborted(probeOpts.signal);
 	if (availability.ok) return pythonBackend;
-	const remedy = backends.js
-		? 'Python backend is unavailable in this session. Pass language: "js", or provide a working Python 3.8+ on PATH (or set python.interpreter).'
-		: 'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
+	const remedy = `Python backend is unavailable in this session. ${
+		backends.js
+			? 'Pass language: "js", or provide a working Python 3.9+ on PATH (or set python.interpreter).'
+			: 'Provide a working Python 3.9+ on PATH (or set python.interpreter) to use language: "py".'
+	} Verify with \`omp setup python --check\`.`;
 	if (!availability.reason) throw new ToolError(remedy);
 	const reason = truncateToWidth(
 		replaceTabs(sanitizeText(shortenEmbeddedPaths(availability.reason))).replaceAll("\n", " "),
@@ -583,9 +585,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			if (live && images.length > 0) details.images = images;
 			if (replies.length > 0) details.replies = live ? [...replies] : replies;
 			if (notice) details.notice = notice;
-			// Diffed once, for the settled card: transcripts draw the changed files after it.
-			const changed = live ? undefined : changes.dispatches();
-			if (changed) details.changes = changed;
 			return details;
 		};
 
@@ -745,6 +744,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const summary = summarizeFinal(cellOutput, await finalizeOutput());
 			const details = buildDetails(false);
+			// Transcripts draw changed files only after the settled cell.
+			const changed = await changes.dispatches();
+			if (changed) details.changes = changed;
 			if (failed) details.isError = true;
 			return toolResult(details)
 				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])
