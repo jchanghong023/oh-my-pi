@@ -8,6 +8,12 @@
  * verification. The platform asset supplies its modification time, exact
  * size, and SHA-256.
  */
+import {
+	getInstalledWindowsProxyForUrl,
+	hasExplicitRequestRoute,
+	matchesForkSystemProxyBypass,
+	shouldBypassProxy,
+} from "@oh-my-pi/pi-ai/utils/proxy";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
 import { type BuildAnswer, type BuildHost, type Fetch, currentBuildHost, withReleaseTls } from "./build-service";
@@ -22,6 +28,64 @@ import {
 const CNB_MEDIA_TYPE = "application/vnd.cnb.api+json";
 const METADATA_TIMEOUT_MS = 30_000;
 const CNB_ASSET_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const BEIJING_TIME = new Intl.DateTimeFormat("sv-SE", {
+	timeZone: "Asia/Shanghai",
+	year: "numeric",
+	month: "2-digit",
+	day: "2-digit",
+	hour: "2-digit",
+	minute: "2-digit",
+	second: "2-digit",
+});
+
+export function formatCnbPublishedTime(date: Date): string {
+	return `${BEIJING_TIME.format(date)} (Beijing time, UTC+08:00)`;
+}
+
+/** Ask Windows for automatic proxy settings that Bun's static registry reader cannot resolve. */
+async function windowsCnbProxy(url: URL): Promise<string | undefined> {
+	const env = Bun.env;
+	if (
+		process.platform !== "win32" ||
+		env.PI_PROXY?.trim() ||
+		env.HTTPS_PROXY ||
+		env.https_proxy ||
+		env.ALL_PROXY ||
+		env.all_proxy ||
+		shouldBypassProxy(url) ||
+		matchesForkSystemProxyBypass(url.hostname) ||
+		getInstalledWindowsProxyForUrl(url)
+	)
+		return undefined;
+
+	try {
+		const proc = Bun.spawn(
+			[
+				"powershell.exe",
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				"$url = [Uri][Console]::In.ReadToEnd(); $proxy = [Net.WebRequest]::GetSystemWebProxy(); if ($proxy -and -not $proxy.IsBypassed($url)) { $proxy.GetProxy($url).AbsoluteUri }",
+			],
+			{ stdin: Buffer.from(url.href), stdout: "pipe", stderr: "ignore", signal: AbortSignal.timeout(3000) },
+		);
+		const [output, exit] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+		const route = exit === 0 ? URL.parse(output.trim()) : null;
+		if (route && route.href !== url.href && (route.protocol === "http:" || route.protocol === "https:"))
+			return route.href;
+	} catch {
+		// Leave routing to the regular fetch when the Windows lookup is unavailable.
+	}
+	return undefined;
+}
+
+async function fetchCnb(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+	if (hasExplicitRequestRoute(init)) return fetch(input, init);
+	const url = input instanceof URL ? input : URL.parse(input instanceof Request ? input.url : input);
+	const proxy = url ? await windowsCnbProxy(url) : undefined;
+	const options = proxy ? { ...init, proxy } : init;
+	return fetch(input, options);
+}
 
 /** A release's single asset for the requested host. */
 export interface CnbReleaseAsset {
@@ -112,7 +176,7 @@ export async function cnbBinaryNameForHost(host?: BuildHost): Promise<string | u
 	return undefined;
 }
 
-function fetchCnbEndpoint(url: string, fetchImpl: Fetch = fetch): Promise<Response> {
+function fetchCnbEndpoint(url: string, fetchImpl: Fetch = fetchCnb): Promise<Response> {
 	return fetchImpl(
 		url,
 		withReleaseTls(
@@ -153,7 +217,7 @@ export async function resolveCnbBuild(info: CnbReleaseInfo, fetchImpl?: Fetch): 
 	}
 	return {
 		// The shared download progress uses this label until the verified binary reports its version.
-		version: info.updatedAt.toISOString(),
+		version: formatCnbPublishedTime(info.updatedAt),
 		file: { name: info.binaryName, size: info.size, sha256: info.sha256 },
 		download: info.releaseUrl,
 		downloadUrl: url.href,
@@ -165,7 +229,7 @@ export async function resolveCnbBuild(info: CnbReleaseInfo, fetchImpl?: Fetch): 
  * download errors and diagnostics; the shared downloader sees the public
  * release URL, never the short-lived signature.
  */
-export function cnbDownloadFetch(build: CnbBuild, baseFetch: Fetch = fetch): Fetch {
+export function cnbDownloadFetch(build: CnbBuild, baseFetch: Fetch = fetchCnb): Fetch {
 	return async (_input, init) => {
 		try {
 			return await baseFetch(build.downloadUrl, { ...init, redirect: "error" });

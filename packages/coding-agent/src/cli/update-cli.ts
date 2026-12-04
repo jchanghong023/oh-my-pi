@@ -49,6 +49,7 @@ import {
 	cnbBinaryNameForHost,
 	cnbDownloadFetch,
 	fetchCnbReleaseInfo,
+	formatCnbPublishedTime,
 	resolveCnbBuild,
 } from "./cnb-release";
 import { managedInstallName } from "./managed-install";
@@ -2171,15 +2172,17 @@ async function announceCnbOffer(
 ): Promise<boolean> {
 	const localTime = targetPath ? Math.floor((await fs.promises.stat(targetPath)).mtimeMs / 1000) * 1000 : -Infinity;
 	const comparison = updatedAt.getTime() - localTime;
+	const published = formatCnbPublishedTime(updatedAt);
 	if (comparison < 0 || (comparison === 0 && (!request.force || request.check))) {
 		const icon = currentTheme().symbols.symbol("status.success");
 		console.log(chalk.green(`${icon} Already up to date`));
+		console.log(chalk.dim(`Published binary time: ${published}`));
 		return false;
 	}
 	console.log(
 		comparison > 0
-			? chalk.cyan(`New binary available: ${updatedAt.toISOString()}`)
-			: chalk.yellow(`Forcing reinstall of binary from ${updatedAt.toISOString()}`),
+			? chalk.cyan(`New binary available: ${published}`)
+			: chalk.yellow(`Forcing reinstall of binary from ${published}`),
 	);
 	return true;
 }

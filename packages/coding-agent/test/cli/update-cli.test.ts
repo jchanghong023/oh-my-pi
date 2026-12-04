@@ -4,13 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { removeWithRetries, setAgentDir, setProjectDir, VERSION } from "@oh-my-pi/pi-utils";
 import { currentBuildHost, OMP_BUILD } from "../../src/cli/build-service";
-import { cnbBinaryNameForHost } from "../../src/cli/cnb-release";
+import { cnbBinaryNameForHost, fetchCnbReleaseInfo } from "../../src/cli/cnb-release";
 import { fixedNpmRegistry } from "../../src/cli/npm-registry";
 import { getLatestRelease, runUpdateCommand } from "../../src/cli/update-cli";
 import { cfgUpdateChannel } from "../../src/modes/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 const npmjs = fixedNpmRegistry();
 const NOT_FOUND = () => new Response(null, { status: 404, statusText: "Not Found" });
@@ -47,6 +48,53 @@ const urlsOf = (requests: RecordedRequest[]) => requests.map(request => request.
 afterEach(() => {
 	vi.restoreAllMocks();
 });
+
+it.skipIf(process.platform !== "win32")(
+	"routes CNB metadata through the Windows automatic proxy unless overridden",
+	async () => {
+		await withEnv(
+			{
+				PI_UPDATE_REPOSITORY: "jchanghong/bin@omp",
+				PI_PROXY: undefined,
+				HTTPS_PROXY: undefined,
+				https_proxy: undefined,
+				ALL_PROXY: undefined,
+				all_proxy: undefined,
+				NO_PROXY: undefined,
+				no_proxy: undefined,
+			},
+			async () => {
+				const binaryName = "omp-windows-x64.exe";
+				const systemProxy = "http://proxy.example.test:8080/";
+				const resolveProxy = vi.spyOn(Bun, "spawn").mockReturnValue({
+					stdout: new Response(systemProxy).body!,
+					exited: Promise.resolve(0),
+				} as never);
+				const requests = stubFetch(() =>
+					Response.json({
+						tag_name: "omp",
+						assets: [
+							{
+								name: binaryName,
+								updated_at: "2026-12-04T06:40:30Z",
+								size: 10,
+								hash_algo: "sha256",
+								hash_value: "a".repeat(64),
+							},
+						],
+					}),
+				);
+
+				await fetchCnbReleaseInfo(binaryName);
+				expect((requests[0]?.init as BunFetchRequestInit | undefined)?.proxy).toBe(systemProxy);
+
+				await withEnv({ HTTPS_PROXY: "http://explicit.example.test:8080" }, () => fetchCnbReleaseInfo(binaryName));
+				expect((requests[1]?.init as BunFetchRequestInit | undefined)?.proxy).toBeUndefined();
+				expect(resolveProxy).toHaveBeenCalledTimes(1);
+			},
+		);
+	},
+);
 
 describe("runUpdateCommand version source", () => {
 	const dirs: string[] = [];
@@ -124,6 +172,8 @@ describe("runUpdateCommand version source", () => {
 
 			if (binaryName) {
 				const installedAt = new Date("2026-10-01T00:00:00Z");
+				const publishedAt = new Date("2026-10-02T00:00:00Z");
+				const rebuilt = "#!/bin/sh\n# rebuilt under the same rolling tag\necho omp/1.0.0\n";
 				await fs.utimes(ompPath, installedAt, installedAt);
 				process.env.PI_UPDATE_REPOSITORY = "jchanghong/bin@omp";
 				const metadataUrl = "https://cnb.cool/jchanghong/bin/-/releases/tags/omp";
@@ -133,14 +183,14 @@ describe("runUpdateCommand version source", () => {
 					if (url === metadataUrl) {
 						return Response.json({
 							tag_name: "omp",
-							name: "v999.0.0",
+							name: "v1.0.0",
 							assets: [
 								{
 									name: binaryName,
-									updated_at: "2026-10-02T00:00:00Z",
-									size: Buffer.byteLength(next),
+									updated_at: publishedAt.toISOString().replace(".000Z", "Z"),
+									size: Buffer.byteLength(rebuilt),
 									hash_algo: "sha256",
-									hash_value: Bun.SHA256.hash(next, "hex"),
+									hash_value: Bun.SHA256.hash(rebuilt, "hex"),
 								},
 							],
 						});
@@ -148,7 +198,7 @@ describe("runUpdateCommand version source", () => {
 					if (url === downloadUrl) {
 						return new Response(null, { status: 302, headers: { location: signedUrl } });
 					}
-					if (url === signedUrl) return new Response(next);
+					if (url === signedUrl) return new Response(rebuilt);
 					return NOT_FOUND();
 				});
 
@@ -166,8 +216,10 @@ describe("runUpdateCommand version source", () => {
 					expect(request.url).not.toContain("registry.npmjs.org");
 				}
 				expect(requests.some(request => request.url.startsWith("https://build.test/"))).toBe(false);
-				expect(await Bun.file(ompPath).text()).toBe(next);
-				expect(logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
+				expect(await Bun.file(ompPath).text()).toBe(rebuilt);
+				expect((await fs.stat(ompPath)).mtime).toEqual(publishedAt);
+				expect(logs.some(line => line.includes("2026-10-02 08:00:00 (Beijing time, UTC+08:00)"))).toBe(true);
+				expect(logs.some(line => line.includes("Updated to 1.0.0"))).toBe(true);
 				return;
 			}
 

@@ -1012,8 +1012,9 @@ function Install-Binary {
         throw "Release $ReleaseTag does not provide a valid update time for $BinaryName."
     }
     $publishedTime = $updatedAt.ToString($timeFormat, [Globalization.CultureInfo]::InvariantCulture)
-    Write-Host "Published binary time: $publishedTime"
-    Write-InstallLog INFO release_selected @{ result = "selected"; asset_updated_at = $publishedTime }
+    $beijingTime = $updatedAt.AddHours(8).ToString("yyyy-MM-dd HH:mm:ss", [Globalization.CultureInfo]::InvariantCulture)
+    Write-Host "Published binary time: $beijingTime (Beijing time, UTC+08:00)"
+    Write-InstallLog INFO release_selected @{ result = "selected"; asset_updated_at = $publishedTime; asset_updated_at_beijing = ($beijingTime.Replace(" ", "T") + "+08:00") }
 
     $alreadyInstalled = $false
     if ($Ref) {

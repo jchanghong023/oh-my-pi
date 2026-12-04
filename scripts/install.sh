@@ -1113,8 +1113,9 @@ install_binary() {
         echo "Missing or invalid update time for ${BINARY} in CNB release metadata." >&2
         exit 1
     fi
-    echo "Published binary time: $UPDATED_AT"
-    install_log INFO release_selected "result=selected asset_updated_at=$UPDATED_AT"
+    BEIJING_TIME=$(LC_ALL=C TZ=UTC-8 date -d "@$UPDATED_EPOCH" '+%Y-%m-%dT%H:%M:%S')
+    echo "Published binary time: ${BEIJING_TIME%T*} ${BEIJING_TIME#*T} (Beijing time, UTC+08:00)"
+    install_log INFO release_selected "result=selected asset_updated_at=$UPDATED_AT asset_updated_at_beijing=$BEIJING_TIME+08:00"
     already_installed=false
     if [ -z "$REF" ]; then
         INSTALL_STAGE=installed_time
