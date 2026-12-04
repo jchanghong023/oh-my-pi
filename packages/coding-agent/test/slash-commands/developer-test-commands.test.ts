@@ -93,4 +93,16 @@ describe("restored Developer Test batch commands", () => {
 		expect(result).toEqual({ consumed: true, failed: true });
 		expect(output).toHaveBeenCalledWith(expect.stringContaining('missing required tool "codecovcli"'));
 	});
+
+	it("refuses /dt cloud-fix when codecheck is unavailable", async () => {
+		vi.spyOn(Bun, "which").mockReturnValue(null);
+		const { runtime, output } = createRuntime();
+		const result = await handler("dt")(
+			command("dt", "cloud-fix https://clouddragon.example.invalid/codecheck/project/x/task/y/detail"),
+			runtime,
+		);
+
+		expect(result).toEqual({ consumed: true, failed: true });
+		expect(output).toHaveBeenCalledWith(expect.stringContaining('missing required tool "codecheck"'));
+	});
 });

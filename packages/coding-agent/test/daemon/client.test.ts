@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { procmgr } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonDbPath, daemonStartFailurePath, daemonTokenPath } from "../../src/daemon/paths";
-import { type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
+import { DAEMON_DIR_ENV, type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 setDefaultTimeout(60_000);
@@ -101,29 +101,41 @@ describe("daemon client", () => {
 		}
 	});
 
-	it("starts the daemon outside the spawning process's cwd", async () => {
-		// The shared daemon outlives its spawner; holding a project dir as cwd blocks removing it on Windows.
-		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-proj-"));
-		try {
-			const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-cwd.ts")], {
-				cwd: project,
-				stdout: "pipe",
-				stderr: "ignore",
-				env: parentEnv(),
-			});
-			const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
-				pid?: number;
-				error?: string;
-			};
-			await child.exited;
-			if (answer.pid !== undefined) harness.track(answer.pid);
-			expect(answer.error).toBeUndefined();
-			const daemonCwd = await Bun.file(path.join(harness.dir, "daemon-cwd")).text();
-			expect(await fs.realpath(daemonCwd)).toBe(await fs.realpath(harness.dir));
-		} finally {
-			await fs.rm(project, { recursive: true, force: true });
-		}
-	});
+	it.each(["absolute", "relative"])(
+		"starts outside the client cwd with an %s runtime directory",
+		async runtimePath => {
+			// The shared daemon outlives its spawner; holding a project dir as cwd blocks removing it on Windows.
+			const relative = runtimePath === "relative";
+			// A relative basename resolved from the daemon's cwd instead would stay inside the fixture.
+			const project = relative ? path.dirname(harness.dir) : await fs.mkdtemp(path.join(os.tmpdir(), "omp-proj-"));
+			try {
+				const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-cwd.ts")], {
+					cwd: project,
+					stdout: "pipe",
+					stderr: "ignore",
+					env: { ...parentEnv(), [DAEMON_DIR_ENV]: relative ? path.basename(harness.dir) : harness.dir },
+				});
+				const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
+					pid?: number;
+					error?: string;
+				};
+				await child.exited;
+				if (answer.pid !== undefined) harness.track(answer.pid);
+				expect(answer.error).toBeUndefined();
+				expect(answer.pid).toEqual(expect.any(Number));
+				const probe = await probeDaemon();
+				try {
+					expect(probe?.welcome.daemon.pid).toBe(answer.pid!);
+				} finally {
+					probe?.close();
+				}
+				const daemonCwd = await Bun.file(path.join(harness.dir, "daemon-cwd")).text();
+				expect(await fs.realpath(daemonCwd)).toBe(await fs.realpath(harness.dir));
+			} finally {
+				if (!relative) await fs.rm(project, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("rejects a client holding the wrong token at once instead of retrying until the start timeout", async () => {
 		const daemonPid = (await client()).welcome.daemon.pid;

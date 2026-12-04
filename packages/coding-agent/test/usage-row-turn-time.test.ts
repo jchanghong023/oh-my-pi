@@ -147,7 +147,7 @@ describe("transcript replay turn elapsed", () => {
 	});
 
 	it.each(["detailed", "concise", "clean", "compact"] as const)(
-		"shows only the completed turn's elapsed time by default in %s mode",
+		"hides elapsed time by default and shows only the completed turn when enabled in %s mode",
 		mode => {
 			const request = assistantMessage({
 				content: [{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "notes.txt" } }],
@@ -162,15 +162,18 @@ describe("transcript replay turn elapsed", () => {
 				timestamp: PROMPT_AT + 20_000,
 				isError: false,
 			};
-			const rendered = replay([user, request, result, reply], {}, mode);
-			expect(elapsedRows(rendered)).toEqual([TURN_ELAPSED_LABEL]);
-			expect(rendered).not.toContain(USAGE_LABEL);
+			const messages = [user, request, result, reply];
+			expect(elapsedRows(replay(messages, {}, mode))).toEqual([]);
+			const enabled = replay(messages, { "display.showTurnTime": true }, mode);
+			expect(elapsedRows(enabled)).toEqual([TURN_ELAPSED_LABEL]);
+			expect(enabled).not.toContain(USAGE_LABEL);
 		},
 	);
 
 	it("keeps the elapsed time but does not print zero counters for an unbilled reply", () => {
 		const rendered = replay([user, assistantMessage({ usage: createAssistantMessage("done").usage })], {
 			"display.showTokenUsage": true,
+			"display.showTurnTime": true,
 		});
 		const metrics = rendered.split("\n").find(line => line.includes("Δ "));
 		expect(metrics?.trim()).toBe(TURN_ELAPSED_LABEL);

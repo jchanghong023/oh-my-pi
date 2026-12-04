@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock,
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
-import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTool, AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
@@ -46,6 +46,9 @@ import type {
 	ToolResultEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { GoalAutopilotSession } from "@oh-my-pi/pi-coding-agent/goals/autopilot-session";
+import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import type { LocalGoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import {
 	deobfuscateToolArguments,
@@ -1619,6 +1622,121 @@ describe("ExtensionRunner", () => {
 			});`);
 		const selectWith = (runner: ExtensionRunner, select: ExtensionUIContext["select"]) =>
 			init(runner, { ui: uiWith(runner, { select }) });
+
+		describe("Goal Autopilot", () => {
+			const objective = { objective: "Process a local fixture", autoOrchestrate: true };
+			let runner: ExtensionRunner;
+			let goals: GoalRuntime;
+			let autopilot: GoalAutopilotSession;
+			let execute: ReturnType<typeof vi.fn<AgentTool["execute"]>>;
+			let select: ReturnType<typeof vi.fn<ExtensionUIContext["select"]>>;
+			let streaming: boolean;
+
+			beforeEach(async () => {
+				runner = bareRunner();
+				execute = vi.fn(approvalTool.execute);
+				select = vi.fn<ExtensionUIContext["select"]>(async () => "Deny");
+				selectWith(runner, select);
+				streaming = false;
+				const sessionId = sessionManager.getSessionId();
+				let state: LocalGoalModeState | undefined;
+				autopilot = new GoalAutopilotSession({
+					getState: () => state,
+					sessionGeneration: () => Number(sessionManager.getSessionId() !== sessionId),
+					promptGeneration: () => 0,
+					isDisposed: () => false,
+					isStreaming: () => streaming,
+					isMain: () => true,
+					enabledTools: () => [approvalTool.name],
+					flushUsage: () => goals.flushUsage("allowed"),
+				});
+				goals = new GoalRuntime({
+					getState: () => state,
+					setState: next => {
+						autopilot.stateChanged(state, next);
+						state = next;
+					},
+					getCurrentUsage: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
+					emit: () => {},
+					persist: () => {},
+					sendHiddenMessage: async () => {},
+				});
+				await goals.createGoal(objective);
+			});
+
+			function captureBatch(...ids: string[]) {
+				const toolCalls = ids.map(id => ({ id, name: approvalTool.name }));
+				return autopilot.bindPrompt(() => {
+					streaming = true;
+					return toolCalls.map(({ id }, index) => {
+						const toolCall: ToolCallContext = { batchId: "batch", index, total: toolCalls.length, toolCalls };
+						const context = toolContext("always-ask", { toolCall });
+						autopilot.bindToolContext(context, toolCall);
+						return {
+							toolCall,
+							context,
+							run: () =>
+								wrap({ ...approvalTool, execute }, runner).execute(id, {}, undefined, undefined, context),
+						};
+					});
+				});
+			}
+
+			it("approves only the current batch's ordinary local prompt, not an explicit policy or provider check", async () => {
+				const [local, denied, independent, safety] = captureBatch("local", "denied", "independent", "safety");
+				for (const [call, policy] of [
+					[denied!, "deny"],
+					[independent!, "prompt"],
+				] as const) {
+					call.context.settings = Settings.isolated({
+						"tools.approvalMode": "always-ask",
+						"tools.approval": { [approvalTool.name]: policy },
+					});
+				}
+				safety!.toolCall.providerMetadata = {
+					type: "computer",
+					providerItemId: "computer-call",
+					actions: [],
+					pendingSafetyChecks: [{ id: "safety-check", message: "Check the page" }],
+				};
+
+				expect(firstText(await local!.run())).toBe("ok");
+				expect(select).not.toHaveBeenCalled();
+				await expect(denied!.run()).rejects.toThrow("blocked by user policy");
+				expect(select).not.toHaveBeenCalled();
+				await expect(independent!.run()).rejects.toThrow("denied by user");
+				await expect(safety!.run()).rejects.toThrow("denied by user");
+				expect(select).toHaveBeenCalledTimes(2);
+				expect(execute.mock.calls.map(([id]) => id)).toEqual(["local"]);
+				expect(
+					sessionManager
+						.getEntries()
+						.flatMap(entry =>
+							entry.type === "custom" && entry.customType === "tool_approval_resolved" ? [entry.data] : [],
+						),
+				).toMatchObject([
+					{ toolCallId: "local", approved: true, by: "local", reason: "goal-autopilot" },
+					{ toolCallId: "independent", approved: false },
+					{ toolCallId: "safety", approved: false },
+				]);
+			});
+
+			it.each([
+				["pauses the goal", () => goals.pauseGoal()],
+				["replaces the goal", () => goals.replaceGoal({ ...objective, objective: "Process the next fixture" })],
+				["switches sessions", () => sessionManager.newSession()],
+			] as const)("revokes captured batch approval when the user %s", async (_transition, revoke) => {
+				const [current, stale] = captureBatch("current", "stale");
+				expect(firstText(await current!.run())).toBe("ok");
+				expect(select).not.toHaveBeenCalled();
+
+				await revoke();
+
+				await expect(stale!.run()).rejects.toThrow("denied by user");
+				expect(select).toHaveBeenCalledTimes(1);
+				expect(execute.mock.calls.map(([id]) => id)).toEqual(["current"]);
+			});
+		});
 
 		it("emits requested before waiting and resolved after approval", async () => {
 			const { runner } = await setup({ "approval-events.ts": approvalEvents });

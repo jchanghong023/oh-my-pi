@@ -1,4 +1,6 @@
 import { expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { cnbBinaryBuildArgs } from "./cnb-build";
 
@@ -96,3 +98,42 @@ it("plans GNU and musl together when they use different addon filenames", async 
 		],
 	});
 });
+
+const supportsSdk = (process.platform === "win32" || process.platform === "linux") && process.arch === "x64";
+
+for (const [label, wrongVersion, diagnostic] of [
+	["missing", false, /No SDK native addon/],
+	["version-mismatched", true, /does not match pi-natives/],
+] as const) {
+	it.skipIf(!supportsSdk)(`does not leave an SDK ZIP when the release addon is ${label}`, async () => {
+		const work = await fs.mkdtemp(path.join(os.tmpdir(), "omp-pack-sdk-test-"));
+		try {
+			const native = path.join(work, "native");
+			const output = path.join(work, "output");
+			await Promise.all([fs.mkdir(native), fs.mkdir(output)]);
+			if (wrongVersion) {
+				const manifest = await Bun.file(path.join(root, "packages/natives/package.json")).json();
+				const stale = manifest.version === "0.0.0" ? "0.0.1" : "0.0.0";
+				const variant = process.platform === "win32" ? "modern" : "baseline";
+				await fs.writeFile(
+					path.join(native, `pi_natives.${process.platform}-x64-${variant}.node`),
+					`PI_NATIVES_VERSION_STAMP:${stale}`.padEnd(64, "\0"),
+				);
+			}
+			const pack = path.join(import.meta.dir, "pack-sdk.ts");
+			const child = Bun.spawn([process.execPath, "--no-install", pack, path.join(output, "sdk.zip")], {
+				cwd: work,
+				env: { ...process.env, OMP_RELEASE_NATIVE_DIR: native },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [exitCode, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+			expect(exitCode).not.toBe(0);
+			expect(stderr).toMatch(diagnostic);
+			expect(stdout).not.toContain("SHA-256:");
+			expect(await fs.readdir(output)).toEqual([]);
+		} finally {
+			await fs.rm(work, { recursive: true, force: true });
+		}
+	});
+}

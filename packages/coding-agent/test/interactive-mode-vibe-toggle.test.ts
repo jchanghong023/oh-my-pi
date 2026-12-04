@@ -124,11 +124,12 @@ describe("InteractiveMode vibe mode toggle", () => {
 		tools: string[],
 		builtIns = tools,
 		restrictToolNames = false,
-		ownedAsyncJobManager?: AsyncJobManager,
+		options: { ownedAsyncJobManager?: AsyncJobManager; sessionManager?: SessionManager } = {},
 	): Fixture {
+		const { ownedAsyncJobManager, sessionManager = SessionManager.create(h.dir, h.dir) } = options;
 		const session = new AgentSession({
 			agent: new Agent({ initialState: { model: h.model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(h.dir, h.dir),
+			sessionManager,
 			settings: Settings.isolated(),
 			modelRegistry: h.modelRegistry,
 			restrictToolNames,
@@ -430,6 +431,99 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(h.session.sessionFile).toBe(sessionFile);
 		expect(h.mode.vibeModeEnabled).toBe(true);
 	});
+
+	it("/new stops the old Team worker and preserves the conversation without restoring Team", async () => {
+		h.authStorage.keys.setRuntime(h.model.provider, "test-key");
+		const manager = new AsyncJobManager({});
+		const activeTools = ["read", "todo"];
+		const fixture = openMode(activeTools, undefined, false, { ownedAsyncJobManager: manager });
+		const { mode, session } = fixture;
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let stoppedInSessionId: string | undefined;
+		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
+			const { signal } = options;
+			const onAbort = () => release.resolve();
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
+			started.resolve();
+			try {
+				await release.promise;
+				stoppedInSessionId = session.sessionManager.getSessionId();
+				return finishedVibeRun(options);
+			} finally {
+				signal?.removeEventListener("abort", onAbort);
+			}
+		});
+		try {
+			const oldFile = await persistVibe(fixture, activeTools, "team");
+			const oldId = session.sessionManager.getSessionId();
+			const savedAnswer = { ...createAssistantMessage("Saved answer from the old session"), model: h.model.id };
+			session.sessionManager.appendMessage(savedAnswer);
+			const parent = vibeParent(manager, {
+				cwd: h.dir,
+				getAgentId: () => session.getAgentId() ?? null,
+				getSessionId: () => oldId,
+				getSessionFile: () => oldFile,
+				sessionManager: session.sessionManager,
+			});
+			const registry = VibeSessionRegistry.global();
+			const { id, jobId } = await registry.spawn(parent, { cli: "fast", prompt: "Run the job" });
+			await started.promise;
+			expect(manager.getJob(jobId)?.status).toBe("running");
+
+			await submitCommand("/new", mode);
+
+			expect(stoppedInSessionId).toBe(oldId);
+			expect(registry.screens(parent)).toMatchObject([{ id, state: "dead" }]);
+			expect(session.sessionManager.getSessionId()).not.toBe(oldId);
+			expect(session.sessionFile).not.toBe(oldFile);
+			expect(session.sessionManager.isSessionOnDisk()).toBe(true);
+			expect(session.sessionManager.buildSessionContext().messages).toEqual([]);
+			expect(mode.vibeModeEnabled).toBe(false);
+			expect(session.getActiveToolNames().toSorted()).toEqual(activeTools);
+
+			expect(await session.switchSession(oldFile)).toBe(true);
+			expect(session.sessionManager.getSessionId()).toBe(oldId);
+			expect(session.sessionManager.buildSessionContext().messages).toContainEqual(
+				expect.objectContaining({ role: "assistant", content: savedAnswer.content }),
+			);
+			expect(mode.vibeModeEnabled).toBe(false);
+			expect(session.getVibeModeState()).toBeUndefined();
+			expect(session.getAllToolNames().toSorted()).toEqual(activeTools);
+		} finally {
+			release.resolve();
+			await close(fixture);
+		}
+	});
+
+	it.each(["/new", "/delete"] as const)(
+		"%s exits work mode without persisting a --no-session conversation",
+		async command => {
+			const sessionManager = SessionManager.inMemory(h.dir);
+			const { mode, session, term } = openMode(["read", "todo"], undefined, false, { sessionManager });
+			await mode.init({ suppressWelcomeIntro: true });
+			await mode.handleVibeModeCommand(undefined, undefined, "requirements");
+			const oldId = sessionManager.getSessionId();
+			const message = { role: "user", content: "Only in memory", timestamp: Date.now() } as const;
+			sessionManager.appendMessage(message);
+
+			await submitCommand(command, mode);
+
+			expect(mode.vibeModeEnabled).toBe(false);
+			expect(session.getVibeModeState()).toBeUndefined();
+			expect(session.sessionFile).toBeUndefined();
+			const messages = sessionManager.buildSessionContext().messages;
+			if (command === "/new") {
+				expect(sessionManager.getSessionId()).not.toBe(oldId);
+				expect(messages).toEqual([]);
+			} else {
+				await term.waitFor(rows => rows.some(row => row.includes("Nothing to delete")));
+				expect(sessionManager.getSessionId()).toBe(oldId);
+				expect(messages).toContainEqual(message);
+			}
+		},
+	);
 
 	it.each([undefined, "team", "requirements"] as const)(
 		"/delete exits %s mode before removing the current session",
@@ -858,7 +952,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 	it("keeps running and queued Team work until the user explicitly confirms exit", async () => {
 		const manager = new AsyncJobManager({});
-		const fixture = openMode(["read", "todo"], undefined, false, manager);
+		const fixture = openMode(["read", "todo"], undefined, false, { ownedAsyncJobManager: manager });
 		const { mode, session, term } = fixture;
 		const release = Promise.withResolvers<void>();
 		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
@@ -912,7 +1006,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 	it("asks before exiting Team while a worker runs a task sent directly by the user", async () => {
 		const manager = new AsyncJobManager({});
-		const fixture = openMode(["read", "todo"], undefined, false, manager);
+		const fixture = openMode(["read", "todo"], undefined, false, { ownedAsyncJobManager: manager });
 		const { mode, session, term } = fixture;
 		const workerSession = h.session;
 		const { hung } = scriptStream(1);

@@ -42,12 +42,19 @@ async function withRepository(run: (fixture: Repository) => Promise<void>) {
 		return child.stdout.toString().trim();
 	}
 	git("init", "-q", "--template=", "--object-format=sha1");
-	git("commit", "-qm", "base", "--allow-empty");
-	const base = git("rev-parse", "HEAD");
+	await Bun.write(dir.join("dependency.ts"), 'export const value = "before";\n');
+	await Bun.write(
+		dir.join("unaffected.test.ts"),
+		`import { test } from "bun:test";
+test("forwarded pattern with spaces", () => { throw new Error("unchanged test was selected"); });
+`,
+	);
 	await Bun.write(
 		dir.join("probe.test.ts"),
 		`import { test } from "bun:test";
+import { value } from "./dependency";
 test("forwarded pattern with spaces", async () => {
+  if (value !== "after") throw new Error("probe did not see the updated dependency");
   await Bun.write("runner-started", "yes");
   const child = Bun.spawnSync([process.execPath, "-e", 'process.exit(process.env.PI_TEST_RUNTIME === "1" ? 0 : 1)']);
   if (child.exitCode !== 0) throw new Error("child did not inherit the test runtime marker");
@@ -55,13 +62,17 @@ test("forwarded pattern with spaces", async () => {
 test("unselected trap", () => { throw new Error("name filter did not reach Bun"); });
 `,
 	);
-	git("add", "probe.test.ts");
-	git("commit", "-qm", "add test probe");
+	git("add", "dependency.ts", "probe.test.ts", "unaffected.test.ts");
+	git("commit", "-qm", "base");
+	const base = git("rev-parse", "HEAD");
+	await Bun.write(dir.join("dependency.ts"), 'export const value = "after";\n');
+	git("add", "dependency.ts");
+	git("commit", "-qm", "update the probe dependency");
 	await run({ cwd, env, base, git });
 }
 
 async function runChanged(cwd: string, env: NodeJS.ProcessEnv, upstreamBaseline: string) {
-	// Use the real manifest script in a repo containing only the probe, never select this checkout's tests.
+	// Use the real manifest script in the fixture repo, never select this checkout's tests.
 	await Bun.write(
 		path.join(cwd, "package.json"),
 		JSON.stringify({ upstreamBaseline, scripts: { "test:changed": scripts["test:changed"] } }),
@@ -86,7 +97,7 @@ it("fork regression: test:changed rejects an unrelated commit without launching 
 	});
 });
 
-it("fork regression: test:changed forwards a test name pattern containing spaces", async () => {
+it("fork regression: test:changed selects affected tests and forwards a name pattern with spaces", async () => {
 	await withRepository(async ({ cwd, env, base }) => {
 		const result = await runChanged(cwd, env, base);
 		expect(result.exitCode, result.stdout + result.stderr).toBe(0);
