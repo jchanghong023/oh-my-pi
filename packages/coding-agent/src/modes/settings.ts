@@ -1018,7 +1018,7 @@ export const cfgDisplayShowTokenUsage = register({
 export const cfgDisplayShowTurnTime = register({
 	id: "display.showTurnTime",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "appearance",
 		group: "Display",
