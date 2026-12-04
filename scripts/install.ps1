@@ -1,4 +1,4 @@
-﻿# OMP Coding Agent Installer for Windows
+# OMP Coding Agent Installer for Windows
 # Requires Windows PowerShell 5.1 or PowerShell 7+ (x64 for the standalone binary).
 # Usage: .\scripts\install.ps1 [-Binary [-Ref <release-tag>]]
 #        .\scripts\install.ps1 -Source [-Ref <tag|commit|branch>]
@@ -28,8 +28,19 @@ param(
     [switch]$Purge
 )
 
-$ErrorActionPreference = "Stop"
+# Keep the raw script BOM-free for ScriptBlock.Create. Windows PowerShell
+# 5.1 needs an explicit UTF-8 read when invoked from a local script file.
 $InstallerSourcePath = $PSCommandPath
+if ($PSVersionTable.PSEdition -eq "Desktop") {
+    if ($OmpInstallerUtf8Source) {
+        $InstallerSourcePath = $OmpInstallerUtf8Source
+    } elseif ($PSCommandPath) {
+        $OmpInstallerUtf8Source = $PSCommandPath
+        & ([ScriptBlock]::Create([IO.File]::ReadAllText($OmpInstallerUtf8Source, [Text.Encoding]::UTF8))) @PSBoundParameters
+        return
+    }
+}
+$ErrorActionPreference = "Stop"
 
 # Bootstrap-only diagnostics. These scripts cannot depend on Bun or an installed
 # omp; use the application data-root conventions and a bounded per-attempt file.
@@ -225,7 +236,12 @@ if (-not ($Uninstall -or $Purge)) {
     Write-InstallLog INFO install_started @{ result = "started"; version_selection = "pending" }
 }
 # Covers initialization failures before Install-Binary can establish its boundary.
-trap { Complete-InstallLog "failed" $_; break }
+trap {
+    if (Get-Command Complete-InstallLog -CommandType Function -ErrorAction SilentlyContinue) {
+        Complete-InstallLog "failed" $_
+    }
+    break
+}
 Set-InstallStage "environment"
 
 # Fail fast on hosts older than Windows PowerShell 5.1: cmdlets used below
