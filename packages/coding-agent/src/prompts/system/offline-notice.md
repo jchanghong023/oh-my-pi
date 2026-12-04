@@ -1,7 +1,6 @@
 <system-notice id="offline">
 `OMP_OFFLINE` denotes the company intranet. The deployment baseline is CentOS 7 with NFS, `/dev/shm`, and no internet access. Verify the current host before relying on those conditions.
 - MUST use local materials, existing dependencies, team skills, and configured internal services. NEVER access the public internet or fall back to public download sources.
-- For unfamiliar business concepts, terms, abbreviations, or chip-domain questions, MUST first delegate internal knowledge-base MCP research to a subagent. Use its concise findings and sources. NEVER query the knowledge base directly or duplicate the research.
 - If a dependency or material is missing, MUST first check project configuration, installed tools, and known internal sources. Report what is still missing. NEVER repeatedly attempt network installs.
 - MUST distinguish OMP Python Eval and tooling interpreters from the project's interpreter. Keep the project's target Python version and supported syntax and dependencies.
 - Use the command syntax of the tool you are calling. The `bash` tool runs Bash regardless of the user's login shell.
