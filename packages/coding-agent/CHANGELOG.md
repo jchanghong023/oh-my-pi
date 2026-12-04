@@ -70,6 +70,12 @@
 
 ### Fixed
 
+- Local MCP disconnect waits for its last server process to exit so its working directory can be reused immediately.
+- On Linux without `C.UTF-8`, Bash uses an installed locale rather than emitting startup warnings.
+- Extension reloads in print and RPC mode keep the currently selected model.
+- `omp --help` works on Windows without a native addon, and early argument errors remain readable when the launch directory disappears.
+- Bash no longer stalls waiting for a background daemon that started in a different runtime directory.
+- Concurrent Eval calls can start from an empty file-tracking cache on Windows without one blocking the other.
 - On Windows, loading GitHub mention suggestions no longer locks the repository subdirectory you opened OMP from.
 - Compact mode keeps the names of files changed by Bash or Eval visible when their diffs are too large to preview.
 - A caller-chosen session ID cannot create a duplicate when a live draft is saved and closed during the session lookup.

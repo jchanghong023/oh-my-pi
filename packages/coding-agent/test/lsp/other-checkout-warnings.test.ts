@@ -272,7 +272,11 @@ it.each([true, false])("keeps one document for an edit followed by references (f
 			getSessionFile: () => path.join(cwd, "session.jsonl"),
 			getSessionSpawns: () => "*",
 			localProtocolOptions: { getArtifactsDir, getSessionId },
-			settings: Settings.isolated({ "lsp.diagnosticsOnEdit": true, "lsp.formatOnWrite": false }),
+			settings: Settings.isolated({
+				"lsp.enabled": true,
+				"lsp.diagnosticsOnEdit": true,
+				"lsp.formatOnWrite": false,
+			}),
 		} as ToolSession,
 		"apply_patch",
 	);

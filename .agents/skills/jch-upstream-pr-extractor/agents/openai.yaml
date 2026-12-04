@@ -1,0 +1,7 @@
+interface:
+  display_name: "Upstream PR Extractor"
+  short_description: "Manual invocation only: prepare upstream PR branches in parallel in one fixed clone, verify serially, and stop each PR at first green"
+  default_prompt: "Use $jch-upstream-pr-extractor unattended. Delegate shared discovery, then dispatch one full-lifecycle worker per independent candidate in parallel. Use only the fixed sibling clone and each worker's own branch; do not create additional checkouts. Prepare branches in parallel without touching the shared checkout. The main agent grants one exclusive slot for checkout-dependent operations and all local verification. Only run formatting, static checks, and compile-only commands locally; never run local tests, including during CI repairs. Release the slot before submission or remote CI waiting. Each worker proves eligibility and no duplicate, emits its submission summary, fills the upstream template from evidence, submits non-interactively with gh, and monitors its own CI until first full green or an explicit blocker. Apply contribution, attribution, disclosure, and signing rules truthfully using existing authorization and credentials. Honor the user's stated review scope; do not request repeat review, per-PR approval, metadata, or interactive setup. Report unmet mandatory prerequisites as per-PR BLOCKED."
+
+policy:
+  allow_implicit_invocation: false

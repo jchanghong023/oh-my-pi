@@ -21,6 +21,7 @@ import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
 import {
 	APP_NAME,
+	getAccessibleCwd,
 	getActiveProfile,
 	MIN_BUN_VERSION,
 	resolveProfileEnv,
@@ -536,9 +537,6 @@ function canRestartFromTerminal(argv: string[]): boolean {
 
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
-	// Relative `--cwd` values resolve against the directory the user invoked
-	// omp from, never against a later project/profile directory.
-	const invocationCwd = process.cwd();
 	// `omp zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,
 	// `--profile`, `-c` included), so it dispatches before profile bootstrap,
 	// prepaint, network setup and the command table.
@@ -648,11 +646,11 @@ export async function runCli(argv: string[]): Promise<void> {
 	// behind leading launch flags too (`omp --cwd <dir> superpowers ...`), keeping
 	// the leading `--cwd` as the script's actual cwd.
 	if (resolvedArgv.includes("superpowers")) {
-		const invocation = resolveSuperpowersInvocation(resolvedArgv, invocationCwd);
+		const invocation = resolveSuperpowersInvocation(resolvedArgv);
 		if (invocation) {
 			runningCommand = "superpowers";
 			const { runSuperpowersCommand }: typeof SuperpowersCli = require("./spec-driven/superpowers");
-			process.exitCode = await runSuperpowersCommand(invocation.args, invocation.cwd ?? invocationCwd);
+			process.exitCode = await runSuperpowersCommand(invocation.args, invocation.cwd ?? getAccessibleCwd());
 			return;
 		}
 	}

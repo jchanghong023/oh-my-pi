@@ -10,6 +10,7 @@
  */
 import * as path from "node:path";
 import type { CommandEntry } from "@oh-my-pi/pi-utils/cli";
+import { getAccessibleCwd } from "@oh-my-pi/pi-utils/dirs";
 import * as commandHelp from "./cli/command-help";
 import {
 	EXTENSION_SHADOWABLE_STRING_FLAGS,
@@ -553,7 +554,7 @@ interface SuperpowersInvocation {
  */
 export function resolveSuperpowersInvocation(
 	argv: readonly string[],
-	invocationCwd: string = process.cwd(),
+	invocationCwd?: string,
 ): SuperpowersInvocation | undefined {
 	const commandIndex = leadingSubcommandIndex(argv);
 	if (commandIndex < 0 || argv[commandIndex] !== "superpowers") return undefined;
@@ -583,7 +584,7 @@ export function resolveSuperpowersInvocation(
 	}
 	return {
 		args: [...forwarded, ...argv.slice(commandIndex + 1)],
-		cwd: cwd === undefined ? undefined : path.resolve(invocationCwd, cwd),
+		cwd: cwd === undefined ? undefined : path.resolve(invocationCwd ?? getAccessibleCwd(), cwd),
 	};
 }
 
