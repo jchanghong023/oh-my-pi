@@ -30,7 +30,7 @@ afterEach(() => {
 it.each<[string, WorkModeId | undefined, string]>([
 	["vibe", undefined, "fast"],
 	["requirements", "requirements", "scout"],
-	["team", "team", "reviewer"],
+	["team", "team", "minireviewer"],
 ])(
 	"preserves /%s's /tan policy",
 	async (_, mode, worker) => {

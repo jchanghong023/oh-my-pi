@@ -102,7 +102,10 @@ if (taskName !== "fmt:rs") {
 	if (!decision.run) process.exit(0);
 }
 
-for (const command of TASK_COMMANDS[taskName]) {
+// Explicit nextest selectors run only the selected Rust tests, not the separate doctest pass.
+const testArgs = taskName === "test:rs" ? process.argv.slice(3) : [];
+const commands = testArgs.length > 0 ? [[...TASK_COMMANDS["test:rs"][0], ...testArgs]] : TASK_COMMANDS[taskName];
+for (const command of commands) {
 	const exitCode = await runCommand(command);
 	if (exitCode !== 0) {
 		process.exit(exitCode);

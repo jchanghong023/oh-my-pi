@@ -419,9 +419,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		get hideToolActivity() {
 			return display.toolActivity() === "hidden";
 		},
-		set hideToolActivity(hidden: boolean) {
-			display.toolActivity.set(hidden ? "hidden" : "detailed");
-		},
 		get displayMode() {
 			return displayMode();
 		},
@@ -546,7 +543,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 	if (cfgDisplayToolActivity.isConfigured(contextSettings))
 		applyDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(contextSettings)));
 	if (overrides.displayMode !== undefined) applyDisplayMode(overrides.displayMode);
-	if (overrides.hideToolActivity !== undefined) ctx.hideToolActivity = overrides.hideToolActivity;
+	if (overrides.hideToolActivity !== undefined)
+		display.toolActivity.set(overrides.hideToolActivity ? "hidden" : "detailed");
 	displays.set(ctx, display);
 	inputs.set(ctx, input);
 	// The real transcript presenter over the fixture's shell, view session and display flags.

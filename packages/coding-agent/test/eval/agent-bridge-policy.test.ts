@@ -760,7 +760,7 @@ describe("agent() through eval runtimes", () => {
 
 		const ac = new AbortController();
 		const cell = executeJs('const handle = await agent("merge"); return await handle.wait();', {
-			cwd: env.cwd,
+			cwd: sharedJsCwd.path(),
 			sessionId: "agent-bridge-js-interrupt",
 			session: env.session,
 			sessionFile: env.sessionFile,

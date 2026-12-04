@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Built-in `rsync` keeps a completed transfer's result if cancellation arrives after that result is decided.
 - Standalone binaries can embed only the requested x64 addon variant; Linux release packages use the glibc 2.17 baseline, Windows the modern addon.
 - The published native core now includes `native/offline-root.js` and its type declarations, so `@oh-my-pi/pi-natives` imports after installation.
 - Local native addon builds keep recovery copies through failed rebuilds and clean them up only after successfully reinstalling the same addon variant.
