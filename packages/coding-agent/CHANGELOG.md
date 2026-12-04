@@ -42,6 +42,7 @@
 ### Changed
 
 - In compact terminal mode, file diffs appear above the todo list and yield space to todos, activity, and the composer in short windows.
+- Compact mode previews and expands only the latest group of consecutive file edits, keeping that group visible until a new one reports changes.
 - `vibe_wait` defaults to ten minutes when given worker IDs and no timeout. Workers continue running if the wait times out or is interrupted.
 
 - Disabled automatic tool issue reporting (`report_issue`) in all sessions.

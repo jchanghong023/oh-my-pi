@@ -718,7 +718,7 @@ describe("libkitty end-to-end", () => {
 		expectProtected(viewport(), editedDraftLine);
 	});
 
-	it("keeps changed filenames visible when a large batch diff crowds the live preview", async () => {
+	it("previews and expands only the latest compact edit batch on the same screen", async () => {
 		fixture.start({ columns: 100, rows: 24 });
 		const { mode, session, term } = fixture;
 		const prompt = { role: "user", content: "Edit several files, then follow up", timestamp: 0 } as const;
@@ -727,31 +727,52 @@ describe("libkitty end-to-end", () => {
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
 		const controller = mode.eventController;
-		const edit = async (id: string, details: ToolResultMessage["details"]) => {
-			const message = assistant([{ type: "toolCall", id, name: "edit", arguments: {} }], "toolUse");
+		const tool = async (
+			id: string,
+			name: string,
+			args: Record<string, unknown>,
+			details?: ToolResultMessage["details"],
+		) => {
+			const message = assistant([{ type: "toolCall", id, name, arguments: args }], "toolUse");
 			await controller.dispatchSessionEvent({ type: "message_start", message });
+			session.agent.appendMessage(message);
+			session.sessionManager.appendMessage(message);
 			await controller.dispatchSessionEvent({ type: "message_end", message });
+			const result: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: id,
+				toolName: name,
+				content: [],
+				details,
+				isError: false,
+				timestamp: 2,
+			};
 			await controller.dispatchSessionEvent({
 				type: "tool_execution_end",
 				toolCallId: id,
-				toolName: "edit",
-				result: { content: [], details },
-				isError: false,
+				toolName: name,
+				result: { content: result.content, details },
+				isError: result.isError,
 			});
+			session.agent.appendMessage(result);
+			session.sessionManager.appendMessage(result);
+			await controller.dispatchSessionEvent({ type: "message_end", message: result });
 			await term.settle();
 		};
-		const diff = "@@ -1 +1 @@\n-old\n+new\n";
-		const firstBatch = ["first.ts", "second.ts", "third.ts"];
+		const shortDiff = "@@ -1 +1 @@\n-old\n+new\n";
+		const longDiff = (marker: string) => Array.from({ length: 40 }, (_, i) => `+${i + 1}| ${marker}${i}`).join("\n");
+		const edit = (path: string, diff = shortDiff) => tool(path, "edit", { path }, { path, op: "update", diff });
+		const oldBatch = ["first.ts", "second.ts", "third.ts", "fourth.ts", "fifth.ts"];
+		const newBatch = ["latest-first.ts", "latest-second.ts", "latest-third.ts"];
 		const changedFiles = () => viewport().flatMap(row => Bun.stripANSI(row).match(/Edit:.*?([\w-]+\.ts)/)?.[1] ?? []);
+		const shows = (marker: string) => viewport().some(row => row.includes(marker));
+		const key = async (name: string) => {
+			term.press(name);
+			await term.settle();
+		};
 
-		await edit("batch", {
-			perFileResults: firstBatch.map((path, index) => ({
-				path,
-				op: "update",
-				diff: index === 0 ? Array.from({ length: 40 }, (_, i) => `+line ${i + 1}| added\n`).join("") : diff,
-			})),
-		});
-		const afterBatch = changedFiles();
+		await edit(oldBatch[0]!, longDiff("OLD_BATCH_BODY_"));
+		for (const path of oldBatch.slice(1, -1)) await edit(path);
 		const thinking = "Checking whether one more file needs an edit.";
 		const message = assistant([{ type: "thinking", thinking }]);
 		await controller.dispatchSessionEvent({ type: "message_start", message });
@@ -762,35 +783,74 @@ describe("libkitty end-to-end", () => {
 		});
 		await controller.dispatchSessionEvent({ type: "message_end", message });
 		await term.waitFor(rows => rows.some(row => row.includes(thinking)));
-		await edit("follow-up", { path: "last.ts", op: "update", diff });
+		await edit(oldBatch[4]!);
+		// The oversized first card must not crowd out the other filenames or reorder them.
+		expect(changedFiles()).toEqual(oldBatch);
+		expect(shows("OLD_BATCH_BODY_39")).toBe(false);
 
-		expect([afterBatch, changedFiles()]).toEqual([firstBatch, [...firstBatch, "last.ts"]]);
+		await tool("find-callers", "grep", { pattern: "caller" });
+		expect(changedFiles()).toEqual(oldBatch);
+		await tool("unchanged", "edit", { path: "unchanged.ts" }, { path: "unchanged.ts", op: "update", diff: "" });
+		expect(changedFiles()).toEqual(oldBatch);
+
+		await key("ctrl+o");
+		expect(changedFiles()).toEqual([oldBatch[0]]);
+		await key("end");
+		expect(changedFiles()).toContain(oldBatch[4]!);
+		expect(changedFiles()).not.toContain(oldBatch[0]!);
+
+		// Both first cards are tall enough to scroll. The new header must appear
+		// without folding the card or inheriting the old batch's scroll position.
+		await edit(newBatch[0]!, longDiff("NEW_BATCH_BODY_"));
+		expect(changedFiles()).toEqual([newBatch[0]]);
+		expect(shows("OLD_BATCH_BODY_")).toBe(false);
+		expect(shows("NEW_BATCH_BODY_39")).toBe(false);
+		await key("end");
+		expect(shows("NEW_BATCH_BODY_39")).toBe(true);
+		await key("home");
+
+		for (const path of newBatch.slice(1)) await edit(path);
+		expect(changedFiles()).toEqual([newBatch[0]]);
+		await key("end");
+		expect(changedFiles()).toEqual(newBatch.slice(1));
+		await key("escape");
+		expect(changedFiles()).toEqual(newBatch);
+		expect(shows("NEW_BATCH_BODY_39")).toBe(false);
+
+		mode.keybindings.setUserBindings({ "app.tools.toggleVisibility": "alt+o" });
+		for (const display of ["detailed", "concise", "clean", "compact"] as const) {
+			await key("alt+o");
+			expect(mode.displayMode).toBe(display);
+		}
+		expect(changedFiles()).toEqual(newBatch);
 	});
 
 	it("keeps only the selected branch's compact diff after /tree navigation", async () => {
 		const { mode, term, session } = fixture;
 		const journal = session.sessionManager;
 		const answer = (text: string) => journal.appendMessage(assistant([{ type: "text", text }]));
-		const persistedEdit = (file: string) => {
-			const toolCallId = `call-${file}`;
+		const persistedTool = (file: string, toolName: "edit" | "read" = "edit") => {
+			const toolCallId = `${toolName}-${file}`;
 			journal.appendMessage(
-				assistant([{ type: "toolCall", id: toolCallId, name: "edit", arguments: { path: file } }], "toolUse"),
+				assistant([{ type: "toolCall", id: toolCallId, name: toolName, arguments: { path: file } }], "toolUse"),
 			);
 			journal.appendMessage({
 				role: "toolResult",
 				toolCallId,
-				toolName: "edit",
+				toolName,
 				content: [],
-				details: { path: file, op: "update", diff: "@@ -1 +1 @@\n-old\n+historical\n" },
+				details: toolName === "edit" ? { path: file, op: "update", diff: "@@ -1 +1 @@\n-old\n+historical\n" } : {},
 				isError: false,
 				timestamp: 2,
 			});
 		};
 		journal.appendMessage({ role: "user", content: "Historical request", timestamp: 1 });
-		persistedEdit("older-turn.ts");
+		persistedTool("older-turn.ts");
 		const olderLeaf = answer("Historical tree destination");
 		const sharedPrompt = journal.appendMessage({ role: "user", content: "Shared branch request", timestamp: 3 });
-		persistedEdit("sibling.ts");
+		persistedTool("stale-edit.ts");
+		persistedTool("inspect.ts", "read");
+		persistedTool("sibling.ts");
 		const siblingLeaf = answer("Sibling tree destination");
 		journal.branch(sharedPrompt);
 		answer("Latest branch response");
@@ -830,6 +890,7 @@ describe("libkitty end-to-end", () => {
 		await liveEdit("abandoned-branch.ts");
 		await jump("Sibling tree destination", siblingLeaf, "sibling.ts");
 		expect(showsCard(viewport(), "abandoned-branch.ts")).toBe(false);
+		expect(showsCard(viewport(), "stale-edit.ts")).toBe(false);
 		expect(viewport().join("\n")).not.toContain("more file");
 
 		await liveEdit("abandoned-turn.ts");

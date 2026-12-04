@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { CompactFileDiff, type CompactDiffContext } from "@oh-my-pi/pi-coding-agent/modes/compact-file-diff";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { UiNode } from "@oh-my-pi/pi-tui";
@@ -9,6 +9,7 @@ import type { BashToolDetails } from "../../src/tools/details/bash";
 import type { EvalToolDetails } from "../../src/tools/details/eval";
 import { FileChanges } from "../../src/tools/file-changes";
 import { initTheme } from "../../src/ui/theme/service";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 type ToolUpdate = ReturnType<CompactDiffContext["viewSession"]["activeToolExecutionUpdates"]>[number];
 
@@ -16,9 +17,9 @@ function makeDiff(
 	availableRows: () => number,
 	messages: readonly AgentMessage[] = [],
 	updates: readonly ToolUpdate[] = [],
+	sessionManager = SessionManager.inMemory(process.cwd()),
 ): CompactFileDiff {
 	const field = new UiNode("editor", {});
-	const sessionManager = SessionManager.inMemory(process.cwd());
 	const ctx: CompactDiffContext = {
 		displayMode: "compact",
 		viewSession: {
@@ -33,7 +34,7 @@ function makeDiff(
 	return new CompactFileDiff(ctx, availableRows, () => sessionManager.branchNavigationRevision);
 }
 
-function editEvent(id: string, file: string, diff: string) {
+function editEvent(id: string, file: string, diff = "@@ -1 +1 @@\n-old\n+new\n") {
 	return {
 		type: "tool_execution_end" as const,
 		toolCallId: id,
@@ -46,6 +47,36 @@ function editEvent(id: string, file: string, diff: string) {
 function deliver(diff: CompactFileDiff, event: Parameters<CompactFileDiff["noteResultArrival"]>[0]): void {
 	diff.noteResultArrival(event);
 	diff.observe(event);
+}
+
+function toolCall(event: { toolCallId: string; toolName: string }) {
+	return { type: "toolCall", id: event.toolCallId, name: event.toolName, arguments: {} } as const;
+}
+
+function declare(diff: CompactFileDiff, messages: AgentMessage[], ...content: AssistantMessage["content"]): void {
+	const message: AssistantMessage = {
+		...createAssistantMessage(""),
+		content,
+		stopReason: content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
+		timestamp: messages.length + 1,
+	};
+	messages.push(message);
+	deliver(diff, { type: "message_end", message });
+}
+
+function resultMessage(
+	event: Extract<Parameters<CompactFileDiff["observe"]>[0], { type: "tool_execution_end" }>,
+	timestamp: number,
+): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: event.toolCallId,
+		toolName: event.toolName,
+		content: event.result.content,
+		details: event.result.details,
+		isError: event.isError ?? false,
+		timestamp,
+	};
 }
 
 function text(diff: CompactFileDiff): string {
@@ -87,6 +118,118 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(tall)).toMatch(/\+2 more files\n.*Edit:.*d\.ts/);
 		available = 1;
 		expect(text(tall)).toMatch(/^[^\n]*Edit:.*d\.ts[^\n]*$/);
+	});
+
+	it("keeps edits together through thinking and ineffective edits, but starts a new batch after a search", () => {
+		initTheme();
+		const messages: AgentMessage[] = [{ role: "user", content: "Edit and search", timestamp: 1 }];
+		const live = makeDiff(() => 30, messages);
+		const first = editEvent("first", path.resolve("first.ts"));
+		const second = editEvent("second", path.resolve("second.ts"));
+		const invalid = editEvent("failed", path.resolve("ineffective.ts"));
+		deliver(live, first);
+		const original = text(live);
+		expect(original).toContain("first.ts");
+
+		declare(live, messages, { type: "thinking", thinking: "Reviewing the edits" });
+		for (const attempt of [
+			{ ...invalid, isError: true },
+			{
+				...invalid,
+				toolCallId: "failed-delete",
+				toolName: "delete",
+				isError: true,
+				result: { content: [{ type: "text" as const, text: "File not found" }], details: {} },
+			},
+			{
+				...invalid,
+				toolCallId: "cancelled",
+				result: { ...invalid.result, details: { ...invalid.result.details, cancelled: true } },
+			},
+			editEvent("empty", path.resolve("ineffective.ts"), ""),
+		]) {
+			deliver(live, attempt);
+			expect(text(live)).toBe(original);
+		}
+		deliver(live, second);
+		const batch = text(live);
+		expect(batch).toMatch(/Edit:.*first\.ts[\s\S]*Edit:.*second\.ts/);
+
+		// No declaration or end event: a start alone still records the separator.
+		deliver(live, { type: "tool_execution_start", toolCallId: "search", toolName: "grep", args: {} });
+		deliver(live, editEvent("empty-after-search", path.resolve("ineffective.ts"), ""));
+		expect(text(live)).toBe(batch);
+		deliver(live, editEvent("next", path.resolve("next.ts")));
+		expect(text(live)).toContain("next.ts");
+		expect(text(live)).not.toMatch(/first\.ts|second\.ts|ineffective\.ts/);
+	});
+
+	it("uses declared order for parallel edits and restores only the latest batch including unpersisted results", () => {
+		initTheme();
+		const messages: AgentMessage[] = [{ role: "user", content: "Edit, search, then edit again", timestamp: 1 }];
+		const live = makeDiff(() => 30, messages);
+		const a = editEvent("a", path.resolve("old-batch.ts"));
+		const b = editEvent("b", path.resolve("new-first.ts"));
+		const c = editEvent("c", path.resolve("new-second.ts"));
+		const grep = {
+			type: "tool_execution_end",
+			toolCallId: "search",
+			toolName: "grep",
+			result: { content: [] },
+			isError: false,
+		} as const;
+		declare(live, messages, toolCall(a), toolCall(grep), toolCall(b), toolCall(c));
+
+		deliver(live, b);
+		const firstNew = text(live);
+		expect(firstNew).toContain("new-first.ts");
+		deliver(live, a);
+		expect(text(live)).toBe(firstNew);
+		deliver(live, grep);
+		deliver(live, c);
+		const latest = text(live);
+		expect(latest).toMatch(/Edit:.*new-first\.ts[\s\S]*Edit:.*new-second\.ts/);
+		expect(latest).not.toContain("old-batch.ts");
+
+		live.restore(messages); // A, B and C are all still live-only.
+		expect(text(live)).toBe(latest);
+		messages.push(resultMessage(a, 3), resultMessage(grep, 4), resultMessage(b, 5));
+		live.restore(messages); // C must still follow B without a second copy of B.
+		expect(text(live)).toBe(latest);
+		messages.push(resultMessage(c, 6));
+		const read = { ...grep, toolCallId: "final-read", toolName: "read" };
+		declare(live, messages, toolCall(read));
+		deliver(live, read);
+		messages.push(resultMessage(read, 8));
+		expect(text(live)).toBe(latest);
+
+		const replay = makeDiff(() => 30, messages);
+		replay.restore(messages);
+		expect(text(replay)).toBe(latest);
+	});
+
+	it("applies a hosted fetch boundary when Cursor declares it after local write results", () => {
+		initTheme();
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Write, fetch documentation, then write", timestamp: 1 },
+		];
+		const live = makeDiff(() => 30, messages);
+		const before = { ...editEvent("before", path.resolve("before-fetch.ts")), toolName: "write" };
+		const after = { ...editEvent("after", path.resolve("after-fetch.ts")), toolName: "write" };
+		const fetch = { toolCallId: "hosted-fetch", toolName: "web_fetch" };
+
+		deliver(live, before);
+		deliver(live, after);
+		expect(text(live)).toMatch(/before-fetch\.ts[\s\S]*after-fetch\.ts/);
+		declare(live, messages, toolCall(before), toolCall(fetch), toolCall(after));
+		const current = text(live);
+		expect(current).toContain("after-fetch.ts");
+		expect(current).not.toContain("before-fetch.ts");
+
+		messages.push(resultMessage(before, 3), resultMessage(after, 4));
+		const replay = makeDiff(() => 30, messages);
+		replay.restore(messages);
+		expect(text(replay)).toBe(current);
 	});
 
 	it("shows a filename and an omission notice for oversized diffs live and on rebuild", async () => {
@@ -236,23 +379,61 @@ describe("CompactFileDiff live rendering", () => {
 			const rebuilt = makeDiff(() => 30, messages, updates);
 			rebuilt.restore(messages);
 			expect(text(rebuilt)).toBe(finalText);
+
+			const noDiff = {
+				...end,
+				toolCallId: `${toolName}-no-diff`,
+				result: { content: [{ type: "text", text: "@@ -1 +1 @@\n-old\n+Only stdout" }] },
+			};
+			deliver(live, noDiff);
+			expect(text(live)).toBe(finalText);
+			const next = editEvent("next", path.resolve("after-job.ts"));
+			deliver(live, next);
+			const latest = text(live);
+			expect(latest).toContain("after-job.ts");
+			expect(latest).not.toContain("job-file.ts");
+			messages.push(resultMessage(noDiff, 3), resultMessage(next, 4));
+			rebuilt.restore(messages);
+			expect(text(rebuilt)).toBe(latest);
 		},
 	);
 
-	it("preserves an early settled frame before the running return is persisted", async () => {
+	it.each(["early", "late"] as const)("slots a %s settled frame into its launch batch", async timing => {
 		initTheme();
-		const messages: AgentMessage[] = [{ role: "user", content: "Start a quick Bash job", timestamp: 1 }];
-		const live = makeDiff(() => 30, messages);
+		const messages: AgentMessage[] = [{ role: "user", content: "Start a job and edit", timestamp: 1 }];
+		const updates: ToolUpdate[] = [];
+		const live = makeDiff(() => 30, messages, updates);
 		const { start, running, end, settled } = await backgroundJob("bash");
+		const grep = toolCall({ toolCallId: "search", toolName: "grep" });
+		const edit = editEvent("next", path.resolve("after-job.ts"));
+		declare(live, messages, toolCall(start), ...(timing === "late" ? [grep] : []), toolCall(edit));
 		deliver(live, start);
-		deliver(live, settled);
+		if (timing === "early") {
+			deliver(live, settled);
+			expect(text(live)).toContain("SETTLED_CHANGE");
+		}
 		deliver(live, end);
 		messages.push(running);
+		deliver(live, edit);
+		const beforeLateFrame = text(live);
+		if (timing === "late") deliver(live, settled);
+		const latest = text(live);
+		if (timing === "early") {
+			expect(latest).toMatch(/Edit:.*job-file\.ts[\s\S]*SETTLED_CHANGE[\s\S]*Edit:.*after-job\.ts/);
+			expect(latest).not.toContain("RUNNING_CHANGE");
+			expect(latest.match(/Edit:.*job-file\.ts/g)).toHaveLength(1);
+		} else {
+			expect(latest).toBe(beforeLateFrame);
+			expect(latest).toContain("after-job.ts");
+			expect(latest).not.toContain("job-file.ts");
+		}
 		live.restore(messages);
-		const finalText = text(live);
-		expect(finalText).toContain("SETTLED_CHANGE");
-		expect(finalText).not.toContain("RUNNING_CHANGE");
-		expect(finalText.match(/Edit:/g)).toHaveLength(1);
+		expect(text(live)).toBe(latest);
+		messages.push(resultMessage(edit, 4));
+		updates.push(settled);
+		const rebuilt = makeDiff(() => 30, messages, updates);
+		rebuilt.restore(messages);
+		expect(text(rebuilt)).toBe(latest);
 	});
 
 	it.each(["bash", "eval"] as const)("does not put a late %s frame in a newer turn", async toolName => {
@@ -275,6 +456,35 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(live)).toBe("");
 		live.restore(messages);
 		expect(text(live)).toBe("");
+	});
+
+	it("does not carry an abandoned branch's background result into another branch of the same user turn", async () => {
+		initTheme();
+		const session = SessionManager.inMemory(process.cwd());
+		const prompt = { role: "user", content: "Start a job", timestamp: 1 } as const;
+		const root = session.appendMessage(prompt);
+		const messages: AgentMessage[] = [prompt];
+		const updates: ToolUpdate[] = [];
+		const live = makeDiff(() => 30, messages, updates, session);
+		const { start, running, end, settled } = await backgroundJob("bash");
+		deliver(live, start);
+		deliver(live, end);
+		session.appendMessage(running);
+		messages.push(running);
+
+		session.branch(root);
+		const edit = editEvent("other-branch", path.resolve("other-branch.ts"));
+		const result = resultMessage(edit, 3);
+		session.appendMessage(result);
+		messages.splice(1, 1, result);
+		live.restore(messages);
+		const selected = text(live);
+		expect(selected).toContain("other-branch.ts");
+		updates.push(settled);
+		deliver(live, settled);
+		expect(text(live)).toBe(selected);
+		live.restore(messages);
+		expect(text(live)).toBe(selected);
 	});
 });
 

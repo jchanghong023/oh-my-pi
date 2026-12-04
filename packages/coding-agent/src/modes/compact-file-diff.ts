@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { editDiffString } from "@oh-my-pi/pi-natives";
 import { UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -24,12 +25,8 @@ import "../ui/styles/tools/edit";
 import { shortenPath } from "../utils/render-utils";
 import type { InteractiveModeContext } from "./types";
 
-interface ResultOrigin {
-	readonly toolCallId: string;
-}
-
 /** A file change reported by a successful tool call in the current turn. */
-export interface TurnToolDiff extends ResultOrigin {
+interface TurnToolDiff {
 	/** Result path, which is the destination for a rename. */
 	readonly path: string;
 	readonly diff: string;
@@ -40,6 +37,13 @@ export interface TurnToolDiff extends ResultOrigin {
 	readonly move?: string;
 }
 
+interface TurnCall {
+	readonly name: string;
+	diffs?: readonly TurnToolDiff[];
+}
+
+const NO_DIFFS: readonly TurnToolDiff[] = [];
+
 interface TurnOwner {
 	manager: CompactDiffContext["viewSession"]["sessionManager"];
 	sessionId: string;
@@ -48,7 +52,7 @@ interface TurnOwner {
 	prompt: AgentMessage | undefined;
 }
 
-type ToolResultEvent = Extract<AgentSessionEvent, { type: "tool_execution_end" }>;
+type ToolEvent = Extract<AgentSessionEvent, { type: "tool_execution_start" | "tool_execution_end" }>;
 
 type CardView = "header" | "preview" | "expanded";
 
@@ -112,19 +116,18 @@ function isSnapshotTool(name: string): boolean {
 
 /**
  * Editor chrome: its rows can never be retired into terminal history. The turn's
- * diffs are live content: the upstream edit cards (`Edit: <path> [+N/-M]`, numbered
- * gutter rows, inline delete/move cards) are drawn by default, trimmed to the dock's
- * rows; `Ctrl+O` shows the whole cards scrollable, Esc folds them back.
+ * diffs are live content: the latest edit batch uses the upstream edit cards
+ * (`Edit: <path> [+N/-M]`, numbered gutter rows, inline delete/move cards).
+ * `Ctrl+O` expands the displayed batch, Esc folds it back.
  */
 export class CompactFileDiff {
-	#turn: TurnToolDiff[] = [];
-	#calls = new Map<string, "live" | "replay">();
+	#batch: readonly TurnToolDiff[] = NO_DIFFS;
+	#calls = new Map<string, TurnCall>();
 	#owner?: TurnOwner;
-	#resultOrigins = new WeakMap<ToolResultEvent, TurnOwner>();
-	#jobLaunches = new Map<string, TurnOwner>();
+	#toolOrigins = new WeakMap<ToolEvent, TurnOwner>();
+	#launches = new Map<string, TurnOwner>();
 	// Once the tool returns, the job ID keeps its ownership independent of later tool-call IDs.
 	#jobs = new Map<string, TurnOwner>();
-	#notedJobStarts = new WeakSet<object>();
 	#expanded = false;
 	#offset = 0;
 	#maxOffset = 0;
@@ -151,25 +154,28 @@ export class CompactFileDiff {
 
 	/** Capture ownership before serialized UI work can lag behind the session. */
 	noteResultArrival(event: AgentSessionEvent): void {
-		if (event.type === "tool_execution_start" && isSnapshotTool(event.toolName) && !this.#notedJobStarts.has(event)) {
-			this.#notedJobStarts.add(event);
-			this.#jobLaunches.set(event.toolCallId, this.#currentTurn());
-		}
-		if (event.type !== "tool_execution_end" || (!isSnapshotTool(event.toolName) && !isFileTool(event.toolName)))
+		if (
+			(event.type !== "tool_execution_start" && event.type !== "tool_execution_end") ||
+			this.#toolOrigins.has(event)
+		)
 			return;
-		if (!this.#resultOrigins.has(event)) {
-			const launch = isSnapshotTool(event.toolName) ? this.#jobLaunches.get(event.toolCallId) : undefined;
-			if (launch) {
-				this.#jobLaunches.delete(event.toolCallId);
-				const details = event.result.details;
-				const jobId = asyncJobState(details) === "running" ? jobIdFromDetails(details) : undefined;
-				if (jobId !== undefined) this.#jobs.set(jobId, launch);
-			}
-			this.#resultOrigins.set(event, launch ?? this.#currentTurn());
+		const launch = this.#launches.get(event.toolCallId);
+		const origin = launch ?? this.#currentTurn();
+		this.#toolOrigins.set(event, origin);
+		if (event.type === "tool_execution_start") {
+			this.#launches.set(event.toolCallId, origin);
+		} else if (launch) {
+			this.#launches.delete(event.toolCallId);
+			const details = event.result.details;
+			const jobId =
+				isSnapshotTool(event.toolName) && asyncJobState(details) === "running"
+					? jobIdFromDetails(details)
+					: undefined;
+			if (jobId !== undefined) this.#jobs.set(jobId, launch);
 		}
 	}
 
-	/** Keep only successful file reports of the current turn; never streamed previews. */
+	/** Assign results to the original call, not to the batch that happens to be visible. */
 	observe(event: AgentSessionEvent): void {
 		if (event.type === "message_start" && isAuthoredPrompt(event.message)) {
 			if (!this.#matchTurn(this.#turnOwner(event.message))) {
@@ -178,12 +184,21 @@ export class CompactFileDiff {
 			}
 			return;
 		}
+		if (
+			event.type === "message_end" &&
+			event.message.role === "assistant" &&
+			event.message.content.some(block => block.type === "toolCall")
+		) {
+			this.#enterTurn(this.#currentTurn());
+			if (this.#registerAssistantCalls(event.message)) this.#selectBatch();
+			return;
+		}
 		if (event.type === "tool_execution_update") {
 			if (!isSnapshotTool(event.toolName) || !isSettledJobFrame(event.partialResult.details)) return;
 			const jobId = jobIdFromDetails(event.partialResult.details);
 			if (jobId === undefined) return;
-			const launch = this.#jobs.get(jobId) ?? this.#jobLaunches.get(event.toolCallId);
-			if (!this.#jobs.delete(jobId)) this.#jobLaunches.delete(event.toolCallId);
+			const launch = this.#jobs.get(jobId) ?? this.#launches.get(event.toolCallId);
+			if (!this.#jobs.delete(jobId)) this.#launches.delete(event.toolCallId);
 			const current = this.#currentTurn();
 			if (
 				launch
@@ -191,53 +206,48 @@ export class CompactFileDiff {
 					: !this.#hasBackgroundResult(event.toolCallId, event.toolName, jobId)
 			)
 				return;
-			this.#observeResult(current, event.toolCallId, event.toolName, event.partialResult);
+			this.#enterTurn(current);
+			if (this.#recordResult(event.toolCallId, event.toolName, event.partialResult)) this.#selectBatch();
 			return;
 		}
-		if (event.type !== "tool_execution_end") return;
-		const origin = this.#resultOrigins.get(event);
+		if (event.type !== "tool_execution_start" && event.type !== "tool_execution_end") return;
+		const origin = this.#toolOrigins.get(event);
 		if (!origin) return;
-		this.#resultOrigins.delete(event);
-		// The initial background return is only a running snapshot; the final job frame owns its changes.
-		if (isSnapshotTool(event.toolName) && asyncJobState(event.result.details) === "running") return;
 		const current = this.#currentTurn();
-		if (this.#sameTurn(origin, current)) {
-			this.#observeResult(current, event.toolCallId, event.toolName, event.result, event.isError);
+		if (!this.#sameTurn(origin, current)) return;
+		this.#enterTurn(current);
+		if (event.type === "tool_execution_start") {
+			this.#registerCall(event.toolCallId, event.toolName);
+			return;
 		}
-	}
-
-	#observeResult(current: TurnOwner, toolCallId: string, toolName: string, result: unknown, isError?: boolean): void {
-		const sameTurn = this.#matchTurn(current);
-		if (!sameTurn) this.#resetPreview();
-		const changed = !this.#calls.has(toolCallId) && this.#collectResult(toolCallId, toolName, result, isError);
-		if (changed) this.#calls.set(toolCallId, "live");
-		if (changed || !sameTurn) this.onChange();
+		this.#toolOrigins.delete(event);
+		// Only the final job frame can classify a background run as an edit.
+		if (isSnapshotTool(event.toolName) && asyncJobState(event.result.details) === "running") {
+			this.#registerCall(event.toolCallId, event.toolName);
+			return;
+		}
+		if (this.#recordResult(event.toolCallId, event.toolName, event.result, event.isError)) this.#selectBatch();
 	}
 
 	/**
-	 * Rebuild the current turn's reported changes from the viewed session's real
-	 * tool-result messages, so a focus/session restore does not lose them. Never
-	 * touches transcript state; only reads since the last authored user prompt.
+	 * Rebuild the current turn's calls before choosing a batch. Live results
+	 * not yet in the transcript still belong at their original calls.
 	 */
 	restore(messages: readonly AgentMessage[]): void {
 		const start = turnStart(messages);
 		const sameTurn = this.#matchTurn(this.#turnOwner(messages[start]));
-		const previous = this.#turn;
-		const previousCalls = this.#calls;
-		if (sameTurn) {
-			this.#turn = [];
-			this.#calls = new Map();
-		}
+		const previous = this.#calls;
+		this.#calls = new Map();
 		if (start >= 0) {
 			let updates: readonly Extract<AgentSessionEvent, { type: "tool_execution_update" }>[] | undefined;
 			for (let index = start + 1; index < messages.length; index++) {
 				const message = messages[index]!;
-				if (
-					message.role !== "toolResult" ||
-					(!isSnapshotTool(message.toolName) && !isFileTool(message.toolName)) ||
-					this.#calls.has(message.toolCallId)
-				)
+				if (message.role === "assistant") {
+					this.#registerAssistantCalls(message);
 					continue;
+				}
+				if (message.role !== "toolResult") continue;
+				this.#registerCall(message.toolCallId, message.toolName);
 				let result: unknown = message;
 				if (isSnapshotTool(message.toolName) && asyncJobState(message.details) === "running") {
 					// As in the detailed transcript, only the cached final frame supersedes the
@@ -254,21 +264,78 @@ export class CompactFileDiff {
 					if (!isSettledJobFrame(frame?.details)) continue;
 					result = frame;
 				}
-				this.#calls.set(message.toolCallId, "replay");
-				this.#collectResult(message.toolCallId, message.toolName, result, message.isError);
+				this.#recordResult(message.toolCallId, message.toolName, result, message.isError);
 			}
-			// Keep live reports not yet represented by a final result in this exact turn.
 			if (sameTurn) {
-				for (const change of previous) {
-					const id = change.toolCallId;
-					if (previousCalls.get(id) !== "live" || this.#calls.get(id) === "replay") continue;
-					this.#turn.push(change);
-					this.#calls.set(id, "live");
+				for (const [id, live] of previous) {
+					const call = this.#calls.get(id);
+					if (call) call.diffs ??= live.diffs;
+					else this.#calls.set(id, live);
 				}
 			}
 		}
+		this.#batch = NO_DIFFS;
 		this.#resetPreview();
+		this.#selectBatch(false);
 		this.onChange();
+	}
+
+	#registerCall(id: string, name: string): TurnCall {
+		let call = this.#calls.get(id);
+		if (!call) {
+			call = { name };
+			this.#calls.set(id, call);
+		}
+		return call;
+	}
+
+	#registerAssistantCalls(message: AssistantMessage): boolean {
+		let hasDiffs = false;
+		for (const block of message.content) {
+			if (block.type !== "toolCall") continue;
+			const call = this.#calls.get(block.id);
+			// A provider can finish local calls before declaring the whole tool sequence.
+			if (call) {
+				this.#calls.delete(block.id);
+				hasDiffs ||= !!call.diffs?.length;
+			}
+			this.#calls.set(block.id, call ?? { name: block.name });
+		}
+		return hasDiffs;
+	}
+
+	#recordResult(id: string, name: string, result: unknown, isError?: boolean): boolean {
+		const call = this.#registerCall(id, name);
+		if (call.diffs !== undefined || (!isFileTool(name) && !isSnapshotTool(name))) return false;
+		call.diffs = this.#collectResult(name, result, isError);
+		return call.diffs.length > 0;
+	}
+
+	#selectBatch(notify = true): void {
+		let boundary: TurnCall | undefined;
+		let batchBoundary: TurnCall | undefined;
+		let last: TurnCall | undefined;
+		for (const call of this.#calls.values()) {
+			if (call.diffs?.length) {
+				batchBoundary = boundary;
+				last = call;
+			} else if (!isFileTool(call.name) && call.name !== "delete") {
+				boundary = call;
+			}
+		}
+		if (!last) return;
+		const batch: TurnToolDiff[] = [];
+		let inBatch = batchBoundary === undefined;
+		for (const call of this.#calls.values()) {
+			if (inBatch && call.diffs?.length) batch.push(...call.diffs);
+			if (call === last) break;
+			if (call === batchBoundary) inBatch = true;
+		}
+		const previous = this.#batch;
+		if (previous.length === batch.length && previous.every((diff, index) => diff === batch[index])) return;
+		if (previous.length > 0 && !batch.includes(previous[0]!)) this.#offset = 0;
+		this.#batch = batch;
+		if (notify) this.onChange();
 	}
 
 	/** A focus switch can attach after launch; only the selected turn's own result can bind such a frame. */
@@ -318,59 +385,59 @@ export class CompactFileDiff {
 		);
 	}
 
+	#enterTurn(current: TurnOwner): void {
+		if (this.#matchTurn(current)) return;
+		this.#resetPreview();
+		this.onChange();
+	}
+
 	#matchTurn(current: TurnOwner): boolean {
 		if (this.#owner && this.#sameTurn(this.#owner, current)) {
 			this.#owner.leafId = current.leafId;
 			return true;
 		}
 		this.#owner = current;
-		this.#turn = [];
+		this.#batch = NO_DIFFS;
 		this.#calls.clear();
 		return false;
 	}
 
-	#collectResult(toolCallId: string, toolName: string, result: unknown, isError: boolean | undefined): boolean {
+	#collectResult(toolName: string, result: unknown, isError: boolean | undefined): readonly TurnToolDiff[] {
 		if (isSnapshotTool(toolName)) {
 			// The tool can fail after it or a child has already changed a file.
-			const origin = { toolCallId };
-			const first = this.#turn.length;
-			const changed =
-				toolName === "bash" && this.#collectDispatches(origin, toolCommandDispatches(toolName, result));
-			return this.#collectDispatches(origin, fileChangeDispatches(result), [first, this.#turn.length]) || changed;
+			const changes: TurnToolDiff[] = [];
+			if (toolName === "bash") this.#collectDispatches(changes, toolCommandDispatches(toolName, result));
+			this.#collectDispatches(changes, fileChangeDispatches(result), changes.length);
+			return changes;
 		}
-		if (isError || isToolDiffResultError(result) || !isRecord(result)) return false;
-		return this.#collectDetails({ toolCallId }, toolName, result.details);
+		if (isError || isToolDiffResultError(result) || !isRecord(result)) return NO_DIFFS;
+		const changes: TurnToolDiff[] = [];
+		this.#collectDetails(changes, toolName, result.details);
+		return changes;
 	}
 
-	#collectDispatches(
-		origin: ResultOrigin,
-		dispatches: readonly ToolCommandDispatch[],
-		filesystem?: readonly [nestedStart: number, nestedEnd: number],
-	): boolean {
-		let changed = false;
+	#collectDispatches(changes: TurnToolDiff[], dispatches: readonly ToolCommandDispatch[], nestedCount?: number): void {
 		for (const dispatch of dispatches) {
 			if (dispatch.mode !== "execute" || dispatch.exitCode !== 0 || !isFileTool(dispatch.tool)) continue;
-			const nativeWriteContent = filesystem && dispatch.tool === "write" ? dispatch.args?.content : undefined;
-			if (this.#collectDetails(origin, dispatch.tool, dispatch.inner, filesystem, nativeWriteContent))
-				changed = true;
+			const nativeWriteContent =
+				nestedCount !== undefined && dispatch.tool === "write" ? dispatch.args?.content : undefined;
+			this.#collectDetails(changes, dispatch.tool, dispatch.inner, nestedCount, nativeWriteContent);
 		}
-		return changed;
 	}
 
 	#collectDetails(
-		origin: ResultOrigin,
+		changes: TurnToolDiff[],
 		toolName: string,
 		details: unknown,
-		nested?: readonly [start: number, end: number],
+		nestedCount?: number,
 		nativeWriteContent?: unknown,
-	): boolean {
-		if (!isRecord(details) || details.cancelled === true || details.touchesNoFiles === true) return false;
+	): void {
+		if (!isRecord(details) || details.cancelled === true || details.touchesNoFiles === true) return;
 		if (toolName === "write" && Array.isArray(details.conflictChanges)) {
-			let changed = false;
-			for (const file of details.conflictChanges) changed = this.#append(origin, file, nested) || changed;
-			return changed;
+			for (const file of details.conflictChanges) this.#append(changes, file, nestedCount);
+			return;
 		}
-		if (isToolDiffResultError(details)) return false;
+		if (isToolDiffResultError(details)) return;
 		if (toolName === "write") {
 			const file = details.resolvedPath;
 			if (typeof details.diff !== "string" && typeof file === "string" && typeof nativeWriteContent === "string") {
@@ -379,32 +446,27 @@ export class CompactFileDiff {
 					normalizeToLF(stripBom(nativeWriteContent).text),
 					file,
 				);
-				return this.#append(origin, { path: file, op: "create", diff, firstChangedLine }, nested);
+				this.#append(changes, { path: file, op: "create", diff, firstChangedLine }, nestedCount);
+			} else {
+				this.#append(changes, details, nestedCount, file);
 			}
-			return this.#append(origin, details, nested, file);
+			return;
 		}
 		if (Array.isArray(details.perFileResults)) {
-			let changed = false;
-			for (const file of details.perFileResults) changed = this.#append(origin, file, nested) || changed;
-			return changed;
+			for (const file of details.perFileResults) this.#append(changes, file, nestedCount);
+			return;
 		}
-		return this.#append(origin, details, nested);
+		this.#append(changes, details, nestedCount);
 	}
 
-	#append(
-		origin: ResultOrigin,
-		file: unknown,
-		nested?: readonly [start: number, end: number],
-		resolvedPath?: unknown,
-	): boolean {
-		if (!isRecord(file) || file.isError === true || file.cancelled === true) return false;
+	#append(changes: TurnToolDiff[], file: unknown, nestedCount = 0, resolvedPath?: unknown): void {
+		if (!isRecord(file) || file.isError === true || file.cancelled === true) return;
 		const filePath = typeof file.path === "string" ? file.path : resolvedPath;
 		const { diff, diffOmitted, firstChangedLine, op, sourcePath, move } = file;
-		if (typeof filePath !== "string" || !filePath || typeof diff !== "string") return false;
+		if (typeof filePath !== "string" || !filePath || typeof diff !== "string") return;
 		const rename = typeof move === "string" && move ? move : undefined;
-		if (!diff && diffOmitted !== true && op !== "delete" && op !== "create" && !rename) return false;
+		if (!diff && diffOmitted !== true && op !== "delete" && op !== "create" && !rename) return;
 		const change: TurnToolDiff = {
-			...origin,
 			path: filePath,
 			diff,
 			diffOmitted: diffOmitted === true || undefined,
@@ -415,22 +477,19 @@ export class CompactFileDiff {
 		};
 		// Keep the nested card when the shell also reports that same change.
 		// A shell edit omits `op` for updates, unlike some nested edit tools.
-		if (nested) {
-			for (let index = nested[0]; index < nested[1]; index++) {
-				const previous = this.#turn[index]!;
-				if (
-					previous.path === change.path &&
-					previous.diff === change.diff &&
-					previous.diffOmitted === change.diffOmitted &&
-					(previous.op ?? "update") === (change.op ?? "update") &&
-					previous.sourcePath === change.sourcePath &&
-					previous.move === change.move
-				)
-					return false;
-			}
+		for (let index = 0; index < nestedCount; index++) {
+			const previous = changes[index]!;
+			if (
+				previous.path === change.path &&
+				previous.diff === change.diff &&
+				previous.diffOmitted === change.diffOmitted &&
+				(previous.op ?? "update") === (change.op ?? "update") &&
+				previous.sourcePath === change.sourcePath &&
+				previous.move === change.move
+			)
+				return;
 		}
-		this.#turn.push(change);
-		return true;
+		changes.push(change);
 	}
 
 	close(): void {
@@ -442,9 +501,9 @@ export class CompactFileDiff {
 	}
 
 	clear(): void {
-		this.#turn = [];
+		this.#batch = NO_DIFFS;
 		this.#calls.clear();
-		this.#jobLaunches.clear();
+		this.#launches.clear();
 		this.#jobs.clear();
 		this.#owner = undefined;
 		this.#resetPreview();
@@ -464,7 +523,7 @@ export class CompactFileDiff {
 			return true;
 		}
 		if (
-			this.#turn.length === 0 ||
+			this.#batch.length === 0 ||
 			this.ctx.shell.size().columns < 2 ||
 			this.availableRows() < (this.ctx.shell.native() ? 2 : 1) ||
 			this.ctx.shell.focused() !== this.ctx.composer.field
@@ -477,7 +536,7 @@ export class CompactFileDiff {
 	}
 
 	handleKey(key: string): boolean {
-		if (!this.#expanded || this.#turn.length === 0 || this.ctx.shell.focused() !== this.ctx.composer.field)
+		if (!this.#expanded || this.#batch.length === 0 || this.ctx.shell.focused() !== this.ctx.composer.field)
 			return false;
 		// A fitted-out terminal diff must leave navigation and dismissal to the visible UI.
 		if (this.ctx.composer.completing() || (this.#page === 0 && (key !== "escape" || !this.ctx.shell.native())))
@@ -568,7 +627,7 @@ export class CompactFileDiff {
 	}
 
 	render(width: number): readonly string[] {
-		if (this.ctx.displayMode !== "compact" || this.#turn.length === 0) return [];
+		if (this.ctx.displayMode !== "compact" || this.#batch.length === 0) return [];
 		const maxRows = width < 1 ? 0 : this.availableRows();
 		if (maxRows < 1) {
 			this.#page = 0;
@@ -577,7 +636,7 @@ export class CompactFileDiff {
 		const bodyWidth = Math.max(1, width);
 		if (!this.#expanded) return this.#previewRows(bodyWidth, maxRows);
 		const rows: string[] = [];
-		for (const change of this.#turn) {
+		for (const change of this.#batch) {
 			if (rows.length > 0) rows.push("");
 			rows.push(...this.#cardRows(change, bodyWidth, "expanded"));
 		}
@@ -588,7 +647,7 @@ export class CompactFileDiff {
 	}
 
 	#previewRows(width: number, maxRows: number): readonly string[] {
-		const count = this.#turn.length;
+		const count = this.#batch.length;
 		const hidden = count > maxRows ? count - Math.max(1, maxRows - 1) : 0;
 		const showOverflow = hidden > 0 && maxRows > 1;
 		const theme = currentTheme();
@@ -598,7 +657,7 @@ export class CompactFileDiff {
 		// first. Reverse at the end to keep the visible edits in execution order.
 		for (let index = count - 1; index >= hidden; index--) {
 			const room = remaining - (index - hidden);
-			const card = this.#cardRows(this.#turn[index]!, width, room === 1 ? "header" : "preview");
+			const card = this.#cardRows(this.#batch[index]!, width, room === 1 ? "header" : "preview");
 			const gap = rows.length > 0 && card.length < room;
 			if (gap) rows.push("");
 			const clipped = card.length > room;
