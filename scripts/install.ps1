@@ -1,4 +1,4 @@
-# OMP Coding Agent Installer for Windows
+﻿# OMP Coding Agent Installer for Windows
 # Requires Windows PowerShell 5.1 or PowerShell 7+ (x64 for the standalone binary).
 # Usage: .\scripts\install.ps1 [-Binary [-Ref <release-tag>]]
 #        .\scripts\install.ps1 -Source [-Ref <tag|commit|branch>]
@@ -691,6 +691,32 @@ function Get-InstallFileSha256 {
     }
 }
 
+# Older installers already leave verified downloads under this name. Match
+# their bytes against the current release rather than trusting the filename.
+function Find-RetainedInstallCandidate {
+    param([string]$Directory, [string]$ExpectedHash, [DateTime]$PublishedAt)
+
+    $unreadable = $null
+    $candidates = Get-ChildItem -LiteralPath $Directory -Filter ".omp.tmp.*.exe" -File -Force |
+        Where-Object {
+            $_.Name -cmatch '\A\.omp\.tmp\.[0-9]+\.[0-9a-f]{32}\.exe\z' -and
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        } | Sort-Object LastWriteTimeUtc -Descending
+    foreach ($candidate in $candidates) {
+        try {
+            $hash = Get-InstallFileSha256 -Path $candidate.FullName
+            if ([string]::Equals($hash, $ExpectedHash, [StringComparison]::OrdinalIgnoreCase)) {
+                return $candidate.FullName
+            }
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($candidate.LastWriteTimeUtc -eq $PublishedAt) { $unreadable = $candidate.FullName }
+        }
+    }
+    if ($unreadable) {
+        throw "无法读取与本次发布时间一致的保留文件：$unreadable。文件可能仍被占用或当前账户没有读取权限。请正常退出从该文件启动的程序，或检查文件权限后重新运行安装命令。"
+    }
+}
+
 # Check that the downloaded executable starts and reports a stable OMP version.
 function Get-CandidateBinaryVersion {
     param([string]$TargetPath)
@@ -703,7 +729,7 @@ function Get-CandidateBinaryVersion {
         $stdout = @($versionOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
         $versionMatch = if ($stdout.Count -eq 1) { [regex]::Match([string]$stdout[0], "\Aomp/($VersionPattern)\z") }
         if ($exitCode -ne 0 -or -not $versionMatch -or -not $versionMatch.Success) {
-            throw "The downloaded binary did not report a stable OMP version. Exit code: $exitCode. Output:`n$(($versionOutput | Out-String).Trim())"
+            throw "候选文件未能报告有效的 OMP 稳定版版本号，无法继续安装。退出码：$exitCode。程序输出：`n$(($versionOutput | Out-String).Trim())"
         }
         Write-InstallLog INFO binary_probe_completed @{ target = "candidate"; result = "success"; exit_code = $exitCode }
         return $versionMatch.Groups[1].Value
@@ -865,22 +891,26 @@ function Move-InstallFileWithRetry {
         [string]$Action
     )
 
-    $attempts = 5
+    $attempts = 7
     for ($attempt = 1; ; $attempt++) {
         try {
             Move-InstallFile -Source $Source -Destination $Destination
             return
         } catch {
             $failure = $_
-            if ($attempt -lt $attempts) {
+            $cause = $failure.Exception
+            while ($cause.InnerException) { $cause = $cause.InnerException }
+            $occupied = ($cause.HResult -band 0xffff) -in @(32, 33)
+            if ($occupied -and $attempt -lt $attempts) {
                 Write-InstallLog WARN "${EventPrefix}_retry" @{ result = "retry"; attempt = $attempt; attempts = $attempts }
-                Start-Sleep -Milliseconds (150 * $attempt)
+                Start-Sleep -Milliseconds ([Math]::Min(300 * $attempt, 1500))
                 continue
             }
-            Write-InstallLog ERROR "${EventPrefix}_failed" @{ result = "locked"; attempts = $attempt }
-            throw ("Cannot {0}: source '{1}' or destination '{2}' is open in another program. " +
-                "No process was ended; close the program using it (or exclude the install directory from antivirus scanning), " +
-                "then retry the install. Last error: {3}") -f $Action, $Source, $Destination, $failure.Exception.Message
+            Write-InstallLog ERROR "${EventPrefix}_failed" @{ result = $(if ($occupied) { "locked" } else { "move_failed" }); attempts = $attempt }
+            if ($occupied) {
+                throw "无法${Action}：源文件 '$Source' 或目标文件 '$Destination' 正被其他程序占用。安装器没有结束任何进程。请正常退出占用文件的程序；若占用是临时的，请稍后重试安装。"
+            }
+            throw "无法${Action}：从 '$Source' 移动到 '$Destination' 失败。请检查目录写权限和目标路径，然后重试。系统错误：$($cause.Message)"
         }
     }
 }
@@ -922,12 +952,13 @@ function Clear-InstallAsides {
 }
 
 function Install-Binary {
-    $downloaded = $false
+    $candidateAvailable = $false
+    $reusedCandidate = $false
     $verified = $false
     $installed = $false
     $failedStage = $null
-    $renameFailure = $null
     $swapFailure = $null
+    $installLock = $null
     try {
     Set-InstallStage "install_target"
     # A 32-bit host on 64-bit Windows reports PROCESSOR_ARCHITEW6432; only x64
@@ -1016,6 +1047,14 @@ function Install-Binary {
     Write-Host "Published binary time: $beijingTime (Beijing time, UTC+08:00)"
     Write-InstallLog INFO release_selected @{ result = "selected"; asset_updated_at = $publishedTime; asset_updated_at_beijing = ($beijingTime.Replace(" ", "T") + "+08:00") }
 
+    Set-InstallStage "install_lock"
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    try {
+        $installLock = [IO.File]::Open((Join-Path $InstallDir ".omp.install.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    } catch [IO.IOException], [UnauthorizedAccessException] {
+        throw "无法锁定安装目录 '$InstallDir'。请等待其他安装结束，并确认当前账户有该目录的写权限，再重新运行安装命令。系统错误：$($_.Exception.Message)"
+    }
+
     $alreadyInstalled = $false
     if ($Ref) {
         Set-InstallStage "installed_sha256"
@@ -1047,25 +1086,32 @@ function Install-Binary {
         return
     }
 
-    Set-InstallStage "download_url"
-    Write-InstallLog INFO http_request_started @{ method = "GET"; host = $CnbHost; endpoint = "release_asset_url"; timeout_ms = 60000; attempt = 1 }
-    try {
-        $redirect = Invoke-InstallWebRequest -Uri "$ReleaseBase/download/$refPath/$BinaryName" -TimeoutSec 60 -Redirect
-    } catch {
-        $failureFields = Get-InstallFailureFields $_
-        Write-InstallLog ERROR http_request_failed $failureFields
-        throw
+    Set-InstallStage "candidate_reuse"
+    $TmpPath = Find-RetainedInstallCandidate -Directory $InstallDir -ExpectedHash $expectedHash -PublishedAt $updatedAt
+    if ($TmpPath) {
+        $candidateAvailable = $true
+        $reusedCandidate = $true
+        Write-Host "复用上次保留且 SHA-256 校验通过的二进制文件。"
+        Write-InstallLog INFO candidate_reused @{ result = "verified_digest" }
+    } else {
+        Set-InstallStage "download_url"
+        Write-InstallLog INFO http_request_started @{ method = "GET"; host = $CnbHost; endpoint = "release_asset_url"; timeout_ms = 60000; attempt = 1 }
+        try {
+            $redirect = Invoke-InstallWebRequest -Uri "$ReleaseBase/download/$refPath/$BinaryName" -TimeoutSec 60 -Redirect
+        } catch {
+            $failureFields = Get-InstallFailureFields $_
+            Write-InstallLog ERROR http_request_failed $failureFields
+            throw
+        }
+        $BinaryUrl = $null
+        if ($redirect.status -ne 302 -or -not [Uri]::TryCreate($redirect.location, [UriKind]::Absolute, [ref]$BinaryUrl) -or
+            $BinaryUrl.Scheme -ne "https" -or -not $BinaryUrl.Host -or $BinaryUrl.UserInfo) {
+            Write-InstallLog ERROR http_request_failed @{ result = "invalid_redirect"; endpoint = "release_asset_url"; http_status = $redirect.status }
+            throw "CNB 没有返回有效的 HTTPS 下载地址。请稍后重新运行安装命令。"
+        }
+        Write-InstallLog INFO http_request_completed @{ result = "success"; host = $CnbHost; endpoint = "release_asset_url"; http_status = 302 }
+        $TmpPath = Join-Path $InstallDir (".omp.tmp.{0}.{1}.exe" -f $PID, [System.Guid]::NewGuid().ToString("N"))
     }
-    $BinaryUrl = $null
-    if ($redirect.status -ne 302 -or -not [Uri]::TryCreate($redirect.location, [UriKind]::Absolute, [ref]$BinaryUrl) -or
-        $BinaryUrl.Scheme -ne "https" -or -not $BinaryUrl.Host -or $BinaryUrl.UserInfo) {
-        Write-InstallLog ERROR http_request_failed @{ result = "invalid_redirect"; endpoint = "release_asset_url"; http_status = $redirect.status }
-        throw "CNB did not return an HTTPS binary download redirect."
-    }
-    Write-InstallLog INFO http_request_completed @{ result = "success"; host = $CnbHost; endpoint = "release_asset_url"; http_status = 302 }
-
-    Set-InstallStage "prepare_candidate"
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
     # Windows cannot overwrite omp.exe in place, but renaming the running
     # executable itself is permitted (only deleting its still-mapped image is
@@ -1074,27 +1120,31 @@ function Install-Binary {
     # so live sessions keep running, move the new one in, and roll back if that
     # move fails. A locked path is reported after a short bounded retry; user
     # processes are never ended.
-    Write-Host "Downloading $BinaryName..."
-    $TmpPath = Join-Path $InstallDir (".omp.tmp.{0}.{1}.exe" -f $PID, [System.Guid]::NewGuid().ToString("N"))
     $renamedAside = $false
     $rollbackFailed = $false
     $hadExisting = $false
     $OldPath = Join-Path $InstallDir (".omp.old.{0}.exe" -f [System.Guid]::NewGuid().ToString("N"))
     $rollbackGuard = "$OldPath.rollback"
     try {
-        Save-InstallBinary -Uri $BinaryUrl -OutFile $TmpPath
-        $downloaded = $true
+        if (-not $candidateAvailable) {
+            Write-Host "Downloading $BinaryName..."
+            Save-InstallBinary -Uri $BinaryUrl -OutFile $TmpPath
+            $candidateAvailable = $true
 
-        Set-InstallStage "candidate_sha256"
-        $actualHash = Get-InstallFileSha256 -Path $TmpPath
-        if (-not [string]::Equals($actualHash, $expectedHash, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "The downloaded $BinaryName SHA-256 digest does not match release $ReleaseTag; the existing install was not changed."
+            Set-InstallStage "candidate_sha256"
+            $actualHash = Get-InstallFileSha256 -Path $TmpPath
+            if (-not [string]::Equals($actualHash, $expectedHash, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "下载的 $BinaryName 与发布 $ReleaseTag 的 SHA-256 校验值不一致，原安装未被替换。请重新运行安装命令。"
+            }
         }
 
         $candidateVersion = Get-CandidateBinaryVersion -TargetPath $TmpPath
         Set-InstallLogVersion $candidateVersion
-        [IO.File]::SetLastWriteTimeUtc($TmpPath, $updatedAt)
         $verified = $true
+        if ([IO.File]::GetLastWriteTimeUtc($TmpPath) -ne $updatedAt) {
+            Set-InstallStage "candidate_timestamp"
+            [IO.File]::SetLastWriteTimeUtc($TmpPath, $updatedAt)
+        }
 
         Set-InstallStage "old_binary_rename"
         $hadExisting = Test-Path -LiteralPath $OutPath -PathType Leaf
@@ -1102,20 +1152,15 @@ function Install-Binary {
             # The aside is not stale until the candidate is committed. Create
             # its guard before the rename so other installs cannot sweep it.
             [IO.File]::WriteAllText($rollbackGuard, "")
-            try {
-                Write-InstallLog INFO old_binary_rename_started @{ target = "installed"; result = "started" }
-                Move-InstallFileWithRetry -Source $OutPath -Destination $OldPath -EventPrefix "old_binary_rename" -Action "move the installed binary aside"
-                $renamedAside = $true
-                Write-InstallLog INFO old_binary_rename_completed @{ result = "success"; old_image = "retained_aside" }
-            } catch {
-                $renameFailure = $_
-                throw
-            }
+            Write-InstallLog INFO old_binary_rename_started @{ target = "installed"; result = "started" }
+            Move-InstallFileWithRetry -Source $OutPath -Destination $OldPath -EventPrefix "old_binary_rename" -Action "移开当前安装的 OMP"
+            $renamedAside = $true
+            Write-InstallLog INFO old_binary_rename_completed @{ result = "success"; old_image = "retained_aside" }
         }
         try {
             Set-InstallStage "atomic_replace"
             Write-InstallLog INFO atomic_replace_started @{ target = "installed"; strategy = "move_candidate" }
-            Move-InstallFileWithRetry -Source $TmpPath -Destination $OutPath -EventPrefix "atomic_replace" -Action "install the new binary"
+            Move-InstallFileWithRetry -Source $TmpPath -Destination $OutPath -EventPrefix "atomic_replace" -Action "替换 OMP 可执行文件"
             $installed = $true
             Write-InstallLog INFO atomic_replace_completed @{ result = "success" }
         } catch {
@@ -1126,7 +1171,7 @@ function Install-Binary {
                 try {
                     Set-InstallStage "rollback"
                     Write-InstallLog WARN rollback_started @{ target = "installed"; source = "old_image" }
-                    Move-InstallFileWithRetry -Source $OldPath -Destination $OutPath -EventPrefix "rollback_restore" -Action "restore the previous binary"
+                    Move-InstallFileWithRetry -Source $OldPath -Destination $OutPath -EventPrefix "rollback_restore" -Action "恢复旧版 OMP"
                     $renamedAside = $false
                     Write-InstallLog INFO rollback_completed @{ result = "restored" }
                 } catch {
@@ -1154,16 +1199,16 @@ function Install-Binary {
         }
         # Keep a verified download after any failed replacement, including a
         # successful rollback, so the error report can offer a usable binary.
-        if (-not ($verified -and (Test-Path -LiteralPath $TmpPath -PathType Leaf))) {
+        if (-not (($verified -or $reusedCandidate) -and (Test-Path -LiteralPath $TmpPath -PathType Leaf))) {
             $cleanupErrors = @()
             if (Test-Path -LiteralPath $TmpPath) {
                 Remove-Item -LiteralPath $TmpPath -Force -ErrorAction SilentlyContinue -ErrorVariable +cleanupErrors
             }
             if ($cleanupErrors.Count) {
-                Write-Host "[WARN] Could not remove the temporary download: $TmpPath" -ForegroundColor Yellow
+                Write-Host "[警告] 无法删除临时下载文件：$TmpPath" -ForegroundColor Yellow
                 foreach ($cleanupError in $cleanupErrors) { Write-Host $cleanupError.Exception.Message }
                 $temporaryLiteral = "'" + $TmpPath.Replace("'", "''") + "'"
-                Write-Host "After resolving the file-lock or permission error, remove this temporary file:"
+                Write-Host "解除文件占用或修复权限后，可用以下命令删除此临时文件："
                 Write-Host "Remove-Item -LiteralPath $temporaryLiteral -Force"
             }
             try {
@@ -1190,57 +1235,58 @@ function Install-Binary {
     } catch {
         if ($_.Exception -isnot [System.Management.Automation.PipelineStoppedException]) {
             Write-InstallLog ERROR stage_failed (Get-InstallFailureFields $_)
-            if ($downloaded) {
+            if ($candidateAvailable) {
                 $failure = $_
                 if (-not $failedStage) { $failedStage = $script:InstallStage }
                 Write-Host ""
-                Write-Host "[ERROR] Installation failed after download. Stage: $failedStage" -ForegroundColor Red
-                Write-Host "Error: $($failure.Exception.Message)"
-                Write-Host "Type: $($failure.Exception.GetType().FullName); code: $($failure.Exception.HResult); category: $($failure.CategoryInfo.Category)"
-                if ($failure.InvocationInfo.PositionMessage) { Write-Host $failure.InvocationInfo.PositionMessage }
-                if ($renameFailure) { Write-Host "Old binary rename error: $($renameFailure.Exception.Message)" }
-                if ($swapFailure -and $rollbackFailed) { Write-Host "Replacement error before rollback: $($swapFailure.Exception.Message)" }
-                Write-Host "Install target: $OutPath"
-                if ($script:InstallLogPath) { Write-Host "Diagnostic log: $script:InstallLogPath" }
+                Write-Host "[错误] OMP 安装未完成。失败阶段：$failedStage" -ForegroundColor Red
+                Write-Host "原因：$($failure.Exception.Message)"
+                Write-Host "错误类型：$($failure.Exception.GetType().FullName)，错误码：$($failure.Exception.HResult)"
+                if ($swapFailure -and $rollbackFailed) { Write-Host "回滚前的替换错误：$($swapFailure.Exception.Message)" }
+                Write-Host "安装目标：$OutPath"
+                if ($script:InstallLogPath) { Write-Host "诊断日志：$script:InstallLogPath" }
                 $targetLiteral = "'" + $OutPath.Replace("'", "''") + "'"
                 if ($installed) {
-                    Write-Host "The new binary is installed, but setup did not finish. Run it directly:"
+                    Write-Host "新版文件已安装，但后续配置未完成。可用完整路径运行："
                     Write-Host "& $targetLiteral --version"
                     Write-Host "& $targetLiteral"
                 } elseif ($verified -and (Test-Path -LiteralPath $TmpPath -PathType Leaf)) {
                     $candidateLiteral = "'" + $TmpPath.Replace("'", "''") + "'"
-                    Write-Host "Verified download retained: $TmpPath"
-                    Write-Host "You can use it without replacing the installed executable:"
+                    Write-Host "已保留校验通过的文件：$TmpPath"
+                    Write-Host "重新运行相同的安装命令时，若 CNB 附件未变，安装器会复用该文件。也可先用完整路径运行："
                     Write-Host "& $candidateLiteral --version"
                     Write-Host "& $candidateLiteral"
+                } elseif ($reusedCandidate -and (Test-Path -LiteralPath $TmpPath -PathType Leaf)) {
+                    Write-Host "候选文件已保留：$TmpPath。它的校验值与当前附件一致，但本次未能确认它可以正常启动。请在解除占用后重试。"
                 } else {
-                    Write-Host "The downloaded binary was not verified; do not use it. The previous install was not replaced."
+                    Write-Host "候选文件未通过校验，请勿使用。原安装未被替换。"
                 }
                 if ($rollbackFailed -and (Test-Path -LiteralPath $OldPath -PathType Leaf)) {
                     $oldLiteral = "'" + $OldPath.Replace("'", "''") + "'"
-                    Write-Host "Previous binary retained: $OldPath"
-                    Write-Host "Close any program using the install target, then restore the previous binary:"
+                    Write-Host "旧版文件保留在：$OldPath"
+                    Write-Host "请正常退出占用安装目标的程序，然后用以下命令恢复旧版："
                     $guardLiteral = "'" + $rollbackGuard.Replace("'", "''") + "'"
                     Write-Host "try { [IO.File]::Move($oldLiteral, $targetLiteral); Remove-Item -LiteralPath $guardLiteral -Force } catch { throw }"
                 } elseif (-not $installed -and $verified -and (Test-Path -LiteralPath $OutPath -PathType Leaf)) {
-                    Write-Host "The previous installed binary is still available at $OutPath"
+                    Write-Host "原安装仍可使用：$OutPath"
                 }
                 $installLiteral = "'" + $InstallDir.Replace("'", "''") + "'"
                 $releaseLiteral = "'" + $ReleaseTag.Replace("'", "''") + "'"
-                $retryScript = if ($InstallerSourcePath) { $InstallerSourcePath } else { ".\scripts\install.ps1" }
-                $retryLiteral = "'" + $retryScript.Replace("'", "''") + "'"
-                if (-not $InstallerSourcePath) {
-                    Write-Host "Retry from a local checkout of the current CNB installer:"
+                if ($InstallerSourcePath) {
+                    $retryLiteral = "'" + $InstallerSourcePath.Replace("'", "''") + "'"
+                    Write-Host "解决上述问题后，用以下命令重试："
+                    Write-Host "`$env:PI_INSTALL_DIR = $installLiteral; & $retryLiteral -Binary -Ref $releaseLiteral"
                 } else {
-                    Write-Host "Resolve the reported error, then retry with this installer:"
+                    Write-Host "解决上述问题后，重新执行刚才的安装命令，并使用同一安装目录及 CNB 发布标签。"
                 }
-                Write-Host "`$env:PI_INSTALL_DIR = $installLiteral; & $retryLiteral -Binary -Ref $releaseLiteral"
-                Write-Host "After retrying, verify the installed file and the command found on PATH:"
+                Write-Host "重试成功后，检查已安装文件及 PATH 中实际运行的 OMP："
                 Write-Host "& $targetLiteral --version; Get-Command omp; omp --version"
             }
         }
         Complete-InstallLog "failed" $_
         throw
+    } finally {
+        if ($installLock) { $installLock.Dispose() }
     }
 }
 

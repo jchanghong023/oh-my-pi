@@ -72,6 +72,7 @@
 
 ### Fixed
 
+- Windows installer retries reuse verified CNB downloads and explain file-lock failures and recovery steps in Chinese.
 - CNB installers and the updater display binary publication times in Beijing time. CNB updates on Windows also consult automatic system proxy settings when no explicit or static proxy applies.
 - Local MCP disconnect waits for its last server process to exit so its working directory can be reused immediately.
 - On Linux without `C.UTF-8`, Bash uses an installed locale rather than emitting startup warnings.
