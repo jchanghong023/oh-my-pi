@@ -477,7 +477,7 @@ export class SessionTools {
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
 	#installedVibeToolNames = new Set<string>();
 	#displacedVibeTools: Map<string, AgentTool> | undefined;
-	#vibeRequirements = false;
+	#requirementsToolNames: ReadonlySet<string> | undefined;
 	/** Settings changes affect the ordinary roster without enabling new tools in Requirements. */
 	#requirementsDeferredToolSelection: Map<string, boolean> | undefined;
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
@@ -1216,7 +1216,7 @@ export class SessionTools {
 
 	/** True from Requirements toolset installation, before its presentation is committed. */
 	isRequirementsToolsetActive(): boolean {
-		return this.#vibeRequirements;
+		return this.#requirementsToolNames !== undefined;
 	}
 
 	/** Installs and activates the ephemeral vibe tool set. */
@@ -1233,12 +1233,13 @@ export class SessionTools {
 				throw new Error("Vibe tool names must be unique.");
 			}
 
-			this.#vibeRequirements = mode === "requirements";
+			const activeToolNames = new Set([...baseToolNames, ...vibeToolNames]);
+			this.#requirementsToolNames = mode === "requirements" ? activeToolNames : undefined;
 			try {
 				for (const tool of tools) {
 					const registered = this.#toolRegistry.get(tool.name);
 					if (registered) {
-						if (!this.#vibeRequirements || this.#builtInToolNames.has(tool.name)) continue;
+						if (!this.#requirementsToolNames || this.#builtInToolNames.has(tool.name)) continue;
 						// Requirements must run the native writer, not a same-named extension tool.
 						(this.#displacedVibeTools ??= new Map()).set(tool.name, registered);
 					} else {
@@ -1248,9 +1249,9 @@ export class SessionTools {
 					this.#builtInToolNames.add(tool.name);
 				}
 
-				await this.#applyActiveToolsByName([...new Set([...baseToolNames, ...vibeToolNames])]);
+				await this.#applyActiveToolsByName([...activeToolNames]);
 			} catch (error) {
-				if (this.#vibeRequirements) this.#uninstallVibeTools();
+				if (this.#requirementsToolNames) this.#uninstallVibeTools();
 				throw error;
 			}
 		});
@@ -1305,7 +1306,7 @@ export class SessionTools {
 			}
 			this.#displacedVibeTools = undefined;
 		}
-		this.#vibeRequirements = false;
+		this.#requirementsToolNames = undefined;
 	}
 
 	#getEditModeSession() {
@@ -1771,7 +1772,10 @@ export class SessionTools {
 		signal?.throwIfAborted();
 		// Special tools are never selected: their presentation follows the command
 		// transport and whether each has something to act on.
-		toolNames = normalizeToolNames(toolNames).filter(name => !SPECIAL_TOOL_NAMES.has(name));
+		const requirementsToolNames = this.#requirementsToolNames;
+		toolNames = normalizeToolNames(toolNames).filter(
+			name => !SPECIAL_TOOL_NAMES.has(name) && (!requirementsToolNames || requirementsToolNames.has(name)),
+		);
 		// Goal mode may have been enabled after session creation, leaving the
 		// registry without `goal`. Register it before resolving the selection so
 		// `#enterGoalMode`'s `[...tools, "goal"]` request is honored instead of
@@ -1816,7 +1820,7 @@ export class SessionTools {
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
 		}
-		if (!commandTransportActive && !this.#vibeRequirements) {
+		if (!commandTransportActive && !requirementsToolNames) {
 			const planModeEnabled = this.#host.planModeEnabled();
 			for (const name of SPECIAL_TOOL_NAMES) {
 				const special = this.#toolRegistry.get(name);
@@ -2916,7 +2920,7 @@ export class SessionTools {
 
 	#setThinkToolActive(enabled: boolean): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
-			if (this.#vibeRequirements) return true;
+			if (this.#requirementsToolNames) return true;
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
 				if (active.includes("think")) {
@@ -2956,7 +2960,7 @@ export class SessionTools {
 			// tool command state the reconcile may release.
 			const enabled = new Set(this.getEnabledToolNames());
 			const delta = await reconcile(name => this.#builtInToolNames.has(name));
-			const inRequirements = this.#vibeRequirements;
+			const inRequirements = this.isRequirementsToolsetActive();
 			const deferred =
 				this.#requirementsDeferredToolSelection ??
 				(inRequirements && (delta.removed.length > 0 || delta.added.length > 0)

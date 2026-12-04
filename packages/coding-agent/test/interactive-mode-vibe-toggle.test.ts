@@ -65,7 +65,7 @@ const workModes = [
 
 function showsMode(rows: readonly string[], command: WorkModeId | "vibe"): boolean {
 	// Ignore the mode notices and the warning shown when another mode is requested.
-	const label = command === "vibe" ? /\bVibe\b(?! mode\b)/ : new RegExp(`(?<!Exit )/${command}\\b`);
+	const label = command === "vibe" ? /\bVibe\b(?! mode\b)/ : new RegExp(`(?<!Exit )/${command}\\b(?! mode\\b)`);
 	return rows.some(row => label.test(row));
 }
 
@@ -791,11 +791,15 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await session.setActiveToolsByName(ordinary);
 			const { calls } = scriptStream();
 			const warning = vi.spyOn(mode, "showWarning");
+			const status = vi.spyOn(mode, "showStatus");
 			void mode.getUserInput();
 			const waiter = mode.onInputCallback;
 			await submitCommand(`/${command}`);
 			const state = command === "vibe" ? { enabled: true } : { enabled: true, workModeId: command };
 			expect(session.getVibeModeState()).toEqual(state);
+			if (command === "requirements") {
+				expect(status).toHaveBeenCalledWith(expect.stringMatching(/^\/requirements\b.*\bread-only scout\b/));
+			}
 			expect((await suggestion(command, prefix))?.description).toBe(`${label}: on`);
 			expect((await suggestion(other, `/${other}`))?.description).toBe(`/${other}: off`);
 			await term.waitFor(rows => showsMode(rows, command));
@@ -811,6 +815,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 			await submitCommand(`/${command} Must not run either`);
 			expect(session.getVibeModeState()).toBeUndefined();
+			if (command === "requirements") expect(status).toHaveBeenCalledWith("/requirements mode disabled.");
 			expect(session.getActiveToolNames().toSorted()).toEqual(ordinary);
 			expect((await suggestion(command, prefix))?.description).toBe(`${label}: off`);
 			await term.waitFor(rows => !showsMode(rows, command));
@@ -912,9 +917,13 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await close(target);
 			await h.mode.init({ suppressWelcomeIntro: true });
 			await h.mode.handleVibeModeCommand();
+			const status = vi.spyOn(h.mode, "showStatus");
 
 			expect(await h.session.switchSession(file)).toBe(true);
 			expect(h.session.getVibeModeState()).toEqual({ enabled: true, workModeId: command });
+			if (command === "requirements") {
+				expect(status).toHaveBeenCalledWith(expect.stringMatching(/^\/requirements\b.*\bread-only scout\b/));
+			}
 			await h.term.waitFor(rows => showsMode(rows, command));
 			expect(showsMode(h.term.screen(), "vibe")).toBe(false);
 			expect(h.session.getActiveToolNames().toSorted()).toEqual(

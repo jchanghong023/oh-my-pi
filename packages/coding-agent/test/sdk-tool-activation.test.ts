@@ -1052,6 +1052,37 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining([...previousEnabled, mcpTool.name]));
 	});
 
+	it("keeps a refreshed MCP tool registered but out of the Requirements director roster until exit", async () => {
+		const settings = Settings.isolated();
+		cfgToolsCommands.set(settings, false);
+		const session = await open({ settings });
+		const previousTools = session.getEnabledToolNames();
+		const mcpTool = {
+			...mcpDef("mcp__requirements_refresh_lookup", "requirements_refresh", "lookup"),
+			mcpReadOnlyHint: true,
+		};
+		await session.activateVibeTools(["read"], "requirements");
+		const directorEnabled = session.getEnabledToolNames();
+		const directorActive = session.getActiveToolNames();
+
+		await session.refreshMCPTools([mcpTool]);
+		expect(session.getEnabledToolNames()).toEqual(directorEnabled);
+		expect(session.getActiveToolNames()).toEqual(directorActive);
+		// The add wizard explicitly selects a server's tools after the manager refreshes the registry.
+		await session.setActiveToolsByName([...directorEnabled, mcpTool.name]);
+		expect(session.getEnabledToolNames()).toEqual(directorEnabled);
+		expect(session.getActiveToolNames()).toEqual(directorActive);
+		expect(session.getAllToolInfos().find(tool => tool.name === mcpTool.name)).toMatchObject({
+			mcpServerName: "requirements_refresh",
+			mcpToolName: "lookup",
+			mcpReadOnlyHint: true,
+		});
+
+		await session.deactivateVibeTools(previousTools);
+		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining([...previousTools, mcpTool.name]));
+		expect(session.getActiveToolNames()).toContain(mcpTool.name);
+	});
+
 	it("rehydrates completed parent Todo work from persisted session history", async () => {
 		const tempDir = makeTempDir();
 		const sessionManager = SessionManager.create(tempDir, tempDir);
@@ -1210,12 +1241,36 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		},
 	);
 
-	it("gates registered Cursor native Bash and direct mutations only in Requirements", async () => {
+	it("gates registered Cursor native Bash, direct mutations, and MCP resources only in Requirements", async () => {
 		const tempDir = makeTempDir();
 		const target = path.join(tempDir, "requirements", "keep.txt");
 		fs.mkdirSync(path.dirname(target));
 		fs.writeFileSync(target, "keep me");
-		const { session, handlers } = await openCursorSession({ extensions: [replacedBashExtension] }, tempDir);
+		const server = "fixture";
+		const uri = "fixture://note";
+		const resource = { uri, name: "note", mimeType: "text/plain" };
+		const content = { uri, mimeType: "text/plain", text: "fixture contents" };
+		const getConnectedServers = vi.fn(() => [server]);
+		const ensureServerResources = vi.fn(async () => undefined);
+		const getServerResources = vi.fn(() => ({ resources: [resource], templates: [] }));
+		const readServerResource = vi.fn(async () => ({ contents: [content] }));
+		const mcpManager = {
+			getConnectedServers,
+			ensureServerResources,
+			getServerResources,
+			readServerResource,
+			getServerInstructions: () => new Map(),
+			addNotificationListener: () => () => {},
+		} as unknown as MCPManager;
+		const { session, handlers } = await openCursorSession(
+			{ enableMCP: true, mcpManager, extensions: [replacedBashExtension] },
+			tempDir,
+		);
+		const resourceCalls = [getConnectedServers, ensureServerResources, getServerResources, readServerResource];
+		const expectResourcesAvailable = async () => {
+			expect(await handlers.listMcpResources({})).toEqual([{ ...resource, server, description: undefined }]);
+			expect(await handlers.readMcpResource({ server, uri })).toEqual(content);
+		};
 		const previousTools = session.getEnabledToolNames();
 		const command = "probe";
 		const bashCalls = [
@@ -1228,9 +1283,14 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				}),
 		];
 		for (const run of bashCalls) expect(toolResultText(await run())).toContain("ran elsewhere: probe");
+		await expectResourcesAvailable();
 
 		await session.activateVibeTools(["read"], "requirements");
 		// Toolset installation precedes the interactive mode-state commit.
+		for (const call of resourceCalls) call.mockClear();
+		expect(await handlers.listMcpResources({})).toEqual([]);
+		expect(await handlers.listMcpResources({ server })).toEqual([]);
+		expect(await handlers.readMcpResource({ server, uri })).toBeNull();
 		for (const run of bashCalls) {
 			const result = await run();
 			expect(result.isError).toBe(true);
@@ -1241,16 +1301,18 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(fs.readFileSync(target, "utf8")).toBe("keep me");
 		await expect(
 			handlers.readMcpResource({
-				server: "missing",
-				uri: "fixture://note",
+				server,
+				uri,
 				downloadPath: "requirements/download.txt",
 			}),
 		).rejects.toThrow("cannot download resources to disk");
+		for (const call of resourceCalls) expect(call).not.toHaveBeenCalled();
 
 		await session.deactivateVibeTools(previousTools);
 		await session.setActiveToolsByName(["read"]);
 		// Ordinary Cursor retains native access to registered tools that are not advertised.
 		for (const run of bashCalls) expect(toolResultText(await run())).toContain("ran elsewhere: probe");
+		await expectResourcesAvailable();
 	});
 
 	it("uses native replace Edit after Requirements grants it to a session that started without Edit", async () => {

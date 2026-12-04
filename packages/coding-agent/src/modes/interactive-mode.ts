@@ -5747,7 +5747,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				});
 			}
 			this.showStatus(
-				`Vibe mode enabled. You direct ${workModeId ? "worker sessions" : "fast/good worker sessions"}; toolset is read + optional parent Todo + vibe tools.`,
+				workModeId === "requirements"
+					? "/requirements mode enabled. Delegate research to read-only scout workers."
+					: `Vibe mode enabled. You direct ${workModeId ? "worker sessions" : "fast/good worker sessions"}; toolset is read + optional parent Todo + vibe tools.`,
 			);
 		};
 		// Unlike Vibe and Team, Requirements changes the write boundary. Stop the old turn
@@ -5773,6 +5775,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Finish both before aborting the turn and recording the exit.
 		const inFlight = this.#vibeModeEntry;
 		if (inFlight) await inFlight.promise;
+		const modeLabel = this.session.getVibeModeState()?.workModeId === "requirements" ? "/requirements" : "Vibe";
 		// Drain paused: a queued message must not restart on the still-live vibe tools (#8326).
 		let killed = 0;
 		await this.session.withQueueDrainPaused(async () => {
@@ -5788,8 +5791,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#updateVibeModeStatus();
 		this.showStatus(
 			killed > 0
-				? `Vibe mode disabled. Killed ${killed} worker session${killed === 1 ? "" : "s"}.`
-				: "Vibe mode disabled.",
+				? `${modeLabel} mode disabled. Killed ${killed} worker session${killed === 1 ? "" : "s"}.`
+				: `${modeLabel} mode disabled.`,
 		);
 	}
 

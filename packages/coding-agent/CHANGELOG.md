@@ -71,6 +71,7 @@
 
 ### Fixed
 
+- `/requirements` keeps MCP tools off the director's toolset even when servers are added or refreshed, and blocks Cursor from listing or reading MCP resources directly. Entry and resume notices identify `/requirements` and its read-only `scout`; the exit notice names `/requirements`.
 - Windows installer retries reuse verified CNB downloads and explain file-lock failures and recovery steps in Chinese.
 - CNB installers and the updater display binary publication times in Beijing time. CNB updates on Windows also consult automatic system proxy settings when no explicit or static proxy applies.
 - Local MCP disconnect waits for its last server process to exit so its working directory can be reused immediately.
