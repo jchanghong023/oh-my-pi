@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
 import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
@@ -8,7 +9,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { openDaemonTouch } from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import { disposeAllVmContexts, resetVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
-import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import {
+	disposeAllKernelSessions,
+	disposeKernelSessionsByOwner,
+	executePython,
+} from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { checkPythonKernelAvailability } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
@@ -162,10 +167,12 @@ describe("eval write() journaling", () => {
 			"subprocess.run([sys.executable, '-c', \"open('child.txt', 'w').write('child\\\\n')\"], check=True)",
 		].join("\n");
 		const sessionId = `eval-io-journal-${crypto.randomUUID()}`;
-		const result = await executePython(code, { cwd: root, sessionId, toolSession: session });
+		const options = { cwd: root, sessionId, kernelOwnerId: sessionId, toolSession: session };
+		cleanups.push(() => disposeKernelSessionsByOwner(sessionId));
+		const result = await executePython(code, options);
 		expect(result.exitCode).toBe(0);
 		// A later cell logs into its own touch log: only what it changes is recorded again.
-		await executePython("open('keep.txt', 'w').write('three\\n')", { cwd: root, sessionId, toolSession: session });
+		await executePython("open('keep.txt', 'w').write('three\\n')", options);
 
 		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
 		expect(draft.selection().map(change => change.path)).toEqual(["child.txt", "gone.txt", "keep.txt"]);
@@ -174,8 +181,8 @@ describe("eval write() journaling", () => {
 			(entry): entry is ChangeRecord => entry.type === "change" && entry.path === path.join(root, "keep.txt"),
 		);
 		expect(await journal.snapshots(keep)).toEqual([
-			{ agent: "Main", before: "one\n", after: "two\n" },
-			{ agent: "Main", before: "two\n", after: "three\n" },
+			{ agent: "Main", before: "one\n", after: `two${os.EOL}` },
+			{ agent: "Main", before: `two${os.EOL}`, after: `three${os.EOL}` },
 		]);
 	});
 });

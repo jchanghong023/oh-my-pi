@@ -28,6 +28,10 @@
 
 以下记录来自本轮 45 项审查中已修复、可在上游发布版确认的缺陷。基线是已确认受影响的发布版；本地最新可查的 `refs/remotes/upstream/main`（`58c543866c`）用于另行核对，未发现以下条目的等效修复，未 fetch。验证引用既有验收：Windows 根目录 `bun run check` 通过，`bun run test:changed` 11,563 通过、326 跳过、0 失败；Windows Rust 验收 6,867 通过、21 跳过，文档测试 8 通过、30 忽略；Ubuntu Rust 验收 8,236 通过、58 失败、68 跳过，不视为 Linux 整体通过。
 
+v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `Job` 装箱，并让 Windows 的进程输出查询和 `timeout` 空清扫不再触发对应 Clippy 错误。这些已解决的 Rust 门禁问题不再作为活动缺陷跟踪；fork 的 Unix 子进程身份追踪仍适用，见下文。
+
+**v19.4.3 Windows 验收夹具适配（非产品缺陷）：** `eval/write-journal.test.ts` 的 Python 文件写入用例保留对两次写入快照的精确断言。初始文件仍是 LF；Python 文本模式的写入按平台断言换行（Windows 为 CRLF）。删除临时工作目录前释放该用例复用的 Python 内核，不修改产品行为。上游用例采用等效断言和清理顺序后移除此适配。
+
 ##### 选择性提交误覆盖独立暂存的重命名目标
 
 - 基线：`b28a3d938d`（v19.4.0；v19.4.1 仍受影响）。
@@ -66,6 +70,7 @@
 - 本地修复：`crates/shell/src/tools/{mod,timeout,extra}.rs` 绑定进程身份，清除确认退出的记录身份，并在发送信号时校验目标。
 - 验证：Ubuntu Rust 验收中的进程转交存活回归通过；未尝试制造真实 PID 复用。
 - 上游状态：未提交。
+- 本轮复核：v19.4.3 仍按 PID 判断存活并向 PID 或进程组发信号。保留基于进程身份的超时清扫；fork 的调用者只在 Unix 收尾，因而不引入上游的 Windows 空清扫。
 - 移除条件：上游的存活检查和信号派送均拒绝退出或身份不匹配的旧记录。
 
 ##### Unix VFS 重新打开文件时未重新检查 ACL
@@ -76,6 +81,7 @@
 - 本地修复：`crates/vfs/src/{fs,file}.rs` 移除宿主文件池；每次按路径重新打开均交由 OS，既有打开句柄仍有效。
 - 验证：Ubuntu Rust 的路径和权限用例通过，但以 root 运行未进入拒绝分支；macOS ACL 专项未运行。
 - 上游状态：未提交。
+- 本轮复核：v19.4.3 的 Windows 路径查找不会替代 Unix 的重新打开权限检查。继续使用独立的宿主打开操作。
 - 移除条件：上游重新打开时执行当前权限检查，同时保留已打开句柄的原有语义。
 
 ##### Unix VFS 在重命名或删除后混用独立句柄的偏移
@@ -86,6 +92,7 @@
 - 本地修复：`crates/vfs/src/{fs,file}.rs` 移除宿主文件池；独立打开各有原生句柄，仅显式克隆共享偏移。
 - 验证：Ubuntu Rust 的 `scoped_native_descriptors_keep_independent_offsets_after_rename_or_unlink` 和原生锁释放用例通过。
 - 上游状态：未提交。
+- 本轮复核：v19.4.3 未移除文件池。保留独立打开的原生句柄，并接入上游的 Windows 路径查找。
 - 移除条件：上游在路径变化后仍保持独立打开的偏移和锁语义。
 
 ##### 超长 Shell 标准输入仍执行未完成的语句
@@ -264,17 +271,6 @@
 - 本轮复核：本地上游仍有对应断言差异，历史验证保留为测试证据。后续按 `AGENTS.md` 逐项确认改动是否覆盖 fork 自有的路径或序列化行为。仅修正基线测试平台假设的差异应交上游处理，并复核本地保留理由。本轮未在 Windows 重新实测。
 - 移除条件：上游断言不再依赖 POSIX 路径表示，且这些用例仍覆盖原有路径和序列化约定。
 
-##### v19.4.0 的 `timeout` 导致 Windows Rust 门禁失败
-
-- 基线：`b28a3d938d`（v19.4.0）。
-- 症状：Windows 上 `bun run check` 的 Rust 半边退出 101，阻止默认开发门禁通过。
-- 根因：`timeout` 收尾在非 Unix 目标上调用空的 `SpawnLog::sweep`；Clippy 分别报告调用者可为 `const fn` 和空方法未使用 `self`。
-- 本地修复：`crates/shell/src/tools/{timeout,mod}.rs` 仅在 Unix 编译收尾清扫，删除非 Unix 空方法，不改变任一平台的清扫行为。
-- 验证：Windows x64 上 `bun run check` 修复前复现 `missing_const_for_fn` / `unused_self`（退出 101），修复后退出 0。
-- 上游状态：未提交。
-- 本轮复核：保留。上游仍编译非 Unix 空 `sweep` 并从 `finish` 调用，本地 Unix 限定仍有差异。Windows Rust 门禁待复验。
-- 移除条件：上游版本通过 Windows Rust 门禁且保留原有 Unix 收尾清扫。
-
 ##### 子代理近期输出预览误删真实退出码行
 
 - 基线：`828ffec8b1`（v19.3.0）
@@ -359,18 +355,6 @@
 - 验证：历史 Windows 专项覆盖原生探针、stats 路径、模型目录和 daemon 清理；`bun run test:changed --parallel=8` 11255 pass / 278 skip / 0 fail，`bun run check:ts` 和 `bun run check:rs` exit 0，`bun run test:rs` 6773 pass / 21 skip / 0 fail。
 - 上游状态：未提交
 - 移除条件：上游测试在同盘与跨盘 TEMP、带 provider 环境密钥、完整 loader 复制清单及 Windows 句柄释放延迟下运行后，删除本地适配。
-
-##### Rust 门禁在固定工具链下失败（rustfmt 与 clippy）
-
-- 基线：`49dc75e819`（`upstream/main` `d57098104d` 同样存在）
-- 分类：上游代码缺陷，本地修复保留。
-- 症状：原基线的 Rust 门禁因格式和 Clippy 退出 1/101。当前仍需核查 `crates/shell/src/session.rs` 的 `large_enum_variant` 与 `crates/natives/src/ps.rs` 的 `missing_const_for_fn` 两项。
-- 根因：上游 `Request::Run` 仍直接持有 `Job`。`process_output_files` 在部分平台上的实现可为常量函数，Unix 实现须读 `/proc` 或 libproc。
-- 本地修复：`crates/shell/src/session.rs` 的 `Request::Run` 使用 `Box<Job>` 并在接收时拆箱。`crates/natives/src/ps.rs` 局部允许不能跨平台修复的 `missing_const_for_fn`。
-- 验证：`bun run check` exit 0（`check:ts` 与 `check:rs` 均通过，仅剩基线既有的 `omp-xfs` 未使用 `serde_json` 依赖警告，不阻断门禁）。
-- 上游状态：未提交
-- 本轮复核：`Request::Run` 的装箱与 `process_output_files` 的 Clippy 豁免仍有本地差异，待 Windows Rust 门禁确认。
-- 移除条件：上游在固定工具链下通过 `cargo fmt --all --check` 与 `clippy -D warnings` 后删除本地改动。
 
 ##### Windows 下取消 JS Eval 丢失同步输出
 

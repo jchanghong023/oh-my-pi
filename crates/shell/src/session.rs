@@ -842,7 +842,7 @@ impl Drop for CancelOnDrop<'_> {
 
 /// What the driver is asked to do.
 enum Request {
-	/// Run a command.
+	/// Run a command (boxed: a job is far larger than the other requests).
 	Run(Box<Job>),
 	/// Count the background jobs running an external.
 	LiveJobs(flume::Sender<usize>),

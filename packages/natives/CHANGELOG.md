@@ -13,6 +13,8 @@
 - The published native core now includes `native/offline-root.js` and its type declarations, so `@oh-my-pi/pi-natives` imports after installation.
 - Local native addon builds keep recovery copies through failed rebuilds and clean them up only after successfully reinstalling the same addon variant.
 
+## [19.4.3] - 2026-12-04
+
 ### Breaking Changes
 
 - Removed `TtyWriter`; nothing used it since the TUI writes terminal output through its own sink

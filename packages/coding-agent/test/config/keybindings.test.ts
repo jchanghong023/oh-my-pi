@@ -16,13 +16,7 @@ import {
 import { appFollowUpKeys, matchesAnyKey } from "@oh-my-pi/pi-coding-agent/config/keybindings/matchers";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
-import {
-	__resetDirsFromEnvForTests,
-	getAgentDir,
-	getProfileRootDir,
-	removeWithRetries,
-	setProfile,
-} from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getAgentDir, removeWithRetries, setProfile } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 
 /** The key event a terminal sends for `raw`, as the pi-tui driver decodes it. */
@@ -248,28 +242,23 @@ describe("KeybindingsManager.create", () => {
 		expect(await ymlExists(defaultAgentDir)).toBe(false);
 	});
 
-	it("merges default user keybindings when create uses the active profile with no arguments (#4867)", async () => {
-		const saved = ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"].map(
-			name => [name, process.env[name]] as const,
-		);
+	it("inherits default bindings and applies active-profile overrides under an absolute OMP_CONFIG_ROOT", async () => {
+		const restoreDirs = __saveDirsForTests();
+		const configRoot = process.env.OMP_CONFIG_ROOT;
 		try {
-			process.env.PI_CONFIG_DIR = path.relative(os.homedir(), tempDir);
-			__resetDirsFromEnvForTests();
-			const activeProfile = path.join(getProfileRootDir("work"), "agent");
-			await writeKeybindingsYaml(path.join(getProfileRootDir(undefined), "agent"), {
+			process.env.OMP_CONFIG_ROOT = tempDir;
+			await writeKeybindingsYaml(path.join(tempDir, "agent"), {
 				"app.session.fork": "ctrl+f",
 				"app.session.new": "ctrl+n",
 			});
-			await writeKeybindingsYaml(activeProfile, { "app.session.fork": "alt+f" });
+			await writeKeybindingsYaml(profileAgentDir, { "app.session.fork": "alt+f" });
 			setProfile("work");
-			expect(getAgentDir()).toBe(activeProfile);
+			expect(getAgentDir()).toBe(profileAgentDir);
 			expectKeys(KeybindingsManager.create(), { "app.session.new": ["ctrl+n"], "app.session.fork": ["alt+f"] });
 		} finally {
-			for (const [name, value] of saved) {
-				if (value === undefined) delete process.env[name];
-				else process.env[name] = value;
-			}
-			__resetDirsFromEnvForTests();
+			if (configRoot === undefined) delete process.env.OMP_CONFIG_ROOT;
+			else process.env.OMP_CONFIG_ROOT = configRoot;
+			restoreDirs();
 		}
 	});
 });

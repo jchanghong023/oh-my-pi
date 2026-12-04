@@ -7,6 +7,8 @@
 - Added `OMP_CONFIG_ROOT` for persistent configuration and session data; Linux company intranet sessions keep caches, logs, and statistics in private shared memory.
 - Company intranet logging defaults to immediate warnings and errors; `OMP_LOG_LEVEL` changes the level.
 
+## [19.4.3] - 2026-12-04
+
 ### Breaking Changes
 
 - Replaced the stderr guard (`suppressTerminalStderr`, `restoreTerminalStderr`, `setStderrRedirectTarget`, `isTerminalStderrSuppressed`) with the terminal output guard (`guardTerminalOutput`, `releaseTerminalOutput`, `setTerminalOutputRedirectTarget`, `isTerminalOutputGuarded`, `terminalOutputFd`), which can also keep stdout off the terminal
