@@ -1,7 +1,7 @@
 {
 	"name": "omp",
 	"private": true,
-	"upstreamBaseline": "52b733a8e788d9538263b1705a9eb0780938a374",
+	"upstreamBaseline": "fc690c544c205744005b58e890d0592726500290",
 	"homepage": "https://omp.sh",
 	"license": "MIT",
 	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },

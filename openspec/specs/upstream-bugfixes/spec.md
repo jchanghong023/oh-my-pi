@@ -98,16 +98,6 @@
 - 上游状态：未提交。
 - 移除条件：上游在脚本读取错误后不执行未完成语句，并保留正常 EOF 行为。
 
-##### Rust RPC SDK 缺少 `noop` 字段而无法编译
-
-- 基线：`4d358eb90b`（v19.4.1）。
-- 症状：Rust RPC SDK 库无法编译。
-- 根因：生成的 `HostToolResultPayload` 新增 `noop`，手写的纯文本及错误结果构造未同步。
-- 本地修复：`sdk/rust/omp-rpc/src/host_tool.rs` 在共享构造器将可选 `noop` 留空，不改变发送内容。
-- 验证：Windows 的 `cargo check --lib --locked` 通过；`--all-targets` 仍受已有的仅 Unix smoke 目标限制。
-- 上游状态：未提交。
-- 移除条件：上游手写构造器与 wire schema 一致，SDK 库通过编译。
-
 ##### Python RPC SDK 无法提交 booldeck 回答
 
 - 基线：`b28a3d938d`（v19.4.0；v19.4.1 仍受影响）。
@@ -250,17 +240,6 @@
 
 本轮以 fork 候选 `24aa3a5b5b` 对照本地已有的 `refs/remotes/upstream/main`（`aa144e7187`）做源码和历史复核。各条的「基线」仍指最早记录的受影响版本。「验证」记载原有结果。本轮的静态差异不视为新的平台测试结果。
 
-##### 遗留会话草稿标记拖慢或阻断 `omp mv`
-
-- 基线：`4d358eb90b`（v19.4.1）。
-- 症状：Windows 变更门禁中，迁移会话及历史的用例反复在 5 秒超时；崩溃留下的未完成草稿标记也可使 `omp mv` 报 JSON 解析错误。
-- 根因：`findActiveSessionDraft` 会打开并解析共享目录中的所有草稿标记，只有路径匹配后才检查租约；已退出进程留下的标记越多，迁移检查越慢。
-- 本地修复：`session-storage.ts` 先按标记文件名探测对应系统租约，仅跳过确认无持有者的标记；仍在使用或探测不明的标记保留原有检查，不删除文件。
-- 验证：Windows x64 上，共享目录含 1,943 个标记；8 路并行的对照中，草稿检查耗时由 1,228–1,306 ms 降至 126–158 ms。残缺的遗留标记使新增回归用例在修复前失败；修复后租约与迁移专项验证 45 通过、1 跳过。
-- 上游状态：未提交。
-- 本轮复核：保留。对照本地 `upstream/main@aa144e7187`，上游仍在读取标记后检查租约。本地在读取前跳过确认无持有者的标记，并继续检查探测不明的标记。本轮未在 Windows 重新实测。
-- 移除条件：上游在读标记前排除已结束的租约，或提供等效修复，且不放过活跃草稿。
-
 ##### Windows 上 ACP、规则、记忆与 Eval 测试删除临时目录失败
 
 - 基线：`b28a3d938d`（v19.4.0）。
@@ -285,17 +264,6 @@
 - 本轮复核：本地上游仍有对应断言差异，历史验证保留为测试证据。后续按 `AGENTS.md` 逐项确认改动是否覆盖 fork 自有的路径或序列化行为。仅修正基线测试平台假设的差异应交上游处理，并复核本地保留理由。本轮未在 Windows 重新实测。
 - 移除条件：上游断言不再依赖 POSIX 路径表示，且这些用例仍覆盖原有路径和序列化约定。
 
-##### 原生托盘断言遗漏新增的 `hub` 字段
-
-- 基线：`b28a3d938d`（v19.4.0）。
-- 症状：托盘可见及隐藏时的原生节点属性与测试期望不符。
-- 根因：上游提交 `a1f8d76df5` 添加 `omp.tray.hub`，让不显示托盘的宿主仍可打开代理中心，但未同步精确属性断言。
-- 本地修复：`ui/dock/native.test.tsx` 在可见及隐藏两种状态均断言 `hub: true`，不改变协议或渲染行为。
-- 验证：Windows x64 上 `bun run test:changed` 通过，0 个失败，未新增跳过。
-- 上游状态：本地 `main` 已包含 `87a1030d5f` 的两态断言。本地跟踪的 `upstream/main@aa144e7187` 尚未包含该提交。
-- 本轮复核：保留。对照本地 `upstream/main@aa144e7187`，`native.test.tsx` 的可见及隐藏状态断言均仍缺 `hub`。同步到含等效断言的上游基线后再复核移除。本轮未在 Windows 重新实测。
-- 移除条件：上游测试覆盖两种状态下的 `hub` 协议字段。
-
 ##### v19.4.0 的 `timeout` 导致 Windows Rust 门禁失败
 
 - 基线：`b28a3d938d`（v19.4.0）。
@@ -306,17 +274,6 @@
 - 上游状态：未提交。
 - 本轮复核：保留。上游仍编译非 Unix 空 `sweep` 并从 `finish` 调用，本地 Unix 限定仍有差异。Windows Rust 门禁待复验。
 - 移除条件：上游版本通过 Windows Rust 门禁且保留原有 Unix 收尾清扫。
-
-##### 会话已空闲时状态栏仍转圈和计时
-
-- 基线：`828ffec8b1`（v19.3.0）。
-- 症状：会话已回到空闲，状态栏的运行图标仍转动，运行耗时继续累加。fork 的 Compact 面板也可能同时显示 `Waiting for input` 和活动扫光。
-- 根因：上游 `AgentSession` 先发布空闲状态，状态栏的活动计时器却依赖串行终端事件处理中的 `agent_end`。该事件延迟、未送达或在会话转换时省略，都会使计时器继续运行。
-- 本地修复：`SessionStatusLine` 收到当前视图会话的 `idle` 通知时立即结束计时并刷新，Compact 扫光随同一状态停止。
-- 验证：Windows、Bun 1.4.4 上，`status-line-time-spent.test.ts` 的回归用例修复前失败、修复后通过，确认只收到 `idle` 时转圈停止、累计耗时冻结。
-- 上游状态：未提交。
-- 本轮复核：保留。上游时钟改动未增加本地的 `subscribeRunState` 空闲收尾，缺少 `agent_end` 的路径仍需要本地修复。当前候选待复验。
-- 移除条件：上游状态栏能在没有 `agent_end` 的情况下随会话进入空闲而停止转圈和计时。
 
 ##### 子代理近期输出预览误删真实退出码行
 
@@ -362,7 +319,6 @@
   - `omp-builtins`：`ast_grep` 的 `new_yes_*` 用 `/` 拼期望路径；`direnv::configuration_file_is_honored` 期望 `trusted/.env`；`jq` 对目录操作数期望 GNU `Is a directory`；`rsync::transport::tcp::unresolvable_host_reports_getaddrinfo` 依赖 DNS 失败；`sd` 的夹具文件名 `nul` 是 Windows 保留设备名；`sed` 的目录操作数/`e` 命令期望 POSIX errno 与 `\n`；`watchexec` 期望 `/p`；4 个 `xargs` 用例依赖 `sh`；`perl` 差分语料固定 Linux `/usr/bin/perl` 的字节（922/947 失败），其余 perl 用例受 `:crlf` 影响。
   - `omp-shell`：trace 脚本路径未 shell 引用导致反斜杠被吃掉；EOF 不完整 UTF-8 在 Windows ACP 下返回 `?` 而非 U+FFFD；`urlmap` 列表期望未引用 Windows 路径；`TERM=dumb` 期望系统 terminfo 数据库（Windows 无）；`obash` 用例依赖 `/usr/bin/{true,wc,tr}`；取消用例依赖 100ms 超时竞态。
   - `omp-natives`：`desktop::win32::window` 用例在 DPI 非感知线程中混用虚拟化坐标与 DWM 物理像素。
-  - `omp-ast`：两个 wasm 语法用例直接以 `0xc0000005` 访问违规中止（`tree_sitter::WasmStore` 在 Windows 上首次加载 wasm 语法即崩溃）。
 - 根因：上游门禁只在 Linux/POSIX 运行；语料、路径拼接、errno 文本、可执行文件解析、terminfo 数据库与 DPI 语义均按 Linux 假设编写。
 - 本地修复（按当前代码适配）：
   - `crates/builtins/src/{ast_grep,rsync/transport/tcp,sd,watchexec/tests,xargs}.rs`、`direnv/tests.rs`、`jq.rs`：期望值改用 `Path::join`/`MAIN_SEPARATOR`；`nul` 夹具改 `has-nul`；rsync 主机嵌入 NUL 使 `getaddrinfo` 确定性失败；xargs 在 Windows 用 `cmd.exe`/内建 `echo` 替代 `sh`。
@@ -370,29 +326,24 @@
   - `perl/mod.rs` 的差分语料改为 `#[cfg(all(test, target_os = "linux"))]`；`perl/rx/mod.rs` 两个用例先 `binmode STDOUT`。
   - `crates/shell`：trace 用例用 `sh_single_quote` 引用脚本路径；`output_decode` 用例在 Windows 固定 UTF-8 fallback；`urlmap` 期望用同一 `quote_arg`；terminfo 用例增加 Windows 能力块；`obash` 用 `CARGO_BIN_EXE_obash` 作外部命令；取消用例改用 oneshot 启动信号 + 显式 abort token。
   - `crates/natives/src/desktop/win32/window.rs`：测试线程设 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE`、`DwmFlush()`，用 `move_window_by()` 替代混用坐标的 `place()`，测试后恢复上下文；产品代码不变。
-  - `crates/ast/src/language/grammar.rs`：wasm 语法测试模块改为 `#[cfg(all(test, feature = "wasm", not(windows)))]`，Windows 上不运行（wasmtime 29 的 wasm store 在 Windows 崩溃）；产品代码不变。
-- 验证：上述文件 `cargo nextest run -p <crate> -E '<filter>'` 全部通过（builtins 14/14、perl 112/112、shell 6/6、natives window 3/3、ast 153/153 + 1 skip，均为 Windows x64）；最终 `bun run test:rs` 6752 pass / 21 skip / 0 fail（exit 0），`bun run check` exit 0。
+- 验证：上述剩余项目的 Windows 专项用例通过（builtins 14/14、perl 112/112、shell 6/6、natives window 3/3）；此后 `bun run test:rs` 6752 pass / 21 skip / 0 fail（exit 0），`bun run check` exit 0。
 - 上游状态：未提交
-- 本轮复核：保留。上游相应测试仍缺本地路径拼接、保留文件名规避、Windows 子进程、DPI 和 wasm 门控等适配。逐组运行结果须在 Windows 重验。
+- 本轮复核：保留。上游相应测试仍缺本地路径拼接、保留文件名规避、Windows 子进程和 DPI 适配。逐组运行结果须在 Windows 重验。
 - 移除条件：上游在 Windows CI 运行 nextest 并为上述平台路径提供等价夹具后，删除本地平台分支。
 
-##### Windows 平台适配与上游回归（源码与测试）
+##### Windows 测试夹具的路径与平台假设
 
 - 基线：`49dc75e819`（`upstream/main` `d57098104d` 同样存在）
-- 分类：上游源码缺陷与上游测试平台假设，本地修复保留。
-- 症状：
-  - 源码回归：`/fast`、`/ultrafast` 的 TUI 补全不再显示会话状态（期望 `Fast: off`，实际为静态描述）；上游 `372c72fbaf` 重构 `speedToggle()` 时遗漏 `getTuiAutocompleteDescription`，同文件 `/slow`、`/plan` 等仍保留该能力。
-  - 源码缺陷：Windows 上文件重定向流 `ShellStream.consumer` 混用分隔符（`C:\...\tmp/bench.log`），因为原生 shell 用 `cwd + "/" + name` 拼重定向目标。
-  - 测试平台假设（Windows）：`bash-failure-result` 以 `/tmp` 为 cwd；`glob` 断言根路径字面量 `` `/` ``；`browser-webkit-kind` 的引擎目录固定 `ABHost` 且假设 POSIX 执行位；`ui/dock` 固定 macOS 按键字形；`cli-completions-exit` 仍监视已改为 `fs.writeSync(1)` 的旧 `Bun.write`；`startup-cache`/`interactive-mode-title-prewarm`/`history-picker-loader` 未等待 `init()` 的延迟启动后台（150ms 安静窗口）便断言；`natives` 夹具漏拷贝 `offline-root.js`、用 POSIX 字面量做 `versionedDir` 比较、XDG 变量用错（应为 `XDG_CACHE_HOME` 且 Windows 不使用 XDG）；`session-worktree` 的 ovnfs 替身是无扩展名 shell 脚本，Windows 的 `$which` 走 `PATHEXT` 无法解析；`mcp-command-reauth`/`workspace`/`model-cache-rewrites` 的 5s 默认超时在 16 并行下不稳；`removeWithRetries` 的 2s 重试窗口在并行负载下不足。
-- 根因：上游只在 POSIX、低并发下运行门禁；路径分隔符、执行位、按键字形、shell 解析与临时目录清理均按 POSIX 假设编写。`/fast` 补全是上游重构遗漏。
+- 分类：上游测试平台假设，本地适配保留。
+- 症状：`bash-failure-result` 以 `/tmp` 为 cwd；`glob` 断言根路径字面量 `/`；`browser-webkit-kind` 假设 POSIX 执行位；`ui/dock` 固定 macOS 按键字形；后台启动用例过早断言，原生加载、ovnfs 及若干并行用例也依赖 POSIX 路径或时序假设。
+- 根因：夹具按 POSIX 路径、执行位、进程启动与临时目录清理语义编写；低并发不能暴露相同的超时。
 - 本地修复：
-  - 源码：`src/slash-commands/builtin-modes.ts` 的 `speedToggle()` 恢复 `getTuiAutocompleteDescription`；`src/tools/shell-steps.ts` 仅对文件流用 `path.normalize(info.consumer)`（管道流保持原命令文本）。
   - 测试：`bash-failure-result` cwd 改 `os.tmpdir()`；`glob` 期望根用 `path.parse(path.resolve(searchPath)).root`；`browser-webkit-kind` 用现有 `hostExecutableName(process.platform)` 命名夹具、仅在非 win32 断言无执行位的文件被拒；`ui/dock/{looks,native}.test.tsx` 用现有 `setKeyHintPlatform("darwin")` 固定复制来的字形夹具；`cli-completions-exit` 在 v19.3.0 前采用子进程端到端用例，上游 v19.3.0 已改为监视 `fs.writeSync(1)`，本地用例随本次同步移除；新增共享 `test/helpers/startup-background.ts`，让 `startup-cache`、`title-prewarm`、`history-picker-loader` 等待 `startupBackgroundWork`；`natives` 夹具补 `offline-root.js`、`versionedDir` 用 `path.resolve`、XDG 改用 `XDG_CACHE_HOME` 并按平台取期望；`session-worktree` 在 win32 额外写 `ovnfs.cmd`；`mcp-command-reauth`/`workspace`/`model-cache-rewrites`/`advisor-toggle`/`hindsight-outbox`/`read-truncation-metadata` 设 30s 预算；`utils/src/temp.ts` 的 Windows 删除重试窗口 2s→6s；`eval/agent-bridge-policy` 的共享 JS worker 改用 describe 级稳定 cwd，避免临时目录删除导致 worker 被终止。
   - `compat-conformance.test.ts` 的 `RUNTIME_ONLY_PROVIDERS` 增加 fork 自有 `ascend`/`codeagent`/`company`（`bundle="never"` 种子，运行时由 `model-registry.ts`/`codeagent-provider.ts`/`company-models.ts` 提供），属 fork 适配，不计入上游缺陷。
-- 验证：`bun test` 各文件单独通过（`bash-failure-result`、`glob`、`browser-webkit-kind`、`ui/dock` 共 89 pass；`cli-completions-exit` 单文件通过（上游监视 `fs.writeSync(1)` 的用例）；`startup-cache` 6、`title-prewarm` 4、`prompt-template-autocomplete` 7、`history-picker-loader` 4；`loader-candidates` 8、`natives-dir-override` 5；`session-worktree` 28 pass/4 pre-existing skip；`bash-widget` 2；`compat-conformance` 3），最终 `bun run test:changed` 9669 pass / 241 skip / 0 fail（9910 tests，911 files），`bun run check` exit 0。
-- 上游状态：`/fast` 补全与 Windows 夹具适配未提交；`cli-completions-exit` 已由上游 v19.3.0（`828ffec8b1`）修复（改为监视 `fs.writeSync(1)`），本地子进程用例已移除。
-- 本轮复核：部分等价。补全和 shell 文件路径的两处生产修复、Windows glob/ovnfs 夹具等仍有本地差异。CLI completion 用例已与上游一致，状态如上。其余夹具逐项 Windows 复验待完成。
-- 移除条件：上游在 Windows CI 上覆盖上述平台路径并在 `372c72fbaf` 类重构中保留 `/fast` 补全描述后，删除本地源码补丁与其余夹具分支。
+- 验证：Windows 相关文件历史专项通过；`bun run test:changed` 9669 pass / 241 skip / 0 fail（9910 tests，911 files），`bun run check` exit 0。
+- 上游状态：其余 Windows 夹具适配未确认有等效上游修复。
+- 本轮复核：保留 Windows glob/ovnfs 等仍有差异的夹具。已解决的产品问题和已移除的旧 `cli-completions-exit` 用例不再作为活动项跟踪。
+- 移除条件：上游夹具能在相同 Windows 路径、权限与时序条件下验证这些用例。
 
 ##### v19.3.0 同步后暴露的测试环境与夹具假设
 
@@ -434,28 +385,16 @@
 - 本轮复核：保留。上游 JS 子进程没有使用本地的同步 stdout 帧，Windows 取消场景待实机复验。
 - 移除条件：上游改为同步或可排空的子进程输出通道，或 Windows CI 覆盖该取消路径后删除本地帧通道。
 
-##### Windows 下插件市场安装路径不缩略 home
-
-- 基线：`49dc75e819`
-- 分类：上游代码缺陷，本地修复保留。
-- 症状：原生 Windows 未设置 `HOME` 时，插件市场详情把安装路径显示为 `C:\Users\<user>\.omp\...`，而不是 `~/.omp/...`。
-- 根因：`src/ui/overlays/plugins/settings.tsx` 的本地 `shortenPath` 只读 `process.env.HOME`；Windows 使用 `os.homedir()` 且不设置 `HOME`。
-- 本地修复：删除本地 helper，改用 `src/utils/render-utils.ts` 的 `shortenPath`（`os.homedir()` 加分隔符规范化）。
-- 验证：`bun test packages/coding-agent/test/modes/components/plugin-list-marketplace.test.ts` 8 pass/0 fail。
-- 上游状态：未提交
-- 本轮复核：保留。上游插件市场仍有依赖 `HOME` 的独立路径缩略函数，本地使用共享 `shortenPath`。Windows 实机待复验。
-- 移除条件：上游统一使用可移植的 `shortenPath` 后删除本地改动。
-
 ##### Windows 下临时目录清理遇到未释放的 SQLite 句柄（EBUSY）
 
 - 基线：`49dc75e819`
 - 分类：上游测试问题，本地适配保留（已复跑的 EBUSY 用例均通过关闭句柄或调整清理顺序修复；完整 16 并行复跑 EBUSY 为 0）。
 - 症状：`archive-prelude`、`archive activity`、`acp-agent`、`mcp-connection-status-events`、`mcp-manager-notification-listeners`、`sdk-autolearn-skill-notice`、`config/settings-registry`、`startup-cache`、`model-availability-live-settings` 等测试断言通过后，`afterEach`/`afterAll` 的 `rm` 因 `EBUSY: resource busy or locked` 失败，整条测试记败；单测耗时被拖到 2s 以上。
 - 根因：测试进程仍持有模型目录缓存（`models.db`，`@oh-my-pi/pi-catalog/model-cache`）或 AgentStorage SQLite 句柄；Windows 拒绝删除被打开的文件，POSIX 允许。上游测试流水线只在 POSIX 运行，未在清理前关闭这些句柄。
-- 本地适配（保留）：`test/usage-cli-extension-usage.test.ts`、`test/main-cross-project-resume.test.ts` 在清理前调用 `closeModelCache()`。`test/startup-composer.test.ts` 在删除临时目录前释放模型缓存、`AgentStorage`、`HistoryStorage` 与 `AuthStorage`。`test/sdk-model-selection.test.ts` 关闭历史和模型存储，再用异步 `removeWithRetries()` 清理。`test/eval/dsm-prelude.test.ts` 用 `removeWithRetries()` 等待 worker 释放 cwd。
+- 本地适配（保留）：`test/usage-cli-extension-usage.test.ts`、`test/main-cross-project-resume.test.ts` 在清理前调用 `closeModelCache()`。`test/startup-composer.test.ts` 在删除临时目录前释放模型缓存、`AgentStorage`、`HistoryStorage` 与 `AuthStorage`。`test/sdk-model-selection.test.ts` 关闭历史和模型存储，再用异步 `removeWithRetries()` 清理。
 - 验证：上述文件 `bun test` 全绿（各文件 91/91、24/24、11/11、5/5 等）；16 并行 `bun run test:changed` 复跑 EBUSY 为 0，剩余 48 条失败均属其他平台/基线问题。
 - 上游状态：未提交
-- 本轮复核：保留仍在用的清理。上游与本地在 usage、跨项目恢复、启动、SDK 模型选择和 DSM 子进程夹具仍有差异。规格不再将现已改写且与上游一致的旧夹具列为本地修复。Windows 实机待复验。
+- 本轮复核：保留 usage、跨项目恢复、启动和 SDK 模型选择夹具仍在使用的清理。Windows 实机待复验。
 - 移除条件：上游在 Windows CI 覆盖或集中提供临时目录/句柄清理后删除本地调用。
 
 ##### Windows 下 WebKitHost 假宿主与 Chromium/Tern 页面套件不可用
@@ -492,17 +431,6 @@
 - 上游状态：未提交
 - 本轮复核：保留。上游仍在同一用例中创建超长路径且未限定平台，本地用例拆分仍有差异。Windows 实机待复验。
 - 移除条件：上游拆分用例或启用 Windows 长路径。
-
-##### Windows Python 探测命中 Microsoft Store 占位符
-
-- 基线：`49dc75e819`
-- 症状：`python3` 解析到 `WindowsApps\python3.exe` 的 Store 存根，Python Eval/venv 相关探测失败。
-- 根因：上游解释器探测按 `$PATH` 顺序取第一个 `python3`，Windows 的 Store 执行别名排在真实 Python 之前且不会报错。
-- 本地修复：`src/eval/py/venv.ts` 新增 `isWindowsStorePythonAlias`；`src/eval/py/runtime.ts` 的 `enumeratePythonRuntimes` 与 `enumerateEvalPythonRuntimes` 过滤命中 `WindowsApps` 的候选；`venv.ts` 的 `systemPython` 改用 `$whichAll` 过滤后依次探测，避免 Store 别名遮蔽后续真实解释器。本机改名不再必需。
-- 验证：`bun test test/core/python-kernel-env.test.ts` 11 pass/0 fail，含新增 win32 用例（mock PATH 仅含 `WindowsApps` 别名与真实解释器，断言只返回后者）；`bun run check:ts` exit 0。
-- 上游状态：未提交
-- 本轮复核：保留。上游 `runtime.ts` 与 `venv.ts` 都未过滤 WindowsApps 候选，本地 `9b5f6d2532` 的修复仍有差异。Windows 实机待复验。
-- 移除条件：上游在解释器探测中排除 `WindowsApps` 存根后，删除该 helper 与两处过滤，并恢复本机 `python3.exe` 文件名。
 
 #### Scenario: 记录新的基线缺陷修复
 

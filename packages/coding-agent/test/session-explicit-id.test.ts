@@ -2,7 +2,7 @@
  * Caller-chosen session ids (`--session-id`, RPC `new_session.sessionId`): the id names the new session, and an id
  * that is malformed or that a session already carries is refused before anything changes.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -15,7 +15,11 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { useTempAgentDir } from "./helpers/session-dirs-3";
+import { SYMLINKS_USABLE } from "./helpers/symlink-support";
 
 const ID = "019ea530-5e55-7000-8000-00000000a001";
 const OTHER_ID = "019ea530-5e55-7000-8000-00000000a002";
@@ -142,6 +146,28 @@ describe("--session-id", () => {
 		expect(await fsp.readdir(sessionDir).catch(() => [])).toEqual(before);
 	});
 
+	it("refuses to reuse an id whose owner saves and closes during discovery", async () => {
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(cwd, sessionDir, storage);
+		opened.push(manager);
+		const file = path.join(sessionDir, `draft_${ID}.jsonl`);
+		const release = storage.claimSession(ID, file);
+		if (!release) throw new Error("expected to claim the other session");
+		const listFilesSync = storage.listFilesSync.bind(storage);
+		const scan = spyOn(storage, "listFilesSync").mockImplementationOnce((dir, pattern) => {
+			const files = listFilesSync(dir, pattern);
+			storage.writeTextSync(file, `${JSON.stringify({ type: "session", id: ID, cwd })}\n`);
+			release();
+			return files;
+		});
+		try {
+			await expect(manager.assertSessionIdAvailable(ID)).rejects.toThrow(taken);
+		} finally {
+			scan.mockRestore();
+			release();
+		}
+	});
+
 	it.each<Partial<Args>>([{ resume: OTHER_ID }, { resume: true }, { continue: true }])(
 		"refuses to resume beside it: %o",
 		async overrides => {
@@ -152,6 +178,33 @@ describe("--session-id", () => {
 			});
 		},
 	);
+});
+
+describe("--session-id project lookup", () => {
+	useTempAgentDir("omp-explicit-id-project-");
+
+	it.skipIf(!SYMLINKS_USABLE)("reopens a session in the launch project's symlinked bucket", async () => {
+		const file = await persistAndClose(SessionManager.create(cwd, sessionDir, undefined, { sessionId: ID }));
+		const bucket = sessionDirForCwd(cwd);
+		await fsp.mkdir(path.dirname(bucket), { recursive: true });
+		await fsp.symlink(sessionDir, bucket, "dir");
+
+		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
+		expect(await fsp.realpath(reopened.getSessionFile()!)).toBe(await fsp.realpath(file));
+		expect(reopened.getEntries()).toHaveLength(1);
+	});
+
+	it("reopens another project's id unless an explicit directory excludes it", async () => {
+		const other = temp.join("other");
+		await fsp.mkdir(other);
+		const file = await persistAndClose(
+			SessionManager.create(other, sessionDirForCwd(other), undefined, { sessionId: ID }),
+		);
+
+		await expect(launch({ sessionId: ID })).rejects.toThrow(`Session id ${ID} is already in use.`);
+		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
+		expect(reopened.getSessionFile()).toBe(file);
+	});
 });
 
 describe("RPC new_session sessionId", () => {

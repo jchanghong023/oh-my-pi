@@ -97,7 +97,7 @@ interface ActiveMeter {
 
 /** Modes and badges the interactive mode pushes. */
 export interface StatusModes {
-	plan?: { enabled: boolean; paused: boolean };
+	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
 	vibe?: StatusFacts["vibe"];
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
@@ -735,7 +735,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...vcsFacts,
 			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
 			now,
-			...(modes.plan ? { plan: modes.plan } : {}),
+			...(modes.plan ? { plan: true } : {}),
 			...(session.getPrewalkState() ? { prewalk: true } : {}),
 			...(modes.goal
 				? {
