@@ -1917,7 +1917,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 		this.#compactDock = new CompactDock(
 			this,
-			this.shell.dock.slot("compact"),
 			() => this.#eventController.asyncWaitLabel,
 			() => this.#workingTitleTrailer(),
 		);

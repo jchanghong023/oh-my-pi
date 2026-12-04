@@ -34,6 +34,7 @@ import {
 	type TermBackendOptions,
 	type TranscriptScroll,
 } from "./term/backend";
+import { measureNodeRows } from "./term/paint";
 import type { Theme } from "./theme/contract";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
@@ -143,6 +144,8 @@ export interface Host {
 	 * separator above it (always false natively).
 	 */
 	contentInHistory(node: UiNode): boolean;
+	/** Natural row count using the live terminal renderer's paint cache; undefined natively. */
+	measureRows(node: UiNode, width: number): number | undefined;
 	/** Redraw terminal history from the current main region (its retired rows changed or went away). */
 	replayHistory(options?: ReplayOptions): void;
 	/**
@@ -263,6 +266,7 @@ type Renderer = Pick<
 	| "hour12"
 	| "retired"
 	| "contentInHistory"
+	| "measureRows"
 	| "replayHistory"
 	| "redescribe"
 	| "dispatch"
@@ -402,6 +406,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			},
 			retired: () => false,
 			contentInHistory: () => false,
+			measureRows: () => undefined,
 			replayHistory: () => {},
 			redescribe: node => backend.redescribe(node),
 			dispatch: event => backend.dispatch(event),
@@ -475,6 +480,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			hour12: undefined,
 			retired: node => backend.retired(node),
 			contentInHistory: node => backend.contentInHistory(node),
+			measureRows: (node, width) => measureNodeRows(backend.environment, node, width),
 			replayHistory: options => backend.replayHistory(options),
 			redescribe: () => {},
 			dispatch: event => backend.dispatch(event),
@@ -530,6 +536,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		driver,
 		retired: node => renderer.retired(node),
 		contentInHistory: node => renderer.contentInHistory(node),
+		measureRows: (node, width) => renderer.measureRows(node, width),
 		replayHistory: options => renderer.replayHistory(options),
 		redescribe: node => renderer.redescribe(node),
 		dispatch: event => renderer.dispatch(event),

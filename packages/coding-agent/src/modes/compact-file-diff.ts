@@ -68,7 +68,7 @@ export interface CompactDiffContext {
 		readonly agent: { readonly state: { readonly messages: readonly AgentMessage[] } };
 		readonly activeToolExecutionUpdates: InteractiveModeContext["viewSession"]["activeToolExecutionUpdates"];
 	};
-	readonly shell: Pick<InteractiveModeContext["shell"], "size" | "focused">;
+	readonly shell: Pick<InteractiveModeContext["shell"], "size" | "focused" | "native">;
 	readonly composer: Pick<InteractiveModeContext["composer"], "field" | "completing">;
 	/** Effective `tui.hyperlinks` (the setting, else the terminal capability). */
 	readonly hyperlinks: () => boolean;
@@ -466,7 +466,7 @@ export class CompactFileDiff {
 		if (
 			this.#turn.length === 0 ||
 			this.ctx.shell.size().columns < 2 ||
-			this.availableRows() < 2 ||
+			this.availableRows() < (this.ctx.shell.native() ? 2 : 1) ||
 			this.ctx.shell.focused() !== this.ctx.composer.field
 		)
 			return false;
@@ -479,8 +479,9 @@ export class CompactFileDiff {
 	handleKey(key: string): boolean {
 		if (!this.#expanded || this.#turn.length === 0 || this.ctx.shell.focused() !== this.ctx.composer.field)
 			return false;
-		// Let the focused draft navigate or dismiss its completion before scrolling the diff.
-		if (this.ctx.composer.completing()) return false;
+		// A fitted-out terminal diff must leave navigation and dismissal to the visible UI.
+		if (this.ctx.composer.completing() || (this.#page === 0 && (key !== "escape" || !this.ctx.shell.native())))
+			return false;
 		if (key === "escape") {
 			this.close();
 			return true;
@@ -567,9 +568,12 @@ export class CompactFileDiff {
 	}
 
 	render(width: number): readonly string[] {
-		if (this.ctx.displayMode !== "compact") return [];
+		if (this.ctx.displayMode !== "compact" || this.#turn.length === 0) return [];
 		const maxRows = width < 1 ? 0 : this.availableRows();
-		if (this.#turn.length === 0 || maxRows < 1) return [];
+		if (maxRows < 1) {
+			this.#page = 0;
+			return [];
+		}
 		const bodyWidth = Math.max(1, width);
 		if (!this.#expanded) return this.#previewRows(bodyWidth, maxRows);
 		const rows: string[] = [];

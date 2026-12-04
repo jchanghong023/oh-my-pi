@@ -30,13 +30,10 @@ import {
 	signal,
 	startHost,
 	type UiNode,
-	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 
 let terminalStylesLoaded = false;
 /**
@@ -120,7 +117,6 @@ export class Shell {
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
 	#host: Host | undefined;
-	#theme: Accessor<Theme> | undefined;
 
 	constructor() {
 		this.overlays = new Overlays({
@@ -128,12 +124,11 @@ export class Shell {
 			focus: node => this.surface.focus(node),
 			fallback: () => this.#home,
 		});
-		const terminalDock = this.dock.terminalViews();
 		const nativeDock = this.dock.views(NATIVE_DOCK);
 		const nativeTail = this.dock.views(NATIVE_TAIL);
 		this.surface = createSurface(() => ({
 			main: () => (this.#native() ? [this.transcript.nativeNodes, nativeTail] : this.transcript.nodes),
-			dock: () => (this.#native() ? nativeDock : terminalDock),
+			dock: () => (this.#native() ? nativeDock : this.dock.terminalViews),
 			layer: this.overlays.nodes,
 		}));
 	}
@@ -231,7 +226,6 @@ export class Shell {
 			});
 			return dispose;
 		});
-		this.#theme = options.theme;
 		this.#native.set(host.native);
 		this.#hour12.set(host.hour12);
 		// An unconfirmed optimistic Tern start falls back to rows; its reply may carry the clock.
@@ -249,19 +243,13 @@ export class Shell {
 	 * under it); undefined natively or before start.
 	 */
 	rowsBelow(slot: DockSlot): number | undefined {
-		const theme = this.#theme;
-		if (!theme || this.#native.peek()) return undefined;
-		ensureTerminalStylesLoaded();
-		const env = staticEnvironment(untrack(theme));
-		const { columns } = this.#size.peek();
+		const host = this.#host;
+		if (!host || this.#native()) return undefined;
+		const { columns } = this.#size();
 		let rows = 0;
-		const measure = (view: unknown): void => {
-			if (typeof view === "function") measure(untrack(view as () => unknown));
-			else if (Array.isArray(view)) for (const item of view) measure(item);
-			else if (typeof view === "object" && view !== null && "kind" in view)
-				rows += renderBlock(view as UiNode, columns, { env }).rows.length;
-		};
-		for (const name of TERMINAL_DOCK.slice(TERMINAL_DOCK.indexOf(slot) + 1)) measure(this.dock.slot(name).view);
+		for (let i = TERMINAL_DOCK.indexOf(slot) + 1; i < TERMINAL_DOCK.length; i++) {
+			for (const node of this.dock.terminalViews[i]!()) rows += host.measureRows(node, columns) ?? 0;
+		}
 		return rows;
 	}
 

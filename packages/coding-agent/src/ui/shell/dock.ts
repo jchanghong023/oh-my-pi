@@ -7,7 +7,7 @@
  * messages next to the composer, and flows the deferred shell runs and a
  * waiting ask at the transcript's end instead (see {@link NATIVE_TAIL}).
  */
-import { type JSXNode, jsx } from "@oh-my-pi/pi-tui";
+import { type JSXNode, jsx, resolveChildren } from "@oh-my-pi/pi-tui";
 import { Slot } from "./views";
 
 /** Every dock position. */
@@ -15,6 +15,8 @@ export type DockSlot =
 	/** `!`/`$` runs started while the agent streams, until they move into the transcript. */
 	| "pendingShell"
 	| "pendingMessages"
+	/** Compact mode's turn diff in the text terminal, before the todo HUD. */
+	| "compactDiff"
 	| "todo"
 	| "subagents"
 	| "btw"
@@ -33,7 +35,7 @@ export type DockSlot =
 	| "status"
 	| "attachments"
 	| "editorGap"
-	/** Compact mode's activity, output preview and turn diff, above the composer. */
+	/** Compact mode's activity; also holds the turn diff natively. */
 	| "compact"
 	| "widgetsAbove"
 	/** The tool-approval prompt: no dock position of its own, the composer's column leads with it. */
@@ -50,6 +52,7 @@ export type DockSlot =
 export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"pendingShell",
 	"pendingMessages",
+	"compactDiff",
 	"todo",
 	"subagents",
 	"btw",
@@ -119,12 +122,11 @@ export class Dock {
 		return order.map(name => this.slot(name).view);
 	}
 
-	/** The terminal dock as a region template: {@link TERMINAL_DOCK}, the {@link COVERING} slots drawn over the transcript. */
-	terminalViews(): JSXNode {
-		return TERMINAL_DOCK.map(name =>
-			COVERING.includes(name)
-				? jsx("col", { role: "omp.dock.covering", children: this.slot(name).view }, name)
-				: this.slot(name).view,
+	/** Resolve each slot once so layout and row measurement share the painted nodes. */
+	readonly terminalViews = TERMINAL_DOCK.map(name => {
+		const view = this.slot(name).view;
+		return resolveChildren(
+			COVERING.includes(name) ? jsx("col", { role: "omp.dock.covering", children: view }, name) : view,
 		);
-	}
+	});
 }

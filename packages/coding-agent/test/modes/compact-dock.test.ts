@@ -70,7 +70,7 @@ function makeDock(options: {
 		activityState(): { running: boolean; awaiting: boolean };
 	};
 	statusLine.activityState = () => ({ running: false, awaiting: false });
-	const dock = new CompactDock(context as unknown as CompactDockContext, { set() {}, clear() {} });
+	const dock = new CompactDock(context as unknown as CompactDockContext);
 	dock.setActive(true);
 	return { dock, context };
 }

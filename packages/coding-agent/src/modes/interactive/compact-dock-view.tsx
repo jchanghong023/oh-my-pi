@@ -1,8 +1,9 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { type Accessor, type JSXNode, signal } from "@oh-my-pi/pi-tui";
+import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { Dock } from "../../ui/shell/dock";
 
 export interface CompactToolLine {
 	readonly clock: string;
@@ -28,12 +29,6 @@ export interface CompactRow {
 	readonly iconRunning?: boolean;
 }
 
-/** A dock position that shows one view (the shell's `Slot` satisfies it). */
-export interface CompactDockSlot {
-	set(factory: (() => JSXNode) | undefined): void;
-	clear(): void;
-}
-
 const empty = () => [];
 
 /** Widest content tag (`cancel`/`failed`), pinned so rows never re-align between frames. */
@@ -41,7 +36,8 @@ const COMPACT_TAG_WIDTH = 6;
 
 /** Rows owned by the live dock; none of them enters the transcript. */
 export function mountCompactDock(
-	slot: CompactDockSlot,
+	dock: Dock,
+	native: Accessor<boolean>,
 	visible: Accessor<boolean>,
 	columns: Accessor<number>,
 	activity: (width: number) => readonly CompactRow[] = empty,
@@ -55,11 +51,13 @@ export function mountCompactDock(
 		return render(width);
 	};
 	const paintDiff = paint(diff);
-	slot.set(
+	const diffView = () => <canvas key="compact-diff" role="omp.compact.diff" paint={paintDiff} />;
+	dock.slot("compactDiff").set(() => () => visible() && diffView());
+	dock.slot("compact").set(
 		() => () =>
 			visible() && (
 				<col key="compact">
-					<canvas role="omp.compact.diff" paint={paintDiff} />
+					{() => native() && diffView()}
 					<col role="omp.compact.activity">
 						{() => {
 							revision();

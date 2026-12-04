@@ -1,11 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgDisplayToolActivity, cfgTerminalProgramStatus } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { reportTextView } from "../src/modes/controllers/command-views";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 import { withEnv } from "./helpers/Ucodingagen4";
@@ -346,55 +346,99 @@ describe("libkitty end-to-end", () => {
 		}
 	});
 
-	it("expands the live compact diff with Ctrl+O and scrolls it with page keys", async () => {
-		const { mode, term } = fixture;
-		const session = fixture.session;
-		await mode.init({ suppressWelcomeIntro: true });
-		void mode.getUserInput();
-		const usage: Usage = {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		const file = path.resolve("compact-diff.ts");
-		const lines = Array.from({ length: 70 }, (_, index) => `+line-${String(index).padStart(2, "0")}`);
-		lines[lines.length - 1] = "+TAIL_MARKER";
-		const diff = `@@ -1,70 +1,70 @@\n${lines.join("\n")}\n`;
+	it("orders the live compact diff before todos and restores it only once after a display toggle", async () => {
+		const { mode, term, session } = fixture;
+		const prompt = "Update the release example";
+		const file = "release-example.ts";
+		const change = "ORDERED_EDIT_BODY";
+		const todo = "Review the updated example";
+		const draft = "ORDERED_DRAFT";
 		const messages: AgentMessage[] = [
-			{ role: "user", content: "edit it", timestamp: 1 },
+			{ role: "user", content: prompt, timestamp: 0 },
+			assistant([{ type: "toolCall", id: "ordered-edit", name: "edit", arguments: { path: file } }], "toolUse"),
 			{
-				role: "assistant",
-				content: [{ type: "toolCall", id: "diff-call", name: "edit", arguments: { path: file, op: "update" } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet",
-				usage,
-				stopReason: "toolUse",
+				role: "toolResult",
+				toolCallId: "ordered-edit",
+				toolName: "edit",
+				content: [],
+				details: { path: file, op: "update", diff: `@@ -1 +1 @@\n-old\n+${change}\n` },
+				isError: false,
 				timestamp: 2,
 			},
+		];
+
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		session.agent.state.messages.push(...messages);
+		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
+		mode.setTodos([{ content: todo, status: "in_progress" }]);
+		term.paste(draft);
+		await term.waitFor(rows => rows.some(row => row.includes(draft)));
+		await term.settle();
+
+		const expectOrdered = () => {
+			const rows = viewport();
+			let previous = -1;
+			for (const marker of [prompt, change, todo, "Waiting for input", draft]) {
+				const next = rows.findIndex(row => row.includes(marker));
+				expect(next).toBeGreaterThan(previous);
+				previous = next;
+			}
+			// Include scrollback: the live card must not also be replayed into the transcript.
+			expect(buffer().filter(row => row.includes("Edit:") && row.includes(file))).toHaveLength(1);
+		};
+		expectOrdered();
+
+		mode.setToolActivity("clean");
+		await term.settle();
+		expect(term.text()).not.toContain(change);
+		expect(term.text()).toContain(draft);
+		mode.keybindings.setUserBindings({ "app.tools.toggleVisibility": "alt+o" });
+		term.press("alt+o");
+		await term.waitFor(rows => rows.some(row => row.includes(change)));
+		await term.settle();
+		expectOrdered();
+	});
+
+	const diffBody = "COMPACT_DIFF_BODY_";
+	const diffTail = `${diffBody}69`;
+
+	async function showLongCompactDiff(file: string) {
+		const { mode, term, session } = fixture;
+		const isHeader = (row: string) => row.includes("Edit:") && row.includes(file);
+		const isBody = (row: string) => row.includes(diffBody);
+		const diff = Array.from({ length: 70 }, (_, index) => `+${index + 1}| ${diffBody}${index}`).join("\n");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Edit the example", timestamp: 0 },
+			assistant([{ type: "toolCall", id: "diff-call", name: "edit", arguments: { path: file } }], "toolUse"),
 			{
 				role: "toolResult",
 				toolCallId: "diff-call",
 				toolName: "edit",
-				content: [{ type: "text", text: "ok" }],
+				content: [],
 				details: { path: file, op: "update", diff },
 				isError: false,
 				timestamp: 2,
 			},
 		];
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
 		session.agent.state.messages.push(...messages);
 		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
-		await term.waitFor(rows => Bun.stripANSI(rows.join("\n")).includes("Edit:"));
+		await term.waitFor(rows => rows.some(isHeader) && rows.some(isBody));
+		return { isHeader, isBody, isDiffRow: (row: string) => isHeader(row) || isBody(row) };
+	}
+
+	it("expands the live compact diff with Ctrl+O and scrolls it with page keys", async () => {
+		const { mode, term } = fixture;
+		const { isHeader } = await showLongCompactDiff("compact-diff.ts");
 		// Folded: the upstream card preview stops before the tail.
-		expect(buffer().join("\n")).not.toContain("TAIL_MARKER");
+		expect(buffer().join("\n")).not.toContain(diffTail);
 
 		// Ctrl+O expands the card.
 		term.press("ctrl+o");
 		await term.settle();
-		expect(Bun.stripANSI(viewport().join("\n"))).toContain("Edit:");
+		expect(viewport().some(isHeader)).toBe(true);
 
 		// Up/Down stay with the composer while the diff is expanded: a two-line
 		// draft moves its cursor up and back, proving the diff did not eat the keys.
@@ -410,24 +454,268 @@ describe("libkitty end-to-end", () => {
 		expect(mode.composer.cursor()).toBe(endCursor);
 
 		// PageDown reaches the tail of the expanded card; PageUp returns above it.
-		const plainViewport = () => Bun.stripANSI(viewport().join("\n"));
+		const plainViewport = () => viewport().join("\n");
 		let pages = 0;
-		while (!plainViewport().includes("TAIL_MARKER") && pages < 8) {
+		while (!plainViewport().includes(diffTail) && pages < 8) {
 			term.press("pagedown");
 			await term.settle();
 			pages++;
 		}
 		expect(pages).toBeLessThan(8);
-		expect(plainViewport()).toContain("TAIL_MARKER");
+		expect(plainViewport()).toContain(diffTail);
 		term.press("pageup");
 		await term.settle();
-		expect(plainViewport()).not.toContain("TAIL_MARKER");
+		expect(plainViewport()).not.toContain(diffTail);
 
 		// Escape folds the cards back; the tail is not in the preview.
 		term.press("escape");
 		await term.settle();
-		expect(plainViewport()).toContain("Edit:");
-		expect(buffer().join("\n")).not.toContain("TAIL_MARKER");
+		expect(viewport().some(isHeader)).toBe(true);
+		expect(buffer().join("\n")).not.toContain(diffTail);
+	});
+
+	it("restores the compact diff when Ctrl+O folds a fitted Ask at the same terminal size", async () => {
+		const { mode, term } = fixture;
+		const { isHeader, isBody, isDiffRow } = await showLongCompactDiff("ask-diff.ts");
+		const ui = mode.getToolUIContext();
+		if (!ui?.askDialog) throw new Error("Expected the interactive Ask UI");
+
+		// Keep fixed space below Ask so expanding it needs terminal fitting, not just its own height cap.
+		const widgetRows = Array.from({ length: 10 }, (_, index) => `Ask footer ${index + 1}`);
+		ui.setWidget("ask-footer", widgetRows, { placement: "belowEditor" });
+		const question = "Which change should we keep?";
+		const choice = "Keep this change";
+		const expandedDetail = "ASK-DETAIL-2";
+		const description = Array.from({ length: 40 }, (_, index) => `ASK-DETAIL-${index} ${"x".repeat(92)}`).join(" ");
+		const abort = new AbortController();
+		const pending = ui.askDialog([{ id: "keep-change", question, options: [{ label: choice, description }] }], {
+			signal: abort.signal,
+		});
+		try {
+			const shows = (rows: readonly string[], marker: string) => rows.some(row => row.includes(marker));
+			const showsFooter = (rows: readonly string[]) => widgetRows.every(line => shows(rows, line));
+			const folded = (rows: readonly string[]) =>
+				shows(rows, question) && shows(rows, choice) && !shows(rows, expandedDetail);
+			await term.waitFor(rows => folded(rows) && showsFooter(rows) && rows.some(isHeader) && rows.some(isBody));
+
+			term.press("ctrl+o");
+			await term.waitFor(rows => shows(rows, expandedDetail) && !rows.some(isDiffRow));
+			const expanded = viewport();
+			const box = currentTheme().symbols.box;
+			const top = expanded.findIndex(row => row.startsWith(box.topLeft) && row.includes(" Ask "));
+			const bottom = expanded.findIndex((row, index) => index > top && row.startsWith(box.bottomLeft));
+			expect(top).toBeGreaterThanOrEqual(0);
+			expect(bottom).toBeGreaterThan(top);
+			expect(bottom - top + 1).toBeLessThan(Math.floor(term.engine.rows * 0.7));
+			expect(showsFooter(expanded)).toBe(true);
+
+			// This key alone must bring the diff back; the same Ask and footer stay on screen.
+			term.press("ctrl+o");
+			await term.waitFor(rows => folded(rows) && showsFooter(rows) && rows.some(isHeader) && rows.some(isBody));
+		} finally {
+			abort.abort();
+			await pending;
+		}
+	});
+
+	it("pages into the compact diff after expanding its one-row terminal preview", async () => {
+		const { mode, term } = fixture;
+		const { isHeader, isBody, isDiffRow } = await showLongCompactDiff("one-row-diff.ts");
+		const room = mode.commandReportRows();
+		if (room === undefined) throw new Error("Expected an inline terminal row budget");
+		// With no other cards between the diff and report slots, they share the same available room.
+		term.resize(term.engine.columns, term.engine.rows - room + 1);
+		await term.waitFor(rows => rows.some(isHeader) && !rows.some(isBody));
+		expect(viewport().filter(isDiffRow)).toHaveLength(1);
+		expect(mode.commandReportRows()).toBe(1);
+
+		term.press("ctrl+o");
+		await term.settle();
+		term.press("pagedown");
+		await term.waitFor(rows => rows.some(isBody));
+		expect(viewport().filter(isDiffRow)).toHaveLength(1);
+	});
+
+	it("closes an inline report with one Escape and restores the expanded diff's paging", async () => {
+		const { mode, term } = fixture;
+		const { isHeader, isBody, isDiffRow } = await showLongCompactDiff("report-diff.ts");
+		const draft = "KEEP_REPORT_DRAFT";
+		term.paste(draft);
+		await term.waitFor(rows => rows.some(row => row.includes(draft)));
+		term.press("ctrl+o");
+		await term.settle();
+		term.press("pagedown");
+		await term.waitFor(rows => rows.some(isBody) && !rows.some(isHeader));
+		term.press("pageup");
+		await term.waitFor(rows => rows.some(isHeader) && rows.some(isBody));
+
+		// Fill the inline room exactly: a taller report would open in the alternate screen instead.
+		const room = mode.commandReportRows();
+		if (room === undefined || room <= 5) throw new Error("Expected room for an inline report body");
+		const title = "Review report";
+		const reportLines = Array.from({ length: room - 5 }, (_, index) => `Review item ${index + 1}`);
+		const reportTail = reportLines.at(-1)!;
+		mode.showCommandReport({ title, body: () => reportTextView(reportLines.join("\n")) });
+		const hasReport = (rows: readonly string[]) => rows.some(row => row.includes(title));
+		await term.waitFor(
+			rows => hasReport(rows) && rows.some(row => row.includes(reportTail)) && rows.some(row => row.includes(draft)),
+		);
+		expect(viewport().some(isDiffRow)).toBe(false);
+
+		term.press("escape");
+		await term.waitFor(rows => !hasReport(rows) && rows.some(isHeader) && rows.some(isBody));
+		expect(viewport().join("\n")).not.toContain(diffTail);
+		// No second Ctrl+O: reaching the tail proves the recovered diff is still expanded.
+		for (let page = 0; page < 8 && !viewport().some(row => row.includes(diffTail)); page++) {
+			term.press("pagedown");
+			await term.settle();
+		}
+		expect(viewport().join("\n")).toContain(diffTail);
+		expect(viewport().join("\n")).toContain(draft);
+	});
+
+	it("gives expanded compact diff rows to growing and wrapping todos, then restores paging after a short resize", async () => {
+		const columns = 100;
+		const rows = 30;
+		fixture.start({ columns, rows });
+		const { mode, term, session } = fixture;
+		const files = ["budget-first.ts", "budget-second.ts"];
+		const tail = "BUDGET_CHANGE_TAIL";
+		const summary = "Reviewing the edit and its callers.";
+		const activityPaths = Array.from({ length: 4 }, (_, index) => `caller-${index}.ts`);
+		const draft = ["BUDGET_DRAFT_ONE", "BUDGET_DRAFT_TWO"] as const;
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Edit both files and verify their callers", timestamp: 0 },
+			assistant([{ type: "thinking", thinking: summary }]),
+			assistant([{ type: "toolCall", id: "budget-edit", name: "edit", arguments: {} }], "toolUse"),
+			{
+				role: "toolResult",
+				toolCallId: "budget-edit",
+				toolName: "edit",
+				content: [],
+				details: {
+					perFileResults: files.map((path, index) => ({
+						path,
+						op: "update",
+						diff:
+							index === 0
+								? "+1| BUDGET_CHANGE_FIRST\n"
+								: [
+										...Array.from({ length: 36 }, (_, line) => `+${line + 1}| BUDGET_CHANGE_${line}`),
+										`+37| ${tail}`,
+									].join("\n"),
+					})),
+				},
+				isError: false,
+				timestamp: 2,
+			},
+		];
+		for (const [index, path] of activityPaths.entries()) {
+			const id = `budget-read-${index}`;
+			const timestamp = 3 + index * 2;
+			messages.push(
+				{ ...assistant([{ type: "toolCall", id, name: "read", arguments: { path } }], "toolUse"), timestamp },
+				{
+					role: "toolResult",
+					toolCallId: id,
+					toolName: "read",
+					content: [],
+					isError: false,
+					timestamp: timestamp + 1,
+				},
+			);
+		}
+
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		session.agent.state.messages.push(...messages);
+		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
+		const active = { content: "Verify the updated callers", status: "in_progress" } as const;
+		const extra = { content: "Review generated output", status: "pending" } as const;
+		const last = { content: "Record verification", status: "pending" } as const;
+		mode.setTodos([active]);
+		term.paste(draft.join("\n"));
+		await term.waitFor(screen => screen.some(row => row.includes(draft[1])));
+		await term.settle();
+
+		const showsBothFiles = (screen: readonly string[]) =>
+			files.every(file => screen.some(row => row.includes("Edit:") && row.includes(file)));
+		const diffRows = (screen: readonly string[]) => screen.filter(row => row.includes("BUDGET_CHANGE_")).length;
+		const expectProtected = (screen: readonly string[], firstDraftLine: string = draft[0]) => {
+			const text = screen.join("\n");
+			for (const marker of [summary, "Waiting for input", ...activityPaths, firstDraftLine, draft[1]]) {
+				expect(text).toContain(marker);
+			}
+		};
+		expect(showsBothFiles(viewport())).toBe(true);
+		expectProtected(viewport());
+		term.press("ctrl+o");
+		await term.settle();
+		expect(showsBothFiles(viewport())).toBe(true);
+		const initialDiffRows = diffRows(viewport());
+
+		mode.setTodos([active, extra, last]);
+		await term.waitFor(screen => screen.some(row => row.includes(last.content)));
+		const grownDiffRows = diffRows(viewport());
+		expect(grownDiffRows).toBeLessThan(initialDiffRows);
+		expectProtected(viewport());
+
+		const wrapEnd = "WRAPPED_TODO_END";
+		mode.setTodos([
+			active,
+			extra,
+			{ ...last, content: `${last.content} ${"check another case ".repeat(12)}${wrapEnd}` },
+		]);
+		await term.waitFor(screen => screen.some(row => row.includes(wrapEnd)));
+		const wrapped = viewport();
+		expect(wrapped.join("\n")).toContain(last.content);
+		expect(wrapped.findIndex(row => row.includes(wrapEnd))).toBeGreaterThan(
+			wrapped.findIndex(row => row.includes(last.content)),
+		);
+		const wrappedDiffRows = diffRows(wrapped);
+		expect(wrappedDiffRows).toBeGreaterThan(0);
+		expect(wrappedDiffRows).toBeLessThan(grownDiffRows);
+		expectProtected(wrapped);
+
+		const foldedRows = 17;
+		const isSummary = (row: string) => row.includes("TODO 0/3") && row.includes(active.content);
+		term.resize(columns, foldedRows);
+		await term.waitFor(screen => screen.some(isSummary));
+		await term.settle();
+		const folded = viewport();
+		expect(folded.join("\n")).not.toContain(wrapEnd);
+		expectProtected(folded);
+
+		// In the folded view the summary is the first protected row. Remove the space
+		// above it, not any of the space needed by the activity block and the draft.
+		const summaryRow = folded.findIndex(isSummary);
+		expect(summaryRow).toBeGreaterThan(0);
+		term.resize(columns, foldedRows - summaryRow);
+		await term.settle();
+		const shortest = viewport();
+		expect(shortest.some(isSummary)).toBe(true);
+		expect(shortest.join("\n")).not.toContain("Edit:");
+		expect(diffRows(shortest)).toBe(0);
+		expectProtected(shortest);
+
+		// The hidden diff must let PageUp move the caret into the first draft line.
+		term.press("pageup");
+		term.type("!");
+		const editedDraftLine = `${draft[0]}!`;
+		await term.waitFor(screen => screen.some(row => row.includes(editedDraftLine)));
+		expect(viewport().join("\n")).not.toContain(`${draft[1]}!`);
+
+		term.resize(columns, rows);
+		await term.waitFor(screen => diffRows(screen) === wrappedDiffRows && screen.some(row => row.includes(wrapEnd)));
+		expect(viewport().join("\n")).not.toContain(tail);
+		expectProtected(viewport(), editedDraftLine);
+		// Nothing replayed the edit or re-expanded the diff; PageDown reaches its retained tail.
+		for (let page = 0; page < 12 && !viewport().some(row => row.includes(tail)); page++) {
+			term.press("pagedown");
+			await term.settle();
+		}
+		expect(viewport().join("\n")).toContain(tail);
+		expectProtected(viewport(), editedDraftLine);
 	});
 
 	it("keeps changed filenames visible when a large batch diff crowds the live preview", async () => {

@@ -15,7 +15,7 @@ import type { HistoryRowMark } from "../driver/contract";
 import type { CellSize } from "../driver/images/fit";
 import type { ImageRequest, ImageRows, ImageSource } from "../driver/images/store";
 import type { UiKind, UiNode } from "../node";
-import { type Accessor, computed, createRoot, signal } from "../reactive";
+import { type Accessor, computed, createRoot, type Signal, signal } from "../reactive";
 import type { Theme } from "../theme/contract";
 
 /** A cell position inside a block. */
@@ -253,6 +253,7 @@ export interface PaintEnvironment {
 }
 
 const kCache = Symbol("pi-tui.term.paint-cache");
+const kMeasureRevision = Symbol("pi-tui.term.measure-revision");
 
 interface PaintEntry {
 	readonly block: Accessor<Block>;
@@ -268,6 +269,7 @@ interface PaintCache {
 
 interface CachedNode {
 	[kCache]?: PaintCache;
+	[kMeasureRevision]?: Signal<number>;
 }
 
 /** Most sizes cached per node before the oldest is dropped. */
@@ -316,12 +318,21 @@ export function paintNode(env: PaintEnvironment, node: UiNode, width: number, he
 	return entry.block();
 }
 
+/** Track natural height even when fitting replaces the node's paint entries. */
+export function measureNodeRows(env: PaintEnvironment, node: UiNode, width: number): number {
+	const holder = node as CachedNode;
+	(holder[kMeasureRevision] ??= signal(0))();
+	return paintNode(env, node, width).rows.length;
+}
+
 /** Drop every cached block of `node`. */
 export function releasePaintCache(node: UiNode): void {
-	const cache = (node as CachedNode)[kCache];
-	if (!cache) return;
+	const holder = node as CachedNode;
+	const cache = holder[kCache];
+	if (!cache?.entries.size) return;
 	for (const entry of cache.entries.values()) entry.dispose();
 	cache.entries.clear();
+	if (!node.disposed) holder[kMeasureRevision]?.update(revision => revision + 1);
 }
 
 function createContext(env: PaintEnvironment, width: number, height: number | undefined): PaintContext {

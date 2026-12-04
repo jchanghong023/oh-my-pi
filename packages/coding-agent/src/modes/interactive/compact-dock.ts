@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { type Accessor, signal } from "@oh-my-pi/pi-tui";
+import { type Accessor, computed, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { replaceTabs, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -26,7 +26,7 @@ import { type CompactToolSummary, summarizeCompactTool } from "../compact-tool-s
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
 import { toolCallSummary } from "../view-model/overlays/agent-activity";
-import { type CompactDockSlot, type CompactRow, mountCompactDock } from "./compact-dock-view";
+import { type CompactRow, mountCompactDock } from "./compact-dock-view";
 import type { SessionStatusLine } from "./status-line";
 
 type ModelStage = "waiting" | "thinking" | "replying" | "tool-arguments";
@@ -296,7 +296,7 @@ export class CompactDock {
 	#summary = "";
 	#summaryCache?: { source: string; proseOnly: boolean; line: string };
 	#outcome?: string;
-	#activityHeightCached = 0;
+	#nativeActivityHeight = 0;
 	#groupSeq = 0;
 	#ompTimer?: NodeJS.Timeout;
 	#jobManager?: AsyncJobManagerApi;
@@ -305,14 +305,17 @@ export class CompactDock {
 
 	constructor(
 		private readonly ctx: CompactDockContext,
-		slot: CompactDockSlot,
 		private readonly asyncWaitLabel: Accessor<string | undefined> = () => undefined,
 		private readonly trailer: Accessor<string | undefined> = () => undefined,
 	) {
 		const invalidate = () => this.invalidate();
+		const terminalDiffRows = computed(() => {
+			const { rows } = ctx.shell.size();
+			return Math.max(0, rows - (ctx.shell.rowsBelow("compactDiff") ?? rows));
+		});
 		this.#diff = new CompactFileDiff(
 			ctx,
-			() => Math.max(0, this.#availableRows() - this.#activityHeight()),
+			() => (ctx.shell.native() ? this.#nativeDiffRows() : terminalDiffRows()),
 			() => {
 				const view = ctx.viewSession;
 				return isLocalAgentSession(view) ? view.sessionManager.branchNavigationRevision : null;
@@ -320,7 +323,8 @@ export class CompactDock {
 			invalidate,
 		);
 		const repaint = mountCompactDock(
-			slot,
+			ctx.shell.dock,
+			ctx.shell.native,
 			this.#active,
 			() => ctx.shell.size().columns,
 			width => this.#activityRows(width),
@@ -379,7 +383,7 @@ export class CompactDock {
 		this.#summary = "";
 		this.#summaryCache = undefined;
 		this.#outcome = undefined;
-		this.#activityHeightCached = 0;
+		this.#nativeActivityHeight = 0;
 		this.#frozenTools = preserveBranchTools
 			? this.#frozenToolsOnBranch(new Map(this.#frozenTools.map(row => [row.id, row])))
 			: [];
@@ -613,7 +617,7 @@ export class CompactDock {
 
 	#activityRows(width: number): readonly CompactRow[] {
 		if (this.ctx.displayMode !== "compact") {
-			this.#activityHeightCached = 0;
+			this.#nativeActivityHeight = 0;
 			return [];
 		}
 		// The terminal draws the upstream tool frame around these rows; native (Tern)
@@ -622,7 +626,7 @@ export class CompactDock {
 		const inset = Math.min(1, Math.max(0, width - 1));
 		const contentWidth = width - inset - frame;
 		if (contentWidth < 1) {
-			this.#activityHeightCached = 0;
+			this.#nativeActivityHeight = 0;
 			return [];
 		}
 		// The row painter prepends pad + status glyph + the block's widest tag and then
@@ -644,11 +648,11 @@ export class CompactDock {
 		const maintenance = this.#maintenance();
 		if (this.#started || maintenance) rows.push(this.#ompRow(activity, maintenance));
 		if (rows.length === 0) {
-			this.#activityHeightCached = 0;
+			this.#nativeActivityHeight = 0;
 			return [];
 		}
 		rows.push(...this.#contentRows(textWidth, 4));
-		this.#activityHeightCached = rows.length + (this.ctx.shell.native() ? 0 : 2);
+		this.#nativeActivityHeight = frame === 0 ? rows.length : 0;
 		return rows.map(row => fitRow(row, textWidth));
 	}
 
@@ -996,13 +1000,9 @@ export class CompactDock {
 		return prepared ? { call: prepared, running } : undefined;
 	}
 
-	#availableRows(): number {
-		const draftLines = this.ctx.composer.text().split("\n", 8).length;
-		return Math.max(0, this.ctx.shell.size().rows - 8 - draftLines);
-	}
-
-	/** Rows the compact activity block takes, frame included; the diff gets the rest. */
-	#activityHeight(): number {
-		return this.ctx.displayMode === "compact" ? this.#activityHeightCached : 0;
+	#nativeDiffRows(): number {
+		const { shell, composer } = this.ctx;
+		const draftLines = composer.text().split("\n", 8).length;
+		return Math.max(0, shell.size().rows - 8 - draftLines - this.#nativeActivityHeight);
 	}
 }
