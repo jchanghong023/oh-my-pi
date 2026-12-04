@@ -185,7 +185,8 @@ describe("vibe worker spawn options", () => {
 			});
 			const registry = VibeSessionRegistry.global();
 			expect(await registry.rehydrate(parent)).toBe(3);
-			expect(registry.listIds(parent).sort()).toEqual(["LegacyFast", "TeamMiniReviewer", "TeamReviewer"]);
+			const restoredIds = registry.screens(parent).map(worker => worker.id);
+			expect(restoredIds.sort()).toEqual(["LegacyFast", "TeamMiniReviewer", "TeamReviewer"]);
 			expect(persistedVibeChildIds(manager.getEntries())).toEqual(new Set(fixtures.map(fixture => fixture.id)));
 		} finally {
 			await manager.close();

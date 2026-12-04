@@ -85,7 +85,8 @@
 - Compact mode leaves a blank line above the live diff when the terminal has room.
 - Compact diff previews use the last visible row for file changes when the terminal clips a card.
 - A caller-chosen session ID cannot create a duplicate when a live draft is saved and closed during the session lookup.
-- `/team` asks before exiting while workers have running or queued work, and defaults to keeping the team running.
+- `/team` asks before exiting while workers have running or queued work, including tasks sent directly to a worker, and defaults to keeping the team running.
+- `/team` lets implementers add or update tests while leaving test execution to the independent acceptance worker.
 - SDK packaging reports which native addon is needed when the addon directory is missing.
 
 - Compact mode prioritizes changed filenames over long diff previews, so later edits remain visible when the diff area fills up.

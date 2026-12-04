@@ -543,14 +543,12 @@ export class VibeSessionRegistry {
 		return ids;
 	}
 
-	listIds(session: ToolSession): string[] {
-		return this.#listIds(this.ownerScope(session));
-	}
-
 	hasActiveWork(scope: VibeOwnerScope): boolean {
 		for (const record of this.#records.values()) {
 			if (!matchesScope(record, scope) || record.state === "dead") continue;
 			if (record.state === "starting" || record.turn || record.queue.length > 0) return true;
+			const worker = this.#registeredAgent(record);
+			if (worker && AgentRegistry.global().isRunning(worker)) return true;
 		}
 		return false;
 	}

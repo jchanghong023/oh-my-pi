@@ -14,6 +14,7 @@ import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplet
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { convertToLlm, VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -905,6 +906,63 @@ describe("InteractiveMode vibe mode toggle", () => {
 			expect(registry.screens(parent)).toMatchObject([{ id, queued: 0, state: "dead" }]);
 		} finally {
 			release.resolve();
+			await close(fixture);
+		}
+	});
+
+	it("asks before exiting Team while a worker runs a task sent directly by the user", async () => {
+		const manager = new AsyncJobManager({});
+		const fixture = openMode(["read", "todo"], undefined, false, manager);
+		const { mode, session, term } = fixture;
+		const workerSession = h.session;
+		const { hung } = scriptStream(1);
+		const agents = AgentRegistry.global();
+		let unsubscribe: (() => void) | undefined;
+		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
+			agents.register({
+				id: options.id,
+				displayName: options.id,
+				kind: "sub",
+				parentId: session.getAgentId() ?? MAIN_AGENT_ID,
+				sessionFile: path.resolve(options.artifactsDir!, `${options.id}.jsonl`),
+				session: workerSession,
+				status: "idle",
+			});
+			unsubscribe = agents.syncSessionStatus(options.id, workerSession);
+			return finishedVibeRun(options);
+		});
+		try {
+			await persistVibe(fixture, undefined, "team");
+			const parent = vibeParent(manager, {
+				getAgentId: () => session.getAgentId() ?? null,
+				getSessionId: () => session.sessionManager.getSessionId(),
+				getSessionFile: () => session.sessionFile ?? null,
+				sessionManager: session.sessionManager,
+			});
+			const registry = VibeSessionRegistry.global();
+			const { id } = await registry.spawn(parent, { cli: "fast", prompt: "Initial task" });
+			await registry.wait(parent, { sessions: [id], timeoutMs: 1_000 });
+			await submitCommand(`agent://${id} Continue the work`, mode);
+			await hung;
+
+			const waitForConfirmation = () => term.waitFor(rows => rows.some(row => row.includes("Exit /team?")));
+			const cancelled = submitCommand("/team", mode);
+			await waitForConfirmation();
+			pressKey(mode.shell, "enter");
+			await cancelled;
+			expect(mode.vibeModeEnabled).toBe(true);
+			expect(workerSession.isStreaming).toBe(true);
+
+			const confirmed = submitCommand("/team", mode);
+			await waitForConfirmation();
+			pressKey(mode.shell, "up");
+			pressKey(mode.shell, "enter");
+			await confirmed;
+			expect(mode.vibeModeEnabled).toBe(false);
+			expect(workerSession.isStreaming).toBe(false);
+		} finally {
+			unsubscribe?.();
+			await workerSession.abort();
 			await close(fixture);
 		}
 	});
