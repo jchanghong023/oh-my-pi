@@ -258,7 +258,7 @@ describe("headless Vibe resume", () => {
 			await setupModels(temp, server.url, true);
 			const file = temp.join("saved.jsonl");
 			await writeTranscript(file, temp.path(), "saved", "local/renamed-model", true, mode);
-			const proc = spawnCliWithEnv(temp, { OMP_OFFLINE: "1" }, "--resume", file, "--print", "Continue.");
+			const proc = spawnCliWithEnv(temp, {}, "--resume", file, "--print", "Continue.");
 			try {
 				proc.stdin.end();
 				await proc.exited;
