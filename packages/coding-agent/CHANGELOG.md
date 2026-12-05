@@ -71,6 +71,7 @@
 
 ### Fixed
 
+- Closing an SDK session no longer shuts down subagents owned by another session in the same process.
 - `omp openwiki code --dry-run` starts faster when previewing a Wiki without model credentials.
 - If you press Enter and then cancel a stalled file paste, the message includes every path without waiting for slow files to finish loading. Late results do not change your next draft.
 - `/requirements` keeps MCP tools off the director's toolset even when servers are added or refreshed, and blocks Cursor from listing or reading MCP resources directly. Entry and resume notices identify `/requirements` and its read-only `scout`; the exit notice names `/requirements`.
