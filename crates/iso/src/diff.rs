@@ -343,8 +343,8 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Metadata>) -> IsoRe
 	Ok(())
 }
 
-/// Build a [`FileChange`], skipping text entries with identical types and
-/// contents.
+/// Build a [`FileChange`]; `None` for a `Modified` entry whose type and bytes
+/// are unchanged (only its metadata moved).
 ///
 /// `op == Modified` requires `peer_root = Some(lower)` so we can read the
 /// counterpart; `Added`/`Removed` only need the side we already know about.
@@ -366,6 +366,11 @@ fn plain_change(
 			(pl, primary_link, peer_bytes, primary)
 		},
 	};
+	// A metadata-only change has no hunks or mode lines, and its bare
+	// `diff --git` header makes `git apply` misparse the next file's patch.
+	if op == ChangeKind::Modified && old_link == new_link && old_bytes == new_bytes {
+		return Ok(None);
+	}
 	let is_link = old_link || new_link;
 	if !is_link && (looks_binary(&old_bytes) || looks_binary(&new_bytes)) {
 		return Ok(Some(FileChange { path: rel.to_path_buf(), op, diff: None }));
@@ -375,11 +380,6 @@ fn plain_change(
 	else {
 		return Ok(Some(FileChange { path: rel.to_path_buf(), op, diff: None }));
 	};
-	// An mtime-only change has no hunks or mode headers; a bare `diff --git`
-	// header can cause git apply to misparse the next file's patch.
-	if op == ChangeKind::Modified && old_link == new_link && old_text == new_text {
-		return Ok(None);
-	}
 	Ok(Some(FileChange {
 		path: rel.to_path_buf(),
 		op,

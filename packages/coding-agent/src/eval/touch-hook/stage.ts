@@ -57,7 +57,8 @@ export async function touchHookDir(): Promise<string> {
 			await fs.promises.rename(staging, target);
 		} catch (error) {
 			await fs.promises.rm(staging, { force: true });
-			// Windows may refuse to replace the file another caller just published.
+			// Windows can refuse to replace an open file. Reuse it only if the concurrent
+			// publisher left the complete expected script; the directory hash alone cannot prove that.
 			if (process.platform !== "win32" || !hasFsCode(error, "EPERM")) throw error;
 			const published = await fs.promises.readFile(target, "utf8").catch(readError => {
 				if (!isEnoent(readError)) throw readError;

@@ -1400,7 +1400,7 @@ export const cfgTreeFilterMode = register({
 	id: "treeFilterMode",
 	type: "enum",
 	values: TREE_FILTER_MODES,
-	default: "default",
+	default: "branches",
 	ui: {
 		tab: "interaction",
 		group: "Input",

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -6,6 +6,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { touchHookEnv } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/env";
 import { touchHookDir } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/stage";
+import * as piUtils from "@oh-my-pi/pi-utils";
+import SITECUSTOMIZE from "../../src/eval/touch-hook/sitecustomize.py" with { type: "text" };
 
 // Probe a missing byte name: even Unix filesystems that forbid non-UTF-8 names can run this.
 const js = `const fs = require("node:fs");
@@ -307,3 +309,52 @@ with open(rooted, "wb") as f: f.write(b"written")`;
 		expect(after).toBe("written");
 	},
 );
+
+// Windows refuses to rename over a file another process holds open (#21819).
+describe("touch-hook staging after a refused rename", () => {
+	const onWindows = process.platform === "win32";
+	const cases = [
+		{
+			name: "keeps the complete script a concurrent call published",
+			code: "EPERM",
+			target: "matching",
+			skip: !onWindows,
+			reuse: true,
+		},
+		{ name: "rejects a mismatched script", code: "EPERM", target: "mismatched", skip: !onWindows },
+		{ name: "rejects a missing script", code: "EPERM", target: "missing", skip: !onWindows },
+		{ name: "propagates other rename errors even with a matching script", code: "EIO", target: "matching" },
+		{
+			name: "propagates EPERM outside Windows even with a matching script",
+			code: "EPERM",
+			target: "matching",
+			skip: onWindows,
+		},
+	] as const;
+	for (const testCase of cases) {
+		it.skipIf("skip" in testCase && testCase.skip)(testCase.name, async () => {
+			// A relative cache path avoids the whitespace fallback even when the checkout path contains spaces.
+			using temp = piUtils.TempDir.createSync("omp-touch-hook-stage-");
+			const agentDir = vi.spyOn(piUtils, "getAgentDir").mockReturnValue(temp.path());
+			const failure = Object.assign(new Error(`${testCase.code}: rename failed`), { code: testCase.code });
+			const rename = vi.spyOn(fs.promises, "rename").mockImplementation(async (staging, target) => {
+				if (testCase.target === "matching") await fs.promises.copyFile(staging, target);
+				if (testCase.target === "mismatched") await Bun.write(String(target), "incomplete script");
+				throw failure;
+			});
+			try {
+				if ("reuse" in testCase) {
+					const dir = await touchHookDir();
+					expect(fs.readFileSync(path.join(dir, "sitecustomize.py"), "utf8")).toBe(SITECUSTOMIZE);
+				} else {
+					await expect(touchHookDir()).rejects.toBe(failure);
+				}
+				const [, target] = rename.mock.calls[0]!;
+				expect(fs.readdirSync(path.dirname(String(target))).filter(name => name.endsWith(".tmp"))).toEqual([]);
+			} finally {
+				rename.mockRestore();
+				agentDir.mockRestore();
+			}
+		});
+	}
+});

@@ -7,6 +7,26 @@
 - The built-in Windows Ascend endpoint requires HTTPS with certificate verification; it no longer sends a bearer over plain HTTP.
 - Cursor protocol generation retains message codecs referenced through namespace imports.
 
+## [19.4.5] - 2026-12-05
+
+### Added
+
+- Added the `snapcompact-frame-size` catalog rule and moved snapcompact's remaining per-model frame shapes into `snapcompact-variant` and `snapcompact-frame-size` rules, so a model line or host sets its frames in KDL ([#19880](https://github.com/can1357/oh-my-pi/pull/19880) by [@will-bogusz](https://github.com/will-bogusz))
+- Added the opt-in `snapcompact-text-archive` rule, set for DeepSeek V4.1 Flash on every host: it reads its snapcompact archive as text instead of image frames whose 8px glyphs it can barely read ([#21647](https://github.com/can1357/oh-my-pi/pull/21647) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Changed
+
+- Devin's Gemini 4 Carbon and Hydrogen now get 1568px snapcompact frames instead of Gemini's 2048px, which they read back more exactly ([#21623](https://github.com/can1357/oh-my-pi/pull/21623) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Explicitly dated model IDs no longer inherit intelligence or speed scores from a different dated snapshot ([#21816](https://github.com/can1357/oh-my-pi/pull/21816) by [@yyydddkkk](https://github.com/yyydddkkk))
+- Grok and Xiaomi MiMo get their reasoning-effort handling on every host, custom gateways included: Grok models without an effort dial (grok-4, grok-4-fast, grok-4.1-fast, grok-4.20, grok-code-fast, grok-build) no longer send `reasoning_effort`, and `minimal`/`xhigh` map to the levels each model serves
+- Venice's `xiaomi-mimo-*` models are recognized as MiMo
+- Models listed under a bare id (e.g. OpenCode Go's `deepseek-v4.1-flash`) show the intelligence score of their dated snapshot (`deepseek-v4.1-flash-1017`) when it is the only snapshot of that model
+- Fixed LiteLLM models whose metadata does not list `supported_openai_params` sending no `reasoning_effort` when another provider's bundled row for the same model does not take it ([#21664](https://github.com/can1357/oh-my-pi/pull/21664) by [@byhow](https://github.com/byhow))
+- Added `from="<instant>"` to the auth `disabled "<reason>"` rule: a provider can be scheduled to turn off at a set time (for announced shutdowns), including in sessions already running
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

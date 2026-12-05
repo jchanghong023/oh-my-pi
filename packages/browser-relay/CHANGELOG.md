@@ -6,6 +6,12 @@
 
 - Page overlay Stop targets the displayed chat over RPC or collaboration, including after a tab is added or the relay reconnects; Open still targets the chat that currently owns the tab.
 
+## [19.4.5] - 2026-12-05
+
+### Fixed
+
+- Fixed a relay tab keeping a password manager's frame visible when its page finished loading after omp emptied it
+
 ## [19.4.2] - 2026-12-03
 
 ### Added

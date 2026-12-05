@@ -536,7 +536,7 @@ import {
 	readMessageRichText,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
-import { checkCodexBalance, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
+import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
 import type { ServingModel } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
@@ -573,13 +573,15 @@ import {
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
-import type {
-	BranchSummaryEntry,
-	NewSessionOptions,
-	PersistedSessionInit,
-	SamplingOverrides,
-	SamplingParameter,
-	SessionEntry,
+import {
+	type BranchSummaryEntry,
+	isAutomaticForkTrigger,
+	type NewSessionOptions,
+	type PersistedSessionInit,
+	type SamplingOverrides,
+	type SamplingParameter,
+	type SessionEntry,
+	type SessionForkTrigger,
 } from "./session-entries";
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
@@ -1258,6 +1260,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Event subscription state
 	#unsubscribeAgent?: () => void;
 	#unsubscribeQueueChange?: () => void;
+	#agentDisconnectGeneration = 0;
 	/** Agent message count when {@link #disconnectFromAgent} unsubscribed; messages past it reached no persisting handler. */
 	#disconnectedMessageCount?: number;
 	#cancelExitRecorder?: () => void;
@@ -7613,7 +7616,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * User listeners are preserved and will receive events again after resubscribe().
 	 * Used internally during operations that need to pause event processing.
 	 */
-	#disconnectFromAgent(): void {
+	#disconnectFromAgent(): number {
+		const generation = ++this.#agentDisconnectGeneration;
 		if (this.#unsubscribeAgent) {
 			this.#unsubscribeAgent();
 			this.#unsubscribeAgent = undefined;
@@ -7623,13 +7627,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#unsubscribeQueueChange();
 			this.#unsubscribeQueueChange = undefined;
 		}
+		return generation;
 	}
 
 	/**
 	 * Reconnect to agent events after _disconnectFromAgent().
 	 * Preserves all existing listeners.
 	 */
-	#reconnectToAgent(): void {
+	#reconnectToAgent(disconnectGeneration?: number): void {
+		if (this.#isDisposed) return;
+		if (disconnectGeneration !== undefined && disconnectGeneration !== this.#agentDisconnectGeneration) return;
 		if (this.#unsubscribeAgent) return; // Already connected
 		this.#disconnectedMessageCount = undefined;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
@@ -12618,6 +12625,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		let turnError: unknown;
+		let observation: TurnObservation | undefined;
 		try {
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
@@ -12628,6 +12637,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
 			if (options?.commit && (setupAbort.signal.aborted || !options.commit())) return false;
+			// Like a user prompt on a kept-alive subagent, this turn has no task executor
+			// watching it: observe it so a consumed parent steer reaches the parent (#21768).
+			// A pooled turn owns the worker's yield contract.
+			observation =
+				this.#workPoolYieldItems.length === 0
+					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
+					: undefined;
 			const run = this.#bindGoalAutopilot(
 				() => this.agent.prompt(prepared.length > 1 ? prepared : message),
 				setupAbort.signal,
@@ -12639,12 +12655,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await run;
 			await this.#waitForPostPromptRecovery();
 			return true;
+		} catch (error) {
+			turnError = error;
+			throw error;
 		} finally {
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
+			// Release the in-flight bracket BEFORE settling owned async work,
+			// matching the idle-delivery and wake paths.
+			void this.#finishTurnObservation(observation, turnError);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 		}
 	}
@@ -14431,7 +14453,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		this.#disconnectFromAgent();
+		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		await this.abort();
 		await sdkTeam?.beforeSwitch();
@@ -14493,7 +14515,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// #syncAppendOnlyContext only re-runs on model or setting changes.
 			this.agent.appendOnlyContext?.invalidateForModelChange();
 			this.#memory.rekeyForCurrentSessionId();
-			await this.#memory.resetContextForNewTranscript();
+			// Best-effort, as the prewalk reset above: the new session is committed, so a memory backend whose
+			// prompt rebuild fails must not stop the rest of its setup. The rebuild below renders the prompt again.
+			try {
+				await this.#memory.resetContextForNewTranscript();
+			} catch (error) {
+				logger.warn("Failed to reset the memory context for the new session", { error: String(error) });
+			}
 			this.#pendingNextTurnMessages = [];
 			this.#pendingExcludedRows = [];
 			// The abort above may have skipped the loop's final aside poll (issue: stranded
@@ -14518,7 +14546,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#planReferenceApproved = false;
 			this.#advisors.resetSessionState();
 			advisorRecordersDetached = false;
-			this.#reconnectToAgent();
+			this.#reconnectToAgent(disconnectGeneration);
 			await this.#reconcileModeAfterTransition();
 			// Drop the process-lifetime context-file cache so the rebuild re-reads
 			// AGENTS.md and friends from disk: the user may have edited them since
@@ -14544,9 +14572,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releasePersistedBrowserTabs();
 			return true;
 		} finally {
-			if (advisorRecordersDetached) {
-				if (sessionTransitioned) this.#advisors.resetSessionState();
-				else this.#advisors.reattachRecorderFeeds();
+			try {
+				if (advisorRecordersDetached) {
+					if (sessionTransitioned) this.#advisors.resetSessionState();
+					else this.#advisors.reattachRecorderFeeds();
+				}
+			} finally {
+				// A committed new session keeps answering whatever failed after the commit. A no-op once
+				// reconnected, after a nested transition disconnected again, or after dispose.
+				if (sessionTransitioned) this.#reconnectToAgent(disconnectGeneration);
 			}
 			if (sdkTeam && !sessionTransitioned) await this.#reconcileModeAfterTransition();
 		}
@@ -14582,7 +14616,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Either refusal throws {@link SessionBusyError} before any session state is discarded.
 	 * @returns true if completed, false if cancelled by hook or not persisting
 	 */
-	async fork(entryId?: string, options?: { requireIdle?: boolean }): Promise<boolean> {
+	async fork(entryId?: string, options?: { requireIdle?: boolean; trigger?: "fork" | "rewind" }): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.fork(entryId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
@@ -14596,6 +14630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Await inside the `using` scope so the transition stays open until it settles.
 			// Kept tool results may cite `local://N.log`, so the fork carries the spills too.
 			return await this.#branchIntoNewSession("fork", leafId, leafId, {
+				trigger: options?.trigger ?? "fork",
 				copyArtifacts: true,
 				requireIdleFor,
 			});
@@ -16750,6 +16785,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * @param entryId ID of the user request to branch before
 	 * @param options.requireIdle Refuse with {@link SessionBusyError} unless the session is idle
+	 * @param options.trigger What made the branch, recorded on the new session (default `rewind`)
 	 * @returns Object with:
 	 *   - selectedText: The request's editable text (for editor pre-fill)
 	 *   - selectedImages: Image attachments of the request (for editor draft restore)
@@ -16758,7 +16794,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async branch(
 		entryId: string,
-		options?: { requireIdle?: boolean },
+		options?: { requireIdle?: boolean; trigger?: "rewind" | "edit" | "retry" },
 	): Promise<{
 		selectedText: string;
 		selectedRichText?: RichText;
@@ -16782,6 +16818,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const completed = await this.#branchIntoNewSession("branch", entryId, selectedEntry.parentId, {
 			copyArtifacts: true,
 			requireIdleFor: options?.requireIdle ? "branch the session" : undefined,
+			trigger: options?.trigger ?? "rewind",
 		});
 		const selectedRichText = request ? readMessageRichText(request) : undefined;
 		return { selectedText, selectedRichText, selectedImages, cancelled: !completed };
@@ -16791,7 +16828,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Shared {@link branch}/{@link fork}(entryId) transition: moves the live session onto a
 	 * new session file holding the root-to-`leafId` path (an empty one when `leafId` is
 	 * null), emitting `session_before_branch`/`session_branch` with `reason` for `entryId`.
-	 * `copyArtifacts` goes to {@link SessionManager.createBranchedSession}; `requireIdleFor`
+	 * `trigger` is recorded on the new session; `copyArtifacts` goes to
+	 * {@link SessionManager.createBranchedSession}; `requireIdleFor`
 	 * refuses with {@link SessionBusyError} naming that action unless the session is idle.
 	 * @returns false when a `session_before_branch` hook cancelled
 	 */
@@ -16799,10 +16837,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reason: "branch" | "fork",
 		entryId: string,
 		leafId: string | null,
-		options?: { copyArtifacts?: boolean; requireIdleFor?: string },
+		options: { trigger: SessionForkTrigger; copyArtifacts?: boolean; requireIdleFor?: string },
 	): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
-		const requireIdleFor = options?.requireIdleFor;
+		const requireIdleFor = options.requireIdleFor;
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let skipConversationRestore = false;
 
@@ -16858,6 +16896,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const titleSource = this.sessionManager.titleSource;
 					await this.sessionManager.newSession({
 						parentSession: previousSessionFile,
+						forkTrigger: options.trigger,
 						providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(
 							this.sessionManager.getHeader() ?? undefined,
 						),
@@ -16867,12 +16906,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					const previousSessionId = this.sessionManager.getSessionId();
 					// Copied artifacts carry the subagent tree into the new session; without them it starts empty.
-					const subagentTree = options?.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
+					const subagentTree = options.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
+					const origin = isAutomaticForkTrigger(options.trigger)
+						? await this.sessionManager.resolveBranchOrigin(leafId)
+						: undefined;
 					this.sessionManager.createBranchedSession(leafId, {
-						copyArtifacts: options?.copyArtifacts,
+						trigger: options.trigger,
+						origin,
+						copyArtifacts: options.copyArtifacts,
 						subagentTree,
 					});
-					if (options?.copyArtifacts) this.#carrySubagentTree(previousSessionId);
+					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#recordActivation();
@@ -17002,7 +17046,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
-				this.sessionManager.createBranchedSession(leafId, { subagentTree: { cost: 0 } });
+				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -17762,11 +17806,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * credential. Never throws for business outcomes — inspect `code`.
 	 */
 	async redeemResetCredit(target: ResetCreditTarget, signal?: AbortSignal): Promise<ResetCreditRedeemOutcome> {
-		return this.#modelRegistry.authStorage.resets.redeem({
+		let outcome: ResetCreditRedeemOutcome;
+		try {
+			outcome = await this.#modelRegistry.authStorage.resets.redeem({
+				target,
+				baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
+				signal,
+			});
+		} catch (error) {
+			logResetSpend({ trigger: "manual", target, code: "error", error: String(error) });
+			throw error;
+		}
+		logResetSpend({
+			trigger: "manual",
 			target,
-			baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
-			signal,
+			code: outcome.code,
+			creditId: outcome.creditId,
+			cleared: outcome.cleared,
 		});
+		return outcome;
 	}
 
 	/**
@@ -17870,16 +17928,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Spend what each governing window allows outright, then ask about the unset ones. */
 	async #redeemConsentedResets(
 		provider: "openai-codex" | "anthropic",
+		trigger: CodexResetTrigger,
 		actions: (CodexResetAction | ClaudeResetAction)[],
 		coordinator: CodexAutoRedeemCoordinator,
 	): Promise<{ restoredCredentialIds: number[]; poolLimited: boolean }> {
 		const modes = resetWindowModes(provider, this.settings);
 		const approved = actions.filter(action => resetWindowMode(modes, action.window) === "yes");
-		const spent = await this.#executeResetActions(provider, approved, coordinator);
+		const spent = await this.#executeResetActions(provider, trigger, approved, coordinator);
 		const unset = actions.filter(action => resetWindowMode(modes, action.window) === "unset");
 		const confirmed = await this.#confirmAutoRedeem(provider, unset, coordinator);
 		if (confirmed.length === 0) return spent;
-		const consented = await this.#executeResetActions(provider, confirmed, coordinator);
+		const consented = await this.#executeResetActions(provider, trigger, confirmed, coordinator);
 		return {
 			restoredCredentialIds: [...spent.restoredCredentialIds, ...consented.restoredCredentialIds],
 			poolLimited: spent.poolLimited || consented.poolLimited,
@@ -17995,6 +18054,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #executeResetActions(
 		provider: "openai-codex" | "anthropic",
+		trigger: CodexResetTrigger,
 		actions: readonly (CodexResetAction | ClaudeResetAction)[],
 		coordinator: CodexAutoRedeemCoordinator,
 	): Promise<{ restoredCredentialIds: number[]; poolLimited: boolean }> {
@@ -18014,9 +18074,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const previousAttemptAt = coordinator.lastAttemptAtByAccount.get(action.accountKey);
 			coordinator.attemptedKeys.add(action.attemptKey);
 			coordinator.lastAttemptAtByAccount.set(action.accountKey, Date.now());
+			const attempt = { trigger, target: action.target, reason: action.reason, window: action.window };
 			let outcome: ResetCreditRedeemOutcome | undefined;
 			let sharedReset = false;
 			let leftPool = false;
+			let fencedBy: string | undefined;
 			try {
 				const redeemOptions = {
 					target: action.target,
@@ -18035,6 +18097,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					outcome = await withResetFence<ResetCreditRedeemOutcome | undefined>(
 						resetLockPath(lockKey, coordinator.resetLockPath),
 						async marker => {
+							fencedBy = marker.state;
 							sharedReset = this.#adoptResetMarker(lockKey, marker);
 							if (sharedReset) await authStorage.credentials.revalidate();
 							return undefined;
@@ -18069,9 +18132,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					account: action.accountKey,
 					error: String(error),
 				});
+				logResetSpend({ ...attempt, code: "error", error: String(error) });
 				continue;
 			}
 			if (!outcome) {
+				logResetSpend({
+					...attempt,
+					code: leftPool ? "left_pool" : fencedBy !== undefined ? "fenced" : "balance_spent",
+					marker: fencedBy,
+				});
 				if (sharedReset) restored.push(action.target.credentialId);
 				if (leftPool) {
 					// Never attempted: the episode and cooldown stay free if the pool allows it again.
@@ -18085,6 +18154,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				continue;
 			}
+			logResetSpend({ ...attempt, code: outcome.code, creditId: outcome.creditId, cleared: outcome.cleared });
 			if (!isTerminalRedeemOutcome(outcome.code)) {
 				coordinator.attemptedKeys.delete(action.attemptKey);
 				coordinator.deferredUntilByKey.set(action.attemptKey, Date.now() + REDEEM_RETRY_DEFER_MS);
@@ -18206,7 +18276,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return { restored: false, retryAfterMs, poolLimited };
 			}
-			const executed = await this.#redeemConsentedResets(provider, plan.actions, coordinator);
+			const executed = await this.#redeemConsentedResets(provider, "blocked", plan.actions, coordinator);
 			return {
 				restored: executed.restoredCredentialIds.length > 0,
 				restoredCredentialIds: executed.restoredCredentialIds,
@@ -18251,7 +18321,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const effectiveReports = overlayLiveResetCredits(reports, statuses);
 					const identity = this.#modelRegistry.authStorage.oauth.identity("openai-codex", this.sessionId);
 					const plan = this.#planCodexResets("sweep", effectiveReports, identity, coordinator);
-					await this.#redeemConsentedResets("openai-codex", plan.actions, coordinator);
+					await this.#redeemConsentedResets("openai-codex", "sweep", plan.actions, coordinator);
 				} catch (error) {
 					logger.warn("codex-auto-reset: salvage listing failed", { error: String(error) });
 				}
@@ -18275,7 +18345,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								)
 							: candidates;
 					if (plan.actions.length > 0) {
-						await this.#redeemConsentedResets("anthropic", plan.actions, coordinator);
+						await this.#redeemConsentedResets("anthropic", "sweep", plan.actions, coordinator);
 					}
 				} catch (error) {
 					logger.warn("claude-auto-reset: salvage listing failed", { error: String(error) });

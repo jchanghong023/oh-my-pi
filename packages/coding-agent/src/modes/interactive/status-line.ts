@@ -45,7 +45,7 @@ import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 
 /** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
 const VCS_READ_INTERVAL_MS = 5_000;
-/** Usage reports are fetched at most this often. */
+/** With `usage.refreshInterval` off, cached usage is re-read at most this often (no endpoint polls). */
 const USAGE_TTL_MS = 5 * 60_000;
 /** First usage fetch waits this long so startup paints first. */
 const USAGE_START_DELAY_MS = 1_500;
@@ -204,6 +204,9 @@ export class SessionStatusLine implements StatusLineModel {
 	#usageFailedAt: number | undefined;
 	#usageInFlight = false;
 	#usageTimer: NodeJS.Timeout | undefined;
+	/** Fires {@link #usagePoll} one refresh interval after a fetch, so an idle session's quota stays current. */
+	#usagePollTimer: NodeJS.Timeout | undefined;
+	readonly #usagePoll = signal(0);
 	/** Bumped per usage fetch. */
 	#usageSequence = 0;
 	/** The newest fetch whose answer applied: an older fetch's late answer is dropped. */
@@ -243,6 +246,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #accountLabel = computed(() => {
 		this.#sessionFacts();
 		this.#toolRevision();
+		this.#usagePoll();
 		const session = this.#session;
 		const model = session.state.model ?? session.model;
 		const last = session.state.messages.at(-1);
@@ -524,6 +528,7 @@ export class SessionStatusLine implements StatusLineModel {
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);
 		clearTimeout(this.#usageTimer);
+		clearTimeout(this.#usagePollTimer);
 		clearTimeout(this.#pricingTimer);
 		clearTimeout(this.#brandFade);
 		clearTimeout(this.#vcsTimer);
@@ -964,7 +969,8 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#usageFailedAt = failedAt;
 			this.#usageFetchedAt = 0;
 		}
-		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < USAGE_TTL_MS)) return;
+		const ttl = statusLineHost.usageRefreshIntervalMs() ?? USAGE_TTL_MS;
+		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl)) return;
 		this.#usageInFlight = true;
 		this.#usageTimer = setTimeout(
 			() => void this.#fetchUsage(session, key, { provider, modelId, identity }),
@@ -1007,6 +1013,12 @@ export class SessionStatusLine implements StatusLineModel {
 		} finally {
 			clearTimeout(deadline);
 			release();
+			const interval = statusLineHost.usageRefreshIntervalMs();
+			if (interval !== null && !this.#disposed) {
+				clearTimeout(this.#usagePollTimer);
+				this.#usagePollTimer = setTimeout(() => this.#usagePoll.set(this.#usagePoll.peek() + 1), interval);
+				this.#usagePollTimer.unref?.();
+			}
 		}
 	}
 }

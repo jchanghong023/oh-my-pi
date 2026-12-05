@@ -875,10 +875,11 @@ describe("libkitty end-to-end", () => {
 			});
 			await term.waitFor(rows => showsCard(rows, file));
 		};
-		const jump = async (label: string, leaf: string, file: string) => {
+		const jump = async (label: string, leaf: string, file: string, options?: { entryTab: boolean }) => {
 			term.type("/tree");
 			term.press("enter");
 			await term.waitFor(rows => rows.some(row => row.includes("Session Tree")));
+			if (options?.entryTab) term.press("alt+d");
 			term.type(label);
 			await term.settle();
 			term.press("enter");
@@ -897,7 +898,7 @@ describe("libkitty end-to-end", () => {
 		expect(viewport().join("\n")).not.toContain("more file");
 
 		await liveEdit("abandoned-turn.ts");
-		await jump("Historical tree destination", olderLeaf, "older-turn.ts");
+		await jump("Historical tree destination", olderLeaf, "older-turn.ts", { entryTab: true });
 		expect(showsCard(viewport(), "abandoned-turn.ts")).toBe(false);
 		expect(viewport().join("\n")).not.toContain("more file");
 	});
@@ -1404,6 +1405,7 @@ describe("libkitty end-to-end", () => {
 		term.type("/tree");
 		term.press("enter");
 		await term.waitFor(rows => rows.some(row => row.includes("Session Tree")));
+		term.press("alt+d");
 		term.type("Before the frozen tool call");
 		await term.settle();
 		term.press("enter");
