@@ -73,6 +73,7 @@
 
 ### Fixed
 
+- On Windows, recent sessions include projects whose session directory reaches or exceeds the Win32 path limit.
 - Closing an SDK session no longer shuts down subagents owned by another session in the same process.
 - `omp openwiki code --dry-run` starts faster when previewing a Wiki without model credentials.
 - If you press Enter and then cancel a stalled file paste, the message includes every path without waiting for slow files to finish loading. Late results do not change your next draft.

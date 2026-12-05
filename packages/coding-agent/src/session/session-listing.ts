@@ -1665,7 +1665,10 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 			if (entry.isSymbolicLink() || !entry.isDirectory()) return [];
 			const dir = path.join(root, entry.name);
 			try {
-				return await Array.fromAsync(glob.scan({ cwd: dir, followSymlinks: true }), name => path.join(dir, name));
+				// Bun's Windows glob needs a namespaced cwd at the Win32 path limit.
+				return await Array.fromAsync(glob.scan({ cwd: path.toNamespacedPath(dir), followSymlinks: true }), name =>
+					path.join(dir, name),
+				);
 			} catch (err) {
 				if (isEnoent(err) || isEacces(err) || hasFsCode(err, "EPERM") || isEnotdir(err)) return [];
 				throw err;
