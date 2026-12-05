@@ -97,3 +97,14 @@ CentOS 7 首轮定向验证 322 通过、3 跳过、0 失败（另有按名称�
 - **SQLite 清理：** `auth-storage-quarantine-salvage` 的首个上游用例在产品执行隔离前关闭夹具自己打开的原始 `Database`，Windows 上 1 通过、退出 0；同组其余用例源码采用相同的句柄生命周期，未逐项验证（`auth-storage-quarantine-close-control-1bde9a6094a3468a9d3c490808f810d6.log`）。archive 首个具名清理用例的额外关闭对照通过，但在探测的夹具路径未发现数据库，不能据此归因其锁定来源（`archive-prelude-control.log`）。
 
 以上日志均在 `F:\Temp\User\`。CentOS 剩余失败复核未发现新的未归类问题，未重跑；本轮仅做诊断并补记证据，未修改产品代码或上游测试，未重跑全量套件。
+
+## v19.4.4 Windows 全量 Rust 复测
+
+fork `d0953b0a5e12`，上游基线 `a9fcb2a51bc7`。在实际 Windows 环境运行 `OMP_FORCE_RUST_TASKS=1 bun run test:rs`，未更改 `TEMP`：nextest 6,936 通过、2 失败、23 跳过；文档测试 8 通过、30 忽略、0 失败。命令退出 100，完整日志见仓库根目录 `.tmp/test-rs.log`。
+
+两条失败均为上游测试夹具问题，v19.4.4 仍包含相同的夹具。未改产品、测试或跳过条件。
+
+| 失败用例 | 本轮证据与关闭条件 |
+|---|---|
+| `touch_session_reports_tracked_changes_until_close` | `join("build/ignored")` 在 Windows 上保留 `/`，与实际解析得到的 `build\ignored` 拼写不同。路径探针确认，逐组件 `join` 才与规范路径完全相同；混合分隔符的 `Handled` 表示不返回可缓存的目录排除提示，不是把忽略文件计入变更。Windows JavaScript 和 Python 写入钩子在发送前会规范化路径。相邻的 Git 忽略规则以及非规范路径用例通过。关闭条件：上游夹具以原生路径组件构造输入，保留目录排除提示及变更归因断言。 |
+| `cancel_local_copy_reports_like_upstream` | 原用例约 82 秒返回 0，夹具依赖 Windows 目录枚举的文件大小决定何时取消。独立的 1 MiB 实际传输对照中，打开文件的句柄已报告写入 262,144 字节，目录项仍报告 0；此时发出取消，约 1.08 秒后返回 20，输出两条预期诊断，且未发布最终文件。按原夹具的目录观察方式，首个非零长度已是完整文件，取消晚于返回，命令正确返回 0 且无诊断。全量中的启动前取消与完成后取消用例也通过。关闭条件：上游夹具用能确认传输尚未完成的信号触发取消，不恢复晚到的取消覆盖结果。 |
