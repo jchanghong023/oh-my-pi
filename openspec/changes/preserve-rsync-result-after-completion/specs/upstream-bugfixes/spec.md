@@ -16,4 +16,5 @@
 - 本地修复：`crates/builtins/src/rsync/session.rs` 在判定取消的阶段统一返回退出码及诊断，入口不再重新判定已完成的传输。
 - 验证：回归用例 `late_host_cancellation_keeps_completed_copy_success` 覆盖收尾阶段取消；`cancelled_run_exits_20` 覆盖启动时已取消的场景。
 - 上游状态：未提交。
+- 本轮复核：v19.4.4（`a9fcb2a51bc7`）的 `run` 仍可在会话返回后根据取消标记覆写退出码；保留 `0a0bc2122f`，由确定结果的阶段同时决定退出码和取消诊断。仅源码对照，未重新运行验证。
 - 移除条件：上游使用同一结果决定取消诊断与退出码，且晚到的取消不覆写已确定的结果。

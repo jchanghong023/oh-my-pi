@@ -6,7 +6,7 @@ import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrac
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, postmortem, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import {
 	compactImageAtoms,
@@ -170,15 +170,33 @@ interface ImagePasteSink {
 		sourcePath?: string,
 	): Promise<boolean>;
 	pasteText(text: string): void;
+	/** Main editor: fallback text was inserted synchronously, so later input can resume. */
+	releaseAfterFallback?(): void;
+	/** Aborted when the user cancels the paste (Esc or Ctrl+C while it holds input). */
+	readonly signal?: AbortSignal;
 	/** Main editor only; without it a video path lands as text. */
 	attachVideo?(path: string): Promise<void>;
 }
 
+interface PreparedPasteImage {
+	image: ImageContent;
+	source: ImageAttachmentSource | undefined;
+}
+
 /** An image paste's hold on later input, until the paste is in the draft (`InputController#trackImagePaste`). */
 interface PasteHold {
-	/** Let input through before the paste settles: its chip is in the draft. */
+	/** Let input through once this paste has landed or its fallback is in the draft. */
 	release(): void;
+	/** Let input through when one loading chip represents the whole paste. */
+	chipReady(): void;
+	/** File-path pastes land cancellation fallback before replay; batches also hold through loading chips. */
+	setPathCount(count: number): void;
+	/** Aborted when the user cancels the paste; the hold releases once the draft is ready. */
+	readonly signal: AbortSignal;
 }
+
+/** Longest a pasted video's probe and preview may take before its path lands as text instead. */
+const VIDEO_PASTE_TIMEOUT_MS = 30_000;
 
 /** One paste into an image-accepting prompt; `finish` delivers what it collected, in order. */
 interface PromptImagePaste {
@@ -348,6 +366,8 @@ export class InputController {
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
+	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
+	readonly #imagePasteAborts = new Set<AbortController>();
 	#secretPastes = 0;
 	#copiedRichText:
 		| { text: string; richText: readonly RichTextPart[]; images?: readonly (ImageContent | undefined)[] }
@@ -369,12 +389,17 @@ export class InputController {
 	 */
 	#editorImageSink(hold?: PasteHold): ImagePasteSink {
 		return {
-			attach: (image, unsupportedMessage, sourcePath) => {
-				const load = this.#beginComposerAttachment("image");
-				hold?.release();
-				return this.#loadPastedImage(load, image, unsupportedMessage, sourcePath);
-			},
+			attach: (image, unsupportedMessage, sourcePath) =>
+				this.#loadComposerAttachment("image", hold, async (load, signal) => {
+					const content = await image;
+					signal?.throwIfAborted();
+					if (!content) return null;
+					load.progress(0.1);
+					return this.#preparePastedImage(content, unsupportedMessage, sourcePath, signal, load.progress);
+				}),
 			pasteText: text => this.#pasteIntoComposer(text),
+			releaseAfterFallback: hold?.release,
+			signal: hold?.signal,
 			attachVideo: path => this.#attachPastedVideo(path, hold),
 		};
 	}
@@ -975,7 +1000,7 @@ export class InputController {
 		const paths = extractImagePastePathsFromText(content);
 		if (!paths) return false;
 		if (paths.length === 1) void this.handleImagePathPaste(paths[0]!);
-		else void this.#pasteImageIntoFocus(sink => this.#pasteImagePaths(paths, sink), { holdUntilSettled: true });
+		else void this.#pasteImageIntoFocus(sink => this.#pasteImagePaths(paths, sink), paths.length);
 		return true;
 	}
 
@@ -985,6 +1010,14 @@ export class InputController {
 	 */
 	readonly #holdInput = (event: InputEvent): boolean => {
 		if (event.type !== "key" && event.type !== "paste") return false;
+		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
+			const id = event.key.id;
+			if (id === "escape" || id === "ctrl+c") {
+				// Cancels the pastes that hold input: unloaded paths land as text before held input resumes.
+				for (const abort of this.#imagePasteAborts) abort.abort();
+				return true;
+			}
+		}
 		const composer = this.ctx.composer;
 		if (this.#secretPastes > 0 && this.#hookDialogFocused()) return false;
 		if (
@@ -992,9 +1025,8 @@ export class InputController {
 			this.#imagePastes === 0 &&
 			!composer.waitingForAttachments() &&
 			this.#heldInput.length === 0
-		) {
+		)
 			return false;
-		}
 		this.#heldInput.push(event);
 		if (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length === 1) {
 			void composer.whenAttached().then(() => this.#replayHeldInput());
@@ -1005,21 +1037,37 @@ export class InputController {
 	/**
 	 * Track an image paste: keys and pastes arriving before it settles, or before it releases its
 	 * hold (its chip is in the draft), are held and replayed in order afterwards, so an Enter typed
-	 * right after the paste submits with the image attached.
+	 * right after the paste submits with the image attached. Esc or Ctrl+C while it holds input
+	 * cancels it through `hold.signal`; a batch still holds input until its fallback lands.
 	 */
 	#trackImagePaste<T>(paste: (hold: PasteHold) => Promise<T>): Promise<T> {
 		this.#imagePastes++;
 		let holding = true;
-		const hold: PasteHold = {
-			release: () => {
-				if (!holding) return;
-				holding = false;
-				// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
-				if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
-			},
+		let pathCount = 0;
+		const abort = new AbortController();
+		this.#imagePasteAborts.add(abort);
+		const release = () => {
+			if (!holding) return;
+			holding = false;
+			abort.signal.removeEventListener("abort", release);
+			this.#imagePasteAborts.delete(abort);
+			// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
+			if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
 		};
+		const hold: PasteHold = {
+			release,
+			chipReady: () => {
+				if (pathCount <= 1) release();
+			},
+			setPathCount: count => {
+				pathCount = count;
+				if (count > 0) abort.signal.removeEventListener("abort", release);
+			},
+			signal: abort.signal,
+		};
+		abort.signal.addEventListener("abort", release, { once: true });
 		const pasted = paste(hold);
-		pasted.then(hold.release, hold.release);
+		pasted.then(release, release);
 		return pasted;
 	}
 
@@ -3071,58 +3119,52 @@ export class InputController {
 	}
 
 	/**
-	 * Insert the chip of an image or video attachment still loading, numbered after the draft's
-	 * images. The buffer holds the compact chip token; the atom table expands it to the bracketed
-	 * marker (the wire/transcript format) on submit, its pixel size stated once it lands.
+	 * Prepare a chip's full attachment before publishing it. Cancellation abandons the wait and
+	 * removes this chip even if its I/O cannot stop; only this boundary can land the result.
 	 */
-	#beginComposerAttachment(kind: "image" | "video"): AttachmentLoad {
-		return this.ctx.composer.beginAttachment(kind);
-	}
-
-	/**
-	 * Load a pasted image (or the image a read in progress yields) into chip `load`: normalized,
-	 * auto-resized and committed as {@link #preparePastedImage} does, then landed. False, the chip
-	 * gone, when there is no supported image.
-	 */
-	async #loadPastedImage(
-		load: AttachmentLoad,
-		pending: ImageContent | Promise<ImageContent | null>,
-		unsupportedMessage: string,
-		sourcePath?: string,
+	async #loadComposerAttachment(
+		kind: "image" | "video",
+		hold: PasteHold | undefined,
+		prepare: (load: AttachmentLoad, signal?: AbortSignal) => Promise<PreparedPasteImage | null>,
+		videoPath?: string,
 	): Promise<boolean> {
+		const signal = hold?.signal;
+		signal?.throwIfAborted();
+		const load = this.ctx.composer.beginAttachment(kind);
+		hold?.chipReady();
 		try {
-			const image = await pending;
-			if (!image) {
+			const attachment = await untilAborted(signal, async () => {
+				const prepared = await prepare(load, signal);
+				signal?.throwIfAborted();
+				if (!prepared) return null;
+				const image: ImageContent = prepared.source
+					? tagImageAttachmentSource(prepared.image, prepared.source.path, prepared.source.kind)
+					: { type: "image", data: prepared.image.data, mimeType: prepared.image.mimeType };
+				// Keep the source URL on the image, but use a local file or stable blob for the chip.
+				const [link] = await materializeImageChipLinks([image], this.ctx.sessionManager);
+				signal?.throwIfAborted();
+				load.progress(0.95);
+				const dims = await this.#imageDimensions(prepared.image);
+				return { image, link, size: dims && { w: dims.width, h: dims.height } };
+			});
+			signal?.throwIfAborted();
+			if (!attachment) {
 				load.fail();
 				return false;
 			}
-			load.progress(0.1);
-			const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath, fraction =>
-				load.progress(fraction),
-			);
-			if (!prepared) {
-				load.fail();
-				return false;
-			}
-			await this.#landAttachment(load, prepared.image, prepared.source);
+			load.land(attachment.image, attachment.size, attachment.link);
 			return true;
 		} catch (error) {
+			if (!signal?.aborted && videoPath !== undefined && error instanceof VideoError) {
+				// Failing the last load can synchronously submit this draft.
+				this.ctx.composer.insertText(videoPath);
+				load.fail();
+				this.ctx.showStatus(error.message);
+				return false;
+			}
 			load.fail();
 			throw error;
 		}
-	}
-
-	/** Land `imageData` in chip `load`, tagged with its `source` file, with its chip link and pixel size. */
-	async #landAttachment(load: AttachmentLoad, imageData: ImageContent, source?: ImageAttachmentSource): Promise<void> {
-		const image: ImageContent = source
-			? tagImageAttachmentSource(imageData, source.path, source.kind)
-			: { type: "image", data: imageData.data, mimeType: imageData.mimeType };
-		// The source URL stays on the image for the model; the chip opens the file itself,
-		// or a stable blob copy of the original bytes behind an internal URL (else the payload).
-		const [imageLink] = await materializeImageChipLinks([image], this.ctx.sessionManager);
-		load.progress(0.95);
-		const dims = await this.#imageDimensions(imageData);
-		load.land(image, dims && { w: dims.width, h: dims.height }, imageLink);
 	}
 
 	/** Probe pixel dimensions for the marker label (`[Image #N, WxH]`). Returns undefined when the
@@ -3143,13 +3185,23 @@ export class InputController {
 	 */
 	async #attachPromptImage(
 		target: PromptPasteTarget,
-		image: ImageContent,
+		pending: ImageContent | Promise<ImageContent | null>,
 		unsupportedMessage: string,
 		sourcePath?: string,
+		signal?: AbortSignal,
 	): Promise<boolean> {
-		const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath);
-		if (!prepared) return false;
-		const dims = await this.#imageDimensions(prepared.image);
+		const attachment = await untilAborted(signal, async () => {
+			const image = await pending;
+			signal?.throwIfAborted();
+			if (!image) return null;
+			const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath, signal);
+			if (!prepared) return null;
+			const dims = await this.#imageDimensions(prepared.image);
+			return { prepared, dims };
+		});
+		signal?.throwIfAborted();
+		if (!attachment) return false;
+		const { prepared, dims } = attachment;
 		if (this.#focusedPromptPasteTarget() !== target) return false;
 		target.attachImage(
 			prepared.source
@@ -3164,9 +3216,11 @@ export class InputController {
 	async #normalizePastedImage(
 		image: ImageContent,
 		unsupportedMessage: string,
+		signal?: AbortSignal,
 		progress?: (fraction: number) => void,
 	): Promise<ImageContent | null> {
 		let imageData = await ensureSupportedImageInput(image);
+		signal?.throwIfAborted();
 		if (!imageData) {
 			this.ctx.showStatus(unsupportedMessage);
 			return null;
@@ -3179,6 +3233,7 @@ export class InputController {
 			} catch {
 				// Keep the normalized image when resize fails.
 			}
+			signal?.throwIfAborted();
 		}
 		progress?.(0.75);
 		return imageData;
@@ -3194,14 +3249,14 @@ export class InputController {
 		image: ImageContent,
 		unsupportedMessage: string,
 		sourcePath?: string,
+		signal?: AbortSignal,
 		progress?: (fraction: number) => void,
-	): Promise<{
-		image: ImageContent;
-		source: ImageAttachmentSource | undefined;
-	} | null> {
-		const normalized = await this.#normalizePastedImage(image, unsupportedMessage, progress);
+	): Promise<PreparedPasteImage | null> {
+		const normalized = await this.#normalizePastedImage(image, unsupportedMessage, signal, progress);
 		if (!normalized) return null;
+		signal?.throwIfAborted();
 		const path = sourcePath ?? (await this.#persistPastedImage(image));
+		signal?.throwIfAborted();
 		progress?.(0.85);
 		return {
 			image: normalized,
@@ -3260,34 +3315,30 @@ export class InputController {
 	 * propagates to the caller's clipboard-fallback handling.
 	 */
 	async #attachPastedVideo(pastedPath: string, hold?: PasteHold): Promise<void> {
-		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
-		const load = this.#beginComposerAttachment("video");
-		hold?.release();
-		try {
-			const meta = await probeVideo(absolutePath);
-			load.progress(0.2);
-			const sheet = await buildVideoContactSheetPng(absolutePath, meta);
-			load.progress(0.6);
-			const preview = await this.#normalizePastedImage(
-				{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
-				"Unsupported pasted video preview format",
-			);
-			if (!preview) {
-				load.fail();
-				return;
-			}
-			await this.#landAttachment(load, preview, { path: absolutePath, kind: "video" });
-		} catch (error) {
-			if (error instanceof VideoError) {
-				this.ctx.composer.insertText(pastedPath);
-				// Failing the last load can synchronously submit this draft.
-				load.fail();
-				this.ctx.showStatus(error.message);
-				return;
-			}
-			load.fail();
-			throw error;
-		}
+		const absolutePath = await untilAborted(hold?.signal, () =>
+			resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd()),
+		);
+		await this.#loadComposerAttachment(
+			"video",
+			hold,
+			async (load, signal) => {
+				const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
+				const probeSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+				const meta = await probeVideo(absolutePath, probeSignal);
+				signal?.throwIfAborted();
+				load.progress(0.2);
+				const sheet = await buildVideoContactSheetPng(absolutePath, meta, probeSignal);
+				signal?.throwIfAborted();
+				load.progress(0.6);
+				const preview = await this.#normalizePastedImage(
+					{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
+					"Unsupported pasted video preview format",
+					signal,
+				);
+				return preview ? { image: preview, source: { path: absolutePath, kind: "video" } } : null;
+			},
+			pastedPath,
+		);
 	}
 
 	/**
@@ -3346,11 +3397,11 @@ export class InputController {
 	}
 
 	/** Route an image paste to the focused destination; a dialog that can't take the image refuses it (#6057). */
-	#pasteImageIntoFocus(
-		paste: (sink: ImagePasteSink) => Promise<unknown>,
-		{ holdUntilSettled = false } = {},
-	): Promise<void> {
-		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, holdUntilSettled ? undefined : hold));
+	#pasteImageIntoFocus(paste: (sink: ImagePasteSink) => Promise<unknown>, pathCount = 0): Promise<void> {
+		return this.#trackImagePaste(hold => {
+			hold.setPathCount(pathCount);
+			return this.#routeImagePaste(paste, hold);
+		});
 	}
 
 	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold?: PasteHold): Promise<void> {
@@ -3363,7 +3414,7 @@ export class InputController {
 			this.ctx.showStatus("Image paste is not supported in this prompt");
 			return;
 		}
-		const promptPaste = this.#beginPromptImagePaste(target);
+		const promptPaste = this.#beginPromptImagePaste(target, hold?.signal);
 		try {
 			await paste(promptPaste.sink);
 		} finally {
@@ -3372,23 +3423,23 @@ export class InputController {
 	}
 
 	/** Start one paste into an image-accepting prompt; `finish` delivers the collected text once. */
-	#beginPromptImagePaste(target: PromptPasteTarget): PromptImagePaste {
+	#beginPromptImagePaste(target: PromptPasteTarget, signal?: AbortSignal): PromptImagePaste {
 		const pasted: string[] = [];
 		// Images attach one after another, in the order the paste hands them over.
 		let attaching: Promise<unknown> = Promise.resolve();
 		return {
 			sink: {
 				attach: (pending, unsupportedMessage, sourcePath) => {
-					const attached = attaching.then(async () => {
-						const image = await pending;
-						return image ? this.#attachPromptImage(target, image, unsupportedMessage, sourcePath) : false;
-					});
+					const attached = attaching.then(() =>
+						this.#attachPromptImage(target, pending, unsupportedMessage, sourcePath, signal),
+					);
 					attaching = attached.catch(() => {});
 					return attached;
 				},
 				pasteText: text => {
 					pasted.push(text);
 				},
+				signal,
 			},
 			finish: () => {
 				const text = pasted.join(" ");
@@ -3408,7 +3459,8 @@ export class InputController {
 	async #tryPasteClipboardImage(sink: ImagePasteSink): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) return false;
 		try {
-			const image = await this.clipboard.readImage();
+			const image = await untilAborted(sink.signal, () => this.clipboard.readImage());
+			sink.signal?.throwIfAborted();
 			if (!image) return false;
 			await sink.attach(
 				{ type: "image", data: image.data.toBase64(), mimeType: image.mimeType },
@@ -3416,20 +3468,33 @@ export class InputController {
 			);
 			return true;
 		} catch {
+			sink.signal?.throwIfAborted();
 			return false;
 		}
 	}
 
 	handleImagePathPaste(path: string): Promise<void> {
-		return this.#pasteImageIntoFocus(sink => this.#pasteImagePath(path, sink));
+		return this.#pasteImageIntoFocus(sink => this.#pasteImagePaths([path], sink), 1);
 	}
 
 	async #pasteImagePaths(paths: readonly string[], sink: ImagePasteSink): Promise<void> {
 		// The fallback for one path (a clipboard image or literal text) must land before the next path.
-		for (const path of paths) await this.#pasteImagePath(path, sink);
+		for (const [index, path] of paths.entries()) {
+			try {
+				sink.signal?.throwIfAborted();
+				await this.#pasteImagePath(path, sink);
+			} catch (error) {
+				if (!sink.signal?.aborted) throw error;
+				// Keep the interrupted path and everything after it in this draft, in order.
+				sink.pasteText(paths.slice(index).join(" "));
+				sink.releaseAfterFallback?.();
+				return;
+			}
+		}
 	}
 
 	async #pasteImagePath(path: string, sink: ImagePasteSink): Promise<void> {
+		const { signal } = sink;
 		try {
 			if (isVideoPath(path)) {
 				if (sink.attachVideo) {
@@ -3441,11 +3506,15 @@ export class InputController {
 				this.ctx.showStatus("Video paste is not supported in this prompt");
 				return;
 			}
-			const image = await loadImageInput({ path, cwd: this.ctx.sessionManager.getCwd(), autoResize: false });
+			const image = await untilAborted(signal, () =>
+				loadImageInput({ path, cwd: this.ctx.sessionManager.getCwd(), autoResize: false }),
+			);
+			signal?.throwIfAborted();
 			if (!image) {
 				// Path resolved but is not a readable image (e.g. a zero-byte or
 				// locked transient screenshot file). Prefer the clipboard bytes.
 				if (await this.#tryPasteClipboardImage(sink)) return;
+				signal?.throwIfAborted();
 				sink.pasteText(path);
 				this.ctx.showStatus("Pasted path is not a supported image");
 				return;
@@ -3456,6 +3525,7 @@ export class InputController {
 				image.resolvedPath,
 			);
 		} catch (error) {
+			signal?.throwIfAborted();
 			if (error instanceof ImageInputTooLargeError) {
 				sink.pasteText(path);
 				this.ctx.showStatus(error.message);
@@ -3466,6 +3536,7 @@ export class InputController {
 				// path on the *local* filesystem. The bytes may still be on the
 				// clipboard (Win+Shift+S), so try those before giving up.
 				if (await this.#tryPasteClipboardImage(sink)) return;
+				signal?.throwIfAborted();
 				// Over SSH the clipboard lives on the remote host, so the path is
 				// genuinely unreachable; pasting it as text would look like the
 				// image was attached when nothing was sent. Surface an SSH-aware
@@ -3490,6 +3561,7 @@ export class InputController {
 				return;
 			}
 			if (await this.#tryPasteClipboardImage(sink)) return;
+			signal?.throwIfAborted();
 			sink.pasteText(path);
 			this.ctx.showStatus("Failed to read pasted image path");
 		}
@@ -3517,7 +3589,7 @@ export class InputController {
 			// editor's full image flow instead.
 			const modalFocus = this.#composerTakesPaste() ? null : this.ctx.shell.focused();
 			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
-			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
+			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget, hold.signal);
 			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
 			// #8769: On macOS, Finder `Cmd+C` on an image file puts BOTH a
 			// `public.file-url` representation and a generated 1024x1024
@@ -3541,12 +3613,15 @@ export class InputController {
 			// runs first.
 			const paths: string[] = [];
 			if (!textOnlyFocus) {
-				for (const url of (await this.clipboard.readMacFileUrls?.()) ?? []) {
+				const urls = await this.clipboard.readMacFileUrls?.();
+				if (hold.signal.aborted) return false;
+				for (const url of urls ?? []) {
 					const candidate = extractImagePathFromText(url);
 					if (candidate) paths.push(candidate);
 				}
 			}
-			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? undefined : hold);
+			hold.setPathCount(paths.length);
+			const sink = promptPaste?.sink ?? this.#editorImageSink(hold);
 			if (paths.length > 0) {
 				await this.#pasteImagePaths(paths, sink);
 				return true;
@@ -3566,7 +3641,9 @@ export class InputController {
 				() => {},
 			);
 			if (!modalFocus && this.#copiedRichText) {
-				const copied = this.#clipboardDocument((await textPromise).replace(/\r\n?/g, "\n"));
+				const text = await textPromise;
+				if (hold.signal.aborted) return false;
+				const copied = this.#clipboardDocument(text.replace(/\r\n?/g, "\n"));
 				if (copied) {
 					hold.release();
 					await this.#pasteClipboardDocument(copied.richText, copied.images);
@@ -3574,6 +3651,7 @@ export class InputController {
 				}
 			}
 			const image = await this.clipboard.readImage();
+			if (hold.signal.aborted) return false;
 			if (image) {
 				if (textOnlyFocus) {
 					this.ctx.showStatus("Image paste is not supported in this prompt");
@@ -3590,6 +3668,7 @@ export class InputController {
 			// integrated terminal, Win+V clipboard history) deliver only
 			// this keypress, so a miss here must not dead-end.
 			const text = await textPromise;
+			if (hold.signal.aborted) return false;
 			if (!text) {
 				this.ctx.showStatus("Clipboard is empty");
 				return false;
@@ -3602,7 +3681,8 @@ export class InputController {
 			// terminals do this for image clipboards).
 			const imagePath = textOnlyFocus ? null : extractImagePathFromText(text);
 			if (imagePath) {
-				await this.#pasteImagePath(imagePath, sink);
+				hold.setPathCount(1);
+				await this.#pasteImagePaths([imagePath], sink);
 				return true;
 			}
 			// Keep the initiating prompt as the only possible modal destination.
@@ -3611,7 +3691,7 @@ export class InputController {
 			sink.pasteText(text);
 			return true;
 		} catch {
-			this.ctx.showStatus("Failed to read clipboard");
+			if (!hold.signal.aborted) this.ctx.showStatus("Failed to read clipboard");
 			return false;
 		} finally {
 			promptPaste?.finish();

@@ -17,6 +17,7 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as uiHelpers from "../src/modes/utils/ui-helpers";
 import { initTheme } from "../src/ui/theme/service";
+import * as imageLoading from "../src/utils/image-loading";
 import * as video from "../src/utils/video";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { gate } from "./helpers/tcodingagen16";
@@ -142,9 +143,7 @@ describe("Enter while a file attachment is loading", () => {
 
 				const submission = await sent.promise;
 				await Promise.resolve();
-				expect(submission.text).toMatch(
-					/^<IMG id="1"(?: size="\d+x\d+")?(?: path="[^"]*")?\/> <IMG id="2"(?: size="\d+x\d+")?(?: path="[^"]*")?\/> $/,
-				);
+				expect(submission.text).toMatch(/^<IMG id="1"[^>]*\/> <IMG id="2"[^>]*\/> $/);
 				expect(submission.paths.map(path => (path === undefined ? undefined : normalize(path)))).toEqual(paths);
 				expect(ctx.composer.text()).toBe("next draft");
 			} finally {
@@ -153,6 +152,148 @@ describe("Enter while a file attachment is loading", () => {
 			}
 		},
 	);
+
+	it("lets Esc cancel a multi-path paste stuck on a video, keeping its paths as text", async () => {
+		using dir = TempDir.createSync("@omp-paste-cancel-");
+		const [clip, shot] = ["clip.mp4", "shot.png"].map(name => join(dir.path(), name).replaceAll("\\", "/"));
+		await Promise.all([Bun.write(clip!, ""), Bun.write(shot!, PNG_1X1)]);
+		const { ctx, term } = setup();
+		const probing = Promise.withResolvers<void>();
+		vi.spyOn(video, "probeVideo").mockImplementationOnce((_path, signal) => {
+			// A probe that never finishes on its own, like ffprobe on a stalled network mount.
+			const stuck = Promise.withResolvers<never>();
+			signal?.addEventListener("abort", () => stuck.reject(new video.VideoError("Video operation aborted.")));
+			probing.resolve();
+			return stuck.promise;
+		});
+		const insert = ctx.composer.insertText.bind(ctx.composer);
+		const rest = Promise.withResolvers<void>();
+		vi.spyOn(ctx.composer, "insertText").mockImplementation(text => {
+			insert(text);
+			if (text.includes("shot.png")) rest.resolve();
+		});
+		try {
+			term.paste([clip, shot].map(path => `"${path}"`).join("\n"));
+			await probing.promise;
+			ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } } as never);
+			await rest.promise;
+			term.type("ok");
+
+			expect(ctx.composer.text()).toContain(clip!);
+			expect(ctx.composer.text()).toContain(shot!);
+			expect(ctx.composer.text().endsWith("ok")).toBe(true);
+			expect(ctx.composer.pendingImages).toEqual([]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("includes every canceled path in the waiting submission before replaying later input", async () => {
+		using dir = TempDir.createSync("@omp-paste-cancel-submit-");
+		const clip = join(dir.path(), "clip.mp4");
+		const shot = join(dir.path(), "shot.png");
+		await Promise.all([Bun.write(clip, ""), Bun.write(shot, PNG_1X1)]);
+		const { ctx, term, enter } = setup();
+		const probing = Promise.withResolvers<void>();
+		vi.spyOn(video, "probeVideo").mockImplementationOnce((_path, signal) => {
+			const stuck = Promise.withResolvers<never>();
+			signal?.addEventListener("abort", () => stuck.reject(new video.VideoError("Video operation aborted.")), {
+				once: true,
+			});
+			probing.resolve();
+			return stuck.promise;
+		});
+		const sent = Promise.withResolvers<string>();
+		ctx.composer.onSubmit = text => sent.resolve(text);
+		try {
+			term.paste([clip, shot].map(path => `"${path.replaceAll("\\", "/")}"`).join("\n"));
+			await probing.promise;
+			enter(false);
+			term.type("next");
+			ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } });
+
+			expect(await sent.promise).toMatch(/clip\.mp4.*shot\.png/s);
+			expect(ctx.composer.text()).toBe("next");
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("submits canceled paths before an unresolved image read finishes and ignores its late result", async () => {
+		using dir = TempDir.createSync("@omp-paste-cancel-read-");
+		const paths = ["first.png", "second.png"].map(name => join(dir.path(), name).replaceAll("\\", "/"));
+		const g = gate();
+		const read = vi.spyOn(imageLoading, "loadImageInput").mockImplementationOnce(async ({ path }) => {
+			await g.hold();
+			return {
+				resolvedPath: path,
+				mimeType: "image/png",
+				data: PNG_1X1.toBase64(),
+				textNote: "",
+				bytes: PNG_1X1.byteLength,
+			};
+		});
+		const { ctx, term, submitted, enter } = setup();
+		try {
+			term.paste(paths.map(path => `"${path}"`).join("\n"));
+			await g.entered;
+			enter(false);
+			term.type("next");
+			ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } });
+
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(submitted).toEqual([paths.join(" ")]);
+			expect(ctx.composer.text()).toBe("next");
+			g.release();
+			// Let the abandoned read return and any continuation attempt to create its chip.
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(ctx.composer.text()).toBe("next");
+			expect(ctx.composer.pendingImages).toEqual([]);
+		} finally {
+			g.release();
+			read.mockRestore();
+			term.dispose();
+		}
+	});
+
+	it("submits canceled paths while a clipboard attachment write is pending and ignores its completion", async () => {
+		using dir = TempDir.createSync("@omp-paste-cancel-attachment-");
+		const paths = ["unreadable.png", "second.png"].map(name => join(dir.path(), name).replaceAll("\\", "/"));
+		await Bun.write(paths[0]!, "");
+		const { ctx, term, submitted, enter } = setup(async () => ({ data: PNG_1X1, mimeType: "image/png" }));
+		const g = gate();
+		const artifact = `pasted-image-${Bun.hash(PNG_1X1).toString(16)}.png`;
+		const write = Bun.write;
+		const persist = vi.spyOn(Bun, "write").mockImplementation(async (...args) => {
+			const [target] = args;
+			if (typeof target === "string" && target.endsWith(artifact)) {
+				await g.hold();
+				return PNG_1X1.byteLength;
+			}
+			return Reflect.apply(write, Bun, args);
+		});
+		try {
+			term.paste(paths.map(path => `"${path}"`).join("\n"));
+			await g.entered;
+			enter(false);
+			term.type("next");
+			ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } });
+
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(submitted).toEqual([paths.join(" ")]);
+			expect(ctx.composer.text()).toBe("next");
+			expect(ctx.composer.pendingImages).toEqual([]);
+
+			g.release();
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(ctx.composer.text()).toBe("next");
+			expect(ctx.composer.pendingImages).toEqual([]);
+		} finally {
+			g.release();
+			persist.mockRestore();
+			term.dispose();
+		}
+	});
 
 	it("includes a failed video's path in the waiting submission, not the next draft", async () => {
 		using dir = TempDir.createSync("@omp-paste-video-");

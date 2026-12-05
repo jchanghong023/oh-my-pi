@@ -285,7 +285,7 @@ describe("createSettingsAwareStreamFn", () => {
 
 	it("does not fit the output cap over reasoning a cold Responses session leaves out", () => {
 		const copilot: Model = {
-			...getBundledModel("github-copilot", "gpt-5.4"),
+			...getBundledModel("github-copilot", "gpt-5.2"),
 			contextWindow: 10_000,
 			maxTokens: 9_000,
 		};
@@ -305,7 +305,7 @@ describe("createSettingsAwareStreamFn", () => {
 
 	it("fits a cold request that may wait for a provider slot as replaying", () => {
 		const copilot: Model = {
-			...getBundledModel("github-copilot", "gpt-5.4"),
+			...getBundledModel("github-copilot", "gpt-5.2"),
 			contextWindow: 10_000,
 			maxTokens: 9_000,
 		};

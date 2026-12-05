@@ -1,5 +1,7 @@
 ## ADDED Requirements
 
+**本轮复核（v19.4.4，`a9fcb2a51bc7`；仅源码对照，未重新运行验证）：** 保留本文件七项本地修复（`62df94d76d`）。上游未替代 PTY 启动失败时的程序名诊断、普通 Linux Bash 的 locale 回退、Windows direnv 路径列表处理或 Eval 并发发布时对完整匹配脚本的复用。`f1bfc3c6a3` 修正 Windows 重启时的 `--cwd` 转发，未解除静态帮助经 dotenv 提前加载原生 addon 的依赖。`b77d0c383c` 让 daemon 套接字权限错误立即返回，但仍未将客户端解析的绝对 `OMP_DAEMON_DIR` 传给子进程。远端 MCP HTTP GET 监听重连的修复不涉及本地租约；最后一个本地连接断开时仍需等待它触发的空闲服务停止，不能提前停止仍共享或在用的服务。
+
 ### Requirement: PTY 启动失败时指明可执行文件
 
 PTY 启动失败时 MUST 报告未能启动的可执行文件并保留系统错误，不在新增的诊断上下文中包含命令参数。
