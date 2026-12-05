@@ -10118,6 +10118,53 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#admitSubmission(() => this.#prompt(text, options));
 	}
 
+	/** Send user input to an owned subagent, reviving its parked session when available. Replies stay on the subagent event stream. */
+	async promptSubagent(subagentId: string, text: string): Promise<boolean> {
+		if (!text.trim()) throw new Error("Subagent message must not be blank.");
+		if (this.#agentKind !== "main" || this.#isDisposed || this.isSessionTransitioning) {
+			throw new Error("Subagent chat requires an active top-level session.");
+		}
+
+		const generation = this.#sessionGeneration;
+		const rootId = this.getSpawnRootSessionId();
+		const registry = this.#agentRegistry;
+		const ref = registry?.get(subagentId);
+		if (
+			!registry ||
+			!rootId ||
+			ref?.kind !== "sub" ||
+			ref.history?.rootSessionId !== rootId ||
+			ref.history.readOnly ||
+			ref.status === "aborted"
+		) {
+			throw new Error(`Subagent not available in this session: ${subagentId}`);
+		}
+
+		const lifecycle = this.#evalToolSession?.agentLifecycle?.();
+		const owner = lifecycle?.manages(registry) ? lifecycle : undefined;
+		// An unadopted parked record would require the process-wide cold reviver.
+		if (!ref.session && !(ref.status === "parked" && owner?.has(subagentId, ref))) {
+			throw new Error(`Subagent not available in this session: ${subagentId}`);
+		}
+		const child = owner ? await owner.ensureLive(subagentId) : ref.session;
+		if (this.#isDisposed || this.isSessionTransitioning || this.#sessionGeneration !== generation) {
+			throw new Error("Session changed before the subagent message could be sent.");
+		}
+
+		const current = registry.get(subagentId);
+		if (
+			!child ||
+			current?.status === "aborted" ||
+			current !== ref ||
+			current.session !== child ||
+			current.history?.rootSessionId !== rootId ||
+			current.history.readOnly
+		) {
+			throw new Error(`Subagent not available in this session: ${subagentId}`);
+		}
+		return child.prompt(text, { streamingBehavior: "steer", throwOnDrop: true });
+	}
+
 	/**
 	 * Resume the agent for the operator's `.`/`c` continue shortcut. A running turn
 	 * is interrupted first, as Esc would, so the continuation starts from the

@@ -13,6 +13,7 @@
 ### Added
 
 - Added `createSessionCommands()` for SDK hosts to complete and run session commands, invoke skills, and toggle `/team` with host-managed exit confirmation.
+- Added `session.promptSubagent()` for SDK hosts to message a subagent directly and keep chatting after its task finishes.
 - Added an opt-in `fast` OpenSpec workflow for small changes that need only a spec delta and task list. The default workflow is unchanged.
 - Added the manual `/skill:jch-run-csh-serial` skill for running intranet C Shell scripts step by step in `/team`, with normal C Shell startup, business-log verification, and retries from the affected step.
 - Added `/minireview`, with the same menu as `/review`, to flag likely actionable defects and changes that can be safely simplified.
