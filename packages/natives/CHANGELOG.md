@@ -11,6 +11,7 @@
 - On Windows, direnv preserves separate PATH entries and drive letters when adding or removing directories.
 - PTY launch failures identify the executable that could not be started.
 - Built-in `rsync` keeps a completed transfer's result if cancellation arrives after that result is decided.
+- Non-Git isolation patches apply correctly when unchanged files have newer timestamps.
 - Standalone binaries can embed only the requested x64 addon variant; Linux release packages use the glibc 2.17 baseline, Windows the modern addon.
 - The published native core now includes `native/offline-root.js` and its type declarations, so `@oh-my-pi/pi-natives` imports after installation.
 - Local native addon builds keep recovery copies through failed rebuilds and clean them up only after successfully reinstalling the same addon variant.

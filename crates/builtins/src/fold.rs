@@ -474,13 +474,14 @@ mod tests {
 		assert_eq!(ok(b"a\0bc\n", &["-w", "2"], "C"), b"a\0b\nc\n");
 	}
 
-	/// The UTF-8 locale the multibyte cases run in: `C.UTF-8` on Linux, the
-	/// one a system has with no locale generated (a `rust:1-bookworm` image
-	/// lists only `C`, `C.utf8` and `POSIX`); other systems keep
-	/// `en_US.UTF-8`. `fold` counts bytes in a locale the system cannot load,
-	/// so a missing one is reported by name rather than as a byte mismatch.
+	/// Prefer C.UTF-8 on Linux where available. CentOS 7 intranet hosts
+	/// provide en_US.UTF-8 instead; the same multibyte assertions apply.
 	fn utf8_locale() -> &'static str {
-		let name = if cfg!(target_os = "linux") { "C.UTF-8" } else { "en_US.UTF-8" };
+		#[cfg(target_os = "linux")]
+		if crate::locale::locale_loadable("C.UTF-8", libc::LC_CTYPE_MASK) {
+			return "C.UTF-8";
+		}
+		let name = "en_US.UTF-8";
 		#[cfg(unix)]
 		assert!(
 			crate::locale::locale_loadable(name, libc::LC_CTYPE_MASK),

@@ -787,12 +787,16 @@ mod tests {
 
 	#[test]
 	fn family_kill_spares_hangup_ignoring_members_and_their_descendants() {
-		// `child` restores SIGHUP's default: spared only as a descendant of
-		// the nohup'd `parent`.
+		// Start `child` before `parent` ignores SIGHUP. The child keeps the
+		// default disposition even on shells that cannot reset an inherited
+		// ignore, so it is spared only as a descendant of `parent`.
 		let mut tagged = Tagged::new();
 		let root = tagged.shell(
 			r#""$BIN" "$TEST" plain --exact --ignored &
-(trap '' HUP; (trap - HUP; exec "$BIN" "$TEST" child --exact --ignored) & exec "$BIN" "$TEST" parent --exact --ignored) &
+( "$BIN" "$TEST" child --exact --ignored &
+  trap '' HUP
+  exec "$BIN" "$TEST" parent --exact --ignored
+) &
 wait"#,
 		);
 		let found = tagged.wait_for(&["child", "parent", "plain"]);

@@ -108,3 +108,31 @@ fork `d0953b0a5e12`，上游基线 `a9fcb2a51bc7`。在实际 Windows 环境运�
 |---|---|
 | `touch_session_reports_tracked_changes_until_close` | `join("build/ignored")` 在 Windows 上保留 `/`，与实际解析得到的 `build\ignored` 拼写不同。路径探针确认，逐组件 `join` 才与规范路径完全相同；混合分隔符的 `Handled` 表示不返回可缓存的目录排除提示，不是把忽略文件计入变更。Windows JavaScript 和 Python 写入钩子在发送前会规范化路径。相邻的 Git 忽略规则以及非规范路径用例通过。关闭条件：上游夹具以原生路径组件构造输入，保留目录排除提示及变更归因断言。 |
 | `cancel_local_copy_reports_like_upstream` | 原用例约 82 秒返回 0，夹具依赖 Windows 目录枚举的文件大小决定何时取消。独立的 1 MiB 实际传输对照中，打开文件的句柄已报告写入 262,144 字节，目录项仍报告 0；此时发出取消，约 1.08 秒后返回 20，输出两条预期诊断，且未发布最终文件。按原夹具的目录观察方式，首个非零长度已是完整文件，取消晚于返回，命令正确返回 0 且无诊断。全量中的启动前取消与完成后取消用例也通过。关闭条件：上游夹具用能确认传输尚未完成的信号触发取消，不恢复晚到的取消覆盖结果。 |
+
+## v19.4.4 CentOS 7 全量 Rust 复测与环境处理
+
+WSL2 CentOS 7.9（glibc 2.17），以 root 在 fork `73c5de64be` 运行 `OMP_FORCE_RUST_TASKS=1 bun run test:rs`：nextest 8,359 通过、4 失败、68 跳过；文档测试 8 通过、30 忽略、0 失败。命令退出 100。下列日志均在 CentOS 的 `/root/oh-my-pi/.tmp/`；这次全量日志保留为 `test-rs-before-centos-remediation.log`。
+
+| 全量失败 | 处理与验证 |
+|---|---|
+| Git SSH 签名 | 系统 OpenSSH 7.4p1 不支持 `ssh-keygen -Y sign/verify`。用经官方签名和 SHA-256 校验的 Portable 10.6p2 源码仅构建 `ssh-keygen`，安装到 `/opt/omp-openssh-keygen-10.6p2/ssh-keygen`，通过已有工具路径 `/opt/omp-git/bin/ssh-keygen` 的新链接提供。不替换系统客户端或守护进程，不修改 SSH/Git 配置或 `PATH`。在默认命令查找下，原签名、验签及拒绝失败签名用例 1 通过（`centos-rs-ssh-signing.log`）。回退时删除上述新链接及独立安装目录即可。 |
+| Git 工作树索引权限 | root 默认能读 `mode 000`，不会进入快照失败分支。定向运行原用例时，以 `OMP_FORCE_RUST_TASKS=1 setpriv --bounding-set=-dac_override,-dac_read_search -- bun run test:rs -E 'test(=git::mutate::tests::detach_git_dir_does_not_mutate_when_index_snapshot_fails)'` 让测试进程服从文件权限；1 通过，验证索引不可读时不改原 Git 目录指针或提交。未修改系统权限或默认测试入口（`centos-rs-permissions.log`）。 |
+| `fold` 的 UTF-8 测试 | 本机只提供 `C`、`en_US.utf8`、`POSIX`。[Linux 内网规格](../../specs/fork-runtime/spec.md#requirement-linux-公司内网-agent-bash-默认-locale) 的默认值是 `en_US.UTF-8`，不依赖 `C.UTF-8`。原测试硬编码 `C.UTF-8`，在执行折行前失败；真实内置 `fold` 在 `en_US.UTF-8` 下的对照通过（`centos-rs-fold-native-locale.log`）。现让测试在 Linux 未安装 `C.UTF-8` 时使用内网的 `en_US.UTF-8`，不改变折行逻辑、断言或跳过条件。Windows 和 CentOS 7 的 `bun run test:rs -E 'test(/^fold::tests::/)'` 各 8 通过；CentOS 日志为 `centos-rs-fold-test.log`。 |
+| 进程树 SIGHUP 测试 | 仍在调用终止逻辑之前的信号状态断言失败：CentOS 7 的 `/bin/sh` 为 Bash 4.2，嵌套子 Shell 未按夹具预期把被忽略的 SIGHUP 恢复为默认。保留系统 Shell 和生产逻辑；上游夹具需显式构造并核验子进程的信号状态，不依赖该 Shell 的 `trap` 语义。 |
+
+上述定向复测未改 Rust 产品代码、内网 locale 默认值或系统 locale。签名、索引权限及 `fold` 原失败用例已定向通过；SIGHUP 夹具仍未关闭。
+
+### CentOS 7 全量复验：符号链接补丁修复，SIGHUP 夹具仍失败
+
+两次复验均通过 `setpriv --bounding-set=-dac_override,-dac_read_search` 去掉测试进程绕过文件权限的能力，保留系统 Shell、locale、测试断言和跳过条件；运行同一官方 `test:rs` 入口。
+
+- 修复前：8,361 通过、2 失败、68 跳过（`test-rs-before-iso-fix.log`）。`fold`、SSH 签名和索引权限原失败用例已通过，新增失败在隔离目录的符号链接补丁。
+- **符号链接补丁已修复。** 实际 Git 对照确认，内容不变的 `keep.txt` 只有修改时间不同，却输出没有正文的差异头，会使 `git apply` 误读下一条符号链接记录。`plain_change` 现省略内容和类型都未变的文本条目。复验覆盖不同修改时间的同内容文件与新增链接、删除链接、双向类型转换及空文件增删，均通过实际 Git 重放。
+- **SIGHUP 仍是上游夹具问题。** 原夹具让子进程在父进程设为忽略后再尝试重置；CentOS 7 的 Bash 4.2 仍让子进程继承忽略状态，测试在调用终止逻辑前失败。独立对照在同一 `/bin/sh` 中先创建子进程，再让父进程忽略 SIGHUP，使用现有原生 `killProcessFamily` 验证普通分支被终止、父子分支被保留，显式清理仍能终止父子（`centos-rs-sighup-control.log`）。原夹具和系统 Shell 均未修改。关闭条件：上游在父进程设忽略前创建子进程，或显式为子进程设置默认信号处理，保留原信号状态和清理断言。
+- 补丁修复后、夹具适配前：8,363 通过、1 失败、68 跳过；文档测试 8 通过、30 忽略。唯一失败为上述 SIGHUP 夹具，退出 100（`test-rs-before-sighup-fixture.log`）。
+
+### CentOS 7 夹具适配后全量验收
+
+`crates/natives/src/ps.rs` 的测试夹具先创建保持默认 SIGHUP 行为的子进程，再让父进程忽略 SIGHUP，不再要求 Bash 4.2 重置子进程已继承的忽略状态。原进程关系、信号状态、保留与终止断言全部保留。未改系统 Shell、生产进程逻辑或跳过条件；此夹具适配未提交上游。
+
+在 CentOS 7 用 `OMP_FORCE_RUST_TASKS=1 setpriv --bounding-set=-dac_override,-dac_read_search -- bun run test:rs` 全量验证：nextest 8,364 通过、0 失败、68 跳过；文档测试 8 通过、0 失败、30 忽略；退出 0。原失败的 SIGHUP、符号链接补丁、`fold` 用例均通过。Rust 格式检查通过，完整日志为 `test-rs.log`。测试后恢复 CentOS 原检出 `6583f71bfb`。

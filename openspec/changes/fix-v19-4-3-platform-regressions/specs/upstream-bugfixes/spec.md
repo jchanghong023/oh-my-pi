@@ -127,3 +127,21 @@ Windows 下 direnv 的 PATH 等路径列表 MUST 以 `;` 分隔，添加和移�
 - 验证：Windows 私有 19.4.3 daemon 的冷缓存诊断修复前捕获 `rename …sitecustomize.py.<id>.tmp -> …sitecustomize.py: EPERM`。修复后同一诊断 4/4 通过，各自归因 `cell1.txt`、`cell2.txt`；私有 daemon 下原样运行 `bun test ./test/eval/file-changes.test.ts -t 'two overlapping cells' --parallel=1 --timeout=30000`，1 通过。CentOS 7 同一原用例 1 通过；`test/eval/touch-hook.test.ts` Windows 3 通过、14 跳过，CentOS 7 16 通过、1 跳过。共享的 19.4.1 daemon 未修改，其触碰端点缺失是单独的环境问题。
 - 上游状态：未提交。
 - 移除条件：上游在 Windows 并发发布内容哈希脚本时能安全复用已发布的完整文件，且继续报告真实的写入错误。
+
+### Requirement: 非 Git 隔离目录的文本补丁跳过未变更条目
+
+非 Git 隔离目录生成文本差异时，文件类型与内容均未改变的条目 MUST 不出现在差异中，即使修改时间不同。实际新增、删除或类型转换 MUST 继续生成可重放的补丁。
+
+#### Scenario: 仅更新时间的文件与新增符号链接相邻
+- **WHEN** 非 Git 隔离目录中的文本文件只改变修改时间，同时新增一个符号链接
+- **THEN** 补丁不包含该文本文件的记录；应用补丁后原文件不变，新增条目为预期目标的符号链接。
+
+##### 缺陷记录
+
+- 基线：`a9fcb2a51bc7`（v19.4.4）。
+- 症状：重放非 Git 隔离目录的补丁时，仅修改时间不同的普通文件可能让 `git apply` 误读下一条新增符号链接的补丁并拒绝应用。
+- 根因：修改时间不同使文件进入内容对比；类型和文本内容相同的文件仍生成孤立的 `diff --git` 头，没有有效的补丁正文。
+- 本地修复：`crates/iso/src/diff.rs::plain_change` 不返回类型和文本均相同的修改项，保持新增、删除、类型转换和二进制处理。
+- 验证：CentOS 7 上，确定性时间差下的符号链接新增、删除、双向类型转换及空文件增删均经实际 `git apply` 验证通过。适配独立的 SIGHUP 测试夹具后，全量 nextest 8,364 通过、0 失败，见[验收记录](../../validation.md#centos-7-夹具适配后全量验收)。
+- 上游状态：未提交。
+- 移除条件：上游省略无内容及类型变化的文本条目，且可重放上述相邻变更和空文件增删。
