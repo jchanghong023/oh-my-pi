@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { type TestLog, openTestLog } from "./test-log";
 
 type Mode =
 	| "all"
@@ -28,6 +29,7 @@ interface TestCommand {
 	parallel?: number;
 	/** Expected wall seconds from the timing history, set by weighted chunk planning; orders pool dispatch. */
 	estimatedSeconds?: number;
+	rust?: true;
 }
 
 type CodingAgentTestPartition = Record<CodingAgentBucket, string[]>;
@@ -36,14 +38,11 @@ const repoRoot = path.join(import.meta.dir, "..");
 const args = process.argv.slice(2);
 const isDryRun = args.includes("--dry-run");
 const requestedMode = args.find(arg => !arg.startsWith("--")) ?? "all";
-// `--only-failures` is Bun's output filter — it hides passing tests within each
-// chunk, keeping the log terse, and is the default here (CI and the root
-// `test:ts` aggregate append it). It does NOT skip tests or share any
-// cross-process cache, so chunks are safe to run concurrently. The package-level
-// `test` script passes `--full` for verbose output (every test line); an explicit
-// `--only-failures` still wins.
+const localTestMode = (requestedMode === "local" || requestedMode === "local-ts") && Bun.env.GITHUB_ACTIONS !== "true";
+// CI keeps its existing `--only-failures` filter. Local runs send unfiltered
+// child output to the log even when the terminal shows only chunk progress.
 const onlyFailures = args.includes("--only-failures") || !args.includes("--full");
-const onlyFailuresArgs = onlyFailures ? ["--only-failures"] : [];
+const onlyFailuresArgs = onlyFailures && !localTestMode ? ["--only-failures"] : [];
 // Quiet mode (the default) collapses each parallel chunk to a one-line pass/fail
 // progress entry and replays full stdout/stderr only for chunks that failed, so
 // the failure is never buried under thousands of passing-chunk lines. `--full`
@@ -265,6 +264,7 @@ function rustTestCommand(): TestCommand {
 		label: "rust (cargo nextest; skipped if no Rust changes)",
 		cwd: ".",
 		command: ["bun", "scripts/run-rs-task.ts", "test:rs"],
+		rust: true,
 	};
 }
 
@@ -749,7 +749,7 @@ function buildChildEnv(): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = {
 		...Bun.env,
 		GITHUB_ACTIONS: "",
-		...(Bun.env.GITHUB_ACTIONS === "true" ? { OMP_FORCE_RUST_TASKS: "1" } : {}),
+		...(Bun.env.GITHUB_ACTIONS === "true" ? { OMP_FORCE_RUST_TASKS: "1", OMP_TEST_CI: "1" } : {}),
 		PI_TEST_RUNTIME: "1",
 		BUN_JSC_useConcurrentGC: "0",
 		BUN_JSC_numberOfGCMarkers: "1",
@@ -1136,10 +1136,12 @@ async function runTestCommandsInParallel(
 	concurrency: number,
 	junitDir: string,
 	runs: CommandRun[],
+	log?: TestLog,
 ): Promise<void> {
 	const env = buildChildEnv();
 	const queue = [...commands];
-	const failures: ChunkOutcome[] = [];
+	let failures = 0;
+	let rustFailed = false;
 	let completed = 0;
 	let dispatched = 0;
 	const fileWidths = [...new Set(commands.map(c => c.parallel).filter(p => p !== undefined))].sort((a, b) => a - b);
@@ -1195,17 +1197,19 @@ async function runTestCommandsInParallel(
 		testCommand: TestCommand,
 		junitPath: string,
 	): Promise<{ exitCode: number; output: string; timedOut: boolean }> {
+		// Local children stream directly to disk, without retaining passing output
+		// in memory. The Rust runner owns its own, separate log and path notice.
+		const stdio = testCommand.rust && localTestMode ? "inherit" : (log?.fd ?? "pipe");
 		const proc = Bun.spawn(spawnArgv(testCommand, junitPath), {
 			cwd: path.join(repoRoot, testCommand.cwd),
 			env,
-			stdout: "pipe",
-			stderr: "pipe",
+			stdout: stdio,
+			stderr: stdio,
 		});
 		const stdout = { text: "" };
 		const stderr = { text: "" };
-		const stdoutDrain = drainInto(proc.stdout as ReadableStream<Uint8Array>, stdout);
-		const stderrDrain = drainInto(proc.stderr as ReadableStream<Uint8Array>, stderr);
-		const drains = Promise.all([stdoutDrain.done, stderrDrain.done]);
+		const stdoutDrain = stdio === "pipe" ? drainInto(proc.stdout as ReadableStream<Uint8Array>, stdout) : undefined;
+		const stderrDrain = stdio === "pipe" ? drainInto(proc.stderr as ReadableStream<Uint8Array>, stderr) : undefined;
 		// Watchdog: a wedged child (e.g. bun's panic handler deadlocking
 		// after a GC crash) would otherwise hang this worker forever.
 		let timedOut = false;
@@ -1220,10 +1224,13 @@ async function runTestCommandsInParallel(
 		}, chunkTimeoutMs());
 		const exitCode = await proc.exited;
 		clearTimeout(killTimer);
-		if (!(await settleWithin(drains, 5000))) {
-			stdoutDrain.cancel();
-			stderrDrain.cancel();
-			await drains;
+		if (stdoutDrain && stderrDrain) {
+			const drains = Promise.all([stdoutDrain.done, stderrDrain.done]);
+			if (!(await settleWithin(drains, 5000))) {
+				stdoutDrain.cancel();
+				stderrDrain.cancel();
+				await drains;
+			}
 		}
 		return {
 			exitCode,
@@ -1239,6 +1246,8 @@ async function runTestCommandsInParallel(
 				return;
 			}
 			const renderedCommand = testCommand.command.map(shellQuote).join(" ");
+			const chunkLog = testCommand.rust ? undefined : log;
+			chunkLog?.write(`\n==> ${testCommand.label}\n$ ${renderedCommand}\n`);
 			const junitPath = path.join(junitDir, `${dispatched++}.xml`);
 			const startedAt = performance.now();
 			let attempt = 1;
@@ -1247,9 +1256,9 @@ async function runTestCommandsInParallel(
 			// segfault/abort), not that tests failed — rerun in a fresh heap.
 			while (!result.timedOut && BUN_CRASH_EXITS[result.exitCode] && attempt < MAX_CHUNK_ATTEMPTS) {
 				attempt += 1;
-				process.stdout.write(
-					`${style.dim(`↻ ${testCommand.label} — bun crashed (exit ${result.exitCode}); retrying (attempt ${attempt}/${MAX_CHUNK_ATTEMPTS})`)}\n`,
-				);
+				const retry = `↻ ${testCommand.label} — bun crashed (exit ${result.exitCode}); retrying (attempt ${attempt}/${MAX_CHUNK_ATTEMPTS})\n`;
+				chunkLog?.write(retry);
+				process.stdout.write(style.dim(retry));
 				result = await runAttempt(testCommand, junitPath);
 			}
 			completed += 1;
@@ -1265,9 +1274,12 @@ async function runTestCommandsInParallel(
 				retries: attempt - 1,
 				slowTests: report?.slowTests ?? [],
 			};
-			if (quiet) {
+			const failed = result.exitCode !== 0 || result.timedOut;
+			if (chunkLog && result.timedOut) chunkLog.write(outcome.output);
+			chunkLog?.write(`[${testCommand.label}] ${failed ? `FAILED (exit ${result.exitCode})` : "passed"}\n`);
+			if (quiet || log) {
 				let msg = `${formatProgressLine(outcome)}\n`;
-				if (result.exitCode !== 0 || result.timedOut) {
+				if (failed && !log) {
 					msg += `${formatChunkFailure(outcome, true)}\n`;
 				}
 				process.stdout.write(msg);
@@ -1277,26 +1289,42 @@ async function runTestCommandsInParallel(
 					`\n==> [${completed}/${commands.length}] ${testCommand.label} (${status}, ${outcome.seconds.toFixed(1)}s)\n$ ${renderedCommand}\n${outcome.output}`,
 				);
 			}
-			if (result.exitCode !== 0 || result.timedOut) {
-				failures.push(outcome);
+			if (failed) {
+				failures++;
+				rustFailed ||= testCommand.rust === true;
 			}
 		}
 	}
 
 	const runStartedAt = performance.now();
-	await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
-	process.stdout.write(formatSlowTests(runs));
-
-	if (quiet) {
-		const totalSeconds = (performance.now() - runStartedAt) / 1000;
-		process.stdout.write(
-			`${formatSummaryFooter(commands.length - failures.length, failures.length, totalSeconds)}\n`,
-		);
-	} else if (failures.length > 0) {
-		process.stdout.write(style.bold(style.red(`\n${failures.length} of ${commands.length} test chunk(s) FAILED\n`)));
+	const workers = Array.from({ length: concurrency }, () => worker());
+	if (log) {
+		// Keep the shared descriptor open until the last worker has exited,
+		// including when another worker could not start its child.
+		const failed = (await Promise.allSettled(workers)).find(result => result.status === "rejected");
+		if (failed) {
+			log.write(`${failed.reason}\n`);
+			throw failed.reason;
+		}
+	} else {
+		await Promise.all(workers);
 	}
-	if (failures.length > 0) {
+
+	const slowTests = formatSlowTests(runs);
+	process.stdout.write(slowTests);
+	const totalSeconds = (performance.now() - runStartedAt) / 1000;
+	if (log) {
+		const tsCount = commands.length - Number(commands.some(command => command.rust));
+		const tsFailures = failures - Number(rustFailed);
+		log.write(`${slowTests}${formatSummaryFooter(tsCount - tsFailures, tsFailures, totalSeconds)}\n`);
+	}
+
+	if (quiet || log) {
+		process.stdout.write(`${formatSummaryFooter(commands.length - failures, failures, totalSeconds)}\n`);
+	} else if (failures > 0) {
+		process.stdout.write(style.bold(style.red(`\n${failures} of ${commands.length} test chunk(s) FAILED\n`)));
+	}
+	if (failures > 0) {
 		process.exitCode = 1;
 	}
 }
@@ -1363,18 +1391,19 @@ if (isDryRun) {
 	// say is folded into the timing history before they are removed.
 	const junitDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-test-junit-"));
 	const runs: CommandRun[] = [];
+	let log: TestLog | undefined;
 	try {
-		if (pooled) {
-			await runTestCommandsInParallel(
-				dispatchOrder(testCommands, await getTimingHistory()),
-				poolWidth,
-				junitDir,
-				runs,
-			);
+		if (localTestMode && testCommands.some(command => !command.rust)) {
+			log = openTestLog(repoRoot, "ts");
+		}
+		if (pooled || localTestMode) {
+			const commands = pooled ? dispatchOrder(testCommands, await getTimingHistory()) : testCommands;
+			await runTestCommandsInParallel(commands, poolWidth, junitDir, runs, log);
 		} else {
 			await runTestCommandsSequentially(testCommands, junitDir, runs);
 		}
 	} finally {
+		log?.close();
 		await recordTimingHistory(runs);
 		await fs.rm(junitDir, { recursive: true, force: true });
 	}

@@ -2,6 +2,7 @@
 
 import * as path from "node:path";
 import { $ } from "bun";
+import { openTestLog, type TestLog } from "./test-log";
 
 const RUST_AFFECTING_FILE_NAMES = [
 	"Cargo.toml",
@@ -42,6 +43,7 @@ const LINT_EXEMPT_FORK_EXCLUDES = [
 	"--exclude",
 	"grep-searcher",
 ] as const satisfies readonly string[];
+const NEXTEST_WORKSPACE = ["cargo", "nextest", "run", "--workspace", ...VENDORED_FORK_EXCLUDES] as const;
 const TASK_COMMANDS = {
 	"check:rs": [
 		["cargo", "fmt", "--all", "--", "--check"],
@@ -64,15 +66,7 @@ const TASK_COMMANDS = {
 	"fmt:rs": [["cargo", "fmt", "--all"]],
 	"lint:rs": [["cargo", "clippy", "--workspace", ...LINT_EXEMPT_FORK_EXCLUDES, "--no-deps", "--", "-D", "warnings"]],
 	"test:rs": [
-		[
-			"cargo",
-			"nextest",
-			"run",
-			"--workspace",
-			...VENDORED_FORK_EXCLUDES,
-			"--status-level=fail",
-			"--final-status-level=fail",
-		],
+		[...NEXTEST_WORKSPACE, "--status-level=fail", "--final-status-level=fail"],
 		// nextest cannot run doctests (no stable libtest-json interface for
 		// them), so they need their own libtest pass. It runs every runnable
 		// doctest in the workspace's lib crates; today that is tree-sitter-go's
@@ -88,7 +82,6 @@ const TASK_COMMANDS = {
 type RustTaskName = keyof typeof TASK_COMMANDS;
 
 const repoRoot = path.join(import.meta.dir, "..");
-const cargoBinary = await resolveCargoBinary();
 const taskName = process.argv[2];
 
 if (!isRustTaskName(taskName)) {
@@ -96,20 +89,68 @@ if (!isRustTaskName(taskName)) {
 	process.exit(1);
 }
 
-if (taskName !== "fmt:rs") {
-	const decision = await decideWhetherToRun();
-	console.log(`${decision.run ? "Running" : "Skipping"} ${taskName}: ${decision.reason}`);
-	if (!decision.run) process.exit(0);
+process.exit(await runTask(taskName));
+
+async function runTask(taskName: RustTaskName): Promise<number> {
+	// Explicit nextest selectors run only the selected Rust tests, not the separate doctest pass.
+	const testArgs = taskName === "test:rs" ? process.argv.slice(3) : [];
+	const localFullTest =
+		taskName === "test:rs" &&
+		testArgs.length === 0 &&
+		Bun.env.GITHUB_ACTIONS !== "true" &&
+		Bun.env.OMP_TEST_CI !== "1";
+	const log = localFullTest ? openTestLog(repoRoot, "rs") : undefined;
+	try {
+		const cargoBinary = await resolveCargoBinary();
+		if (taskName !== "fmt:rs") {
+			const decision = await decideWhetherToRun();
+			const message = `${decision.run ? "Running" : "Skipping"} ${taskName}: ${decision.reason}`;
+			console.log(message);
+			log?.write(`${message}\n`);
+			if (!decision.run) return 0;
+		}
+
+		if (log) return await runLocalTests(cargoBinary, log);
+
+		const commands = testArgs.length > 0 ? [[...TASK_COMMANDS["test:rs"][0], ...testArgs]] : TASK_COMMANDS[taskName];
+		for (const command of commands) {
+			const exitCode = await runCommand(cargoBinary, command);
+			if (exitCode !== 0) return exitCode ?? 1;
+		}
+		return 0;
+	} finally {
+		log?.close();
+	}
 }
 
-// Explicit nextest selectors run only the selected Rust tests, not the separate doctest pass.
-const testArgs = taskName === "test:rs" ? process.argv.slice(3) : [];
-const commands = testArgs.length > 0 ? [[...TASK_COMMANDS["test:rs"][0], ...testArgs]] : TASK_COMMANDS[taskName];
-for (const command of commands) {
-	const exitCode = await runCommand(command);
-	if (exitCode !== 0) {
-		process.exit(exitCode);
+async function runLocalTests(cargoBinary: string, log: TestLog): Promise<number> {
+	const preflight = await runCommand(cargoBinary, ["cargo", "nextest", "--version"], log);
+	if (preflight === undefined) return 1;
+	if (preflight !== 0) {
+		reportTestBlock(log, `cargo nextest --version failed with exit code ${preflight}; Nextest is unavailable`);
+		return preflight;
 	}
+
+	const nextest = await runCommand(
+		cargoBinary,
+		[
+			...NEXTEST_WORKSPACE,
+			"--status-level=pass",
+			"--final-status-level=fail",
+			"--success-output=immediate",
+			"--failure-output=immediate-final",
+		],
+		log,
+	);
+	if (nextest === undefined) return 1;
+	const doctest = await runCommand(cargoBinary, TASK_COMMANDS["test:rs"][1], log);
+	return nextest || (doctest ?? 1);
+}
+
+function reportTestBlock(log: TestLog, reason: string): void {
+	const message = `Cannot continue test:rs: ${reason} (see .tmp/test-rs.log)`;
+	console.error(message);
+	log.write(`${message}\n`);
 }
 
 function isRustTaskName(value: string | undefined): value is RustTaskName {
@@ -264,7 +305,7 @@ function toolchainOfCargo(cargo: string): string | undefined {
 	return path.basename(toolchainDir);
 }
 
-async function runCommand(command: readonly string[]): Promise<number> {
+async function runCommand(cargoBinary: string, command: readonly string[], log?: TestLog): Promise<number | undefined> {
 	const [head, ...rest] = command;
 	const isCargo = head === "cargo";
 	const argv = isCargo ? [cargoBinary, ...rest] : [head, ...rest];
@@ -287,12 +328,32 @@ async function runCommand(command: readonly string[]): Promise<number> {
 		const toolchain = toolchainOfCargo(cargoBinary);
 		if (toolchain !== undefined) env.RUSTUP_TOOLCHAIN = toolchain;
 	}
-	const proc = Bun.spawn(argv, {
-		cwd: repoRoot,
-		env,
-		stdin: "inherit",
-		stdout: "inherit",
-		stderr: "inherit",
-	});
-	return proc.exited;
+	if (log && isCargo && rest[0] === "test") {
+		// Use rustdoc's own flag so it doesn't discard successful doctest subprocess output.
+		const encoded = env.CARGO_ENCODED_RUSTDOCFLAGS;
+		if (encoded !== undefined) {
+			env.CARGO_ENCODED_RUSTDOCFLAGS = `${encoded ? `${encoded}\x1f` : ""}-Zunstable-options\x1f--no-capture`;
+		} else {
+			env.RUSTDOCFLAGS = `${env.RUSTDOCFLAGS ?? ""} -Zunstable-options --no-capture`.trimStart();
+		}
+	}
+	const commandLine = log && argv.join(" ");
+	if (log) log.write(`\n$ ${commandLine}\n`);
+	let exitCode: number;
+	try {
+		const proc = Bun.spawn(argv, {
+			cwd: repoRoot,
+			env,
+			stdin: "inherit",
+			stdout: log?.fd ?? "inherit",
+			stderr: log?.fd ?? "inherit",
+		});
+		exitCode = await proc.exited;
+	} catch (error) {
+		if (!log) throw error;
+		reportTestBlock(log, `failed to launch ${commandLine}: ${error}`);
+		return undefined;
+	}
+	log?.write(`\nExit code: ${exitCode}\n`);
+	return exitCode;
 }
