@@ -1,6 +1,6 @@
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "./builtin-registry";
 import { parseSlashCommand } from "./helpers/parse";
-import type { AcpBuiltinSlashCommandResult, SlashCommandRuntime } from "./types";
+import type { AcpBuiltinSlashCommandResult, ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec } from "./types";
 
 export type { AcpBuiltinSlashCommandResult } from "./types";
 
@@ -43,6 +43,14 @@ export async function executeAcpBuiltinSlashCommand(
 	const parsed = parseSlashCommand(text);
 	if (!parsed) return false;
 	const command = lookupBuiltinSlashCommand(parsed.name);
+	return await executeTextBuiltinSlashCommand(command, parsed, runtime);
+}
+
+export async function executeTextBuiltinSlashCommand(
+	command: SlashCommandSpec | undefined,
+	parsed: ParsedSlashCommand,
+	runtime: SlashCommandRuntime,
+): Promise<AcpBuiltinSlashCommandResult> {
 	if (!command?.handle) return false;
 	const result = await command.handle(parsed, runtime);
 	if (result === undefined) return { consumed: true };

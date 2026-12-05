@@ -138,17 +138,18 @@ function describeServerRuntime(runtime: McpUpstreamStatus | undefined): string {
  * `includeDisabledConfigured` covers config entries with `enabled: false`. `preloaded` skips the config re-read.
  */
 export async function collectMcpServerNames(
-	ctx: InteractiveModeContext,
+	ctx: Pick<InteractiveModeContext, "mcpManager">,
 	preloaded?: { userConfig: MCPConfigFile; projectConfig: MCPConfigFile },
 	includeDisabledOnly = true,
 	includeDisabledConfigured = true,
+	projectCwd?: string,
 ): Promise<string[]> {
 	let userConfig: MCPConfigFile;
 	let projectConfig: MCPConfigFile;
 	if (preloaded) {
 		({ userConfig, projectConfig } = preloaded);
 	} else {
-		const cwd = getProjectDir();
+		const cwd = projectCwd ?? getProjectDir();
 		[userConfig, projectConfig] = await Promise.all([
 			readMCPConfigFile(getMCPConfigPath("user", cwd)),
 			readMCPConfigFile(getMCPConfigPath("project", cwd)),

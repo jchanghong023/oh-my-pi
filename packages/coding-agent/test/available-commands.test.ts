@@ -31,7 +31,12 @@ describe("buildAvailableSlashCommands", () => {
 		const mcpPrompt = custom("server:prompt", "MCP prompt", "mcp:server/prompt");
 		const { byName, loaded } = await build(
 			{
-				extensionRunner: { getRegisteredCommands: () => [{ name: "ext:hello", description: "Extension hello" }] },
+				extensionRunner: {
+					getRegisteredCommands: () => [
+						{ name: "ext:hello", description: "Extension hello" },
+						{ name: "team", description: "An extension's team command" },
+					],
+				},
 				customCommands: [
 					mcpPrompt,
 					custom("other:prompt", "Classified by path", "mcp:other/prompt"),
@@ -65,6 +70,7 @@ describe("buildAvailableSlashCommands", () => {
 				"model",
 				"skill:reviewer",
 				"ext:hello",
+				"team",
 				"server:prompt",
 				"other:prompt",
 				"custom:hello",
@@ -77,6 +83,7 @@ describe("buildAvailableSlashCommands", () => {
 			model: "builtin",
 			"skill:reviewer": "skill",
 			"ext:hello": "extension",
+			team: "extension",
 			"server:prompt": "mcp_prompt",
 			"other:prompt": "mcp_prompt",
 			"custom:hello": "custom",

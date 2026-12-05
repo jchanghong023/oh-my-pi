@@ -683,6 +683,7 @@ import {
 	cfgThemeLight,
 } from "../modes/settings";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
+import type { PersistedSubagentReviveContext } from "../task/persisted-revive";
 import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
 import {
 	cfgBranchSummaryReserveTokens,
@@ -1147,6 +1148,12 @@ export function cutsTurnOff(reason: postmortem.Reason | undefined): boolean {
 		default:
 			return true;
 	}
+}
+
+interface SdkTeamLifecycle {
+	beforeSwitch(): Promise<void>;
+	afterSwitch(): Promise<void>;
+	dispose(): Promise<void>;
 }
 
 export class AgentSession implements SettingsScope, AgentViewSession {
@@ -4064,6 +4071,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#sessionSwitchReconciler = reconciler ?? undefined;
 	}
 
+	#sdkTeamLifecycle: SdkTeamLifecycle | undefined;
+
+	get supportsSdkTeam(): boolean {
+		return (
+			!this.#isDisposed && this.#agentKind === "main" && !this.restrictToolNames && !this.#sessionSwitchReconciler
+		);
+	}
+
+	/** Only the explicit SDK commands adapter installs this; terminal and remote modes keep their own lifecycle. */
+	setSdkTeamLifecycle(lifecycle: SdkTeamLifecycle | undefined): void {
+		this.#sdkTeamLifecycle = lifecycle;
+	}
+
+	async runSdkTeamTransition<T>(operation: () => Promise<T>): Promise<T | undefined> {
+		let entered = false;
+		const run = async (): Promise<T | undefined> => {
+			const queued = this.#enterSessionTransition(run);
+			if (queued) return queued;
+			if (this.#isDisposed) return;
+			entered = true;
+			return operation();
+		};
+		try {
+			return await run();
+		} catch (error) {
+			if (!entered && this.#isDisposed) return;
+			throw error;
+		}
+	}
+
+	getSdkTeamWorkerReviveContext(): PersistedSubagentReviveContext {
+		const tools = this.#evalToolSession;
+		return {
+			session: this,
+			authStorage: this.modelRegistry.authStorage,
+			modelRegistry: this.modelRegistry,
+			settings: this.settings,
+			enableLsp: tools?.enableLsp ?? true,
+			eventBus: tools?.eventBus,
+			subagentEventBus: tools?.subagentEventBus,
+		};
+	}
+
 	/**
 	 * Re-anchor mode state to the session a branch or `/new` just minted. Both
 	 * mint a new session id/file, so without this the interactive-mode reconciler
@@ -4076,7 +4126,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #reconcileModeAfterTransition(): Promise<void> {
 		try {
-			await this.#sessionSwitchReconciler?.();
+			await (this.#sessionSwitchReconciler ?? this.#sdkTeamLifecycle?.afterSwitch)?.();
 		} catch (error) {
 			logger.warn("Failed to reconcile session mode after session transition", {
 				sessionFile: this.sessionFile,
@@ -7435,7 +7485,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	#sessionTransitionGeneration = 0;
+
+	/** Changes even for a reload of the same session file. */
+	get sessionTransitionGeneration(): number {
+		return this.#sessionTransitionGeneration;
+	}
+
 	#beginSessionTransition(): Disposable {
+		this.#sessionTransitionGeneration++;
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
@@ -8006,6 +8064,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		releaseShellSessions(this.sessionManager.getSessionId());
 		const results = await Promise.allSettled([
 			this.#disposeOwnedAsyncJobs(),
+			this.#sdkTeamLifecycle?.dispose(),
 			this.#eval.disposeKernels(),
 			this.#releaseOwnedBrowserTabs(this.#eval.getKernelOwnerId()),
 			this.#releaseOwnedComputerSessions(this.#eval.getKernelOwnerId()),
@@ -14306,7 +14365,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.newSession(options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
-		this.#assertVibeSessionTransitionAllowed("start a new session");
+		const sdkTeam = this.#sessionSwitchReconciler ? undefined : this.#sdkTeamLifecycle;
+		if (!sdkTeam) this.#assertVibeSessionTransitionAllowed("start a new session");
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
@@ -14327,6 +14387,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		await this.abort();
+		await sdkTeam?.beforeSwitch();
 		this.#cancelOwnAsyncJobs();
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
@@ -14440,6 +14501,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
 			}
+			if (sdkTeam && !sessionTransitioned) await this.#reconcileModeAfterTransition();
 		}
 	}
 
@@ -16280,6 +16342,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let cwdChangeTarget: string | undefined;
 		try {
+			if (!this.#sessionBeforeSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
 				// still observe message_end, then mute before swapping files.
@@ -16460,7 +16523,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#reconnectToAgent();
 			try {
-				await this.#sessionSwitchReconciler?.();
+				await (this.#sessionSwitchReconciler ?? this.#sdkTeamLifecycle?.afterSwitch)?.();
 			} catch (error) {
 				logger.warn("Failed to reconcile session mode after switch", {
 					targetSessionFile: sessionPath,
@@ -16571,7 +16634,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			this.#reconnectToAgent();
 			try {
-				await this.#sessionSwitchReconciler?.();
+				await (this.#sessionSwitchReconciler ?? this.#sdkTeamLifecycle?.afterSwitch)?.();
 			} catch (reconcileError) {
 				logger.warn("Failed to reconcile session mode after switch rollback", {
 					targetSessionFile: sessionPath,
@@ -16728,6 +16791,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 
+		if (!this.#sessionSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#cancelOwnAsyncJobs();
 		this.#abortAutolearnCapture();
@@ -16872,6 +16936,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 		await this.#bash.flushPending();
 		await this.sessionManager.flush();
+		if (!this.#sessionSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#cancelOwnAsyncJobs();
 		this.#abortAutolearnCapture();

@@ -220,6 +220,7 @@ import {
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleStateEnabled,
 } from "../utils/title-generator";
+import { installVibeModeTools, readPersistedToolNames, uninstallVibeMode, vibeParentSession } from "../vibe/mode";
 import {
 	aggregateVibeWorkerTokensPerSecond,
 	type VibeOwnerScope,
@@ -685,13 +686,6 @@ function formatContextTokenCount(value: number): string {
 
 function hasAssistantToolCall(message: AgentMessage): boolean {
 	return message.role === "assistant" && message.content.some(block => block.type === "toolCall");
-}
-
-/** Tool-name snapshot from a persisted (user-editable) `mode_change` payload; anything but a string array is absent. */
-function readPersistedToolNames(value: unknown): string[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	if (!value.every(name => typeof name === "string")) return undefined;
-	return value as string[];
 }
 
 export function shouldEnterPlanModeOnStartup(
@@ -4358,20 +4352,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
-	#vibeParentSession(): VibeParentSession {
-		return {
-			getAgentId: () => this.session.getAgentId() ?? null,
-			getSessionId: () => this.sessionManager.getSessionId(),
-			getSessionFile: () => this.sessionManager.getSessionFile() ?? null,
-			sessionManager: this.sessionManager,
-			asyncJobManager: this.session.asyncJobManager,
-			settings: this.session.settings,
-			// Restored workers resolve against this session's active model, not the settings default.
-			getActiveModelString: () =>
-				this.session.model ? formatModelStringWithRouting(this.session.model) : undefined,
-		};
-	}
-
 	async #quiesceVibeForSessionSwitch(): Promise<void> {
 		const ownerScope = this.#vibeModeOwnerScope;
 		if (!this.vibeModeEnabled || !ownerScope) return;
@@ -4573,7 +4553,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const unsupportedWorkMode = persistedWorkModeId !== undefined && workModeId === undefined;
 		const restrictedWorkMode = workModeId !== undefined && this.session.restrictToolNames;
 		const restoresVibe = sessionContext.mode === "vibe" && !unsupportedWorkMode && !restrictedWorkMode;
-		const vibeSession = this.#vibeParentSession();
+		const vibeSession = vibeParentSession(this.session);
 		const vibeRegistry = VibeSessionRegistry.global();
 		const targetVibeScope = vibeRegistry.ownerScope(vibeSession);
 		const preserveVibe =
@@ -5714,12 +5694,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		const workModeId = options?.workModeId;
 		const vibeRegistry = VibeSessionRegistry.global();
-		const vibeSession = this.#vibeParentSession();
+		const vibeSession = vibeParentSession(this.session);
 		const ownerScope = vibeRegistry.ownerScope(vibeSession);
 		// A vibe -> vibe switch passes the target's recorded pre-vibe toolset (the live one is already reduced).
 		const previousTools = options?.previousTools ?? this.session.getEnabledToolNames();
-		const vibeBaseTools = ["read"];
-		if (this.session.hasBuiltInTool("todo")) vibeBaseTools.push("todo");
 		const activate = async () => {
 			// The in-memory mode entry can already say "none" before the atomic exit is durable.
 			if (this.#pendingVibeModeRetirement) await this.#pendingVibeModeRetirement;
@@ -5735,8 +5713,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					await this.#retireUnsupportedVibeMode(vibeSession, ownerScope);
 				}
 			}
-			vibeRegistry.activateScope(ownerScope);
-			await this.session.activateVibeTools(vibeBaseTools, workModeId);
+			await installVibeModeTools(this.session, ownerScope, workModeId);
 			this.#vibeModePreviousTools = previousTools;
 			this.#vibeModeOwnerScope = ownerScope;
 			this.vibeModeEnabled = true;
@@ -5781,14 +5758,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		const inFlight = this.#vibeModeEntry;
 		if (inFlight) await inFlight.promise;
 		const modeLabel = this.session.getVibeModeState()?.workModeId === "requirements" ? "/requirements" : "Vibe";
-		// Drain paused: a queued message must not restart on the still-live vibe tools (#8326).
-		let killed = 0;
-		await this.session.withQueueDrainPaused(async () => {
-			if (this.session.isStreaming) await this.session.abort();
-			killed = await VibeSessionRegistry.global().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
-			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
-			this.session.setVibeModeState(undefined);
-		});
+		const killed = await uninstallVibeMode(
+			this.session,
+			vibeParentSession(this.session),
+			this.#vibeModeOwnerScope,
+			this.#vibeModePreviousTools ?? [],
+		);
 		this.vibeModeEnabled = false;
 		this.#vibeModePreviousTools = undefined;
 		this.#vibeModeOwnerScope = undefined;

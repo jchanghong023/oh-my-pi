@@ -6,6 +6,7 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { cfgSecretsEnabled } from "../src/secrets/settings";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
 import { ResetUsageSelector } from "../src/ui/overlays/pickers/reset-usage-selector";
@@ -310,14 +311,19 @@ describe("inline selectors in a Tern terminal", () => {
 		);
 		expect(has(ui, "input")).toBe(false);
 
-		const adding = executeBuiltinSlashCommand("/secrets add x42", runtime);
-		ui.type("x42");
-		expect(ui.node("input").p).toMatchObject({ text: "•••" });
-		expect(JSON.stringify(ui.tree("dock"))).not.toContain("x42");
-		ui.type(ENTER);
-		await adding;
-		expect(warn.mock.lastCall?.[0]).toBe("The name resembles a secret value. Choose a different name.");
-		expect(has(ui, "input")).toBe(false);
+		cfgSecretsEnabled.override(h.mode.settings, "auto");
+		try {
+			const adding = executeBuiltinSlashCommand("/secrets add x42", runtime);
+			ui.type("x42");
+			expect(ui.node("input").p).toMatchObject({ text: "•••" });
+			expect(JSON.stringify(ui.tree("dock"))).not.toContain("x42");
+			ui.type(ENTER);
+			await adding;
+			expect(warn.mock.lastCall?.[0]).toBe("The name resembles a secret value. Choose a different name.");
+			expect(has(ui, "input")).toBe(false);
+		} finally {
+			cfgSecretsEnabled.clearOverride(h.mode.settings);
+		}
 	});
 
 	it("masked hook input renders only bullets and maps a pasted astral character to one editable cell", async () => {

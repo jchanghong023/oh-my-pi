@@ -295,6 +295,7 @@ describe("ACP builtin slash commands", () => {
 		"/agents",
 		"/copy",
 		"/btw hi",
+		"/team",
 		"/new",
 		"/delete",
 		"/fork",
