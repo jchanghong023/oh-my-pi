@@ -100,7 +100,7 @@ CentOS 7 首轮定向验证 322 通过、3 跳过、0 失败（另有按名称�
 
 ## v19.4.4 Windows 全量 Rust 复测
 
-fork `d0953b0a5e12`，上游基线 `a9fcb2a51bc7`。在实际 Windows 环境运行 `OMP_FORCE_RUST_TASKS=1 bun run test:rs`，未更改 `TEMP`：nextest 6,936 通过、2 失败、23 跳过；文档测试 8 通过、30 忽略、0 失败。命令退出 100，完整日志见仓库根目录 `.tmp/test-rs.log`。
+fork `d0953b0a5e12`，上游基线 `a9fcb2a51bc7`。在实际 Windows 环境运行 `OMP_FORCE_RUST_TASKS=1 bun run test:rs`，未更改 `TEMP`：nextest 6,936 通过、2 失败、23 跳过；文档测试 8 通过、30 忽略、0 失败。命令退出 100，此次日志保留为 `.tmp/test-rs-windows-before-centos-fixes.log`。
 
 两条失败均为上游测试夹具问题，v19.4.4 仍包含相同的夹具。未改产品、测试或跳过条件。
 
@@ -136,3 +136,12 @@ WSL2 CentOS 7.9（glibc 2.17），以 root 在 fork `73c5de64be` 运行 `OMP_FOR
 `crates/natives/src/ps.rs` 的测试夹具先创建保持默认 SIGHUP 行为的子进程，再让父进程忽略 SIGHUP，不再要求 Bash 4.2 重置子进程已继承的忽略状态。原进程关系、信号状态、保留与终止断言全部保留。未改系统 Shell、生产进程逻辑或跳过条件；此夹具适配未提交上游。
 
 在 CentOS 7 用 `OMP_FORCE_RUST_TASKS=1 setpriv --bounding-set=-dac_override,-dac_read_search -- bun run test:rs` 全量验证：nextest 8,364 通过、0 失败、68 跳过；文档测试 8 通过、0 失败、30 忽略；退出 0。原失败的 SIGHUP、符号链接补丁、`fold` 用例均通过。Rust 格式检查通过，完整日志为 `test-rs.log`。测试后恢复 CentOS 原检出 `6583f71bfb`。
+
+## Windows 夹具适配后全量验收
+
+fork `682bfb5b2e` 的全量复测确认只有上面两条 Windows 夹具失败（`.tmp/test-rs-windows-before-fixture-fix.log`）。适配保持原断言、超时和跳过条件不变：
+
+- `touch_session_reports_tracked_changes_until_close`：逐个拼接 `build`、`ignored` 路径组件，使输入与 Windows 的规范路径一致；仍验证目录排除提示、文件变更归因和关闭后拒绝上报。
+- `cancel_local_copy_reports_like_upstream`：按路径重新查询接收文件的大小，不用 Windows 目录枚举返回的旧尺寸。原用例在传输途中触发取消，仍验证退出码 20、两条诊断和复制提前停止；晚到的取消保留成功结果的用例也通过。
+
+未改产品代码或 `TEMP`。Windows `OMP_FORCE_RUST_TASKS=1 bun run test:rs` 退出 0：nextest 6,938 通过、0 失败、23 跳过；文档测试 8 通过、0 失败、30 忽略。Rust 格式检查通过，完整日志为 `.tmp/test-rs.log`。两处夹具适配均未提交上游。

@@ -465,7 +465,8 @@ fn cancel_local_copy_reports_like_upstream() {
 				.into_iter()
 				.flatten()
 				.flatten()
-				.any(|entry| entry.metadata().is_ok_and(|meta| meta.len() > 0))
+				// Windows directory entries can report stale lengths for open files.
+				.any(|entry| fs::metadata(entry.path()).is_ok_and(|meta| meta.len() > 0))
 		};
 		while !under_way() && !run_ended.load(Ordering::Relaxed) && Instant::now() < deadline {
 			std::thread::sleep(Duration::from_millis(10));

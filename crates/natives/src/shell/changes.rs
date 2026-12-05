@@ -728,10 +728,11 @@ mod tests {
 		let session = TouchSession::open(id.to_owned(), None).expect("touch session");
 		use omp_vfs::TouchDisposition::{Handled, SkipParent};
 		let canonical = real_path(&root).unwrap();
+		let build = canonical.join("build");
 		let filtered = |path: PathBuf| omp_vfs::report_filtered_touch(id, &path);
-		assert_eq!(filtered(canonical.join("build/ignored")), SkipParent);
+		assert_eq!(filtered(build.join("ignored")), SkipParent);
 		assert_eq!(filtered(canonical.join("skip.out")), Handled);
-		assert_eq!(filtered(canonical.join("build")), Handled);
+		assert_eq!(filtered(build), Handled);
 		assert_eq!(filtered(real_path(temp.path()).unwrap().join("outside")), SkipParent);
 		let send = |name: &str| omp_vfs::report_touch(id, &root.join(name));
 		let splice = |name: &str, old, new| {
