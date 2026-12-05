@@ -16,14 +16,16 @@
 
 ### 测试与检查命令
 
-默认按 fork 改动范围验收，不加 `OMP_FORCE_RUST_TASKS`（`check` 自判 Rust 半边，`test:rs` 无改动自跳过）：
+默认只运行受**本次改动**影响的测试：覆盖改动行为及直接受影响的调用方。MUST 按用例或测试文件选择，NEVER 因未找到窄范围入口就扩大到全仓或整个 fork 基线。格式化和静态检查维持原规则，默认不加 `OMP_FORCE_RUST_TASKS`：
 
 ```bash
 bun run fmt:ts        # 含 Rust 改动时改用 bun run fmt
 bun run check
-bun run test:changed
-bun run test:rs       # 仅当本次改动含 Rust 代码
 ```
+
+- TypeScript：用 `bun test <测试文件>`，必要时用 `-t` 限定用例；受影响的子进程或运行时加载用例直接按文件运行。
+- Rust：用 `bun run test:rs -E 'test(用例名)'` 或 `-E 'package(crate名)'` 选出受影响范围；NEVER 默认运行无过滤的 `bun run test:rs`。
+- `bun run test:changed` 按整个 fork 相对上游基线选测试，不等于本次改动的范围；只有用户明确要求这条门禁时才运行。
 
 仅当用户明确要求跑全部测试时：
 
@@ -318,9 +320,9 @@ For the bash tool specifically:
 
 - NEVER commit unless asked.
 - Never use `tsc`/`npx tsc` — always `bun check`.
-- Never run `cargo test` directly for Rust tests — use `bun run test:rs`. It runs `cargo nextest run` (config: `.config/nextest.toml`) followed by a `cargo test --doc` pass, because nextest does not execute doctests. The doctest pass runs every runnable doctest in the workspace's lib crates; today that is tree-sitter-go's one example (omp-natives is a `cdylib`, which rustdoc skips; omp-builtins' examples are `ignore`d vendored uutils docs).
-- `bun run test:changed` runs only the TypeScript tests affected since the upstream baseline SHA recorded as `upstreamBaseline` in the root `package.json`, using 8 Bun workers by default; append Bun test flags to override, e.g. `bun run test:changed --parallel=4`. It prints the baseline and exits non-zero without starting tests when the field is missing, is not a commit, or is not an ancestor of `HEAD`; it never falls back to a branch name, another remote, or the network. Update the field when syncing upstream. Tests that reach changed files only through subprocesses or runtime file reads are not selected; use `bun run test:ts` for a full run. Rust tests stay on `bun run test:rs`.
-- 门禁取证：先 `bun run test:changed > "$TEMP/omp-test.log" 2>&1`，从日志取完整失败清单，按「合并引入 / 平台环境 / 既有问题」分类后一次修完，最后只跑一次验收；不要用 `tail` 片段决定下一步，也不要修一条跑一次。
+- Never run `cargo test` directly. `bun run test:rs` with nextest selectors runs only the selected tests and skips the workspace doctest pass. Without selectors it runs workspace nextest and doctests; that requires explicit user authorization.
+- `bun run test:changed` uses the `upstreamBaseline` SHA from the root `package.json` and defaults to eight Bun workers (override with `--parallel=N`). It refuses a missing, invalid, or non-ancestor baseline without falling back to other refs or the network. Update the field when syncing upstream. The selector does not discover dependencies reached only through subprocesses or runtime file reads.
+- 门禁取证：保存获准运行的测试的完整日志；按「合并引入 / 平台环境 / 既有问题」分清失败原因后一次修复，只重跑受修复影响的用例。不要依据截尾日志决定下一步。
 - 修复与复现使用用户真实环境（尤其 `TEMP` 所在磁盘）；不得改环境变量让失败消失。
 - `check:rs` 的 `opusic-sys` 构建脚本需要 Ninja：Windows 将 VS 2022 BuildTools 的 `Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja` 加入 PATH；只有 `cmake` 会 exit 101。
 - Rust 构建不要与时序敏感（子进程、5s 超时）的 TS 测试并发；Windows 句柄 EBUSY 用 `removeWithRetries()`，测试抖动先单文件复现。
@@ -377,7 +379,7 @@ Test the contract the system exposes — not the easiest internal detail to asse
 - Compile-time guarantees → type checks/type tests, not runtime placeholders.
 - **Never source-grep.** A test that reads an implementation file (`.ts`/`.rs`/build script) and asserts on its _text_ — `expect(src).toContain("someCall()")`, `.toMatch(/import .../)`, `.not.toContain("oldName")`, or "comment must say X" — is banned. It tests how code _looks_, not what it _does_: it breaks on harmless refactors (comment reflow, rename, import reorder) and passes while the behavior is broken. Assert the observable contract instead (run the code, check output/state/error), use the runtime smoke probe for wiring you cannot exercise in-process, and enforce structural invariants (no value-import of X, no self-import) with a type test or an oxlint rule — never a string scan of the source. (Reading a file your code _wrote_ — apply-patch result, generated bundle, temp fixture — and asserting on that output is fine; that is behavior, not a source grep.)
 - Don't add tests for tiny low-risk changes unless they protect a real contract or fix a regression-prone edge case.
-- Prefer focused package-local verification for the changed area.
+- Run only tests affected by the current change unless the user explicitly requests a broader gate.
 
 ## Changelog
 
