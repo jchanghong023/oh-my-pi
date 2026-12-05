@@ -41,6 +41,7 @@
 
 ### Changed
 
+- Hide Secrets now defaults to off, so pasted credentials can enter the draft and be sent as plain text. Set `secrets.enabled` to `auto` to restore paste and `@s:` protection.
 - In compact terminal mode, file diffs appear above the todo list and yield space to todos, activity, and the composer in short windows.
 - Compact mode previews and expands only the latest group of consecutive file edits, keeping that group visible until a new one reports changes.
 - `vibe_wait` defaults to ten minutes when given worker IDs and no timeout. Workers continue running if the wait times out or is interrupted.

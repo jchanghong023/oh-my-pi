@@ -101,7 +101,7 @@ describe("concurrent ACP sessions", () => {
 			sessions.push(off);
 
 			expect(cfgSecretsEnabled.get(redacting.settings)).toBe("on");
-			expect(cfgSecretsEnabled.get(plain.settings)).toBe("auto");
+			expect(cfgSecretsEnabled.get(plain.settings)).toBe("off");
 			expect(cfgSecretsEnabled.get(off.settings)).toBe("off");
 
 			// The off session opened last and holds process-wide effects, yet each

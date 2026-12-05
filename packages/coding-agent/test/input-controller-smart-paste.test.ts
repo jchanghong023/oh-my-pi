@@ -121,10 +121,24 @@ describe("InputController.handleImagePaste smart-paste fallback", () => {
 });
 
 describe("InputController protected paste", () => {
-	it("holds Enter until a detected credential is represented by a session-only atom", async () => {
+	const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
+	const text = `Use ${credential} for this request.`;
+
+	it("pastes credential-shaped text unmodified when secret protection is not configured", () => {
+		const showHookInput = vi.fn(async () => "");
+		const t = createInputContext({ ctx: { showHookInput } });
+		const controller = new InputController(t.ctx);
+		controller.setupKeyHandlers();
+
+		t.paste(text);
+
+		expect(t.editor.richText()).toEqual([text]);
+		expect(showHookInput).not.toHaveBeenCalled();
+	});
+
+	it.each(["auto", "on"] as const)("holds Enter until the credential becomes a session-only atom (%s)", async mode => {
 		using dir = TempDir.createSync("@omp-input-secret-");
-		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
-		const settings = Settings.isolated({ "secrets.enabled": "auto" });
+		const settings = Settings.isolated({ "secrets.enabled": mode });
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected built-in model");
 		const authStorage = createInMemoryAuthStorage();
@@ -156,7 +170,7 @@ describe("InputController protected paste", () => {
 				displayedBeforeEnter = t.editor.text();
 				return replay(event);
 			};
-			t.paste(`Use ${credential} for this request.`);
+			t.paste(text);
 			expect(t.press("enter")).toBe("intercepted");
 			await naming.entered;
 			expect(t.editor.text()).not.toContain(credential);

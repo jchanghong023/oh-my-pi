@@ -24,7 +24,7 @@ export const cfgSecretsEnabled = register({
 	id: "secrets.enabled",
 	type: "enum",
 	values: SECRETS_MODES,
-	default: "auto",
+	default: "off",
 	ui: {
 		tab: "providers",
 		group: "Privacy",
