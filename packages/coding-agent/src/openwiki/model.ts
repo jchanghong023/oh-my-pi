@@ -7,10 +7,9 @@ import type { ResolvedThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { isCompanyOffline } from "@oh-my-pi/pi-utils";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { ChatOpenAI, type ChatOpenAICallOptions, type ChatOpenAIFields } from "@langchain/openai";
-import { COMPANY_OFFLINE_ROLE_DEFAULTS, initializeModelLane } from "../config/company-models";
+import { initializeModelLane } from "../config/company-models";
 import { COMPANY_PROVIDER_ID, getCompanyConfig, getCompanyConfigError } from "../config/company-provider";
 import { ModelRegistry } from "../config/model-registry";
 import {
@@ -34,6 +33,12 @@ import {
 	toReasoningEffort,
 } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import {
+	needsPlannerSelection,
+	type OpenWikiModelRole,
+	type OpenWikiModelScope,
+	validateOpenWikiModelSelector,
+} from "./model-selection";
 
 /** Keep LangChain's streamed usage estimate local, including on its delegated chat models. */
 export class OfflineOpenWikiChatModel extends ChatOpenAI {
@@ -70,96 +75,6 @@ export class OfflineOpenWikiChatModel extends ChatOpenAI {
 			}
 		}
 		return tokens;
-	};
-}
-
-type OpenWikiModelRole = "default" | "plan";
-type OpenWikiModelScope = { cwd: string; agentDir: string };
-
-interface OpenWikiModelPreview {
-	/** Origin of the selector, or conditional/default selection when none is configured. */
-	source: "selector" | "default-role" | "plan-role" | "company-default" | "automatic";
-	/** The requested selector or configured role value, not a verified model ID. */
-	selector?: string;
-	/** Why the runtime model cannot be determined by this read-only preview. */
-	reason: string;
-}
-
-/** Preview both roles without opening credentials or validating the runtime lane. */
-export async function previewOpenWikiModels(
-	scope: OpenWikiModelScope,
-	pageSelector?: string,
-	plannerSelector = pageSelector,
-): Promise<{ page: OpenWikiModelPreview; planner: OpenWikiModelPreview }> {
-	const settings = await Settings.loadReadOnly(scope);
-	// OMP_OFFLINE installs these as process defaults at runtime; preview only
-	// reports the conditional fallback and never reads Claude/auth state.
-	const companyDefaults = isCompanyOffline() ? COMPANY_OFFLINE_ROLE_DEFAULTS : undefined;
-	// Capture the configured values before defaults fill absent roles: a role
-	// cleared with `null` stays undefined, while an absent one gains the
-	// conditional company value.
-	const pageConfigured = settings.getModelRole("default");
-	const planConfigured = plannerSelector === undefined ? settings.getModelRole("plan") : undefined;
-	const restoreDefaults = companyDefaults ? settings.installModelRoleDefaults(companyDefaults) : undefined;
-	try {
-		const page = previewModelSelection(
-			pageSelector,
-			"default",
-			pageConfigured,
-			pageConfigured ? undefined : settings.getModelRole("default"),
-		);
-		const plan =
-			plannerSelector === undefined
-				? {
-						configured: planConfigured,
-						company: planConfigured ? undefined : settings.getModelRole("plan"),
-					}
-				: undefined;
-		const planner =
-			plannerSelector !== pageSelector || plan?.configured || plan?.company
-				? previewModelSelection(plannerSelector, "plan", plan?.configured, plan?.company)
-				: page;
-		return { page, planner };
-	} finally {
-		restoreDefaults?.();
-	}
-}
-
-function previewModelSelection(
-	selector: string | undefined,
-	role: OpenWikiModelRole,
-	roleValue: string | undefined,
-	companyDefault: string | undefined,
-): OpenWikiModelPreview {
-	if (selector !== undefined) {
-		if (!selector.trim()) throw new Error("OpenWiki model selector cannot be empty");
-		return {
-			source: "selector",
-			selector,
-			reason: "Unverified selector; the model is resolved at runtime using the model registry and availability.",
-		};
-	}
-
-	if (roleValue) {
-		return {
-			source: `${role}-role`,
-			selector: roleValue,
-			reason: `Unverified ${role} role; the model is resolved at runtime using the model registry and availability.`,
-		};
-	}
-
-	if (companyDefault) {
-		return {
-			source: "company-default",
-			selector: companyDefault,
-			reason: `Conditional OMP_OFFLINE ${role} default; used only if the company lane is valid at runtime. No credentials were checked.`,
-		};
-	}
-
-	return {
-		source: "automatic",
-		reason:
-			"No default role is configured; the model is selected automatically at runtime based on availability and runtime defaults.",
 	};
 }
 
@@ -312,7 +227,7 @@ async function resolveModelSelection(
 	let thinkingLevel: ConfiguredThinkingLevel | undefined;
 	let offlineOrigin: string | undefined;
 	if (selector !== undefined) {
-		if (!selector.trim()) throw new Error("OpenWiki model selector cannot be empty");
+		validateOpenWikiModelSelector(selector);
 		const resolved = resolveCliModel({ cliModel: selector, modelRegistry: registry, settings });
 		if (resolved.error || !resolved.model) throw new Error(resolved.error ?? `No model matches "${selector}"`);
 		selected = resolved.model;
@@ -458,7 +373,8 @@ async function createRuntimeModel(
 			model,
 			modelId,
 			async createPlannerModel(plannerSelector = selector) {
-				if (plannerSelector === selector && (selector !== undefined || !settings.getModelRole("plan"))) return this;
+				const planRole = plannerSelector === undefined ? settings.getModelRole("plan") : undefined;
+				if (!needsPlannerSelection(selector, plannerSelector, planRole)) return this;
 				const planner = await untilAborted(modelSignal, () =>
 					resolveModelSelection(plannerSelector, runtime, "plan"),
 				);

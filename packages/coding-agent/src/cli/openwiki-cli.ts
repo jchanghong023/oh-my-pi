@@ -5,6 +5,7 @@ import { getAgentDir, isEexist, postmortem } from "@oh-my-pi/pi-utils";
 import { updateOpenWikiAgentInstructions } from "../openwiki/agents-instructions";
 import { configureOpenWikiHome } from "../openwiki/home";
 import type * as OpenWikiModel from "../openwiki/model";
+import type * as OpenWikiModelSelection from "../openwiki/model-selection";
 import type * as OpenWikiResources from "../openwiki/resources";
 import type * as OpenWikiVisualAssets from "../openwiki/visual-assets";
 import { loadOpenWikiVendor } from "../openwiki/vendor-loader";
@@ -222,8 +223,8 @@ export async function runOpenWikiCommand(argv: string[]): Promise<number> {
 		}
 		drainOnExit = !parsed.dryRun;
 		const scope = { cwd: process.cwd(), agentDir };
-		const { createOpenWikiModel, previewOpenWikiModels }: typeof OpenWikiModel = require("../openwiki/model");
 		if (parsed.dryRun) {
+			const { previewOpenWikiModels }: typeof OpenWikiModelSelection = require("../openwiki/model-selection");
 			const root = await resolveRepositoryRoot(scope.cwd);
 			const [{ page, planner }, files] = await Promise.all([
 				previewOpenWikiModels(scope, parsed.model, parsed.plannerModel),
@@ -269,6 +270,7 @@ export async function runOpenWikiCommand(argv: string[]): Promise<number> {
 			);
 			return 0;
 		}
+		const { createOpenWikiModel }: typeof OpenWikiModel = require("../openwiki/model");
 		if (controller.signal.aborted) return 130;
 		if (command.telemetryFile) await writeDisabledTelemetry(command.telemetryFile);
 		const pageConcurrency = resolvePageConcurrency();
