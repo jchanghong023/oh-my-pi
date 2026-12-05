@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Kept custom gateway credentials out of public Spotlight requests ([#PR](https://github.com/can1357/oh-my-pi/pull/PR)).
+- Kept custom gateway credentials out of public Spotlight requests ([#21822](https://github.com/can1357/oh-my-pi/pull/21822) by [@jchanghong023](https://github.com/jchanghong023)).
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
 
