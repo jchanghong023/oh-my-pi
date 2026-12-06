@@ -196,6 +196,8 @@ describe("default bench runtime", () => {
 					NO_COLOR: "1",
 					OPENCODE_API_KEY: apiKey,
 					PI_CODING_AGENT_DIR: tempDir.path(),
+					OMP_PROFILE: "",
+					PI_PROFILE: "",
 				},
 				stdout: "pipe",
 				stderr: "pipe",

@@ -4,6 +4,7 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { withReadProject } from "./helpers/Ucodingagen24";
+import { saveEnv } from "./helpers/t-coding-agen-41";
 
 // 1x1 PNG so the read tool's image loader accepts the file.
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -32,14 +33,28 @@ const MODELS_YML = `providers:
           cacheWrite: 0
 `;
 
+/** `withReadProject` spawns with `Bun.env`; an inherited profile would bypass the temp agent dir. */
+async function withDefaultProfile(run: () => Promise<void>): Promise<void> {
+	const restore = saveEnv(["OMP_PROFILE", "PI_PROFILE"]);
+	try {
+		delete process.env.OMP_PROFILE;
+		delete process.env.PI_PROFILE;
+		await run();
+	} finally {
+		restore();
+	}
+}
+
 it("omp read resolves a vision model for image questions", async () => {
-	await withReadProject(async ({ projectDir, agentDir, read }) => {
-		await Bun.write(path.join(projectDir, ".omp", "config.yml"), "images:\n  questionTimeoutMs: 200\n");
-		await Bun.write(path.join(agentDir, "models.yml"), MODELS_YML);
-		const png = path.join(projectDir, "test.png");
-		await Bun.write(png, Buffer.from(PNG_1X1, "base64"));
-		const { exitCode, output, error } = await read(`${png}?q=describe this image`);
-		expect(exitCode).not.toBe(0);
-		expect(`${output}\n${error}`).toContain("Image question timed out after 0.2s.");
-	});
+	await withDefaultProfile(() =>
+		withReadProject(async ({ projectDir, agentDir, read }) => {
+			await Bun.write(path.join(projectDir, ".omp", "config.yml"), "images:\n  questionTimeoutMs: 200\n");
+			await Bun.write(path.join(agentDir, "models.yml"), MODELS_YML);
+			const png = path.join(projectDir, "test.png");
+			await Bun.write(png, Buffer.from(PNG_1X1, "base64"));
+			const { exitCode, output, error } = await read(`${png}?q=describe this image`);
+			expect(exitCode).not.toBe(0);
+			expect(`${output}\n${error}`).toContain("Image question timed out after 0.2s.");
+		}),
+	);
 }, 60_000);

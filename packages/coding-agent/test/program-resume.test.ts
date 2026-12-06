@@ -12,6 +12,7 @@ import {
 	resetProgramResumeForTests,
 } from "@oh-my-pi/pi-coding-agent/utils/program-resume";
 import { getProgramResumeToken, OSC_7577_TOKEN_ENV } from "@oh-my-pi/pi-coding-agent/utils/program-resume-token";
+import { __resetDirsFromEnvForTests, __saveDirsForTests } from "@oh-my-pi/pi-utils/dirs";
 import { captureTerminalWrites } from "./helpers/Ucodingagen27";
 
 const SPEC_TOKEN = "dummy-token-replace-me";
@@ -56,8 +57,13 @@ describe("OSC 7577 program resume reporting", () => {
 	let writes: string[];
 	let restoreTerminal: () => void;
 	let prevToken: string | undefined;
+	let restoreDirs: () => void = () => {};
 
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
+		delete process.env.OMP_PROFILE;
+		delete process.env.PI_PROFILE;
+		__resetDirsFromEnvForTests();
 		resetProgramResumeForTests();
 		prevToken = process.env[OSC_7577_TOKEN_ENV];
 		({ writes, restore: restoreTerminal } = captureTerminalWrites());
@@ -68,6 +74,7 @@ describe("OSC 7577 program resume reporting", () => {
 		if (prevToken === undefined) delete process.env[OSC_7577_TOKEN_ENV];
 		else process.env[OSC_7577_TOKEN_ENV] = prevToken;
 		restoreTerminal();
+		restoreDirs();
 	});
 
 	it("matches the OSC 7577 specification test vectors byte for byte", () => {

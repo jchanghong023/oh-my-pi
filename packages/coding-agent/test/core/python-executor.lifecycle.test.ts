@@ -302,18 +302,17 @@ describe("executePython session lifecycle", () => {
  */
 describe("executePython reports a failure nobody cancelled as a failure", () => {
 	it.each([
-		[
-			"with stderr",
-			"echo 'shim: python 3.12.4 is not installed' >&2\nexit 3",
-			3,
-			"shim: python 3.12.4 is not installed",
-		],
-		["silently", "exit 23", 23, undefined],
-	])("a kernel whose process exits during startup %s reports its exit code", async (_, script, code, stderr) => {
+		["with stderr", 3, "shim: python 3.12.4 is not installed"],
+		["silently", 23, undefined],
+	] as const)("a kernel whose process exits during startup %s reports its exit code", async (_, code, stderr) => {
 		using tempDir = TempDir.createSync("@python-kernel-dies-at-start-");
-		const interpreter = path.join(tempDir.path(), "python");
-		await Bun.write(interpreter, `#!/bin/sh\n${script}\n`);
-		await fs.chmod(interpreter, 0o755);
+		const windows = process.platform === "win32";
+		const interpreter = path.join(tempDir.path(), windows ? "python.cmd" : "python");
+		const script = windows
+			? `${stderr ? `@echo ${stderr} 1>&2\r\n` : ""}exit /b ${code}\r\n`
+			: `#!/bin/sh\n${stderr ? `echo '${stderr}' >&2\n` : ""}exit ${code}\n`;
+		await Bun.write(interpreter, script);
+		if (!windows) await fs.chmod(interpreter, 0o755);
 		const result = executePython("1 + 1", { kernelMode: "per-call", interpreter, cwd: tempDir.path() });
 		await expect(result).rejects.toThrow(`Python kernel exited with code ${code}`);
 		if (stderr) await expect(result).rejects.toThrow(stderr);

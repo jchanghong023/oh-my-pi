@@ -28,7 +28,7 @@ beforeEach(async () => {
 	savedEnv = new Map(ENV_KEYS.map(key => [key, process.env[key]]));
 	for (const key of ENV_KEYS) delete process.env[key];
 	fake = await createFakeHost();
-	process.env.PI_BROWSER_WEBKIT_PATH = fake.dir;
+	process.env.PI_BROWSER_WEBKIT_PATH = fake.executable;
 	const session = toolSession("/tmp", {
 		getSessionSpawns: () => null,
 		settings: Settings.isolated({ "browser.enabled": true, "browser.relay": false, "tools.maxTimeout": 0 }),

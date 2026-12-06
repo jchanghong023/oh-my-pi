@@ -1054,7 +1054,8 @@ describe("selective commit flow", () => {
 			const script = path.join(await tempDir("omp-clean-filter-"), "clean.sh");
 			// logo.bin stands in for a Git LFS file; wide.dat is not valid UTF-8 and its attribute turns CRLF into LF.
 			await Bun.write(script, "#!/bin/sh\nprintf 'pointer:'\ncat\n");
-			await repo.git("config", "filter.asset.clean", `sh ${script}`);
+			const cleanCommand = process.platform === "win32" ? `sh "${script.replaceAll("\\", "/")}"` : `sh ${script}`;
+			await repo.git("config", "filter.asset.clean", cleanCommand);
 			await repo.git("config", "filter.asset.required", "true");
 			const wide = (text: string) => Buffer.concat([Buffer.from(text), Buffer.from([0xff])]);
 			await repo.seed({

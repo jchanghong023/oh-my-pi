@@ -18,6 +18,7 @@ import { setImmediate } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { type CollabGuestUiResult, CollabHost, type CollabHostOptions } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
@@ -26,6 +27,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { closeTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -128,6 +133,12 @@ beforeEach(async () => {
 afterEach(async () => {
 	await runDeferred();
 	await host?.stop("test cleanup").catch(() => {});
+	// Collab hosts open process-wide databases under the temporary home; Windows cannot delete them while open.
+	AgentStorage.close();
+	HistoryStorage.close();
+	closeSessionIndex();
+	closeTranscriptIndex();
+	closeModelCache();
 	uninstallInMemoryRelay();
 	vi.restoreAllMocks();
 	await fs.rm(tmp, { recursive: true, force: true });

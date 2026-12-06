@@ -28,6 +28,7 @@ describe("auth broker settings take effect live", () => {
 	let tempDir: TempDir;
 	const brokers: TestBroker[] = [];
 	const cleanups: Array<() => void> = [];
+	const storages: AuthStorage[] = [];
 	let restoreEnv: () => void;
 
 	async function startBroker(apiKey: string): Promise<TestBroker> {
@@ -41,6 +42,7 @@ describe("auth broker settings take effect live", () => {
 	/** Opens discovery's auth storage, closed after the test. */
 	async function discover(agentDir: string, options: { settings: Settings; retryUnreachableBroker?: boolean }) {
 		const storage = await discoverAuthStorage(agentDir, options);
+		storages.push(storage);
 		return storage;
 	}
 
@@ -56,6 +58,7 @@ describe("auth broker settings take effect live", () => {
 
 	afterEach(async () => {
 		for (const cleanup of cleanups.splice(0)) cleanup();
+		for (const storage of storages.splice(0)) storage.close();
 		vi.restoreAllMocks();
 		setUnpausedProviders([]);
 		for (const broker of brokers.splice(0)) await broker[Symbol.asyncDispose]();

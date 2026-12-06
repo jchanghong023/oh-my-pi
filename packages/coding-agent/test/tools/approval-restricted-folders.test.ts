@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, ToolTier } from "@oh-my-pi/pi-agent-core";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -66,7 +67,10 @@ beforeEach(() => {
 	fs.mkdirSync(path.join(cwd, "plain"));
 	fs.writeFileSync(path.join(restricted, "secret.txt"), "secret\n");
 });
-afterEach(() => temp.removeSync());
+afterEach(() => {
+	closeModelCache();
+	temp.removeSync();
+});
 
 const restrictions = (): ApprovalRestrictions => ({ restrictedFolders: [restricted], cwd });
 const yolo = (tool: AgentTool, args: object, r: ApprovalRestrictions = restrictions()) =>

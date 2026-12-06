@@ -526,8 +526,10 @@ const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
 afterEach(async () => {
 	vi.useRealTimers();
-	for (const harness of harnesses.splice(0)) harness.abortController.abort();
-	await Bun.sleep(0);
+	for (const harness of harnesses.splice(0)) {
+		harness.abortController.abort();
+		await harness.agent.dispose();
+	}
 	if (originalAgentDir) {
 		setAgentDir(originalAgentDir);
 	} else {

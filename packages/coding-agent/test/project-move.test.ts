@@ -48,9 +48,14 @@ function sessionFile(cwd: string, id: string): string {
 }
 
 async function cli(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+	const env: Record<string, string | undefined> = { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir };
+	// An ambient named profile would resolve the child's sessions dir under the
+	// profile instead of this fixture's agent dir.
+	delete env.OMP_PROFILE;
+	delete env.PI_PROFILE;
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "../src/cli.ts"), "mv", ...args], {
 		cwd: root,
-		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir },
+		env,
 		stdout: "pipe",
 		stderr: "pipe",
 		timeout: 20_000,

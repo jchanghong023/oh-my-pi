@@ -172,7 +172,9 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 		async (_name, env, error) => {
 			using client = worker({ [env]: "1" });
 			await client.start();
-			await expect(client.promptAndWait("prompt")).rejects.toThrow(error);
+			expect(await rejectionOf(client.promptAndWait("prompt"))).toMatchObject({
+				message: expect.stringContaining(error),
+			});
 		},
 		10_000,
 	);

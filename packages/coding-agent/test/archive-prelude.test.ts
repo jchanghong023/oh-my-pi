@@ -25,6 +25,7 @@ import {
 	recordSessionRecap,
 	recordSessionTitle,
 } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { closeTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { syncTranscripts } from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -108,6 +109,7 @@ beforeEach(() => {
 afterEach(() => {
 	HistoryStorage.close();
 	closeSessionIndex();
+	closeTranscriptIndex();
 	if (originalAgentDir) {
 		setAgentDir(originalAgentDir);
 	} else {

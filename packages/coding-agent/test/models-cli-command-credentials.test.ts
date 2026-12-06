@@ -22,6 +22,8 @@ describe("omp models command-backed credentials", () => {
 			PI_CODING_AGENT_DIR: dir.join("agent"),
 			PI_TEST_RUNTIME: "1",
 			OPENAI_API_KEY: undefined,
+			OMP_PROFILE: "",
+			PI_PROFILE: "",
 		});
 
 		expect(result.exitCode, result.stderr).toBe(0);

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "./helpers/rejection";
 
 test("manual RPC compaction opens and closes its own progress events on success and skip", async () => {
 	using dir = TempDir.createSync("@omp-rpc-progress-");
@@ -27,7 +28,7 @@ test("manual RPC compaction opens and closes its own progress events on success 
 		]);
 
 		events.length = 0;
-		await expect(rpc.compact()).rejects.toThrow("Already compacted");
+		expect(await rejectionOf(rpc.compact())).toMatchObject({ message: expect.stringContaining("Already compacted") });
 		expect(events).toEqual([
 			{ type: "manual_compaction_start" },
 			{ type: "manual_compaction_end", aborted: false, skipped: true, errorMessage: "Already compacted" },

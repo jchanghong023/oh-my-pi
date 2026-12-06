@@ -18,6 +18,7 @@ import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { cfgExtensionTranscriptPresenters } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -27,6 +28,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import type { Rule } from "../src/capability/rule";
 import type { PendingTool } from "../src/modes/types";
@@ -529,6 +531,8 @@ describe("extension transcript presenters", () => {
 		} finally {
 			await guest.leave("test cleanup").catch(() => {});
 			hostSocket.close();
+			closeSessionIndex();
+			closeModelCache();
 			uninstallInMemoryRelay();
 		}
 	});

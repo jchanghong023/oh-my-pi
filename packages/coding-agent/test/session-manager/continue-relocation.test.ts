@@ -114,6 +114,8 @@ describe("SessionManager.continueRecent relocation", () => {
 				const terminalId = getTerminalId();
 				if (!terminalId) throw new Error("Expected a terminal id");
 				fs.writeFileSync(path.join(getTerminalSessionsDir(), terminalId), `${cwdA}\n${oldFile}\n`);
+				// `cwdB` was created by the fixture; Windows cannot rename onto an existing directory.
+				await fsp.rm(cwdB, { recursive: true, force: true });
 				await fsp.rename(cwdA, cwdB);
 				return { oldFile, from: cwdB };
 			},

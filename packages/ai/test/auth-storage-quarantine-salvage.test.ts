@@ -83,14 +83,16 @@ describe("quarantine salvages stored credentials", () => {
 	test("credentials survive a store whose header page count is torn", async () => {
 		await seedStore();
 		tearHeader(dbPath);
-		using probe = new Database(dbPath);
-		let thrown: unknown;
-		try {
-			probe.query("SELECT count(*) FROM auth_credentials").get();
-		} catch (error) {
-			thrown = error;
+		{
+			using probe = new Database(dbPath);
+			let thrown: unknown;
+			try {
+				probe.query("SELECT count(*) FROM auth_credentials").get();
+			} catch (error) {
+				thrown = error;
+			}
+			expect(isSqliteCorruptionError(thrown)).toBe(true);
 		}
-		expect(isSqliteCorruptionError(thrown)).toBe(true);
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		try {
@@ -104,22 +106,24 @@ describe("quarantine salvages stored credentials", () => {
 	});
 
 	test("legacy disabled credentials stay disabled after torn-header recovery", async () => {
-		using db = new Database(dbPath);
-		db.run(
-			"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT, credential_type TEXT, data TEXT, disabled INTEGER)",
-		);
-		for (const [id, provider, disabled] of [
-			[1, "active", 0],
-			[2, "disabled", 1],
-		] as const) {
-			db.run("INSERT INTO auth_credentials VALUES (?, ?, 'api_key', ?, ?)", [
-				id,
-				provider,
-				JSON.stringify({ key: `sk-${provider}` }),
-				disabled,
-			]);
+		{
+			using db = new Database(dbPath);
+			db.run(
+				"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT, credential_type TEXT, data TEXT, disabled INTEGER)",
+			);
+			for (const [id, provider, disabled] of [
+				[1, "active", 0],
+				[2, "disabled", 1],
+			] as const) {
+				db.run("INSERT INTO auth_credentials VALUES (?, ?, 'api_key', ?, ?)", [
+					id,
+					provider,
+					JSON.stringify({ key: `sk-${provider}` }),
+					disabled,
+				]);
+			}
+			tearHeader(dbPath);
 		}
-		tearHeader(dbPath);
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		try {
 			expect(storedKeys(store)).toEqual({ active: "sk-active" });
@@ -132,17 +136,19 @@ describe("quarantine salvages stored credentials", () => {
 	});
 
 	test("a damaged non-text disabled cause keeps the credential disabled", async () => {
-		using db = new Database(dbPath);
-		db.run(
-			"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT, credential_type TEXT, data TEXT, disabled_cause TEXT)",
-		);
-		db.run("INSERT INTO auth_credentials VALUES (1, 'active', 'api_key', ?, NULL)", [
-			JSON.stringify({ key: "sk-active" }),
-		]);
-		db.run("INSERT INTO auth_credentials VALUES (2, 'revoked', 'api_key', ?, X'01')", [
-			JSON.stringify({ key: "sk-revoked" }),
-		]);
-		tearHeader(dbPath);
+		{
+			using db = new Database(dbPath);
+			db.run(
+				"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT, credential_type TEXT, data TEXT, disabled_cause TEXT)",
+			);
+			db.run("INSERT INTO auth_credentials VALUES (1, 'active', 'api_key', ?, NULL)", [
+				JSON.stringify({ key: "sk-active" }),
+			]);
+			db.run("INSERT INTO auth_credentials VALUES (2, 'revoked', 'api_key', ?, X'01')", [
+				JSON.stringify({ key: "sk-revoked" }),
+			]);
+			tearHeader(dbPath);
+		}
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		try {
 			expect(storedKeys(store)).toEqual({ active: "sk-active" });
@@ -154,15 +160,17 @@ describe("quarantine salvages stored credentials", () => {
 
 	test("local-provider markers and retired provider ids survive the recovery", async () => {
 		await seedStore();
-		using seeded = new Database(dbPath);
-		seeded.run("INSERT INTO auth_broker_local_providers (provider, created_at) VALUES ('deepseek', 1)");
-		// A login stored by a build from before the provider split.
-		seeded.run(
-			"INSERT INTO auth_credentials (provider, credential_type, data, identity_key) VALUES ('singularityapi', 'api_key', ?, 'legacy')",
-			[JSON.stringify({ type: "api_key", key: "sk-sapi-fixture" })],
-		);
-		seeded.run("PRAGMA wal_checkpoint(TRUNCATE)");
-		tearHeader(dbPath);
+		{
+			using seeded = new Database(dbPath);
+			seeded.run("INSERT INTO auth_broker_local_providers (provider, created_at) VALUES ('deepseek', 1)");
+			// A login stored by a build from before the provider split.
+			seeded.run(
+				"INSERT INTO auth_credentials (provider, credential_type, data, identity_key) VALUES ('singularityapi', 'api_key', ?, 'legacy')",
+				[JSON.stringify({ type: "api_key", key: "sk-sapi-fixture" })],
+			);
+			seeded.run("PRAGMA wal_checkpoint(TRUNCATE)");
+			tearHeader(dbPath);
+		}
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		try {

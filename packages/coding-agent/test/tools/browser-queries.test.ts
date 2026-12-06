@@ -11,6 +11,9 @@ const main = tab("queries");
 const names = tab("queries-role-names");
 const ax = tab("queries-role-ax");
 
+/** Chrome localizes a valueless submit input's native caption; role/ keeps the host-language caption. */
+const OBSERVED_NAME_ALIASES: Record<string, string[]> = { Submit: ["Submit", "提交"] };
+
 async function call(method: string, args: unknown[] = []): Promise<unknown> {
 	const result = await main.call(method, ...args);
 	return (result.details as { value?: unknown } | undefined)?.value;
@@ -129,11 +132,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 		["a hidden aria-labelledby target keeps its aria-hidden text", "button", "Publish now"],
 		["a display-hidden aria-labelledby target is read whole", "button", "Archive item"],
 	])("matches role/ exact names to the name observe() shows when %s", async (_, role, elementName) => {
-		const value = browserValue<number>(
-			await names.run(`const observed = (await tab.observe()).elements.find(entry => entry.role === ${JSON.stringify(role)} && entry.name.trim() === ${JSON.stringify(elementName)});
-			return observed && await tab.count(\`role/${role}[name="\${observed.name}" exact]\`);`),
+		const accepted = OBSERVED_NAME_ALIASES[elementName] ?? [elementName];
+		const value = browserValue<[string, number] | null>(
+			await names.run(`const accepted = ${JSON.stringify(accepted)};
+			const observed = (await tab.observe()).elements.find(entry => entry.role === ${JSON.stringify(role)} && accepted.includes(entry.name.trim()));
+			return observed ? [observed.name, await tab.count(\`role/${role}[name="\${observed.name}" exact]\`)] : null;`),
 		);
-		expect(value).toBe(1);
+		const observedName = value?.[0]?.trim();
+		if (observedName === undefined) throw new Error("no observed element matched the computed role/name");
+		expect(accepted).toContain(observedName);
+		expect(value?.[1]).toBe(1);
 	});
 
 	it("matches role/ exact names to every name the Tern page kit's observe() shows", async () => {

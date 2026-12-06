@@ -32,7 +32,7 @@ isolateEnv(ENV_KEYS);
 
 async function useFakeHost(mode?: FakeHostMode): Promise<FakeHost> {
 	fake = await createFakeHost(mode);
-	process.env.PI_BROWSER_WEBKIT_PATH = fake.dir;
+	process.env.PI_BROWSER_WEBKIT_PATH = fake.executable;
 	return fake;
 }
 

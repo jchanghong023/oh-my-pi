@@ -12,7 +12,7 @@ const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
 async function dryBalance(dir: TempDir, model: string, flags: string[], env: Record<string, string> = {}) {
 	const child = Bun.spawn([process.execPath, cliEntry, "dry-balance", model, "--json", ...flags], {
 		cwd: dir.path(),
-		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: dir.path(), ...env },
+		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: dir.path(), OMP_PROFILE: "", PI_PROFILE: "", ...env },
 		stdout: "pipe",
 		stderr: "pipe",
 	});

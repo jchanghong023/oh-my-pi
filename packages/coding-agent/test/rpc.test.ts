@@ -131,6 +131,8 @@ describe("RPC fast mode with unsupported Fireworks model and priority tier", () 
 				XDG_DATA_HOME: path.join(sessionDir, "data"),
 				XDG_CACHE_HOME: path.join(sessionDir, "cache"),
 				PI_CODING_AGENT_DIR: sessionDir,
+				OMP_PROFILE: "",
+				PI_PROFILE: "",
 				FIREWORKS_API_KEY: "test-fireworks-key",
 			},
 			provider: "fireworks",

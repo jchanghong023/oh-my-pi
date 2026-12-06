@@ -1,13 +1,20 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { applyRpcQueueModeCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { cfgFollowUpMode, cfgInterruptMode, cfgSteeringMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { useSessionHarness } from "../helpers/agent-session-9";
 
 // #11555: RPC queue-mode commands (`persist: false`) configure only the calling session, never config.yml or the
 // shared Settings later sessions initialize from; the default (settings panel, SDK callers) still persists.
 describe("AgentSession queue-mode controls", () => {
+	afterEach(() => {
+		// `Settings.loadIsolated` and the model registry open databases inside the harness dir.
+		AgentStorage.close();
+		closeModelCache();
+	});
 	const harness = useSessionHarness();
 	let settings: Settings;
 	let session: AgentSession;

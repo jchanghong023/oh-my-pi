@@ -27,7 +27,9 @@ it("reports connecting, success, and failure from discovered servers, with the f
 		const missing = result.errors.get("missing") ?? "";
 		expect(result.connectedServers).toEqual(["alpha"]);
 		expect(result.errors.get("invalid")).toBe(invalid);
-		expect(missing).toMatch(/ENOENT|No such file|not found/i);
+		expect(missing).toMatch(/ENOENT|No such file|not found|os error 2/i);
+		// The failure remains tied to the server that was actually spawned.
+		expect(missing).toContain(dir.join("missing-mcp-server"));
 		expect(events[0]).toEqual({ type: "connecting", serverNames: ["alpha", "invalid", "missing"] });
 		expect(events).toHaveLength(4);
 		expect(events.slice(1)).toEqual(

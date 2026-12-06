@@ -43,6 +43,28 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 
 **v19.4.3 Windows 验收夹具适配（非产品缺陷）：** `eval/write-journal.test.ts` 的 Python 文件写入用例保留对两次写入快照的精确断言。初始文件仍是 LF；Python 文本模式的写入按平台断言换行（Windows 为 CRLF）。删除临时工作目录前释放该用例复用的 Python 内核，不修改产品行为。上游用例采用等效断言和清理顺序后移除此适配。
 
+##### Windows 全量 TS 验收的测试平台假设
+
+- 基线：`0c829830874b67f7e2a7759126e42890ca4d44c3`（v19.4.5）。
+- 分类：上游测试夹具和平台假设，非产品缺陷；按用户明确授权仅调整测试侧。
+- 症状：Windows x64 上 `bun run test:ts` 有 86 条失败，涉及 34 个测试文件：假 WebKit 主机无法启动、按钮名/区域设置断言不符、跨盘 TEMP 拼出 `C:\Users\jiang\F:\Temp\User\...`、临时目录与 SQLite WAL 删除时 `EBUSY`、Git 配置反斜杠与 `/tmp` 路径、环境 profile 泄漏。
+- 根因：上游用例假设 POSIX shebang 可执行、英文 Chrome、TEMP 与 home 同盘、POSIX 路径与即时文件句柄释放，以及无命名 profile 的环境；本机 TEMP 位于 `F:\Temp\User`，会话带有 `OMP_PROFILE=glm`。
+- 本地修复：`test/tools/webkit-fake-host.ts` 在 Windows 生成 `.cmd` 垫片；断言按平台派生路径与本地化名称；测试拆除前关闭 SQLite/会话/模型缓存句柄；测试内部隔离 profile 环境变量；`project-move`、`commit-git-config-global`、`python-executor.lifecycle` 等夹具按 Windows 路径与执行方式调整。未修改产品源码、环境变量或测试行为语义。
+- 验证：上述文件的分范围重跑均 0 失败（WebKit 21、浏览器/扩展 73、路径夹具 4+3+35+86、锁清理两轮 215+5、环境隔离两轮 80 pass/6 skip）；`bun run fmt`、`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0；Rust 全量 6958 pass/27 skip 且 doctest 通过。全量 TS 复跑在用户要求下停止，停止前已跑分桶均为 ✓、失败数 0，不据此宣称全量通过。
+- 上游状态：未提交。
+- 移除条件：上游测试在 Windows 跨盘 TEMP、命名 profile、中文 Chrome 与真实句柄释放条件下能直接通过，且不再依赖 shebang 假主机。
+
+##### Windows 构建依赖 `zip` 命令
+
+- 基线：`0c829830874b67f7e2a7759126e42890ca4d44c3`（v19.4.5；相关上游实现来自 `17d5292dc4b`）。
+- 分类：上游构建平台假设，本机环境补齐工具后通过。
+- 症状：Windows x64 执行 `bun run build` 时，`packages/browser-relay/scripts/build-extension.ts:64` 的 `zip -qr` 报 `bun: command not found: zip`，整个构建以 exit 1 结束。
+- 根因：发布浏览器扩展 ZIP 的步骤直接调用 POSIX `zip`，Windows 不自带该命令；仓库的 `scripts/pack-sdk.ts` 已有 Windows 使用 `System32/tar.exe --format=zip` 的先例，但该构建脚本没有对应分支。
+- 本地修复：按用户决定在本机通过 scoop 安装 Info-ZIP `zip` 3.0（`scoop install zip`），仓库代码未改动。
+- 验证：安装后 `bun run build` 六个工作区均 `Exited with code 0`；`command -v zip` 指向 scoop shim，`zip -v` 报告 Zip 3.0。
+- 上游状态：未提交。
+- 移除条件：上游在该构建脚本中为 Windows 使用内置 tar 或其他跨平台 ZIP 实现，未安装 `zip` 的 Windows 环境也能完成 `bun run build`。
+
 ##### Reftable 返回有损的可重放补丁
 
 - 基线：`b28a3d938d`（v19.4.0；v19.4.1 仍受影响）。

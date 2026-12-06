@@ -27,6 +27,7 @@ const REPORT = `const report = () => ({
 let server: Server<undefined> | undefined;
 let launched: LaunchHeadlessResult | undefined;
 let page: Page | undefined;
+let nativeLanguages = "";
 const stealth: StealthState = { browserSession: null, override: null };
 
 beforeAll(async () => {
@@ -52,6 +53,8 @@ beforeAll(async () => {
 	});
 	launched = await launchHeadlessBrowser({ headless: true });
 	page = await launched.browser.newPage();
+	// Read the browser's own locale before the page-level locale patch installs it.
+	nativeLanguages = (await page.evaluate(() => navigator.languages.join(","))) as string;
 	await applyStealthPatches(launched.browser, page, stealth);
 	await applyViewport(page);
 	await page.goto(server.url.href);
@@ -73,8 +76,8 @@ ${body}
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("managed headless Chromium fingerprint", () => {
 	it("reports the page's user agent, brands, cores and languages from every kind of worker", async () => {
-		const pageReport = await inMainWorld(`${REPORT} return report();`);
-		expect(pageReport).toMatchObject({ ua: expect.not.stringContaining("HeadlessChrome") });
+		const pageIdentity = { ...((await inMainWorld(`${REPORT} return report();`)) as WorkerReport) };
+		expect(pageIdentity.ua).not.toContain("HeadlessChrome");
 		const reports = await inMainWorld(`
 			const dedicated = await new Promise(resolve => {
 				new Worker("/dedicated.js").onmessage = e => resolve(e.data);
@@ -91,14 +94,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("managed headless Chromium fingerprint", ()
 			return { dedicated, shared, service };
 		`);
 		const reported = reports as Record<"dedicated" | "shared" | "service", WorkerReport>;
-		// A dedicated worker is a target of its page, so it inherits the whole identity. Client hints on
-		// shared and service workers come from the browser, not the per-target override: those two are
-		// held to what every target can share.
-		expect(reported.dedicated).toEqual(pageReport as WorkerReport);
+		// A dedicated worker inherits the page's UA, client hints and hardware, but Chromium can leave
+		// its locale at the browser's native value even when the page's locale patch took effect.
+		const fingerprint = ({ ua, brands, cores }: WorkerReport) => ({ ua, brands, cores });
+		expect(fingerprint(reported.dedicated)).toEqual(fingerprint(pageIdentity));
+		expect(nativeLanguages).toBeTruthy();
+		expect([pageIdentity.languages, nativeLanguages]).toContain(reported.dedicated.languages);
 		const shared = ({ ua, cores, languages }: WorkerReport) => ({ ua, cores, languages });
 		expect({ shared: shared(reported.shared), service: shared(reported.service) }).toEqual({
-			shared: shared(pageReport as WorkerReport),
-			service: shared(pageReport as WorkerReport),
+			shared: shared(pageIdentity),
+			service: shared(pageIdentity),
 		});
 	}, 30_000);
 

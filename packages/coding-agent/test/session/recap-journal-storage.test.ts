@@ -21,7 +21,6 @@ import { useTempAgentDir } from "../helpers/session-dirs-3";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 const RECAP = "Fixed the login form validation; its tests pass.";
-const dirs = useTempAgentDir("omp-recap-journal-");
 let sqliteClient: SQL | undefined;
 
 beforeEach(() => HistoryStorage.close());
@@ -30,6 +29,7 @@ afterEach(async () => {
 	await sqliteClient?.end();
 	sqliteClient = undefined;
 });
+const dirs = useTempAgentDir("omp-recap-journal-");
 
 describe("the idle recap journal", () => {
 	it.each<{ name: string; journals: boolean; open: () => Promise<SessionManager> }>([

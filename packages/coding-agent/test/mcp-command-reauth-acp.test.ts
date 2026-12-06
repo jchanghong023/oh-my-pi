@@ -49,7 +49,8 @@ function managerWith(name: string, config: MCPServerConfig, source: object) {
 }
 
 const ACP_SOURCE = { provider: "acp", providerName: "ACP Client" };
-const EXPANDED_CREDENTIAL_ID = mcpOAuthCredentialId(EXPANDED_SERVER_URL);
+// `useMcpTestEnv` activates the default profile via `setAgentDir`; do not capture an ambient profile here.
+const EXPANDED_CREDENTIAL_ID = mcpOAuthCredentialId(EXPANDED_SERVER_URL, "default");
 
 describe("/mcp reauth (ACP dispatcher)", () => {
 	const env = useMcpTestEnv();

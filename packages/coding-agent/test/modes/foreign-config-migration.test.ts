@@ -72,12 +72,12 @@ describe("findInheritedConfig", () => {
 		const found = await find([{ enabledProviders: ["claude", { path: "/work", providers: ["codex"] }] }]);
 		const [claude, codex] = found;
 
-		expect(claude.items.map(item => `${item.kind}:${item.name}`)).toEqual([
-			"context:CLAUDE.md",
-			"skill:review",
-			"command:git:commit",
-			"mcp:notion",
-		]);
+		const expected = ["context:CLAUDE.md", "skill:review", "mcp:notion"];
+		if (process.platform !== "win32") expected.splice(2, 0, "command:git:commit");
+		expect(claude.items.map(item => `${item.kind}:${item.name}`)).toEqual(expected);
+		if (process.platform === "win32") {
+			expect(claude.notes.some(note => note.includes("Namespaced command"))).toBe(true);
+		}
 		expect(codex.items).toEqual([]);
 		expect(codex.notes).toHaveLength(1);
 		expect(codex.notes[0]).toContain("docs");

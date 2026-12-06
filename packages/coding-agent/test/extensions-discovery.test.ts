@@ -80,9 +80,8 @@ describe("extensions discovery", () => {
 	async function expectDiscovered(relativePaths: string[], configured: string[] = [], ambient = false) {
 		const { errors, extensions } = await discoverForTest(configured, ambient);
 		expect(errors).toEqual([]);
-		expect(extensions.map(extension => path.relative(extensionsDir, extension.path)).sort()).toEqual(
-			relativePaths.sort(),
-		);
+		const expected = relativePaths.map(relative => path.join(...relative.split("/"))).sort();
+		expect(extensions.map(extension => path.relative(extensionsDir, extension.path)).sort()).toEqual(expected);
 	}
 
 	it("discovers direct files and one-level entries, never recursing further", async () => {

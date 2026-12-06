@@ -32,6 +32,11 @@ async function runGit(cwd: string, env: Record<string, string>, ...args: string[
 	if (code !== 0) throw new Error(`git ${args.join(" ")} failed (${code}): ${stderr}`);
 	return stdout.trimEnd();
 }
+/** Git Bash reports the scratch temp root as `/tmp/...`; Node needs the native path. */
+function nativeHookPath(value: string): string {
+	if (process.platform !== "win32" || !value.startsWith("/tmp/")) return value;
+	return path.join(os.tmpdir(), value.slice("/tmp/".length));
+}
 
 /** A repo with one seed commit, and a scratch HOME whose `.gitconfig` is identity A. */
 async function fixture(): Promise<{ root: string; scratch: string; env: Record<string, string> }> {
@@ -77,7 +82,7 @@ async function globalConfigEnv(
 ): Promise<Record<string, string>> {
 	const file = path.join(scratch, "gitconfig-b");
 	const lines = ["[user]", "\tname = Identity B", "\temail = identity-b@example.test"];
-	if (hooksPath) lines.push("[core]", `\thooksPath = ${hooksPath}`);
+	if (hooksPath) lines.push("[core]", `\thooksPath = "${hooksPath.replaceAll("\\", "/")}"`);
 	await Bun.write(file, `${lines.join("\n")}\n`);
 	return { ...base, GIT_CONFIG_GLOBAL: file };
 }
@@ -140,7 +145,10 @@ describe("commitCreate honors GIT_CONFIG_GLOBAL (issue #19819)", () => {
 		await fs.mkdir(hooks);
 		const seen = path.join(scratch, "hook-seen");
 		const hook = path.join(hooks, "pre-commit");
-		await Bun.write(hook, `#!/bin/sh\npwd -P > '${seen}'\necho "$GIT_WORK_TREE" >> '${seen}'\n`);
+		await Bun.write(
+			hook,
+			`#!/bin/sh\npwd -P > '${seen.replaceAll("\\", "/")}'\necho "$GIT_WORK_TREE" >> '${seen.replaceAll("\\", "/")}'\n`,
+		);
 		await fs.chmod(hook, 0o755);
 		const commitEnv = await globalConfigEnv(env, scratch, hooks);
 
@@ -157,7 +165,7 @@ describe("commitCreate honors GIT_CONFIG_GLOBAL (issue #19819)", () => {
 		);
 		const [hookCwd, hookWorkTree] = (await Bun.file(seen).text()).split("\n");
 		const repoRoot = await fs.realpath(root);
-		expect(await fs.realpath(hookCwd)).toBe(repoRoot);
-		expect(await fs.realpath(hookWorkTree)).toBe(repoRoot);
+		expect(await fs.realpath(nativeHookPath(hookCwd))).toBe(repoRoot);
+		expect(await fs.realpath(nativeHookPath(hookWorkTree))).toBe(repoRoot);
 	});
 });

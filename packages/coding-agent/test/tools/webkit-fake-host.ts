@@ -1,12 +1,13 @@
 /**
  * A fake WebKit host for browser-backend tests: an engine directory whose
- * `ABHost` is a real executable speaking the host's protocol over its
- * standard streams (`u32` LE length-prefixed JSON, hello/welcome, browser ops
- * answered by id). Like the real host its welcome lists `dom`, `console` and
- * `network`. It records the ops it received (the `scripts` lists among them),
- * its pid and whether it saw the end of its input into files beside itself.
- * The test-only op `{ op: "emit", block, events }` appends events to a
- * block's stream, as the engine would for console messages and resource loads.
+ * host executable (`ABHost` on Unix, `ABHost.cmd` on Windows) is a real
+ * executable speaking the host's protocol over its standard streams (`u32` LE
+ * length-prefixed JSON, hello/welcome, browser ops answered by id). Like the
+ * real host its welcome lists `dom`, `console` and `network`. It records the
+ * ops it received (the `scripts` lists among them), its pid and whether it saw
+ * the end of its input into files beside itself. The test-only op
+ * `{ op: "emit", block, events }` appends events to a block's stream, as the
+ * engine would for console messages and resource loads.
  */
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -28,7 +29,7 @@ export type FakeHostMode = "ok" | "exit-on-hello" | "fail-open" | "fail-navigati
 export interface FakeHost {
 	/** The engine directory. */
 	dir: string;
-	/** The `ABHost` executable inside it. */
+	/** The host executable inside it (`ABHost` on Unix, `ABHost.cmd` on Windows). */
 	executable: string;
 	/** Every browser op the host received so far, in order. */
 	requests(): Promise<Array<Record<string, unknown>>>;
@@ -158,11 +159,15 @@ if (mode === "ignore-eof") setInterval(() => {}, 1000);
 /** Create a fake engine directory whose host behaves as `mode` says. */
 export async function createFakeHost(mode: FakeHostMode = "ok"): Promise<FakeHost> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "webkit-fake-"));
-	const executable = path.join(dir, "ABHost");
+	const executable = process.platform === "win32" ? path.join(dir, "ABHost.cmd") : path.join(dir, "ABHost");
 	const script = path.join(dir, "host.cjs");
 	await Bun.write(script, HOST_SOURCE);
-	await Bun.write(executable, `#!/bin/sh\nexec "${process.execPath}" "${script}" ${mode}\n`);
-	await fs.chmod(executable, 0o755);
+	if (process.platform === "win32") {
+		await Bun.write(executable, `@echo off\r\n"${process.execPath}" "${script}" ${mode}\r\nexit /b %ERRORLEVEL%\r\n`);
+	} else {
+		await Bun.write(executable, `#!/bin/sh\nexec "${process.execPath}" "${script}" ${mode}\n`);
+		await fs.chmod(executable, 0o755);
+	}
 	const read = async (name: string): Promise<string | null> => {
 		try {
 			return await Bun.file(path.join(dir, name)).text();

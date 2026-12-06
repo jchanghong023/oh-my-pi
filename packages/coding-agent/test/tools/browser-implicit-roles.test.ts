@@ -12,6 +12,14 @@ interface TernKit {
 	observe(opts: unknown): { elements: { role: string; name: string }[] };
 }
 
+/**
+ * Chrome localizes the default caption of submit, reset and image inputs ("提交", "重置"). The
+ * Puppeteer selector reads Chrome's accessibility tree, while the Tern kit uses the host-language
+ * captions, so each engine is queried with the name it computes for the same elements.
+ */
+const TERN_CAPTION: Record<string, string> = { 提交: "Submit", 重置: "Reset" };
+const ternName = (name: string) => TERN_CAPTION[name] ?? name;
+
 const TAGS =
 	"aside dialog fieldset details hr progress meter output search menu address hgroup dl figure blockquote p code em strong del s ins sub sup time mark dfn".split(
 		" ",
@@ -107,12 +115,13 @@ describe.skipIf(!available)("browser implicit role selectors", () => {
 		const mismatches = [];
 		for (const { role, name } of computed) {
 			const query = `${role}[name="${name}" exact]`;
+			const ternQuery = `${role}[name="${ternName(name)}" exact]`;
 			const expected = computed
 				.filter(entry => entry.role === role && entry.name === name)
 				.map(entry => entry.id)
 				.sort();
 			const ids = await roleIds(page, query);
-			const tern = await ternCount(page, query);
+			const tern = await ternCount(page, ternQuery);
 			// Chrome leaves plain containers (divs, spans) out of its tree while the kit calls them all generic, so
 			// generic counts are compared through the ids above only.
 			const ternMatches = role === "generic" || tern === ids.length;

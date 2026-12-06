@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	__resetInstallIdCacheForTests,
+	__saveDirsForTests,
 	getAgentDir,
 	getConfigRootDir,
 	getInstallId,
@@ -17,19 +18,19 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 describe("getInstallId", () => {
 	let tempRoot = "";
-	let originalAgentDir = "";
+	let restoreDirs: () => void = () => {};
 	let restoreEnv: () => void;
 
 	beforeEach(async () => {
-		originalAgentDir = getAgentDir();
-		restoreEnv = saveEnv("PI_CONFIG_DIR");
+		restoreDirs = __saveDirsForTests();
+		restoreEnv = saveEnv("OMP_CONFIG_ROOT", "PI_CONFIG_DIR");
 		const slug = `omp-install-id-${Snowflake.next()}`;
 		tempRoot = path.join(os.tmpdir(), slug);
 		await fs.mkdir(tempRoot, { recursive: true });
-		// Point the resolver's config root at the temp dir. Using PI_CONFIG_DIR
-		// keeps the parent equal to os.homedir() but flips the basename, so the
-		// install-id file lands inside our temp tree.
-		process.env.PI_CONFIG_DIR = path.relative(os.homedir(), tempRoot);
+		// OMP_CONFIG_ROOT takes a fully qualified path. A relative PI_CONFIG_DIR
+		// would be joined onto the home directory, which breaks when TEMP lives
+		// on a different drive.
+		process.env.OMP_CONFIG_ROOT = tempRoot;
 		setAgentDir(path.join(tempRoot, "agent"));
 		__resetInstallIdCacheForTests();
 	});
@@ -37,7 +38,7 @@ describe("getInstallId", () => {
 	afterEach(async () => {
 		__resetInstallIdCacheForTests();
 		restoreEnv();
-		setAgentDir(originalAgentDir);
+		restoreDirs();
 		await fs.rm(tempRoot, { recursive: true, force: true });
 	});
 

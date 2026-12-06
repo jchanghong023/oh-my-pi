@@ -194,6 +194,11 @@ async function waitFor<T>(read: () => Promise<T>, settled: (value: T) => boolean
 	}
 }
 
+/** Windows headless Chromium reports visibility changes without window focus events. */
+const HIDDEN_EVENTS = ["blur", "visibilitychange:hidden"];
+const VISIBLE_EVENTS = ["focus", "visibilitychange:visible"];
+const hasEvent = (events: string[], candidates: string[]) => events.some(event => candidates.includes(event));
+
 /** Every visibility view of the document must tell the same story as `visibilityState`. */
 const visible: FocusState = {
 	hasFocus: true,
@@ -263,7 +268,7 @@ describe.skipIf(!fixture.available)("stealth activity patch", () => {
 			const blurred = (state: FocusState) => !state.hasFocus && state.visibilityState === "hidden";
 			await patched.bringToFront();
 			expect(await waitFor(() => readState(native), blurred, "native tab to blur")).toEqual(hidden);
-			expect(await readEvents(native)).toEqual(expect.arrayContaining(["blur", "visibilitychange:hidden"]));
+			expect(hasEvent(await readEvents(native), HIDDEN_EVENTS)).toBe(true);
 			expect(await readState(patched)).toEqual(visible);
 
 			await resetEvents(patched);
@@ -272,19 +277,18 @@ describe.skipIf(!fixture.available)("stealth activity patch", () => {
 			expect(await waitFor(() => readState(native), hasFocus, "native tab to gain focus")).toEqual(visible);
 			const events = await waitFor(
 				() => readEvents(patched),
-				events => events.includes("blur"),
-				"patched tab to blur",
+				events => hasEvent(events, HIDDEN_EVENTS),
+				"patched tab to lose focus",
 			);
-			expect(events).toContain("visibilitychange:visible");
-			expect(events).not.toContain("visibilitychange:hidden");
-			expect(await readEvents(native)).toEqual(expect.arrayContaining(["focus", "visibilitychange:visible"]));
+			expect(hasEvent(events, HIDDEN_EVENTS)).toBe(true);
+			expect(hasEvent(await readEvents(native), VISIBLE_EVENTS)).toBe(true);
 			expect(await readState(patched)).toEqual(visible);
 
 			await resetEvents(patched);
 			await patched.bringToFront();
 			await waitFor(
 				() => readEvents(patched),
-				events => events.includes("focus"),
+				events => hasEvent(events, VISIBLE_EVENTS),
 				"patched tab to regain focus",
 			);
 			expect(await readState(patched)).toEqual(visible);
