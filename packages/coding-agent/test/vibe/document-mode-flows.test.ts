@@ -1,16 +1,19 @@
-import { expect, it } from "bun:test";
+import { expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockContent } from "@oh-my-pi/pi-ai/providers/mock";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { VibeToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { createNoOpUIContext } from "../../src/extensibility/extensions/noop-ui-context";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeTerminal } from "../helpers/mode-terminal";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
+import { finishedVibeRun } from "../helpers/Ucodingagen20";
 
 const BUSINESS_NOTES = "export-workflow.md";
 const CATALOG = "Export reads only visible rows.";
@@ -34,23 +37,21 @@ function text(message: ToolResultMessage): string {
 	return message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
 
-async function prompt(session: AgentSession, user: string, ...calls: ToolCall[]): Promise<void> {
+async function prompt(session: AgentSession, user: string, ...content: MockContent[]): Promise<void> {
 	const done = { content: ["End of turn."] };
-	session.agent.streamFn = createMockModel({ responses: [{ content: calls }], handler: done }).stream;
+	session.agent.streamFn = createMockModel({ responses: [{ content }], handler: done }).stream;
 	expect(await session.prompt(user)).toBe(true);
 }
 
-it("reads local business notes and saves requirements without host confirmation", async () => {
+async function openDocumentMode(kit: LeanSessionKit, cleanup: AsyncDisposableStack, cwd = kit.dir.path()) {
 	initTheme();
-	await using kit = new LeanSessionKit("@pi-document-flows-", { keys: ["openai"] });
-	await using cleanup = new AsyncDisposableStack();
-	const cwd = kit.dir.path();
 	const current = Settings.current;
 	if (!current) cleanup.defer(resetSettingsForTest);
 	await (current ?? Settings.init({ inMemory: true, cwd, agentDir: cwd }));
 	cleanup.defer(() => VibeSessionRegistry.resetGlobalForTests());
 	cleanup.defer(() => kit.disposeSessions());
 	const { session, setToolUIContext } = await kit.create({
+		cwd,
 		hasUI: true,
 		settings: Settings.isolated({ "tools.approvalMode": "yolo", "async.widgets": false }),
 		toolNames: ["read"],
@@ -59,6 +60,14 @@ it("reads local business notes and saves requirements without host confirmation"
 	const mode = new InteractiveMode(session, "test", setToolUIContext, undefined, undefined, undefined, terminal.frame);
 	cleanup.defer(() => mode.shell.stop());
 	cleanup.defer(() => mode.stop());
+	return { mode, session, setToolUIContext };
+}
+
+it("reads local business notes and saves requirements without host confirmation", async () => {
+	await using kit = new LeanSessionKit("@pi-document-flows-", { keys: ["openai"] });
+	await using cleanup = new AsyncDisposableStack();
+	const cwd = kit.dir.path();
+	const { mode, session, setToolUIContext } = await openDocumentMode(kit, cleanup);
 	await mode.handleVibeModeCommand(undefined, undefined, "requirements");
 
 	await Bun.write(path.join(cwd, BUSINESS_NOTES), `${CATALOG}\n`);
@@ -77,7 +86,7 @@ it("reads local business notes and saves requirements without host confirmation"
 	expect(text(example)).toContain("**Q2**");
 	expect(text(example)).toContain("<your recommended answer>");
 
-	const target = "requirements/csv-export/requirement.md";
+	const target = "docs/areq/IR-123/requirements.md";
 	const canonicalTarget = path.join(await fs.realpath(cwd), target);
 	const body = "# CSV export requirements\n运营人员 can export only their visible rows.\n";
 	expect(await Bun.file(canonicalTarget).exists()).toBe(false);
@@ -96,4 +105,105 @@ it("reads local business notes and saves requirements without host confirmation"
 	expect(text(saved)).toContain("Successfully wrote");
 	expect(await fs.readFile(canonicalTarget, "utf8")).toBe(body);
 	await expect(fs.access(path.join(cwd, "openspec"))).rejects.toHaveProperty("code", "ENOENT");
+}, 15_000);
+
+// The provider script supplies the split, numbering, approval decisions and review request.
+// This verifies the mode's real tools and dispatch, not whether a model follows the prompt.
+it("saves and maintains solution SRs, then returns an explicitly requested review without rewriting them", async () => {
+	await using kit = new LeanSessionKit("@pi-solution-flows-", { keys: ["openai"] });
+	await using cleanup = new AsyncDisposableStack();
+	const root = kit.dir.path();
+	const cwd = path.join(root, "app");
+	await fs.mkdir(cwd);
+	await Bun.$`git init -q`.cwd(root).quiet();
+	const ir = "docs/areq/IR-123";
+	const requirements = "# CSV export\nOperators export only visible rows.\n";
+	await Bun.write(path.join(root, ir, "requirements.md"), requirements);
+	const { mode, session } = await openDocumentMode(kit, cleanup, cwd);
+	const finding = "SR-002 does not specify how empty exports are reported.";
+	using reviewer = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => ({
+		...finishedVibeRun(options),
+		output: finding,
+	}));
+	session.agent.streamFn = createMockModel({
+		responses: [{ content: [read("solution-ir", `../${ir}/requirements.md`)] }],
+		handler: { content: ["Ready to discuss the split."] },
+	}).stream;
+	await mode.handleVibeModeCommand("Plan the visible-row export.", undefined, "solution");
+	await session.waitForIdle();
+	const source = result(session, "solution-ir");
+	expect(source.isError, text(source)).toBe(false);
+	expect(text(source)).toContain("Operators export only visible rows.");
+
+	await prompt(
+		session,
+		"Check the solution before we have saved one.",
+		"Save the solution before requesting a review.",
+	);
+	await prompt(session, "I agree with the split, but do not save yet.", "No files saved.");
+	expect(await fs.readdir(path.join(root, ir))).toEqual(["requirements.md"]);
+	expect(reviewer).not.toHaveBeenCalled();
+
+	const files = ["proposal.md", "design.md", "tasks.md", "test-plan.md", "spec.md"];
+	const sr = (id: string, title: string) =>
+		Object.fromEntries(files.map(file => [`${id}/${file}`, `# ${title} (${file})\n`]));
+	const manifest = "sr-dependencies.json";
+	const expected: Record<string, string> = { "requirements.md": requirements };
+	const checkSaved = async () => {
+		for (const [file, body] of Object.entries(expected)) {
+			expect(await fs.readFile(path.join(root, ir, file), "utf8"), file).toBe(body);
+		}
+	};
+	const save = async (phase: string, user: string, changes: Record<string, string>) => {
+		const writes = Object.entries(changes).map(([file, content], index) =>
+			call(`${phase}-${index}`, "write", { path: `../${ir}/${file}`, content }),
+		);
+		await prompt(session, user, ...writes);
+		for (const { id } of writes) {
+			const saved = result(session, id);
+			expect(saved.isError, text(saved)).toBe(false);
+		}
+		Object.assign(expected, changes);
+		await checkSaved();
+		expect(reviewer).not.toHaveBeenCalled();
+	};
+
+	await save("save-first", `Save the five SR-001 drafts and dependency list under ${ir}.`, {
+		...sr("SR-001", "Export visible rows"),
+		[manifest]: '{"SR-001":[]}\n',
+	});
+	await save("append", `Add the approved SR-002 drafts under ${ir}, with SR-001 as its only prerequisite.`, {
+		...sr("SR-002", "Report export status"),
+		[manifest]: '{"SR-001":[],"SR-002":["SR-001"]}\n',
+	});
+	await save("update", `Update only the approved ${ir}/SR-001/design.md.`, {
+		"SR-001/design.md": "# Use the existing visible-row filter for the export query\n",
+	});
+
+	const assignment = [
+		"Review coverage and acceptance criteria in the saved files:",
+		...Object.keys(expected).map(file => `../${ir}/${file}`),
+	].join("\n");
+	session.agent.streamFn = createMockModel({
+		responses: [
+			{ content: [call("review", "vibe_spawn", { cli: "reviewer", prompt: assignment })] },
+			() => {
+				const spawn = result(session, "review");
+				expect(spawn.isError, text(spawn)).toBe(false);
+				const worker = (spawn.details as VibeToolDetails).spawned;
+				if (!worker) throw new Error("No reviewer started");
+				return { content: [call("review-result", "vibe_wait", { sessions: [worker.id], timeout: 1 })] };
+			},
+		],
+		handler: { content: [finding] },
+	}).stream;
+	expect(await session.prompt("Review the saved solution for acceptance gaps. Do not change any drafts.")).toBe(true);
+	const review = result(session, "review-result");
+	expect(review.isError, text(review)).toBe(false);
+	expect(text(review)).toContain(finding);
+	expect(reviewer).toHaveBeenCalledTimes(1);
+	expect(reviewer).toHaveBeenCalledWith(
+		expect.objectContaining({ agent: expect.objectContaining({ name: "reviewer" }), assignment }),
+	);
+	await checkSaved();
 }, 15_000);

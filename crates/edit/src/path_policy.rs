@@ -58,6 +58,13 @@ impl UrlAnswer {
 	}
 }
 
+/// Restricted document layout enforced against the staged write location.
+#[derive(Debug, Clone, Copy)]
+pub enum DocumentMode {
+	Requirements,
+	Solution,
+}
+
 /// Session-wide path policy supplied by the host once per tool call.
 #[derive(Debug, Clone)]
 pub struct PathPolicy {
@@ -69,7 +76,7 @@ pub struct PathPolicy {
 	/// The [`Self::url_schemes`] whose single-slash `scheme:/x` spelling
 	/// aliases `scheme://x` (host spec `singleSlashAlias`).
 	pub url_alias_schemes:    Vec<String>,
-	/// Plain-path roots that stay writable in plan mode (sandbox directories).
+	/// Writable sandbox or document roots, depending on the active write guard.
 	pub plan_writable_roots:  Vec<PathBuf>,
 	pub plan_active:          bool,
 	pub block_auto_generated: bool,
@@ -187,8 +194,8 @@ impl PathPolicy {
 	/// `urls` is plan-writable and for plain paths under
 	/// [`Self::plan_writable_roots`].
 	///
-	/// In requirements mode, only strict descendants of the project write
-	/// root are writable, checked against the staged location (after recovery).
+	/// Document modes only allow their fixed file shapes under the supplied
+	/// roots, checked against the staged location (after recovery).
 	///
 	/// # Errors
 	/// [`EditError::Plan`] carrying the model-facing refusal.
@@ -198,9 +205,9 @@ impl PathPolicy {
 		op: FileOp,
 		renaming: bool,
 		urls: &HashMap<String, UrlAnswer>,
-		requirements_target: Option<&Location>,
+		document_target: Option<(DocumentMode, &Location)>,
 	) -> EditResult<()> {
-		if !self.plan_active && requirements_target.is_none() {
+		if !self.plan_active && document_target.is_none() {
 			return Ok(());
 		}
 		if renaming {
@@ -210,8 +217,8 @@ impl PathPolicy {
 			return Err(EditError::Plan("Plan mode: deleting files is not allowed.".into()));
 		}
 		let display = unwrap_hashline_header_path(display);
-		let writable = match (self.address(display), requirements_target) {
-			(Address::Path, Some(Location::Disk(path))) => self.in_requirements_root(path),
+		let writable = match (self.address(display), document_target) {
+			(Address::Path, Some((mode, Location::Disk(path)))) => self.in_document_root(path, mode),
 			(_, Some(_)) => false,
 			(Address::Url(url), None) => urls.get(url.as_ref()).is_some_and(UrlAnswer::plan_writable),
 			(Address::Path, None) => self.in_plan_writable_root(&self.resolve_path(display)),
@@ -240,7 +247,7 @@ impl PathPolicy {
 		})
 	}
 
-	fn in_requirements_root(&self, absolute: &Path) -> bool {
+	fn in_document_root(&self, absolute: &Path, mode: DocumentMode) -> bool {
 		if !absolute.is_absolute()
 			|| absolute.components().any(|part| match part {
 				Component::ParentDir => true,
@@ -258,10 +265,35 @@ impl PathPolicy {
 			return false;
 		};
 		self.plan_writable_roots.iter().any(|root| {
-			target != *root
-				&& target.starts_with(root)
-				// Do not adopt a substituted symlink or junction as the requirements root.
-				&& physical_path(root, true).as_ref() == Some(root)
+			let Ok(relative) = target.strip_prefix(root) else {
+				return false;
+			};
+			// Do not adopt a substituted symlink or junction as the document root.
+			if physical_path(root, true).as_ref() != Some(root) {
+				return false;
+			}
+			let mut parts = relative.components();
+			let Some(Component::Normal(_)) = parts.next() else {
+				return false;
+			};
+			match (mode, parts.next(), parts.next(), parts.next()) {
+				(DocumentMode::Requirements, Some(Component::Normal(name)), None, None) => {
+					name == "requirements.md"
+				},
+				(DocumentMode::Solution, Some(Component::Normal(name)), None, None) => {
+					name == "sr-dependencies.json"
+				},
+				(
+					DocumentMode::Solution,
+					Some(Component::Normal(_)),
+					Some(Component::Normal(name)),
+					None,
+				) => matches!(
+					name.to_str(),
+					Some("proposal.md" | "design.md" | "tasks.md" | "test-plan.md" | "spec.md")
+				),
+				_ => false,
+			}
 		})
 	}
 

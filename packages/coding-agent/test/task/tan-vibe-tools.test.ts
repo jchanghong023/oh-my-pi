@@ -1,6 +1,6 @@
 /**
  * A `/tan` clone reuses an ordinary Vibe or Team parent's tool schemas and prompt
- * cache without driving workers itself. Requirements does not allow a clone.
+ * cache without driving workers itself. Document modes do not allow a clone.
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
@@ -30,6 +30,7 @@ afterEach(() => {
 it.each<[string, WorkModeId | undefined, string]>([
 	["vibe", undefined, "fast"],
 	["requirements", "requirements", "scout"],
+	["solution", "solution", "scout"],
 	["team", "team", "minireviewer"],
 ])(
 	"preserves /%s's /tan policy",
@@ -118,9 +119,10 @@ it.each<[string, WorkModeId | undefined, string]>([
 			} as unknown as InteractiveModeContext;
 			const fork = vi.spyOn(SessionManager, "forkFrom");
 			const accepted = await new TanCommandController(context).start("Check the deploy host");
-			if (mode === "requirements") {
+			if (mode === "requirements" || mode === "solution") {
 				expect(accepted).toBe(false);
-				expect(showError).toHaveBeenCalledWith("/tan is unavailable in Requirements mode.");
+				const label = mode === "requirements" ? "Requirements" : "Solution";
+				expect(showError).toHaveBeenCalledWith(`/tan is unavailable in ${label} mode.`);
 				expect(fork).not.toHaveBeenCalled();
 				expect(runJob).toBeUndefined();
 				expect(clone).toBeUndefined();

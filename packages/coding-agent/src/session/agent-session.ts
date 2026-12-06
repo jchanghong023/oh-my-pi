@@ -8829,9 +8829,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.getAllToolInfos();
 	}
 
-	/** Whether the Requirements toolset is being installed or is already active. */
-	isRequirementsToolsetActive(): boolean {
-		return this.#tools.isRequirementsToolsetActive();
+	/** The active document tool policy, including toolset transitions. */
+	getDocumentToolModeState(): VibeModeState | undefined {
+		return this.#tools.getDocumentToolModeState();
+	}
+
+	isDocumentToolAllowed(name: string): boolean {
+		return this.#tools.isDocumentToolAllowed(name);
 	}
 
 	/** Installs and activates the ephemeral vibe tool set. */
@@ -8845,8 +8849,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Removes vibe tools without restoring a source-session snapshot. */
-	removeVibeToolsPreservingActive(preserveDeferredRequirementsTools?: boolean): Promise<void> {
-		return this.#tools.removeVibeToolsPreservingActive(preserveDeferredRequirementsTools);
+	removeVibeToolsPreservingActive(preserveDeferredDocumentTools?: boolean): Promise<void> {
+		return this.#tools.removeVibeToolsPreservingActive(preserveDeferredDocumentTools);
 	}
 
 	#resolveActiveEditMode(): EditModeSetting {

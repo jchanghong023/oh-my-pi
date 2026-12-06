@@ -20,7 +20,7 @@ use crate::{
 	files::{FileCache, FileSource},
 	modes::hashline::syntax::{MAX_PARSED_SOURCE_BYTES, has_syntax_oracle},
 	notebook,
-	path_policy::{PathPolicy, UrlAnswer},
+	path_policy::{DocumentMode, PathPolicy, UrlAnswer},
 	store::{EditStore, file_hash, seen_lines_from_body},
 	stream_json::ArgStream,
 	text::{normalize_to_lf, strip_bom, utf16_len},
@@ -87,10 +87,10 @@ pub trait EditWriter: Send + Sync {
 /// Apply-time knobs.
 #[derive(Debug, Clone, Default)]
 pub struct ApplyRequest {
-	pub lsp_batch_id:      Option<String>,
-	pub lsp_flush:         bool,
-	/// Require strict on-disk containment for every staged edit target.
-	pub requirements_mode: bool,
+	pub lsp_batch_id:  Option<String>,
+	pub lsp_flush:     bool,
+	/// Require the document mode's fixed layout for every staged edit target.
+	pub document_mode: Option<DocumentMode>,
 }
 
 /// Per-file apply outcome.
@@ -330,14 +330,14 @@ impl Session {
 	/// Stage and apply the finished arguments through `writer`.
 	///
 	/// Order: reread every target fresh, stage all files in memory (any
-	/// failure aborts before the first write), enforce the plan-mode guard
+	/// failure aborts before the first write), enforce write restrictions
 	/// for every file, then write in payload order. A writer failure aborts
 	/// the loop; files already written stay written and the error is
 	/// returned verbatim. URL targets never reuse preview-time answers (see
 	/// [`Self::begin_apply_url_targets`]).
 	///
 	/// # Errors
-	/// Staging and plan-mode failures, all raised before the first write —
+	/// Staging and write-policy failures, all raised before the first write —
 	/// including [`EditError::UnresolvedUrl`], after which the host may
 	/// [`Self::provide`] the URL and retry — or the writer's error.
 	pub async fn apply(
@@ -357,7 +357,7 @@ impl Session {
 				&file.display,
 				file.op,
 				file.move_to.is_some(),
-				request.requirements_mode.then_some(&file.location),
+				request.document_mode.map(|mode| (mode, &file.location)),
 			)?;
 		}
 

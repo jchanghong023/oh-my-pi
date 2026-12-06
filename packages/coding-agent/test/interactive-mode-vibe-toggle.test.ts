@@ -4,6 +4,7 @@
  * vibe tools and restores the pre-vibe active toolset exactly, including the empty set.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
@@ -24,7 +25,7 @@ import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
-import type { WorkModeId } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
+import { isDocumentWorkMode, type WorkModeId } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal, pressKey } from "./helpers/mode-terminal";
@@ -48,7 +49,7 @@ function stubTool(name: string): AgentTool {
 const toolConfig = (tools: string[], builtIns = tools): Partial<AgentSessionConfig> => ({
 	toolRegistry: new Map(tools.map(name => [name, stubTool(name)])),
 	builtInToolNames: builtIns,
-	createVibeTools: mode => [...VIBE_TOOL_NAMES, ...(mode === "requirements" ? ["write", "edit"] : [])].map(stubTool),
+	createVibeTools: mode => [...VIBE_TOOL_NAMES, ...(isDocumentWorkMode(mode) ? ["write", "edit"] : [])].map(stubTool),
 });
 
 const vibeEntryCount = (manager: SessionManager): number =>
@@ -61,6 +62,7 @@ async function ticks(): Promise<void> {
 
 const workModes = [
 	{ command: "requirements", prefix: "/req", extraTools: ["write", "edit"], other: "team" } as const,
+	{ command: "solution", prefix: "/sol", extraTools: ["write", "edit"], other: "requirements" } as const,
 	{ command: "team", prefix: "/te", extraTools: [], other: "requirements" } as const,
 ];
 
@@ -910,7 +912,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 			await submitCommand(`/${command} Must not run either`);
 			expect(session.getVibeModeState()).toBeUndefined();
-			if (command === "requirements") expect(status).toHaveBeenCalledWith("/requirements mode disabled.");
+			if (command === "requirements" || command === "solution") {
+				expect(status).toHaveBeenCalledWith(`/${command} mode disabled.`);
+			}
 			expect(session.getActiveToolNames().toSorted()).toEqual(ordinary);
 			expect((await suggestion(command, prefix))?.description).toBe(`${label}: off`);
 			await term.waitFor(rows => !showsMode(rows, command));
@@ -1073,8 +1077,10 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 			expect(await h.session.switchSession(file)).toBe(true);
 			expect(h.session.getVibeModeState()).toEqual({ enabled: true, workModeId: command });
-			if (command === "requirements") {
-				expect(status).toHaveBeenCalledWith(expect.stringMatching(/^\/requirements\b.*\bread-only scout\b/));
+			if (isDocumentWorkMode(command)) {
+				expect(status).toHaveBeenCalledWith(
+					expect.stringMatching(new RegExp(`^/${command}\\b.*\\bread-only scout\\b`)),
+				);
 			}
 			await h.term.waitFor(rows => showsMode(rows, command));
 			expect(showsMode(h.term.screen(), "vibe")).toBe(false);

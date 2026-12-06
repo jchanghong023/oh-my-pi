@@ -88,11 +88,15 @@ describe("vibe worker spawn options", () => {
 	it.each<{ mode: WorkModeId | undefined; workers: Partial<Record<VibeCli, string>> }>([
 		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
 		{ mode: "requirements", workers: { scout: "scout" } },
+		{ mode: "solution", workers: { scout: "scout", reviewer: "reviewer" } },
 		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", minireviewer: "minireviewer" } },
 	])("advertises and dispatches only the $mode worker profiles", async ({ mode, workers }) => {
 		const jobs = new AsyncJobManager({ onJobComplete: () => {} });
 		try {
-			const parent = vibeParent(jobs);
+			const parent = vibeParent(jobs, {
+				getVibeModeState: () => ({ enabled: true, workModeId: mode }),
+				enableLsp: true,
+			});
 			const tool = createVibeTools(parent, mode).find(tool => tool instanceof VibeSpawnTool);
 			if (!tool) throw new Error("Missing Vibe spawn tool");
 			const run = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -114,6 +118,15 @@ describe("vibe worker spawn options", () => {
 				expect(run).toHaveBeenLastCalledWith(
 					expect.objectContaining({ agent: expect.objectContaining({ name: profile }), task: args.prompt }),
 				);
+				const options = run.mock.lastCall?.[0];
+				const documentScout = cli === "scout" && (mode === "requirements" || mode === "solution");
+				if (documentScout) {
+					expect(options).toMatchObject({ restrictToolNames: true, allowReadOnlyMCP: true, enableLsp: false });
+				} else {
+					expect(options?.restrictToolNames).toBeUndefined();
+					expect(options?.allowReadOnlyMCP).toBeUndefined();
+					expect(options?.enableLsp).toBe(true);
+				}
 			}
 			expect(run).toHaveBeenCalledTimes(Object.keys(workers).length);
 		} finally {

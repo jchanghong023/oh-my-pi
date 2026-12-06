@@ -407,7 +407,7 @@ import { imageGenTool } from "./tools/image-gen";
 import { isFindEnabled } from "./tools/jfind";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
 import { isFilesystemSourcePath } from "./tools/path-utils";
-import { isRequirementsMode } from "./tools/plan-mode-guard";
+import { isDocumentMode } from "./tools/plan-mode-guard";
 import { queueResolveHandler } from "./tools/resolve";
 import { ttsTool } from "./tools/tts";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
@@ -421,7 +421,7 @@ import { VibeSessionRegistry } from "./vibe/runtime";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { shutdownTinyTitleClient } from "./tiny/title-client";
 import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
-import type { WorkModeId } from "./work-modes/definitions";
+import { isDocumentWorkMode, type WorkModeId } from "./work-modes/definitions";
 
 import {
 	cfgArchiveEnabled,
@@ -2857,7 +2857,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeToolNames.add(name);
 			}
 		};
-		const requirementsToolMode = { enabled: true, workModeId: "requirements" } as const;
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -2907,7 +2906,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			longLogReadScope,
 			allowRestrictedExtensionTools,
 			get hasEditTool() {
-				if (isRequirementsMode(toolSession) && activeToolNames.has("edit")) {
+				if (isDocumentMode(toolSession) && activeToolNames.has("edit")) {
 					return true;
 				}
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
@@ -2984,8 +2983,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			getPlanModeState: () => session?.getPlanModeState(),
-			getVibeModeState: () =>
-				session?.isRequirementsToolsetActive() ? requirementsToolMode : session?.getVibeModeState(),
+			getVibeModeState: () => session?.getDocumentToolModeState() ?? session?.getVibeModeState(),
 			getPlanReferencePath: () => session?.getPlanReferencePath() ?? "local://PLAN.md",
 			getGoalModeState: () => session?.getGoalModeState(),
 			getGoalRuntime: () => session?.goalRuntime,
@@ -4646,7 +4644,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Cursor never constructs it.
 			let cursorBridgeEditTool: AgentTool | undefined;
 			const getCursorBridgeEditTool = (native?: boolean): AgentTool | undefined => {
-				const granted = native && isRequirementsMode(toolSession) ? activeToolNames.has("edit") : editWasGranted;
+				const granted = native && isDocumentMode(toolSession) ? activeToolNames.has("edit") : editWasGranted;
 				if (!granted) return undefined;
 				cursorBridgeEditTool ??= createBridgeEditTool(toolSession, extensionRunner);
 				return cursorBridgeEditTool;
@@ -4663,7 +4661,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getCwd: () => sessionManager.getCwd(),
 				tools: toolRegistry,
 				getExecutableTool: resolveToolCommandTool,
-				isNativeToolAllowed: name => !isRequirementsMode(toolSession) || activeToolNames.has(name),
+				isNativeToolAllowed: name =>
+					!isDocumentMode(toolSession) || (activeToolNames.has(name) && session.isDocumentToolAllowed(name)),
 				// `pi_edit` needs the `replace`-mode instance specifically, and the
 				// registry may still hold the session's own `edit` (any mode) when
 				// this session did not start on Cursor.
@@ -4671,7 +4670,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getToolContext: () => toolContextStore.getContext(),
 				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
 				get mcpResources() {
-					return isRequirementsMode(toolSession) ? undefined : cursorMcpResources;
+					return isDocumentMode(toolSession) ? undefined : cursorMcpResources;
 				},
 				emitEvent: event => cursorEventEmitter?.(event),
 				getTodoPhases: () => session.getTodoPhases(),
@@ -4682,10 +4681,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// it over the registry, so installing it unconditionally would let a
 				// session without `grep` search anyway.
 				createGrepTool: grepWasGranted ? createBridgeGrepFactory(toolSession, extensionRunner) : undefined,
-				// These frames bypass the native write/edit tools and their Requirements directory guard.
+				// These frames bypass the native write/edit tools and their document path guard.
 				// Elsewhere, keep following the transactional writer grants (including pending removals).
 				allowDirectFileMutation: () =>
-					!isRequirementsMode(toolSession) &&
+					!isDocumentMode(toolSession) &&
 					((editWasGranted && activeToolNames.has("edit")) ||
 						(activeToolNames.has("write") && toolRegistry.has("write"))),
 			});
@@ -6021,7 +6020,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? (mode?: WorkModeId): Tool[] => {
 							const { createVibeTools } = require("./tools/vibe") as typeof import("./tools/vibe");
 							const tools = createVibeTools(toolSession, mode);
-							if (mode === "requirements") {
+							if (isDocumentWorkMode(mode)) {
 								tools.push(
 									nativeToolsByName.get("read") ?? new ReadTool(toolSession),
 									nativeToolsByName.get("write") ?? new WriteTool(toolSession),

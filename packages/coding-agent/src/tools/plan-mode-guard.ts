@@ -5,27 +5,51 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
+import { isDocumentWorkMode } from "../work-modes/definitions";
 import type { ToolSession } from ".";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { resolveToCwd } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
-export const REQUIREMENTS_WRITE_ERROR =
-	"Requirements mode: only creating or updating files under the project's requirements/ directory is allowed.";
+type DocumentMode = "requirements" | "solution";
 
-export function isRequirementsMode(session: Pick<ToolSession, "getVibeModeState">): boolean {
-	const state = session.getVibeModeState?.();
-	return state?.enabled === true && state.workModeId === "requirements";
+export interface DocumentWriteScope {
+	mode: DocumentMode;
+	/** Null when the mode is active but its write root cannot safely be used. */
+	root: string | null;
 }
 
-/** `undefined` outside requirements mode; `null` when its write root cannot safely be used. */
-export function resolveRequirementsWriteRoot(session: ToolSession): string | null | undefined {
-	if (!isRequirementsMode(session)) return undefined;
+const DOCUMENT_WRITE_ERRORS: Record<DocumentMode, string> = {
+	requirements:
+		"Requirements mode: only creating or updating the project's docs/areq/<ir-id>/requirements.md files is allowed.",
+	solution:
+		"Solution mode: only creating or updating docs/areq/<ir-id>/sr-dependencies.json or an allowed document (proposal.md, design.md, tasks.md, test-plan.md, spec.md) under docs/areq/<ir-id>/<sr-id>/ is allowed.",
+};
+
+const SR_DOCUMENTS = new Set(["proposal.md", "design.md", "tasks.md", "test-plan.md", "spec.md"]);
+
+export function documentWriteError(mode: DocumentMode): string {
+	return DOCUMENT_WRITE_ERRORS[mode];
+}
+
+export function getDocumentMode(session: Pick<ToolSession, "getVibeModeState">): DocumentMode | undefined {
+	const state = session.getVibeModeState?.();
+	return state?.enabled && isDocumentWorkMode(state.workModeId) ? state.workModeId : undefined;
+}
+
+export function isDocumentMode(session: Pick<ToolSession, "getVibeModeState">): boolean {
+	return getDocumentMode(session) !== undefined;
+}
+
+function resolveDocumentWriteRoot(cwd: string): string | null {
 	try {
-		const cwd = realpathSync(session.cwd);
-		const gitRoot = vcs.gitInfo(cwd)?.repoRoot;
-		const root = path.join(gitRoot && gitRoot !== cwd ? realpathSync(gitRoot) : cwd, "requirements");
+		const canonicalCwd = realpathSync(cwd);
+		const gitRoot = vcs.gitInfo(canonicalCwd)?.repoRoot;
+		const docs = path.join(gitRoot && gitRoot !== canonicalCwd ? realpathSync(gitRoot) : canonicalCwd, "docs");
+		const root = path.join(docs, "areq");
 		try {
+			// Reject a linked parent even if areq does not exist yet.
+			if (!lstatSync(docs).isDirectory()) return null;
 			// Never adopt a symlink or junction as the writable root itself.
 			return lstatSync(root).isDirectory() && realpathSync(root) === root ? root : null;
 		} catch (error) {
@@ -35,6 +59,11 @@ export function resolveRequirementsWriteRoot(session: ToolSession): string | nul
 	} catch {
 		return null;
 	}
+}
+
+export function resolveDocumentWriteScope(session: ToolSession): DocumentWriteScope | undefined {
+	const mode = getDocumentMode(session);
+	return mode === undefined ? undefined : { mode, root: resolveDocumentWriteRoot(session.cwd) };
 }
 
 /** Where a write lands: its deepest existing ancestor realpathed plus the missing tail; `undefined`
@@ -58,10 +87,19 @@ async function canonicalWritePath(absolutePath: string): Promise<string | undefi
 	}
 }
 
+function isDocumentWriteTarget(target: string, root: string, mode: DocumentMode): boolean {
+	const name = path.basename(target);
+	const grandparent = path.dirname(path.dirname(target));
+	if (mode === "requirements") return name === "requirements.md" && grandparent === root;
+	return name === "sr-dependencies.json"
+		? grandparent === root
+		: SR_DOCUMENTS.has(name) && path.dirname(grandparent) === root;
+}
+
 /** Return the canonical target, or refuse it before any writes in the call. */
-export async function enforceRequirementsWrite(
+export async function enforceDocumentWrite(
 	session: ToolSession,
-	root: string | null,
+	{ root, mode }: DocumentWriteScope,
 	targetPath: string,
 ): Promise<string> {
 	if (root !== null) {
@@ -81,12 +119,12 @@ export async function enforceRequirementsWrite(
 				// Windows also interprets trailing dots/spaces and NTFS stream suffixes specially.
 				if (!parts.some(part => part === ".." || (win && part !== "." && /:|[. ]$/u.test(part)))) {
 					const target = await canonicalWritePath(path.resolve(resolved));
-					if (target?.startsWith(`${root}${path.sep}`)) return target;
+					if (target && isDocumentWriteTarget(target, root, mode)) return target;
 				}
 			}
 		}
 	}
-	throw new ToolError(REQUIREMENTS_WRITE_ERROR);
+	throw new ToolError(documentWriteError(mode));
 }
 
 /** True when `targetPath` resolves (via {@link resolvePlanPath}, like the eventual write) into the
@@ -124,16 +162,16 @@ export async function resolvePlanPath(session: ToolSession, targetPath: string, 
 	return resolveToCwd(normalized, session.cwd);
 }
 
-/** Execution guard shared by write targets: requirements stay in the project, plans in the artifact sandbox. */
+/** Execution guard shared by write targets: document modes stay in the project; plans stay in the sandbox. */
 export async function enforcePlanModeWrite(
 	session: ToolSession,
 	targetPath: string,
 	options?: { move?: string; op?: "create" | "update" | "delete"; signal?: AbortSignal },
 ): Promise<void> {
-	const requirementsRoot = resolveRequirementsWriteRoot(session);
-	if (requirementsRoot !== undefined) {
-		if (options?.move || options?.op === "delete") throw new ToolError(REQUIREMENTS_WRITE_ERROR);
-		await enforceRequirementsWrite(session, requirementsRoot, targetPath);
+	const documentScope = resolveDocumentWriteScope(session);
+	if (documentScope) {
+		if (options?.move || options?.op === "delete") throw new ToolError(documentWriteError(documentScope.mode));
+		await enforceDocumentWrite(session, documentScope, targetPath);
 		return;
 	}
 	if (!session.getPlanModeState?.()?.enabled) return;

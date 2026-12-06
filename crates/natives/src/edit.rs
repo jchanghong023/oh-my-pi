@@ -44,7 +44,7 @@ use omp_edit::{
 	EditError, EditMode, EditResult, Location, PathPolicy, Resolved, Session, UrlAnswer,
 	diff_string::{BlockContextSource, LineDiff, generate_diff_string},
 	modes::{hashline, sloppy},
-	path_policy::{RecoveryGlob, canonical_key},
+	path_policy::{DocumentMode, RecoveryGlob, canonical_key},
 	session::{ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse},
 	store,
 	stream_json::snapshot_from_text,
@@ -209,10 +209,11 @@ pub struct EditWriteResponse {
 /// Apply-time knobs.
 #[napi(object)]
 pub struct EditApplyRequest {
-	pub lsp_batch_id:      Option<String>,
-	pub lsp_flush:         bool,
-	/// Enforce strict project-root containment against staged paths.
-	pub requirements_mode: Option<bool>,
+	pub lsp_batch_id:  Option<String>,
+	pub lsp_flush:     bool,
+	/// Enforce the document mode's fixed layout against staged paths.
+	#[napi(ts_type = "'requirements' | 'solution'")]
+	pub document_mode: Option<String>,
 }
 
 /// One file's apply outcome.
@@ -695,15 +696,21 @@ impl EditSession {
 		                      Promise<EditWriteResponse>")]
 		writer: WriterCallback,
 	) -> Result<EditApplyOutcome> {
+		let document_mode = match request.document_mode.as_deref() {
+			Some("requirements") => Some(DocumentMode::Requirements),
+			Some("solution") => Some(DocumentMode::Solution),
+			Some(mode) => return Err(reason(format!("Unknown document mode: {mode}"))),
+			None => None,
+		};
 		self.shared.begin_apply();
 		let shared = Arc::clone(&self.shared);
 		let mut session = shared.session.lock().await;
 		shared.drain_into(&mut session);
 		let writer = TsfnWriter { tsfn: writer };
 		let request = ApplyRequest {
-			lsp_batch_id:      request.lsp_batch_id,
-			lsp_flush:         request.lsp_flush,
-			requirements_mode: request.requirements_mode.unwrap_or_default(),
+			lsp_batch_id: request.lsp_batch_id,
+			lsp_flush: request.lsp_flush,
+			document_mode,
 		};
 		// Apply never reuses preview-time answers (resolved before approval,
 		// without this call's abort signal): every URL target the payload names

@@ -4,7 +4,10 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
-const relativeTarget = "requirements/exports/requirement.md";
+const relativeTarget = "docs/areq/draft_A/requirements.md";
+const requirementsRefusal =
+	"Requirements mode: only creating or updating the project's docs/areq/<ir-id>/requirements.md files is allowed.";
+const solutionRefusal = "Solution mode: only creating or updating";
 const before = "Previous export draft.\n";
 const after = "Updated export draft.\n";
 const patchEnvelope = (...rows: string[]) => ["*** Begin Patch", ...rows, "*** End Patch"].join("\n");
@@ -38,9 +41,9 @@ it("uses the Git root for native requirements writes and rejects other roots", a
 	const edit = session.getToolByName("edit")!;
 
 	await expect(
-		edit.execute("deny-root-file", { input: patchEnvelope("*** Add File: ../requirements", "+not a directory") }),
-	).rejects.toThrow(/Requirements mode:.*requirements\//);
-	await expect(fs.access(path.join(repo, "requirements"))).rejects.toHaveProperty("code", "ENOENT");
+		edit.execute("deny-root-file", { input: patchEnvelope("*** Add File: ../docs/areq", "+not a directory") }),
+	).rejects.toThrow(requirementsRefusal);
+	await expect(fs.access(path.join(repo, "docs"))).rejects.toHaveProperty("code", "ENOENT");
 
 	const draft = path.join(repo, relativeTarget);
 	const draftFromCwd = `../${relativeTarget}`;
@@ -50,60 +53,78 @@ it("uses the Git root for native requirements writes and rejects other roots", a
 	expect(await fs.readFile(draft, "utf8")).toBe(after);
 
 	const openspec = path.join(repo, "openspec");
-	const sibling = path.join(repo, "requirements-backup");
+	const sibling = path.join(repo, "docs", "areq-backup");
 	await fs.mkdir(openspec);
 	await fs.mkdir(sibling);
-	const outside = path.join(openspec, "proposal.md");
+	const outside = path.join(openspec, "requirements.md");
 	await fs.writeFile(outside, before);
-	const link = path.join(repo, "requirements", "alias");
+	const link = path.join(repo, "docs", "areq", "alias");
 	await fs.symlink(openspec, link, process.platform === "win32" ? "junction" : "dir");
 	const unreachable = [
 		path.join(cwd, relativeTarget),
 		path.join(openspec, "new", "proposal.md"),
-		path.join(sibling, "exports", "requirement.md"),
+		path.join(sibling, "draft_A", "requirements.md"),
 		path.join(shared, relativeTarget),
 		path.join(link, "escaped", "proposal.md"),
 	];
 	for (const [index, rejected] of unreachable.entries()) {
 		await expect(write.execute(`deny-write-${index}`, { path: rejected, content: before })).rejects.toThrow(
-			/Requirements mode:.*requirements\//,
+			requirementsRefusal,
 		);
 		await expect(fs.access(path.dirname(rejected))).rejects.toHaveProperty("code", "ENOENT");
 	}
 
 	const updateDraft: [string, string, string] = [draftFromCwd, after.trim(), before.trim()];
-	const updateOutside: [string, string, string] = ["../openspec/proposal.md", before.trim(), after.trim()];
+	const updateOutside: [string, string, string] = ["../openspec/requirements.md", before.trim(), after.trim()];
+
+	for (const [id, invalid] of [
+		["old-path", "requirements/exports/requirement.md"],
+		["wrong-basename", "docs/areq/other/requirement.md"],
+		["missing-id", "docs/areq/requirements.md"],
+		["nested", "docs/areq/other/nested/requirements.md"],
+	]) {
+		const requested = `../${invalid}`;
+		await expect(write.execute(`deny-write-${id}`, { path: requested, content: before })).rejects.toThrow(
+			requirementsRefusal,
+		);
+		await expect(
+			edit.execute(`deny-mixed-${id}`, {
+				input: patchEnvelope(...updateFile(updateDraft), `*** Add File: ${requested}`, `+${before.trim()}`),
+			}),
+		).rejects.toThrow(requirementsRefusal);
+		expect(await fs.readFile(draft, "utf8")).toBe(after);
+		await expect(fs.access(path.join(repo, invalid))).rejects.toHaveProperty("code", "ENOENT");
+	}
+	await expect(fs.access(path.join(repo, "requirements"))).rejects.toHaveProperty("code", "ENOENT");
+	await expect(fs.access(path.join(repo, "docs", "areq", "other"))).rejects.toHaveProperty("code", "ENOENT");
 
 	await expect(
 		edit.execute("deny-edit-link", {
-			input: patch(["../requirements/alias/proposal.md", before.trim(), after.trim()]),
+			input: patch(["../docs/areq/alias/requirements.md", before.trim(), after.trim()]),
 		}),
-	).rejects.toThrow(/Requirements mode:.*requirements\//);
+	).rejects.toThrow(requirementsRefusal);
 	expect(await fs.readFile(outside, "utf8")).toBe(before);
 	const mixed = patch(updateDraft, updateOutside);
-	await expect(edit.execute("deny-mixed-edit", { input: mixed })).rejects.toThrow(
-		/Requirements mode:.*requirements\//,
-	);
+	await expect(edit.execute("deny-mixed-edit", { input: mixed })).rejects.toThrow(requirementsRefusal);
 	expect(await fs.readFile(draft, "utf8")).toBe(after);
 	expect(await fs.readFile(outside, "utf8")).toBe(before);
 
 	for (const [id, section] of [
 		["delete", [`*** Delete File: ${draftFromCwd}`]],
-		["rename", [`*** Update File: ${draftFromCwd}`, "*** Move to: ../requirements/renamed.md"]],
-		["invalid-child", [`*** Add File: ${draftFromCwd}/child.md`, "+not a directory"]],
+		["rename", [`*** Update File: ${draftFromCwd}`, "*** Move to: ../docs/areq/renamed/requirements.md"]],
 	] as const) {
 		await expect(edit.execute(`deny-${id}`, { input: patchEnvelope(...section) })).rejects.toThrow(
-			/Requirements mode:.*requirements\//,
+			requirementsRefusal,
 		);
 		expect(await fs.readFile(draft, "utf8")).toBe(after);
 	}
-	await expect(fs.access(path.join(repo, "requirements", "renamed.md"))).rejects.toHaveProperty("code", "ENOENT");
+	await expect(fs.access(path.join(repo, "docs", "areq", "renamed"))).rejects.toHaveProperty("code", "ENOENT");
 
 	const withUri = await edit.execute("deny-mixed-uri", {
 		input: patchEnvelope(...updateFile(updateDraft), "*** Add File: local://draft.md", "+not an artifact"),
 	});
 	expect(withUri.isError).toBe(true);
-	expect(withUri.content[0]).toMatchObject({ text: expect.stringContaining("Requirements mode:") });
+	expect(withUri.content[0]).toMatchObject({ text: expect.stringContaining(requirementsRefusal) });
 	expect(await fs.readFile(draft, "utf8")).toBe(after);
 
 	const allowed = await edit.execute("edit-draft", { input: patch([draftFromCwd, after.trim(), "Revised wording."]) });
@@ -130,6 +151,37 @@ it("uses the Git root for native requirements writes and rejects other roots", a
 	expect(await fs.readFile(outside, "utf8")).toBe(after);
 });
 
+it("rejects requirements creation through redirected docs even when areq does not exist", async () => {
+	await using kit = new LeanSessionKit("@omp-linked-requirements-");
+	const cwd = kit.dir.join("project");
+	const outside = kit.dir.join("outside");
+	await fs.mkdir(cwd);
+	await fs.mkdir(outside);
+	await fs.symlink(outside, path.join(cwd, "docs"), process.platform === "win32" ? "junction" : "dir");
+	const session = await kit.start({
+		cwd,
+		hasUI: false,
+		settings: Settings.isolated({ "tools.approvalMode": "yolo", "edit.mode": "apply_patch" }),
+		toolNames: ["read", "write", "edit"],
+	});
+	session.setVibeModeState({ enabled: true, workModeId: "requirements" });
+	await session.activateVibeTools(["read"], "requirements");
+	const write = session.getToolByName("write")!;
+	const edit = session.getToolByName("edit")!;
+	const redirectedRoot = path.join(outside, "areq");
+
+	await expect(write.execute("deny-linked-write", { path: relativeTarget, content: before })).rejects.toThrow(
+		requirementsRefusal,
+	);
+	await expect(fs.access(redirectedRoot)).rejects.toHaveProperty("code", "ENOENT");
+	await expect(
+		edit.execute("deny-linked-edit", {
+			input: patchEnvelope(`*** Add File: ${relativeTarget}`, `+${before.trim()}`),
+		}),
+	).rejects.toThrow(requirementsRefusal);
+	await expect(fs.access(redirectedRoot)).rejects.toHaveProperty("code", "ENOENT");
+});
+
 it("checks where native shortened paths recover before applying a requirements patch", async () => {
 	await using kit = new LeanSessionKit("@omp-recovered-requirements-");
 	const draft = kit.dir.join(relativeTarget);
@@ -146,13 +198,13 @@ it("checks where native shortened paths recover before applying a requirements p
 	session.setVibeModeState({ enabled: true, workModeId: "requirements" });
 	await session.activateVibeTools(["read"], "requirements");
 	const edit = session.getToolByName("edit")!;
-	const shortened: [string, string, string] = ["exports/requirement.md", before.trim(), after.trim()];
+	const shortened: [string, string, string] = ["draft_A/requirements.md", before.trim(), after.trim()];
 
 	await expect(
 		edit.execute("deny-recovered-outside", {
 			input: patch(shortened, ["proposal.md", before.trim(), after.trim()]),
 		}),
-	).rejects.toThrow(/Requirements mode:.*requirements\//);
+	).rejects.toThrow(requirementsRefusal);
 	expect(await fs.readFile(draft, "utf8")).toBe(before);
 	expect(await fs.readFile(outside, "utf8")).toBe(before);
 
@@ -185,4 +237,134 @@ it("keeps native restricted-folder protection for relative and absolute requirem
 		await expect(write.execute(id, { path: requested, content: after })).rejects.toThrow("Restricted folder:");
 		expect(await fs.readFile(target, "utf8")).toBe(before);
 	}
+});
+
+it("restricts native solution writes and whole edit batches to solution paths under the Git root", async () => {
+	await using kit = new LeanSessionKit("@omp-solution-bounds-");
+	const repo = kit.dir.join("repo");
+	const cwd = path.join(repo, "subproject");
+	const otherRepo = kit.dir.join("other-repo");
+	const ir = "docs/areq/draft_A";
+	const proposal = `${ir}/first release/proposal.md`;
+	const dependencies = `${ir}/sr-dependencies.json`;
+	const draft = path.join(repo, relativeTarget);
+	const outside = path.join(repo, "openspec", "escaped");
+	const recoveredOutside = path.join(outside, "test-plan.md");
+	const sameNameElsewhere = path.join(otherRepo, proposal);
+	const secondDependencies = "docs/areq/follow-up/sr-dependencies.json";
+	await fs.mkdir(cwd, { recursive: true });
+	await Bun.$`git init -q`.cwd(repo).quiet();
+	for (const file of [draft, recoveredOutside, sameNameElsewhere]) {
+		await fs.mkdir(path.dirname(file), { recursive: true });
+		await fs.writeFile(file, before);
+	}
+	await fs.symlink(outside, path.join(repo, ir, "linked-sr"), process.platform === "win32" ? "junction" : "dir");
+	const session = await kit.start({
+		cwd,
+		additionalDirectories: [otherRepo],
+		hasUI: false,
+		settings: Settings.isolated({ "tools.approvalMode": "yolo", "edit.mode": "apply_patch" }),
+		toolNames: ["read", "write", "edit"],
+	});
+	session.setVibeModeState({ enabled: true, workModeId: "solution" });
+	await session.activateVibeTools(["read"], "solution");
+	const write = session.getToolByName("write")!;
+	const edit = session.getToolByName("edit")!;
+
+	await write.execute("create-dependencies", { path: `../${dependencies}`, content: "{}\n" });
+	await write.execute("create-proposal", { path: `../${proposal}`, content: before });
+	const extraDocuments = ["design", "tasks", "test-plan", "spec"].map(name => `${ir}/first release/${name}.md`);
+	const validBatch = await edit.execute("save-sr-documents", {
+		input: patchEnvelope(
+			...updateFile([`../${dependencies}`, "{}", '{"first release":[]}']),
+			...updateFile([`../${proposal}`, before.trim(), after.trim()]),
+			`*** Add File: ../${secondDependencies}`,
+			"+{}",
+			...extraDocuments.flatMap(file => [`*** Add File: ../${file}`, `+${before.trim()}`]),
+		),
+	});
+	expect(validBatch.details).toMatchObject({ diff: expect.stringContaining(after.trim()) });
+	expect(await fs.readFile(path.join(repo, dependencies), "utf8")).toBe('{"first release":[]}\n');
+	expect(await fs.readFile(path.join(repo, secondDependencies), "utf8")).toBe("{}\n");
+	for (const file of extraDocuments) expect(await fs.readFile(path.join(repo, file), "utf8")).toBe(before);
+
+	for (const file of [
+		relativeTarget,
+		"docs/areq/sr-dependencies.json",
+		`${ir}/spec.md`,
+		`${ir}/too/deep/design.md`,
+		`${ir}/first release/notes.md`,
+		`${ir}/first release/sr-dependencies.json`,
+		`${ir}/linked-sr/spec.md`,
+	]) {
+		await expect(write.execute(`deny-${file}`, { path: `../${file}`, content: after })).rejects.toThrow(
+			solutionRefusal,
+		);
+		if (file !== relativeTarget) {
+			await expect(fs.access(path.join(repo, file))).rejects.toHaveProperty("code", "ENOENT");
+		}
+	}
+	await expect(write.execute("deny-other-workspace", { path: sameNameElsewhere, content: after })).rejects.toThrow(
+		solutionRefusal,
+	);
+	expect(await fs.readFile(sameNameElsewhere, "utf8")).toBe(before);
+	await expect(write.execute("deny-url", { path: "local://proposal.md", content: after })).rejects.toThrow(
+		solutionRefusal,
+	);
+	const updateProposal: [string, string, string] = [`../${proposal}`, after.trim(), before.trim()];
+	for (const section of [
+		updateFile([`../${relativeTarget}`, before.trim(), after.trim()]),
+		updateFile([`../${ir}/linked-sr/test-plan.md`, before.trim(), after.trim()]),
+		[`*** Add File: ../${ir}/spec.md`, `+${before.trim()}`],
+		[`*** Add File: ../${ir}/too/deep/design.md`, `+${before.trim()}`],
+		[`*** Delete File: ../${dependencies}`],
+		[`*** Update File: ../${dependencies}`, `*** Move to: ../${ir}/second release/spec.md`],
+	]) {
+		await expect(
+			edit.execute("deny-batch", { input: patchEnvelope(...updateFile(updateProposal), ...section) }),
+		).rejects.toThrow(solutionRefusal);
+	}
+	const mixedUri = await edit.execute("deny-mixed-uri", {
+		input: patchEnvelope(...updateFile(updateProposal), "*** Add File: local://proposal.md", "+not an artifact"),
+	});
+	expect(mixedUri.isError).toBe(true);
+	expect(mixedUri.content[0]).toMatchObject({ text: expect.stringContaining(solutionRefusal) });
+	expect(await fs.readFile(draft, "utf8")).toBe(before);
+	expect(await fs.readFile(recoveredOutside, "utf8")).toBe(before);
+	expect(await fs.readFile(path.join(repo, proposal), "utf8")).toBe(after);
+	await expect(fs.access(path.join(repo, ir, "too"))).rejects.toHaveProperty("code", "ENOENT");
+	await expect(fs.access(path.join(repo, ir, "second release"))).rejects.toHaveProperty("code", "ENOENT");
+
+	session.sessionManager.setCwdWithoutRelocation(repo);
+	await expect(
+		edit.execute("deny-recovered-outside", {
+			input: patch([proposal, after.trim(), before.trim()], ["escaped/test-plan.md", before.trim(), after.trim()]),
+		}),
+	).rejects.toThrow(solutionRefusal);
+	expect(await fs.readFile(recoveredOutside, "utf8")).toBe(before);
+	expect(await fs.readFile(path.join(repo, proposal), "utf8")).toBe(after);
+});
+
+it("refuses a mixed Magic edit before editing any solution document", async () => {
+	await using kit = new LeanSessionKit("@omp-solution-magic-");
+	const proposal = "docs/areq/draft_A/first release/proposal.md";
+	await fs.mkdir(path.dirname(kit.dir.join(proposal)), { recursive: true });
+	await fs.writeFile(kit.dir.join(relativeTarget), before);
+	await fs.writeFile(kit.dir.join(proposal), before);
+	const session = await kit.start({
+		hasUI: false,
+		settings: Settings.isolated({ "tools.approvalMode": "yolo", "edit.mode": "magic" }),
+		toolNames: ["read", "edit"],
+	});
+	session.setVibeModeState({ enabled: true, workModeId: "solution" });
+	await session.activateVibeTools(["read"], "solution");
+	const edit = session.getToolByName("edit")!;
+
+	await expect(
+		edit.execute("deny-magic-mixed", {
+			input: `# ${proposal}\n- Replace the draft.\n# ${relativeTarget}\n- Replace the requirements.`,
+		}),
+	).rejects.toThrow(solutionRefusal);
+	expect(await fs.readFile(kit.dir.join(proposal), "utf8")).toBe(before);
+	expect(await fs.readFile(kit.dir.join(relativeTarget), "utf8")).toBe(before);
 });

@@ -1,8 +1,9 @@
 import type { VibeCli } from "../tools/details/vibe";
 import requirementsPrompt from "./requirements.md" with { type: "text" };
+import solutionPrompt from "./solution.md" with { type: "text" };
 import teamPrompt from "./team.md" with { type: "text" };
 
-export const WORK_MODE_IDS = ["requirements", "team"] as const;
+export const WORK_MODE_IDS = ["requirements", "solution", "team"] as const;
 export type WorkModeId = (typeof WORK_MODE_IDS)[number];
 
 interface WorkModeDefinition {
@@ -17,12 +18,21 @@ export const WORK_MODES: Readonly<Record<WorkModeId, WorkModeDefinition>> = {
 		prompt: requirementsPrompt,
 		workers: ["scout"],
 	},
+	solution: {
+		description: "将指定 IR 拆成 SR 并维护方案文档",
+		prompt: solutionPrompt,
+		workers: ["scout", "reviewer"],
+	},
 	team: {
 		description: "Delegate parallel work, code reviews, and acceptance checks",
 		prompt: teamPrompt,
 		workers: ["fast", "good", "scout", "minireviewer"],
 	},
 };
+
+export function isDocumentWorkMode(mode: WorkModeId | undefined): mode is "requirements" | "solution" {
+	return mode === "requirements" || mode === "solution";
+}
 
 export function parseWorkModeId(value: unknown): WorkModeId | undefined {
 	for (const id of WORK_MODE_IDS) {

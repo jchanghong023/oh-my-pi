@@ -47,6 +47,7 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import { cfgToolsMaxTimeout } from "../tools/settings";
 import { ToolError } from "../tools/tool-errors";
 import { calculateTokensPerSecond } from "../utils/token-rate";
+import { isDocumentWorkMode } from "../work-modes/definitions";
 
 import {
 	parseLifecycleEvent,
@@ -152,8 +153,8 @@ interface VibeTurn {
 interface VibeRecord {
 	id: string;
 	cli: VibeCli;
-	/** Requirements worker policy, captured on admission before the first turn job starts. */
-	requirementsScout?: boolean;
+	/** Read-only document scout policy, captured before the first turn job starts. */
+	documentScout?: boolean;
 	ownerId: string;
 	parentSessionId: string;
 	parentSessionFile: string | null;
@@ -896,7 +897,7 @@ export class VibeSessionRegistry {
 		const manager = this.#manager(session);
 		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
 		const mode = session.getVibeModeState?.();
-		const requirementsScout = args.cli === "scout" && mode?.enabled === true && mode.workModeId === "requirements";
+		const documentScout = args.cli === "scout" && mode?.enabled === true && isDocumentWorkMode(mode.workModeId);
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				settings: session.settings,
@@ -919,7 +920,7 @@ export class VibeSessionRegistry {
 		const record: VibeRecord = {
 			id,
 			cli: args.cli,
-			requirementsScout,
+			documentScout,
 			ownerId: scope.ownerId,
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
@@ -1444,7 +1445,7 @@ export class VibeSessionRegistry {
 		// Same exact-name pool task dispatch and persisted revival apply, so a
 		// worker is restricted from its first turn, not only after a revive.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
-		const { requirementsScout } = record;
+		const { documentScout } = record;
 		return {
 			cwd: session.cwd,
 			costGate: session.costGate,
@@ -1464,8 +1465,8 @@ export class VibeSessionRegistry {
 			sessionFile,
 			persistArtifacts: Boolean(sessionFile),
 			artifactsDir,
-			enableLsp: !requirementsScout && (session.enableLsp ?? true),
-			...(requirementsScout
+			enableLsp: !documentScout && (session.enableLsp ?? true),
+			...(documentScout
 				? { restrictToolNames: true, allowReadOnlyMCP: true, enableMCP: session.enableMCP }
 				: undefined),
 			signal,
@@ -1477,7 +1478,7 @@ export class VibeSessionRegistry {
 			settings: session.settings,
 			asyncJobManager: session.asyncJobManager,
 			inheritedSessionAgents: session.getSessionAgents?.(),
-			mcpManager: requirementsScout ? session.mcpManager : (session.mcpManager ?? MCPManager.instance()),
+			mcpManager: documentScout ? session.mcpManager : (session.mcpManager ?? MCPManager.instance()),
 			mcpToolScope: session.mcpToolScope,
 			contextFiles: session.contextFiles,
 			noContextFiles: session.noContextFiles,

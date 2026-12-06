@@ -17,6 +17,7 @@ import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { isWaitingOnOwnWork } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import type { VibeModeState } from "@oh-my-pi/pi-coding-agent/vibe/state";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
@@ -147,7 +148,7 @@ function createContext(overrides: ContextOptions = {}) {
 		getActiveToolNames: vi.fn(() => activeToolNames),
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => []),
-		isRequirementsToolsetActive: vi.fn(() => false),
+		getDocumentToolModeState: vi.fn<() => VibeModeState | undefined>(() => undefined),
 		getVibeModeState: () => undefined,
 		modelRegistry: { authStorage: { marker: "auth" } },
 		preparedExtensions: overrides.preparedExtensions,
@@ -256,18 +257,21 @@ describe("TanCommandController", () => {
 		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Usage: /tan <work>");
 	});
 
-	it("removes the unstarted fork when Requirements activates during forking", async () => {
+	it.each([
+		["requirements", "Requirements"],
+		["solution", "Solution"],
+	] as const)("removes the unstarted fork when /%s activates during forking", async (workModeId, label) => {
 		const harness = createContext({ activeToolNames: ["read", "write", "edit"] });
 		harness.fork.mockImplementationOnce(async (_source, _cwd, _dir, _storage, options) => {
 			const cloneFile = options?.sessionFile;
 			if (!cloneFile) throw new Error("Expected a clone transcript path");
 			await Bun.write(cloneFile, "forked transcript\n");
-			harness.session.isRequirementsToolsetActive.mockReturnValue(true);
+			harness.session.getDocumentToolModeState.mockReturnValue({ enabled: true, workModeId });
 			return harness.cloneManager;
 		});
 
 		expect(await new TanCommandController(harness.ctx).start("update the release note")).toBe(false);
-		expect(harness.ctx.showError).toHaveBeenCalledWith("/tan is unavailable in Requirements mode.");
+		expect(harness.ctx.showError).toHaveBeenCalledWith(`/tan is unavailable in ${label} mode.`);
 		expect(harness.register).not.toHaveBeenCalled();
 		expect(await Bun.file(harness.fork.mock.calls[0]![4]!.sessionFile!).exists()).toBe(false);
 	});

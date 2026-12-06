@@ -2348,8 +2348,8 @@ export interface EditApplyOutcome {
 export interface EditApplyRequest {
   lspBatchId?: string
   lspFlush: boolean
-  /** Enforce strict project-root containment against staged paths. */
-  requirementsMode?: boolean
+  /** Enforce the document mode's fixed layout against staged paths. */
+  documentMode?: 'requirements' | 'solution'
 }
 
 /**

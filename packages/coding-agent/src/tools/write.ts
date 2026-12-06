@@ -62,7 +62,7 @@ import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { outputMeta } from "./output-meta";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
 import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
-import { enforcePlanModeWrite, isRequirementsMode, REQUIREMENTS_WRITE_ERROR, resolvePlanPath } from "./plan-mode-guard";
+import { documentWriteError, enforcePlanModeWrite, getDocumentMode, resolvePlanPath } from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
 import {
@@ -610,7 +610,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
 		const path = recovered.path;
 		const target = router.writeTarget(path);
-		if (target && isRequirementsMode(this.session)) throw new ToolError(REQUIREMENTS_WRITE_ERROR);
+		const documentMode = getDocumentMode(this.session);
+		if (target && documentMode) throw new ToolError(documentWriteError(documentMode));
 		const policy = target?.spec.write;
 		// Coordination writes and replies touch no files, so neither file gate applies to them.
 		const touchesNoFiles =
@@ -680,7 +681,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				if (!policy) await router.write(path, cleanContent);
 			}
 
-			const archive = await this.#resolveArchiveWritePath(path, signal);
+			// Solution documents are ordinary files, including when an SR directory resembles a selector.
+			const archive = documentMode === "solution" ? null : await this.#resolveArchiveWritePath(path, signal);
 			if (archive) {
 				const op = archive.exists ? "update" : "create";
 				await enforcePlanModeWrite(this.session, archive.archivePath, { op, signal });
@@ -698,7 +700,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				return result;
 			}
 
-			const sqlite = await this.#resolveSqliteWritePath(path, signal);
+			const sqlite = documentMode === "solution" ? null : await this.#resolveSqliteWritePath(path, signal);
 			if (sqlite) {
 				await enforcePlanModeWrite(this.session, sqlite.sqlitePath, { op: "update", signal });
 				emitWriteProgress(cleanBytes, path, sqlite.absolutePath);

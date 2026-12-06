@@ -109,7 +109,8 @@ import {
 } from "../tools/settings";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
-import type { WorkModeId } from "../work-modes/definitions";
+import type { VibeModeState } from "../vibe/state";
+import { isDocumentWorkMode, type WorkModeId } from "../work-modes/definitions";
 
 /**
  * Registered tools a mode may activate mid-session that `active` leaves out, for {@link Agent.setStandbyTools}:
@@ -477,9 +478,10 @@ export class SessionTools {
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
 	#installedVibeToolNames = new Set<string>();
 	#displacedVibeTools: Map<string, AgentTool> | undefined;
-	#requirementsToolNames: ReadonlySet<string> | undefined;
-	/** Settings changes affect the ordinary roster without enabling new tools in Requirements. */
-	#requirementsDeferredToolSelection: Map<string, boolean> | undefined;
+	#documentToolNames: ReadonlySet<string> | undefined;
+	#documentToolModeState: VibeModeState | undefined;
+	/** Settings changes affect the ordinary roster without enabling new tools in a document mode. */
+	#documentDeferredToolSelection: Map<string, boolean> | undefined;
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
 	#builtInToolNames: Set<string>;
@@ -1214,9 +1216,14 @@ export class SessionTools {
 		return extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped;
 	}
 
-	/** True from Requirements toolset installation, before its presentation is committed. */
-	isRequirementsToolsetActive(): boolean {
-		return this.#requirementsToolNames !== undefined;
+	/** The document policy applies while the toolset is being installed or restored. */
+	getDocumentToolModeState(): VibeModeState | undefined {
+		return this.#documentToolModeState;
+	}
+
+	isDocumentToolAllowed(name: string): boolean {
+		// While restoring the ordinary registry, even a same-named writer may no longer be native.
+		return this.#documentToolNames?.has(name) === true;
 	}
 
 	/** Installs and activates the ephemeral vibe tool set. */
@@ -1233,14 +1240,19 @@ export class SessionTools {
 				throw new Error("Vibe tool names must be unique.");
 			}
 
-			const activeToolNames = new Set([...baseToolNames, ...vibeToolNames]);
-			this.#requirementsToolNames = mode === "requirements" ? activeToolNames : undefined;
+			const documentMode = isDocumentWorkMode(mode);
+			const base = documentMode
+				? baseToolNames.filter(name => name === "read" || (name === "todo" && this.#builtInToolNames.has(name)))
+				: baseToolNames;
+			const activeToolNames = new Set([...base, ...vibeToolNames]);
+			this.#documentToolNames = documentMode ? activeToolNames : undefined;
+			this.#documentToolModeState = documentMode ? { enabled: true, workModeId: mode } : undefined;
 			try {
 				for (const tool of tools) {
 					const registered = this.#toolRegistry.get(tool.name);
 					if (registered) {
-						if (!this.#requirementsToolNames || this.#builtInToolNames.has(tool.name)) continue;
-						// Requirements must run the native writer, not a same-named extension tool.
+						if (!documentMode || this.#builtInToolNames.has(tool.name)) continue;
+						// Document modes must run the native writer, not a same-named extension tool.
 						(this.#displacedVibeTools ??= new Map()).set(tool.name, registered);
 					} else {
 						this.#installedVibeToolNames.add(tool.name);
@@ -1251,7 +1263,10 @@ export class SessionTools {
 
 				await this.#applyActiveToolsByName([...activeToolNames]);
 			} catch (error) {
-				if (this.#requirementsToolNames) this.#uninstallVibeTools();
+				if (documentMode) {
+					this.#uninstallVibeTools();
+					this.#documentToolModeState = undefined;
+				}
 				throw error;
 			}
 		});
@@ -1266,17 +1281,17 @@ export class SessionTools {
 	}
 
 	/** Removes vibe tools without restoring a source-session snapshot. */
-	removeVibeToolsPreservingActive(preserveDeferredRequirementsTools = false): Promise<void> {
+	removeVibeToolsPreservingActive(preserveDeferredDocumentTools = false): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			const removed = new Set(this.#installedVibeToolNames);
 			this.#uninstallVibeTools();
 			const nextEnabled = this.getEnabledToolNames().filter(name => !removed.has(name));
-			await this.#applyToolsAfterVibe(nextEnabled, preserveDeferredRequirementsTools);
+			await this.#applyToolsAfterVibe(nextEnabled, preserveDeferredDocumentTools);
 		});
 	}
 
-	async #applyToolsAfterVibe(nextToolNames: string[], preserveDeferredRequirementsTools = false): Promise<void> {
-		const deferred = preserveDeferredRequirementsTools ? undefined : this.#requirementsDeferredToolSelection;
+	async #applyToolsAfterVibe(nextToolNames: string[], preserveDeferredDocumentTools = false): Promise<void> {
+		const deferred = preserveDeferredDocumentTools ? undefined : this.#documentDeferredToolSelection;
 		if (deferred) {
 			const enabled = new Set(nextToolNames);
 			for (const [name, activate] of deferred) {
@@ -1289,7 +1304,8 @@ export class SessionTools {
 			...nextToolNames,
 			...(this.#vibeDeferredMcpRefresh ? this.#mcpManagerToolNames : []),
 		]);
-		if (!preserveDeferredRequirementsTools) this.#requirementsDeferredToolSelection = undefined;
+		this.#documentToolModeState = undefined;
+		if (!preserveDeferredDocumentTools) this.#documentDeferredToolSelection = undefined;
 		this.#vibeDeferredMcpRefresh = false;
 	}
 
@@ -1306,7 +1322,7 @@ export class SessionTools {
 			}
 			this.#displacedVibeTools = undefined;
 		}
-		this.#requirementsToolNames = undefined;
+		this.#documentToolNames = undefined;
 	}
 
 	#getEditModeSession() {
@@ -1772,9 +1788,9 @@ export class SessionTools {
 		signal?.throwIfAborted();
 		// Special tools are never selected: their presentation follows the command
 		// transport and whether each has something to act on.
-		const requirementsToolNames = this.#requirementsToolNames;
+		const documentToolNames = this.#documentToolNames;
 		toolNames = normalizeToolNames(toolNames).filter(
-			name => !SPECIAL_TOOL_NAMES.has(name) && (!requirementsToolNames || requirementsToolNames.has(name)),
+			name => !SPECIAL_TOOL_NAMES.has(name) && (!documentToolNames || documentToolNames.has(name)),
 		);
 		// Goal mode may have been enabled after session creation, leaving the
 		// registry without `goal`. Register it before resolving the selection so
@@ -1820,7 +1836,7 @@ export class SessionTools {
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
 		}
-		if (!commandTransportActive && !requirementsToolNames) {
+		if (!commandTransportActive && !documentToolNames) {
 			const planModeEnabled = this.#host.planModeEnabled();
 			for (const name of SPECIAL_TOOL_NAMES) {
 				const special = this.#toolRegistry.get(name);
@@ -2920,7 +2936,7 @@ export class SessionTools {
 
 	#setThinkToolActive(enabled: boolean): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
-			if (this.#requirementsToolNames) return true;
+			if (this.#documentToolNames) return true;
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
 				if (active.includes("think")) {
@@ -2960,21 +2976,21 @@ export class SessionTools {
 			// tool command state the reconcile may release.
 			const enabled = new Set(this.getEnabledToolNames());
 			const delta = await reconcile(name => this.#builtInToolNames.has(name));
-			const inRequirements = this.isRequirementsToolsetActive();
+			const inDocumentMode = this.#documentToolNames !== undefined;
 			const deferred =
-				this.#requirementsDeferredToolSelection ??
-				(inRequirements && (delta.removed.length > 0 || delta.added.length > 0)
-					? (this.#requirementsDeferredToolSelection = new Map())
+				this.#documentDeferredToolSelection ??
+				(inDocumentMode && (delta.removed.length > 0 || delta.added.length > 0)
+					? (this.#documentDeferredToolSelection = new Map())
 					: undefined);
 			for (const name of delta.removed) {
 				enabled.delete(name);
-				if (inRequirements || deferred?.has(name)) deferred?.set(name, false);
+				if (inDocumentMode || deferred?.has(name)) deferred?.set(name, false);
 				this.#builtInToolNames.delete(name);
 			}
 			for (const { name, builtIn, activate } of delta.added) {
 				this.setToolBuiltIn(name, builtIn);
 				if (!activate) continue;
-				if (inRequirements || deferred?.has(name)) deferred?.set(name, true);
+				if (inDocumentMode || deferred?.has(name)) deferred?.set(name, true);
 				else enabled.add(name);
 			}
 			const toolCommandChanged = delta.toolCommands !== this.#toolCommands;

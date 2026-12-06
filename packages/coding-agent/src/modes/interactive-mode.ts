@@ -227,7 +227,7 @@ import {
 	type VibeParentSession,
 	VibeSessionRegistry,
 } from "../vibe/runtime";
-import { parseWorkModeId, type WorkModeId } from "../work-modes/definitions";
+import { isDocumentWorkMode, parseWorkModeId, type WorkModeId } from "../work-modes/definitions";
 
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
 import {
@@ -5729,20 +5729,19 @@ export class InteractiveMode implements InteractiveModeContext {
 				});
 			}
 			this.showStatus(
-				workModeId === "requirements"
-					? "/requirements mode enabled. Delegate research to read-only scout workers."
+				isDocumentWorkMode(workModeId)
+					? `/${workModeId} mode enabled. Delegate research to read-only scout workers.`
 					: `Vibe mode enabled. You direct ${workModeId ? "worker sessions" : "fast/good worker sessions"}; toolset is read + optional parent Todo + vibe tools.`,
 			);
 		};
-		// Unlike Vibe and Team, Requirements changes the write boundary. Stop the old turn
+		// Document modes change the write boundary. Stop the old turn
 		// before it can retain its tool snapshot, and release queued user input on the new roster.
-		const entry =
-			workModeId === "requirements"
-				? this.session.withQueueDrainPaused(async () => {
-						if (this.session.isStreaming) await this.session.abort();
-						await activate();
-					})
-				: activate();
+		const entry = isDocumentWorkMode(workModeId)
+			? this.session.withQueueDrainPaused(async () => {
+					if (this.session.isStreaming) await this.session.abort();
+					await activate();
+				})
+			: activate();
 		this.#vibeModeEntry = { workModeId, promise: entry };
 		try {
 			await entry;
@@ -5757,7 +5756,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Finish both before aborting the turn and recording the exit.
 		const inFlight = this.#vibeModeEntry;
 		if (inFlight) await inFlight.promise;
-		const modeLabel = this.session.getVibeModeState()?.workModeId === "requirements" ? "/requirements" : "Vibe";
+		const workModeId = this.session.getVibeModeState()?.workModeId;
+		const modeLabel = isDocumentWorkMode(workModeId) ? `/${workModeId}` : "Vibe";
 		const killed = await uninstallVibeMode(
 			this.session,
 			vibeParentSession(this.session),

@@ -4,8 +4,15 @@
 
 mod common;
 
+use std::fmt::Write as _;
+
 use common::{DiskWriter, Workspace};
-use omp_edit::{ApplyRequest, EditError, EditMode, FileOp, UrlAnswer, session::PreviewBatch};
+use omp_edit::{
+	ApplyRequest, EditError, EditMode, FileOp, UrlAnswer,
+	engine::Resolved,
+	path_policy::{DocumentMode, canonical_key},
+	session::PreviewBatch,
+};
 
 const SOURCE: &str = "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n";
 
@@ -557,38 +564,159 @@ async fn plan_mode_rejects_working_tree_writes_before_writing() {
 
 #[tokio::test]
 async fn requirements_mode_checks_staged_recovery_targets() {
-	use omp_edit::{engine::Resolved, path_policy::canonical_key};
-
 	let mut ws = Workspace::new(EditMode::ApplyPatch);
-	ws.write("requirements/first.md", "one\n");
-	let recovered = ws.write("elsewhere/report.md", "one\n");
-	let root = canonical_key(&ws.cwd().join("requirements"));
+	let first = "docs/areq/first/requirements.md";
+	ws.write(first, "one\n");
+	let root = canonical_key(&ws.cwd().join("docs/areq"));
 	ws.config.policy.plan_active = true;
 	ws.config.policy.plan_writable_roots = vec![root];
+
+	for path in [
+		"elsewhere/recovered/requirements.md",
+		"docs/areq/requirements.md",
+		"docs/areq/recovered/nested/requirements.md",
+	] {
+		let recovered = ws.write(path, "one\n");
+		let mut session = ws.session();
+		session.set_args_json(
+			&serde_json::json!({
+				"input": format!("*** Begin Patch\n\
+					*** Update File: {first}\n@@\n-one\n+two\n\
+					*** Update File: requirements.md\n@@\n-one\n+two\n*** End Patch")
+			})
+			.to_string(),
+		);
+		session.finish();
+		assert_eq!(session.apply_recovery_misses(), ["requirements.md"]);
+		session.provide_recovery(
+			"requirements.md".into(),
+			Some(Resolved {
+				location: recovered.into(),
+				display:  "docs/areq/recovered/requirements.md".into(),
+			}),
+		);
+		let writer = DiskWriter::default();
+		let err = session
+			.apply(
+				ApplyRequest { document_mode: Some(DocumentMode::Requirements), ..Default::default() },
+				&writer,
+			)
+			.await
+			.expect_err("the staged location, not its display path, must match the allowed shape");
+		assert_eq!(err.kind(), "plan_mode", "{path}: {err}");
+		assert!(writer.requests.lock().is_empty(), "{path}");
+		assert_eq!(ws.read(first).as_deref(), Some("one\n"));
+		assert_eq!(ws.read(path).as_deref(), Some("one\n"));
+	}
+}
+
+const DOCUMENT_ROOT: &str = "docs/areq";
+const SOLUTION_IR: &str = "docs/areq/current";
+
+fn solution_workspace() -> Workspace {
+	let mut ws = Workspace::new(EditMode::ApplyPatch);
+	ws.write(&format!("{SOLUTION_IR}/requirements.md"), "one\n");
+	ws.config.policy.plan_active = true;
+	ws.config.policy.plan_writable_roots = vec![canonical_key(&ws.cwd().join(DOCUMENT_ROOT))];
+	ws
+}
+
+#[tokio::test]
+async fn solution_mode_allows_the_fixed_document_layout() {
+	let ws = solution_workspace();
+	let proposal = format!("{SOLUTION_IR}/custom-scope/proposal.md");
+	ws.write(&proposal, "one\n");
+	let mut input = format!("*** Begin Patch\n*** Update File: {proposal}\n@@\n-one\n+two\n");
+	let additions = [
+		("current/sr-dependencies.json", "{}"),
+		("current/custom-scope/design.md", "design"),
+		("current/custom-scope/tasks.md", "tasks"),
+		("current/custom-scope/test-plan.md", "test plan"),
+		("other-ir/custom-scope/spec.md", "spec"),
+	];
+	for (path, text) in additions {
+		writeln!(input, "*** Add File: {DOCUMENT_ROOT}/{path}\n+{text}").unwrap();
+	}
+	input.push_str("*** End Patch");
 	let mut session = ws.session();
-	session.set_args_json(
-		&serde_json::json!({
-			"input": "*** Begin Patch\n\
-				*** Update File: requirements/first.md\n@@\n-one\n+two\n\
-				*** Update File: report.md\n@@\n-one\n+two\n*** End Patch"
-		})
-		.to_string(),
-	);
+	session.set_args_json(&serde_json::json!({ "input": input }).to_string());
 	session.finish();
-	assert_eq!(session.apply_recovery_misses(), ["report.md"]);
-	session.provide_recovery(
-		"report.md".into(),
-		Some(Resolved { location: recovered.into(), display: "requirements/report.md".into() }),
-	);
-	let writer = DiskWriter::default();
-	let err = session
-		.apply(ApplyRequest { requirements_mode: true, ..Default::default() }, &writer)
+	session
+		.apply(
+			ApplyRequest { document_mode: Some(DocumentMode::Solution), ..Default::default() },
+			&DiskWriter::default(),
+		)
 		.await
-		.expect_err("the staged location, not its display path, is outside the requirements root");
-	assert_eq!(err.kind(), "plan_mode");
-	assert!(writer.requests.lock().is_empty());
-	assert_eq!(ws.read("requirements/first.md").as_deref(), Some("one\n"));
-	assert_eq!(ws.read("elsewhere/report.md").as_deref(), Some("one\n"));
+		.expect("the dependency map and all five SR filenames are writable");
+	assert_eq!(ws.read(&proposal).as_deref(), Some("two\n"));
+	for (path, text) in additions {
+		assert_eq!(ws.read(&format!("{DOCUMENT_ROOT}/{path}")), Some(format!("{text}\n")));
+	}
+}
+
+#[tokio::test]
+async fn solution_mode_rejects_the_entire_batch_on_unsafe_staged_targets() {
+	let ws = solution_workspace();
+	let requirements = format!("{SOLUTION_IR}/requirements.md");
+	let existing = format!("{SOLUTION_IR}/existing/proposal.md");
+	let outside_path = "elsewhere/other/existing/spec.md";
+	ws.write(&existing, "one\n");
+	let outside = ws.write(outside_path, "one\n");
+	#[cfg(unix)]
+	std::os::unix::fs::symlink(outside.parent().unwrap(), ws.cwd().join(SOLUTION_IR).join("link"))
+		.unwrap();
+	let cases = [
+		(format!("*** Update File: {requirements}\n@@\n-one\n+two"), false),
+		(format!("*** Update File: {outside_path}\n@@\n-one\n+two"), false),
+		(format!("*** Add File: {SOLUTION_IR}/proposal.md\n+two"), false),
+		(format!("*** Add File: {DOCUMENT_ROOT}/sr-dependencies.json\n+{{}}"), false),
+		(format!("*** Add File: {SOLUTION_IR}/existing/sr-dependencies.json\n+{{}}"), false),
+		(format!("*** Add File: {SOLUTION_IR}/existing/nested/proposal.md\n+two"), false),
+		(format!("*** Add File: {SOLUTION_IR}/existing/review.md\n+two"), false),
+		(format!("*** Delete File: {existing}"), false),
+		(
+			format!(
+				"*** Update File: {existing}\n*** Move to: \
+				 {SOLUTION_IR}/moved/proposal.md\n@@\n-one\n+two"
+			),
+			false,
+		),
+		("*** Update File: spec.md\n@@\n-one\n+two".to_owned(), true),
+		#[cfg(unix)]
+		(format!("*** Update File: {SOLUTION_IR}/link/spec.md\n@@\n-one\n+two"), false),
+	];
+	let valid = format!("{SOLUTION_IR}/unwritten/design.md");
+	for (unsafe_hunk, recover) in cases {
+		let mut session = ws.session();
+		let input =
+			format!("*** Begin Patch\n*** Add File: {valid}\n+valid\n{unsafe_hunk}\n*** End Patch");
+		session.set_args_json(&serde_json::json!({ "input": input }).to_string());
+		session.finish();
+		if recover {
+			assert_eq!(session.apply_recovery_misses(), ["spec.md"]);
+			session.provide_recovery(
+				"spec.md".into(),
+				Some(Resolved {
+					location: outside.clone().into(),
+					display:  format!("{SOLUTION_IR}/existing/spec.md"),
+				}),
+			);
+		}
+		let writer = DiskWriter::default();
+		let err = session
+			.apply(
+				ApplyRequest { document_mode: Some(DocumentMode::Solution), ..Default::default() },
+				&writer,
+			)
+			.await
+			.expect_err("one unsafe staged target must refuse the whole patch");
+		assert_eq!(err.kind(), "plan_mode", "{unsafe_hunk}: {err}");
+		assert!(writer.requests.lock().is_empty(), "{unsafe_hunk}");
+		assert!(!ws.cwd().join(SOLUTION_IR).join("unwritten").exists());
+		assert_eq!(ws.read(outside_path).as_deref(), Some("one\n"));
+		assert_eq!(ws.read(&existing).as_deref(), Some("one\n"));
+		assert_eq!(ws.read(&requirements).as_deref(), Some("one\n"));
+	}
 }
 
 #[tokio::test]

@@ -27,7 +27,7 @@ use crate::{
 	engine::{FileOp, Location, Resolved},
 	error::{EditError, EditResult, Rejection},
 	notebook,
-	path_policy::{PathPolicy, RecoveryGlob, UrlAnswer},
+	path_policy::{DocumentMode, PathPolicy, RecoveryGlob, UrlAnswer},
 	text::{LineEnding, detect_line_ending, normalize_to_lf, restore_line_endings, strip_bom},
 };
 
@@ -221,20 +221,20 @@ impl FileCache {
 		self.recovery_misses.clear();
 	}
 
-	/// Enforce plan-mode write restrictions using the host's URL answers.
+	/// Enforce write restrictions using the host's URL answers.
 	///
 	/// # Errors
-	/// [`EditError::Plan`] when plan mode refuses the write.
+	/// [`EditError::Plan`] when the active guard refuses the write.
 	pub fn enforce_write(
 		&self,
 		display: &str,
 		op: FileOp,
 		renaming: bool,
-		requirements_target: Option<&Location>,
+		document_target: Option<(DocumentMode, &Location)>,
 	) -> EditResult<()> {
 		self
 			.policy
-			.enforce_write(display, op, renaming, &self.urls, requirements_target)
+			.enforce_write(display, op, renaming, &self.urls, document_target)
 	}
 
 	fn read_resolved(&mut self, resolved: &Resolved) -> EditResult<Option<Arc<FileRead>>> {

@@ -60,9 +60,10 @@ import {
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
 import {
-	enforceRequirementsWrite,
-	REQUIREMENTS_WRITE_ERROR,
-	resolveRequirementsWriteRoot,
+	type DocumentWriteScope,
+	documentWriteError,
+	enforceDocumentWrite,
+	resolveDocumentWriteScope,
 } from "../tools/plan-mode-guard";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
@@ -406,7 +407,7 @@ interface InspectedArgs {
 interface OpenEditSession {
 	native: EditSession;
 	resolveContext: ResolveContext;
-	requirementsRoot: string | null | undefined;
+	documentScope: DocumentWriteScope | undefined;
 	/** The arguments as far as they are known (partial while streaming), as JSON for {@link editInspect}. */
 	argsJson: () => string;
 	/** The authoritative arguments the native session finished with, used to detect pre-execution rewrites. */
@@ -665,10 +666,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
 		this.#sessions.get(init.toolCallId)?.native.close();
 		const rawInput = init.customWireName !== undefined;
-		const requirementsRoot = resolveRequirementsWriteRoot(this.session);
+		const documentScope = resolveDocumentWriteScope(this.session);
 		let settled: Promise<void> = Promise.resolve();
 		const startPreview = (raw: boolean): OpenEditSession => {
-			const call = this.#openSession(raw, requirementsRoot, undefined, (error, batch) => {
+			const call = this.#openSession(raw, documentScope, undefined, (error, batch) => {
 				if (error) {
 					logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
 					return;
@@ -745,14 +746,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
 		if (earlier) await earlier;
 		if (this.#magic && "input" in params) {
-			const requirementsRoot = resolveRequirementsWriteRoot(this.session);
+			const documentScope = resolveDocumentWriteScope(this.session);
 			let targets: Map<string, string> | undefined;
-			if (requirementsRoot !== undefined) {
+			if (documentScope) {
 				// Magic dispatches per file. Check the whole call first, then pin each dispatch to
 				// the checked path. File-URI encoding preserves the literal name through native expansion.
 				targets = new Map();
 				for (const path of magicEditPaths(params.input)) {
-					const target = await enforceRequirementsWrite(this.session, requirementsRoot, path);
+					const target = await enforceDocumentWrite(this.session, documentScope, path);
 					targets.set(path, `file://${encodeURI(target)}`);
 				}
 			}
@@ -780,10 +781,16 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		context?: AgentToolContext,
 		rawSnapshot?: string,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
-		const requirementsRoot = resolveRequirementsWriteRoot(this.session);
+		const documentScope = resolveDocumentWriteScope(this.session);
 		let open = this.#sessions.get(toolCallId);
 		const argsJson = JSON.stringify(params);
-		if (open && (open.finalArgsJson !== argsJson || open.requirementsRoot !== requirementsRoot)) {
+		if (
+			open &&
+			(open.finalArgsJson !== argsJson ||
+				open.resolveContext.cwd !== this.session.cwd ||
+				open.documentScope?.mode !== documentScope?.mode ||
+				open.documentScope?.root !== documentScope?.root)
+		) {
 			open.native.close();
 			this.#sessions.delete(toolCallId);
 			open = undefined;
@@ -796,7 +803,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			// No deltas were streamed (non-streaming provider, inline recovery,
 			// Cursor batch frames), or a pre-execution hook revised the arguments:
 			// the parsed args are the whole effective payload.
-			open = this.#openSession(false, requirementsRoot, signal);
+			open = this.#openSession(false, documentScope, signal);
 			open.native.setArgsJson(argsJson);
 			open.native.finish();
 		}
@@ -810,11 +817,11 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const checkoutNotices = new Map<string, string>();
 		let outcome;
 		try {
-			if (requirementsRoot === null) throw new ToolError(REQUIREMENTS_WRITE_ERROR);
+			if (documentScope?.root === null) throw new ToolError(documentWriteError(documentScope.mode));
 			const request = {
 				lspBatchId: batch?.id,
 				lspFlush: batch?.flush ?? false,
-				requirementsMode: requirementsRoot !== undefined,
+				documentMode: documentScope?.mode,
 			};
 			outcome = await editSession.apply(request, async (_error, request) => {
 				if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
@@ -833,8 +840,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				}
 				return response;
 			});
-			if (requirementsRoot !== undefined && outcome.isError && outcome.errorKind === "plan_mode") {
-				throw new ToolError(REQUIREMENTS_WRITE_ERROR);
+			if (documentScope && outcome.isError && outcome.errorKind === "plan_mode") {
+				throw new ToolError(documentWriteError(documentScope.mode));
 			}
 			if (outcome.isError && batch?.flush) {
 				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
@@ -947,14 +954,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	 */
 	#openSession(
 		rawInput: boolean,
-		requirementsRoot: string | null | undefined,
+		documentScope: DocumentWriteScope | undefined,
 		signal?: AbortSignal,
 		onPreview?: (error: Error | null, batch: EditPreviewBatch) => void,
 	): OpenEditSession {
 		const resolveContext = sessionResolveContext(this.session, { signal });
 		const call: EditCall = {
 			resolveContext,
-			requirementsRoot,
+			documentScope,
 			argsJson: () => "{}",
 			argsVersion: 0,
 			applying: false,
@@ -975,7 +982,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const specs = router.specs();
 		const urlAliasSchemes: string[] = [];
 		for (const [scheme, spec] of specs) if (spec.singleSlashAlias) urlAliasSchemes.push(scheme);
-		const { requirementsRoot, resolveContext } = call;
+		const { documentScope, resolveContext } = call;
 		return {
 			cwd: this.session.cwd,
 			mode: this.mode,
@@ -984,15 +991,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			enforceSeenLines: cfgEditEnforceSeenLines.get(this.session.settings),
 			maxColumns: displayMaxColumns(this.session.settings),
 			blockAutoGenerated: cfgEditBlockAutoGenerated.get(this.session.settings),
-			planActive: requirementsRoot !== undefined || this.session.getPlanModeState?.()?.enabled === true,
+			planActive: documentScope !== undefined || this.session.getPlanModeState?.()?.enabled === true,
 			urlSchemes: [...specs.keys()],
 			urlAliasSchemes,
-			planWritableRoots:
-				requirementsRoot === undefined
-					? router.sandboxRoots(resolveContext)
-					: requirementsRoot === null
-						? []
-						: [requirementsRoot],
+			planWritableRoots: documentScope
+				? documentScope.root === null
+					? []
+					: [documentScope.root]
+				: router.sandboxRoots(resolveContext),
 			homeDir: os.homedir(),
 			rawInput,
 		};
@@ -1006,7 +1012,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	 * address whole files.
 	 */
 	async #resolveUrl(url: string, call: EditCall): Promise<EditUrlResolution> {
-		if (call.requirementsRoot !== undefined) return { error: REQUIREMENTS_WRITE_ERROR, planWritable: false };
+		if (call.documentScope) return { error: documentWriteError(call.documentScope.mode), planWritable: false };
 		const router = InternalUrlRouter.instance();
 		const context = call.resolveContext;
 		try {
