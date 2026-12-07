@@ -7,6 +7,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as readline from "node:readline";
 import { applyBinaryPatch } from "@oh-my-pi/pi-natives";
 import {
 	$which,
@@ -60,6 +61,7 @@ import {
 	type NpmRegistryResolver,
 	npmRegistryPackageUrl,
 } from "./npm-registry";
+import { promptLine } from "./oauth-terminal";
 
 import { cfgUpdateChannel } from "../modes/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -223,7 +225,28 @@ export interface BinaryReplacementOptions {
 	backupPath: string;
 	expectedVersion: string;
 	verifyInstalledVersion: (expectedVersion: string) => Promise<InstalledVersionVerification>;
+	/** Overrides the Windows prompt/process steps; tests inject fakes here. */
+	forceTerminate?: ForceTerminateSteps;
 }
+
+/** An omp image inside the install directory that may be holding the target. */
+export interface OmpProcessInfo {
+	pid: number;
+	executablePath: string;
+}
+
+/**
+ * Injectable steps used when a verified Windows binary cannot be moved into
+ * place. `confirm` is asked once per replacement; `terminate` receives the
+ * install directory, never a process list supplied by the caller.
+ */
+export interface ForceTerminateSteps {
+	confirm: () => Promise<boolean>;
+	terminate: (targetDir: string) => Promise<void>;
+}
+
+/** Pause between forced rounds so a persistent failure cannot spin the CPU. */
+const FORCE_RETRY_DELAY_MS = 250;
 
 async function getBunGlobalBinDir(): Promise<string | undefined> {
 	if (!$which("bun")) return undefined;
@@ -1200,51 +1223,293 @@ export async function sweepStaleUpdateArtifacts(targetPath: string): Promise<voi
 	}
 }
 
-/**
- * Atomically replace the installed binary and roll back if version verification fails.
- */
-export async function replaceBinaryForUpdate(options: BinaryReplacementOptions): Promise<InstalledVersionVerification> {
-	let backupReady = false;
+/** Ask on the update command's own stdin; `promptLine`'s default wording stays the login one. */
+async function confirmForcedTermination(): Promise<boolean> {
+	if (process.platform !== "win32" || process.stdin.isTTY !== true || process.stdin.destroyed) return false;
+	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	try {
-		// `backupPath` is unique per attempt (see updateViaBinaryAt), so this rename
-		// never has to overwrite — or unlink — a possibly-locked leftover from an
-		// earlier run. Renaming the running executable itself is permitted on
-		// Windows; only deleting its still-mapped image is not.
-		// A missing target is tolerated: repairing a launcher that a failed
-		// package-manager reinstall removed installs the binary at a vacant
-		// path. There is then nothing to restore, so a verification failure
-		// leaves the new binary in place rather than the previous nothing.
+		const answer = await promptLine(
+			rl,
+			`Could not replace ${APP_NAME}. Force close its processes in the install directory and retry? [y/N] `,
+			undefined,
+			"Update cancelled",
+		);
+		return /^y(?:es)?$/i.test(answer.trim());
+	} catch {
+		return false;
+	} finally {
+		rl.close();
+	}
+}
+
+// Pass paths and the PID as data, not as fragments of a -Command string.
+const LIST_INSTALL_OMP_PROCESSES_SCRIPT = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$target = [System.IO.Path]::GetFullPath($env:OMP_UPDATE_TARGET_DIR)
+@(Get-CimInstance Win32_Process | Where-Object {
+    $exe = $_.ExecutablePath
+    if ([string]::IsNullOrEmpty($exe)) { $false } else {
+        try {
+            $full = [System.IO.Path]::GetFullPath($exe)
+            $dir = [System.IO.Path]::GetDirectoryName($full)
+            $name = [System.IO.Path]::GetFileName($full)
+            ([string]::Equals($dir, $target, [System.StringComparison]::OrdinalIgnoreCase)) -and (($name -ieq 'omp.exe') -or ($name -imatch '^\\.omp\\.old\\..+\\.exe$'))
+        } catch { $false }
+    }
+} | Select-Object ProcessId, ExecutablePath) | ConvertTo-Json -Compress -Depth 3`;
+const STOP_INSTALL_OMP_PROCESS_SCRIPT = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$process = Get-Process -Id ([int]$env:OMP_UPDATE_PROCESS_ID)
+$null = $process.Handle
+if (-not [string]::Equals($process.Path, $env:OMP_UPDATE_PROCESS_PATH, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'The process no longer matches the install executable.'
+}
+Stop-Process -InputObject $process -Force`;
+
+async function runPowerShellForUpdate(script: string, env: Record<string, string>) {
+	const child = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], {
+		env: { ...process.env, ...env },
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout as ReadableStream<Uint8Array>).text(),
+		new Response(child.stderr as ReadableStream<Uint8Array>).text(),
+		child.exited,
+	]);
+	return { stdout, stderr, exitCode };
+}
+
+function updateFailureDetail(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function isInstallOmpImage(executablePath: string, targetDir: string): boolean {
+	if (normalizePathForComparison(path.dirname(executablePath)) !== normalizePathForComparison(targetDir)) return false;
+	const name = path.basename(executablePath).toLowerCase();
+	return name === "omp.exe" || /^\.omp\.old\..+\.exe$/.test(name);
+}
+
+async function listInstallOmpProcesses(targetDir: string): Promise<OmpProcessInfo[]> {
+	const result = await runPowerShellForUpdate(LIST_INSTALL_OMP_PROCESSES_SCRIPT, { OMP_UPDATE_TARGET_DIR: targetDir });
+	if (result.exitCode !== 0) {
+		throw new Error(result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`);
+	}
+	if (!result.stdout.trim()) return [];
+	const parsed: unknown = JSON.parse(result.stdout);
+	const entries = Array.isArray(parsed) ? parsed : [parsed];
+	const found: OmpProcessInfo[] = [];
+	for (const entry of entries) {
+		if (!isRecord(entry)) continue;
+		const pid = entry.ProcessId;
+		const executablePath = entry.ExecutablePath;
+		if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) continue;
+		if (typeof executablePath !== "string" || pid === process.pid) continue;
+		if (!isInstallOmpImage(executablePath, targetDir)) continue;
+		found.push({ pid, executablePath });
+	}
+	return found;
+}
+
+async function terminateInstallOmpProcesses(targetDir: string): Promise<void> {
+	let processes: OmpProcessInfo[];
+	try {
+		processes = await listInstallOmpProcesses(targetDir);
+	} catch (err) {
+		const detail = updateFailureDetail(err);
+		console.log(chalk.yellow(`Could not list ${APP_NAME} processes in ${targetDir}: ${detail}`));
+		logger.warn("Could not list omp processes for forced update retry", { targetDir, error: detail });
+		return;
+	}
+	if (processes.length === 0) {
+		console.log(chalk.yellow(`No ${APP_NAME} processes found in ${targetDir}; another program may hold the target`));
+		logger.warn("No omp processes found for forced update retry", { targetDir });
+		return;
+	}
+	for (const proc of processes) {
+		console.log(chalk.yellow(`Closing ${APP_NAME} process ${proc.pid}: ${proc.executablePath}`));
+		logger.warn("Force-closing omp process for update retry", {
+			pid: proc.pid,
+			executablePath: proc.executablePath,
+			targetDir,
+		});
+		try {
+			const stopped = await runPowerShellForUpdate(STOP_INSTALL_OMP_PROCESS_SCRIPT, {
+				OMP_UPDATE_PROCESS_ID: String(proc.pid),
+				OMP_UPDATE_PROCESS_PATH: proc.executablePath,
+			});
+			if (stopped.exitCode !== 0) {
+				const detail = stopped.stderr.trim() || stopped.stdout.trim() || `exit code ${stopped.exitCode}`;
+				console.log(chalk.yellow(`Could not close process ${proc.pid} (${proc.executablePath}): ${detail}`));
+				logger.warn("Could not force-close omp process", {
+					pid: proc.pid,
+					executablePath: proc.executablePath,
+					targetDir,
+					exitCode: stopped.exitCode,
+					error: detail,
+				});
+			}
+		} catch (err) {
+			const detail = updateFailureDetail(err);
+			console.log(chalk.yellow(`Could not close process ${proc.pid} (${proc.executablePath}): ${detail}`));
+			logger.warn("Could not force-close omp process", {
+				pid: proc.pid,
+				executablePath: proc.executablePath,
+				targetDir,
+				error: detail,
+			});
+		}
+	}
+}
+
+function defaultForceTerminateSteps(): ForceTerminateSteps {
+	return { confirm: confirmForcedTermination, terminate: terminateInstallOmpProcesses };
+}
+
+type BinarySwapResult =
+	| { kind: "ok"; verification: InstalledVersionVerification }
+	| { kind: "move-failed"; error: unknown }
+	| { kind: "failed"; error: unknown };
+
+async function replaceBinaryOnce(options: BinaryReplacementOptions, preserveTemp: boolean): Promise<BinarySwapResult> {
+	let backupReady = false;
+	let moveFailed = false;
+	try {
+		// A unique backup name never has to overwrite a still-mapped earlier
+		// image. A missing target is tolerated when repairing a vacated launcher.
 		try {
 			await fs.promises.rename(options.targetPath, options.backupPath);
 			backupReady = true;
 		} catch (err) {
-			if (!isEnoent(err)) throw err;
+			if (!isEnoent(err)) {
+				moveFailed = true;
+				throw err;
+			}
 		}
-		await fs.promises.rename(options.tempPath, options.targetPath);
-
+		try {
+			await fs.promises.rename(options.tempPath, options.targetPath);
+		} catch (err) {
+			moveFailed = true;
+			throw err;
+		}
 		const verification = await options.verifyInstalledVersion(options.expectedVersion);
 		if (!verification.ok) {
 			throw new Error(
 				`${formatVerificationFailure(verification, options.expectedVersion)}; restored previous ${APP_NAME} binary`,
 			);
 		}
-
 		backupReady = false;
-		// Swap done and verified. On Windows the backup is still the running
-		// process image and cannot be unlinked until this process exits, and on
-		// macOS unlinking the still-mapped backup would break the live image's
-		// TCC permission attribution, so either way a failure here must NOT fail
-		// an otherwise-successful update.
+		// The backup may still be a live Windows image or a mapped macOS image;
+		// a cleanup failure must not fail an otherwise verified update.
 		await removeBackupBestEffort(options.backupPath);
-		return verification;
+		return { kind: "ok", verification };
 	} catch (err) {
+		let failure = err;
 		if (backupReady) {
-			await unlinkIfExists(options.targetPath);
-			await fs.promises.rename(options.backupPath, options.targetPath);
+			try {
+				if (!moveFailed) await unlinkIfExists(options.targetPath);
+				await fs.promises.rename(options.backupPath, options.targetPath);
+			} catch (rollbackErr) {
+				failure = rollbackErr;
+			}
 		}
-		await unlinkIfExists(options.tempPath);
-		throw err;
+		if (!preserveTemp) await unlinkIfExists(options.tempPath);
+		// A failed verification is final; a failed move stays retryable even
+		// when its rollback also failed. The next round uses a fresh backup
+		// name, so the still-mapped old image is never overwritten.
+		if (moveFailed) return { kind: "move-failed", error: failure };
+		return { kind: "failed", error: failure };
 	}
+}
+
+function nextRetryPaths(options: BinaryReplacementOptions, round: number) {
+	if (round === 0) return { tempPath: options.tempPath, backupPath: options.backupPath };
+	const suffix = `.${Date.now()}.${process.pid}.${updateAttemptSeq++}`;
+	return {
+		tempPath: `${options.targetPath}${suffix}.new${options.tempPath.endsWith(".exe") ? ".exe" : ""}`,
+		backupPath: `${options.targetPath}${suffix}.bak`,
+	};
+}
+
+function reportForcedRetryFailure(error: unknown, targetPath: string): void {
+	const detail = updateFailureDetail(error);
+	console.log(chalk.yellow(`Could not replace ${targetPath}: ${detail}; closing ${APP_NAME} processes and retrying`));
+	logger.warn("Binary replacement failed before forced retry", { targetPath, error: detail });
+}
+
+function reportTerminationFailure(error: unknown, targetDir: string): void {
+	const detail = updateFailureDetail(error);
+	console.log(chalk.yellow(`Could not close ${APP_NAME} processes in ${targetDir}: ${detail}`));
+	logger.warn("Forced process termination failed", { targetDir, error: detail });
+}
+
+/**
+ * Atomically replace the installed binary and roll back if version verification fails.
+ *
+ * On Windows, a verified move failure asks once whether to close the omp images
+ * in the install directory; with consent every round lists and closes those
+ * processes, then retries the whole swap with fresh artifact names.
+ */
+export async function replaceBinaryForUpdate(options: BinaryReplacementOptions): Promise<InstalledVersionVerification> {
+	const steps = options.forceTerminate ?? defaultForceTerminateSteps();
+	if (process.platform !== "win32") {
+		const result = await replaceBinaryOnce(options, false);
+		if (result.kind === "ok") return result.verification;
+		throw result.error;
+	}
+	const installDir = path.dirname(path.resolve(options.targetPath));
+	const targetDir = tryRealpath(installDir) ?? installDir;
+	let consentAsked = false;
+	let currentTempPath = options.tempPath;
+	for (let round = 0; ; round++) {
+		const paths = nextRetryPaths(options, round);
+		if (round > 0) {
+			try {
+				// Keep the verified candidate: the earlier failed move never
+				// consumed it, and only one swap is ever in flight.
+				await fs.promises.rename(currentTempPath, paths.tempPath);
+			} catch (err) {
+				await retryForcedReplacement(steps, err, currentTempPath, targetDir);
+				continue;
+			}
+			currentTempPath = paths.tempPath;
+		}
+		// Keep the candidate until consent is decided: declining still follows
+		// the original cleanup, but a consented retry needs the verified bytes.
+		const attempt = await replaceBinaryOnce(
+			{ ...options, tempPath: paths.tempPath, backupPath: paths.backupPath },
+			true,
+		);
+		if (attempt.kind === "ok") return attempt.verification;
+		if (attempt.kind === "failed") {
+			await unlinkIfExists(paths.tempPath);
+			throw attempt.error;
+		}
+		if (!consentAsked) {
+			consentAsked = true;
+			let consent = false;
+			try {
+				consent = await steps.confirm();
+			} catch {
+				consent = false;
+			}
+			if (!consent) {
+				await unlinkIfExists(paths.tempPath);
+				throw attempt.error;
+			}
+		}
+		await retryForcedReplacement(steps, attempt.error, options.targetPath, targetDir);
+	}
+}
+
+async function retryForcedReplacement(steps: ForceTerminateSteps, error: unknown, filePath: string, targetDir: string) {
+	reportForcedRetryFailure(error, filePath);
+	try {
+		await steps.terminate(targetDir);
+	} catch (err) {
+		reportTerminationFailure(err, targetDir);
+	}
+	await Bun.sleep(FORCE_RETRY_DELAY_MS);
 }
 
 function buildVersionedPackageInstallArgs(
@@ -1872,6 +2137,8 @@ export async function updateViaBinaryAt(
 		/** Refuse replacement unless the existing path is a non-script OMP executable. */
 		validateExistingTarget?: boolean;
 		verifyInstalledVersion?: typeof verifyInstalledVersion;
+		/** Overrides the Windows confirmation/termination steps (used by tests). */
+		forceTerminate?: ForceTerminateSteps;
 	} = {},
 ): Promise<string> {
 	if (options.validateExistingTarget) await validateExistingUpdateTarget(targetPath);
@@ -1907,6 +2174,7 @@ export async function updateViaBinaryAt(
 			backupPath,
 			expectedVersion: version,
 			verifyInstalledVersion: options.verifyInstalledVersion ?? (version => verifyBinaryAtPath(targetPath, version)),
+			forceTerminate: options.forceTerminate,
 		});
 		// The launcher is no longer bun-managed: drop bun's metadata sidecar so
 		// the next update classifies this install as a standalone binary instead

@@ -24,10 +24,16 @@ import { openPath } from "../utils/open";
  * Interactive `readline` prompt that cleanly tears down on Ctrl-C / Escape so
  * cancelling a half-finished login flow doesn't leave the terminal in raw mode.
  *
- * Rejects with "Login cancelled" on Ctrl-C / Escape or when stdin closes
- * before an answer, or with the signal's reason when `signal` aborts.
+ * Rejects with `cancelMessage` (default: the login wording) on Ctrl-C / Escape
+ * or when stdin closes before an answer, or with the signal's reason when
+ * `signal` aborts. Non-login callers pass a generic message.
  */
-export function promptLine(rl: readline.Interface, question: string, signal?: AbortSignal): Promise<string> {
+export function promptLine(
+	rl: readline.Interface,
+	question: string,
+	signal?: AbortSignal,
+	cancelMessage = "Login cancelled",
+): Promise<string> {
 	const { promise, resolve, reject } = Promise.withResolvers<string>();
 	const input = process.stdin as NodeJS.ReadStream;
 	const supportsRawMode = input.isTTY && typeof input.setRawMode === "function";
@@ -52,7 +58,7 @@ export function promptLine(rl: readline.Interface, question: string, signal?: Ab
 	};
 
 	const cancel = () => {
-		finish(() => reject(new Error("Login cancelled")));
+		finish(() => reject(new Error(cancelMessage)));
 	};
 
 	const onSigint = () => {
@@ -93,7 +99,7 @@ export function promptLine(rl: readline.Interface, question: string, signal?: Ab
 		}
 	} catch {
 		// `rl.question` throws ERR_USE_AFTER_CLOSE once piped stdin hit EOF.
-		finish(() => reject(new Error("Login cancelled: stdin closed")));
+		finish(() => reject(new Error(`${cancelMessage}: stdin closed`)));
 	}
 	return promise;
 }

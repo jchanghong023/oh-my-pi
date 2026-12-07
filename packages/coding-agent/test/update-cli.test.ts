@@ -79,6 +79,18 @@ async function withPlatform<T>(platform: NodeJS.Platform, fn: () => T | Promise<
 	}
 }
 
+/** Run `fn` with `process.stdin.isTTY` reporting `value`. */
+async function withStdinTty<T>(value: boolean | undefined, fn: () => T | Promise<T>): Promise<T> {
+	const descriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+	Object.defineProperty(process.stdin, "isTTY", { configurable: true, value });
+	try {
+		return await fn();
+	} finally {
+		if (descriptor) Object.defineProperty(process.stdin, "isTTY", descriptor);
+		else Reflect.deleteProperty(process.stdin, "isTTY");
+	}
+}
+
 /** A checked build service answer offering `content` as `version`, without a patch unless overridden. */
 function buildAnswer(version: string, content: string | Uint8Array, overrides: Partial<BuildAnswer> = {}): BuildAnswer {
 	return {
@@ -761,7 +773,13 @@ describe("update-cli binary download and patches", () => {
 
 describe("update-cli binary replacement", () => {
 	/** Stages `new binary` as the temp beside `targetPath` (written with `old` unless undefined) and swaps it in. */
-	async function swap(targetPath: string, old: string | undefined, ok: boolean, attempt = "") {
+	async function swap(
+		targetPath: string,
+		old: string | undefined,
+		ok: boolean,
+		attempt = "",
+		forceTerminate?: updateCli.ForceTerminateSteps,
+	) {
 		const [tempPath, backupPath] = [`${targetPath}${attempt}.new`, `${targetPath}${attempt}.bak`];
 		if (old !== undefined) await Bun.write(targetPath, old);
 		await Bun.write(tempPath, "new binary");
@@ -772,8 +790,44 @@ describe("update-cli binary replacement", () => {
 			backupPath,
 			expectedVersion: "15.1.8",
 			verifyInstalledVersion: async () => verification,
+			forceTerminate,
 		});
 		return { tempPath, backupPath, result };
+	}
+
+	/** Fail the first `count` moves of `targetPath`, leaving the verified temp intact. */
+	function failTargetRenames(targetPath: string, count: number) {
+		const realRename = nodeFs.promises.rename.bind(nodeFs.promises);
+		let remaining = count;
+		spyOn(nodeFs.promises, "rename").mockImplementation(async (from, to) => {
+			if (remaining > 0 && String(from) === targetPath) {
+				remaining--;
+				throw Object.assign(new Error(`EPERM: cannot rename '${from}'`), { code: "EPERM" });
+			}
+			return realRename(from, to);
+		});
+	}
+
+	/** Fail `temp -> target` and the following `backup -> target` rollback once each. */
+	function failTempMoveAndRollback(targetPath: string, tempPath: string, backupPath: string) {
+		const realRename = nodeFs.promises.rename.bind(nodeFs.promises);
+		let failedMove = false;
+		let failedRollback = false;
+		spyOn(nodeFs.promises, "rename").mockImplementation(async (from, to) => {
+			const source = String(from);
+			const destination = String(to);
+			if (!failedMove && source === tempPath && destination === targetPath) {
+				failedMove = true;
+				throw Object.assign(new Error(`EPERM: cannot move '${source}' to '${destination}'`), { code: "EPERM" });
+			}
+			if (!failedRollback && source === backupPath && destination === targetPath) {
+				failedRollback = true;
+				throw Object.assign(new Error(`EACCES: cannot restore '${source}' to '${destination}'`), {
+					code: "EACCES",
+				});
+			}
+			return realRename(from, to);
+		});
 	}
 
 	it.each<[string, string | undefined, boolean, RegExp, string]>([
@@ -867,6 +921,145 @@ describe("update-cli binary replacement", () => {
 			live.kill();
 			await live.exited;
 		}
+	});
+
+	it("asks before terminating and passes the install directory on a Windows move failure", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp.exe");
+		const order: string[] = [];
+		const directories: string[] = [];
+		const confirm = vi.fn(async () => {
+			order.push("confirm");
+			return true;
+		});
+		const terminate = vi.fn(async (targetDir: string) => {
+			order.push("terminate");
+			directories.push(targetDir);
+		});
+
+		await withPlatform("win32", async () => {
+			failTargetRenames(targetPath, 1);
+			const { result } = await swap(targetPath, "old", true, "", { confirm, terminate });
+			expect((await result).ok).toBe(true);
+		});
+
+		expect(order).toEqual(["confirm", "terminate"]);
+		expect(directories).toEqual([path.dirname(targetPath)]);
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(terminate).toHaveBeenCalledTimes(1);
+		expect(await Bun.file(targetPath).text()).toBe("new binary");
+	});
+
+	it("retries the whole swap until it succeeds", async () => {
+		const dir = await makeTempDir();
+		const targetPath = path.join(dir, "omp.exe");
+		const terminate = vi.fn(async (_targetDir: string) => {});
+
+		await withPlatform("win32", async () => {
+			failTargetRenames(targetPath, 2);
+			const { result } = await swap(targetPath, "old", true, "", { confirm: async () => true, terminate });
+			expect((await result).ok).toBe(true);
+		});
+
+		expect(terminate).toHaveBeenCalledTimes(2);
+		expect(await Bun.file(targetPath).text()).toBe("new binary");
+		expect(await residue(dir)).toEqual([]);
+	});
+
+	it("retries after a failed rollback leaves the old backup in place", async () => {
+		const dir = await makeTempDir();
+		const targetPath = path.join(dir, "omp.exe");
+		const [tempPath, backupPath] = [`${targetPath}.new`, `${targetPath}.bak`];
+		const terminate = vi.fn(async (_targetDir: string) => {});
+
+		await withPlatform("win32", async () => {
+			failTempMoveAndRollback(targetPath, tempPath, backupPath);
+			const { result } = await swap(targetPath, "old", true, "", { confirm: async () => true, terminate });
+			expect((await result).ok).toBe(true);
+		});
+
+		const messages = logSpy.mock.calls.map(([message]) => String(message));
+		expect(messages.some(message => message.includes("EACCES"))).toBe(true);
+		expect(terminate).toHaveBeenCalledTimes(1);
+		expect(await Bun.file(targetPath).text()).toBe("new binary");
+		// The retry's fresh backup name must not overwrite the still-mapped old image.
+		expect(await Bun.file(backupPath).text()).toBe("old");
+	});
+
+	it("keeps retrying when termination fails and reports the reason", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp.exe");
+		const terminate = vi.fn(async (_targetDir: string) => {
+			throw new Error("access denied");
+		});
+
+		await withPlatform("win32", async () => {
+			failTargetRenames(targetPath, 1);
+			const { result } = await swap(targetPath, "old", true, "", { confirm: async () => true, terminate });
+			expect((await result).ok).toBe(true);
+		});
+
+		const messages = logSpy.mock.calls.map(([message]) => String(message));
+		expect(messages.some(message => message.includes("access denied"))).toBe(true);
+		expect(messages.some(message => message.includes(targetPath))).toBe(true);
+		expect(terminate).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not close processes when the user declines", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp.exe");
+		const confirm = vi.fn(async () => false);
+		const terminate = vi.fn(async (_targetDir: string) => {});
+
+		await withPlatform("win32", async () => {
+			failTargetRenames(targetPath, 1);
+			const { result } = await swap(targetPath, "old", true, "", { confirm, terminate });
+			await expect(result).rejects.toThrow(/EPERM/);
+		});
+
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(terminate).not.toHaveBeenCalled();
+		expect(await Bun.file(targetPath).text()).toBe("old");
+	});
+
+	it("keeps the old binary when stdin is not interactive", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp.exe");
+		await withPlatform("win32", () =>
+			withStdinTty(false, async () => {
+				failTargetRenames(targetPath, 1);
+				const { result } = await swap(targetPath, "old", true);
+				await expect(result).rejects.toThrow(/EPERM/);
+			}),
+		);
+		expect(await Bun.file(targetPath).text()).toBe("old");
+	});
+
+	it("rolls back a wrong version without asking or closing processes", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp.exe");
+		const confirm = vi.fn(async () => true);
+		const terminate = vi.fn(async (_targetDir: string) => {});
+
+		await withPlatform("win32", async () => {
+			const { result } = await swap(targetPath, "old", false, "", { confirm, terminate });
+			await expect(result).rejects.toThrow(/restored previous omp binary/);
+		});
+
+		expect(confirm).not.toHaveBeenCalled();
+		expect(terminate).not.toHaveBeenCalled();
+		expect(await Bun.file(targetPath).text()).toBe("old");
+	});
+
+	it("does not ask or close processes off Windows", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp");
+		const confirm = vi.fn(async () => true);
+		const terminate = vi.fn(async (_targetDir: string) => {});
+
+		await withPlatform("linux", async () => {
+			failTargetRenames(targetPath, 1);
+			const { result } = await swap(targetPath, "old", true, "", { confirm, terminate });
+			await expect(result).rejects.toThrow(/EPERM/);
+		});
+
+		expect(confirm).not.toHaveBeenCalled();
+		expect(terminate).not.toHaveBeenCalled();
+		expect(await Bun.file(targetPath).text()).toBe("old");
 	});
 });
 
