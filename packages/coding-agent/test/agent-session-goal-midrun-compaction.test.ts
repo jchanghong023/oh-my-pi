@@ -289,6 +289,7 @@ describe("AgentSession mid-run threshold compaction", () => {
 			withLocalSubmission: async (_text, submit) => submit(),
 			hasActiveBtw: () => false,
 			hasActiveOmfg: () => false,
+			isGuidedGoalInterviewActive: () => false,
 		});
 		new InputController(ctx).setupEditorSubmitHandler();
 		mockCompaction();
