@@ -1027,11 +1027,28 @@ function Close-RunningOmpBeforeInstall {
     if (-not (Request-InstallForceKill -Destination $Destination -Targets $targets)) {
         throw "已取消替换 '$Destination'。请先正常退出安装目录内的 OMP 进程，再运行安装命令。"
     }
-    do {
-        Stop-InstallTargetProcesses -InstallDirectory $InstallDirectory -Targets $targets
-        $targets = @(Get-InstallTargetProcesses -InstallDirectory $InstallDirectory)
-        if ($targets.Count) { Start-Sleep -Milliseconds 1500 }
-    } while ($targets.Count)
+    Wait-InstallTargetProcessesExit -InstallDirectory $InstallDirectory -Targets $targets
+}
+
+function Wait-InstallTargetProcessesExit {
+    param([string]$InstallDirectory, [object[]]$Targets)
+    while ($true) {
+        if ($Targets.Count) {
+            Stop-InstallTargetProcesses -InstallDirectory $InstallDirectory -Targets $Targets
+        }
+        try {
+            $Targets = @(Get-InstallTargetProcesses -InstallDirectory $InstallDirectory)
+            if (-not $Targets.Count) { return }
+        } catch {
+            if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw $_ }
+            $Targets = $null
+            Write-Host "[占用] 无法复查 $InstallDirectory 内的 OMP 进程：$($_.Exception.Message)" -ForegroundColor Yellow
+            $fields = Get-InstallForceKillFailureFields -Failure $_ -Result "query_failed"
+            $fields.target_directory = $InstallDirectory
+            Write-InstallLog WARN force_kill_query_failed $fields
+        }
+        Start-Sleep -Milliseconds 1500
+    }
 }
 
 function Move-InstallFileWithRetry {
@@ -1077,6 +1094,7 @@ function Move-InstallFileWithRetry {
             # because a stopped process may restart before the next move.
             while ($true) {
                 Stop-InstallTargetProcesses -InstallDirectory $installDirectory
+                Wait-InstallTargetProcessesExit -InstallDirectory $installDirectory
                 try {
                     Move-InstallFile -Source $Source -Destination $Destination
                     Write-InstallLog INFO "${EventPrefix}_force_kill_completed" @{ result = "success"; target_directory = $installDirectory }
@@ -1368,6 +1386,9 @@ function Install-Binary {
                 }
             }
             throw
+        }
+        if ($script:InstallForceKillApproved) {
+            Wait-InstallTargetProcessesExit -InstallDirectory $InstallDir
         }
         # Best-effort cleanup of the renamed-aside binary and stale asides from
         # earlier installs. A still-running omp keeps its image locked, so its

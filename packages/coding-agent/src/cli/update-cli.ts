@@ -1460,9 +1460,9 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 	}
 	const installDir = path.dirname(path.resolve(options.targetPath));
 	const targetDir = tryRealpath(installDir) ?? installDir;
-	let consentAsked: boolean;
+	let terminationApproved: boolean;
 	try {
-		consentAsked = await closeRunningOmpBeforeReplacement(steps, targetDir);
+		terminationApproved = await closeRunningOmpBeforeReplacement(steps, targetDir);
 	} catch (error) {
 		await unlinkIfExists(options.tempPath);
 		throw error;
@@ -1487,13 +1487,16 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 			{ ...options, tempPath: paths.tempPath, backupPath: paths.backupPath },
 			true,
 		);
-		if (attempt.kind === "ok") return attempt.verification;
+		if (attempt.kind === "ok") {
+			if (terminationApproved) await waitForInstallOmpExit(steps, targetDir);
+			return attempt.verification;
+		}
 		if (attempt.kind === "failed") {
 			await unlinkIfExists(paths.tempPath);
 			throw attempt.error;
 		}
-		if (!consentAsked) {
-			consentAsked = true;
+		if (!terminationApproved) {
+			terminationApproved = true;
 			let consent = false;
 			try {
 				consent = await steps.confirm(targetDir, []);
@@ -1510,15 +1513,31 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 }
 
 async function closeRunningOmpBeforeReplacement(steps: ForceTerminateSteps, targetDir: string): Promise<boolean> {
-	let processes = await steps.list(targetDir);
+	const processes = await steps.list(targetDir);
 	if (processes.length === 0) return false;
 	if (!(await steps.confirm(targetDir, processes))) {
 		throw new Error(`Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`);
 	}
+	await waitForInstallOmpExit(steps, targetDir, processes);
+	return true;
+}
+
+async function waitForInstallOmpExit(
+	steps: ForceTerminateSteps,
+	targetDir: string,
+	processes?: readonly OmpProcessInfo[],
+): Promise<void> {
 	for (;;) {
-		await steps.terminate(targetDir, processes);
-		processes = await steps.list(targetDir);
-		if (processes.length === 0) return true;
+		try {
+			processes ??= await steps.list(targetDir);
+			if (processes.length === 0) return;
+			await steps.terminate(targetDir, processes);
+			processes = await steps.list(targetDir);
+			if (processes.length === 0) return;
+		} catch (err) {
+			reportTerminationFailure(err, targetDir);
+			processes = undefined;
+		}
 		await Bun.sleep(FORCE_RETRY_DELAY_MS);
 	}
 }
@@ -1531,6 +1550,7 @@ async function retryForcedReplacement(steps: ForceTerminateSteps, error: unknown
 		reportTerminationFailure(err, targetDir);
 	}
 	await Bun.sleep(FORCE_RETRY_DELAY_MS);
+	await waitForInstallOmpExit(steps, targetDir);
 }
 
 function buildVersionedPackageInstallArgs(
@@ -2268,10 +2288,13 @@ export async function updateViaShimTakeover(
 	const verification = await withFileLock(exePath, async () => {
 		console.log(chalk.dim(`Installing ${APP_NAME}.exe beside the script launcher...`));
 		if (options.cnb) await fs.promises.utimes(tempPath, options.cnb.updatedAt, options.cnb.updatedAt);
+		const steps = defaultForceTerminateSteps();
+		const installDir = path.resolve(launcherDir);
+		const targetDir = tryRealpath(installDir) ?? installDir;
+		let consent = false;
 		if (process.platform === "win32") {
-			const installDir = path.resolve(launcherDir);
 			try {
-				await closeRunningOmpBeforeReplacement(defaultForceTerminateSteps(), tryRealpath(installDir) ?? installDir);
+				consent = await closeRunningOmpBeforeReplacement(steps, targetDir);
 			} catch (error) {
 				await unlinkIfExists(tempPath);
 				throw error;
@@ -2323,6 +2346,7 @@ export async function updateViaShimTakeover(
 			await unlinkIfExists(exePath);
 			throw new Error(`${formatVerificationFailure(verification, version)}; restored previous ${APP_NAME} launcher`);
 		}
+		if (consent) await waitForInstallOmpExit(steps, targetDir);
 		for (const { backup } of retired) {
 			await removeBackupBestEffort(backup);
 		}

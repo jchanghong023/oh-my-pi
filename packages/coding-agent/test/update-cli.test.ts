@@ -953,6 +953,39 @@ describe("update-cli binary replacement", () => {
 		},
 	);
 
+	it("does not finish a confirmed Windows replacement while OMP is still running", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp.exe");
+		const initial = { pid: 4242, executablePath: targetPath };
+		const restarted = { pid: 4243, executablePath: targetPath };
+		let initialAttempts = 0;
+		let restartedClosed = false;
+		const confirm = vi.fn(async () => true);
+		const terminate = async (_directory: string, processes?: readonly updateCli.OmpProcessInfo[]) => {
+			if (processes?.[0]?.pid === initial.pid) {
+				expect(await Bun.file(targetPath).text()).toBe("old");
+				initialAttempts++;
+			} else {
+				expect(await Bun.file(targetPath).text()).toBe("new binary");
+				restartedClosed = true;
+			}
+		};
+		await withPlatform("win32", async () => {
+			const { result } = await swap(targetPath, "old", true, "", {
+				list: async () => {
+					if (initialAttempts < 2) return [initial];
+					if (!restartedClosed && (await Bun.file(targetPath).text()) === "new binary") return [restarted];
+					return [];
+				},
+				confirm,
+				terminate,
+			});
+			expect((await result).ok).toBe(true);
+		});
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(initialAttempts).toBe(2);
+		expect(restartedClosed).toBe(true);
+	});
+
 	it("asks before terminating and passes the install directory on a Windows move failure", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp.exe");
 		const order: string[] = [];
