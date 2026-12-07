@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The built-in Windows Ascend provider now offers `qwen4-35b-a3b` and `glm-5.3-flash`, both with a 200K-token context window.
+
 ### Fixed
 
 - The built-in Windows Ascend endpoint requires HTTPS with certificate verification; it no longer sends a bearer over plain HTTP.

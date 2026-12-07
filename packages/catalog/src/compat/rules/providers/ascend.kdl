@@ -63,5 +63,19 @@ provider "ascend" {
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=256000 max-tokens=32768
 		}
+		model "qwen4-35b-a3b" name="qwen4-35b-a3b" {
+			reasoning #true
+			supports-tools #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=200000 max-tokens=32768
+		}
+		model "glm-5.3-flash" name="glm-5.3-flash" {
+			reasoning #true
+			supports-tools #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=200000 max-tokens=32768
+		}
 	}
 }
