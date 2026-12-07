@@ -28,17 +28,6 @@
 
 初始记录来自此前 45 项审查中已修复、可在上游发布版确认的缺陷；各条「基线」是已确认受影响的版本，不随同步变更。「验证」保留对应历史验收结果，不代表在 v19.4.4 重新执行。初始审查引用的 Windows 根目录 `bun run check` 通过，`bun run test:changed` 11,563 通过、326 跳过、0 失败；Windows Rust 验收 6,867 通过、21 跳过，文档测试 8 通过、30 忽略；Ubuntu Rust 验收 8,236 通过、58 失败、68 跳过，不视为 Linux 整体通过。
 
-**v19.4.4（`a9fcb2a51b`）同步复核：** 对照上一发布版 `95ebe3e61d` 和合并前 fork `884fd87969` 的源码与提交，以下旧缺陷已由发布版覆盖，不再活动跟踪。fork 原始修复记录在 `19aa13bd17`；下列是实际进入发布版的上游提交，并非宣称上游合并了该 fork 提交。本轮未运行历史用例或平台验收。
-
-- 选择性提交覆盖独立暂存的重命名目标（`b28a3d938d`，v19.4.1 仍受影响）：[#21693](https://github.com/can1357/oh-my-pi/pull/21693) `7e71d3d55a` 仅采纳有选中删除或匹配的显式重命名证据、且源和目标均唯一的暂存重命名。
-- 被拒绝的 Cut Block 留下旧剪切块（`4d358eb90b`）：[#21692](https://github.com/can1357/oh-my-pi/pull/21692) `bcbdf90c9f` 在校验新剪切前撤销旧剪切。
-- 超长 Shell 标准输入执行未完成语句（`4d358eb90b`）：[#21691](https://github.com/can1357/oh-my-pi/pull/21691) `493ed3b605` 在读取错误时丢弃未完成命令及 here-document，不改变正常 EOF。
-- Python RPC SDK 拒绝 booldeck 回答（`b28a3d938d`，v19.4.1 仍受影响）：[#21694](https://github.com/can1357/oh-my-pi/pull/21694) `6d023d830d` 原样发送 `true` 和 `false`，上游回归断言收到的是布尔值。
-- Cursor 协议重新生成遗漏命名空间编解码器（`b28a3d938d`，v19.4.1 仍受影响）：[#21696](https://github.com/can1357/oh-my-pi/pull/21696) `77ed445972c3279be9006209bdb0d31b37c1cefb` 和 `5fcd73333e` 收集普通及仅类型的命名空间引用。发布版生成产物包含 `cursor.ts` 历史读写使用的 `ConversationTurnStructureSchema`；本轮未重跑历史重放。
-- 普通批量图片粘贴提前发送、视频预览失败后路径落入下一草稿（均为 `4d358eb90b`）：[#21701](https://github.com/can1357/oh-my-pi/pull/21701) `84a6f60210` 延迟整批输入重放，并在结束失败的附件加载前写入视频路径。随后引入的取消顺序问题另见下文。
-- LSP 符号链接重命名通知与实际移动不一致（`b28a3d938d`，v19.4.1 仍受影响）：[#21698](https://github.com/can1357/oh-my-pi/pull/21698) `c8471758f9` 只规范化祖先路径，检查和移动末级目录项（含悬空链接）；`4fc205d2a8` 保留已打开文档的 URI，并处理重命名后的关闭通知。
-- MCP 无游标的 GET 断开后停止接收通知（`b28a3d938d`，v19.4.1 仍受影响）：[#21699](https://github.com/can1357/oh-my-pi/pull/21699) `7de7408012` 与 `a02e139675` 支持已建立监听有、无游标时可取消地重开，限制无进展重试次数，不轮询未提供 GET 的服务；显式 `timeout:0` 与首次 GET 一样不限制单次连接时长。
-
 v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `Job` 装箱，并让 Windows 的进程输出查询和 `timeout` 空清扫不再触发对应 Clippy 错误。这些已解决的 Rust 门禁问题不再作为活动缺陷跟踪；fork 的 Unix 子进程身份追踪仍适用，见下文。
 
 **v19.4.3 Windows 验收夹具适配（非产品缺陷）：** `eval/write-journal.test.ts` 的 Python 文件写入用例保留对两次写入快照的精确断言。初始文件仍是 LF；Python 文本模式的写入按平台断言换行（Windows 为 CRLF）。删除临时工作目录前释放该用例复用的 Python 内核，不修改产品行为。上游用例采用等效断言和清理顺序后移除此适配。
@@ -161,16 +150,6 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 上游状态：未提交。
 - 移除条件：上游取消时先移除加载占位并写入整批回退路径，再重放输入；不等待未完成的读取或写入，且迟到结果不影响草稿。视频预览仍有超时。
 
-##### 会话选择器加载完整列表后漏掉模糊匹配
-
-- 基线：`b28a3d938d`（v19.4.0；v19.4.1 仍受影响）。
-- 症状：完整会话列表异步抵达后，当前查询的拼写近似匹配可能漏掉后来加载的会话。
-- 根因：列表更新了搜索数据，却没有为当前查询重新安排模糊搜索。
-- 本地修复：`ui/overlays/pickers/session-selector.tsx` 在当前范围采用完整列表时重建模糊结果；仍尊重手动选中和关闭后的取消。
-- 验证：Windows 门禁中 `session-selector-search.test.ts` 11 通过。
-- 上游状态：未提交。
-- 移除条件：上游可用完整列表重新计算当前模糊查询，且不恢复已取消的搜索。
-
 ##### 浏览器动作使用过期 ARIA 引用
 
 - 基线：`b28a3d938d`（v19.4.0；v19.4.1 仍受影响）。
@@ -238,18 +217,6 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 上游状态：已提交 [PR #21405](https://github.com/can1357/oh-my-pi/pull/21405)。
 - 本轮复核：保留。上游 `recentOutputText` 仍按文本剥离尾部提示，未覆盖正文与提示长相相同的场景。当前候选待复验。
 - 移除条件：上游改为按结构化元数据过滤运行器提示后删除本地改动。
-
-##### CentOS 7 的 bash 4.2 无法导入 obash 导出的函数
-
-- 基线：`828ffec8b1`（v19.3.0；`upstream/main` `c1d4e56d48` 同样存在）
-- 分类：上游源码缺陷，本地修复保留。
-- 症状：CentOS 7 运行 `omp-shell` 的 `background_commands_keep_fork_environment_and_cwd` 时，`export -f f` 后的 `bash -c f` 报 `bash: f: command not found`；`env` 中 obash 只导出 `BASH_FUNC_f%%`，而 CentOS 7 的 bash 4.2 只识别 `BASH_FUNC_f()`。
-- 根因：bash 4.3+ 用 `BASH_FUNC_name%%` 传递导出函数，bash 4.2 用 `BASH_FUNC_name()`；obash 的 `build_env` 只发 `%%`，且 `Shell::create`、嵌套 shell 和宿主环境过滤只识别 `%%`。
-- 本地修复：`crates/shell/src/bash/vm/command.rs` 的 `build_env` 为每个导出函数同时发 `BASH_FUNC_name%%` 与 `BASH_FUNC_name()`；`crates/shell/src/bash/vm/mod.rs` 新增 `exported_function_name()`，`Shell::create` 与 `nested.rs` 的 `fresh_shell` 同时接受两种后缀；`shell.rs` 的 `should_skip_env_var` 过滤两种拼写。
-- 验证：CentOS 7 WSL2 上 `cargo nextest run -p omp-shell -E 'test(background_commands_keep_fork_environment_and_cwd)'` 为 1 passed / 0 failed；`env` 同时包含两种拼写时，bash 4.2.46 与 bash 5.2.21 的 `bash -c f` 都输出 `hi`；`bun run fmt:rs` exit 0。
-- 上游状态：已提交 [PR #21402](https://github.com/can1357/oh-my-pi/pull/21402)。
-- 本轮复核：保留。上游导出及两处导入仍只识别 `BASH_FUNC_name%%`。CentOS 7 实机待复验。
-- 移除条件：上游 obash 同时导入/导出两种 BASH_FUNC 拼写，或在 CI 覆盖 bash 4.2 与 4.3+ 后删除本地适配。
 
 ##### CentOS 7（glibc 2.17）下 xkb memfd 测试无法链接
 

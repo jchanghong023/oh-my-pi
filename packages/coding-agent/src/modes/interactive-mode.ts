@@ -102,7 +102,6 @@ import {
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
-import guidedGoalInterviewPrompt from "../prompts/goals/guided-goal-interview.md" with { type: "text" };
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
@@ -414,6 +413,7 @@ import {
 	cfgExtensionHandlersModeControl,
 	cfgExtensionTranscriptPresenters,
 } from "../extensibility/settings";
+import { renderGuidedGoalInterview } from "../goals/guided-interview";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
@@ -1766,6 +1766,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			onRenderError: (customType, error) =>
 				logger.warn("Extension message renderer failed", { customType, error: String(error) }),
 			imageLinks: (_message, images) => imageLinksForMessage(images, this.viewSession.sessionManager),
+			showImages: this.#display.showImages,
 			skillPath: name => this.skillCommands.get(`skill:${name}`)?.filePath,
 			actions: () => true,
 			hour12: this.shell.hour12,
@@ -3155,14 +3156,20 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showError("Stop /loopn before starting /loop.");
 			return undefined;
 		}
-		if (this.loopModeEnabled) {
-			this.disableLoopMode();
-			return undefined;
-		}
 		const parsed = parseLoopArgs(args);
 		if (typeof parsed === "string") {
 			this.showError(parsed);
 			return undefined;
+		}
+		if (this.loopModeEnabled) {
+			// `/loop <prompt>` on an active loop replaces its prompt (typed input only steers it);
+			// a bare `/loop` turns the loop off.
+			if (!parsed.prompt) {
+				this.disableLoopMode();
+				return undefined;
+			}
+			this.setLoopPrompt(parsed.prompt);
+			return parsed.prompt;
 		}
 		this.#enableLoopMode(parsed.limit, parsed.condition, Boolean(parsed.prompt));
 		// The dispatcher submits an inline prompt as the first iteration, like typing it after enabling.
@@ -5875,9 +5882,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const marker = "\uFFFC";
 			const initialRich = input?.richText?.length ? input.richText : undefined;
 			const initial = rest?.trim();
-			const template = prompt.render(guidedGoalInterviewPrompt, {
-				initial: initialRich ? marker : initial || undefined,
-			});
+			const template = renderGuidedGoalInterview(initialRich ? marker : initial);
 			const at = initialRich ? template.indexOf(marker) : -1;
 			const kickoff = at < 0 ? template : template.slice(0, at) + (initial ?? "") + template.slice(at + 1);
 			const richText =

@@ -39,7 +39,6 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
-import type { LongLogReadScope } from "../tools/registry";
 import { owningSessionId } from "../tools/session-id";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
@@ -136,8 +135,6 @@ export interface StructuredSubagentRequest {
 	 */
 	steps?: string[];
 	agent?: string;
-	/** Host-only grant passed by automatic log delegation, not a task argument. */
-	longLogReadScope?: LongLogReadScope;
 	/**
 	 * Model chosen by host code (SDK callers, `omp cleanse --model`).
 	 * Not gated by `task.perCallModel`.
@@ -197,6 +194,8 @@ export interface StructuredSubagentRequest {
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
+	/** See {@link ExecutorOptions.onAgentRegistered}. */
+	onAgentRegistered?: ExecutorOptions["onAgentRegistered"];
 	/** See {@link ExecutorOptions.onToolResult}. */
 	onToolResult?: (result: SubagentToolResult) => void;
 	/** See {@link ExecutorOptions.onWakeJob}. */
@@ -744,17 +743,15 @@ function buildExecutorOptions(
 	lease: ArtifactLease,
 	id: string,
 ): ExecutorOptions {
-	const { session, longLogReadScope } = request;
-	const { skills, autoloadSkills } = longLogReadScope
-		? { skills: [], autoloadSkills: [] }
-		: resolveAutoloadSkills(session, policy.agent);
+	const { session } = request;
+	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
-	const restrictToolNames = longLogReadScope !== undefined || policy.planMode || session.restrictToolNames === true;
+	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
 		cwd: session.cwd,
 		costGate: session.costGate,
-		additionalDirectories: longLogReadScope ? [] : session.additionalDirectories,
+		additionalDirectories: session.additionalDirectories,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		agent: policy.effectiveAgent,
@@ -800,18 +797,19 @@ function buildExecutorOptions(
 		sessionFile: lease.sessionFile,
 		persistArtifacts: !lease.temporary,
 		artifactsDir: lease.artifactsDir,
-		enableLsp: !longLogReadScope && policy.enableLsp,
-		enableIrc: !longLogReadScope && policy.enableIrc,
+		enableLsp: policy.enableLsp,
+		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
 		restrictToolNames,
-		longLogReadScope,
-		// The opt-in belongs to a restricted parent and cannot widen a scoped log grant.
-		allowRestrictedExtensionTools: !longLogReadScope && session.allowRestrictedExtensionTools,
-		keepAlive: longLogReadScope ? false : request.keepAlive,
+		// The opt-in belongs to a restricted parent; plan mode restricting an
+		// unrestricted parent's child does not admit extension tools.
+		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
+		keepAlive: request.keepAlive,
 		signal: request.signal,
 		eventBus: session.eventBus,
 		subagentEventBus: session.subagentEventBus,
 		onProgress: request.onProgress,
+		onAgentRegistered: request.onAgentRegistered,
 		onToolResult: request.onToolResult,
 		onWakeJob: request.onWakeJob,
 		authStorage: session.authStorage,
@@ -819,20 +817,20 @@ function buildExecutorOptions(
 		settings: session.settings,
 		asyncJobManager: session.asyncJobManager,
 		inheritedSessionAgents: session.getSessionAgents?.(),
-		inheritedNamedSecrets: longLogReadScope ? undefined : session.getNamedSecrets?.(),
-		inheritedSecretKeyDir: longLogReadScope ? undefined : session.secretKeyDir,
+		inheritedNamedSecrets: session.getNamedSecrets?.(),
+		inheritedSecretKeyDir: session.secretKeyDir,
 		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,
 		mcpToolScope: session.mcpToolScope,
 		enableMCP,
-		customTools: longLogReadScope ? undefined : request.customTools,
+		customTools: request.customTools,
 		workPoolYieldItems: request.workPoolYieldItems,
-		contextFiles: longLogReadScope ? undefined : session.contextFiles,
-		noContextFiles: longLogReadScope ? true : session.noContextFiles,
+		contextFiles: session.contextFiles,
+		noContextFiles: session.noContextFiles,
 		skills,
 		autoloadSkills,
-		workspaceTree: longLogReadScope ? undefined : session.workspaceTree,
+		workspaceTree: session.workspaceTree,
 		promptTemplates: session.promptTemplates,
-		rules: longLogReadScope ? [] : session.rules,
+		rules: session.rules,
 		// Root policy and module paths have separate jobs: the live policy drives
 		// recursive sub-discovery; preloaded paths only avoid re-scanning/reusing
 		// parent-bound extension instances while constructing the child.
@@ -841,7 +839,7 @@ function buildExecutorOptions(
 		// whole session graph alive for as long as the child can be revived.
 		extensionRoots: session.effectiveExtensionRoots,
 		preloadedExtensionPaths: restrictToolNames ? [] : session.extensionPaths,
-		preloadedPreparedExtensions: longLogReadScope ? undefined : session.preparedExtensions,
+		preloadedPreparedExtensions: session.preparedExtensions,
 		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,
 		localProtocolOptions,
 		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
@@ -860,7 +858,7 @@ async function loadPlanReference(
 	request: StructuredSubagentRequest,
 	policy: EffectiveSubagentPolicy,
 ): Promise<{ path: string; content: string } | undefined> {
-	if (policy.planMode || request.longLogReadScope) return undefined;
+	if (policy.planMode) return undefined;
 	return loadOverallPlanReference(
 		request.session.getPlanReferencePath?.() ?? "local://PLAN.md",
 		sessionLocalProtocolOptions(request.session),
@@ -1028,7 +1026,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
-		if (!request.longLogReadScope) await refreshSkillsForAutoload(request.session, policy.agent);
+		await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;

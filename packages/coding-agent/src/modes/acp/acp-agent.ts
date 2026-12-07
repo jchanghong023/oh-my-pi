@@ -69,12 +69,13 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
+import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
-import type { UsageStatistics } from "../../session/session-entries";
-import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import type { SessionHeader, UsageStatistics } from "../../session/session-entries";
+import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -392,6 +393,8 @@ type AcpCompactionNotification = {
 type ManagedSessionRecord = {
 	/** Stable ACP handle, independent of the underlying durable session. */
 	readonly protocolSessionId: string;
+	/** The original file materialized by session/new, not a subsequent session behind this handle. */
+	readonly newSessionStub: { file: string; header: SessionHeader } | undefined;
 	session: AgentSession;
 	setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined;
 	mcpManager: MCPManager | undefined;
@@ -1161,7 +1164,10 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
-		const sessions = await this.#listStoredSessions(params.cwd ?? undefined);
+		// An unprompted session/new stub is not history; load by id still finds it.
+		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
+			session => !isEmptySession(session),
+		);
 		const offset = this.#parseCursor(params.cursor ?? undefined);
 		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
 		const nextOffset = offset + paged.length;
@@ -1201,6 +1207,10 @@ export class AcpAgent implements Agent {
 		if (!record) {
 			return {};
 		}
+		// Only an explicit close of the original session/new stub may discard it.
+		// Connection teardown keeps open threads for clients to restore on restart.
+		const stub = record.newSessionStub;
+		if (stub) record.session.sessionManager.dropOnCloseIfEmpty(stub);
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
 	}
@@ -1860,13 +1870,23 @@ export class AcpAgent implements Agent {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
+		const manager = session.sessionManager;
+		const file = manager.getSessionFile();
+		const header = manager.getHeader();
+		const newSessionStub = file && header && !manager.isSessionOnDisk() ? { file, header } : undefined;
 		try {
-			await session.sessionManager.ensureOnDisk();
+			await manager.ensureOnDisk();
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
+		return await this.#registerPreparedSession(
+			session,
+			mcpServers,
+			setToolUIContext,
+			session.sessionId,
+			newSessionStub,
+		);
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
@@ -1970,8 +1990,9 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined,
 		protocolSessionId = session.sessionId,
+		newSessionStub?: ManagedSessionRecord["newSessionStub"],
 	): Promise<ManagedSessionRecord> {
-		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
+		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId, newSessionStub);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
 		session.setClientBridge({
@@ -2004,9 +2025,11 @@ export class AcpAgent implements Agent {
 		session: AgentSession,
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined = undefined,
 		protocolSessionId = session.sessionId,
+		newSessionStub?: ManagedSessionRecord["newSessionStub"],
 	): ManagedSessionRecord {
 		return {
 			protocolSessionId,
+			newSessionStub,
 			session,
 			setToolUIContext,
 			mcpManager: undefined,
@@ -3361,6 +3384,7 @@ export class AcpAgent implements Agent {
 				getSystemPrompt: () => record.session.systemPrompt,
 				getSkills: () => record.session.skills,
 				setSkillHidden: (name, hidden) => record.session.setSkillHidden(name, hidden),
+				getContextBreakdown: () => computeSessionContextBreakdownWithSavings(record.session),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},

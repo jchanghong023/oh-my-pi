@@ -100,6 +100,27 @@ describe("extractProfileFlags", () => {
 		expect(extractProfileFlags(["--system-prompt", "-P", "work"]).profile).toBeUndefined();
 	});
 
+	it("selects -P after an extension-owned --skill without consuming the prompt", () => {
+		const extracted = extractProfileFlags(["--skill", "-P", "work", "follow up"]);
+		expect(extracted.profile).toBe("work");
+		const parsed = parseArgs(extracted.argv, new Map([["skill", { type: "boolean" }]]));
+		expect(parsed.unknownFlags.get("skill")).toBe(true);
+		expect(parsed.skillPaths).toBeUndefined();
+		expect(parsed.messages).toEqual(["follow up"]);
+		expect(parseArgs(extracted.argv).skillPaths).toBeUndefined();
+	});
+
+	it("keeps built-in --skill paths and the end-of-options boundary", () => {
+		const extracted = extractProfileFlags(["--skill", "./local-skill", "--skill=-local", ...end]);
+		expect(extracted.profile).toBeUndefined();
+		const parsed = parseArgs(extracted.argv);
+		expect(parsed.skillPaths).toEqual(["./local-skill", "-local"]);
+		expect(parsed.messages).toEqual([...profile, ...alias]);
+		const bare = extractProfileFlags(["--skill", ...end]);
+		expect(bare.profile).toBeUndefined();
+		expect(parseArgs(bare.argv).messages).toEqual([...profile, ...alias]);
+	});
+
 	it.each([
 		["--profile", "--profile requires a profile name"],
 		["--alias", "--alias requires a command name"],

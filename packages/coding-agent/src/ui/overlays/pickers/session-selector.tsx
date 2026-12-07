@@ -248,6 +248,26 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	onCleanup(() => {
 		alive = false;
 	});
+	/** Replace the listing; its new search plan needs its own fuzzy scan for the active query. */
+	const adoptComplete = (
+		complete: Promise<readonly SessionSelectorEntry[]> | undefined,
+		listingScope: "folder" | "all",
+	): void => {
+		void complete?.then(
+			sessions => {
+				const target = listingScope === "folder" ? folderSessions : global;
+				if (!alive || target.peek() === sessions) return;
+				batch(() => {
+					target.set(sessions);
+					if (scope() !== listingScope) return;
+					fuzzy.set(undefined);
+					if (!settleCancelledForSelection) scheduleSettle(query());
+				});
+			},
+			() => {},
+		);
+	};
+	adoptComplete(props.completeSessions, "folder");
 
 	const withEdits = (list: readonly SessionSelectorEntry[]): SessionSelectorEntry[] =>
 		list
@@ -423,27 +443,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			runSettle(trimmed);
 		}, HISTORY_MERGE_DEBOUNCE_MS);
 	};
-
-	/** Replace the listing; its new search plan needs its own fuzzy scan for the active query. */
-	const adoptComplete = (
-		complete: Promise<readonly SessionSelectorEntry[]> | undefined,
-		listingScope: "folder" | "all",
-	): void => {
-		void complete?.then(
-			sessions => {
-				const target = listingScope === "folder" ? folderSessions : global;
-				if (!alive || target.peek() === sessions) return;
-				batch(() => {
-					target.set(sessions);
-					if (scope() !== listingScope) return;
-					fuzzy.set(undefined);
-					if (!settleCancelledForSelection) scheduleSettle(query());
-				});
-			},
-			() => {},
-		);
-	};
-	adoptComplete(props.completeSessions, "folder");
 
 	const selectAt = (index: number): void => {
 		const target = visible()[index];
@@ -625,7 +624,12 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			message.set({ kind: "loading", text: "Loading all projects…" });
 			try {
 				const listing = await props.loadAllSessions();
-				if (!alive) return;
+				if (!alive) {
+					// The picker is gone, but its completion promise must still
+					// consume a late rejection.
+					void listing.complete?.catch(() => {});
+					return;
+				}
 				global.set(listing.sessions);
 				adoptComplete(listing.complete, "all");
 				message.set(undefined);

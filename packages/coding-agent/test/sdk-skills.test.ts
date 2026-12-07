@@ -2,6 +2,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createSessionCommands, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent";
 import { cfgSkillsCustomDirectories } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -12,6 +14,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { cleanupTempHome } from "./helpers/temp-home-cleanup";
 
 function skillsSettings(extra: Record<string, unknown> = {}): Settings {
@@ -41,6 +44,81 @@ function createExtensionSkill(packageDir: string, skillName: string): void {
 const hasSkill = (skills: readonly Skill[], name: string) => skills.some(skill => skill.name === name);
 
 describe("createAgentSession skills option", () => {
+	it("loads skillPaths when skills is [] (the --no-skills case)", async () => {
+		const explicitDir = path.join(os.tmpdir(), `pi-explicit-skill-${Math.random().toString(36).slice(2)}`);
+		writeSkill(explicitDir, "demo-explicit", "explicit body");
+		try {
+			const session = await createSession({ skills: [], skillPaths: [explicitDir] });
+			expect(session.skills.map(skill => skill.name)).toEqual(["demo-explicit"]);
+		} finally {
+			removeSyncWithRetries(explicitDir);
+		}
+	});
+
+	it("lets a skillPaths skill replace a supplied skill of the same name", async () => {
+		const explicitDir = path.join(os.tmpdir(), `pi-explicit-dup-${Math.random().toString(36).slice(2)}`);
+		writeSkill(explicitDir, "demo-dup", "explicit body");
+		try {
+			const supplied: Skill = {
+				name: "demo-dup",
+				description: "supplied",
+				filePath: "/elsewhere/SKILL.md",
+				baseDir: "/elsewhere",
+				source: "custom:user",
+			};
+			const session = await createSession({ skills: [supplied], skillPaths: [explicitDir] });
+			const matches = session.skills.filter(skill => skill.name === "demo-dup");
+			expect(matches).toHaveLength(1);
+			expect(matches[0]!.filePath).not.toBe(supplied.filePath);
+		} finally {
+			removeSyncWithRetries(explicitDir);
+		}
+	});
+
+	it("keeps skillPaths loaded across a reloadSkills rediscovery", async () => {
+		const explicitDir = path.join(os.tmpdir(), `pi-explicit-reload-${Math.random().toString(36).slice(2)}`);
+		writeSkill(explicitDir, "demo-reload", "explicit body");
+		try {
+			const session = await createSession({ skillPaths: [explicitDir] });
+			await session.reloadSkills();
+			expect(hasSkill(session.skills, "demo-reload")).toBe(true);
+		} finally {
+			removeSyncWithRetries(explicitDir);
+		}
+	});
+
+	it("suggests and runs only the last same-named skillPaths skill before and after reload", async () => {
+		await using kit = new LeanSessionKit("@pi-sdk-explicit-duplicates-", { keys: ["mock"] });
+		const name = "sdk-explicit-duplicate";
+		const first = path.join(tempDir, "first-explicit");
+		const last = path.join(tempDir, "last-explicit", "SKILL.md");
+		writeSkill(path.join(tempDir, ".omp", "skills", name), name, "discovered body");
+		writeSkill(first, name, "first explicit body");
+		writeSkill(path.dirname(last), name, "last explicit body");
+		const session = await kit.start({
+			cwd: tempDir,
+			model: createMockModel({ handler: { content: ["Done"] } }),
+			settings: skillsSettings({ "skills.enableSkillCommands": true }),
+			skills: undefined,
+			skillPaths: [first, last],
+			bindProcessState: false,
+		});
+		const commands = await createSessionCommands(session);
+		const command = `/skill:${name}`;
+		async function expectSelected(args: string) {
+			expect((await commands.complete(command)).map(item => item.value)).toEqual([`${command} `]);
+			expect((await commands.submit(`${command} ${args}`)).agentInvoked).toBe(true);
+			const invocation = session.agent.state.messages.findLast(
+				message => message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE,
+			);
+			expect(invocation).toMatchObject({ details: { path: last, args } });
+		}
+
+		await expectSelected("initial");
+		await session.reloadSkills();
+		await expectSelected("reloaded");
+	});
+
 	let tempDir: string;
 	let tempHomeDir = "";
 	let originalHome: string | undefined;

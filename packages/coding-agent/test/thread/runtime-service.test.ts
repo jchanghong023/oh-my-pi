@@ -90,7 +90,7 @@ describe("runtime thread services: async jobs", () => {
 		try {
 			expect(await probe("tryRegister", manager, "Worker")).toEqual({
 				accepted: false,
-				message: "Background job limit reached (1). Wait for running jobs to finish or cancel one.",
+				message: expect.stringMatching(/Background job limit reached \(1\).*"Main" 1/),
 			});
 			expect(manager.getRunningJobs().map(job => job.id)).toEqual([root]);
 		} finally {

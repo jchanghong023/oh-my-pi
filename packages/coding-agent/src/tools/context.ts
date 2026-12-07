@@ -4,7 +4,6 @@ import type { ExtensionUIContext } from "../extensibility/extensions/types";
 import type { ApprovalBroker } from "./approval";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
-import type { LongLogReadScope } from "./registry";
 
 export interface ToolSecretBoundary {
 	prepareArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
@@ -37,10 +36,6 @@ declare module "@oh-my-pi/pi-agent-core" {
 		rawImages?: boolean;
 		/** A program consumes the result (eval's tool bridge, tool commands): no artifact spill or display notices; `:raw` reads whole. */
 		programmatic?: boolean;
-		/** Cursor edit preparation needs original source text, not a log summary. */
-		editMaterialization?: boolean;
-		/** Host grant for inline long-log delegation; never supplied by model arguments. */
-		longLogReadScope?: LongLogReadScope;
 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
 		parentToolCallId?: string;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */

@@ -18,7 +18,6 @@ import { isTaskToolDetails } from "./task-details";
 import * as path from "node:path";
 import type {
 	AgentTool,
-	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ToolSpeculationPolicy,
@@ -26,7 +25,6 @@ import type {
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
-import type { LongLogReadScope } from "../tools/registry";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
@@ -35,7 +33,8 @@ import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination
 import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
-import { AgentRegistry, isResumable } from "../registry/agent-registry";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import { type AgentRef, AgentRegistry, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
@@ -46,6 +45,7 @@ import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
 import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
+import { AGENT_KILL_LABEL } from "../session/messages";
 import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { isBundledDeveloperTestAgent } from "./agents";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
@@ -491,7 +491,6 @@ interface SyncSpawnRef {
 	index: number;
 	run?: SpawnRun;
 	preAllocatedId?: string;
-	longLogReadScope?: LongLogReadScope;
 }
 
 /** Merged view of a sync spawn set's payloads: joined text plus flattened results/usage/paths. */
@@ -1001,9 +1000,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number;
 		agentId?: string;
 		detached: boolean;
-		longLogReadScope?: LongLogReadScope;
 	}): SpawnRun {
 		const { agentId } = spawn;
+		let registeredRef: AgentRef | undefined;
 		const onWakeJob =
 			spawn.detached && agentId ? (update: WakeJobUpdate) => this.#wakeJobSinks.get(agentId)?.(update) : undefined;
 		return new SpawnRun(
@@ -1020,11 +1019,32 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					run.timing,
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
-					spawn.longLogReadScope,
 					onWakeJob,
+					ref => {
+						registeredRef = ref;
+					},
 				),
 			{ agentId, detached: spawn.detached },
+			async () => {
+				if (registeredRef) await this.#retireDiscarded(registeredRef);
+			},
 		);
+	}
+
+	/**
+	 * Kill the agent of a discarded speculative run (#22001). No job or call
+	 * result ever carries its outcome, so left alone it would idle, park, and
+	 * read as one of this session's children that never reported back.
+	 */
+	async #retireDiscarded(ref: AgentRef): Promise<void> {
+		const { id: agentId } = ref;
+		try {
+			if (AgentRegistry.global().get(agentId) !== ref || ref.status === "aborted") return;
+			if (ref.status === "running") await ref.session?.abort({ reason: AGENT_KILL_LABEL });
+			await AgentLifecycleManager.global().release(agentId, ref, { tombstone: true });
+		} catch (error) {
+			logger.warn("task: failed to retire discarded speculative agent", { agentId, error: String(error) });
+		}
 	}
 
 	/**
@@ -1072,14 +1092,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * normalized task params rather than smuggling internal policy over the
 	 * task wire contract.
 	 */
-	#resolveSpawnPreflight(params: TaskParams, longLogReadScope?: LongLogReadScope) {
+	#resolveSpawnPreflight(params: TaskParams) {
 		return resolveEffectiveSubagentPolicy({
 			session: this.session,
 			invocationKind: "task",
 			assignment: spawnAssignment(params),
 			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
 			agent: params.agent,
-			longLogReadScope,
 			...spawnModelFields(params),
 			...this.#resultParams(params),
 			...this.#effortParams(params),
@@ -1111,14 +1130,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		rawParams: unknown,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
-		context?: AgentToolContext,
 	): Promise<AgentToolResult<TaskToolDetails>> {
-		const longLogReadScope = context?.longLogReadScope;
-		// Internal delegation isn't a streamed model call and never owns a speculative launch.
-		const launchSession = longLogReadScope ? undefined : this.#launchSessions.get(toolCallId);
-		if (launchSession) this.#launchSessions.delete(toolCallId);
+		const launchSession = this.#launchSessions.get(toolCallId);
+		this.#launchSessions.delete(toolCallId);
 		try {
-			return await this.#dispatch(toolCallId, rawParams, launchSession, longLogReadScope, signal, onUpdate);
+			return await this.#dispatch(toolCallId, rawParams, launchSession, signal, onUpdate);
 		} finally {
 			// No-op once dispatch adopted; otherwise nothing launched early may outlive the call.
 			launchSession?.discard("task call settled without adopting speculative launches");
@@ -1129,7 +1145,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		toolCallId: string,
 		rawParams: unknown,
 		launchSession: TaskLaunchSession | undefined,
-		longLogReadScope: LongLogReadScope | undefined,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
@@ -1170,7 +1185,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const preflights = await Promise.all(
 			normalizedSpawnParams.map(async spawn => {
 				try {
-					return { policy: await this.#resolveSpawnPreflight(spawn, longLogReadScope) };
+					return { policy: await this.#resolveSpawnPreflight(spawn) };
 				} catch (error) {
 					return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
 				}
@@ -1195,10 +1210,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const policies = preflights.map(preflight => preflight.policy!);
 		const itemBlocking = policies.map(policy => policy.effectiveAgent.blocking === true);
 
-		// Internal log delegation always waits for the result. Otherwise only
-		// items whose agent type declares `blocking: true` wait inline when
-		// async execution is available.
-		const asyncEnabled = !longLogReadScope && cfgAsyncEnabled.get(this.session.settings);
+		// Execution mode is per item: an item whose agent type declares
+		// `blocking: true` runs inline on this turn (the parent waits on its
+		// result); every other item becomes a background job when async
+		// execution is available.
+		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
 		const manager = asyncEnabled ? this.session.asyncJobManager : undefined;
 		const asyncItems = manager ? spawnItems.filter((_, index) => !itemBlocking[index]) : [];
 		// Runs started while the call streamed. An item runs detached iff it
@@ -1217,7 +1233,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const ircEnabled = isSessionIrcEnabled(this.session);
 
 		if (!manager || asyncItems.length === 0) {
-			// Inline delegation, async unavailable, or every item's agent type is `blocking: true`.
+			// Sync fallback: async execution disabled, orphaned host that never
+			// wired a job manager, or every item's agent type declares
+			// `blocking: true`.
 			if (asyncEnabled && !this.session.asyncJobManager) {
 				logger.warn("task: no AsyncJobManager registered; falling back to sync execution");
 			}
@@ -1237,7 +1255,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const result = await this.#executeSyncFanout(
 				toolCallId,
 				params,
-				spawnItems.map((item, index) => ({ item, index, run: adopted.get(index), longLogReadScope })),
+				spawnItems.map((item, index) => ({ item, index, run: adopted.get(index) })),
 				defaultAgent,
 				signal,
 				onUpdate,
@@ -1782,7 +1800,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	/**
-	 * Sync fan-out: run every spawn to completion inline and merge the
+	 * Sync fan-out (async unavailable, or every item's agent type is
+	 * `blocking: true`): run every spawn to completion inline and merge the
 	 * per-spawn payloads into a single tool result, an error when any spawn's
 	 * payload is. The session-scoped semaphore still bounds concurrency across
 	 * parallel task calls.
@@ -1805,7 +1824,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: spawn.index,
 					agentId: spawn.preAllocatedId,
 					detached: false,
-					longLogReadScope: spawn.longLogReadScope,
 				});
 			run.attach({ signal, onUpdate });
 			return await run.result;
@@ -1884,7 +1902,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						index: spawn.index,
 						agentId: spawn.preAllocatedId,
 						detached: false,
-						longLogReadScope: spawn.longLogReadScope,
 					});
 				run.attach({
 					signal: workerSignal,
@@ -1938,8 +1955,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
-		longLogReadScope?: LongLogReadScope,
 		onWakeJob?: (update: WakeJobUpdate) => void,
+		onAgentRegistered?: StructuredSubagentRequest["onAgentRegistered"],
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
@@ -1953,7 +1970,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				context,
 				steps: params.steps,
 				agent: params.agent,
-				longLogReadScope,
 				...spawnModelFields(params),
 				...this.#resultParams(params),
 				...this.#effortParams(params),
@@ -1985,6 +2001,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				signal,
 				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),
 				...(onWakeJob ? { onWakeJob } : {}),
+				onAgentRegistered,
 				onProgress: progress => {
 					latestProgress = { ...progress, recentTools: progress.recentTools.slice() };
 					onUpdate?.({

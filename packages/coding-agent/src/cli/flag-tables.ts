@@ -69,6 +69,8 @@ const LIST_FIELDS = {
 	/** Workspace directories beyond cwd for this session. */
 	"--add-dir": "addDir",
 	"--hook": "hooks",
+	/** Skill file or directory loaded in addition to discovered skills; repeatable. */
+	"--skill": "skillPaths",
 	"--extension": "extensions",
 	"-e": "extensions",
 	"--trusted-extension": "trustedExtensions",
@@ -292,7 +294,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set(
  * Built-in string flags common boolean extensions shadow: they take a value-like successor
  * (`--plan opus`), but a flag-looking one stays a flag (`--plan --profile work`).
  */
-export const EXTENSION_SHADOWABLE_STRING_FLAGS: ReadonlySet<string> = new Set(["--plan"]);
+export const EXTENSION_SHADOWABLE_STRING_FLAGS: ReadonlySet<string> = new Set(["--plan", "--skill"]);
 
 /** Marker the profile bootstrap leaves where stripping `--profile`/`--alias` would join argv tokens. */
 export const PROFILE_BOOTSTRAP_BOUNDARY_ARG = "--omp-profile-boundary";

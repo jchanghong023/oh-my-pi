@@ -18,7 +18,10 @@ import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { mockDiscovery, taskResult, taskSession, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
+import { fakeSession, mockCreateAgentSession } from "../helpers/ucodingagen9";
 
 const authorizer: SpeculativeLaunchAuthorizer = {
 	authorizeLaunch: async () => ({ allowed: true }),
@@ -224,6 +227,121 @@ describe("task speculative launch", () => {
 		const adopted = await session.adopt([{ agent: "task", name: "Alpha", task: "Do A.", context: "ctx" }]);
 		expect(adopted.size).toBe(0);
 		expect(startedIds.size).toBe(0);
+	});
+});
+
+describe("discarded speculative launch", () => {
+	const createManager = useJobManagers();
+
+	// #22001: an agent aborted mid-turn because its call changed after launch
+	// has no job and no call result, so nothing ever reports it. It must end
+	// killed, not idle → parked as a resumable child that never reported back.
+	it("kills the agent it started instead of leaving it resumable", async () => {
+		mockDiscovery([{ ...testAgent(), blocking: true }]);
+		const manager = createManager();
+		const tool = await TaskTool.create(
+			taskSession(
+				{ "async.enabled": true, "task.batch": true },
+				{
+					asyncJobManager: manager,
+					getAgentId: () => "Main",
+					agentRegistry: AgentRegistry.global(),
+					agentLifecycle: () => AgentLifecycleManager.global(),
+				},
+			),
+		);
+		const session = (await tool.speculation.stream.open({
+			coordinator: authorizer,
+			parentToolCallId: toolCall.id,
+		})) as TaskLaunchSession;
+
+		const reading = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		const fake = fakeSession({
+			onPrompt: async child => {
+				child.say({
+					role: "assistant",
+					content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src" } }],
+					stopReason: "toolUse",
+				});
+				reading.resolve();
+				await aborted.promise;
+			},
+			onAbort: () => aborted.resolve(),
+			extra: { model: { api: "anthropic-messages" } },
+		});
+		mockCreateAgentSession(() => {
+			AgentRegistry.global().register({
+				id: "Alpha",
+				displayName: "Alpha",
+				kind: "sub",
+				parentId: "Main",
+				session: fake.session,
+				status: "running",
+			});
+			return fake.session;
+		});
+		const killed = Promise.withResolvers<void>();
+		AgentRegistry.global().onChange(event => {
+			if (event.ref.id === "Alpha" && event.ref.status === "aborted") killed.resolve();
+		});
+
+		session.update(toolCall, alphaClosed);
+		await reading.promise;
+		session.finalize({
+			toolCall,
+			args: { ...args, tasks: [{ ...args.tasks[0], task: "Do something else." }, args.tasks[1]] },
+		});
+		await killed.promise;
+
+		expect(AgentRegistry.global().get("Alpha")?.session).toBeFalsy();
+		expect(AgentLifecycleManager.global().has("Alpha")).toBe(false);
+		expect(fake.disposes).toBe(1);
+	});
+
+	it("does not kill another root's same-ID agent when a detached launch was never admitted", async () => {
+		mockDiscovery([testAgent()]);
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const other = fakeSession();
+		const ref = registry.register({
+			id: "Alpha",
+			displayName: "Alpha",
+			kind: "sub",
+			parentId: "Main",
+			history: { rootSessionId: "first-root" },
+			session: other.session,
+			status: "idle",
+		});
+		lifecycle.adopt(ref.id, { idleTtlMs: 0 }, ref);
+
+		const tool = await TaskTool.create(
+			taskSession(
+				{ "async.enabled": true, "task.batch": true },
+				{
+					asyncJobManager: createManager(),
+					getAgentId: () => "Main",
+					getSessionId: () => "second-root",
+					agentRegistry: registry,
+					agentLifecycle: () => lifecycle,
+				},
+			),
+		);
+		const session = (await tool.speculation.stream.open({
+			coordinator: authorizer,
+			parentToolCallId: toolCall.id,
+		})) as TaskLaunchSession;
+		session.update(toolCall, alphaClosed);
+		const adopted = await session.adopt([{ agent: "task", name: "Alpha", task: "Do A.", context: "ctx" }]);
+		const run = adopted.get(0)!;
+		expect(run.identity.agentId).toBe(ref.id);
+		run.discard("background job was not admitted");
+		await expect(run.result).rejects.toThrow("background job was not admitted");
+
+		expect(registry.get("Alpha")).toBe(ref);
+		expect(ref.session).toBe(other.session);
+		expect(lifecycle.has("Alpha", ref)).toBe(true);
+		expect(other.disposes).toBe(0);
 	});
 });
 

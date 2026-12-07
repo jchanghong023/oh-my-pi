@@ -566,9 +566,9 @@ function encodeCursorResult<T extends object>(result: T, onEncoded: () => void):
 function createCursorExecHandlersCodec(handlers: CursorExecHandlers, onEncoded: () => void): CursorExecHandlers {
 	const sourcePiRead = handlers.piRead;
 	const piRead: CursorExecHandlers["piRead"] = sourcePiRead
-		? async (call, frame) => {
+		? async call => {
 				const args = decodeCursorArgs(call.args);
-				const result = await sourcePiRead.call(handlers, args === call.args ? call : { ...call, args }, frame);
+				const result = await sourcePiRead.call(handlers, args === call.args ? call : { ...call, args });
 				return encodeCursorResult(result, onEncoded);
 			}
 		: undefined;

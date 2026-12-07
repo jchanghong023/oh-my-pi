@@ -29,6 +29,7 @@ import {
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
+import { parseWorkModeId } from "../work-modes/definitions";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
@@ -1186,12 +1187,10 @@ export class SessionManager {
 	#deferredPublishGen = 0;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
 	#forceFileCreation = false;
-	/**
-	 * Armed only when this manager observed a draft sidecar lifecycle that
-	 * materialized an otherwise metadata-only session file. Explicit
-	 * ensureOnDisk() callers (ACP session/new, handoff) must survive close().
-	 */
+	/** Armed only for a metadata-only file materialized by a draft sidecar lifecycle. */
 	#draftOnlySessionCleanupArmed = false;
+	/** ACP's explicit close may discard only the exact stub created by session/new. */
+	#emptyCloseStub: { file: string; header: SessionHeader } | undefined;
 
 	/**
 	 * Collab replication tap: invoked for every appended entry with the
@@ -3221,6 +3220,15 @@ export class SessionManager {
 	}
 
 	/**
+	 * Discard the original ACP stub on `close()` if it has not been replaced
+	 * or gained durable state. Never transfer cleanup to the session that
+	 * later happens to be open behind the same ACP handle.
+	 */
+	dropOnCloseIfEmpty(stub: { file: string; header: SessionHeader }): void {
+		this.#emptyCloseStub = stub;
+	}
+
+	/**
 	 * Force the session onto disk even with no assistant message yet (ACP
 	 * session/new must create a discoverable file immediately).
 	 */
@@ -3386,20 +3394,30 @@ export class SessionManager {
 	}
 
 	/**
-	 * Drop only session files that this manager saw materialized for a draft and
-	 * that still contain no durable conversation or extension state. Explicit
-	 * ensureOnDisk() records (ACP session/new, handoff) stay resumable.
+	 * Drop a draft-only file or an explicitly discarded ACP stub, provided it
+	 * still holds no durable state. Connection teardown alone does not arm
+	 * ACP cleanup, so other explicitly materialized sessions stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
-		if (!this.#draftOnlySessionCleanupArmed) return;
+		const stub = this.#emptyCloseStub;
+		this.#emptyCloseStub = undefined;
 		const sessionFile = this.#sessionFile;
+		const header = this.#header;
+		const discardStub = stub !== undefined && stub.file === sessionFile && stub.header === header;
+		if (!this.#draftOnlySessionCleanupArmed && !discardStub) return;
+		// A named work mode can be saved without a prompt. Ordinary Plan metadata is still disposable.
+		const isEmptyEntry = discardStub
+			? (entry: SessionEntry) =>
+					isDraftOnlyMetadataEntry(entry) &&
+					!(entry.type === "mode_change" && entry.mode === "vibe" && parseWorkModeId(entry.data?.workModeId))
+			: isDraftOnlyMetadataEntry;
 		if (!sessionFile || !this.#storage.existsSync(sessionFile)) {
 			this.#draftOnlySessionCleanupArmed = false;
 			return;
 		}
 		const draftPath = this.#draftPath();
 		if (draftPath && this.#storage.existsSync(draftPath)) return;
-		if (!this.#entries.every(isDraftOnlyMetadataEntry)) {
+		if (!this.#entries.every(isEmptyEntry)) {
 			await this.#clearDraftOnlySessionMarker();
 			this.#draftOnlySessionCleanupArmed = false;
 			return;
@@ -3413,12 +3431,15 @@ export class SessionManager {
 			const artifactsDir = this.getArtifactsDir();
 			const deleted = await this.#storage.deleteSessionWithArtifactsIf(sessionFile, content => {
 				// An `/annotate` draft is work in progress the session must keep.
-				if (artifactsDir && hasAnnotationDraftsSync(artifactsDir, this.#header.id)) return false;
+				if (artifactsDir && hasAnnotationDraftsSync(artifactsDir, header.id)) return false;
 				const onDisk = parseSessionContent(content);
+				const diskHeader = onDisk.entries[0];
 				return (
 					!onDisk.invalidHeader &&
 					onDisk.malformedRecords === 0 &&
-					(onDisk.entries.slice(1) as SessionEntry[]).every(isDraftOnlyMetadataEntry)
+					diskHeader?.type === "session" &&
+					diskHeader.id === header.id &&
+					onDisk.entries.every((entry, index) => index === 0 || isEmptyEntry(entry as SessionEntry))
 				);
 			});
 			if (!deleted) {
@@ -5408,6 +5429,8 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			...(entry.allowReadOnlyMCP === true ? { allowReadOnlyMCP: true } : undefined),
 			readSummarize: entry.readSummarize,
 			memory: entry.memory,
+			skills: entry.skills,
+			hiddenSkills: entry.hiddenSkills,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
 			isolated: entry.isolated,

@@ -215,3 +215,29 @@ for (const fixture of cases) {
 		30_000,
 	);
 }
+
+it("boolean extension --skill leaves the skill path as a headless prompt without loading it", async () => {
+	using tmp = TempDir.createSync("@omp-non-tty-");
+	const skillName = "cli-shadowed-skill";
+	const skillPath = tmp.join(skillName);
+	fs.mkdirSync(skillPath);
+	await Bun.write(
+		path.join(skillPath, "SKILL.md"),
+		`---\nname: ${skillName}\ndescription: Explicit skill fixture\n---\n\n# Skill fixture\n`,
+	);
+	const extensionPath = tmp.join("skill-extension.ts");
+	await Bun.write(
+		extensionPath,
+		`export default function (pi) {
+				pi.registerFlag("skill", { type: "boolean" });
+				pi.on("session_start", (_, ctx) => {
+					const loaded = ctx.skills.some(skill => skill.name === ${JSON.stringify(skillName)});
+					process.stderr.write("EXT_SKILL=" + pi.getFlag("skill") + "/" + loaded + "\\n");
+				});
+			}`,
+	);
+	const { exitCode, stderr } = await launchWithoutTerminal(tmp, ["-e", extensionPath, "--skill", skillPath]);
+	expect(exitCode, stderr).toBe(1);
+	expect(stderr).toContain(NO_API_KEY);
+	expect(stderr).toContain("EXT_SKILL=true/false");
+}, 30_000);

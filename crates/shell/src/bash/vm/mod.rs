@@ -1602,7 +1602,9 @@ impl Shell {
 		};
 		for (name, value) in &init.env {
 			if let Some(func) = exported_function_name(name) {
-				import_function(&mut k, cx.store, func, value);
+				if !shadowed_legacy_export(&init.env, name, func) {
+					import_function(&mut k, cx.store, func, value);
+				}
 			} else if is_ident(name) {
 				let value = if zsh_on_windows && name == "HOME" {
 					builtins::zsh_dir::windows_spelling(value, value)
@@ -2827,8 +2829,8 @@ impl Shell {
 	}
 }
 
-/// The function name an exported-function environment entry names: bash 4.3+
-/// spells it `BASH_FUNC_name%%`, bash 4.2 `BASH_FUNC_name()`.
+/// The function name an exported-function environment entry names, spelled
+/// `BASH_FUNC_name%%` or `BASH_FUNC_name()`.
 pub(crate) fn exported_function_name(name: &[u8]) -> Option<&[u8]> {
 	let rest = name.strip_prefix(b"BASH_FUNC_")?;
 	rest
@@ -2836,18 +2838,14 @@ pub(crate) fn exported_function_name(name: &[u8]) -> Option<&[u8]> {
 		.or_else(|| rest.strip_suffix(b"()"))
 }
 
-#[cfg(test)]
-mod exported_function_name_tests {
-	use super::exported_function_name;
-
-	#[test]
-	fn accepts_both_export_spellings_and_rejects_other_names() {
-		assert_eq!(exported_function_name(b"BASH_FUNC_f%%"), Some(&b"f"[..]));
-		assert_eq!(exported_function_name(b"BASH_FUNC_f()"), Some(&b"f"[..]));
-		assert_eq!(exported_function_name(b"f"), None);
-		assert_eq!(exported_function_name(b"BASH_FUNC_"), None);
-		assert_eq!(exported_function_name(b"BASH_FUNC_f"), None);
-	}
+/// Whether `name` is the bash 4.2 `BASH_FUNC_func()` spelling of a function
+/// `env` also exports as `BASH_FUNC_func%%`: the `%%` entry wins whatever the
+/// order. Only legacy entries scan `env`, and they are rare.
+pub(crate) fn shadowed_legacy_export(env: &[(BString, BString)], name: &[u8], func: &[u8]) -> bool {
+	name.ends_with(b"()")
+		&& env
+			.iter()
+			.any(|(other, _)| other.ends_with(b"%%") && exported_function_name(other) == Some(func))
 }
 
 /// Define a function exported through the environment (`BASH_FUNC_f%%` or

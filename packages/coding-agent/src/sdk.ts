@@ -43,7 +43,7 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import { isCompanyOffline, isRecord } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -174,10 +174,12 @@ import {
 import { resolvePath } from "./extensibility/utils";
 import {
 	type LoadSkillsOptions,
+	loadSkillPath,
 	loadSkills as loadSkillsInternal,
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
+	withExplicitSkills,
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
@@ -211,7 +213,6 @@ import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
-import longLogScoutTemplate from "./prompts/tools/long-log-scout.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
 import {
@@ -353,7 +354,6 @@ import { EditTool } from "./edit";
 import { getEditStore } from "./edit/store";
 import { discoverStartupLspServers, type LspStartupServerInfo, warmupLspServers } from "./lsp/servers";
 import { TaskTool } from "./task";
-import { isTaskToolDetails } from "./task/task-details";
 import { WebSearchTool } from "./web/search";
 import { BashTool } from "./tools/bash";
 import { releaseComputerSessionsForOwner } from "./tools/computer/owner-state";
@@ -369,7 +369,6 @@ import {
 	type DeferredDiagnosticsEntry,
 	HIDDEN_TOOLS,
 	isBuiltinTaskPlanned,
-	type LongLogReadScope,
 	resolveBuiltinToolPlan,
 	SETTINGS_GATED_BUILTIN_TOOL_NAMES,
 	type Tool,
@@ -546,29 +545,6 @@ const cfgSkillsAndCommandsDiscovery = combine({
 
 /** Settings deciding which configured extension sources a session loads. */
 const cfgExtensionSources = combine({ extensions: cfgExtensions, disabledExtensions: cfgDisabledExtensions });
-
-function extractLongLogReport(result: Awaited<ReturnType<AgentTool["execute"]>>): string | undefined {
-	if (
-		result.isError ||
-		!isTaskToolDetails(result.details) ||
-		result.details.async ||
-		result.details.results.length !== 1
-	) {
-		return undefined;
-	}
-	const [scout] = result.details.results;
-	if (scout?.agent !== "scout" || scout.exitCode !== 0 || scout.aborted || scout.error) return undefined;
-	const structured = scout.structuredOutput;
-	if (structured) {
-		const { data } = structured;
-		if (structured.status !== "valid" || !isRecord(data) || typeof data.report !== "string") return undefined;
-		return data.report.trim() || undefined;
-	}
-	// Without a schema the executor returns the final assistant text verbatim.
-	// Require the report heading, not an acknowledgment or status message.
-	const report = scout.output.trim();
-	return /^## Log report\r?\n\s*\S/.test(report) ? report : undefined;
-}
 
 type McpNotificationEntry = {
 	serverName: string;
@@ -960,6 +936,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Skills. Default: discovered from multiple locations */
 	skills?: Skill[];
+	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
+	skillPaths?: string[];
 	/** Rules. Default: discovered from multiple locations */
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
@@ -1012,8 +990,6 @@ export interface CreateAgentSessionOptions {
 	mountedToolNames?: string[];
 	/** Limit the session to explicitly supplied tool names, without discovered extras. */
 	restrictToolNames?: boolean;
-	/** Host-only source grant for the automatically spawned log Scout. @internal */
-	longLogReadScope?: LongLogReadScope;
 	/**
 	 * Permit only caller-supplied SDK custom tools inside a restricted session.
 	 * They must still be named in {@link toolNames}; discovered extensions, MCP,
@@ -2066,8 +2042,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const agentDir = options.agentDir ?? getAgentDir();
 	const eventBus = options.eventBus ?? new EventBus();
 	const subagentEventBus = options.subagentEventBus ?? new EventBus();
-	const longLogReadScope = options.longLogReadScope && Object.freeze({ ...options.longLogReadScope });
-	const restrictToolNames = longLogReadScope !== undefined || options.restrictToolNames === true;
 
 	registerSshCleanup();
 	registerEvalCleanup();
@@ -2278,7 +2252,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		: logger.time("discoverSlashCommands", discoverSlashCommands, cwd);
 	slashCommandsPromise.catch(() => {});
 	const customCommandsPromise =
-		options.disableExtensionDiscovery || restrictToolNames
+		options.disableExtensionDiscovery || options.restrictToolNames === true
 			? Promise.resolve<CustomCommandsLoadResult>({ commands: [], errors: [] })
 			: logger.time("discoverCustomCommands", loadCustomCommandsInternal, { cwd, agentDir });
 	customCommandsPromise.catch(() => {});
@@ -2314,20 +2288,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}),
 				);
 	rawRulesPromise.catch(() => {});
-	const customToolPathsPromise = restrictToolNames
-		? undefined
-		: options.preloadedCustomToolPaths !== undefined
-			? Promise.resolve(options.preloadedCustomToolPaths)
-			: logger.time("discoverCustomToolPaths", () =>
-					discoverCustomToolPaths([], cwd, agentDir, {
-						// Explicit-only sessions keep tools of explicit extension roots only, like custom commands.
-						ambient: !(options.extensionRoots
-							? options.extensionRoots().mode === "explicit-only"
-							: options.disableExtensionDiscovery),
-					}),
-				);
+	const customToolPathsPromise =
+		options.restrictToolNames === true
+			? undefined
+			: options.preloadedCustomToolPaths !== undefined
+				? Promise.resolve(options.preloadedCustomToolPaths)
+				: logger.time("discoverCustomToolPaths", () =>
+						discoverCustomToolPaths([], cwd, agentDir, {
+							// Explicit-only sessions keep tools of explicit extension roots only, like custom commands.
+							ambient: !(options.extensionRoots
+								? options.extensionRoots().mode === "explicit-only"
+								: options.disableExtensionDiscovery),
+						}),
+					);
 	customToolPathsPromise?.catch(() => {});
-	if (isBuiltinTaskPlanned({ settings, taskDepth: options.taskDepth, restrictToolNames }, options.toolNames)) {
+	if (
+		isBuiltinTaskPlanned(
+			{ settings, taskDepth: options.taskDepth, restrictToolNames: options.restrictToolNames },
+			options.toolNames,
+		)
+	) {
 		// TaskTool.create joins this scan only if its live cwd/extension scope
 		// still matches; the first request never sees a partial agent roster.
 		const taskAgents = logger.time("discoverTaskAgents", () =>
@@ -2677,6 +2657,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		skills = discovered.skills;
 		skillWarnings = discovered.warnings;
 	}
+	const explicitLoads = await Promise.all((options.skillPaths ?? []).map(skillPath => loadSkillPath(skillPath, cwd)));
+	const explicitSkills = explicitLoads.flatMap(load => load.skills);
+	if (explicitLoads.length > 0) {
+		skillWarnings = [...skillWarnings, ...explicitLoads.flatMap(load => load.warnings)];
+		skills = withExplicitSkills(skills, explicitSkills);
+	}
 
 	// Bucket discovered rules in one pass now that session history (for restored TTSR state) is ready.
 	const discovered = await (async () => {
@@ -2746,9 +2732,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
-	// Restricted sessions admit extension tools only on opt-in; the log Scout never does.
-	const allowRestrictedExtensionTools =
-		restrictToolNames && !longLogReadScope && options.allowRestrictedExtensionTools === true;
+	const restrictToolNames = options.restrictToolNames === true;
+	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
+	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
 	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
@@ -2872,7 +2858,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasUI: options.hasUI ?? false,
 			canPromptUser: options.interactivePrompts ?? options.hasUI ?? false,
 			advertiseHeadlessAsk: options.advertiseHeadlessAsk,
-			advertiseVibeTools: isSubagentSession && !longLogReadScope ? options.advertiseVibeTools : undefined,
+			advertiseVibeTools: isSubagentSession ? options.advertiseVibeTools : undefined,
 			settingsApproval: options.settingsApproval === true && !isSubagentSession,
 			tuiTranscript,
 			// Explicit resolvers retain their existing pass-through contract. Ordinary
@@ -2903,7 +2889,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session?.getFindHintVisible();
 			},
 			restrictToolNames,
-			longLogReadScope,
 			allowRestrictedExtensionTools,
 			get hasEditTool() {
 				if (isDocumentMode(toolSession) && activeToolNames.has("edit")) {
@@ -3407,9 +3392,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = extensionsResult.extensions.map(ext => ext.resolvedPath).filter(isFilesystemSourcePath);
 		} else if (restrictToolNames || options.preloadedPreparedExtensions) {
 			// Restricted children retain parent hooks, not ambient discovery, new
-			// extension inputs, or parent-bound instances. The log Scout skips even
-			// inherited hooks; other restricted sessions admit their tools only on opt-in.
-			const preparedExtensions = longLogReadScope ? [] : (options.preloadedPreparedExtensions ?? []);
+			// extension inputs, or parent-bound instances. Their tools are admitted only
+			// with `allowRestrictedExtensionTools`.
+			const preparedExtensions = options.preloadedPreparedExtensions ?? [];
 			// As above, `<inline-N>` source ids are not source paths: a child falling back to
 			// this list would try to import them as modules.
 			extensionPaths = preparedExtensions
@@ -4283,50 +4268,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext, trackUserWait);
 		toolSession.getToolContext = () => toolContextStore.getContext();
-		if (!isSubagentSession && !longLogReadScope) {
-			const getLongLogTask = (): AgentTool | undefined =>
-				session?.hasBuiltInTool("task") ? session.getToolForEvalBridge("task") : undefined;
-			toolSession.getLongLogSummarizer = () => {
-				if (!getLongLogTask()) return undefined;
-				return async ({ path, selector }, signal) => {
-					signal?.throwIfAborted();
-					// The roster may have changed while read was locating and probing the source.
-					const task = getLongLogTask();
-					if (!task) return undefined;
-					const rawRanges = selector && /^:(.+,.+):raw$/.exec(selector)?.[1];
-					const sources = rawRanges
-						? rawRanges
-								.split(",")
-								.map(range => JSON.stringify(`${path}:${range}:raw`))
-								.join("\n")
-						: JSON.stringify(path + (selector ?? ""));
-					const assignment = prompt.render(longLogScoutTemplate, { sources });
-					const context = toolContextStore.getContext();
-					context.longLogReadScope = Object.freeze(selector === undefined ? { path } : { path, selector });
-					context.programmatic = true;
-					const callId = `long-log-task-${Snowflake.next()}`;
-					try {
-						const result = await task.execute(
-							callId,
-							{
-								agent: "scout",
-								task: assignment,
-								solutionSpace: "Summarize observations from one fixed log selection.",
-							},
-							signal,
-							undefined,
-							context,
-						);
-						return extractLongLogReport(result);
-					} catch {
-						// Independent approval may reject the task; the caller keeps the original read.
-						return undefined;
-					} finally {
-						signal?.throwIfAborted();
-					}
-				};
-			};
-		}
 		const setSessionActiveToolNames = (names: Iterable<string>): void => {
 			const snapshot = Array.from(names);
 			setActiveToolNames(snapshot);
@@ -4348,12 +4289,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// keeps its name: the proxy is dropped rather than registered as a loser
 		// whose manager classification would let a refresh replace the winner.
 		const explicitCustomTools =
-			longLogReadScope || (restrictToolNames && options.allowRestrictedCustomTools !== true)
+			restrictToolNames && options.allowRestrictedCustomTools !== true
 				? []
 				: (options.customTools?.filter(tool => !isLegacyBuiltinToolDefinition(tool)) ?? []);
 		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
 		const sdkMcpTools =
-			longLogReadScope || (restrictToolNames && options.allowReadOnlyMCP !== true)
+			restrictToolNames && options.allowReadOnlyMCP !== true
 				? []
 				: (options.mcpTools ?? []).filter(
 						tool =>
@@ -4696,6 +4637,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
 		const resolveInlineToolDescriptors = (): boolean =>
 			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), (agent?.state.model ?? model)?.id);
+		// Wire descriptions are pruned only when the prompt actually carries the tool inventory;
+		// the initial build sets it before the agent exists, later rebuilds re-sync the agent.
+		let pruneToolDescriptions = false;
+		const setPruneToolDescriptions = (prune: boolean): void => {
+			pruneToolDescriptions = prune;
+			if (agent) agent.pruneToolDescriptions = prune;
+		};
 		// Latest memory backend instructions rendered for advisor system prompts.
 		// Populated by the initial rebuildSystemPrompt below (before the session is
 		// constructed) and refreshed on every later rebuild via
@@ -4833,12 +4781,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorMemoryPrompt = formatAdvisorMemoryPrompt(memoryInstructions);
 			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
 			const inlineToolDescriptors = resolveInlineToolDescriptors();
-			// Unset only during the initial build; the agent is constructed with it.
-			if (agent) agent.pruneToolDescriptions = inlineToolDescriptors;
 			// A fixed string or array in systemPrompt replaces all generated blocks.
 			// Preserve the bookkeeping above, but skip discovering or rendering a
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
+				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
 				};
@@ -5019,11 +4966,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 
 			if (typeof options.systemPrompt !== "function") {
+				setPruneToolDescriptions(defaultPrompt.inlinedToolInventory !== undefined);
 				return defaultPrompt;
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
+			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
+			const inventory = defaultPrompt.inlinedToolInventory;
+			setPruneToolDescriptions(inventory !== undefined && promptBlocks.some(block => block.includes(inventory)));
 			return {
-				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
+				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 			};
@@ -5662,7 +5613,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			suggestFallbackToolNames: suggestToolCommandNames,
 			intentTracing: intentTracingActive(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,
-			pruneToolDescriptions: resolveInlineToolDescriptors(),
+			pruneToolDescriptions,
 			// Per request against the model actually requested, so `tools.format`
 			// changes and model switches reach the next provider call.
 			dialectResolver: dialectModel => resolveDialect(cfgToolsFormat.get(settings), dialectModel),
@@ -5762,7 +5713,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createAdvisorToolSession = (): ToolSession => ({
 			...toolSession,
 			state: new ToolConversationState(),
-			getLongLogSummarizer: undefined,
+			// Not the primary's: its callbacks would hold every retired slate's tools until the
+			// session ends. A slate registers its own cleanup (see `create`); the roster probe has none.
+			registerDisposeCallback: undefined,
 			// An advisor is a conversation of its own with no hidden-message channel: its preludes stay read-first.
 			noteEvalPreludeCall: undefined,
 			get cwd() {
@@ -5809,7 +5762,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		});
 		// Advisor rosters build synchronously; `task` is the one built-in that
 		// discovers asynchronously, so resolve its agents once up front.
-		const advisorTaskAgents = longLogReadScope ? [] : await TaskTool.discoverAgents(createAdvisorToolSession());
+		const advisorTaskAgents = await TaskTool.discoverAgents(createAdvisorToolSession());
 		const advisorBuiltinNames = Object.keys(BUILTIN_TOOLS) as Array<keyof typeof BUILTIN_TOOLS>;
 		const buildAdvisorTool = (name: keyof typeof BUILTIN_TOOLS, advisorSession: ToolSession): Tool | null => {
 			if (name === "task") return TaskTool.withAgents(advisorSession, advisorTaskAgents);
@@ -5837,6 +5790,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// unavailable built-in (lsp with language servers off) is not advertised.
 				const activeToolNames = new Set<string>();
 				advisorSession.isToolActive = name => activeToolNames.has(name);
+				// Cleanup the slate's tools register runs when the slate is released, and goes with it.
+				const releaseCallbacks = new Set<() => void>();
+				advisorSession.registerDisposeCallback = callback => {
+					releaseCallbacks.add(callback);
+					return () => releaseCallbacks.delete(callback);
+				};
 				const tools: Tool[] = [];
 				for (const name of advisorBuiltinNames) {
 					if (!granted.has(name)) continue;
@@ -5872,6 +5831,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						advisorSession.state = new ToolConversationState();
 					},
 					release: () => {
+						for (const callback of [...releaseCallbacks]) callback();
+						releaseCallbacks.clear();
 						// Through the getter: a store no call created yet is created closed, so a
 						// late call cannot create an open one.
 						getEditStore(advisorSession).close();
@@ -5986,6 +5947,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			explicitSkills,
 			mcpNamespaces,
 			skillWarnings,
 			skillsReloadable: options.skills === undefined,
@@ -6014,7 +5976,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						);
 						return tools.filter((tool): tool is AgentTool => tool !== null);
 					},
-			createThinkTool: longLogReadScope ? undefined : async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
+			createThinkTool: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
 			createVibeTools:
 				(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix
 					? (mode?: WorkModeId): Tool[] => {
@@ -6077,7 +6039,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			providerSessionId: options.providerSessionId,
 			accountPoolScope,
 			providerPromptCacheKeySource,
-			advisorTools: longLogReadScope ? undefined : advisorTools,
+			advisorTools,
 			// The advisor's bridge tools are wrapped for approval, but the wrapper
 			// reads the mode and per-tool policies only from the execute-time
 			// context — the primary bridge passes the same store.

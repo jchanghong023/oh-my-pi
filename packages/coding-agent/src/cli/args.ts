@@ -49,6 +49,8 @@ export interface Args extends TableFlagFields {
 	models?: string[];
 	tools?: string[];
 	skills?: string[];
+	/** The preliminary parse saw `--skill`; an extension may claim it during startup. */
+	pendingSkillFlag?: true;
 	/** `--only-mcp <names>`: ephemeral `mcp.allowedServers` override — load only these MCP servers. */
 	onlyMcp?: string[];
 	/** `--spinner-interval <ms>`: ephemeral `tui.spinnerInterval` override for every spinner (0 = static). */
@@ -233,6 +235,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 				result.unknownFlags.set(arg.slice(2), args[++i]);
 			}
 		} else if (Object.hasOwn(STRING_SETTERS, arg)) {
+			if (arg === "--skill" && extensionFlags === undefined) result.pendingSkillFlag = true;
 			const required = Object.hasOwn(REQUIRED_VALUE_ERRORS, arg);
 			if (arg === "--trusted-extension") trustedFlagCount++;
 			// Built-ins consume even a flag-looking value (`--system-prompt --profile` ⇒ the prompt is

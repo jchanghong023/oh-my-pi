@@ -53,8 +53,6 @@ export interface ReadToolDetails {
 		lineNumbers?: Array<number | null>;
 	};
 	summary?: { lines: number; elidedSpans: number; elidedLines: number };
-	/** Scout's semantic report, not the selected source lines or an editable snapshot. */
-	logSummary?: true;
 	/** Number of unresolved git conflicts surfaced by this read (TUI uses for inline `⚠ N` badge). */
 	conflictCount?: number;
 	/**

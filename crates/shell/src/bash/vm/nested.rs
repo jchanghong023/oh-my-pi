@@ -27,7 +27,7 @@ use super::{
 		Awaited, ExecState, Frame, FrameKind, PendingWrite, Probe, ProbeResult, ScriptKind, Stage,
 		Vproc,
 	},
-	startup_values,
+	shadowed_legacy_export, startup_values,
 	state::{self, Var},
 };
 use crate::bash::{
@@ -526,6 +526,9 @@ fn fresh_shell(
 	let mut foreign = Vec::new();
 	for (name, value) in env {
 		if let Some(func) = exported_function_name(name) {
+			if shadowed_legacy_export(env, name, func) {
+				continue;
+			}
 			if let Some(rec) = imported_function(k, func, value) {
 				if let Record::Func { unit, .. } = &rec
 					&& let Some(unit) = k.engine.cached(unit)
