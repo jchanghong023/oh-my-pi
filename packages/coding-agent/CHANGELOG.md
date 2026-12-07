@@ -8,7 +8,7 @@
 - Removed startup update checks and automatic app updates. Use `omp update --check` to check manually and `omp update` to install an update.
 - Removed the SDK `skipPythonPreflight` option. Python is now discovered only when Python Eval runs.
 - Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
-- Windows 安装脚本和 `omp update` 在替换 `omp.exe` 失败时先询问是否强制结束进程；用户同意后只结束目标安装目录内的 omp 进程并持续重试直到安装成功，拒绝或无法交互时仍按原有失败路径退出。
+- Windows 安装脚本和 `omp update` 在替换前发现安装目录内有 OMP 在运行时，先询问是否强制结束这些进程；确认后才结束并替换，拒绝或无法交互时保留原安装。
 
 ### Added
 

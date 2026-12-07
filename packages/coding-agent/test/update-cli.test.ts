@@ -778,7 +778,8 @@ describe("update-cli binary replacement", () => {
 		old: string | undefined,
 		ok: boolean,
 		attempt = "",
-		forceTerminate?: updateCli.ForceTerminateSteps,
+		forceTerminate?: Omit<updateCli.ForceTerminateSteps, "list"> &
+			Partial<Pick<updateCli.ForceTerminateSteps, "list">>,
 	) {
 		const [tempPath, backupPath] = [`${targetPath}${attempt}.new`, `${targetPath}${attempt}.bak`];
 		if (old !== undefined) await Bun.write(targetPath, old);
@@ -790,7 +791,7 @@ describe("update-cli binary replacement", () => {
 			backupPath,
 			expectedVersion: "15.1.8",
 			verifyInstalledVersion: async () => verification,
-			forceTerminate,
+			forceTerminate: forceTerminate && { list: async () => [], ...forceTerminate },
 		});
 		return { tempPath, backupPath, result };
 	}
@@ -923,6 +924,35 @@ describe("update-cli binary replacement", () => {
 		}
 	});
 
+	it.each([true, false])(
+		"checks running Windows OMP before an otherwise unblocked swap (consent: %s)",
+		async approve => {
+			const targetPath = path.join(await makeTempDir(), "omp.exe");
+			const processInfo = { pid: 4242, executablePath: targetPath };
+			let running = true;
+			const confirm = vi.fn(async (_directory: string, _processes: readonly updateCli.OmpProcessInfo[]) => {
+				expect(await Bun.file(targetPath).text()).toBe("old");
+				return approve;
+			});
+			const terminate = vi.fn(async (_directory: string, _processes?: readonly updateCli.OmpProcessInfo[]) => {
+				expect(await Bun.file(targetPath).text()).toBe("old");
+				running = false;
+			});
+			await withPlatform("win32", async () => {
+				const { result } = await swap(targetPath, "old", true, "", {
+					list: async () => (running ? [processInfo] : []),
+					confirm,
+					terminate,
+				});
+				if (approve) expect((await result).ok).toBe(true);
+				else await expect(result).rejects.toThrow("Update cancelled");
+			});
+			expect(confirm).toHaveBeenCalledWith(path.dirname(targetPath), [processInfo]);
+			expect(terminate).toHaveBeenCalledTimes(approve ? 1 : 0);
+			expect(await Bun.file(targetPath).text()).toBe(approve ? "new binary" : "old");
+		},
+	);
+
 	it("asks before terminating and passes the install directory on a Windows move failure", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp.exe");
 		const order: string[] = [];
@@ -1019,7 +1049,7 @@ describe("update-cli binary replacement", () => {
 		expect(await Bun.file(targetPath).text()).toBe("old");
 	});
 
-	it("keeps the old binary when stdin is not interactive", async () => {
+	it.skipIf(process.platform !== "win32")("keeps the old binary when stdin is not interactive", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp.exe");
 		await withPlatform("win32", () =>
 			withStdinTty(false, async () => {

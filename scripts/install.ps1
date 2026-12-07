@@ -900,9 +900,8 @@ function Complete-InstallEnvironment {
 
 # Windows cannot overwrite a running executable's image, but it does permit
 # renaming it, so an update moves the old binary aside and installs the new one.
-# After the bounded fast retries are exhausted, a user-approved force-kill loop
-# may end only omp images from the install directory and keep retrying;
-# otherwise the locked path is reported and the previous binary stays in place.
+# Before moving a verified candidate into place, ask to close any running omp
+# images from the install directory. Keep the same consent for move retries.
 
 function Get-InstallForceKillFailureFields {
     param($Failure, [string]$Result)
@@ -923,48 +922,52 @@ function Get-InstallForceKillFailureFields {
 # being unable to ask leaves the decision false and the original error intact.
 function Request-InstallForceKill {
     param(
-        [Parameter(Mandatory = $true)][string]$Action,
+        [string]$Action,
         [Parameter(Mandatory = $true)][string]$Destination,
-        [Parameter(Mandatory = $true)]$Failure
+        $Failure,
+        [object[]]$Targets = @()
     )
     if ($script:InstallForceKillAsked) { return $script:InstallForceKillApproved }
     $script:InstallForceKillAsked = $true
     $script:InstallForceKillApproved = $false
     $installDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Destination))
-    $cause = $Failure.Exception
-    while ($cause.InnerException) { $cause = $cause.InnerException }
     $nonInteractive = @([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-noni' })
     $promptAvailable = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not $nonInteractive
     if ($promptAvailable) {
         Write-Host ""
-        Write-Host "[占用] 无法${Action}：'$Destination'（$($cause.Message)）。"
-        Write-Host "只会结束位于 $installDirectory 内、映像为 omp.exe 或 .omp.old.*.exe 的 omp 进程。"
-        $answer = Read-Host "是否强制结束这些进程并持续重试？[y/N]"
+        if ($Failure) {
+            $cause = $Failure.Exception
+            while ($cause.InnerException) { $cause = $cause.InnerException }
+            Write-Host "[占用] 无法${Action}：'$Destination'（$($cause.Message)）。"
+        }
+        foreach ($target in $Targets) {
+            Write-Host "[占用] 正在运行 PID=$($target.ProcessId)，映像=$($target.ExecutablePath)"
+        }
+        Write-Host "只会结束安装目录 $installDirectory 内的 OMP 进程。"
+        $answer = Read-Host "是否先强制结束这些进程再安装？[y/N]"
         $script:InstallForceKillApproved = "$answer".Trim() -match '^(y|yes)$'
     }
     $logResult = if ($script:InstallForceKillApproved) { "approved" } elseif ($promptAvailable) { "declined" } else { "unavailable" }
-    $fields = Get-InstallForceKillFailureFields -Failure $Failure -Result $logResult
+    $fields = if ($Failure) { Get-InstallForceKillFailureFields -Failure $Failure -Result $logResult } else { @{ result = $logResult } }
     $fields.target_directory = $installDirectory
     Write-InstallLog INFO force_kill_confirmation $fields
     return $script:InstallForceKillApproved
 }
 
 # Only processes whose actual executable image is inside the target directory
-# and named omp.exe or .omp.old.*.exe are in scope; never match by name alone.
+# and named omp.exe or a backup from either installer are in scope.
 function Get-InstallTargetProcesses {
     param([Parameter(Mandatory = $true)][string]$InstallDirectory)
     $directory = [IO.Path]::GetFullPath($InstallDirectory)
     $found = @()
-    $allProcesses = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, Name, ExecutablePath -ErrorAction Stop)
+    $allProcesses = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ExecutablePath -ErrorAction Stop)
     foreach ($info in $allProcesses) {
-        $name = [string]$info.Name
-        if ($name -ine 'omp.exe' -and $name -notmatch '^\.omp\.old\..+\.exe$') { continue }
         $image = [string]$info.ExecutablePath
         if (-not $image) { continue }
         try { $fullImage = [IO.Path]::GetFullPath($image) } catch { continue }
         if (-not [string]::Equals([IO.Path]::GetDirectoryName($fullImage), $directory, [StringComparison]::OrdinalIgnoreCase)) { continue }
         $fileName = [IO.Path]::GetFileName($fullImage)
-        if ($fileName -ine 'omp.exe' -and $fileName -notmatch '^\.omp\.old\..+\.exe$') { continue }
+        if ($fileName -ine 'omp.exe' -and $fileName -notmatch '^\.omp\.old\..+\.exe$|^omp\.exe(?:\.\d+)*\.bak$') { continue }
         try {
             $found += [pscustomobject]@{
                 ProcessId = [int]$info.ProcessId
@@ -976,10 +979,9 @@ function Get-InstallTargetProcesses {
 }
 
 function Stop-InstallTargetProcesses {
-    param([Parameter(Mandatory = $true)][string]$InstallDirectory)
-    $targets = @()
+    param([Parameter(Mandatory = $true)][string]$InstallDirectory, [object[]]$Targets)
     try {
-        $targets = @(Get-InstallTargetProcesses -InstallDirectory $InstallDirectory)
+        if ($null -eq $Targets) { $Targets = @(Get-InstallTargetProcesses -InstallDirectory $InstallDirectory) }
     } catch {
         if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw $_ }
         Write-Host "[占用] 无法查询 $InstallDirectory 内的 omp 进程：$($_.Exception.Message)（错误码：$($_.Exception.HResult)）" -ForegroundColor Yellow
@@ -1003,6 +1005,8 @@ function Stop-InstallTargetProcesses {
                 throw "进程已不再匹配安装目录内的映像。"
             }
             Stop-Process -InputObject $process -Force -ErrorAction Stop
+            if (-not $process.WaitForExit(5000)) { throw "进程未在强制结束后退出。" }
+            Write-Host "[占用] 已结束 PID=$processId，映像=$image"
             Write-InstallLog INFO force_kill_process_stopped @{ result = "success"; process_id = $processId; image_path = $image }
         } catch {
             if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw $_ }
@@ -1014,6 +1018,20 @@ function Stop-InstallTargetProcesses {
             Write-InstallLog WARN force_kill_process_failed $fields
         }
     }
+}
+
+function Close-RunningOmpBeforeInstall {
+    param([string]$InstallDirectory, [string]$Destination)
+    $targets = @(Get-InstallTargetProcesses -InstallDirectory $InstallDirectory)
+    if (-not $targets.Count) { return }
+    if (-not (Request-InstallForceKill -Destination $Destination -Targets $targets)) {
+        throw "已取消替换 '$Destination'。请先正常退出安装目录内的 OMP 进程，再运行安装命令。"
+    }
+    do {
+        Stop-InstallTargetProcesses -InstallDirectory $InstallDirectory -Targets $targets
+        $targets = @(Get-InstallTargetProcesses -InstallDirectory $InstallDirectory)
+        if ($targets.Count) { Start-Sleep -Milliseconds 1500 }
+    } while ($targets.Count)
 }
 
 function Move-InstallFileWithRetry {
@@ -1309,6 +1327,8 @@ function Install-Binary {
             [IO.File]::SetLastWriteTimeUtc($TmpPath, $updatedAt)
         }
 
+        Set-InstallStage "close_running_omp"
+        Close-RunningOmpBeforeInstall -InstallDirectory $InstallDir -Destination $OutPath
         Set-InstallStage "old_binary_rename"
         $hadExisting = Test-Path -LiteralPath $OutPath -PathType Leaf
         if ($hadExisting) {

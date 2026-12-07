@@ -236,13 +236,13 @@ export interface OmpProcessInfo {
 }
 
 /**
- * Injectable steps used when a verified Windows binary cannot be moved into
- * place. `confirm` is asked once per replacement; `terminate` receives the
- * install directory, never a process list supplied by the caller.
+ * Windows process checks run before swapping a verified binary. A move
+ * failure can still ask for consent if no process was found before the swap.
  */
 export interface ForceTerminateSteps {
-	confirm: () => Promise<boolean>;
-	terminate: (targetDir: string) => Promise<void>;
+	list: (targetDir: string) => Promise<OmpProcessInfo[]>;
+	confirm: (targetDir: string, processes: readonly OmpProcessInfo[]) => Promise<boolean>;
+	terminate: (targetDir: string, processes?: readonly OmpProcessInfo[]) => Promise<void>;
 }
 
 /** Pause between forced rounds so a persistent failure cannot spin the CPU. */
@@ -1224,13 +1224,17 @@ export async function sweepStaleUpdateArtifacts(targetPath: string): Promise<voi
 }
 
 /** Ask on the update command's own stdin; `promptLine`'s default wording stays the login one. */
-async function confirmForcedTermination(): Promise<boolean> {
+async function confirmForcedTermination(targetDir: string, processes: readonly OmpProcessInfo[]): Promise<boolean> {
 	if (process.platform !== "win32" || process.stdin.isTTY !== true || process.stdin.destroyed) return false;
+	for (const proc of processes) {
+		console.log(chalk.yellow(`Running ${APP_NAME} process ${proc.pid}: ${proc.executablePath}`));
+	}
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	try {
+		const action = processes.length ? "before installing the update" : "and retry the replacement";
 		const answer = await promptLine(
 			rl,
-			`Could not replace ${APP_NAME}. Force close its processes in the install directory and retry? [y/N] `,
+			`Force close ${APP_NAME} processes in ${targetDir} ${action}? [y/N] `,
 			undefined,
 			"Update cancelled",
 		);
@@ -1252,8 +1256,7 @@ $target = [System.IO.Path]::GetFullPath($env:OMP_UPDATE_TARGET_DIR)
         try {
             $full = [System.IO.Path]::GetFullPath($exe)
             $dir = [System.IO.Path]::GetDirectoryName($full)
-            $name = [System.IO.Path]::GetFileName($full)
-            ([string]::Equals($dir, $target, [System.StringComparison]::OrdinalIgnoreCase)) -and (($name -ieq 'omp.exe') -or ($name -imatch '^\\.omp\\.old\\..+\\.exe$'))
+            [string]::Equals($dir, $target, [System.StringComparison]::OrdinalIgnoreCase)
         } catch { $false }
     }
 } | Select-Object ProcessId, ExecutablePath) | ConvertTo-Json -Compress -Depth 3`;
@@ -1264,7 +1267,8 @@ $null = $process.Handle
 if (-not [string]::Equals($process.Path, $env:OMP_UPDATE_PROCESS_PATH, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'The process no longer matches the install executable.'
 }
-Stop-Process -InputObject $process -Force`;
+Stop-Process -InputObject $process -Force
+if (-not $process.WaitForExit(5000)) { throw 'The process did not exit after being stopped.' }`;
 
 async function runPowerShellForUpdate(script: string, env: Record<string, string>) {
 	const child = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], {
@@ -1287,7 +1291,7 @@ function updateFailureDetail(error: unknown): string {
 function isInstallOmpImage(executablePath: string, targetDir: string): boolean {
 	if (normalizePathForComparison(path.dirname(executablePath)) !== normalizePathForComparison(targetDir)) return false;
 	const name = path.basename(executablePath).toLowerCase();
-	return name === "omp.exe" || /^\.omp\.old\..+\.exe$/.test(name);
+	return name === "omp.exe" || /^\.omp\.old\..+\.exe$|^omp\.exe(?:\.\d+)*\.bak$/.test(name);
 }
 
 async function listInstallOmpProcesses(targetDir: string): Promise<OmpProcessInfo[]> {
@@ -1311,16 +1315,11 @@ async function listInstallOmpProcesses(targetDir: string): Promise<OmpProcessInf
 	return found;
 }
 
-async function terminateInstallOmpProcesses(targetDir: string): Promise<void> {
-	let processes: OmpProcessInfo[];
-	try {
-		processes = await listInstallOmpProcesses(targetDir);
-	} catch (err) {
-		const detail = updateFailureDetail(err);
-		console.log(chalk.yellow(`Could not list ${APP_NAME} processes in ${targetDir}: ${detail}`));
-		logger.warn("Could not list omp processes for forced update retry", { targetDir, error: detail });
-		return;
-	}
+async function terminateInstallOmpProcesses(
+	targetDir: string,
+	processes: readonly OmpProcessInfo[] = [],
+): Promise<void> {
+	processes = processes.length ? processes : await listInstallOmpProcesses(targetDir);
 	if (processes.length === 0) {
 		console.log(chalk.yellow(`No ${APP_NAME} processes found in ${targetDir}; another program may hold the target`));
 		logger.warn("No omp processes found for forced update retry", { targetDir });
@@ -1348,6 +1347,9 @@ async function terminateInstallOmpProcesses(targetDir: string): Promise<void> {
 					exitCode: stopped.exitCode,
 					error: detail,
 				});
+			} else {
+				console.log(chalk.yellow(`Closed ${APP_NAME} process ${proc.pid}: ${proc.executablePath}`));
+				logger.info("Force-closed omp process", { processId: proc.pid, executablePath: proc.executablePath });
 			}
 		} catch (err) {
 			const detail = updateFailureDetail(err);
@@ -1363,7 +1365,7 @@ async function terminateInstallOmpProcesses(targetDir: string): Promise<void> {
 }
 
 function defaultForceTerminateSteps(): ForceTerminateSteps {
-	return { confirm: confirmForcedTermination, terminate: terminateInstallOmpProcesses };
+	return { list: listInstallOmpProcesses, confirm: confirmForcedTermination, terminate: terminateInstallOmpProcesses };
 }
 
 type BinarySwapResult =
@@ -1446,9 +1448,8 @@ function reportTerminationFailure(error: unknown, targetDir: string): void {
 /**
  * Atomically replace the installed binary and roll back if version verification fails.
  *
- * On Windows, a verified move failure asks once whether to close the omp images
- * in the install directory; with consent every round lists and closes those
- * processes, then retries the whole swap with fresh artifact names.
+ * On Windows, get consent and close running OMP images before the first move.
+ * With consent, a failed swap still retries with fresh artifact names.
  */
 export async function replaceBinaryForUpdate(options: BinaryReplacementOptions): Promise<InstalledVersionVerification> {
 	const steps = options.forceTerminate ?? defaultForceTerminateSteps();
@@ -1459,7 +1460,13 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 	}
 	const installDir = path.dirname(path.resolve(options.targetPath));
 	const targetDir = tryRealpath(installDir) ?? installDir;
-	let consentAsked = false;
+	let consentAsked: boolean;
+	try {
+		consentAsked = await closeRunningOmpBeforeReplacement(steps, targetDir);
+	} catch (error) {
+		await unlinkIfExists(options.tempPath);
+		throw error;
+	}
 	let currentTempPath = options.tempPath;
 	for (let round = 0; ; round++) {
 		const paths = nextRetryPaths(options, round);
@@ -1489,7 +1496,7 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 			consentAsked = true;
 			let consent = false;
 			try {
-				consent = await steps.confirm();
+				consent = await steps.confirm(targetDir, []);
 			} catch {
 				consent = false;
 			}
@@ -1499,6 +1506,20 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 			}
 		}
 		await retryForcedReplacement(steps, attempt.error, options.targetPath, targetDir);
+	}
+}
+
+async function closeRunningOmpBeforeReplacement(steps: ForceTerminateSteps, targetDir: string): Promise<boolean> {
+	let processes = await steps.list(targetDir);
+	if (processes.length === 0) return false;
+	if (!(await steps.confirm(targetDir, processes))) {
+		throw new Error(`Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`);
+	}
+	for (;;) {
+		await steps.terminate(targetDir, processes);
+		processes = await steps.list(targetDir);
+		if (processes.length === 0) return true;
+		await Bun.sleep(FORCE_RETRY_DELAY_MS);
 	}
 }
 
@@ -2247,6 +2268,15 @@ export async function updateViaShimTakeover(
 	const verification = await withFileLock(exePath, async () => {
 		console.log(chalk.dim(`Installing ${APP_NAME}.exe beside the script launcher...`));
 		if (options.cnb) await fs.promises.utimes(tempPath, options.cnb.updatedAt, options.cnb.updatedAt);
+		if (process.platform === "win32") {
+			const installDir = path.resolve(launcherDir);
+			try {
+				await closeRunningOmpBeforeReplacement(defaultForceTerminateSteps(), tryRealpath(installDir) ?? installDir);
+			} catch (error) {
+				await unlinkIfExists(tempPath);
+				throw error;
+			}
+		}
 		await fs.promises.rename(tempPath, exePath);
 		// Retire the shims so PATH resolution lands on the new exe. Renamed, not
 		// deleted: restorable on verification failure, and Windows permits
