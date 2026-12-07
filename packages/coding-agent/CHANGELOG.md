@@ -71,10 +71,10 @@
 - The built-in terminal UI uses English and retains Chinese tips, new-feature headings, and font reminders in the welcome area.
 - Unknown-model thinking probes are opt-in. Session memory defaults to multilingual embeddings, with the company service available when enabled and no explicit vector settings are supplied.
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
-- Windows installs and updates move a running `omp.exe` aside and never end the process using it.
 
 ### Fixed
 
+- The Windows installer can now be run directly from a local file in Windows PowerShell 5.1, without UTF-8 parsing errors.
 - On Windows, recent sessions include projects whose session directory reaches or exceeds the Win32 path limit.
 - Closing an SDK session no longer shuts down subagents owned by another session in the same process.
 - Discarding a speculative task no longer stops another session’s same-named subagent.

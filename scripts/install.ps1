@@ -28,8 +28,10 @@ param(
     [switch]$Purge
 )
 
-# Keep the raw script BOM-free for ScriptBlock.Create. Windows PowerShell
-# 5.1 needs an explicit UTF-8 read when invoked from a local script file.
+# Keep this file BOM-free for the documented ScriptBlock.Create web entry.
+# A local Windows PowerShell 5.1 parser may misread UTF-8 as ANSI before any
+# code runs. Keep the installer body in a literal here-string so that first
+# parse is safe; re-read the original UTF-8 before parsing the body below.
 $InstallerSourcePath = $PSCommandPath
 if ($PSVersionTable.PSEdition -eq "Desktop") {
     if ($OmpInstallerUtf8Source) {
@@ -40,6 +42,8 @@ if ($PSVersionTable.PSEdition -eq "Desktop") {
         return
     }
 }
+
+. ([ScriptBlock]::Create(@'
 $ErrorActionPreference = "Stop"
 
 # Bootstrap-only diagnostics. These scripts cannot depend on Bun or an installed
@@ -604,14 +608,14 @@ function Invoke-InstallWebRequest {
 
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
             # A PowerShell scriptblock cannot run on the TLS worker thread.
-            Add-Type -TypeDefinition @'
+            Add-Type -TypeDefinition @"
 namespace Omp {
     public static class InstallerTls {
         public static readonly System.Net.Security.RemoteCertificateValidationCallback Callback =
             (sender, certificate, chain, errors) => true;
     }
 }
-'@
+"@
             [Net.ServicePointManager]::ServerCertificateValidationCallback = [Omp.InstallerTls]::Callback
             if ($OutFile) {
                 Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0
@@ -1691,3 +1695,4 @@ if ($Source) {
     Install-Binary
 }
 Complete-InstallLog "success"
+'@))
