@@ -8,7 +8,7 @@
  * settle correctly across transitions, demotions, and reconnects.
  *
  * Publication is redirected into a temp dir by a spy on `publishCollabHost`,
- * so the registry's real Unix-socket IPC runs without touching ~/.omp.
+ * so the registry's real local IPC runs without touching ~/.omp.
  */
 import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -17,8 +17,8 @@ import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type CollabGuestUiResult, CollabHost, type CollabHostOptions } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
@@ -28,10 +28,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { closeTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	hostContext,
@@ -108,6 +108,12 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 	return { ctx, state };
 }
 
+/**
+ * The real publisher, captured before any spy: after an abandoned afterEach skips restoreAllMocks, reading it in
+ * beforeEach would capture the stale spy, which spyOn hands back again, and `redirected` would call itself forever.
+ */
+const realPublishCollabHost = registry.publishCollabHost;
+
 let tmp: string;
 let publishSpy: Mock<typeof registry.publishCollabHost>;
 let redirected: typeof registry.publishCollabHost;
@@ -124,24 +130,47 @@ beforeEach(async () => {
 			capturedSockets.push(this);
 		}
 	} as unknown as typeof WebSocket;
-	const real = registry.publishCollabHost;
-	redirected = (source, options) => real(source, { ...options, dir: tmp });
+	redirected = (source, options) => realPublishCollabHost(source, { ...options, dir: tmp });
 	publishSpy = spyOn(registry, "publishCollabHost").mockImplementation(redirected);
 	host = undefined;
 });
 
+/**
+ * Upper bound on the host's teardown in afterEach, well under the hook timeout so the remaining cleanup always runs.
+ * A real timer on purpose: it only fires when `stop()` hangs (a settled stop clears it), and fake timers would freeze
+ * the host's own teardown timers.
+ */
+const STOP_DEADLINE_MS = 2_000;
+
+/** Stop `room`, throwing instead of hanging the hook when `stop()` never settles. */
+async function stopWithinDeadline(room: CollabHost): Promise<void> {
+	const deadline = Promise.withResolvers<"timeout">();
+	const timer = setTimeout(() => deadline.resolve("timeout"), STOP_DEADLINE_MS);
+	try {
+		const outcome = await Promise.race([room.stop("test cleanup").catch(() => undefined), deadline.promise]);
+		if (outcome === "timeout") throw new Error(`host.stop() did not settle within ${STOP_DEADLINE_MS}ms`);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 afterEach(async () => {
-	await runDeferred();
-	await host?.stop("test cleanup").catch(() => {});
-	// Collab hosts open process-wide databases under the temporary home; Windows cannot delete them while open.
-	AgentStorage.close();
-	HistoryStorage.close();
-	closeSessionIndex();
-	closeTranscriptIndex();
-	closeModelCache();
-	uninstallInMemoryRelay();
+	// First, before anything that can hang: a timed-out hook never runs its later lines, and a spy left
+	// installed carries into the next test.
 	vi.restoreAllMocks();
-	await fs.rm(tmp, { recursive: true, force: true });
+	try {
+		await runDeferred();
+		if (host) await stopWithinDeadline(host);
+	} finally {
+		// Session fixtures can leave shared SQLite handles open; Windows needs them closed before removal.
+		AgentStorage.close();
+		HistoryStorage.close();
+		closeSessionIndex();
+		closeTranscriptIndex();
+		closeModelCache();
+		uninstallInMemoryRelay();
+		await fs.rm(tmp, { recursive: true, force: true });
+	}
 });
 
 const listed = () => registry.listCollabHosts({ dir: tmp });

@@ -54,6 +54,7 @@ import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-superv
 import {
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
+	MNEMOPI_STORE_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
@@ -193,6 +194,7 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestSttWorker } = await import("./stt/asr-client");
 	const { smokeTestTtsWorker } = await import("./tts/tts-client");
 	const { smokeTestMnemopiEmbedWorker } = await import("./mnemopi/embed-client");
+	const { smokeTestMnemopiStoreWorker } = await import("./mnemopi/bank");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
@@ -226,6 +228,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestComputerWorker();
 		await smokeTestTtsWorker();
 		await smokeTestMnemopiEmbedWorker();
+		await smokeTestMnemopiStoreWorker();
 		await smokeTestDaemon();
 		await smokeTestSubagentWorker();
 	} finally {
@@ -330,6 +333,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 	if (arg === MNEMOPI_EMBED_WORKER_ARG) {
 		const { startMnemopiEmbedWorker } = await import("./mnemopi/embed-worker");
 		await startMnemopiEmbedWorker();
+		return true;
+	}
+	if (arg === MNEMOPI_STORE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./mnemopi/store-worker");
 		return true;
 	}
 	if (arg === STATS_ACTIVITY_WORKER_ARG) {

@@ -157,6 +157,7 @@ describe("AgentSession queued steer delivery", () => {
 			fileSlashCommands: new Set(),
 			hasActiveBtw: () => false,
 			hasActiveOmfg: () => false,
+			isGuidedGoalInterviewActive: () => false,
 			get loopNCycle() {
 				return cycle;
 			},
@@ -461,6 +462,7 @@ describe("AgentSession queued steer delivery", () => {
 					withLocalSubmission: async (_text, submit) => submit(),
 					hasActiveBtw: () => false,
 					hasActiveOmfg: () => false,
+					isGuidedGoalInterviewActive: () => false,
 				});
 				new InputController(ctx).setupEditorSubmitHandler();
 				await ctx.composer.onSubmit?.("change direction", ["change direction"]);
