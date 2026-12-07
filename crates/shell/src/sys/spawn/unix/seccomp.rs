@@ -328,15 +328,34 @@ fn jump(filter: &mut Vec<SockFilter>, code: u16, k: u32, yes: usize, no: usize) 
 
 /// Whether spawns can track their process tree's file changes: a supported
 /// architecture, a kernel of at least [`MIN_KERNEL`] offering user
-/// notifications, and `/proc`. Builds the filter.
+/// notifications, `process_vm_readv` for reading syscall arguments, and
+/// `/proc`.
 pub(crate) fn supported() -> bool {
 	static SUPPORTED: LazyLock<bool> = LazyLock::new(|| {
 		!FILTER.is_empty()
 			&& std::fs::read_to_string("/proc/sys/kernel/osrelease")
 				.is_ok_and(|release| kernel_at_least(&release, MIN_KERNEL))
+			&& std::fs::read_link("/proc/self/cwd").is_ok()
 			&& user_notifications_available()
+			&& process_vm_readv_available()
 	});
 	*SUPPORTED
+}
+
+/// The notification supervisor must read the traced process's syscall
+/// arguments before it can resolve a changed path. Some kernels or container
+/// policies expose seccomp user notifications but do not implement or allow
+/// `process_vm_readv`; in that case reporting tracking as supported would
+/// silently lose every change.
+fn process_vm_readv_available() -> bool {
+	let mut byte = 0_u8;
+	let address = std::ptr::addr_of_mut!(byte).cast();
+	let local = libc::iovec { iov_base: address, iov_len: 1 };
+	let remote = libc::iovec { iov_base: address, iov_len: 1 };
+	// SAFETY: both iovecs point to the live one-byte buffer above, readable
+	// and writable for the duration of the call; the current process is safe
+	// to inspect itself.
+	unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) == 1 }
 }
 
 /// Whether kernel `release` (`6.8.0-45-generic`) is at least
@@ -877,6 +896,13 @@ mod tests {
 			let mut changes = std::mem::take(&mut *self.log.changes.lock().unwrap());
 			changes.sort();
 			changes
+		}
+	}
+
+	#[test]
+	fn tracking_requires_process_vm_readv() {
+		if !super::process_vm_readv_available() {
+			assert!(!super::supported());
 		}
 	}
 

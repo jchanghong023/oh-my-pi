@@ -74,6 +74,7 @@
 
 ### Fixed
 
+- On Linux kernels where `process_vm_readv` is unavailable, shell filesystem change tracking now reports seccomp tracking as unsupported instead of silently losing child-process changes.
 - The Windows installer can now be run directly from a local file in Windows PowerShell 5.1, without UTF-8 parsing errors.
 - On Windows, recent sessions include projects whose session directory reaches or exceeds the Win32 path limit.
 - Closing an SDK session no longer shuts down subagents owned by another session in the same process.
