@@ -9,7 +9,7 @@ provider "codeagent" {
 		model "deepseek-v4.1-flash-1017" name="deepseek-v4.1-flash-1017" {
 			reasoning #true
 			supports-tools #true
-			input "text" "image"
+			input "text"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=409600 max-tokens=32768
 		}

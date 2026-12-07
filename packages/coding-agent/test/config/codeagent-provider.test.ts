@@ -47,48 +47,6 @@ function errorEvent(events: AssistantMessageEvent[]): ErrorEvent {
 	return event;
 }
 
-test("sends a CodeAgent image attachment as an image_url alongside the user's text", async () => {
-	const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aBD8AAAAASUVORK5CYII=";
-	const question = "What is in this image?";
-	let requestBody: unknown;
-	const stream = streamCodeAgent(
-		codeAgentModel(),
-		{
-			messages: [
-				{
-					role: "user",
-					content: [
-						{ type: "text", text: question },
-						{ type: "image", mimeType: "image/png", data: imageData },
-					],
-					timestamp: 0,
-				},
-			],
-		},
-		{
-			fetch: async (_input, init) => {
-				requestBody = JSON.parse(String(init?.body));
-				return successResponse();
-			},
-		},
-		new CodeAgentTokenCache(() => TOKEN_A),
-	);
-
-	expect((await stream.result()).stopReason).toBe("stop");
-	expect(requestBody).toMatchObject({
-		model: "deepseek-v4.1-flash-1017",
-		messages: [
-			{
-				role: "user",
-				content: [
-					{ type: "text", text: question },
-					{ type: "image_url", image_url: { url: `data:image/png;base64,${imageData}` } },
-				],
-			},
-		],
-	});
-});
-
 describe("CodeAgent credentials", () => {
 	test.skipIf(process.platform !== "win32")(
 		"fork regression: CodeAgent reads the current user's registry rather than an inherited token",

@@ -5,7 +5,6 @@
 ### Added
 
 - The built-in Windows Ascend provider now offers `qwen4-35b-a3b` and `glm-5.3-flash`, both with a 200K-token context window.
-- The built-in Windows CodeAgent deployment of `deepseek-v4.1-flash-1017` now accepts image attachments directly.
 
 ### Fixed
 
