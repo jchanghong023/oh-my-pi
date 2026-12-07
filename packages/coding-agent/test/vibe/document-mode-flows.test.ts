@@ -71,20 +71,19 @@ it("reads local business notes and saves requirements without host confirmation"
 	await mode.handleVibeModeCommand(undefined, undefined, "requirements");
 
 	await Bun.write(path.join(cwd, BUSINESS_NOTES), `${CATALOG}\n`);
-	await prompt(
-		session,
-		"Investigate CSV export for operators.",
-		read("business-notes", BUSINESS_NOTES),
-		read("interview-example", "omp://requirements-interview.md"),
-	);
+	const model = createMockModel({
+		responses: [{ content: [read("business-notes", BUSINESS_NOTES)] }],
+		handler: { content: ["End of turn."] },
+	});
+	session.agent.streamFn = model.stream;
+	expect(await session.prompt("Investigate CSV export for operators.")).toBe(true);
 	const notes = result(session, "business-notes");
 	expect(notes.isError, text(notes)).toBe(false);
 	expect(text(notes)).toContain(CATALOG);
 
-	const example = result(session, "interview-example");
-	expect(example.isError, text(example)).toBe(false);
-	expect(text(example)).toContain("**Q2**");
-	expect(text(example)).toContain("<your recommended answer>");
+	const modelContext = JSON.stringify(model.calls[0]?.context.messages);
+	expect(modelContext).toContain("**Q2**");
+	expect(modelContext).toContain("<建议答案>");
 
 	const target = "docs/areq/IR-123/requirements.md";
 	const canonicalTarget = path.join(await fs.realpath(cwd), target);
