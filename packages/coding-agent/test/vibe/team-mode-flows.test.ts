@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -60,7 +62,7 @@ it("runs a queued Team message on the same worker after its current turn settles
 	}
 });
 
-describe("Vibe reviewer reports", () => {
+describe("Vibe worker reports", () => {
 	const workspace = useMockWorkspace("@omp-vibe-reviewer-", "test/vibe-reviewer", { jobs: true });
 
 	it("delivers the reviewer's yielded verdict on spawn and follow-up", async () => {
@@ -109,10 +111,106 @@ describe("Vibe reviewer reports", () => {
 		}
 	});
 
+	it("delivers a tool-free /requirements report at the request limit on each turn", async () => {
+		const cwd = workspace.join("home", "work");
+		const evidence = "Local evidence for the scan";
+		await Bun.write(workspace.join("home", "work", "evidence.txt"), evidence);
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("mock", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, workspace.join("models.yml"));
+		const mcpManager = new MCPManager(cwd, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
+		const mcpTool = (name: string, readOnlyHint?: boolean): ReturnType<MCPManager["getTools"]>[number] => ({
+			name: `mcp__knowledge_${name}`,
+			label: name,
+			description: `Knowledge fixture: ${name}`,
+			parameters: type({}),
+			mcpServerName: "knowledge",
+			mcpToolName: name,
+			mcpReadOnlyHint: readOnlyHint,
+			execute: async () => ({ content: [{ type: "text", text: "Knowledge evidence" }] }),
+		});
+		const lookup = mcpTool("lookup", true);
+		const denied = [mcpTool("update", false), mcpTool("read_unlabelled")];
+		using _mcp = vi.spyOn(mcpManager, "getTools").mockReturnValue([lookup, ...denied]);
+		let requests = 0;
+		let report = "Initial evidence report";
+		const mock = createMockModel({
+			handler: context => {
+				if (!context.tools?.length) return { content: [report] };
+				if (++requests > 6) return { content: ["Scan exceeded its exploration limit."] };
+				return { content: [{ type: "toolCall", name: "read", arguments: { path: "evidence.txt" } }] };
+			},
+		});
+		using _model = vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([mock]);
+		const parent = vibeParent(workspace.manager, {
+			cwd,
+			getAgentId: () => "RequirementsDirector",
+			getVibeModeState: () => ({ enabled: true, workModeId: "requirements" }),
+			authStorage,
+			modelRegistry,
+			mcpManager,
+			enableMCP: true,
+			enableLsp: true,
+			settings: quietWorkerSettings({
+				modelRoles: { default: "mock/mock-model", smol: "mock/mock-model" },
+				"model.toolCallLoopGuard.enabled": false,
+				"task.workerThreads": 0,
+				"tools.approvalMode": "yolo",
+			}),
+		});
+		const registry = VibeSessionRegistry.global();
+		let workerId: string | undefined;
+		try {
+			const spawned = await new VibeSpawnTool(parent, "requirements").execute("spawn", {
+				cli: "scan",
+				prompt: "Check the local evidence.",
+			});
+			const id = spawned.details?.spawned?.id;
+			if (!id) throw new Error("Requirements did not spawn a scan worker.");
+			workerId = id;
+			const checkReport = async (offset: number) => {
+				const result = await registry.wait(parent, { sessions: [id] });
+				expect(result.settled).toEqual([
+					expect.objectContaining({ id, status: "completed", resultText: expect.stringContaining(report) }),
+				]);
+				const calls = mock.calls.slice(offset);
+				expect(calls).toHaveLength(7);
+				const tools = calls[0]?.context.tools?.map(tool => tool.name);
+				expect(tools).toContain(lookup.name);
+				for (const name of ["lsp", "write", "edit", "bash", ...denied.map(tool => tool.name)]) {
+					expect(tools).not.toContain(name);
+				}
+				expect(calls.at(-1)?.context.tools ?? []).toEqual([]);
+				expect(calls.at(-1)?.context.messages).toContainEqual(
+					expect.objectContaining({
+						role: "toolResult",
+						isError: false,
+						content: expect.arrayContaining([
+							expect.objectContaining({ text: expect.stringContaining(evidence) }),
+						]),
+					}),
+				);
+			};
+			await checkReport(0);
+			const offset = mock.calls.length;
+			requests = 0;
+			report = "Follow-up evidence report";
+			await registry.send(parent, { session: id, message: "Verify the evidence again." });
+			await checkReport(offset);
+		} finally {
+			try {
+				if (workerId) await registry.kill(parent, workerId);
+			} finally {
+				VibeSessionRegistry.resetGlobalForTests();
+				authStorage.close();
+			}
+		}
+	});
+
 	it.each([
 		["vibe", undefined, "fast"],
 		["team", "team", "minireviewer"],
-		["requirements", "requirements", "scout"],
+		["requirements", "requirements", "scan"],
 	] as const)("returns long /%s worker results without prompting for progress", async (_, mode, cli) => {
 		const director = "VibeProgressDirector";
 		const evidence = "Local review evidence: all records were retained.";

@@ -517,6 +517,8 @@ export interface PromptOptions {
 	goalAutopilotLaunch?: object;
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
+	/** Internal terminal report turn: no tool dispatch or model follow-up. */
+	reportOnly?: boolean;
 	/** Send as a developer/system message instead of user. */
 	synthetic?: boolean;
 	/** Whether this prompt is a deliberate user action. */

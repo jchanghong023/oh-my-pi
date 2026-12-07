@@ -16,7 +16,7 @@ export const WORK_MODES: Readonly<Record<WorkModeId, WorkModeDefinition>> = {
 	requirements: {
 		description: "调研项目并访谈澄清需求；仅保存已确认的需求稿",
 		prompt: requirementsPrompt,
-		workers: ["scout"],
+		workers: ["scan"],
 	},
 	solution: {
 		description: "将指定 IR 拆成 SR 并维护方案文档",

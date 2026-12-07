@@ -894,8 +894,11 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await submitCommand(`/${command}`);
 			const state = command === "vibe" ? { enabled: true } : { enabled: true, workModeId: command };
 			expect(session.getVibeModeState()).toEqual(state);
-			if (command === "requirements") {
-				expect(status).toHaveBeenCalledWith(expect.stringMatching(/^\/requirements\b.*\bread-only scout\b/));
+			if (command === "requirements" || command === "solution") {
+				const worker = command === "requirements" ? "scan" : "scout";
+				expect(status).toHaveBeenCalledWith(
+					expect.stringMatching(new RegExp(`^/${command}\\b.*\\bread-only ${worker}\\b`)),
+				);
 			}
 			expect((await suggestion(command, prefix))?.description).toBe(`${label}: on`);
 			expect((await suggestion(other, `/${other}`))?.description).toBe(`/${other}: off`);
@@ -1078,8 +1081,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 			expect(await h.session.switchSession(file)).toBe(true);
 			expect(h.session.getVibeModeState()).toEqual({ enabled: true, workModeId: command });
 			if (isDocumentWorkMode(command)) {
+				const worker = command === "requirements" ? "scan" : "scout";
 				expect(status).toHaveBeenCalledWith(
-					expect.stringMatching(new RegExp(`^/${command}\\b.*\\bread-only scout\\b`)),
+					expect.stringMatching(new RegExp(`^/${command}\\b.*\\bread-only ${worker}\\b`)),
 				);
 			}
 			await h.term.waitFor(rows => showsMode(rows, command));

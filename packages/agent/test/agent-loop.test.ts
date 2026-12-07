@@ -299,6 +299,185 @@ function asideOnce(hook: AsideHook, ready: () => boolean, message = createUserMe
 	};
 }
 
+describe("report-only prompts", () => {
+	it("streams and persists a report without preparing or dispatching tools, then allows tools on the next prompt", async () => {
+		const executed: string[] = [];
+		const openArgStream = vi.fn(() => ({ push() {}, end() {}, cancel() {} }));
+		const openSpeculation = vi.fn(async () => undefined);
+		const echo = echoTool(executed, { openArgStream, speculation: { stream: { open: openSpeculation } } });
+		const beforeToolCall = vi.fn(() => undefined);
+		const resolveFallbackTool = vi.fn(() => echo);
+		const cursorOnToolResult = vi.fn(() => undefined);
+		const requested = call("echo", { value: "must not run" }, "report-echo");
+		const fallback = call("fallback", { value: "must not run either" }, "report-fallback");
+		const text = { type: "text" as const, text: "The existing evidence is enough." };
+		const partial = createAssistantMessage([requested, fallback]);
+		const report: AssistantMessage = {
+			...createAssistantMessage([requested, fallback, text], "toolUse"),
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				items: [{ type: "function_call", name: "echo", call_id: requested.id, arguments: "{}" }],
+			},
+		};
+		const script = scriptedStream(
+			[
+				{ type: "start", partial },
+				{ type: "toolcall_start", contentIndex: 0, partial },
+				{ type: "toolcall_delta", contentIndex: 0, delta: "{}", partial },
+				{ type: "toolcall_end", contentIndex: 0, toolCall: requested, partial },
+				{ type: "toolcall_start", contentIndex: 1, partial },
+				{ type: "toolcall_end", contentIndex: 1, toolCall: fallback, partial },
+				{ type: "text_delta", contentIndex: 2, delta: text.text, partial: report },
+				{ type: "done", reason: "toolUse", message: report },
+			],
+			completed(createAssistantMessage([call("echo", { value: "regular" }, "regular-echo")], "toolUse")),
+		);
+		const requests: Array<{ context: Context; options: Parameters<StreamFn>[2] }> = [];
+		const oldCall = call("echo", { value: "evidence" }, "historical-echo");
+		const oldResult: ToolResultMessage = {
+			role: "toolResult",
+			toolName: oldCall.name,
+			toolCallId: oldCall.id,
+			content: [{ type: "text", text: "Existing tool evidence" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const agent = new Agent({
+			streamFn: (...args) => {
+				const [, context, options] = args;
+				requests.push({ context, options });
+				if (requests.length === 1) {
+					void options?.cursorExecHandlers?.onToolResult?.(oldResult);
+					void options?.cursorOnToolResult?.(oldResult);
+				}
+				return script(...args);
+			},
+			beforeToolCall,
+			resolveFallbackTool,
+			speculativeToolExecution: { enabled: true },
+			cursorExecHandlers: { onToolResult: cursorOnToolResult },
+			cursorOnToolResult,
+		});
+		const { model } = createMockModel();
+		agent.setModel(model);
+		agent.setTools([echo]);
+		agent.appendMessage(createUserMessage("Find evidence"));
+		agent.appendMessage(createAssistantMessage([oldCall], "toolUse"));
+		agent.appendMessage(oldResult);
+		const events: AgentEvent[] = [];
+		agent.subscribe(event => events.push(event));
+
+		await agent.prompt("Report now", { reportOnly: true, toolChoice: "required" });
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0].context.tools).toBeUndefined();
+		expect(requests[0].context.inactiveTools).toBeUndefined();
+		expect(requests[0].context.messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"user",
+		]);
+		expect(toolResults(requests[0].context.messages)).toEqual([oldResult]);
+		expect(requests[0].options?.toolChoice).toBe("none");
+		for (const hook of [openArgStream, openSpeculation, beforeToolCall, resolveFallbackTool, cursorOnToolResult]) {
+			expect(hook).not.toHaveBeenCalled();
+		}
+		expect(executed).toEqual([]);
+		expect(eventsOf(events, "tool_execution_start")).toEqual([]);
+		expect(
+			eventsOf(events, "message_update").map(({ assistantMessageEvent }) => [
+				assistantMessageEvent.type,
+				assistantMessageEvent.contentIndex,
+			]),
+		).toEqual([["text_delta", 0]]);
+		const final = assistants(agent.state.messages).at(-1);
+		expect(final?.content).toEqual([text]);
+		expect(final?.stopReason).toBe("stop");
+		expect(final?.providerPayload).toBeUndefined();
+		expect(toolResults(agent.state.messages)).toEqual([oldResult]);
+
+		await agent.prompt("Continue normally");
+
+		expect(executed).toEqual(["regular"]);
+		expect(requests).toHaveLength(3);
+		expect(requests[1].context.tools?.map(tool => tool.name)).toEqual(["echo"]);
+		expect(assistants(requests[1].context.messages).at(-1)?.content).toEqual([text]);
+		expect(toolResults(agent.state.messages).map(result => result.toolCallId)).toEqual([oldCall.id, "regular-echo"]);
+	});
+
+	it("does not continue a paused, tool-only report for requirements or queued messages", async () => {
+		const getToolChoice = vi.fn((): ToolChoiceDirective => ({
+			soft: true,
+			id: "echo-required",
+			toolName: "echo",
+			reminder: [],
+		}));
+		const queued = [createUserMessage("queued follow-up")];
+		const getFollowUpMessages = vi.fn(async () => queued.splice(0));
+		const { mock, messages } = await runLoop({
+			reportOnly: true,
+			tools: [echoTool()],
+			getToolChoice,
+			getFollowUpMessages,
+			responses: [
+				{
+					content: [call("echo", { value: "skip" })],
+					stopReason: "stop",
+					stopDetails: { type: "pause_turn" },
+				},
+			],
+		});
+		expect(mock.calls).toHaveLength(1);
+		expect(getToolChoice).not.toHaveBeenCalled();
+		expect(getFollowUpMessages).not.toHaveBeenCalled();
+		expect(messages.map(message => message.role)).toEqual(["user", "assistant"]);
+		expect(assistants(messages)[0].content).toEqual([]);
+	});
+
+	it("keeps a provider error that would normally recover by running a completed tool", async () => {
+		const requested = call("echo", { value: "skip" }, "report-tool-error");
+		const errorMessage = "Error Code stream_read_error: stream_read_error";
+		const { mock, messages } = await runLoop({
+			reportOnly: true,
+			tools: [echoTool()],
+			responses: [{ content: ["Partial report", requested], stopReason: "error", errorMessage }],
+		});
+		expect(mock.calls).toHaveLength(1);
+		expect(toolResults(messages)).toEqual([]);
+		expect(assistants(messages)[0]).toMatchObject({
+			content: [{ type: "text", text: "Partial report" }],
+			stopReason: "error",
+			errorMessage,
+		});
+	});
+
+	it("keeps an external abort after report text starts streaming", async () => {
+		const controller = new AbortController();
+		const partial = createAssistantMessage([
+			call("echo", { value: "skip" }, "report-tool-abort"),
+			{ type: "text", text: "Partial report" },
+		]);
+		const streamFn = scriptedStream([
+			{ type: "start", partial },
+			{ type: "text_delta", contentIndex: 1, delta: "Partial report", partial },
+		]);
+		const { messages } = await runLoop({
+			reportOnly: true,
+			signal: controller.signal,
+			streamFn,
+			onAssistantMessageEvent: () => controller.abort("Caller cancelled"),
+		});
+		expect(streamFn.calls).toBe(1);
+		expect(toolResults(messages)).toEqual([]);
+		expect(assistants(messages)[0]).toMatchObject({
+			content: [{ type: "text", text: "Partial report" }],
+			stopReason: "aborted",
+			errorMessage: "Caller cancelled",
+		});
+	});
+});
+
 describe("agentLoop with AgentMessage", () => {
 	it("should emit events with AgentMessage types", async () => {
 		const { events, messages } = await runLoop({ responses: [{ content: ["Hi there!"] }] });

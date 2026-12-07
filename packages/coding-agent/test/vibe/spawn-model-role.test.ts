@@ -87,7 +87,7 @@ describe("vibe worker spawn options", () => {
 
 	it.each<{ mode: WorkModeId | undefined; workers: Partial<Record<VibeCli, string>> }>([
 		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
-		{ mode: "requirements", workers: { scout: "scout" } },
+		{ mode: "requirements", workers: { scan: "scan" } },
 		{ mode: "solution", workers: { scout: "scout", reviewer: "reviewer" } },
 		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", minireviewer: "minireviewer" } },
 	])("advertises and dispatches only the $mode worker profiles", async ({ mode, workers }) => {
@@ -103,7 +103,7 @@ describe("vibe worker spawn options", () => {
 				return finishedVibeRun(options);
 			});
 
-			for (const cli of ["fast", "good", "scout", "reviewer", "minireviewer"] as const) {
+			for (const cli of ["fast", "good", "scan", "scout", "reviewer", "minireviewer"] as const) {
 				const args = { cli, name: `${cli}Worker`, prompt: "Inspect this project." };
 				const profile = workers[cli];
 				if (!profile) {
@@ -119,8 +119,9 @@ describe("vibe worker spawn options", () => {
 					expect.objectContaining({ agent: expect.objectContaining({ name: profile }), task: args.prompt }),
 				);
 				const options = run.mock.lastCall?.[0];
-				const documentScout = cli === "scout" && (mode === "requirements" || mode === "solution");
-				if (documentScout) {
+				const documentResearch =
+					(mode === "requirements" && cli === "scan") || (mode === "solution" && cli === "scout");
+				if (documentResearch) {
 					expect(options).toMatchObject({ restrictToolNames: true, allowReadOnlyMCP: true, enableLsp: false });
 				} else {
 					expect(options?.restrictToolNames).toBeUndefined();
@@ -136,6 +137,7 @@ describe("vibe worker spawn options", () => {
 
 	it("rehydrates persisted Vibe workers from old and new profiles", async () => {
 		using temp = TempDir.createSync("@omp-vibe-rehydrate-");
+		const jobs = new AsyncJobManager({ onJobComplete: () => {} });
 		const manager = SessionManager.create(temp.path(), temp.path());
 		try {
 			await manager.ensureOnDisk();
@@ -147,6 +149,8 @@ describe("vibe worker spawn options", () => {
 				{ id: "TeamMiniReviewer", cli: "minireviewer", agent: "minireviewer" },
 				{ id: "TeamReviewer", cli: "reviewer", agent: "reviewer" },
 				{ id: "LegacyFast", cli: "fast", agent: "sonic" },
+				{ id: "RequirementsScan", cli: "scan", agent: "scan" },
+				{ id: "LegacyRequirementsScout", cli: "scout", agent: "scout" },
 			] as const;
 			for (const fixture of fixtures) {
 				const childSessionFile = `${fixture.id}.jsonl`;
@@ -191,17 +195,19 @@ describe("vibe worker spawn options", () => {
 						.join("\n") + "\n",
 				);
 			}
-			const parent = vibeParent(new AsyncJobManager({ onJobComplete: () => {} }), {
+			const parent = vibeParent(jobs, {
 				sessionManager: manager,
 				getSessionId: () => manager.getSessionId(),
 				getSessionFile: () => parentFile,
 			});
 			const registry = VibeSessionRegistry.global();
-			expect(await registry.rehydrate(parent)).toBe(3);
-			const restoredIds = registry.screens(parent).map(worker => worker.id);
-			expect(restoredIds.sort()).toEqual(["LegacyFast", "TeamMiniReviewer", "TeamReviewer"]);
+			expect(await registry.rehydrate(parent)).toBe(fixtures.length);
+			expect(registry.screens(parent).map(({ id, cli }) => ({ id, cli }))).toEqual(
+				expect.arrayContaining(fixtures.map(({ id, cli }) => ({ id, cli }))),
+			);
 			expect(persistedVibeChildIds(manager.getEntries())).toEqual(new Set(fixtures.map(fixture => fixture.id)));
 		} finally {
+			await jobs.dispose({ timeoutMs: 100 });
 			await manager.close();
 		}
 	});

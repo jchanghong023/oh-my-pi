@@ -29,6 +29,7 @@
 - Added `/requirements` and `/team` as terminal modes with the same toggle, optional inline task, and continuation behavior as `/vibe`. The status line and slash-command autocomplete identify the active mode by name.
   - `/requirements` researches independent questions in parallel using available local materials, authorized read-only MCP, and permitted web sources. It refers to interview examples as needed and saves only to `docs/areq/<ir-id>/requirements.md` after you confirm the IR ID, draft, and path.
   - `/team` prioritizes fast, high-quality delivery: workers take independent tasks in parallel, and you can add, revise, or cancel work in flight. Risky changes go to `minireviewer` for focused code review, followed by separate acceptance testing.
+- Added `scan`, a built-in read-only agent for quick fact-checking. Use `agent: "scan"` with `task` without extra setup; `/requirements` uses it by default for new research tasks.
 - Added `/solution` to find the relevant IR from your request, maintain one or more automatically numbered SRs and their dependencies, and dispatch the existing reviewer only on explicit request.
 - Added `/generate-dt-files`, `/generate-dt-dir`, `/incremental-dt`, and `/cloud-dt-fix` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
 - Added `omp openwiki` for repository wiki generation, updates, and visualization; enable `openwiki.tools.enabled` for local wiki queries.

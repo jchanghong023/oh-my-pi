@@ -273,6 +273,8 @@ export interface AgentToolCallingOptions {
  * Configuration for the agent loop.
  */
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
+	/** @internal Run at most one model response with no tool declarations or execution. */
+	reportOnly?: boolean;
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;

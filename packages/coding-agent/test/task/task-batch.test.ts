@@ -14,6 +14,8 @@
  *    runtime for internal callers.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
 import { Agent, type AgentTool, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -30,6 +32,7 @@ import type { SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/ta
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { useTempAgentDir } from "../helpers/session-dirs-3";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -394,6 +397,41 @@ describe("task.batch spawning", () => {
 		for (const manager of managers.splice(0)) await manager.dispose({ timeoutMs: 1000 });
 		AgentLifecycleManager.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
+	});
+
+	describe("discovered exploration agents", () => {
+		const dirs = useTempAgentDir("omp-task-exploration-");
+
+		it.each([
+			{ name: "scan", source: "bundled" },
+			{ name: "scout", source: "bundled" },
+			{ name: "scan", source: "project" },
+		] as const)("dispatches $source $name by name", async ({ name, source }) => {
+			vi.spyOn(os, "homedir").mockReturnValue(dirs.dir);
+			if (source === "project") {
+				await Bun.write(
+					path.join(dirs.cwd, ".omp", "agents", "scan.md"),
+					"---\nname: scan\ndescription: Project scan.\ntools: read\n---\nRead the project notes.",
+				);
+			}
+			captureSpawns(options =>
+				makeResult(options.id, {
+					agent: options.agent.name,
+					agentSource: options.agent.source,
+				}),
+			);
+			const tool = await TaskTool.create({
+				...createSession({ "async.enabled": false, "task.batch": false }),
+				cwd: dirs.cwd,
+			});
+			const result = await tool.execute("tc-exploration", {
+				agent: name,
+				name: "Inspect",
+				task: "Find the configuration entry point.",
+				solutionSpace: "Read-only lookup.",
+			});
+			expect(result.details?.results).toMatchObject([{ agent: name, agentSource: source, exitCode: 0 }]);
+		});
 	});
 
 	it("spawns one background job per task item and forwards independent models and schemas with shared context", async () => {

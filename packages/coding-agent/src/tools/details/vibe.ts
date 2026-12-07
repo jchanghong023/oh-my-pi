@@ -88,4 +88,4 @@ export interface VibeWaitOutcome {
 }
 
 /** Bundled worker profiles; each Vibe mode exposes its own subset. */
-export type VibeCli = "fast" | "good" | "scout" | "reviewer" | "minireviewer";
+export type VibeCli = "fast" | "good" | "scan" | "scout" | "reviewer" | "minireviewer";

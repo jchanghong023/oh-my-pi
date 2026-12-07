@@ -1689,6 +1689,21 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	it("settles an empty terminal report without retrying and leaves later prompts usable", async () => {
+		const { session, requested } = retrySession({
+			replies: [{ content: [], stopReason: "stop" }, { content: ["Later independent report"] }],
+			session: { agentKind: "sub" },
+		});
+
+		await session.prompt("Return the final report", { reportOnly: true });
+		await session.waitForIdle();
+		expect(requested).toHaveLength(1);
+
+		await turn(session, "Start a separate turn");
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Later independent report" }]);
+		expect(requested).toHaveLength(2);
+	});
+
 	it("does not auto-retry empty reasonless aborts once the session is disposing", async () => {
 		// A dispose-driven abort has the same empty/reasonless shape as a transient provider abort. It MUST settle
 		// the turn: a retry would schedule a continuation the disposed guard skips without resolving

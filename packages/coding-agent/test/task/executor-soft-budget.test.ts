@@ -51,6 +51,7 @@ type WakeObserver = (records: CustomMessage[]) => ((error?: unknown) => void | P
 
 // A bundled scout exercises the built-in ceiling together with a lower task.softRequestBudget.
 const scoutAgent: AgentDefinition = { name: "scout", description: "test", systemPrompt: "test", source: "bundled" };
+const scanAgent: AgentDefinition = { ...scoutAgent, name: "scan" };
 
 interface Scout extends FakeSession {
 	wakeObserver(): WakeObserver | undefined;
@@ -244,6 +245,76 @@ describe("runSubprocess soft request budget", () => {
 		expect(result.abortReason).toBeUndefined();
 		expect(JSON.parse(result.output)).toEqual({ report: "partial findings" });
 		expectAdoptedIdle(id, fake);
+	});
+
+	const reportSchema = { properties: { summary: { type: "string" } } };
+	it.each([
+		{ mode: "text", schema: undefined, reply: "The route exists; ownership is unverified.", status: undefined },
+		{ mode: "valid JSON", schema: reportSchema, reply: '{"summary":"Found the route."}', status: "valid" },
+		{ mode: "invalid JSON", schema: reportSchema, reply: "Found the route.", status: "invalid" },
+		{ mode: "empty text", schema: undefined, reply: "", status: undefined },
+	])("returns a scan budget report once ($mode)", async ({ schema, reply, status }) => {
+		let explored = 0;
+		let stoppedBeforeReport = false;
+		const fake = scoutSession((handle, index) => {
+			if (index === 1) {
+				while (handle.aborts === 0 && explored < 10) {
+					explored += 1;
+					handle.say(assistantText(`exploring ${explored}`));
+				}
+				return;
+			}
+			stoppedBeforeReport = handle.aborts === 1;
+			handle.say(assistantText(reply));
+		});
+		const result = await runScout("BudgetScan", fake, {
+			agent: scanAgent,
+			settings: Settings.isolated(),
+			outputSchema: schema,
+		});
+
+		expect(explored).toBe(6);
+		expect(stoppedBeforeReport).toBe(true);
+		expect(result.requests).toBe(7);
+		expect(fake.prompts).toHaveLength(2);
+		expect(fake.prompts[1]?.options?.reportOnly).toBe(true);
+		expect(fake.sentUserMessages.map(message => message.content)).toEqual([buildBudgetNotice(4, 4)]);
+		expect(result.structuredOutput?.status).toBe(status);
+		if (status === "valid") {
+			expect(fake.prompts[1]?.text).toContain(JSON.stringify(reportSchema));
+			expect(result).toMatchObject({ exitCode: 0, aborted: false });
+			expect(JSON.parse(result.output)).toEqual({ summary: "Found the route." });
+		} else if (status === "invalid" || !reply) {
+			expect(result).toMatchObject({ exitCode: 1, aborted: false });
+			expect(result.stderr).toMatch(/output schema|final message/i);
+		} else {
+			expect(result).toMatchObject({ exitCode: 0, aborted: false, output: reply });
+		}
+	});
+
+	it("does not start a scan wrap-up when a caller cancels at the budget stop", async () => {
+		const controller = new AbortController();
+		const fake = scoutSession(
+			(_handle, index) => {
+				if (index === 1) burn(fake, 6);
+			},
+			() => controller.abort("scan cancelled"),
+		);
+		const result = await runScout("CancelledBudgetScan", fake, {
+			agent: scanAgent,
+			settings: Settings.isolated(),
+			signal: controller.signal,
+		});
+
+		expect(fake.prompts).toHaveLength(1);
+		expect(result).toMatchObject({ aborted: true, exitCode: 1, requests: 6 });
+	});
+
+	it("does not request a wrap-up for an early scan result", async () => {
+		const fake = scoutSession(handle => handle.say(assistantText("Found the owner in the route table.")));
+		const result = await runScout("EarlyScan", fake, { agent: scanAgent, settings: Settings.isolated() });
+
+		expect(result).toMatchObject({ exitCode: 0, requests: 1, output: "Found the owner in the route table." });
 	});
 
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {
@@ -529,6 +600,8 @@ describe("resolveSoftRequestBudget", () => {
 		["sonic", 200, undefined, 100], // the bundled ceiling caps a higher configured budget
 		["task", 20, undefined, 20], // no bundled entry: the configured budget
 		["scout", 0, undefined, 0], // 0 stays disabled
+		["scan", 200, { scan: 8 }, 8], // the scan ceiling can be explicitly raised
+		["scan", 200, { scan: 0 }, 0], // or disabled without changing other agents
 		["scout", -5, undefined, 0], // negative budgets normalize to 0
 		["scout", 20.9, undefined, 20], // fractional budgets truncate
 		["lead", 200, { lead: 400 }, 400], // an agent entry beats the configured budget

@@ -29,7 +29,7 @@ afterEach(() => {
 
 it.each<[string, WorkModeId | undefined, string]>([
 	["vibe", undefined, "fast"],
-	["requirements", "requirements", "scout"],
+	["requirements", "requirements", "scan"],
 	["solution", "solution", "scout"],
 	["team", "team", "minireviewer"],
 ])(

@@ -10,6 +10,7 @@ import { developerTestAgentMd } from "../extensibility/plugins/developer-test-ag
 // Embed agent markdown files at build time
 import agentFrontmatterTemplate from "../prompts/agents/frontmatter.md" with { type: "text" };
 import reviewerMd from "../prompts/agents/reviewer.md" with { type: "text" };
+import scanMd from "../prompts/agents/scan.md" with { type: "text" };
 import scoutMd from "../prompts/agents/scout.md" with { type: "text" };
 import securityReviewerMd from "../prompts/agents/security-reviewer.md" with { type: "text" };
 import taskMd from "../prompts/agents/task.md" with { type: "text" };
@@ -45,6 +46,7 @@ function buildAgentContent(def: EmbeddedAgentDef): string {
 
 const EMBEDDED_AGENT_DEFS: EmbeddedAgentDef[] = [
 	{ fileName: "scout.md", template: scoutMd },
+	{ fileName: "scan.md", template: scanMd },
 	{ fileName: "reviewer.md", template: reviewerMd },
 	{ fileName: "minireviewer.md", template: reviewerMd, miniReview: true },
 	{ fileName: "security-reviewer.md", template: securityReviewerMd },

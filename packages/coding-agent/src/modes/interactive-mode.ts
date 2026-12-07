@@ -5741,7 +5741,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			this.showStatus(
 				isDocumentWorkMode(workModeId)
-					? `/${workModeId} mode enabled. Delegate research to read-only scout workers.`
+					? `/${workModeId} mode enabled. Delegate research to read-only ${workModeId === "requirements" ? "scan" : "scout"} workers.`
 					: `Vibe mode enabled. You direct ${workModeId ? "worker sessions" : "fast/good worker sessions"}; toolset is read + optional parent Todo + vibe tools.`,
 			);
 		};

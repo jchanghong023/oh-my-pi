@@ -37,7 +37,7 @@ import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-r
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { getBundledAgent } from "../task/agents";
-import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
+import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess, softRequestBudgetFor } from "../task/executor";
 import { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
 import { type AgentDefinition } from "../task/types";
@@ -47,7 +47,6 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import { cfgToolsMaxTimeout } from "../tools/settings";
 import { ToolError } from "../tools/tool-errors";
 import { calculateTokensPerSecond } from "../utils/token-rate";
-import { isDocumentWorkMode } from "../work-modes/definitions";
 
 import {
 	parseLifecycleEvent,
@@ -71,6 +70,7 @@ import { cfgTaskAgentAccountPools, cfgTaskAgentIdleTtlMs, cfgTaskAgentModelOverr
 export const VIBE_CLI_AGENT: Record<VibeCli, string> = {
 	fast: "sonic",
 	good: "task",
+	scan: "scan",
 	scout: "scout",
 	reviewer: "reviewer",
 	minireviewer: "minireviewer",
@@ -153,8 +153,8 @@ interface VibeTurn {
 interface VibeRecord {
 	id: string;
 	cli: VibeCli;
-	/** Read-only document scout policy, captured before the first turn job starts. */
-	documentScout?: boolean;
+	/** Whether the first turn uses the restricted document research toolset. Revival uses the persisted tool policy. */
+	documentResearch?: boolean;
 	ownerId: string;
 	parentSessionId: string;
 	parentSessionFile: string | null;
@@ -897,7 +897,8 @@ export class VibeSessionRegistry {
 		const manager = this.#manager(session);
 		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
 		const mode = session.getVibeModeState?.();
-		const documentScout = args.cli === "scout" && mode?.enabled === true && isDocumentWorkMode(mode.workModeId);
+		const documentResearch =
+			args.cli === "scan" || (args.cli === "scout" && mode?.enabled === true && mode.workModeId === "solution");
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				settings: session.settings,
@@ -920,7 +921,7 @@ export class VibeSessionRegistry {
 		const record: VibeRecord = {
 			id,
 			cli: args.cli,
-			documentScout,
+			documentResearch,
 			ownerId: scope.ownerId,
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
@@ -1445,7 +1446,7 @@ export class VibeSessionRegistry {
 		// Same exact-name pool task dispatch and persisted revival apply, so a
 		// worker is restricted from its first turn, not only after a revive.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
-		const { documentScout } = record;
+		const { documentResearch } = record;
 		return {
 			cwd: session.cwd,
 			costGate: session.costGate,
@@ -1465,8 +1466,8 @@ export class VibeSessionRegistry {
 			sessionFile,
 			persistArtifacts: Boolean(sessionFile),
 			artifactsDir,
-			enableLsp: !documentScout && (session.enableLsp ?? true),
-			...(documentScout
+			enableLsp: !documentResearch && (session.enableLsp ?? true),
+			...(documentResearch
 				? { restrictToolNames: true, allowReadOnlyMCP: true, enableMCP: session.enableMCP }
 				: undefined),
 			signal,
@@ -1478,7 +1479,7 @@ export class VibeSessionRegistry {
 			settings: session.settings,
 			asyncJobManager: session.asyncJobManager,
 			inheritedSessionAgents: session.getSessionAgents?.(),
-			mcpManager: documentScout ? session.mcpManager : (session.mcpManager ?? MCPManager.instance()),
+			mcpManager: documentResearch ? session.mcpManager : (session.mcpManager ?? MCPManager.instance()),
 			mcpToolScope: session.mcpToolScope,
 			contextFiles: session.contextFiles,
 			noContextFiles: session.noContextFiles,
@@ -1567,6 +1568,9 @@ export class VibeSessionRegistry {
 								message,
 								description: `vibe ${record.cli} session`,
 								...reviewerOutput(record),
+								...(record.cli === "scan"
+									? softRequestBudgetFor(record.agent.name, session.settings)
+									: undefined),
 								signal,
 								onProgress,
 								eventBus: session.eventBus,

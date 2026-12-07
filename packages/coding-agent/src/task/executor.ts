@@ -220,6 +220,7 @@ const TASK_ABORT_CLEANUP_GRACE_MS = 10_000;
  * both.
  */
 export const SOFT_REQUEST_BUDGET: Record<string, number> = {
+	scan: 4,
 	scout: 100,
 	sonic: 100,
 	default: 200,
@@ -796,6 +797,8 @@ export interface FinalizeSubprocessOutputArgs {
 	doneAborted: boolean;
 	signalAborted: boolean;
 	yieldItems?: YieldItem[];
+	/** The final message is the only report; a missing or invalid report is not a missing yield. */
+	reportOnly?: boolean;
 	outputSchema: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
@@ -989,6 +992,12 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 				exitCode = 0;
 				stderr = "";
 			}
+		} else if (args.reportOnly && allowFallback) {
+			const hasText = rawOutput.trim().length > 0;
+			stderr = hasText ? "Final report did not match the requested output schema." : SUBAGENT_WARNING_EMPTY_MESSAGE;
+			if (!hasText) rawOutput = stderr;
+			exitCode = 1;
+			if (includeStructuredOutput) structuredOutput = { source, mode, status: "invalid", error: stderr };
 		} else if (!hasOutputSchema && allowFallback && rawOutput.trim().length > 0) {
 			exitCode = 0;
 			stderr = "";
@@ -2986,6 +2995,7 @@ interface DriveOutcome {
 	error?: string;
 	aborted: boolean;
 	abortReasonText?: string;
+	report?: FinalizeSubprocessOutputResult;
 }
 
 /**
@@ -2994,6 +3004,7 @@ interface DriveOutcome {
  * the caller can mark the registry ref accepted.
  */
 function resultDelivered(outcome: DriveOutcome, monitor: SubagentRunMonitor, structured: boolean): boolean {
+	if (outcome.report) return outcome.exitCode === 0 && !outcome.aborted;
 	if (structured) return monitor.yieldCalled();
 	return outcome.exitCode === 0 && !outcome.aborted && monitor.lastReportTurnText() !== undefined;
 }
@@ -3045,8 +3056,11 @@ async function driveSessionToResult(
 	options: {
 		/** Open-endedness description forwarded to the session's `auto` thinking classifier. */
 		solutionSpace?: string;
-		/** `false` = no `yield` tool; the final assistant message is the result. Default `true`. */
-		structured?: boolean;
+		/** Absent = no `yield` tool; the final assistant message is the result. */
+		outputSchema?: unknown;
+		outputSchemaMode?: StructuredSubagentSchemaMode;
+		outputSchemaSource?: StructuredSubagentSchemaSource;
+		reportOnlyOnBudgetStop?: boolean;
 		/**
 		 * Invoked when the initial prompt loses a prompt race (AgentBusyError) before
 		 * retrying. Lets the caller restore a safe contract and detach its monitor
@@ -3068,12 +3082,14 @@ async function driveSessionToResult(
 	} = {},
 ): Promise<DriveOutcome> {
 	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports } = options;
-	const structured = options.structured !== false;
+	const { outputSchema, outputSchemaMode, outputSchemaSource } = options;
+	const structured = usesYield(outputSchema);
 	const abortSignal = monitor.abortSignal;
 	let exitCode = 0;
 	let error: string | undefined;
 	let aborted = false;
 	let abortReasonText: string | undefined;
+	let report: FinalizeSubprocessOutputResult | undefined;
 	// Cost-cap refusals are terminal: no retry or reminder can be sent until the cap is raised.
 	const refusalBefore = session.costCapRefusal;
 	const costCapRefusal = (): CostCapRefusal | undefined => {
@@ -3207,6 +3223,7 @@ async function driveSessionToResult(
 				// something can wake it. The outer barrier waits for the run to
 				// end before a reminder counts against it.
 				if (!budgetStop && session.isRunActive) break;
+				const reportOnly = budgetStop && options.reportOnlyOnBudgetStop === true;
 				try {
 					retryCount++;
 					const reminder = prompt.render(submitReminderTemplate, {
@@ -3214,6 +3231,8 @@ async function driveSessionToResult(
 						maxRetries: MAX_YIELD_RETRIES,
 						budgetStop,
 						structured,
+						reportOnly,
+						reportSchema: reportOnly && structured ? JSON.stringify(outputSchema) : undefined,
 					});
 
 					const isFinalRetry = retryCount >= MAX_YIELD_RETRIES;
@@ -3221,18 +3240,44 @@ async function driveSessionToResult(
 					// or not, so the pinned model cannot answer the pin forever.
 					// Armed for this prompt's turn only — the quiescence barrier's
 					// later notice turn may legitimately submit more sections.
-					retriesForced = isFinalRetry;
+					retriesForced = isFinalRetry && !reportOnly;
 					await dispatchPrompt(
 						reminder,
 						{
 							attribution: "agent",
 							synthetic: true,
-							...(isFinalRetry && reminderToolChoice ? { toolChoice: reminderToolChoice } : {}),
+							...(reportOnly
+								? { reportOnly: true, skipCompactionCheck: true }
+								: isFinalRetry && reminderToolChoice
+									? { toolChoice: reminderToolChoice }
+									: {}),
 						},
 						"yield reminder",
-						{ forceFinalYield: isFinalRetry },
+						{ forceFinalYield: retriesForced },
 					);
 					await awaitAbortable(session.waitForIdle());
+					if (reportOnly && !costCapRefusal()) {
+						const reply = session.getLastAssistantMessage();
+						if (reply !== lastBeforeReminder && reply?.stopReason === "stop") {
+							const text = reply.content
+								.filter(block => block.type === "text")
+								.map(block => block.text)
+								.join("\n");
+							report = finalizeSubprocessOutput({
+								rawOutput: text,
+								exitCode: 0,
+								stderr: "",
+								doneAborted: false,
+								signalAborted: false,
+								reportOnly: true,
+								outputSchema,
+								outputSchemaMode,
+								outputSchemaSource,
+							});
+							exitCode = report.exitCode;
+							error = report.stderr || undefined;
+						}
+					}
 				} catch (err) {
 					if (endsRun(err)) throw err;
 					if (abortSignal.aborted || err instanceof ToolAbortError) {
@@ -3395,9 +3440,11 @@ async function driveSessionToResult(
 		// A budget-stopped run that still produced no result (no yield, or no
 		// clean final message) is a budget abort: surface the precise reason
 		// instead of a generic missing-result failure.
-		const delivered = structured
-			? monitor.yieldCalled()
-			: lastAssistant?.stopReason === "stop" && !monitor.hasUnansweredToolResult();
+		const delivered =
+			report !== undefined ||
+			(structured
+				? monitor.yieldCalled()
+				: lastAssistant?.stopReason === "stop" && !monitor.hasUnansweredToolResult());
 		if (!delivered && monitor.budgetStopRequested() && !aborted) {
 			aborted = true;
 			abortReasonText ??= monitor.resolveAbortReasonText();
@@ -3418,7 +3465,7 @@ async function driveSessionToResult(
 		// the model was shown. The stale payload still ships through
 		// finalizeSubprocessOutput's failed-after-yield path (exit 1 + stderr,
 		// output preserved as salvage).
-		if (monitor.yieldInvalidatedByAsync() && !abortSignal.aborted) {
+		if (!report && monitor.yieldInvalidatedByAsync() && !abortSignal.aborted) {
 			exitCode = 1;
 			error ??=
 				"Background job results arrived after the subagent's last yield; it did not submit a refreshed yield covering them.";
@@ -3447,13 +3494,13 @@ async function driveSessionToResult(
 			}
 			if (exitCode === 0) exitCode = 1;
 		}
-		if (error === undefined && !aborted && exitCode === 0 && monitor.hasUnansweredToolResult()) {
+		if (!report && error === undefined && !aborted && exitCode === 0 && monitor.hasUnansweredToolResult()) {
 			exitCode = 1;
 			error = UNANSWERED_TOOL_RESULT;
 		}
 	}
 
-	return { exitCode, error, aborted, abortReasonText };
+	return { exitCode, error, aborted, abortReasonText, report };
 }
 
 interface FinalizeRunArgs {
@@ -3469,6 +3516,7 @@ interface FinalizeRunArgs {
 		abortReason?: string;
 		durationMs: number;
 		refused?: boolean;
+		report?: FinalizeSubprocessOutputResult;
 	};
 	index: number;
 	id: string;
@@ -3517,30 +3565,33 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	// output); a message-result run is exactly its final report turn, never
 	// the narration of earlier turns.
 	const structured = usesYield(args.outputSchema);
-	let rawOutput = structured ? monitor.rawOutput() : (monitor.lastReportTurnText() ?? "");
-	const yieldItems = recordedYields(progress);
+	const yieldItems = done.report ? [] : recordedYields(progress);
 	// Breadcrumb the synchronous yield-payload shaping (O(rawOutput)) so a block
 	// here is attributed to this subagent rather than logged as "unknown".
 	pushLoopPhase(`subagent:${id}`);
 	let finalized: FinalizeSubprocessOutputResult;
 	try {
-		finalized = finalizeSubprocessOutput({
-			rawOutput,
-			exitCode,
-			stderr,
-			doneAborted: Boolean(done.aborted),
-			signalAborted: Boolean(signal?.aborted),
-			yieldItems,
-			outputSchema: args.outputSchema,
-			outputSchemaMode: args.outputSchemaMode,
-			outputSchemaSource: args.outputSchemaSource,
-		});
+		finalized =
+			done.report ??
+			finalizeSubprocessOutput({
+				rawOutput: structured ? monitor.rawOutput() : (monitor.lastReportTurnText() ?? ""),
+				exitCode,
+				stderr,
+				doneAborted: Boolean(done.aborted),
+				signalAborted: Boolean(signal?.aborted),
+				yieldItems,
+				outputSchema: args.outputSchema,
+				outputSchemaMode: args.outputSchemaMode,
+				outputSchemaSource: args.outputSchemaSource,
+			});
 	} finally {
 		popLoopPhase();
 	}
-	rawOutput = finalized.rawOutput;
-	exitCode = finalized.exitCode;
-	stderr = finalized.stderr;
+	let rawOutput = finalized.rawOutput;
+	if (!done.report) {
+		exitCode = finalized.exitCode;
+		stderr = finalized.stderr;
+	}
 	// Salvage for cancelled/aborted children that produced no completed output:
 	// surface the last assistant text + stats instead of "(no output)" so the
 	// parent doesn't redo work the child already finished.
@@ -3571,7 +3622,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	let outputPath: string | undefined;
 	const hasMessageResult =
 		args.publishMessageResult &&
-		!structured &&
+		(!structured || done.report !== undefined) &&
 		exitCode === 0 &&
 		!done.aborted &&
 		!signal?.aborted &&
@@ -4747,7 +4798,10 @@ async function driveFollowUpTurn(
 	try {
 		try {
 			outcome = await driveSessionToResult(session, monitor, message, {
-				structured,
+				outputSchema: options.outputSchema,
+				outputSchemaMode: options.outputSchemaMode,
+				outputSchemaSource: options.outputSchemaSource,
+				reportOnlyOnBudgetStop: agent.name === "scan" && agent.source === "bundled",
 				restore: options.restore,
 				continuing: options.continuing,
 				steps: options.steps,
@@ -5495,6 +5549,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		let error: string | undefined;
 		let aborted = false;
 		let abortReasonText: string | undefined;
+		let report: FinalizeSubprocessOutputResult | undefined;
 		let refused = false;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
@@ -6198,7 +6253,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.keepAlive !== false) releaseIrcWakes = session.holdIrcWakes();
 			const outcome = await driveSessionToResult(session, monitor, task, {
 				solutionSpace: options.solutionSpace,
-				structured,
+				outputSchema,
+				outputSchemaMode: options.outputSchemaMode,
+				outputSchemaSource: options.outputSchemaSource,
+				reportOnlyOnBudgetStop: agent.name === "scan" && agent.source === "bundled",
 				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
 			});
@@ -6212,6 +6270,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			error = outcome.error;
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
+			report = outcome.report;
 		} catch (err) {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
@@ -6375,6 +6434,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			abortReason: aborted ? abortReasonText : undefined,
 			durationMs: Date.now() - startTime,
 			refused,
+			report,
 		};
 	};
 

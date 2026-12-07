@@ -1731,6 +1731,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Cleared before every new prompt turn so the next turn evaluates cleanly.
 	 */
 	#yieldTerminationPending = false;
+	#reportOnlyPrompt = false;
 	#synchronouslyTerminatedYieldToolCallIds = new Set<string>();
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
@@ -1762,6 +1763,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recovery.resetForNewPrompt();
 		this.#maintenance.resetForNewPrompt();
 		this.#yieldTerminationPending = false;
+		this.#reportOnlyPrompt = false;
 	}
 
 	#acquirePowerAssertion(): void {
@@ -5647,6 +5649,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
+		const reportOnlyPrompt = this.#reportOnlyPrompt;
+		if (event.type === "agent_end") this.#reportOnlyPrompt = false;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
 		if (event.type === "agent_end" && this.#activeAgentContinue) {
@@ -6101,6 +6105,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// repeatedly on provider errors otherwise leaves no actionable trace
 			// outside the session transcript (issue #6177).
 			logProviderTurnError(msg);
+			if (reportOnlyPrompt) {
+				// An empty or unsuccessful report is terminal too; recovery must not
+				// turn it into another model request or reopen tool execution.
+				this.#lastSuccessfulYieldToolCallId = undefined;
+				if (msg.stopReason === "error") await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+				endLoop();
+				return;
+			}
 
 			// Invalidate GitHub Copilot credentials on a hard auth failure (401, or an
 			// expired/revoked token) so stale tokens aren't reused on the next request.
@@ -11277,6 +11289,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: Pick<
 			PromptOptions,
 			| "toolChoice"
+			| "reportOnly"
 			| "images"
 			| "skipCompactionCheck"
 			| "solutionSpace"
@@ -11552,7 +11565,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			}
 
-			const agentPromptOptions = options?.toolChoice ? { toolChoice: options.toolChoice } : undefined;
+			const agentPromptOptions = options?.reportOnly
+				? { reportOnly: true }
+				: options?.toolChoice
+					? { toolChoice: options.toolChoice }
+					: undefined;
 			const nonMessageTokens = computeNonMessageTokens(this, this.agent.tokenizer, this.settings.revision);
 			const contextWindow = this.model?.contextWindow ?? 0;
 			const breakdown = this.getContextBreakdown({ contextWindow, pendingMessages: messages });
@@ -11581,6 +11598,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (!this.agent.state.isStreaming) {
 							if (userTask) this.#advisors.onAcceptanceUserInput(true);
 							if (planReferenceMessage) this.#planReferenceSent = true;
+							this.#reportOnlyPrompt = options?.reportOnly === true;
 						}
 						return this.#bindGoalAutopilot(
 							() => this.agent.prompt(messages, agentPromptOptions),

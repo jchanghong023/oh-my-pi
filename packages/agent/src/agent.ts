@@ -352,6 +352,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 
 export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
+	/** @internal Prompt once for a report without allowing tool calls. */
+	reportOnly?: boolean;
 }
 
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
@@ -2070,6 +2072,7 @@ export class Agent {
 		let requestModel: Model | undefined;
 		const config: AgentLoopConfig = {
 			model,
+			reportOnly: options?.reportOnly,
 			reasoning,
 			disableReasoning: this.#state.disableReasoning,
 			temperature: this.#temperature,
