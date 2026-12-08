@@ -5,7 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
 
 test("manual RPC compaction opens and closes its own progress events on success and skip", async () => {
-	using dir = TempDir.createSync("@omp-rpc-progress-");
+	using dir = TempDir.createSync("omp-rpc-progress-");
 	const rpc = new RpcClient({
 		command: [process.execPath, `${import.meta.dir}/fixtures/progress-events-rpc-agent.ts`],
 		cwd: dir.path(),

@@ -310,6 +310,52 @@ with open(rooted, "wb") as f: f.write(b"written")`;
 	},
 );
 
+it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+	"writes the touch hook preload into the XDG cache",
+	async () => {
+		using temp = piUtils.TempDir.createSync("omp-touch-hook-xdg-");
+		const xdg = temp.join("xdg-cache");
+		await fs.promises.mkdir(path.join(xdg, "omp"), { recursive: true });
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import * as os from "node:os";
+import * as path from "node:path";
+import { touchHookDir } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/stage";
+import { setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+const config = path.join(process.env.OMP_HOOK_TEST_ROOT, "config");
+process.env.PI_CONFIG_DIR = path.relative(os.homedir(), config);
+setAgentDir(path.join(config, "agent"));
+console.log(await touchHookDir());`,
+			],
+			{
+				cwd: import.meta.dir,
+				env: {
+					...process.env,
+					BUN_OPTIONS: "",
+					OMP_CONFIG_ROOT: "",
+					OMP_OFFLINE: "",
+					OMP_HOOK_TEST_ROOT: temp.path(),
+					XDG_CACHE_HOME: xdg,
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		// stderr rides along so a failed import or resolver throw shows its cause.
+		expect({ code, stderr }).toMatchObject({ code: 0 });
+		const dir = stdout.trim();
+		expect(path.dirname(dir)).toBe(path.join(xdg, "omp", "cache", "touch-hook"));
+		expect(await Bun.file(path.join(dir, "_omp_preload.cjs")).exists()).toBe(true);
+	},
+);
+
 // Windows refuses to rename over a file another process holds open (#21819).
 describe("touch-hook staging after a refused rename", () => {
 	const onWindows = process.platform === "win32";
@@ -334,8 +380,8 @@ describe("touch-hook staging after a refused rename", () => {
 	for (const testCase of cases) {
 		it.skipIf("skip" in testCase && testCase.skip)(testCase.name, async () => {
 			// A relative cache path avoids the whitespace fallback even when the checkout path contains spaces.
-			using temp = piUtils.TempDir.createSync("omp-touch-hook-stage-");
-			const agentDir = vi.spyOn(piUtils, "getAgentDir").mockReturnValue(temp.path());
+			const temp = fs.mkdtempSync("omp-touch-hook-stage-");
+			const cacheDir = vi.spyOn(piUtils, "getAgentCacheDir").mockReturnValue(temp);
 			const failure = Object.assign(new Error(`${testCase.code}: rename failed`), { code: testCase.code });
 			const rename = vi.spyOn(fs.promises, "rename").mockImplementation(async (staging, target) => {
 				if (testCase.target === "matching") await fs.promises.copyFile(staging, target);
@@ -353,7 +399,8 @@ describe("touch-hook staging after a refused rename", () => {
 				expect(fs.readdirSync(path.dirname(String(target))).filter(name => name.endsWith(".tmp"))).toEqual([]);
 			} finally {
 				rename.mockRestore();
-				agentDir.mockRestore();
+				cacheDir.mockRestore();
+				await piUtils.removeWithRetries(temp);
 			}
 		});
 	}

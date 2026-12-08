@@ -60,7 +60,7 @@ interface Observation {
 
 /** Run real CLI/SDK startup in a process whose config, leases and registries cannot escape the fixture. */
 async function runScenario(scenario: Scenario): Promise<Observation> {
-	using temp = TempDir.createSync("@omp-auto-resume-model-");
+	using temp = TempDir.createSync("omp-auto-resume-model-");
 	const extension = temp.join("provider.ts");
 	const claudeDir = temp.join("claude");
 	await Bun.write(
@@ -372,7 +372,7 @@ describe("implicit auto-resume model restoration", () => {
 	test.skipIf(process.platform === "win32")(
 		"keeps saved model controls and oversized names out of the startup terminal",
 		async () => {
-			using temp = TempDir.createSync("@omp-auto-resume-warning-");
+			using temp = TempDir.createSync("omp-auto-resume-warning-");
 			const env = fixtureEnv(temp.join("home"), {
 				TERM: "xterm-256color",
 				OMP_TUI_NATIVE: "0",

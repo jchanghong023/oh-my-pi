@@ -36,7 +36,7 @@ const states: HindsightSessionState[] = [];
 setDefaultTimeout(30_000);
 
 beforeEach(() => {
-	temp = TempDir.createSync("@hindsight-outbox-test-");
+	temp = TempDir.createSync("hindsight-outbox-test-");
 	requests = [];
 	accepted = [];
 	status = 202;

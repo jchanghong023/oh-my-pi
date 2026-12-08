@@ -12,7 +12,7 @@ import { initWithStartupBackground } from "./helpers/startup-background";
 const LOADER = "Loading the session history";
 const PICKER = "pick the point to continue from";
 
-const h = useModeHarness("@pi-history-loader-", 32);
+const h = useModeHarness("pi-history-loader-", 32);
 
 /** Append `count` prompt/answer exchanges to the session's branch. */
 function appendExchanges(count: number): void {

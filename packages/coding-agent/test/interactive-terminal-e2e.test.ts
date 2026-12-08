@@ -27,7 +27,7 @@ function directTerminalEnv(): Record<string, undefined> {
 }
 
 describe("libkitty end-to-end", () => {
-	const fixture = interactiveFixture("@pi-libkitty-e2e-", { columns: 120, rows: 32 });
+	const fixture = interactiveFixture("pi-libkitty-e2e-", { columns: 120, rows: 32 });
 
 	const buffer = (): string[] => [...fixture.term.scrollback(), ...fixture.term.screen()];
 	const viewport = (): string[] => fixture.term.screen();

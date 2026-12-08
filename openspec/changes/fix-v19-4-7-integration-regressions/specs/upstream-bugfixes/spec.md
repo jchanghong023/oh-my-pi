@@ -17,6 +17,7 @@ ACP 显式关闭时 MUST 只清理由该连接的 `session/new` 创建、仍对�
 - 本地修复：`acp-agent.ts` 与 `session-manager.ts` 只标记 `session/new` 的原始文件和会话标头；删除时仍在锁内复核文件状态。
 - 回归验证：`acp-agent.test.ts`、`session-manager/close-drop-empty.test.ts`。
 - 上游状态：本地修复未提交上游。
+- v19.4.9 复核：上游为 ACP 增加延迟生命周期通知及计划模型选择，没有限制已加载会话的空文件删除条件。保留原文件与标头身份校验。
 - 移除条件：上游在相同加载、恢复和切换路径上保留既有会话，且仍清理原始空占位会话。
 
 ### Requirement: 丢弃推测启动不得终止同名已有子代理
@@ -36,6 +37,7 @@ ACP 显式关闭时 MUST 只清理由该连接的 `session/new` 创建、仍对�
 - 本地修复：`task/{index,executor,structured-subagent}.ts` 从实际启动传递精确的注册引用，未注册则不清理，实例不匹配则不释放。
 - 回归验证：`task/speculative-launch.test.ts`，覆盖前台推测启动回收和未获名额的同名任务不影响其他实例。
 - 上游状态：本地修复未提交上游。
+- v19.4.9 复核：上游新增子代理后台收尾策略与 MCP 范围，没有以精确注册引用约束推测任务的释放。保留本地释放条件。
 - 移除条件：上游只回收被丢弃任务的确切注册实例，且未注册或同名的其他实例不受影响。
 
 ### Requirement: 根命令启动保留扩展的 skill 参数归属
@@ -55,6 +57,7 @@ ACP 显式关闭时 MUST 只清理由该连接的 `session/new` 创建、仍对�
 - 本地修复：`cli/{args,flag-tables}.ts` 与 `main.ts` 保留配置档参数边界，先解析归属再在根命令会话应用技能路径。
 - 回归验证：`profile-bootstrap.test.ts`、`cli-non-tty-launch.test.ts`。
 - 上游状态：本地修复未提交上游。
+- v19.4.9 复核：上游没有改动 `cli/{args,flag-tables}.ts` 的归属解析，根命令变更不替代显式技能路径的最终应用。
 - 移除条件：上游在根命令预解析、扩展参数接管和会话创建期间使用一致的归属与参数边界。
 
 ### Requirement: 显式同名技能只注册一个命令
@@ -74,4 +77,5 @@ ACP 显式关闭时 MUST 只清理由该连接的 `session/new` 创建、仍对�
 - 本地修复：`extensibility/skills.ts` 的 `withExplicitSkills` 在共享入口统一按名称选择，保持显式路径优先。
 - 回归验证：`sdk-skills.test.ts`，覆盖补全、执行和重载。
 - 上游状态：本地修复未提交上游。
+- v19.4.9 复核：上游没有改动 `withExplicitSkills` 所在模块，保留最后一个同名显式路径优先。
 - 移除条件：上游统一显式技能同名优先级，并在各调用面及重载后得到相同结果。

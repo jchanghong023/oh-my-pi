@@ -16,6 +16,7 @@ import {
 import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
+import { scopeMCPManager } from "../mcp/server-scope";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
@@ -439,12 +440,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// granted read-only follower; the SDK still cannot discover its own tools.
 	const restrictToolNames = init.restrictToolNames === true;
 	const allowReadOnlyMCP = restrictToolNames && init.allowReadOnlyMCP === true;
-	const mcpManager = !restrictToolNames || allowReadOnlyMCP ? MCPManager.instance() : undefined;
+	// A subagent limited to no MCP server revives without one, as it spawned.
+	const mcpServers = init.mcpServers;
+	const mcpManager =
+		mcpServers?.length !== 0 && (!restrictToolNames || allowReadOnlyMCP) ? MCPManager.instance() : undefined;
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.
 	const mcpFollower = mcpManager
-		? followMCPTools(mcpManager, {
+		? followMCPTools(scopeMCPManager(mcpManager, mcpServers), {
 				scope: reopened.getSessionId(),
 				readOnly: allowReadOnlyMCP,
 				grants: expectedRef.history?.mcpToolGrants,
@@ -529,6 +533,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			spawns: init.spawns ?? "",
 			hasUI: false,
 			enableLsp: restrictToolNames ? false : spec.enableLsp,
+			mcpServers,
+			mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
+			mcpToolScope: mcpFollower?.scope,
+			syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 			...(restrictToolNames
 				? {
 						enableIrc: false,
@@ -536,14 +544,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						enableMCP: false,
 						preloadedExtensionPaths: [],
 						preloadedCustomToolPaths: [],
-						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 					}
 				: {
-						enableMCP: !mcpManager,
+						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
+						enableMCP: !mcpManager && mcpServers === undefined,
 						mcpManager,
-						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
-						mcpToolScope: mcpFollower?.scope,
-						syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 					}),
 		}));
 	} catch (error) {

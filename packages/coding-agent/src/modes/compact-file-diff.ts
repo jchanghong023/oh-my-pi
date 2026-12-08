@@ -12,7 +12,12 @@ import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { normalizeToLF, stripBom } from "../edit/normalize";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { isUserAuthoredMessage } from "../session/messages";
-import { asyncJobState, isSettledJobFrame } from "../session/transcript/tool-execution";
+import {
+	asyncJobState,
+	isSettledJobFrame,
+	jobResults,
+	type ToolResultFrame,
+} from "../session/transcript/tool-execution";
 import { DIFF_OMITTED_NOTICE, diffStats, type Operation } from "../tools/details/edit";
 import {
 	bashFileChangeDispatches as fileChangeDispatches,
@@ -67,7 +72,7 @@ export interface CompactDiffContext {
 	readonly viewSession: {
 		readonly sessionManager: Pick<
 			InteractiveModeContext["viewSession"]["sessionManager"],
-			"getCwd" | "getSessionId" | "getLeafId" | "getBranch"
+			"getCwd" | "getSessionId" | "getLeafId" | "getBranch" | "getEntries"
 		>;
 		readonly agent: { readonly state: { readonly messages: readonly AgentMessage[] } };
 		readonly activeToolExecutionUpdates: InteractiveModeContext["viewSession"]["activeToolExecutionUpdates"];
@@ -239,7 +244,9 @@ export class CompactFileDiff {
 		const previous = this.#calls;
 		this.#calls = new Map();
 		if (start >= 0) {
+			const { viewSession } = this.ctx;
 			let updates: readonly Extract<AgentSessionEvent, { type: "tool_execution_update" }>[] | undefined;
+			let recorded: ReturnType<typeof jobResults> | undefined;
 			for (let index = start + 1; index < messages.length; index++) {
 				const message = messages[index]!;
 				if (message.role === "assistant") {
@@ -247,24 +254,36 @@ export class CompactFileDiff {
 					continue;
 				}
 				if (message.role !== "toolResult") continue;
-				this.#registerCall(message.toolCallId, message.toolName);
-				let result: unknown = message;
-				if (isSnapshotTool(message.toolName) && asyncJobState(message.details) === "running") {
-					// As in the detailed transcript, only the cached final frame supersedes the
-					// persisted running snapshot. No final frame yet also means no replay claim.
+				const { toolCallId, toolName } = message;
+				this.#registerCall(toolCallId, toolName);
+				let result: ToolResultFrame = message;
+				if (isSnapshotTool(toolName) && asyncJobState(message.details) === "running") {
+					// Only a matching settled frame supersedes the persisted running snapshot.
 					const jobId = jobIdFromDetails(message.details);
 					if (jobId === undefined) continue;
-					updates ??= this.ctx.viewSession.activeToolExecutionUpdates();
-					const frame = updates.find(
+					updates ??= viewSession.activeToolExecutionUpdates();
+					const live = updates.find(
 						update =>
-							update.toolCallId === message.toolCallId &&
-							update.toolName === message.toolName &&
-							jobIdFromDetails(update.partialResult.details) === jobId,
+							update.toolCallId === toolCallId &&
+							update.toolName === toolName &&
+							jobIdFromDetails(update.partialResult.details) === jobId &&
+							isSettledJobFrame(update.partialResult.details),
 					)?.partialResult;
-					if (!isSettledJobFrame(frame?.details)) continue;
-					result = frame;
+					if (live) {
+						result = live;
+					} else {
+						recorded ??= jobResults(viewSession.sessionManager.getEntries());
+						const saved = recorded.get(toolCallId);
+						if (
+							saved?.toolName !== toolName ||
+							jobIdFromDetails(saved.result.details) !== jobId ||
+							!isSettledJobFrame(saved.result.details)
+						)
+							continue;
+						result = saved.result;
+					}
 				}
-				this.#recordResult(message.toolCallId, message.toolName, result, message.isError);
+				this.#recordResult(toolCallId, toolName, result, result.isError);
 			}
 			if (sameTurn) {
 				for (const [id, live] of previous) {

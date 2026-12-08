@@ -478,6 +478,8 @@ export interface PersistedSessionInit {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether revival must retain only the explicitly persisted tool names. */
 	restrictToolNames?: boolean;
+	/** MCP servers the subagent was limited to (`[]` = none); absent = every server, or an older file. */
+	mcpServers?: string[];
 	/** Whether the restricted agent may also use currently authorized, annotated read-only MCP tools. */
 	allowReadOnlyMCP?: boolean;
 	/** Spawn allowlist the subagent ran with ("" = none, "*" = any, else CSV); absent on pre-spawns files. */

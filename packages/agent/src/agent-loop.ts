@@ -3936,6 +3936,7 @@ async function executeToolCalls(
 					toolCalls: toolCallInfos,
 					earlierSettled: matches => earlierSettled(index, matches),
 					steeringSignal: steeringSoftController.signal,
+					detachSignal: config.detachSignal,
 					providerMetadata: toolCall.providerMetadata,
 					addAdditionalContext: context => {
 						if (isNonBlankContext(context)) record.reportedContext.push(context);

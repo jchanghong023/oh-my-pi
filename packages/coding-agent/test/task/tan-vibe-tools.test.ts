@@ -35,7 +35,7 @@ it.each<[string, WorkModeId | undefined, string]>([
 ])(
 	"preserves /%s's /tan policy",
 	async (_, mode, worker) => {
-		using dir = TempDir.createSync("@omp-tan-vibe-tools-");
+		using dir = TempDir.createSync("omp-tan-vibe-tools-");
 		const auth = await AuthStorage.create(dir.join("auth.db"));
 		auth.keys.setRuntime("muse-code", "test-key");
 		const sessions: AgentSession[] = [];

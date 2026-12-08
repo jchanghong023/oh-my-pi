@@ -532,8 +532,19 @@ class DirResolver {
 	readonly baseRootDirs: Readonly<Record<XdgCategory, string>>;
 	readonly persistentRootDirs: Readonly<Record<XdgCategory, string>>;
 
-	readonly #rootCache = new Map<string, string>();
-	readonly #agentCache = new Map<string, string>();
+	// Memoized subdirectory paths, keyed by category first: one subdir string resolves to a different base per category.
+	readonly #rootCache: Record<XdgCategory | "config", Map<string, string>> = {
+		config: new Map(),
+		data: new Map(),
+		state: new Map(),
+		cache: new Map(),
+	};
+	readonly #agentCache: Record<XdgCategory | "config", Map<string, string>> = {
+		config: new Map(),
+		data: new Map(),
+		state: new Map(),
+		cache: new Map(),
+	};
 
 	constructor(options: { agentDirOverride?: string; profile?: string } = {}) {
 		const profile = normalizeProfileName(options.profile);
@@ -637,13 +648,13 @@ class DirResolver {
 		return root;
 	}
 
-	/** Detect an `OMP_OFFLINE` flip and drop per-path caches so derived dirs re-resolve. */
+	/** Detect an `OMP_OFFLINE` flip and invalidate only the paths that can move. */
 	#liveOffline(): boolean {
 		const offline = isCompanyOffline();
 		if (offline !== this.#offline) {
 			this.#offline = offline;
-			this.#rootCache.clear();
-			this.#agentCache.clear();
+			this.#rootCache.cache.clear();
+			this.#agentCache.cache.clear();
 		}
 		return offline;
 	}
@@ -656,8 +667,10 @@ class DirResolver {
 
 	/** Agent base for a path category; `cache` follows the live intranet root. */
 	#agentBase(xdg?: XdgCategory): string {
-		if (xdg === "cache")
-			return this.cacheRoot ? path.join(this.cacheRoot, "agent") : (this.#xdgCache ?? this.agentDir);
+		if (xdg === "cache") {
+			const root = this.cacheRoot;
+			return root ? path.join(root, "agent") : (this.#xdgCache ?? this.agentDir);
+		}
 		if (xdg === "data") return this.#xdgData ?? this.agentDir;
 		if (xdg === "state") return this.#xdgState ?? this.agentDir;
 		return this.agentDir;
@@ -670,22 +683,24 @@ class DirResolver {
 
 	/** Config-root subdirectory, with optional XDG override. */
 	rootSubdir(subdir: string, xdg?: XdgCategory): string {
-		this.#liveOffline();
-		const cached = this.#rootCache.get(subdir);
+		if (xdg === "cache") this.#liveOffline();
+		const cache = this.#rootCache[xdg ?? "config"];
+		const cached = cache.get(subdir);
 		if (cached) return cached;
 		const result = path.join(this.#rootBase(xdg), subdir);
-		this.#rootCache.set(subdir, result);
+		cache.set(subdir, result);
 		return result;
 	}
 
 	/** Agent subdirectory, with optional XDG override. */
 	agentSubdir(userAgentDir: string | undefined, subdir: string, xdg?: XdgCategory): string {
 		if (!userAgentDir || userAgentDir === this.agentDir) {
-			this.#liveOffline();
-			const cached = this.#agentCache.get(subdir);
+			if (xdg === "cache") this.#liveOffline();
+			const cache = this.#agentCache[xdg ?? "config"];
+			const cached = cache.get(subdir);
 			if (cached) return cached;
 			const result = path.join(this.#agentBase(xdg), subdir);
-			this.#agentCache.set(subdir, result);
+			cache.set(subdir, result);
 			return result;
 		}
 		return path.join(userAgentDir, subdir);
@@ -1331,23 +1346,31 @@ export function getModelDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "models.db", dirs.cacheRoot ? "cache" : "data");
 }
 
-/** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models). */
+/**
+ * Get the agent cache root (~/.omp/agent/cache; XDG default: $XDG_CACHE_HOME/omp/cache).
+ * Regenerable per-agent files go under a feature-named subdirectory of it.
+ */
+export function getAgentCacheDir(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, "cache", "cache");
+}
+
+/** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models; XDG default: $XDG_CACHE_HOME/omp/cache/tiny-models). */
 export function getTinyModelsCacheDir(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, path.join("cache", "tiny-models"), "cache");
+	return path.join(getAgentCacheDir(agentDir), "tiny-models");
 }
 
 /** Get the document conversion cache directory (~/.omp/agent/cache/document-conversions; XDG default: $XDG_CACHE_HOME/omp/cache/document-conversions). */
 export function getDocumentConversionCacheDir(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, path.join("cache", "document-conversions"), "cache");
+	return path.join(getAgentCacheDir(agentDir), "document-conversions");
 }
 /** Get the composer speculative cache database (~/.omp/agent/cache/composer.db; XDG default: $XDG_CACHE_HOME/omp/cache/composer.db). */
 export function getComposerCacheDbPath(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, path.join("cache", "composer.db"), "cache");
+	return path.join(getAgentCacheDir(agentDir), "composer.db");
 }
 
 /** Get the parsed task-agent cache (~/.omp/agent/cache/task-agents.bin; XDG default: $XDG_CACHE_HOME/omp/cache/task-agents.bin). */
 export function getTaskAgentsCachePath(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, path.join("cache", "task-agents.bin"), "cache");
+	return path.join(getAgentCacheDir(agentDir), "task-agents.bin");
 }
 
 /** Get the skill descriptions database (~/.omp/agent/skill-descriptions.db; XDG default: $XDG_DATA_HOME/omp/skill-descriptions.db). */

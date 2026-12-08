@@ -1,8 +1,37 @@
-/** E2E: AgentSession tree navigation with branch summarization (needs ANTHROPIC_API_KEY). */
+/** AgentSession tree navigation, including live-provider branch summarization. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
 import { createTestSession, e2eApiKey, type TestSessionContext } from "./utilities";
+
+describe("AgentSession tree navigation", () => {
+	const harness = useSessionHarness();
+
+	it("undo restores a persisted prompt without an assistant reply as the active leaf", async () => {
+		const sessionManager = SessionManager.create(harness.cwd, path.join(harness.cwd, "sessions"));
+		const { session } = harness.create({ sessionManager });
+		sessionManager.appendMessage(userMessage("First prompt"));
+		const reply = sessionManager.appendMessage(assistantMessage("First reply"));
+		const interrupted = userMessage("Interrupted prompt");
+		const savedLeaf = sessionManager.appendMessage(interrupted);
+		await sessionManager.ensureOnDisk();
+		await sessionManager.flush();
+
+		expect(await session.navigateTree(savedLeaf, { requireIdle: true })).toMatchObject({
+			cancelled: false,
+			editorText: "Interrupted prompt",
+		});
+		expect(sessionManager.getLeafId()).toBe(reply);
+
+		const restored = await session.navigateTree(savedLeaf, { exactLeaf: true, requireIdle: true });
+		expect(restored.editorText).toBeUndefined();
+		expect(sessionManager.getLeafId()).toBe(savedLeaf);
+		expect(session.messages.at(-1)).toMatchObject(interrupted);
+	});
+});
 
 describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e2e", () => {
 	let ctx: TestSessionContext;

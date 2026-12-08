@@ -6,6 +6,7 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { DEBUG_TOOLS } from "../src/debug/menu";
 import { cfgSecretsEnabled } from "../src/secrets/settings";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
@@ -69,7 +70,7 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(has(ui, "editor")).toBe(false);
 		const list = () => ui.node("list", "list");
 		expect(list().p).toMatchObject({ empty: "No items", max: { lines: 7 } });
-		expect(list().c).toHaveLength(13);
+		expect(list().c).toHaveLength(DEBUG_TOOLS.length);
 		expect(list().p.selected).toBe(ui.node("item", "open-artifacts").id);
 		expect(ui.node("text", "status").p.spans).toEqual([{ s: "muted", t: "Type to search" }]);
 
@@ -78,7 +79,7 @@ describe("inline selectors in a Tern terminal", () => {
 		ui.type("log");
 		expect(list().p.filter).toBe("log");
 		expect(ui.node("text", "status").p.spans).toEqual([{ s: "muted", t: "Search: log" }]);
-		expect(list().c.length).toBeLessThan(13);
+		expect(list().c.length).toBeLessThan(DEBUG_TOOLS.length);
 		expect(list().c).toContain(ui.node("item", "logs").id);
 
 		ui.type(ESCAPE);
@@ -307,7 +308,7 @@ describe("inline selectors in a Tern terminal", () => {
 		const runtime = { ctx: h.mode, draftDetached: true };
 		await executeBuiltinSlashCommand("/secrets add name misplaced-value", runtime);
 		expect(warn.mock.lastCall?.[0]).toBe(
-			"Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.",
+			"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.",
 		);
 		expect(has(ui, "input")).toBe(false);
 

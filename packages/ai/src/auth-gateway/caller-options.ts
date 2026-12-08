@@ -46,6 +46,7 @@ const OPTION_TIERS = {
 	// A session that learned to leave other models' reasoning out of Claude
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
+	relocateDemotedReasoning: "client",
 
 	// Attribution.
 	headers: "gateway",
@@ -86,6 +87,7 @@ const OPTION_TIERS = {
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",
 	parentSessionId: "server",
+	forkEffortControls: "server",
 	minimizeEffort: "server",
 	liveSteering: "server",
 	maxInFlightRequests: "server",
@@ -94,6 +96,8 @@ const OPTION_TIERS = {
 	onPayload: "server",
 	onResponse: "server",
 	onSseEvent: "server",
+	onProviderRetry: "server",
+	stallSignal: "server",
 	execHandlers: "server",
 	cursorExecHandlers: "server",
 	cursorOnToolResult: "server",

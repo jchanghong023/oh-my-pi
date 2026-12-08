@@ -4,6 +4,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { CompactFileDiff, type CompactDiffContext } from "@oh-my-pi/pi-coding-agent/modes/compact-file-diff";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { JOB_RESULT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { UiNode } from "@oh-my-pi/pi-tui";
 import type { BashToolDetails } from "../../src/tools/details/bash";
 import type { EvalToolDetails } from "../../src/tools/details/eval";
@@ -412,6 +413,30 @@ describe("CompactFileDiff live rendering", () => {
 			expect(text(rebuilt)).toBe(latest);
 		},
 	);
+
+	it("restores a recorded background diff only in the turn that launched the job", async () => {
+		initTheme();
+		const session = SessionManager.inMemory(process.cwd());
+		const { start, running, settled } = await backgroundJob("bash");
+		session.appendMessage({ role: "user", content: "Start a job", timestamp: 1 });
+		session.appendMessage({ ...createAssistantMessage(""), content: [toolCall(start)], stopReason: "toolUse" });
+		session.appendMessage(running);
+		session.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
+			toolCallId: settled.toolCallId,
+			toolName: settled.toolName,
+			result: settled.partialResult,
+		});
+
+		const messages = session.buildSessionContext().messages;
+		const rebuilt = makeDiff(() => 30, messages, [], session);
+		rebuilt.restore(messages);
+		expect(text(rebuilt)).toMatch(/Edit:.*job-file\.ts[\s\S]*SETTLED_CHANGE/);
+		expect(text(rebuilt)).not.toContain("RUNNING_CHANGE");
+
+		session.appendMessage({ role: "user", content: "A new turn", timestamp: 3 });
+		rebuilt.restore(session.buildSessionContext().messages);
+		expect(text(rebuilt)).toBe("");
+	});
 
 	it.each(["early", "late"] as const)("slots a %s settled frame into its launch batch", async timing => {
 		initTheme();

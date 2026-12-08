@@ -16,6 +16,12 @@
 - The published native core now includes `native/offline-root.js` and its type declarations, so `@oh-my-pi/pi-natives` imports after installation.
 - Local native addon builds keep recovery copies through failed rebuilds and clean them up only after successfully reinstalling the same addon variant.
 
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed the commit helper so it runs `pre-commit`, `commit-msg`, and other Git hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

@@ -17,9 +17,7 @@ const MCP_PROVIDER = mcpOAuthCredentialId(SERVER_URL, "default");
 const BEARER = "e2e-broker-mcp-token";
 
 test("remote MCP token refreshes repeatedly through the broker", async () => {
-	using tempDir = TempDir.createSync("@omp-broker-mcp-refresh-");
-	const restoreDirs = __saveDirsForTests();
-	setProfile("default");
+	using tempDir = TempDir.createSync("omp-broker-mcp-refresh-");
 	const tokenRequests: URLSearchParams[] = [];
 	using tokenServer = Bun.serve({
 		port: 0,
@@ -57,7 +55,9 @@ test("remote MCP token refreshes repeatedly through the broker", async () => {
 	const clientStorage = new AuthStorage(
 		new RemoteAuthCredentialStore({ client: brokerClient, streamSnapshots: false }),
 	);
+	const restoreDirs = __saveDirsForTests();
 	try {
+		setProfile("default");
 		await clientStorage.credentials.revalidate();
 		const manager = new MCPManager(process.cwd());
 		manager.setAuthStorage(clientStorage);

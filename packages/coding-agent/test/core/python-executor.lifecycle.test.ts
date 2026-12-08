@@ -305,7 +305,7 @@ describe("executePython reports a failure nobody cancelled as a failure", () => 
 		["with stderr", 3, "shim: python 3.12.4 is not installed"],
 		["silently", 23, undefined],
 	] as const)("a kernel whose process exits during startup %s reports its exit code", async (_, code, stderr) => {
-		using tempDir = TempDir.createSync("@python-kernel-dies-at-start-");
+		using tempDir = TempDir.createSync("python-kernel-dies-at-start-");
 		const windows = process.platform === "win32";
 		const interpreter = path.join(tempDir.path(), windows ? "python.cmd" : "python");
 		const script = windows
