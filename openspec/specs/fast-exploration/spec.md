@@ -34,6 +34,17 @@ OMP MUST 随包提供名为 `scan` 的只读代理，可通过现有 `task` 入�
 - **WHEN** 预算收尾轮的模型正常返回报告文本，同时要求再次搜索或调用 `yield`
 - **THEN** 工具不执行，只交付本轮报告；不会因为这些工具调用而追加模型请求。
 
+#### Scenario: 已有工具结果的收尾请求发往拒绝空工具数组的接口
+- **WHEN** `scan` 已取得工具结果，并通过 OpenAI 兼容 Chat Completions 接口请求预算收尾报告
+- **THEN** 请求保留历史工具调用和结果，且不发送 `tools` 或 `tool_choice` 字段。
+
+##### 缺陷记录：OpenCode Go 拒绝 `scan` 预算收尾请求
+
+- 症状：`opencode-go/beam-contributor` 在 `scan` 已调用工具后拒绝预算收尾请求，返回 HTTP 400，代理无法交付已有发现。
+- 根因：收尾轮未明确声明禁用工具，请求构造器把「未指定工具且有工具历史」解释为兼容模式，发出了 `tools: []`。
+- 修复：收尾轮显式禁用工具，并保留已有工具历史；Chat Completions 请求沿用现有规则省略空工具字段。不改普通请求的兼容行为。
+- 回归用例：`packages/agent/test/agent-loop.test.ts` 检查发出的 JSON 和历史工具证据；`executor-soft-budget.test.ts` 覆盖报告的返回与取消。
+
 ### Requirement: 预算收尾沿用普通派工结果
 
 预算收尾的报告 MUST 通过发起派工的原有 `task` 或 Vibe 结果通道交付，不要求主代理执行额外调用或按新格式读结果。文本模式返回报告文本；显式启用结构化结果时，模型直接输出 JSON，OMP MUST 按现用的输出格式校验。缺少报告或未通过校验时 MUST 沿既有结果通道返回明确的缺失或校验失败，不得标为有效报告或为此再调用模型。

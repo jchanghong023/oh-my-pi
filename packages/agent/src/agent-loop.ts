@@ -2168,11 +2168,13 @@ async function prepareProviderCall(
 		let llmContext: Context = {
 			systemPrompt: context.systemPrompt,
 			messages: ownedDialect ? encodeInbandToolHistory(normalizedMessages, ownedDialect) : normalizedMessages,
+			// An explicit empty list opts out even when replaying prior tool calls.
+			tools: [],
 		};
 		if (config.transformProviderContext) {
 			llmContext = await config.transformProviderContext(llmContext, model, signal);
-			if (llmContext.tools !== undefined || llmContext.inactiveTools !== undefined) {
-				llmContext = { ...llmContext, tools: undefined, inactiveTools: undefined };
+			if (llmContext.tools?.length !== 0 || llmContext.inactiveTools !== undefined) {
+				llmContext = { ...llmContext, tools: [], inactiveTools: undefined };
 			}
 		}
 		return { model, context: llmContext, promptToolWireTools: undefined, ownedDialect };

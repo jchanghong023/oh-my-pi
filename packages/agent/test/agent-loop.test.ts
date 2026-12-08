@@ -40,11 +40,13 @@ import {
 	type MockResponse,
 	type MockResponseSource,
 } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import {
 	createAssistantMessage,
@@ -370,7 +372,7 @@ describe("report-only prompts", () => {
 		await agent.prompt("Report now", { reportOnly: true, toolChoice: "required" });
 
 		expect(requests).toHaveLength(1);
-		expect(requests[0].context.tools).toBeUndefined();
+		expect(requests[0].context.tools).toEqual([]);
 		expect(requests[0].context.inactiveTools).toBeUndefined();
 		expect(requests[0].context.messages.map(message => message.role)).toEqual([
 			"user",
@@ -404,6 +406,68 @@ describe("report-only prompts", () => {
 		expect(requests[1].context.tools?.map(tool => tool.name)).toEqual(["echo"]);
 		expect(assistants(requests[1].context.messages).at(-1)?.content).toEqual([text]);
 		expect(toolResults(agent.state.messages).map(result => result.toolCallId)).toEqual([oldCall.id, "regular-echo"]);
+	});
+
+	it("omits tools from a Chat Completions report request while preserving tool evidence", async () => {
+		const model = buildModel<"openai-completions">({
+			id: "beam-contributor",
+			name: "Beam",
+			api: "openai-completions",
+			provider: "opencode-go",
+			baseUrl: "https://example.test/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 4096,
+			maxTokens: 1024,
+		});
+		const report = "The file was found.";
+		const requests: unknown[] = [];
+		const echo = echoTool();
+		const agent = new Agent({
+			transformProviderContext: context => ({ ...context, tools: [echo], inactiveTools: [echo] }),
+			streamFn: (_model, context, options) =>
+				streamOpenAICompletions(model, context, {
+					...options,
+					apiKey: "test-key",
+					fetch: async (_input, init) => {
+						const body = JSON.parse(String(init?.body));
+						requests.push(body);
+						const chunk = {
+							id: "report",
+							object: "chat.completion.chunk",
+							model: model.id,
+							choices: [{ index: 0, delta: { content: report }, finish_reason: "stop" }],
+						};
+						return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+							headers: { "content-type": "text/event-stream" },
+						});
+					},
+				}),
+		});
+		const oldCall = call("echo", { value: "evidence" }, "historical-echo");
+		agent.setModel(model);
+		agent.setTools([echo]);
+		agent.appendMessage(createUserMessage("Find the file"));
+		agent.appendMessage(createAssistantMessage([oldCall], "toolUse"));
+		agent.appendMessage({
+			role: "toolResult",
+			toolName: oldCall.name,
+			toolCallId: oldCall.id,
+			content: [{ type: "text", text: "File exists" }],
+			isError: false,
+			timestamp: 0,
+		});
+
+		await agent.prompt("Report now", { reportOnly: true });
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).not.toHaveProperty("tools");
+		expect(requests[0]).not.toHaveProperty("tool_choice");
+		expect(requests[0]).toMatchObject({
+			messages: expect.arrayContaining([expect.objectContaining({ role: "tool", content: "File exists" })]),
+		});
+		expect(textOf(agent.state.messages.at(-1))).toBe(report);
 	});
 
 	it("does not continue a paused, tool-only report for requirements or queued messages", async () => {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `scan` budget wrap-up failing with HTTP 400 on OpenCode Go after tool calls.
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed
