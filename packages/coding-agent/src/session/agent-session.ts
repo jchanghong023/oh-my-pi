@@ -228,6 +228,23 @@ import {
 	type SkillRediscoveryHost,
 	type SkillWarning,
 } from "../extensibility/skills";
+import {
+	BUNDLED_OPENWIKI_PROVIDER,
+	OPENWIKI_SKILL_NAME,
+	clearOpenWikiActivation,
+	bindOpenWikiDetails,
+	deliverOpenWikiMessage,
+	getOpenWikiActivationBySession,
+	OPENWIKI_TOKEN_KEY,
+	OPENWIKI_TOKEN_PLACEHOLDER,
+	resolveOpenWikiToken,
+	selectOpenWikiRoot,
+	startOpenWikiActivation,
+	toolGuardFor,
+	type OpenWikiActivation,
+	type OpenWikiToolGuard,
+} from "../openwiki/activation";
+import { resolveOpenWikiRepositoryRoot, withOpenWikiPageWrite } from "../openwiki/core";
 import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalAutopilotSession, isGoalAutoOrchestrateContext } from "../goals/autopilot-session";
@@ -7210,6 +7227,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
 	#closeRun(): void {
+		clearOpenWikiActivation(this.sessionId);
 		this.#runActive = false;
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
@@ -8158,6 +8176,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
+		clearOpenWikiActivation(this.sessionId);
 		// Stop cache warming before the drain windows below: an armed tick firing
 		// mid-dispose would issue a paid warm request and persist usage into the
 		// closing session writer.
@@ -11024,6 +11043,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: message.attribution ?? "agent",
 			timestamp: Date.now(),
 		};
+		deliverOpenWikiMessage(this.sessionId, customMessage.details);
 		if (this.activeVoiceCall) markDuringLiveCall(customMessage);
 		const hasSkillImages =
 			isUserInvokedSkillPrompt(customMessage) &&
@@ -12936,6 +12956,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: message.attribution ?? "agent",
 			timestamp: Date.now(),
 		};
+		deliverOpenWikiMessage(this.sessionId, appMessage.details);
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const preprocessed = options?.preprocessed;
 		const prependMessages = options?.prependMessages ?? [];
@@ -13104,6 +13125,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			excludeFromContext: normalizedPayload.excludeFromContext,
 			timestamp: Date.now(),
 		};
+		deliverOpenWikiMessage(this.sessionId, appMessage.details);
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
 		if (normalizedAppMessage.excludeFromContext) {
@@ -13709,7 +13731,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (sessionId !== this.sessionId) throw new PromptDroppedError();
 		const argsRichText = args?.richText ?? (separate ? undefined : split?.argsRichText);
 		const obfuscator = this.#obfuscator;
-		return renderSkillPromptMessage(
+		const literalDraft =
+			input.richText === undefined ? input.prompt : input.richText.filter(part => typeof part === "string").join("");
+		const authoredArgs = literalDraft === undefined ? "" : (parseSkillInvocation(literalDraft)?.args ?? "");
+		const built = renderSkillPromptMessage(
 			skill,
 			{
 				args: args?.display ?? (argsRichText ? richTextToPlainCopy(argsRichText) : input.args),
@@ -13717,12 +13742,101 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				richText: split?.richText ?? richText,
 				argsRichText,
 			},
-			body,
+			await this.#armOpenWiki(body, skill, authoredArgs),
 			"user",
 			{
 				maskRichText: obfuscator?.obfuscates() ? rich => obfuscateRichText(rich, obfuscator) : undefined,
 			},
 		);
+		if (this.#isBundledOpenWikiSkill(skill)) bindOpenWikiDetails(this.sessionId, built.details);
+		return built;
+	}
+
+	#isBundledOpenWikiSkill(skill: Pick<Skill, "name" | "filePath" | "baseDir" | "_source">): boolean {
+		return skill._source?.provider === BUNDLED_OPENWIKI_PROVIDER && skill.name === OPENWIKI_SKILL_NAME;
+	}
+
+	/** Arm only the bundled skill's own prompt; a same-name authored skill has no token placeholder. */
+	async #armOpenWiki(
+		body: string,
+		skill: Pick<Skill, "name" | "filePath" | "baseDir" | "_source">,
+		authoredArgs: string,
+	): Promise<string> {
+		if (!this.#isBundledOpenWikiSkill(skill) || !body.includes(OPENWIKI_TOKEN_PLACEHOLDER)) return body;
+		const cwd = this.sessionManager.getCwd();
+		const selection = selectOpenWikiRoot(authoredArgs, cwd);
+		if (selection.error) throw new ToolError(selection.error);
+		let root = path.resolve(selection.root ?? cwd);
+		try {
+			root = await resolveOpenWikiRepositoryRoot(root);
+		} catch {
+			// Core reports the native-VCS diagnostic when the operation runs; keep the selected path.
+		}
+		const token = startOpenWikiActivation({
+			sessionId: this.sessionId,
+			cwd,
+			root,
+			skillPath: skill.filePath,
+			generation: this.#promptGeneration,
+		});
+		if (!cfgEvalJs.get(this.settings)) {
+			this.emitNotice(
+				"warning",
+				"OpenWiki requires JavaScript Eval (`eval.js` or PI_JS). Enable it and invoke /skill:openwiki again.",
+				"openwiki",
+			);
+		}
+		return body.replaceAll(OPENWIKI_TOKEN_PLACEHOLDER, token);
+	}
+
+	/** The grant stays live only while its delivered submission owns this session's current turn. */
+	#currentOpenWikiActivation(): OpenWikiActivation | undefined {
+		const activation = getOpenWikiActivationBySession(this.sessionId);
+		if (!activation || !activation.delivered || this.#isDisposed) return undefined;
+		if (activation.generation !== this.#promptGeneration || activation.details === undefined) return undefined;
+		if ((activation.details as Record<symbol, unknown>)[OPENWIKI_TOKEN_KEY] !== activation.token) return undefined;
+		const messages = this.agent.state.messages;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index]!;
+			if (!isUserAuthoredMessage(message)) continue;
+			return message.role === "custom" &&
+				message.customType === SKILL_PROMPT_MESSAGE_TYPE &&
+				(message as CustomMessage).details === activation.details
+				? activation
+				: undefined;
+		}
+		return undefined;
+	}
+
+	/** Host-bridge resolver: only a live, user-invoked grant from this session resolves. */
+	getOpenWikiActivation(token: unknown): OpenWikiActivation | undefined {
+		const activation = this.#currentOpenWikiActivation();
+		return activation && resolveOpenWikiToken(token, this.sessionId) === activation ? activation : undefined;
+	}
+
+	isOpenWikiActive(): boolean {
+		return this.#currentOpenWikiActivation() !== undefined;
+	}
+
+	async getOpenWikiToolGuard(signal?: AbortSignal): Promise<OpenWikiToolGuard | undefined> {
+		const activation = this.#currentOpenWikiActivation();
+		if (!activation) return undefined;
+		const pageWrite =
+			activation.runId && activation.jobId && activation.assignedPage
+				? {
+						write: (write: () => Promise<void>) =>
+							withOpenWikiPageWrite(
+								activation.root,
+								activation.runId!,
+								activation.jobId!,
+								activation.pageKey ?? activation.assignedPage!,
+								activation.token,
+								write,
+								signal,
+							),
+					}
+				: undefined;
+		return await toolGuardFor(activation, pageWrite);
 	}
 
 	/** Descriptions frozen when this session's system prompt was built. */

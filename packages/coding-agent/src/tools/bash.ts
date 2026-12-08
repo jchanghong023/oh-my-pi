@@ -107,6 +107,7 @@ import {
 import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
+import { guardOpenWikiShell } from "../openwiki/activation";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
 
@@ -1992,6 +1993,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
+		const openWikiGuard = await this.session.getOpenWikiToolGuard?.(signal);
+		if (openWikiGuard) guardOpenWikiShell(openWikiGuard);
 		// The directory the command actually ran in, set once resolved. A hoisted
 		// `cd <dir>; …` runs only the remainder, so renderers drawing the executed
 		// script read the directory from here instead of re-parsing the command.

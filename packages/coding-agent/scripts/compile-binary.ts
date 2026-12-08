@@ -9,6 +9,7 @@ import { embeddedBundledWorkflowFiles } from "./embed-bundled-workflows";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
+import { embeddedOpenWikiViewerFiles } from "./embed-openwiki-viewer-assets";
 import { brandWindowsExecutable, type WindowsBranding } from "./windows-branding";
 
 /** Native runtime dependencies always resolved from the on-demand install instead of embedded into compiled binaries. */
@@ -70,6 +71,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			files: {
 				...(options.native ? await embeddedAddonFiles(options.native) : {}),
 				...(await embeddedRelayExtensionFiles()),
+				...(await embeddedOpenWikiViewerFiles()),
 				...(await embeddedBundledWorkflowFiles()),
 			},
 			define: {

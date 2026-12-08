@@ -7,6 +7,7 @@ import { embeddedBundledWorkflowFiles } from "./embed-bundled-workflows";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { createJsonParsePlugin } from "./json-parse-plugin";
+import { embeddedOpenWikiViewerFiles } from "./embed-openwiki-viewer-assets";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
 
 const packageDir = path.join(import.meta.dir, "..");
@@ -127,6 +128,7 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 			// Also refreshes `src/.../extension.generated.json`, which SDK consumers of `src` read.
 			files: {
 				...(await embeddedRelayExtensionFiles()),
+				...(await embeddedOpenWikiViewerFiles()),
 				...(await embeddedBundledWorkflowFiles()),
 			},
 			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin(), inlineNativeNoticesPlugin],

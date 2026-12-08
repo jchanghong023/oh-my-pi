@@ -44,6 +44,7 @@ import {
 // Side-effect import: registers the lowest-priority bundled JCH skill provider
 // alongside the other discovery providers whenever native discovery loads.
 import "./bundled-jch";
+import "./bundled-openwiki";
 
 const PROVIDER_ID = "native";
 const DISPLAY_NAME = "OMP";

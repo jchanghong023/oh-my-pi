@@ -673,6 +673,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	}
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
+		if (this.session.isOpenWikiActive?.()) {
+			throw new ToolError("OpenWiki is active: authoring is only through the scoped bridge and write tool.");
+		}
 		this.#sessions.get(init.toolCallId)?.native.close();
 		const rawInput = init.customWireName !== undefined;
 		const documentScope = resolveDocumentWriteScope(this.session);
@@ -749,6 +752,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		_onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
+		if (this.session.isOpenWikiActive?.()) {
+			throw new ToolError("OpenWiki is active: authoring is only through the scoped bridge and write tool.");
+		}
 		// After the batch's earlier commands and its earlier calls on these files (or on files they cannot name);
 		// edits to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
 		// flush covers their files.

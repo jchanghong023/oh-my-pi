@@ -33,6 +33,7 @@ import { isRawSelector } from "./read-selector";
 import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
+import { guardOpenWikiPath } from "../openwiki/activation";
 
 const astGrepSchema = type({
 	pat: type("string").describe("ast pattern"),
@@ -180,6 +181,8 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 		_onUpdate?: AgentToolUpdateCallback<AstGrepToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstGrepToolDetails>> {
+		const openWikiGuard = await this.session.getOpenWikiToolGuard?.(signal);
+		if (openWikiGuard) await guardOpenWikiPath(openWikiGuard, ".", "read");
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		return untilAborted(signal, async () => {

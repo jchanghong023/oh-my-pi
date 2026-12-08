@@ -194,6 +194,7 @@ import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { getToolConversationState } from "./tool-state";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
+import { guardOpenWikiPath } from "../openwiki/activation";
 
 import {
 	cfgFetchEnabled,
@@ -2199,6 +2200,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
+		const openWikiGuard = await this.session.getOpenWikiToolGuard?.(signal);
+		if (openWikiGuard) await guardOpenWikiPath(openWikiGuard, params.path, "read");
 		const effectivePath = translateReadRangeArguments(
 			params as Record<string, unknown>,
 			params.path,

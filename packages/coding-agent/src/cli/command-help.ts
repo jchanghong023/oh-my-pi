@@ -122,6 +122,15 @@ export const joinHelp = { description: "Join a shared collab session (same as /j
 
 export const modelsHelp = { description: "List, search, and refresh available models" } satisfies CommandMetadata;
 
+export const openwikiHelp = {
+	description: "Browse a repository Wiki locally or export a self-contained static viewer (`visualize`)",
+	examples: [
+		"omp openwiki visualize",
+		"omp openwiki visualize ./openwiki --port 4400 --no-open",
+		"omp openwiki visualize ./openwiki --export ./wiki-viewer",
+	],
+} satisfies CommandMetadata;
+
 export const pluginHelp = { description: "Manage plugins (install, uninstall, list, etc.)" } satisfies CommandMetadata;
 
 /** Help shared by the command registry and `omp mv --help`. */

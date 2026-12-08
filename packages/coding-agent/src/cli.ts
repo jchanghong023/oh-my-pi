@@ -66,6 +66,7 @@ import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import type * as OpenWikiCli from "./commands/openwiki";
 import type * as SuperpowersCli from "./spec-driven/superpowers";
 import { encodeWorkerStdoutFrame } from "./subprocess/stdout-frame";
 import type * as WorkerClient from "./subprocess/worker-client";
@@ -678,6 +679,26 @@ export async function runCli(argv: string[]): Promise<void> {
 			process.exitCode = await runSuperpowersCommand(invocation.args, invocation.cwd ?? getAccessibleCwd());
 			return;
 		}
+	}
+
+	// OpenWiki owns its nested help. The generic per-command help short-circuit
+	// would answer `omp openwiki link --help` before the subcommand is validated;
+	// route any help-bearing OpenWiki invocation to the command so an unknown
+	// verb fails with a nonzero status while `visualize --help` stays usable.
+	const routedOpenWiki = resolveCliArgv(resolvedArgv);
+	if (
+		"argv" in routedOpenWiki &&
+		routedOpenWiki.argv[0] === "openwiki" &&
+		routedOpenWiki.argv.slice(1).some(arg => arg === "--help" || arg === "-h")
+	) {
+		runningCommand = "openwiki";
+		const { default: OpenWikiCommand }: typeof OpenWikiCli = require("./commands/openwiki");
+		await new OpenWikiCommand(routedOpenWiki.argv.slice(1), {
+			bin: APP_NAME,
+			version: VERSION,
+			commands: new Map(),
+		}).run();
+		return;
 	}
 
 	if (resolvedArgv[0] === "--license") {

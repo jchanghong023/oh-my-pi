@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "upstream": "langchain-ai/openwiki",
+  "commit": "2fa8776fdb2e96a8d0b7f7b2fb3f38306ee5af39",
+  "checkout": "F:/Temp/User/omp-openwiki-upstream-20261208224133",
+  "license": "MIT (see LICENSE)",
+  "included": [
+    "src/agent/openwiki-ignore.ts",
+    "src/agent/types.ts",
+    "src/agent/utils.ts",
+    "src/agent/wiki-finalizer.ts",
+    "src/agent/wiki-link-validator.ts",
+    "src/agent/wiki-replacement.ts",
+    "src/claims/brains/code/*",
+    "src/claims/core/*",
+    "src/claims/evidence/repository/*",
+    "src/config/openwiki-home.ts",
+    "src/generation/*",
+    "src/integrations/core/*",
+    "src/integrations/install/atomic-file.ts",
+    "src/linking/wiki-workspaces.ts",
+    "src/mermaid/*",
+    "src/okf/*",
+    "src/platform/diagnostics.ts",
+    "src/platform/fs-errors.ts",
+    "src/platform/language.ts",
+    "src/platform/windows-acl.ts",
+    "src/retrieval/wiki.ts"
+  ],
+  "adaptations": [
+    "agent/docs-only-backend.ts: local confined fs backend replaces deepagents LocalShellBackend; no shell or model framework.",
+    "agent/utils.ts and integrations/core/repository-root.ts: compat/native-vcs.ts replaces Git subprocess calls.",
+    "compat/backend.ts: type-only replacement for deepagents backend protocol shapes.",
+    "config/constants.ts: provider/model/connector constants excluded; path and diagnostic-redaction constants retained.",
+    "ingestion/code-mode.ts: ensureCodeModeRepoSetup is a no-op; no AGENTS.md/CLAUDE.md or workflow writes.",
+    "setup/onboarding.ts: global OpenWiki home config replaced by read-only openwiki/INSTRUCTIONS.md.",
+    "version.ts: pinned upstream 0.9.0 producer identity instead of package.json discovery.",
+    "integrations/core/research-tools.ts and index.ts: OMP-owned structured session contract and ignore-filtered research reads; no model tools."
+  ],
+  "excluded": [
+    ".git",
+    "src/visualize/** (viewer resources owned separately and bundled by OMP)",
+    "src/agent/agent-backend.ts, bob.ts and model/provider/auth modules",
+    "src/connectors/**",
+    "src/telemetry/**",
+    "src/scheduling/**",
+    "src/setup/credentials*",
+    "src/cli/**",
+    "src/integrations/install installer and config adapters",
+    "src/model-availability.ts",
+    "examples/, scripts/, static/, skills/, evals/, tests/"
+  ],
+  "runtimeDependencies": {
+    "zod": "4.6.7",
+    "yaml": "2.9.1",
+    "marked": "18.3.0",
+    "mermaid": "11.16.0",
+    "jsdom": "30.1.3"
+  }
+}
