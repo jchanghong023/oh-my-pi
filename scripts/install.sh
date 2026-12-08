@@ -558,9 +558,8 @@ resolve_release_source() {
 }
 
 # Detect sessions using the installed Linux binary before atomically replacing
-# its directory entry. Existing processes keep their old inode and must never
-# be terminated by the installer.
-warn_running_omp() {
+# its directory entry. Terminate only confirmed processes from this install.
+find_running_omp() {
     OMP_PROCESS_DETECTION_AVAILABLE=false
     PIDS=""
     # Resolve the install target's real path so a symlinked $INSTALL_DIR (e.g.
@@ -597,12 +596,59 @@ warn_running_omp() {
             PIDS="$PIDS ${PID%/exe}"
         done
     fi
+}
 
-    [ -z "$PIDS" ] && return 0
-    echo ""
-    echo "⚠ Running omp sessions detected at ${INSTALL_OMP} (PIDs:${PIDS})."
-    echo "  They will continue using the old inode and old version after this atomic update."
-    echo "  Exit and restart those sessions to use the new version; there is no need to force-end current work."
+confirm_install_action() {
+    [ -t 0 ] || return 1
+    while :; do
+        printf '%s [y/n] ' "$1" >&2
+        read -r answer || return 1
+        case "$answer" in
+            [yY]|[yY][eE][sS]) return 0 ;;
+            *) printf '%s\n' 'Enter y to confirm, or press Ctrl+C to cancel installation.' >&2 ;;
+        esac
+    done
+}
+
+confirm_install_retry() {
+    confirm_install_action 'Resolve the issue and retry installation?'
+}
+
+wait_for_omp_exit() {
+    while :; do
+        find_running_omp
+        if [ "$OMP_PROCESS_DETECTION_AVAILABLE" != true ]; then
+            printf '%s\n' 'Cannot check for running omp sessions because /proc is unavailable.' >&2
+            if ! confirm_install_retry; then return 1; fi
+            continue
+        fi
+        [ -n "$PIDS" ] || return 0
+        printf '%s\n' "Running omp sessions at ${INSTALL_OMP} (PIDs:${PIDS})." >&2
+        if ! confirm_install_action 'Force close these sessions before continuing installation?'; then return 1; fi
+        for install_pid in $PIDS; do
+            install_process_image="$(readlink "/proc/$install_pid/exe" 2>/dev/null)" || continue
+            case "$install_process_image" in
+                "$INSTALL_OMP"|"$INSTALL_OMP (deleted)")
+                    if ! kill -KILL "$install_pid"; then
+                        printf '%s\n' "Could not close omp process $install_pid." >&2
+                    fi
+                    ;;
+            esac
+        done
+        # Give signalled processes time to exit before the next check.
+        sleep 0.2
+    done
+}
+
+retry_install_step() {
+    install_action="$1"
+    shift
+    while :; do
+        if "$@"; then return 0; else install_step_exit="$?"; fi
+        install_log WARN install_step_failed "result=failed exit_code=$install_step_exit"
+        printf '%s\n' "$install_action" >&2
+        if ! confirm_install_retry; then return "$install_step_exit"; fi
+    done
 }
 
 # Read only top-level release fields and the named asset in the top-level
@@ -1238,9 +1284,8 @@ install_binary() {
     install_log INFO candidate_digest_verified 'result=matches'
     INSTALL_STAGE=prepare_executable
     INSTALL_STAGE_MS="$(install_now_ms)"
-    chmod +rx "$TMP_BINARY"
-    warn_running_omp
-    install_log INFO executable_prepared 'result=success process_detection=completed'
+    retry_install_step "Could not make $TMP_BINARY executable." chmod +rx "$TMP_BINARY"
+    install_log INFO executable_prepared 'result=success'
     INSTALL_STAGE=candidate_startup
     INSTALL_STAGE_MS="$(install_now_ms)"
     install_log INFO binary_probe_started 'target=candidate argument=version'
@@ -1265,31 +1310,34 @@ install_binary() {
         exit 1
     fi
     install_log_version "${SMOKE_OUTPUT#omp/}"
-    touch -m -d "@$UPDATED_EPOCH" -- "$TMP_BINARY"
     CANDIDATE_VERIFIED=true
+    retry_install_step "Could not set the release timestamp on $TMP_BINARY." touch -m -d "@$UPDATED_EPOCH" -- "$TMP_BINARY"
     install_log INFO binary_version_completed 'target=candidate result=matches'
     INSTALL_STAGE=atomic_replace
     INSTALL_STAGE_MS="$(install_now_ms)"
     install_log INFO atomic_replace_started 'target=installed strategy=rename result=started'
 
     # Treat omp as the exact destination, never as a directory to move into.
-    if mv -fT -- "$TMP_BINARY" "${INSTALL_DIR}/omp"; then
-        TMP_BINARY=""
-    else
-        replace_exit="$?"
+    while :; do
+        wait_for_omp_exit
+        if mv -fT -- "$TMP_BINARY" "${INSTALL_DIR}/omp"; then
+            TMP_BINARY=""
+            break
+        else
+            replace_exit="$?"
+        fi
         install_log ERROR atomic_replace_failed "result=failed exit_code=$replace_exit"
-        install_log WARN recovery_files_retained 'result=retained candidate=true'
         printf '%s\n' "Failed to replace ${INSTALL_DIR}/omp." "Verified download retained: $TMP_BINARY" >&2
-        exit "$replace_exit"
-    fi
+        if ! confirm_install_retry; then
+            install_log WARN recovery_files_retained 'result=retained candidate=true'
+            exit "$replace_exit"
+        fi
+    done
     install_log INFO atomic_replace_completed 'target=installed result=success'
+    wait_for_omp_exit
 
     echo ""
     echo "✓ Installed omp to ${INSTALL_DIR}/omp"
-    if [ "$OMP_PROCESS_DETECTION_AVAILABLE" != "true" ]; then
-        echo "Existing omp sessions may still use the previous version; exit and restart them to use this update."
-    fi
-
     report_path_hint
 }
 

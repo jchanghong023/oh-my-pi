@@ -26,7 +26,7 @@ import {
 	WhichCachePolicy,
 } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { type FileLockHandle, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { acquireFileLock, type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { $ } from "bun";
 import { Settings, settings } from "../config/settings";
 import {
@@ -244,9 +244,6 @@ export interface ForceTerminateSteps {
 	confirm: (targetDir: string, processes: readonly OmpProcessInfo[]) => Promise<boolean>;
 	terminate: (targetDir: string, processes?: readonly OmpProcessInfo[]) => Promise<void>;
 }
-
-/** Pause between forced rounds so a persistent failure cannot spin the CPU. */
-const FORCE_RETRY_DELAY_MS = 250;
 
 async function getBunGlobalBinDir(): Promise<string | undefined> {
 	if (!$which("bun")) return undefined;
@@ -1223,27 +1220,39 @@ export async function sweepStaleUpdateArtifacts(targetPath: string): Promise<voi
 	}
 }
 
-/** Ask on the update command's own stdin; `promptLine`'s default wording stays the login one. */
-async function confirmForcedTermination(targetDir: string, processes: readonly OmpProcessInfo[]): Promise<boolean> {
-	if (process.platform !== "win32" || process.stdin.isTTY !== true || process.stdin.destroyed) return false;
-	for (const proc of processes) {
-		console.log(chalk.yellow(`Running ${APP_NAME} process ${proc.pid}: ${proc.executablePath}`));
-	}
+async function confirmUpdateRetry(question: string): Promise<boolean> {
+	if (process.stdin.isTTY !== true || process.stdin.destroyed) return false;
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	try {
-		const action = processes.length ? "before installing the update" : "and retry the replacement";
-		const answer = await promptLine(
-			rl,
-			`Force close ${APP_NAME} processes in ${targetDir} ${action}? [y/N] `,
-			undefined,
-			"Update cancelled",
-		);
-		return /^y(?:es)?$/i.test(answer.trim());
+		for (;;) {
+			const answer = await promptLine(rl, `${question} [y/n] `, undefined, "Update cancelled");
+			if (/^y(?:es)?$/i.test(answer.trim())) return true;
+			console.log("Enter y to confirm, or press Ctrl+C to cancel the update.");
+		}
 	} catch {
 		return false;
 	} finally {
 		rl.close();
 	}
+}
+
+async function retryUpdateStep<T>(action: string, run: () => Promise<T>): Promise<T> {
+	for (;;) {
+		try {
+			return await run();
+		} catch (error) {
+			console.log(chalk.yellow(`${action}: ${updateFailureDetail(error)}`));
+			if (!(await confirmUpdateRetry("Resolve the issue and retry installation?"))) throw error;
+		}
+	}
+}
+
+async function confirmForcedTermination(targetDir: string, processes: readonly OmpProcessInfo[]): Promise<boolean> {
+	for (const proc of processes) {
+		console.log(chalk.yellow(`Running ${APP_NAME} process ${proc.pid}: ${proc.executablePath}`));
+	}
+	if (!processes.length) return confirmUpdateRetry("Resolve the issue and retry the replacement?");
+	return confirmUpdateRetry(`Force close these ${APP_NAME} processes in ${targetDir} before continuing the update?`);
 }
 
 // Pass paths and the PID as data, not as fragments of a -Command string.
@@ -1315,11 +1324,8 @@ async function listInstallOmpProcesses(targetDir: string): Promise<OmpProcessInf
 	return found;
 }
 
-async function terminateInstallOmpProcesses(
-	targetDir: string,
-	processes: readonly OmpProcessInfo[] = [],
-): Promise<void> {
-	processes = processes.length ? processes : await listInstallOmpProcesses(targetDir);
+async function terminateInstallOmpProcesses(targetDir: string, processes?: readonly OmpProcessInfo[]): Promise<void> {
+	processes ??= await listInstallOmpProcesses(targetDir);
 	if (processes.length === 0) {
 		console.log(chalk.yellow(`No ${APP_NAME} processes found in ${targetDir}; another program may hold the target`));
 		logger.warn("No omp processes found for forced update retry", { targetDir });
@@ -1373,8 +1379,12 @@ type BinarySwapResult =
 	| { kind: "move-failed"; error: unknown }
 	| { kind: "failed"; error: unknown };
 
-async function replaceBinaryOnce(options: BinaryReplacementOptions, preserveTemp: boolean): Promise<BinarySwapResult> {
+async function replaceBinaryOnce(
+	options: BinaryReplacementOptions,
+	checkProcesses: () => Promise<void>,
+): Promise<BinarySwapResult> {
 	let backupReady = false;
+	let candidatePlaced = false;
 	let moveFailed = false;
 	try {
 		// A unique backup name never has to overwrite a still-mapped earlier
@@ -1388,18 +1398,19 @@ async function replaceBinaryOnce(options: BinaryReplacementOptions, preserveTemp
 				throw err;
 			}
 		}
+		if (backupReady) await checkProcesses();
 		try {
 			await fs.promises.rename(options.tempPath, options.targetPath);
+			candidatePlaced = true;
 		} catch (err) {
 			moveFailed = true;
 			throw err;
 		}
-		const verification = await options.verifyInstalledVersion(options.expectedVersion);
-		if (!verification.ok) {
-			throw new Error(
-				`${formatVerificationFailure(verification, options.expectedVersion)}; restored previous ${APP_NAME} binary`,
-			);
-		}
+		const verification = await retryUpdateStep("Could not verify the installed binary", async () => {
+			const result = await options.verifyInstalledVersion(options.expectedVersion);
+			if (!result.ok) throw new Error(formatVerificationFailure(result, options.expectedVersion));
+			return result;
+		});
 		backupReady = false;
 		// The backup may still be a live Windows image or a mapped macOS image;
 		// a cleanup failure must not fail an otherwise verified update.
@@ -1407,15 +1418,17 @@ async function replaceBinaryOnce(options: BinaryReplacementOptions, preserveTemp
 		return { kind: "ok", verification };
 	} catch (err) {
 		let failure = err;
-		if (backupReady) {
-			try {
-				if (!moveFailed) await unlinkIfExists(options.targetPath);
+		try {
+			if (candidatePlaced) await unlinkIfExists(options.targetPath);
+			if (backupReady) {
 				await fs.promises.rename(options.backupPath, options.targetPath);
-			} catch (rollbackErr) {
-				failure = rollbackErr;
+				if (candidatePlaced) {
+					failure = new Error(`${updateFailureDetail(err)}; restored previous ${APP_NAME} binary`, { cause: err });
+				}
 			}
+		} catch (rollbackError) {
+			failure = rollbackError;
 		}
-		if (!preserveTemp) await unlinkIfExists(options.tempPath);
 		// A failed verification is final; a failed move stays retryable even
 		// when its rollback also failed. The next round uses a fresh backup
 		// name, so the still-mapped old image is never overwritten.
@@ -1435,7 +1448,7 @@ function nextRetryPaths(options: BinaryReplacementOptions, round: number) {
 
 function reportForcedRetryFailure(error: unknown, targetPath: string): void {
 	const detail = updateFailureDetail(error);
-	console.log(chalk.yellow(`Could not replace ${targetPath}: ${detail}; closing ${APP_NAME} processes and retrying`));
+	console.log(chalk.yellow(`Could not replace ${targetPath}: ${detail}`));
 	logger.warn("Binary replacement failed before forced retry", { targetPath, error: detail });
 }
 
@@ -1453,104 +1466,124 @@ function reportTerminationFailure(error: unknown, targetDir: string): void {
  */
 export async function replaceBinaryForUpdate(options: BinaryReplacementOptions): Promise<InstalledVersionVerification> {
 	const steps = options.forceTerminate ?? defaultForceTerminateSteps();
-	if (process.platform !== "win32") {
-		const result = await replaceBinaryOnce(options, false);
-		if (result.kind === "ok") return result.verification;
-		throw result.error;
-	}
 	const installDir = path.dirname(path.resolve(options.targetPath));
 	const targetDir = tryRealpath(installDir) ?? installDir;
-	let terminationApproved: boolean;
-	try {
-		terminationApproved = await closeRunningOmpBeforeReplacement(steps, targetDir);
-	} catch (error) {
-		await unlinkIfExists(options.tempPath);
-		throw error;
-	}
+	const windows = process.platform === "win32";
+	const checkProcesses = () =>
+		windows ? closeRunningOmpBeforeReplacement(steps, targetDir) : waitForLinuxInstallOmpExit(options.targetPath);
+	const confirmMoveRetry = async (error: unknown, filePath: string) => {
+		if (windows) {
+			await retryForcedReplacement(steps, error, filePath, targetDir);
+		} else {
+			console.log(chalk.yellow(`Could not replace ${filePath}: ${updateFailureDetail(error)}`));
+			if (!(await confirmUpdateRetry("Resolve the issue and retry the replacement?"))) throw error;
+		}
+	};
+
 	let currentTempPath = options.tempPath;
 	for (let round = 0; ; round++) {
+		await checkProcesses();
 		const paths = nextRetryPaths(options, round);
 		if (round > 0) {
 			try {
-				// Keep the verified candidate: the earlier failed move never
-				// consumed it, and only one swap is ever in flight.
+				// Keep the verified candidate and avoid reusing a backup that
+				// an earlier rollback could not move back into place.
 				await fs.promises.rename(currentTempPath, paths.tempPath);
 			} catch (err) {
-				await retryForcedReplacement(steps, err, currentTempPath, targetDir);
+				await confirmMoveRetry(err, currentTempPath);
 				continue;
 			}
 			currentTempPath = paths.tempPath;
 		}
-		// Keep the candidate until consent is decided: declining still follows
-		// the original cleanup, but a consented retry needs the verified bytes.
 		const attempt = await replaceBinaryOnce(
 			{ ...options, tempPath: paths.tempPath, backupPath: paths.backupPath },
-			true,
+			checkProcesses,
 		);
 		if (attempt.kind === "ok") {
-			if (terminationApproved) await waitForInstallOmpExit(steps, targetDir);
+			await checkProcesses();
 			return attempt.verification;
 		}
 		if (attempt.kind === "failed") {
 			await unlinkIfExists(paths.tempPath);
 			throw attempt.error;
 		}
-		if (!terminationApproved) {
-			terminationApproved = true;
-			let consent = false;
-			try {
-				consent = await steps.confirm(targetDir, []);
-			} catch {
-				consent = false;
-			}
-			if (!consent) {
-				await unlinkIfExists(paths.tempPath);
-				throw attempt.error;
-			}
-		}
-		await retryForcedReplacement(steps, attempt.error, options.targetPath, targetDir);
+		await confirmMoveRetry(attempt.error, options.targetPath);
 	}
 }
 
-async function closeRunningOmpBeforeReplacement(steps: ForceTerminateSteps, targetDir: string): Promise<boolean> {
-	const processes = await steps.list(targetDir);
-	if (processes.length === 0) return false;
+async function closeRunningOmpBeforeReplacement(steps: ForceTerminateSteps, targetDir: string): Promise<void> {
+	const processes = await retryUpdateStep("Could not query running OMP processes", () => steps.list(targetDir));
+	if (processes.length === 0) return;
 	if (!(await steps.confirm(targetDir, processes))) {
 		throw new Error(`Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`);
 	}
 	await waitForInstallOmpExit(steps, targetDir, processes);
-	return true;
 }
 
 async function waitForInstallOmpExit(
 	steps: ForceTerminateSteps,
 	targetDir: string,
-	processes?: readonly OmpProcessInfo[],
+	processes: readonly OmpProcessInfo[],
 ): Promise<void> {
 	for (;;) {
 		try {
-			processes ??= await steps.list(targetDir);
-			if (processes.length === 0) return;
 			await steps.terminate(targetDir, processes);
-			processes = await steps.list(targetDir);
-			if (processes.length === 0) return;
 		} catch (err) {
 			reportTerminationFailure(err, targetDir);
-			processes = undefined;
 		}
-		await Bun.sleep(FORCE_RETRY_DELAY_MS);
+		processes = await retryUpdateStep("Could not query running OMP processes", () => steps.list(targetDir));
+		if (processes.length === 0) return;
+		if (!(await steps.confirm(targetDir, processes))) {
+			throw new Error(`Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`);
+		}
 	}
 }
 
 async function retryForcedReplacement(steps: ForceTerminateSteps, error: unknown, filePath: string, targetDir: string) {
 	reportForcedRetryFailure(error, filePath);
+	const processes = await retryUpdateStep("Could not query running OMP processes", () => steps.list(targetDir));
+	if (!(await steps.confirm(targetDir, processes))) throw error;
 	try {
-		await steps.terminate(targetDir);
+		await steps.terminate(targetDir, processes);
 	} catch (err) {
 		reportTerminationFailure(err, targetDir);
 	}
-	await Bun.sleep(FORCE_RETRY_DELAY_MS);
-	await waitForInstallOmpExit(steps, targetDir);
+}
+
+async function waitForLinuxInstallOmpExit(targetPath: string): Promise<void> {
+	if (process.platform !== "linux") return;
+	const target = tryRealpath(targetPath) ?? targetPath;
+	for (;;) {
+		const processes = await retryUpdateStep("Could not query running OMP processes", async () => {
+			const entries = await fs.promises.readdir("/proc");
+			const matching: OmpProcessInfo[] = [];
+			for (const pid of entries) {
+				if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+				const image = await fs.promises.readlink(`/proc/${pid}/exe`).catch(() => undefined);
+				const executable = image?.replace(/ \(deleted\)$/, "");
+				if (
+					executable === target ||
+					(executable?.startsWith(`${target}.`) && /^(?:\d+\.)*bak$/.test(executable.slice(target.length + 1)))
+				) {
+					if (image) matching.push({ pid: Number(pid), executablePath: image });
+				}
+			}
+			return matching;
+		});
+		if (!processes.length) return;
+		if (!(await confirmForcedTermination(path.dirname(target), processes))) {
+			throw new Error(`Update cancelled: ${APP_NAME} sessions are still running at ${target}.`);
+		}
+		for (const { pid, executablePath } of processes) {
+			try {
+				const currentImage = await fs.promises.readlink(`/proc/${pid}/exe`).catch(() => undefined);
+				if (currentImage === executablePath) process.kill(pid, "SIGKILL");
+			} catch (error) {
+				console.log(chalk.yellow(`Could not close ${APP_NAME} process ${pid}: ${updateFailureDetail(error)}`));
+			}
+		}
+		await Bun.sleep(200);
+	}
 }
 
 function buildVersionedPackageInstallArgs(
@@ -2110,7 +2143,6 @@ async function installFromPatch(
 				`patched file is ${result.size} bytes sha256:${result.sha256}, expected ${build.file.size} bytes sha256:${build.file.sha256}`,
 			);
 		}
-		await fs.promises.chmod(paths.tempPath, 0o755);
 		console.log(chalk.dim(`Patched and verified sha256:${build.file.sha256}`));
 		return true;
 	} catch (err) {
@@ -2138,21 +2170,23 @@ async function downloadBuild(
 	paths: { basePath: string; patchPath: string; tempPath: string },
 	options: BuildDownloadOptions,
 ): Promise<string> {
-	if (build.patch && (await installFromPatch(build, build.patch, paths, options))) return build.version;
-	console.log(chalk.dim(`Downloading ${build.file.name} (${formatBytes(build.file.size)})…`));
-	await downloadBuildFile({
-		url: build.download,
-		targetPath: paths.tempPath,
-		size: build.file.size,
-		sha256: build.file.sha256,
-		fetchImpl: options.fetchImpl,
-		skipCertificateCheck: true,
-		onProgress: received =>
-			options.onProgress?.({ phase: "downloading", version: build.version, received, total: build.file.size }),
-	});
-	await fs.promises.chmod(paths.tempPath, 0o755);
-	console.log(chalk.dim(`Verified sha256:${build.file.sha256}`));
-	if (!options.cnb) return build.version;
+	const patched = build.patch && (await installFromPatch(build, build.patch, paths, options));
+	if (!patched) {
+		console.log(chalk.dim(`Downloading ${build.file.name} (${formatBytes(build.file.size)})…`));
+		await downloadBuildFile({
+			url: build.download,
+			targetPath: paths.tempPath,
+			size: build.file.size,
+			sha256: build.file.sha256,
+			fetchImpl: options.fetchImpl,
+			skipCertificateCheck: true,
+			onProgress: received =>
+				options.onProgress?.({ phase: "downloading", version: build.version, received, total: build.file.size }),
+		});
+		console.log(chalk.dim(`Verified sha256:${build.file.sha256}`));
+	}
+	await retryUpdateStep(`Could not make ${paths.tempPath} executable`, () => fs.promises.chmod(paths.tempPath, 0o755));
+	if (patched || !options.cnb) return build.version;
 
 	try {
 		const version = await reportedVersionAtPath(paths.tempPath);
@@ -2206,10 +2240,17 @@ export async function updateViaBinaryAt(
 	// overlapping `omp update` runs never replace the same binary concurrently
 	// or reclaim each other's live backup/temp files. The download above writes
 	// to a unique temp path and is safe to overlap; only the swap is shared.
-	const verification = await withFileLock(targetPath, async () => {
+	const lock = await retryUpdateStep(`Could not lock ${targetPath}`, () => acquireFileLock(targetPath));
+	let verification: InstalledVersionVerification;
+	try {
 		console.log(chalk.dim("Installing update..."));
-		if (options.cnb) await fs.promises.utimes(tempPath, options.cnb.updatedAt, options.cnb.updatedAt);
-		const result = await replaceBinaryForUpdate({
+		const updatedAt = options.cnb?.updatedAt;
+		if (updatedAt) {
+			await retryUpdateStep(`Could not set the release timestamp on ${tempPath}`, () =>
+				fs.promises.utimes(tempPath, updatedAt, updatedAt),
+			);
+		}
+		verification = await replaceBinaryForUpdate({
 			targetPath,
 			tempPath,
 			backupPath,
@@ -2229,8 +2270,9 @@ export async function updateViaBinaryAt(
 		} catch {}
 		// Reclaim backups from earlier updates whose owning process has since exited.
 		await sweepStaleUpdateArtifacts(targetPath);
-		return result;
-	});
+	} finally {
+		lock.release();
+	}
 	await finishVerifiedUpdate({ ...verification, path: verification.path ?? targetPath }, version);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
 	return version;
@@ -2281,26 +2323,31 @@ export async function updateViaShimTakeover(
 	);
 	options.onProgress?.({ phase: "installing", version });
 	const forwarded: Array<{ launcher: string; original: string }> = [];
-	const stuck: string[] = [];
 	// Serialize the launcher swap and artifact sweep so two overlapping updates
 	// never retire the same shims or reclaim a live run's backup before its
 	// verification can roll it back.
-	const verification = await withFileLock(exePath, async () => {
+	const lock = await retryUpdateStep(`Could not lock ${exePath}`, () => acquireFileLock(exePath));
+	let verification: InstalledVersionVerification;
+	try {
 		console.log(chalk.dim(`Installing ${APP_NAME}.exe beside the script launcher...`));
-		if (options.cnb) await fs.promises.utimes(tempPath, options.cnb.updatedAt, options.cnb.updatedAt);
+		const updatedAt = options.cnb?.updatedAt;
+		if (updatedAt) {
+			await retryUpdateStep(`Could not set the release timestamp on ${tempPath}`, () =>
+				fs.promises.utimes(tempPath, updatedAt, updatedAt),
+			);
+		}
 		const steps = defaultForceTerminateSteps();
 		const installDir = path.resolve(launcherDir);
 		const targetDir = tryRealpath(installDir) ?? installDir;
-		let consent = false;
-		if (process.platform === "win32") {
+		for (;;) {
+			if (process.platform === "win32") await closeRunningOmpBeforeReplacement(steps, targetDir);
 			try {
-				consent = await closeRunningOmpBeforeReplacement(steps, targetDir);
+				await fs.promises.rename(tempPath, exePath);
+				break;
 			} catch (error) {
-				await unlinkIfExists(tempPath);
-				throw error;
+				await retryForcedReplacement(steps, error, exePath, targetDir);
 			}
 		}
-		await fs.promises.rename(tempPath, exePath);
 		// Retire the shims so PATH resolution lands on the new exe. Renamed, not
 		// deleted: restorable on verification failure, and Windows permits
 		// renaming a batch file that is still executing. A shim that cannot be
@@ -2309,30 +2356,32 @@ export async function updateViaShimTakeover(
 		// so one can succeed where the other fails.
 		const backupSuffix = `${attempt}.bak`;
 		const retired: Array<{ launcher: string; backup: string }> = [];
-		for (const ext of ["", ".cmd", ".ps1", ".bat"]) {
-			const launcher = path.join(launcherDir, `${APP_NAME}${ext}`);
-			const backup = `${launcher}.${backupSuffix}`;
-			try {
-				await fs.promises.rename(launcher, backup);
-				retired.push({ launcher, backup });
-			} catch (err) {
-				if (isEnoent(err)) continue;
-				try {
-					const original = await Bun.file(launcher).text();
-					await Bun.write(launcher, SHIM_FORWARDERS[ext]);
-					forwarded.push({ launcher, original });
-				} catch {
-					stuck.push(launcher);
-				}
+		try {
+			for (const ext of ["", ".cmd", ".ps1", ".bat"]) {
+				const launcher = path.join(launcherDir, `${APP_NAME}${ext}`);
+				const backup = `${launcher}.${backupSuffix}`;
+				await retryUpdateStep(`Could not replace launcher ${launcher}`, async () => {
+					try {
+						await fs.promises.rename(launcher, backup);
+						retired.push({ launcher, backup });
+					} catch (err) {
+						if (isEnoent(err)) return;
+						const original = await Bun.file(launcher).text();
+						await Bun.write(launcher, SHIM_FORWARDERS[ext]);
+						forwarded.push({ launcher, original });
+					}
+				});
 			}
-		}
 
-		// Verify the exe by its explicit path: $which cached the shim path when
-		// the update target was resolved, and the shim was just renamed away, so
-		// a PATH re-resolution here would test a file that no longer exists.
-		const verify = options.verifyBinary ?? verifyBinaryAtPath;
-		const verification = await verify(exePath, version);
-		if (!verification.ok) {
+			// Verify by the executable's full path because command lookup may
+			// still be cached from before the shims were moved.
+			const verify = options.verifyBinary ?? verifyBinaryAtPath;
+			verification = await retryUpdateStep("Could not verify the installed executable", async () => {
+				const result = await verify(exePath, version);
+				if (!result.ok) throw new Error(formatVerificationFailure(result, version));
+				return result;
+			});
+		} catch (error) {
 			for (const { launcher, backup } of retired) {
 				try {
 					await fs.promises.rename(backup, launcher);
@@ -2344,9 +2393,9 @@ export async function updateViaShimTakeover(
 				} catch {}
 			}
 			await unlinkIfExists(exePath);
-			throw new Error(`${formatVerificationFailure(verification, version)}; restored previous ${APP_NAME} launcher`);
+			throw new Error(`${updateFailureDetail(error)}; restored previous ${APP_NAME} launcher`, { cause: error });
 		}
-		if (consent) await waitForInstallOmpExit(steps, targetDir);
+		if (process.platform === "win32") await closeRunningOmpBeforeReplacement(steps, targetDir);
 		for (const { backup } of retired) {
 			await removeBackupBestEffort(backup);
 		}
@@ -2354,17 +2403,11 @@ export async function updateViaShimTakeover(
 		for (const ext of [".exe", "", ".cmd", ".ps1", ".bat"]) {
 			await sweepStaleUpdateArtifacts(path.join(launcherDir, `${APP_NAME}${ext}`));
 		}
-		return verification;
-	});
+	} finally {
+		lock.release();
+	}
 	for (const { launcher } of forwarded) {
 		console.log(chalk.dim(`Converted ${launcher} to a forwarder (it could not be removed).`));
-	}
-	for (const launcher of stuck) {
-		console.log(
-			chalk.yellow(
-				`Could not retire ${launcher}; shells that prefer it may keep launching the old version until it is deleted manually.`,
-			),
-		);
 	}
 	await finishVerifiedUpdate({ ...verification, path: exePath }, version);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));

@@ -959,7 +959,7 @@ describe("update-cli binary replacement", () => {
 		const restarted = { pid: 4243, executablePath: targetPath };
 		let initialAttempts = 0;
 		let restartedClosed = false;
-		const confirm = vi.fn(async () => true);
+		const confirm = vi.fn(async (_directory: string, _processes: readonly updateCli.OmpProcessInfo[]) => true);
 		const terminate = async (_directory: string, processes?: readonly updateCli.OmpProcessInfo[]) => {
 			if (processes?.[0]?.pid === initial.pid) {
 				expect(await Bun.file(targetPath).text()).toBe("old");
@@ -973,7 +973,9 @@ describe("update-cli binary replacement", () => {
 			const { result } = await swap(targetPath, "old", true, "", {
 				list: async () => {
 					if (initialAttempts < 2) return [initial];
-					if (!restartedClosed && (await Bun.file(targetPath).text()) === "new binary") return [restarted];
+					const target = Bun.file(targetPath);
+					if (!restartedClosed && (await target.exists()) && (await target.text()) === "new binary")
+						return [restarted];
 					return [];
 				},
 				confirm,
@@ -981,7 +983,11 @@ describe("update-cli binary replacement", () => {
 			});
 			expect((await result).ok).toBe(true);
 		});
-		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(confirm.mock.calls).toEqual([
+			[path.dirname(targetPath), [initial]],
+			[path.dirname(targetPath), [initial]],
+			[path.dirname(targetPath), [restarted]],
+		]);
 		expect(initialAttempts).toBe(2);
 		expect(restartedClosed).toBe(true);
 	});
@@ -1012,20 +1018,28 @@ describe("update-cli binary replacement", () => {
 		expect(await Bun.file(targetPath).text()).toBe("new binary");
 	});
 
-	it("retries the whole swap until it succeeds", async () => {
+	it.each([true, false])("asks after every Windows move failure (second retry approved: %s)", async approve => {
 		const dir = await makeTempDir();
 		const targetPath = path.join(dir, "omp.exe");
+		const confirm = vi
+			.fn(async () => true)
+			.mockResolvedValueOnce(true)
+			.mockResolvedValueOnce(approve);
 		const terminate = vi.fn(async (_targetDir: string) => {});
 
 		await withPlatform("win32", async () => {
 			failTargetRenames(targetPath, 2);
-			const { result } = await swap(targetPath, "old", true, "", { confirm: async () => true, terminate });
-			expect((await result).ok).toBe(true);
+			const { result } = await swap(targetPath, "old", true, "", { confirm, terminate });
+			if (approve) expect((await result).ok).toBe(true);
+			else await expect(result).rejects.toThrow(/EPERM/);
 		});
 
-		expect(terminate).toHaveBeenCalledTimes(2);
-		expect(await Bun.file(targetPath).text()).toBe("new binary");
-		expect(await residue(dir)).toEqual([]);
+		expect(confirm).toHaveBeenCalledTimes(2);
+		expect(terminate).toHaveBeenCalledTimes(approve ? 2 : 1);
+		expect(await Bun.file(targetPath).text()).toBe(approve ? "new binary" : "old");
+		const leftovers = await residue(dir);
+		if (approve) expect(leftovers).toEqual([]);
+		else expect(leftovers).toHaveLength(1);
 	});
 
 	it("retries after a failed rollback leaves the old backup in place", async () => {
@@ -1109,7 +1123,7 @@ describe("update-cli binary replacement", () => {
 		expect(await Bun.file(targetPath).text()).toBe("old");
 	});
 
-	it("does not ask or close processes off Windows", async () => {
+	it("does not force-close processes on Linux", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp");
 		const confirm = vi.fn(async () => true);
 		const terminate = vi.fn(async (_targetDir: string) => {});

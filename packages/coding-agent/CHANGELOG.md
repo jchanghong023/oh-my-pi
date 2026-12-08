@@ -86,6 +86,7 @@
 - If you press Enter and then cancel a stalled file paste, the message includes every path without waiting for slow files to finish loading. Late results do not change your next draft.
 - `/requirements` keeps MCP tools off the director's toolset even when servers are added or refreshed, and blocks Cursor from listing or reading MCP resources directly. Entry and resume notices identify `/requirements` and its read-only `scout`; the exit notice names `/requirements`.
 - Windows installer retries reuse verified CNB downloads and explain file-lock failures and recovery steps in Chinese.
+- Standalone installers and binary updates ask before force-closing OMP sessions or retrying a failed replacement, and wait for the sessions to exit before replacing the executable.
 - CNB installers and the updater display binary publication times in Beijing time. CNB updates on Windows also consult automatic system proxy settings when no explicit or static proxy applies.
 - Local MCP disconnect waits for its last server process to exit so its working directory can be reused immediately.
 - On Linux without `C.UTF-8`, Bash uses an installed locale rather than emitting startup warnings.
