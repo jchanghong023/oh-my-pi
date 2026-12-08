@@ -3,7 +3,11 @@ $: # 兜底匹配所有分支
     - runner:
         cpus: 16 # 内存 = 16 × 2 GB = 32 GB
       docker:
-        build: .ide/Dockerfile
+        build:
+          dockerfile: .ide/Dockerfile
+          # 未列入 by 的文件不会进入构建上下文；Dockerfile 需要 COPY rust-toolchain.toml
+          by:
+            - rust-toolchain.toml
       services:
         - vscode
         - docker
