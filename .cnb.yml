@@ -1,0 +1,16 @@
+$: # 兜底匹配所有分支
+  vscode:
+    - runner:
+        cpus: 16 # 内存 = 16 × 2 GB = 32 GB
+      docker:
+        build: .ide/Dockerfile
+      services:
+        - vscode
+        - docker
+      env:
+        CNB_WELCOME_CMD: 'echo "环境已就绪：bun run dev 启动 CLI；如需原生插件再执行 bun run build:native"'
+      stages:
+        - name: 安装项目依赖
+          script: bun install --frozen-lockfile
+        - name: 开放开发入口
+          type: vscode:go
