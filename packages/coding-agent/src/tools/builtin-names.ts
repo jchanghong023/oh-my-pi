@@ -36,24 +36,6 @@ export const BUILTIN_TOOL_NAMES = [
 
 export type BuiltinToolName = (typeof BUILTIN_TOOL_NAMES)[number];
 
-/**
- * Built-ins that ship behind an opt-in setting and are therefore not part of the
- * upstream documented catalog above. Tool-name validation accepts them, but they
- * stay out of `BUILTIN_TOOL_NAMES`/`BUILTIN_TOOL_HELP` so the upstream tool docs
- * and defaults table describe only unconditionally shipped tools.
- */
-export const OPTIONAL_BUILTIN_TOOL_NAMES = [
-	"openwiki_search",
-	"openwiki_read",
-	"openwiki_list_workspaces",
-	"openwiki_list_wikis",
-] as const;
-
-export type OptionalBuiltinToolName = (typeof OPTIONAL_BUILTIN_TOOL_NAMES)[number];
-
-/** Setting that activates {@link OPTIONAL_BUILTIN_TOOL_NAMES}, named in availability errors. */
-export const OPTIONAL_BUILTIN_TOOL_ENABLE_SETTING = "openwiki.tools.enabled";
-
 /** CLI help entry: summary and whether default settings activate the tool (`detected`: only when `detectedWhen` holds). */
 export type BuiltinToolHelp =
 	| { summary: string; defaultState: "on" | "off" }
@@ -102,11 +84,7 @@ export const HIDDEN_TOOL_NAMES = ["yield", "goal", "think"] as const;
 
 export type HiddenToolName = (typeof HIDDEN_TOOL_NAMES)[number];
 
-const CANONICAL_TOOL_NAMES: ReadonlySet<string> = new Set([
-	...BUILTIN_TOOL_NAMES,
-	...OPTIONAL_BUILTIN_TOOL_NAMES,
-	...HIDDEN_TOOL_NAMES,
-]);
+const CANONICAL_TOOL_NAMES: ReadonlySet<string> = new Set([...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES]);
 
 /** Canonicalize built-in IDs and legacy aliases. Leave plugin names unchanged. */
 export function normalizeToolName(name: string): string {

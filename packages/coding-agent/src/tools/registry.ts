@@ -56,13 +56,7 @@ import { AskTool } from "./ask";
 import { AstEditTool } from "./ast-edit";
 import { AstGrepTool } from "./ast-grep";
 import { BashTool } from "./bash";
-import {
-	type BuiltinToolName,
-	type HiddenToolName,
-	normalizeToolName,
-	normalizeToolNames,
-	type OptionalBuiltinToolName,
-} from "./builtin-names";
+import { type BuiltinToolName, type HiddenToolName, normalizeToolName, normalizeToolNames } from "./builtin-names";
 import { type CheckpointState, CheckpointTool, type CompletedRewindState, RewindTool } from "./checkpoint";
 import { ContextNotesTool, NewContextTool } from "./context-notes";
 import { DebugTool } from "./debug";
@@ -81,7 +75,6 @@ import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
 import { OpenSpecTool } from "./openspec";
-import { OPENWIKI_QUERY_TOOLS } from "./openwiki";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
@@ -107,7 +100,6 @@ import {
 	cfgGlobEnabled,
 	cfgGrepEnabled,
 	cfgLaunchEnabled,
-	cfgOpenWikiToolsEnabled,
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
@@ -628,8 +620,7 @@ export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool |
  * Public callable factory map. External callers may invoke `BUILTIN_TOOLS.read(session)` or
  * `BUILTIN_TOOLS[name](session)` to construct a tool directly.
  */
-export const BUILTIN_TOOLS: Record<BuiltinToolName | OptionalBuiltinToolName, ToolFactory> = {
-	...OPENWIKI_QUERY_TOOLS,
+export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	read: s => new ReadTool(s),
 	openspec: s => new OpenSpecTool(s),
 	security_scan: s => new SecurityScanTool(s),
@@ -875,7 +866,6 @@ async function buildBuiltinToolPlan(
 		if (name === "ast_edit") return cfgAstEditEnabled.get(session.settings);
 		if (name === "web_search")
 			return !isIntranetDisabledTool("web_search") && cfgWebSearchEnabled.get(session.settings);
-		if (Object.hasOwn(OPENWIKI_QUERY_TOOLS, name)) return cfgOpenWikiToolsEnabled.get(session.settings);
 		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
 		if (name === "ask") return cfgAskEnabled.get(session.settings);

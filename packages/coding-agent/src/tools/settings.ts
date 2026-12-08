@@ -1261,18 +1261,6 @@ export const cfgWebSearchEnabled = register({
 	},
 });
 
-export const cfgOpenWikiToolsEnabled = register({
-	id: "openwiki.tools.enabled",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tools",
-		group: "Available Tools",
-		label: "OpenWiki Queries",
-		description: "List, search, and read existing local OpenWiki workspaces without model credentials",
-	},
-});
-
 export const cfgSecurityEnabled = register({
 	id: "security.enabled",
 	type: "boolean",
@@ -1598,7 +1586,6 @@ export const cfgBuiltinToolGates = combine({
 	grep: cfgGrepEnabled,
 	launch: cfgLaunchEnabled,
 	lsp: cfgLspEnabled,
-	openWiki: cfgOpenWikiToolsEnabled,
 	security: cfgSecurityEnabled,
 	taskMaxRecursionDepth: cfgTaskMaxRecursionDepth,
 	todo: cfgTodoEnabled,

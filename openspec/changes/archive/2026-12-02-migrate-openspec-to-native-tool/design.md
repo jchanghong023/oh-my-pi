@@ -16,7 +16,7 @@
 2. **按动作定义输入。** 使用包含 `action` 的封闭参数集合；以 `context`、`init`、`list`、`show`、`schemas`、`status`、`instructions`、`validate`、`archive` 和 `new_change` 表达工作流操作，补齐内置技能所需的模板、诊断及生命周期查询。参数使用变更名、工件 ID、schema 名等领域值，而不是 argv；返回可读取的结构化根目录、状态、路径、指引、验证结果或诊断，不抓取 stdout。工具不接受 `command`、自由格式参数、任意工作目录或文件移动目标。
 3. **在进程内复用核心。** 以会话工作目录解析最近的 OpenSpec 根；除 `init` 外，没有根时返回 `no_openspec_root`，不隐式初始化。使用 `resolveOpenSpecRoot`、`createChange`、`loadChangeContext`、`formatChangeStatus`、`generateInstructions` 和 `Validator` 等现有函数；将仅有终端封装的逻辑拆成返回数据的核心函数。调用不改全局 cwd、环境变量或进程退出状态，不使用终端交互、编辑器启动或生命周期命令执行。生命周期查询只返回配置和指引。
 4. **归档移动与正文编辑分开。** 从 `vendor/openspec/src/core/archive.ts` 复用日期命名、路径校验、目标冲突检查和安全移动。`archive` 提供只读预检和实际移动，预检返回目标路径及已有阻塞；移动前由核心重新检查。它不自动合并或重写规格。技能需要同步正文时，用原生文件工具处理，完成后再移动；批量归档逐个调用同一操作，不另设 Shell 路径。相比直接调用 `ArchiveCommand.execute`，这避免继承终端提示和自动规格写入。
-5. **独立交付核心，资源包只留数据。** 参考 npm 中 `#openwiki-vendor` 的源码入口与发布端进程内 bundle：源码直接引用随包核心入口，独立版编入主产物，npm 的源码/SDK 入口引用发布的 OpenSpec 核心 bundle，不能引用仓库外层 `vendor/`。继续使用共享资源缓存加载 schema、技能和许可；用实际资源目录解析内置 schema，不依赖 CLI bundle 的文件布局。删除 OpenSpec CLI 成员、标记和构建步骤，不替换为运行时提取的可执行脚本。
+5. **独立交付核心，资源包只留数据。** 源码直接引用随包核心入口，独立版编入主产物，npm 的源码/SDK 入口引用发布的 OpenSpec 核心 bundle，不能引用仓库外层 `vendor/`。继续使用共享资源缓存加载 schema、技能和许可；用实际资源目录解析内置 schema，不依赖 CLI bundle 的文件布局。删除 OpenSpec CLI 成员、标记和构建步骤，不替换为运行时提取的可执行脚本。
 
 ## Risks / Trade-offs
 

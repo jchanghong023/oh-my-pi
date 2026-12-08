@@ -139,7 +139,6 @@ Windows 的输出文件名以 `.exe` 结尾。
 ### 内置开源工具与技能
 
 - **OpenSpec**：内置需求管理，在会话中请 Agent 初始化项目，再用 `/skill:openspec-propose` 起草变更。
-- **OpenWiki**：用 `omp openwiki code --init` 生成中文代码 Wiki。Agent 的 Wiki 查询工具默认关闭，运行 `omp config set openwiki.tools.enabled true` 后，即可在聊天里让 Agent 查询已有 Wiki。
 - **Superpowers**：内置开源开发工作流，用 `/skill:brainstorming` 梳理方案。
 - **测试插件（Developer Test Agent）**：用 `/dt` 生成或修复 Python、Java、C/C++ 和 Go 单元测试。
 - **复用 Codex 技能**：可发现项目 `.codex/skills/` 下的技能，无需复制。

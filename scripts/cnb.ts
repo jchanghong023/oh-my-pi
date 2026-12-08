@@ -54,15 +54,13 @@ async function safeGit(wsl: string | undefined, host: Host, args: string[]): Pro
 async function pullHost(wsl: string | undefined, host: Host): Promise<Source> {
 	const git = (...args: string[]) => safeGit(wsl, host, args);
 	const status = () => git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none");
-	if (await status())
-		throw new Error(`${host} working tree or OpenWiki submodule is dirty; preserve local changes before publishing.`);
-	await git("pull", "--ff-only", "--no-recurse-submodules");
-	await git("submodule", "update", "--init", "--checkout", "--", "vendor/openwiki");
-	if (await status()) throw new Error(`${host} source or OpenWiki submodule is not clean after Git synchronization.`);
-	const [commit, openwiki] = (await git("rev-parse", "HEAD", "HEAD:vendor/openwiki")).split(/\r?\n/);
-	if (!commit || !openwiki) throw new Error(`${host} Git source identity is incomplete.`);
+	if (await status()) throw new Error(`${host} working tree is dirty; preserve local changes before publishing.`);
+	await git("pull", "--ff-only");
+	if (await status()) throw new Error(`${host} source is not clean after Git synchronization.`);
+	const commit = await git("rev-parse", "HEAD");
+	if (!commit) throw new Error(`${host} Git source identity is incomplete.`);
 	console.log(`${host} git pull --ff-only completed.`);
-	return { commit, openwiki };
+	return { commit };
 }
 
 async function linuxBun(wsl: string): Promise<BunIdentity> {
@@ -345,7 +343,7 @@ async function main(): Promise<void> {
 		const source = (windows.value ?? linux.value)!;
 		const remoteBun = windows.value && wsl ? await linuxBun(wsl) : undefined;
 		if (windows.value && linux.value) {
-			if (windows.value.commit !== linux.value.commit || windows.value.openwiki !== linux.value.openwiki)
+			if (windows.value.commit !== linux.value.commit)
 				throw new Error("Windows and WSL Git identities differ; synchronize them through Git before publishing.");
 			if (Bun.version !== remoteBun!.version || Bun.revision !== remoteBun!.revision)
 				throw new Error("Windows and WSL Bun version and revision must match before building both hosts.");
@@ -371,7 +369,6 @@ async function main(): Promise<void> {
 						"scripts/cnb-build.ts",
 						stage,
 						source.commit,
-						source.openwiki,
 						Bun.version,
 						Bun.revision,
 						releaseVersion,
@@ -393,7 +390,6 @@ async function main(): Promise<void> {
 						`${wslSource}/scripts/cnb-wsl.sh`,
 						stage,
 						source.commit,
-						source.openwiki,
 						remoteBun?.version ?? "-",
 						remoteBun?.revision ?? "-",
 						releaseVersion,

@@ -21,7 +21,6 @@ import {
 	VALUELESS_FLAGS,
 } from "./cli/flag-tables";
 import type * as LaunchHelp from "./commands/launch-help";
-import type * as OpenWikiCommand from "./commands/openwiki";
 import type * as SuperpowersCommand from "./commands/superpowers";
 
 function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
@@ -29,13 +28,8 @@ function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
 	return module.launchHelp;
 }
 
-// These workflow commands stay off the startup module graph: their runtimes
-// load only when dispatched, not for root help or other commands.
-function loadOpenWikiCommand(): Promise<typeof OpenWikiCommand.default> {
-	const module: typeof OpenWikiCommand = require("./commands/openwiki");
-	return Promise.resolve(module.default);
-}
-
+// This workflow command stays off the startup module graph: its runtime loads
+// only when dispatched, not for root help or other commands.
 function loadSuperpowersCommand(): Promise<typeof SuperpowersCommand.default> {
 	const module: typeof SuperpowersCommand = require("./commands/superpowers");
 	return Promise.resolve(module.default);
@@ -211,11 +205,6 @@ export const commands: CommandEntry[] = [
 		name: "mv",
 		load: () => import("./commands/mv").then(m => m.default),
 		help: commandHelp.mvHelp,
-	},
-	{
-		name: "openwiki",
-		load: loadOpenWikiCommand,
-		help: commandHelp.openwikiHelp,
 	},
 	{
 		name: "plugin",

@@ -8,7 +8,6 @@ import { resolveLocalHostAddon } from "./host-detect";
 
 const root = path.resolve(import.meta.dir, "..");
 const nativePath = "packages/natives/native";
-const vendorPath = "vendor/openwiki";
 
 const version = (await Bun.file(path.join(root, "packages/coding-agent/package.json")).json()) as { version: string };
 const natives = (await Bun.file(path.join(root, "packages/natives/package.json")).json()) as { version: string };
@@ -60,7 +59,7 @@ async function pack(out: string): Promise<void> {
 		throw new Error(`No SDK native addon in ${addonDir}. Expected ${expected.join(" or ")}. ${action}`);
 	}
 
-	// The build graph includes workspace-relative imports (browser relay, OpenWiki, and virtual modules).
+	// The build graph includes workspace-relative imports (browser relay and virtual modules).
 	// Use tracked source paths, not git history, ignored caches, personal settings, or installed dependencies.
 	const paths = (
 		await git(
@@ -92,19 +91,7 @@ async function pack(out: string): Promise<void> {
 				!/^packages\/[^/]+\/(?:bench|test|examples)\//.test(name) &&
 				!(name.startsWith(`${nativePath}/pi_natives.`) && name.endsWith(".node")),
 		);
-	const vendor = path.join(root, vendorPath);
-	if (!(await Bun.file(path.join(vendor, "package.json")).exists())) {
-		throw new Error("Initialize vendor/openwiki before packaging the SDK.");
-	}
-	// Git can discover the parent repo if this directory is not an initialized submodule.
-	const vendorPaths = ["src", "skills", "package.json", "LICENSE"];
-	const vendorFiles = (await git(vendor, "ls-files", "--cached", "-z", "--", ...vendorPaths))
-		.split("\0")
-		.filter(Boolean);
-	if (!vendorFiles.includes("package.json")) throw new Error("vendor/openwiki must be an initialized Git submodule.");
-	const files = [
-		...new Set([...paths, ...vendorFiles.map(name => `${vendorPath}/${name}`), "scripts/compile-sdk-host.ts"]),
-	];
+	const files = [...new Set([...paths, "scripts/compile-sdk-host.ts"])];
 	const stage = await fs.mkdtemp(path.join(os.tmpdir(), "omp-sdk-"));
 	const temporary = path.join(path.dirname(out), `.omp-sdk-${randomUUID()}.zip`);
 	try {

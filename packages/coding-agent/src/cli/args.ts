@@ -10,12 +10,7 @@ import type { ApprovalMode } from "../tools/approval";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
-import {
-	BUILTIN_TOOL_NAMES,
-	normalizeToolNames,
-	OPTIONAL_BUILTIN_TOOL_ENABLE_SETTING,
-	OPTIONAL_BUILTIN_TOOL_NAMES,
-} from "../tools/builtin-names";
+import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
 import {
 	BOOLEAN_FLAGS,
 	EXTENSION_SHADOWABLE_STRING_FLAGS,
@@ -314,14 +309,12 @@ export function validateToolNames(requested: readonly string[] | undefined, know
 	const missing = requested.filter(name => !knownNames.has(name));
 	if (missing.length === 0) return;
 	const builtinNames = new Set<string>(BUILTIN_TOOL_NAMES);
-	const optionalNames = new Set<string>(OPTIONAL_BUILTIN_TOOL_NAMES);
 	const unavailable = missing.filter(name => builtinNames.has(name));
-	const unavailableOptional = missing.filter(name => optionalNames.has(name));
-	const unknown = missing.filter(name => !builtinNames.has(name) && !optionalNames.has(name));
+	const unknown = missing.filter(name => !builtinNames.has(name));
 	const lines: string[] = [];
 	if (unknown.length > 0) {
 		lines.push(`Unknown tool${plural(unknown.length)} in --tools: ${unknown.join(", ")}.`);
-		const otherRegistered = known.filter(name => !builtinNames.has(name) && !optionalNames.has(name));
+		const otherRegistered = known.filter(name => !builtinNames.has(name));
 		lines.push(
 			`Built-in tools: ${BUILTIN_TOOL_NAMES.join(", ")}.` +
 				(otherRegistered.length > 0 ? ` Other registered tools: ${otherRegistered.join(", ")}.` : ""),
@@ -329,12 +322,6 @@ export function validateToolNames(requested: readonly string[] | undefined, know
 	}
 	if (unavailable.length > 0) {
 		lines.push(`Built-in tool${plural(unavailable.length)} unavailable in this session: ${unavailable.join(", ")}.`);
-	}
-	if (unavailableOptional.length > 0) {
-		lines.push(
-			`Optional built-in tool${plural(unavailableOptional.length)} unavailable in this session: ${unavailableOptional.join(", ")}. ` +
-				`Enable ${OPTIONAL_BUILTIN_TOOL_ENABLE_SETTING} to activate ${unavailableOptional.length === 1 ? "it" : "them"}.`,
-		);
 	}
 	throw new CliUsageError(lines.join("\n"));
 }

@@ -269,19 +269,6 @@ export const STRING_VALUE_FLAGS: ReadonlySet<string> = new Set(Object.keys(STRIN
 
 export const OPTIONAL_VALUE_FLAGS: ReadonlySet<string> = new Set(Object.keys(OPTIONAL_FLAGS));
 
-/** OpenWiki split-value flags reject a flag-shaped successor in the vendor parser. */
-export const OPENWIKI_VALUE_FLAGS: ReadonlySet<string> = new Set([
-	"--language",
-	"-l",
-	"--mode",
-	"--modelId",
-	"--model-id",
-	"--planner-model",
-	"--telemetry-file",
-	"--port",
-	"--export",
-]);
-
 /**
  * Long-form value-less flags: the bootstrap tells them (`omp --print --profile work`) from unknown
  * long options that may be extension string flags consuming the next token.

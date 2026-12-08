@@ -9,6 +9,7 @@
 - Removed the SDK `skipPythonPreflight` option. Python is now discovered only when Python Eval runs.
 - Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
 - Windows 安装脚本和 `omp update` 在替换前发现安装目录内有 OMP 在运行时，先询问是否强制结束这些进程；确认后才结束并替换，拒绝或无法交互时保留原安装。
+- Removed the bundled repository Wiki generator, viewer, and query tools.
 
 ### Added
 
@@ -33,7 +34,6 @@
 - Added `scan`, a built-in read-only agent for quick fact-checking. Use `agent: "scan"` with `task` without extra setup; `/requirements` uses it by default for new research tasks.
 - Added `/solution` to find the relevant IR from your request, maintain one or more automatically numbered SRs and their dependencies, and dispatch the existing reviewer only on explicit request.
 - Added `/generate-dt-files`, `/generate-dt-dir`, `/incremental-dt`, and `/cloud-dt-fix` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
-- Added `omp openwiki` for repository wiki generation, updates, and visualization; enable `openwiki.tools.enabled` for local wiki queries.
 - Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases, verify downloads, and record separate installer logs.
 - Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. `compact` is the default and shows current activity, tool summaries, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
 - Search `/tree` by tool intent and open a stored tool call's input, result, and status with `Alt+Enter`.
@@ -84,7 +84,6 @@
 - Closing an ACP handle no longer deletes a previously saved session just because it has no model messages.
 - Existing extension flags named `--skill` no longer consume the root command’s profile selection or load unintended skills.
 - Repeated explicit skill paths with the same skill name use the last path consistently in completion and execution, including after reload.
-- `omp openwiki code --dry-run` starts faster when previewing a Wiki without model credentials.
 - If you press Enter and then cancel a stalled file paste, the message includes every path without waiting for slow files to finish loading. Late results do not change your next draft.
 - `/requirements` keeps MCP tools off the director's toolset even when servers are added or refreshed, and blocks Cursor from listing or reading MCP resources directly. Entry and resume notices identify `/requirements` and its read-only `scout`; the exit notice names `/requirements`.
 - Windows installer retries reuse verified CNB downloads and explain file-lock failures and recovery steps in Chinese.
@@ -131,7 +130,6 @@
 - `bun run local` rechecks the install target after the build, reports the recovery copy when rollback fails, and preserves it on later attempts.
 - CNB publishing stays exclusive per checkout and releases the lock when its process exits.
 - CodeAgent distinguishes authentication rejection without exposing the response body.
-- Running `omp openwiki visualize` from a repository subdirectory uses the Wiki at the repository root by default; explicit paths are unchanged.
 - Linux x64 CNB release binaries ship only the glibc 2.17 baseline addon, avoiding the newer-glibc AVX2 addon on CentOS 7; Windows x64 CNB releases keep the modern addon.
 - Company intranet mode uses the bundled and statically configured model catalogs without refreshing or loading the remote catalog cache. A failed company-model sign-in keeps its original model choice during session recovery, subagent startup, and retry.
 - In company intranet mode, `read` keeps direct HTTP(S) access without sending the target URL to third-party readers.
@@ -146,7 +144,6 @@
 - Composer status rows that wrap inside the box keep the left and right border.
 - `Alt+U` no longer replaces a draft that was edited, cleared, or sent while the rewrite was running.
 - `/dt` treats a missing `--base` value as an error instead of swallowing the next option, and leaves quoted `--lang` text inside the request. Batch command descriptions in the slash-command picker are in English.
-- `omp openwiki code --init|--update` records the wiki in the repository `AGENTS.md` only after generation succeeds.
 - `/collab2` no longer reports a relay reconnect when the service repeats `host-ready` on the same connection.
 - `/goal-autopilot` keeps startup drafts, delivers follow-up input after the current tool batch, and identifies form recommendations it adopts automatically.
 - Developer Test Agent batch commands wait for each queued file's background job to finish before starting the next file.
@@ -168,8 +165,6 @@
 - Shift+Tab navigates an empty `@` picker before toggling Plan mode.
 - Worktree replay reports reftable patches it cannot represent without data loss instead of silently corrupting or skipping changes.
 - Company mode keeps direct HTTP reads without hosted site readers and skips automatic marketplace refresh.
-- OpenWiki reads and searches respect file and folder approvals.
-- OpenWiki generation no longer requires downloading a public tokenizer.
 - Persistent XDG broker snapshots remain usable in company mode, and processes with different `OMP_CONFIG_ROOT` values cannot both claim the same transcript.
 - Company chat requests stay on the configured origin.
 - In company intranet mode, `OMP_COMPANY_EMBEDDING_API_URL` and `OMP_COMPANY_EMBEDDING_API_KEY` supply defaults only when Mnemopi memory and embeddings are enabled and no explicit embedding settings are supplied. Explicit settings take precedence; if the company defaults are unavailable and embeddings are otherwise unconfigured, the local multilingual model remains the default.

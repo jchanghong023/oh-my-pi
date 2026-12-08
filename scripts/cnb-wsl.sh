@@ -7,7 +7,7 @@ cd -- "$(dirname -- "$0")/.."
 if [ "$#" -eq 1 ] && [ "$1" = --bun-identity ]; then
   exec bun -e 'process.stdout.write(JSON.stringify({version: Bun.version, revision: Bun.revision}))'
 fi
-if [ "$#" -lt 8 ]; then echo 'Invalid CNB WSL build parameters' >&2; exit 1; fi
+if [ "$#" -lt 7 ]; then echo 'Invalid CNB WSL build parameters' >&2; exit 1; fi
 
 stage=$(wslpath -u "$1")
 shift

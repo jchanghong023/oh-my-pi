@@ -24,7 +24,7 @@
 
 #### Scenario: 资产选择与双主机构建
 - **WHEN** 用户只选择 Windows 资产，或同时选择 Windows 和 Linux 资产
-- **THEN** 只构建并覆盖所选的现有资产；同时构建时 Windows 与 Ubuntu-24.04 WSL 的 Git 提交、`vendor/openwiki` 路径内容和 Bun 版本／修订必须一致，否则拒绝发布。
+- **THEN** 只构建并覆盖所选的现有资产；同时构建时 Windows 与 Ubuntu-24.04 WSL 的 Git 提交和 Bun 版本／修订必须一致，否则拒绝发布。
 
 #### Scenario: 发布前校验与失败可见
 - **WHEN** 工作树或子模块不干净、身份不一致、上传地址非 HTTPS、或发布失败
@@ -57,10 +57,10 @@
 
 #### Scenario: 打包内容
 - **WHEN** 用户执行 `bun run pack:sdk [输出.zip]`
-- **THEN** 只打包受 Git 跟踪的仓库文件（排除 `bench`、`test`、`examples`）、`vendor/openwiki` 内的受跟踪文件和与当前 `pi-natives` 版本匹配的原生 addon；生成包含格式版本、OMP 版本、提交、Bun 版本、平台、架构和 addon 名的 `omp-sdk.json`，并输出 ZIP 的 SHA-256。
+- **THEN** 只打包受 Git 跟踪的仓库文件（排除 `bench`、`test`、`examples`）和与当前 `pi-natives` 版本匹配的原生 addon；生成包含格式版本、OMP 版本、提交、Bun 版本、平台、架构和 addon 名的 `omp-sdk.json`，并输出 ZIP 的 SHA-256。
 
 #### Scenario: 缺少前置条件
-- **WHEN** 没有受支持平台或架构、`vendor/openwiki` 未初始化、或原生 addon 缺失／版本不匹配
+- **WHEN** 没有受支持平台或架构、或原生 addon 缺失／版本不匹配
 - **THEN** 拒绝打包并指出缺少的前置条件，不产出不完整的 ZIP。
 
 ### Requirement: 原生构建恢复副本

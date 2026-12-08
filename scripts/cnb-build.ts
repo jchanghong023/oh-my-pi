@@ -7,7 +7,7 @@ import {
 	type CnbAssetName,
 } from "../packages/coding-agent/src/cli/cnb-release-contract";
 
-export type Source = { commit: string; openwiki: string };
+export type Source = { commit: string };
 
 type Build = {
 	stage: string;
@@ -51,13 +51,13 @@ async function runBun(env: NodeJS.ProcessEnv, ...args: string[]): Promise<void> 
 }
 
 async function verifySource(env: NodeJS.ProcessEnv, source: Source): Promise<void> {
-	const [commit, openwiki] = (await capture(["git", "rev-parse", "HEAD", "HEAD:vendor/openwiki"], env)).split(/\r?\n/);
+	const commit = await capture(["git", "rev-parse", "HEAD"], env);
 	const status = await capture(
 		["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
 		env,
 	);
-	if (commit !== source.commit || openwiki !== source.openwiki || status) {
-		throw new Error(`${host} worktree or OpenWiki changed during the build; refusing to publish.`);
+	if (commit !== source.commit || status) {
+		throw new Error(`${host} worktree changed during the build; refusing to publish.`);
 	}
 }
 
@@ -76,7 +76,7 @@ async function buildCnbHost({ stage, source, releaseVersion, updateRepository, a
 	env.OMP_RELEASE_NATIVE_DIR = path.join(root, "packages/natives/native");
 
 	const started = performance.now();
-	await runBun({ ...env, OMP_SKIP_OPENWIKI_POSTINSTALL: "1" }, "install", "--frozen-lockfile");
+	await runBun(env, "install", "--frozen-lockfile");
 	await runBun(env, "scripts/build-release-native.ts");
 	if (assets.includes(binary)) {
 		await runBun(env, ...cnbBinaryBuildArgs(platform));
@@ -90,13 +90,12 @@ async function buildCnbHost({ stage, source, releaseVersion, updateRepository, a
 }
 
 if (import.meta.main) {
-	const [stage, commit, openwiki, bun, revision, releaseVersion, updateRepository, ...names] = process.argv.slice(2);
+	const [stage, commit, bun, revision, releaseVersion, updateRepository, ...names] = process.argv.slice(2);
 	if (
 		(!linux && process.platform !== "win32") ||
 		process.arch !== CNB_RELEASE_ARCH ||
 		!stage ||
 		!commit ||
-		!openwiki ||
 		!releaseVersion ||
 		!updateRepository ||
 		!names.every((name): name is CnbAssetName => CNB_ASSET_NAMES.some(asset => asset === name))
@@ -105,5 +104,5 @@ if (import.meta.main) {
 	}
 	if (bun !== "-" && (Bun.version !== bun || Bun.revision !== revision))
 		throw new Error(`${host} Bun changed after preflight.`);
-	await buildCnbHost({ stage, source: { commit, openwiki }, releaseVersion, updateRepository, assets: names });
+	await buildCnbHost({ stage, source: { commit }, releaseVersion, updateRepository, assets: names });
 }

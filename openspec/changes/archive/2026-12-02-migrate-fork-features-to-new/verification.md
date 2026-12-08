@@ -24,9 +24,9 @@
 
 - 源码：`bun run check:ts` 通过（仅既有 warning）；定向测试 84 pass / 0 fail。
 - 紧凑 TUI（真实 `InteractiveMode` + memory terminal）：10.10–10.13 的正文保留、display 切换、转录重放、真实第二 session focus/unfocus、Diff 过滤、后台活动行、取消状态均通过。
-- Windows x64：当前工作树重建 `dist/omp.exe`（12:39）后，`--version`、`--smoke-test`、`openwiki --help` 通过。
-- Ubuntu 24.04：当前工作树交叉构建 `dist/omp-linux-x64` 后，`--version`、`--smoke-test`、`openwiki --help` 通过。
-- CentOS 7（glibc 2.17）：先前同一产物 `--version` 通过；`--smoke-test` 以 Bun 段错误崩溃（Segmentation fault，exit 139）；`openwiki --help` 同样触发段错误。
+- Windows x64：当前工作树重建 `dist/omp.exe`（12:39）后，`--version`、`--smoke-test` 通过。
+- Ubuntu 24.04：当前工作树交叉构建 `dist/omp-linux-x64` 后，`--version`、`--smoke-test` 通过。
+- CentOS 7（glibc 2.17）：先前同一产物 `--version` 通过；`--smoke-test` 以 Bun 段错误崩溃（Segmentation fault，exit 139）。
 - 发布打包已按 main 修正：`scripts/ci-release-build-binaries.ts` 只保留 `linux-x64`（baseline）和 `win32-x64`（modern）；`packages/natives/scripts/embed-native.ts` 新增 `x64Variant` 过滤，Linux 包不再把本地 modern addon 嵌入。
 - 新产物：`packages/coding-agent/binaries/omp-linux-x64` 的嵌入清单只有 `pi_natives.linux-x64-baseline.node`；`omp-windows-x64.exe` 只有 `pi_natives.win32-x64-modern.node`。Windows 新产物 `--version`、`--smoke-test` 通过。
 - CentOS 7 运行复验此前未执行；当时只有“Linux 包已移除 modern addon”的静态证据，没有新的 CentOS 运行结果。
@@ -39,7 +39,7 @@
 
 ## 结论
 
-CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选提交 `4f38d4f601e071f8a16fda35634c2690d76712d7` 使用发行入口 `scripts/ci-release-build-binaries.ts --targets linux-x64` 构建；Linux 包只嵌入 `pi_natives.linux-x64-baseline.node`，该 addon 的最高 GLIBC 要求为 2.17。隔离配置下 `--version`、`--smoke-test` 和 `openwiki --help` 均成功；`OMP_OFFLINE=1` 时缓存和日志位于 `/dev/shm/omp-<uid>`，目录权限为 `0700`，配置根保持持久目录。
+CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选提交 `4f38d4f601e071f8a16fda35634c2690d76712d7` 使用发行入口 `scripts/ci-release-build-binaries.ts --targets linux-x64` 构建；Linux 包只嵌入 `pi_natives.linux-x64-baseline.node`，该 addon 的最高 GLIBC 要求为 2.17。隔离配置下 `--version` 和 `--smoke-test` 均成功；`OMP_OFFLINE=1` 时缓存和日志位于 `/dev/shm/omp-<uid>`，目录权限为 `0700`，配置根保持持久目录。
 
 ## 第 11 节收口复验
 
@@ -47,7 +47,6 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 - **11.9 已完成。** Windows 隔离验证了 `knowledge` 模式门控、项目覆盖且内置项无认证头，内网日志即时写入及级别覆盖，以及通过受控 Windows 系统代理输入验证直连和显式代理优先。`tui-test` 驱动源码 CLI 的隔离终端确认：`Alt+U` 在空草稿时提示拒绝原因；编辑工具产生的新增文件差异可在 `compact` 下用 `Ctrl+O` 展开、`Esc` 收起；`/tree` 搜索后 `Alt+Enter` 显示实际工具输入、结果和成功状态。CentOS 7 上验证 `/dev/shm/omp-<uid>` 的缓存和日志路径及 `0700` 权限；仓库中已无启动期 Python 预检调用，解释器只在 Eval 路径发现。
 - **11.10 未完成。** 无隔离编号房服务，未验证 Windows／CentOS 7 的来宾交互或旧房号失效。
 - **11.11 已完成。** 把 CentOS 7 发行候选复制到脱离源码树的隔离目录后，`omp openspec context/list` 在未初始化项目返回 `no_openspec_root`、初始化后识别正确的仓库根；`omp superpowers skills/subagent-driven-development/scripts/sdd-repo` 实际执行并打印仓库根；`/dt cloud-fix` 实际调用并报告缺少 `codecovcli`，未声称云端结果。
-- **11.12 未完成。** 同一独立产物通过 `openwiki --help`、`--dry-run`、无凭据静态导出，并从仓库子目录验证默认使用仓库根 Wiki、显式相对路径使用子目录 Wiki。Wiki 生成／续跑和只读查询仍未验收。
 - **11.13 未完成。** Windows 隔离安装器通过非法标签失败、无网络、日志事件关联、20 个文件上限、5 天清理及保留活动日志的检查。未验 Windows 占用、替换失败或 PATH 写入失败；未验 Linux 安装器。
 - **DT 批量入口补迁。** `/generate-dt-files`、`/generate-dt-dir`、`/incremental-dt`、`/cloud-dt-fix` 已注册为内置命令并复用 `src/prompts/developer-test-agent/` 的静态模板；handler 测试覆盖缺参、`--base` 解析、云端链接分类与工具缺失。真实 `developer-test-agent` 串行调度与公司云端工具联调需要内网环境，本轮未执行。
 
@@ -86,7 +85,7 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 - 对 10.14 紧凑审核点的结论：10.10 的启动恢复／焦点／`/tree` 重放保留最新调用由 12.6 的 `restore` 用例与 preview 单测覆盖；10.11 的跨显示与焦点保留由「隐藏模式后保留并按截止时间冻结」覆盖；10.12 的后台作业优先与终态由任务行用例覆盖；10.13 的过滤与运行/成功/失败/取消投影由 preview 与状态字形用例覆盖。以上在五行改版后仍成立。
 - 高度裁剪：`compact-file-diff.test.ts` 断言卡片按可用行裁剪（超高时显示 `+N more files`），e2e 在 120×10 下边框仍闭合、输入框可用。
 - CHANGELOG：`packages/coding-agent/CHANGELOG.md` 的 `[Unreleased]` 已覆盖五行区块与模式隔离、状态字形、实时差异默认可见且裁剪、`Ctrl+O`／`Esc`／PageUp 等键、输入框 Up/Down，以及 11.14 的底栏默认变化；本轮补全五行区块「只按内容增长并保留到新会话」的表述。
-- 未验证：真实 PTY 中的滚动手感与逐帧动画观感、真实焦点／会话切换本身（仅覆盖共享 `restore` 路径）、原生渲染路径目测。10.14 的完整切换门槛仍被 11.10、11.12、11.13 和最终发行产物阻塞。
+- 未验证：真实 PTY 中的滚动手感与逐帧动画观感、真实焦点／会话切换本身（仅覆盖共享 `restore` 路径）、原生渲染路径目测。10.14 的完整切换门槛仍被 11.10、11.13 和最终发行产物阻塞。
 
 ## 12.13 六行状态区验收
 
@@ -101,7 +100,7 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 - 定向测试：14 个文件 139 pass / 1 skip / 0 fail，覆盖 Eval 编码失败与取消输出、embedding 路由隔离、Python 回退环境、Todo HUD、原子替换 ENOENT 重试、代理重定向语义、tree 键冲突和子代理 recent output。
 - 14.11/14.14 已补验证：Windows x64 上 `atomic-file.test.ts` 2 pass；`task-recent-output.test.ts` 1 pass，真实 `[took 2.5s]`/`[exit code 0]` 保留，生成截断提示仍被剥离。
 - `USER_FEATURES.md` 已同步 UF-01、UF-05、UF-37、UF-43、UF-46、UF-47、UF-48、UF-58、UF-59。
-- 10.14 仍需在本节改动后的候选提交上重跑；11.10、11.12、11.13 仍未完成。普通用户 embedding 默认保持多语言，产品决定未变更。
+- 10.14 仍需在本节改动后的候选提交上重跑；11.10、11.13 仍未完成。普通用户 embedding 默认保持多语言，产品决定未变更。
 
 ## 验证报告复核
 
@@ -113,18 +112,18 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 - **终端和 Autopilot。** 真实 `InteractiveMode` 与紧凑区的 33 项定向测试通过，覆盖正在运行的旧工具、同一历史路径的压缩重绘、实际 `/tree` 回跳，以及压缩取消和重试结果。另有 100 个 Autopilot 相关定向用例通过，覆盖完整工具批次、压缩续跑、有效推荐及无推荐的同表单重复调用。DT 批量命令的 5 个原有用例通过。
 - **发布和安装。** WSL 脚本的 `flock` 参数在 Linux 真正运行两进程验证：竞争进程被拒绝，持有者异常退出后下一进程取得锁。临时目录中的真实文件验证覆盖硬链接拒绝、回滚备份保留及成功后清理旧映像。Linux 安装器在回环 HTTPS 隔离源上安装通过校验的产物，给出 PATH 遮蔽提示，拒绝较新附件中的错误哈希并保留旧安装。真实脚本的非法标签分支在无网络请求时失败，安装日志清理到 20 条，删除超过 5 天的旧日志并保留活动日志和普通应用日志。Windows 系统锁、占用替换、PATH 写入失败和真实 CNB 部分上传待验收。
 - **根测试入口。** 当前仓库固定基线为 `b28a3d938d`。同一根脚本在小型隔离 Git 仓库验证合并基线、测试选择和子进程环境，默认峰值 8 worker，传入 `--parallel=2` 时峰值 2。缺失、非提交、非祖先三种无效基线均返回 1，且未启动测试。
-- **内置工作流。** 源码 CLI 的 `openspec validate migrate-fork-features-to-new --strict --json` 返回 valid，未初始化项目的 context/list 返回 `no_openspec_root` 且不写入目录，临时补齐源码 CLI 所需的 `ora` 和 `cross-spawn` 后，显式运行 `openspec init --language zh-CN` 成功，随后 context 识别正确的仓库根。Superpowers 允许的 `sdd-repo` 脚本返回仓库根，清单外脚本被拒绝。OpenWiki 无凭据帮助、预览、可视化 HTTP 访问和导出通过，验证了子目录默认从仓库根查找 Wiki、显式路径仍相对当前目录。查询工具的开关及工作区列举通过，生成、续跑及有效搜索／读取留待同一独立产物验证。
+- **内置工作流。** 源码 CLI 的 `openspec validate migrate-fork-features-to-new --strict --json` 返回 valid，未初始化项目的 context/list 返回 `no_openspec_root` 且不写入目录，临时补齐源码 CLI 所需的 `ora` 和 `cross-spawn` 后，显式运行 `openspec init --language zh-CN` 成功，随后 context 识别正确的仓库根。Superpowers 允许的 `sdd-repo` 脚本返回仓库根，清单外脚本被拒绝。
 
 - **整仓与最终定向复验。** `bun run test:changed` 以 8 worker 执行 1,024 个文件，10,483 项通过、135 项跳过、57 项失败。失败包括并行超时、受管浏览器拒绝导航、目录覆盖和缺失生成资源。最终工作树的 16 个相关文件单独复跑，524 项全部通过，含终端回跳、聚焦工作区、计划审查、Autopilot、选模、更新和 DT。补齐锁定版本的 `gifenc` 后生成 Browser Relay 测试资源，其安装测试 12 项通过。锁定版本的格式检查、lint 和严格规格验证通过。coding-agent 类型检查仍因工作区依赖及未改动文件的诊断失败，例如缺少 Chrome 类型和 OpenTelemetry 导出不匹配。本轮修改涉及的类型检查文件没有诊断。
 
-**归档状态。** 10.14 仍待最终候选的完整生产差异复核与 WSL2 CentOS 7 运行验证；11.10 仍待两平台的隔离编号房；11.12 仍待同一独立产物的 OpenWiki 全流程；11.13 仍待 Windows 故障场景和最终安装候选复验。本轮保持变更目录待归档。
+**归档状态。** 10.14 仍待最终候选的完整生产差异复核与 WSL2 CentOS 7 运行验证；11.10 仍待两平台的隔离编号房；11.13 仍待 Windows 故障场景和最终安装候选复验。本轮保持变更目录待归档。
 
 ## 12.15 紧凑思考摘要独立于正文开关
 
 - Windows x64、Bun 1.4.4 当前工作树：`bun test packages/coding-agent/test/modes/compact-dock.test.ts packages/coding-agent/test/interactive-terminal-e2e.test.ts`，36 pass / 0 fail（241 次断言）。
 - 覆盖摘要出现前后切换 `Alt+P`、隐藏正文时继续更新摘要、恢复会话／历史重放、模式来回切换、无有效内容不占行及纯 prose 过滤。真实 `InteractiveMode` + memory terminal 验证摘要与正文开关独立，其他模式仍遵守原有正文显隐规则。
 - 三个修改的 TypeScript 文件经 `oxfmt` 格式化，定向 `oxlint` 通过；`bun run --cwd packages/coding-agent check:types` 通过（5,930 个文件无类型错误）。coding-agent 的 `[Unreleased]` 已同步。
-- 以上纳入 10.14 的紧凑源码验收证据，不替代最终发行产物验收。未另行执行真实 PTY 或 native 渲染目测。10.14、11.10、11.12、11.13 保持未完成；现有独立产物早于本轮改动，隔离编号房服务未运行。
+- 以上纳入 10.14 的紧凑源码验收证据，不替代最终发行产物验收。未另行执行真实 PTY 或 native 渲染目测。10.14、11.10、11.13 保持未完成；现有独立产物早于本轮改动，隔离编号房服务未运行。
 
 ## 本机独立产物验收
 
@@ -150,26 +149,16 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 
 ### 10.14 运行与范围复核
 
-- Windows x64 和 WSL2 CentOS 7（x86_64、glibc 2.17）均实际执行上述独立产物的 `--version`、`--smoke-test`、`openwiki --help`，全部退出 0，版本为 `omp/19.4.0`，烟测返回 `smoke-test: ok`。CentOS 仅复制已构建的二进制到独立临时目录，SHA-256 与 Windows 留存的 Linux 候选一致；烟测临时目录已清理。
+- Windows x64 和 WSL2 CentOS 7（x86_64、glibc 2.17）均实际执行上述独立产物的 `--version`、`--smoke-test`，全部退出 0，版本为 `omp/19.4.0`，烟测返回 `smoke-test: ok`。CentOS 仅复制已构建的二进制到独立临时目录，SHA-256 与 Windows 留存的 Linux 候选一致；烟测临时目录已清理。
 - 本地 `upstream@828ffec8b125` 正确跟踪 `upstream/main`，远端地址符合仓库规则。针对已提交候选的生产差异，排除 vendor、测试、夹具、基准及示例后列出 1,380 个源码／脚本路径和 262 个其他路径，并交叉检查 59 条功能清单；仅对选定入口完成静态追踪，没有完成全部差异的逐行批准。独立的工作模式变更不因并行存在而认定为迁移越界。
 - **实际失败：** 同一 Windows 独立产物、隔离配置、`OMP_OFFLINE=1` 下，`update --check` 返回 1 并报告离线禁止；`update --plugins --check` 却返回 0 和 `[dry-run] All marketplace plugins are up to date`。插件分支在 `commands/update.ts` 先分派，未进入普通更新的离线门控。该观察不证明访问了公网，但证明整个命令没有按内网禁令停用。本轮只记录缺陷，未修改实现。
 - **文档不一致：** 当前 `USER_FEATURES.md` 的 UF-52 仍声称隐藏思考会过滤摘要，与已验收的 12.15 合同冲突；未在本轮擅改受保护的功能清单。
 - 已提交候选的静态复核另提出需对最终源码确认的事项：Modules 初始化选择可能替代用户 shell snapshot、Claude 用户技能默认和内置双顾问未进入功能清单、Vibe 运行时提醒与原提示词限定的范围不一致、UF-58 编码失败保留内核缺少明确 changelog 条目。这些不是本轮新增的运行复现结果，不以此宣称完成根因验证或修复。
 - 编号房服务缺失、内网更新禁令失败、规格／清单差异和源码冻结证明未闭合，10.14 保持未完成，不确认最终切换或归档。
 
-### 11.12 OpenWiki 全流程
-
-- 同一 Windows 独立产物在源码树外的微型 Git fixture 上，通过既有 Codex 认证运行真实 `openwiki code --init --print --debug --modelId openai-codex/gpt-5.6-sol --planner-model openai-codex/gpt-5.6-sol`，生成两篇中文事实页及一篇导航页。凭据仅使用受支持的进程级认证输入，没有修改真实认证库、刷新或展示凭据。
-- 在首篇完成、其余页面仍待处理时中断，检查点保留 `zh-CN`。以 `en-US` 恢复被拒绝且检查点未改；以原语言续跑只处理 pending 页，成功完成并写入 fixture 根目录的 `AGENTS.md` 指引。
-- 将 fixture 的读数上限由 100 改为 80 并更新其 Git 基准后，真实 `--update` 及其中断续跑退出 0，清除该次检查点、记录新基准，Wiki 实际更新为 `clampReading(125)` 返回 80，格式化结果为 `80%`。独立的无变更更新探测在 20 秒测试期限内未结束，其 no-op 行为未获证明；该探测的后续检查点与此前成功更新的证据分开保存，不将超时视为通过。
-- OpenCode 凭据通道实际返回 `401 api_key_expired`；没有通过修改或刷新凭据掩盖错误。另用真实 Codex 规划器搭配被拒绝的 OpenCode 页面请求，验证明确报告 skipped 页面与部分失败。
-- 无模型凭据时，编译产物的公开 SDK 实际执行四个查询工具：工作区和 Wiki 列举、中文「输入限制」、英文 `saturation boundary`、混合标识符 `formatReading 百分号后缀` 的搜索，以及整页／指定小节读取。默认关闭时没有注册这些工具。查询使用明确标注的手写 Wiki fixture，不冒充模型生成内容。
-- 同一产物通过只读预览、禁用本地遥测状态、子目录默认选择仓库根 Wiki、显式相对路径选择子目录 Wiki、SSE 磁盘刷新和两种路径的静态 HTTP 导出。真实 Chromium 打开可视化页面并点击节点，观察到图、链接、中文正文及刷新标记；截图 `F:/Temp/User/omp-sshots-15e3ea11a2ea440a.webp`。可视化使用单独的手写 fixture；服务已停止。
-- 证据位于临时目录 `wiki/logs/`、`wiki/logs-codex-live/`，包括 `resume-assertions.json`、`update-assertions.json`、`update-resumed.txt`、`generated-pages-after-update/`、`query-enabled.json` 及两份 `export-*-served.json`。临时执行探针已删除，生成页和日志保留。
-
 ### 当前收口状态
 
-以上为修复前的独立产物验收记录。当时 11.12、11.13 已完成，10.14、11.10 尚未完成；没有修改日常安装。后续产品修复、编号房验收方法及匹配发行产物的实际结果见下节。
+以上为修复前的独立产物验收记录。当时 11.13 已完成，10.14、11.10 尚未完成；没有修改日常安装。后续产品修复、编号房验收方法及匹配发行产物的实际结果见下节。
 
 ## 第 16 节修复后的同源冻结产物验收
 
@@ -206,14 +195,13 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 | 编号房全部指定场景 | 通过 | 通过 |
 | `--version` | `omp/19.4.0` | `omp/19.4.0` |
 | `--smoke-test` | `smoke-test: ok` | `smoke-test: ok` |
-| `openwiki --help` | 退出 0 | 退出 0 |
 | 普通插件更新预览 | 退出 0 | 退出 0 |
 | 三条公司内网更新禁令 | 均按预期拒绝 | 均按预期拒绝 |
 
 - CentOS 实际环境为 `CentOS Linux release 7.9.2009 (Core)`、`glibc 2.17`。只复制编译后的三个二进制到 `/tmp/omp-final-frozen-20261202-012102-73908/`，没有从 Windows 覆盖 `/root/oh-my-pi` 源码。
 - Windows CLI 完整输出见冻结目录 `windows-runtime.json`；CentOS 编号房、Modules 和 CLI 的完整输出见 `centos-runtime.log`。所有本节运行项目均通过。
 - 临时构建驱动、安装器复现脚本、CentOS 执行脚本和工作树中的一次性 Modules 探针已清理；保留冻结源码、逐文件摘要、构建日志、二进制和运行证据。清理后 `check:types` 检查 5,946 个文件，0 类型错误。
-- 11.12 的真实模型生成／续跑／更新、查询和浏览器可视化／静态导出，以及 11.13 的实际安装故障场景，沿用前节已取得且相关实现输入未变的证据。本节没有以帮助输出代替这些功能验收，没有更新日常安装。
+- 11.13 的实际安装故障场景沿用前节已取得且相关实现输入未变的证据。本节没有以帮助输出代替这些功能验收，没有更新日常安装。
 
 ## 最终生产复核后的匹配产物
 
@@ -250,8 +238,8 @@ CentOS 7 的运行复验已在 WSL2 的 CentOS-7（glibc 2.17）通过。候选�
 | `omp-linux-x64` | `e70862d2566139f940dbd2942267a7b11f714985c88f41f38f6a39da29881800` |
 
 - 最后一次实际运行：Windows 编号房探针退出 0；CentOS 7.9、glibc 2.17 上的编号房及 Modules 探针均退出 0。编号房完整执行前节列出的全部必需场景，两平台都输出本地协议验收通过；未部署生产服务。
-- 最终两平台 CLI 再次通过 `--version`、`--smoke-test`、`openwiki --help` 和普通插件更新预览；三个内网更新入口均按预期退出 1。Windows 输出为 `windows-runtime.json`、`numbered-room-windows.log`；CentOS 完整输出为 `centos-runtime.log`。
-- CentOS 只接收三个编译产物，实际执行文件的 SHA-256 全部与构建 manifest 一致，记录为 `centos-sha256.txt`；没有从 Windows 覆盖 WSL 源码。前节安装器与 OpenWiki 的功能证据继续适用于未变的相关实现。
+- 最终两平台 CLI 再次通过 `--version`、`--smoke-test` 和普通插件更新预览；三个内网更新入口均按预期退出 1。Windows 输出为 `windows-runtime.json`、`numbered-room-windows.log`；CentOS 完整输出为 `centos-runtime.log`。
+- CentOS 只接收三个编译产物，实际执行文件的 SHA-256 全部与构建 manifest 一致，记录为 `centos-sha256.txt`；没有从 Windows 覆盖 WSL 源码。前节安装器的功能证据继续适用于未变的相关实现。
 - 本次迁移规定的必需验收全部通过，任务 10.14 可关闭；此结论针对上述冻结候选。未替换日常安装，未发布远端资产，也未部署生产服务。
 
 ### 整仓门禁边界

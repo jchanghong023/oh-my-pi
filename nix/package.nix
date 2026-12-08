@@ -182,10 +182,6 @@ stdenv.mkDerivation {
       signIfRequired "packages/natives/native/${platform.addon}"
     ''}
 
-    # OpenWiki is not a Bun workspace. Let vendored imports and license
-    # discovery see the coding agent's dependencies under the isolated linker.
-    ln -s ../../packages/coding-agent/node_modules vendor/openwiki/node_modules
-
     echo "Compiling OMP"
     BUN_COMPILE_EXECUTABLE_PATH="${bunRuntimeTemplate}/libexec/bun" \
       bun --cwd="$PWD/packages/coding-agent" run build

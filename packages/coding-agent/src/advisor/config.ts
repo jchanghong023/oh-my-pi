@@ -5,7 +5,7 @@ import { isEnoent, logger, slugify } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { createFileReader } from "../capability/fs";
 import { expandAtImports } from "../discovery/at-imports";
-import { BUILTIN_TOOL_NAMES, normalizeToolNames, OPTIONAL_BUILTIN_TOOL_NAMES } from "../tools/builtin-names";
+import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
 import { collectConfigCandidates } from "./watchdog";
 
 import {
@@ -161,14 +161,14 @@ export function getOrCreateAdvisorProviderSessionId(
 }
 
 /** Built tool names, for validating an advisor's `tools` list. */
-const KNOWN_TOOL_NAMES = new Set<string>([...BUILTIN_TOOL_NAMES, ...OPTIONAL_BUILTIN_TOOL_NAMES]);
+const KNOWN_TOOL_NAMES = new Set<string>(BUILTIN_TOOL_NAMES);
 
 /**
  * Keep only valid tool names from an advisor's `tools` list, dropping unknowns
  * with a warning. The advisor is a full agent, so any built tool may be granted;
  * the runtime further filters to what is actually available this session — a
- * default-off tool such as an OpenWiki query only arrives when its setting is
- * enabled, because its factory then returns null.
+ * default-off built-in only arrives when its setting is enabled, because its
+ * factory then returns null.
  * `undefined` means "use the default subset" (read/grep/glob); only an explicit
  * raw empty list means "no tools".
  */

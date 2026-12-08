@@ -33,7 +33,6 @@
 - `spec-driven-orchestration`：顺序循环提示词、无人值守目标、深度思考、多步统筹和预设工作流程，保留中止、阻塞及独立审批行为；补充 `/vibe` 的调查委派、证据回传与验收。
 - `bundled-workflows`：内置 JCH 技能、OpenSpec 命令和技能、Superpowers 技能及其脚本入口、Developer Test Agent。
 - `numbered-room-collaboration`：可信隔离内网中的编号房开房、加入、实时协作、离开和关房。
-- `openwiki`：内置仓库 Wiki 生成和更新、只读查询、可视化及静态导出。
 - `model-providers`：Windows CodeAgent 和 Ascend、内网公司模型及角色默认和限额、未知模型思考探测、会话记忆向量默认与内网回退。
 - `fork-runtime`：内网模式和凭据隔离、配置与运行数据目录、原生产物缓存位置、启动与子代理委托默认值、后台任务上限、按需 Python 探测、Windows 代理与 OMP 的 HTTPS 策略、运行诊断日志、profile 短参数、内网知识 MCP 和 Todo 操作指引。
 - `standalone-distribution`：Windows x64 和 Linux glibc x64 的 CNB 独立安装、更新检查和原位更新、Browser Relay 同步、二进制下载证书边界、TTY 字节进度及安装日志。

@@ -1,2 +1,2 @@
-// Like the OpenWiki selector, prefer the checkout TS entry when available.
+// Prefer the checkout TS entry when available; published packages use the bundled module.
 export * from "./openspec-vendor-entry";
