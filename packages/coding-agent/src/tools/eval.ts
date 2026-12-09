@@ -62,7 +62,7 @@ import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings"
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
-import { parseOpenWikiCell, runOpenWikiCell } from "../eval/openwiki-bridge";
+import { runOpenWikiCell, tryParseOpenWikiCell } from "../eval/openwiki-bridge";
 
 /** Language tokens the eval tool accepts, in stable display order. */
 type EvalLanguageToken = "py" | "js";
@@ -392,24 +392,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		if (params instanceof type.errors) {
 			throw new ToolError(`Validation failed for tool "eval": ${params.summary}`);
 		}
-		const activeOpenWiki = this.session?.isOpenWikiActive?.() === true;
-		if (this.#proxyExecutor && !activeOpenWiki) return this.#proxyExecutor(params, signal);
-		const session = this.session;
-		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
-		// While the user's OpenWiki invocation is active this tool is a structured host route only.
-		// No JS/Python cell runs, so no generic file/shell path can bypass the scoped Core operations.
-		if (activeOpenWiki) {
-			if (params.language !== "js") {
-				throw new ToolError('OpenWiki cells must use language: "js".');
-			}
-			const request = parseOpenWikiCell(params.code);
-			const result = await runOpenWikiCell(session, request, signal, ctx);
-			const output = result.content
-				.filter(part => part.type === "text")
-				.map(part => (part as { type: "text"; text: string }).text)
-				.join("\n");
+		const openWikiRequest = params.language === "js" ? tryParseOpenWikiCell(params.code) : undefined;
+		const invocation = openWikiRequest ? this.session?.getOpenWikiInvocation?.() : undefined;
+		if (openWikiRequest && invocation && this.session) {
+			const output = await runOpenWikiCell(this.session, invocation, openWikiRequest, signal, ctx);
 			return {
-				content: result.content,
+				content: [{ type: "text" as const, text: output }],
 				details: {
 					language: "js" as const,
 					languages: ["js" as const],
@@ -417,6 +405,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				},
 			};
 		}
+		if (this.#proxyExecutor) return this.#proxyExecutor(params, signal);
+		const session = this.session;
+		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
 		noteEvalPreludesNamed(params.code, params.language, session);
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 		const language: EvalLanguage = params.language === "py" ? "python" : params.language;

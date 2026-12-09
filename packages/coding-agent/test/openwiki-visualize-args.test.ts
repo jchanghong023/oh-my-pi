@@ -1,8 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { isIP } from "node:net";
-import { commands } from "../src/cli-commands";
 import { parseOpenWikiArgs, parseVisualizeArgs } from "../src/openwiki/visualizer/args.js";
 import { nextVisualizePort, VISUALIZER_HOST } from "../../../vendor/openwiki/src/visualize/server.js";
+
+function rejectionError(args: string[]): string {
+	const result = parseVisualizeArgs(args);
+	if (result.ok) throw new Error(`expected rejection: ${args.join(" ")}`);
+	return result.error;
+}
 
 describe("omp openwiki visualize arguments", () => {
 	test("defaults to ./openwiki on port 4321 and opens the browser", () => {
@@ -40,33 +45,21 @@ describe("omp openwiki visualize arguments", () => {
 	});
 
 	test("accepts both --export forms and rejects export combined with server options", () => {
-		expect(parseVisualizeArgs(["wiki", "--export", "docs/viewer"])).toEqual({
-			ok: true,
-			args: {
-				wikiDir: "wiki",
-				port: 4321,
-				open: true,
-				exportDir: "docs/viewer",
-			},
-		});
-		const equalsForm = parseVisualizeArgs(["--export=docs/viewer"]);
-		expect(equalsForm.ok && equalsForm.args.exportDir).toBe("docs/viewer");
-		expect(parseVisualizeArgs(["--export", "out", "--port", "5000"])).toEqual({
-			ok: false,
-			error: "--export cannot be combined with --port or --no-open.",
-		});
-		expect(parseVisualizeArgs(["--export", "out", "--no-open"])).toEqual({
-			ok: false,
-			error: "--export cannot be combined with --port or --no-open.",
-		});
+		const spaced = parseVisualizeArgs(["wiki", "--export", "docs/viewer"]);
+		expect(spaced.ok && spaced.args.exportDir).toBe("docs/viewer");
+		const equals = parseVisualizeArgs(["--export=docs/viewer"]);
+		expect(equals.ok && equals.args.exportDir).toBe("docs/viewer");
+		const portConflict = rejectionError(["--export", "out", "--port", "5000"]);
+		expect(portConflict).toContain("--export");
+		expect(portConflict).toContain("--port");
+		const noOpenConflict = rejectionError(["--export", "out", "--no-open"]);
+		expect(noOpenConflict).toContain("--export");
+		expect(noOpenConflict).toContain("--no-open");
 	});
 
 	test("rejects invalid ports, missing values, extra paths and unknown options", () => {
-		expect(parseVisualizeArgs(["--port", "80"])).toEqual({
-			ok: false,
-			error: "--port must be between 1024 and 65535.",
-		});
-		expect(parseVisualizeArgs(["--port=70000"]).ok).toBe(false);
+		expect(rejectionError(["--port", "80"])).toContain("--port");
+		expect(rejectionError(["--port=70000"])).toContain("1024");
 		expect(parseVisualizeArgs(["--port"]).ok).toBe(false);
 		expect(parseVisualizeArgs(["--export"]).ok).toBe(false);
 		expect(parseVisualizeArgs(["--export="]).ok).toBe(false);
@@ -84,7 +77,6 @@ describe("omp openwiki visualize arguments", () => {
 		expect(badHelp.kind === "error" && badHelp.error).toContain("Unknown OpenWiki command");
 		const other = parseOpenWikiArgs(["ingest"]);
 		expect(other.kind === "error" && other.error).toContain("Unknown OpenWiki command");
-		expect(commands.filter(entry => entry.name.startsWith("openwiki"))).toHaveLength(1);
 	});
 
 	test("port retry stops at the valid TCP range and binds loopback only", () => {

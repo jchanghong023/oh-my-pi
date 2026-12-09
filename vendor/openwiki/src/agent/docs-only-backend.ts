@@ -13,14 +13,10 @@ import { OPEN_WIKI_DIR } from "../config/constants.js";
 import { isFileNotFoundError } from "../platform/fs-errors.js";
 import { OpenWikiIgnore } from "./openwiki-ignore.js";
 
-/** Tool-message metadata key upstream uses to record a successful mutation. */
-export const MUTATION_PATH_METADATA_KEY = "openwikiMutationPath";
-
 /** Options for the confined local backend. */
 export interface OpenWikiBackendOptions {
   rootDir: string;
   openWikiIgnore?: OpenWikiIgnore;
-  writableWikiPages?: readonly string[];
 }
 
 interface ResolvedPath {
@@ -41,15 +37,11 @@ interface ResolvedPath {
 export class OpenWikiLocalShellBackend {
   readonly #rootDir: string;
   readonly #ignore: OpenWikiIgnore;
-  readonly #writableWikiPages: ReadonlySet<string> | undefined;
   #realRoot: Promise<string> | undefined;
 
   constructor(options: OpenWikiBackendOptions) {
     this.#rootDir = path.resolve(options.rootDir);
     this.#ignore = options.openWikiIgnore ?? new OpenWikiIgnore([]);
-    this.#writableWikiPages = options.writableWikiPages
-      ? new Set(options.writableWikiPages.map((page) => normalizeVirtualPath(page)))
-      : undefined;
   }
 
   async read(filePath: string, offset?: number, limit?: number): Promise<ReadRawResult> {
@@ -186,9 +178,6 @@ export class OpenWikiLocalShellBackend {
     const virtual = normalizeVirtualPath(filePath);
     if (!isOpenWikiDocsPath(virtual)) {
       return `OpenWiki repository runs may only write under /${OPEN_WIKI_DIR}/. Refused path: ${filePath}`;
-    }
-    if (this.#writableWikiPages && !this.#writableWikiPages.has(virtual)) {
-      return `This OpenWiki worker may not modify ${filePath}.`;
     }
     return undefined;
   }

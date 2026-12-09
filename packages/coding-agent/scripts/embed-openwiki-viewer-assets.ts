@@ -1,91 +1,22 @@
 import * as path from "node:path";
+import { loadVisualizerAssets } from "../../../vendor/openwiki/src/visualize/assets.js";
 import type { OpenWikiVisualizerAssetBundle } from "../../../vendor/openwiki/src/visualize/assets.generated.js";
 
 const repoRoot = path.resolve(import.meta.dir, "../../..");
 const visualizeDir = path.join(repoRoot, "vendor/openwiki/src/visualize");
-const vendoredAssetsDir = path.join(repoRoot, "vendor/openwiki/assets/visualizer");
 
 /** Module replaced during a build; its checkout version holds empty strings. */
 const GENERATED_MODULE = path.join(visualizeDir, "assets.generated.ts");
 
-/** Names of the vendored browser libraries, in upstream page load order. */
-const LIBRARIES = [
-	["forceGraphJs", "force-graph.min.js"],
-	["markedJs", "marked.min.js"],
-	["purifyJs", "purify.min.js"],
-	["mermaidJs", "mermaid.min.js"],
+/** SHA-384 (base64) pinned by upstream `src/visualize/page.ts` at the fixed commit. */
+const UPSTREAM_SRI = [
+	["force-graph.min.js", "forceGraphJs", "Q7cpDGRIjLb0dIzHOl/cCcP5MM6ixkekYU/M/Y4shUqh7h2IgtwAY7coox/PB0/S"],
+	["marked.min.js", "markedJs", "/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi"],
+	["purify.min.js", "purifyJs", "piCcpDdJ7qVeK4Tv8Z6Hpcr3ZBIgP16TxQTPVfsLFdZ5uDgwc3Y8Ho7oUnqf12qu"],
+	["mermaid.min.js", "mermaidJs", "T/0lMUdJpd2S1ZHtRiofG3htU3xPCrFVeAQ1UUE2TJwlEJSV5NUwn30kP28n238E"],
 ] as const;
 
-/** SHA-384 (base64) pinned by upstream `src/visualize/page.ts` at the fixed commit. */
-const UPSTREAM_SRI: Record<(typeof LIBRARIES)[number][1], string> = {
-	"force-graph.min.js": "Q7cpDGRIjLb0dIzHOl/cCcP5MM6ixkekYU/M/Y4shUqh7h2IgtwAY7coox/PB0/S",
-	"marked.min.js": "/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi",
-	"purify.min.js": "piCcpDdJ7qVeK4Tv8Z6Hpcr3ZBIgP16TxQTPVfsLFdZ5uDgwc3Y8Ho7oUnqf12qu",
-	"mermaid.min.js": "T/0lMUdJpd2S1ZHtRiofG3htU3xPCrFVeAQ1UUE2TJwlEJSV5NUwn30kP28n238E",
-};
-
 let generated: Promise<Record<string, string | Uint8Array>> | undefined;
-
-/**
- * Reads the pinned upstream browser assets and compiles the viewer's browser
- * modules once. Only build scripts call this; source checkouts use
- * `vendor/openwiki/src/visualize/assets.ts` to resolve the same files on demand.
- */
-export async function buildOpenWikiViewerAssets(): Promise<OpenWikiVisualizerAssetBundle> {
-	const browser = await Bun.build({
-		entrypoints: [path.join(visualizeDir, "client.ts"), path.join(visualizeDir, "client-lib.ts")],
-		target: "browser",
-		format: "esm",
-		naming: "[name].js",
-		// Keep the sibling module as a same-origin import; the page loads it
-		// from /client-lib.js (live) or ./client-lib.js (static export).
-		external: ["./client-lib.js"],
-		throw: false,
-	});
-	if (!browser.success) {
-		throw new Error(`OpenWiki visualizer client build failed:\n${browser.logs.map(log => log.message).join("\n")}`);
-	}
-	const outputs = new Map(
-		await Promise.all(
-			browser.outputs.map(async output => [path.basename(output.path), await output.text()] as const),
-		),
-	);
-	const clientJs = outputs.get("client.js");
-	const clientLibJs = outputs.get("client-lib.js");
-
-	if (clientJs === undefined || clientLibJs === undefined) {
-		throw new Error("OpenWiki visualizer client build produced no modules");
-	}
-	const [stylesCss, font, ...libraryBuffers] = await Promise.all([
-		Bun.file(path.join(visualizeDir, "styles.css")).text(),
-		Bun.file(path.join(vendoredAssetsDir, "inter-latin.woff2")).arrayBuffer(),
-		...LIBRARIES.map(([, file]) => Bun.file(path.join(vendoredAssetsDir, file)).arrayBuffer()),
-	]);
-	const libraries = await Promise.all(
-		libraryBuffers.map(async (buffer, index) => {
-			const file = LIBRARIES[index][1];
-			const digest = Buffer.from(await crypto.subtle.digest("SHA-384", buffer)).toString("base64");
-			if (digest !== UPSTREAM_SRI[file]) {
-				throw new Error(`Vendored OpenWiki asset ${file} does not match the pinned upstream SRI`);
-			}
-			return new TextDecoder().decode(buffer);
-		}),
-	);
-	const fontFace =
-		'@font-face{font-family:"Inter";font-style:normal;font-weight:100 900;font-display:swap;' +
-		`src:url(data:font/woff2;base64,${Buffer.from(font).toString("base64")}) format("woff2");}\n`;
-
-	const assets: OpenWikiVisualizerAssetBundle = {
-		clientJs,
-		clientLibJs,
-		stylesCss: fontFace + stylesCss,
-		forceGraphJs: libraries[0],
-		markedJs: libraries[1],
-		purifyJs: libraries[2],
-		mermaidJs: libraries[3],
-	};
-	return assets;
-}
 
 /** Render the static replacement module, escaping JS string terminators in UMD blobs. */
 function renderGeneratedModule(assets: OpenWikiVisualizerAssetBundle): string {
@@ -113,8 +44,20 @@ function renderGeneratedModule(assets: OpenWikiVisualizerAssetBundle): string {
  * at runtime and share one asset table between live serving and static export.
  */
 export function embeddedOpenWikiViewerFiles(): Promise<Record<string, string | Uint8Array>> {
-	generated ??= buildOpenWikiViewerAssets()
-		.then(assets => ({ [GENERATED_MODULE]: renderGeneratedModule(assets) }))
+	generated ??= loadVisualizerAssets()
+		.then(async assets => {
+			// The vendored blobs are valid UTF-8, so re-encoding reproduces the exact
+			// bytes upstream hashed; this keeps the pinned integrity check in one path.
+			for (const [file, key, digest] of UPSTREAM_SRI) {
+				const actual = Buffer.from(
+					await crypto.subtle.digest("SHA-384", new TextEncoder().encode(assets[key])),
+				).toString("base64");
+				if (actual !== digest) {
+					throw new Error(`Vendored OpenWiki asset ${file} does not match the pinned upstream SRI`);
+				}
+			}
+			return { [GENERATED_MODULE]: renderGeneratedModule(assets) };
+		})
 		.catch(error => {
 			generated = undefined;
 			throw error;

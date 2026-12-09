@@ -7,12 +7,9 @@
  */
 export {
 	createOpenWikiSession,
-	withOpenWikiPageWrite,
-	releasePageGrantsForOwner,
-	resolveOpenWikiRepositoryRoot,
+	OPENWIKI_WRITE_OPERATIONS,
 	OPENWIKI_OPERATIONS,
 	type OpenWikiApprovalScope,
 	type OpenWikiOperation,
 	type OpenWikiSession,
-	type OpenWikiSessionContext,
 } from "../../../../vendor/openwiki/src/index.js";

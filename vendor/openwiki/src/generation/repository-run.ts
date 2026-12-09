@@ -3,14 +3,9 @@ import { realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
-import {
-  authorizePageGrant,
-  releasePageGrant,
-  releaseRunGrants,
-} from "../integrations/core/page-ownership.js";
 import { OpenWikiLocalShellBackend } from "../agent/docs-only-backend.js";
 import { OpenWikiIgnore } from "../agent/openwiki-ignore.js";
-import type { OpenWikiRunEvent, RunContext } from "../agent/types.js";
+import type { RunContext } from "../agent/types.js";
 import type {
   RepositoryCommitContext,
   UpdateNoopStatus,
@@ -31,7 +26,6 @@ import {
   finalizeWikiArtifacts,
   prepareWikiForAuthoring,
   serializePreparedWikiState,
-  type WikiFinalizerOperationRunner,
 } from "../agent/wiki-finalizer.js";
 import { beginRepositoryWikiReplacement } from "../agent/wiki-replacement.js";
 import {
@@ -43,8 +37,12 @@ import { ClaimsStore } from "../claims/brains/code/store.js";
 import type {
   GroundingIssue,
   InspectedClaim,
-  PageClaims,
 } from "../claims/brains/code/types.js";
+import {
+  ClaimSessionError,
+  EvidenceResourceError,
+  EvidenceResolutionError,
+} from "../claims/core/errors.js";
 import {
   parseFrontmatterFields,
   repairPersistedFile,
@@ -53,7 +51,6 @@ import {
   resolveConceptTypeLabel,
   resolveIndexLabels,
 } from "../okf/index-labels.js";
-import type { WikiFrontmatterReport } from "../okf/index-sync.js";
 import {
   getPrimaryLanguageSubtag,
   requireResolvedLanguage,
@@ -193,16 +190,6 @@ export interface RepositoryPageUpdateWindow {
    * Whether the planner must review without a bounded historical baseline.
    */
   fullReview: boolean;
-}
-
-/**
- * Page-local durable state captured before a bounded worker starts.
- */
-export interface RepositoryPageSnapshot {
-  jobId: string;
-  path: string;
-  markdown: string | null;
-  claims: PageClaims | null;
 }
 
 /**
@@ -1139,31 +1126,13 @@ export type NextRepositoryPageResult =
   | { status: "complete" };
 
 /**
- * Options for selecting the next pending page job.
- */
-export interface NextRepositoryPageOptions {
-  /**
-   * Job ids already owned by in-flight workers and therefore not offered.
-   *
-   * A driver running several workers passes the ids it has handed out so each
-   * call yields a distinct job. Ownership stays process-local: the durable
-   * checkpoint never records who is working on a pending job.
-   *
-   * @default empty
-   */
-  exclude?: ReadonlySet<string>;
-}
-
-/**
- * Returns the first pending job not excluded, without reserving or mutating it.
+ * Returns the first pending job without reserving or mutating it.
  *
  * @param run - Active run with a durably installed plan.
- * @param options - Optional in-flight job ids to skip.
  * @returns Next available pending job context, or completion when none remains.
  */
 export async function nextRepositoryPage(
   run: ActiveRepositoryRun,
-  options: NextRepositoryPageOptions = {},
   signal?: AbortSignal,
 ): Promise<NextRepositoryPageResult> {
   assertNotAborted(signal);
@@ -1175,10 +1144,7 @@ export async function nextRepositoryPage(
     );
   }
 
-  const exclude = options.exclude ?? new Set<string>();
-  const job = plan.pages.find(
-    ({ id, status }) => status === "pending" && !exclude.has(id),
-  );
+  const job = plan.pages.find(({ status }) => status === "pending");
   if (!job) return { status: "complete" };
 
   let existing = false;
@@ -1226,198 +1192,52 @@ export function inspectRepositoryPageClaims(
   };
 }
 
-/**
- * Captures one pending page and its Claims sidecar before model-owned work.
- */
-export async function captureRepositoryPageSnapshot(
-  run: ActiveRepositoryRun,
-  jobId: string,
-): Promise<RepositoryPageSnapshot> {
-  const current = requirePendingJob(run, jobId, "snapshotted");
-
-  let markdown: string | null = null;
-  try {
-    const read = await run.backend.readRaw(current.path);
-    if (read.error && !isNotFoundBackendError(read.error)) {
-      throw new RepositoryRunError(
-        "invalid_state",
-        `Could not snapshot ${current.path}: ${read.error}`,
-      );
-    }
-    const content = read.data?.content;
-    if (content !== undefined && typeof content !== "string") {
-      throw new RepositoryRunError(
-        "invalid_state",
-        `Could not snapshot non-text Markdown page ${current.path}.`,
-      );
-    }
-    markdown = content ?? null;
-  } catch (error) {
-    if (!isFileNotFoundError(error)) throw error;
-  }
-
-  return {
-    jobId: current.id,
-    path: current.path,
-    markdown,
-    claims: await new ClaimsStore(run.root).loadPage(current.path),
-  };
-}
-
-/**
- * Rolls one page's Markdown and Claims back to what its pre-run snapshot
- * captured, leaving the pending checkpoint and run metadata untouched. Used to
- * reset a page between worker attempts; `skipRepositoryPage` reuses it when the
- * page is finally given up on.
- */
-export async function restoreRepositoryPage(
-  run: ActiveRepositoryRun,
-  snapshot: RepositoryPageSnapshot,
-): Promise<void> {
-  await restoreRepositoryPageMarkdown(run, snapshot);
-
-  const store = new ClaimsStore(run.root);
-  if (snapshot.claims) {
-    await store.writePage(snapshot.path, snapshot.claims);
-  } else {
-    await store.deletePage(snapshot.path);
-  }
-}
-
-/**
- * Rolls a failed page worker back without advancing its pending checkpoint.
- *
- * The restore, Claims runtime rebuild, and checkpoint write run under the run
- * mutation lock so a concurrent worker's submission is fully durable before
- * the shared Claims session is rebuilt from disk.
- */
-export async function skipRepositoryPage(
-  run: ActiveRepositoryRun,
-  snapshot: RepositoryPageSnapshot,
-  signal?: AbortSignal,
-): Promise<void> {
-  const owned = run.state.plan?.pages.find(({ id }) => id === snapshot.jobId);
-  if (!owned || owned.status !== "pending" || owned.path !== snapshot.path) {
-    throw new RepositoryRunError(
-      "invalid_state",
-      "The failed page worker no longer owns a pending job.",
-    );
-  }
-
-  await withRunMutation(
-    run,
-    async () => {
-    const plan = run.state.plan;
-    const current = plan?.pages.find(({ id }) => id === snapshot.jobId);
-    if (!plan || !current || current.status !== "pending") {
-      throw new RepositoryRunError(
-        "invalid_state",
-        "The failed page worker no longer owns a pending job.",
-      );
-    }
-
-    await restoreRepositoryPage(run, snapshot);
-
-    const claimsRuntime = await prepareClaimsRuntime(
-      run.state.mode,
-      "repository",
-      run.root,
-      run.ignore,
-      () => undefined,
-      { resumeInit: run.state.mode === "init" },
-    );
-    if (!claimsRuntime) {
-      throw new Error("Repository Claims runtime was not restored.");
-    }
-    run.claimsRuntime = claimsRuntime;
-
-    await writeLastUpdateMetadata(
-      run.state.mode,
-      run.root,
-      run.state.actor.metadataModel,
-      "repository",
-      "interrupted",
-      run.state.language,
-      run.state.baseGitHead ?? null,
-    );
-
-    const nextState: RepositoryRunState = {
-      ...run.state,
-      plan: {
-        ...plan,
-        pages: plan.pages.map((page) =>
-          page.id === snapshot.jobId
-            ? { ...page, status: "skipped" as const }
-            : page,
-        ),
-      },
-    };
-    assertNotAborted(signal);
-    await writeRepositoryRunState(run.root, nextState);
-    run.state = nextState;
-    },
-    signal,
-  );
-}
-
 async function restoreRepositoryPageMarkdown(
   run: ActiveRepositoryRun,
-  snapshot: RepositoryPageSnapshot,
+  page: string,
+  markdown: string | null,
 ): Promise<void> {
   const result =
-    snapshot.markdown === null
-      ? await run.backend.delete(snapshot.path)
-      : await run.backend.write(snapshot.path, snapshot.markdown);
+    markdown === null
+      ? await run.backend.delete(page)
+      : await run.backend.write(page, markdown);
   if (
     result.error &&
-    !(snapshot.markdown === null && isNotFoundBackendError(result.error))
+    !(markdown === null && isNotFoundBackendError(result.error))
   ) {
     throw new RepositoryRunError(
       "invalid_state",
-      `Could not restore ${snapshot.path}: ${result.error}`,
+      `Could not restore ${page}: ${result.error}`,
     );
   }
 }
 
 /**
- * Persists and proves one page's Claims before completing its job.
+ * Persists one submitted page and proves its Claims before completing its job.
  *
- * Page-local validation and front matter repair run without the run mutation
- * lock because they touch only the submitted page. Claim reconciliation, the
- * manifest entry, and the checkpoint write run under the lock so concurrent
- * workers never lose each other's completions. The in-memory checkpoint
- * changes only after the complete next state is durable.
- *
- * @param run - Active generation run owning the ordered queue.
- * @param input - Pending job identifier and sparse page Claim decisions.
- * @returns Completed page and remaining queue length.
+ * Raw Markdown travels in the `openwiki_submit_page` payload: Core writes only
+ * the assigned page, validates it, and advances the checkpoint under the
+ * existing cross-process checkout mutation lock. A rejected write restores the
+ * page's pre-submit Markdown through the upstream snapshot path, so a failed
+ * attempt never replaces an existing Wiki page. The job stays pending, making
+ * the failure retryable without a second owner or lock.
  */
 export async function submitRepositoryPage(
   run: ActiveRepositoryRun,
-  input: { jobId: string } & ProposedPageClaimReconciliation,
+  input: { jobId: string; markdown?: string } & ProposedPageClaimReconciliation,
   signal?: AbortSignal,
-  authorId?: string,
 ): Promise<{ status: "complete"; page: string; remaining: number }> {
-  if (authorId === undefined) {
-    throw new RepositoryRunError(
-      "invalid_state",
-      "OpenWiki page submission requires the activation author id.",
-    );
-  }
-  const result = await withRunMutation(
+  return withRunMutation(
     run,
-    () => submitRepositoryPageUnlocked(run, input, signal, authorId),
+    () => submitRepositoryPageUnlocked(run, input, signal),
     signal,
   );
-  releasePageGrant(run.root, run.state.runId, input.jobId, authorId);
-  return result;
 }
 
 async function submitRepositoryPageUnlocked(
   run: ActiveRepositoryRun,
-  input: { jobId: string } & ProposedPageClaimReconciliation,
+  input: { jobId: string; markdown?: string } & ProposedPageClaimReconciliation,
   signal?: AbortSignal,
-  authorId?: string,
 ): Promise<{ status: "complete"; page: string; remaining: number }> {
   const plan = run.state.plan;
   if (!plan || run.state.phase !== "generating") {
@@ -1442,37 +1262,41 @@ async function submitRepositoryPageUnlocked(
 
   const current = requirePendingJob(run, requested.id, "submitted");
 
-  let pageReadable = false;
-  try {
-    const read = await run.backend.readRaw(current.path);
-    const content = read.data?.content;
-    pageReadable =
-      !read.error && content !== undefined && !(content instanceof Uint8Array);
-  } catch (error) {
-    if (!isFileNotFoundError(error)) throw error;
-  }
-  if (!pageReadable) {
+  const previousMarkdown = await readSubmittedPageMarkdown(run, current.path);
+  const markdown = input.markdown;
+  const wroteMarkdown = markdown !== undefined;
+  if (markdown !== undefined) {
+    const write = await run.backend.write(current.path, markdown);
+    if (write.error) {
+      throw new RepositoryRunError(
+        "invalid_state",
+        `Could not write ${current.path}: ${write.error}`,
+      );
+    }
+  } else if (previousMarkdown === null) {
     throw new RepositoryRunError(
       "invalid_input",
-      `Write ${current.path} before submitting its page job.`,
+      `Submit markdown for ${current.path} before submitting its page job.`,
     );
   }
 
-  if (authorId !== undefined) {
-    await authorizePageGrant(
-      run.root,
-      run.state.runId,
-      input.jobId,
-      authorId,
-      pageReadable,
+  let frontmatter;
+  try {
+    frontmatter = await repairPersistedFile(
+      run.backend,
+      current.path,
+      resolveConceptTypeLabel(run.state.language),
     );
+  } catch (error) {
+    if (wroteMarkdown) {
+      await restoreRepositoryPageMarkdown(run, current.path, previousMarkdown);
+    }
+    throw error;
   }
-  const frontmatter = await repairPersistedFile(
-    run.backend,
-    current.path,
-    resolveConceptTypeLabel(run.state.language),
-  );
   if (!frontmatter.validation.valid) {
+    if (wroteMarkdown) {
+      await restoreRepositoryPageMarkdown(run, current.path, previousMarkdown);
+    }
     const details = frontmatter.validation.issues
       .map(
         ({ code, line, message }) =>
@@ -1485,88 +1309,97 @@ async function submitRepositoryPageUnlocked(
     );
   }
 
-    // Re-read shared state: another worker may have advanced the checkpoint
-    // while this submission waited for the lock.
-    const latestPlan = run.state.plan;
-    const latest = latestPlan?.pages.find(({ id }) => id === current.id);
-    if (!latestPlan || !latest) {
-      throw new RepositoryRunError("not_found", "Unknown OpenWiki page job.");
+  try {
+    await reconcilePageClaims(run.claimsRuntime.session, current.path, input);
+    // Persist the page's dirty Claim state before recording job completion.
+    // Prove this page is durable before advancing the queue; the strict
+    // whole-run proof waits until every PageJob is complete.
+    //
+    // Pages still owned by other pending jobs are excluded: a concurrent
+    // worker may be mid-edit on them, so projecting a verification stamp
+    // into their front matter or rehashing their sidecar here would record
+    // transient bytes. Their own submit (or finish) finalizes them.
+    const otherPendingPages = new Set([
+      ...plan.pages
+        .filter(({ id, status }) => status === "pending" && id !== current.id)
+        .map(({ path }) => path),
+      ...(plan.deferredClaimPages ?? []),
+    ]);
+    await run.claimsRuntime.finalize(run.state.startedAt, otherPendingPages);
+    await assertPageClaimsDurable(run, current.path);
+  } catch (error) {
+    // Classify before restoring: retryable page/evidence validation, including
+    // unsafe evidence paths, must not leave rejected replacement bytes in the
+    // Wiki, while persistence, checkpoint, abort, and conflict failures keep
+    // their original classification and are never masked by an unrelated
+    // restore.
+    const retryable =
+      (error instanceof RepositoryRunError && error.code === "invalid_input") ||
+      error instanceof ClaimSessionError ||
+      error instanceof EvidenceResourceError ||
+      error instanceof EvidenceResolutionError;
+    if (wroteMarkdown && retryable) {
+      await restoreRepositoryPageMarkdown(run, current.path, previousMarkdown);
     }
-    if (latest.status === "complete") {
-      return {
-        status: "complete" as const,
-        page: latest.path,
-        remaining: latestPlan.pages.filter(({ status }) => status === "pending")
-          .length,
-      };
-    }
-    if (latest.status !== "pending") {
-      throw new RepositoryRunError(
-        "invalid_state",
-        "Only a pending OpenWiki page job may be submitted.",
-      );
-    }
-
-    try {
-      await reconcilePageClaims(run.claimsRuntime.session, current.path, input);
-      // Persist the page's dirty Claim state before recording job completion.
-      // Prove this page is durable before advancing the queue; the strict
-      // whole-run proof waits until every PageJob is complete.
-      //
-      // Pages still owned by other pending jobs are excluded: a concurrent
-      // worker may be mid-edit on them, so projecting a verification stamp
-      // into their front matter or rehashing their sidecar here would record
-      // transient bytes. Their own submit (or finish) finalizes them.
-      const otherPendingPages = new Set([
-        ...latestPlan.pages
-          .filter(({ id, status }) => status === "pending" && id !== current.id)
-          .map(({ path }) => path),
-        ...(latestPlan.deferredClaimPages ?? []),
-      ]);
-      await run.claimsRuntime.finalize(run.state.startedAt, otherPendingPages);
-      await assertPageClaimsDurable(run, current.path);
-    } catch (error) {
-      if (error instanceof RepositoryRunError) throw error;
-      throw new RepositoryRunError(
-        "invalid_input",
-        error instanceof Error ? error.message : "Claims validation failed.",
-      );
-    }
-
-    await recordRepositoryPageCompletion(
-      run.root,
-      current.path,
-      getRepositoryRunSourceCheckpoint(run.state),
-      run.state.actor.producerActor,
-      run.state.runId,
+    if (error instanceof RepositoryRunError) throw error;
+    throw new RepositoryRunError(
+      "invalid_input",
+      error instanceof Error ? error.message : "Claims validation failed.",
     );
+  }
 
-    const nextPlan = {
-      ...latestPlan,
-      pages: latestPlan.pages.map((page) =>
-        page.id === current.id
-          ? {
-              ...page,
-              status: "complete" as const,
-              completedBy: run.state.actor.producerActor,
-            }
-          : page,
-      ),
-    };
-    const nextState: RepositoryRunState = {
-      ...run.state,
-      plan: nextPlan,
-    };
-    assertNotAborted(signal);
-    await writeRepositoryRunState(run.root, nextState);
-    run.state = nextState;
+  await recordRepositoryPageCompletion(
+    run.root,
+    current.path,
+    getRepositoryRunSourceCheckpoint(run.state),
+    run.state.actor.producerActor,
+    run.state.runId,
+  );
 
-    return {
-      status: "complete" as const,
-      page: current.path,
-      remaining: nextPlan.pages.filter(({ status }) => status === "pending")
-        .length,
-    };
+  const nextPlan = {
+    ...plan,
+    pages: plan.pages.map((page) =>
+      page.id === current.id
+        ? {
+            ...page,
+            status: "complete" as const,
+            completedBy: run.state.actor.producerActor,
+          }
+        : page,
+    ),
+  };
+  const nextState: RepositoryRunState = {
+    ...run.state,
+    plan: nextPlan,
+  };
+  assertNotAborted(signal);
+  await writeRepositoryRunState(run.root, nextState);
+  run.state = nextState;
+
+  return {
+    status: "complete" as const,
+    page: current.path,
+    remaining: nextPlan.pages.filter(({ status }) => status === "pending")
+      .length,
+  };
+}
+
+/** Reads the current page text as the rollback point for a rejected submit. */
+async function readSubmittedPageMarkdown(
+  run: ActiveRepositoryRun,
+  page: string,
+): Promise<string | null> {
+  try {
+    const read = await run.backend.readRaw(page);
+    const content = read.data?.content;
+    if (read.error || content === undefined || content instanceof Uint8Array) {
+      return null;
+    }
+    return content;
+  } catch (error) {
+    if (!isFileNotFoundError(error)) throw error;
+    return null;
+  }
 }
 
 /**
@@ -1756,10 +1589,6 @@ function sameResourceSet(
  */
 export async function finishRepositoryRun(
   run: ActiveRepositoryRun,
-  options: {
-    skippedPageSnapshots?: readonly RepositoryPageSnapshot[];
-    onEvent?: (event: OpenWikiRunEvent) => void;
-  } = {},
   signal?: AbortSignal,
 ): Promise<{ status: "complete"; sourceChanged?: true }> {
   const expected = stableStringify(run.state);
@@ -1776,18 +1605,14 @@ export async function finishRepositoryRun(
       );
     }
     run.state = latest;
-    return finishRepositoryRunUnlocked(run, options, signal);
+    return finishRepositoryRunUnlocked(run, signal);
   });
-  releaseRunGrants(run.root, run.state.runId);
+
   return result;
 }
 
 async function finishRepositoryRunUnlocked(
   run: ActiveRepositoryRun,
-  options: {
-    skippedPageSnapshots?: readonly RepositoryPageSnapshot[];
-    onEvent?: (event: OpenWikiRunEvent) => void;
-  } = {},
   signal?: AbortSignal,
 ): Promise<{ status: "complete"; sourceChanged?: true }> {
   const plan = run.state.plan;
@@ -1807,19 +1632,6 @@ async function finishRepositoryRunUnlocked(
   }
 
   const skippedJobs = plan.pages.filter(({ status }) => status === "skipped");
-  const snapshots = options.skippedPageSnapshots ?? [];
-  const snapshotsByJobId = new Map(
-    snapshots.map((snapshot) => [snapshot.jobId, snapshot]),
-  );
-  if (
-    skippedJobs.length !== snapshots.length ||
-    skippedJobs.some((job) => snapshotsByJobId.get(job.id)?.path !== job.path)
-  ) {
-    throw new RepositoryRunError(
-      "invalid_state",
-      "Every skipped OpenWiki page job requires its original page snapshot before finish.",
-    );
-  }
   const skippedPages = new Set([
     ...skippedJobs.map(({ path }) => path),
     ...(plan.deferredClaimPages ?? []),
@@ -1839,24 +1651,6 @@ async function finishRepositoryRunUnlocked(
   await applyPlannedDeletions(run, plan.deletePages);
   await reconcileDeletedClaimPages(run);
 
-  // Captures the deterministic index-sync pass's frontmatter signals so they
-  // can be surfaced to the operator below, without changing what
-  // `finalizeWikiArtifacts` itself returns.
-  let frontmatterReport: WikiFrontmatterReport = {
-    generatedPages: [],
-    missingDescriptionPages: [],
-  };
-  const captureFrontmatterReport: WikiFinalizerOperationRunner = (
-    operation,
-    task,
-  ) => {
-    if (operation !== "index_sync") return task();
-    return task().then((result) => {
-      frontmatterReport = result as WikiFrontmatterReport;
-      return result;
-    });
-  };
-
   assertNotAborted(signal);
   await finalizeWikiArtifacts({
     backend: run.backend,
@@ -1872,12 +1666,7 @@ async function finishRepositoryRunUnlocked(
         ([page]) => !skippedPages.has(page),
       ),
     ),
-    runOperation: captureFrontmatterReport,
   });
-
-  for (const snapshot of snapshots) {
-    await restoreRepositoryPageMarkdown(run, snapshot);
-  }
 
   await run.claimsRuntime.finalize(run.state.startedAt, skippedPages);
   await assertRepositoryClaimsDurable(run, skippedPages);
@@ -1931,41 +1720,9 @@ async function finishRepositoryRunUnlocked(
   // Delete this LAST. If anything above fails, begin() can reconstruct and retry.
   assertNotAborted(signal);
   await removeRepositoryRunState(run.root);
-
-  emitFrontmatterReportEvent(frontmatterReport, options.onEvent);
-
   return sourceChanged
     ? { status: "complete", sourceChanged: true }
     : { status: "complete" };
-}
-
-/**
- * Surfaces which pages this run left with code-derived frontmatter or no
- * description, via the same operator-visible text-event channel already used
- * for other non-fatal run advisories (see the source-changed notice emitted
- * by `runNativeRepositoryGeneration` after this function returns). Neither
- * signal changes what this run persisted; it only reports it.
- */
-function emitFrontmatterReportEvent(
-  report: WikiFrontmatterReport,
-  onEvent?: (event: OpenWikiRunEvent) => void,
-): void {
-  if (!onEvent) return;
-
-  const lines: string[] = [];
-  if (report.generatedPages.length > 0) {
-    lines.push(
-      `${report.generatedPages.length} OpenWiki page(s) still carry code-derived frontmatter (openwiki_generated: true) and await enrichment on a later run: ${report.generatedPages.join(", ")}`,
-    );
-  }
-  if (report.missingDescriptionPages.length > 0) {
-    lines.push(
-      `${report.missingDescriptionPages.length} OpenWiki page(s) have no description yet, so their index link shows none: ${report.missingDescriptionPages.join(", ")}`,
-    );
-  }
-  if (lines.length === 0) return;
-
-  onEvent({ type: "text", source: "main", text: `${lines.join("\n")}\n` });
 }
 
 /**

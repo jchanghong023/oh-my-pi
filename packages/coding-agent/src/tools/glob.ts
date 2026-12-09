@@ -32,7 +32,6 @@ import { toPathList } from "../utils/render-utils";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
-import { guardOpenWikiPath } from "../openwiki/activation";
 
 import { cfgTaskDisabledAgents } from "../task/settings";
 
@@ -207,8 +206,6 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
-		const openWikiGuard = await this.session.getOpenWikiToolGuard?.(signal);
-		if (openWikiGuard) await guardOpenWikiPath(openWikiGuard, ".", "read");
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));

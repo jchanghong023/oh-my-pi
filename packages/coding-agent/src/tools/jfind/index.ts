@@ -11,7 +11,6 @@ import type { FindToolDetails } from "../details/find";
 import { earlierCalls, OBSERVED_BY } from "../earlier-calls";
 import { ToolError } from "../tool-errors";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
-import { guardOpenWikiPath } from "../../openwiki/activation";
 import { sessionResolveContext } from "../../internal-urls/context";
 import { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
 import {
@@ -106,8 +105,6 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<FindToolDetails>> {
-		const openWikiGuard = await this.session.getOpenWikiToolGuard?.(signal);
-		if (openWikiGuard) await guardOpenWikiPath(openWikiGuard, ".", "read");
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		const query = params.query.trim();

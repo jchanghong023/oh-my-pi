@@ -10,13 +10,8 @@ import { parseOpenWikiArgs } from "../openwiki/visualizer/args.js";
 import { runVisualizeCommand } from "../openwiki/visualizer/index.js";
 
 export default class OpenWiki extends Command {
+	// Read by completion generation (`buildSpec`), not by generic command help.
 	static description = commandHelp.description;
-
-	static examples = [
-		"omp openwiki visualize",
-		"omp openwiki visualize ./openwiki --port 4400 --no-open",
-		"omp openwiki visualize ./openwiki --export ./wiki-viewer",
-	];
 
 	async run(): Promise<void> {
 		const parsed = parseOpenWikiArgs(this.argv);

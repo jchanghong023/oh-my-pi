@@ -32,10 +32,10 @@
     "agent/utils.ts and integrations/core/repository-root.ts: compat/native-vcs.ts replaces Git subprocess calls.",
     "compat/backend.ts: type-only replacement for deepagents backend protocol shapes.",
     "config/constants.ts: provider/model/connector constants excluded; path and diagnostic-redaction constants retained.",
-    "ingestion/code-mode.ts: ensureCodeModeRepoSetup is a no-op; no AGENTS.md/CLAUDE.md or workflow writes.",
+    "src/ingestion/** excluded: upstream ensureCodeModeRepoSetup writes project instructions or CI schedules outside openwiki/.",
     "setup/onboarding.ts: global OpenWiki home config replaced by read-only openwiki/INSTRUCTIONS.md.",
     "version.ts: pinned upstream 0.9.0 producer identity instead of package.json discovery.",
-    "integrations/core/research-tools.ts and index.ts: OMP-owned structured session contract and ignore-filtered research reads; no model tools."
+    "integrations/core/research-tools.ts and index.ts: OMP-owned structured session contract and ignore-filtered research reads; no model tools, page content travels as optional `markdown` in openwiki_submit_page."
   ],
   "excluded": [
     ".git",
@@ -48,7 +48,7 @@
     "src/cli/**",
     "src/integrations/install installer and config adapters",
     "src/model-availability.ts",
-    "examples/, scripts/, static/, skills/, evals/, tests/"
+    "src/ingestion/**, examples/, scripts/, static/, skills/, evals/, tests/"
   ],
   "runtimeDependencies": {
     "zod": "4.6.7",

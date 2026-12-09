@@ -4317,9 +4317,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext, trackUserWait);
 		toolSession.getToolContext = () => toolContextStore.getContext();
-		toolSession.getOpenWikiActivation = token => session?.getOpenWikiActivation(token);
-		toolSession.isOpenWikiActive = () => session?.isOpenWikiActive() ?? false;
-		toolSession.getOpenWikiToolGuard = signal => session?.getOpenWikiToolGuard(signal);
+		toolSession.getOpenWikiInvocation = () => session?.getOpenWikiInvocation();
 		const setSessionActiveToolNames = (names: Iterable<string>): void => {
 			const snapshot = Array.from(names);
 			setActiveToolNames(snapshot);

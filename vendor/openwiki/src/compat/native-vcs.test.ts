@@ -180,35 +180,26 @@ describe("OpenWiki native VCS adapter", () => {
 		expect(await countObjects(root)).toBe(before);
 	});
 
-	test("commit context is newest first, skips Wiki-only commits and applies upstream truncation", async () => {
+	test("commit context is newest first, skips Wiki-only commits, normalizes whitespace and truncates like upstream", async () => {
 		const root = await repository({ "src/a.ts": "one\n" });
 		await commit(root, "initial");
 		const base = git(root, "rev-parse", "HEAD");
 		await writeFile(path.join(root, "src/a.ts"), "two\n");
-		await commit(root, "source change\n\nbody line 1\n\n\nbody line 2");
+		await commit(root, "source alpha\n\nalpha body");
 		await mkdir(path.join(root, "openwiki"), { recursive: true });
 		await writeFile(path.join(root, "openwiki/page.md"), "generated\n");
 		await commit(root, "wiki only");
+		await writeFile(path.join(root, "src/a.ts"), "three\n");
+		await commit(root, `${"S".repeat(220)}\n\nbody line 1\n\n\n${"B".repeat(500)}`);
 
 		expect(await vcs.commitContext(root, "")).toEqual([]);
 		const context = await vcs.commitContext(root, base);
-		expect(context).toHaveLength(1);
-		expect(context[0].subject).toBe("source change");
-		expect(context[0].body).toBe("body line 1\n\nbody line 2");
-		expect(context[0].sha).toBe(git(root, "rev-parse", "HEAD~1"));
-	});
-
-	test("commit context truncates long subjects and bodies like upstream", async () => {
-		const root = await repository({ "src/a.ts": "one\n" });
-		await commit(root, "initial");
-		const base = git(root, "rev-parse", "HEAD");
-		await writeFile(path.join(root, "src/a.ts"), "two\n");
-		await commit(root, `${"S".repeat(220)}\n\n${"B".repeat(500)}`);
-
-		const context = await vcs.commitContext(root, base);
-		expect(context).toHaveLength(1);
+		expect(context).toHaveLength(2);
 		expect(context[0].subject).toBe(`${"S".repeat(200)}…`);
-		expect(context[0].body).toBe(`${"B".repeat(400)}…`);
+		expect(context[0].body).toBe(`body line 1\n\n${"B".repeat(387)}…`);
+		expect(context[0].sha).toBe(git(root, "rev-parse", "HEAD"));
+		expect(context[1].subject).toBe("source alpha");
+		expect(context[1].body).toBe("alpha body");
 	});
 
 	test("rejects a Git directory without a work tree with an explicit diagnostic", async () => {

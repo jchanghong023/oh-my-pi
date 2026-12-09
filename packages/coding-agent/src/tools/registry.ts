@@ -29,7 +29,6 @@ import type { MCPManagerApi, MCPToolScope } from "../mcp";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import type { PlanModeState } from "../plan-mode/state";
-import type { OpenWikiActivation, OpenWikiToolGuard } from "../openwiki/activation";
 import type { VibeModeState } from "../vibe/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
@@ -397,12 +396,8 @@ export interface ToolSession {
 	getToolForEvalBridge?: (name: string) => AgentTool | undefined;
 	/** Current session context for eval-bridged tool execution. */
 	getToolContext?: () => AgentToolContext | undefined;
-	/** Resolve a user-invoked OpenWiki grant; refuses stale, replayed, cancelled or child-session tokens. */
-	getOpenWikiActivation?: (token: unknown) => OpenWikiActivation | undefined;
-	/** Whether an OpenWiki invocation is currently active for this session. */
-	isOpenWikiActive?: () => boolean;
-	/** Narrow write/read guard active only for the invocation's current Wiki job. */
-	getOpenWikiToolGuard?: (signal?: AbortSignal) => Promise<OpenWikiToolGuard | undefined>;
+	/** User-selected repository root, present only while the current turn is a `/skill:openwiki` message. */
+	getOpenWikiInvocation?: () => { root: string } | undefined;
 	/** Tool names the eval description advertises as callable from cells; frozen with the cached prompt prefix. */
 	getAdvertisedEvalToolNames?: () => readonly string[];
 	/** Return whether a built-in tool is active in this turn's tool set. */

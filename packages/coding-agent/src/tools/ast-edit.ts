@@ -35,7 +35,6 @@ import { formatCount } from "@oh-my-pi/pi-utils";
 import { PREVIEW_PENDING_NOTICE, queueResolveHandler } from "./resolve";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
-import { guardOpenWikiPath } from "../openwiki/activation";
 
 const astEditOpSchema = type({
 	pat: type("string").describe("ast pattern"),
@@ -263,8 +262,6 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		_onUpdate?: AgentToolUpdateCallback<AstEditToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstEditToolDetails>> {
-		const openWikiGuard = await this.session.getOpenWikiToolGuard?.(signal);
-		if (openWikiGuard) await guardOpenWikiPath(openWikiGuard, ".", "write");
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.write);
 		if (earlier) await earlier;
 		return untilAborted(signal, async () => {

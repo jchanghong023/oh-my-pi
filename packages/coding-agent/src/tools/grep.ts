@@ -70,7 +70,6 @@ import { isRawSelector } from "./read-selector";
 import { formatCodeFrameLine } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
-import { guardOpenWikiPath } from "../openwiki/activation";
 
 import { cfgGrepContextAfter, cfgGrepContextBefore } from "./settings";
 import { cfgTaskDisabledAgents } from "../task/settings";
@@ -659,8 +658,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		_onUpdate?: AgentToolUpdateCallback<GrepToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<GrepToolDetails>> {
-		const openWikiGuard = await this.session.getOpenWikiToolGuard?.(signal);
-		if (openWikiGuard) await guardOpenWikiPath(openWikiGuard, ".", "read");
 		const earlier = earlierCalls(toolContext, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip } = params;

@@ -36,7 +36,6 @@ import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specializa
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
-import { ToolError } from "../tools/tool-errors";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
@@ -847,7 +846,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	readonly speculation: ToolSpeculationPolicy = {
 		stream: {
 			open: async context => {
-				if (this.session.isOpenWikiActive?.()) return undefined;
+				if (!cfgTaskSpeculativeLaunch.get(this.session.settings) || !this.#isBatchEnabled()) return undefined;
 				const id = context.parentToolCallId;
 				const session = new TaskLaunchSession({
 					authorizer: context.coordinator,
@@ -1132,9 +1131,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
-		if (this.session.isOpenWikiActive?.()) {
-			throw new ToolError("OpenWiki is active: delegate research through the scoped bridge, not task subagents.");
-		}
 		const launchSession = this.#launchSessions.get(toolCallId);
 		this.#launchSessions.delete(toolCallId);
 		try {

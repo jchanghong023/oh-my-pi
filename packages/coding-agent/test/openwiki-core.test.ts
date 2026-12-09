@@ -1,13 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import {
-	createOpenWikiSession,
-	resolveOpenWikiRepositoryRoot,
-	OPENWIKI_OPERATIONS,
-	type OpenWikiApprovalScope,
-} from "../src/openwiki/core.js";
+import { createOpenWikiSession, type OpenWikiApprovalScope, type OpenWikiSession } from "../src/openwiki/core.js";
 import { OpenWikiLocalShellBackend } from "../../../vendor/openwiki/src/agent/docs-only-backend.js";
 import { readSourceFile } from "../../../vendor/openwiki/src/integrations/core/research-tools.js";
 
@@ -20,29 +15,66 @@ async function temporaryDirectory(): Promise<string> {
 	return root;
 }
 
+function git(cwd: string, ...args: string[]): void {
+	const result = Bun.spawnSync(["git", ...args], {
+		cwd,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	if (result.exitCode !== 0) {
+		throw new Error(new TextDecoder().decode(result.stderr) || `git ${args.join(" ")} failed`);
+	}
+}
+
+async function wikiRepository(): Promise<string> {
+	const root = await temporaryDirectory();
+	git(root, "init", "-q", "-b", "main");
+	git(root, "config", "user.name", "OpenWiki Test");
+	git(root, "config", "user.email", "openwiki@example.test");
+	await mkdir(path.join(root, "src"), { recursive: true });
+	await writeFile(path.join(root, "README.md"), "Repository README\n", "utf8");
+	await writeFile(path.join(root, "src", "a.ts"), "export const a = 1;\n", "utf8");
+	git(root, "add", "-A");
+	git(root, "commit", "-q", "-m", "initial");
+	return root;
+}
+
+async function pendingGeneration(session: OpenWikiSession, cwd: string): Promise<{ runId: string; jobId: string }> {
+	const begin = (await session.execute("openwiki_begin", { mode: "init" }, { cwd })) as {
+		runId?: string;
+	};
+	if (!begin.runId) throw new Error("openwiki_begin did not return a runId");
+	const runId = begin.runId;
+	await session.execute(
+		"openwiki_submit_plan",
+		{
+			runId,
+			pages: [{ path: "/openwiki/quickstart.md", title: "Quickstart", purpose: "Repository quickstart." }],
+		},
+		{ cwd },
+	);
+	const next = (await session.execute("openwiki_next_page", { runId }, { cwd })) as {
+		status: string;
+		job?: { id: string };
+	};
+	if (next.status !== "pending" || !next.job) throw new Error("no pending page job");
+	return { runId, jobId: next.job.id };
+}
+
+function pageBody(text: string): string {
+	return `# Quickstart\n\n${text}\n`;
+}
+
+const README_CLAIM = {
+	statement: "The repository has a README.",
+	evidence: [{ resource: "repo://README.md" }],
+};
+
 afterEach(async () => {
 	await Promise.all(temporaryRoots.splice(0).map(root => rm(root, { recursive: true, force: true })));
 });
 
 describe("embedded OpenWiki core contract", () => {
-	test("exposes only upstream raw operations plus filtered research reads", () => {
-		expect(OPENWIKI_OPERATIONS).toEqual([
-			"openwiki_list_workspaces",
-			"openwiki_list_wikis",
-			"openwiki_search",
-			"openwiki_read",
-			"openwiki_begin",
-			"openwiki_submit_plan",
-			"openwiki_next_page",
-			"openwiki_inspect_page_claims",
-			"openwiki_submit_page",
-			"openwiki_finish",
-			"openwiki_source_paths",
-			"openwiki_read_source",
-			"openwiki_changed_paths",
-		]);
-	});
-
 	test("rejects unknown operations and out-of-session roots before doing work", async () => {
 		const session = createOpenWikiSession();
 		const outside = await temporaryDirectory();
@@ -77,17 +109,20 @@ describe("embedded OpenWiki core contract", () => {
 		expect(visible.truncated).toBe(false);
 	});
 
-	test("canonical root resolver and approval scope use the same real root", async () => {
-		const canonical = await realpath(REPO_ROOT);
-		expect(await resolveOpenWikiRepositoryRoot(REPO_ROOT)).toBe(canonical);
+	test("approval observes the canonical Git root from a subdirectory", async () => {
+		const root = await temporaryDirectory();
+		git(root, "init", "-q", "-b", "main");
+		const nested = path.join(root, "packages", "wiki");
+		await mkdir(nested, { recursive: true });
+		const canonical = await realpath(root);
 
 		const scopes: OpenWikiApprovalScope[] = [];
 		const session = createOpenWikiSession();
 		await session.execute(
 			"openwiki_source_paths",
-			{ root: REPO_ROOT },
+			{},
 			{
-				cwd: REPO_ROOT,
+				cwd: nested,
 				approve: async scope => {
 					scopes.push(scope);
 				},
@@ -108,6 +143,121 @@ describe("embedded OpenWiki core contract", () => {
 				{ cwd: REPO_ROOT, signal: controller.signal },
 			),
 		).rejects.toThrow(/cancel/u);
+	});
+
+	test("submit_page cannot use a run authorized for another checkout", async () => {
+		const authorized = await wikiRepository();
+		const other = await temporaryDirectory();
+		git(other, "init", "-q", "-b", "main");
+		const session = createOpenWikiSession();
+		const { runId, jobId } = await pendingGeneration(session, authorized);
+
+		await expect(
+			session.execute(
+				"openwiki_submit_page",
+				{
+					runId,
+					jobId,
+					markdown: pageBody("Cross checkout body."),
+					claims: [README_CLAIM],
+				},
+				{ cwd: other },
+			),
+		).rejects.toThrow(/another checkout/u);
+		await expect(readFile(path.join(authorized, "openwiki/quickstart.md"), "utf8")).rejects.toThrow();
+	});
+
+	test("rejected Claims restore the previous page body and allow a retry", async () => {
+		const root = await wikiRepository();
+		const session = createOpenWikiSession();
+		const { runId, jobId } = await pendingGeneration(session, root);
+		const page = path.join(root, "openwiki/quickstart.md");
+		const priorBody = pageBody("PRIOR BODY");
+		await mkdir(path.dirname(page), { recursive: true });
+		await writeFile(page, priorBody, "utf8");
+		const docs = path.join(root, "docs");
+		await mkdir(docs, { recursive: true });
+		await symlink(
+			path.join(root, "src"),
+			path.join(docs, "shared"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
+
+		await expect(
+			session.execute(
+				"openwiki_submit_page",
+				{
+					runId,
+					jobId,
+					markdown: pageBody("REJECTED BODY"),
+					confirmedClaimIds: ["missing-claim"],
+				},
+				{ cwd: root },
+			),
+		).rejects.toThrow(/not owned/u);
+		const afterReject = await readFile(page, "utf8").catch(() => "");
+		expect(afterReject).not.toContain("REJECTED BODY");
+
+		await expect(
+			session.execute(
+				"openwiki_submit_page",
+				{
+					runId,
+					jobId,
+					markdown: pageBody("UNRESOLVED EVIDENCE BODY"),
+					claims: [
+						{
+							statement: "This claim cites a missing source.",
+							evidence: [{ resource: "repo://missing.ts" }],
+						},
+					],
+				},
+				{ cwd: root },
+			),
+		).rejects.toThrow(/resolve/u);
+		const afterEvidenceReject = await readFile(page, "utf8").catch(() => "");
+		expect(afterEvidenceReject).not.toContain("UNRESOLVED EVIDENCE BODY");
+
+		await expect(
+			session.execute(
+				"openwiki_submit_page",
+				{
+					runId,
+					jobId,
+					markdown: pageBody("UNSAFE EVIDENCE BODY"),
+					claims: [
+						{
+							statement: "This claim cites a repository symlink.",
+							evidence: [{ resource: "repo://docs/shared/a.ts" }],
+						},
+					],
+				},
+				{ cwd: root },
+			),
+		).rejects.toThrow(/symbolic link|filesystem alias/u);
+		const afterSecurityReject = await readFile(page, "utf8");
+		expect(afterSecurityReject).toContain("PRIOR BODY");
+		expect(afterSecurityReject).not.toContain("UNSAFE EVIDENCE BODY");
+		const nextAfterReject = (await session.execute("openwiki_next_page", { runId }, { cwd: root })) as {
+			status: string;
+			job?: { id: string };
+		};
+		expect(nextAfterReject.status).toBe("pending");
+		expect(nextAfterReject.job?.id).toBe(jobId);
+
+		await expect(
+			session.execute(
+				"openwiki_submit_page",
+				{
+					runId,
+					jobId,
+					markdown: pageBody("ACCEPTED BODY"),
+					claims: [README_CLAIM],
+				},
+				{ cwd: root },
+			),
+		).resolves.toMatchObject({ status: "complete" });
+		expect(await readFile(page, "utf8")).toContain("ACCEPTED BODY");
 	});
 
 	test("Markdown edits replace literal $-containing text", async () => {

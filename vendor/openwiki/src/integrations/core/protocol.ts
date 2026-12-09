@@ -9,21 +9,6 @@ const CanonicalString = z.string().trim().min(1);
 export type HostRunMode = "init" | "update";
 
 /**
- * The complete repository retrieval and generation MCP tool set.
- */
-export type ProtocolToolName =
-  | "openwiki_list_workspaces"
-  | "openwiki_list_wikis"
-  | "openwiki_search"
-  | "openwiki_read"
-  | "openwiki_begin"
-  | "openwiki_submit_plan"
-  | "openwiki_next_page"
-  | "openwiki_inspect_page_claims"
-  | "openwiki_submit_page"
-  | "openwiki_finish";
-
-/**
  * Validated host request to start or resume a repository run.
  */
 export interface BeginRequest {
@@ -146,7 +131,7 @@ export const SubmitPageInput = z
   .object({
     runId: z.string().uuid(),
     jobId: z.string().uuid(),
-    authorId: CanonicalString.optional(),
+    markdown: z.string().optional(),
     confirmedClaimIds: z.array(CanonicalString).optional(),
     claims: z.array(ProposedPageClaimInput).optional(),
     retractedClaimIds: z.array(CanonicalString).optional(),
@@ -184,35 +169,26 @@ export function isValidHostId(value: string): boolean {
 /** Per-dispatch host constraints bound to the already approved scope. */
 export interface ProtocolToolOptions {
   signal?: AbortSignal;
+  expectedRoot?: string;
   expectedRoots?: readonly string[];
   expectedWiki?: string;
 }
 
 /**
- * One of the complete repository retrieval and generation MCP tools.
+ * One vendored dispatch entry: strict schema, one parsed handler call, and the
+ * single read/write classification shared by plan guard and approval scope.
  */
 export interface ProtocolTool {
-  /**
-   * Canonical MCP lifecycle tool name.
-   */
-  name: ProtocolToolName;
-
-  /**
-   * Model-facing description of the lifecycle operation.
-   */
-  description: string;
-
-  /**
-   * Strict runtime schema for the tool input.
-   */
+  name: string;
+  kind: "read" | "write";
   schema: z.ZodType;
 
   /**
-   * Validates and executes one lifecycle operation.
+   * Executes one already-validated operation.
    *
-   * @param input - Untrusted transport input.
-   * @param options - Current cancellation signal and bound approval scope.
-   * @returns The structured lifecycle result.
+   * @param input - Parsed value from the tool's strict schema.
+   * @param options - Cancellation signal and bound approval scope.
+   * @returns The structured operation result.
    */
   handle(input: unknown, options?: ProtocolToolOptions): Promise<unknown>;
 }

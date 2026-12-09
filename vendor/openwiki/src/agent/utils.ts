@@ -29,7 +29,6 @@ import { OPENWIKI_IGNORE_FILE, OpenWikiIgnore } from "./openwiki-ignore.js";
 import type {
   OpenWikiCommand,
   OpenWikiOutputMode,
-  OpenWikiRunOptions,
   RunContext,
   UpdateMetadata,
   UpdateRunStatus,
@@ -178,10 +177,6 @@ export async function getUpdateNoopStatus(
     model: lastUpdate.model,
     language: lastUpdate.language,
   };
-}
-
-export function shouldCheckUpdateNoop(options: OpenWikiRunOptions): boolean {
-  return !options.userMessage?.trim();
 }
 
 /**
@@ -355,21 +350,6 @@ export async function createRepositorySourceSnapshot(
     fingerprint,
     ...(head.startsWith("unborn:") ? {} : { gitHead: head }),
   };
-}
-
-/**
- * Hashes every model-visible repository source input for one semantic plan.
- *
- * @param cwd - Absolute Git repository root.
- * @param openWikiIgnore - Ignore rules loaded for this run.
- * @returns A versioned `sha256:` fingerprint.
- */
-export async function createRepositorySourceFingerprint(
-  cwd: string,
-  openWikiIgnore: OpenWikiIgnore,
-): Promise<string> {
-  return (await createRepositorySourceSnapshot(cwd, openWikiIgnore))
-    .fingerprint;
 }
 
 /**

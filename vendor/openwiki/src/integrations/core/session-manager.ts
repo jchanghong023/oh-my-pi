@@ -130,9 +130,13 @@ export class HostSessionManager {
    * @param input - Validated repository and generation mode.
    * @returns Active run context or a proven update no-op.
    */
-  async begin(input: BeginRequest, signal?: AbortSignal): Promise<unknown> {
+  async begin(
+    input: BeginRequest,
+    signal?: AbortSignal,
+    expectedRoot?: string,
+  ): Promise<unknown> {
     return this.runOperation(async () => {
-      const root = await resolveRepositoryRoot(input.root);
+      const root = expectedRoot ?? await resolveRepositoryRoot(input.root);
       const result = await beginRepositoryRun({
         root,
         mode: input.mode,
@@ -162,9 +166,9 @@ export class HostSessionManager {
    * @param input - Run identity and complete proposed plan.
    * @returns The accepted queue size.
    */
-  async submitPlan(input: SubmitPlanRequest, signal?: AbortSignal): Promise<unknown> {
+  async submitPlan(input: SubmitPlanRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {
     return this.runOperation(async () => {
-      const run = this.requireSession(input.runId);
+      const run = this.requireSession(input.runId, expectedRoot);
       return submitRepositoryPlan(
         run,
         {
@@ -183,10 +187,10 @@ export class HostSessionManager {
    * @param input - Exact active run identity.
    * @returns Current pending page context or queue completion.
    */
-  async nextPage(input: NextPageRequest, signal?: AbortSignal): Promise<unknown> {
+  async nextPage(input: NextPageRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {
     return this.runOperation(async () => {
-      const run = this.requireSession(input.runId);
-      return nextRepositoryPage(run, {}, signal);
+      const run = this.requireSession(input.runId, expectedRoot);
+      return nextRepositoryPage(run, signal);
     });
   }
 
@@ -194,10 +198,11 @@ export class HostSessionManager {
   async inspectPageClaims(
     input: InspectPageClaimsRequest,
     signal?: AbortSignal,
+    expectedRoot?: string,
   ): Promise<unknown> {
-    return this.runOperation(() => {
-      const run = this.requireSession(input.runId);
-      return Promise.resolve(inspectRepositoryPageClaims(run, input.jobId, signal));
+    return this.runOperation(async () => {
+      const run = this.requireSession(input.runId, expectedRoot);
+      return inspectRepositoryPageClaims(run, input.jobId, signal);
     });
   }
 
@@ -207,10 +212,10 @@ export class HostSessionManager {
    * @param input - Active job identity and sparse Claim decisions.
    * @returns Completed page and remaining queue size.
    */
-  async submitPage(input: SubmitPageRequest, signal?: AbortSignal): Promise<unknown> {
+  async submitPage(input: SubmitPageRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {
     return this.runOperation(async () => {
-      const run = this.requireSession(input.runId);
-      return submitRepositoryPage(run, input, signal, input.authorId);
+      const run = this.requireSession(input.runId, expectedRoot);
+      return submitRepositoryPage(run, input, signal);
     });
   }
 
@@ -220,10 +225,10 @@ export class HostSessionManager {
    * @param input - Exact active run identity.
    * @returns Successful durable completion result.
    */
-  async finish(input: RunRequest, signal?: AbortSignal): Promise<unknown> {
+  async finish(input: RunRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {
     return this.runOperation(async () => {
-      const run = this.requireSession(input.runId);
-      const result = await finishRepositoryRun(run, {}, signal);
+      const run = this.requireSession(input.runId, expectedRoot);
+      const result = await finishRepositoryRun(run, signal);
       this.active = null;
       return result;
     });
@@ -239,69 +244,74 @@ export class HostSessionManager {
       ...createRetrievalTools(),
       {
         name: "openwiki_begin",
-        description:
-          "Start or resume OpenWiki repository generation. Returns status=noop for a clean update, otherwise the durable planning/generation run state. Long lists are capped, with exact changedPathCount and claimIssueCount totals: when a changedPathsTruncated flag is true, find the rest with `git diff --name-only <baseGitHead>..HEAD` (not on a fullReview window), `git diff --name-only HEAD` and `git ls-files --others --exclude-standard`, leaving out openwiki/ and .openwikiignore paths; claimIssuePages names every page with a Claims issue. An unrecognized `language` fails the call with invalid_input instead of starting a run.",
+        kind: "write",
         schema: BeginInput,
         handle: async (input, options?: ProtocolToolOptions) =>
-          this.begin(BeginInput.parse(input), options?.signal),
+          this.begin(input as BeginRequest, options?.signal, options?.expectedRoot),
       },
       {
         name: "openwiki_submit_plan",
-        description:
-          "Submit the final canonical page plan. OpenWiki validates it and durably persists the ordered PageJob queue before accepting it.",
+        kind: "write",
         schema: SubmitPlanInput,
         handle: async (input, options?: ProtocolToolOptions) =>
-          this.submitPlan(SubmitPlanInput.parse(input), options?.signal),
+          this.submitPlan(input as SubmitPlanRequest, options?.signal, options?.expectedRoot),
       },
       {
         name: "openwiki_next_page",
-        description:
-          "Return the first pending page job, its Claim count, and only stale or unresolved Claims requiring an explicit decision; current issue-free Claims remain compact unless inspected on demand.",
+        kind: "read",
         schema: NextPageInput,
         handle: async (input, options?: ProtocolToolOptions) =>
-          this.nextPage(NextPageInput.parse(input), options?.signal),
+          this.nextPage(input as NextPageRequest, options?.signal, options?.expectedRoot),
       },
       {
         name: "openwiki_inspect_page_claims",
-        description:
-          "Return the pending page job's complete Claim set without opaque evidence versions. Use only before intentionally revising or removing otherwise-current content; focused updates normally need only the issue Claims returned by openwiki_next_page.",
+        kind: "read",
         schema: InspectPageClaimsInput,
         handle: async (input, options?: ProtocolToolOptions) =>
           this.inspectPageClaims(
-            InspectPageClaimsInput.parse(input),
+            input as InspectPageClaimsRequest,
             options?.signal,
+            options?.expectedRoot,
           ),
       },
       {
         name: "openwiki_submit_page",
-        description:
-          "Complete the pending page job after its Markdown is written. Submit only sparse decisions: confirmedClaimIds for rechecked issue Claims retained unchanged, claims for revisions or additions, and retractedClaimIds for removals. Other current Claims are retained automatically. The final page and reconciled Claim set must agree.",
+        kind: "write",
         schema: SubmitPageInput,
         handle: async (input, options?: ProtocolToolOptions) =>
-          this.submitPage(SubmitPageInput.parse(input), options?.signal),
+          this.submitPage(input as SubmitPageRequest, options?.signal, options?.expectedRoot),
       },
       {
         name: "openwiki_finish",
-        description:
-          "Finish only after every PageJob is complete. Runs deterministic deletion, validation, indexing, provenance, Claims finalization, and run metadata persistence.",
+        kind: "write",
         schema: RunInput,
         handle: async (input, options?: ProtocolToolOptions) =>
-          this.finish(RunInput.parse(input), options?.signal),
+          this.finish(input as RunRequest, options?.signal, options?.expectedRoot),
       },
     ];
   }
 
   /**
-   * Returns the process-local run only when the durable run ID matches.
+   * Returns the process-local run only for the durable run and checkout in use.
    *
    * @param runId - Run identity supplied by the host operation.
+   * @param root - Canonical checkout authorized for this invocation.
    * @returns Matching process-local repository runtime.
    */
-  private requireSession(runId: string): ActiveRepositoryRun {
+  private requireSession(
+    runId: string,
+    root?: string,
+  ): ActiveRepositoryRun {
     if (!this.active || this.active.state.runId !== runId) {
       throw new HostIntegrationError(
         "invalid_state",
         "No matching OpenWiki run is active. Call openwiki_begin to start or resume the durable run first.",
+      );
+    }
+    if (root !== undefined && this.active.root !== root) {
+      throw new HostIntegrationError(
+        "invalid_state",
+        "The OpenWiki run belongs to another checkout. Call openwiki_begin in the authorized repository.",
       );
     }
     return this.active;

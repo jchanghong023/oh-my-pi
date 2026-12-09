@@ -4,10 +4,7 @@ import { z } from "zod";
 import { isReadableGitCommit } from "../../agent/utils.js";
 import { OpenWikiIgnore } from "../../agent/openwiki-ignore.js";
 import { createNativeVcs } from "../../compat/native-vcs.js";
-import {
-  readRepositoryRunState,
-  repositoryRunStatePath,
-} from "../../generation/run-state.js";
+import { readRepositoryRunState } from "../../generation/run-state.js";
 import { HostIntegrationError } from "./errors.js";
 
 const vcs = createNativeVcs();
@@ -208,21 +205,6 @@ export async function changedPathsForRun(
     ...(readable && baseGitHead ? { baseGitHead } : {}),
     fullReview: !readable || ignore.isActive,
   };
-}
-
-/** Confirms that the durable run checkpoint still names this session's run. */
-export async function assertRunCheckpoint(
-  root: string,
-  runId: string,
-): Promise<void> {
-  const state = await readRepositoryRunState(root);
-  if (!state || state.runId !== runId) {
-    throw new HostIntegrationError(
-      "invalid_state",
-      "The OpenWiki run checkpoint changed; call openwiki_begin again.",
-    );
-  }
-  await realpath(repositoryRunStatePath(root));
 }
 
 function normalizeRepoPath(value: string): string {

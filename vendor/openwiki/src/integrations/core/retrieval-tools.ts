@@ -120,6 +120,11 @@ export const ReadInput = z
   })
   .strict();
 
+type ListWorkspacesRequest = z.infer<typeof ListWorkspacesInput>;
+type ListWikisRequest = z.infer<typeof ListWikisInput>;
+type SearchRequest = z.infer<typeof SearchInput>;
+type ReadRequest = z.infer<typeof ReadInput>;
+
 /**
  * Creates read-only repository memory tools independent of generation sessions.
  *
@@ -129,68 +134,48 @@ export function createRetrievalTools(): ProtocolTool[] {
   return [
     {
       name: "openwiki_list_workspaces",
-      description: [
-        "List named wiki workspaces containing one repository wiki.",
-        "Omit wiki to inspect the current repository; pass a known wiki ID to inspect another reachable wiki.",
-        "Returns the persistent active workspace when configured.",
-      ].join(" "),
+      kind: "read",
       schema: ListWorkspacesInput,
-      handle: async (input) => {
-        const request = ListWorkspacesInput.parse(input);
+      handle: async (input, options) => {
+        const request = input as ListWorkspacesRequest;
         return runRetrieval("list", async () => {
-          const root = await resolveRepositoryRoot(request.root);
+          const root = options?.expectedRoot ?? await resolveRepositoryRoot(request.root);
           return listWikiWorkspaces(root, request.wiki);
         });
       },
     },
     {
       name: "openwiki_list_wikis",
-      description: [
-        "List every repository wiki in one named workspace containing the current repository.",
-        "Pass a workspace ID or unique name returned by openwiki_list_workspaces.",
-      ].join(" "),
+      kind: "read",
       schema: ListWikisInput,
-      handle: async (input) => {
-        const request = ListWikisInput.parse(input);
+      handle: async (input, options) => {
+        const request = input as ListWikisRequest;
         return runRetrieval("list", async () => {
-          const root = await resolveRepositoryRoot(request.root);
+          const root = options?.expectedRoot ?? await resolveRepositoryRoot(request.root);
           return listWorkspaceWikis(root, request.workspace);
         });
       },
     },
     {
       name: "openwiki_search",
-      description: [
-        "Search an existing repository OpenWiki without a model call or generation run.",
-        "Do not call at task start or preload linked wikis; use retrieval when requested or when unfamiliar architecture, dependency behavior, or unresolved source uncertainty materially affects the task, then stop once grounded.",
-        "A standalone wiki searches locally; one containing workspace is automatic; an active workspace resolves overlaps.",
-        "When multiple workspaces remain ambiguous, returns status=workspace_required with choices so the agent can ask the user and retry with workspace.",
-        "Returns compact ranked results; split each ref at # into the page and exact heading anchor for openwiki_read.",
-        "Optional source paths boost related sections but do not filter other matches.",
-        "Empty results are valid.",
-      ].join(" "),
+      kind: "read",
       schema: SearchInput,
       handle: async (input, options) => {
-        const request = SearchInput.parse(input);
+        const request = input as SearchRequest;
         return runRetrieval("search", async () => {
-          const root = await resolveRepositoryRoot(request.root);
+          const root = options?.expectedRoot ?? await resolveRepositoryRoot(request.root);
           return searchWiki(root, request, options);
         });
       },
     },
     {
       name: "openwiki_read",
-      description: [
-        "Read one or more complete Markdown sections selected from openwiki_search refs.",
-        "Pass the result's wiki ID, page, and heading anchors exactly; omit wiki for an unlinked or current repository result.",
-        "Set includeProvenance to also return the page's recorded frontmatter sources and Claim evidence resources with their stored versions; provenance does not assert freshness or verification.",
-        "No model call or generation run is required.",
-      ].join(" "),
+      kind: "read",
       schema: ReadInput,
       handle: async (input, options) => {
-        const request = ReadInput.parse(input);
+        const request = input as ReadRequest;
         return runRetrieval("read", async () => {
-          const root = await resolveRepositoryRoot(request.root);
+          const root = options?.expectedRoot ?? await resolveRepositoryRoot(request.root);
           return readWikiSections(root, request, options);
         });
       },

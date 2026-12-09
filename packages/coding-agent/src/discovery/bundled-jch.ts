@@ -1,16 +1,16 @@
 /**
- * Bundled JCH Skills Provider
+ * Bundled Skills Provider
  *
- * Ships JCH skills as embedded markdown (`with { type: "text" }`), so a
+ * Ships bundled skills as embedded markdown (`with { type: "text" }`), so a
  * compiled binary carries them without the source tree. The instruction files
  * and the documents `jch-codebase-design` links relatively are materialized
  * under the agent cache on first discovery; `/skill:<name>` and `skill://` then
  * read them through the ordinary filesystem skill paths.
  *
  * Registered at the lowest skill priority so any authored user or project
- * skill with the same name overrides the bundled copy. `jch-grill-me` and
- * `jch-run-csh-serial` are manual-only via their frontmatter, while
- * `jch-codebase-design` is listed to the main agent and sub-agents.
+ * skill with the same name overrides the bundled copy. `jch-grill-me`,
+ * `jch-run-csh-serial` and `openwiki` are manual-only via their frontmatter,
+ * while `jch-codebase-design` is listed to the main agent and sub-agents.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -24,6 +24,7 @@ import codebaseDesignLicense from "../spec-driven/vendor/resources/jch/skills/jc
 import codebaseDesignSkill from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/SKILL.md" with { type: "text" };
 import grillMeSkill from "../spec-driven/vendor/resources/jch/skills/jch-grill-me/SKILL.md" with { type: "text" };
 import runCshSerialSkill from "../spec-driven/vendor/resources/jch/skills/jch-run-csh-serial/SKILL.md" with { type: "text" };
+import openWikiSkill from "../prompts/skills/openwiki/SKILL.md" with { type: "text" };
 import { writeFileAtomically } from "../utils/atomic-file";
 import { createSourceMeta } from "./helpers";
 
@@ -45,6 +46,8 @@ interface BundledJchSkill {
 	readonly directory: string;
 	readonly markdown: string;
 	readonly resources: readonly BundledJchResource[];
+	readonly origin?: string;
+	readonly pluginName?: string;
 }
 
 const SKILLS: readonly BundledJchSkill[] = [
@@ -70,6 +73,14 @@ const SKILLS: readonly BundledJchSkill[] = [
 		directory: "jch-run-csh-serial",
 		markdown: runCshSerialSkill,
 		resources: [{ path: "jch-run-csh-serial/SKILL.md", content: runCshSerialSkill }],
+	},
+	{
+		name: "openwiki",
+		directory: "openwiki",
+		markdown: openWikiSkill,
+		resources: [{ path: "openwiki/SKILL.md", content: openWikiSkill }],
+		origin: "bundled-openwiki",
+		pluginName: "openwiki",
 	},
 ];
 
@@ -135,8 +146,8 @@ function buildSkill(root: string, entry: BundledJchSkill): Skill {
 			BUNDLED_JCH_SKILL_PROVIDER,
 			filePath,
 			"project",
-			`bundled-${BUNDLED_JCH_SKILL_PROVIDER}`,
-			"jch",
+			entry.origin ?? `bundled-${BUNDLED_JCH_SKILL_PROVIDER}`,
+			entry.pluginName ?? "jch",
 		),
 	};
 }

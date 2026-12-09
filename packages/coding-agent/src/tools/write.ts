@@ -77,7 +77,6 @@ import {
 } from "./sqlite-reader";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
-import { guardOpenWikiPath } from "../openwiki/activation";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
 
 const EXECUTABLE_NOTICE = "[Notice: Made executable via chmod +x]";
@@ -612,8 +611,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		onUpdate?: AgentToolUpdateCallback<WriteToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<WriteToolDetails>> {
-		const openWikiGuard = await this.session.getOpenWikiToolGuard?.(signal);
-		if (openWikiGuard) await guardOpenWikiPath(openWikiGuard, rawPath, "write");
 		// After the batch's earlier commands and its earlier calls on this file (or on files they cannot name);
 		// writes to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
 		// flush covers their files.
@@ -642,8 +639,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				content: [{ type: "text", text: `Writing ${byteLength} bytes to ${shortenPath(displayPath)}...` }],
 				details: resolvedPath ? { resolvedPath } : {},
 			});
-		let writeResult: AgentToolResult<WriteToolDetails> | undefined;
-		const performWrite = async () => {
+		return untilAborted(signal, async () => {
 			// Text payloads lose hashline display prefixes copied from read output; verbatim payloads
 			// (messages, stdin, setting values, conflict directives) reach their handler as written.
 			const verbatim = policy?.payload === "verbatim";
@@ -692,7 +688,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					}
 					const resultText = `Successfully wrote ${cleanBytes} bytes to ${path}`;
 					return {
-						content: [{ type: "text" as const, text: stripped ? `${resultText}\n${STRIPPED_NOTE}` : resultText }],
+						content: [{ type: "text", text: stripped ? `${resultText}\n${STRIPPED_NOTE}` : resultText }],
 						details: fileFreeDetails,
 					};
 				}
@@ -845,21 +841,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const conventionNote =
 				batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
 			return fileResult(finalContent, finalBytes, madeExecutable, conventionNote, result.diagnostics);
-		};
-		const runWrite = async () => {
-			if (!openWikiGuard?.pageWrite) {
-				writeResult = await untilAborted(signal, performWrite);
-				return;
-			}
-			// Inside the lease, wait for the raw disk write even when the caller is aborted;
-			// report cancellation only after the write has actually stopped.
-			signal?.throwIfAborted();
-			const rawResult = await performWrite();
-			signal?.throwIfAborted();
-			writeResult = rawResult;
-		};
-		if (openWikiGuard?.pageWrite) await openWikiGuard.pageWrite.write(runWrite);
-		else await runWrite();
-		return writeResult!;
+		});
 	}
 }

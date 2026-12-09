@@ -9,23 +9,28 @@ hashes pinned by upstream src/visualize/page.ts.
 
   force-graph.min.js  force-graph 1.49.5  MIT
     SHA-384: Q7cpDGRIjLb0dIzHOl/cCcP5MM6ixkekYU/M/Y4shUqh7h2IgtwAY7coox/PB0/S
-    License: licenses/force-graph.LICENSE
+    License: licenses/force-graph.LICENSE.txt
 
   marked.min.js       marked 12.0.2       MIT
     SHA-384: /TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi
-    License: licenses/marked.LICENSE
+    License: licenses/marked.LICENSE.txt
 
+  purify.min.js       DOMPurify 3.4.12    MPL-2.0 OR Apache-2.0
+    Copyright: Cure53 and contributors
     SHA-384: piCcpDdJ7qVeK4Tv8Z6Hpcr3ZBIgP16TxQTPVfsLFdZ5uDgwc3Y8Ho7oUnqf12qu
     License: MPL-2.0 OR Apache-2.0
-    Licenses: licenses/dompurify.LICENSE (Apache-2.0), licenses/dompurify.LICENSE-MPL (MPL-2.0)
+    Licenses: licenses/dompurify.LICENSE.txt (Apache-2.0), licenses/dompurify.LICENSE-MPL.txt (MPL-2.0)
 
   mermaid.min.js      Mermaid 11.16.0     MIT
     SHA-384: T/0lMUdJpd2S1ZHtRiofG3htU3xPCrFVeAQ1UUE2TJwlEJSV5NUwn30kP28n238E
-    License: licenses/mermaid.LICENSE
+    License: licenses/mermaid.LICENSE.txt
 
   inter-latin.woff2   Inter (latin subset, regular/roman)  SIL OFL 1.1
     License: licenses/inter.OFL.txt
     Copyright: The Inter Project Authors (https://rsms.me/inter/)
+
+Upstream URLs: https://github.com/vasturiano/force-graph, https://github.com/markedjs/marked,
+https://github.com/cure53/DOMPurify, https://github.com/mermaid-js/mermaid, https://rsms.me/inter/.
 
 Mermaid's UMD build is self-contained: it contains no dynamic imports or chunk
 URLs. The `fetch(` occurrences inside it are the KaTeX tokenizer's token
