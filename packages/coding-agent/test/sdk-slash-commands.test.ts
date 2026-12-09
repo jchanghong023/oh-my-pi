@@ -19,6 +19,7 @@ import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { VibeScreenSnapshot } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { WORK_MODES } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const excludedCommands = ["move", "wt", "worktree", "settings", "vibe", "requirements"];
@@ -310,7 +311,14 @@ describe("SDK slash commands", () => {
 		const sentTools = context.tools?.map(tool => tool.name) ?? [];
 		expect(sentTools).toContain("vibe_spawn");
 		expect(sentTools).not.toContain("bash");
-		expect(JSON.stringify([context.systemPrompt, context.messages])).toMatch(/vibe_spawn.{1,120}parallel/);
+		expect(context.messages).toContainEqual(
+			expect.objectContaining({
+				role: "developer",
+				content: expect.arrayContaining([
+					expect.objectContaining({ type: "text", text: expect.stringContaining(WORK_MODES.team.prompt.trim()) }),
+				]),
+			}),
+		);
 		await session.sessionManager.ensureOnDisk();
 		const teamFile = session.sessionFile!;
 		expect(session.sessionManager.buildSessionContext()).toMatchObject({

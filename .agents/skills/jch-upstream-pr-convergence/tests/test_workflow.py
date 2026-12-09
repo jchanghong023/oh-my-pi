@@ -147,6 +147,19 @@ def require_worktrees(git_version):
 requires_worktrees = pytest.mark.usefixtures("require_worktrees")
 
 
+def test_fixture_repository_ignores_inherited_git_paths(tmp_path, monkeypatch):
+    inherited_git_dir = tmp_path / "outside.git"
+    inherited_index = tmp_path / "outside.index"
+    monkeypatch.setenv("GIT_DIR", str(inherited_git_dir))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(inherited_index))
+
+    fixture = repository(tmp_path / "repo")
+
+    assert git(fixture, "show", "HEAD:source.txt") == "first"
+    assert not inherited_git_dir.exists()
+    assert not inherited_index.exists()
+
+
 @pytest.mark.centos
 @requires_worktrees
 def test_pr_lock_covers_multiple_commands_and_preserves_file(tmp_path):
