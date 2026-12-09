@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Windows CodeAgent includes gateway-reported reasoning tokens in usage details.
 - Company chat stays on its configured origin, and CodeAgent no longer writes raw request or response debug dumps.
 - Direct broker credential recovery cannot start an OAuth refresh in company offline mode. Reading the broker snapshot still works.
 - Windows system proxy routing now honors `ProxyOverride`, including `<local>`, without changing explicit proxy routes.

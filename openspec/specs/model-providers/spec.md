@@ -10,6 +10,12 @@
 
 普通模式 Windows MUST 支持手动选择内置 CodeAgent，凭据取自 Windows 当前用户注册表。
 
+#### Scenario: 按公司网关协议调用 CodeAgent
+- **WHEN** 用户选择内置 `deepseek-v4.1-flash-1017`
+- **THEN** 使用网关声明的 409600 token 总上下文和 65536 token 输出上限，满额输出时对应 344064 token 输入预算。请求通过 `max_tokens` 发送输出限额，并允许调用方设置更小的限额。
+- **AND** 请求发送 `tool_stream: true`，用户选择关闭思考时发送 `thinking.type: "disabled"`。
+- **AND** 用量优先采用 `completion_tokens_details.reasoning_tokens`，缺失时读取 `output_tokens_details.reasoning_tokens`。思考 token 只记明细，计入网关已报告的输出用量，不重复累加。
+
 #### Scenario: CodeAgent 凭据被拒绝
 - **WHEN** CodeAgent 请求因认证被拒绝
 - **THEN** 明确提示本次请求的认证被拒绝，不暴露原始响应或凭据；只重新读取一次注册表凭据，新值只用于后续请求，不重放失败请求。

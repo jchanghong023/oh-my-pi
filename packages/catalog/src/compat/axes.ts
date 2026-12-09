@@ -158,6 +158,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"prompt-cache-breakpoint-ttl": wire("promptCacheBreakpointTtl", OAI, "scalar", ["30m"]),
 	"prompt-cache-session-header": wire("promptCacheSessionHeader", OAI),
 	"qwen-preserve-thinking": wire("qwenPreserveThinking", ["openai"]),
+	"read-output-reasoning-token-details": wire("readOutputReasoningTokenDetails", ["openai"]),
 	"reject-root-object-union": wire("rejectRootObjectUnion", OAI),
 	"retry-without-strict-on-grammar-error": wire("retryWithoutStrictOnGrammarError", OAI),
 	"session-header": wire("sessionHeader", OAI),

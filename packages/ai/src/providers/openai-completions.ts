@@ -470,6 +470,7 @@ type OpenAICompletionsUsageLike = {
 	prompt_cache_miss_tokens?: unknown;
 	prompt_tokens_details?: unknown;
 	completion_tokens_details?: unknown;
+	output_tokens_details?: unknown;
 	// Vertex/Gemini reports cache hits here (camelCase) when fronted by an
 	// OpenAI-compatible gateway; the OpenAI-shaped cached fields stay absent.
 	cachedContentTokenCount?: unknown;
@@ -2703,7 +2704,17 @@ export function parseChunkUsage(
 	const promptCacheMissTokens = usageLike.prompt_cache_miss_tokens;
 	const promptTokenCachedTokens = promptTokenDetails?.cached_tokens;
 	const cachedContentTokenCount = usageLike.cachedContentTokenCount;
-	const completionReasoningTokens = completionTokenDetails?.reasoning_tokens;
+	const rawOutputTokenDetails = usageLike.output_tokens_details;
+	const outputTokenDetails =
+		model.compat.readOutputReasoningTokenDetails &&
+		typeof rawOutputTokenDetails === "object" &&
+		rawOutputTokenDetails !== null
+			? (rawOutputTokenDetails as OpenAICompletionsCompletionTokenDetails)
+			: undefined;
+	const completionReasoningTokens =
+		typeof completionTokenDetails?.reasoning_tokens === "number"
+			? completionTokenDetails.reasoning_tokens
+			: outputTokenDetails?.reasoning_tokens;
 	const cacheWriteTokens = promptTokenDetails?.cache_write_tokens;
 	const outputTokens = typeof completionTokens === "number" ? completionTokens : 0;
 	// droid CLI parity: the Factory completions route can report prompt-cache

@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Windows CodeAgent applies the gateway's 65,536-token output limit and enables streamed tool arguments.
 - The built-in Windows Ascend endpoint requires HTTPS with certificate verification; it no longer sends a bearer over plain HTTP.
 - Cursor protocol generation retains message codecs referenced through namespace imports.
 

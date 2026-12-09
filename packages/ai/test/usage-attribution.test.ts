@@ -123,8 +123,12 @@ describe("OpenAI-compatible usage attribution", () => {
 		expect(usage).toMatchObject({ cacheRead: 28_639, input: 4_367, totalTokens: 33_116 });
 	});
 
-	it("omits reasoningTokens when no reasoning_tokens are reported", () => {
-		const usage = parseChunkUsage({ prompt_tokens: 50, completion_tokens: 25 }, OPENAI_MODEL, undefined);
+	it("ignores alternate reasoning usage details for providers without the compatibility rule", () => {
+		const usage = parseChunkUsage(
+			{ prompt_tokens: 50, completion_tokens: 25, output_tokens_details: { reasoning_tokens: 7 } },
+			OPENAI_MODEL,
+			undefined,
+		);
 		expect(usage.reasoningTokens).toBeUndefined();
 	});
 

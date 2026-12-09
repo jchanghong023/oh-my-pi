@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import type { OpenAICompletionsOptions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai/types";
 import {
 	CodeAgentTokenCache,
@@ -16,18 +17,20 @@ const GENERIC_ERROR = "CodeAgent request failed";
 
 const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
 
-const SUCCESS_SSE = [
-	`data: ${JSON.stringify({
-		id: "fixture",
-		object: "chat.completion.chunk",
-		choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }],
-	})}`,
-	`data: ${JSON.stringify({
-		choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-	})}`,
-	"data: [DONE]",
-	"",
-].join("\n\n");
+const successSse = (usage?: object): string =>
+	[
+		`data: ${JSON.stringify({
+			id: "fixture",
+			object: "chat.completion.chunk",
+			choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }],
+		})}`,
+		`data: ${JSON.stringify({
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+			usage,
+		})}`,
+		"data: [DONE]",
+		"",
+	].join("\n\n");
 
 function codeAgentModel(): Model<"openai-completions"> {
 	const model = getCodeAgentModels()[0];
@@ -35,8 +38,8 @@ function codeAgentModel(): Model<"openai-completions"> {
 	return model;
 }
 
-function successResponse(): Response {
-	return new Response(SUCCESS_SSE, { headers: { "content-type": "text/event-stream" } });
+function successResponse(usage?: object): Response {
+	return new Response(successSse(usage), { headers: { "content-type": "text/event-stream" } });
 }
 
 type ErrorEvent = Extract<AssistantMessageEvent, { type: "error" }>;
@@ -46,6 +49,36 @@ function errorEvent(events: AssistantMessageEvent[]): ErrorEvent {
 	if (!event) throw new Error("Expected an error event");
 	return event;
 }
+
+test("CodeAgent sends the gateway output cap and records streamed reasoning usage", async () => {
+	const requests: Record<string, unknown>[] = [];
+	const cache = new CodeAgentTokenCache(() => TOKEN_A);
+	const fetchResponse: NonNullable<OpenAICompletionsOptions["fetch"]> = async (_input, init) => {
+		requests.push(JSON.parse(String(init?.body)));
+		return successResponse({
+			prompt_tokens: 11240,
+			completion_tokens: 41,
+			total_tokens: 11281,
+			prompt_tokens_details: { cached_tokens: 11136 },
+			output_tokens_details: { reasoning_tokens: 30 },
+		});
+	};
+	const model = codeAgentModel();
+	const result = await streamCodeAgent(model, context, { fetch: fetchResponse }, cache).result();
+
+	expect(result.stopReason).toBe("stop");
+	expect(result.usage).toMatchObject({ output: 41, totalTokens: 11281, reasoningTokens: 30 });
+	expect(requests[0]).toMatchObject({ max_tokens: 65536, tool_stream: true });
+	expect(requests[0]).not.toHaveProperty("max_completion_tokens");
+
+	await streamCodeAgent(
+		model,
+		context,
+		{ fetch: fetchResponse, maxTokens: 8, disableReasoning: true },
+		cache,
+	).result();
+	expect(requests[1]).toMatchObject({ max_tokens: 8, thinking: { type: "disabled" } });
+});
 
 describe("CodeAgent credentials", () => {
 	test.skipIf(process.platform !== "win32")(
