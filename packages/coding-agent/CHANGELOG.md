@@ -75,6 +75,7 @@
 
 ### Fixed
 
+- On Windows, deleting a session with SQL or Redis storage now removes its artifacts instead of leaving them orphaned after the transcript is gone.
 - Undo after rewinding returns to the original point in the session, even if it ended with an unanswered prompt.
 - Compact mode restores completed background Bash and Eval file diffs when reopening a session.
 - On Linux kernels where `process_vm_readv` is unavailable, shell filesystem change tracking now reports seccomp tracking as unsupported instead of silently losing child-process changes.

@@ -151,6 +151,20 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		]);
 	});
 
+	it("treats backslashes in artifact paths as separators only on Windows", async () => {
+		const { client, storage } = await createSqlite();
+		const sessionPath = "/sessions/p/s1.jsonl";
+		const otherPath = "/sessions/p/s1\\other.jsonl";
+		await storage.writeText(sessionPath, "session");
+		await storage.writeText(otherPath, "other");
+
+		await storage.deleteSessionWithArtifacts(sessionPath);
+
+		expect(await selectRows(client, `SELECT path FROM omp_session_files`)).toEqual(
+			process.platform === "win32" ? [] : [{ path: otherPath }],
+		);
+	});
+
 	it("rename moves content and mtime over an existing destination; same-path keeps the row; missing → ENOENT", async () => {
 		const { client, storage } = await createSqlite();
 		await storage.writeText("/sessions/p/a.jsonl", "from-a\n");

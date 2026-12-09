@@ -417,11 +417,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			content = await this.readText(sessionPath);
 		} catch {}
 
-		const artifactsDir = sessionPath.slice(0, -6);
+		const windows = path.sep === "\\";
+		const rawDir = sessionPath.slice(0, -6);
+		const artifactsDir = windows ? rawDir.replaceAll("\\", "/") : rawDir;
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
 		const paths = [sessionPath];
 		for (const key of this.#index.keys()) {
-			if (key.startsWith(prefix)) paths.push(key);
+			const candidate = windows ? key.replaceAll("\\", "/") : key;
+			if (candidate.startsWith(prefix)) paths.push(key);
 		}
 
 		for (const path of paths) await this.#awaitPath(path);

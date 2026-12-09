@@ -30,6 +30,16 @@
 
 v19.4.9（`67e3ac158b31c811b126d7e0e201ce62c60001b7`）复核：保留现有本地修复。Git 的 `core.hooksPath` 展开修复没有改变 Reftable 补丁读取；Browser Relay 共用每个标签页的调试连接，没有替代浮层按当前会话归属路由；粘贴新增的密钥选项没有改变批量取消与回退的次序。上游仍未改动 Unix 超时的进程身份判断、VFS 重新打开、公共 Spotlight 和 Mnemopi 凭据选择、子代理恢复集合持久化及 JS Eval 子进程输出通道。上游会话导航改为原地移动，没有替代定时提示的持久确认或 SDK 按根会话释放子代理。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
 
+##### Windows session deletion leaves artifacts orphaned in SQL/Redis storage
+
+- 基线：`67e3ac158b31c811b126d7e0e201ce62c60001b7`（v19.4.9；`packages/coding-agent/src/session/indexed-session-storage.ts` 与该基线零差异）。
+- 症状：Windows 上用 SQL/Redis 存储删除会话时，transcript 被删但其 artifacts 未被删除，永久留存在 SQL 表/Redis 与进程索引中；transcript 已消失后重试删除会提前 ENOENT 退出，孤儿无法经正常路径清除。`session-delete-purge-order.test.ts` 两用例失败（artifact 删除失败注入未触发、Redis strings 残留 1）。
+- 根因：`deleteSessionWithArtifacts` 收集 artifact 路径时用硬编码 `/` 前缀做 `startsWith`，而索引 key 是 `path.join` 拼装的 Windows 反斜杠路径，比较恒不匹配，artifact 从未进入待删列表。
+- 本地修复：`packages/coding-agent/src/session/indexed-session-storage.ts` 比较前将前缀与 key 两侧的 `\` 统一替换为 `/`，待删列表保留原始 key 供后端删除。
+- 回归验证：Windows 单文件重跑 `session-delete-purge-order.test.ts` 7/7、`sql-session-storage.test.ts` 17/17、`redis-session-storage.test.ts` 9/9。
+- 上游状态：未提交。
+- 移除条件：上游删除路径收集按平台分隔符匹配（或索引 key 统一规范化），且 Windows 上删除会话后 artifact 行/string 均被清除。
+
 ##### Undo after rewinding can drop an unanswered prompt
 
 - 基线：`67e3ac158b31c811b126d7e0e201ce62c60001b7`（v19.4.9）。
