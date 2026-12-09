@@ -4,6 +4,8 @@
 	"exclude": [
 		"examples/extensions/with-deps",
 		"scripts/openspec-vendor-entry.ts",
-		"src/vendor/openwiki/src/visualize/client.ts"
+		"scripts/openwiki-core-entry.ts",
+		"scripts/openwiki-viewer-entry.ts",
+		"../../vendor/openwiki/src/visualize/client.ts"
 	]
 }

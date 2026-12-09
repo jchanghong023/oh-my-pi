@@ -42,9 +42,13 @@
 		"dist/*.node",
 		"dist/*.json-*.zst",
 		"dist/bundled-workflows.tar*.gz",
+		"dist/openwiki-core.js",
+		"dist/openwiki-viewer.js",
 		"dist/openspec-vendor.js",
 		"scripts",
 		"!scripts/openspec-vendor-entry.ts",
+		"!scripts/openwiki-core-entry.ts",
+		"!scripts/openwiki-viewer-entry.ts",
 		"examples",
 		"README.md",
 		"CHANGELOG.md",
@@ -54,6 +58,8 @@
 	"main": "./src/index.ts",
 	"types": "./src/index.ts",
 	"imports": {
+		"#openwiki-core": "./scripts/openwiki-core-selector.js",
+		"#openwiki-viewer": "./scripts/openwiki-viewer-selector.js",
 		"#openspec-vendor": "./scripts/openspec-vendor-selector.js"
 	},
 	"exports": {

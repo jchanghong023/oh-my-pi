@@ -1,0 +1,15 @@
+{
+  "name": "@oh-my-pi/openwiki-vendor",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned OpenWiki upstream copy used by OMP; not published",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "jsdom": "30.1.3",
+    "marked": "18.3.0",
+    "mermaid": "11.16.0",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  }
+}

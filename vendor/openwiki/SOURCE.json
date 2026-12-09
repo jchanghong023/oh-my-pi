@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "upstream": "langchain-ai/openwiki",
+  "commit": "2fa8776fdb2e96a8d0b7f7b2fb3f38306ee5af39",
+  "license": "MIT (see LICENSE)",
+  "patch": "patches/openwiki-omp.patch",
+  "included": [
+    "src/agent/*",
+    "src/claims/brains/code/*",
+    "src/claims/core/*",
+    "src/claims/evidence/repository/*",
+    "src/config/*",
+    "src/generation/*",
+    "src/integrations/core/*",
+    "src/integrations/install/atomic-file.ts",
+    "src/linking/wiki-workspaces.ts",
+    "src/mermaid/*",
+    "src/okf/*",
+    "src/platform/diagnostics.ts",
+    "src/platform/fs-errors.ts",
+    "src/platform/language.ts",
+    "src/platform/windows-acl.ts",
+    "src/retrieval/wiki.ts",
+    "src/setup/onboarding.ts",
+    "src/version.ts",
+    "src/visualize/*",
+    "assets/visualizer/* (pinned browser dependencies and licenses; see assets/visualizer/NOTICE.txt)"
+  ],
+  "adaptations": [
+    "The patch applies to the selected upstream src/ files, not the complete upstream tree.",
+    "The host's dispatch, confined filesystem, Git, source reads and viewer asset loading live in packages/coding-agent/src/openwiki/.",
+    "Vendored changes connect those adapters and preserve upstream lifecycle and viewing while omitting independent model, installer and scheduling features."
+  ],
+  "excluded": [
+    ".git",
+    "src/agent/agent-backend.ts, bob.ts and model/provider/auth modules",
+    "src/connectors/**",
+    "src/telemetry/**",
+    "src/scheduling/**",
+    "src/setup/credentials*",
+    "src/cli/**",
+    "src/integrations/install installer and config adapters",
+    "src/model-availability.ts",
+    "src/ingestion/**, examples/, scripts/, static/, skills/, evals/, tests/"
+  ],
+  "runtimeDependencies": {
+    "zod": "4.6.7",
+    "yaml": "2.9.1",
+    "marked": "18.3.0",
+    "mermaid": "11.16.0",
+    "jsdom": "30.1.3"
+  }
+}

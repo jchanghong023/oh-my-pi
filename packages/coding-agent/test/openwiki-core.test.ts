@@ -3,8 +3,8 @@ import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node
 import os from "node:os";
 import path from "node:path";
 import { createOpenWikiSession, type OpenWikiApprovalScope, type OpenWikiSession } from "../src/openwiki/core.js";
-import { OpenWikiLocalShellBackend } from "../src/vendor/openwiki/src/agent/docs-only-backend.js";
-import { readSourceFile } from "../src/vendor/openwiki/src/integrations/core/research-tools.js";
+import { OpenWikiLocalShellBackend } from "../src/openwiki/confined-fs-backend.js";
+import { readSourceFile } from "../src/openwiki/research-tools.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const temporaryRoots: string[] = [];

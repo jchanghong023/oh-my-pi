@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { withFileLock } from "../../../../packages/coding-agent/src/openwiki/file-lock.js";
 import { OpenWikiLocalShellBackend } from "../agent/docs-only-backend.js";
 import { OpenWikiIgnore } from "../agent/openwiki-ignore.js";
 import type { RunContext } from "../agent/types.js";

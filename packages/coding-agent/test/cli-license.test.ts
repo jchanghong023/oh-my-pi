@@ -21,9 +21,7 @@ it("prints the OMP license with CLI, OpenWiki and native notices on the exact to
 		Bun.file(path.join(repoRoot, "packages/coding-agent/LICENSE")).text(),
 		Bun.file(path.join(repoRoot, "packages/coding-agent/THIRD-PARTY-NOTICES.txt")).text(),
 		Bun.file(path.join(repoRoot, "packages/natives/THIRD-PARTY-NOTICES.txt")).text(),
-		...vendorLicenses.map(relativePath =>
-			Bun.file(path.join(repoRoot, "packages/coding-agent/src", relativePath)).text(),
-		),
+		...vendorLicenses.map(relativePath => Bun.file(path.join(repoRoot, relativePath)).text()),
 	]);
 
 	expect(exitCode).toBe(0);

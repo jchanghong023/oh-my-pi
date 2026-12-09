@@ -6,12 +6,10 @@
  * `src/agent/utils.ts` at the pinned upstream baseline so the lifecycle can
  * use the same fingerprint, drift, and planner-context decisions.
  */
-import path from "node:path";
-import { readFileSync, statSync } from "node:fs";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { VcsCommitDetails, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-
-type GitRepo = NonNullable<ReturnType<typeof vcs.git>>;
-type CommitDetails = Awaited<ReturnType<GitRepo["commitDetails"]>>;
 
 type PathListing = {
 	tracked: string[];
@@ -31,10 +29,7 @@ export interface OpenWikiNativeVcs {
 	}>;
 	changedPaths(root: string, baseGitHead?: string): Promise<string[]>;
 	committedPaths(root: string, baseGitHead: string): Promise<string[]>;
-	commitContext(
-		root: string,
-		baseGitHead: string,
-	): Promise<Array<{ sha: string; subject: string; body: string }>>;
+	commitContext(root: string, baseGitHead: string): Promise<Array<{ sha: string; subject: string; body: string }>>;
 }
 
 /** A checkout whose repository format OMP cannot read without external Git. */
@@ -55,7 +50,7 @@ const COMMIT_CONTEXT_MAX_SUBJECT_CHARS = 200;
 const COMMIT_CONTEXT_MAX_BODY_CHARS = 400;
 const COMMIT_CONTEXT_MAX_TOTAL_CHARS = 6000;
 
-function openGit(root: string): GitRepo {
+function openGit(root: string): VcsGitRepo {
 	const repo = vcs.git(root);
 	if (!repo) {
 		if (vcs.isPureJj(root)) {
@@ -94,19 +89,19 @@ function openGit(root: string): GitRepo {
  */
 function isBareGitDirectory(candidate: string): boolean {
 	try {
-		if (!statSync(path.join(candidate, "HEAD")).isFile()) return false;
+		if (!fs.statSync(path.join(candidate, "HEAD")).isFile()) return false;
 		let commonDir = candidate;
 		try {
-			if (statSync(path.join(candidate, "commondir")).isFile()) {
-				const target = readFileSync(path.join(candidate, "commondir"), "utf8").trim();
+			if (fs.statSync(path.join(candidate, "commondir")).isFile()) {
+				const target = fs.readFileSync(path.join(candidate, "commondir"), "utf8").trim();
 				if (target) commonDir = path.resolve(candidate, target);
 			}
 		} catch {
 			// No commondir: a bare repository is its own common directory.
 		}
 		return (
-			statSync(path.join(commonDir, "objects")).isDirectory() &&
-			statSync(path.join(commonDir, "refs")).isDirectory()
+			fs.statSync(path.join(commonDir, "objects")).isDirectory() &&
+			fs.statSync(path.join(commonDir, "refs")).isDirectory()
 		);
 	} catch {
 		return false;
@@ -183,9 +178,7 @@ function parseStatus(output: string): Array<{ code: string; path: string }> {
 }
 
 function isOpenWikiPath(candidate: string): boolean {
-	return (
-		candidate === OPEN_WIKI_DIR || candidate.startsWith(`${OPEN_WIKI_DIR}/`)
-	);
+	return candidate === OPEN_WIKI_DIR || candidate.startsWith(`${OPEN_WIKI_DIR}/`);
 }
 
 function normalizeGitPath(value: string): string {
@@ -206,7 +199,7 @@ async function bestEffort<T>(operation: () => Promise<T>, fallback: T): Promise<
 }
 
 /** Shared read-only listing of index, untracked and porcelain status paths. */
-async function readPaths(repo: GitRepo): Promise<PathListing> {
+async function readPaths(repo: VcsGitRepo): Promise<PathListing> {
 	const [tracked, untracked, statusOutput] = await Promise.all([
 		repo.lsFiles(false, true),
 		repo.lsFiles(true, true),
@@ -229,23 +222,20 @@ async function readPaths(repo: GitRepo): Promise<PathListing> {
 }
 
 /** Read-only tree-to-tree committed paths; missing history is best-effort empty. */
-async function committedPathsOf(repo: GitRepo, baseGitHead: string): Promise<string[]> {
-	return (
-		await bestEffort(
-			() => repo.changedFiles({ base: baseGitHead, head: "HEAD" }),
-			[],
-		)
-	)
+async function committedPathsOf(repo: VcsGitRepo, baseGitHead: string): Promise<string[]> {
+	return (await bestEffort(() => repo.changedFiles({ base: baseGitHead, head: "HEAD" }), []))
 		.map(normalizeGitPath)
 		.filter(Boolean);
 }
 
 /** Removes control characters from commit text, keeping tab and newline. */
 function stripControlCharacters(value: string): string {
-	return value
-		.replace(/\r/gu, "")
-		// eslint-disable-next-line no-control-regex
-		.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, "");
+	return (
+		value
+			.replace(/\r/gu, "")
+			// eslint-disable-next-line no-control-regex
+			.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, "")
+	);
 }
 
 /** Truncates text without splitting a surrogate pair. */
@@ -257,9 +247,7 @@ function truncateCodePoints(value: string, limit: number): string {
 /** `%s`/`%b` equivalent of a native commit's raw message, without a signature. */
 function splitCommitMessage(message: string): { subject: string; body: string } {
 	const lines = message.split("\n");
-	const signature = lines.findIndex((line) =>
-		/^-----BEGIN (?:PGP|SSH) SIGNATURE-----$/u.test(line),
-	);
+	const signature = lines.findIndex(line => /^-----BEGIN (?:PGP|SSH) SIGNATURE-----$/u.test(line));
 	const textLines = signature === -1 ? lines : lines.slice(0, signature);
 	return {
 		subject: textLines[0] ?? "",
@@ -286,9 +274,7 @@ export function createNativeVcs(): OpenWikiNativeVcs {
 
 		async headSha(root: string): Promise<string | undefined> {
 			const sha = await bestEffort(() => openGit(root).headSha(), null);
-			return sha !== null && sha !== undefined && GIT_OBJECT_ID_PATTERN.test(sha)
-				? sha
-				: undefined;
+			return sha !== null && sha !== undefined && GIT_OBJECT_ID_PATTERN.test(sha) ? sha : undefined;
 		},
 
 		async readableCommit(root: string, sha: string): Promise<boolean> {
@@ -321,9 +307,7 @@ export function createNativeVcs(): OpenWikiNativeVcs {
 			for (const candidate of await bestEffort(async () => {
 				const listed = await readPaths(repo);
 				return [
-					...listed.status
-						.filter((entry) => entry.code !== "??")
-						.map((entry) => entry.path),
+					...listed.status.filter(entry => entry.code !== "??").map(entry => entry.path),
 					...listed.untracked,
 				];
 			}, [] as string[])) {
@@ -331,7 +315,7 @@ export function createNativeVcs(): OpenWikiNativeVcs {
 			}
 			return [...paths]
 				.filter(Boolean)
-				.filter((candidate) => !isOpenWikiPath(candidate))
+				.filter(candidate => !isOpenWikiPath(candidate))
 				.sort(compareStrings);
 		},
 
@@ -353,7 +337,7 @@ export function createNativeVcs(): OpenWikiNativeVcs {
 			let remaining = COMMIT_CONTEXT_MAX_TOTAL_CHARS;
 			for (const sha of shas) {
 				if (commits.length >= COMMIT_CONTEXT_MAX_COMMITS || remaining <= 0) break;
-				let details: CommitDetails;
+				let details: VcsCommitDetails;
 				let paths: string[];
 				try {
 					details = await repo.commitDetails(sha);
@@ -364,20 +348,14 @@ export function createNativeVcs(): OpenWikiNativeVcs {
 								base: details.parents[0],
 								head: sha,
 							})
-						: (await repo.lsTree(sha, [])).map((entry) => entry.path);
+						: (await repo.lsTree(sha, [])).map(entry => entry.path);
 				} catch {
 					continue;
 				}
-				if (
-					!GIT_OBJECT_ID_PATTERN.test(details.sha) ||
-					paths.length === 0 ||
-					paths.every(isOpenWikiPath)
-				) {
+				if (!GIT_OBJECT_ID_PATTERN.test(details.sha) || paths.every(isOpenWikiPath)) {
 					continue;
 				}
-				const { subject: rawSubject, body: rawBody } = splitCommitMessage(
-					details.message,
-				);
+				const { subject: rawSubject, body: rawBody } = splitCommitMessage(details.message);
 				const subject = truncateCodePoints(
 					stripControlCharacters(rawSubject).trim(),
 					Math.min(COMMIT_CONTEXT_MAX_SUBJECT_CHARS, remaining),

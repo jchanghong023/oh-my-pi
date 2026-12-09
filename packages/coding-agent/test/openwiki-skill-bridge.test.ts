@@ -7,11 +7,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { skillCapability } from "@oh-my-pi/pi-coding-agent/capability/skill";
 import "@oh-my-pi/pi-coding-agent/discovery";
-import { loadProvider } from "./helpers/tcodingagen30-discovery-builtin";
+import { saveWikiWorkspaces } from "../../../vendor/openwiki/src/linking/wiki-workspaces";
 import { BUNDLED_JCH_SKILL_PROVIDER } from "../src/discovery/bundled-jch";
-import { saveWikiWorkspaces } from "../src/vendor/openwiki/src/linking/wiki-workspaces";
 import { tryParseOpenWikiCell } from "../src/eval/openwiki-bridge";
 import { EvalTool } from "../src/tools/eval";
+import { loadProvider } from "./helpers/tcodingagen30-discovery-builtin";
 import { evalToolSandbox } from "./helpers/codingagen-11";
 import { commitFiles, initRepo } from "./helpers/tcodingagen38";
 

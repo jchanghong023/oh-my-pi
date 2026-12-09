@@ -1,11 +1,8 @@
 import * as path from "node:path";
-import { loadVisualizerAssets } from "../src/vendor/openwiki/src/visualize/assets.js";
-import type { OpenWikiVisualizerAssetBundle } from "../src/vendor/openwiki/src/visualize/assets.generated.js";
+import { loadVisualizerAssets } from "../../../vendor/openwiki/src/visualize/assets.js";
+import type { OpenWikiVisualizerAssetBundle } from "../src/openwiki/visualizer/assets.generated.js";
 
-const visualizeDir = path.resolve(import.meta.dir, "../src/vendor/openwiki/src/visualize");
-
-/** Module replaced during a build; its checkout version holds empty strings. */
-const GENERATED_MODULE = path.join(visualizeDir, "assets.generated.ts");
+const GENERATED_MODULE = path.resolve(import.meta.dir, "../src/openwiki/visualizer/assets.generated.ts");
 
 /** SHA-384 (base64) pinned by upstream `src/visualize/page.ts` at the fixed commit. */
 const UPSTREAM_SRI = [

@@ -7,9 +7,7 @@ import { createNativeVcs, OpenWikiVcsUnsupportedError } from "./native-vcs.js";
 const temporaryDirectories: string[] = [];
 
 afterAll(async () => {
-	await Promise.all(
-		temporaryDirectories.map((dir) => rm(dir, { recursive: true, force: true })),
-	);
+	await Promise.all(temporaryDirectories.map(dir => rm(dir, { recursive: true, force: true })));
 });
 
 async function tempDir(prefix: string): Promise<string> {
@@ -35,9 +33,7 @@ async function countObjects(root: string): Promise<number> {
 	const entries = await readdir(objects, { withFileTypes: true });
 	let count = 0;
 	for (const entry of entries) {
-		count += entry.isDirectory()
-			? (await readdir(path.join(objects, entry.name))).length
-			: 1;
+		count += entry.isDirectory() ? (await readdir(path.join(objects, entry.name))).length : 1;
 	}
 	return count;
 }
@@ -161,12 +157,11 @@ describe("OpenWiki native VCS adapter", () => {
 		expect(changed).toContain("src/a.ts");
 		expect(changed).toContain("staged.txt");
 		expect(changed).toContain("loose.txt");
-		expect(changed.some((entry) => entry.startsWith("openwiki/"))).toBe(false);
+		expect(changed.some(entry => entry.startsWith("openwiki/"))).toBe(false);
 		const committed = await vcs.committedPaths(root, base);
 		expect(committed).toContain("openwiki/generated.md");
 		expect(committed).toContain("src/a.ts");
 		expect(committed).not.toContain("loose.txt");
-
 
 		expect(await vcs.changedPaths(root)).toEqual(["loose.txt", "staged.txt"]);
 	});
@@ -205,8 +200,6 @@ describe("OpenWiki native VCS adapter", () => {
 	test("rejects a Git directory without a work tree with an explicit diagnostic", async () => {
 		const root = await tempDir("openwiki-native-vcs-bare-");
 		git(root, "init", "-q", "--bare", "-b", "main");
-		await expect(vcs.repositoryRoot(root)).rejects.toBeInstanceOf(
-			OpenWikiVcsUnsupportedError,
-		);
+		await expect(vcs.repositoryRoot(root)).rejects.toBeInstanceOf(OpenWikiVcsUnsupportedError);
 	});
 });

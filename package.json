@@ -9,7 +9,8 @@
 		"packages": [
 			"packages/*",
 			"python/robomp/web",
-			"vendor/openspec"
+			"vendor/openspec",
+			"vendor/openwiki"
 		],
 		"catalog": {
 			"@babel/generator": "^8.1.3",

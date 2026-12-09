@@ -1,0 +1,5565 @@
+diff --git a/src/agent/docs-only-backend.ts b/src/agent/docs-only-backend.ts
+index 21df4d6..e3a116c 100644
+--- a/src/agent/docs-only-backend.ts
++++ b/src/agent/docs-only-backend.ts
+@@ -1,755 +1,2 @@
+-import path from "node:path";
+-import {
+-  LocalShellBackend,
+-  type DeleteResult,
+-  type EditResult,
+-  type ExecuteResponse,
+-  type FileDownloadResponse,
+-  type FileUploadResponse,
+-  type GlobResult,
+-  type GrepResult,
+-  type LocalShellBackendOptions,
+-  type LsResult,
+-  type ReadRawResult,
+-  type ReadResult,
+-  type WriteResult,
+-} from "deepagents";
+-import { OPEN_WIKI_DIR } from "../config/constants.js";
+-import { OPENWIKI_IGNORE_FILE, OpenWikiIgnore } from "./openwiki-ignore.js";
+-import type { OpenWikiOutputMode } from "./types.js";
+-
+-/**
+- * ToolMessage metadata key under which a successful mutation records the path it wrote.
+- */
+-export const MUTATION_PATH_METADATA_KEY = "openwikiMutationPath";
+-
+-/**
+- * Options for {@link OpenWikiLocalShellBackend}, extending the deepagents shell backend options.
+- */
+-type OpenWikiBackendOptions = LocalShellBackendOptions & {
+-  /**
+-   * Confine writes to the `openwiki/` docs tree; always enforced in repository mode.
+-   *
+-   * @default true in repository mode
+-   */
+-  docsOnly?: boolean;
+-
+-  /**
+-   * Rules that exclude paths from all agent filesystem/shell access.
+-   *
+-   * @default an inactive ruleset (no exclusions)
+-   */
+-  openWikiIgnore?: OpenWikiIgnore;
+-
+-  /**
+-   * The doc-generation output target, which relaxes the docs-only write check
+-   * for `local-wiki` runs.
+-   *
+-   * @default "repository"
+-   */
+-  outputMode?: OpenWikiOutputMode;
+-
+-  /**
+-   * Exact generated pages this backend may mutate in repository docs-only mode.
+-   *
+-   * `undefined` preserves the existing repository writer behavior. An empty
+-   * array creates a read-only generated-docs backend.
+-   */
+-  writableWikiPages?: readonly string[];
+-};
+-
+-/**
+- * Shell commands the agent may run.
+- *
+- * This is a deliberate allowlist, not a denylist. `LocalShellBackend` runs
+- * commands directly on the host, so its `rootDir` and `virtualMode` options do
+- * not confine shell execution. We cannot statically prove an arbitrary shell
+- * command is workspace-safe (variable expansion, command substitution,
+- * `find -exec`, `cd` + relative paths, and so on all defeat naive command
+- * scanning). Permit only the few commands that the agent workflow needs and
+- * that cannot read outside the workspace. Each entry is fully anchored
+- * (`^...$`) so it cannot be prefixed or chained with a second command.
+- * Discovery and reads must instead go through the gated filesystem tools. See
+- * {@link isAllowedShellCommand}.
+- */
+-const allowedShellCommands = [
+-  /^pwd$/u,
+-  /^git[ \t]+(?:--no-pager[ \t]+)?rev-parse[ \t]+HEAD$/u,
+-];
+-
+-/**
+- * Determine whether a glob attempts unbounded discovery from the repository
+- * root. OpenWiki prompts already prohibit this shape because it is expensive;
+- * rejecting it in the backend also avoids upstream traversal of a worktree's
+- * file-backed `.git` pointer as though it were a directory.
+- *
+- * @param pattern - Glob pattern supplied by the agent.
+- * @param searchPath - Optional virtual search root.
+- *
+- * @returns Whether the request is an unbounded repository-root glob.
+- */
+-function isBroadRootGlob(pattern: string, searchPath?: string): boolean {
+-  const searchesRoot =
+-    searchPath === undefined || searchPath === "" || searchPath === "/";
+-  const normalizedPattern = pattern.replace(/^\/+|\/+$/gu, "");
+-
+-  return searchesRoot && ["**", "**/*", "**/**"].includes(normalizedPattern);
+-}
+-
+-/**
+- * Determine whether a glob explicitly targets Git's private metadata.
+- *
+- * @param pattern - Glob pattern supplied by the agent.
+- * @param searchPath - Optional virtual search root.
+- *
+- * @returns Whether either input names a `.git` path component.
+- */
+-function targetsGitMetadata(pattern: string, searchPath?: string): boolean {
+-  return [pattern, searchPath ?? ""].some((value) =>
+-    /(?:^|[\\/])\.git(?:[\\/]|$)/u.test(value),
+-  );
+-}
+-
+-/**
+- * Recognize the upstream worktree failure raised when a glob tries to scan the
+- * file-backed `.git` pointer as a directory.
+- *
+- * @param error - Unknown failure raised by the underlying shell backend.
+- *
+- * @returns Whether the error is the specific recoverable worktree mismatch.
+- */
+-function isWorktreeGitScandirError(error: unknown): boolean {
+-  const candidate = error as NodeJS.ErrnoException;
+-
+-  return (
+-    candidate?.code === "ENOTDIR" &&
+-    typeof candidate.path === "string" &&
+-    /(?:^|[\\/])\.git$/u.test(candidate.path)
+-  );
+-}
+-
+-/**
+- * Determines whether a shell command explicitly references repository Claims state.
+- *
+- * This is defense in depth for state already hidden from filesystem discovery,
+- * not a general-purpose shell parser.
+- *
+- * @param command - Shell command requested by the model.
+- * @returns Whether the command names the OpenWiki Claims directory.
+- */
+-function referencesClaimsState(command: string): boolean {
+-  const normalized = command.replaceAll("\\", "/").toLowerCase();
+-
+-  return /(?:^|[/\s'"`=;|&()])openwiki\/\.claims(?:\/|[\s'"`=;|&()]|$)/u.test(
+-    normalized,
+-  );
+-}
+-
+-/**
+- * Process-local serialization of file operations, keyed by host path.
+- *
+- * LangChain runs every tool call of one model turn concurrently, and the
+- * upstream filesystem backend neither locks nor writes atomically: `write`
+- * truncates before writing and `edit` is a read-modify-write. Overlapping
+- * operations on one page can leave a stale tail, drop an edit, or let a read
+- * see the page empty between truncate and write. The queue is module-level
+- * because page workers and the code-owned lifecycle each build their own
+- * backend over the same files.
+- */
+-const pathOperations = new Map<string, Promise<void>>();
+-
+-/**
+- * Runs one file operation after every earlier operation on the same file.
+- *
+- * Callers must call this before their first `await` so operations issued
+- * together run in the order they were issued.
+- *
+- * @param rootDir - Absolute backend root the virtual path resolves under.
+- * @param filePath - Virtual path the operation reads or writes.
+- * @param operation - File operation to run once it holds the file.
+- * @returns The operation's result.
+- */
+-async function withPathOperation<T>(
+-  rootDir: string,
+-  filePath: string,
+-  operation: () => Promise<T>,
+-): Promise<T> {
+-  const hostPath = path.join(rootDir, normalizeVirtualPath(filePath));
+-  const previous = pathOperations.get(hostPath) ?? Promise.resolve();
+-  let release: () => void = () => undefined;
+-  const current = new Promise<void>((resolve) => {
+-    release = resolve;
+-  });
+-  pathOperations.set(hostPath, current);
+-  await previous;
+-  try {
+-    return await operation();
+-  } finally {
+-    release();
+-    if (pathOperations.get(hostPath) === current) {
+-      pathOperations.delete(hostPath);
+-    }
+-  }
+-}
+-
+-/**
+- * Filesystem/shell backend that enforces OpenWiki's access boundaries for the
+- * doc-generation agent.
+- *
+- * It wraps the deepagents `LocalShellBackend` and layers on five independent
+- * constraints:
+- *
+- * 1. Shell confinement: shell `execute` is restricted to a small allowlist because
+- *    the upstream local shell backend otherwise runs commands directly on the host.
+- * 2. `.openwikiignore` exclusion: reads/writes/edits of an ignored path are hard
+- *    denied with an error; discovery tools (`ls`/`glob`/`grep`) silently drop
+- *    ignored entries; and uploads/downloads reject ignored paths.
+- * 3. Docs-only confinement (`docsOnly`): in repository mode, writes are limited
+- *    to the `openwiki/` tree via {@link isOpenWikiDocsPath}.
+- * 4. Claims ownership: repository `.claims` sidecars are hidden from generic
+- *    tools and may only be accessed by OpenWiki's direct persistence layer.
+- * 5. Personal mode: shell execution is always denied, including delegated calls.
+- *
+- * These boundaries constrain an agent that may be prompt-injected via
+- * untrusted repository content, so path checks canonicalize before matching.
+- *
+- * Reads and mutations of one file are also serialized across every instance,
+- * so concurrent tool calls on a page apply in order (see
+- * {@link withPathOperation}).
+- */
+-export class OpenWikiLocalShellBackend extends LocalShellBackend {
+-  /**
+-   * Whether writes are confined to the `openwiki/` docs tree (repository mode).
+-   */
+-  private readonly docsOnly: boolean;
+-
+-  /**
+-   * The active `.openwikiignore` ruleset gating every path this backend touches.
+-   */
+-  private readonly openWikiIgnore: OpenWikiIgnore;
+-
+-  /**
+-   * The doc-generation output target; `local-wiki` relaxes the docs-only write check.
+-   */
+-  private readonly outputMode: OpenWikiOutputMode;
+-
+-  /**
+-   * Canonical generated pages this worker may mutate, when explicitly scoped.
+-   */
+-  private readonly writableWikiPages?: ReadonlySet<string>;
+-
+-  constructor(options: OpenWikiBackendOptions) {
+-    super(options);
+-    this.openWikiIgnore = options.openWikiIgnore ?? new OpenWikiIgnore([]);
+-    this.outputMode = options.outputMode ?? "repository";
+-    this.docsOnly =
+-      this.outputMode === "repository" || options.docsOnly === true;
+-    this.writableWikiPages = options.writableWikiPages
+-      ? new Set(options.writableWikiPages.map(normalizeVirtualPath))
+-      : undefined;
+-  }
+-
+-  /**
+-   * Read a file, hard-denying the read if the path is excluded by `.openwikiignore`.
+-   */
+-  override async read(
+-    filePath: string,
+-    offset?: number,
+-    limit?: number,
+-  ): Promise<ReadResult> {
+-    const error =
+-      this.getIgnoredPathError(filePath) ??
+-      this.getClaimsOwnershipError(filePath);
+-
+-    if (error) {
+-      return { error };
+-    }
+-
+-    return withPathOperation(this.cwd, filePath, () =>
+-      super.read(filePath, offset, limit),
+-    );
+-  }
+-
+-  /**
+-   * Read raw bytes, hard-denying the read if the path is excluded by `.openwikiignore`.
+-   */
+-  override async readRaw(filePath: string): Promise<ReadRawResult> {
+-    const error =
+-      this.getIgnoredPathError(filePath) ??
+-      this.getClaimsOwnershipError(filePath);
+-
+-    if (error) {
+-      return { error };
+-    }
+-
+-    return withPathOperation(this.cwd, filePath, () => super.readRaw(filePath));
+-  }
+-
+-  /**
+-   * Write a file, denying if the path is excluded by `.openwikiignore` or falls
+-   * outside the docs tree in docs-only mode. On success, records the mutated
+-   * path in the result metadata for the validator.
+-   */
+-  override async write(
+-    filePath: string,
+-    content: string,
+-  ): Promise<WriteResult> {
+-    const normalizedPath = normalizeVirtualPath(filePath);
+-    const error =
+-      this.getIgnoredPathError(filePath) ??
+-      this.getClaimsOwnershipError(filePath) ??
+-      this.getDocsOnlyWriteError(filePath);
+-
+-    if (error) {
+-      return { error };
+-    }
+-
+-    return withPathOperation(this.cwd, normalizedPath, async () =>
+-      markMutation(await super.write(normalizedPath, content), normalizedPath),
+-    );
+-  }
+-
+-  /**
+-   * Edit a file in place, applying the same `.openwikiignore` and docs-only
+-   * checks as {@link write} and recording the mutated path on success.
+-   */
+-  override async edit(
+-    filePath: string,
+-    oldString: string,
+-    newString: string,
+-    replaceAll?: boolean,
+-  ): Promise<EditResult> {
+-    const normalizedPath = normalizeVirtualPath(filePath);
+-    const error =
+-      this.getIgnoredPathError(filePath) ??
+-      this.getClaimsOwnershipError(filePath) ??
+-      this.getDocsOnlyWriteError(filePath);
+-
+-    if (error) {
+-      return { error };
+-    }
+-
+-    return withPathOperation(this.cwd, normalizedPath, async () =>
+-      markMutation(
+-        await super.edit(normalizedPath, oldString, newString, replaceAll),
+-        normalizedPath,
+-      ),
+-    );
+-  }
+-
+-  /**
+-   * Deletes a generated file while enforcing ignore, ownership, and docs-only rules.
+-   *
+-   * @param filePath - Virtual file path to delete.
+-   * @returns Backend deletion result with mutation metadata on success.
+-   */
+-  override async delete(filePath: string): Promise<DeleteResult> {
+-    const normalizedPath = normalizeVirtualPath(filePath);
+-    const error =
+-      this.getIgnoredPathError(filePath) ??
+-      this.getClaimsOwnershipError(filePath) ??
+-      this.getDocsOnlyWriteError(filePath);
+-    if (error) {
+-      return { error };
+-    }
+-    return withPathOperation(this.cwd, normalizedPath, async () =>
+-      markMutation(await super.delete(normalizedPath), normalizedPath),
+-    );
+-  }
+-
+-  /**
+-   * List a directory, denying if the directory itself is excluded and otherwise
+-   * filtering out any ignored entries so they never surface to the agent.
+-   */
+-  override async ls(dirPath: string): Promise<LsResult> {
+-    const error =
+-      this.getIgnoredPathError(dirPath, true) ??
+-      this.getClaimsOwnershipError(dirPath);
+-
+-    if (error) {
+-      return { error };
+-    }
+-
+-    const result = await super.ls(dirPath);
+-
+-    return {
+-      ...result,
+-      files: result.files?.filter(
+-        (file) =>
+-          !this.openWikiIgnore.ignores(file.path, file.is_dir === true) &&
+-          !this.isClaimsPath(file.path),
+-      ),
+-    };
+-  }
+-
+-  /**
+-   * Search file contents, short-circuiting to no matches if the search root is
+-   * an ignored directory and filtering out matches under any ignored path.
+-   */
+-  override async grep(
+-    pattern: string,
+-    dirPath?: string | null,
+-    glob?: string | null,
+-  ): Promise<GrepResult> {
+-    if (
+-      dirPath &&
+-      (this.openWikiIgnore.ignores(dirPath, true) || this.isClaimsPath(dirPath))
+-    ) {
+-      return { matches: [] };
+-    }
+-
+-    const result = await super.grep(pattern, dirPath ?? undefined, glob);
+-
+-    return {
+-      ...result,
+-      matches: result.matches?.filter(
+-        (match) =>
+-          !this.openWikiIgnore.ignores(match.path) &&
+-          !this.isClaimsPath(match.path),
+-      ),
+-    };
+-  }
+-
+-  /**
+-   * Expand a glob, short-circuiting to no results if the search root is an
+-   * ignored directory and filtering out any ignored files from the results.
+-   */
+-  override async glob(
+-    pattern: string,
+-    searchPath?: string,
+-  ): Promise<GlobResult> {
+-    if (isBroadRootGlob(pattern, searchPath)) {
+-      return {
+-        error:
+-          "Unbounded root globbing is disabled. Use ls at the repository root, then targeted glob or grep calls by directory and extension.",
+-      };
+-    }
+-
+-    if (targetsGitMetadata(pattern, searchPath)) {
+-      return {
+-        error:
+-          "Git metadata is private repository state and is unavailable to glob. Use `git rev-parse HEAD` when the current commit is needed.",
+-      };
+-    }
+-
+-    if (searchPath && this.isClaimsPath(searchPath)) {
+-      return { files: [] };
+-    }
+-
+-    if (searchPath && this.openWikiIgnore.ignores(searchPath, true)) {
+-      return { files: [] };
+-    }
+-
+-    let result: GlobResult;
+-
+-    try {
+-      result = await super.glob(pattern, searchPath);
+-    } catch (error) {
+-      if (isWorktreeGitScandirError(error)) {
+-        return {
+-          error:
+-            "Glob could not traverse this Git worktree safely. Use ls at the repository root, then search a specific source directory.",
+-        };
+-      }
+-
+-      throw error;
+-    }
+-
+-    return {
+-      ...result,
+-      files: result.files?.filter(
+-        (file) =>
+-          !this.openWikiIgnore.ignores(file.path, file.is_dir === true) &&
+-          !this.isClaimsDiscoveryPath(file.path, searchPath),
+-      ),
+-    };
+-  }
+-
+-  /**
+-   * Upload files, returning `permission_denied` for any path that is excluded by
+-   * `.openwikiignore` or (in docs-only mode) falls outside the `openwiki/` tree,
+-   * while still uploading the allowed ones. As a write path, this enforces the
+-   * same docs-only confinement as {@link write}/{@link edit}. Results are
+-   * returned in the original input order.
+-   */
+-  override async uploadFiles(
+-    files: Array<[string, Uint8Array]>,
+-  ): Promise<FileUploadResponse[]> {
+-    const allowedFiles = files.filter(
+-      ([filePath]) => !this.isWriteBlocked(filePath),
+-    );
+-
+-    if (allowedFiles.length === files.length) {
+-      return super.uploadFiles(files);
+-    }
+-
+-    const allowedResults = await super.uploadFiles(allowedFiles);
+-    const resultsByPath = new Map(
+-      allowedResults.map((result) => [result.path, result]),
+-    );
+-
+-    return files.map(([filePath]) => {
+-      if (this.isWriteBlocked(filePath)) {
+-        return { error: "permission_denied", path: filePath };
+-      }
+-
+-      return (
+-        resultsByPath.get(filePath) ?? { error: "invalid_path", path: filePath }
+-      );
+-    });
+-  }
+-
+-  /**
+-   * Download files, returning `permission_denied` for any ignored path while
+-   * still downloading the allowed ones. Results preserve the input order.
+-   */
+-  override async downloadFiles(
+-    paths: string[],
+-  ): Promise<FileDownloadResponse[]> {
+-    const allowedPaths = paths.filter(
+-      (filePath) =>
+-        !this.openWikiIgnore.ignores(filePath) && !this.isClaimsPath(filePath),
+-    );
+-
+-    if (allowedPaths.length === paths.length) {
+-      return super.downloadFiles(paths);
+-    }
+-
+-    const allowedResults = await super.downloadFiles(allowedPaths);
+-    const resultsByPath = new Map(
+-      allowedResults.map((result) => [result.path, result]),
+-    );
+-
+-    return paths.map((filePath) => {
+-      if (
+-        this.openWikiIgnore.ignores(filePath) ||
+-        this.isClaimsPath(filePath)
+-      ) {
+-        return { content: null, error: "permission_denied", path: filePath };
+-      }
+-
+-      return (
+-        resultsByPath.get(filePath) ?? {
+-          content: null,
+-          error: "invalid_path",
+-          path: filePath,
+-        }
+-      );
+-    });
+-  }
+-
+-  /**
+-   * Refuse shell execution in personal mode. Repository runs allow only narrow
+-   * maintenance commands because the underlying backend executes on the host.
+-   */
+-  override async execute(command: string): Promise<ExecuteResponse> {
+-    // Personal agents consume untrusted connector content, including during
+-    // unattended ingestion. Enforce this at the backend as well as the tool
+-    // surface so delegated or stale tool calls cannot reach the host shell.
+-    if (this.outputMode === "local-wiki") {
+-      return {
+-        exitCode: 1,
+-        output:
+-          "Shell execution is disabled in personal mode. Use wiki filesystem tools and openwiki_read_raw_item for connector evidence.",
+-        truncated: false,
+-      };
+-    }
+-
+-    if (this.outputMode === "repository" && referencesClaimsState(command)) {
+-      return {
+-        exitCode: 1,
+-        output:
+-          "OpenWiki Claims state is implementation-owned and unavailable to shell execute.",
+-        truncated: false,
+-      };
+-    }
+-
+-    if (!isAllowedShellCommand(command)) {
+-      return {
+-        exitCode: 1,
+-        output: `Shell execute is restricted because it cannot be confined to the OpenWiki workspace. Use the file tools instead (read_file, ls, glob, grep).${this.openWikiIgnore.isActive ? ` ${OPENWIKI_IGNORE_FILE} rules also remain enforced there.` : ""}`,
+-        truncated: false,
+-      };
+-    }
+-
+-    return super.execute(command);
+-  }
+-
+-  /**
+-   * Return a refusal message when a write escapes the docs tree in docs-only
+-   * mode, or `null` if the write is allowed. Always allows in `local-wiki` mode
+-   * or when the path is under `openwiki/`.
+-   */
+-  private getDocsOnlyWriteError(filePath: string): string | null {
+-    if (!this.docsOnly || this.outputMode === "local-wiki") {
+-      return null;
+-    }
+-
+-    if (!isOpenWikiDocsPath(filePath)) {
+-      return `OpenWiki repository runs may only write under /${OPEN_WIKI_DIR}/. Refused path: ${filePath}`;
+-    }
+-
+-    if (
+-      this.writableWikiPages !== undefined &&
+-      !this.writableWikiPages.has(normalizeVirtualPath(filePath))
+-    ) {
+-      return `This OpenWiki worker may not modify ${filePath}.`;
+-    }
+-
+-    return null;
+-  }
+-
+-  /**
+-   * Return a refusal message when a path is excluded by `.openwikiignore`, or
+-   * `null` if it is allowed.
+-   */
+-  private getIgnoredPathError(
+-    filePath: string,
+-    isDirectory = false,
+-  ): string | null {
+-    if (!this.openWikiIgnore.ignores(filePath, isDirectory)) {
+-      return null;
+-    }
+-
+-    return `Path is excluded by ${OPENWIKI_IGNORE_FILE}: ${filePath}`;
+-  }
+-
+-  /**
+-   * Returns a refusal when a repository path resolves inside Claims state.
+-   *
+-   * @param filePath - Candidate virtual repository path.
+-   * @returns Ownership error, or `null` when generic access is allowed.
+-   */
+-  private getClaimsOwnershipError(filePath: string): string | null {
+-    if (!this.isClaimsPath(filePath)) {
+-      return null;
+-    }
+-
+-    return `OpenWiki Claims state is implementation-owned: ${filePath}`;
+-  }
+-
+-  /**
+-   * Determines whether a path is reserved Claims state for this output mode.
+-   *
+-   * @param filePath - Candidate virtual path.
+-   * @returns Whether the repository Claims boundary applies.
+-   */
+-  private isClaimsPath(filePath: string): boolean {
+-    return this.outputMode === "repository" && isClaimsStatePath(filePath);
+-  }
+-
+-  /**
+-   * Resolves search-relative glob results before checking Claims ownership.
+-   *
+-   * @param filePath - Path returned by the underlying discovery operation.
+-   * @param searchPath - Virtual discovery root.
+-   * @returns Whether the discovered entry belongs to Claims state.
+-   */
+-  private isClaimsDiscoveryPath(
+-    filePath: string,
+-    searchPath?: string,
+-  ): boolean {
+-    if (this.isClaimsPath(filePath)) {
+-      return true;
+-    }
+-    if (!searchPath || searchPath === "/") {
+-      return false;
+-    }
+-
+-    return this.isClaimsPath(
+-      path.posix.join(searchPath.replaceAll("\\", "/"), filePath),
+-    );
+-  }
+-
+-  /**
+-   * Whether writing to a path is disallowed, combining the `.openwikiignore`
+-   * exclusion and the docs-only confinement checks that {@link write} and
+-   * {@link edit} apply. Used by batch write paths that cannot short-circuit on a
+-   * single error message.
+-   */
+-  private isWriteBlocked(filePath: string): boolean {
+-    return (
+-      this.openWikiIgnore.ignores(filePath) ||
+-      this.isClaimsPath(filePath) ||
+-      this.getDocsOnlyWriteError(filePath) !== null
+-    );
+-  }
+-}
+-
+-/**
+- * Carries a successful mutation's file path into the ToolMessage metadata used by the validator.
+- */
+-function markMutation<Result extends WriteResult | EditResult | DeleteResult>(
+-  result: Result,
+-  filePath: string,
+-): Result {
+-  const mutableResult = result as Result & {
+-    metadata?: Record<string, unknown>;
+-  };
+-  if (!result.error) {
+-    mutableResult.metadata = {
+-      ...mutableResult.metadata,
+-      [MUTATION_PATH_METADATA_KEY]: result.path ?? filePath,
+-    };
+-  }
+-  return mutableResult;
+-}
+-
+-/**
+- * Determines whether a virtual path resolves inside OpenWiki-owned Claims state.
+- *
+- * @param filePath - Candidate virtual repository path.
+- * @returns Whether the normalized path is the Claims directory or its descendant.
+- */
+-export function isClaimsStatePath(filePath: string): boolean {
+-  const normalized = path.posix
+-    .normalize(filePath.replaceAll("\\", "/"))
+-    .toLowerCase();
+-  const absolute = normalized.startsWith("/") ? normalized : `/${normalized}`;
+-
+-  return (
+-    absolute === "/openwiki/.claims" ||
+-    absolute.startsWith("/openwiki/.claims/")
+-  );
+-}
+-
+-/**
+- * Whether a path resolves to somewhere inside the `openwiki/` docs tree.
+- *
+- * The path is canonicalized (backslashes, leading slashes, and `.`/`..`
+- * segments collapsed) before the prefix check so a path such as
+- * `/openwiki/../AGENTS.md` cannot escape the confinement.
+- */
+-export function isOpenWikiDocsPath(filePath: string): boolean {
+-  const slashed = filePath.trim().replace(/\\/gu, "/");
+-  // Collapse `..`/`.` segments before the prefix check so a path like
+-  // "/openwiki/../AGENTS.md" cannot escape the openwiki/ confinement.
+-  const normalized = path.posix.normalize(`/${slashed.replace(/^\/+/u, "")}`);
+-  const virtualPath = normalized.replace(/^\/+/u, "");
+-
+-  return (
+-    virtualPath === OPEN_WIKI_DIR || virtualPath.startsWith(`${OPEN_WIKI_DIR}/`)
+-  );
+-}
+-
+-/**
+- * Converts a model-facing path into one canonical absolute virtual path.
+- *
+- * @param filePath - Relative, absolute, or backslash-separated virtual path.
+- * @returns Canonical absolute POSIX virtual path.
+- */
+-function normalizeVirtualPath(filePath: string): string {
+-  const slashed = filePath.trim().replaceAll("\\", "/");
+-  return path.posix.normalize(`/${slashed.replace(/^\/+/, "")}`);
+-}
+-
+-/**
+- * Whether a shell command is on the {@link allowedShellCommands} allowlist.
+- */
+-function isAllowedShellCommand(command: string): boolean {
+-  const trimmedCommand = command.trim();
+-
+-  return allowedShellCommands.some((allowedCommand) =>
+-    allowedCommand.test(trimmedCommand),
+-  );
+-}
++/** Compatibility re-export: OMP's confined filesystem backend lives in reviewed source. */
++export * from "../../../../packages/coding-agent/src/openwiki/confined-fs-backend.js";
+diff --git a/src/agent/utils.ts b/src/agent/utils.ts
+index 118c254..4438322 100644
+--- a/src/agent/utils.ts
++++ b/src/agent/utils.ts
+@@ -1,4 +1,3 @@
+-import { execFile } from "node:child_process";
+ import { createHash } from "node:crypto";
+ import {
+   constants as fsConstants,
+@@ -7,7 +6,7 @@ import {
+ } from "node:fs";
+ import { lstat, open, readdir, readFile, readlink } from "node:fs/promises";
+ import path from "node:path";
+-import { promisify } from "node:util";
++import { createNativeVcs } from "../compat/native-vcs.js";
+ import {
+   OPEN_WIKI_DIR,
+   PAGE_MANIFEST_PATH,
+@@ -22,20 +21,17 @@ import {
+   getPrimaryLanguageSubtag,
+   requireResolvedLanguage,
+ } from "../platform/language.js";
+-import {
+-  readOpenWikiOnboardingConfig,
+-  readRepositoryWikiInstructions,
+-} from "../setup/onboarding.js";
++import { readRepositoryWikiInstructions } from "../setup/onboarding.js";
+ import { OPENWIKI_IGNORE_FILE, OpenWikiIgnore } from "./openwiki-ignore.js";
+ import type {
+   OpenWikiCommand,
+   OpenWikiOutputMode,
+-  OpenWikiRunOptions,
+   RunContext,
+   UpdateMetadata,
+   UpdateRunStatus,
+ } from "./types.js";
+-const execFileAsync = promisify(execFile);
++
++const vcs = createNativeVcs();
+ const LOCAL_WIKI_METADATA_PATH = ".last-update.json";
+ const REPOSITORY_RUN_STATE_BASENAME = ".run.json";
+ 
+@@ -80,7 +76,7 @@ export async function createRunContext(
+   // concrete value.
+   const effectiveLanguage = requestedLanguage ?? lastUpdate?.language ?? "en";
+   const languageContext = { language: effectiveLanguage };
+-  const wikiGoal = await readRunWikiGoal(cwd, outputMode);
++  const wikiGoal = outputMode === "repository" ? await readRepositoryWikiInstructions(cwd) : undefined;
+ 
+   return {
+     lastUpdate,
+@@ -89,17 +85,6 @@ export async function createRunContext(
+   };
+ }
+ 
+-async function readRunWikiGoal(
+-  cwd: string,
+-  outputMode: OpenWikiOutputMode,
+-): Promise<string | undefined> {
+-  if (outputMode === "repository") {
+-    return readRepositoryWikiInstructions(cwd);
+-  }
+-
+-  return (await readOpenWikiOnboardingConfig()).wikiGoal;
+-}
+-
+ /**
+  * Decides whether an update can skip its model invocation.
+  *
+@@ -146,18 +131,11 @@ export async function getUpdateNoopStatus(
+     return { shouldSkip: false, reason: "missing current git head" };
+   }
+ 
+-  const status = await runGit(cwd, [
+-    "status",
+-    "--short",
+-    "--untracked-files=all",
+-  ]);
+-  const meaningfulStatus = status
+-    .split("\n")
+-    .map((line) => line.trimEnd())
+-    .filter(Boolean)
++  const { status: statusEntries } = await vcs.listPaths(cwd);
++  const meaningfulStatus = statusEntries
++    .map(({ code, path }) => `${code} ${path}`)
+     .filter((line) => !isUpdateMetadataStatusLine(line))
+     .filter((line) => !lineReferencesIgnoredPath(line, openWikiIgnore));
+-
+   if (meaningfulStatus.length > 0) {
+     return { shouldSkip: false, reason: "worktree has changes" };
+   }
+@@ -187,10 +165,6 @@ export async function getUpdateNoopStatus(
+   };
+ }
+ 
+-export function shouldCheckUpdateNoop(options: OpenWikiRunOptions): boolean {
+-  return !options.userMessage?.trim();
+-}
+-
+ /**
+  * Records an init/update run so future updates can diff from this git head.
+  * Interrupted runs are recorded with status "interrupted" so the update
+@@ -275,19 +249,8 @@ export async function createOpenWikiContentSnapshot(
+ }
+ 
+ const SOURCE_FINGERPRINT_VERSION = "openwiki-source-fingerprint-v1";
+-const SOURCE_FINGERPRINT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+ 
+-interface SourceStatusEntry {
+-  /**
+-   * Two-column Git porcelain status code for the path.
+-   */
+-  code: string;
+ 
+-  /**
+-   * Repository-relative path decoded from NUL-delimited Git output.
+-   */
+-  path: string;
+-}
+ 
+ /**
+  * Exact repository source identity captured for one semantic plan.
+@@ -324,32 +287,12 @@ export async function createRepositorySourceSnapshot(
+     throw new Error("Repository source fingerprint requires an absolute root.");
+   }
+ 
+-  const [head, trackedOutput, untrackedOutput, statusOutput] =
+-    await Promise.all([
+-      readFingerprintHead(cwd),
+-      runFingerprintGit(cwd, ["ls-files", "--cached", "-z"]),
+-      runFingerprintGit(cwd, [
+-        "ls-files",
+-        "--others",
+-        "--exclude-standard",
+-        "-z",
+-      ]),
+-      runFingerprintGit(cwd, [
+-        "status",
+-        "--porcelain=v1",
+-        "--untracked-files=all",
+-        "--no-renames",
+-        "-z",
+-      ]),
+-    ]);
+-
+-  const trackedPaths = new Set(
+-    splitFingerprintNul(trackedOutput).map(assertFingerprintGitPath),
+-  );
+-  const candidatePaths = new Set([
+-    ...trackedPaths,
+-    ...splitFingerprintNul(untrackedOutput).map(assertFingerprintGitPath),
++  const [{ tracked, untracked, status: nativeStatus }, head] = await Promise.all([
++    vcs.listPaths(cwd),
++    vcs.head(cwd),
+   ]);
++  const trackedPaths = new Set(tracked);
++  const candidatePaths = new Set([...trackedPaths, ...untracked]);
+   if (await fingerprintEntryExists(path.join(cwd, OPENWIKI_IGNORE_FILE))) {
+     candidatePaths.add(OPENWIKI_IGNORE_FILE);
+   }
+@@ -357,7 +300,7 @@ export async function createRepositorySourceSnapshot(
+   const visiblePaths = [...candidatePaths]
+     .filter((candidate) => isFingerprintSourcePath(candidate, openWikiIgnore))
+     .sort(compareFingerprintStrings);
+-  const statusEntries = parseFingerprintStatus(statusOutput)
++  const statusEntries = nativeStatus
+     .filter(({ path: candidate }) =>
+       isFingerprintSourcePath(candidate, openWikiIgnore),
+     )
+@@ -391,108 +334,6 @@ export async function createRepositorySourceSnapshot(
+   };
+ }
+ 
+-/**
+- * Hashes every model-visible repository source input for one semantic plan.
+- *
+- * @param cwd - Absolute Git repository root.
+- * @param openWikiIgnore - Ignore rules loaded for this run.
+- * @returns A versioned `sha256:` fingerprint.
+- */
+-export async function createRepositorySourceFingerprint(
+-  cwd: string,
+-  openWikiIgnore: OpenWikiIgnore,
+-): Promise<string> {
+-  return (await createRepositorySourceSnapshot(cwd, openWikiIgnore))
+-    .fingerprint;
+-}
+-
+-/**
+- * Resolves the current commit identity, including a stable unborn-branch form.
+- */
+-async function readFingerprintHead(cwd: string): Promise<string> {
+-  try {
+-    const head = (
+-      await runFingerprintGit(cwd, ["rev-parse", "--verify", "HEAD"])
+-    ).trimEnd();
+-    if (!head) throw new Error("Git returned an empty HEAD.");
+-    return head;
+-  } catch (headError) {
+-    try {
+-      const symbolicHead = (
+-        await runFingerprintGit(cwd, ["symbolic-ref", "-q", "HEAD"])
+-      ).trimEnd();
+-      if (symbolicHead) return `unborn:${symbolicHead}`;
+-    } catch {
+-      // The original rev-parse failure is the actionable correctness error.
+-    }
+-    throw new Error("Unable to resolve repository HEAD for fingerprinting.", {
+-      cause: headError,
+-    });
+-  }
+-}
+-
+-/**
+- * Runs one bounded Git query required by source fingerprint construction.
+- */
+-async function runFingerprintGit(
+-  cwd: string,
+-  args: readonly string[],
+-): Promise<string> {
+-  try {
+-    const { stdout } = await execFileAsync("git", ["--no-pager", ...args], {
+-      cwd,
+-      encoding: "utf8",
+-      maxBuffer: SOURCE_FINGERPRINT_MAX_BUFFER_BYTES,
+-    });
+-    return stdout;
+-  } catch (error) {
+-    throw new Error(
+-      `Git failed while creating the repository source fingerprint: git ${args.join(" ")}`,
+-      { cause: error },
+-    );
+-  }
+-}
+-
+-/**
+- * Decodes a complete NUL-terminated Git record stream without filename loss.
+- */
+-function splitFingerprintNul(output: string): string[] {
+-  if (output.length === 0) return [];
+-  if (!output.endsWith("\u0000")) {
+-    throw new Error("Git returned non-NUL-terminated fingerprint output.");
+-  }
+-  return output.slice(0, -1).split("\u0000");
+-}
+-
+-/**
+- * Parses no-rename porcelain records into validated status/path pairs.
+- */
+-function parseFingerprintStatus(output: string): SourceStatusEntry[] {
+-  return splitFingerprintNul(output).map((record) => {
+-    if (record.length < 4 || record[2] !== " ") {
+-      throw new Error("Git returned malformed porcelain status output.");
+-    }
+-    return {
+-      code: record.slice(0, 2),
+-      path: assertFingerprintGitPath(record.slice(3)),
+-    };
+-  });
+-}
+-
+-/**
+- * Validates and normalizes one repository-relative path emitted by Git.
+- */
+-function assertFingerprintGitPath(value: string): string {
+-  if (!value || path.posix.isAbsolute(value)) {
+-    throw new Error(`Git returned an invalid repository path: ${value}`);
+-  }
+-  const normalized = path.posix.normalize(value);
+-  if (normalized === ".." || normalized.startsWith("../")) {
+-    throw new Error(`Git returned an escaping repository path: ${value}`);
+-  }
+-  return normalized;
+-}
+-
+ /**
+  * Selects model-visible source paths while always retaining `.openwikiignore`.
+  */
+@@ -846,53 +687,13 @@ const GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+  * (for example a repository with no commits yet) or Git cannot be read.
+  */
+ async function getGitHead(cwd: string): Promise<string | undefined> {
+-  // `runGit` merges stderr into its result, so a failed lookup would surface
+-  // git's error text as the "commit id". `--verify --quiet` prints nothing and
+-  // exits non-zero when HEAD is unborn; the id check rejects anything else.
+-  const [head] = await runGitLines(cwd, [
+-    "rev-parse",
+-    "--verify",
+-    "--quiet",
+-    "HEAD",
+-  ]);
+-
+-  return head !== undefined && GIT_OBJECT_ID_PATTERN.test(head)
+-    ? head
+-    : undefined;
++  return vcs.headSha(cwd);
+ }
+ 
+-/**
+- * Runs git commands without failing the whole run for normal git command errors.
+- */
+-async function runGit(cwd: string, args: string[]): Promise<string> {
+-  try {
+-    const { stdout, stderr } = await execFileAsync(
+-      "git",
+-      ["--no-pager", ...args],
+-      {
+-        cwd,
+-        maxBuffer: 1024 * 1024,
+-      },
+-    );
+-
+-    return [stdout.trim(), stderr.trim()].filter(Boolean).join("\n").trim();
+-  } catch (error) {
+-    if (isExecError(error)) {
+-      return [error.stdout?.trim(), error.stderr?.trim()]
+-        .filter(Boolean)
+-        .join("\n")
+-        .trim();
+-    }
+-
+-    throw error;
+-  }
+-}
+ 
+ /**
+- * Matches the two-character status field `git status --short` puts in front of
+- * each path. The field is only one character wide on the first line of a
+- * trimmed run, because `runGit` strips the leading space of an unstaged-only
+- * status such as " M openwiki/.last-update.json".
++ * Matches the two-character status code emitted by the native VCS seam and
++ * joined with one space before the repository-relative path.
+  */
+ const GIT_STATUS_LINE_PATTERN = /^[ !?ACDMRTU]{1,2} (.+)$/u;
+ 
+@@ -923,18 +724,8 @@ export async function isReadableGitCommit(
+   cwd: string,
+   gitHead: string,
+ ): Promise<boolean> {
+-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(gitHead)) return false;
+-
+-  try {
+-    await execFileAsync(
+-      "git",
+-      ["--no-pager", "cat-file", "-e", `${gitHead}^{commit}`],
+-      { cwd, maxBuffer: 1024 * 1024 },
+-    );
+-    return true;
+-  } catch {
+-    return false;
+-  }
++  if (!GIT_OBJECT_ID_PATTERN.test(gitHead)) return false;
++  return vcs.readableCommit(cwd, gitHead);
+ }
+ 
+ /**
+@@ -948,37 +739,10 @@ export async function getRepositoryChangedPaths(
+   openWikiIgnore: OpenWikiIgnore,
+   baseGitHead?: string,
+ ): Promise<string[]> {
+-  const paths = new Set<string>();
++  const paths = await vcs.changedPaths(cwd, baseGitHead);
+ 
+-  if (baseGitHead) {
+-    for (const candidate of await runGitLines(cwd, [
+-      "diff",
+-      "--name-only",
+-      `${baseGitHead}..HEAD`,
+-    ])) {
+-      paths.add(normalizeGitPath(candidate));
+-    }
+-  }
+-
+-  // Staged + unstaged tracked changes relative to HEAD.
+-  for (const candidate of await runGitLines(cwd, [
+-    "diff",
+-    "--name-only",
+-    "HEAD",
+-  ])) {
+-    paths.add(normalizeGitPath(candidate));
+-  }
+-
+-  // Untracked files.
+-  for (const candidate of await runGitLines(cwd, [
+-    "ls-files",
+-    "--others",
+-    "--exclude-standard",
+-  ])) {
+-    paths.add(normalizeGitPath(candidate));
+-  }
+-
+-  return [...paths]
++  return paths
++    .map(normalizeGitPath)
+     .filter(Boolean)
+     .filter((candidate) => !isOpenWikiPath(candidate))
+     .filter((candidate) => !openWikiIgnore.ignores(candidate))
+@@ -1005,10 +769,6 @@ export interface RepositoryCommitContext {
+   body: string;
+ }
+ 
+-const COMMIT_CONTEXT_MAX_COMMITS = 20;
+-const COMMIT_CONTEXT_MAX_SUBJECT_CHARS = 200;
+-const COMMIT_CONTEXT_MAX_BODY_CHARS = 400;
+-const COMMIT_CONTEXT_MAX_TOTAL_CHARS = 6000;
+ 
+ /**
+  * Returns the newest commit messages after a baseline for planner context.
+@@ -1027,114 +787,16 @@ export async function getRepositoryCommitContext(
+   baseGitHead?: string,
+ ): Promise<RepositoryCommitContext[]> {
+   if (!baseGitHead || openWikiIgnore.isActive) return [];
+-
+-  let stdout: string;
+-  try {
+-    // -z ends each commit with NUL, which a commit message cannot contain, and
+-    // %s is always one line, so the sha/subject/body split cannot be forged.
+-    ({ stdout } = await execFileAsync(
+-      "git",
+-      [
+-        "--no-pager",
+-        "log",
+-        "-z",
+-        "--no-merges",
+-        "--no-show-signature",
+-        `--max-count=${COMMIT_CONTEXT_MAX_COMMITS}`,
+-        "--format=%H%n%s%n%b",
+-        `${baseGitHead}..HEAD`,
+-        // Generated wiki commits are not source intent and would use up the cap.
+-        "--",
+-        ".",
+-        `:(exclude)${OPEN_WIKI_DIR}`,
+-      ],
+-      { cwd, maxBuffer: 4 * 1024 * 1024 },
+-    ));
+-  } catch {
+-    // Commit text is planner assistance, like changed paths.
+-    return [];
+-  }
+-
+-  const commits: RepositoryCommitContext[] = [];
+-  let remaining = COMMIT_CONTEXT_MAX_TOTAL_CHARS;
+-  for (const record of stdout.split("\0")) {
+-    if (remaining <= 0) break;
+-    const [sha = "", subject = "", ...bodyLines] = record.trim().split("\n");
+-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(sha.trim())) continue;
+-    const cleanSubject = truncateCodePoints(
+-      stripControlCharacters(subject).trim(),
+-      Math.min(COMMIT_CONTEXT_MAX_SUBJECT_CHARS, remaining),
+-    );
+-    remaining -= cleanSubject.length;
+-    const body = truncateCodePoints(
+-      stripControlCharacters(bodyLines.join("\n"))
+-        .replace(/\n{3,}/gu, "\n\n")
+-        .trim(),
+-      Math.min(COMMIT_CONTEXT_MAX_BODY_CHARS, Math.max(remaining, 0)),
+-    );
+-    remaining -= body.length;
+-    commits.push({ sha: sha.trim(), subject: cleanSubject, body });
+-  }
+-  return commits;
++  return vcs.commitContext(cwd, baseGitHead);
+ }
+ 
+-/**
+- * Removes control characters from commit text, keeping tab and newline.
+- *
+- * @param value - Raw commit subject or body.
+- * @returns Text without the rest of C0, DEL and C1.
+- */
+-function stripControlCharacters(value: string): string {
+-  return (
+-    value
+-      .replace(/\r/gu, "")
+-      // eslint-disable-next-line no-control-regex
+-      .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, "")
+-  );
+-}
+-
+-/**
+- * Truncates text without splitting a surrogate pair.
+- *
+- * @param value - Text to shorten.
+- * @param limit - Most code points to keep.
+- * @returns The text, with an ellipsis when it was shortened.
+- */
+-function truncateCodePoints(value: string, limit: number): string {
+-  const points = Array.from(value);
+-  return points.length <= limit ? value : `${points.slice(0, limit).join("")}…`;
+-}
+-
+-/**
+- * Runs a best-effort Git query and returns its non-empty output lines.
+- */
+-async function runGitLines(cwd: string, args: string[]): Promise<string[]> {
+-  try {
+-    const { stdout } = await execFileAsync("git", ["--no-pager", ...args], {
+-      cwd,
+-      maxBuffer: 1024 * 1024,
+-    });
+-    return stdout
+-      .split("\n")
+-      .map((line) => line.trim())
+-      .filter(Boolean);
+-  } catch {
+-    // Changed-path context is planner assistance, not a correctness boundary.
+-    // Claims preflight and the planner still run when history cannot be read.
+-    return [];
+-  }
+-}
+ 
+ async function getChangedPathsSinceLastUpdate(
+   cwd: string,
+   gitHead: string,
+ ): Promise<string[]> {
+-  const diff = await runGit(cwd, ["diff", "--name-only", `${gitHead}..HEAD`]);
+-
+-  return diff
+-    .split("\n")
+-    .map((line) => normalizeGitPath(line))
+-    .filter(Boolean);
++  const paths = await vcs.committedPaths(cwd, gitHead);
++  return paths.map(normalizeGitPath).filter(Boolean);
+ }
+ 
+ function isOpenWikiPath(changedPath: string): boolean {
+@@ -1198,8 +860,3 @@ function splitGitPaths(pathsText: string): string[] {
+   return [pathsText];
+ }
+ 
+-function isExecError(
+-  error: unknown,
+-): error is Error & { stdout?: string; stderr?: string } {
+-  return error instanceof Error && ("stdout" in error || "stderr" in error);
+-}
+diff --git a/src/agent/wiki-finalizer.ts b/src/agent/wiki-finalizer.ts
+index 966d6f1..0aeea0e 100644
+--- a/src/agent/wiki-finalizer.ts
++++ b/src/agent/wiki-finalizer.ts
+@@ -1,4 +1,4 @@
+-import type { BackendProtocolV2 } from "deepagents";
++import type { BackendProtocolV2 } from "../compat/backend.js";
+ import { validateWikiMermaid } from "../mermaid/wiki.js";
+ import {
+   deserializeGeneratedProvenance,
+diff --git a/src/agent/wiki-link-validator.ts b/src/agent/wiki-link-validator.ts
+index 8b1bc6f..7ff97c9 100644
+--- a/src/agent/wiki-link-validator.ts
++++ b/src/agent/wiki-link-validator.ts
+@@ -1,4 +1,4 @@
+-import type { BackendProtocolV2, FileInfo } from "deepagents";
++import type { BackendProtocolV2, FileInfo } from "../compat/backend.js";
+ import path from "node:path";
+ import type { OpenWikiOutputMode } from "./types.js";
+ 
+diff --git a/src/compat/backend.ts b/src/compat/backend.ts
+new file mode 100644
+index 0000000..c9c67d8
+--- /dev/null
++++ b/src/compat/backend.ts
+@@ -0,0 +1,58 @@
++/**
++ * Structural subset of `deepagents` backend protocol used by the vendored
++ * OpenWiki lifecycle. Type-only replacement: no deepagents runtime, model
++ * client, or tool framework is part of the OMP distribution.
++ */
++
++export interface FileInfo {
++  path: string;
++  is_dir?: boolean;
++  isDir?: boolean;
++}
++
++export interface ReadRawData {
++  content?: string | Uint8Array;
++}
++
++export interface ReadRawResult {
++  data?: ReadRawData;
++  error?: string;
++}
++
++export interface WriteResult {
++  path?: string;
++  error?: string;
++  metadata?: Record<string, unknown>;
++}
++
++export interface EditResult {
++  path?: string;
++  error?: string;
++  metadata?: Record<string, unknown>;
++}
++
++export interface DeleteResult {
++  path?: string;
++  error?: string;
++  metadata?: Record<string, unknown>;
++}
++
++export interface LsResult {
++  path?: string;
++  files?: FileInfo[];
++  error?: string;
++}
++
++export interface BackendProtocolV2 {
++  read(filePath: string, offset?: number, limit?: number): Promise<ReadRawResult>;
++  readRaw(filePath: string): Promise<ReadRawResult>;
++  write(filePath: string, content: string): Promise<WriteResult>;
++  edit(
++    filePath: string,
++    oldString: string,
++    newString: string,
++    replaceAll?: boolean,
++  ): Promise<EditResult>;
++  delete(filePath: string): Promise<DeleteResult>;
++  ls(dirPath: string): Promise<LsResult>;
++}
+diff --git a/src/compat/jsdom.d.ts b/src/compat/jsdom.d.ts
+new file mode 100644
+index 0000000..2b7dc80
+--- /dev/null
++++ b/src/compat/jsdom.d.ts
+@@ -0,0 +1,10 @@
++/**
++ * Minimal ambient shape for the optional jsdom peer used by Mermaid's headless
++ * DOM shim. No @types/jsdom dependency is required for the vendored core.
++ */
++declare module "jsdom" {
++  export class JSDOM {
++    constructor(html?: string);
++    readonly window: { document: unknown };
++  }
++}
+diff --git a/src/compat/native-vcs.ts b/src/compat/native-vcs.ts
+new file mode 100644
+index 0000000..5336cd6
+--- /dev/null
++++ b/src/compat/native-vcs.ts
+@@ -0,0 +1,2 @@
++/** Compatibility re-export: OMP's native Git adapter lives in reviewed source. */
++export * from "../../../../packages/coding-agent/src/openwiki/native-vcs.js";
+diff --git a/src/config/constants.ts b/src/config/constants.ts
+index e8e0b64..6945832 100644
+--- a/src/config/constants.ts
++++ b/src/config/constants.ts
+@@ -1,1459 +1,33 @@
++/**
++ * Constants required by the vendored OpenWiki repository lifecycle.
++ *
++ * Faithful subset of upstream `src/config/constants.ts` at commit
++ * 2fa8776fdb2e96a8d0b7f7b2fb3f38306ee5af39. Provider, model, connector, and
++ * telemetry configuration is intentionally excluded: OMP supplies the model
++ * and credentials from the active session.
++ */
+ export const OPEN_WIKI_DIR = "openwiki";
+ export const PAGE_MANIFEST_PATH = `${OPEN_WIKI_DIR}/.page-manifest.json`;
+ export const UPDATE_METADATA_PATH = `${OPEN_WIKI_DIR}/.last-update.json`;
+ 
+ export const BASETEN_API_KEY_ENV_KEY = "BASETEN_API_KEY";
+-export const BASETEN_BASE_URL_ENV_KEY = "BASETEN_BASE_URL";
+-export const BOB_API_KEY_ENV_KEY = "BOB_API_KEY";
+-export const BOB_BASE_URL_ENV_KEY = "BOB_BASE_URL";
+ export const COPILOT_API_KEY_ENV_KEY = "COPILOT_API_KEY";
+-export const COPILOT_BASE_URL_ENV_KEY = "COPILOT_BASE_URL";
+ export const FIREWORKS_API_KEY_ENV_KEY = "FIREWORKS_API_KEY";
+-export const FIREWORKS_BASE_URL_ENV_KEY = "FIREWORKS_BASE_URL";
+ export const MISTRAL_API_KEY_ENV_KEY = "MISTRAL_API_KEY";
+-export const MISTRAL_BASE_URL_ENV_KEY = "MISTRAL_BASE_URL";
+ export const NEBIUS_API_KEY_ENV_KEY = "NEBIUS_API_KEY";
+ export const NVIDIA_API_KEY_ENV_KEY = "NVIDIA_API_KEY";
+-export const NVIDIA_BASE_URL_ENV_KEY = "NVIDIA_BASE_URL";
+ export const OPENAI_API_KEY_ENV_KEY = "OPENAI_API_KEY";
+-export const OPENAI_BASE_URL_ENV_KEY = "OPENAI_BASE_URL";
+ export const OPENAI_COMPATIBLE_API_KEY_ENV_KEY = "OPENAI_COMPATIBLE_API_KEY";
+-export const OPENAI_COMPATIBLE_BASE_URL_ENV_KEY = "OPENAI_COMPATIBLE_BASE_URL";
+-export const OPENAI_COMPATIBLE_AUTH_ENV_KEY = "OPENAI_COMPATIBLE_AUTH";
+-export const OPENAI_COMPATIBLE_ENTRA_SCOPE_ENV_KEY =
+-  "OPENAI_COMPATIBLE_ENTRA_SCOPE";
+-/**
+- * Azure OpenAI's standard Entra scope, used unless a gateway scope is configured.
+- */
+-export const DEFAULT_OPENAI_COMPATIBLE_ENTRA_SCOPE =
+-  "https://cognitiveservices.azure.com/.default";
+-export const OPENAI_COMPATIBLE_STREAMING_ENV_KEY =
+-  "OPENWIKI_OPENAI_COMPATIBLE_STREAMING";
+-export const OPENAI_COMPATIBLE_USE_RESPONSES_API_ENV_KEY =
+-  "OPENWIKI_OPENAI_COMPATIBLE_USE_RESPONSES_API";
+-export const OPENAI_COMPATIBLE_REASONING_EFFORT_SUPPORTED_ENV_KEY =
+-  "OPENWIKI_OPENAI_COMPATIBLE_REASONING_EFFORT_SUPPORTED";
+-export const OPENAI_COMPATIBLE_STREAM_MESSAGES_ENV_KEY =
+-  "OPENWIKI_OPENAI_COMPATIBLE_STREAM_MESSAGES";
+-export const OPENAI_CHATGPT_ACCESS_TOKEN_ENV_KEY =
+-  "OPENAI_CHATGPT_ACCESS_TOKEN";
+-export const OPENAI_CHATGPT_REFRESH_TOKEN_ENV_KEY =
+-  "OPENAI_CHATGPT_REFRESH_TOKEN";
+-export const OPENAI_CHATGPT_EXPIRES_AT_ENV_KEY = "OPENAI_CHATGPT_EXPIRES_AT";
+-export const OPENAI_CHATGPT_ACCOUNT_ID_ENV_KEY = "OPENAI_CHATGPT_ACCOUNT_ID";
+-export const OPENAI_CHATGPT_EMAIL_ENV_KEY = "OPENAI_CHATGPT_EMAIL";
+-export const OPENAI_CHATGPT_PLAN_ENV_KEY = "OPENAI_CHATGPT_PLAN";
+ export const ANTHROPIC_API_KEY_ENV_KEY = "ANTHROPIC_API_KEY";
+-export const ANTHROPIC_BASE_URL_ENV_KEY = "ANTHROPIC_BASE_URL";
+ export const OPENROUTER_API_KEY_ENV_KEY = "OPENROUTER_API_KEY";
+-export const OPENROUTER_BASE_URL_ENV_KEY = "OPENROUTER_BASE_URL";
+-export const OPENWIKI_OPENROUTER_PROVIDER_ONLY_ENV_KEY =
+-  "OPENWIKI_OPENROUTER_PROVIDER_ONLY";
+-export const OPENWIKI_OPENROUTER_MAX_TOKENS_ENV_KEY =
+-  "OPENWIKI_OPENROUTER_MAX_TOKENS";
+-export const OPENWIKI_BEDROCK_MAX_TOKENS_ENV_KEY =
+-  "OPENWIKI_BEDROCK_MAX_TOKENS";
+-export const BEDROCK_DEFAULT_MAX_TOKENS = 16000;
+-export const OPENWIKI_MAX_OUTPUT_TOKENS_ENV_KEY = "OPENWIKI_MAX_OUTPUT_TOKENS";
+ export const BEDROCK_AWS_ACCESS_KEY_ID_ENV_KEY = "BEDROCK_AWS_ACCESS_KEY_ID";
+ export const BEDROCK_AWS_SECRET_ACCESS_KEY_ENV_KEY =
+   "BEDROCK_AWS_SECRET_ACCESS_KEY";
+ export const BEDROCK_AWS_SESSION_TOKEN_ENV_KEY = "BEDROCK_AWS_SESSION_TOKEN";
+-export const BEDROCK_AWS_REGION_ENV_KEY = "BEDROCK_AWS_REGION";
+ export const AWS_ACCESS_KEY_ID_ENV_KEY = "AWS_ACCESS_KEY_ID";
+ export const AWS_SECRET_ACCESS_KEY_ENV_KEY = "AWS_SECRET_ACCESS_KEY";
+ export const AWS_SESSION_TOKEN_ENV_KEY = "AWS_SESSION_TOKEN";
+-export const AWS_REGION_ENV_KEY = "AWS_REGION";
+-export const AWS_DEFAULT_REGION_ENV_KEY = "AWS_DEFAULT_REGION";
+-export const AWS_ROLE_ARN_ENV_KEY = "AWS_ROLE_ARN";
+ export const AWS_WEB_IDENTITY_TOKEN_FILE_ENV_KEY =
+   "AWS_WEB_IDENTITY_TOKEN_FILE";
+ export const AWS_BEARER_TOKEN_BEDROCK_ENV_KEY = "AWS_BEARER_TOKEN_BEDROCK";
+ export const GEMINI_API_KEY_ENV_KEY = "GEMINI_API_KEY";
+-export const GOOGLE_CLOUD_PROJECT_ENV_KEY = "GOOGLE_CLOUD_PROJECT";
+-export const GOOGLE_CLOUD_LOCATION_ENV_KEY = "GOOGLE_CLOUD_LOCATION";
+-export const GOOGLE_APPLICATION_CREDENTIALS_ENV_KEY =
+-  "GOOGLE_APPLICATION_CREDENTIALS";
+-export const DEFAULT_VERTEX_LOCATION = "global";
+-export const OPENWIKI_PROVIDER_ENV_KEY = "OPENWIKI_PROVIDER";
+-export const OPENWIKI_MODEL_ID_ENV_KEY = "OPENWIKI_MODEL_ID";
+-export const OPENWIKI_STREAM_IDLE_TIMEOUT_ENV_KEY =
+-  "OPENWIKI_STREAM_IDLE_TIMEOUT";
+-const MAX_STREAM_IDLE_TIMEOUT_MS = 2_147_483_647;
+-export const NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1/";
+-export const OPENWIKI_PROVIDER_RETRY_ATTEMPTS_ENV_KEY =
+-  "OPENWIKI_PROVIDER_RETRY_ATTEMPTS";
+-export const OPENWIKI_REASONING_EFFORT_ENV_KEY = "OPENWIKI_REASONING_EFFORT";
+-export const DEFAULT_PROVIDER_RETRY_ATTEMPTS = 3;
+-/**
+- * Model retry count used when several page workers share one provider key and
+- * no explicit `OPENWIKI_PROVIDER_RETRY_ATTEMPTS` override is set. Concurrent
+- * workers make transient rate limits the common failure, so they get more
+- * headroom than a single sequential worker.
+- */
+-export const PARALLEL_PROVIDER_RETRY_ATTEMPTS = 5;
+-export const OPENWIKI_PAGE_CONCURRENCY_ENV_KEY = "OPENWIKI_PAGE_CONCURRENCY";
+-export const DEFAULT_PAGE_CONCURRENCY = 1;
+-/**
+- * Upper bound on concurrent repository page workers. Beyond this a single
+- * provider key is rate-limit bound and the progress view stops being readable.
+- */
+-export const MAX_PAGE_CONCURRENCY = 8;
+-/**
+- * Overrides the LangSmith thread one repository run's traces are grouped under,
+- * so CI can name it after the change that caused the run.
+- */
+-const OPENWIKI_TRACE_THREAD_ID_ENV_KEY = "OPENWIKI_TRACE_THREAD_ID";
+-export const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS = 16_384;
+-const TRUE_ENV_VALUE = "true";
+-export const OPENWIKI_GOOGLE_ACCESS_TOKEN_ENV_KEY =
+-  "OPENWIKI_GOOGLE_ACCESS_TOKEN";
+-export const OPENWIKI_GOOGLE_CLIENT_ID_ENV_KEY = "OPENWIKI_GOOGLE_CLIENT_ID";
+-export const OPENWIKI_GOOGLE_CLIENT_SECRET_ENV_KEY =
+-  "OPENWIKI_GOOGLE_CLIENT_SECRET";
+-export const OPENWIKI_GOOGLE_REFRESH_TOKEN_ENV_KEY =
+-  "OPENWIKI_GOOGLE_REFRESH_TOKEN";
+-export const OPENWIKI_GMAIL_ACCESS_TOKEN_ENV_KEY =
+-  "OPENWIKI_GMAIL_ACCESS_TOKEN";
+-export const OPENWIKI_GMAIL_REFRESH_TOKEN_ENV_KEY =
+-  "OPENWIKI_GMAIL_REFRESH_TOKEN";
+-export const OPENWIKI_NOTION_MCP_ACCESS_TOKEN_ENV_KEY =
+-  "OPENWIKI_NOTION_MCP_ACCESS_TOKEN";
+-export const OPENWIKI_NOTION_MCP_CLIENT_ID_ENV_KEY =
+-  "OPENWIKI_NOTION_MCP_CLIENT_ID";
+-export const OPENWIKI_NOTION_MCP_REFRESH_TOKEN_ENV_KEY =
+-  "OPENWIKI_NOTION_MCP_REFRESH_TOKEN";
+-export const OPENWIKI_NOTION_TOKEN_ENV_KEY = "OPENWIKI_NOTION_TOKEN";
+-export const OPENWIKI_SLACK_BOT_TOKEN_ENV_KEY = "OPENWIKI_SLACK_BOT_TOKEN";
+-export const OPENWIKI_SLACK_CLIENT_ID_ENV_KEY = "OPENWIKI_SLACK_CLIENT_ID";
+-export const OPENWIKI_SLACK_CLIENT_SECRET_ENV_KEY =
+-  "OPENWIKI_SLACK_CLIENT_SECRET";
+-export const OPENWIKI_SLACK_USER_TOKEN_ENV_KEY = "OPENWIKI_SLACK_USER_TOKEN";
+-export const OPENWIKI_X_ACCESS_TOKEN_ENV_KEY = "OPENWIKI_X_ACCESS_TOKEN";
+-export const OPENWIKI_X_CLIENT_ID_ENV_KEY = "OPENWIKI_X_CLIENT_ID";
+-export const OPENWIKI_X_CLIENT_SECRET_ENV_KEY = "OPENWIKI_X_CLIENT_SECRET";
+-export const OPENWIKI_X_REFRESH_TOKEN_ENV_KEY = "OPENWIKI_X_REFRESH_TOKEN";
+-export const OPENWIKI_TAVILY_API_KEY_ENV_KEY = "TAVILY_API_KEY";
+-export const DEFAULT_PROVIDER = "openai";
+-export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+-
+-export type OpenWikiProvider =
+-  | "anthropic"
+-  | "baseten"
+-  | "bedrock"
+-  | "bob"
+-  | "copilot"
+-  | "fireworks"
+-  | "gemini"
+-  | "gemini-enterprise"
+-  | "mistral"
+-  | "nebius"
+-  | "nvidia"
+-  | "openai"
+-  | "openai-chatgpt"
+-  | "openai-compatible"
+-  | "openrouter";
+-
+-/**
+- * How a provider authenticates. Providers default to `"api-key"` (a pasted
+- * secret persisted to a `*_API_KEY` env var); `"oauth"` providers instead run a
+- * browser login flow and persist short-lived access/refresh tokens. `"aws-sdk"`
+- * providers delegate authentication to the AWS SDK credential provider chain.
+- */
+-export type ProviderAuthMethod =
+-  "api-key" | "aws-sdk" | "external-cli" | "oauth";
+-
+-/**
+- * A CLI that owns a provider credential and can perform its own interactive
+- * login. The provider config only declares the adapter; its implementation
+- * lives outside this declarative provider registry.
+- */
+-export type ExternalCliAuthAdapter = "github-cli";
+-
+-export type SelectableOpenWikiProvider = OpenWikiProvider;
+-
+-export type ProviderModelOption = {
+-  id: string;
+-  label: string;
+-};
+-
+-/**
+- * Model options offered by OpenAI. Shared by the `openai` (API key) and
+- * `openai-chatgpt` (OAuth login) providers so the two always expose an
+- * identical model list.
+- */
+-const OPENAI_MODEL_OPTIONS: ProviderModelOption[] = [
+-  { id: "gpt-5.6-terra", label: "5.6 Terra" },
+-  { id: "gpt-5.6-luna", label: "5.6 Luna" },
+-  { id: "gpt-5.6-sol", label: "5.6 Sol" },
+-  { id: "gpt-5.5", label: "5.5" },
+-  { id: "gpt-5.4-mini", label: "5.4 mini" },
+-];
+-
+-/**
+- * Google's own Gemini models. Offered by the `gemini` (AI Studio) provider and,
+- * on Gemini Enterprise (Vertex AI), served over the native `generateContent`
+- * surface. The `gemini-enterprise` provider additionally reaches Claude and
+- * partner/open-weight Model Garden models by pasting those model IDs directly.
+- */
+-const GEMINI_MODELS: ProviderModelOption[] = [
+-  { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash" },
+-  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite" },
+-  { id: "gemini-3.5-flash", label: "Gemini 3.5 Flash" },
+-  { id: "gemini-3.1-pro", label: "Gemini 3.1 Pro" },
+-  { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+-  { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash-Lite" },
+-];
+-
+-type ProviderConfig = {
+-  /**
+-   * Environment variable holding the provider's API key, or a legacy access
+-   * key override retained by a provider that otherwise delegates credentials.
+-   * Absent when the provider has no corresponding environment setting.
+-   */
+-  apiKeyEnvKey?: string;
+-  /**
+-   * Authentication method for the provider. Omitted entries are implicitly
+-   * {@link ProviderAuthMethod} `"api-key"`. `"oauth"` providers replace the
+-   * pasted-key setup step with a browser login and store tokens instead.
+-   */
+-  authMethod?: ProviderAuthMethod;
+-  /** Adapter used when {@link authMethod} is `"external-cli"`. */
+-  externalCliAuthAdapter?: ExternalCliAuthAdapter;
+-  baseURL?: string;
+-  /**
+-   * Environment variable that, when set, overrides {@link ProviderConfig.baseURL}
+-   * with an alternative base URL (e.g. a self-hosted or proxied endpoint).
+-   */
+-  baseUrlEnvKey?: string;
+-  /**
+-   * When true, the provider has no default endpoint and requires a base URL to
+-   * be supplied via {@link ProviderConfig.baseUrlEnvKey}.
+-   */
+-  requiresBaseUrl?: boolean;
+-  /**
+-   * Environment variable holding the cloud project identifier required to
+-   * run the provider (e.g. a Google Cloud project ID).
+-   */
+-  projectEnvKey?: string;
+-  /**
+-   * Environment variable that overrides {@link ProviderConfig.defaultLocation}
+-   * with an alternative cloud location/region.
+-   */
+-  locationEnvKey?: string;
+-  defaultLocation?: string;
+-  /**
+-   * When set, the provider always uses this model ID and the model-selection
+-   * step is skipped entirely. The value is used verbatim; it is not passed
+-   * through {@link normalizeModelId}.
+-   */
+-  fixedModel?: string;
+-  label: string;
+-  modelOptions: ProviderModelOption[];
+-  /**
+-   * Environment variable holding a paired secret (e.g. an AWS secret access
+-   * key paired with {@link ProviderConfig.apiKeyEnvKey}). Whether the pair is
+-   * required depends on the provider's authentication method.
+-   */
+-  secretKeyEnvKey?: string;
+-  /**
+-   * Environment variable holding the provider's region (e.g. an AWS region).
+-   * Only relevant when {@link ProviderConfig.requiresRegion} is true.
+-   */
+-  regionEnvKey?: string;
+-  /** Additional region variables checked after {@link regionEnvKey}. */
+-  regionFallbackEnvKeys?: readonly string[];
+-  /**
+-   * When true, the provider has no default region and requires one of its
+-   * supported region environment variables.
+-   */
+-  requiresRegion?: boolean;
+-  /**
+-   * Whether a model family is served through the OpenAI Responses API rather
+-   * than chat completions. `true` applies to every model; a pattern applies to
+-   * matching model IDs only.
+-   */
+-  responsesApi?: boolean | RegExp;
+-};
+-
+-export const SELECTABLE_OPENWIKI_PROVIDERS = [
+-  "openai",
+-  "openai-chatgpt",
+-  "anthropic",
+-  "bob",
+-  "copilot",
+-  "gemini",
+-  "gemini-enterprise",
+-  "openrouter",
+-  "openai-compatible",
+-  "bedrock",
+-  "fireworks",
+-  "baseten",
+-  "nebius",
+-  "nvidia",
+-  "mistral",
+-] as const satisfies readonly SelectableOpenWikiProvider[];
+-
+-export const PROVIDER_CONFIGS: Record<OpenWikiProvider, ProviderConfig> = {
+-  baseten: {
+-    apiKeyEnvKey: BASETEN_API_KEY_ENV_KEY,
+-    baseURL: "https://inference.baseten.co/v1",
+-    baseUrlEnvKey: BASETEN_BASE_URL_ENV_KEY,
+-    label: "Baseten",
+-    modelOptions: [
+-      { id: "zai-org/GLM-5.2", label: "GLM 5.2" },
+-      { id: "moonshotai/Kimi-K2.7-Code", label: "Kimi K2.7 Code" },
+-    ],
+-  },
+-  bob: {
+-    apiKeyEnvKey: BOB_API_KEY_ENV_KEY,
+-    baseURL: "https://api.us-east.bob.ibm.com/inference/v1",
+-    baseUrlEnvKey: BOB_BASE_URL_ENV_KEY,
+-    fixedModel: "premium",
+-    label: "IBM Bob",
+-    modelOptions: [{ id: "premium", label: "Premium" }],
+-  },
+-  bedrock: {
+-    apiKeyEnvKey: BEDROCK_AWS_ACCESS_KEY_ID_ENV_KEY,
+-    authMethod: "aws-sdk",
+-    label: "AWS Bedrock",
+-    // Available model IDs are account- and region-specific (they depend on
+-    // which foundation models are enabled in Bedrock), so there is no safe
+-    // preset list here; paste the Bedrock model ID directly, for example
+-    // anthropic.claude-sonnet-5-20260101-v1:0.
+-    modelOptions: [],
+-    secretKeyEnvKey: BEDROCK_AWS_SECRET_ACCESS_KEY_ENV_KEY,
+-    regionEnvKey: BEDROCK_AWS_REGION_ENV_KEY,
+-    regionFallbackEnvKeys: [AWS_REGION_ENV_KEY, AWS_DEFAULT_REGION_ENV_KEY],
+-    requiresRegion: true,
+-  },
+-  copilot: {
+-    apiKeyEnvKey: COPILOT_API_KEY_ENV_KEY,
+-    authMethod: "external-cli",
+-    baseURL: "https://api.githubcopilot.com",
+-    baseUrlEnvKey: COPILOT_BASE_URL_ENV_KEY,
+-    externalCliAuthAdapter: "github-cli",
+-    label: "GitHub Copilot",
+-    modelOptions: [
+-      { id: "gpt-5.6-terra", label: "GPT 5.6 Terra" },
+-      { id: "gpt-5.6-luna", label: "GPT 5.6 Luna" },
+-      { id: "gpt-5.6-sol", label: "GPT 5.6 Sol" },
+-      { id: "gpt-5.5", label: "GPT 5.5" },
+-      { id: "gpt-5.4-mini", label: "GPT 5.4 mini" },
+-      { id: "claude-opus-5", label: "Claude Opus 5" },
+-      { id: "claude-opus-4.8", label: "Claude Opus 4.8" },
+-      { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
+-      { id: "claude-sonnet-4.6", label: "Claude Sonnet 4.6" },
+-      { id: "claude-haiku-4.5", label: "Claude Haiku 4.5" },
+-      { id: "claude-fable-5", label: "Claude Fable 5" },
+-      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
+-    ],
+-    responsesApi: /^gpt-5/u,
+-  },
+-  fireworks: {
+-    apiKeyEnvKey: FIREWORKS_API_KEY_ENV_KEY,
+-    baseURL: "https://api.fireworks.ai/inference/v1",
+-    baseUrlEnvKey: FIREWORKS_BASE_URL_ENV_KEY,
+-    label: "Fireworks",
+-    modelOptions: [
+-      { id: "accounts/fireworks/models/glm-5p2", label: "GLM 5.2" },
+-      {
+-        id: "accounts/fireworks/models/kimi-k2p7-code",
+-        label: "Kimi K2.7 Code",
+-      },
+-    ],
+-  },
+-  mistral: {
+-    apiKeyEnvKey: MISTRAL_API_KEY_ENV_KEY,
+-    baseURL: "https://api.mistral.ai/v1",
+-    baseUrlEnvKey: MISTRAL_BASE_URL_ENV_KEY,
+-    label: "Mistral",
+-    // Mistral serves chat completions with tool calling on an OpenAI-compatible
+-    // surface, so it shares the ChatOpenAI branch with Fireworks and NVIDIA.
+-    // IDs are the active releases from docs.mistral.ai/models (Medium 3.5 and
+-    // Large 3 were deprecated on 2026-10-31); Mistral also exposes rolling
+-    // "*-latest" aliases that can be pasted directly as custom model IDs.
+-    modelOptions: [
+-      { id: "mistral-small-2603", label: "Mistral Small 4" },
+-      { id: "mistral-large-4", label: "Mistral Large 4" },
+-      { id: "codestral-2508", label: "Codestral" },
+-    ],
+-  },
+-  nebius: {
+-    apiKeyEnvKey: NEBIUS_API_KEY_ENV_KEY,
+-    baseURL: NEBIUS_BASE_URL,
+-    label: "Nebius Token Factory",
+-    modelOptions: [{ id: "moonshotai/Kimi-K2.6", label: "Kimi K2.6" }],
+-  },
+-  nvidia: {
+-    apiKeyEnvKey: NVIDIA_API_KEY_ENV_KEY,
+-    baseURL: "https://integrate.api.nvidia.com/v1",
+-    baseUrlEnvKey: NVIDIA_BASE_URL_ENV_KEY,
+-    label: "NVIDIA NIM",
+-    modelOptions: [
+-      {
+-        id: "nvidia/nemotron-3-super-120b-a12b",
+-        label: "Nemotron 3 Super 120B A12B",
+-      },
+-      {
+-        id: "nvidia/nemotron-3-ultra-550b-a55b",
+-        label: "Nemotron 3 Ultra 550B A55B",
+-      },
+-      {
+-        id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+-        label: "Nemotron 3 Nano Omni 30B A3B",
+-      },
+-      { id: "deepseek-ai/deepseek-v4-pro", label: "DeepSeek V4 Pro" },
+-      { id: "openai/gpt-oss-120b", label: "GPT-OSS 120B" },
+-      { id: "moonshotai/kimi-k2.6", label: "Kimi K2.6" },
+-    ],
+-  },
+-  openai: {
+-    apiKeyEnvKey: OPENAI_API_KEY_ENV_KEY,
+-    baseUrlEnvKey: OPENAI_BASE_URL_ENV_KEY,
+-    label: "OpenAI",
+-    modelOptions: OPENAI_MODEL_OPTIONS,
+-    responsesApi: true,
+-  },
+-  "openai-chatgpt": {
+-    apiKeyEnvKey: OPENAI_CHATGPT_ACCESS_TOKEN_ENV_KEY,
+-    authMethod: "oauth",
+-    label: "OpenAI (ChatGPT login)",
+-    modelOptions: OPENAI_MODEL_OPTIONS,
+-  },
+-  "openai-compatible": {
+-    apiKeyEnvKey: OPENAI_COMPATIBLE_API_KEY_ENV_KEY,
+-    baseUrlEnvKey: OPENAI_COMPATIBLE_BASE_URL_ENV_KEY,
+-    requiresBaseUrl: true,
+-    label: "OpenAI-compatible",
+-    modelOptions: [],
+-  },
+-  anthropic: {
+-    apiKeyEnvKey: ANTHROPIC_API_KEY_ENV_KEY,
+-    baseUrlEnvKey: ANTHROPIC_BASE_URL_ENV_KEY,
+-    label: "Anthropic",
+-    modelOptions: [
+-      { id: "claude-haiku-4-5", label: "Haiku" },
+-      { id: "claude-sonnet-5", label: "Sonnet" },
+-      { id: "claude-opus-5", label: "Opus" },
+-      { id: "claude-opus-4-8", label: "Opus 4.8" },
+-    ],
+-  },
+-  gemini: {
+-    apiKeyEnvKey: GEMINI_API_KEY_ENV_KEY,
+-    label: "Gemini (AI Studio)",
+-    modelOptions: GEMINI_MODELS,
+-  },
+-  "gemini-enterprise": {
+-    // Keyless: authenticated by Google Application Default Credentials against a
+-    // Cloud project + location, not an API key. Routes by model family to the
+-    // right Model Garden surface (Gemini, Claude, or OpenAI-compatible MaaS);
+-    // see createGeminiEnterpriseModel / resolveVertexSurface.
+-    projectEnvKey: GOOGLE_CLOUD_PROJECT_ENV_KEY,
+-    locationEnvKey: GOOGLE_CLOUD_LOCATION_ENV_KEY,
+-    defaultLocation: DEFAULT_VERTEX_LOCATION,
+-    label: "Gemini Enterprise (Vertex AI)",
+-    // Google's own Gemini models plus the curated Claude Model Garden IDs. Other
+-    // partner/open-weight (MaaS) models are reached by pasting their model ID.
+-    modelOptions: [
+-      ...GEMINI_MODELS,
+-      { id: "claude-haiku-4-5@20251001", label: "Claude Haiku" },
+-      { id: "claude-sonnet-5", label: "Claude Sonnet" },
+-      { id: "claude-opus-5", label: "Claude Opus" },
+-      { id: "claude-opus-4-8", label: "Claude Opus 4.8" },
+-    ],
+-  },
+-  openrouter: {
+-    apiKeyEnvKey: OPENROUTER_API_KEY_ENV_KEY,
+-    baseURL: OPENROUTER_BASE_URL,
+-    baseUrlEnvKey: OPENROUTER_BASE_URL_ENV_KEY,
+-    label: "OpenRouter",
+-    modelOptions: [
+-      { id: "z-ai/glm-5.2", label: "GLM 5.2" },
+-      { id: "openrouter/fusion", label: "OpenRouter Fusion" },
+-      { id: "moonshotai/kimi-k2.7-code", label: "Kimi K2.7 Code" },
+-      { id: "anthropic/claude-opus-4-8", label: "Claude Opus" },
+-      { id: "anthropic/claude-sonnet-5", label: "Claude Sonnet" },
+-      { id: "openai/gpt-5.4-mini", label: "GPT 5.4 mini" },
+-      { id: "openai/gpt-5.5", label: "GPT 5.5" },
+-    ],
+-  },
+-};
+-
+-export const DEFAULT_MODEL_ID =
+-  PROVIDER_CONFIGS[DEFAULT_PROVIDER].modelOptions[0]?.id ?? "gpt-5.6-terra";
+-
+-export const SUGGESTED_MODEL_IDS = PROVIDER_CONFIGS[
+-  DEFAULT_PROVIDER
+-].modelOptions.map((model) => model.id);
+-
+-export function getProviderConfig(provider: OpenWikiProvider): ProviderConfig {
+-  return PROVIDER_CONFIGS[provider];
+-}
+-
+-export function getProviderLabel(provider: OpenWikiProvider): string {
+-  return getProviderConfig(provider).label;
+-}
+-
+-export function getProviderApiKeyEnvKey(
+-  provider: OpenWikiProvider,
+-): string | undefined {
+-  return getProviderConfig(provider).apiKeyEnvKey;
+-}
+-
+-export function getProviderAuthMethod(
+-  provider: OpenWikiProvider,
+-): ProviderAuthMethod {
+-  return getProviderConfig(provider).authMethod ?? "api-key";
+-}
+-
+-export function providerUsesOAuth(provider: OpenWikiProvider): boolean {
+-  return getProviderAuthMethod(provider) === "oauth";
+-}
+-
+-export function providerUsesAwsSdkCredentials(
+-  provider: OpenWikiProvider,
+-): boolean {
+-  return getProviderAuthMethod(provider) === "aws-sdk";
+-}
+-
+-export function providerUsesExternalCliAuth(
+-  provider: OpenWikiProvider,
+-): boolean {
+-  return getProviderAuthMethod(provider) === "external-cli";
+-}
+-
+-export function getProviderExternalCliAuthAdapter(
+-  provider: OpenWikiProvider,
+-): ExternalCliAuthAdapter | undefined {
+-  return getProviderConfig(provider).externalCliAuthAdapter;
+-}
+-
+-/**
+- * Authentication mechanisms supported by the OpenAI-compatible provider.
+- */
+-export type OpenAICompatibleAuthMode = "api-key" | "entra-id";
+-
+-/**
+- * Resolve the OpenAI-compatible authentication mode. A missing or blank value
+- * retains API-key behavior; an invalid explicit value fails closed.
+- */
+-export function resolveOpenAICompatibleAuthMode(
+-  env: NodeJS.ProcessEnv = process.env,
+-): OpenAICompatibleAuthMode {
+-  const mode = env[OPENAI_COMPATIBLE_AUTH_ENV_KEY]?.trim().toLowerCase();
+-
+-  if (!mode || mode === "api-key") {
+-    return "api-key";
+-  }
+-  if (mode === "entra-id") {
+-    return mode;
+-  }
+-
+-  throw new Error(
+-    `${OPENAI_COMPATIBLE_AUTH_ENV_KEY} must be one of: api-key, entra-id.`,
+-  );
+-}
+-
+-/**
+- * Resolve the Microsoft Entra token scope. Enterprise gateways normally use
+- * their own application ID URI; Azure OpenAI uses the Cognitive Services scope.
+- */
+-export function resolveOpenAICompatibleEntraScope(
+-  env: NodeJS.ProcessEnv = process.env,
+-): string {
+-  return (
+-    env[OPENAI_COMPATIBLE_ENTRA_SCOPE_ENV_KEY]?.trim() ||
+-    DEFAULT_OPENAI_COMPATIBLE_ENTRA_SCOPE
+-  );
+-}
+-
+-/**
+- * Return whether this provider delegates authentication to Azure Identity.
+- */
+-export function providerUsesEntraId(
+-  provider: OpenWikiProvider,
+-  env: NodeJS.ProcessEnv = process.env,
+-): boolean {
+-  return (
+-    provider === "openai-compatible" &&
+-    resolveOpenAICompatibleAuthMode(env) === "entra-id"
+-  );
+-}
+-
+-/**
+- * Return whether a provider needs a static API key in the supplied environment.
+- */
+-export function providerRequiresApiKey(
+-  provider: OpenWikiProvider,
+-  env: NodeJS.ProcessEnv = process.env,
+-): boolean {
+-  return (
+-    !providerUsesEntraId(provider, env) &&
+-    getProviderAuthMethod(provider) === "api-key" &&
+-    getProviderConfig(provider).apiKeyEnvKey !== undefined
+-  );
+-}
+-
+-export function providerUsesResponsesApi(
+-  provider: OpenWikiProvider,
+-  modelId: string,
+-  env: NodeJS.ProcessEnv = process.env,
+-): boolean {
+-  if (provider === "openai-compatible") {
+-    return resolveOpenAiCompatibleUseResponsesApi(env);
+-  }
+-
+-  const setting = getProviderConfig(provider).responsesApi;
+-
+-  return (
+-    setting === true || (setting instanceof RegExp && setting.test(modelId))
+-  );
+-}
+-
+-export function providerUsesStreaming(provider: OpenWikiProvider): boolean {
+-  if (provider === "openai-compatible") {
+-    return resolveOpenAiCompatibleStreaming();
+-  }
+-
+-  // The Copilot API serves non-GPT-5 models (Claude, Gemini) over the chat
+-  // completions transport. Like the Codex backend for openai-chatgpt, it
+-  // rejects or returns empty responses for non-streaming requests, which
+-  // causes repository workers to exit without calling submit_plan/submit_page.
+-  // Force the streaming transport for all Copilot models. For GPT-5 models
+-  // that use the Responses API (useResponsesApi: true), streaming: true is
+-  // redundant but harmless, matching the openai-chatgpt provider pattern.
+-  if (provider === "copilot") {
+-    return true;
+-  }
+-
+-  // Long generations, such as planning a large repository, can outlast the Bob
+-  // endpoint's response timeout when sent as a single non-streaming completion.
+-  // Streaming returns output as it is produced, including tool calls.
+-  if (provider === "bob") {
+-    return true;
+-  }
+-
+-  return false;
+-}
+-
+-export function getProviderProjectEnvKey(
+-  provider: OpenWikiProvider,
+-): string | undefined {
+-  return getProviderConfig(provider).projectEnvKey;
+-}
+-
+-export function getProviderLocationEnvKey(
+-  provider: OpenWikiProvider,
+-): string | undefined {
+-  return getProviderConfig(provider).locationEnvKey;
+-}
+-
+-/**
+- * Returns the first required-but-unset environment variable for a provider, or
+- * `null` when the provider can proceed. AWS SDK providers accept an absent
+- * legacy key pair, but reject partial or blank legacy and standard AWS key
+- * pairs before credential-chain resolution. Base URL requirements are checked
+- * separately via {@link providerRequiresBaseUrl}.
+- */
+-export function getMissingProviderEnvKey(
+-  provider: OpenWikiProvider,
+-  env: NodeJS.ProcessEnv = process.env,
+-): string | null {
+-  const config = getProviderConfig(provider);
+-
+-  if (providerUsesAwsSdkCredentials(provider)) {
+-    // @langchain/aws gives the Bedrock bearer token precedence over both
+-    // legacy keys and SigV4 credentials. Preserve that existing behavior.
+-    if (env[AWS_BEARER_TOKEN_BEDROCK_ENV_KEY]?.trim()) {
+-      return null;
+-    }
+-
+-    const legacyPairState = inspectCredentialPair(
+-      env,
+-      config.apiKeyEnvKey,
+-      config.secretKeyEnvKey,
+-    );
+-
+-    if (legacyPairState.missingEnvKey) {
+-      return legacyPairState.missingEnvKey;
+-    }
+-
+-    // A complete legacy pair takes precedence inside @langchain/aws, so
+-    // unrelated standard AWS env variables cannot affect this provider run.
+-    if (legacyPairState.complete) {
+-      return null;
+-    }
+-
+-    const standardPairState = inspectCredentialPair(
+-      env,
+-      AWS_ACCESS_KEY_ID_ENV_KEY,
+-      AWS_SECRET_ACCESS_KEY_ENV_KEY,
+-    );
+-
+-    if (standardPairState.missingEnvKey) {
+-      return standardPairState.missingEnvKey;
+-    }
+-
+-    return null;
+-  }
+-
+-  if (
+-    !providerUsesEntraId(provider, env) &&
+-    config.apiKeyEnvKey &&
+-    !env[config.apiKeyEnvKey]
+-  ) {
+-    return config.apiKeyEnvKey;
+-  }
+-
+-  if (config.projectEnvKey && !env[config.projectEnvKey]) {
+-    return config.projectEnvKey;
+-  }
+-
+-  return null;
+-}
+-
+-/**
+- * Resolves the cloud location for a provider, preferring the provider's
+- * configured environment variable over its built-in default. Returns
+- * `undefined` for providers without a location concept.
+- */
+-export function resolveProviderLocation(
+-  provider: OpenWikiProvider,
+-  env: NodeJS.ProcessEnv = process.env,
+-): string | undefined {
+-  const config = getProviderConfig(provider);
+-  const override = config.locationEnvKey
+-    ? env[config.locationEnvKey]
+-    : undefined;
+-  const trimmedOverride = override?.trim();
+-
+-  if (trimmedOverride) {
+-    return trimmedOverride;
+-  }
+-
+-  return config.defaultLocation;
+-}
+-
+-/**
+- * A human-readable hint for providers whose credentials live outside the
+- * OpenWiki env file, appended to missing-credential error messages.
+- */
+-export function getProviderCredentialHint(
+-  provider: OpenWikiProvider,
+-): string | null {
+-  if (provider === "openai-compatible") {
+-    return (
+-      "For Microsoft Entra ID authentication, set " +
+-      `${OPENAI_COMPATIBLE_AUTH_ENV_KEY}=entra-id and configure Azure Identity ` +
+-      "with az login, managed identity, workload identity, or environment credentials. " +
+-      `Set ${OPENAI_COMPATIBLE_ENTRA_SCOPE_ENV_KEY} to your gateway's token scope.`
+-    );
+-  }
+-
+-  if (provider === "gemini-enterprise") {
+-    return (
+-      "Authenticate to Google Cloud with Application Default Credentials " +
+-      "(gcloud auth application-default login) or set " +
+-      `${GOOGLE_APPLICATION_CREDENTIALS_ENV_KEY} to a service account key file.`
+-    );
+-  }
+-
+-  if (providerUsesAwsSdkCredentials(provider)) {
+-    return (
+-      "Configure the AWS SDK credential chain with OIDC/web identity, an IAM " +
+-      "role, AWS_PROFILE/SSO, or standard AWS environment credentials."
+-    );
+-  }
+-
+-  if (providerUsesExternalCliAuth(provider)) {
+-    const adapter = getProviderExternalCliAuthAdapter(provider);
+-
+-    return adapter === "github-cli"
+-      ? "Authenticate with the GitHub CLI (gh auth login) using a Copilot-enabled account, or set " +
+-          `${getProviderApiKeyEnvKey(provider)} for CI and other headless runs.`
+-      : null;
+-  }
+-
+-  return null;
+-}
+-
+-/**
+- * Resolves the base URL for a provider, preferring an alternative base URL from
+- * the provider's configured environment variable over the built-in default.
+- * Returns `undefined` when neither is set, so callers fall back to the SDK's
+- * own default endpoint.
+- */
+-export function resolveProviderBaseUrl(
+-  provider: OpenWikiProvider,
+-  env: NodeJS.ProcessEnv = process.env,
+-): string | undefined {
+-  const config = getProviderConfig(provider);
+-  const override = config.baseUrlEnvKey ? env[config.baseUrlEnvKey] : undefined;
+-  const trimmedOverride = override?.trim();
+-
+-  if (trimmedOverride) {
+-    return trimmedOverride;
+-  }
+-
+-  return config.baseURL;
+-}
+-
+-export function getProviderBaseUrlEnvKey(
+-  provider: OpenWikiProvider,
+-): string | undefined {
+-  return getProviderConfig(provider).baseUrlEnvKey;
+-}
+-
+-export function providerRequiresBaseUrl(provider: OpenWikiProvider): boolean {
+-  return getProviderConfig(provider).requiresBaseUrl === true;
+-}
+-
+-export function providerHasFixedModel(provider: OpenWikiProvider): boolean {
+-  return getProviderConfig(provider).fixedModel !== undefined;
+-}
+-
+-export function getProviderFixedModel(
+-  provider: OpenWikiProvider,
+-): string | undefined {
+-  return getProviderConfig(provider).fixedModel;
+-}
+-
+-export function getProviderSecretKeyEnvKey(
+-  provider: OpenWikiProvider,
+-): string | undefined {
+-  return getProviderConfig(provider).secretKeyEnvKey;
+-}
+-
+-export function providerRequiresSecretKey(provider: OpenWikiProvider): boolean {
+-  return (
+-    !providerUsesAwsSdkCredentials(provider) &&
+-    getProviderConfig(provider).secretKeyEnvKey !== undefined
+-  );
+-}
+-
+-export function getProviderRegionEnvKey(
+-  provider: OpenWikiProvider,
+-): string | undefined {
+-  return getProviderConfig(provider).regionEnvKey;
+-}
+-
+-export function getProviderRegionEnvKeys(provider: OpenWikiProvider): string[] {
+-  const config = getProviderConfig(provider);
+-
+-  return [config.regionEnvKey, ...(config.regionFallbackEnvKeys ?? [])].filter(
+-    (key): key is string => key !== undefined,
+-  );
+-}
+-
+-export function providerRequiresRegion(provider: OpenWikiProvider): boolean {
+-  return getProviderConfig(provider).requiresRegion === true;
+-}
+-
+-/**
+- * Resolves the configured region for a provider from its supported region
+- * environment variables, in provider-defined precedence order.
+- */
+-export function resolveProviderRegion(
+-  provider: OpenWikiProvider,
+-  env: NodeJS.ProcessEnv = process.env,
+-): string | undefined {
+-  for (const regionEnvKey of getProviderRegionEnvKeys(provider)) {
+-    const region = env[regionEnvKey]?.trim();
+-
+-    if (region) {
+-      return region;
+-    }
+-  }
+-
+-  return undefined;
+-}
+-
+-export function isValidBaseUrl(value: string): boolean {
+-  const trimmed = value.trim();
+-
+-  if (trimmed.length === 0) {
+-    return false;
+-  }
+-
+-  try {
+-    const url = new URL(trimmed);
+-
+-    return url.protocol === "http:" || url.protocol === "https:";
+-  } catch {
+-    return false;
+-  }
+-}
+-
+-export function getProviderBaseUrlWarnings(
+-  provider: OpenWikiProvider,
+-  value: string,
+-): string[] {
+-  if (!isValidBaseUrl(value)) {
+-    return ["invalid base URL"];
+-  }
+-
+-  if (provider === "openai-compatible" && isChatCompletionsEndpointUrl(value)) {
+-    return ["use API root URL, not /chat/completions endpoint"];
+-  }
+-
+-  return [];
+-}
+-
+-export function isValidProviderBaseUrl(
+-  provider: OpenWikiProvider,
+-  value: string,
+-): boolean {
+-  return getProviderBaseUrlWarnings(provider, value).length === 0;
+-}
+-
+-function isChatCompletionsEndpointUrl(value: string): boolean {
+-  try {
+-    const url = new URL(value.trim());
+-    const normalizedPath = url.pathname.replace(/\/+$/u, "").toLowerCase();
+-
+-    return normalizedPath.endsWith("/chat/completions");
+-  } catch {
+-    return false;
+-  }
+-}
+-
+-export function getProviderModelOptions(
+-  provider: OpenWikiProvider,
+-): ProviderModelOption[] {
+-  return getProviderConfig(provider).modelOptions;
+-}
+-
+-export function getDefaultModelId(provider: OpenWikiProvider): string {
+-  return getProviderModelOptions(provider)[0]?.id ?? DEFAULT_MODEL_ID;
+-}
+-
+-// Returns the list of built-in providers whose known model options include the
+-// given model ID by exact match, excluding the provider passed in. Used to warn
+-// when a saved model plainly belongs to a different provider (e.g. an Anthropic
+-// model left over while the provider is now OpenAI). Exact matching avoids false
+-// positives from namespaced overlaps such as OpenRouter's "anthropic/claude-...".
+-// Returns an empty array for custom/unknown model IDs, so gateway and
+-// OpenAI-compatible model names are never flagged.
+-export function getProvidersForKnownModelId(
+-  modelId: string,
+-  excludeProvider: OpenWikiProvider,
+-): OpenWikiProvider[] {
+-  const normalized = normalizeModelId(modelId);
+-  const providers: OpenWikiProvider[] = [];
+-
+-  for (const provider of Object.keys(PROVIDER_CONFIGS) as OpenWikiProvider[]) {
+-    if (provider === excludeProvider) {
+-      continue;
+-    }
+-    if (
+-      getProviderModelOptions(provider).some(
+-        (option) => option.id === normalized,
+-      )
+-    ) {
+-      providers.push(provider);
+-    }
+-  }
+-
+-  return providers;
+-}
+-
+-// True when the model ID is a known model of some other provider and is NOT a
+-// known model of the configured provider — a clear provider/model mismatch.
+-export function isModelIdForOtherProvider(
+-  modelId: string,
+-  provider: OpenWikiProvider,
+-): boolean {
+-  const normalized = normalizeModelId(modelId);
+-  const isKnownForProvider = getProviderModelOptions(provider).some(
+-    (option) => option.id === normalized,
+-  );
+-
+-  if (isKnownForProvider) {
+-    return false;
+-  }
+-
+-  return getProvidersForKnownModelId(normalized, provider).length > 0;
+-}
+-
+-export function normalizeProvider(
+-  value: string | null | undefined,
+-): OpenWikiProvider | null {
+-  if (value === undefined || value === null) {
+-    return null;
+-  }
+-
+-  const provider = value.trim().toLowerCase();
+-
+-  return isValidProvider(provider) ? provider : null;
+-}
+-
+-export function isValidProvider(value: string): value is OpenWikiProvider {
+-  return value in PROVIDER_CONFIGS;
+-}
+-
+-export function resolveConfiguredProvider(
+-  env: NodeJS.ProcessEnv = process.env,
+-): OpenWikiProvider {
+-  return (
+-    normalizeProvider(env[OPENWIKI_PROVIDER_ENV_KEY]) ??
+-    (env[OPENAI_API_KEY_ENV_KEY]
+-      ? "openai"
+-      : env[OPENAI_COMPATIBLE_API_KEY_ENV_KEY]
+-        ? "openai-compatible"
+-        : env[OPENROUTER_API_KEY_ENV_KEY]
+-          ? "openrouter"
+-          : env[ANTHROPIC_API_KEY_ENV_KEY]
+-            ? "anthropic"
+-            : env[BASETEN_API_KEY_ENV_KEY]
+-              ? "baseten"
+-              : env[FIREWORKS_API_KEY_ENV_KEY]
+-                ? "fireworks"
+-                : env[NEBIUS_API_KEY_ENV_KEY]
+-                  ? "nebius"
+-                  : env[NVIDIA_API_KEY_ENV_KEY]
+-                    ? "nvidia"
+-                    : env[MISTRAL_API_KEY_ENV_KEY]
+-                      ? "mistral"
+-                      : hasNonEmptyEnvValue(
+-                            env,
+-                            BEDROCK_AWS_ACCESS_KEY_ID_ENV_KEY,
+-                          ) ||
+-                          hasNonEmptyEnvValue(
+-                            env,
+-                            BEDROCK_AWS_SECRET_ACCESS_KEY_ENV_KEY,
+-                          )
+-                        ? "bedrock"
+-                        : DEFAULT_PROVIDER)
+-  );
+-}
+-
+-function hasNonEmptyEnvValue(
+-  env: NodeJS.ProcessEnv,
+-  key: string | undefined,
+-): boolean {
+-  return key !== undefined && Boolean(env[key]?.trim());
+-}
+-
+-function inspectCredentialPair(
+-  env: NodeJS.ProcessEnv,
+-  accessKeyEnvKey: string | undefined,
+-  secretKeyEnvKey: string | undefined,
+-): { complete: boolean; missingEnvKey: string | null } {
+-  if (!accessKeyEnvKey || !secretKeyEnvKey) {
+-    return { complete: false, missingEnvKey: null };
+-  }
+-
+-  const accessKey = env[accessKeyEnvKey];
+-  const secretKey = env[secretKeyEnvKey];
+-  const hasAccessKey = Boolean(accessKey?.trim());
+-  const hasSecretKey = Boolean(secretKey?.trim());
+-
+-  if (accessKey !== undefined && !hasAccessKey) {
+-    return { complete: false, missingEnvKey: accessKeyEnvKey };
+-  }
+-
+-  if (secretKey !== undefined && !hasSecretKey) {
+-    return { complete: false, missingEnvKey: secretKeyEnvKey };
+-  }
+-
+-  if (hasAccessKey && !hasSecretKey) {
+-    return { complete: false, missingEnvKey: secretKeyEnvKey };
+-  }
+-
+-  if (hasSecretKey && !hasAccessKey) {
+-    return { complete: false, missingEnvKey: accessKeyEnvKey };
+-  }
+-
+-  return { complete: hasAccessKey && hasSecretKey, missingEnvKey: null };
+-}
+-
+-export function resolveMaxOutputTokens(
+-  env: NodeJS.ProcessEnv = process.env,
+-): number | undefined {
+-  const rawMaxOutputTokens = env[OPENWIKI_MAX_OUTPUT_TOKENS_ENV_KEY];
+-
+-  if (rawMaxOutputTokens === undefined) {
+-    return undefined;
+-  }
+-
+-  const maxOutputTokens = rawMaxOutputTokens.trim();
+-
+-  if (!/^[1-9]\d*$/u.test(maxOutputTokens)) {
+-    throw new Error(
+-      `Invalid ${OPENWIKI_MAX_OUTPUT_TOKENS_ENV_KEY}. Expected a positive integer.`,
+-    );
+-  }
+-
+-  const parsedMaxOutputTokens = Number(maxOutputTokens);
+-
+-  if (!Number.isSafeInteger(parsedMaxOutputTokens)) {
+-    throw new Error(
+-      `Invalid ${OPENWIKI_MAX_OUTPUT_TOKENS_ENV_KEY}. Expected a positive integer.`,
+-    );
+-  }
+-
+-  return parsedMaxOutputTokens;
+-}
+-
+-/** Milliseconds to wait for the first or next Bedrock stream chunk. 0 disables the watchdog. */
+-export function resolveStreamIdleTimeout(
+-  env: NodeJS.ProcessEnv = process.env,
+-): number | undefined {
+-  const rawStreamIdleTimeout = env[OPENWIKI_STREAM_IDLE_TIMEOUT_ENV_KEY];
+-
+-  if (rawStreamIdleTimeout === undefined) {
+-    return undefined;
+-  }
+-
+-  const streamIdleTimeout = rawStreamIdleTimeout.trim();
+-
+-  if (!/^\d+$/u.test(streamIdleTimeout)) {
+-    throw new Error(
+-      `Invalid ${OPENWIKI_STREAM_IDLE_TIMEOUT_ENV_KEY}. Expected an integer from 0 to ${MAX_STREAM_IDLE_TIMEOUT_MS} milliseconds.`,
+-    );
+-  }
+-
+-  const parsedStreamIdleTimeout = Number(streamIdleTimeout);
+-
+-  if (
+-    !Number.isSafeInteger(parsedStreamIdleTimeout) ||
+-    parsedStreamIdleTimeout > MAX_STREAM_IDLE_TIMEOUT_MS
+-  ) {
+-    throw new Error(
+-      `Invalid ${OPENWIKI_STREAM_IDLE_TIMEOUT_ENV_KEY}. Expected an integer from 0 to ${MAX_STREAM_IDLE_TIMEOUT_MS} milliseconds.`,
+-    );
+-  }
+-
+-  return parsedStreamIdleTimeout;
+-}
+-
+-export function resolveStreamIdleTimeoutForProvider(
+-  provider: OpenWikiProvider,
+-  env: NodeJS.ProcessEnv = process.env,
+-): number | undefined {
+-  return provider === "bedrock" ? resolveStreamIdleTimeout(env) : undefined;
+-}
+-
+-/**
+- * Resolves the LangSmith thread id shared by one repository run's planner and
+- * page workers, so their separate traces group into one thread.
+- *
+- * @param runId - The durable run's id, stable across a resumed run.
+- * @param env - Process environment to read.
+- * @returns The trimmed override when set and non-empty, else `runId`.
+- */
+-export function resolveTraceThreadId(
+-  runId: string,
+-  env: NodeJS.ProcessEnv = process.env,
+-): string {
+-  const override = env[OPENWIKI_TRACE_THREAD_ID_ENV_KEY]?.trim();
+-  return override ? override : runId;
+-}
+-
+-/**
+- * Resolves how many repository page workers may run at once.
+- *
+- * @param env - Process environment to read.
+- * @returns Integer from 1 to {@link MAX_PAGE_CONCURRENCY}; 1 when unset.
+- */
+-export function resolvePageConcurrency(
+-  env: NodeJS.ProcessEnv = process.env,
+-): number {
+-  const rawConcurrency = env[OPENWIKI_PAGE_CONCURRENCY_ENV_KEY];
+-
+-  if (rawConcurrency === undefined) {
+-    return DEFAULT_PAGE_CONCURRENCY;
+-  }
+-
+-  const concurrency = rawConcurrency.trim();
+-  const invalid = new Error(
+-    `Invalid ${OPENWIKI_PAGE_CONCURRENCY_ENV_KEY}. Expected an integer from 1 to ${MAX_PAGE_CONCURRENCY}.`,
+-  );
+-
+-  if (!/^[1-9]\d*$/u.test(concurrency)) {
+-    throw invalid;
+-  }
+-
+-  const parsedConcurrency = Number(concurrency);
+-
+-  if (
+-    !Number.isSafeInteger(parsedConcurrency) ||
+-    parsedConcurrency > MAX_PAGE_CONCURRENCY
+-  ) {
+-    throw invalid;
+-  }
+-
+-  return parsedConcurrency;
+-}
+-
+-/**
+- * Resolves the provider retry count for model calls.
+- *
+- * An explicit `OPENWIKI_PROVIDER_RETRY_ATTEMPTS` always wins. When unset, a
+- * run with more than one page worker gets {@link PARALLEL_PROVIDER_RETRY_ATTEMPTS}
+- * because concurrent workers make transient rate limits the common failure.
+- *
+- * @param env - Process environment to read.
+- * @param options - Resolved page concurrency for the run, when known.
+- * @returns Positive integer retry count.
+- */
+-export function resolveProviderRetryAttempts(
+-  env: NodeJS.ProcessEnv = process.env,
+-  options: { pageConcurrency?: number } = {},
+-): number {
+-  const rawRetryAttempts = env[OPENWIKI_PROVIDER_RETRY_ATTEMPTS_ENV_KEY];
+-
+-  if (rawRetryAttempts === undefined) {
+-    return (options.pageConcurrency ?? DEFAULT_PAGE_CONCURRENCY) > 1
+-      ? PARALLEL_PROVIDER_RETRY_ATTEMPTS
+-      : DEFAULT_PROVIDER_RETRY_ATTEMPTS;
+-  }
+-
+-  const retryAttempts = rawRetryAttempts.trim();
+-
+-  if (!/^[1-9]\d*$/u.test(retryAttempts)) {
+-    throw new Error(
+-      `Invalid ${OPENWIKI_PROVIDER_RETRY_ATTEMPTS_ENV_KEY}. Expected a positive integer.`,
+-    );
+-  }
+-
+-  const parsedRetryAttempts = Number(retryAttempts);
+-
+-  if (!Number.isSafeInteger(parsedRetryAttempts)) {
+-    throw new Error(
+-      `Invalid ${OPENWIKI_PROVIDER_RETRY_ATTEMPTS_ENV_KEY}. Expected a positive integer.`,
+-    );
+-  }
+-
+-  return parsedRetryAttempts;
+-}
+-
+-export function resolveOpenRouterProviderOnly(
+-  env: NodeJS.ProcessEnv = process.env,
+-): string[] | undefined {
+-  const rawProviderOnly = env[OPENWIKI_OPENROUTER_PROVIDER_ONLY_ENV_KEY];
+-
+-  if (rawProviderOnly === undefined) {
+-    return undefined;
+-  }
+-
+-  const providers = rawProviderOnly
+-    .split(",")
+-    .map((provider) => provider.trim())
+-    .filter((provider) => provider.length > 0);
+-
+-  return providers.length > 0 ? providers : undefined;
+-}
+-
+-export function resolveOpenAiCompatibleUseResponsesApi(
+-  env: NodeJS.ProcessEnv = process.env,
+-): boolean {
+-  return (
+-    env[OPENAI_COMPATIBLE_USE_RESPONSES_API_ENV_KEY]?.trim().toLowerCase() ===
+-    TRUE_ENV_VALUE
+-  );
+-}
+-
+-export function resolveOpenAiCompatibleReasoningEffortSupported(
+-  env: NodeJS.ProcessEnv = process.env,
+-): boolean {
+-  return (
+-    env[
+-      OPENAI_COMPATIBLE_REASONING_EFFORT_SUPPORTED_ENV_KEY
+-    ]?.trim().toLowerCase() === TRUE_ENV_VALUE
+-  );
+-}
+-
+-// Opt-in to keep "messages" stream mode for openai-compatible endpoints.
+-//
+-// The "messages" stream mode makes @langchain/core route `.invoke()`
+-// through `_streamResponseChunks` chunk aggregation. Providers that emit
+-// reasoning deltas before the first `role: "assistant"` delta (z.ai GLM
+-// via https://api.z.ai/api/coding/paas/v4) aggregate to a
+-// ChatMessageChunk instead of an AIMessage, which the agent loop's
+-// wrapModelCall validator rejects ("expected AIMessage or Command, got
+-// object" — issue #659). Dropping "messages" forces the non-streaming
+-// `_generate` path, which returns a proper AIMessage at the cost of
+-// live token streaming in the TUI. Endpoints known to emit a
+-// role:"assistant" first delta can opt back in with the env below.
+-export function resolveOpenAiCompatibleStreamMessages(
+-  env: NodeJS.ProcessEnv = process.env,
+-): boolean {
+-  return (
+-    env[OPENAI_COMPATIBLE_STREAM_MESSAGES_ENV_KEY]?.trim().toLowerCase() ===
+-    TRUE_ENV_VALUE
+-  );
+-}
+-
+-// Some OpenAI-compatible gateways only serve the streaming transport: a
+-// non-streaming request either gets rejected ("Stream must be set to true") or
+-// returns HTTP 200 with empty content. DeepAgents' agent node issues
+-// non-streaming `.invoke()` calls internally, so those deployments fail
+-// silently — the run finishes with a blank wiki and no error. Opting in forces
+-// the streaming transport for every generation, the same transport override the
+-// openai-chatgpt provider hardcodes for the Codex backend.
+-//
+-// This is the HTTP transport, a different axis from the stream mode above:
+-// OPENWIKI_OPENAI_COMPATIBLE_STREAM_MESSAGES controls how LangGraph surfaces a
+-// run in the TUI, while this controls whether the request itself is sent as SSE.
+-//
+-// It stays opt-in because this provider points at arbitrary third-party
+-// endpoints, where SSE is not guaranteed to survive proxies and load balancers.
+-export function resolveOpenAiCompatibleStreaming(
+-  env: NodeJS.ProcessEnv = process.env,
+-): boolean {
+-  return (
+-    env[OPENAI_COMPATIBLE_STREAMING_ENV_KEY]?.trim().toLowerCase() ===
+-    TRUE_ENV_VALUE
+-  );
+-}
+-
+-// Caps per-request output tokens for OpenRouter. Without a cap, OpenRouter's
+-// credit pre-check budgets for the model's full advertised output ceiling and
+-// rejects the request with 402 when the balance can't cover that worst case.
+-// Setting a cap trades those hard 402 failures for possible truncation
+-// (finish_reason "length") when a generation genuinely needs more tokens.
+-/**
+- * Resolves the legacy OpenRouter-specific output-token cap.
+- *
+- * This setting remains supported so existing installations keep their
+- * provider-specific credit limit. New configuration should use
+- * {@link OPENWIKI_MAX_OUTPUT_TOKENS_ENV_KEY} unless OpenRouter intentionally
+- * needs a different cap from every other provider.
+- *
+- * @param env - Environment containing the optional legacy setting.
+- * @returns The configured positive integer, or `undefined` when unset.
+- */
+-export function resolveOpenRouterMaxTokens(
+-  env: NodeJS.ProcessEnv = process.env,
+-): number | undefined {
+-  return resolvePositiveIntegerSetting(
+-    OPENWIKI_OPENROUTER_MAX_TOKENS_ENV_KEY,
+-    env,
+-  );
+-}
+-
+-/**
+- * Resolves the per-request output-token cap for the selected provider.
+- *
+- * OpenWiki exposes one provider-neutral setting because a run constructs only
+- * one model. The model factory translates the returned value to each SDK's
+- * field name. OpenRouter's older provider-specific setting takes precedence on
+- * OpenRouter runs so existing low-balance configurations remain unchanged.
+- *
+- * @param provider - Provider selected for the current run.
+- * @param env - Environment containing optional output-token settings.
+- * @returns The configured positive integer, or `undefined` when unset.
+- */
+-export function resolveConfiguredMaxOutputTokens(
+-  provider: OpenWikiProvider,
+-  env: NodeJS.ProcessEnv = process.env,
+-): number | undefined {
+-  if (
+-    provider === "openrouter" &&
+-    env[OPENWIKI_OPENROUTER_MAX_TOKENS_ENV_KEY] !== undefined
+-  ) {
+-    return resolveOpenRouterMaxTokens(env);
+-  }
+-
+-  const maxOutputTokens = resolveMaxOutputTokens(env);
+-
+-  if (maxOutputTokens !== undefined) {
+-    return maxOutputTokens;
+-  }
+-
+-  if (provider === "bedrock") {
+-    return resolveBedrockMaxTokens(env);
+-  }
+-
+-  return undefined;
+-}
+-
+-/**
+- * Parses an optional positive-integer environment setting without accepting
+- * alternate numeric spellings such as fractions, exponents, or hexadecimal.
+- *
+- * @param envKey - Environment variable being parsed for error reporting.
+- * @param env - Environment containing the optional setting.
+- * @returns The parsed safe integer, or `undefined` when unset.
+- */
+-function resolvePositiveIntegerSetting(
+-  envKey: string,
+-  env: NodeJS.ProcessEnv,
+-): number | undefined {
+-  const rawMaxTokens = env[envKey];
+-
+-  if (rawMaxTokens === undefined) {
+-    return undefined;
+-  }
+-
+-  const maxTokens = rawMaxTokens.trim();
+-
+-  if (!/^[1-9]\d*$/u.test(maxTokens)) {
+-    throw new Error(`Invalid ${envKey}. Expected a positive integer.`);
+-  }
+-
+-  const parsedMaxTokens = Number(maxTokens);
+-
+-  if (!Number.isSafeInteger(parsedMaxTokens)) {
+-    throw new Error(`Invalid ${envKey}. Expected a positive integer.`);
+-  }
+-
+-  return parsedMaxTokens;
+-}
+-
+-// Sets the per-request output-token ceiling for the Bedrock Converse API.
+-// Without an explicit maxTokens, Bedrock caps output at 4096 tokens by
+-// default, which truncates long wiki pages mid-write. The default of 16000
+-// matches @langchain/anthropic's built-in ceiling for Claude models.
+-// Override via OPENWIKI_BEDROCK_MAX_TOKENS for models with a lower ceiling.
+-export function resolveBedrockMaxTokens(
+-  env: NodeJS.ProcessEnv = process.env,
+-): number {
+-  const rawMaxTokens = env[OPENWIKI_BEDROCK_MAX_TOKENS_ENV_KEY];
+-
+-  if (rawMaxTokens === undefined) {
+-    return BEDROCK_DEFAULT_MAX_TOKENS;
+-  }
+-
+-  const maxTokens = rawMaxTokens.trim();
+-
+-  if (!/^[1-9]\d*$/u.test(maxTokens)) {
+-    throw new Error(
+-      `Invalid ${OPENWIKI_BEDROCK_MAX_TOKENS_ENV_KEY}. Expected a positive integer.`,
+-    );
+-  }
+-
+-  const parsedMaxTokens = Number(maxTokens);
+-
+-  if (!Number.isSafeInteger(parsedMaxTokens)) {
+-    throw new Error(
+-      `Invalid ${OPENWIKI_BEDROCK_MAX_TOKENS_ENV_KEY}. Expected a positive integer.`,
+-    );
+-  }
+-
+-  return parsedMaxTokens;
+-}
+-
+-export function normalizeModelId(value: string): string {
+-  return value.trim();
+-}
+-
+-export function isValidModelId(value: string): boolean {
+-  const modelId = normalizeModelId(value);
+-
+-  return (
+-    modelId.length > 0 &&
+-    modelId.length <= 120 &&
+-    // Leading @ for Cloudflare Workers AI ids (@cf/...); interior @ for
+-    // Vertex AI @-versioned ids (e.g. claude-sonnet-4-5@20250929).
+-    /^[@A-Za-z0-9][A-Za-z0-9._:/@+,-]*$/u.test(modelId) &&
+-    !modelId.includes("://")
+-  );
+-}
+-
+-// Derived at runtime from package.json (single source of truth) rather than
+-// hardcoded here; re-exported so existing importers of `OPENWIKI_VERSION` are
+-// unchanged.
+-export { OPENWIKI_VERSION } from "../version.js";
+diff --git a/src/config/openwiki-home.ts b/src/config/openwiki-home.ts
+index be21ac9..ac49d2b 100644
+--- a/src/config/openwiki-home.ts
++++ b/src/config/openwiki-home.ts
+@@ -1,7 +1,5 @@
+-import { chmod, mkdir } from "node:fs/promises";
+ import os from "node:os";
+ import path from "node:path";
+-import { restrictDirToCurrentUser } from "../platform/windows-acl.js";
+ 
+ export const OPENWIKI_CONFIG_DIR_ENV_KEY = "OPENWIKI_CONFIG_DIR";
+ 
+@@ -27,110 +25,3 @@ export function resolveOpenWikiHomeDir(
+ 
+   return path.resolve(configuredDir);
+ }
+-
+-export function getOpenWikiHomeDisplayPath(
+-  environment: NodeJS.ProcessEnv = process.env,
+-): string {
+-  return environment[OPENWIKI_CONFIG_DIR_ENV_KEY]?.trim()
+-    ? resolveOpenWikiHomeDir(environment)
+-    : "~/.openwiki";
+-}
+-
+-export const openWikiHomeDir = resolveOpenWikiHomeDir();
+-export const openWikiHomeDisplayPath = getOpenWikiHomeDisplayPath();
+-export const openWikiConnectorsDir = path.join(openWikiHomeDir, "connectors");
+-export const openWikiConversationHistoryDir = path.join(
+-  openWikiHomeDir,
+-  "conversation_history",
+-);
+-export const openWikiLocalWikiDir = path.join(openWikiHomeDir, "wiki");
+-export const openWikiSkillsDir = path.join(openWikiHomeDir, "skills");
+-export const openWikiConnectorsDisplayPath = `${openWikiHomeDisplayPath}/connectors`;
+-export const openWikiLocalWikiDisplayPath = `${openWikiHomeDisplayPath}/wiki`;
+-export const openWikiSkillsDisplayPath = `${openWikiHomeDisplayPath}/skills`;
+-export const openWikiEnvDisplayPath = `${openWikiHomeDisplayPath}/.env`;
+-
+-export function getConnectorDir(connectorId: string): string {
+-  return path.join(openWikiConnectorsDir, connectorId);
+-}
+-
+-export function getConnectorConfigPath(connectorId: string): string {
+-  return path.join(getConnectorDir(connectorId), "config.json");
+-}
+-
+-export function getConnectorStatePath(connectorId: string): string {
+-  return path.join(getConnectorDir(connectorId), "state.json");
+-}
+-
+-export function getConnectorRawDir(connectorId: string): string {
+-  return path.join(getConnectorDir(connectorId), "raw");
+-}
+-
+-export function getConnectorLogsDir(connectorId: string): string {
+-  return path.join(getConnectorDir(connectorId), "logs");
+-}
+-
+-export async function ensureOpenWikiHome(): Promise<void> {
+-  await mkdir(openWikiHomeDir, { recursive: true, mode: 0o700 });
+-  await chmodIfExists(openWikiHomeDir, 0o700);
+-  await restrictDirToCurrentUser(openWikiHomeDir);
+-  await mkdir(openWikiConnectorsDir, { recursive: true, mode: 0o700 });
+-  await mkdir(openWikiConversationHistoryDir, { recursive: true, mode: 0o700 });
+-  await mkdir(openWikiLocalWikiDir, { recursive: true, mode: 0o700 });
+-  await mkdir(openWikiSkillsDir, { recursive: true, mode: 0o700 });
+-}
+-
+-export async function ensureConnectorHome(connectorId: string): Promise<void> {
+-  assertSafeConnectorId(connectorId);
+-  await ensureOpenWikiHome();
+-  await mkdir(getConnectorDir(connectorId), { recursive: true, mode: 0o700 });
+-  await mkdir(getConnectorRawDir(connectorId), {
+-    recursive: true,
+-    mode: 0o700,
+-  });
+-  await mkdir(getConnectorLogsDir(connectorId), {
+-    recursive: true,
+-    mode: 0o700,
+-  });
+-}
+-
+-export function assertSafeConnectorId(connectorId: string): void {
+-  if (!/^[a-z][a-z0-9-]{0,63}$/u.test(connectorId)) {
+-    throw new Error(`Invalid connector ID: ${connectorId}`);
+-  }
+-}
+-
+-export function resolveConnectorRawPath(
+-  connectorId: string,
+-  relativePath: string,
+-): string {
+-  assertSafeConnectorId(connectorId);
+-  const rawDir = getConnectorRawDir(connectorId);
+-  const resolved = path.resolve(rawDir, relativePath);
+-
+-  if (resolved !== rawDir && !resolved.startsWith(`${rawDir}${path.sep}`)) {
+-    throw new Error(
+-      "Raw item path must stay inside the connector raw directory.",
+-    );
+-  }
+-
+-  return resolved;
+-}
+-
+-async function chmodIfExists(filePath: string, mode: number): Promise<void> {
+-  try {
+-    await chmod(filePath, mode);
+-  } catch (error) {
+-    if (!isFileNotFoundError(error)) {
+-      throw error;
+-    }
+-  }
+-}
+-
+-function isFileNotFoundError(error: unknown): boolean {
+-  return (
+-    error instanceof Error &&
+-    "code" in error &&
+-    (error as NodeJS.ErrnoException).code === "ENOENT"
+-  );
+-}
+diff --git a/src/generation/repository-run.ts b/src/generation/repository-run.ts
+index 011a736..63eeba9 100644
+--- a/src/generation/repository-run.ts
++++ b/src/generation/repository-run.ts
+@@ -1,7 +1,11 @@
+-import { randomUUID } from "node:crypto";
++import { createHash, randomUUID } from "node:crypto";
++import { realpath } from "node:fs/promises";
++import os from "node:os";
++import path from "node:path";
++import { withFileLock } from "../../../../packages/coding-agent/src/openwiki/file-lock.js";
+ import { OpenWikiLocalShellBackend } from "../agent/docs-only-backend.js";
+ import { OpenWikiIgnore } from "../agent/openwiki-ignore.js";
+-import type { OpenWikiRunEvent, RunContext } from "../agent/types.js";
++import type { RunContext } from "../agent/types.js";
+ import type {
+   RepositoryCommitContext,
+   UpdateNoopStatus,
+@@ -22,7 +26,6 @@ import {
+   finalizeWikiArtifacts,
+   prepareWikiForAuthoring,
+   serializePreparedWikiState,
+-  type WikiFinalizerOperationRunner,
+ } from "../agent/wiki-finalizer.js";
+ import { beginRepositoryWikiReplacement } from "../agent/wiki-replacement.js";
+ import {
+@@ -34,9 +37,12 @@ import { ClaimsStore } from "../claims/brains/code/store.js";
+ import type {
+   GroundingIssue,
+   InspectedClaim,
+-  PageClaims,
+ } from "../claims/brains/code/types.js";
+-import { ensureCodeModeRepoSetup } from "../ingestion/code-mode.js";
++import {
++  ClaimSessionError,
++  EvidenceResourceError,
++  EvidenceResolutionError,
++} from "../claims/core/errors.js";
+ import {
+   parseFrontmatterFields,
+   repairPersistedFile,
+@@ -45,7 +51,6 @@ import {
+   resolveConceptTypeLabel,
+   resolveIndexLabels,
+ } from "../okf/index-labels.js";
+-import type { WikiFrontmatterReport } from "../okf/index-sync.js";
+ import {
+   getPrimaryLanguageSubtag,
+   requireResolvedLanguage,
+@@ -115,6 +120,9 @@ export interface BeginRepositoryRunInput {
+    * Optional deterministic clock used by production metadata and tests.
+    */
+   now?: () => Date;
++
++  /** Cancellation forwarded from the activated host operation. */
++  signal?: AbortSignal;
+ }
+ 
+ /**
+@@ -145,6 +153,8 @@ export interface ActiveRepositoryRun {
+    * Strict process-local Claims runtime rebuilt from durable state.
+    */
+   claimsRuntime: ClaimsRuntime;
++
++
+ }
+ 
+ /**
+@@ -182,16 +192,6 @@ export interface RepositoryPageUpdateWindow {
+   fullReview: boolean;
+ }
+ 
+-/**
+- * Page-local durable state captured before a bounded worker starts.
+- */
+-export interface RepositoryPageSnapshot {
+-  jobId: string;
+-  path: string;
+-  markdown: string | null;
+-  claims: PageClaims | null;
+-}
+-
+ /**
+  * Host/model-facing view of an active planning or generation run.
+  */
+@@ -308,43 +308,82 @@ export interface NoopBeginView {
+ export type BeginRepositoryRunResult =
+   { view: ActiveBeginView; run: ActiveRepositoryRun } | { view: NoopBeginView };
+ 
+-/**
+- * Process-local serialization of durable run mutations, keyed by run identity.
+- *
+- * Page workers may run concurrently, but every read-modify-write of the run
+- * checkpoint, the page manifest, and the shared Claims session must observe
+- * the previous mutation's result. Keying by object identity keeps the durable
+- * state shape unchanged and lets the drivers stay unaware of the lock.
+- */
+-const runMutations = new WeakMap<ActiveRepositoryRun, Promise<void>>();
++const MAINTENANCE_LOCK_DOMAIN = "omp-openwiki-maintenance-v1";
+ 
+ /**
+- * Runs one durable mutation after every earlier mutation on the same run.
++ * Serializes repository maintenance across processes with an OS-backed lease.
+  *
+- * The model-owned work of a page worker happens outside this lock; only the
+- * bookkeeping that advances shared state is serialized, so concurrent workers
+- * cost nothing here while still never losing a completion.
++ * The lock file lives in the OS temp directory, keyed by a digest of the
++ * canonical checkout, so normal runs never write outside `openwiki/` and
++ * sessions in different processes cannot advance the same durable checkpoint.
++ */
++export async function withRepositoryMaintenance<T>(
++  root: string,
++  signal: AbortSignal | undefined,
++  operation: () => Promise<T>,
++): Promise<T> {
++  const canonical = await realpath(root);
++  const digest = createHash("sha256")
++    .update(MAINTENANCE_LOCK_DOMAIN)
++    .update("\0")
++    .update(canonical)
++    .digest("hex");
++  const lockTarget = path.join(os.tmpdir(), `omp-openwiki-${digest}.lock`);
++  return withFileLock(
++    lockTarget,
++    async () => {
++      assertNotAborted(signal);
++      return operation();
++    },
++    { signal, retries: 200, retryDelayMs: 50 },
++  );
++}
++
++/**
++ * Runs one durable mutation after every earlier mutation on this checkout.
+  *
+- * @param run - Active run whose shared state the operation mutates.
+- * @param operation - Mutation that reads `run.state` only once it holds the lock.
+- * @returns The operation's result.
++ * The latest checkpoint is re-read while the lease is held; a stale in-memory
++ * run from another session can never overwrite newer durable progress.
+  */
+ async function withRunMutation<T>(
+   run: ActiveRepositoryRun,
+   operation: () => Promise<T>,
++  signal?: AbortSignal,
+ ): Promise<T> {
+-  const previous = runMutations.get(run) ?? Promise.resolve();
+-  let release: () => void = () => undefined;
+-  const current = new Promise<void>((resolve) => {
+-    release = resolve;
++  const expected = stableStringify(run.state);
++  return withRepositoryMaintenance(run.root, signal, async () => {
++    const latest = await readRepositoryRunState(run.root);
++    if (
++      !latest ||
++      latest.runId !== run.state.runId ||
++      stableStringify(latest) !== expected
++    ) {
++      throw new RepositoryRunError(
++        "conflict",
++        "The OpenWiki checkpoint changed in another session. Call openwiki_begin again.",
++      );
++    }
++    run.state = latest;
++    assertNotAborted(signal);
++    return operation();
+   });
+-  runMutations.set(run, current);
+-  await previous;
+-  try {
+-    return await operation();
+-  } finally {
+-    release();
+-  }
++}
++
++/** Canonical revision string independent of object field insertion order. */
++function stableStringify(value: unknown): string {
++  if (value === null || typeof value !== "object") return JSON.stringify(value);
++  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
++  const record = value as Record<string, unknown>;
++  return `{${Object.keys(record)
++    .sort()
++    .filter((key) => record[key] !== undefined)
++    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
++    .join(",")}}`;
++}
++
++/** Stops at a safe boundary without removing an already durable checkpoint. */
++function assertNotAborted(signal: AbortSignal | undefined): void {
++  signal?.throwIfAborted();
+ }
+ 
+ /**
+@@ -400,8 +439,17 @@ export function getRepositoryRunSourceCheckpoint(
+  */
+ export async function beginRepositoryRun(
+   input: BeginRepositoryRunInput,
++): Promise<BeginRepositoryRunResult> {
++  return withRepositoryMaintenance(input.root, input.signal, () =>
++    beginRepositoryRunUnlocked(input),
++  );
++}
++
++async function beginRepositoryRunUnlocked(
++  input: BeginRepositoryRunInput,
+ ): Promise<BeginRepositoryRunResult> {
+   const now = input.now ?? (() => new Date());
++  assertNotAborted(input.signal);
+   // Reject an unrecognized language before touching the repository. Falling
+   // back to English here would persist the wrong language in run state, and
+   // resume refuses to change a started run's language, so the caller could not
+@@ -413,9 +461,6 @@ export async function beginRepositoryRun(
+   const requestedLanguage =
+     resolvedRequest.kind === "resolved" ? resolvedRequest.language : undefined;
+ 
+-  await ensureCodeModeRepoSetup(input.root, {
+-    createWorkflow: input.mode === "init",
+-  });
+ 
+   const persisted = await readRepositoryRunState(input.root);
+   if (persisted) {
+@@ -463,6 +508,7 @@ export async function beginRepositoryRun(
+       context.lastUpdate?.gitHead &&
+       context.lastUpdate.status === "complete"
+     ) {
++      assertNotAborted(input.signal);
+       await seedRepositoryPageManifest(
+         input.root,
+         initialPages,
+@@ -470,6 +516,7 @@ export async function beginRepositoryRun(
+       );
+     }
+     if (input.mode === "update") {
++      assertNotAborted(input.signal);
+       await fastForwardUnchangedRepositoryPageCoverage(
+         input.root,
+         ignore,
+@@ -501,13 +548,16 @@ export async function beginRepositoryRun(
+         claimsRuntime.issueCount === 0 &&
+         hasCompleteBaselineCoverage
+       ) {
++        assertNotAborted(input.signal);
+         const source = await createRepositorySourceSnapshot(input.root, ignore);
++        assertNotAborted(input.signal);
+         await claimsRuntime.finalize(now().toISOString());
+         const stableSource = await createRepositorySourceSnapshot(
+           input.root,
+           ignore,
+         );
+         if (stableSource.fingerprint === source.fingerprint) {
++          assertNotAborted(input.signal);
+           await replaceRepositoryPageManifest(input.root, initialPages, {
+             sourceFingerprint: source.fingerprint,
+             ...(source.gitHead ? { gitHead: source.gitHead } : {}),
+@@ -517,6 +567,7 @@ export async function beginRepositoryRun(
+             ignore,
+           );
+           if (publishedSource.fingerprint === source.fingerprint) {
++            assertNotAborted(input.signal);
+             await writeLastUpdateMetadata(
+               "update",
+               input.root,
+@@ -543,6 +594,7 @@ export async function beginRepositoryRun(
+       input.root,
+       "repository",
+     );
++    assertNotAborted(input.signal);
+     const preparedWiki = await prepareWikiForAuthoring({
+       backend,
+       outputMode: "repository",
+@@ -578,6 +630,7 @@ export async function beginRepositoryRun(
+ 
+     // This is the durability point. For init, the existing replacement backup
+     // remains recoverable until both state and interrupted metadata are durable.
++    assertNotAborted(input.signal);
+     await writeRepositoryRunState(input.root, state);
+     runStateWritten = true;
+     await writeLastUpdateMetadata(
+@@ -712,7 +765,8 @@ async function resumeRepositoryRun(
+   if (!nextState.plan && input.planningContext) {
+     nextState.planningContext = input.planningContext;
+   }
+-  if (JSON.stringify(nextState) !== JSON.stringify(state)) {
++  if (stableStringify(nextState) !== stableStringify(state)) {
++    assertNotAborted(input.signal);
+     await writeRepositoryRunState(input.root, nextState);
+     activeState = nextState;
+   }
+@@ -826,13 +880,8 @@ function createRepositoryBackend(
+   ignore: OpenWikiIgnore,
+ ): OpenWikiLocalShellBackend {
+   return new OpenWikiLocalShellBackend({
+-    docsOnly: true,
+-    maxOutputBytes: 100_000,
+     openWikiIgnore: ignore,
+-    outputMode: "repository",
+     rootDir: root,
+-    timeout: 120,
+-    virtualMode: true,
+   });
+ }
+ 
+@@ -977,6 +1026,19 @@ async function fastForwardUnchangedRepositoryPageCoverage(
+ export async function submitRepositoryPlan(
+   run: ActiveRepositoryRun,
+   input: ProposedRepositoryPlan,
++  signal?: AbortSignal,
++): Promise<{ status: "accepted"; totalPages: number }> {
++  return withRunMutation(
++    run,
++    () => submitRepositoryPlanUnlocked(run, input, signal),
++    signal,
++  );
++}
++
++async function submitRepositoryPlanUnlocked(
++  run: ActiveRepositoryRun,
++  input: ProposedRepositoryPlan,
++  signal?: AbortSignal,
+ ): Promise<{ status: "accepted"; totalPages: number }> {
+   if (run.state.plan) {
+     // Do not silently replace a persisted plan. A duplicated host tool call is
+@@ -1014,6 +1076,7 @@ export async function submitRepositoryPlan(
+     phase: "generating",
+     plan,
+   };
++  assertNotAborted(signal);
+   await writeRepositoryRunState(run.root, nextState);
+   run.state = nextState;
+   return { status: "accepted", totalPages: plan.pages.length };
+@@ -1063,32 +1126,16 @@ export type NextRepositoryPageResult =
+   | { status: "complete" };
+ 
+ /**
+- * Options for selecting the next pending page job.
+- */
+-export interface NextRepositoryPageOptions {
+-  /**
+-   * Job ids already owned by in-flight workers and therefore not offered.
+-   *
+-   * A driver running several workers passes the ids it has handed out so each
+-   * call yields a distinct job. Ownership stays process-local: the durable
+-   * checkpoint never records who is working on a pending job.
+-   *
+-   * @default empty
+-   */
+-  exclude?: ReadonlySet<string>;
+-}
+-
+-/**
+- * Returns the first pending job not excluded, without reserving or mutating it.
++ * Returns the first pending job without reserving or mutating it.
+  *
+  * @param run - Active run with a durably installed plan.
+- * @param options - Optional in-flight job ids to skip.
+  * @returns Next available pending job context, or completion when none remains.
+  */
+ export async function nextRepositoryPage(
+   run: ActiveRepositoryRun,
+-  options: NextRepositoryPageOptions = {},
++  signal?: AbortSignal,
+ ): Promise<NextRepositoryPageResult> {
++  assertNotAborted(signal);
+   const plan = run.state.plan;
+   if (!plan || run.state.phase !== "generating") {
+     throw new RepositoryRunError(
+@@ -1097,10 +1144,7 @@ export async function nextRepositoryPage(
+     );
+   }
+ 
+-  const exclude = options.exclude ?? new Set<string>();
+-  const job = plan.pages.find(
+-    ({ id, status }) => status === "pending" && !exclude.has(id),
+-  );
++  const job = plan.pages.find(({ status }) => status === "pending");
+   if (!job) return { status: "complete" };
+ 
+   let existing = false;
+@@ -1138,7 +1182,9 @@ export async function nextRepositoryPage(
+ export function inspectRepositoryPageClaims(
+   run: ActiveRepositoryRun,
+   jobId: string,
++  signal?: AbortSignal,
+ ): { page: string; claims: InspectedClaim[] } {
++  assertNotAborted(signal);
+   const current = requirePendingJob(run, jobId, "inspected");
+   return {
+     page: current.path,
+@@ -1146,169 +1192,52 @@ export function inspectRepositoryPageClaims(
+   };
+ }
+ 
+-/**
+- * Captures one pending page and its Claims sidecar before model-owned work.
+- */
+-export async function captureRepositoryPageSnapshot(
+-  run: ActiveRepositoryRun,
+-  jobId: string,
+-): Promise<RepositoryPageSnapshot> {
+-  const current = requirePendingJob(run, jobId, "snapshotted");
+-
+-  let markdown: string | null = null;
+-  try {
+-    const read = await run.backend.readRaw(current.path);
+-    if (read.error && !isNotFoundBackendError(read.error)) {
+-      throw new RepositoryRunError(
+-        "invalid_state",
+-        `Could not snapshot ${current.path}: ${read.error}`,
+-      );
+-    }
+-    const content = read.data?.content;
+-    if (content !== undefined && typeof content !== "string") {
+-      throw new RepositoryRunError(
+-        "invalid_state",
+-        `Could not snapshot non-text Markdown page ${current.path}.`,
+-      );
+-    }
+-    markdown = content ?? null;
+-  } catch (error) {
+-    if (!isFileNotFoundError(error)) throw error;
+-  }
+-
+-  return {
+-    jobId: current.id,
+-    path: current.path,
+-    markdown,
+-    claims: await new ClaimsStore(run.root).loadPage(current.path),
+-  };
+-}
+-
+-/**
+- * Rolls one page's Markdown and Claims back to what its pre-run snapshot
+- * captured, leaving the pending checkpoint and run metadata untouched. Used to
+- * reset a page between worker attempts; `skipRepositoryPage` reuses it when the
+- * page is finally given up on.
+- */
+-export async function restoreRepositoryPage(
+-  run: ActiveRepositoryRun,
+-  snapshot: RepositoryPageSnapshot,
+-): Promise<void> {
+-  await restoreRepositoryPageMarkdown(run, snapshot);
+-
+-  const store = new ClaimsStore(run.root);
+-  if (snapshot.claims) {
+-    await store.writePage(snapshot.path, snapshot.claims);
+-  } else {
+-    await store.deletePage(snapshot.path);
+-  }
+-}
+-
+-/**
+- * Rolls a failed page worker back without advancing its pending checkpoint.
+- *
+- * The restore, Claims runtime rebuild, and checkpoint write run under the run
+- * mutation lock so a concurrent worker's submission is fully durable before
+- * the shared Claims session is rebuilt from disk.
+- */
+-export async function skipRepositoryPage(
+-  run: ActiveRepositoryRun,
+-  snapshot: RepositoryPageSnapshot,
+-): Promise<void> {
+-  const owned = run.state.plan?.pages.find(({ id }) => id === snapshot.jobId);
+-  if (!owned || owned.status !== "pending" || owned.path !== snapshot.path) {
+-    throw new RepositoryRunError(
+-      "invalid_state",
+-      "The failed page worker no longer owns a pending job.",
+-    );
+-  }
+-
+-  await withRunMutation(run, async () => {
+-    const plan = run.state.plan;
+-    const current = plan?.pages.find(({ id }) => id === snapshot.jobId);
+-    if (!plan || !current || current.status !== "pending") {
+-      throw new RepositoryRunError(
+-        "invalid_state",
+-        "The failed page worker no longer owns a pending job.",
+-      );
+-    }
+-
+-    await restoreRepositoryPage(run, snapshot);
+-
+-    const claimsRuntime = await prepareClaimsRuntime(
+-      run.state.mode,
+-      "repository",
+-      run.root,
+-      run.ignore,
+-      () => undefined,
+-      { resumeInit: run.state.mode === "init" },
+-    );
+-    if (!claimsRuntime) {
+-      throw new Error("Repository Claims runtime was not restored.");
+-    }
+-    run.claimsRuntime = claimsRuntime;
+-
+-    await writeLastUpdateMetadata(
+-      run.state.mode,
+-      run.root,
+-      run.state.actor.metadataModel,
+-      "repository",
+-      "interrupted",
+-      run.state.language,
+-      run.state.baseGitHead ?? null,
+-    );
+-
+-    const nextState: RepositoryRunState = {
+-      ...run.state,
+-      plan: {
+-        ...plan,
+-        pages: plan.pages.map((page) =>
+-          page.id === snapshot.jobId
+-            ? { ...page, status: "skipped" as const }
+-            : page,
+-        ),
+-      },
+-    };
+-    await writeRepositoryRunState(run.root, nextState);
+-    run.state = nextState;
+-  });
+-}
+-
+ async function restoreRepositoryPageMarkdown(
+   run: ActiveRepositoryRun,
+-  snapshot: RepositoryPageSnapshot,
++  page: string,
++  markdown: string | null,
+ ): Promise<void> {
+   const result =
+-    snapshot.markdown === null
+-      ? await run.backend.delete(snapshot.path)
+-      : await run.backend.write(snapshot.path, snapshot.markdown);
++    markdown === null
++      ? await run.backend.delete(page)
++      : await run.backend.write(page, markdown);
+   if (
+     result.error &&
+-    !(snapshot.markdown === null && isNotFoundBackendError(result.error))
++    !(markdown === null && isNotFoundBackendError(result.error))
+   ) {
+     throw new RepositoryRunError(
+       "invalid_state",
+-      `Could not restore ${snapshot.path}: ${result.error}`,
++      `Could not restore ${page}: ${result.error}`,
+     );
+   }
+ }
+ 
+ /**
+- * Persists and proves one page's Claims before completing its job.
++ * Persists one submitted page and proves its Claims before completing its job.
+  *
+- * Page-local validation and front matter repair run without the run mutation
+- * lock because they touch only the submitted page. Claim reconciliation, the
+- * manifest entry, and the checkpoint write run under the lock so concurrent
+- * workers never lose each other's completions. The in-memory checkpoint
+- * changes only after the complete next state is durable.
+- *
+- * @param run - Active generation run owning the ordered queue.
+- * @param input - Pending job identifier and sparse page Claim decisions.
+- * @returns Completed page and remaining queue length.
++ * Raw Markdown travels in the `openwiki_submit_page` payload: Core writes only
++ * the assigned page, validates it, and advances the checkpoint under the
++ * existing cross-process checkout mutation lock. A rejected write restores the
++ * page's pre-submit Markdown through the upstream snapshot path, so a failed
++ * attempt never replaces an existing Wiki page. The job stays pending, making
++ * the failure retryable without a second owner or lock.
+  */
+ export async function submitRepositoryPage(
+   run: ActiveRepositoryRun,
+-  input: { jobId: string } & ProposedPageClaimReconciliation,
++  input: { jobId: string; markdown?: string } & ProposedPageClaimReconciliation,
++  signal?: AbortSignal,
++): Promise<{ status: "complete"; page: string; remaining: number }> {
++  return withRunMutation(
++    run,
++    () => submitRepositoryPageUnlocked(run, input, signal),
++    signal,
++  );
++}
++
++async function submitRepositoryPageUnlocked(
++  run: ActiveRepositoryRun,
++  input: { jobId: string; markdown?: string } & ProposedPageClaimReconciliation,
++  signal?: AbortSignal,
+ ): Promise<{ status: "complete"; page: string; remaining: number }> {
+   const plan = run.state.plan;
+   if (!plan || run.state.phase !== "generating") {
+@@ -1333,28 +1262,41 @@ export async function submitRepositoryPage(
+ 
+   const current = requirePendingJob(run, requested.id, "submitted");
+ 
+-  let pageReadable = false;
+-  try {
+-    const read = await run.backend.readRaw(current.path);
+-    const content = read.data?.content;
+-    pageReadable =
+-      !read.error && content !== undefined && !(content instanceof Uint8Array);
+-  } catch (error) {
+-    if (!isFileNotFoundError(error)) throw error;
+-  }
+-  if (!pageReadable) {
++  const previousMarkdown = await readSubmittedPageMarkdown(run, current.path);
++  const markdown = input.markdown;
++  const wroteMarkdown = markdown !== undefined;
++  if (markdown !== undefined) {
++    const write = await run.backend.write(current.path, markdown);
++    if (write.error) {
++      throw new RepositoryRunError(
++        "invalid_state",
++        `Could not write ${current.path}: ${write.error}`,
++      );
++    }
++  } else if (previousMarkdown === null) {
+     throw new RepositoryRunError(
+       "invalid_input",
+-      `Write ${current.path} before submitting its page job.`,
++      `Submit markdown for ${current.path} before submitting its page job.`,
+     );
+   }
+ 
+-  const frontmatter = await repairPersistedFile(
+-    run.backend,
+-    current.path,
+-    resolveConceptTypeLabel(run.state.language),
+-  );
++  let frontmatter;
++  try {
++    frontmatter = await repairPersistedFile(
++      run.backend,
++      current.path,
++      resolveConceptTypeLabel(run.state.language),
++    );
++  } catch (error) {
++    if (wroteMarkdown) {
++      await restoreRepositoryPageMarkdown(run, current.path, previousMarkdown);
++    }
++    throw error;
++  }
+   if (!frontmatter.validation.valid) {
++    if (wroteMarkdown) {
++      await restoreRepositoryPageMarkdown(run, current.path, previousMarkdown);
++    }
+     const details = frontmatter.validation.issues
+       .map(
+         ({ code, line, message }) =>
+@@ -1367,89 +1309,97 @@ export async function submitRepositoryPage(
+     );
+   }
+ 
+-  return withRunMutation(run, async () => {
+-    // Re-read shared state: another worker may have advanced the checkpoint
+-    // while this submission waited for the lock.
+-    const latestPlan = run.state.plan;
+-    const latest = latestPlan?.pages.find(({ id }) => id === current.id);
+-    if (!latestPlan || !latest) {
+-      throw new RepositoryRunError("not_found", "Unknown OpenWiki page job.");
++  try {
++    await reconcilePageClaims(run.claimsRuntime.session, current.path, input);
++    // Persist the page's dirty Claim state before recording job completion.
++    // Prove this page is durable before advancing the queue; the strict
++    // whole-run proof waits until every PageJob is complete.
++    //
++    // Pages still owned by other pending jobs are excluded: a concurrent
++    // worker may be mid-edit on them, so projecting a verification stamp
++    // into their front matter or rehashing their sidecar here would record
++    // transient bytes. Their own submit (or finish) finalizes them.
++    const otherPendingPages = new Set([
++      ...plan.pages
++        .filter(({ id, status }) => status === "pending" && id !== current.id)
++        .map(({ path }) => path),
++      ...(plan.deferredClaimPages ?? []),
++    ]);
++    await run.claimsRuntime.finalize(run.state.startedAt, otherPendingPages);
++    await assertPageClaimsDurable(run, current.path);
++  } catch (error) {
++    // Classify before restoring: retryable page/evidence validation, including
++    // unsafe evidence paths, must not leave rejected replacement bytes in the
++    // Wiki, while persistence, checkpoint, abort, and conflict failures keep
++    // their original classification and are never masked by an unrelated
++    // restore.
++    const retryable =
++      (error instanceof RepositoryRunError && error.code === "invalid_input") ||
++      error instanceof ClaimSessionError ||
++      error instanceof EvidenceResourceError ||
++      error instanceof EvidenceResolutionError;
++    if (wroteMarkdown && retryable) {
++      await restoreRepositoryPageMarkdown(run, current.path, previousMarkdown);
+     }
+-    if (latest.status === "complete") {
+-      return {
+-        status: "complete" as const,
+-        page: latest.path,
+-        remaining: latestPlan.pages.filter(({ status }) => status === "pending")
+-          .length,
+-      };
+-    }
+-    if (latest.status !== "pending") {
+-      throw new RepositoryRunError(
+-        "invalid_state",
+-        "Only a pending OpenWiki page job may be submitted.",
+-      );
+-    }
+-
+-    try {
+-      await reconcilePageClaims(run.claimsRuntime.session, current.path, input);
+-      // Persist the page's dirty Claim state before recording job completion.
+-      // Prove this page is durable before advancing the queue; the strict
+-      // whole-run proof waits until every PageJob is complete.
+-      //
+-      // Pages still owned by other pending jobs are excluded: a concurrent
+-      // worker may be mid-edit on them, so projecting a verification stamp
+-      // into their front matter or rehashing their sidecar here would record
+-      // transient bytes. Their own submit (or finish) finalizes them.
+-      const otherPendingPages = new Set([
+-        ...latestPlan.pages
+-          .filter(({ id, status }) => status === "pending" && id !== current.id)
+-          .map(({ path }) => path),
+-        ...(latestPlan.deferredClaimPages ?? []),
+-      ]);
+-      await run.claimsRuntime.finalize(run.state.startedAt, otherPendingPages);
+-      await assertPageClaimsDurable(run, current.path);
+-    } catch (error) {
+-      if (error instanceof RepositoryRunError) throw error;
+-      throw new RepositoryRunError(
+-        "invalid_input",
+-        error instanceof Error ? error.message : "Claims validation failed.",
+-      );
+-    }
+-
+-    await recordRepositoryPageCompletion(
+-      run.root,
+-      current.path,
+-      getRepositoryRunSourceCheckpoint(run.state),
+-      run.state.actor.producerActor,
+-      run.state.runId,
++    if (error instanceof RepositoryRunError) throw error;
++    throw new RepositoryRunError(
++      "invalid_input",
++      error instanceof Error ? error.message : "Claims validation failed.",
+     );
++  }
+ 
+-    const nextPlan = {
+-      ...latestPlan,
+-      pages: latestPlan.pages.map((page) =>
+-        page.id === current.id
+-          ? {
+-              ...page,
+-              status: "complete" as const,
+-              completedBy: run.state.actor.producerActor,
+-            }
+-          : page,
+-      ),
+-    };
+-    const nextState: RepositoryRunState = {
+-      ...run.state,
+-      plan: nextPlan,
+-    };
+-    await writeRepositoryRunState(run.root, nextState);
+-    run.state = nextState;
++  await recordRepositoryPageCompletion(
++    run.root,
++    current.path,
++    getRepositoryRunSourceCheckpoint(run.state),
++    run.state.actor.producerActor,
++    run.state.runId,
++  );
+ 
+-    return {
+-      status: "complete" as const,
+-      page: current.path,
+-      remaining: nextPlan.pages.filter(({ status }) => status === "pending")
+-        .length,
+-    };
+-  });
++  const nextPlan = {
++    ...plan,
++    pages: plan.pages.map((page) =>
++      page.id === current.id
++        ? {
++            ...page,
++            status: "complete" as const,
++            completedBy: run.state.actor.producerActor,
++          }
++        : page,
++    ),
++  };
++  const nextState: RepositoryRunState = {
++    ...run.state,
++    plan: nextPlan,
++  };
++  assertNotAborted(signal);
++  await writeRepositoryRunState(run.root, nextState);
++  run.state = nextState;
++
++  return {
++    status: "complete" as const,
++    page: current.path,
++    remaining: nextPlan.pages.filter(({ status }) => status === "pending")
++      .length,
++  };
++}
++
++/** Reads the current page text as the rollback point for a rejected submit. */
++async function readSubmittedPageMarkdown(
++  run: ActiveRepositoryRun,
++  page: string,
++): Promise<string | null> {
++  try {
++    const read = await run.backend.readRaw(page);
++    const content = read.data?.content;
++    if (read.error || content === undefined || content instanceof Uint8Array) {
++      return null;
++    }
++    return content;
++  } catch (error) {
++    if (!isFileNotFoundError(error)) throw error;
++    return null;
++  }
+ }
+ 
+ /**
+@@ -1639,12 +1589,17 @@ function sameResourceSet(
+  */
+ export async function finishRepositoryRun(
+   run: ActiveRepositoryRun,
+-  options: {
+-    skippedPageSnapshots?: readonly RepositoryPageSnapshot[];
+-    onEvent?: (event: OpenWikiRunEvent) => void;
+-  } = {},
++  signal?: AbortSignal,
++): Promise<{ status: "complete"; sourceChanged?: true }> {
++  return withRunMutation(run, () => finishRepositoryRunUnlocked(run, signal), signal);
++}
++
++async function finishRepositoryRunUnlocked(
++  run: ActiveRepositoryRun,
++  signal?: AbortSignal,
+ ): Promise<{ status: "complete"; sourceChanged?: true }> {
+   const plan = run.state.plan;
++  assertNotAborted(signal);
+   if (!plan) {
+     throw new RepositoryRunError(
+       "invalid_state",
+@@ -1660,19 +1615,6 @@ export async function finishRepositoryRun(
+   }
+ 
+   const skippedJobs = plan.pages.filter(({ status }) => status === "skipped");
+-  const snapshots = options.skippedPageSnapshots ?? [];
+-  const snapshotsByJobId = new Map(
+-    snapshots.map((snapshot) => [snapshot.jobId, snapshot]),
+-  );
+-  if (
+-    skippedJobs.length !== snapshots.length ||
+-    skippedJobs.some((job) => snapshotsByJobId.get(job.id)?.path !== job.path)
+-  ) {
+-    throw new RepositoryRunError(
+-      "invalid_state",
+-      "Every skipped OpenWiki page job requires its original page snapshot before finish.",
+-    );
+-  }
+   const skippedPages = new Set([
+     ...skippedJobs.map(({ path }) => path),
+     ...(plan.deferredClaimPages ?? []),
+@@ -1687,28 +1629,12 @@ export async function finishRepositoryRun(
+     }
+   }
+ 
++  assertNotAborted(signal);
+   await applyAbandonedGeneratedPageDeletions(run, plan);
+   await applyPlannedDeletions(run, plan.deletePages);
+   await reconcileDeletedClaimPages(run);
+ 
+-  // Captures the deterministic index-sync pass's frontmatter signals so they
+-  // can be surfaced to the operator below, without changing what
+-  // `finalizeWikiArtifacts` itself returns.
+-  let frontmatterReport: WikiFrontmatterReport = {
+-    generatedPages: [],
+-    missingDescriptionPages: [],
+-  };
+-  const captureFrontmatterReport: WikiFinalizerOperationRunner = (
+-    operation,
+-    task,
+-  ) => {
+-    if (operation !== "index_sync") return task();
+-    return task().then((result) => {
+-      frontmatterReport = result as WikiFrontmatterReport;
+-      return result;
+-    });
+-  };
+-
++  assertNotAborted(signal);
+   await finalizeWikiArtifacts({
+     backend: run.backend,
+     outputMode: "repository",
+@@ -1723,13 +1649,8 @@ export async function finishRepositoryRun(
+         ([page]) => !skippedPages.has(page),
+       ),
+     ),
+-    runOperation: captureFrontmatterReport,
+   });
+ 
+-  for (const snapshot of snapshots) {
+-    await restoreRepositoryPageMarkdown(run, snapshot);
+-  }
+-
+   await run.claimsRuntime.finalize(run.state.startedAt, skippedPages);
+   await assertRepositoryClaimsDurable(run, skippedPages);
+   const store = new ClaimsStore(run.root);
+@@ -1747,6 +1668,7 @@ export async function finishRepositoryRun(
+       .map((page) => normalizeWikiPagePath(page))
+       .filter((page) => !regeneratedPages.has(page) && !skippedPages.has(page)),
+   );
++  assertNotAborted(signal);
+   await replaceRepositoryPageManifest(
+     run.root,
+     currentPages,
+@@ -1779,44 +1701,13 @@ export async function finishRepositoryRun(
+   }
+ 
+   // Delete this LAST. If anything above fails, begin() can reconstruct and retry.
++  assertNotAborted(signal);
+   await removeRepositoryRunState(run.root);
+-
+-  emitFrontmatterReportEvent(frontmatterReport, options.onEvent);
+-
+   return sourceChanged
+     ? { status: "complete", sourceChanged: true }
+     : { status: "complete" };
+ }
+ 
+-/**
+- * Surfaces which pages this run left with code-derived frontmatter or no
+- * description, via the same operator-visible text-event channel already used
+- * for other non-fatal run advisories (see the source-changed notice emitted
+- * by `runNativeRepositoryGeneration` after this function returns). Neither
+- * signal changes what this run persisted; it only reports it.
+- */
+-function emitFrontmatterReportEvent(
+-  report: WikiFrontmatterReport,
+-  onEvent?: (event: OpenWikiRunEvent) => void,
+-): void {
+-  if (!onEvent) return;
+-
+-  const lines: string[] = [];
+-  if (report.generatedPages.length > 0) {
+-    lines.push(
+-      `${report.generatedPages.length} OpenWiki page(s) still carry code-derived frontmatter (openwiki_generated: true) and await enrichment on a later run: ${report.generatedPages.join(", ")}`,
+-    );
+-  }
+-  if (report.missingDescriptionPages.length > 0) {
+-    lines.push(
+-      `${report.missingDescriptionPages.length} OpenWiki page(s) have no description yet, so their index link shows none: ${report.missingDescriptionPages.join(", ")}`,
+-    );
+-  }
+-  if (lines.length === 0) return;
+-
+-  onEvent({ type: "text", source: "main", text: `${lines.join("\n")}\n` });
+-}
+-
+ /**
+  * Checks whether model-visible repository source changed after planning.
+  *
+diff --git a/src/integrations/core/protocol.ts b/src/integrations/core/protocol.ts
+index 0b515c9..dd81be0 100644
+--- a/src/integrations/core/protocol.ts
++++ b/src/integrations/core/protocol.ts
+@@ -8,21 +8,6 @@ const CanonicalString = z.string().trim().min(1);
+  */
+ export type HostRunMode = "init" | "update";
+ 
+-/**
+- * The complete repository retrieval and generation MCP tool set.
+- */
+-export type ProtocolToolName =
+-  | "openwiki_list_workspaces"
+-  | "openwiki_list_wikis"
+-  | "openwiki_search"
+-  | "openwiki_read"
+-  | "openwiki_begin"
+-  | "openwiki_submit_plan"
+-  | "openwiki_next_page"
+-  | "openwiki_inspect_page_claims"
+-  | "openwiki_submit_page"
+-  | "openwiki_finish";
+-
+ /**
+  * Validated host request to start or resume a repository run.
+  */
+@@ -146,6 +131,7 @@ export const SubmitPageInput = z
+   .object({
+     runId: z.string().uuid(),
+     jobId: z.string().uuid(),
++    markdown: z.string().optional(),
+     confirmedClaimIds: z.array(CanonicalString).optional(),
+     claims: z.array(ProposedPageClaimInput).optional(),
+     retractedClaimIds: z.array(CanonicalString).optional(),
+@@ -180,30 +166,28 @@ export function isValidHostId(value: string): boolean {
+   return HOST_ID_PATTERN.test(value);
+ }
+ 
++/** Per-dispatch host constraints bound to the already approved scope. */
++export interface ProtocolToolOptions {
++  signal?: AbortSignal;
++  expectedRoot?: string;
++  currentProjectOnly?: boolean;
++}
++
+ /**
+- * One of the complete repository retrieval and generation MCP tools.
++ * One vendored dispatch entry: strict schema, one parsed handler call, and the
++ * single read/write classification shared by plan guard and approval scope.
+  */
+ export interface ProtocolTool {
+-  /**
+-   * Canonical MCP lifecycle tool name.
+-   */
+-  name: ProtocolToolName;
+-
+-  /**
+-   * Model-facing description of the lifecycle operation.
+-   */
+-  description: string;
+-
+-  /**
+-   * Strict runtime schema for the tool input.
+-   */
++  name: string;
++  kind: "read" | "write";
+   schema: z.ZodType;
+ 
+   /**
+-   * Validates and executes one lifecycle operation.
++   * Executes one already-validated operation.
+    *
+-   * @param input - Untrusted transport input.
+-   * @returns The structured lifecycle result.
++   * @param input - Parsed value from the tool's strict schema.
++   * @param options - Cancellation signal and bound approval scope.
++   * @returns The structured operation result.
+    */
+-  handle(input: unknown): Promise<unknown>;
++  handle(input: unknown, options?: ProtocolToolOptions): Promise<unknown>;
+ }
+diff --git a/src/integrations/core/repository-root.ts b/src/integrations/core/repository-root.ts
+index 234e6e6..005711d 100644
+--- a/src/integrations/core/repository-root.ts
++++ b/src/integrations/core/repository-root.ts
+@@ -1,10 +1,10 @@
+-import { execFile } from "node:child_process";
+ import { lstat, realpath } from "node:fs/promises";
+ import os from "node:os";
+ import path from "node:path";
++import { createNativeVcs } from "../../compat/native-vcs.js";
+ import { HostIntegrationError } from "./errors.js";
+ 
+-const GIT_TIMEOUT_MS = 10_000;
++const vcs = createNativeVcs();
+ 
+ /**
+  * Resolves an absolute path to its canonical Git worktree root.
+@@ -12,7 +12,8 @@ const GIT_TIMEOUT_MS = 10_000;
+  * The lifecycle boundary deliberately refuses the filesystem root and the
+  * current user's home directory. This prevents a globally installed host
+  * integration from treating an ambiguous agent launch directory as a wiki
+- * repository.
++ * repository. Repository discovery uses OMP's in-process Git binding; no
++ * external `git` program is required.
+  *
+  * @param candidate - Absolute directory supplied by the host skill.
+  * @returns Canonical absolute Git worktree root.
+@@ -20,114 +21,70 @@ const GIT_TIMEOUT_MS = 10_000;
+ export async function resolveRepositoryRoot(
+   candidate: string,
+ ): Promise<string> {
+-  if (!path.isAbsolute(candidate)) {
++  const directory = await resolveExistingDirectory(candidate);
++  let repositoryRoot: string;
++  try {
++    repositoryRoot = await vcs.repositoryRoot(directory);
++  } catch (error) {
+     throw new HostIntegrationError(
+       "invalid_input",
+-      "The OpenWiki root must be an absolute path inside a Git repository.",
++      error instanceof Error && error.message
++        ? error.message
++        : "Unable to resolve the repository root without external Git.",
+     );
+   }
+-
+-  const directory = await resolveExistingDirectory(candidate);
+-  const gitRoot = await resolveGitTopLevel(directory);
+-  await assertSafeRepositoryRoot(gitRoot);
+-  return gitRoot;
++  await assertSafeRepositoryRoot(repositoryRoot);
++  return repositoryRoot;
+ }
+ 
+ /**
+  * Canonicalizes an existing directory without exposing its path in errors.
+  *
+- * @param candidate - Absolute directory candidate.
+- * @returns Canonical absolute directory.
++ * @param candidate - Absolute directory supplied by the host skill.
++ * @returns Canonical absolute existing directory.
+  */
+ async function resolveExistingDirectory(candidate: string): Promise<string> {
++  if (!path.isAbsolute(candidate)) {
++    throw new HostIntegrationError(
++      "invalid_input",
++      "The repository root must be an absolute directory path.",
++    );
++  }
++
+   try {
+-    const directory = await realpath(candidate);
+-    if (!(await lstat(directory)).isDirectory()) {
++    const canonical = await realpath(candidate);
++    const stats = await lstat(canonical);
++    if (!stats.isDirectory()) {
+       throw new HostIntegrationError(
+         "invalid_input",
+-        "The OpenWiki root must be a directory.",
++        "The repository root must be a directory.",
+       );
+     }
+-    return directory;
++    return canonical;
+   } catch (error) {
+     if (error instanceof HostIntegrationError) throw error;
+     throw new HostIntegrationError(
+       "invalid_input",
+-      "The OpenWiki root must be an existing directory.",
++      "The repository root must be an existing directory.",
+     );
+   }
+ }
+ 
+-/**
+- * Asks Git for the top-level worktree containing a directory.
+- *
+- * @param directory - Canonical directory inside the requested repository.
+- * @returns Canonical Git worktree root.
+- */
+-async function resolveGitTopLevel(directory: string): Promise<string> {
+-  try {
+-    const stdout = await executeGit(directory, [
+-      "rev-parse",
+-      "--show-toplevel",
+-    ]);
+-    const topLevel = stdout.trim();
+-    if (!topLevel || !path.isAbsolute(topLevel))
+-      throw new Error("invalid root");
+-    return await resolveExistingDirectory(topLevel);
+-  } catch (error) {
+-    if (error instanceof HostIntegrationError) throw error;
+-    throw new HostIntegrationError(
+-      "invalid_input",
+-      "The OpenWiki root must be inside a Git repository.",
+-    );
+-  }
+-}
+-
+-/**
+- * Executes one bounded, read-only Git query.
+- *
+- * @param directory - Working directory supplied to Git.
+- * @param args - Ordered Git arguments.
+- * @returns Standard output emitted by Git.
+- */
+-function executeGit(
+-  directory: string,
+-  args: readonly string[],
+-): Promise<string> {
+-  return new Promise((resolve, reject) => {
+-    execFile(
+-      "git",
+-      ["-C", directory, ...args],
+-      { encoding: "utf8", timeout: GIT_TIMEOUT_MS },
+-      (error, stdout) => {
+-        if (error) {
+-          reject(
+-            error instanceof Error
+-              ? error
+-              : new Error("The Git repository query failed."),
+-          );
+-          return;
+-        }
+-        resolve(stdout);
+-      },
+-    );
+-  });
+-}
+-
+ /**
+  * Rejects roots that are too broad for implicit host-driven documentation.
+  *
+  * @param repositoryRoot - Canonical Git worktree root.
+  */
+-async function assertSafeRepositoryRoot(repositoryRoot: string): Promise<void> {
+-  const filesystemRoot = path.parse(repositoryRoot).root;
+-  const homeDirectory = await realpath(os.homedir()).catch(() =>
+-    path.resolve(os.homedir()),
+-  );
+-  if (repositoryRoot === filesystemRoot || repositoryRoot === homeDirectory) {
++async function assertSafeRepositoryRoot(
++  repositoryRoot: string,
++): Promise<void> {
++  const canonical = await realpath(repositoryRoot);
++  const home = await realpath(os.homedir()).catch(() => path.resolve(os.homedir()));
++
++  if (canonical === path.parse(canonical).root || canonical === home) {
+     throw new HostIntegrationError(
+       "invalid_input",
+-      "OpenWiki refuses to use the filesystem root or home directory as a repository root.",
++      "Refusing to use the filesystem root or home directory as an OpenWiki repository.",
+     );
+   }
+ }
+diff --git a/src/integrations/core/retrieval-tools.ts b/src/integrations/core/retrieval-tools.ts
+index ffb7731..f23a179 100644
+--- a/src/integrations/core/retrieval-tools.ts
++++ b/src/integrations/core/retrieval-tools.ts
+@@ -120,6 +120,11 @@ export const ReadInput = z
+   })
+   .strict();
+ 
++type ListWorkspacesRequest = z.infer<typeof ListWorkspacesInput>;
++type ListWikisRequest = z.infer<typeof ListWikisInput>;
++type SearchRequest = z.infer<typeof SearchInput>;
++type ReadRequest = z.infer<typeof ReadInput>;
++
+ /**
+  * Creates read-only repository memory tools independent of generation sessions.
+  *
+@@ -129,69 +134,49 @@ export function createRetrievalTools(): ProtocolTool[] {
+   return [
+     {
+       name: "openwiki_list_workspaces",
+-      description: [
+-        "List named wiki workspaces containing one repository wiki.",
+-        "Omit wiki to inspect the current repository; pass a known wiki ID to inspect another reachable wiki.",
+-        "Returns the persistent active workspace when configured.",
+-      ].join(" "),
++      kind: "read",
+       schema: ListWorkspacesInput,
+-      handle: async (input) => {
+-        const request = ListWorkspacesInput.parse(input);
++      handle: async (input, options) => {
++        const request = input as ListWorkspacesRequest;
+         return runRetrieval("list", async () => {
+-          const root = await resolveRepositoryRoot(request.root);
++          const root = options?.expectedRoot ?? await resolveRepositoryRoot(request.root);
+           return listWikiWorkspaces(root, request.wiki);
+         });
+       },
+     },
+     {
+       name: "openwiki_list_wikis",
+-      description: [
+-        "List every repository wiki in one named workspace containing the current repository.",
+-        "Pass a workspace ID or unique name returned by openwiki_list_workspaces.",
+-      ].join(" "),
++      kind: "read",
+       schema: ListWikisInput,
+-      handle: async (input) => {
+-        const request = ListWikisInput.parse(input);
++      handle: async (input, options) => {
++        const request = input as ListWikisRequest;
+         return runRetrieval("list", async () => {
+-          const root = await resolveRepositoryRoot(request.root);
++          const root = options?.expectedRoot ?? await resolveRepositoryRoot(request.root);
+           return listWorkspaceWikis(root, request.workspace);
+         });
+       },
+     },
+     {
+       name: "openwiki_search",
+-      description: [
+-        "Search an existing repository OpenWiki without a model call or generation run.",
+-        "Do not call at task start or preload linked wikis; use retrieval when requested or when unfamiliar architecture, dependency behavior, or unresolved source uncertainty materially affects the task, then stop once grounded.",
+-        "A standalone wiki searches locally; one containing workspace is automatic; an active workspace resolves overlaps.",
+-        "When multiple workspaces remain ambiguous, returns status=workspace_required with choices so the agent can ask the user and retry with workspace.",
+-        "Returns compact ranked results; split each ref at # into the page and exact heading anchor for openwiki_read.",
+-        "Optional source paths boost related sections but do not filter other matches.",
+-        "Empty results are valid.",
+-      ].join(" "),
++      kind: "read",
+       schema: SearchInput,
+-      handle: async (input) => {
+-        const request = SearchInput.parse(input);
++      handle: async (input, options) => {
++        const request = input as SearchRequest;
+         return runRetrieval("search", async () => {
+-          const root = await resolveRepositoryRoot(request.root);
+-          return searchWiki(root, request);
++          const root = options?.expectedRoot ?? await resolveRepositoryRoot(request.root);
++          return searchWiki(root, request, options);
+         });
+       },
+     },
+     {
+       name: "openwiki_read",
+-      description: [
+-        "Read one or more complete Markdown sections selected from openwiki_search refs.",
+-        "Pass the result's wiki ID, page, and heading anchors exactly; omit wiki for an unlinked or current repository result.",
+-        "Set includeProvenance to also return the page's recorded frontmatter sources and Claim evidence resources with their stored versions; provenance does not assert freshness or verification.",
+-        "No model call or generation run is required.",
+-      ].join(" "),
++      kind: "read",
+       schema: ReadInput,
+-      handle: async (input) => {
+-        const request = ReadInput.parse(input);
++      handle: async (input, options) => {
++        const request = input as ReadRequest;
+         return runRetrieval("read", async () => {
+-          const root = await resolveRepositoryRoot(request.root);
+-          return readWikiSections(root, request);
++          const root = options?.expectedRoot ?? await resolveRepositoryRoot(request.root);
++          return readWikiSections(root, request, options);
+         });
+       },
+     },
+diff --git a/src/integrations/core/session-manager.ts b/src/integrations/core/session-manager.ts
+index f99b14f..f175937 100644
+--- a/src/integrations/core/session-manager.ts
++++ b/src/integrations/core/session-manager.ts
+@@ -22,6 +22,7 @@ import {
+   type InspectPageClaimsRequest,
+   type NextPageRequest,
+   type ProtocolTool,
++  type ProtocolToolOptions,
+   type RunRequest,
+   type SubmitPageRequest,
+   type SubmitPlanRequest,
+@@ -63,6 +64,8 @@ export class HostSessionManager {
+    */
+   private operationInProgress = false;
+ 
++
++
+   /**
+    * Validated host identity recorded in run metadata.
+    */
+@@ -120,15 +123,20 @@ export class HostSessionManager {
+     );
+   }
+ 
++
+   /**
+    * Starts or resumes the addressed repository run.
+    *
+    * @param input - Validated repository and generation mode.
+    * @returns Active run context or a proven update no-op.
+    */
+-  async begin(input: BeginRequest): Promise<unknown> {
++  async begin(
++    input: BeginRequest,
++    signal?: AbortSignal,
++    expectedRoot?: string,
++  ): Promise<unknown> {
+     return this.runOperation(async () => {
+-      const root = await resolveRepositoryRoot(input.root);
++      const root = expectedRoot ?? await resolveRepositoryRoot(input.root);
+       const result = await beginRepositoryRun({
+         root,
+         mode: input.mode,
+@@ -139,6 +147,7 @@ export class HostSessionManager {
+           metadataModel: getHostAgentIdentity(this.host),
+         },
+         now: this.now,
++        signal,
+       });
+ 
+       if (!("run" in result)) {
+@@ -157,14 +166,18 @@ export class HostSessionManager {
+    * @param input - Run identity and complete proposed plan.
+    * @returns The accepted queue size.
+    */
+-  async submitPlan(input: SubmitPlanRequest): Promise<unknown> {
++  async submitPlan(input: SubmitPlanRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {
+     return this.runOperation(async () => {
+-      const run = this.requireSession(input.runId);
+-      return submitRepositoryPlan(run, {
+-        pages: input.pages,
+-        deletePages: input.deletePages,
+-        deferUnplannedClaimIssues: input.deferUnplannedClaimIssues,
+-      });
++      const run = this.requireSession(input.runId, expectedRoot);
++      return submitRepositoryPlan(
++        run,
++        {
++          pages: input.pages,
++          deletePages: input.deletePages,
++          deferUnplannedClaimIssues: input.deferUnplannedClaimIssues,
++        },
++        signal,
++      );
+     });
+   }
+ 
+@@ -174,18 +187,22 @@ export class HostSessionManager {
+    * @param input - Exact active run identity.
+    * @returns Current pending page context or queue completion.
+    */
+-  async nextPage(input: NextPageRequest): Promise<unknown> {
++  async nextPage(input: NextPageRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {
+     return this.runOperation(async () => {
+-      const run = this.requireSession(input.runId);
+-      return nextRepositoryPage(run);
++      const run = this.requireSession(input.runId, expectedRoot);
++      return nextRepositoryPage(run, signal);
+     });
+   }
+ 
+   /** Returns a pending page job's complete Claims only when requested. */
+-  async inspectPageClaims(input: InspectPageClaimsRequest): Promise<unknown> {
+-    return this.runOperation(() => {
+-      const run = this.requireSession(input.runId);
+-      return Promise.resolve(inspectRepositoryPageClaims(run, input.jobId));
++  async inspectPageClaims(
++    input: InspectPageClaimsRequest,
++    signal?: AbortSignal,
++    expectedRoot?: string,
++  ): Promise<unknown> {
++    return this.runOperation(async () => {
++      const run = this.requireSession(input.runId, expectedRoot);
++      return inspectRepositoryPageClaims(run, input.jobId, signal);
+     });
+   }
+ 
+@@ -195,10 +212,10 @@ export class HostSessionManager {
+    * @param input - Active job identity and sparse Claim decisions.
+    * @returns Completed page and remaining queue size.
+    */
+-  async submitPage(input: SubmitPageRequest): Promise<unknown> {
++  async submitPage(input: SubmitPageRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {
+     return this.runOperation(async () => {
+-      const run = this.requireSession(input.runId);
+-      return submitRepositoryPage(run, input);
++      const run = this.requireSession(input.runId, expectedRoot);
++      return submitRepositoryPage(run, input, signal);
+     });
+   }
+ 
+@@ -208,10 +225,10 @@ export class HostSessionManager {
+    * @param input - Exact active run identity.
+    * @returns Successful durable completion result.
+    */
+-  async finish(input: RunRequest): Promise<unknown> {
++  async finish(input: RunRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {
+     return this.runOperation(async () => {
+-      const run = this.requireSession(input.runId);
+-      const result = await finishRepositoryRun(run);
++      const run = this.requireSession(input.runId, expectedRoot);
++      const result = await finishRepositoryRun(run, signal);
+       this.active = null;
+       return result;
+     });
+@@ -227,63 +244,76 @@ export class HostSessionManager {
+       ...createRetrievalTools(),
+       {
+         name: "openwiki_begin",
+-        description:
+-          "Start or resume OpenWiki repository generation. Returns status=noop for a clean update, otherwise the durable planning/generation run state. Long lists are capped, with exact changedPathCount and claimIssueCount totals: when a changedPathsTruncated flag is true, find the rest with `git diff --name-only <baseGitHead>..HEAD` (not on a fullReview window), `git diff --name-only HEAD` and `git ls-files --others --exclude-standard`, leaving out openwiki/ and .openwikiignore paths; claimIssuePages names every page with a Claims issue. An unrecognized `language` fails the call with invalid_input instead of starting a run.",
++        kind: "write",
+         schema: BeginInput,
+-        handle: async (input) => this.begin(BeginInput.parse(input)),
++        handle: async (input, options?: ProtocolToolOptions) =>
++          this.begin(input as BeginRequest, options?.signal, options?.expectedRoot),
+       },
+       {
+         name: "openwiki_submit_plan",
+-        description:
+-          "Submit the final canonical page plan. OpenWiki validates it and durably persists the ordered PageJob queue before accepting it.",
++        kind: "write",
+         schema: SubmitPlanInput,
+-        handle: async (input) => this.submitPlan(SubmitPlanInput.parse(input)),
++        handle: async (input, options?: ProtocolToolOptions) =>
++          this.submitPlan(input as SubmitPlanRequest, options?.signal, options?.expectedRoot),
+       },
+       {
+         name: "openwiki_next_page",
+-        description:
+-          "Return the first pending page job, its Claim count, and only stale or unresolved Claims requiring an explicit decision; current issue-free Claims remain compact unless inspected on demand.",
++        kind: "read",
+         schema: NextPageInput,
+-        handle: async (input) => this.nextPage(NextPageInput.parse(input)),
++        handle: async (input, options?: ProtocolToolOptions) =>
++          this.nextPage(input as NextPageRequest, options?.signal, options?.expectedRoot),
+       },
+       {
+         name: "openwiki_inspect_page_claims",
+-        description:
+-          "Return the pending page job's complete Claim set without opaque evidence versions. Use only before intentionally revising or removing otherwise-current content; focused updates normally need only the issue Claims returned by openwiki_next_page.",
++        kind: "read",
+         schema: InspectPageClaimsInput,
+-        handle: async (input) =>
+-          this.inspectPageClaims(InspectPageClaimsInput.parse(input)),
++        handle: async (input, options?: ProtocolToolOptions) =>
++          this.inspectPageClaims(
++            input as InspectPageClaimsRequest,
++            options?.signal,
++            options?.expectedRoot,
++          ),
+       },
+       {
+         name: "openwiki_submit_page",
+-        description:
+-          "Complete the pending page job after its Markdown is written. Submit only sparse decisions: confirmedClaimIds for rechecked issue Claims retained unchanged, claims for revisions or additions, and retractedClaimIds for removals. Other current Claims are retained automatically. The final page and reconciled Claim set must agree.",
++        kind: "write",
+         schema: SubmitPageInput,
+-        handle: async (input) => this.submitPage(SubmitPageInput.parse(input)),
++        handle: async (input, options?: ProtocolToolOptions) =>
++          this.submitPage(input as SubmitPageRequest, options?.signal, options?.expectedRoot),
+       },
+       {
+         name: "openwiki_finish",
+-        description:
+-          "Finish only after every PageJob is complete. Runs deterministic deletion, validation, indexing, provenance, Claims finalization, and run metadata persistence.",
++        kind: "write",
+         schema: RunInput,
+-        handle: async (input) => this.finish(RunInput.parse(input)),
++        handle: async (input, options?: ProtocolToolOptions) =>
++          this.finish(input as RunRequest, options?.signal, options?.expectedRoot),
+       },
+     ];
+   }
+ 
+   /**
+-   * Returns the process-local run only when the durable run ID matches.
++   * Returns the process-local run only for the durable run and checkout in use.
+    *
+    * @param runId - Run identity supplied by the host operation.
++   * @param root - Canonical checkout authorized for this invocation.
+    * @returns Matching process-local repository runtime.
+    */
+-  private requireSession(runId: string): ActiveRepositoryRun {
++  private requireSession(
++    runId: string,
++    root?: string,
++  ): ActiveRepositoryRun {
+     if (!this.active || this.active.state.runId !== runId) {
+       throw new HostIntegrationError(
+         "invalid_state",
+         "No matching OpenWiki run is active. Call openwiki_begin to start or resume the durable run first.",
+       );
+     }
++    if (root !== undefined && this.active.root !== root) {
++      throw new HostIntegrationError(
++        "invalid_state",
++        "The OpenWiki run belongs to another checkout. Call openwiki_begin in the authorized repository.",
++      );
++    }
+     return this.active;
+   }
+ 
+diff --git a/src/linking/wiki-workspaces.ts b/src/linking/wiki-workspaces.ts
+index b39900a..4235f9c 100644
+--- a/src/linking/wiki-workspaces.ts
++++ b/src/linking/wiki-workspaces.ts
+@@ -1598,7 +1598,7 @@ function resolveUserPath(value: string, baseDirectory: string): string {
+  * @param root - Canonical repository root.
+  * @returns Ephemeral client-facing wiki entry.
+  */
+-function localWiki(root: string): RegisteredWiki {
++export function localWiki(root: string): RegisteredWiki {
+   const name = path.basename(root);
+   return { id: slugIdentifier(name, "wiki"), name, root };
+ }
+diff --git a/src/mermaid/dom-shim.ts b/src/mermaid/dom-shim.ts
+index f49c7e8..920b9d9 100644
+--- a/src/mermaid/dom-shim.ts
++++ b/src/mermaid/dom-shim.ts
+@@ -1,3 +1,4 @@
++/// <reference path="../compat/jsdom.d.ts" />
+ /**
+  * Installs the minimal DOM globals that Mermaid needs to parse headless.
+  *
+@@ -20,13 +21,14 @@
+  * second call is a no-op once `window` is present.
+  */
+ export async function ensureDomGlobals(): Promise<void> {
+-  if (typeof globalThis.window !== "undefined") {
++  const globals = globalThis as unknown as Record<string, unknown>;
++  if (globals.window !== undefined) {
+     return;
+   }
+ 
+   const { JSDOM } = await import("jsdom");
+   const dom = new JSDOM("<!DOCTYPE html><body></body>");
+ 
+-  (globalThis as Record<string, unknown>).window = dom.window;
+-  (globalThis as Record<string, unknown>).document = dom.window.document;
++  globals.window = dom.window;
++  globals.document = dom.window.document;
+ }
+diff --git a/src/mermaid/wiki.ts b/src/mermaid/wiki.ts
+index 46230ae..a155d72 100644
+--- a/src/mermaid/wiki.ts
++++ b/src/mermaid/wiki.ts
+@@ -1,4 +1,4 @@
+-import type { BackendProtocolV2, FileInfo } from "deepagents";
++import type { BackendProtocolV2, FileInfo } from "../compat/backend.js";
+ import path from "node:path";
+ import type { OpenWikiOutputMode } from "../agent/types.js";
+ import { extractMermaidFences } from "./fences.js";
+diff --git a/src/okf/claim-sources.ts b/src/okf/claim-sources.ts
+index ee84eb6..1926b11 100644
+--- a/src/okf/claim-sources.ts
++++ b/src/okf/claim-sources.ts
+@@ -1,6 +1,6 @@
+ import { createHash } from "node:crypto";
+ import { isDeepStrictEqual } from "node:util";
+-import type { BackendProtocolV2 } from "deepagents";
++import type { BackendProtocolV2 } from "../compat/backend.js";
+ import type { OpenWikiOutputMode } from "../agent/types.js";
+ import {
+   formatRepositoryEvidenceResource,
+diff --git a/src/okf/frontmatter.ts b/src/okf/frontmatter.ts
+index b0094f7..65d4e3f 100644
+--- a/src/okf/frontmatter.ts
++++ b/src/okf/frontmatter.ts
+@@ -1,4 +1,4 @@
+-import type { BackendProtocolV2 } from "deepagents";
++import type { BackendProtocolV2 } from "../compat/backend.js";
+ import { parse, stringify } from "yaml";
+ 
+ /**
+diff --git a/src/okf/generated-provenance.ts b/src/okf/generated-provenance.ts
+index ef834c3..c388aa6 100644
+--- a/src/okf/generated-provenance.ts
++++ b/src/okf/generated-provenance.ts
+@@ -1,5 +1,5 @@
+ import { createHash } from "node:crypto";
+-import type { BackendProtocolV2 } from "deepagents";
++import type { BackendProtocolV2 } from "../compat/backend.js";
+ import type { OpenWikiOutputMode } from "../agent/types.js";
+ import {
+   parseFrontmatterFields,
+diff --git a/src/okf/index-sync.ts b/src/okf/index-sync.ts
+index 0dc3028..0b8ae38 100644
+--- a/src/okf/index-sync.ts
++++ b/src/okf/index-sync.ts
+@@ -1,4 +1,4 @@
+-import type { BackendProtocolV2, FileInfo } from "deepagents";
++import type { BackendProtocolV2, FileInfo } from "../compat/backend.js";
+ import path from "node:path";
+ import type { OpenWikiOutputMode } from "../agent/types.js";
+ import {
+diff --git a/src/retrieval/wiki.ts b/src/retrieval/wiki.ts
+index f35de38..b3a96a4 100644
+--- a/src/retrieval/wiki.ts
++++ b/src/retrieval/wiki.ts
+@@ -3,12 +3,19 @@ import { ClaimsStore } from "../claims/brains/code/store.js";
+ import { normalizeWikiPagePath } from "../claims/brains/code/paths.js";
+ import { parseFrontmatterFields } from "../okf/frontmatter.js";
+ import {
++  localWiki,
+   resolveReadableWiki,
+   resolveWikiSearchScope,
++  type WikiSearchScope,
+   type WikiWorkspaceRequired,
+   type WikiWorkspaceSummary,
+ } from "../linking/wiki-workspaces.js";
+ 
++/** Use only the canonical project root supplied by the host. */
++export interface RetrievalAccessOptions {
++  currentProjectOnly?: boolean;
++}
++
+ /**
+  * Shared request and response bounds for repository wiki retrieval.
+  *
+@@ -507,6 +514,7 @@ type RankedSearchRow = {
+ export async function searchWiki(
+   root: string,
+   request: WikiSearchRequest,
++  options: RetrievalAccessOptions = {},
+ ): Promise<WikiSearchResponse> {
+   const query = request.query.trim();
+   const limit = request.limit ?? WIKI_RETRIEVAL_LIMITS.defaultSearchResults;
+@@ -542,7 +550,10 @@ export async function searchWiki(
+     );
+   }
+ 
+-  const scope = await resolveWikiSearchScope(root, request.workspace?.trim());
++  const currentWiki = options.currentProjectOnly ? localWiki(root) : undefined;
++  const scope: WikiSearchScope = currentWiki
++    ? { status: "ready", current: currentWiki, wikis: [currentWiki] }
++    : await resolveWikiSearchScope(root, request.workspace?.trim());
+   if (scope.status === "workspace_required") return scope;
+   const terms = queryTerms(query);
+   if (!terms.length) {
+@@ -706,6 +717,7 @@ function renderSearchResult(
+ export async function readWikiSections(
+   root: string,
+   request: WikiReadRequest,
++  options: RetrievalAccessOptions = {},
+ ): Promise<WikiReadResponse> {
+   if (!request.sections.length) {
+     throw new WikiRetrievalError("Provide at least one section anchor.");
+@@ -726,7 +738,9 @@ export async function readWikiSections(
+     );
+   }
+ 
+-  const selectedWiki = await resolveReadableWiki(root, request.wiki?.trim());
++  const selectedWiki = options.currentProjectOnly
++    ? localWiki(root)
++    : await resolveReadableWiki(root, request.wiki?.trim());
+ 
+   const normalizedPage = normalizeRetrievableWikiPage(request.page);
+   const requested = request.sections.map(normalizeSectionAnchor);
+diff --git a/src/setup/onboarding.ts b/src/setup/onboarding.ts
+index 5f96df2..cbdcb51 100644
+--- a/src/setup/onboarding.ts
++++ b/src/setup/onboarding.ts
+@@ -1,128 +1,18 @@
+-import { existsSync, readFileSync } from "node:fs";
+-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
++import { readFile } from "node:fs/promises";
+ import path from "node:path";
+ import { OPEN_WIKI_DIR } from "../config/constants.js";
+-import {
+-  ensureOpenWikiHome,
+-  openWikiHomeDir,
+-} from "../config/openwiki-home.js";
+-import type { ConnectorId } from "../connectors/types.js";
++import { isFileNotFoundError } from "../platform/fs-errors.js";
+ 
+-export const openWikiOnboardingPath = path.join(
+-  openWikiHomeDir,
+-  "onboarding.json",
+-);
+-export const openWikiInstructionsPath = path.join(
+-  openWikiHomeDir,
+-  "INSTRUCTIONS.md",
+-);
++/**
++ * OMP-owned replacement for upstream onboarding configuration.
++ *
++ * Upstream reads a global OpenWiki home directory and connector credentials.
++ * OMP has no separate OpenWiki install, so the only repository-scoped input
++ * retained is `openwiki/INSTRUCTIONS.md`; no home directory is created and no
++ * connector settings are read.
++ */
+ export const REPOSITORY_INSTRUCTIONS_FILE = "INSTRUCTIONS.md";
+ 
+-export type OnboardingSourceScheduleConfig = {
+-  description: string;
+-  expression: string;
+-  launchAgentPath?: string;
+-  pausedAt?: string;
+-  updatedAt: string;
+-  warning?: string;
+-};
+-
+-export type OnboardingSourceConfig = {
+-  connectedAt?: string;
+-  connectorConfig?: Record<string, unknown>;
+-  ingestionGoal?: string;
+-  schedule?: OnboardingSourceScheduleConfig;
+-};
+-
+-export type OnboardingSourceInstanceConfig = OnboardingSourceConfig & {
+-  connectorId: ConnectorId;
+-  id: string;
+-  name?: string;
+-};
+-
+-export type OpenWikiPowerManagementConfig = {
+-  pmset?: {
+-    days: string;
+-    enabled: boolean;
+-    sleepTime: string;
+-    updatedAt: string;
+-    wakeTime: string;
+-    warning?: string;
+-  };
+-};
+-
+-export type OpenWikiOnboardingConfig = {
+-  completedAt?: string;
+-  ingestionSchedule?: OnboardingSourceScheduleConfig;
+-  modeId?: string;
+-  modeName?: string;
+-  powerManagement?: OpenWikiPowerManagementConfig;
+-  sourceInstances: OnboardingSourceInstanceConfig[];
+-  sources: Partial<Record<ConnectorId, OnboardingSourceConfig>>;
+-  templateId?: string;
+-  templateName?: string;
+-  version: 1;
+-  wikiGoal?: string;
+-};
+-
+-export function createEmptyOnboardingConfig(): OpenWikiOnboardingConfig {
+-  return {
+-    sourceInstances: [],
+-    sources: {},
+-    version: 1,
+-  };
+-}
+-
+-export async function readOpenWikiOnboardingConfig(): Promise<OpenWikiOnboardingConfig> {
+-  await ensureOpenWikiHome();
+-
+-  try {
+-    const config = normalizeOnboardingConfig(
+-      JSON.parse(await readFile(openWikiOnboardingPath, "utf8")),
+-    );
+-
+-    return {
+-      ...config,
+-      wikiGoal: await readWikiInstructions(),
+-    };
+-  } catch (error) {
+-    if (isFileNotFoundError(error)) {
+-      const wikiGoal = await readWikiInstructions();
+-      return wikiGoal
+-        ? { ...createEmptyOnboardingConfig(), wikiGoal }
+-        : createEmptyOnboardingConfig();
+-    }
+-
+-    throw error;
+-  }
+-}
+-
+-export async function saveOpenWikiOnboardingConfig(
+-  config: OpenWikiOnboardingConfig,
+-): Promise<void> {
+-  await ensureOpenWikiHome();
+-  const normalizedConfig = normalizeOnboardingConfig(config);
+-  const { wikiGoal, ...jsonConfig } = normalizedConfig;
+-
+-  await writeFile(
+-    openWikiOnboardingPath,
+-    `${JSON.stringify(jsonConfig, null, 2)}\n`,
+-    {
+-      encoding: "utf8",
+-      mode: 0o600,
+-    },
+-  );
+-  await chmod(openWikiOnboardingPath, 0o600);
+-
+-  if (wikiGoal?.trim()) {
+-    await writeFile(openWikiInstructionsPath, `${wikiGoal.trim()}\n`, {
+-      encoding: "utf8",
+-      mode: 0o600,
+-    });
+-    await chmod(openWikiInstructionsPath, 0o600);
+-  }
+-}
+-
+ export function getRepositoryWikiInstructionsPath(repoRoot: string): string {
+   return path.join(repoRoot, OPEN_WIKI_DIR, REPOSITORY_INSTRUCTIONS_FILE);
+ }
+@@ -136,347 +26,7 @@ export async function readRepositoryWikiInstructions(
+     ).trim();
+     return content.length > 0 ? content : undefined;
+   } catch (error) {
+-    if (isFileNotFoundError(error)) {
+-      return undefined;
+-    }
+-
++    if (isFileNotFoundError(error)) return undefined;
+     throw error;
+   }
+ }
+-
+-function readRepositoryWikiInstructionsSync(
+-  repoRoot: string,
+-): string | undefined {
+-  const instructionsPath = getRepositoryWikiInstructionsPath(repoRoot);
+-
+-  if (!existsSync(instructionsPath)) {
+-    return undefined;
+-  }
+-
+-  const content = readFileSync(instructionsPath, "utf8").trim();
+-  return content.length > 0 ? content : undefined;
+-}
+-
+-export async function saveRepositoryWikiInstructions(
+-  repoRoot: string,
+-  wikiGoal: string,
+-): Promise<void> {
+-  const instructionsPath = getRepositoryWikiInstructionsPath(repoRoot);
+-  await mkdir(path.dirname(instructionsPath), { recursive: true });
+-  await writeFile(instructionsPath, `${wikiGoal.trim()}\n`, {
+-    encoding: "utf8",
+-    mode: 0o644,
+-  });
+-}
+-
+-export function isOnboardingComplete(
+-  config: OpenWikiOnboardingConfig,
+-): boolean {
+-  return Boolean(
+-    config.completedAt &&
+-    config.wikiGoal &&
+-    (isCodeModeConfig(config) || config.ingestionSchedule),
+-  );
+-}
+-
+-export function isOpenWikiOnboardingCompleteSync(): boolean {
+-  if (!existsSync(openWikiOnboardingPath)) {
+-    return false;
+-  }
+-
+-  try {
+-    const config = normalizeOnboardingConfig(
+-      JSON.parse(readFileSync(openWikiOnboardingPath, "utf8")),
+-    );
+-    const wikiGoal = readWikiInstructionsSync();
+-
+-    return isOnboardingComplete({ ...config, wikiGoal });
+-  } catch {
+-    return false;
+-  }
+-}
+-
+-export function isRepositoryCodeOnboardingCompleteSync(
+-  repoRoot: string,
+-): boolean {
+-  if (!existsSync(openWikiOnboardingPath)) {
+-    return false;
+-  }
+-
+-  try {
+-    const config = normalizeOnboardingConfig(
+-      JSON.parse(readFileSync(openWikiOnboardingPath, "utf8")),
+-    );
+-    if (!isCodeModeConfig(config)) {
+-      return false;
+-    }
+-
+-    const wikiGoal = readRepositoryWikiInstructionsSync(repoRoot);
+-
+-    return isOnboardingComplete({
+-      ...config,
+-      wikiGoal,
+-    });
+-  } catch {
+-    return false;
+-  }
+-}
+-
+-async function readWikiInstructions(): Promise<string | undefined> {
+-  try {
+-    const content = (await readFile(openWikiInstructionsPath, "utf8")).trim();
+-    return content.length > 0 ? content : undefined;
+-  } catch (error) {
+-    if (isFileNotFoundError(error)) {
+-      return undefined;
+-    }
+-
+-    throw error;
+-  }
+-}
+-
+-function readWikiInstructionsSync(): string | undefined {
+-  if (!existsSync(openWikiInstructionsPath)) {
+-    return undefined;
+-  }
+-
+-  const content = readFileSync(openWikiInstructionsPath, "utf8").trim();
+-  return content.length > 0 ? content : undefined;
+-}
+-
+-function normalizeOnboardingConfig(value: unknown): OpenWikiOnboardingConfig {
+-  if (!isObject(value)) {
+-    return createEmptyOnboardingConfig();
+-  }
+-
+-  const sources = isObject(value.sources) ? value.sources : {};
+-  const config: OpenWikiOnboardingConfig = {
+-    sourceInstances: [],
+-    sources: {},
+-    version: 1,
+-  };
+-
+-  if (typeof value.completedAt === "string") {
+-    config.completedAt = value.completedAt;
+-  }
+-
+-  if (typeof value.wikiGoal === "string") {
+-    config.wikiGoal = value.wikiGoal;
+-  }
+-
+-  if (typeof value.modeId === "string") {
+-    config.modeId = value.modeId;
+-  }
+-
+-  if (typeof value.modeName === "string") {
+-    config.modeName = value.modeName;
+-  }
+-
+-  if (typeof value.templateId === "string") {
+-    config.templateId = value.templateId;
+-    config.modeId ??= value.templateId;
+-  }
+-
+-  if (typeof value.templateName === "string") {
+-    config.templateName = value.templateName;
+-    config.modeName ??= value.templateName;
+-  }
+-
+-  if (isObject(value.ingestionSchedule)) {
+-    config.ingestionSchedule = normalizeSourceScheduleConfig(
+-      value.ingestionSchedule,
+-    );
+-  }
+-
+-  if (isObject(value.powerManagement)) {
+-    config.powerManagement = normalizePowerManagementConfig(
+-      value.powerManagement,
+-    );
+-  }
+-
+-  for (const [sourceId, sourceValue] of Object.entries(sources)) {
+-    if (!isKnownConnectorId(sourceId) || !isObject(sourceValue)) {
+-      continue;
+-    }
+-
+-    const sourceConfig = normalizeSourceConfig(sourceValue);
+-    config.sources[sourceId] = sourceConfig;
+-  }
+-
+-  if (Array.isArray(value.sourceInstances)) {
+-    for (const sourceValue of value.sourceInstances) {
+-      if (
+-        !isObject(sourceValue) ||
+-        typeof sourceValue.connectorId !== "string"
+-      ) {
+-        continue;
+-      }
+-
+-      if (!isKnownConnectorId(sourceValue.connectorId)) {
+-        continue;
+-      }
+-
+-      const id =
+-        typeof sourceValue.id === "string" && sourceValue.id.trim().length > 0
+-          ? sourceValue.id
+-          : createSourceInstanceId(
+-              sourceValue.connectorId,
+-              config.sourceInstances.length,
+-            );
+-      config.sourceInstances.push({
+-        ...normalizeSourceConfig(sourceValue),
+-        connectorId: sourceValue.connectorId,
+-        id,
+-        name:
+-          typeof sourceValue.name === "string" ? sourceValue.name : undefined,
+-      });
+-    }
+-  }
+-
+-  if (config.sourceInstances.length === 0) {
+-    for (const [connectorId, sourceConfig] of Object.entries(config.sources)) {
+-      if (!isKnownConnectorId(connectorId) || !sourceConfig) {
+-        continue;
+-      }
+-
+-      config.sourceInstances.push({
+-        ...sourceConfig,
+-        connectorId,
+-        id: connectorId,
+-      });
+-    }
+-  }
+-
+-  if (!config.ingestionSchedule) {
+-    config.ingestionSchedule = config.sourceInstances.find(
+-      (sourceConfig) => sourceConfig.schedule,
+-    )?.schedule;
+-  }
+-
+-  config.sourceInstances = config.sourceInstances.map((sourceConfig) => {
+-    const nextSourceConfig = { ...sourceConfig };
+-    delete nextSourceConfig.schedule;
+-    return nextSourceConfig;
+-  });
+-  config.sources = deriveLegacySources(config.sourceInstances);
+-
+-  return config;
+-}
+-
+-function isCodeModeConfig(config: OpenWikiOnboardingConfig): boolean {
+-  return (config.modeId ?? config.templateId) === "code";
+-}
+-
+-function normalizeSourceConfig(
+-  value: Record<string, unknown>,
+-): OnboardingSourceConfig {
+-  return {
+-    connectedAt:
+-      typeof value.connectedAt === "string" ? value.connectedAt : undefined,
+-    connectorConfig: isObject(value.connectorConfig)
+-      ? value.connectorConfig
+-      : undefined,
+-    ingestionGoal:
+-      typeof value.ingestionGoal === "string" ? value.ingestionGoal : undefined,
+-    schedule: isObject(value.schedule)
+-      ? normalizeSourceScheduleConfig(value.schedule)
+-      : undefined,
+-  };
+-}
+-
+-function normalizeSourceScheduleConfig(
+-  value: Record<string, unknown>,
+-): OnboardingSourceScheduleConfig {
+-  return {
+-    description: typeof value.description === "string" ? value.description : "",
+-    expression: typeof value.expression === "string" ? value.expression : "",
+-    launchAgentPath:
+-      typeof value.launchAgentPath === "string"
+-        ? value.launchAgentPath
+-        : undefined,
+-    pausedAt: typeof value.pausedAt === "string" ? value.pausedAt : undefined,
+-    updatedAt:
+-      typeof value.updatedAt === "string"
+-        ? value.updatedAt
+-        : new Date(0).toISOString(),
+-    warning: typeof value.warning === "string" ? value.warning : undefined,
+-  };
+-}
+-
+-function deriveLegacySources(
+-  sourceInstances: OnboardingSourceInstanceConfig[],
+-): OpenWikiOnboardingConfig["sources"] {
+-  const sources: OpenWikiOnboardingConfig["sources"] = {};
+-
+-  for (const sourceInstance of sourceInstances) {
+-    if (!sources[sourceInstance.connectorId]) {
+-      sources[sourceInstance.connectorId] = {
+-        connectedAt: sourceInstance.connectedAt,
+-        connectorConfig: sourceInstance.connectorConfig,
+-        ingestionGoal: sourceInstance.ingestionGoal,
+-      };
+-    }
+-  }
+-
+-  return sources;
+-}
+-
+-function createSourceInstanceId(
+-  connectorId: ConnectorId,
+-  index: number,
+-): string {
+-  return `${connectorId}-${index + 1}`;
+-}
+-
+-function normalizePowerManagementConfig(
+-  value: Record<string, unknown>,
+-): OpenWikiPowerManagementConfig | undefined {
+-  if (!isObject(value.pmset)) {
+-    return undefined;
+-  }
+-
+-  return {
+-    pmset: {
+-      days: typeof value.pmset.days === "string" ? value.pmset.days : "",
+-      enabled:
+-        typeof value.pmset.enabled === "boolean" ? value.pmset.enabled : false,
+-      sleepTime:
+-        typeof value.pmset.sleepTime === "string" ? value.pmset.sleepTime : "",
+-      updatedAt:
+-        typeof value.pmset.updatedAt === "string"
+-          ? value.pmset.updatedAt
+-          : new Date(0).toISOString(),
+-      wakeTime:
+-        typeof value.pmset.wakeTime === "string" ? value.pmset.wakeTime : "",
+-      warning:
+-        typeof value.pmset.warning === "string"
+-          ? value.pmset.warning
+-          : undefined,
+-    },
+-  };
+-}
+-
+-function isKnownConnectorId(value: string): value is ConnectorId {
+-  return (
+-    value === "custom-mcp" ||
+-    value === "git-repo" ||
+-    value === "google" ||
+-    value === "hackernews" ||
+-    value === "notion" ||
+-    value === "slack" ||
+-    value === "web-search" ||
+-    value === "x"
+-  );
+-}
+-
+-function isObject(value: unknown): value is Record<string, unknown> {
+-  return typeof value === "object" && value !== null && !Array.isArray(value);
+-}
+-
+-function isFileNotFoundError(error: unknown): boolean {
+-  return (
+-    error instanceof Error &&
+-    "code" in error &&
+-    (error as NodeJS.ErrnoException).code === "ENOENT"
+-  );
+-}
+diff --git a/src/version.ts b/src/version.ts
+index deead91..fe04cf0 100644
+--- a/src/version.ts
++++ b/src/version.ts
+@@ -1,81 +1,7 @@
+-import { readFileSync } from "node:fs";
+-import path from "node:path";
+-import { fileURLToPath } from "node:url";
+-
+ /**
+- * The shape of the fields we read out of a `package.json` while searching for
+- * OpenWiki's own manifest. Everything is optional because we parse arbitrary
+- * `package.json` files encountered while walking up the tree and only accept the
+- * one that is actually OpenWiki's.
+- */
+-interface OwnPackageJson {
+-  /**
+-   * The package name. Used to confirm a candidate manifest is OpenWiki's own
+-   * and not a parent/monorepo `package.json`.
+-   *
+-   * @default undefined — treated as "not OpenWiki's manifest", keep walking up.
+-   */
+-  name?: string;
+-
+-  /**
+-   * The published semver string, the single source of truth surfaced as
+-   * {@link OPENWIKI_VERSION}.
+-   *
+-   * @default undefined — treated as "not a usable manifest", keep walking up.
+-   */
+-  version?: string;
+-}
+-
+-/**
+- * Fallback returned when no OpenWiki `package.json` can be found (should never
+- * happen in a real install; guards against a corrupt or unexpected layout so a
+- * version read never throws and never breaks a run).
+- */
+-const UNKNOWN_VERSION = "0.0.0-unknown";
+-
+-/**
+- * Reads OpenWiki's own version from its `package.json` at module load, so the
+- * runtime version can never drift from the published one. Starts at this
+- * module's own location (`import.meta.url`) and walks up the directory tree,
+- * accepting the first `package.json` whose `name` is `"openwiki"`. This works
+- * from source (`src/version.ts`), from the built `dist/`, and from an installed
+- * `node_modules/openwiki/dist/`, because every one of those sits below the
+- * manifest we are looking for.
+- */
+-function readOwnVersion(): string {
+-  let dir = path.dirname(fileURLToPath(import.meta.url));
+-
+-  for (;;) {
+-    try {
+-      const pkg = JSON.parse(
+-        readFileSync(path.join(dir, "package.json"), "utf8"),
+-      ) as OwnPackageJson;
+-
+-      if (pkg.name === "openwiki" && typeof pkg.version === "string") {
+-        return pkg.version;
+-      }
+-    } catch {
+-      // No readable/parseable package.json here; keep walking up.
+-    }
+-
+-    const parent = path.dirname(dir);
+-    if (parent === dir) {
+-      return UNKNOWN_VERSION;
+-    }
+-    dir = parent;
+-  }
+-}
+-
+-/**
+- * OpenWiki's published version, derived at runtime from `package.json` so it
+- * stays in lockstep with releases without a hardcoded constant to maintain.
+- */
+-export const OPENWIKI_VERSION = readOwnVersion();
+-
+-/**
+- * OpenWiki's OKF producer actor, the `by` value stamped on code-owned
+- * `generated` and `verified` events (OKF v0.2 §7 `<producer>/<version>`
+- * convention). Every deterministic provenance and trust projection derives
+- * from this single source so actor identity cannot drift.
++ * Pinned upstream release identity, from `openwiki/package.json@0.9.0` at
++ * 2fa8776fdb2e96a8d0b7f7b2fb3f38306ee5af39. Kept as a constant rather than
++ * reading a package.json that this vendored tree does not carry.
+  */
++export const OPENWIKI_VERSION = "0.9.0";
+ export const OPENWIKI_PRODUCER_ACTOR = `openwiki/${OPENWIKI_VERSION}`;
+diff --git a/src/visualize/assets.ts b/src/visualize/assets.ts
+new file mode 100644
+index 0000000..acbd607
+--- /dev/null
++++ b/src/visualize/assets.ts
+@@ -0,0 +1,2 @@
++/** Compatibility re-export: OMP-owned visualizer asset loading lives in reviewed source. */
++export * from "../../../../packages/coding-agent/src/openwiki/visualizer/assets.js";
+diff --git a/src/visualize/page.ts b/src/visualize/page.ts
+index fa05ca0..9f9caa7 100644
+--- a/src/visualize/page.ts
++++ b/src/visualize/page.ts
+@@ -2,18 +2,17 @@
+  * The branded single-page visualizer app (LangChain design system), rendered for
+  * either the local server or a static export. Scalar wiki fields (title, type,
+  * tags) are HTML-escaped client-side before innerHTML; Markdown bodies are
+- * additionally protected by CSP and DOMPurify. Browser libraries load from
+- * cdn.jsdelivr.net at pinned exact versions with SRI hashes.
++ * additionally protected by CSP and DOMPurify. All browser libraries and the
++ * Inter font are same-origin assets embedded in the OMP package.
+  */
+-const CDN = "https://cdn.jsdelivr.net";
+-const GOOGLE_FONTS_STYLESHEET_ORIGIN = "https://fonts.googleapis.com";
+-const GOOGLE_FONTS_FILE_ORIGIN = "https://fonts.gstatic.com";
++import { VISUALIZER_LIB_ROUTE } from "./assets.js";
++
+ export const CSP = [
+   "default-src 'none'",
+-  `script-src 'self' ${CDN}`,
+-  `style-src 'self' 'unsafe-inline' ${GOOGLE_FONTS_STYLESHEET_ORIGIN}`,
++  "script-src 'self'",
++  "style-src 'self' 'unsafe-inline'",
+   "img-src 'self' data:",
+-  `font-src 'self' ${GOOGLE_FONTS_FILE_ORIGIN}`,
++  "font-src 'self' data:",
+   "connect-src 'self'",
+   "base-uri 'none'",
+   "form-action 'none'",
+@@ -24,6 +23,8 @@ function renderPage(staticExport: boolean): string {
+   const liveClass = staticExport ? "live-pill stale" : "live-pill";
+   const clientUrl = staticExport ? "./client.js" : "/client.js";
+   const stylesUrl = staticExport ? "./styles.css" : "/styles.css";
++  const libUrl = (file: string): string =>
++    staticExport ? `./${file}` : `/${file}`;
+   const cspMeta = staticExport
+     ? `<meta http-equiv="Content-Security-Policy" content="${CSP}" />`
+     : "";
+@@ -35,28 +36,10 @@ ${cspMeta}
+ <meta charset="utf-8" />
+ <meta name="viewport" content="width=device-width, initial-scale=1" />
+ <title>OpenWiki visualizer</title>
+-<link rel="preconnect" href="https://fonts.googleapis.com" />
+-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+-<script
+-  src="https://cdn.jsdelivr.net/npm/force-graph@1.49.5/dist/force-graph.min.js"
+-  integrity="sha384-Q7cpDGRIjLb0dIzHOl/cCcP5MM6ixkekYU/M/Y4shUqh7h2IgtwAY7coox/PB0/S"
+-  crossorigin="anonymous"
+-></script>
+-<script
+-  src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"
+-  integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi"
+-  crossorigin="anonymous"
+-></script>
+-<script
+-  src="https://cdn.jsdelivr.net/npm/dompurify@3.4.12/dist/purify.min.js"
+-  integrity="sha384-piCcpDdJ7qVeK4Tv8Z6Hpcr3ZBIgP16TxQTPVfsLFdZ5uDgwc3Y8Ho7oUnqf12qu"
+-  crossorigin="anonymous"
+-></script>
+-<script
+-  src="https://cdn.jsdelivr.net/npm/mermaid@11.16.0/dist/mermaid.min.js"
+-  integrity="sha384-T/0lMUdJpd2S1ZHtRiofG3htU3xPCrFVeAQ1UUE2TJwlEJSV5NUwn30kP28n238E"
+-  crossorigin="anonymous"
+-></script>
++<script src="${libUrl(VISUALIZER_LIB_ROUTE.forceGraph)}"></script>
++<script src="${libUrl(VISUALIZER_LIB_ROUTE.marked)}"></script>
++<script src="${libUrl(VISUALIZER_LIB_ROUTE.purify)}"></script>
++<script src="${libUrl(VISUALIZER_LIB_ROUTE.mermaid)}"></script>
+ <link rel="stylesheet" href="${stylesUrl}" />
+ </head>
+ <body>
+diff --git a/src/visualize/server.ts b/src/visualize/server.ts
+index 9547cb8..f026a79 100644
+--- a/src/visualize/server.ts
++++ b/src/visualize/server.ts
+@@ -9,17 +9,16 @@ import { stat } from "node:fs/promises";
+ import { execFile } from "node:child_process";
+ import { buildGraph, type WikiGraph } from "./graph.js";
+ import { CSP, PAGE } from "./page.js";
+-import { loadVisualizerAssets } from "./static-export.js";
++import { loadVisualizerAssets, VISUALIZER_LIB_ROUTE } from "./assets.js";
+ 
+ const HOST = "127.0.0.1"; // loopback only (never expose the wiki on the network)
+ const PORT_ATTEMPTS = 20; // ports to try before giving up when the preferred one is busy
+ const WATCH_DEBOUNCE_MS = 150; // collapse a burst of file-change events into one rebuild
+ 
+-// The client JS is an external module (/client.js), so scripts need only 'self' plus the
+-// jsdelivr CDN origin for the three browser libraries (whose integrity is pinned by the SRI
+-// hashes on the <script> tags in page.ts) - no 'unsafe-inline' for scripts. The stylesheet is
+-// a same-origin asset (/styles.css), which 'self' covers; style-src still keeps 'unsafe-inline'
+-// because client.ts writes inline style= attributes for legend swatches and sidebar dots.
++// All scripts and styles are same-origin, server-owned assets embedded in the
++// OMP package; no CDN origin is needed. `style-src` keeps 'unsafe-inline'
++// because client.ts writes inline style= attributes for legend swatches and
++// sidebar dots; the Inter font is inlined into the stylesheet as a data URI.
+ 
+ /**
+  * Inputs for a single visualizer server run. Every field is required: the CLI parser
+@@ -69,10 +68,18 @@ export async function runVisualizeServer(
+   };
+   const sseClients = new Set<ServerResponse>();
+ 
+-  // The compiled client modules and the stylesheet sit beside this file in dist/visualize/.
+-  // They are static, server-owned build artifacts (no user input, never evaluated), read once
+-  // at startup and served verbatim at fixed routes.
+-  const { clientJs, clientLibJs, stylesCss } = await loadVisualizerAssets();
++  // Browser assets are embedded in the OMP package (or built from source in a
++  // checkout); they are server-owned data, never user input, loaded once and
++  // served verbatim at fixed routes.
++  const {
++    clientJs,
++    clientLibJs,
++    stylesCss,
++    forceGraphJs,
++    markedJs,
++    purifyJs,
++    mermaidJs,
++  } = await loadVisualizerAssets();
+ 
+   const broadcastReload = (): void => {
+     for (const res of sseClients) res.write("event: reload\ndata: 1\n\n");
+@@ -97,6 +104,10 @@ export async function runVisualizeServer(
+       clientJs,
+       clientLibJs,
+       stylesCss,
++      forceGraphJs,
++      markedJs,
++      purifyJs,
++      mermaidJs,
+       sseClients,
+     }),
+   );
+@@ -146,6 +157,14 @@ export interface RequestHandlerDeps {
+    */
+   stylesCss: string;
+ 
++  /**
++   * Pinned UMD library blobs, served at fixed routes from the embedded bundle.
++   */
++  forceGraphJs: string;
++  markedJs: string;
++  purifyJs: string;
++  mermaidJs: string;
++
+   /**
+    * Live set of open Server-Sent-Events responses; the handler registers new
+    * `/events` subscribers here and drops them when the connection closes.
+@@ -156,13 +175,20 @@ export interface RequestHandlerDeps {
+ /**
+  * Build the visualizer HTTP request handler. Routing is locked to a fixed set of
+  * routes (`/`, `/index.html`, `/client.js`, `/client-lib.js`, `/styles.css`,
+- * `/api/graph`, `/events`); no filesystem path is ever derived from `req.url`, and
+- * `/` carries the strict Content-Security-Policy. Any other path is a 404.
++ * `/force-graph.js`, `/marked.js`, `/purify.js`, `/mermaid.js`, `/api/graph`,
++ * `/events`); no filesystem path is ever derived from `req.url`, and `/` carries
++ * the strict Content-Security-Policy. Any other path is a 404.
+  */
+ export function createRequestHandler(
+   deps: RequestHandlerDeps,
+ ): (req: IncomingMessage, res: ServerResponse) => void {
+   const { getGraph, clientJs, clientLibJs, stylesCss, sseClients } = deps;
++  const libJs = new Map<string, string>([
++    [`/${VISUALIZER_LIB_ROUTE.forceGraph}`, deps.forceGraphJs],
++    [`/${VISUALIZER_LIB_ROUTE.marked}`, deps.markedJs],
++    [`/${VISUALIZER_LIB_ROUTE.purify}`, deps.purifyJs],
++    [`/${VISUALIZER_LIB_ROUTE.mermaid}`, deps.mermaidJs],
++  ]);
+ 
+   return (req: IncomingMessage, res: ServerResponse) => {
+     const url = req.url ?? "/";
+@@ -196,6 +222,12 @@ export function createRequestHandler(
+       res.end(JSON.stringify(getGraph()));
+       return;
+     }
++    const lib = libJs.get(url);
++    if (lib !== undefined) {
++      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
++      res.end(lib);
++      return;
++    }
+     if (url === "/events") {
+       res.writeHead(200, {
+         "content-type": "text/event-stream",
+@@ -225,7 +257,7 @@ async function assertWikiDir(wikiRoot: string): Promise<void> {
+     }
+   } catch {
+     throw new Error(
+-      `Wiki directory not found: ${wikiRoot}. Run \`openwiki --init\` first, or pass a path.`,
++      `Wiki directory not found: ${wikiRoot}. Run \`/skill:openwiki\` first, or pass a path.`,
+     );
+   }
+ }
+@@ -240,7 +272,7 @@ function listen(
+   onReady: (port: number) => void,
+ ): void {
+   const onError = (err: NodeJS.ErrnoException): void => {
+-    if (err.code === "EADDRINUSE" && attemptsLeft > 0) {
++    if (err.code === "EADDRINUSE" && attemptsLeft > 0 && port < 65535) {
+       listen(server, port + 1, attemptsLeft - 1, onReady);
+     } else {
+       process.stderr.write(`Failed to start server: ${err.message}\n`);
+diff --git a/src/visualize/static-export.ts b/src/visualize/static-export.ts
+index 4c06a3c..fda42ad 100644
+--- a/src/visualize/static-export.ts
++++ b/src/visualize/static-export.ts
+@@ -1,15 +1,9 @@
+-import { mkdir, readFile, writeFile } from "node:fs/promises";
++import { mkdir, writeFile } from "node:fs/promises";
+ import path from "node:path";
+ import { buildGraph, type WikiGraph } from "./graph.js";
+ import { STATIC_PAGE } from "./page.js";
+ 
+-/** Browser assets emitted alongside the server and copied into static exports. */
+-export interface VisualizerAssets {
+-  clientJs: string;
+-  clientLibJs: string;
+-  /** Stylesheet served verbatim and copied into static exports. */
+-  stylesCss: string;
+-}
++import { loadVisualizerAssets, VISUALIZER_LIB_ROUTE, type OpenWikiVisualizerAssetBundle } from "./assets.js";
+ 
+ /** Inputs for writing a self-contained static visualizer directory. */
+ export interface StaticVisualizerExportOptions {
+@@ -20,7 +14,7 @@ export interface StaticVisualizerExportOptions {
+   outputDir: string;
+ 
+   /** Test seam; production callers load the compiled browser modules. */
+-  assets?: VisualizerAssets;
++  assets?: OpenWikiVisualizerAssetBundle;
+ }
+ 
+ /** Summary of the graph captured by one static export. */
+@@ -29,16 +23,6 @@ export interface StaticVisualizerExportResult {
+   graph: WikiGraph;
+ }
+ 
+-/** Read the browser assets that ship beside this module in dist. */
+-export async function loadVisualizerAssets(): Promise<VisualizerAssets> {
+-  const [clientJs, clientLibJs, stylesCss] = await Promise.all([
+-    readFile(new URL("./client.js", import.meta.url), "utf8"),
+-    readFile(new URL("./client-lib.js", import.meta.url), "utf8"),
+-    readFile(new URL("./styles.css", import.meta.url), "utf8"),
+-  ]);
+-  return { clientJs, clientLibJs, stylesCss };
+-}
+-
+ /**
+  * Write the visualizer as sibling static files. The client reads ./graph.json and
+  * never opens an SSE connection, so the output can be hosted without OpenWiki.
+@@ -69,6 +53,10 @@ export async function exportStaticVisualizer(
+       assets.stylesCss,
+       "utf8",
+     ),
++    writeFile(path.join(options.outputDir, VISUALIZER_LIB_ROUTE.forceGraph), assets.forceGraphJs, "utf8"),
++    writeFile(path.join(options.outputDir, VISUALIZER_LIB_ROUTE.marked), assets.markedJs, "utf8"),
++    writeFile(path.join(options.outputDir, VISUALIZER_LIB_ROUTE.purify), assets.purifyJs, "utf8"),
++    writeFile(path.join(options.outputDir, VISUALIZER_LIB_ROUTE.mermaid), assets.mermaidJs, "utf8"),
+     writeFile(
+       path.join(options.outputDir, "graph.json"),
+       `${JSON.stringify(graph, null, 2)}\n`,

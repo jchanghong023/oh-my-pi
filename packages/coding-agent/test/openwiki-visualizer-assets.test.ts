@@ -3,9 +3,9 @@ import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { createRequestHandler, type RequestHandlerDeps } from "../src/vendor/openwiki/src/visualize/server.js";
-import { exportStaticVisualizer } from "../src/vendor/openwiki/src/visualize/static-export.js";
-import type { OpenWikiVisualizerAssetBundle } from "../src/vendor/openwiki/src/visualize/assets.js";
+import { createRequestHandler, type RequestHandlerDeps } from "../../../vendor/openwiki/src/visualize/server.js";
+import { exportStaticVisualizer } from "../../../vendor/openwiki/src/visualize/static-export.js";
+import type { OpenWikiVisualizerAssetBundle } from "../src/openwiki/visualizer/assets.js";
 
 const tempDirs: string[] = [];
 const loopback = "127.0.0.1";

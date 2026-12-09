@@ -16,6 +16,10 @@ const shebang = "#!/usr/bin/env bun\n";
 // Remove old inline-viewer sidecars left in an existing output directory.
 const obsoleteHtmlExportAssetPattern =
 	/^(?:template-[^.]+\.(?:css|html|js)|tool-views\.generated-[^.]+\.js|(?:marked|highlight)\.min-[^.]+\.js)$/;
+const OPENWIKI_VENDOR_ENTRIES = [
+	["openwiki-core-entry.ts", "openwiki-core.js"],
+	["openwiki-viewer-entry.ts", "openwiki-viewer.js"],
+] as const;
 
 // Native/platform dependencies and on-demand model runtimes stay outside the bundle.
 const ALWAYS_EXTERNAL = ["@oh-my-pi/pi-natives", "@huggingface/transformers", "fastembed", "onnxruntime-node"];
@@ -80,7 +84,8 @@ async function cleanBundleOutputs(outDir: string): Promise<void> {
 			.filter(
 				entry =>
 					entry === "cli.js" ||
-					entry === "docs-index.generated.txt" ||
+					entry === "openwiki-core.js" ||
+					entry === "openwiki-viewer.js" ||
 					entry === "openspec-vendor.js" ||
 					entry.endsWith(".node") ||
 					entry.endsWith(".js.map") ||
@@ -91,6 +96,31 @@ async function cleanBundleOutputs(outDir: string): Promise<void> {
 			)
 			.map(entry => fs.rm(path.join(outDir, entry), { force: true })),
 	);
+}
+
+/**
+ * Build the published copies of the checkout-only OpenWiki entries. The same
+ * embedded viewer payload is used as in the CLI and compiled binaries, so an
+ * installed SDK never reads the source checkout's asset files.
+ */
+async function buildOpenWikiVendors(outDir: string): Promise<void> {
+	const files = await embeddedOpenWikiViewerFiles();
+	for (const [entry, output] of OPENWIKI_VENDOR_ENTRIES) {
+		const built = await Bun.build({
+			entrypoints: [path.join(packageDir, "scripts", entry)],
+			outdir: outDir,
+			naming: output,
+			target: "bun",
+			packages: "external",
+			files,
+			throw: false,
+		});
+		if (!built.success) {
+			throw new Error(
+				`OpenWiki vendor bundle (${output}) failed:\n${built.logs.map(log => log.message).join("\n")}`,
+			);
+		}
+	}
 }
 
 /** Builds the npm CLI bundle into `outDir`; release scripts use the package `dist` directory by default. */
@@ -118,6 +148,7 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 		if (!openSpec.success) {
 			throw new Error(`OpenSpec vendor bundle failed:\n${openSpec.logs.map(log => log.message).join("\n")}`);
 		}
+		await buildOpenWikiVendors(outDir);
 		// Build in-process: the docs embed payload is far larger than Linux's
 		// 128KiB per-argv-string cap, so it can never be passed as a CLI
 		// `--define` (posix_spawn fails with E2BIG).

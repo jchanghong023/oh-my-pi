@@ -1,7 +1,6 @@
 /** Dispatch `omp openwiki visualize` without starting a model session. */
 import * as path from "node:path";
-import { exportStaticVisualizer } from "../../vendor/openwiki/src/visualize/static-export.js";
-import { runVisualizeServer } from "../../vendor/openwiki/src/visualize/server.js";
+import { exportStaticVisualizer, runVisualizeServer } from "#openwiki-viewer";
 
 export interface VisualizeArgs {
 	wikiDir: string;

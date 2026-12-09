@@ -1578,6 +1578,8 @@ checkout); they are not duplicated in the compiled OMP artifact.
 OPENWIKI LICENSE MATERIALS
 ===========================
 
+Source paths in this section are relative to the repository root.
+
 vendor/openwiki/LICENSE
 -----------------------
 
