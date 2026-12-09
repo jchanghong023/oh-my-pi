@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Company intranet mode uses command and status symbols that are easier to display on older terminals, while honoring explicit theme overrides.
+
 ## [19.4.9] - 2026-12-08
 
 ### Added
