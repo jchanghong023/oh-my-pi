@@ -170,8 +170,7 @@ export function isValidHostId(value: string): boolean {
 export interface ProtocolToolOptions {
   signal?: AbortSignal;
   expectedRoot?: string;
-  expectedRoots?: readonly string[];
-  expectedWiki?: string;
+  currentProjectOnly?: boolean;
 }
 
 /**

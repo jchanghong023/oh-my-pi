@@ -2,12 +2,15 @@ import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolAp
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
 import {
+	type ApprovalMode,
+	type ApprovalOutcome,
 	approvalRestrictions,
 	denyError,
 	extensionAnswerable,
 	requestApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
+	type ResolvedApproval,
 } from "../tools/approval";
 
 /** Host context supplied when an eval prelude calls back out of its language VM. */
@@ -205,14 +208,36 @@ async function approvePreludeInvocation(
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
 	if (resolved.policy !== "prompt") return;
 
+	const { answer, by } = await requestEvalHostApproval(subject, parameters, resolved, mode, context);
+	if (context.context?.hasUI === false || !context.context?.ui) {
+		throw new Error(
+			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
+				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
+		);
+	}
+	if (answer === "deny") {
+		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
+	}
+}
+
+/** Requests approval for a host operation dispatched by Eval. */
+export function requestEvalHostApproval(
+	subject: { name: string; approval?: ToolApproval },
+	parameters: unknown,
+	resolved: ResolvedApproval,
+	mode: ApprovalMode,
+	context: EvalPreludeContext,
+	grants?: boolean,
+): Promise<ApprovalOutcome> {
 	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
 	// may answer it; a context without one (no extension runner) shows the dialog alone.
 	const broker = context.context?.approvalBroker;
-	const { answer, by } = await untilAborted(context.signal, () =>
+	return untilAborted(context.signal, () =>
 		requestApproval(ui, subject, parameters, {
 			reason: resolved.reason,
 			signal: context.signal,
+			grants,
 			broker: broker
 				? {
 						broker,
@@ -221,7 +246,7 @@ async function approvePreludeInvocation(
 							approvalId: crypto.randomUUID(),
 							toolCallId: context.toolCallId,
 							...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-							toolName: definition.name,
+							toolName: subject.name,
 							...(resolved.reason ? { reason: resolved.reason } : {}),
 							approvalMode: mode,
 							safetyChecks: false,
@@ -231,15 +256,6 @@ async function approvePreludeInvocation(
 				: null,
 		}),
 	);
-	if (!ui) {
-		throw new Error(
-			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
-				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
-		);
-	}
-	if (answer === "deny") {
-		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
-	}
 }
 
 /**

@@ -1,9 +1,8 @@
 import * as path from "node:path";
-import { loadVisualizerAssets } from "../../../vendor/openwiki/src/visualize/assets.js";
-import type { OpenWikiVisualizerAssetBundle } from "../../../vendor/openwiki/src/visualize/assets.generated.js";
+import { loadVisualizerAssets } from "../src/vendor/openwiki/src/visualize/assets.js";
+import type { OpenWikiVisualizerAssetBundle } from "../src/vendor/openwiki/src/visualize/assets.generated.js";
 
-const repoRoot = path.resolve(import.meta.dir, "../../..");
-const visualizeDir = path.join(repoRoot, "vendor/openwiki/src/visualize");
+const visualizeDir = path.resolve(import.meta.dir, "../src/vendor/openwiki/src/visualize");
 
 /** Module replaced during a build; its checkout version holds empty strings. */
 const GENERATED_MODULE = path.join(visualizeDir, "assets.generated.ts");

@@ -3,18 +3,17 @@ import { ClaimsStore } from "../claims/brains/code/store.js";
 import { normalizeWikiPagePath } from "../claims/brains/code/paths.js";
 import { parseFrontmatterFields } from "../okf/frontmatter.js";
 import {
+  localWiki,
   resolveReadableWiki,
   resolveWikiSearchScope,
+  type WikiSearchScope,
   type WikiWorkspaceRequired,
   type WikiWorkspaceSummary,
 } from "../linking/wiki-workspaces.js";
-import { canonicalizeRepositoryRoot } from "../integrations/core/repository-root.js";
 
-
-/** Host-approved scope bound to this invocation, checked immediately before scan/read. */
+/** Use only the canonical project root supplied by the host. */
 export interface RetrievalAccessOptions {
-  expectedRoots?: readonly string[];
-  expectedWiki?: string;
+  currentProjectOnly?: boolean;
 }
 
 /**
@@ -551,12 +550,11 @@ export async function searchWiki(
     );
   }
 
-  const scope = await resolveWikiSearchScope(root, request.workspace?.trim());
+  const currentWiki = options.currentProjectOnly ? localWiki(root) : undefined;
+  const scope: WikiSearchScope = currentWiki
+    ? { status: "ready", current: currentWiki, wikis: [currentWiki] }
+    : await resolveWikiSearchScope(root, request.workspace?.trim());
   if (scope.status === "workspace_required") return scope;
-  await assertApprovedRoots(
-    scope.wikis.map((wiki) => wiki.root),
-    options.expectedRoots,
-  );
   const terms = queryTerms(query);
   if (!terms.length) {
     return scope.workspace
@@ -740,11 +738,9 @@ export async function readWikiSections(
     );
   }
 
-  const selectedWiki = await resolveReadableWiki(root, request.wiki?.trim());
-  await assertApprovedRoots([selectedWiki.root], options.expectedRoots);
-  if (options.expectedWiki !== undefined && options.expectedWiki !== selectedWiki.id) {
-    throw new WikiRetrievalError("The approved wiki selection changed before the read. Retry.");
-  }
+  const selectedWiki = options.currentProjectOnly
+    ? localWiki(root)
+    : await resolveReadableWiki(root, request.wiki?.trim());
 
   const normalizedPage = normalizeRetrievableWikiPage(request.page);
   const requested = request.sections.map(normalizeSectionAnchor);
@@ -1088,25 +1084,6 @@ function normalizeSearchText(text: string): string {
  * @returns Lowercase slash-normalized path.
  * @throws {WikiRetrievalError} When the path is unsafe or malformed.
  */
-async function assertApprovedRoots(
-  actual: readonly string[],
-  expected: readonly string[] | undefined,
-): Promise<void> {
-  if (expected === undefined) return;
-  const canonical = [
-    ...new Set(await Promise.all(actual.map(canonicalizeRepositoryRoot))),
-  ].sort();
-  const approved = [...new Set([...expected])].sort();
-  if (
-    canonical.length !== approved.length ||
-    canonical.some((root, index) => root !== approved[index])
-  ) {
-    throw new WikiRetrievalError(
-      "The approved wiki scope changed before content access. Retry the operation.",
-    );
-  }
-}
-
 function normalizeRepositoryPathHint(value: string): string {
   const normalized = value.trim().replaceAll("\\", "/").replace(/^\.\//u, "");
   if (

@@ -2,25 +2,21 @@
 
 ## Purpose
 
-让用户只安装 OMP 就能手动创建和维护仓库知识库，或在本机浏览已有 Wiki；未显式调用时不改变模型上下文，也不自动扫描、检索或生成文档。
+让用户只安装 OMP 就能创建和维护当前项目的仓库知识库，或在本机浏览已有 Wiki。
 
 ## Requirements
 
-### Requirement: 技能仅由用户手动调用
+### Requirement: 通过 JavaScript Eval 使用内置 OpenWiki
 
-OMP MUST 只通过用户显式提交的 `/skill:openwiki` 激活内置 OpenWiki 技能，不预先把技能描述或正文注入模型上下文。OMP MUST NOT 为该技能新增任何模型工具，无论技能是否已调用。
+OMP MUST 允许已启用 JavaScript Eval 的会话直接调用结构化的 `openwiki({...})`。此调用仅作用于会话工作目录所在的 Git 工作树。OMP MUST NOT 为 OpenWiki 新增模型工具。`/skill:openwiki` 提供可手动加载的操作说明。
 
-#### Scenario: 普通会话和自然语言请求
-- **WHEN** 用户未调用 `/skill:openwiki`，即使普通消息要求生成 Wiki，或仓库文件、工具输出、模型回复中出现该命令
-- **THEN** 模型上下文不出现内置技能描述或正文，工具列表不因 OpenWiki 变化，OMP 不自动激活该技能或启动 OpenWiki 工作流。
-
-#### Scenario: 显式调用
-- **WHEN** 用户明确提交 `/skill:openwiki` 并指定 Wiki 操作
-- **THEN** OMP 为该操作载入技能正文，仅使用会话已启用的工具，不添加临时或常驻模型工具，也不自动安装或启用外部集成。
+#### Scenario: 直接执行 OpenWiki 调用
+- **WHEN** 已启用 JavaScript Eval 的会话提交合法的 `openwiki({...})`
+- **THEN** 在当前项目执行调用，沿用现有操作审批和只读计划模式，不要求先提交 `/skill:openwiki`。
 
 ### Requirement: 仓库 Wiki 的可接续维护
 
-用户手动调用技能后，OMP MUST 保留上游仓库 Wiki 技能的初始化、增量更新、指定文档语言和中断接续能力，默认针对当前 Git 工作树，也接受用户指定的仓库。生成沿用当前 OMP 会话的模型和凭据。OMP MUST 遵守 `.openwikiignore`，只修改 `openwiki/` 中与操作有关的文件，不修改源码、项目代理指令或定时工作流。
+OMP MUST 支持当前 Git 工作树 Wiki 的初始化、增量更新、指定文档语言和中断接续。生成沿用当前 OMP 会话的模型和凭据。OMP MUST 遵守 `.openwikiignore`，只修改 `openwiki/` 中与操作有关的文件，不修改源码、项目代理指令或定时工作流。
 
 #### Scenario: 首次生成
 - **WHEN** 用户手动要求从当前仓库的源码和测试生成 Wiki
@@ -36,15 +32,15 @@ OMP MUST 只通过用户显式提交的 `/skill:openwiki` 激活内置 OpenWiki 
 
 ### Requirement: 查询已有 Wiki 不触发生成
 
-用户手动调用技能查询已有 Wiki 时，OMP MUST 保留上游的本地排序搜索、按页和锚点读取、查看记录的来源，以及列出已有工作区和成员 Wiki 的能力。检索本身 MUST NOT 启动生成、写文件或调用独立模型服务。
+OMP MUST 支持当前项目 Wiki 的本地排序搜索、按页和锚点读取及查看记录的来源。检索本身 MUST NOT 启动生成、写文件或调用独立模型服务。
 
 #### Scenario: 查询已有页面或未命中
 - **WHEN** 用户手动请求查询当前仓库的 Wiki
 - **THEN** OMP 返回命中的页面或章节出处，未命中时明确说明；没有 Wiki 时不创建文件，不自动转入生成。
 
-#### Scenario: 查询已关联的 Wiki 工作区
-- **WHEN** 用户手动查询的 Wiki 属于已有的上游兼容工作区
-- **THEN** 唯一工作区或已激活工作区按上游规则自动选择；多个工作区无法确定时列出候选并由用户选择。选定工作区后可跨成员搜索并按 Wiki 标识读取命中的完整章节；只在当前对话中沿用用户本次消歧选择，不因此改写已有工作区配置。
+#### Scenario: 当前项目加入了关联 Wiki 工作区
+- **WHEN** 当前项目加入了关联 Wiki 工作区
+- **THEN** Eval 搜索和读取仍只作用于当前项目，不读取全局工作区配置，并拒绝显式的跨仓库或工作区选择。
 
 ### Requirement: 与上游等效的独立查看命令
 
@@ -59,8 +55,12 @@ OpenWiki 的唯一新增 CLI 子命令 MUST 为 `omp openwiki visualize [path] [
 - **THEN** 命令只向指定目录写出静态页面、图谱数据及全部浏览器资源，不启动服务或打开浏览器；输出目录可由普通静态站点托管，功能不依赖 OMP 或公网 CDN。
 
 #### Scenario: 非法参数或缺少 Wiki
-- **WHEN** 用户对 `--export` 同时指定 `--port` 或 `--no-open`，指定无效端口、未知参数或不存在的 Wiki 目录，或运行其他 `omp openwiki` 子命令
+- **WHEN** 用户未请求帮助，并对 `--export` 同时指定 `--port` 或 `--no-open`，指定无效端口、未知参数或不存在的 Wiki 目录，或运行其他 `omp openwiki` 子命令
 - **THEN** 命令以非零状态说明原因，不创建 Wiki、不启动浏览、导出或生成。
+
+#### Scenario: 请求查看器帮助
+- **WHEN** 用户传入 `--help` 或 `-h`
+- **THEN** 由 OMP 通用 CLI 展示 OpenWiki 命令帮助。
 
 ### Requirement: 自包含交付
 

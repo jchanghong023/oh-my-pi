@@ -46,8 +46,6 @@ interface BundledJchSkill {
 	readonly directory: string;
 	readonly markdown: string;
 	readonly resources: readonly BundledJchResource[];
-	readonly origin?: string;
-	readonly pluginName?: string;
 }
 
 const SKILLS: readonly BundledJchSkill[] = [
@@ -79,8 +77,6 @@ const SKILLS: readonly BundledJchSkill[] = [
 		directory: "openwiki",
 		markdown: openWikiSkill,
 		resources: [{ path: "openwiki/SKILL.md", content: openWikiSkill }],
-		origin: "bundled-openwiki",
-		pluginName: "openwiki",
 	},
 ];
 
@@ -146,8 +142,8 @@ function buildSkill(root: string, entry: BundledJchSkill): Skill {
 			BUNDLED_JCH_SKILL_PROVIDER,
 			filePath,
 			"project",
-			entry.origin ?? `bundled-${BUNDLED_JCH_SKILL_PROVIDER}`,
-			entry.pluginName ?? "jch",
+			`bundled-${BUNDLED_JCH_SKILL_PROVIDER}`,
+			"jch",
 		),
 	};
 }

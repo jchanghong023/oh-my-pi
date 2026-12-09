@@ -1,5 +1,9 @@
 {
 	"extends": "../tsconfig.workspace.json",
 	"include": ["src", "test", "scripts", "examples"],
-	"exclude": ["examples/extensions/with-deps", "scripts/openspec-vendor-entry.ts"]
+	"exclude": [
+		"examples/extensions/with-deps",
+		"scripts/openspec-vendor-entry.ts",
+		"src/vendor/openwiki/src/visualize/client.ts"
+	]
 }

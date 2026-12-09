@@ -393,9 +393,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			throw new ToolError(`Validation failed for tool "eval": ${params.summary}`);
 		}
 		const openWikiRequest = params.language === "js" ? tryParseOpenWikiCell(params.code) : undefined;
-		const invocation = openWikiRequest ? this.session?.getOpenWikiInvocation?.() : undefined;
-		if (openWikiRequest && invocation && this.session) {
-			const output = await runOpenWikiCell(this.session, invocation, openWikiRequest, signal, ctx);
+		if (openWikiRequest && this.session) {
+			const output = await runOpenWikiCell(openWikiRequest, {
+				session: this.session,
+				toolCallId,
+				signal,
+				context: ctx,
+			});
 			return {
 				content: [{ type: "text" as const, text: output }],
 				details: {

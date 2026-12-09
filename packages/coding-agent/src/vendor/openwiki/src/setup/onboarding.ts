@@ -11,21 +11,6 @@ import { isFileNotFoundError } from "../platform/fs-errors.js";
  * retained is `openwiki/INSTRUCTIONS.md`; no home directory is created and no
  * connector settings are read.
  */
-export interface OpenWikiOnboardingConfig {
-  sourceInstances: readonly unknown[];
-  sources: Readonly<Record<string, unknown>>;
-  version: 1;
-  wikiGoal?: string;
-}
-
-export function createEmptyOnboardingConfig(): OpenWikiOnboardingConfig {
-  return { sourceInstances: [], sources: {}, version: 1 };
-}
-
-export async function readOpenWikiOnboardingConfig(): Promise<OpenWikiOnboardingConfig> {
-  return createEmptyOnboardingConfig();
-}
-
 export const REPOSITORY_INSTRUCTIONS_FILE = "INSTRUCTIONS.md";
 
 export function getRepositoryWikiInstructionsPath(repoRoot: string): string {

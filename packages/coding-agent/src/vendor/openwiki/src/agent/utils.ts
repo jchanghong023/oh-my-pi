@@ -21,10 +21,7 @@ import {
   getPrimaryLanguageSubtag,
   requireResolvedLanguage,
 } from "../platform/language.js";
-import {
-  readOpenWikiOnboardingConfig,
-  readRepositoryWikiInstructions,
-} from "../setup/onboarding.js";
+import { readRepositoryWikiInstructions } from "../setup/onboarding.js";
 import { OPENWIKI_IGNORE_FILE, OpenWikiIgnore } from "./openwiki-ignore.js";
 import type {
   OpenWikiCommand,
@@ -79,24 +76,13 @@ export async function createRunContext(
   // concrete value.
   const effectiveLanguage = requestedLanguage ?? lastUpdate?.language ?? "en";
   const languageContext = { language: effectiveLanguage };
-  const wikiGoal = await readRunWikiGoal(cwd, outputMode);
+  const wikiGoal = outputMode === "repository" ? await readRepositoryWikiInstructions(cwd) : undefined;
 
   return {
     lastUpdate,
     ...languageContext,
     wikiGoal,
   };
-}
-
-async function readRunWikiGoal(
-  cwd: string,
-  outputMode: OpenWikiOutputMode,
-): Promise<string | undefined> {
-  if (outputMode === "repository") {
-    return readRepositoryWikiInstructions(cwd);
-  }
-
-  return (await readOpenWikiOnboardingConfig()).wikiGoal;
 }
 
 /**
@@ -305,11 +291,8 @@ export async function createRepositorySourceSnapshot(
     vcs.listPaths(cwd),
     vcs.head(cwd),
   ]);
-  const trackedPaths = new Set(tracked.map(assertFingerprintGitPath));
-  const candidatePaths = new Set([
-    ...trackedPaths,
-    ...untracked.map(assertFingerprintGitPath),
-  ]);
+  const trackedPaths = new Set(tracked);
+  const candidatePaths = new Set([...trackedPaths, ...untracked]);
   if (await fingerprintEntryExists(path.join(cwd, OPENWIKI_IGNORE_FILE))) {
     candidatePaths.add(OPENWIKI_IGNORE_FILE);
   }
@@ -318,7 +301,6 @@ export async function createRepositorySourceSnapshot(
     .filter((candidate) => isFingerprintSourcePath(candidate, openWikiIgnore))
     .sort(compareFingerprintStrings);
   const statusEntries = nativeStatus
-    .map(({ code, path }) => ({ code, path: assertFingerprintGitPath(path) }))
     .filter(({ path: candidate }) =>
       isFingerprintSourcePath(candidate, openWikiIgnore),
     )
@@ -350,28 +332,6 @@ export async function createRepositorySourceSnapshot(
     fingerprint,
     ...(head.startsWith("unborn:") ? {} : { gitHead: head }),
   };
-}
-
-/**
- * Resolves the current commit identity, including a stable unborn-branch form.
- */
-async function readFingerprintHead(cwd: string): Promise<string> {
-  return vcs.head(cwd);
-}
-
-
-/**
- * Validates and normalizes one repository-relative path emitted by Git.
- */
-function assertFingerprintGitPath(value: string): string {
-  if (!value || path.posix.isAbsolute(value)) {
-    throw new Error(`Git returned an invalid repository path: ${value}`);
-  }
-  const normalized = path.posix.normalize(value);
-  if (normalized === ".." || normalized.startsWith("../")) {
-    throw new Error(`Git returned an escaping repository path: ${value}`);
-  }
-  return normalized;
 }
 
 /**

@@ -11,14 +11,9 @@ import { buildGraph, type WikiGraph } from "./graph.js";
 import { CSP, PAGE } from "./page.js";
 import { loadVisualizerAssets, VISUALIZER_LIB_ROUTE } from "./assets.js";
 
-export const VISUALIZER_HOST = "127.0.0.1"; // loopback only (never expose the wiki on the network)
-export const VISUALIZER_PORT_ATTEMPTS = 20; // ports to try before giving up when the preferred one is busy
+const HOST = "127.0.0.1"; // loopback only (never expose the wiki on the network)
+const PORT_ATTEMPTS = 20; // ports to try before giving up when the preferred one is busy
 const WATCH_DEBOUNCE_MS = 150; // collapse a burst of file-change events into one rebuild
-/** Next port to try on EADDRINUSE, or null once the range is exhausted. */
-export function nextVisualizePort(port: number, attemptsLeft: number): number | null {
-  if (attemptsLeft <= 0 || port >= 65535) return null;
-  return port + 1;
-}
 
 // All scripts and styles are same-origin, server-owned assets embedded in the
 // OMP package; no CDN origin is needed. `style-src` keeps 'unsafe-inline'
@@ -122,8 +117,8 @@ export async function runVisualizeServer(
       process.stdout.write("\n  stopped.\n");
       server.close(() => resolve());
     });
-    listen(server, options.port, VISUALIZER_PORT_ATTEMPTS, (boundPort) => {
-      const url = `http://${VISUALIZER_HOST}:${boundPort}`;
+    listen(server, options.port, PORT_ATTEMPTS, (boundPort) => {
+      const url = `http://${HOST}:${boundPort}`;
       void rebuild("initial scan").then(() => {
         startWatch(wikiRoot, rebuild);
         printBanner(wikiRoot, url);
@@ -277,19 +272,15 @@ function listen(
   onReady: (port: number) => void,
 ): void {
   const onError = (err: NodeJS.ErrnoException): void => {
-    const nextPort = nextVisualizePort(port, attemptsLeft);
-    if (err.code === "EADDRINUSE" && nextPort !== null) {
-      listen(server, nextPort, attemptsLeft - 1, onReady);
-    } else if (err.code === "EADDRINUSE" && port >= 65535) {
-      process.stderr.write("No free port at or above the requested port.\n");
-      process.exit(1);
+    if (err.code === "EADDRINUSE" && attemptsLeft > 0 && port < 65535) {
+      listen(server, port + 1, attemptsLeft - 1, onReady);
     } else {
       process.stderr.write(`Failed to start server: ${err.message}\n`);
       process.exit(1);
     }
   };
   server.once("error", onError);
-  server.listen(port, VISUALIZER_HOST, () => {
+  server.listen(port, HOST, () => {
     server.removeListener("error", onError);
     onReady(port);
   });

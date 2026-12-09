@@ -35,7 +35,8 @@
     "src/ingestion/** excluded: upstream ensureCodeModeRepoSetup writes project instructions or CI schedules outside openwiki/.",
     "setup/onboarding.ts: global OpenWiki home config replaced by read-only openwiki/INSTRUCTIONS.md.",
     "version.ts: pinned upstream 0.9.0 producer identity instead of package.json discovery.",
-    "integrations/core/research-tools.ts and index.ts: OMP-owned structured session contract and ignore-filtered research reads; no model tools, page content travels as optional `markdown` in openwiki_submit_page."
+    "integrations/core/research-tools.ts and index.ts: OMP-owned structured session contract and ignore-filtered research reads; no model tools, page content travels as optional `markdown` in openwiki_submit_page.",
+    "index.ts, integrations/core/protocol.ts and retrieval/wiki.ts: embedded Eval dispatch confines all operations and searches to the current project."
   ],
   "excluded": [
     ".git",

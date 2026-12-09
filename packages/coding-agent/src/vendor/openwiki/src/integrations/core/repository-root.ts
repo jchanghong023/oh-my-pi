@@ -6,22 +6,6 @@ import { HostIntegrationError } from "./errors.js";
 
 const vcs = createNativeVcs();
 
-/** Canonicalizes any directory in a worktree to its real Git root. */
-export async function canonicalizeRepositoryRoot(
-  candidate: string,
-): Promise<string> {
-  try {
-    return await realpath(await vcs.repositoryRoot(path.resolve(candidate)));
-  } catch (error) {
-    throw new HostIntegrationError(
-      "invalid_input",
-      error instanceof Error && error.message
-        ? error.message
-        : "The target must be inside a supported Git worktree.",
-    );
-  }
-}
-
 /**
  * Resolves an absolute path to its canonical Git worktree root.
  *

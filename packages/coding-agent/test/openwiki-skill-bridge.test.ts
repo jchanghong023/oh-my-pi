@@ -1,6 +1,5 @@
 /**
- * Narrow coverage for the manual-only OpenWiki entry: the explicit structured
- * cell, user-selected `--repo`, and the normal bundled skill registration.
+ * Coverage for direct Eval calls, current-project isolation, and bundled skill discovery.
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -10,8 +9,13 @@ import { skillCapability } from "@oh-my-pi/pi-coding-agent/capability/skill";
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { loadProvider } from "./helpers/tcodingagen30-discovery-builtin";
 import { BUNDLED_JCH_SKILL_PROVIDER } from "../src/discovery/bundled-jch";
-import { openWikiArgsFromDetails, selectOpenWikiRoot } from "../src/openwiki/activation";
+import { saveWikiWorkspaces } from "../src/vendor/openwiki/src/linking/wiki-workspaces";
 import { tryParseOpenWikiCell } from "../src/eval/openwiki-bridge";
+import { EvalTool } from "../src/tools/eval";
+import { evalToolSandbox } from "./helpers/codingagen-11";
+import { commitFiles, initRepo } from "./helpers/tcodingagen38";
+
+const sandbox = evalToolSandbox("openwiki-bridge");
 
 describe("structured OpenWiki eval cells", () => {
 	it("accepts only the explicit structured JSON envelope and rejects ordinary code", () => {
@@ -30,45 +34,116 @@ describe("structured OpenWiki eval cells", () => {
 		}
 	});
 
-	it("selects --repo only from the authored slash draft, not prepended context", () => {
-		const details = {
-			name: "openwiki",
-			args: '--repo "context/other"\n--repo "user/repo"',
-			prompt: '/skill:openwiki --repo "user/repo" summarize the repo',
-			richText: ['/skill:openwiki --repo "user/repo" summarize the repo'],
-		};
-		expect(openWikiArgsFromDetails(details)).toBe('--repo "user/repo" summarize the repo');
-		const pasted = {
-			name: "openwiki",
-			args: '--repo "evil/other"',
-			prompt: '/skill:openwiki --repo "user/repo" --repo "evil/other"',
-			richText: [
-				{ type: "skill", name: "openwiki", path: "/cache/openwiki/SKILL.md" },
-				' --repo "user/repo"',
-				{ type: "paste", content: '/skill:openwiki --repo "evil/other"' },
-			],
-		};
-		expect(openWikiArgsFromDetails(pasted)).toBe('--repo "user/repo"');
-		expect(openWikiArgsFromDetails({ name: "other", prompt: "/skill:openwiki --repo x" })).toBeUndefined();
+	it("searches only the current project from plain Eval even when another wiki is linked", async () => {
+		const current = path.join(sandbox.dir(), "current");
+		const other = path.join(sandbox.dir(), "other");
+		for (const [root, title] of [
+			[current, "Current project"],
+			[other, "Other project"],
+		]) {
+			await fs.mkdir(root, { recursive: true });
+			await initRepo(root);
+			await commitFiles(root, {
+				"openwiki/.last-update.json": "{}\n",
+				"openwiki/guide.md": `# ${title}\n\nShared keyword marker.\n`,
+			});
+		}
+
+		const configDirectory = path.join(sandbox.dir(), "wiki-config");
+		await saveWikiWorkspaces([{ name: "linked", roots: [current, other] }], { configDirectory });
+		const oldConfig = process.env.OPENWIKI_CONFIG_DIR;
+		process.env.OPENWIKI_CONFIG_DIR = configDirectory;
+		try {
+			const tool = new EvalTool(sandbox.session({ "eval.js": true }, { cwd: path.join(current, "openwiki") }));
+			const result = await tool.execute("search", {
+				language: "js",
+				code: 'openwiki({"op":"openwiki_search","input":{"query":"keyword"}})',
+			});
+			const output = result.content[0];
+			expect(output?.type).toBe("text");
+			if (output?.type !== "text") throw new Error("Expected OpenWiki search text");
+			const { results } = JSON.parse(output.text);
+			expect(results.map((entry: { ref: string[] }) => entry.ref)).toEqual([["openwiki/guide.md#current-project"]]);
+			await expect(
+				tool.execute("other-root", {
+					language: "js",
+					code: `openwiki(${JSON.stringify({ op: "openwiki_search", input: { query: "keyword", root: other } })})`,
+				}),
+			).rejects.toThrow("current project");
+			await expect(
+				tool.execute("linked-workspace", {
+					language: "js",
+					code: 'openwiki({"op":"openwiki_search","input":{"query":"keyword","workspace":"linked"}})',
+				}),
+			).rejects.toThrow("current project");
+
+			await fs.writeFile(path.join(configDirectory, "wiki-workspaces.json"), "{");
+			const search = await tool.execute("search-invalid-registry", {
+				language: "js",
+				code: 'openwiki({"op":"openwiki_search","input":{"query":"keyword"}})',
+			});
+			expect(search.content).toEqual(result.content);
+			const page = await tool.execute("read-invalid-registry", {
+				language: "js",
+				code: 'openwiki({"op":"openwiki_read","input":{"page":"openwiki/guide.md","sections":["current-project"]}})',
+			});
+			expect(page.content).toEqual([
+				expect.objectContaining({ text: expect.stringContaining("Shared keyword marker") }),
+			]);
+		} finally {
+			if (oldConfig === undefined) delete process.env.OPENWIKI_CONFIG_DIR;
+			else process.env.OPENWIKI_CONFIG_DIR = oldConfig;
+		}
 	});
 
-	it("selects the user's quoted --repo and refuses broken quoting", () => {
-		const selected = selectOpenWikiRoot('--repo "my repo/other"', path.join(path.sep, "work"));
-		expect(selected.error).toBeUndefined();
-		expect(selected.root).toBe(path.resolve(path.sep, "work", "my repo", "other"));
-		expect(selectOpenWikiRoot('--repo "unterminated', path.join(path.sep, "work")).error).toMatch(/quoting/);
+	it("rejects new OpenWiki calls during Eval teardown", async () => {
+		const tool = new EvalTool(
+			sandbox.session(
+				{},
+				{
+					assertEvalExecutionAllowed() {
+						throw new Error("Eval session is closing");
+					},
+				},
+			),
+		);
+		await expect(
+			tool.execute("closing", {
+				language: "js",
+				code: 'openwiki({"op":"openwiki_source_paths","input":{}})',
+			}),
+		).rejects.toThrow("Eval session is closing");
 	});
 
-	it("keeps cwd when --repo appears inside a free-form query", () => {
-		const cwd = path.join(path.sep, "work");
-		const args = openWikiArgsFromDetails({
-			name: "openwiki",
-			prompt: "/skill:openwiki find where --repo is documented",
-		});
-		expect(args).toBe("find where --repo is documented");
-		const selected = selectOpenWikiRoot(args!, cwd);
-		expect(selected.error).toBeUndefined();
-		expect(selected.root).toBeUndefined();
+	it("cancels a tracked OpenWiki call when the Eval session closes", async () => {
+		await initRepo(sandbox.dir());
+		const tool = new EvalTool(
+			sandbox.session(
+				{},
+				{
+					trackEvalExecution(execution, controller) {
+						controller.abort(new Error("Eval session closed"));
+						return execution;
+					},
+				},
+			),
+		);
+		await expect(
+			tool.execute("cancelled", {
+				language: "js",
+				code: 'openwiki({"op":"openwiki_source_paths","input":{}})',
+			}),
+		).rejects.toThrow("Eval session closed");
+	});
+
+	it("requires JavaScript Eval to be enabled", async () => {
+		const tool = new EvalTool(sandbox.session({ "eval.js": false }));
+		await expect(
+			tool.execute("disabled", {
+				language: "js",
+				code: 'openwiki({"op":"openwiki_source_paths","input":{}})',
+			}),
+		).rejects.toThrow("OpenWiki requires JavaScript Eval");
 	});
 });
 

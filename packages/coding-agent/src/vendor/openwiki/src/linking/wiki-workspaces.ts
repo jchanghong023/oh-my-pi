@@ -1598,7 +1598,7 @@ function resolveUserPath(value: string, baseDirectory: string): string {
  * @param root - Canonical repository root.
  * @returns Ephemeral client-facing wiki entry.
  */
-function localWiki(root: string): RegisteredWiki {
+export function localWiki(root: string): RegisteredWiki {
   const name = path.basename(root);
   return { id: slugIdentifier(name, "wiki"), name, root };
 }

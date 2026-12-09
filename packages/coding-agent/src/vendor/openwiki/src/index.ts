@@ -1,9 +1,6 @@
 import type { ZodType } from "zod";
 import { HostIntegrationError } from "./integrations/core/errors.js";
-import {
-  canonicalizeRepositoryRoot,
-  resolveRepositoryRoot,
-} from "./integrations/core/repository-root.js";
+import { resolveRepositoryRoot } from "./integrations/core/repository-root.js";
 import {
   ChangedPathsInput,
   ReadSourceInput,
@@ -16,12 +13,8 @@ import {
   readSourceFile,
 } from "./integrations/core/research-tools.js";
 import { HostSessionManager } from "./integrations/core/session-manager.js";
-import {
-  resolveReadableWiki,
-  resolveWikiSearchScope,
-} from "./linking/wiki-workspaces.js";
 
-/** Host context supplied by the explicitly activated Eval bridge. */
+/** Host context supplied by the Eval bridge. */
 export interface OpenWikiSessionContext {
   cwd: string;
   signal?: AbortSignal;
@@ -34,7 +27,6 @@ export interface OpenWikiApprovalScope {
   roots: readonly string[];
   kind: "read" | "write";
   recursive?: boolean;
-  wiki?: string;
 }
 
 /** Structured, tool-free access to the embedded OpenWiki core. */
@@ -54,25 +46,26 @@ interface CoreOperation {
     parsed: unknown,
     root: string,
     context: OpenWikiSessionContext,
-    scope: OpenWikiApprovalScope,
   ): Promise<unknown>;
 }
+
+const WORKSPACE_OPERATIONS = new Set(["openwiki_list_workspaces", "openwiki_list_wikis"]);
 
 /** Builds the dispatch from the vendored tools; no session state or filesystem work. */
 function createCoreOperations(manager: HostSessionManager): Map<string, CoreOperation> {
   const operations = new Map<string, CoreOperation>();
   for (const tool of manager.tools()) {
+    if (WORKSPACE_OPERATIONS.has(tool.name)) continue;
     const rooted = schemaAcceptsRoot(tool.schema);
     operations.set(tool.name, {
       kind: tool.kind,
       parse: (input, root) =>
         rooted ? parseWithRoot(tool.schema, input, root) : tool.schema.parse(input),
-      run: (parsed, root, context, scope) =>
+      run: (parsed, root, context) =>
         tool.handle(parsed, {
           signal: context.signal,
           expectedRoot: root,
-          expectedRoots: scope.roots,
-          expectedWiki: scope.wiki,
+          currentProjectOnly: true,
         }),
     });
   }
@@ -100,12 +93,10 @@ function createCoreOperations(manager: HostSessionManager): Map<string, CoreOper
  */
 const definitions = createCoreOperations(HostSessionManager.create({ host: "omp" }));
 
-export const OPENWIKI_OPERATIONS: readonly string[] = Object.freeze([...definitions.keys()]);
+export const OPENWIKI_OPERATIONS: readonly string[] = Object.freeze([...definitions.keys(), ...WORKSPACE_OPERATIONS]);
 export const OPENWIKI_WRITE_OPERATIONS: ReadonlySet<string> = new Set(
   [...definitions].filter(([, operation]) => operation.kind === "write").map(([name]) => name),
 );
-export type OpenWikiOperation = (typeof OPENWIKI_OPERATIONS)[number];
-
 /** Creates one tool-free OpenWiki core session. */
 export function createOpenWikiSession(): OpenWikiSession {
   return new EmbeddedOpenWikiSession();
@@ -127,6 +118,18 @@ class EmbeddedOpenWikiSession implements OpenWikiSession {
       );
     }
 
+    if (
+      WORKSPACE_OPERATIONS.has(operation) ||
+      (typeof input === "object" &&
+        input !== null &&
+        (Object.hasOwn(input, "workspace") || Object.hasOwn(input, "wiki")))
+    ) {
+      throw new HostIntegrationError(
+        "invalid_input",
+        "OpenWiki Eval supports only the current project.",
+      );
+    }
+
     const coreOperation = this.#operations.get(operation);
     if (!coreOperation) {
       throw new HostIntegrationError(
@@ -135,34 +138,21 @@ class EmbeddedOpenWikiSession implements OpenWikiSession {
       );
     }
 
-    // The invocation's root is resolved once here and injected into rooted
-    // schemas; handlers receive it as already authorized and never resolve it
-    // again. An explicitly supplied path is still canonicalized and confined.
     const sessionRoot = await resolveRepositoryRoot(context.cwd);
     const parsed = coreOperation.parse(input, sessionRoot);
     const parsedRoot = readString(parsed, "root");
-    const targetRoot =
-      parsedRoot === undefined || parsedRoot === sessionRoot
-        ? sessionRoot
-        : await resolveRepositoryRoot(parsedRoot);
-    if (targetRoot !== sessionRoot) {
+    if (parsedRoot !== undefined && parsedRoot !== sessionRoot) {
       throw new HostIntegrationError(
         "invalid_input",
-        "The OpenWiki operation must target the repository authorized by this invocation.",
+        "The OpenWiki operation must target the current project.",
       );
     }
 
-    const scope = await approvalScope(operation, sessionRoot, parsed, coreOperation.kind);
-    if (scope.roots.some(root => root !== sessionRoot) && !context.approve) {
-      throw new HostIntegrationError(
-        "invalid_input",
-        "Host approval is required before reading a linked Wiki member outside this invocation's repository.",
-      );
-    }
+    const scope = { roots: [sessionRoot], kind: coreOperation.kind, recursive: true };
     if (context.approve) await context.approve(scope);
     context.signal?.throwIfAborted();
 
-    return coreOperation.run(parsed, targetRoot, context, scope);
+    return coreOperation.run(parsed, sessionRoot, context);
   }
 }
 
@@ -182,44 +172,6 @@ function parseWithRoot(schema: ZodType, input: unknown, root: string): unknown {
 function schemaAcceptsRoot(schema: ZodType): boolean {
   const shape = (schema as unknown as { shape?: Record<string, unknown> }).shape;
   return shape !== undefined && Object.hasOwn(shape, "root");
-}
-
-/**
- * Resolves the real folders an operation may touch using the same upstream
- * workspace selection used by execution, so approval and scan cannot diverge.
- */
-async function approvalScope(
-  name: string,
-  root: string,
-  input: unknown,
-  kind: "read" | "write",
-): Promise<OpenWikiApprovalScope> {
-  if (name === "openwiki_search") {
-    const scope = await resolveWikiSearchScope(
-      root,
-      readString(input, "workspace")?.trim(),
-    );
-    if (scope.status === "ready") {
-      const roots = await Promise.all(
-        scope.wikis.map(wiki => canonicalizeRepositoryRoot(wiki.root)),
-      );
-      return { roots, kind: "read", recursive: true };
-    }
-    return { roots: [root], kind: "read", recursive: true };
-  }
-  if (name === "openwiki_read") {
-    const selected = await resolveReadableWiki(
-      root,
-      readString(input, "wiki")?.trim(),
-    );
-    return {
-      roots: [await canonicalizeRepositoryRoot(selected.root)],
-      kind: "read",
-      recursive: true,
-      wiki: selected.id,
-    };
-  }
-  return { roots: [root], kind, recursive: true };
 }
 
 function readString(value: unknown, key: string): string | undefined {

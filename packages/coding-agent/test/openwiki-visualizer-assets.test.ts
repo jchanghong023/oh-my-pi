@@ -3,15 +3,12 @@ import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import {
-	createRequestHandler,
-	type RequestHandlerDeps,
-	VISUALIZER_HOST,
-} from "../../../vendor/openwiki/src/visualize/server.js";
-import { exportStaticVisualizer } from "../../../vendor/openwiki/src/visualize/static-export.js";
-import type { OpenWikiVisualizerAssetBundle } from "../../../vendor/openwiki/src/visualize/assets.js";
+import { createRequestHandler, type RequestHandlerDeps } from "../src/vendor/openwiki/src/visualize/server.js";
+import { exportStaticVisualizer } from "../src/vendor/openwiki/src/visualize/static-export.js";
+import type { OpenWikiVisualizerAssetBundle } from "../src/vendor/openwiki/src/visualize/assets.js";
 
 const tempDirs: string[] = [];
+const loopback = "127.0.0.1";
 
 function tempDir(): string {
 	const dir = mkdtempSync(path.join(tmpdir(), "omp-openwiki-viewer-"));
@@ -46,10 +43,10 @@ function deps(): RequestHandlerDeps {
 describe("embedded OpenWiki visualizer assets", () => {
 	test("live server serves fixed local routes on loopback and rejects other paths", async () => {
 		const server = createServer(createRequestHandler(deps()));
-		await new Promise<void>(resolve => server.listen(0, VISUALIZER_HOST, resolve));
+		await new Promise<void>(resolve => server.listen(0, loopback, resolve));
 		const address = server.address();
 		if (address === null || typeof address === "string") throw new Error("no port");
-		const base = `http://${VISUALIZER_HOST}:${address.port}`;
+		const base = `http://${loopback}:${address.port}`;
 		try {
 			const page = await fetch(base);
 			const html = await page.text();

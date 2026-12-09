@@ -1591,24 +1591,7 @@ export async function finishRepositoryRun(
   run: ActiveRepositoryRun,
   signal?: AbortSignal,
 ): Promise<{ status: "complete"; sourceChanged?: true }> {
-  const expected = stableStringify(run.state);
-  const result = await withRepositoryMaintenance(run.root, signal, async () => {
-    const latest = await readRepositoryRunState(run.root);
-    if (
-      !latest ||
-      latest.runId !== run.state.runId ||
-      stableStringify(latest) !== expected
-    ) {
-      throw new RepositoryRunError(
-        "conflict",
-        "The OpenWiki checkpoint changed in another session. Call openwiki_begin again.",
-      );
-    }
-    run.state = latest;
-    return finishRepositoryRunUnlocked(run, signal);
-  });
-
-  return result;
+  return withRunMutation(run, () => finishRepositoryRunUnlocked(run, signal), signal);
 }
 
 async function finishRepositoryRunUnlocked(

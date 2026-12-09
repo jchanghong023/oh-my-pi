@@ -228,7 +228,6 @@ import {
 	type SkillRediscoveryHost,
 	type SkillWarning,
 } from "../extensibility/skills";
-import { openWikiArgsFromDetails, selectOpenWikiRoot } from "../openwiki/activation";
 import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalAutopilotSession, isGoalAutoOrchestrateContext } from "../goals/autopilot-session";
@@ -13724,25 +13723,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				maskRichText: obfuscator?.obfuscates() ? rich => obfuscateRichText(rich, obfuscator) : undefined,
 			},
 		);
-	}
-
-	/** Repository selected by the current user-attributed `/skill:openwiki` message, or undefined. */
-	getOpenWikiInvocation(): { root: string } | undefined {
-		if (this.#isDisposed) return undefined;
-		const messages = this.agent.state.messages;
-		for (let index = messages.length - 1; index >= 0; index--) {
-			const message = messages[index]!;
-			if (message.role === "developer" && message.userInitiated === true) return undefined;
-			if (!isUserAuthoredMessage(message)) continue;
-			if (message.role !== "custom" || message.customType !== SKILL_PROMPT_MESSAGE_TYPE) return undefined;
-			const args = openWikiArgsFromDetails((message as CustomMessage).details);
-			if (args === undefined) return undefined;
-			const cwd = this.sessionManager.getCwd();
-			const selection = selectOpenWikiRoot(args, cwd);
-			if (selection.error) throw new ToolError(selection.error);
-			return { root: path.resolve(selection.root ?? cwd) };
-		}
-		return undefined;
 	}
 
 	/** Descriptions frozen when this session's system prompt was built. */

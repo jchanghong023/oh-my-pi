@@ -243,7 +243,7 @@ interface ForceGraphInstance {
 }
 
 /**
- * The force-graph factory global (local same-origin UMD <script> tag).
+ * The force-graph factory global (UMD build from the CDN <script> tag).
  */
 declare const ForceGraph: () => ForceGraphInstance;
 
