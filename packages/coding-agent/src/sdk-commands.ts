@@ -15,6 +15,7 @@ import {
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "./slash-commands/builtin-registry";
 import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import type { SlashCommandSpec, SubcommandDef } from "./slash-commands/types";
+import { refreshAgentDiscovery } from "./task";
 import { createSdkTeamController, type SdkTeamExitConfirmation } from "./work-modes/sdk-team";
 
 export interface SessionCommand {
@@ -190,8 +191,10 @@ export async function createSessionCommands(
 				output: report,
 				refreshCommands: () => {},
 				reloadPlugins: async () => {
-					const projectPath = await resolveActiveProjectRegistryPath(getCwd());
+					const cwd = getCwd();
+					const projectPath = await resolveActiveProjectRegistryPath(cwd);
 					clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
+					await refreshAgentDiscovery(cwd, session.effectiveExtensionRoots);
 					await session.refreshSkillsAndCommands();
 				},
 				mcpManager,

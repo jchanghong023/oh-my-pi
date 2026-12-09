@@ -1119,7 +1119,7 @@ describe("InputController draft optimization", () => {
 
 		expect(enhance).toHaveBeenCalledTimes(1);
 		expect(t.editor.text()).toBe("original draft");
-		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("canceled"), expect.anything());
+		expect(t.fn.replaceStatus).toHaveBeenCalledWith("prompt-enhancement", "Prompt optimization canceled");
 		expect(t.session.prompt).not.toHaveBeenCalled();
 	});
 
@@ -1143,6 +1143,32 @@ describe("InputController draft optimization", () => {
 		await Promise.resolve();
 		expect(t.editor.text()).toBe("Keep the configured output path unchanged.");
 		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("L22 regression: submitting the original draft cancels the rewrite, replaces its notice, and still sends the draft", async () => {
+		const t = wired();
+		t.controller.setupEditorSubmitHandler();
+		const reply = Promise.withResolvers<string>();
+		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockReturnValue(reply.promise);
+		t.editor.setText("original draft");
+
+		t.press("alt+u");
+		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Optimizing prompt"), expect.anything());
+		const signal = enhance.mock.calls[0]?.[2];
+		expect(signal?.aborted).toBe(false);
+
+		// The composer clears the field before handing the original draft to onSubmit.
+		t.editor.setText("");
+		const submitted = submitDraft(t.editor, "original draft");
+		expect(signal?.aborted).toBe(true);
+		expect(t.fn.replaceStatus).toHaveBeenCalledWith("prompt-enhancement", "Prompt optimization canceled");
+
+		reply.resolve("late rewrite");
+		await submitted;
+		await reply.promise;
+		expect(enhance).toHaveBeenCalledTimes(1);
+		expect(t.session.prompt).toHaveBeenCalledWith("original draft", expect.anything());
+		expect(t.editor.text()).toBe("");
 	});
 });
 

@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/proxy";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
+import { windowsSystemProgram } from "../utils/windows-system-program";
 import { type BuildAnswer, type BuildHost, type Fetch, currentBuildHost, withReleaseTls } from "./build-service";
 import {
 	CNB_DEFAULT_RELEASE,
@@ -61,7 +62,7 @@ async function windowsCnbProxy(url: URL): Promise<string | undefined> {
 	try {
 		const proc = Bun.spawn(
 			[
-				"powershell.exe",
+				windowsSystemProgram("WindowsPowerShell", "v1.0", "powershell.exe"),
 				"-NoProfile",
 				"-NonInteractive",
 				"-Command",

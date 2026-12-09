@@ -344,16 +344,14 @@ def push(request: dict[str, object], cwd: Path, deadline: float) -> dict[str, ob
     url = text_field(request, "url")
     branch = text_field(request, "branch")
     expected = text_field(request, "expected_sha")
-    head = "HEAD"
-    if "head_sha" in request:
-        head = text_field(request, "head_sha")
-        if (
-            re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head) is None
-            or query_git(cwd, deadline, "rev-parse", "--verify", f"{head}^{{commit}}")
-            != head
-        ):
-            msg = "head_sha must be the full SHA of an existing commit."
-            raise ValueError(msg)
+    head = text_field(request, "head_sha")
+    if (
+        re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head) is None
+        or query_git(cwd, deadline, "rev-parse", "--verify", f"{head}^{{commit}}")
+        != head
+    ):
+        msg = "head_sha must be the full SHA of an existing commit."
+        raise ValueError(msg)
     branch_ref = f"refs/heads/{branch}"
     _ = query_git(cwd, deadline, "check-ref-format", branch_ref)
     actual = query_git(cwd, deadline, "ls-remote", "--", url, branch_ref).split()
@@ -385,7 +383,7 @@ def dispatch(
         if session.clone is None:
             cwd = Path(text_field(request, "cwd")).resolve()
             action = request.get("action")
-            exact_push = action == "push" and "head_sha" in request
+            exact_push = action == "push"
             if action == "create" or (cwd == session.root and not exact_push):
                 with metadata_lock(
                     session.common / "jch-pr-convergence.write.lock", deadline

@@ -248,9 +248,11 @@ export interface SessionStorage {
 	 * while another live process holds the claim, or when `sessionPath` now
 	 * holds a different session (another session was moved onto it), so the
 	 * caller's appends would land in that session's journal; `SessionManager`
-	 * then moves its session to a sibling instead of writing that file.
-	 * Optional because only backends with a process-owned lock can tell that
-	 * another process writes a session.
+	 * then moves its session to a sibling instead of writing that file. A
+	 * genuine failure to establish the claim throws
+	 * {@link SessionLeaseUnavailableError}: it is not a writable state and
+	 * must never be conflated with contention. Optional because only backends
+	 * with a process-owned lock can tell that another process writes a session.
 	 */
 	claimSession?(
 		sessionId: string,
@@ -589,6 +591,21 @@ function publishLockPid(content: string): number | undefined {
  * when its process exits, so a crashed owner never blocks a later claim.
  */
 const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number; draftMarker?: string }>();
+
+/**
+ * A genuine failure to establish a session ownership lease, as opposed to
+ * `claimSession` returning `null` because another live process holds it.
+ * The session cannot be written safely while one of these is in effect.
+ */
+export class SessionLeaseUnavailableError extends Error {
+	readonly sessionId: string;
+
+	constructor(sessionId: string, cause: unknown) {
+		super(`Session ownership lease unavailable for ${sessionId}: ${toError(cause).message}`, { cause });
+		this.name = "SessionLeaseUnavailableError";
+		this.sessionId = sessionId;
+	}
+}
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 const TEST_SESSION_TEMP_ENV = "PI_TEST_SESSION_OWNERS_TMP";
@@ -1702,7 +1719,7 @@ export class FileSessionStorage implements SessionStorage {
 				lease?.release();
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
 				if (draftCwd !== undefined) throw err;
-				return null;
+				throw new SessionLeaseUnavailableError(sessionId, err);
 			} finally {
 				moveLock?.release();
 			}

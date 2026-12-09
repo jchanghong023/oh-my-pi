@@ -605,7 +605,7 @@ export interface SessionAdvisorsHost {
 	preserveAdvisorCard(card: CustomMessage): void;
 	hasPendingNextTurnMessages(): boolean;
 	primaryRunActive(): boolean;
-	canReviewAcceptance(): boolean;
+	canReviewAcceptance(options?: { ignoreUnsettledJobs?: boolean }): boolean;
 	deliverAcceptanceReminder(content: string, details: AdvisorMessageDetails, commit: () => boolean): Promise<boolean>;
 	convertToLlmForSideRequest(messages: AgentMessage[], reader: Model): Message[];
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
@@ -2068,13 +2068,28 @@ export class SessionAdvisors {
 	}
 
 	onPrimaryRunSettled(): void {
-		if (!this.#acceptanceTask || this.#acceptanceTask.completed || !this.#canReviewAcceptance()) return;
+		const task = this.#acceptanceTask;
+		if (!task || task.completed) return;
+		if (!this.#canReviewAcceptance()) {
+			// A descendant job's cleanup can outlive the last turn without waking this
+			// session. Keep the review pending for this task; its settle rechecks it.
+			if (this.#canReviewAcceptance({ ignoreUnsettledJobs: true })) this.#acceptanceReviewPending = true;
+			return;
+		}
 		this.#acceptanceReviewPending = true;
 		this.#tryAcceptanceReview();
 	}
 
-	#canReviewAcceptance(): boolean {
-		return !this.#preserveAdvisorAdvice && !this.#advisorAutoResumeSuppressed && this.#host.canReviewAcceptance();
+	/** Recheck a review held only by unsettled work in this session's job tree. */
+	onAcceptanceJobTreeSettled(): void {
+		if (!this.#acceptanceTask || this.#acceptanceTask.completed || !this.#acceptanceReviewPending) return;
+		this.#tryAcceptanceReview();
+	}
+
+	#canReviewAcceptance(options?: { ignoreUnsettledJobs?: boolean }): boolean {
+		return (
+			!this.#preserveAdvisorAdvice && !this.#advisorAutoResumeSuppressed && this.#host.canReviewAcceptance(options)
+		);
 	}
 
 	#tryAcceptanceReview(): void {

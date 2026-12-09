@@ -12,11 +12,14 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/eval/js/worker-protocol";
 import { withPreludeArguments } from "@oh-my-pi/pi-coding-agent/tools/prelude-arguments";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { WorkerStdoutFrameTooLargeError } from "@oh-my-pi/pi-coding-agent/subprocess/stdout-frame";
 
 const SAME_REALM_RUN_ERROR = "Cannot run code while another same-realm JS runtime is running";
 
 /** A same-realm WorkerCore wired to a microtask transport, plus host-side helpers. */
-function createWorkerHarness(options: { chdir?: (cwd: string) => void } = {}) {
+function createWorkerHarness(
+	options: { chdir?: (cwd: string) => void; onSend?: (message: WorkerOutbound) => void } = {},
+) {
 	const hostListeners = new Set<(message: WorkerOutbound) => void>();
 	const workerListeners = new Set<(message: WorkerInbound) => void>();
 	const deliver = <T>(listeners: Set<(message: T) => void>, message: T) =>
@@ -24,7 +27,10 @@ function createWorkerHarness(options: { chdir?: (cwd: string) => void } = {}) {
 			for (const listener of listeners) listener(message);
 		});
 	const transport: Transport = {
-		send: message => deliver(hostListeners, message),
+		send: message => {
+			options.onSend?.(message);
+			deliver(hostListeners, message);
+		},
 		onMessage: handler => {
 			workerListeners.add(handler);
 			return () => workerListeners.delete(handler);
@@ -408,5 +414,63 @@ process.exit(0);
 		expect(stderr).not.toContain("[Unhandled Rejection]");
 		expect(stderr).not.toContain("[Uncaught Exception]");
 		expect(stderr).not.toContain("another same-realm JS runtime is running");
+	});
+});
+
+describe("oversized worker protocol frames", () => {
+	const tooLarge = (frameType: string, id: string | undefined, runId: string) =>
+		new WorkerStdoutFrameTooLargeError({ frameType, frameId: id, runId, chars: 70_000_000, limit: 64 * 1024 * 1024 });
+
+	it("replaces an oversized result with a small failure and keeps processing later runs", async () => {
+		let failedOnce = false;
+		const harness = createWorkerHarness({
+			onSend(message) {
+				if (!failedOnce && message.type === "result" && message.runId === "big-result") {
+					failedOnce = true;
+					throw tooLarge("result", undefined, message.runId);
+				}
+			},
+		});
+		try {
+			expect((await harness.init(snap("oversized-result-init"))).type).toBe("ready");
+			const failure = await harness.run("big-result", "1 + 1;", snap("oversized-result-init"));
+			expect(failure).toMatchObject({ type: "result", runId: "big-result", ok: false });
+			if (failure.type !== "result" || failure.ok) throw new Error("expected a failure result");
+			expect(failure.error.message).toContain("exceeds the");
+			expect(await harness.run("next-result", "2 + 2;", snap("oversized-result-init"))).toMatchObject({ ok: true });
+		} finally {
+			harness.close();
+		}
+	});
+
+	it("fails an oversized tool call and its run, then serves a later run", async () => {
+		let failedOnce = false;
+		const harness = createWorkerHarness({
+			onSend(message) {
+				if (!failedOnce && message.type === "tool-call" && message.name === "read") {
+					failedOnce = true;
+					throw tooLarge("tool-call", message.id, message.runId);
+				}
+			},
+		});
+		try {
+			expect((await harness.init(snap("oversized-tool-init"))).type).toBe("ready");
+			const notice = harness.waitFor(
+				message =>
+					message.type === "log" && message.level === "error" && message.msg.includes("cannot be transferred"),
+			);
+			const failure = await harness.run(
+				"big-tool",
+				'await __omp_call_tool__("read", {});',
+				snap("oversized-tool-init"),
+			);
+			await notice;
+			expect(failure).toMatchObject({ type: "result", runId: "big-tool", ok: false });
+			if (failure.type !== "result" || failure.ok) throw new Error("expected a failure result");
+			expect(failure.error.message).toContain("cannot be transferred");
+			expect(await harness.run("next-tool", "1 + 1;", snap("oversized-tool-init"))).toMatchObject({ ok: true });
+		} finally {
+			harness.close();
+		}
 	});
 });

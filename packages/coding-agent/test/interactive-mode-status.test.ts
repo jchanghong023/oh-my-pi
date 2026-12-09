@@ -96,6 +96,27 @@ describe("InteractiveMode.showStatus", () => {
 		expect(blockText(blocks(ctx)[0])).toContain("Connected");
 	});
 
+	test("a named status is replaced in place across inserted output without touching other keys", () => {
+		const { ctx, helpers } = createHarness();
+
+		helpers.showStatus("Optimizing prompt…", { key: "prompt-enhancement" });
+		helpers.showStatus("MCP ready", { key: "mcp-status" });
+		// A tool card is ordinary transcript output, not a notice: the old keyed status is no longer the tail.
+		ctx.present(() => jsx("text", { text: "TOOL_CARD" }));
+		const otherNotice = blocks(ctx)[1];
+
+		helpers.replaceStatus("prompt-enhancement", "Prompt optimization canceled");
+
+		const rows = transcript(ctx);
+		expect(rows).toContain("Prompt optimization canceled");
+		expect(rows).not.toContain("Optimizing prompt");
+		expect(rows).toContain("MCP ready");
+		expect(rows).toContain("TOOL_CARD");
+		expect(blocks(ctx)).toHaveLength(3);
+		expect(blockText(blocks(ctx)[0])).toContain("Prompt optimization canceled");
+		expect(blocks(ctx)[1]).toBe(otherNotice);
+	});
+
 	test("a collab host replaces its reconnecting notice when the relay recovers", async () => {
 		const { ctx } = createHarness();
 		const host = new CollabHost(ctx);

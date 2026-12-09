@@ -15,6 +15,7 @@
 - Direct broker credential recovery cannot start an OAuth refresh in company offline mode. Reading the broker snapshot still works.
 - Windows system proxy routing now honors `ProxyOverride`, including `<local>`, without changing explicit proxy routes.
 - The Spotlight gateway uses a Stencil Cloud login or `STENCIL_CLOUD_API_KEY`. Generic Stencil and inbound gateway keys are not sent to Stencil Cloud.
+- Cross-origin redirects under the Windows system proxy no longer pass session-identifying headers, and redirects now replay supported request bodies from `Request` inputs instead of failing; bodies that cannot be replayed are still refused.
 
 ## [19.4.9] - 2026-12-08
 

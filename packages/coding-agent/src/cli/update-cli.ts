@@ -35,6 +35,7 @@ import {
 	unsupportedProxyMessage,
 	withTimeoutSignal,
 } from "../utils/fetch-timeout";
+import { windowsSystemProgram } from "../utils/windows-system-program";
 import {
 	BUILD_DOWNLOAD_TIMEOUT_MS,
 	type BuildAnswer,
@@ -1280,11 +1281,16 @@ Stop-Process -InputObject $process -Force
 if (-not $process.WaitForExit(5000)) { throw 'The process did not exit after being stopped.' }`;
 
 async function runPowerShellForUpdate(script: string, env: Record<string, string>) {
-	const child = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], {
-		env: { ...process.env, ...env },
-		stdout: "pipe",
-		stderr: "pipe",
-	});
+	const child = Bun.spawn(
+		[
+			windowsSystemProgram("WindowsPowerShell", "v1.0", "powershell.exe"),
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			script,
+		],
+		{ env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" },
+	);
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout as ReadableStream<Uint8Array>).text(),
 		new Response(child.stderr as ReadableStream<Uint8Array>).text(),

@@ -7,6 +7,7 @@ import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
@@ -394,20 +395,91 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		}
 		const openWikiRequest = params.language === "js" ? tryParseOpenWikiCell(params.code) : undefined;
 		if (openWikiRequest && this.session) {
-			const output = await runOpenWikiCell(openWikiRequest, {
+			// Only an explicit `timeout` arms a deadline here. OpenWiki generations may legitimately
+			// outlive the ordinary cell default; omission keeps their existing unbounded behavior.
+			const requested = params.timeout;
+			const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
+			const timeoutSec =
+				requested === undefined
+					? undefined
+					: requested === 0 && !(maxTimeout > 0)
+						? 0
+						: clampTimeout("eval", requested === 0 ? maxTimeout : requested, maxTimeout);
+			const notice =
+				requested !== undefined && timeoutSec !== undefined && requested !== timeoutSec
+					? formatTimeoutClampNotice(requested, timeoutSec)
+					: undefined;
+			if (notice) {
+				onUpdate?.({
+					content: [{ type: "text", text: notice }],
+					details: { language: "js" as const, languages: ["js" as const], notice },
+				});
+			}
+			const timeoutResult = (): AgentToolResult<EvalToolDetails | undefined> => {
+				const message = `OpenWiki operation timed out after ${timeoutSec}s.`;
+				const output = notice ? `${notice}\n\n${message}` : message;
+				return {
+					content: [{ type: "text" as const, text: output }],
+					details: {
+						language: "js" as const,
+						languages: ["js" as const],
+						cells: [{ index: 0, code: params.code, output, status: "error" as const }],
+						isError: true,
+						...(notice ? { notice } : {}),
+					},
+					isError: true,
+				};
+			};
+			const deadlineError =
+				timeoutSec !== undefined && timeoutSec > 0
+					? new ToolError(`OpenWiki operation timed out after ${timeoutSec}s.`)
+					: undefined;
+			let timeoutController: AbortController | undefined;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			if (deadlineError) {
+				timeoutController = new AbortController();
+				// withTimeout only bounds our wait; the underlying work gets the same deadline.
+				timer = setTimeout(() => timeoutController!.abort(deadlineError), timeoutSec! * 1000);
+			}
+			const signals: AbortSignal[] = [];
+			if (signal) signals.push(signal);
+			if (timeoutController) signals.push(timeoutController.signal);
+			const combined = signals.length > 0 ? AbortSignal.any(signals) : undefined;
+			const execution = runOpenWikiCell(openWikiRequest, {
 				session: this.session,
 				toolCallId,
-				signal,
+				signal: combined,
 				context: ctx,
 			});
-			return {
-				content: [{ type: "text" as const, text: output }],
-				details: {
-					language: "js" as const,
-					languages: ["js" as const],
-					cells: [{ index: 0, code: params.code, output, status: "complete" as const }],
-				},
-			};
+			try {
+				// withTimeout does not observe the work when a caller signal is already aborted.
+				if (combined?.aborted) {
+					void execution.catch(() => {});
+					throw combined.reason;
+				}
+				// A scan that cannot observe the signal still cannot hold this call past the deadline.
+				const output = deadlineError
+					? await withTimeout(execution, timeoutSec! * 1000, deadlineError, combined)
+					: await execution;
+				return {
+					content: [{ type: "text" as const, text: output }],
+					details: {
+						language: "js" as const,
+						languages: ["js" as const],
+						cells: [{ index: 0, code: params.code, output, status: "complete" as const }],
+						...(notice ? { notice } : {}),
+					},
+				};
+			} catch (error) {
+				if (deadlineError && (error === deadlineError || combined?.reason === deadlineError)) {
+					// Guarantee the deadline reaches non-cooperative underlying work even if our timer lost the race.
+					timeoutController?.abort(deadlineError);
+					return timeoutResult();
+				}
+				throw error;
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+			}
 		}
 		if (this.#proxyExecutor) return this.#proxyExecutor(params, signal);
 		const session = this.session;

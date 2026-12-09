@@ -7,6 +7,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 
@@ -29,6 +30,7 @@ describe("built-in acceptance advisor continuation", () => {
 	let verdict: MockHandler;
 	let readEvidence: string | undefined;
 	let releases: Array<() => void>;
+	let jobs: AsyncJobManager;
 
 	function hold<T>(result: T) {
 		const started = Promise.withResolvers<void>();
@@ -48,6 +50,8 @@ describe("built-in acceptance advisor continuation", () => {
 
 	beforeEach(async () => {
 		releases = [];
+		AsyncJobManager.resetForTests();
+		jobs = new AsyncJobManager({});
 		readEvidence = undefined;
 		registry = new AgentRegistry();
 		primary = createMockModel({ handler: HANDOFF });
@@ -84,6 +88,7 @@ describe("built-in acceptance advisor continuation", () => {
 				agentId: "Main",
 				agentRegistry: registry,
 				toolRegistry: new Map([["read", read]]),
+				asyncJobManager: jobs,
 				builtInToolNames: ["read"],
 				createVibeTools: () => [],
 				advisorStreamFn: (model, context, options) =>
@@ -103,6 +108,7 @@ describe("built-in acceptance advisor continuation", () => {
 			await h?.dispose();
 		} finally {
 			VibeSessionRegistry.resetGlobalForTests();
+			AsyncJobManager.resetForTests();
 			vi.restoreAllMocks();
 		}
 	});
@@ -231,6 +237,41 @@ describe("built-in acceptance advisor continuation", () => {
 		expect(reviewed).toContain("including the receipt");
 		expect(reviewed).toContain(evidence);
 		expect(cards()).toHaveLength(0);
+	});
+
+	it("waits for an unwakeable descendant job tree before reviewing, then rechecks on settle", async () => {
+		await h.mode.handleVibeModeCommand();
+		const end = hold(HANDOFF);
+		primary.push(end.respond);
+		const child = { runStartedAt: Date.now() } as unknown as AgentSessionHandle;
+		registry.register({ id: "Child", displayName: "Child", kind: "sub", parentId: "Main", session: child });
+		AgentRegistry.installGlobal(registry);
+		registry.setStatus("Child", "idle");
+		const jobWork = Promise.withResolvers<void>();
+		jobs.register(
+			"bash",
+			"child cleanup",
+			async () => {
+				await jobWork.promise;
+				return "cleanup done";
+			},
+			{ ownerId: "Child", agentId: "Child", foreground: true },
+		);
+		const run = h.session.prompt("Check rollback and hand off.");
+		await end.started;
+		end.release();
+		await run;
+		await h.session.waitForIdle();
+		expect(h.session.wakeSources?.agents).toBeUndefined();
+		expect(h.session.hasUnsettledAsyncJobTree()).toBe(true);
+		expect(acceptance.calls).toHaveLength(0);
+
+		jobWork.resolve();
+		await jobs.waitForAll();
+		await settle();
+		expect(h.session.hasUnsettledAsyncJobTree()).toBe(false);
+		expect(acceptance.calls).toHaveLength(1);
+		expect(JSON.stringify(acceptance.calls[0]?.context.messages)).toContain("Check rollback and hand off.");
 	});
 
 	it("does not review or wake a user-interrupted Vibe run", async () => {

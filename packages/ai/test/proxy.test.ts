@@ -17,6 +17,7 @@ import {
 	getProxyForUrl,
 	installGlobalProxyFetch,
 	isLocalOrMetadataHost,
+	MAX_REPLAY_BODY_BYTES,
 	parseInternetSettingsProxy,
 	shouldBypassProxy,
 	withForkRuntimeTlsInit,
@@ -381,10 +382,186 @@ describe("installGlobalProxyFetch", () => {
 		});
 	});
 
+	it("replays a captured Request body on a 307 hop and strips cross-origin session headers", async () => {
+		type HopInit = RequestInit & { proxy?: string | false };
+		const hops: HopInit[] = [];
+		const bodies: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			hops.push(init ?? {});
+			bodies.push(
+				input instanceof Request
+					? await input.text()
+					: init?.body instanceof Uint8Array
+						? new TextDecoder().decode(init.body)
+						: "",
+			);
+			return hops.length === 1
+				? new Response(null, { status: 307, headers: { location: "http://redirect.example.net/next" } })
+				: new Response("ok");
+		}) as typeof globalThis.fetch;
+		__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
+		installGlobalProxyFetch();
+
+		const request = new Request("http://api.example.com/start", {
+			method: "POST",
+			body: "hello",
+			headers: { "x-session-id": "SESS", "session-id": "S2", "x-api-key": "K" },
+		});
+		const response = await fetch(request);
+		expect(await response.text()).toBe("ok");
+		expect(hops).toHaveLength(2);
+		expect(bodies).toEqual(["hello", "hello"]);
+		expect(hops[1]).toMatchObject({ method: "POST", redirect: "manual", proxy: PROXY });
+		const headers = new Headers(hops[1].headers);
+		expect(headers.has("x-session-id")).toBe(false);
+		expect(headers.has("session-id")).toBe(false);
+		expect(headers.has("x-api-key")).toBe(false);
+	});
+
+	it("keeps session headers on a same-origin 308 hop", async () => {
+		type HopInit = RequestInit & { proxy?: string | false };
+		const hops: HopInit[] = [];
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			hops.push(init ?? {});
+			if (hops.length === 1 && input instanceof Request) await input.text();
+			return hops.length === 1
+				? new Response(null, { status: 308, headers: { location: "http://api.example.com/next" } })
+				: new Response("ok");
+		}) as typeof globalThis.fetch;
+		__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
+		installGlobalProxyFetch();
+
+		const request = new Request("http://api.example.com/start", {
+			method: "POST",
+			body: "payload",
+			headers: { "x-session-id": "SESS", "session-id": "S2" },
+		});
+		const response = await fetch(request);
+		expect(await response.text()).toBe("ok");
+		expect(hops[1]).toMatchObject({ method: "POST" });
+		expect(new TextDecoder().decode((hops[1].body as Uint8Array) ?? new Uint8Array())).toBe("payload");
+		const headers = new Headers(hops[1].headers);
+		expect(headers.get("x-session-id")).toBe("SESS");
+		expect(headers.get("session-id")).toBe("S2");
+	});
+
+	it("still rejects a live stream supplied as init.body on a redirect", async () => {
+		globalThis.fetch = (async (_input: string | URL | Request) =>
+			new Response(null, {
+				status: 307,
+				headers: { location: "http://redirect.example.net/next" },
+			})) as typeof globalThis.fetch;
+		__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
+		installGlobalProxyFetch();
+
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode("x"));
+				controller.close();
+			},
+		});
+		await expect(
+			fetch("http://api.example.com/start", { method: "POST", body: stream, duplex: "half" } as RequestInit),
+		).rejects.toThrow("Cannot follow a redirect with a non-reusable request body");
+	});
+
+	it("drops the captured Request body and method on a 303 hop", async () => {
+		type HopInit = RequestInit & { proxy?: string | false };
+		const hops: HopInit[] = [];
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			hops.push(init ?? {});
+			return hops.length === 1
+				? new Response(null, { status: 303, headers: { location: "http://redirect.example.net/next" } })
+				: new Response("ok");
+		}) as typeof globalThis.fetch;
+		__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
+		installGlobalProxyFetch();
+
+		const request = new Request("http://api.example.com/start", {
+			method: "POST",
+			body: "hello",
+			headers: { "content-type": "text/plain" },
+		});
+		const response = await fetch(request);
+		expect(await response.text()).toBe("ok");
+		expect(hops[1]).toMatchObject({ method: "GET", body: null });
+		expect(new Headers(hops[1].headers).has("content-type")).toBe(false);
+	});
+
+	it("does not block or fail a first hop that needs no replay even when the Request body exceeds the capture cap", async () => {
+		const seen: number[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			seen.push(input instanceof Request ? (await input.arrayBuffer()).byteLength : 0);
+			return new Response("ok");
+		}) as typeof globalThis.fetch;
+		__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
+		installGlobalProxyFetch();
+
+		const request = new Request("http://api.example.com/start", {
+			method: "POST",
+			body: new Uint8Array(MAX_REPLAY_BODY_BYTES + 1),
+		});
+		const response = await fetch(request);
+		expect(await response.text()).toBe("ok");
+		expect(seen).toEqual([MAX_REPLAY_BODY_BYTES + 1]);
+	});
+
+	it("fails immediately on a 307 when the first-hop upload has not finished", async () => {
+		globalThis.fetch = (async (_input: string | URL | Request) =>
+			new Response(null, {
+				status: 307,
+				headers: { location: "http://redirect.example.net/next" },
+			})) as typeof globalThis.fetch;
+		__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
+		installGlobalProxyFetch();
+
+		// The transport above never pulls this body, so the record cannot
+		// reach EOF and must not be waited on.
+		const pending = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode("x"));
+			},
+		});
+		const request = new Request("http://api.example.com/start", {
+			method: "POST",
+			body: pending,
+			duplex: "half",
+		} as RequestInit);
+		await expect(fetch(request)).rejects.toThrow("Cannot replay a Request body whose upload did not finish");
+	});
+
+	it("replays the actual first-hop stream bytes over a real Bun loopback transport", async () => {
+		const seen: string[] = [];
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			async fetch(req) {
+				const text = await req.text();
+				seen.push(text);
+				return new URL(req.url).pathname === "/start"
+					? new Response(null, { status: 307, headers: { location: "/next" } })
+					: new Response(`received:${text}`);
+			},
+		});
+		try {
+			globalThis.fetch = nativeFetch;
+			__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
+			installGlobalProxyFetch();
+			const response = await fetch(
+				new Request(`http://127.0.0.1:${server.port}/start`, { method: "POST", body: "loopback-body" }),
+			);
+			expect(await response.text()).toBe("received:loopback-body");
+			expect(seen).toEqual(["loopback-body", "loopback-body"]);
+		} finally {
+			server.stop(true);
+		}
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"reaches a Unix-socket service instead of sending it to PI_PROXY",
 		async () => {
 			const socket = path.join(os.tmpdir(), `omp-proxy-${process.pid}.sock`);
+
 			const connections = new Set<net.Socket>();
 			const server = net.createServer(connection => {
 				connections.add(connection);

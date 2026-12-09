@@ -64,6 +64,10 @@ INSTALL_LOG_DIR=""
 TMP_BINARY=""
 CANDIDATE_VERIFIED=false
 SOURCE_TMP_DIR=""
+# Force-kill consent is remembered for the target install directory only for
+# this invocation; generic retry answers never grant it.
+INSTALL_FORCE_KILL_APPROVED=false
+INSTALL_FORCE_KILL_TARGET=""
 
 normalized_log_setting() (
     value="$1"
@@ -605,7 +609,8 @@ confirm_install_action() {
         read -r answer || return 1
         case "$answer" in
             [yY]|[yY][eE][sS]) return 0 ;;
-            *) printf '%s\n' 'Enter y to confirm, or press Ctrl+C to cancel installation.' >&2 ;;
+            ""|[nN]|[nN][oO]) return 1 ;;
+            *) printf '%s\n' 'Enter y to confirm; n or an empty line declines. Ctrl+C cancels installation.' >&2 ;;
         esac
     done
 }
@@ -624,7 +629,19 @@ wait_for_omp_exit() {
         fi
         [ -n "$PIDS" ] || return 0
         printf '%s\n' "Running omp sessions at ${INSTALL_OMP} (PIDs:${PIDS})." >&2
-        if ! confirm_install_action 'Force close these sessions before continuing installation?'; then return 1; fi
+        if [ "$INSTALL_FORCE_KILL_APPROVED" = true ] && [ "$INSTALL_FORCE_KILL_TARGET" = "$INSTALL_OMP" ]; then
+            install_log INFO force_kill_confirmation "result=reused target=$INSTALL_OMP"
+        else
+            if ! confirm_install_action 'Force close these sessions before continuing installation?'; then
+                if [ -t 0 ]; then
+                    printf '%s\n' "Installation stopped without closing omp. Close the running omp sessions at ${INSTALL_OMP} normally, then retry the installation." >&2
+                fi
+                return 1
+            fi
+            INSTALL_FORCE_KILL_APPROVED=true
+            INSTALL_FORCE_KILL_TARGET="$INSTALL_OMP"
+            install_log INFO force_kill_confirmation "result=approved target=$INSTALL_OMP"
+        fi
         for install_pid in $PIDS; do
             install_process_image="$(readlink "/proc/$install_pid/exe" 2>/dev/null)" || continue
             case "$install_process_image" in

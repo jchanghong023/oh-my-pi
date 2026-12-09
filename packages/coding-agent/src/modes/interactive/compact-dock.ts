@@ -692,7 +692,8 @@ export class CompactDock {
 			const { call, running } = current;
 			const summary = summarizeCompactTool(call.name, call.args, call.intent);
 			const category = categoryOf(call.name, summary, call.started);
-			const target = summary.command ?? summary.file?.path ?? summary.detail;
+			const target =
+				summary.command ?? (summary.file ? shortenPath(summary.file.path) : undefined) ?? summary.detail;
 			const extra = running > 1 ? ` +${running - 1}` : "";
 			const text = [ACTION_WORDS[category], call.name, target].filter(Boolean).join(" · ");
 			return {

@@ -5,6 +5,7 @@ import path from "node:path";
 import { createOpenWikiSession, type OpenWikiApprovalScope, type OpenWikiSession } from "../src/openwiki/core.js";
 import { OpenWikiLocalShellBackend } from "../src/openwiki/confined-fs-backend.js";
 import { readSourceFile } from "../src/openwiki/research-tools.js";
+import { OpenWikiIgnore } from "../../../vendor/openwiki/src/agent/openwiki-ignore.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const temporaryRoots: string[] = [];
@@ -275,5 +276,45 @@ describe("embedded OpenWiki core contract", () => {
 		expect(result.error).toBeUndefined();
 		const read = await backend.readRaw("/openwiki/math.md");
 		expect(read.data?.content).toContain("before $$ and literal here");
+	});
+
+	test("in-tree aliases recheck ignore and Claims on canonical read targets", async () => {
+		const root = await temporaryDirectory();
+		await mkdir(path.join(root, "secretDir"), { recursive: true });
+		await writeFile(path.join(root, "secretDir", "token.txt"), "ignored secret", "utf8");
+		await mkdir(path.join(root, "openwiki", ".claims"), { recursive: true });
+		await writeFile(path.join(root, "openwiki", ".claims", "state.json"), '{"private":true}\n', "utf8");
+		await writeFile(path.join(root, ".openwikiignore"), "secretDir/\n", "utf8");
+		const aliasType = process.platform === "win32" ? "junction" : "dir";
+		await symlink(root, path.join(root, "aliasRoot"), aliasType);
+		await symlink(path.join(root, "openwiki", ".claims"), path.join(root, "aliasClaims"), aliasType);
+		const backend = new OpenWikiLocalShellBackend({
+			rootDir: root,
+			openWikiIgnore: await OpenWikiIgnore.load(root),
+		});
+
+		expect(await backend.read("/aliasRoot/secretDir/token.txt")).toMatchObject({
+			error: expect.stringContaining(".openwikiignore"),
+		});
+		expect(await backend.readRaw("/aliasClaims/state.json")).toMatchObject({
+			error: expect.stringContaining("implementation-owned"),
+		});
+		const listed = await backend.ls("/aliasRoot");
+		expect(listed.files?.some(entry => entry.path === "/aliasRoot/secretDir")).toBe(false);
+	});
+
+	test("dangling aliases return structured not-found results instead of raw ENOENT", async () => {
+		const root = await temporaryDirectory();
+		await symlink(
+			path.join(root, "missing-dir"),
+			path.join(root, "dangling"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
+		const backend = new OpenWikiLocalShellBackend({ rootDir: root });
+
+		expect(await backend.read("/dangling")).toEqual({ error: "file_not_found" });
+		expect(await backend.readRaw("/dangling")).toEqual({ error: "file_not_found" });
+		expect(await backend.ls("/dangling")).toEqual({ error: "file_not_found" });
+		await expect(readSourceFile(root, { root, path: "dangling" })).rejects.toThrow("source path does not exist");
 	});
 });

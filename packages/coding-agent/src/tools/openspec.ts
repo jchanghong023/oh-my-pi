@@ -3,6 +3,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import openspecDescription from "../prompts/tools/openspec.md" with { type: "text" };
 import { type OpenSpecRequest, runBundledOpenSpec } from "../spec-driven/openspec-core";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import { PLAN_MODE_READ_ONLY_ERROR } from "./plan-mode-guard";
 import type { ToolSession } from "./registry";
 import { ToolError } from "./tool-errors";
 
@@ -100,6 +101,12 @@ function mutatesWorkspace(action: unknown, preview: unknown): boolean {
 	return action === "init" || action === "new_change" || (action === "archive" && preview !== true);
 }
 
+function assertPlanModeWritable(session: ToolSession, action: unknown, preview: unknown): void {
+	if (mutatesWorkspace(action, preview) && session.getPlanModeState?.()?.enabled === true) {
+		throw new ToolError(PLAN_MODE_READ_ONLY_ERROR);
+	}
+}
+
 export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 	readonly name = "openspec";
 	readonly label = "OpenSpec";
@@ -127,6 +134,7 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 		const parsed = openSpecSchema(params);
 		if (parsed instanceof type.errors) invalidArgs(parsed.summary);
 		validateAction(parsed);
+		assertPlanModeWritable(this.session, parsed.action, parsed.preview);
 		// OpenSpec resolves its project root and schema paths at runtime. Keep read approval, but also
 		// observe earlier OpenSpec mutations, which the batch classifies as reads.
 		const earlier = earlierCalls(
@@ -140,6 +148,8 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 		);
 		if (earlier) await earlier;
 		signal?.throwIfAborted();
+		// A mode switch (e.g. ACP) can land while waiting for earlier calls of the batch; recheck live state.
+		assertPlanModeWritable(this.session, parsed.action, parsed.preview);
 		const details = await runBundledOpenSpec(this.session.cwd, this.session.agentDir, parsed);
 		return {
 			content: [{ type: "text", text: JSON.stringify(details) }],

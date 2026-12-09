@@ -71,6 +71,7 @@ COPY --parents \
     packages/tsconfig.workspace.json \
     python/robomp/web/package.json \
     vendor/openspec/package.json \
+    vendor/openwiki/package.json \
     crates/*/Cargo.toml \
     /pi/
 
@@ -220,6 +221,7 @@ COPY --parents \
     packages/tsconfig.workspace.json \
     python/robomp/web/package.json \
     vendor/openspec/package.json \
+    vendor/openwiki/package.json \
     /pi/
 
 RUN bun install --frozen-lockfile --ignore-scripts

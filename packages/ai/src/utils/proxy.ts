@@ -442,9 +442,77 @@ export function getInstalledWindowsProxyForUrl(url: URL): string | undefined {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 20;
-const CROSS_ORIGIN_HEADERS = ["authorization", "proxy-authorization", "cookie", "host"];
+// Confirmed credential headers with no `key|token|secret|auth|...` substring.
+const CROSS_ORIGIN_HEADERS = ["authorization", "proxy-authorization", "cookie", "host", "x-session-id", "session-id"];
 const BODY_HEADERS = ["content-encoding", "content-language", "content-location", "content-type", "content-length"];
+const NON_REUSABLE_BODY = "Cannot follow a redirect with a non-reusable request body";
+const INCOMPLETE_REPLAY_BODY = "Cannot replay a Request body whose upload did not finish within the capture limit";
+/**
+ * Cap for the replay record. Bun 1.4.x exposes a `Request` body as a
+ * ReadableStream for every non-empty body, with no source classifier and no
+ * per-hop proxy callback. Replay therefore uses a read-through wrapper: the
+ * first-hop transport pulls the original stream and only the chunks that
+ * pull delivered are recorded. No clone/tee, no read-ahead, no reliance on
+ * caller-controlled `Content-Length`.
+ */
+export const MAX_REPLAY_BODY_BYTES = 16 * 1024 * 1024;
 type SystemProxyRequestInit = RequestInit & { proxy?: string | false };
+
+type BodyRecorder = {
+	/** Body the first hop pulls; recording follows that pull, never ahead of it. */
+	stream: ReadableStream<Uint8Array>;
+	/** Complete bytes only after EOF within the cap, otherwise `null`. */
+	bytes: () => Uint8Array | null;
+	/** Forget the record; the upload itself keeps flowing. */
+	drop: () => void;
+};
+
+function wrapRequestBodyForReplay(request: Request): BodyRecorder | undefined {
+	const original = request.body;
+	if (!original) return undefined;
+	const reader = original.getReader();
+	let chunks: Uint8Array[] | undefined = [];
+	let size = 0;
+	let eof = false;
+	const stream = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			const { done, value } = await reader.read();
+			if (done) {
+				eof = true;
+				controller.close();
+				return;
+			}
+			if (chunks) {
+				size += value.byteLength;
+				// Overflow drops the record at once; the chunk still goes to
+				// the transport and the upload is never slowed or cut short.
+				if (size > MAX_REPLAY_BODY_BYTES) chunks = undefined;
+				else chunks.push(value.slice());
+			}
+			controller.enqueue(value);
+		},
+		cancel(reason) {
+			chunks = undefined;
+			return reader.cancel(reason);
+		},
+	});
+	return {
+		stream,
+		bytes: () => {
+			if (!eof || !chunks) return null;
+			const merged = new Uint8Array(size);
+			let offset = 0;
+			for (const chunk of chunks) {
+				merged.set(chunk, offset);
+				offset += chunk.byteLength;
+			}
+			return merged;
+		},
+		drop: () => {
+			chunks = undefined;
+		},
+	};
+}
 
 /** Follow redirects one hop at a time: a native fetch with an injected proxy would reuse it for every URL. */
 async function fetchWithSystemProxyRedirects(
@@ -457,6 +525,23 @@ async function fetchWithSystemProxyRedirects(
 	const request = input instanceof Request ? input : undefined;
 	let method = init?.method ?? request?.method ?? "GET";
 	let body = init?.body;
+	const signal: AbortSignal | undefined = init?.signal === undefined ? request?.signal : (init.signal ?? undefined);
+	// Only a Request that actually carries a body is wrapped. Bodyless
+	// GET/HEAD, string and URL inputs keep the original input and options.
+	let recorder: BodyRecorder | undefined;
+	let firstHopInput: string | URL | Request = input;
+	if (request && body === undefined && request.body) {
+		try {
+			const wrapped = wrapRequestBodyForReplay(request);
+			if (wrapped) {
+				firstHopInput = new Request(request, { body: wrapped.stream, duplex: "half" } as RequestInit);
+				recorder = wrapped;
+			}
+		} catch {
+			recorder = undefined;
+			firstHopInput = input;
+		}
+	}
 	// Redirect hops are re-issued against a bare URL, so carry the semantics a
 	// `Request` input would otherwise lose. `init` stays authoritative.
 	const requestDefaults: RequestInit = request
@@ -471,66 +556,70 @@ async function fetchWithSystemProxyRedirects(
 			}
 		: {};
 	let options: RequestInit = { ...requestDefaults, ...init, redirect: "manual" };
-	for (let hop = 0; ; hop++) {
-		const proxy = systemProxyForUrl(url, systemProxy);
-		const hopOptions: SystemProxyRequestInit = proxy === undefined ? options : { ...options, proxy };
-		const response = await fetchImpl(hop === 0 ? input : url, hopOptions);
-		const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get("location") : null;
-		if (!location) {
-			if (hop > 0) Object.defineProperty(response, "redirected", { value: true, configurable: true });
-			return response;
-		}
-		void response.body?.cancel().catch(() => {});
-		if (hop >= MAX_REDIRECTS) throw new TypeError("Too many fetch redirects");
-		const target = new URL(location, url);
-		if (target.protocol !== "http:" && target.protocol !== "https:") {
-			throw new TypeError("Fetch redirect target must be HTTP or HTTPS");
-		}
-		const verb = method.toUpperCase();
-		const dropBody =
-			((response.status === 301 || response.status === 302) && verb === "POST") ||
-			(response.status === 303 && verb !== "GET" && verb !== "HEAD");
-		// Request.body does not expose its original source. Do not tee it just
-		// in case of a redirect: the idle branch could buffer the entire upload.
-		if (
-			!dropBody &&
-			(body instanceof ReadableStream ||
-				typeof body === "function" ||
-				(body != null && typeof body === "object" && Symbol.asyncIterator in body) ||
-				(body === undefined && (request?.bodyUsed || request?.body != null)))
-		) {
-			throw new TypeError("Cannot follow a redirect with a non-reusable request body");
-		}
-		const crossOrigin = url.origin !== target.origin;
-		if (crossOrigin && (target.username || target.password)) {
-			throw new TypeError("Cross-origin fetch redirect target must not include credentials");
-		}
-		let headers = options.headers ?? request?.headers;
-		if (headers && (crossOrigin || dropBody)) {
-			const updated = new Headers(headers);
-			if (crossOrigin) {
-				for (const name of CROSS_ORIGIN_HEADERS) updated.delete(name);
-				// Deleting from Headers while walking its live iterator can skip the next key.
-				// oxlint-disable-next-line unicorn/no-useless-spread
-				for (const name of [...updated.keys()]) {
-					if (/key|token|secret|auth|credential|cookie/i.test(name)) updated.delete(name);
-				}
+	try {
+		for (let hop = 0; ; hop++) {
+			const proxy = systemProxyForUrl(url, systemProxy);
+			const hopOptions: SystemProxyRequestInit = proxy === undefined ? options : { ...options, proxy };
+			const response = await fetchImpl(hop === 0 ? firstHopInput : url, hopOptions);
+			const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get("location") : null;
+			if (!location) {
+				recorder?.drop();
+				if (hop > 0) Object.defineProperty(response, "redirected", { value: true, configurable: true });
+				return response;
 			}
-			if (dropBody) for (const name of BODY_HEADERS) updated.delete(name);
-			headers = updated;
+			void response.body?.cancel().catch(() => {});
+			if (hop >= MAX_REDIRECTS) throw new TypeError("Too many fetch redirects");
+			const target = new URL(location, url);
+			if (target.protocol !== "http:" && target.protocol !== "https:") {
+				throw new TypeError("Fetch redirect target must be HTTP or HTTPS");
+			}
+			const verb = method.toUpperCase();
+			const dropBody =
+				((response.status === 301 || response.status === 302) && verb === "POST") ||
+				(response.status === 303 && verb !== "GET" && verb !== "HEAD");
+			if (dropBody) {
+				recorder?.drop();
+				method = "GET";
+				body = null;
+			} else if (
+				body instanceof ReadableStream ||
+				typeof body === "function" ||
+				(body != null && typeof body === "object" && Symbol.asyncIterator in body)
+			) {
+				// `init.body` is left exactly as supplied; live streams stay non-replayable.
+				throw new TypeError(NON_REUSABLE_BODY);
+			} else if (body === undefined && request?.body) {
+				// Bodyless requests have nothing to replay. With a Request body
+				// the record must already have reached EOF inside the cap:
+				// never wait on an upload that may never finish.
+				if (!recorder) throw new TypeError(NON_REUSABLE_BODY);
+				const captured = recorder.bytes();
+				if (captured === null) throw new TypeError(INCOMPLETE_REPLAY_BODY);
+				body = captured;
+			}
+			const crossOrigin = url.origin !== target.origin;
+			if (crossOrigin && (target.username || target.password)) {
+				throw new TypeError("Cross-origin fetch redirect target must not include credentials");
+			}
+			let headers = options.headers ?? request?.headers;
+			if (headers && (crossOrigin || dropBody)) {
+				const updated = new Headers(headers);
+				if (crossOrigin) {
+					for (const name of CROSS_ORIGIN_HEADERS) updated.delete(name);
+					// Deleting from Headers while walking its live iterator can skip the next key.
+					// oxlint-disable-next-line unicorn/no-useless-spread
+					for (const name of [...updated.keys()]) {
+						if (/key|token|secret|auth|credential|cookie/i.test(name)) updated.delete(name);
+					}
+				}
+				if (dropBody) for (const name of BODY_HEADERS) updated.delete(name);
+				headers = updated;
+			}
+			options = { ...options, method, body, headers, signal };
+			url = target;
 		}
-		if (dropBody) {
-			method = "GET";
-			body = null;
-		}
-		options = {
-			...options,
-			method,
-			body,
-			headers,
-			signal: init?.signal === undefined ? request?.signal : init.signal,
-		};
-		url = target;
+	} finally {
+		recorder?.drop();
 	}
 }
 

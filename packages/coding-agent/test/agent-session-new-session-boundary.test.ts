@@ -224,6 +224,110 @@ describe("AgentSession.newSession boundary", () => {
 		},
 	);
 
+	/** A persisted, seeded session with an SDK Team lifecycle installed. */
+	async function sdkTeamTransitionHarness(lifecycle: {
+		beforeSwitch: () => Promise<void>;
+		afterSwitch: () => Promise<void>;
+	}): Promise<{
+		agent: Agent;
+		session: AgentSession;
+		sessionManager: SessionManager;
+		entryId: string;
+		previousId: string;
+	}> {
+		const { agent, session, sessionManager } = await createHarness();
+		sessionManager.appendMessage({ role: "user", content: "ancestor", timestamp: 1 });
+		const entryId = sessionManager.appendMessage({ role: "user", content: "branch point", timestamp: 2 });
+		agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		await sessionManager.flush();
+		session.setSdkTeamLifecycle({ ...lifecycle, dispose: async () => {} });
+		return { agent, session, sessionManager, entryId, previousId: sessionManager.getSessionId() };
+	}
+
+	function sdkTeamOperation(
+		session: AgentSession,
+		entryId: string,
+		previousId: string,
+		transition: "new" | "fork" | "branch" | "btw",
+	): () => Promise<unknown> {
+		return {
+			new: () => session.newSession(),
+			fork: () => session.fork(entryId),
+			branch: () => session.branch(entryId),
+			btw: () => session.branchFromBtw("side question", assistantMsg("side answer"), entryId, previousId),
+		}[transition];
+	}
+
+	it.each(["new", "fork", "branch", "btw"] as const)(
+		"rolls back SDK Team mode and keeps the agent connected when beforeSwitch rejects before %s",
+		async transition => {
+			const failure = new Error(`team suspend refused (${transition})`);
+			let afterSwitchCalls = 0;
+			const { agent, session, sessionManager, entryId, previousId } = await sdkTeamTransitionHarness({
+				beforeSwitch: async () => {
+					throw failure;
+				},
+				afterSwitch: async () => {
+					afterSwitchCalls++;
+				},
+			});
+
+			await expect(sdkTeamOperation(session, entryId, previousId, transition)()).rejects.toBe(failure);
+
+			expect(afterSwitchCalls).toBe(1);
+			expect(sessionManager.getSessionId()).toBe(previousId);
+			if (transition === "new") {
+				expect(await forwardedEvents(agent, session, "after beforeSwitch failure")).toContain("message_end");
+			}
+		},
+	);
+
+	it.each(["new", "fork", "branch", "btw"] as const)(
+		"reconciles SDK Team mode exactly once after a successful %s",
+		async transition => {
+			let beforeSwitchCalls = 0;
+			let afterSwitchCalls = 0;
+			const { session, sessionManager, entryId, previousId } = await sdkTeamTransitionHarness({
+				beforeSwitch: async () => {
+					beforeSwitchCalls++;
+				},
+				afterSwitch: async () => {
+					afterSwitchCalls++;
+				},
+			});
+
+			await sdkTeamOperation(session, entryId, previousId, transition)();
+
+			expect(beforeSwitchCalls).toBe(1);
+			expect(afterSwitchCalls).toBe(1);
+			expect(sessionManager.getSessionId()).not.toBe(previousId);
+		},
+	);
+
+	it("reconnects and reconciles when abort rejects after newSession disconnects the agent", async () => {
+		const { agent, session, sessionManager } = await createHarness();
+		const failure = new Error("abort refused");
+		let afterSwitchCalls = 0;
+		session.setSdkTeamLifecycle({
+			beforeSwitch: async () => {},
+			afterSwitch: async () => {
+				afterSwitchCalls++;
+			},
+			dispose: async () => {},
+		});
+		const previousId = sessionManager.getSessionId();
+		const abort = spyOn(session, "abort").mockRejectedValueOnce(failure);
+		try {
+			await expect(session.newSession()).rejects.toBe(failure);
+		} finally {
+			abort.mockRestore();
+		}
+
+		expect(afterSwitchCalls).toBe(1);
+		expect(sessionManager.getSessionId()).toBe(previousId);
+		expect(await forwardedEvents(agent, session, "after abort failure")).toContain("message_end");
+	});
+
 	it("waits through full switch rollback before exposing the restored session", async () => {
 		const { session, sessionManager, agent } = await createHarness();
 		const target = await createHarness();

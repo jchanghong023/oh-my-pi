@@ -8,6 +8,7 @@ import { SUPPRESS_RAW_REQUEST_DEBUG } from "@oh-my-pi/pi-ai/utils/transport-fetc
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
+import { windowsSystemProgram } from "../utils/windows-system-program";
 
 export const CODEAGENT_PROVIDER_ID = "codeagent";
 export const CODEAGENT_TOKEN_VALUE = "JCH_CODEAGENT3_X_AUTH_TOKEN";
@@ -36,11 +37,10 @@ function safeCodeAgentError(message: AssistantMessage): AssistantMessage {
 export function readCodeAgentRegistryToken(): string | undefined {
 	if (process.platform !== "win32" || isCompanyOffline()) return undefined;
 	try {
-		const result = Bun.spawnSync(["reg.exe", "query", "HKCU\\Environment", "/v", CODEAGENT_TOKEN_VALUE], {
-			stdout: "pipe",
-			stderr: "ignore",
-			timeout: 2000,
-		});
+		const result = Bun.spawnSync(
+			[windowsSystemProgram("reg.exe"), "query", "HKCU\\Environment", "/v", CODEAGENT_TOKEN_VALUE],
+			{ stdout: "pipe", stderr: "ignore", timeout: 2000 },
+		);
 		if (result.exitCode !== 0) return undefined;
 		const match = result.stdout.toString().match(/^[\t ]*JCH_CODEAGENT3_X_AUTH_TOKEN[\t ]+REG_SZ[\t ]+(\S[^\r\n]*)/m);
 		return match?.[1] || undefined;

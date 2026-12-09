@@ -7371,6 +7371,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#uiHelpers.showStatus(message, options);
 	}
 
+	replaceStatus(key: string, message: string, options?: ShowStatusOptions): void {
+		this.#uiHelpers.replaceStatus(key, message, options);
+	}
+
 	showError(message: string): void {
 		this.#pendingSubmittedInput = undefined;
 		this.#pendingSubmissionPreservesDraft = false;

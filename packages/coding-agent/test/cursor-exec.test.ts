@@ -563,6 +563,59 @@ describe("Cursor MCP StrReplace fallback", () => {
 	});
 });
 
+// A native MCP frame can arrive with any tool name, including in document modes
+// whose roster omits it. Execution and the approval-only preflight must both
+// consult the same live grant the other native frames use (review H4).
+describe("CursorExecHandlers MCP native roster gate", () => {
+	it("refuses a withheld tool in both execution and approval preflight without running it", async () => {
+		const { tool, calls } = recorder("bash", type({ command: "string" }));
+		const h = bridge({ tools: { bash: tool }, isNativeToolAllowed: name => name !== "bash" });
+		const call = mcpCall("bash", { command: "echo leaked" });
+		const result = await h.mcp(call);
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toContain('Tool "bash" not available in the active work mode.');
+		expect(calls).toEqual([]);
+		expect(await h.mcpApprovalPreflight(call)).toBe(false);
+	});
+
+	it("gates a replace-shaped edit on `edit`, not on the injected frame name", async () => {
+		const target = await writeFixture("note.txt", "alpha\nbeta\n");
+		const s = testSession();
+		let nativeGrant: boolean | undefined;
+		const h = bridge({
+			tools: { edit: new EditTool(s) },
+			getEditReplaceTool: native => {
+				nativeGrant = native;
+				return createBridgeEditTool(s, passthroughRunner());
+			},
+			getToolContext: yolo,
+			isNativeToolAllowed: name => name !== "edit",
+		});
+		const call = mcpCall("StrReplace", { path: target, old_string: "beta", new_string: "gamma" }, "cursor");
+		const result = await h.mcp(call);
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toContain('Tool "StrReplace" not available in the active work mode.');
+		expect(await Bun.file(target).text()).toBe("alpha\nbeta\n");
+		expect(await h.mcpApprovalPreflight(call)).toBe(false);
+		expect(nativeGrant).toBe(true);
+	});
+
+	it("runs a replace-shaped edit when `edit` is granted but the injected name is not", async () => {
+		const target = await writeFixture("note.txt", "alpha\nbeta\n");
+		const s = testSession();
+		const h = bridge({
+			tools: { edit: new EditTool(s) },
+			getEditReplaceTool: () => createBridgeEditTool(s, passthroughRunner()),
+			getToolContext: yolo,
+			isNativeToolAllowed: name => name === "edit",
+		});
+		const call = mcpCall("StrReplace", { path: target, old_string: "beta", new_string: "gamma" }, "cursor");
+		expect((await h.mcp(call)).isError).toBe(false);
+		expect(await Bun.file(target).text()).toBe("alpha\ngamma\n");
+		expect(await h.mcpApprovalPreflight(call)).toBe(true);
+	});
+});
+
 // An MCP frame's tool runs directly through the bridge, never the agent loop's batch scheduler, so the
 // provider's exec ordering alone keeps a writing tool from racing its neighbours. The first frame's
 // tool is held open mid-call; the second must not start inside that window.

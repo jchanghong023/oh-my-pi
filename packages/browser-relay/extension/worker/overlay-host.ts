@@ -138,13 +138,15 @@ export async function setActivity(tabId: number, activity: TabActivity): Promise
 				);
 	// A panel switching away from a chat must not clear another chat's activity on the same tab.
 	const previous = stored[tabId]?.activity.owner;
-	if (activity.state === "idle" && activity.owner && previous && !sameOwner(activity.owner, previous)) return;
+	if (activity.state === "idle" && !mayClearOnIdle(activity.owner, previous)) return;
 	const deliveries: Promise<unknown>[] = [];
 	if (activity.state === "idle") {
 		delete stored[tabId];
 		deliveries.push(overlayIfPresent(tabId, { omp: "overlay", op: "activity", activity, role: "main" }, true));
 		for (const peer of peers) {
-			if (stored[peer]?.role !== "secondary") continue;
+			const shown = stored[peer];
+			if (shown?.role !== "secondary") continue;
+			if (!mayClearOnIdle(activity.owner, shown.activity.owner)) continue;
 			delete stored[peer];
 			deliveries.push(overlayIfPresent(peer, { omp: "overlay", op: "activity", activity, role: "secondary" }, true));
 		}
@@ -208,6 +210,11 @@ export interface OverlayEventDeps {
 
 function sameOwner(left: OverlayStopOwner, right: OverlayStopOwner): boolean {
 	return left.kind === right.kind && left.sessionKey === right.sessionKey;
+}
+
+/** Unowned idle keeps the legacy all-clear; an owned idle may clear only the same owner's activity. */
+function mayClearOnIdle(owner: OverlayStopOwner | undefined, current: OverlayStopOwner | undefined): boolean {
+	return owner === undefined || current === undefined || sameOwner(owner, current);
 }
 
 function isOverlayEvent(message: unknown): message is OverlayEvent {

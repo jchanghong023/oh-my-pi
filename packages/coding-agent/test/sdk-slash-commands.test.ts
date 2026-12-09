@@ -15,6 +15,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { VibeScreenSnapshot } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -136,6 +138,33 @@ describe("SDK slash commands", () => {
 		expect(calls).toHaveLength(3);
 		expect(userTexts(calls[2]!.context.messages)).toContain(literal);
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+	});
+
+	it("republishes edited task agents to an existing tool after SDK /reload-plugins", async () => {
+		await using kit = new LeanSessionKit("@pi-sdk-slash-reload-agents-", { keys: ["anthropic"] });
+		const cwd = kit.dir.path();
+		const agentFile = path.join(cwd, ".omp", "agents", "reload-agent.md");
+		const agent = (description: string) =>
+			`---\nname: reload-agent\ndescription: ${description}\n---\nReload agent.\n`;
+		await Bun.write(agentFile, agent("VERSION_ONE"));
+
+		const { session } = await startSession(kit, { cwd });
+		const commands = await createSessionCommands(session);
+		const taskTool = await TaskTool.create({
+			cwd,
+			hasUI: false,
+			settings: session.settings,
+			effectiveExtensionRoots: () => session.effectiveExtensionRoots,
+			getSessionFile: () => session.sessionFile ?? null,
+			getSessionSpawns: () => "*",
+		} as unknown as ToolSession);
+		expect(taskTool.description).toContain("VERSION_ONE");
+
+		await Bun.write(agentFile, agent("VERSION_TWO"));
+		await commands.submit("/reload-plugins");
+
+		expect(taskTool.description).toContain("VERSION_TWO");
+		expect(taskTool.description).not.toContain("VERSION_ONE");
 	});
 
 	it("isolates A1, A2 and B command output, skill bodies and cwd in one process", async () => {

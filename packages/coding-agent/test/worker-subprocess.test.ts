@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createWorkerSubprocess, type SpawnedSubprocess } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
-import { encodeWorkerStdoutFrame } from "@oh-my-pi/pi-coding-agent/subprocess/stdout-frame";
+import {
+	encodeWorkerStdoutFrame,
+	WorkerStdoutFrameTooLargeError,
+	WorkerStdoutLineScanner,
+} from "@oh-my-pi/pi-coding-agent/subprocess/stdout-frame";
 
 interface FakeWorkerOutbound {
 	type: "pong";
@@ -234,5 +238,53 @@ describe("worker stdout frame dispatch", () => {
 		const err = await error;
 		expect(err.message).toContain("stdout subprocess: stdout frame reader failed");
 		expect((err.cause as Error).message).toBe("pipe exploded");
+	});
+
+	it("drops overlong lines and keeps frames after their newline", () => {
+		const lines: string[] = [];
+		const scanner = new WorkerStdoutLineScanner(line => lines.push(line), 64);
+		const first = encodeWorkerStdoutFrame({ type: "pong", id: "after" });
+		const later = encodeWorkerStdoutFrame({ type: "pong", id: "later" });
+		scanner.push("x".repeat(128));
+		scanner.push("still unterminated");
+		scanner.push(`end\n${first}tail`);
+		scanner.push("y".repeat(128) + `\n${later}`);
+		scanner.flush();
+		expect(lines).toEqual(["", first.slice(1, -1), "", later.slice(1, -1)]);
+	});
+
+	it("preserves a frame whose UTF-8 bytes straddle reads", async () => {
+		const { stdout, controller } = pipedStdout();
+		fakeWorkerSpawn(stdout);
+		const sub = createWorkerSubprocess<FakeWorkerOutbound>({
+			spawnCommand,
+			env: {},
+			exitLabel: "stdout subprocess",
+			stdoutFrames: true,
+		});
+		const got = Promise.withResolvers<string>();
+		sub.inbound.add(message => got.resolve(message.id));
+		const bytes = new TextEncoder().encode(encodeWorkerStdoutFrame({ type: "pong", id: "€" }));
+		const split = bytes.indexOf(0xe2) + 1;
+		controller.enqueue(bytes.subarray(0, split));
+		controller.enqueue(bytes.subarray(split));
+		controller.close();
+		expect(await got.promise).toBe("€");
+	});
+
+	it("rejects an oversized machine frame at the encoding boundary with its ids", () => {
+		expect(encodeWorkerStdoutFrame({ type: "pong", id: "ok" }, 512)).toContain("omp-worker");
+		let caught: unknown;
+		try {
+			encodeWorkerStdoutFrame({ type: "tool-call", id: "tc-1", runId: "run-1", name: "read", args: {} }, 16);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(WorkerStdoutFrameTooLargeError);
+		const oversized = caught as WorkerStdoutFrameTooLargeError;
+		expect(oversized.frameType).toBe("tool-call");
+		expect(oversized.frameId).toBe("tc-1");
+		expect(oversized.runId).toBe("run-1");
+		expect(oversized.message).toContain("16-char");
 	});
 });

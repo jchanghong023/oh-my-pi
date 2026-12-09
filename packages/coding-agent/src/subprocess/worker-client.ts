@@ -19,7 +19,7 @@ import {
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
 import { restartLauncherArgv0 } from "../cli/restart-supervisor";
-import { decodeWorkerStdoutFrame } from "./stdout-frame";
+import { decodeWorkerStdoutFrame, WorkerStdoutLineScanner } from "./stdout-frame";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -366,7 +366,6 @@ export function createWorkerSubprocess<Outbound>(options: {
 		: undefined;
 	if (stdout) {
 		const decoder = new TextDecoder();
-		let pending = "";
 		const dispatch = (line: string): void => {
 			const frame = decodeWorkerStdoutFrame(line.replace(/\r$/, ""));
 			if (!frame) return;
@@ -383,22 +382,17 @@ export function createWorkerSubprocess<Outbound>(options: {
 				}
 			}
 		};
+		const scanner = new WorkerStdoutLineScanner(dispatch);
 		void (async () => {
 			const reader = stdout.getReader();
 			try {
 				for (;;) {
 					const { value, done } = await reader.read();
 					if (done) break;
-					pending += decoder.decode(value, { stream: true });
-					let newline = pending.indexOf("\n");
-					while (newline >= 0) {
-						dispatch(pending.slice(0, newline));
-						pending = pending.slice(newline + 1);
-						newline = pending.indexOf("\n");
-					}
+					scanner.push(decoder.decode(value, { stream: true }));
 				}
-				pending += decoder.decode();
-				if (pending) dispatch(pending);
+				scanner.push(decoder.decode());
+				scanner.flush();
 			} catch (error) {
 				// An unrecoverable stdout read means no later frame can reach a
 				// subscriber; surface it to waiters instead of silently stopping.

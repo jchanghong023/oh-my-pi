@@ -3493,7 +3493,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
-			canReviewAcceptance: () => this.#canReviewAcceptance(),
+			canReviewAcceptance: options => this.#canReviewAcceptance(0, 0, options?.ignoreUnsettledJobs === true),
 			primaryRunActive: () => this.isRunActive || this.agent.state.isStreaming,
 			deliverAcceptanceReminder: (content, details, commit) =>
 				this.#deliverAcceptanceReminder(content, details, commit),
@@ -3544,6 +3544,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				config.createAdvisorTransformProviderContext ??
 				(sharedTransformProviderContext ? () => sharedTransformProviderContext : undefined),
 		});
+
+		// An unwakeable descendant job can outlive its turn; recheck a held acceptance review when it settles.
+		if (this.#asyncJobManager) {
+			this.#disposers.push(this.#asyncJobManager.onJobSettled(() => this.#advisors.onAcceptanceJobTreeSettled()));
+		}
 
 		const maintenanceHost: SessionMaintenanceHost = {
 			agent: this.agent,
@@ -7178,7 +7183,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** The full settled-run gate, also used by the idle retry and by reminder dispatch after preflight. */
-	#canReviewAcceptance(submissions = 0, preparingPrompts = 0): boolean {
+	#canReviewAcceptance(submissions = 0, preparingPrompts = 0, ignoreUnsettledJobs = false): boolean {
 		return (
 			this.#vibeModeState?.enabled === true &&
 			!this.#runActive &&
@@ -7204,6 +7209,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!this.agent.hasQueuedMessages() &&
 			!this.#irc.hasPending() &&
 			!(this.#evalToolSession && hasLiveOwnedService(this.#evalToolSession)) &&
+			// Cleanup of a descendant job can outlive its turn without waking this run.
+			(ignoreUnsettledJobs || !this.hasUnsettledAsyncJobTree()) &&
 			!this.#wakeSources()
 		);
 	}
@@ -14654,22 +14661,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
-		await this.abort();
-		await sdkTeam?.beforeSwitch();
-		this.#cancelOwnAsyncJobs();
-		this.#closeAllProviderSessions("new session");
-		await this.#bash.flushPending();
-		this.#flushExcludedRows();
-		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
 		let sessionTransitioned = false;
 		try {
+			// Any rejection after the disconnect (abort or the SDK-team pre-switch hook) must
+			// unwind through the finally below, which reconnects and re-anchors mode state.
+			await this.abort();
+			await sdkTeam?.beforeSwitch();
+			this.#cancelOwnAsyncJobs();
+			this.#closeAllProviderSessions("new session");
+			await this.#bash.flushPending();
+			this.#flushExcludedRows();
+			const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
 				this.#releaseQueuedTtsrReservations();
-				this.agent.reset();
-				this.#prunedTerminalFailure = undefined;
-				this.tokenRate.reset();
+				// Persist the outgoing transcript before clearing the live agent history: a
+				// flush failure must keep the old conversation intact for the reconnect below.
 				if (options?.drop && previousSessionFile) {
 					try {
 						await this.sessionManager.dropSession(previousSessionFile);
@@ -14679,6 +14687,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					await this.sessionManager.flush();
 				}
+				this.agent.reset();
+				this.#prunedTerminalFailure = undefined;
+				this.tokenRate.reset();
 				await this.sessionManager.newSession({
 					...options,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
@@ -14778,8 +14789,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			} finally {
 				// A committed new session keeps answering whatever failed after the commit. A no-op once
-				// reconnected, after a nested transition disconnected again, or after dispose.
-				if (sessionTransitioned) this.#reconnectToAgent(disconnectGeneration);
+				// reconnected, after a nested transition disconnected again, or after dispose; a failed
+				// pre-commit step needs the same reconnect so its rejection does not strand the agent.
+				this.#reconnectToAgent(disconnectGeneration);
 			}
 			if (sdkTeam && !sessionTransitioned) await this.#reconcileModeAfterTransition();
 		}
@@ -16549,14 +16561,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		this.#disconnectFromAgent();
-		await this.abort({ goalReason: "internal" });
-		await this.#sessionBeforeSwitchReconciler?.();
+		const disconnectGeneration = this.#disconnectFromAgent();
+		try {
+			await this.abort({ goalReason: "internal" });
+			await this.#sessionBeforeSwitchReconciler?.();
 
-		await this.#bash.flushPending();
-		this.#flushExcludedRows();
-		// Flush pending writes before switching so restore snapshots reflect committed state.
-		await this.sessionManager.flush();
+			await this.#bash.flushPending();
+			this.#flushExcludedRows();
+			// Flush pending writes before switching so restore snapshots reflect committed state.
+			await this.sessionManager.flush();
+		} catch (error) {
+			// No rollback state exists yet, but the agent was disconnected above: restore
+			// event delivery without touching the original error or a committed switch.
+			this.#reconnectToAgent(disconnectGeneration);
+			throw error;
+		}
 		const previousSessionState = this.sessionManager.captureState();
 		const previousObfuscator = this.#obfuscator;
 		const bashTransition = this.#bash.beginSessionTransition();
@@ -17087,15 +17106,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 
-		if (!this.#sessionSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
-		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
+			// The SDK team veto must land before any irreversible teardown; the outer
+			// finally re-anchors mode state when the switch does not commit.
+			if (!this.#sessionSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
+			const bashTransition = this.#bash.beginSessionTransition();
+			this.#cancelOwnAsyncJobs();
+			this.#abortAutolearnCapture();
+			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
@@ -17176,6 +17196,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
 			}
+			if (!this.#sessionSwitchReconciler && this.#sdkTeamLifecycle && !sessionTransitioned) {
+				await this.#reconcileModeAfterTransition();
+			}
 		}
 	}
 
@@ -17238,15 +17261,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 		await this.#bash.flushPending();
 		await this.sessionManager.flush();
-		if (!this.#sessionSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
-		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
+			// Same veto ordering as branch/fork: refuse before Bash detachment or job
+			// cancellation; the outer finally reconciles mode on a failed promotion.
+			if (!this.#sessionSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
+			const bashTransition = this.#bash.beginSessionTransition();
+			this.#cancelOwnAsyncJobs();
+			this.#abortAutolearnCapture();
+			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
@@ -17307,6 +17331,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
+			}
+			if (!this.#sessionSwitchReconciler && this.#sdkTeamLifecycle && !sessionTransitioned) {
+				await this.#reconcileModeAfterTransition();
 			}
 		}
 	}

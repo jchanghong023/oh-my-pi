@@ -6,6 +6,7 @@ import { OpenWikiIgnore } from "../../../../vendor/openwiki/src/agent/openwiki-i
 import { createNativeVcs } from "./native-vcs.js";
 import { readRepositoryRunState } from "../../../../vendor/openwiki/src/generation/run-state.js";
 import { HostIntegrationError } from "../../../../vendor/openwiki/src/integrations/core/errors.js";
+import { isFileNotFoundError } from "../../../../vendor/openwiki/src/platform/fs-errors.js";
 
 const vcs = createNativeVcs();
 const CanonicalString = z.string().trim().min(1);
@@ -95,7 +96,15 @@ export async function readSourceFile(root: string, input: ReadSourceRequest): Pr
 	}
 	await assertNoEscapingSymlink(realRoot, host);
 
-	const realHost = await realpath(host);
+	let realHost: string;
+	try {
+		realHost = await realpath(host);
+	} catch (error) {
+		if (isFileNotFoundError(error)) {
+			throw new HostIntegrationError("invalid_input", "The source path does not exist.");
+		}
+		throw error;
+	}
 	if (!isInside(realRoot, realHost)) {
 		throw new HostIntegrationError("invalid_input", "The source path leaves the repository through a symbolic link.");
 	}
@@ -190,7 +199,15 @@ async function assertNoEscapingSymlink(root: string, host: string): Promise<void
 			return;
 		}
 		if (info.isSymbolicLink()) {
-			const real = await realpath(current);
+			let real: string;
+			try {
+				real = await realpath(current);
+			} catch (error) {
+				if (isFileNotFoundError(error)) {
+					throw new HostIntegrationError("invalid_input", "The source path does not exist.");
+				}
+				throw error;
+			}
 			if (real !== root && path.relative(root, real).startsWith("..")) {
 				throw new HostIntegrationError(
 					"invalid_input",

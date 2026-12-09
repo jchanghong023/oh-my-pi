@@ -25,7 +25,7 @@
 |用户选择|数据来源|覆盖率模式|diff 命令|
 |---|---|---|---|
 |1（本地变更）|`git diff HEAD`|Java: class-level；Python: module-level|`git diff HEAD`|
-|2（分支对比）|`git diff {{ base | verbatim }}…HEAD`|incremental，目标分支: {{ base | verbatim }}|`git diff {{ base | verbatim }}…HEAD`|
+|2（分支对比）|`git diff {{ base | verbatim }}...HEAD`|incremental，目标分支: {{ base | verbatim }}|`git diff {{ base | verbatim }}...HEAD`|
 
 用 `git rev-parse --show-toplevel` 获取 `repoRoot`，后续 Git 查询都以该根目录为基准。下文的 `q(…)` 表示 MUST 将完整值编码为单个 Bash 参数：外层加单引号，内部单引号替换为 `'\''`。
 
@@ -79,7 +79,7 @@ git -C q(repoRoot) ls-files -z --others --exclude-standard -- "*.java" "*.py"
 
 #### 2.2 本地分支对比模式
 
-MUST 先用 `git -C q(repoRoot) status --porcelain --untracked-files=normal` 检查工作树。查询失败或输出非空则停止；请用户先提交或移出未提交工作，NEVER 自动 stash、checkout 或丢弃改动。用 `git -C q(repoRoot) rev-parse --verify --end-of-options q(ref)` 分别解析 `HEAD^{commit}` 和 `{{ base | verbatim }}^{commit}`，记为 `headCommit` 和 `baseCommit`。任一解析失败则停止；`baseRange` 使用完整的 `{baseCommit}…{headCommit}`。
+MUST 先用 `git -C q(repoRoot) status --porcelain --untracked-files=normal` 检查工作树。查询失败或输出非空则停止；请用户先提交或移出未提交工作，NEVER 自动 stash、checkout 或丢弃改动。用 `git -C q(repoRoot) rev-parse --verify --end-of-options q(ref)` 分别解析 `HEAD^{commit}` 和 `{{ base | verbatim }}^{commit}`，记为 `headCommit` 和 `baseCommit`。任一解析失败则停止；`baseRange` 使用完整的 `{baseCommit}...{headCommit}`。
 
 ```bash
 git -C q(repoRoot) diff -M --diff-filter=ACDMRT --name-status -z q(baseRange) -- "*.java" "*.py"
@@ -272,7 +272,7 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
 |`{changeType}`|步骤 3 分析结果|A（新增）、M（修改）或 R（重命名且存在业务修改）|
 |`{methods}`|步骤 3 的 Java 分析结果|变更方法列表，逗号分隔|
 |`{{ base | verbatim }}`|步骤 1 确定的基准分支名|来自 `--base` 或默认远端分支（仅 incremental 模式）|
-|`{headCommit}` / `{baseCommit}`|步骤 2 验证的完整提交 ID|Python 分支模式以 `baseCommit…headCommit` 绑定输入范围|
+|`{headCommit}` / `{baseCommit}`|步骤 2 验证的完整提交 ID|Python 分支模式以 `baseCommit...headCommit` 绑定输入范围|
 |`{pythonScope}`|步骤 3 的 Python 分析结果|A 为「全文件」；M/R 为每个限定名及定义区间、函数体区间和命中新侧行|
 |`{changedLinesJson}`|步骤 3 的 Python 分析结果|当前文件的 1-based 新侧行 JSON 正整数数组，升序去重，空集为 `[]`|
 

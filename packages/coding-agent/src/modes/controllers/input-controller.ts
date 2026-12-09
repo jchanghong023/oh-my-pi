@@ -1474,7 +1474,7 @@ export class InputController {
 		if (!request) return;
 		this.#promptEnhancement = undefined;
 		request.abort();
-		if (notify) this.ctx.showStatus("Prompt optimization canceled", { key: "prompt-enhancement" });
+		if (notify) this.ctx.replaceStatus("prompt-enhancement", "Prompt optimization canceled");
 	}
 
 	/**
@@ -1634,8 +1634,9 @@ export class InputController {
 	setupEditorSubmitHandler(): void {
 		const submit = async (raw: string, document: readonly RichTextPart[]) => {
 			// The composer cleared the draft before handing it over: a rewrite still in
-			// flight must not land on the text that replaces it.
-			this.cancelPromptEnhancement();
+			// flight must not land on the text that replaces it. Notify on cancel so the
+			// keyed "Optimizing…" notice is replaced instead of left stuck in the transcript.
+			this.cancelPromptEnhancement(true);
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			let {

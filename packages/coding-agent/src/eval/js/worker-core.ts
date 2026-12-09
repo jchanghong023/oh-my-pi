@@ -1,10 +1,12 @@
 import { ToolError } from "../../tools/tool-errors";
+import { WorkerStdoutFrameTooLargeError } from "../../subprocess/stdout-frame";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "./shared/runtime";
 import { trackRun } from "./shared/file-tracking";
 import {
 	errorFromRunPayload,
 	evalErrorPayload,
+	type RunErrorPayload,
 	type SessionSnapshot,
 	type RunTouchLog,
 	type ToolReply,
@@ -23,6 +25,8 @@ interface ActiveRun {
 	filename: string;
 	/** Rejections floated by this run's cell code, captured before its result was sent. */
 	floatingRejections: unknown[];
+	/** First machine frame too large to transfer; forces this run to fail explicitly. */
+	frameFailure?: RunErrorPayload;
 }
 
 interface KernelToolSpec {
@@ -128,6 +132,41 @@ export class WorkerCore {
 	}
 
 	/**
+	 * Send a machine frame, replacing a transfer-size failure with a small one
+	 * carrying the same correlation ids. Encoding failures belong to a single
+	 * call, so the worker and its kernel survive and later frames keep flowing.
+	 */
+	#sendFrame(message: WorkerOutbound): void {
+		try {
+			this.#transport.send(message);
+		} catch (error) {
+			if (!(error instanceof WorkerStdoutFrameTooLargeError)) throw error;
+			const failure: RunErrorPayload = { message: error.message, name: error.name };
+			const record = message as Record<string, unknown>;
+			const replacement: WorkerOutbound =
+				message.type === "result"
+					? { type: "result", runId: message.runId, ok: false, error: failure }
+					: {
+							type: "log",
+							level: "error",
+							msg: error.message,
+							meta: {
+								frame: message.type,
+								id: typeof record.id === "string" ? record.id : undefined,
+								runId: typeof record.runId === "string" ? record.runId : undefined,
+								chars: error.chars,
+							},
+						};
+			try {
+				this.#transport.send(replacement);
+			} catch {
+				// The replacement is small; a second failure means the channel is
+				// gone, which the parent's exit/disconnect path already reports.
+			}
+		}
+	}
+
+	/**
 	 * Capture unhandled rejections floated by eval-cell code (unawaited async
 	 * calls) so they fail the owning run instead of tearing down the worker or —
 	 * via the global postmortem handler — the whole session. On the main thread
@@ -198,7 +237,7 @@ export class WorkerCore {
 				} else {
 					this.#omittedLateRejections++;
 				}
-				this.#transport.send({
+				this.#sendFrame({
 					type: "log",
 					level: "warn",
 					msg: "Unhandled rejection from a finished eval cell (missing await?)",
@@ -216,7 +255,7 @@ export class WorkerCore {
 				only?.floatingRejections.push(reason);
 				return true;
 			}
-			this.#transport.send({
+			this.#sendFrame({
 				type: "log",
 				level: "warn",
 				msg: "Unhandled rejection during concurrent eval runs; cannot attribute to a cell",
@@ -232,12 +271,12 @@ export class WorkerCore {
 			case "init":
 				try {
 					this.#ensureRuntime(msg.snapshot);
-					this.#transport.send({ type: "ready" });
+					this.#sendFrame({ type: "ready" });
 				} catch (error) {
 					// Same-realm harnesses deliver messages on a microtask. A sync throw
 					// from ensureRuntime/setCwd would otherwise become a process-fatal
 					// unhandledRejection on the main thread.
-					this.#transport.send({ type: "init-failed", error: evalErrorPayload(error) });
+					this.#sendFrame({ type: "init-failed", error: evalErrorPayload(error) });
 				}
 				return;
 			case "run":
@@ -285,7 +324,7 @@ export class WorkerCore {
 		// its own virtual cwd, and the next cell to start alone lands the move.
 		for (const runId of this.#runs.keys()) {
 			if (runId === currentRunId) continue;
-			this.#transport.send({
+			this.#sendFrame({
 				type: "log",
 				level: "warn",
 				msg: "JS eval subprocess kept its process cwd: other cells are mid-run",
@@ -298,7 +337,7 @@ export class WorkerCore {
 		} catch (error) {
 			// `process.chdir` throws when the session cwd no longer exists; keep
 			// the cell on the runtime's virtual cwd instead of failing the run.
-			this.#transport.send({
+			this.#sendFrame({
 				type: "log",
 				level: "warn",
 				msg: "JS eval subprocess could not enter the session cwd",
@@ -317,8 +356,8 @@ export class WorkerCore {
 		const active: ActiveRun = { runId, filename, floatingRejections: [] };
 		this.#runs.set(runId, active);
 		const hooks: RuntimeHooks = {
-			onText: chunk => this.#transport.send({ type: "text", runId, chunk }),
-			onDisplay: output => this.#transport.send({ type: "display", runId, output }),
+			onText: chunk => this.#sendFrame({ type: "text", runId, chunk }),
+			onDisplay: output => this.#sendFrame({ type: "display", runId, output }),
 			callTool: (name, args) => this.#callTool(active, name, args),
 		};
 		for (const notice of this.#lateRejections.splice(0)) hooks.onText(notice);
@@ -353,7 +392,9 @@ export class WorkerCore {
 		} finally {
 			this.#runs.delete(runId);
 			this.#rememberCellFile(filename);
-			this.#transport.send(result);
+			if (active.frameFailure && result.ok)
+				result = { type: "result", runId, ok: false, error: active.frameFailure };
+			this.#sendFrame(result);
 		}
 	}
 
@@ -365,8 +406,8 @@ export class WorkerCore {
 		};
 		this.#runs.set(msg.runId, active);
 		const hooks: RuntimeHooks = {
-			onText: chunk => this.#transport.send({ type: "text", runId: msg.runId, chunk }),
-			onDisplay: output => this.#transport.send({ type: "display", runId: msg.runId, output }),
+			onText: chunk => this.#sendFrame({ type: "text", runId: msg.runId, chunk }),
+			onDisplay: output => this.#sendFrame({ type: "display", runId: msg.runId, output }),
 			callTool: (name, args) => this.#callTool(active, name, args),
 		};
 
@@ -404,9 +445,10 @@ export class WorkerCore {
 				}
 				envelope = { ok: true, value: cloneable };
 			}
-			this.#transport.send({ type: "result", runId: msg.runId, ok: true, value: envelope });
+			if (active.frameFailure) throw new ToolError(active.frameFailure.message);
+			this.#sendFrame({ type: "result", runId: msg.runId, ok: true, value: envelope });
 		} catch (error) {
-			this.#transport.send({ type: "result", runId: msg.runId, ok: false, error: evalErrorPayload(error) });
+			this.#sendFrame({ type: "result", runId: msg.runId, ok: false, error: evalErrorPayload(error) });
 		} finally {
 			this.#runs.delete(msg.runId);
 			this.#rememberCellFile(active.filename);
@@ -429,11 +471,27 @@ export class WorkerCore {
 		try {
 			this.#transport.send({ type: "tool-call", id, runId: active.runId, name, args });
 		} catch (error) {
-			// Non-serializable args (DataCloneError from postMessage / IPC send).
-			// No reply will ever arrive; fail this call instead of stranding a
-			// pending entry until close.
+			// Non-serializable args (DataCloneError) and oversized frames both
+			// belong to this call alone: no reply will arrive, so fail it instead
+			// of stranding the pending entry, and fail the owning run explicitly
+			// rather than dropping the frame silently.
 			this.#pendingTools.delete(id);
-			reject(error);
+			if (error instanceof WorkerStdoutFrameTooLargeError) {
+				const failure: RunErrorPayload = {
+					message: `Tool call ${id} (${name}) cannot be transferred: ${error.message}`,
+					name: error.name,
+				};
+				active.frameFailure ??= failure;
+				this.#sendFrame({
+					type: "log",
+					level: "error",
+					msg: failure.message,
+					meta: { id, runId: active.runId, tool: name },
+				});
+				reject(new ToolError(failure.message));
+			} else {
+				reject(error);
+			}
 		}
 		try {
 			return await promise;
@@ -476,7 +534,7 @@ export class WorkerCore {
 
 	#close(): void {
 		this.#releaseRuntime();
-		this.#transport.send({ type: "closed" });
+		this.#sendFrame({ type: "closed" });
 		this.#uninstallRejectionGuard();
 		this.#unsubscribe();
 		this.#transport.close();

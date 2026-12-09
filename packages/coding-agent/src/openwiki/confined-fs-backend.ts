@@ -50,6 +50,9 @@ export class OpenWikiLocalShellBackend {
 
 		const resolved = await this.#resolve(filePath);
 		if (typeof resolved === "string") return { error: resolved };
+		// An in-tree alias may point at a file that the virtual path alone would not exclude.
+		const canonical = await this.#canonicalReadTarget(resolved, filePath);
+		if (typeof canonical !== "string") return canonical;
 
 		try {
 			const content = await readFile(resolved.host, "utf8");
@@ -133,6 +136,8 @@ export class OpenWikiLocalShellBackend {
 
 		const resolved = await this.#resolve(dirPath);
 		if (typeof resolved === "string") return { error: resolved };
+		const canonicalDir = await this.#canonicalReadTarget(resolved, dirPath, true);
+		if (typeof canonicalDir !== "string") return canonicalDir;
 
 		let entries: Dirent[];
 		try {
@@ -145,18 +150,21 @@ export class OpenWikiLocalShellBackend {
 		const files: FileInfo[] = [];
 		for (const entry of entries) {
 			if (entry.isSymbolicLink()) continue;
-			const virtual = path.posix.join(resolved.virtual, entry.name);
-			const rel = virtual.slice(1);
-			if (this.#ignore.ignores(rel, entry.isDirectory()) || isClaimsStatePath(virtual)) {
+			// Filter by where the entry really lives, not only by the caller's alias.
+			const canonicalEntry = path.posix.join(canonicalDir, entry.name);
+			if (this.#ignore.ignores(canonicalEntry.slice(1), entry.isDirectory()) || isClaimsStatePath(canonicalEntry)) {
 				continue;
 			}
-			files.push({ path: virtual, is_dir: entry.isDirectory() });
+			files.push({ path: path.posix.join(resolved.virtual, entry.name), is_dir: entry.isDirectory() });
 		}
 		return { path: resolved.virtual, files };
 	}
 
 	#denyRead(filePath: string, isDirectory = false): string | undefined {
-		const virtual = normalizeVirtualPath(filePath);
+		return this.#denyReadVirtual(normalizeVirtualPath(filePath), filePath, isDirectory);
+	}
+
+	#denyReadVirtual(virtual: string, filePath: string, isDirectory = false): string | undefined {
 		if (this.#ignore.ignores(virtual.slice(1), isDirectory)) {
 			return `Path is excluded by .openwikiignore: ${filePath}`;
 		}
@@ -164,6 +172,28 @@ export class OpenWikiLocalShellBackend {
 			return `OpenWiki Claims state is implementation-owned: ${filePath}`;
 		}
 		return undefined;
+	}
+
+	/** Reapply the read gates to the canonical in-tree target behind any alias. */
+	async #canonicalReadTarget(
+		resolved: ResolvedPath,
+		filePath: string,
+		isDirectory = false,
+	): Promise<string | { error: string }> {
+		const root = await this.#root();
+		let real: string;
+		try {
+			real = await realpath(resolved.host);
+		} catch (error) {
+			if (isFileNotFoundError(error)) return { error: "file_not_found" };
+			throw error;
+		}
+		if (!isInside(root, real)) {
+			return { error: `Path escapes the OpenWiki workspace: ${filePath}` };
+		}
+		const virtual = `/${path.relative(root, real).split(path.sep).join("/")}`;
+		const denial = this.#denyReadVirtual(virtual, filePath, isDirectory);
+		return denial ? { error: denial } : virtual;
 	}
 
 	#denyWrite(filePath: string): string | undefined {
@@ -182,9 +212,10 @@ export class OpenWikiLocalShellBackend {
 		const rel = virtual.slice(1);
 		const host = path.resolve(this.#rootDir, rel);
 		const root = await this.#root();
-		if (!isInside(root, host) || !(await this.#noEscapingSymlink(root, host))) {
-			return `Path escapes the OpenWiki workspace: ${filePath}`;
-		}
+		if (!isInside(root, host)) return `Path escapes the OpenWiki workspace: ${filePath}`;
+		const symlinkCheck = await this.#noEscapingSymlink(root, host);
+		if (symlinkCheck === "missing") return "file_not_found";
+		if (!symlinkCheck) return `Path escapes the OpenWiki workspace: ${filePath}`;
 		return { host, rel, virtual };
 	}
 
@@ -213,7 +244,8 @@ export class OpenWikiLocalShellBackend {
 		return undefined;
 	}
 
-	async #noEscapingSymlink(root: string, host: string): Promise<boolean> {
+	/** Returns "missing" for a dangling symlink and false when a symlink leaves the root. */
+	async #noEscapingSymlink(root: string, host: string): Promise<boolean | "missing"> {
 		const relative = path.relative(root, host);
 		let current = root;
 		for (const segment of relative.split(path.sep).filter(Boolean)) {
@@ -226,7 +258,13 @@ export class OpenWikiLocalShellBackend {
 				break;
 			}
 			if (info.isSymbolicLink()) {
-				const real = await realpath(current);
+				let real: string;
+				try {
+					real = await realpath(current);
+				} catch (error) {
+					if (isFileNotFoundError(error)) return "missing";
+					throw error;
+				}
 				if (!isInside(root, real)) return false;
 				current = real;
 			}

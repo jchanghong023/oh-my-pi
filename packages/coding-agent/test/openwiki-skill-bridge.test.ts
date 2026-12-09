@@ -1,7 +1,7 @@
 /**
  * Coverage for direct Eval calls, current-project isolation, and bundled skill discovery.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -144,6 +144,60 @@ describe("structured OpenWiki eval cells", () => {
 				code: 'openwiki({"op":"openwiki_source_paths","input":{}})',
 			}),
 		).rejects.toThrow("OpenWiki requires JavaScript Eval");
+	});
+
+	it("settles an explicitly timed OpenWiki cell at the deadline despite a stalled scan", async () => {
+		await initRepo(sandbox.dir());
+		vi.useFakeTimers();
+		const late = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const tool = new EvalTool(
+			sandbox.session(
+				{ "eval.js": true },
+				{
+					trackEvalExecution<T>(execution: Promise<T>): Promise<T> {
+						void execution.catch(() => {});
+						started.resolve();
+						return late.promise.then(() => execution);
+					},
+				},
+			),
+		);
+		try {
+			const run = tool.execute("explicit-deadline", {
+				language: "js",
+				code: 'openwiki({"op":"openwiki_source_paths","input":{}})',
+				timeout: 0.25,
+			});
+			let settled = false;
+			void run.then(
+				() => {
+					settled = true;
+				},
+				() => {
+					settled = true;
+				},
+			);
+			await started.promise;
+			vi.advanceTimersByTime(999);
+			await Promise.resolve();
+			expect(settled).toBe(false);
+			vi.advanceTimersByTime(1);
+			const result = await run;
+			expect(settled).toBe(true);
+			expect(result.isError).toBe(true);
+			const text = result.content.find(block => block.type === "text")?.text ?? "";
+			expect(text).toContain("timed out after 1s");
+			expect(text).toContain("timeout clamped");
+			late.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(result.isError).toBe(true);
+			expect(result.details?.cells?.[0]?.status).toBe("error");
+		} finally {
+			late.resolve();
+			vi.useRealTimers();
+		}
 	});
 });
 

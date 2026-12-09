@@ -154,9 +154,19 @@ export function installSchedules(ctx: WorkerContext): void {
 		return result;
 	}
 
-	async function complete(shortcut: Shortcut, startedAt: number, tab: chrome.tabs.Tab | undefined, failure?: string) {
+	async function complete(
+		shortcut: Shortcut,
+		startedAt: number,
+		tab: chrome.tabs.Tab | undefined,
+		failure?: string,
+		sessionKey?: string,
+	) {
 		try {
-			if (tab?.id !== undefined) await ctx.setActivity(tab.id, { state: "idle" });
+			// Before a session opens this run published no activity, so there is nothing to clear.
+			if (tab?.id !== undefined && sessionKey !== undefined) {
+				// A panel chat may have taken over the tab; clear only this run's own activity.
+				await ctx.setActivity(tab.id, { state: "idle", owner: { kind: "rpc", sessionKey } });
+			}
 		} finally {
 			await Promise.all([
 				serialize(async () => {
@@ -186,6 +196,7 @@ export function installSchedules(ctx: WorkerContext): void {
 	async function run(shortcut: Shortcut): Promise<RpcSessionInfo> {
 		const startedAt = Date.now();
 		let tab: chrome.tabs.Tab | undefined;
+		let sessionKey: string | undefined;
 		try {
 			const { [SETTINGS_KEY]: settings }: Record<string, PanelSettings | undefined> = await chrome.storage.local.get(SETTINGS_KEY);
 			const startUrl = shortcut.startUrl || "about:blank";
@@ -203,6 +214,7 @@ export function installSchedules(ctx: WorkerContext): void {
 				title: shortcut.name,
 				tabIds: [tabId],
 			});
+			sessionKey = session.sessionKey;
 			if (shortcut.model) {
 				const slash = shortcut.model.indexOf("/");
 				if (slash < 1 || slash === shortcut.model.length - 1) throw new Error("Shortcut model must be provider/id");
@@ -221,14 +233,14 @@ export function installSchedules(ctx: WorkerContext): void {
 			});
 			void command(ctx, session.sessionKey, { type: "prompt", id: crypto.randomUUID(), message })
 				.then(
-					() => complete(shortcut, startedAt, tab),
-					error => complete(shortcut, startedAt, tab, errorMessage(error)),
+					() => complete(shortcut, startedAt, tab, undefined, sessionKey),
+					error => complete(shortcut, startedAt, tab, errorMessage(error), sessionKey),
 				)
 				.catch(report);
 			ctx.emit({ event: "scheduledRun", shortcutId: shortcut.id, session });
 			return session;
 		} catch (error) {
-			await complete(shortcut, startedAt, tab, errorMessage(error)).catch(report);
+			await complete(shortcut, startedAt, tab, errorMessage(error), sessionKey).catch(report);
 			throw error;
 		}
 	}

@@ -187,6 +187,20 @@
 - Esc cancels Acceptance runs; reviews use active-task evidence and retry inconclusive results.
 - Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
 - Mnemopi respects environment flags when resolving memory and embedding configuration.
+- `/goal-autopilot` limits its unattended authorization to the current goal: earlier refusals and operations needing separate approval, such as Git pushes or posting to GitHub, keep their original boundary.
+- Cursor MCP calls now respect the active work mode's tool roster, so document modes cannot use an MCP frame to run a withheld tool. OpenSpec writes are likewise blocked in plan mode while reads and archive previews remain available.
+- OpenWiki no longer reads or lists files through in-repository aliases that bypass ignore rules or Claims isolation, reports dangling links as missing, and honors an explicit cell timeout.
+- On Windows, system programs used for registry lookup, PowerShell updates, and proxy discovery launch from the system directory instead of a same-named executable in the current directory.
+- Install scripts accept `n` or Enter to decline force-closing running OMP sessions, reuse that consent for retries in the same install directory, and remove an idle install lock on uninstall so an empty directory and its PATH entry can be cleaned up.
+- A failed attempt to start a new, forked, or branched session leaves the original session connected and usable.
+- Session lock acquisition failures no longer split a session into new files with every write; writes stop with the underlying error instead.
+- Acceptance reviews wait until subagents and background jobs started by the run finish instead of reviewing work still in progress.
+- Prompt optimization clears its status when you submit the original draft instead of leaving the notice behind.
+- Compact mode shortens long file paths in tool summaries so more activity fits on screen.
+- Sketch reports a failed submission accurately instead of saying the drawing was kept.
+- Eval cells keep receiving later responses after an oversized line of worker output with no newline.
+- `/reload-plugins` rediscovers task agents with the session's current directory and extension roots.
+- Incremental Developer Test branch comparisons use a valid three-dot Git range, so the diff binds to the resolved base and head commits.
 
 ### Removed
 

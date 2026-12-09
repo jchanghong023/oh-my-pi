@@ -25,6 +25,9 @@ const DOCUMENT_WRITE_ERRORS: Record<DocumentMode, string> = {
 	solution:
 		"Solution mode: only creating or updating docs/areq/<ir-id>/sr-dependencies.json or an allowed document (proposal.md, design.md, tasks.md, test-plan.md, spec.md) under docs/areq/<ir-id>/<sr-id>/ is allowed.",
 };
+/** Refusal shared with other tools that would mutate the working tree in plan mode. */
+export const PLAN_MODE_READ_ONLY_ERROR =
+	"Plan mode: the working tree is read-only. Write your plan to a local://<slug>-plan.md file instead.";
 
 const SR_DOCUMENTS = new Set(["proposal.md", "design.md", "tasks.md", "test-plan.md", "spec.md"]);
 
@@ -179,7 +182,5 @@ export async function enforcePlanModeWrite(
 	if (options?.op === "delete") throw new ToolError("Plan mode: deleting files is not allowed.");
 	if (await targetsLocalSandbox(session, targetPath, options?.signal)) return;
 
-	throw new ToolError(
-		"Plan mode: the working tree is read-only. Write your plan to a local://<slug>-plan.md file instead.",
-	);
+	throw new ToolError(PLAN_MODE_READ_ONLY_ERROR);
 }

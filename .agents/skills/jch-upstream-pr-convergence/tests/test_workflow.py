@@ -214,7 +214,8 @@ def test_created_marker_and_pinned_push(tmp_path):
         {"action": "owned", "cwd": str(root), "timeout": 30,
          "path": str(target), "pr": "1"},
         {"action": "push", "cwd": str(target), "timeout": 60,
-         "url": str(remote), "branch": "pr", "expected_sha": "0" * 40},
+         "url": str(remote), "branch": "pr", "expected_sha": "0" * 40,
+         "head_sha": sha},
     ]
     result = subprocess.run(workflow_command(root),
                             input="\n".join(map(json.dumps, requests)) + "\n",
@@ -238,11 +239,6 @@ def test_created_worktree_pushes_pinned_commit_to_local_remote(tmp_path):
     original_remote_sha = git(remote, "rev-parse", "refs/heads/pr")
     original_user_branch = git(root, "symbolic-ref", "HEAD")
     target = tmp_path / ".pr-maintenance/repo/pr-1"
-    env = environment(tmp_path)
-    env.update(
-        GIT_AUTHOR_DATE="2026-01-02T03:04:05+0000",
-        GIT_COMMITTER_DATE="2026-01-02T03:04:05+0000",
-    )
     commit_argv = [
         shutil.which("git"), "-c", "commit.gpgsign=false", "commit", "-am",
         "Pinned local maintenance",
@@ -252,32 +248,33 @@ def test_created_worktree_pushes_pinned_commit_to_local_remote(tmp_path):
         "Path('source.txt').write_text('maintained fixture\\n', encoding='utf-8'); "
         f"subprocess.run({commit_argv!r}, check=True)"
     )
-    requests = [
-        {"action": "create", "cwd": str(root), "timeout": 30,
-         "path": str(target), "pr": "1", "head_sha": original_remote_sha},
-        {"action": "owned", "cwd": str(root), "timeout": 30,
-         "path": str(target), "pr": "1"},
-        {"action": "run", "cwd": str(target), "timeout": 30,
-         "argv": [sys.executable, "-B", "-c", commit]},
-        {"action": "push", "cwd": str(target), "timeout": 60,
-         "url": str(remote), "branch": "pr", "expected_sha": original_remote_sha},
-        {"action": "close"},
-    ]
-    process = subprocess.run(
-        workflow_command(root),
-        input="\n".join(map(json.dumps, requests)) + "\n", cwd=tmp_path,
-        env=env, capture_output=True, text=True, encoding="utf-8", timeout=150,
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    values = [json.loads(line) for line in process.stdout.splitlines()]
-    statuses = [value["status"] for value in values]
-    assert statuses == ["LOCKED", "OWNED", "OWNED", "COMPLETED", "COMPLETED", "CLOSED"]
-    assert values[3]["exit_code"] == values[4]["exit_code"] == 0
+    with workflow_session(tmp_path, root, 1) as (process, responses):
+        for request in (
+            {"action": "create", "cwd": str(root), "timeout": 30,
+             "path": str(target), "pr": "1", "head_sha": original_remote_sha},
+            {"action": "owned", "cwd": str(root), "timeout": 30,
+             "path": str(target), "pr": "1"},
+            {"action": "run", "cwd": str(target), "timeout": 30,
+             "argv": [sys.executable, "-B", "-c", commit]},
+        ):
+            send_request(process, request)
+            result = receive_response(responses)
+            assert result["status"] in ("OWNED", "COMPLETED"), result
+            if request["action"] == "run":
+                assert result["exit_code"] == 0, result
+        pinned_sha = git(target, "rev-parse", "HEAD")
+        assert pinned_sha != original_remote_sha
+        send_request(process, {
+            "action": "push", "cwd": str(target), "timeout": 60,
+            "url": str(remote), "branch": "pr", "expected_sha": original_remote_sha,
+            "head_sha": pinned_sha,
+        })
+        result = receive_response(responses)
+        assert result["status"] == "COMPLETED" and result["exit_code"] == 0, result
     remote_branch_sha = git(remote, "rev-parse", "refs/heads/pr")
     owned_worktree_sha = git(target, "rev-parse", "HEAD")
     original_user_branch_sha = git(root, "rev-parse", original_user_branch)
-    assert remote_branch_sha == owned_worktree_sha
-    assert remote_branch_sha != original_remote_sha
+    assert remote_branch_sha == owned_worktree_sha == pinned_sha
     assert original_user_branch_sha == original_remote_sha
     assert git(root, "symbolic-ref", "HEAD") == original_user_branch
     assert git(target, "rev-parse", "HEAD^") == original_remote_sha
@@ -883,9 +880,11 @@ def test_different_pr_workers_repair_rebase_and_push_concurrently(tmp_path):
             assert result["status"] == "COMPLETED", result
             assert result["exit_code"] == 0, result
         for pr, (process, _responses), target in zip((1, 2), sessions, targets):
+            repaired = git(target, "rev-parse", "HEAD")
             send_request(process, {
                 "action": "push", "cwd": str(target), "timeout": 30,
-                "url": str(remote), "branch": f"pr-{pr}", "expected_sha": original_sha,
+                "url": str(remote), "branch": f"pr-{pr}",
+                "expected_sha": original_sha, "head_sha": repaired,
             })
         for _process, responses in sessions:
             result = receive_response(responses)

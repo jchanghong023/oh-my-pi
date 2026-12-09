@@ -12,6 +12,7 @@ import { AgentSession, SessionBusyError } from "@oh-my-pi/pi-coding-agent/sessio
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { isTranscriptEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, SessionLeaseUnavailableError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { removeWithRetries, spillUrl } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
 
@@ -194,6 +195,40 @@ describe("AgentSession.fork(entryId)", () => {
 			userEval.abort();
 			capture.resolve();
 			await captureRun;
+		},
+	);
+
+	it.each([
+		["the whole session", true],
+		["an entry", false],
+	] as const)(
+		"returns the new-session lease error and keeps the old session on a failed %s fork",
+		async (_label, wholeSession) => {
+			const { session: seeded, forkAt } = await createSeededSession();
+			const manager = seeded.sessionManager;
+			const sourceId = manager.getSessionId();
+			const sourceFile = seeded.sessionFile!;
+			const realClaim = FileSessionStorage.prototype.claimSession;
+			vi.spyOn(FileSessionStorage.prototype, "claimSession").mockImplementation(function (
+				this: FileSessionStorage,
+				id,
+				file,
+				options,
+			) {
+				if (id === sourceId) return realClaim.call(this, id, file, options);
+				throw new SessionLeaseUnavailableError(id, new Error("unsafe ownership directory"));
+			});
+
+			const fork = wholeSession ? seeded.fork(undefined, { requireIdle: true }) : seeded.fork(forkAt);
+			await expect(fork).rejects.toBeInstanceOf(SessionLeaseUnavailableError);
+
+			expect(manager.getSessionId()).toBe(sourceId);
+			expect(manager.getSessionFile()).toBe(sourceFile);
+			await expectNoNewSessionFile(seeded, sourceFile);
+			// The old session still owns its lease and persists a later turn.
+			manager.appendMessage({ role: "user", content: "after failed fork", timestamp: Date.now() });
+			await manager.flush();
+			expect(await Bun.file(sourceFile).text()).toContain("after failed fork");
 		},
 	);
 

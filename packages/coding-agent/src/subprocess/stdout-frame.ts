@@ -33,13 +33,58 @@ function frameType(message: unknown): string | undefined {
 	return typeof type === "string" ? type : undefined;
 }
 
-export function encodeWorkerStdoutFrame(message: unknown): string {
+/** A machine frame too large to transfer; callers turn it into a failure for that id. */
+export class WorkerStdoutFrameTooLargeError extends Error {
+	readonly frameType: string;
+	readonly frameId: string | undefined;
+	readonly runId: string | undefined;
+	readonly chars: number;
+
+	constructor(info: { frameType: string; frameId?: string; runId?: string; chars: number; limit: number }) {
+		super(
+			`Worker stdout ${info.frameType} frame (${info.chars} chars) exceeds the ${info.limit}-char transfer limit`,
+		);
+		this.name = "WorkerStdoutFrameTooLargeError";
+		this.frameType = info.frameType;
+		this.frameId = info.frameId;
+		this.runId = info.runId;
+		this.chars = info.chars;
+	}
+}
+
+function frameCorrelation(message: unknown): { type?: string; id?: string; runId?: string } {
+	if (typeof message !== "object" || message === null) return {};
+	const record = message as Record<string, unknown>;
+	return {
+		type: typeof record.type === "string" ? record.type : undefined,
+		id: typeof record.id === "string" ? record.id : undefined,
+		runId: typeof record.runId === "string" ? record.runId : undefined,
+	};
+}
+
+export function encodeWorkerStdoutFrame(message: unknown, maxLineChars: number = WORKER_STDOUT_MAX_LINE_CHARS): string {
+	const wrap = (prefix: string, body: string): string => {
+		const line = `${prefix}${body}`;
+		// Both delimiter newlines are part of the on-wire frame.
+		const chars = line.length + 2;
+		if (chars > maxLineChars) {
+			const correlation = frameCorrelation(message);
+			throw new WorkerStdoutFrameTooLargeError({
+				frameType: correlation.type ?? "unknown",
+				frameId: correlation.id,
+				runId: correlation.runId,
+				chars,
+				limit: maxLineChars,
+			});
+		}
+		return `\n${line}\n`;
+	};
 	const type = frameType(message);
 	if (type !== undefined && VALUE_BEARING_FRAME_TYPES.has(type)) {
 		const body = serialize(message, { binaryType: "nodebuffer" }).toString("base64");
-		return `\n${WORKER_STDOUT_BINARY_FRAME_PREFIX}${body}\n`;
+		return wrap(WORKER_STDOUT_BINARY_FRAME_PREFIX, body);
 	}
-	return `\n${WORKER_STDOUT_FRAME_PREFIX}${JSON.stringify(message)}\n`;
+	return wrap(WORKER_STDOUT_FRAME_PREFIX, JSON.stringify(message));
 }
 
 export function decodeWorkerStdoutFrame(line: string): WorkerStdoutFrame | undefined {
@@ -56,5 +101,64 @@ export function decodeWorkerStdoutFrame(line: string): WorkerStdoutFrame | undef
 		return { kind: "json", message: JSON.parse(line.slice(WORKER_STDOUT_FRAME_PREFIX.length)) as unknown };
 	} catch {
 		return undefined;
+	}
+}
+
+/**
+ * Largest single stdout line retained by the parent. Value-bearing frames are
+ * base64 structured clones; the largest legal one carries a 16 MiB inline
+ * artifact (~22 MiB encoded), so this leaves headroom without letting a raw
+ * write with no newline grow the buffer without bound.
+ */
+export const WORKER_STDOUT_MAX_LINE_CHARS = 64 * 1024 * 1024;
+
+/**
+ * Incremental newline scanner for a worker stdout shared by framed messages
+ * and raw/native writes. Each push emits complete lines; an unterminated line
+ * past `maxLineChars` is dropped and scanning resyncs at its newline, so
+ * frames written after the oversized run still reach the subscriber. The
+ * remainder is copied once per push, never once per line.
+ */
+export class WorkerStdoutLineScanner {
+	#pending = "";
+	#dropping = false;
+	#onLine: (line: string) => void;
+
+	constructor(
+		onLine: (line: string) => void,
+		private readonly maxLineChars: number = WORKER_STDOUT_MAX_LINE_CHARS,
+	) {
+		this.#onLine = onLine;
+	}
+
+	push(text: string): void {
+		if (!text) return;
+		let start = 0;
+		if (this.#dropping) {
+			const newline = text.indexOf("\n");
+			if (newline < 0) return;
+			this.#dropping = false;
+			start = newline + 1;
+		}
+		this.#pending += text.slice(start);
+		let cursor = 0;
+		for (;;) {
+			const newline = this.#pending.indexOf("\n", cursor);
+			if (newline < 0) break;
+			if (newline - cursor <= this.maxLineChars) this.#onLine(this.#pending.slice(cursor, newline));
+			cursor = newline + 1;
+		}
+		if (cursor > 0) this.#pending = this.#pending.slice(cursor);
+		if (this.#pending.length > this.maxLineChars) {
+			this.#pending = "";
+			this.#dropping = true;
+		}
+	}
+
+	/** Emit a final unterminated line at EOF unless it was already dropped. */
+	flush(): void {
+		if (this.#pending && !this.#dropping) this.#onLine(this.#pending);
+		this.#pending = "";
+		this.#dropping = false;
 	}
 }

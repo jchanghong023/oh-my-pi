@@ -433,7 +433,7 @@ SOFTWARE.
           finished = !!terminalError;
           sendButton.disabled = finished;
           cancelButton.disabled = finished;
-          setStatus('error', terminalError ? terminalError + ' 绘图已保留。' : message + ' 绘图已保留，请重试。');
+          setStatus('error', terminalError ? terminalError + ' 绘图未送达，也未保存。' : message + ' 绘图已保留，请重试。');
         }
         xhr.open('POST', endpoint + action, true);
         xhr.setRequestHeader('Content-Type', 'text/plain;charset=UTF-8');

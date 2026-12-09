@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { OpenAICompletionsOptions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai/types";
@@ -7,6 +9,7 @@ import {
 	readCodeAgentRegistryToken,
 	streamCodeAgent,
 } from "../../src/config/codeagent-provider";
+import { windowsSystemDirectory } from "../../src/utils/windows-system-program";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 
 const TOKEN_A = "synthetic-codeagent-token-a";
@@ -86,11 +89,25 @@ describe("CodeAgent credentials", () => {
 		() => {
 			const previousOffline = process.env.OMP_OFFLINE;
 			const envKey = "JCH_CODEAGENT3_X_AUTH_TOKEN";
+			const injectedSystemRoot = "Z:\\InjectedFakeWindows\\System32";
+			const previousSystemRoot = process.env.SystemRoot;
+			const previousSystemRootUpper = process.env.SYSTEMROOT;
 			const previousToken = process.env[envKey];
 			const registry = spyOn(Bun, "spawnSync");
+			const systemDir = windowsSystemDirectory();
+			const expectedReg = path.win32.join(systemDir, "reg.exe");
+			expect(path.win32.isAbsolute(systemDir)).toBe(true);
+			expect(path.win32.basename(systemDir).toLowerCase()).toBe("system32");
+			expect(systemDir.toLowerCase()).not.toContain("injectedfakewindows");
+			expect(fs.existsSync(expectedReg)).toBe(true);
 			try {
 				restoreEnvValue("OMP_OFFLINE", undefined);
 				restoreEnvValue(envKey, "untrusted-inherited-token");
+				// Simulate the dotenv injection path in pi-utils/env.ts: neither
+				// spelling of SystemRoot may steer the trusted program path.
+				restoreEnvValue("SystemRoot", injectedSystemRoot);
+				restoreEnvValue("SYSTEMROOT", injectedSystemRoot);
+				expect(windowsSystemDirectory()).toBe(systemDir);
 				registry.mockReturnValue({
 					stdout: Buffer.from(`\r\nHKEY_CURRENT_USER\\Environment\r\n    ${envKey}    REG_SZ    ${TOKEN_A}\r\n`),
 					exitCode: 0,
@@ -98,7 +115,7 @@ describe("CodeAgent credentials", () => {
 				} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
 				expect(readCodeAgentRegistryToken()).toBe(TOKEN_A);
 				expect(registry).toHaveBeenLastCalledWith(
-					["reg.exe", "query", "HKCU\\Environment", "/v", envKey],
+					[expectedReg, "query", "HKCU\\Environment", "/v", envKey],
 					expect.anything(),
 				);
 
@@ -112,6 +129,8 @@ describe("CodeAgent credentials", () => {
 				registry.mockRestore();
 				restoreEnvValue(envKey, previousToken);
 				restoreEnvValue("OMP_OFFLINE", previousOffline);
+				restoreEnvValue("SystemRoot", previousSystemRoot);
+				restoreEnvValue("SYSTEMROOT", previousSystemRootUpper);
 			}
 		},
 	);

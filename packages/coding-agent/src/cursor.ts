@@ -703,7 +703,7 @@ function resolveMcpTool(
 ): { tool: CursorBridgeTool | undefined; preferReplace: boolean } {
 	const preferReplace = cursorMcpPrefersReplaceEdit(toolName, args);
 	const tool = preferReplace
-		? options.getEditReplaceTool?.()
+		? options.getEditReplaceTool?.(true)
 		: (options.getExecutableTool?.(toolName) ?? options.tools.get(toolName));
 	return { tool, preferReplace };
 }
@@ -1300,6 +1300,12 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const toolCallId = decodeToolCallId(call.toolCallId);
 		const args = mcpCallArgs(call);
 		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
+		// Native MCP frames can arrive regardless of the model-facing catalog, so
+		// they need the same roster gate as every other native frame. A
+		// replace-shaped edit executes as `edit`, not under the injected name.
+		if (!isNativeToolAllowed(this.options, preferReplace ? "edit" : toolName)) {
+			return disallowedNativeToolResult(toolCallId, toolName);
+		}
 		if (preferReplace) {
 			if (!tool) {
 				const availableTools = Array.from(this.options.tools.keys()).filter(name => name.startsWith("mcp__"));
@@ -1348,6 +1354,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const args = mcpCallArgs(call);
 		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
 		if (!tool) return false;
+		if (!isNativeToolAllowed(this.options, preferReplace ? "edit" : toolName)) return false;
 		const context = this.options.getToolContext?.();
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
 		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;

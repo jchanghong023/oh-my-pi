@@ -270,22 +270,7 @@ export class UiHelpers {
 	 */
 	showStatus(message: string, options?: ShowStatusOptions): void {
 		const transcript = this.ctx.shell.transcript;
-		const action = options?.action;
-		const factory = () =>
-			jsx(StatusNotice, {
-				message,
-				...(options?.dim === false ? {} : { color: "dim" }),
-				...(options?.toast === false ? { toast: false } : {}),
-				...(action
-					? {
-							action: { act: action.act, label: action.label },
-							onAction: (act: string) => {
-								if (act === action.act) action.run();
-							},
-						}
-					: {}),
-			});
-
+		const factory = this.#statusFactory(message, options);
 		const key = options?.key;
 		if (key !== undefined) {
 			const keyed = this.#keyedStatuses.get(key);
@@ -300,6 +285,39 @@ export class UiHelpers {
 		if (collapse) this.#withdrawLastStatus();
 		const block = this.#presentNotice(factory);
 		this.#lastStatus = collapse ? { block, message } : undefined;
+	}
+
+	/**
+	 * Replace one named status in place even when later transcript blocks sit below it.
+	 * Only that key's line is touched; other keys and their history semantics stay as-is.
+	 * A line already in scrollback is immutable, so it gets a fresh notice instead.
+	 */
+	replaceStatus(key: string, message: string, options?: ShowStatusOptions): void {
+		const keyed = this.#keyedStatuses.get(key);
+		const transcript = this.ctx.shell.transcript;
+		if (keyed === undefined || !transcript.blocks().includes(keyed) || transcript.retired(keyed)) {
+			this.showStatus(message, { ...options, key });
+			return;
+		}
+		this.#keyedStatuses.set(key, this.#replace(keyed, this.#statusFactory(message, options)));
+	}
+
+	#statusFactory(message: string, options?: ShowStatusOptions): () => ReturnType<typeof jsx> {
+		const action = options?.action;
+		return () =>
+			jsx(StatusNotice, {
+				message,
+				...(options?.dim === false ? {} : { color: "dim" }),
+				...(options?.toast === false ? { toast: false } : {}),
+				...(action
+					? {
+							action: { act: action.act, label: action.label },
+							onAction: (act: string) => {
+								if (act === action.act) action.run();
+							},
+						}
+					: {}),
+			});
 	}
 
 	/** Withdraw the last collapsible status (a progress line such as "Transcribing...") once it is moot. */

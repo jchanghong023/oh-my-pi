@@ -879,6 +879,8 @@ export interface InteractiveModeContext {
 	 */
 	resetTranscript(): void;
 	showStatus(message: string, options?: ShowStatusOptions): void;
+	/** Replace a named status in place even when other transcript blocks follow it. */
+	replaceStatus(key: string, message: string, options?: ShowStatusOptions): void;
 	/** Show the ctrl+p role chip track above the editor, `activeIndex` filled. */
 	showModelCycleTrack(segments: readonly TrackSegment[], activeIndex: number): void;
 	showError(message: string): void;
