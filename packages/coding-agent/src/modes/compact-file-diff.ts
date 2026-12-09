@@ -15,6 +15,7 @@ import { isUserAuthoredMessage } from "../session/messages";
 import {
 	asyncJobState,
 	isSettledJobFrame,
+	type JobResultData,
 	jobResults,
 	type ToolResultFrame,
 } from "../session/transcript/tool-execution";
@@ -246,7 +247,7 @@ export class CompactFileDiff {
 		if (start >= 0) {
 			const { viewSession } = this.ctx;
 			let updates: readonly Extract<AgentSessionEvent, { type: "tool_execution_update" }>[] | undefined;
-			let recorded: ReturnType<typeof jobResults> | undefined;
+			let recorded: Map<string, JobResultData> | undefined;
 			for (let index = start + 1; index < messages.length; index++) {
 				const message = messages[index]!;
 				if (message.role === "assistant") {

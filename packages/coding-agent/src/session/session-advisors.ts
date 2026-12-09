@@ -290,7 +290,7 @@ const ACCEPTANCE_AUTHORIZATION = [
 
 interface AcceptanceTask {
 	lastReminderAt?: number;
-	timer?: ReturnType<typeof setTimeout>;
+	timer?: NodeJS.Timeout;
 	pendingReminder?: AcceptanceReview;
 	completed?: boolean;
 }

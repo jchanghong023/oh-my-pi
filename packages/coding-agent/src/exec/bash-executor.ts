@@ -297,6 +297,11 @@ export interface DirenvPreflightOptions {
 	commandPrefix?: string | undefined;
 }
 
+interface DirenvPreflightResult {
+	command: string;
+	env: Record<string, string> | undefined;
+}
+
 /**
  * Load the repo's direnv/devenv env and fold it into a `(command, env)` pair so
  * every bash backend (one-shot `executeBash`, ACP client terminal, PTY) exposes
@@ -313,7 +318,7 @@ export async function applyDirenvPreflight(
 	command: string,
 	cwd: string,
 	opts: DirenvPreflightOptions,
-): Promise<{ command: string; env: Record<string, string> | undefined }> {
+): Promise<DirenvPreflightResult> {
 	const withPrefix = (line: string): string => (opts.commandPrefix ? `${opts.commandPrefix} ${line}` : line);
 	// A positive caller deadline clamps the direnv load below its full budget so
 	// a cold `.envrc` can't outlast a short-timeout command; `0`/undefined means
@@ -877,7 +882,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}),
 		] as const);
 	const userSignal = options?.signal;
-	let prepared: Awaited<ReturnType<typeof prepare>> | undefined;
+	let prepared: [snapshotPath: string | null, direnv: DirenvPreflightResult] | undefined;
 	if (captureModules) {
 		const startupTimeout = startupBudgetMs === undefined ? undefined : AbortSignal.timeout(startupBudgetMs);
 		const startupSignal =

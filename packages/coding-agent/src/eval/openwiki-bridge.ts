@@ -29,7 +29,7 @@ import {
 	type OpenWikiActivation,
 	updateOpenWikiScope,
 } from "../openwiki/activation";
-import { createOpenWikiSession, type OpenWikiApprovalScope } from "../openwiki/core";
+import { createOpenWikiSession, type OpenWikiApprovalScope, type OpenWikiSession } from "../openwiki/core";
 import { cfgEvalJs } from "./settings";
 interface OpenWikiApprovalSubject {
 	readonly name: string;
@@ -140,9 +140,9 @@ async function approveOpenWikiScope(
 	if (answer === "deny") throw new ToolError("OpenWiki operation was rejected by the user.");
 }
 
-const coreSessions = new WeakMap<ToolSession, ReturnType<typeof createOpenWikiSession>>();
+const coreSessions = new WeakMap<ToolSession, OpenWikiSession>();
 
-function coreSessionFor(session: ToolSession): ReturnType<typeof createOpenWikiSession> {
+function coreSessionFor(session: ToolSession): OpenWikiSession {
 	let core = coreSessions.get(session);
 	if (!core) {
 		core = createOpenWikiSession();
