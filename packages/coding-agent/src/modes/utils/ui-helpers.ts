@@ -11,6 +11,7 @@ import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "..
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
+import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
@@ -44,6 +45,7 @@ import {
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
+import { stepSummariesFromUsage } from "../../step-summary/step-summarizer";
 import type { UsageRowProps } from "../../ui/overlays/panels/usage-row";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
@@ -62,6 +64,7 @@ import {
 	cfgDisplayCollapseCompacted,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
+	cfgDisplayStepSummaries,
 	cfgTerminalShowImages,
 } from "../settings";
 import { buildSkillCommandPrompt, isKnownSkillCommand } from "../skill-command";
@@ -510,6 +513,17 @@ export class UiHelpers {
 		let pendingUsage: UsageRowProps | undefined;
 		let pendingReadUsageCallIds: string[] | undefined;
 		let turnStartedAt: number | undefined;
+		// Captions come from the `step-summary` usage entries of the selected branch's steps; one saved for a step
+		// a rewind left off the branch stays hidden.
+		const { viewSession } = ctx;
+		const obfuscator = isLocalAgentSession(viewSession) ? viewSession.obfuscator : undefined;
+		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
+			? stepSummariesFromUsage(
+					viewSession.sessionManager.getBranch(),
+					viewSession.sessionManager.getEntries(),
+					text => obfuscator?.deobfuscate(text) ?? text,
+				)
+			: undefined;
 		// Rebuild-time mirror of the controller's turn tally: the message that ends
 		// a run gets the turn's totals, and with them the native footer under its
 		// answer (`⧉ · 12.4s · 19K tok this turn`) whose Copy copies the answer.
@@ -529,7 +543,8 @@ export class UiHelpers {
 				sealReadGroup();
 				// A usage row closes the displacement window: the poll above it stays, sealed (#12248).
 				resolveWaitingPoll();
-				ctx.present(() => usageRowBlock(metrics));
+				const summary = timestamp === undefined ? undefined : stepSummaries?.get(timestamp);
+				ctx.present(() => usageRowBlock({ ...metrics, summary }));
 			}
 			pendingUsage = undefined;
 			pendingReadUsageCallIds = undefined;
