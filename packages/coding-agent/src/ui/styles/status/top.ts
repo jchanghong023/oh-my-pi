@@ -111,7 +111,8 @@ export function statusOverflow(cx: PaintContext, segs: readonly UiNode[], fit: S
 	let row = "";
 	let used = 0;
 	for (const seg of segs) {
-		if (shown.has(seg)) continue;
+		// The task-goal stage is deliberately droppable: wrapping it would add a row the bar must not grow.
+		if (shown.has(seg) || seg.key() === "task_goal") continue;
 		let text = cx.paint(seg, width).rows[0] ?? "";
 		if (!text) continue;
 		// A look that cannot fit the row (a wide icon, a path prefix) is cut here,
@@ -261,7 +262,7 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 		look.contextLine === "embedded" &&
 		look.context.window > 0 &&
 		segs.some(isContext) &&
-		segs.some(seg => !isContext(seg) && seg.key() !== "jobs");
+		segs.some(seg => !isContext(seg) && seg.key() !== "jobs" && seg.key() !== "task_goal");
 	if (embedded) segs = segs.filter(seg => !isContext(seg));
 	const gaugeWidth = embedded ? embeddedWidth(look.context) : 0;
 

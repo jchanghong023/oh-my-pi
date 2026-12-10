@@ -198,6 +198,11 @@ export interface StatusFacts {
 	readonly promptCache?: PromptCacheStatus;
 	/** Extension statuses, ordered by key. */
 	readonly hooks: readonly string[];
+	/**
+	 * The `/task-goal` stage text, drawn as the bar's lowest-priority one-line
+	 * segment (never as a hook row, and never wrapped onto a row of its own).
+	 */
+	readonly taskGoalStatus?: string;
 }
 
 /**

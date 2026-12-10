@@ -42,6 +42,7 @@
 - Search `/tree` by tool intent and open a stored tool call's input, result, and status with `Alt+Enter`.
 - Added `/workspace`, `/minimal`, `/jchime`, `/sketch`, and `/loopn` for write-scope reminders, scoped prompts, draft drawings, and ordered prompt loops.
 - Added `/goal-autopilot` for unattended goals with token budgets, pause and resume, and a 60-second timeout for unanswered forms.
+- Added terminal-only `/task-goal set <objective>`, `/task-goal clear`, and `/task-goal config`: the full objective and supervision state persist on the session branch, an independent `@smol` supervisor reviews only after the agent truly finishes, gaps or permission stalls continue as ordinary user messages, manual stop pauses the goal, and the status line shows one short Chinese stage (`目标执行中`, `监督验收中`, `复核 X/Y · N秒`, `待复核`, `目标已暂停`, `目标已完成`) without the goal text. Sessions without a goal behave as before.
 - Added `/ultrathink`, `/orchestrate`, and `/workflowz` to send a task with an explicit working mode.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
 - On Windows, manually select CodeAgent with the current user's registry credentials or Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.

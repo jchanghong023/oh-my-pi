@@ -127,6 +127,7 @@ import {
 } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
+import type { TaskGoalState } from "../session/task-goal";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
 import type { CompactMode, ShakeMode } from "../session/compaction";
@@ -604,6 +605,33 @@ type LiveUiSettings = SettingValueOf<typeof cfgLiveUiSettings>;
 const STILL_CLOSING_DELAY_MS = 3_000;
 /** Status-line row of the `/schedule`d prompts' countdown. */
 const SCHEDULED_PROMPTS_STATUS_KEY = "omp.schedule";
+/** The single short `/task-goal` stage row; its Chinese wording is fixed by the task-goal spec. */
+const TASK_GOAL_STATUS_KEY = "omp.task-goal";
+
+/** One-line `/task-goal` stage: no goal text, criteria, or diagnostics, and no more rows. */
+function taskGoalStageText(state: TaskGoalState | undefined, now: number): string | undefined {
+	if (!state) return undefined;
+	switch (state.phase) {
+		case "executing":
+			return "目标执行中";
+		case "checking":
+			return "监督验收中";
+		case "waiting": {
+			const review = state.review;
+			if (!review || review.dueAt === undefined) return "待复核";
+			const index = Math.min(review.config.reviewCount, review.passed + 1);
+			const remaining = Math.max(0, Math.ceil((review.dueAt - now) / 1000));
+			return `复核 ${index}/${review.config.reviewCount} · ${remaining}秒`;
+		}
+		case "pending":
+			return "待复核";
+		case "paused":
+			return "目标已暂停";
+		case "complete":
+			return "目标已完成";
+	}
+	return undefined;
+}
 const STARTUP_BACKGROUND_QUIET_MS = 150;
 const STARTUP_BACKGROUND_MAX_DELAY_MS = 1_000;
 const JUDGMENT_BATCH_PROGRESS_RETAIN_MS = 1_000;
@@ -1414,6 +1442,14 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Leaving restored the local transcript while the guest held it, so its blocks re-ask the presenters. */
 	setCollabGuest(guest: CollabGuestLink | undefined): void {
 		this.#collabGuest = guest;
+		// `/task-goal` supervision is host-only; a replica never starts checks or timers.
+		if (guest) {
+			this.#taskGoalAttached = false;
+			this.session.suspendTaskGoal();
+			this.#refreshTaskGoalStatus();
+		} else {
+			this.#syncTaskGoalAttachment();
+		}
 		if (!guest) this.#syncTranscriptPresenters();
 	}
 	#streamPublisher: StreamPublisher | undefined;
@@ -1654,6 +1690,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	clearTransientSessionUi(options?: { viewOnly?: boolean; sessionReplaced?: boolean }): void {
+		// A focus attach/detach is the terminal's ownership handover for `/task-goal`.
+		if (options?.viewOnly) this.#syncTaskGoalAttachment();
 		this.#hideSessionInfo();
 		this.#working.clear();
 		this.#compactDock.clear();
@@ -1694,6 +1732,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	#mouseCapture = false;
 	#linkBrowser: { replies: Signal<readonly LinkReply[]>; handle: OverlayHandle } | undefined;
 	#observerUiSyncTimer?: NodeJS.Timeout;
+	/** Repaints the `/task-goal` review countdown once a second while a review waits. */
+	#taskGoalStatusTimer?: NodeJS.Timeout;
+	/** Whether the view currently shows the main session, whose goal the terminal supervises. */
+	#taskGoalAttached = false;
 	/** Feeds the dock tray; idle unless a native host advertises `tray`. */
 	readonly #tray: TrayFeed;
 	/** The fleet's threads in the transcript: unfolded agents and job cards, mention states, receipts. */
@@ -2742,6 +2784,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#idleMaintenanceActivity.ready = true;
 		if (!options.suppressWelcomeIntro) this.playWelcomeIntro();
 		this.syncIdleMaintenanceView();
+		// The main view starts attached: restore/arm `/task-goal` supervision before the first prompt.
+		this.#syncTaskGoalAttachment();
 		this.#scheduleStartupBackground(options.startupBackgroundWork);
 	}
 
@@ -6853,6 +6897,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#cancelTodoAutoClearTimer();
 		this.#cancelObserverUiSyncTimer();
 		this.cancelGoalContinuation();
+		this.#stopTaskGoalStatusTimer();
+		this.session.suspendTaskGoal();
+		this.setHookStatus(TASK_GOAL_STATUS_KEY, undefined);
 		clearInterval(this.#jobsSheetTimer);
 		this.#jobsSheetTimer = undefined;
 		this.#sttController?.dispose();
@@ -8520,6 +8567,48 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	setHookStatus(key: string, text: string | undefined): void {
 		this.#extensionUiController.setHookStatus(key, text);
+	}
+
+	#stopTaskGoalStatusTimer(): void {
+		clearTimeout(this.#taskGoalStatusTimer);
+		this.#taskGoalStatusTimer = undefined;
+	}
+
+	/** Project the main session's `/task-goal` phase onto the one existing status row, with a scoped countdown. */
+	#refreshTaskGoalStatus(): void {
+		this.#stopTaskGoalStatusTimer();
+		if (!this.#taskGoalAttached || this.viewSession !== this.session) {
+			this.setHookStatus(TASK_GOAL_STATUS_KEY, undefined);
+			return;
+		}
+		const state = this.session.taskGoalState;
+		this.setHookStatus(TASK_GOAL_STATUS_KEY, taskGoalStageText(state, Date.now()));
+		const dueAt = state?.phase === "waiting" ? state.review?.dueAt : undefined;
+		if (dueAt === undefined) return;
+		const tick = (): void => {
+			const current = this.session.taskGoalState;
+			const currentDueAt = current?.phase === "waiting" ? current.review?.dueAt : undefined;
+			if (currentDueAt === undefined) {
+				this.#refreshTaskGoalStatus();
+				return;
+			}
+			this.setHookStatus(TASK_GOAL_STATUS_KEY, taskGoalStageText(current, Date.now()));
+			// The supervisor's own change callback ends the countdown; until then 0秒 is the last frame.
+			if (Date.now() >= currentDueAt) return;
+			this.#taskGoalStatusTimer = setTimeout(tick, 1_000);
+			this.#taskGoalStatusTimer.unref?.();
+		};
+		this.#taskGoalStatusTimer = setTimeout(tick, Math.min(1_000, Math.max(0, dueAt - Date.now())));
+		this.#taskGoalStatusTimer.unref?.();
+	}
+
+	/** Attach or detach the goal supervisor as the view moves between the main and another session. */
+	#syncTaskGoalAttachment(): void {
+		const attached = !this.collabGuest && this.viewSession === this.session;
+		this.#taskGoalAttached = attached;
+		if (attached) this.session.enableTaskGoal(() => this.#refreshTaskGoalStatus());
+		else this.session.suspendTaskGoal();
+		this.#refreshTaskGoalStatus();
 	}
 
 	/**

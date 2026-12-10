@@ -63,6 +63,11 @@ export interface SideRequest {
 	 * transcript never takes a rationed slot the session's own next request could be waiting for.
 	 */
 	avoidCappedProviders?: boolean;
+	/**
+	 * Maximum models this request may actually send to (a failed reply counts). Unset tries the whole chain;
+	 * a caller that needs one bounded attempt passes `1` instead of relying on the chain's own fallbacks.
+	 */
+	maxAttempts?: number;
 }
 
 /**
@@ -71,8 +76,9 @@ export interface SideRequest {
  * alias), then `retry.fallbackChains.<role>`, else the role's built-in
  * defaults. A request with `localBoundary` whose primary is a local model
  * tries only that model; one with `avoidCappedProviders` skips capped
- * providers. Stops at the first reply that is not an error, so one request
- * may reach several models. Every attempt passes the cost gate and reaches
+ * providers; one with `maxAttempts` sends to at most that many models. Stops
+ * at the first reply that is not an error, so one request may reach several
+ * models. Every attempt passes the cost gate and reaches
  * `onUsage`. Offline mode (`models.offline`) keeps the chain on
  * `getSessionProvider`'s provider, and tries none without one.
  *
@@ -109,6 +115,8 @@ export async function completeSideRequest(
 	const chain = resolveRoleChain(request.role, settings, pool);
 	const candidates = request.localBoundary && chain[0]?.model.api === "local-inference" ? chain.slice(0, 1) : chain;
 	const capped = request.avoidCappedProviders ? cfgProvidersMaxInFlightRequests.get(settings) : undefined;
+	const maxAttempts = request.maxAttempts;
+	let attempts = 0;
 	for (const { model } of candidates) {
 		if (capped && (capped[model.provider] ?? 0) > 0) {
 			logger.debug("side request: skipping a provider capped by providers.maxInFlightRequests", {
@@ -118,7 +126,9 @@ export async function completeSideRequest(
 			});
 			continue;
 		}
+		if (maxAttempts !== undefined && attempts >= maxAttempts) break;
 		if (!(await modelRegistry.getApiKey(model, sessionId, { signal }))) continue;
+		attempts++;
 		costGate?.admit();
 		const streamOptions: SimpleStreamOptions = {
 			apiKey: modelRegistry.resolver(model, sessionId),

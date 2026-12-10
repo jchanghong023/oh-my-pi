@@ -32,6 +32,16 @@ import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { modelMentionSelector } from "../session/model-mention-syntax";
+import type { TaskGoalConfig } from "../session/task-goal";
+import {
+	cfgTaskGoalIntervalSeconds,
+	cfgTaskGoalMaxRetries,
+	cfgTaskGoalReviewCount,
+	readTaskGoalConfig,
+	TASK_GOAL_INTERVAL_SECONDS_MAX,
+	TASK_GOAL_MAX_RETRIES_MAX,
+	TASK_GOAL_REVIEW_COUNT_MAX,
+} from "../session/task-goal-settings";
 import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
@@ -305,6 +315,137 @@ const SAMPLING_PARAMETERS = [
 	accepts: (value: number) => boolean;
 }>;
 
+type TaskGoalConfigKey = "reviewCount" | "intervalSeconds" | "maxRetries";
+
+const TASK_GOAL_CONFIG_FIELDS: ReadonlyArray<{
+	key: TaskGoalConfigKey;
+	label: string;
+	max: number;
+}> = [
+	{ key: "reviewCount", label: "Extra reviews", max: TASK_GOAL_REVIEW_COUNT_MAX },
+	{ key: "intervalSeconds", label: "Review interval (seconds)", max: TASK_GOAL_INTERVAL_SECONDS_MAX },
+	{ key: "maxRetries", label: "Review retries", max: TASK_GOAL_MAX_RETRIES_MAX },
+];
+
+function taskGoalConfigValue(key: TaskGoalConfigKey, config: TaskGoalConfig): number {
+	return config[key];
+}
+
+function parseTaskGoalConfigValue(
+	field: (typeof TASK_GOAL_CONFIG_FIELDS)[number],
+	raw: string,
+): number | { error: string } {
+	const text = raw.trim();
+	if (!/^\d+$/.test(text)) return { error: `${field.label} must be a non-negative integer.` };
+	const value = Number(text);
+	if (!Number.isSafeInteger(value) || value > field.max) {
+		return { error: `${field.label} must be at most ${field.max}.` };
+	}
+	return value;
+}
+
+function setTaskGoalConfigValue(settings: Settings, key: TaskGoalConfigKey, value: number): void {
+	if (key === "reviewCount") cfgTaskGoalReviewCount.set(settings, value);
+	else if (key === "intervalSeconds") cfgTaskGoalIntervalSeconds.set(settings, value);
+	else cfgTaskGoalMaxRetries.set(settings, value);
+}
+
+function formatTaskGoalConfig(config: TaskGoalConfig): string {
+	return `Task goal checks: extra reviews ${config.reviewCount}, interval ${config.intervalSeconds}s, retries ${config.maxRetries}`;
+}
+
+/** `/task-goal config`: one dialog showing exactly the three review settings. */
+async function configureTaskGoal(runtime: TuiSlashCommandRuntime): Promise<void> {
+	const { ctx } = runtime;
+	const settings = ctx.settings;
+	const current = readTaskGoalConfig(settings);
+	const rows = TASK_GOAL_CONFIG_FIELDS.map(field => ({
+		field,
+		label: `${field.label}: ${taskGoalConfigValue(field.key, current)}`,
+	}));
+	const choice = await ctx.showHookSelector(
+		"Task goal checks",
+		rows.map(row => ({ label: row.label, description: `0–${row.field.max}` })),
+	);
+	if (choice === undefined) return;
+	const picked = rows.find(row => row.label === choice);
+	if (!picked) return;
+	const raw = await ctx.showHookInput(
+		`${picked.field.label} (0–${picked.field.max})`,
+		String(current[picked.field.key]),
+	);
+	if (raw === undefined || raw.trim() === "") return;
+	const value = parseTaskGoalConfigValue(picked.field, raw);
+	if (typeof value !== "number") {
+		ctx.showWarning(value.error);
+		return;
+	}
+	setTaskGoalConfigValue(settings, picked.field.key, value);
+	ctx.showStatus(formatTaskGoalConfig(readTaskGoalConfig(settings)));
+}
+
+/** Split `/task-goal <verb> <rest>` from the raw text so `set` keeps the objective's bytes. */
+function parseTaskGoalCommand(command: { text: string }): { verb: string; rest: string } {
+	const body = command.text.slice(1);
+	const separator = body.search(/[:\s]/);
+	if (separator === -1) return { verb: "", rest: "" };
+	let tail = body.slice(separator + 1).replace(/^[:\t ]+/, "");
+	const match = /^(\S+)([\s\S]*)$/.exec(tail);
+	if (!match) return { verb: "", rest: "" };
+	tail = (match[2] ?? "").replace(/^[ \t]+/, "");
+	if (tail.startsWith("\r\n")) tail = tail.slice(2);
+	else if (tail.startsWith("\n")) tail = tail.slice(1);
+	return { verb: match[1]!.toLowerCase(), rest: tail };
+}
+
+const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
+	name: "task-goal",
+	icon: "goal",
+	description: "Set a session goal checked independently after the agent finishes (terminal only)",
+	inlineHint: "set <objective> | clear | config",
+	allowArgs: true,
+	subcommands: subcommands({
+		set: ["Set or replace the session goal", "<objective>"],
+		clear: "Clear the session goal and its checks",
+		config: "Show or edit the three review settings",
+	}),
+	getTuiAutocompleteDescription: ({ ctx }) => `Task goal: ${ctx.session.taskGoalState?.phase ?? "off"}`,
+	handleTui: async (command, runtime) => {
+		const { ctx } = runtime;
+		clearSubmittedText(runtime);
+		const { verb, rest } = parseTaskGoalCommand(command);
+		if (verb === "set") {
+			if (!rest.trim()) {
+				ctx.showWarning("Usage: /task-goal set <objective>");
+				return;
+			}
+			try {
+				await ctx.session.setTaskGoal(rest, runtime.followUp ? "followUp" : "steer");
+			} catch (error) {
+				// A replace/clear between persisting this version and its delivery drops it by design.
+				if (!(error instanceof Error && error.name === "PromptDroppedError")) {
+					ctx.showError(errorMessage(error));
+				}
+			}
+			return;
+		}
+		if (verb === "clear") {
+			ctx.session.clearTaskGoal();
+			ctx.showStatus("Task goal cleared.");
+			return;
+		}
+		if (verb === "config") {
+			if (rest.trim()) {
+				ctx.showWarning("Usage: /task-goal config");
+				return;
+			}
+			await configureTaskGoal(runtime);
+			return;
+		}
+		ctx.showWarning("Usage: /task-goal set <objective> | clear | config");
+	},
+};
+
 export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "security",
@@ -404,6 +545,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	vibeModeToggle(),
 	...WORK_MODE_IDS.map(vibeModeToggle),
 	GOAL_MODE_SLASH_COMMAND,
+	TASK_GOAL_SLASH_COMMAND,
 	{
 		...GOAL_MODE_SLASH_COMMAND,
 		name: "goal-autopilot",

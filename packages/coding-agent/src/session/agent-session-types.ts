@@ -541,6 +541,10 @@ export interface PromptOptions {
 	attribution?: MessageAttribution;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
+	/** Internal `/task-goal set`: delivered as a user message, never lifts a manual pause. */
+	taskGoalSet?: boolean;
+	/** Internal task-goal continuation: agent-attributed user input the supervisor sent. */
+	taskGoalDelivery?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
 	solutionSpace?: string;
 	/**
@@ -634,6 +638,17 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/**
+	 * Internal controlled send (task-goal acceptance): only deliver onto an idle
+	 * session; a race with a new run drops instead of falling back to a queue.
+	 */
+	idleOnly?: boolean;
+	/** Deferred submission may be superseded before it reaches the agent. */
+	isStillCurrent?: () => boolean;
+	/** Internal `/task-goal set`: delivered as a user message, never lifts a manual pause. */
+	taskGoalSet?: boolean;
+	/** Internal task-goal continuation: agent-attributed user input the supervisor sent. */
+	taskGoalDelivery?: boolean;
 }
 
 /** Result from cycleModel(). */

@@ -62,6 +62,7 @@ export type StatusHookLook = {
 /** The bar's segments, in order, for `settings` over `facts`. */
 export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): StatusSeg[] {
 	const effective = effectiveStatusSettings(settings);
+	const taskGoalStatus = facts.taskGoalStatus ? sanitizeStatusText(facts.taskGoalStatus) : "";
 	const collect = (ids: readonly StatusLineSegmentId[]) =>
 		ids.flatMap(id => {
 			const segView = segmentView(id, facts, effective);
@@ -112,6 +113,16 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 			...view,
 		});
 	});
+	if (taskGoalStatus) {
+		out.push({
+			key: "task_goal",
+			side: "right",
+			// Lowest priority: it yields before every configured segment on a narrow bar.
+			priority: 0,
+			spans: [{ t: taskGoalStatus, s: "accent" }],
+			look: { pieces: [{ t: taskGoalStatus, s: "accent" }] },
+		});
+	}
 	return out;
 }
 

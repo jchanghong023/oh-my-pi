@@ -1321,6 +1321,8 @@ export class InputController {
 		} else if (this.ctx.cancelAsk()) {
 			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
 			this.ctx.lastEscapeTime = 0;
+		} else if (this.#pauseIdleTaskGoal()) {
+			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.composer.text().trim()) {
 			// Esc must not destroy an in-progress draft.
 			this.ctx.lastEscapeTime = 0;
@@ -1342,6 +1344,18 @@ export class InputController {
 				}
 			}
 		}
+	}
+
+	/**
+	 * Esc while the main agent is idle but `/task-goal` is still supervising (checking) or waiting to
+	 * review pauses the goal, as manual stop does. An active dialog keeps Esc; the live turn and
+	 * maintenance branches above already own it.
+	 */
+	#pauseIdleTaskGoal(): boolean {
+		if (this.ctx.editorAreaDialogOpen()) return false;
+		const phase = this.ctx.session.taskGoalState?.phase;
+		if (phase !== "checking" && phase !== "waiting") return false;
+		return this.ctx.session.pauseTaskGoal();
 	}
 
 	/** The double-← gesture on an empty composer. */
