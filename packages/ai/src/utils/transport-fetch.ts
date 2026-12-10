@@ -18,11 +18,6 @@ import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
-/** Set by wrappers adding sensitive credentials, before any transport-level debug tap. */
-export const SUPPRESS_RAW_REQUEST_DEBUG = Symbol("omp.suppressRawRequestDebug");
-
-type DebugRequestInit = RequestInit & { [SUPPRESS_RAW_REQUEST_DEBUG]?: true };
-
 type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
 
 /**
@@ -54,7 +49,6 @@ export function transportFetch(
 	const proxyUrl = getProxyForProvider(model.provider);
 	const company = model.provider === "company";
 	const ascend = model.provider === "ascend";
-	const suppressDebug = model.provider === "codeagent";
 	const pinnedOrigin = company || ascend ? new URL(model.baseUrl).origin : undefined;
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
@@ -87,11 +81,7 @@ export function transportFetch(
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
-		if (
-			suppressDebug ||
-			(init as DebugRequestInit | undefined)?.[SUPPRESS_RAW_REQUEST_DEBUG] ||
-			!isRequestDebugEnabled()
-		) {
+		if (!isRequestDebugEnabled()) {
 			return base(input, init);
 		}
 		const session = await createFetchRequestDebugSession(input, init);

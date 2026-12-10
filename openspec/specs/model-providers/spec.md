@@ -18,7 +18,15 @@
 
 #### Scenario: CodeAgent 凭据被拒绝
 - **WHEN** CodeAgent 请求因认证被拒绝
-- **THEN** 明确提示本次请求的认证被拒绝，不暴露原始响应或凭据；只重新读取一次注册表凭据，新值只用于后续请求，不重放失败请求。
+- **THEN** 终端错误使用固定文案提示本次请求的认证被拒绝；只重新读取一次注册表凭据，新值只用于后续请求，不重放失败请求。
+
+#### Scenario: CodeAgent 流式响应诊断
+- **WHEN** CodeAgent 开始返回思考、正文或工具调用的流式数据
+- **THEN** 请求诊断按通用机制接收原始流事件，并更新首事件状态。
+
+#### Scenario: CodeAgent HTTP 请求和响应转储
+- **WHEN** 启用 `PI_REQ_DEBUG=1` 并向 CodeAgent 发出 HTTP 请求
+- **THEN** 使用与其他模型相同的机制记录 HTTP 请求与响应，包括错误响应。
 
 ### Requirement: Windows Ascend 模型
 

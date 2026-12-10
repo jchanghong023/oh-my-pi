@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { OpenAICompletionsOptions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import type { AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessageEvent, Context, Model, RawSseEvent } from "@oh-my-pi/pi-ai/types";
 import {
 	CodeAgentTokenCache,
 	getCodeAgentModels,
@@ -81,6 +81,33 @@ test("CodeAgent sends the gateway output cap and records streamed reasoning usag
 		cache,
 	).result();
 	expect(requests[1]).toMatchObject({ max_tokens: 8, thinking: { type: "disabled" } });
+});
+
+test("CodeAgent forwards raw thinking frames to request diagnostics", async () => {
+	const events: RawSseEvent[] = [];
+	const thinking = JSON.stringify({
+		id: "fixture",
+		object: "chat.completion.chunk",
+		choices: [{ index: 0, delta: { reasoning_content: "checking the request" }, finish_reason: null }],
+	});
+	const result = await streamCodeAgent(
+		codeAgentModel(),
+		context,
+		{
+			fetch: async () =>
+				new Response(`data: ${thinking}\n\n${successSse()}`, {
+					headers: { "content-type": "text/event-stream" },
+				}),
+			onSseEvent: event => events.push(event),
+		},
+		new CodeAgentTokenCache(() => TOKEN_A),
+	).result();
+
+	expect(result.content).toContainEqual(
+		expect.objectContaining({ type: "thinking", thinking: "checking the request" }),
+	);
+	expect(events[0]).toMatchObject({ event: "chat.completion.chunk", data: thinking });
+	expect(events[0]?.raw).toContain(`data: ${thinking}`);
 });
 
 describe("CodeAgent credentials", () => {

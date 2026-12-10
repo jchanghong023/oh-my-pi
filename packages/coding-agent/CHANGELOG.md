@@ -173,7 +173,7 @@
 - Persistent XDG broker snapshots remain usable in company mode, and processes with different `OMP_CONFIG_ROOT` values cannot both claim the same transcript.
 - Company chat requests stay on the configured origin.
 - In company intranet mode, `OMP_COMPANY_EMBEDDING_API_URL` and `OMP_COMPANY_EMBEDDING_API_KEY` supply defaults only when Mnemopi memory and embeddings are enabled and no explicit embedding settings are supplied. Explicit settings take precedence; if the company defaults are unavailable and embeddings are otherwise unconfigured, the local multilingual model remains the default.
-- CodeAgent no longer captures raw responses.
+- CodeAgent reports raw stream events to request diagnostics, so the waiting indicator clears when thinking or output starts.
 - Public Spotlight uses `STENCIL_CLOUD_API_KEY` or cloud OAuth; custom gateways continue to use `STENCIL_API_KEY`.
 - Ascend requests use verified HTTPS.
 - Browser Act refuses stale targets after a tab navigates or another snapshot replaces the judged snapshot.

@@ -12,7 +12,8 @@
 ### Fixed
 
 - Windows CodeAgent includes gateway-reported reasoning tokens in usage details.
-- Company chat stays on its configured origin, and CodeAgent no longer writes raw request or response debug dumps.
+- Company chat stays on its configured origin.
+- `PI_REQ_DEBUG=1` records CodeAgent HTTP requests and responses in the same way as other providers.
 - Direct broker credential recovery cannot start an OAuth refresh in company offline mode. Reading the broker snapshot still works.
 - Windows system proxy routing now honors `ProxyOverride`, including `<local>`, without changing explicit proxy routes.
 - The Spotlight gateway uses a Stencil Cloud login or `STENCIL_CLOUD_API_KEY`. Generic Stencil and inbound gateway keys are not sent to Stencil Cloud.

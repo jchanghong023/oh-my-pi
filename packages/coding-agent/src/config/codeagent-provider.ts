@@ -4,7 +4,6 @@ import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { SUPPRESS_RAW_REQUEST_DEBUG } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
@@ -114,8 +113,6 @@ export function streamCodeAgent(
 		const inner = streamOpenAICompletions(model, context, {
 			...options,
 			apiKey: NO_AUTH_SENTINEL,
-			// 错误 SSE 不进入原始诊断日志；终端错误由底层安全归一化。
-			onSseEvent: undefined,
 			// CodeAgent 只允许凭据刷新层决定后续请求，传输层与空响应层都不重放本次请求。
 			maxHttpAttempts: 1,
 			acceptEmptyResponse: true,
@@ -130,8 +127,7 @@ export function streamCodeAgent(
 				headers.delete("api-key");
 				headers.delete("x-auth-token");
 				if (token) headers.set("x-auth-token", token);
-				const request = { ...init, headers, redirect: "error" as const, [SUPPRESS_RAW_REQUEST_DEBUG]: true };
-				return baseFetch(input, request);
+				return baseFetch(input, { ...init, headers, redirect: "error" });
 			},
 		});
 		for await (const event of inner) {
