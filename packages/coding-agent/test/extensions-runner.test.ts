@@ -485,7 +485,7 @@ describe("ExtensionRunner", () => {
 			const { loaded } = await setup({
 				"text-renderer.ts": ext(`pi.registerAssistantTextRenderer(context => context.text.toUpperCase());`),
 			});
-			expect(makeRunner(loaded, { settings: Settings.isolated({}) }).getAssistantTextRenderers()).toEqual([]);
+			expect(makeRunner(loaded, { settings: Settings.isolated() }).getAssistantTextRenderers()).toEqual([]);
 			expect(makeRunner(loaded).getAssistantTextRenderers()).toEqual([]);
 			const [renderer] = makeRunner(loaded, { settings: assistantTextOn() }).getAssistantTextRenderers();
 			expect(
@@ -518,7 +518,7 @@ describe("ExtensionRunner", () => {
 			expect(loadError("link-internal-hijack.ts")).toContain("reserved");
 			expect(loadError("link-drive-letter.ts")).toContain("two or more characters");
 
-			const off = makeRunner(loaded, { settings: Settings.isolated({}) });
+			const off = makeRunner(loaded, { settings: Settings.isolated() });
 			expect(off.getLinkSchemes()).toEqual([]);
 			expect(await off.emitLinkActivate("demo:open/1")).toBe(false);
 
@@ -996,7 +996,7 @@ describe("ExtensionRunner", () => {
 					const session: ToolSession = {
 						cwd: tempDir.path(),
 						hasUI: false,
-						settings: Settings.isolated({ "eval.autoBackground.enabled": false, "eval.tools.enabled": true }),
+						settings: Settings.isolated({ "eval.tools.enabled": true }),
 						getSessionFile: () => null,
 						getSessionSpawns: () => null,
 						getEvalSessionId: () => owner,
@@ -1061,7 +1061,7 @@ describe("ExtensionRunner", () => {
 				const bash = new BashTool({
 					cwd: tempDir.path(),
 					hasUI: false,
-					settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+					settings: Settings.isolated(),
 					getSessionFile: () => null,
 					getSessionSpawns: () => null,
 					toolCommands,

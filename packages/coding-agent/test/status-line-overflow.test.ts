@@ -69,6 +69,29 @@ describe("status line segments under pressure", () => {
 		expect(widths[4]).toBeGreaterThan(0);
 	});
 
+	it("keeps the head of the path when truncate is end", () => {
+		const cwd = "/home/user/monorepo-root/packages/very-long-package-name/src/deeply/nested/leaf";
+		const pathText = (truncate?: "start" | "end") =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { maxLength: 24, abbreviate: false, stripWorkPrefix: false, truncate } },
+			}) ?? "";
+		const head = pathText("end");
+		expect(head).toBe("/home/user/monorepo-roo…");
+		expect(head).not.toContain("leaf");
+		// Cut in terminal cells, so wide path components stay within maxLength.
+		const wide = segmentText("path", statusFacts({ cwd: "/home/user/项目仓库/包/源代码/叶子", home: "/home/user" }), {
+			preset: "custom",
+			segmentOptions: { path: { maxLength: 16, abbreviate: false, stripWorkPrefix: false, truncate: "end" } },
+		});
+		expect(wide).toEndWith("…");
+		expect(visibleWidth(wide ?? "")).toBeLessThanOrEqual(16);
+		const tail = pathText();
+		expect(tail).toContain("leaf");
+		expect(tail).not.toContain("monorepo-root");
+		expect(pathText("start")).toBe(tail);
+	});
+
 	it("keeps the cwd path on the first row and wraps the model when both cannot fit", () => {
 		const modelName = `MODEL_WRAPS_${"x".repeat(44)}`;
 		const settings: StatusLineSettings = {

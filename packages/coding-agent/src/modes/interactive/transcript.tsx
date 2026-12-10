@@ -656,7 +656,7 @@ export class TranscriptPresenter {
 			},
 			setArgsComplete: () => call.setArgsComplete(),
 			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
-			parkAsBackground: () => {},
+			parkAsBackground: () => call.parkAsBackground(),
 			seal: () => {
 				call.seal();
 				this.#settle(block);

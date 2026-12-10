@@ -3,10 +3,64 @@ import {
 	resolveSpotlightCloudOAuth,
 	SPOTLIGHT_CLOUD_KEY_ENV,
 } from "@oh-my-pi/pi-ai/auth/spotlight-cloud";
+import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { STREAM_AUTH_ENV, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import type { AuthStorage } from "../session/auth-storage";
-import { ternStencilToken } from "./tern";
+import { ternStencilToken, ternStencilTokenState } from "./tern";
+
+/** The only issuer accepted for a Stencil Cloud Spotlight login, matching the Cloud credential resolver. */
+const SPOTLIGHT_CLOUD_ISSUER = "https://auth.stencil.so";
+
+/** Which credential a {@link StencilCredential} or a preflight peek resolves. */
+type StencilCredentialScope = "generic" | "spotlight-cloud" | "spotlight-gateway";
+
+/** Synchronous view of whether a Stencil credential is available without performing I/O. */
+export type StencilAuthPeek = { status: "present"; token?: string } | { status: "unknown" } | { status: "missing" };
+
+/**
+ * Synchronously inspect whether a credential exists for `scope`, applying the same issuer and origin restrictions as
+ * the resolver: a dedicated Cloud key or a validated Cloud login for the public endpoint, only `STENCIL_API_KEY` for a
+ * custom gateway, and the generic Stencil auth cascade otherwise. A `present` token is the exact credential the client
+ * will send, so its access verdict can be looked up.
+ */
+export function peekStencilAuth(
+	authStorage?: AuthStorage,
+	env: Record<string, string | undefined> = process.env,
+	scope: StencilCredentialScope = "generic",
+): StencilAuthPeek {
+	if (scope === "spotlight-cloud") {
+		const cloudKey = env[SPOTLIGHT_CLOUD_KEY_ENV]?.trim();
+		if (cloudKey) return { status: "present", token: cloudKey };
+		const issuer = env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
+		if (issuer && issuer !== SPOTLIGHT_CLOUD_ISSUER) return { status: "missing" };
+		const cred = authStorage?.credentials.get(STREAM_AUTH_PROVIDER);
+		const token = cred?.type === "oauth" ? cred.access : undefined;
+		const tokenIssuer = token ? decodeJwtPayload(token)?.iss : undefined;
+		if (tokenIssuer === SPOTLIGHT_CLOUD_ISSUER || tokenIssuer === `${SPOTLIGHT_CLOUD_ISSUER}/`) {
+			return { status: "present", token };
+		}
+		return { status: "missing" };
+	}
+	if (scope === "spotlight-gateway") {
+		const fromEnv = env[STREAM_AUTH_ENV]?.trim();
+		return fromEnv ? { status: "present", token: fromEnv } : { status: "missing" };
+	}
+	const fromEnv = env[STREAM_AUTH_ENV]?.trim();
+	if (fromEnv) return { status: "present", token: fromEnv };
+	if (authStorage) {
+		const source = authStorage.keys.source(STREAM_AUTH_PROVIDER);
+		if (source) {
+			const cred = authStorage.credentials.get(STREAM_AUTH_PROVIDER);
+			const token = cred?.type === "oauth" ? cred.access : cred?.type === "api_key" ? cred.key : undefined;
+			return { status: "present", token };
+		}
+	}
+	const tern = ternStencilTokenState(env);
+	if (tern.state === "token") return { status: "present", token: tern.token };
+	if (tern.state === "unknown") return { status: "unknown" };
+	return { status: "missing" };
+}
 
 /**
  * Bearer credential presented to Stencil services (`omp stream`, `omp clip`,
@@ -17,33 +71,62 @@ import { ternStencilToken } from "./tern";
  * else, in a Tern pane, the account Tern is signed in to ({@link ternStencilToken}).
  * Re-resolved on every call so a refreshed access token is sent after a
  * reconnect. `resolve()` returns null when none exists.
+ *
+ * A scope restricts which credential may be used: the public Spotlight origin gets only the key or login explicitly
+ * authorized for Stencil Cloud, and a custom gateway gets only its configured key. A borrowed store is used for
+ * generic stencil.so lookups.
  */
 export class StencilCredential {
-	#storage?: AuthStorage;
+	/** Borrowed session store (never closed by {@link close}). */
+	readonly #borrowed?: AuthStorage;
+	/**
+	 * The store every call shares when no store was supplied, held while it is still being opened: concurrent first
+	 * calls must not each open one, since only the store kept here is released by {@link close}, and any other keeps
+	 * its broker stream, and the process, alive until it idles out.
+	 */
+	#storage?: Promise<AuthStorage>;
+	readonly #scope: StencilCredentialScope;
 
-	constructor(private readonly scope: "generic" | "spotlight-cloud" | "spotlight-gateway" = "generic") {}
+	/** A scope selects which credential resolves; a borrowed store serves stencil.so lookups without being closed. */
+	constructor(scope: StencilCredentialScope = "generic", authStorage?: AuthStorage) {
+		this.#scope = scope;
+		this.#borrowed = authStorage;
+	}
+
+	/** The store for stencil.so lookups, opened once and shared by concurrent first calls. */
+	async #openStorage(): Promise<AuthStorage> {
+		if (this.#borrowed) return this.#borrowed;
+		const opening = (this.#storage ??= discoverAuthStorage());
+		try {
+			return await opening;
+		} catch (error) {
+			// A failed open is not kept: the next call tries again.
+			if (this.#storage === opening) this.#storage = undefined;
+			throw error;
+		}
+	}
 
 	async resolve(): Promise<string | null> {
-		if (this.scope === "spotlight-cloud") {
+		if (this.#scope === "spotlight-cloud") {
 			const key = readSpotlightCloudApiKey();
 			if (key) return key;
-			this.#storage ??= await discoverAuthStorage();
-			return (await resolveSpotlightCloudOAuth(this.#storage))?.accessToken ?? null;
+			const storage = await this.#openStorage();
+			return (await resolveSpotlightCloudOAuth(storage))?.accessToken ?? null;
 		}
 		const fromEnv = process.env[STREAM_AUTH_ENV]?.trim();
 		if (fromEnv) return fromEnv;
-		if (this.scope === "spotlight-gateway") return null;
-		this.#storage ??= await discoverAuthStorage();
-		const token = (await this.#storage.keys.get(STREAM_AUTH_PROVIDER))?.trim();
+		if (this.#scope === "spotlight-gateway") return null;
+		const storage = await this.#openStorage();
+		const token = (await storage.keys.get(STREAM_AUTH_PROVIDER))?.trim();
 		return token || (await ternStencilToken());
 	}
 
 	/** Human guidance for a missing credential. */
 	get missingMessage(): string {
-		if (this.scope === "spotlight-cloud") {
+		if (this.#scope === "spotlight-cloud") {
 			return `Stencil Cloud requires a stencil.so login or ${SPOTLIGHT_CLOUD_KEY_ENV}`;
 		}
-		if (this.scope === "generic") return StencilCredential.missingMessage;
+		if (this.#scope === "generic") return StencilCredential.missingMessage;
 		return `Set ${STREAM_AUTH_ENV} to the credential for the configured Spotlight gateway`;
 	}
 
@@ -51,8 +134,13 @@ export class StencilCredential {
 		return `a stencil.so account is required: run omp and use /login → Stencil, sign in to Stencil in Tern, or set ${STREAM_AUTH_ENV}`;
 	}
 
+	/** Releases an owned auth store, once it has opened if a call is still opening it. */
 	close(): void {
-		this.#storage?.close();
+		const opening = this.#storage;
 		this.#storage = undefined;
+		opening?.then(
+			storage => storage.close(),
+			() => {},
+		);
 	}
 }

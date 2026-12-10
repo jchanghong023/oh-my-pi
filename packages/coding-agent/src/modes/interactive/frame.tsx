@@ -17,6 +17,7 @@ import {
 	effect,
 	type JSXNode,
 	nativeRendering,
+	Show,
 	type Signal,
 	signal,
 	type UiNode,
@@ -40,6 +41,8 @@ import {
 	HookWidgetsModel,
 	HudPills,
 	HudPillsModel,
+	JobLines,
+	JobLinesModel,
 	ModelCycleModel,
 	ModelCycleTrack,
 	PendingShellRuns,
@@ -238,6 +241,9 @@ export class AppFrame {
 		const status = new StatusHudModel(todo);
 		this.hud = {
 			status,
+			jobs: new JobLinesModel(() =>
+				status.current()?.kind === "working" ? "working" : status.occupied() ? "other" : "none",
+			),
 			todo,
 			subagents: new SubagentHudModel(),
 			queue: new QueueModel(),
@@ -599,6 +605,11 @@ export class AppFrame {
 		dock.slot("deferredCommand").set(() => <DeferredCommand model={hud.deferred} />);
 		dock.slot("progress").set(() => <ProgressHud model={hud.progress} />);
 		dock.slot("status").set(() => <StatusHud model={hud.status} />);
+		dock.slot("jobs").set(() => (
+			<Show when={() => !hud.status.compact()}>
+				<JobLines model={hud.jobs} />
+			</Show>
+		));
 		dock
 			.slot("attachments")
 			.set(() => (this.shell.native() ? undefined : <ComposerChips composer={this.composer} />));
@@ -607,7 +618,7 @@ export class AppFrame {
 			.set(() => (
 				<EditorGap
 					widgets={hud.widgets}
-					statusOccupied={hud.status.occupied}
+					statusOccupied={() => hud.status.occupied() || (!hud.status.compact() && hud.jobs.visible().length > 0)}
 					band={() => composerShape(this.#shape()).id === "band"}
 				/>
 			));

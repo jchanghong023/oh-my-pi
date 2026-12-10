@@ -290,6 +290,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.renderHelp,
 	},
 	{
+		name: "render-system",
+		load: () => import("./commands/render-system").then(m => m.default),
+		help: commandHelp.renderSystemHelp,
+	},
+	{
 		name: "skill",
 		load: () => import("./commands/skill").then(m => m.default),
 		aliases: ["skills"],
@@ -304,6 +309,12 @@ export const commands: CommandEntry[] = [
 		name: "superpowers",
 		load: loadSuperpowersCommand,
 		help: commandHelp.superpowersHelp,
+	},
+	{
+		name: "spot",
+		load: () => import("./commands/spot").then(m => m.default),
+		aliases: ["spotlight"],
+		help: commandHelp.spotHelp,
 	},
 	{
 		name: "ssh",

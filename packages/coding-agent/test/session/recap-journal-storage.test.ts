@@ -14,6 +14,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import type {
 	ArchiveProject,
 	ArchiveRecap,
@@ -50,6 +51,7 @@ beforeEach(() => HistoryStorage.close());
 afterEach(async () => {
 	vi.restoreAllMocks();
 	HistoryStorage.close();
+	closeModelCache();
 	try {
 		await sqliteClient?.end();
 	} finally {
@@ -308,6 +310,8 @@ describe("the idle recap journal of a session with an agent dir of its own", () 
 				showStatus: () => {},
 				showHookConfirm: async () => true,
 				prepareSessionSwitch: async () => {},
+				unfocusSession: async () => {},
+				eventController: { resetTranscriptAnchors: () => {} },
 				resetObserverRegistry: () => {},
 				clearTransientSessionUi: () => {},
 				statusLine: { refresh: () => {}, resetActiveTime: () => {} },

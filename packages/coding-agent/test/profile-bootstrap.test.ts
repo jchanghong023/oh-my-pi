@@ -10,7 +10,7 @@ describe("extractProfileFlags", () => {
 	const alias = ["--alias", "omp-work"];
 	const end = ["--", ...profile, ...alias];
 
-	it.each<[string, string[], string[], string?, string?]>([
+	it.each<[string, string[], string[], string?, string?, string?]>([
 		["separate profile value", profile, [], "work"],
 		["inline profile value", ["foo", "--profile=work", "bar"], ["foo", "bar"], "work"],
 		["literal string flag value", ["--system-prompt", ...profile], ["--system-prompt", ...profile]],
@@ -23,7 +23,14 @@ describe("extractProfileFlags", () => {
 		["subcommand-like text", ["launch", "grep", ...profile], ["launch", "grep"], "work"],
 		["positional launch text", ["hello", "grep", ...profile], ["hello", "grep"], "work"],
 		["subcommand-like string value", ["--model", "grep", ...profile], ["--model", "grep"], "work"],
-		["subcommand-like optional value", ["--resume", "grep", ...profile], ["--resume", "grep"], "work"],
+		[
+			"subcommand-like optional value",
+			["--resume", "grep", ...profile],
+			["--resume", "grep"],
+			"work",
+			undefined,
+			"grep",
+		],
 		["explicit ACP behind launch flags", ["--cwd=repo", "acp", ...profile], ["--cwd=repo", "acp"], "work"],
 		["top-level help before command-like text", ["--help", "grep", ...profile], ["--help", "grep"], "work"],
 		[
@@ -37,8 +44,8 @@ describe("extractProfileFlags", () => {
 		["alias after an extension flag", ["--ext", ...alias], ["--ext"], undefined, "omp-work"],
 		["end-of-options after an extension flag", ["--ext", ...end], ["--ext", ...end]],
 		["inline extension value", ["--ext=x", ...profile], ["--ext=x"], "work"],
-	])("handles %s", (_case, input, argv, profile = undefined, aliasName = undefined) => {
-		expect(extractProfileFlags(input)).toEqual({ argv, profile, aliasName });
+	])("handles %s", (_case, input, argv, profile = undefined, aliasName = undefined, resume = undefined) => {
+		expect(extractProfileFlags(input)).toEqual({ argv, profile, aliasName, ...(resume !== undefined && { resume }) });
 	});
 
 	it("preserves Superpowers script options and resolves leading launch flags", () => {
@@ -72,10 +79,25 @@ describe("extractProfileFlags", () => {
 		expect(resolveCliArgv(extracted.argv)).toEqual({ argv: ["grep", ...args] });
 	});
 
-	it.each([[["--resume", "id"]], [["--resume"]], [["--resume", ""]], [["--list-models", "@models.txt"]]])(
-		"preserves optional-value arguments before a profile (%j)",
-		argv =>
-			expect(extractProfileFlags([...argv, ...profile])).toEqual({ argv, profile: "work", aliasName: undefined }),
+	it.each<[string[], string?]>([
+		[["--resume", "id"], "id"],
+		[["--resume"]],
+		[["--resume", ""]],
+		[["--session=/s.jsonl"], "/s.jsonl"],
+		// A later bare flag or empty inline value opens the picker, as in args.ts; a bare/empty --restore keeps the session.
+		[["--session", "/s.jsonl", "--resume"]],
+		[["--session", "/s.jsonl", "--restore"], "/s.jsonl"],
+		[["--resume", "old", "--resume="]],
+		[["--session=/old.jsonl", "--session="]],
+		[["--resume", "old", "--restore="], "old"],
+		[["--list-models", "@models.txt"]],
+	])("preserves optional-value arguments before a profile (%j)", (argv, resume = undefined) =>
+		expect(extractProfileFlags([...argv, ...profile])).toEqual({
+			argv,
+			profile: "work",
+			aliasName: undefined,
+			resume,
+		}),
 	);
 
 	it.each(["--print", "-p"])("recognizes value-less launch flag %s", flag => {

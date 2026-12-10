@@ -87,7 +87,7 @@ function text(diff: CompactFileDiff): string {
 async function fileChangeDispatch(file: string, before: string | null, after: string | null) {
 	const changes = new FileChanges();
 	changes.add({ path: path.resolve(file), before, after });
-	return (await changes.dispatches())![0]!;
+	return (await changes.details()).changes![0]!;
 }
 
 describe("CompactFileDiff live rendering", () => {

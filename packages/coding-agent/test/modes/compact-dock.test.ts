@@ -468,6 +468,25 @@ describe("CompactDock lifecycle", () => {
 		dock.observe({ type: "manual_compaction_end", aborted: true });
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Compaction cancelled");
 
+		// Spotlight ends with no CompactionResult, like shake: success and skip are not failures.
+		dock.observe({ type: "auto_compaction_start", action: "spotlight" } as never);
+		dock.observe({ type: "auto_compaction_end", action: "spotlight", skipped: false, result: undefined } as never);
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Waiting for input");
+
+		dock.observe({ type: "auto_compaction_start", action: "spotlight" } as never);
+		dock.observe({ type: "auto_compaction_end", action: "spotlight", skipped: true, result: undefined } as never);
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Waiting for input");
+
+		dock.observe({ type: "auto_compaction_start", action: "spotlight" } as never);
+		dock.observe({
+			type: "auto_compaction_end",
+			action: "spotlight",
+			skipped: false,
+			result: undefined,
+			errorMessage: "boom",
+		} as never);
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Failed: boom");
+
 		dock.observe({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Provider unavailable" });
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Failed: Provider unavailable");
 		dock.observe({ type: "auto_retry_end", success: true, attempt: 2 });

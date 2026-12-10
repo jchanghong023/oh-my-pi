@@ -1,8 +1,8 @@
-import { type OutputMeta, stripOutputNotice, stripRawOutputNotice, stripTrailingNotice } from "../output-meta-format";
+import { type OutputMeta } from "../output-meta-format";
 import type { RenderResultOptions } from "./renderer";
 import { type ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SpotlightDetails } from "./spotlight";
-import { readShellWord } from "../shell-tokenize";
+import type { PublishedShellJob } from "../../exec/shell-job-controller";
 import { type ToolCommandRenderDispatch } from "./tool-commands";
 
 /**
@@ -23,6 +23,8 @@ export type BashAccess = "read" | "write" | "execute";
 
 /** Shell execution metadata used by transcript rendering. */
 export interface BashToolDetails {
+	/** Jobs the command left running, independent of its own exit code. */
+	backgroundJobs?: readonly PublishedShellJob[];
 	meta?: OutputMeta;
 	timeoutSeconds?: number;
 	requestedTimeoutSeconds?: number;
@@ -59,8 +61,11 @@ export interface BashToolDetails {
 	 * Files the run's builtins and redirections changed, each as the tool that would have made the change
 	 * shows it: an `edit` dispatch (diff) for a file that existed before the run, a `write` dispatch
 	 * (content) for one it created. Only eligible text up to 4 MiB in the destination Git worktree.
+	 * At most 32 cards and 256 KiB of card text, in the order first changed.
 	 */
 	changes?: ToolCommandRenderDispatch[];
+	/** Changed files past the {@link changes} caps, which got no card; absent when every change has one. */
+	changesOmitted?: number;
 	/** What the session's Spotlight shaping did to the output. */
 	spotlight?: SpotlightDetails;
 	/** Live ACP update only; completed results refer to released terminals. */
@@ -115,77 +120,14 @@ export function formatTimeoutClampNotice(requestedSec: number, effectiveSec: num
 	return `[timeout clamped: ${requestedSec}s → ${effectiveSec}s]`;
 }
 
+/** The user-facing line of a bash or eval card whose run changed `count` more files than it lists cards for. */
+export function formatChangesOmitted(count: number): string {
+	return `+${count} more file${count === 1 ? "" : "s"} changed`;
+}
+
 /** Formats the model-facing command exit status notice. */
 export function formatExitCodeNotice(exitCode: number): string {
 	return `[exit code ${exitCode}]`;
-}
-
-type BashNoticeDetails = Pick<BashToolDetails, "meta" | "exitCode" | "wallTimeMs" | "wallTimeNoticeEmitted"> & {
-	async?: Pick<NonNullable<BashToolDetails["async"]>, "state" | "jobId">;
-};
-
-/** Strip the model-facing notices from shell output without changing the stored result. */
-export function stripBashNotices(
-	raw: string,
-	details: BashNoticeDetails | undefined,
-): { text: string; artifactId?: string } {
-	const job = details?.async;
-	let text = raw;
-	if (job?.state === "running") {
-		const prefix = `[backgrounded as ${job.jobId}`;
-		text = stripTrailingNotice(
-			text,
-			line => line.startsWith(prefix) && (line[prefix.length] === "," || line[prefix.length] === " "),
-		);
-	}
-	text = stripOutputNotice(text, details?.meta);
-	if (details?.exitCode !== undefined) text = stripTrailingNotice(text, formatExitCodeNotice(details.exitCode));
-	if (details?.wallTimeMs !== undefined && details.wallTimeNoticeEmitted !== false) {
-		text = stripTrailingNotice(text, formatWallTimeNotice(details.wallTimeMs));
-	}
-	return stripRawOutputNotice(text);
-}
-
-const COMPOUND_CHARS = new Set(["|", "&", ";", "<", ">", "(", ")", "$", "`", "\n", "\r"]);
-
-/** Whether a command is one simple tool invocation, with no shell composition or substitution. */
-export function isSoleToolInvocation(command: string | undefined, dispatch: ToolCommandRenderDispatch): boolean {
-	if (dispatch.mode !== "execute") return false;
-	const line = command?.trim();
-	if (!line) return false;
-	const first = readShellWord(line);
-	if (first === "unterminated" || first?.value !== dispatch.tool) return false;
-	let quote: "'" | '"' | undefined;
-	for (let i = 0; i < line.length; i++) {
-		const ch = line[i]!;
-		if (quote === "'") {
-			if (ch === "'") quote = undefined;
-			continue;
-		}
-		if (ch === "\\") {
-			i++;
-			continue;
-		}
-		if (quote === '"') {
-			if (ch === '"') quote = undefined;
-			else if (ch === "$" || ch === "`") return false;
-			continue;
-		}
-		if (ch === "'" || ch === '"') quote = ch;
-		else if (COMPOUND_CHARS.has(ch)) return false;
-	}
-	return quote === undefined;
-}
-
-const NO_TOOL_COMMANDS: readonly never[] = [];
-
-/** Whether one nested tool card accounts for the entire shell call's output. */
-export function shellToolCommands<T extends ToolCommandRenderDispatch>(
-	details: { toolCommands?: readonly T[] } | undefined,
-	command: string | undefined,
-): { dispatches: readonly T[]; sole: boolean } {
-	const dispatches = details?.toolCommands ?? NO_TOOL_COMMANDS;
-	return { dispatches, sole: dispatches.length === 1 && isSoleToolInvocation(command, dispatches[0]!) };
 }
 
 /** Shell arguments used to build a command preview. */

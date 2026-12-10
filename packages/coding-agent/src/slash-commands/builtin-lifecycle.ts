@@ -8,7 +8,14 @@ import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-resc
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
-import { COMPACT_MODES, findCompactMode, type ParsedCompactArgs, parseCompactArgs } from "../session/compact-modes";
+import {
+	COMPACT_MODES,
+	findCompactMode,
+	formatShakeSummary,
+	type ParsedCompactArgs,
+	parseCompactArgs,
+	type ShakeMode,
+} from "../session/compaction";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { announceSessionMove } from "../session/session-move-notice";
@@ -20,7 +27,7 @@ import {
 	runSessionWorktreeHook,
 	type SessionWorktreeResult,
 } from "../session/session-worktree";
-import { formatShakeSummary, type ShakeMode } from "../session/shake-types";
+
 import { resolveToCwd } from "../tools/path-utils";
 import { commandConsumed, usage } from "./helpers/parse";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";

@@ -5,6 +5,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgDisplayToolActivity, cfgTerminalProgramStatus } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import { reportTextView } from "../src/modes/controllers/command-views";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { interactiveFixture } from "./helpers/ucodingagen25";
@@ -1551,4 +1552,39 @@ describe("libkitty end-to-end", () => {
 			return row !== undefined && !row.includes(high) && !row.includes(medium);
 		});
 	}, 20_000);
+	it("keeps one job line out of compact's activity zone and restores it in a standard mode", async () => {
+		const { mode, term } = fixture;
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await term.settle();
+		fixture.term.frame.setShape("band");
+		await term.settle();
+
+		const gapOpen = (): boolean | undefined =>
+			createRoot(dispose => {
+				try {
+					const [node] = resolveChildren(mode.shell.dock.slot("editorGap").view)();
+					const props = node?.props() as { term?: { open?: () => boolean } } | undefined;
+					return props?.term?.open?.();
+				} finally {
+					dispose();
+				}
+			});
+
+		mode.hud.jobs.lines.set([
+			{ id: "bg_e2e", name: "JOB_MARKER", tail: "", start: Date.now(), queued: false, holds: false },
+		]);
+		await term.settle();
+		expect(viewport().some(row => row.includes("JOB_MARKER"))).toBe(false);
+		expect(gapOpen()).toBe(true);
+
+		mode.setToolActivity("detailed");
+		await term.waitFor(rows => rows.some(row => row.includes("JOB_MARKER")));
+		expect(viewport().filter(row => row.includes("JOB_MARKER"))).toHaveLength(1);
+		expect(gapOpen()).toBe(false);
+
+		mode.setToolActivity("compact");
+		await term.waitFor(rows => !rows.some(row => row.includes("JOB_MARKER")));
+		expect(gapOpen()).toBe(true);
+	});
 });

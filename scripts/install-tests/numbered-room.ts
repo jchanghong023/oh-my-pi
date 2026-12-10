@@ -176,6 +176,15 @@ async function loadClients() {
 		}
 		const { composer } = new AppFrame({ version: "acceptance", shape: "box", quiet: true });
 		const noop = () => {};
+
+		const dispatch = async (
+			event: Parameters<InteractiveModeContext["eventController"]["dispatchSessionEvent"]>[0],
+		) => {
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				visibleReplies.add(textOf(event.message));
+				notify();
+			}
+		};
 		// Only the terminal presentation is adapted. Submit through the production
 		// InputController and built-in slash registry; the guest replica and both
 		// the local and remote AgentSessions perform their real I/O and transitions.
@@ -218,17 +227,16 @@ async function loadClients() {
 				setCollabStatus: noop,
 				markActivityStart: noop,
 				markActivityEnd: noop,
+				refresh: noop,
+				resetActiveTime: noop,
 			},
 			pendingTools: new Map(),
 			eventController: {
-				async dispatchSessionEvent(
-					event: Parameters<InteractiveModeContext["eventController"]["dispatchSessionEvent"]>[0],
-				) {
-					if (event.type === "message_end" && event.message.role === "assistant") {
-						visibleReplies.add(textOf(event.message));
-						notify();
-					}
-				},
+				dispatchSessionEvent: dispatch,
+				dispatchMainEvent: dispatch,
+				reconcileMainRun: noop,
+				reconcileHostViewActivity: async () => {},
+				resetMainRun: noop,
 				resetTranscriptAnchors: noop,
 				takeDisplaceableComponents: () => [],
 			},
@@ -236,6 +244,7 @@ async function loadClients() {
 				await selector.handleResumeSession(...args);
 			},
 			prepareSessionSwitch: noop,
+			unfocusSession: async () => {},
 			applyCwdChange(newCwd: string) {
 				throw new Error(`${name}: same-project resume tried to change cwd to ${newCwd}`);
 			},
@@ -250,6 +259,7 @@ async function loadClients() {
 			syncRunningSubagentBadge: noop,
 			ensureWorkingRow: noop,
 			clearWorking: noop,
+			isGuidedGoalInterviewActive: () => false,
 		};
 		const interactive = ctx as unknown as InteractiveModeContext;
 		const selector = new SelectorController(interactive);

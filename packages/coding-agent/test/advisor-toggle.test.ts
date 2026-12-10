@@ -18,6 +18,7 @@ import { type AssistantMessage, AuthStorage, type Model } from "@oh-my-pi/pi-ai"
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
@@ -110,6 +111,9 @@ describe("AgentSession advisor toggle", () => {
 			await session?.dispose();
 		} finally {
 			restoreEnv();
+			// The redirected agent dir owns the shared models.db; release its handle
+			// before deleting the directory (Windows cannot delete an open database).
+			closeModelCache();
 			await tempDir?.remove().catch(() => {});
 		}
 	});
@@ -197,7 +201,7 @@ describe("AgentSession advisor toggle", () => {
 		const agentDir = tempDir.join("watchdog-agent");
 		const config = path.join(agentDir, "WATCHDOG.yml");
 		const rule = path.join(agentDir, "rule.md");
-		const settings = Settings.isolated({ "advisor.enabled": true, "async.enabled": false });
+		const settings = Settings.isolated({ "advisor.enabled": true });
 		settings.setModelRole("advisor", advisorRole);
 		await Bun.write(config, "instructions: '@./rule.md'\nadvisors:\n  - name: Reviewer\n");
 		await Bun.write(rule, "Original shared watchdog rule.");
@@ -380,7 +384,7 @@ describe("AgentSession advisor toggle", () => {
 			config,
 			`advisors:\n  - name: Reviewer\n    model: ${selector}\n${multi ? "  - name: Default\n" : ""}`,
 		);
-		const settings = Settings.isolated({ "advisor.enabled": true, "async.enabled": false });
+		const settings = Settings.isolated({ "advisor.enabled": true });
 		settings.setModelRole("advisor", advisorRole);
 		const { session: target } = await createAgentSession({
 			cwd,
@@ -628,7 +632,6 @@ describe("AgentSession advisor toggle", () => {
 			[9],
 		);
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"advisor.enabled": true,
 			"compaction.enabled": false,
 		});

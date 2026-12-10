@@ -135,6 +135,7 @@ const nativeResult = (over: Partial<ShellRunResult> = {}): ShellRunResult => ({
 	errexit: false,
 	exited: false,
 	outputIncomplete: false,
+	jobs: [],
 	...over,
 });
 

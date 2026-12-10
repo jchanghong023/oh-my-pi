@@ -288,16 +288,20 @@ describe("daemon client", () => {
 	it.each(["absolute", "relative"])(
 		"starts outside the client cwd with an %s runtime directory",
 		async runtimePath => {
-			// The shared daemon outlives its spawner; holding a project dir as cwd blocks removing it on Windows.
+			// The shared daemon outlives its spawner and serves every project: holding a project dir as cwd
+			// blocks removing it on Windows, and that project's dotenv values would reach every service (#22264).
 			const relative = runtimePath === "relative";
 			// A relative basename resolved from the daemon's cwd instead would stay inside the fixture.
 			const project = relative ? path.dirname(harness.dir) : await fs.mkdtemp(path.join(os.tmpdir(), "omp-proj-"));
 			try {
-				const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-cwd.ts")], {
+				const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-launch.ts")], {
 					cwd: project,
 					stdout: "pipe",
 					stderr: "ignore",
-					env: { ...parentEnv(), [DAEMON_DIR_ENV]: relative ? path.basename(harness.dir) : harness.dir },
+					env: {
+						...parentEnv(),
+						[DAEMON_DIR_ENV]: relative ? path.basename(harness.dir) : harness.dir,
+					},
 				});
 				const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
 					pid?: number;
@@ -313,13 +317,50 @@ describe("daemon client", () => {
 				} finally {
 					probe?.close();
 				}
-				const daemonCwd = await Bun.file(path.join(harness.dir, "daemon-cwd")).text();
-				expect(await fs.realpath(daemonCwd)).toBe(await fs.realpath(harness.dir));
+				const launch = (await Bun.file(path.join(harness.dir, "daemon-launch.json")).json()) as {
+					cwd: string;
+					probe: string | null;
+				};
+				expect(await fs.realpath(launch.cwd)).toBe(await fs.realpath(harness.dir));
+				expect(launch.probe).toBeNull();
 			} finally {
 				if (!relative) await fs.rm(project, { recursive: true, force: true });
 			}
 		},
 	);
+
+	it("starts the daemon outside the spawning process's cwd and project dotenv", async () => {
+		// The shared daemon outlives its spawner and serves every project: holding a project dir as cwd
+		// blocks removing it on Windows, and that project's dotenv values would reach every service (#22264).
+		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-proj-"));
+		try {
+			await Bun.write(path.join(project, ".env"), "OMP_DAEMON_LAUNCH_PROBE=from-project-dotenv\n");
+			const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-launch.ts")], {
+				cwd: project,
+				stdout: "pipe",
+				stderr: "ignore",
+				env: parentEnv(),
+			});
+			const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
+				pid?: number;
+				probe?: string | null;
+				error?: string;
+			};
+			await child.exited;
+			if (answer.pid !== undefined) harness.track(answer.pid);
+			expect(answer.error).toBeUndefined();
+			// The spawner itself loaded the project's dotenv file.
+			expect(answer.probe).toBe("from-project-dotenv");
+			const launch = (await Bun.file(path.join(harness.dir, "daemon-launch.json")).json()) as {
+				cwd: string;
+				probe: string | null;
+			};
+			expect(await fs.realpath(launch.cwd)).toBe(await fs.realpath(harness.dir));
+			expect(launch.probe).toBeNull();
+		} finally {
+			await fs.rm(project, { recursive: true, force: true });
+		}
+	});
 
 	it("rejects a client holding the wrong token at once instead of retrying until the start timeout", async () => {
 		const daemonPid = (await client()).welcome.daemon.pid;

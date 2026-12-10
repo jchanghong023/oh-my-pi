@@ -272,7 +272,7 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
 |`{changeType}`|步骤 3 分析结果|A（新增）、M（修改）或 R（重命名且存在业务修改）|
 |`{methods}`|步骤 3 的 Java 分析结果|变更方法列表，逗号分隔|
 |`{{ base | verbatim }}`|步骤 1 确定的基准分支名|来自 `--base` 或默认远端分支（仅 incremental 模式）|
-|`{headCommit}` / `{baseCommit}`|步骤 2 验证的完整提交 ID|Python 分支模式以 `baseCommit...headCommit` 绑定输入范围|
+|`{headCommit}` / `{baseCommit}`|步骤 2 验证的完整提交 ID|Python 分支模式以 `baseCommit…headCommit` 绑定输入范围|
 |`{pythonScope}`|步骤 3 的 Python 分析结果|A 为「全文件」；M/R 为每个限定名及定义区间、函数体区间和命中新侧行|
 |`{changedLinesJson}`|步骤 3 的 Python 分析结果|当前文件的 1-based 新侧行 JSON 正整数数组，升序去重，空集为 `[]`|
 

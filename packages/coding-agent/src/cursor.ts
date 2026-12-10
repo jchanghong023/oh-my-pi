@@ -55,6 +55,7 @@ import { approvalTargetKey } from "./tools/approval-targets";
 import { getApprovalGrants } from "./tools/approval-cache";
 import {
 	confineToWorkspace,
+	isInternalUrlPath,
 	resolveReadPath,
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
@@ -446,9 +447,10 @@ async function materializeEdit(
 	content: string,
 ): Promise<ToolResultMessage> {
 	const cwd = options.getCwd?.() ?? options.cwd;
-	const absolutePath = resolveToCwd(pathArg, cwd);
+	const internalUrl = isInternalUrlPath(pathArg);
+	const absolutePath = internalUrl ? undefined : resolveToCwd(pathArg, cwd);
 	let before: string | undefined;
-	if (isNativeToolAllowed(options, "write")) {
+	if (absolutePath !== undefined && isNativeToolAllowed(options, "write")) {
 		try {
 			before = await fs.promises.readFile(absolutePath, "utf8");
 		} catch (error) {
@@ -457,7 +459,7 @@ async function materializeEdit(
 	}
 	const written = await executeNativeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content });
 	const result: ToolResultMessage = { ...written, toolName: "edit" };
-	if (!written.isError) {
+	if (!written.isError && absolutePath !== undefined) {
 		const writeDetails =
 			typeof written.details === "object" && written.details !== null ? written.details : undefined;
 		const resolvedPath =
@@ -1266,9 +1268,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				grouped.delete(phase.name);
 			}
 			for (const [name, tasks] of grouped) next.push({ name, tasks });
-			if (origin === "read" && JSON.stringify(next) === JSON.stringify(existing)) {
-				phases = undefined;
-			} else {
+			if (origin !== "read" || !Bun.deepEquals(next, existing)) {
 				commitPhases(next);
 				phases = next;
 			}

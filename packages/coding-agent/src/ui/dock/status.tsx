@@ -95,7 +95,7 @@ export class StatusHudModel {
 }
 
 /** See the module docs. */
-export function StatusHud(props: { readonly model: StatusHudModel }): JSXNode {
+export function StatusHud(props: { readonly model: StatusHudModel; readonly now?: () => number }): JSXNode {
 	const model = props.model;
 	/** Compact mode draws its own activity block; the dock's status rows and caption stay out of the way. */
 	const current = () => (model.compact() ? undefined : model.current());
@@ -105,7 +105,7 @@ export function StatusHud(props: { readonly model: StatusHudModel }): JSXNode {
 				const row = current();
 				if (!row) return undefined;
 				return row.kind === "working" ? (
-					<WorkingRow spec={row.spec} onInterrupt={() => model.onInterrupt?.()} />
+					<WorkingRow spec={row.spec} now={props.now} onInterrupt={() => model.onInterrupt?.()} />
 				) : (
 					<RetryHint retryKey={row.retryKey} />
 				);

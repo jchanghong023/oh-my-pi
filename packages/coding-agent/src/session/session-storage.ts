@@ -128,6 +128,22 @@ export class SessionWriteConflictError extends Error {
 }
 
 /**
+ * The session path names no file while a writer still holds it open, in the
+ * same directory the writer opened in: something deleted just the journal. An
+ * append would land in the unlinked inode and vanish once the descriptor
+ * closes, so the caller republishes the whole journal instead.
+ */
+export class SessionFileMissingError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file was deleted while open: ${path}`);
+		this.name = "SessionFileMissingError";
+		this.path = path;
+	}
+}
+
+/**
  * The file publish lock is held by another live writer, so freshness cannot
  * be established. Fail-closed: the staged rewrite is discarded without
  * publishing.
@@ -328,6 +344,12 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * last found it naming `#fd`; reset whenever `#fd` changes.
 	 */
 	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
+	/**
+	 * By-name identity of the session's directory when the writer opened, to tell
+	 * a deleted journal from a removed tree. Birth time guards against a
+	 * recreated directory reusing the inode number.
+	 */
+	#dirIdentity: { ino: bigint; dev: bigint; birthtimeNs: bigint };
 	#fpath: string;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
 	#closed = false;
@@ -351,6 +373,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		if (!fs.existsSync(dir)) {
 			fs.mkdirSync(dir, { recursive: true });
 		}
+		const dirStat = fs.statSync(dir, { bigint: true });
+		this.#dirIdentity = { ino: dirStat.ino, dev: dirStat.dev, birthtimeNs: dirStat.birthtimeNs };
 		// Open file once, keep fd for lifetime
 		this.#fd = fs.openSync(
 			fpath,
@@ -401,11 +425,19 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * be silently lost. Under the publish lock no cooperating replacement can
 	 * interleave, so re-open the live path when its identity changed.
 	 *
+	 * A missing path in the same directory lost just the journal: throws
+	 * {@link SessionFileMissingError} so the caller republishes it. A directory
+	 * that is gone or was recreated (the append lock's gate re-creates it) was
+	 * removed with the session: a session delete takes its artifacts directory,
+	 * subagent journals included, and that stays removed.
+	 *
 	 * Returns the size of the descriptor the next write appends to (the append
 	 * rollback point).
 	 */
 	#reopenIfReplaced(): number {
-		if (this.#pathNamesHeld() !== false) return fs.fstatSync(this.#fd).size;
+		const namesHeld = this.#pathNamesHeld();
+		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
+		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
@@ -422,10 +454,23 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return Number(next.size);
 	}
 
+	/** Whether the session's directory is still the one this writer opened in. */
+	#directoryKept(): boolean {
+		let dir: fs.BigIntStats;
+		try {
+			dir = fs.statSync(path.dirname(this.#fpath), { bigint: true });
+		} catch (err) {
+			if (isEnoent(err)) return false;
+			throw err;
+		}
+		const kept = this.#dirIdentity;
+		return dir.ino === kept.ino && dir.dev === kept.dev && dir.birthtimeNs === kept.birthtimeNs;
+	}
+
 	/**
 	 * Whether the descriptor the last append wrote through is still the file the
 	 * session path names. A vanished path counts as landed: nothing replaced it,
-	 * and `#reopenIfReplaced` would append to the same descriptor again.
+	 * and the next append reports a deleted journal through `#reopenIfReplaced`.
 	 */
 	#holdsLivePath(): boolean {
 		return this.#pathNamesHeld() !== false;
@@ -460,8 +505,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				try {
 					const rollbackFd = fs.openSync(this.#fpath, "r+");
 					try {
-						const original = fs.fstatSync(this.#fd);
-						const current = fs.fstatSync(rollbackFd);
+						const original = fs.fstatSync(this.#fd, { bigint: true });
+						const current = fs.fstatSync(rollbackFd, { bigint: true });
 						if (original.dev !== current.dev || original.ino !== current.ino) {
 							throw new Error("Session file was replaced before append rollback");
 						}
@@ -500,6 +545,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				this.#writeNow(line, fs.fstatSync(this.#fd).size);
 			}
 		} catch (err) {
+			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
+			if (err instanceof SessionFileMissingError) throw err;
 			throw this.#recordError(err);
 		}
 	}
@@ -916,18 +963,25 @@ function projectMoveLockPath(): string {
 }
 
 /** Check draft ownership while the caller holds the project-move lock. */
-export function findActiveSessionDraft(affected: (cwd: string) => boolean): string | undefined {
+export function findActiveSessionDraft(
+	affected: (cwd: string) => boolean,
+	materialized?: ReadonlySet<string>,
+): string | undefined {
 	const primary = draftOwnersDir();
 	for (const dir of new Set([primary, ...legacySessionOwnersDirs()])) {
 		if (dir === primary && process.platform !== "win32") preparePrimaryDirectory(dir, false);
 		else if (!testSessionOwnersDir() && !legacyDirectoryExists(dir, false)) continue;
-		const draft = findActiveSessionDraftIn(dir, affected);
+		const draft = findActiveSessionDraftIn(dir, affected, materialized);
 		if (draft !== undefined) return draft;
 	}
 	return undefined;
 }
 
-function findActiveSessionDraftIn(dir: string, affected: (cwd: string) => boolean): string | undefined {
+function findActiveSessionDraftIn(
+	dir: string,
+	affected: (cwd: string) => boolean,
+	materialized?: ReadonlySet<string>,
+): string | undefined {
 	let names: string[];
 	try {
 		names = fs.readdirSync(dir);
@@ -954,6 +1008,7 @@ function findActiveSessionDraftIn(dir: string, affected: (cwd: string) => boolea
 			);
 			if (
 				typeof draft.id === "string" &&
+				!materialized?.has(draft.id) &&
 				((typeof draft.cwd === "string" && affected(draft.cwd)) ||
 					(Array.isArray(draft.directories) &&
 						draft.directories.some(dir => typeof dir === "string" && affected(dir)))) &&
@@ -1862,6 +1917,11 @@ export class FileSessionStorage implements SessionStorage {
 		}
 		logSessionDeleteStage(operationId, "backup", backupFailed ? "partial" : "success", startedAt);
 	}
+}
+
+/** Returns the backend only when it cannot be replaced with plain file storage. */
+export function customSessionStorage(storage: SessionStorage | undefined): SessionStorage | undefined {
+	return storage && Object.getPrototypeOf(storage) !== FileSessionStorage.prototype ? storage : undefined;
 }
 
 function matchesPattern(name: string, pattern: string): boolean {

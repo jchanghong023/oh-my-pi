@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { type BashArgs, bashPresenter, shellPresenter } from "../../../src/ui/tools/bash";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
@@ -62,6 +62,48 @@ test.each(["local://7.log", "local://7.log:raw"])("moves a persisted %s spill no
 	expect(rows.findLast(Boolean)).toContain("local://7.log");
 });
 
+/** Rows of the nested tool-command card alone, as drawn inside the shell run. */
+function nestedCommandRows(call: ToolCall, env: ReturnType<typeof staticEnvironment>): string[] {
+	const find = (node: UiNode): UiNode | undefined => {
+		const term = (node.props() as { term?: { look?: string } } | undefined)?.term;
+		if (term?.look === "tool-command") return node;
+		return node.children().reduce<UiNode | undefined>((hit, child) => hit ?? find(child), undefined);
+	};
+	return createRoot(dispose => {
+		try {
+			const block = ToolBlock({ call });
+			if (!isUiNode(block)) throw new Error("Expected a transcript tool node");
+			const nested = find(block);
+			if (!nested) throw new Error("Expected a nested tool command card");
+			return paintNode(env, nested, 100).rows.map(row => Bun.stripANSI(row).trimEnd());
+		} finally {
+			dispose();
+		}
+	});
+}
+
+test("a quoted sole tool command keeps its output inside its nested card", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const payload = "quoted-sole-nested-output";
+	const call = new ToolCall({
+		id: "quoted-sole",
+		name: "bash",
+		presenter: bashPresenter,
+		args: { command: '"read" file' },
+	});
+	call.updateResult(
+		{
+			content: [{ type: "text", text: payload }],
+			details: { toolCommands: [{ tool: "read", mode: "execute", exitCode: 0 }] },
+		},
+		false,
+	);
+	const all = plainToolRows(call, env).join("\n");
+	const nested = nestedCommandRows(call, env).join("\n");
+	expect(nested.split(payload)).toHaveLength(2);
+	expect(all.split(payload)).toHaveLength(2);
+});
+
 /** The `cwd` the card's `shell` node hands a native host (Tern), which draws the prefix itself. */
 function shellNodeCwd(call: ToolCall): unknown {
 	const find = (node: UiNode): UiNode | undefined =>
@@ -114,3 +156,13 @@ test.each([
 );
 
 export type { BashArgs };
+
+test("names the changed files a run lists no card for", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const call = new ToolCall({ id: "rm", name: "bash", presenter: bashPresenter, args: { command: "rm -rf build" } });
+	call.updateResult(
+		{ content: [{ type: "text", text: "" }], details: { access: "write", changesOmitted: 1968 } },
+		false,
+	);
+	expect(plainToolRows(call, env).join("\n")).toContain("+1968 more files changed");
+});

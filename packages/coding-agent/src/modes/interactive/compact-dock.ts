@@ -503,7 +503,8 @@ export class CompactDock {
 			case "auto_compaction_end":
 			case "manual_compaction_end": {
 				const canSucceedWithoutResult =
-					event.type === "auto_compaction_end" && (event.action === "handoff" || event.action === "shake");
+					event.type === "auto_compaction_end" &&
+					(event.action === "handoff" || event.action === "shake" || event.action === "spotlight");
 				this.#outcome = undefined;
 				if (event.aborted) this.#outcome = "Compaction cancelled";
 				else if (!event.skipped && !event.result && (event.errorMessage || !canSucceedWithoutResult)) {

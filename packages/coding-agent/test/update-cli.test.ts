@@ -1128,6 +1128,8 @@ describe("update-cli binary replacement", () => {
 		const confirm = vi.fn(async () => true);
 		const terminate = vi.fn(async (_targetDir: string) => {});
 
+		// Simulate no running processes without depending on the host's /proc.
+		spyOn(nodeFs.promises, "readdir").mockResolvedValueOnce([]);
 		await withPlatform("linux", async () => {
 			failTargetRenames(targetPath, 1);
 			const { result } = await swap(targetPath, "old", true, "", { confirm, terminate });

@@ -56,7 +56,6 @@ it.each<[string, WorkModeId | undefined, string]>([
 			),
 		);
 		const settings = Settings.isolated({
-			"async.enabled": true,
 			"marketplace.autoUpdate": "off",
 			"compaction.enabled": false,
 			"task.enableLsp": false,

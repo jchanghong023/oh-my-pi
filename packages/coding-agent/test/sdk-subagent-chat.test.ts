@@ -44,7 +44,6 @@ function quietOptions(): Partial<CreateAgentSessionOptions> {
 		toolNames: ["read"],
 		settings: Settings.isolated({
 			"advisor.enabled": false,
-			"async.enabled": false,
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"task.agentIdleTtlMs": 0,
@@ -139,6 +138,7 @@ describe("SDK subagent chat", () => {
 					source: "bundled",
 					model: [`mock/${childModel.id}`],
 					tools: ["read"],
+					blocking: true,
 					memory: false,
 				},
 			],

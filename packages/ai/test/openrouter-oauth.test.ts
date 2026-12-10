@@ -4,24 +4,16 @@ import { captureFetch, expectBearerProbe, loginWith } from "./helpers/uai9";
 const KEY_EXCHANGE_URL = "https://openrouter.ai/api/v1/auth/keys";
 const REGISTERED_PORT = 54549;
 
-/** Windows reserves dynamic port ranges (WinNAT/Hyper-V) that can cover the registered port. */
-function canBind(port: number): boolean {
-	try {
-		Bun.serve({ port, hostname: "localhost", fetch: () => new Response() }).stop(true);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 describe("OpenRouter OAuth flow", () => {
 	it("builds a stateless authorize URL whose challenge binds the exchanged verifier", async () => {
 		let authUrl = "";
+		const progress: string[] = [];
 		const { fetch, requests } = captureFetch(() => Response.json({ key: "sk-or-v1-minted" }));
 		const credentials = await loginWith("openrouter", {
 			onAuth: info => {
 				authUrl = info.url;
 			},
+			onProgress: message => progress.push(message),
 			onManualCodeInput: async () => "auth-code-123",
 			fetch,
 		});
@@ -31,8 +23,17 @@ describe("OpenRouter OAuth flow", () => {
 		const callback = new URL(parsed.searchParams.get("callback_url") ?? "");
 		expect(callback.origin).toStartWith("http://localhost:");
 		expect(callback.pathname).toBe("/callback");
-		// The registered port wins when bindable; otherwise the flow falls back to a random one.
-		if (canBind(REGISTERED_PORT)) expect(callback.port).toBe(String(REGISTERED_PORT));
+		// The registered port wins when bindable; otherwise the callback flow reports the
+		// fallback via onProgress (see callback-server-dual-stack.test.ts) and uses a random port.
+		if (!progress.some(message => message.includes("unavailable"))) {
+			expect(callback.port).toBe(String(REGISTERED_PORT));
+		} else {
+			const port = Number(callback.port);
+			expect(Number.isInteger(port)).toBe(true);
+			expect(port).toBeGreaterThan(0);
+			expect(port).toBeLessThanOrEqual(65535);
+			expect(callback.port).not.toBe(String(REGISTERED_PORT));
+		}
 		expect(parsed.searchParams.get("code_challenge_method")).toBe("S256");
 		expect(parsed.searchParams.has("state")).toBe(false);
 		expect(credentials).toBe("sk-or-v1-minted");

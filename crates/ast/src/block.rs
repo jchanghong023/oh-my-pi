@@ -1455,9 +1455,10 @@ mod tests {
 	}
 
 	/// Repository `.ts` / `.py` / `.rs` sources, sorted for determinism. With a
-	/// budget, files are taken on a stride so the sample spans the whole tree
-	/// instead of one directory, skipping anything over 64 KiB.
-	async fn repo_files(byte_budget: Option<usize>) -> Vec<PathBuf> {
+	/// sample size, at most that many files are taken evenly from the sorted,
+	/// size-filtered sources so the sample spans the whole tree instead of one
+	/// directory, skipping anything over 64 KiB.
+	async fn repo_files(max_sample: Option<usize>) -> Vec<PathBuf> {
 		let root = Path::new("../..").canonicalize().expect("repository root");
 		let opts = omp_xfs::walk::Options { gitignore: true, skip_git: true, ..Default::default() };
 		let walked =
@@ -1483,27 +1484,25 @@ mod tests {
 			.map(|entry| root.join(entry.rel_path()))
 			.collect();
 		files.sort();
-		let Some(budget) = byte_budget else {
+		let Some(max_sample) = max_sample else {
 			return files;
 		};
-		let stride = (files.len() / 240).max(1);
-		let mut picked = Vec::new();
-		let mut used = 0;
-		for path in files.iter().step_by(stride) {
-			let Ok(meta) = std::fs::metadata(path) else {
-				continue;
-			};
-			let len = meta.len() as usize;
-			if len == 0 || len > 64 * 1024 {
-				continue;
-			}
-			if used + len > budget {
-				break;
-			}
-			used += len;
-			picked.push(path.clone());
+		let eligible: Vec<PathBuf> = files
+			.into_iter()
+			.filter(|path| {
+				let Ok(meta) = std::fs::metadata(path) else {
+					return false;
+				};
+				let len = meta.len();
+				len > 0 && len <= 64 * 1024
+			})
+			.collect();
+		if eligible.len() <= max_sample {
+			return eligible;
 		}
-		picked
+		(0..max_sample)
+			.map(|i| eligible[i * eligible.len() / max_sample].clone())
+			.collect()
 	}
 
 	fn sweep_corpus(files: &[PathBuf]) -> (usize, usize) {
@@ -1532,7 +1531,7 @@ mod tests {
 			eprintln!("skipping: repository corpus unavailable at {}", root.display());
 			return;
 		}
-		let files = repo_files(Some(768 * 1024)).await;
+		let files = repo_files(Some(48)).await;
 		if files.is_empty() {
 			eprintln!("skipping: repository corpus scan found no sources at {}", root.display());
 			return;

@@ -54,6 +54,8 @@ export interface ProfileBootstrapResult {
 	argv: string[];
 	profile?: string;
 	aliasName?: string;
+	/** The session `--resume`/`--session`/`-r`/`--restore` names (ID prefix or path); its file may pick the profile. */
+	resume?: string;
 }
 
 /**
@@ -76,6 +78,7 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 	let profile: string | undefined;
 	let aliasName: string | undefined;
 	let sawPositional = false;
+	let resume: string | undefined;
 	let insertBoundaryBeforeNextValue = false;
 	let index = 0;
 	for (; index < argv.length; index += 1) {
@@ -135,20 +138,33 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 		// Use the dispatcher's value-consumption rules, including for a string
 		// value that looks like a flag and an extension flag's value-like successor.
 		stripped.push(arg);
+		const inlineResumeIndex = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		const inlineOptionalFlag = inlineResumeIndex > 0 ? arg.slice(0, inlineResumeIndex) : undefined;
+		if (inlineOptionalFlag !== undefined && OPTIONAL_VALUE_FLAGS.has(inlineOptionalFlag)) {
+			// An empty inline value is a bare selector in parseArgs: it opens the picker
+			// and clears a previously named session. A bare/empty `--restore` keeps it.
+			const value = arg.slice(inlineResumeIndex + 1);
+			if (value.length > 0) resume = value;
+			else if (inlineOptionalFlag !== "--restore") resume = undefined;
+		}
 		if (flagConsumesValue(arg, argv[index + 1])) {
 			stripped.push(argv[++index]);
-		} else if (!sawPositional && !arg.startsWith("-")) {
-			// Scan the prefix after stripping profile flags, just as dispatch
-			// will see it. Later positionals cannot start a subcommand.
-			sawPositional = true;
-			if (LAUNCH_FLAG_COMMANDS[arg] !== true && leadingSubcommandIndex(stripped) === stripped.length - 1) {
-				index += 1;
-				break;
+			if (OPTIONAL_VALUE_FLAGS.has(arg)) resume = argv[index];
+		} else {
+			if (OPTIONAL_VALUE_FLAGS.has(arg) && arg !== "--restore") resume = undefined;
+			if (!sawPositional && !arg.startsWith("-")) {
+				// Scan the prefix after stripping profile flags, just as dispatch
+				// will see it. Later positionals cannot start a subcommand.
+				sawPositional = true;
+				if (LAUNCH_FLAG_COMMANDS[arg] !== true && leadingSubcommandIndex(stripped) === stripped.length - 1) {
+					index += 1;
+					break;
+				}
 			}
 		}
 	}
 
 	for (; index < argv.length; index += 1) stripped.push(argv[index]);
 
-	return { argv: stripped, profile, aliasName };
+	return { argv: stripped, profile, aliasName, ...(resume !== undefined && { resume }) };
 }
