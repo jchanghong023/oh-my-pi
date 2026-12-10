@@ -216,3 +216,41 @@ it.each([
 	expect(parsed.systemPrompt).toBeUndefined();
 	expect(parsed.profile).toBeUndefined();
 });
+
+describe("--pi", () => {
+	it("canonicalizes to the restricted launch and keeps positional text", () => {
+		const parsed = parseArgs(["--pi", "continue"]);
+		expect(parsed).toMatchObject({
+			pi: true,
+			noTools: true,
+			tools: ["read", "bash", "edit", "write"],
+			systemPrompt: expect.stringContaining("AGENTS.md"),
+			messages: ["continue"],
+			unrecognizedFlags: [],
+		});
+		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([undefined, undefined, undefined]);
+	});
+
+	const overrides = [
+		["--tools", ["--tools", "read"]],
+		["--system-prompt", ["--system-prompt", "custom"]],
+		["--system-prompt-template", ["--system-prompt-template", "/tmp/template.md"]],
+		["--plan-yolo", ["--plan-yolo"]],
+	] as const;
+
+	it.each(overrides)("rejects an explicit %s regardless of order", (_flag, argv) => {
+		for (const combined of [
+			[...argv, "--pi"],
+			["--pi", ...argv],
+		]) {
+			expect(() => parseArgs([...combined])).toThrow(/--pi cannot be combined/);
+		}
+	});
+	it("treats --pi after -- as literal text", () => {
+		const parsed = parseArgs(["--", "--pi", "--tools", "read"]);
+		expect(parsed.messages).toEqual(["--pi", "--tools", "read"]);
+		expect(parsed.pi).toBeUndefined();
+		expect(parsed.tools).toBeUndefined();
+		expect(parsed.noTools).toBeUndefined();
+	});
+});

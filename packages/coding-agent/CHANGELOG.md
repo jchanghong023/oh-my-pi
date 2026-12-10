@@ -13,6 +13,7 @@
 
 ### Added
 
+- Added `omp --pi` to launch with only `read`, `bash`, `edit`, and `write` and a short Pi-style system prompt.
 - Added `createSessionCommands()` for SDK hosts to complete and run session commands, invoke skills, and toggle `/team` with host-managed exit confirmation.
 - Added built-in OpenWiki generation, updates, resumption, and queries for the current project through JavaScript Eval, with `/skill:openwiki` for instructions and `omp openwiki visualize` for local browsing and static export.
 - Added `session.promptSubagent()` for SDK hosts to message a subagent directly and keep chatting after its task finishes.

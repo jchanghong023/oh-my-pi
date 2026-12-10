@@ -91,6 +91,8 @@ const BOOLEAN_FIELDS = {
 	"--from-agy": "fromAgy",
 	"--no-session": "noSession",
 	"--no-tools": "noTools",
+	/** Pi-style four-tool launch; canonicalized into the existing restrictions by `parseArgs`. */
+	"--pi": "pi",
 	"--no-lsp": "noLsp",
 	"--no-pty": "noPty",
 	"--no-judge": "noJudge",

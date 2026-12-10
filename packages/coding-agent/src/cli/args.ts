@@ -6,6 +6,7 @@ import { $env, APP_NAME } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { MotionMode } from "../config/motion-presets";
 import type { ServiceTierOpenAISettingValue } from "../config/service-tier";
+import piSystemPrompt from "../prompts/system/pi.md" with { type: "text" };
 import type { ApprovalMode } from "../tools/approval";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
@@ -228,8 +229,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		const valueLike = hasValue && (inlineValue || !next.startsWith("-"));
 
 		// Extension-registered flags shadow same-named built-ins: a value-taking built-in branch would
-		// eat the user's message. `--preset` is reserved: it applies before extensions load.
-		const extFlag = arg.startsWith("--") && arg !== "--preset" ? extensionFlags?.get(arg.slice(2)) : undefined;
+		// eat the user's message. `--preset` and `--pi` apply before extensions load.
+		const extFlag =
+			arg.startsWith("--") && arg !== "--preset" && arg !== "--pi" ? extensionFlags?.get(arg.slice(2)) : undefined;
 		if (extFlag) {
 			// A standalone `--` stays the end-of-options marker; `--flag=--` passes a literal "--".
 			if (extFlag.type === "boolean") {
@@ -279,6 +281,23 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
 	}
 
+	// `--pi` is a one-shot restricted launch: reject explicit overrides before it fills in the
+	// regular restriction flags, so existing extension/goal validation still applies to the result.
+	if (result.pi) {
+		if (
+			result.tools !== undefined ||
+			result.systemPrompt !== undefined ||
+			result.systemPromptTemplate !== undefined ||
+			result.planYolo === true
+		) {
+			throw new CliUsageError(
+				"--pi cannot be combined with --tools, --system-prompt, --system-prompt-template, or --plan-yolo.",
+			);
+		}
+		result.noTools = true;
+		result.tools = ["read", "bash", "edit", "write"];
+		result.systemPrompt = piSystemPrompt.trim();
+	}
 	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);
 	const trustedFlagSwallowed = [...(result.extensions ?? []), ...(result.hooks ?? [])].some(
 		value => value === "--trusted-extension" || value.startsWith("--trusted-extension="),
