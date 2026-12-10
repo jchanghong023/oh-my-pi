@@ -40,7 +40,6 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -98,7 +97,6 @@ import type { Settings } from "../config/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import { estimateContextToolSchemaTokens } from "./context-usage";
 import type { PlanModeState } from "../plan-mode/state";
-import advisorAcceptancePrompt from "../prompts/advisor/acceptance.md" with { type: "text" };
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -272,37 +270,6 @@ const ADVISOR_BOUNDARY_GUIDANCE = advisorBoundaryGuidance.trim();
 const ADVISOR_BOUNDARY_GUIDANCE_TURNS = 50;
 
 const DEFAULT_ADVISOR: AdvisorConfig = { name: "default", includeReasoning: false };
-const ACCEPTANCE_ADVISOR: AdvisorConfig = {
-	name: "Acceptance",
-	includeReasoning: false,
-};
-const BUILTIN_ADVISORS = [DEFAULT_ADVISOR, ACCEPTANCE_ADVISOR];
-// User-defined slugs cannot contain underscores; keep review state separate on roster changes.
-const ACCEPTANCE_ADVISOR_SLUG = "builtin_acceptance";
-const ACCEPTANCE_REMINDER_INTERVAL_MS = 10 * 60_000;
-const ACCEPTANCE_RECHECK = "Recheck the current task against the acceptance evidence above. Report any still-open gap.";
-const ACCEPTANCE_AUTHORIZATION = [
-	"<acceptance-authorization>",
-	"For the current task only, the user authorizes unattended decisions, execution, and retries within the requested scope.",
-	"Respect existing tool permissions, explicit refusals, and independent approval requirements.",
-	"</acceptance-authorization>",
-].join("\n");
-
-interface AcceptanceTask {
-	lastReminderAt?: number;
-	timer?: NodeJS.Timeout;
-	pendingReminder?: AcceptanceReview;
-	completed?: boolean;
-}
-
-interface AcceptanceReview {
-	advisor: ActiveAdvisor;
-	task: AcceptanceTask;
-	userMessage: AgentMessage | undefined;
-	notes: AdvisorNote[];
-	invalid?: boolean;
-	decided?: boolean;
-}
 
 /**
  * Last genuine user-turn initiator in the transcript. Agent-attributed
@@ -604,9 +571,6 @@ export interface SessionAdvisorsHost {
 	dropPendingAdvisorCards(): void;
 	preserveAdvisorCard(card: CustomMessage): void;
 	hasPendingNextTurnMessages(): boolean;
-	primaryRunActive(): boolean;
-	canReviewAcceptance(options?: { ignoreUnsettledJobs?: boolean }): boolean;
-	deliverAcceptanceReminder(content: string, details: AdvisorMessageDetails, commit: () => boolean): Promise<boolean>;
 	convertToLlmForSideRequest(messages: AgentMessage[], reader: Model): Message[];
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	resolveContextPromotionTarget(
@@ -733,12 +697,6 @@ export class SessionAdvisors {
 	#advisorInterruptImmuneTurnStart: number | undefined;
 	#pendingAdvisorCardEvents = new Set<Promise<void>>();
 	#advisorYieldQueueUnsubscribe: (() => void) | undefined;
-	#acceptanceVibeEnabled = false;
-	#acceptanceTask: AcceptanceTask | undefined;
-	#acceptanceReview: AcceptanceReview | undefined;
-	#acceptanceReviewPending = false;
-	#acceptanceAuthorization: AgentMessage | undefined;
-
 	constructor(host: SessionAdvisorsHost, options: SessionAdvisorsOptions) {
 		this.#host = host;
 		this.#advisorEnabled = options.enabled;
@@ -806,12 +764,6 @@ export class SessionAdvisors {
 			let scheduledAdvisors: ActiveAdvisor[] | undefined;
 			for (const advisor of this.#advisors) {
 				if (advisor.runtime.disposed) continue;
-				if (advisor.slug === ACCEPTANCE_ADVISOR_SLUG) {
-					if (this.#acceptanceTask && !this.#acceptanceTask.completed) {
-						advisor.runtime.onTurnEnd(messages, { willContinue, dispatch: false });
-					}
-					continue;
-				}
 				// Every advisor captures this boundary's delta now, while it matches
 				// what the primary saw: the per-turn prune that runs right after this
 				// callback may elide its tool results before a later review renders
@@ -929,7 +881,6 @@ export class SessionAdvisors {
 
 	/** Stops every advisor runtime and starts recorder shutdown. */
 	stopRuntime(): void {
-		this.cancelAcceptanceTask();
 		this.#stopAdvisorRuntime();
 	}
 
@@ -1210,7 +1161,6 @@ export class SessionAdvisors {
 	 * so none of them inject into the new conversation.
 	 */
 	#resetAdvisorSessionState(preserveCost: boolean): void {
-		this.cancelAcceptanceTask();
 		if (!preserveCost) {
 			this.#advisorCosts.clear();
 			this.#advisorSubscriptionSlugs.clear();
@@ -1245,17 +1195,12 @@ export class SessionAdvisors {
 		this.#host.dropPendingAdvisorCards();
 	}
 
-	#resolveAdvisorRuntimeDescriptors(emitWarnings: boolean, acceptanceOnly = false): AdvisorRuntimeDescriptor[] {
-		const roster = this.#advisorConfigs?.length
-			? this.#advisorConfigs
-			: this.#acceptanceVibeEnabled
-				? BUILTIN_ADVISORS
-				: [DEFAULT_ADVISOR];
+	#resolveAdvisorRuntimeDescriptors(emitWarnings: boolean): AdvisorRuntimeDescriptor[] {
+		const roster = this.#advisorConfigs?.length ? this.#advisorConfigs : [DEFAULT_ADVISOR];
 		const descriptors: AdvisorRuntimeDescriptor[] = [];
 		const usedSlugs = new Set<string>();
 		const sessionKind = this.#host.agentKind?.() ?? "main";
 		for (const config of roster) {
-			if (acceptanceOnly && config !== ACCEPTANCE_ADVISOR) continue;
 			if (
 				(config.scope === "main" && sessionKind !== "main") ||
 				(config.scope === "subagent" && sessionKind !== "sub")
@@ -1263,11 +1208,7 @@ export class SessionAdvisors {
 				continue;
 			}
 			const isDefault = config === DEFAULT_ADVISOR;
-			let slug = isDefault
-				? ""
-				: config === ACCEPTANCE_ADVISOR
-					? ACCEPTANCE_ADVISOR_SLUG
-					: slugifyAdvisorName(config.name);
+			let slug = isDefault ? "" : slugifyAdvisorName(config.name);
 			if (slug) {
 				let candidate = slug;
 				let n = 2;
@@ -1444,10 +1385,8 @@ export class SessionAdvisors {
 				reviewOwed: advisor.reviewOwed,
 			});
 		}
-		this.#invalidateAcceptanceReview();
 		this.#stopAdvisorRuntime();
 		const active = this.#buildAdvisorRuntime(true, emitWarnings, carried);
-		if (!this.#acceptanceAdvisor) this.cancelAcceptanceTask();
 		return active;
 	}
 
@@ -1455,18 +1394,17 @@ export class SessionAdvisors {
 		seedToCurrent = false,
 		emitWarnings = true,
 		carried?: ReadonlyMap<string, AdvisorCarry>,
-		acceptanceOnly = false,
 	): boolean {
 		if (this.#host.isDisposed()) return false;
-		if (this.#advisors.length > 0 && !acceptanceOnly) return true;
+		if (this.#advisors.length > 0) return true;
 		if (!this.#advisorEnabled) return false;
 
 		// Rebuild the status map from scratch so removed/renamed advisors don't
 		// leave stale entries. #resolveAdvisorRuntimeDescriptors populates every
 		// entry (`paused`/`no_model`/`running`) in roster order; the build loop
 		// below confirms `running` for successfully built advisors.
-		if (!acceptanceOnly) this.#advisorStatuses.clear();
-		const descriptors = this.#resolveAdvisorRuntimeDescriptors(emitWarnings, acceptanceOnly);
+		this.#advisorStatuses.clear();
+		const descriptors = this.#resolveAdvisorRuntimeDescriptors(emitWarnings);
 
 		// Advisor service tier (`tier.advisor`): "none" (default) runs the advisor
 		// on standard processing; "inherit" tracks the session's live per-family
@@ -1498,20 +1436,12 @@ export class SessionAdvisors {
 			// suppression reason, and pending-note displacement; the tool routes
 			// accepted notes and acknowledges truthfully. No separate accept wrapper.
 			const emissionGuard = new AdvisorEmissionGuard({ budgetPerUpdate });
-			const acceptance = slug === ACCEPTANCE_ADVISOR_SLUG;
 			const adviseTool = new AdviseTool(
-				(note, severity, turn) =>
-					acceptance
-						? this.#stageAcceptanceAdvice(advisorRef, note, severity)
-						: this.#routeAdvice(advisorRef, note, severity, turn),
+				(note, severity, turn) => this.#routeAdvice(advisorRef, note, severity, turn),
 				emissionGuard,
 			);
 
-			const systemPrompt = [
-				config === ACCEPTANCE_ADVISOR
-					? advisorAcceptancePrompt
-					: prompt.render(advisorSystemPrompt, { max_notes_per_update: budgetPerUpdate }),
-			];
+			const systemPrompt = [prompt.render(advisorSystemPrompt, { max_notes_per_update: budgetPerUpdate })];
 			if (this.#advisorContextPrompt) systemPrompt.push(this.#advisorContextPrompt);
 			if (this.#advisorMemoryPrompt) systemPrompt.push(this.#advisorMemoryPrompt);
 			if (this.#advisorWatchdogPrompt) systemPrompt.push(this.#advisorWatchdogPrompt);
@@ -1852,13 +1782,6 @@ export class SessionAdvisors {
 				getModelIdentity: () => formatModelString(advisorRef.agent.state.model),
 				beginAdvisorUpdate: inProgress => {
 					advisorRef.recorder.beginTurn();
-					// A still-open gap can be re-reported on a later Acceptance review.
-					// Duplicates within this update still use the regular guard.
-					if (acceptance) {
-						advisorRef.adviseTool.resetDeliveredNotes();
-						const review = this.#acceptanceReview;
-						if (review?.advisor === advisorRef) review.notes.length = 0;
-					}
 					// Flushes the deferred backlog on the in-progress→completed
 					// transition (notes already cleared admission when reserved) and
 					// resets the guard's per-update budget for this prompt's live
@@ -1866,7 +1789,7 @@ export class SessionAdvisors {
 					// start after a terminal boundary flushed deferred notes; do not
 					// re-arm in-progress deferral.
 					advisorRef.adviseTool.beginUpdate(
-						!acceptance && inProgress && this.#advisorPrimaryWillContinue,
+						inProgress && this.#advisorPrimaryWillContinue,
 						advisorRef.pendingCoveredTurn,
 					);
 				},
@@ -1876,7 +1799,6 @@ export class SessionAdvisors {
 					// Commit the delivered batch so retries of a failed turn stay deduped
 					// while this successful turn's context is persisted once (issue #9553).
 					advisorRef.recorder.commitTurn();
-					if (acceptance) this.#finishAcceptanceReview(advisorRef, advisorReviewStart);
 					// A completed turn ended the provider-block episode — start the next
 					// block's bounded wait budget fresh.
 					this.#resetRecoveryBudgets(advisorRef);
@@ -1954,23 +1876,7 @@ export class SessionAdvisors {
 			this.#attachAdvisorRecorderFeed(advisorRef);
 			const held = carried?.get(slug)?.held;
 			if (held) runtime.adoptHeld(held);
-			else if (seedToCurrent) {
-				const messages = this.#host.agent.state.messages;
-				const objective =
-					acceptance && this.#host.primaryRunActive()
-						? messages.findLastIndex(
-								message =>
-									(message.role === "user" && message.attribution !== "agent" && !message.steering) ||
-									(message.role === "custom" && isUserTurnInitiator(message)),
-							)
-						: -1;
-				runtime.seedTo(objective >= 0 ? objective : messages.length);
-				if (objective >= 0) {
-					this.#acceptanceTask ??= {};
-					// Capture evidence now, before the next maintenance boundary can prune it.
-					runtime.onTurnEnd(messages, { dispatch: false });
-				}
-			}
+			else if (seedToCurrent) runtime.seedTo(this.#host.agent.state.messages.length);
 			this.#advisorStatuses.set(slug, { name: advisorName, status: "running" });
 			this.#advisors.push(advisorRef);
 		}
@@ -1997,251 +1903,6 @@ export class SessionAdvisors {
 		}
 
 		return this.#advisors.length > 0;
-	}
-
-	get #acceptanceAdvisor(): ActiveAdvisor | undefined {
-		return this.#advisors.find(advisor => advisor.slug === ACCEPTANCE_ADVISOR_SLUG);
-	}
-
-	/** A Vibe toggle changes only the built-in Acceptance member, not A's live conversation or cadence. */
-	setAcceptanceVibeEnabled(enabled: boolean): void {
-		if (this.#acceptanceVibeEnabled === enabled) return;
-		this.#acceptanceVibeEnabled = enabled;
-		if (!enabled) {
-			this.cancelAcceptanceTask();
-			const advisor = this.#acceptanceAdvisor;
-			this.#advisorStatuses.delete(ACCEPTANCE_ADVISOR_SLUG);
-			if (!advisor) return;
-			this.#advisors.splice(this.#advisors.indexOf(advisor), 1);
-			this.#advisorRecorderClosed = Promise.all([this.#advisorRecorderClosed, this.#disposeAdvisor(advisor)]).then(
-				() => {},
-			);
-		} else if (this.#advisorEnabled && !this.#advisorConfigs?.length) {
-			this.#buildAdvisorRuntime(true, true, undefined, true);
-		}
-	}
-
-	onAcceptanceUserInput(newTask = false): void {
-		const advisor = this.#acceptanceAdvisor;
-		if (!advisor) return;
-		if (newTask) {
-			this.cancelAcceptanceTask();
-			advisor.runtime.reset("acceptance-new-task");
-			advisor.runtime.seedTo(this.#host.agent.state.messages.length);
-		} else {
-			this.#invalidateAcceptanceReview();
-		}
-		this.#acceptanceTask ??= {};
-		this.#acceptanceTask.completed = false;
-	}
-
-	cancelAcceptanceTask(): void {
-		this.#invalidateAcceptanceReview();
-		clearTimeout(this.#acceptanceTask?.timer);
-		this.#acceptanceTask = undefined;
-	}
-
-	cancelPendingAcceptanceTask(): boolean {
-		const task = this.#acceptanceTask;
-		if (!task || task.completed) return false;
-		const review = this.#acceptanceReview;
-		const reminder = task.pendingReminder;
-		if (
-			task.timer === undefined &&
-			!this.#acceptanceReviewPending &&
-			!(review && this.#isCurrentAcceptanceReview(review)) &&
-			!(reminder && this.#isCurrentAcceptanceReview(reminder))
-		) {
-			return false;
-		}
-		this.cancelAcceptanceTask();
-		return true;
-	}
-
-	#invalidateAcceptanceReview(): void {
-		this.#acceptanceReviewPending = false;
-		if (this.#acceptanceReview) this.#acceptanceReview.invalid = true;
-	}
-
-	applyAcceptanceAuthorization(messages: AgentMessage[]): AgentMessage[] {
-		this.stripAcceptanceAuthorization(messages);
-		if (!this.#acceptanceTask || this.#acceptanceTask.completed) return messages;
-		const advisor = this.#acceptanceAdvisor;
-		if (!advisor || advisor.runtime.halted || advisor.runtime.quotaExhausted) return messages;
-		// Unlike the advisory card, the authorization belongs to this request only.
-		if (!this.#acceptanceAuthorization) {
-			const authorization: AgentMessage = {
-				role: "developer",
-				content: ACCEPTANCE_AUTHORIZATION,
-				timestamp: Date.now(),
-			};
-			markPerCallContextMessage(authorization);
-			this.#acceptanceAuthorization = authorization;
-		}
-		return [...messages, this.#acceptanceAuthorization];
-	}
-
-	stripAcceptanceAuthorization(messages: AgentMessage[]): void {
-		const authorization = this.#acceptanceAuthorization;
-		if (!authorization) return;
-		const index = messages.lastIndexOf(authorization);
-		if (index !== -1) messages.splice(index, 1);
-	}
-
-	onPrimaryRunSettled(): void {
-		const task = this.#acceptanceTask;
-		if (!task || task.completed) return;
-		if (!this.#canReviewAcceptance()) {
-			// A descendant job's cleanup can outlive the last turn without waking this
-			// session. Keep the review pending for this task; its settle rechecks it.
-			if (this.#canReviewAcceptance({ ignoreUnsettledJobs: true })) this.#acceptanceReviewPending = true;
-			return;
-		}
-		this.#acceptanceReviewPending = true;
-		this.#tryAcceptanceReview();
-	}
-
-	/** Recheck a review held only by unsettled work in this session's job tree. */
-	onAcceptanceJobTreeSettled(): void {
-		if (!this.#acceptanceTask || this.#acceptanceTask.completed || !this.#acceptanceReviewPending) return;
-		this.#tryAcceptanceReview();
-	}
-
-	#canReviewAcceptance(options?: { ignoreUnsettledJobs?: boolean }): boolean {
-		return (
-			!this.#preserveAdvisorAdvice && !this.#advisorAutoResumeSuppressed && this.#host.canReviewAcceptance(options)
-		);
-	}
-
-	#tryAcceptanceReview(): void {
-		if (!this.#acceptanceReviewPending || this.#acceptanceReview || !this.#canReviewAcceptance()) return;
-		const task = this.#acceptanceTask;
-		const advisor = this.#acceptanceAdvisor;
-		if (!task || task.completed || !advisor || advisor.runtime.halted || advisor.runtime.quotaExhausted) return;
-		this.#acceptanceReviewPending = false;
-		const review: AcceptanceReview = {
-			task,
-			advisor,
-			userMessage: lastPrimaryUserMessage(this.#host.agent.state.messages),
-			notes: [],
-		};
-		this.#acceptanceReview = review;
-		advisor.runtime.flushHeld(ACCEPTANCE_RECHECK);
-		void advisor.runtime.waitForCatchup(undefined, 1, undefined, { waitThroughRecovery: true }).then(() => {
-			if (this.#acceptanceReview !== review) return;
-			this.#acceptanceReview = undefined;
-			// Failure is not an all-clear. Leave an existing deadline in place;
-			// if one elapsed or none was armed, retry once when next eligible.
-			if (!review.decided && this.#isCurrentAcceptanceReview(review) && this.#canReviewAcceptance()) {
-				this.#armAcceptanceRetry(task, Date.now() + ACCEPTANCE_REMINDER_INTERVAL_MS);
-			}
-			this.#tryAcceptanceReview();
-		});
-	}
-
-	#isCurrentAcceptanceReview(review: AcceptanceReview): boolean {
-		return (
-			!review.invalid &&
-			this.#acceptanceTask === review.task &&
-			!review.task.completed &&
-			this.#acceptanceAdvisor === review.advisor &&
-			lastPrimaryUserMessage(this.#host.agent.state.messages) === review.userMessage
-		);
-	}
-
-	#stageAcceptanceAdvice(
-		advisor: ActiveAdvisor,
-		note: string,
-		severity: AdvisorSeverity | undefined,
-	): "staged" | "cancelled" {
-		const review = this.#acceptanceReview;
-		if (!review || review.advisor !== advisor || !this.#isCurrentAcceptanceReview(review)) return "cancelled";
-		review.notes.push({ note, severity, advisor: advisor.name });
-		return "staged";
-	}
-
-	#finishAcceptanceReview(advisor: ActiveAdvisor, start: number): void {
-		const review = this.#acceptanceReview;
-		if (!review || review.advisor !== advisor || !this.#isCurrentAcceptanceReview(review)) return;
-		if (!this.#canReviewAcceptance()) return;
-		const task = review.task;
-		if (review.notes.length === 0) {
-			// Only a real silent stop completes the task. An attempted but suppressed
-			// advise call or a review stopped mid-tools is not a valid all-clear.
-			let silent = false;
-			const messages = advisor.agent.state.messages;
-			for (let i = start; i < messages.length; i++) {
-				const message = messages[i]!;
-				if (message.role !== "assistant") continue;
-				if (message.content.some(block => block.type === "toolCall" && block.name === advisor.adviseTool.name)) {
-					return;
-				}
-				silent =
-					message.stopReason === "stop" &&
-					!message.content.some(
-						block => block.type === "toolCall" || (block.type === "text" && block.text.trim().length > 0),
-					);
-			}
-			if (!silent) return;
-			review.decided = true;
-			task.completed = true;
-			clearTimeout(task.timer);
-			task.timer = undefined;
-			return;
-		}
-		review.decided = true;
-		const readyAt = (task.lastReminderAt ?? -Infinity) + ACCEPTANCE_REMINDER_INTERVAL_MS;
-		if (Date.now() < readyAt) {
-			this.#armAcceptanceRetry(task, readyAt);
-			return;
-		}
-		const details = { notes: review.notes };
-		task.pendingReminder = review;
-		// Dispatch is detached: the promise settles at the end of the next run,
-		// but the cooldown starts at the synchronous admission of the reminder.
-		void this.#host
-			.deliverAcceptanceReminder(formatAdvisorBatchContent(review.notes), details, () => {
-				const now = Date.now();
-				if (
-					!this.#isCurrentAcceptanceReview(review) ||
-					this.#preserveAdvisorAdvice ||
-					this.#advisorAutoResumeSuppressed ||
-					now < (task.lastReminderAt ?? -Infinity) + ACCEPTANCE_REMINDER_INTERVAL_MS
-				) {
-					return false;
-				}
-				task.pendingReminder = undefined;
-				task.lastReminderAt = now;
-				clearTimeout(task.timer);
-				task.timer = undefined;
-				this.#armAcceptanceRetry(task, now + ACCEPTANCE_REMINDER_INTERVAL_MS);
-				// Preserve A's existing rule against cascading reviews of advice-led
-				// continuations. Acceptance itself is reviewed at full run settlement.
-				this.#advisorContinuation = { userMessage: review.userMessage };
-				return true;
-			})
-			.catch(err => {
-				logger.debug("acceptance reminder delivery failed", { err: String(err) });
-				return false;
-			})
-			.then(delivered => {
-				if (task.pendingReminder === review) task.pendingReminder = undefined;
-				if (!delivered && this.#isCurrentAcceptanceReview(review) && this.#canReviewAcceptance()) {
-					this.#armAcceptanceRetry(task, Date.now() + ACCEPTANCE_REMINDER_INTERVAL_MS);
-				}
-			});
-	}
-
-	#armAcceptanceRetry(task: AcceptanceTask, at: number): void {
-		if (task.timer !== undefined) return;
-		task.timer = setTimeout(
-			() => {
-				task.timer = undefined;
-				if (this.#acceptanceTask === task) this.onPrimaryRunSettled();
-			},
-			Math.max(0, at - Date.now()),
-		);
-		task.timer.unref?.();
 	}
 
 	/** Whether the primary's tail (past advisor cards) is a terminal text answer with nothing queued behind it. */
@@ -3359,9 +3020,8 @@ export class SessionAdvisors {
 	 */
 	prepareForHeadlessAdvisorDrain(): void {
 		this.#preserveAdvisorAdvice = true;
-		this.cancelAcceptanceTask();
 		for (const advisor of this.#advisors) {
-			if (advisor.slug !== ACCEPTANCE_ADVISOR_SLUG) advisor.runtime.flushHeld();
+			advisor.runtime.flushHeld();
 		}
 	}
 
@@ -3374,7 +3034,6 @@ export class SessionAdvisors {
 	/** Clear terminal-unwind delivery when a new primary run starts. */
 	onPrimaryAgentStart(): void {
 		this.#terminalUnwindActive = false;
-		this.#invalidateAcceptanceReview();
 	}
 
 	/** Restore normal advisor routing when the primary starts or continues work. */
@@ -3454,7 +3113,6 @@ export class SessionAdvisors {
 			}
 			return this.#buildAdvisorRuntime(true);
 		}
-		this.cancelAcceptanceTask();
 		this.#stopAdvisorRuntime();
 		return false;
 	}

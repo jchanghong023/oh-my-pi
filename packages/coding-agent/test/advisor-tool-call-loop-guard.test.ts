@@ -153,11 +153,7 @@ describe("advisor tool-call loop guard", () => {
 		const contexts: Context[] = [];
 		const reviewStarts: Context[] = [];
 		let turn = 0;
-		const advisorStreamFn: StreamFn = (model, context, streamOptions) => {
-			// Keep the acceptance advisor from consuming the scripted review under test.
-			if (!options.configs?.length && streamOptions?.sessionId !== session?.getAdvisorAgent()?.sessionId) {
-				return advisorMock.stream(model, context, streamOptions);
-			}
+		const advisorStreamFn: StreamFn = (model, context, _streamOptions) => {
 			contexts.push(context);
 			const isReviewStart = context.messages.at(-1)?.role === "user";
 			if (isReviewStart) reviewStarts.push(context);

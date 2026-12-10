@@ -8,7 +8,7 @@ OpenSpec 方案规划不属于这些工作模式，可继续使用常规技能�
 
 主代理的通用工具为 `read`、`todo`（启用时）、`vibe_spawn`、`vibe_send`、`vibe_list`、`vibe_wait` 和 `vibe_kill`。其中五个 `vibe_*` 工具用于派工、续派、查看状态、等待结果和停止工作者。
 
-启用 Advisor 且未配置非空的自定义名单时，`/vibe` 和 `/team` 使用两位内置顾问。第二位是验收顾问，只提醒主代理继续未完成的工作，不运行测试，也不替代独立验收工作者。`/requirements` 和 `/solution` 不会默认启用验收顾问。
+启用 Advisor 且未配置非空的自定义名单时，只运行原有的内置默认顾问；进入 `/vibe`、`/team`、`/requirements` 或 `/solution` 都不增加其他内置顾问。
 
 ## `/vibe` 通用协作
 

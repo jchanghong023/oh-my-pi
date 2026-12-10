@@ -10,6 +10,7 @@
 - Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
 - Windows 安装脚本和 `omp update` 在替换前发现安装目录内有 OMP 在运行时，先询问是否强制结束这些进程；确认后才结束并替换，拒绝或无法交互时保留原安装。
 - Removed the bundled repository Wiki generator, viewer, and query tools.
+- Removed the built-in acceptance advisor, the second advisor previously added in `/vibe` and `/team`. Only the original default advisor now runs; the unattended-work authorization injection is gone, and pressing Escape while idle no longer cancels a pending acceptance reminder (it falls through to the existing double-Escape actions).
 
 ### Added
 
@@ -57,7 +58,6 @@
 - The intranet system prompt now uses English and explains C Shell startup for EDA projects.
 - On Linux in company intranet mode, agent Bash defaults to `en_US.UTF-8` for csh script compatibility; explicit locale settings and manually entered `!` commands keep their existing behavior.
 - `/new` and `/delete` exit `/vibe`, `/team`, or `/requirements` and stop their workers before opening a new session. Only `/delete` removes the previous session.
-- With Advisor enabled and no non-empty custom roster, `/vibe` and `/team` use the two built-in advisors. The second, the acceptance advisor, reminds the director to continue unfinished work at most once every ten minutes; it does not run tests or replace the independent acceptance worker. `/requirements` does not add this advisor by default.
 - Increased the default advisor interruption cooldown from 3 to 10 primary turns.
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
