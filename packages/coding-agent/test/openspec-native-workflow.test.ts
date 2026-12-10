@@ -75,6 +75,7 @@ it("runs the bundled OpenSpec workflow in a normal Bash-disabled agent session w
 		],
 	});
 	initializeRunnerForTest(session.extensionRunner);
+	expect(session.agent.state.systemPrompt.join("\n")).not.toMatch(/^-\s+openspec(?:-[\w-]+)?:/m);
 	const skillCommands = new Map(session.skills.map(skill => [getSkillSlashCommandName(skill), skill]));
 	const change = "add-export";
 	const openspecDir = path.join(cwd, "openspec");

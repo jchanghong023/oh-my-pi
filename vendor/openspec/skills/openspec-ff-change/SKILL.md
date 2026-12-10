@@ -7,6 +7,7 @@ compatibility: Requires OMP with built-in OpenSpec; skills are discovered native
 metadata:
   author: openspec
   version: "1.0"
+disable-model-invocation: true
 ---
 
 Create all planning artifacts needed for implementation in one pass. NEVER edit project code or start implementation in this workflow.

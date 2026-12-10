@@ -7,6 +7,7 @@ compatibility: Requires OMP with built-in OpenSpec; skills are discovered native
 metadata:
   author: openspec
   version: "1.0"
+disable-model-invocation: true
 ---
 
 Scaffold a change and show its first artifact instructions. NEVER write artifact bodies or edit project code in this workflow.

@@ -7,6 +7,7 @@ compatibility: Requires OMP with built-in OpenSpec; skills are discovered native
 metadata:
   author: openspec
   version: "1.0"
+disable-model-invocation: true
 ---
 
 Continue planning by creating ONE artifact, which may consist of multiple files. NEVER edit project code or start implementation here.

@@ -7,6 +7,7 @@ compatibility: Requires OMP with built-in OpenSpec; skills are discovered native
 metadata:
   author: openspec
   version: "1.0"
+disable-model-invocation: true
 ---
 
 Create a change and all planning artifacts needed for implementation. NEVER edit project code here, even if the request also asks for implementation. Present the plan for review and wait for a new request before starting apply.

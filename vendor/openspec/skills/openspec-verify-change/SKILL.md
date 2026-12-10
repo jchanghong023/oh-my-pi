@@ -6,6 +6,7 @@ compatibility: Requires OMP with built-in OpenSpec; skills are discovered native
 metadata:
   author: openspec
   version: "1.0"
+disable-model-invocation: true
 ---
 
 Verify that an implementation matches the change artifacts (specs, tasks, design).

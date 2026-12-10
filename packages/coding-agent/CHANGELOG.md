@@ -47,6 +47,7 @@
 
 ### Changed
 
+- Bundled OpenSpec skills no longer appear in the system prompt by default; invoke them with `/skill:openspec` or a command such as `/skill:openspec-propose`.
 - Hide Secrets now defaults to off, so pasted credentials can enter the draft and be sent as plain text. Set `secrets.enabled` to `auto` to restore paste and `@s:` protection.
 - In compact terminal mode, file diffs appear above the todo list and yield space to todos, activity, and the composer in short windows.
 - Compact mode previews and expands only the latest group of consecutive file edits, keeping that group visible until a new one reports changes.

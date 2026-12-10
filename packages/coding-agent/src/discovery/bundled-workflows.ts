@@ -4,9 +4,8 @@
  * The resource roots are prepared by `spec-driven/bundled-workflows` (the
  * vendored package in a checkout, a materialized cache directory in a compiled
  * artifact). Discovery only scans `<root>/skills`, so `/skill:<name>` and
- * `skill://` behave exactly like ordinary filesystem skills. The embedded
- * frontmatter keeps its own visibility: OpenSpec skills stay model-visible and
- * Superpowers skills remain manual-only through `disable-model-invocation`.
+ * `skill://` behave exactly like ordinary filesystem skills. Prompt visibility
+ * is controlled by each skill's frontmatter.
  *
  * Registered at the lowest skill priority so any authored user or project
  * skill with the same name overrides the bundled copy.
