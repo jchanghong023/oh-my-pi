@@ -1,203 +1,119 @@
-/**
- * The task goal's independent verdict: one tool-less `smol` request reads the
- * goal's original text, the primary's final reply, and the branch's own tool
- * evidence, and answers a strict JSON pass / continue / authorization.
- *
- * The reviewer never acts. A missing model, timeout, abort, failed request, or
- * unparsable answer yields `undefined` — the goal then stays awaiting review
- * rather than being announced complete.
- */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { randomUUID } from "node:crypto";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import reviewUserPrompt from "../prompts/goals/task-goal-review-user.md" with { type: "text" };
 import supervisorPrompt from "../prompts/goals/task-goal-supervisor.md" with { type: "text" };
-import { CREDENTIAL_PATTERNS } from "../secrets/patterns";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
-import { truncateMiddle } from "../tools/streaming-output";
-import { formatSessionHistoryMarkdown, type ToolIOTransform } from "./session-history-format";
-import type { SessionEntry } from "./session-entries";
 import { completeSideRequest, type SideRequestOptions } from "./side-request";
-import type { TaskGoalState, TaskGoalVerdict } from "./task-goal";
+import type { TaskGoalVerdict } from "./task-goal";
 
-/** One verdict is a small JSON object; the cap leaves room for a full continue message. */
 const MAX_REVIEW_TOKENS = 900;
-/** A review that lands later than this would judge a turn the user has already moved past. */
 const REVIEW_TIMEOUT_MS = 30_000;
-/** The evidence is bounded so a long turn cannot crowd out the objective or the final reply. */
-const MAX_EVIDENCE_BYTES = 16 * 1024;
-const MAX_EVIDENCE_LINES = 320;
 
-const CREDENTIAL_REGEXES = CREDENTIAL_PATTERNS.map(pattern => ({
-	name: pattern.name,
-	regex: new RegExp(pattern.source, `g${pattern.flags ?? ""}`),
-}));
-
-/**
- * Tool I/O bound for the reviewer with credentials replaced by stable labels
- * before the formatter cuts anything: a cut through a secret leaves a fragment
- * no later pass can recognize.
- */
-const redactEvidence: ToolIOTransform = text => {
-	let out = text;
-	for (const { name, regex } of CREDENTIAL_REGEXES) {
-		regex.lastIndex = 0;
-		if (regex.test(out)) out = out.replace(regex, `[${name} redacted]`);
-	}
-	return out;
-};
-
-/** Concatenated visible assistant text, untrimmed; undefined only when nothing visible was said. */
-function assistantSurfaceText(message: AssistantMessage): string | undefined {
-	let text = "";
-	for (const block of message.content) {
-		if (block.type === "text") text += block.text;
-	}
-	return text.trim() ? text : undefined;
-}
-
-/** Latest assistant message with visible text: the reply the turn actually ended on, byte for byte. */
-function finalReplyOf(branch: readonly SessionEntry[]): string | undefined {
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		if (entry?.type !== "message") continue;
-		const message = entry.message;
-		if (message.role !== "assistant") continue;
-		const text = assistantSurfaceText(message);
-		if (text) return text;
-	}
-	return undefined;
-}
-
-/** Index after the goal's own set-version entry; 0 when the version is not on this branch. */
-function evidenceStart(branch: readonly SessionEntry[], version: string): number {
-	const index = version ? branch.findIndex(entry => entry.id === version) : -1;
-	return index >= 0 ? index + 1 : 0;
-}
-
-/**
- * Deliverable evidence since the goal was set: assistant tool calls and their
- * results, with assistant prose stripped (the final reply is sent once,
- * verbatim) and every user turn left out (a prior continuation or catalyst is
- * not evidence). Raw message entries before a compaction stay on the branch,
- * so a compacted turn's tool evidence is still read rather than its summary.
- */
-function collectEvidence(branch: readonly SessionEntry[], start: number): AgentMessage[] {
-	const evidence: AgentMessage[] = [];
-	for (let index = start; index < branch.length; index++) {
-		const entry = branch[index];
-		if (entry?.type !== "message") continue;
-		const message = entry.message;
-		if (message.role === "toolResult") {
-			evidence.push(message);
-			continue;
-		}
-		if (message.role !== "assistant") continue;
-		const toolCalls = message.content.filter(block => block.type === "toolCall");
-		if (toolCalls.length > 0) evidence.push({ ...message, content: toolCalls });
-	}
-	return evidence;
-}
-
-/** Bounded, redacted markdown of the branch's tool evidence; empty when there is none. */
-function renderEvidence(branch: readonly SessionEntry[], start: number): string {
-	const evidence = collectEvidence(branch, start);
-	if (evidence.length === 0) return "";
-	const markdown = formatSessionHistoryMarkdown(evidence, {
-		includeToolIntent: true,
-		expandToolIO: true,
-		expandEditDiffs: true,
-		transformExpandedToolIO: redactEvidence,
-	}).trim();
-	if (!markdown) return "";
-	return truncateMiddle(markdown, { maxBytes: MAX_EVIDENCE_BYTES, maxLines: MAX_EVIDENCE_LINES }).content;
-}
-
-function renderReviewPrompt(objective: string, finalReply: string, evidence: string): string {
-	return prompt.render(reviewUserPrompt, {
-		objective,
-		finalReply,
-		evidence: evidence || "(none)",
-	});
-}
-
-/**
- * Strict verdict parse: one JSON object whose `kind` is exactly `pass`,
- * `continue`, or `authorization`; `continue` also needs a non-blank message.
- * Fences, prose around the object, unknown kinds, and blank messages yield
- * `undefined`, which the supervisor treats as no verdict.
- */
-function parseTaskGoalVerdict(text: string | undefined): TaskGoalVerdict | undefined {
-	if (!text) return undefined;
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text.trim());
-	} catch {
-		return undefined;
-	}
+function verdictFromParsed(parsed: unknown): TaskGoalVerdict | undefined {
 	if (!isRecord(parsed)) return undefined;
 	if (parsed.kind === "pass") return { kind: "pass" };
 	if (parsed.kind === "authorization") return { kind: "authorization" };
+	// Pending and invalid responses both leave the goal awaiting review.
 	if (parsed.kind !== "continue" || typeof parsed.message !== "string") return undefined;
 	const message = parsed.message.trim();
 	return message ? { kind: "continue", message } : undefined;
 }
 
-/**
- * Reviews one finished turn of `state`'s goal from the current branch. Sends a
- * tool-free request to the `smol` role only (one attempted model, no fallback
- * chain walk, no other role). Resolves `undefined` whenever no trustworthy
- * verdict exists: no final reply, no usable model, aborted or timed-out await,
- * request failure, or invalid JSON.
- */
+/** Recover a single top-level object from prose or fences, with no competing or unbalanced objects. */
+function extractSoleBalancedObject(text: string): string | undefined {
+	let objectDepth = 0;
+	let arrayDepth = 0;
+	let objectStart = -1;
+	let objectEnd = -1;
+	let inString = false;
+	for (let index = 0; index < text.length; index++) {
+		const char = text[index]!;
+		if (inString) {
+			if (char === "\\") index++;
+			else if (char === '"') inString = false;
+			continue;
+		}
+		if (char === '"') {
+			inString = true;
+		} else if (char === "{") {
+			if (objectDepth === 0) {
+				if (objectEnd !== -1 || arrayDepth !== 0) return undefined;
+				objectStart = index;
+			}
+			objectDepth++;
+		} else if (char === "}") {
+			if (objectDepth === 0) return undefined;
+			if (--objectDepth === 0) objectEnd = index + 1;
+		} else if (char === "[") {
+			if (objectDepth === 0) arrayDepth++;
+		} else if (char === "]") {
+			if (objectDepth === 0) {
+				if (arrayDepth === 0) return undefined;
+				arrayDepth--;
+			}
+		}
+	}
+	if (inString || objectDepth !== 0 || arrayDepth !== 0 || objectEnd === -1) return undefined;
+	return text.slice(objectStart, objectEnd);
+}
+
+function parseTaskGoalVerdict(text: string | undefined): TaskGoalVerdict | undefined {
+	if (!text?.trim()) return undefined;
+	try {
+		return verdictFromParsed(JSON.parse(text));
+	} catch {
+		// Inspect the full response so even malformed fences cannot hide another object.
+	}
+	const extracted = extractSoleBalancedObject(text);
+	if (!extracted) return undefined;
+	try {
+		return verdictFromParsed(JSON.parse(extracted));
+	} catch {
+		return undefined;
+	}
+}
+
+/** Judge only the agent's report against the objective; no usable verdict leaves the goal pending. */
 export async function reviewTaskGoal(
 	options: SideRequestOptions,
-	branch: readonly SessionEntry[],
-	state: TaskGoalState,
+	objective: string,
+	finalReply: string | undefined,
 	signal: AbortSignal,
 ): Promise<TaskGoalVerdict | undefined> {
-	if (signal.aborted) return undefined;
-	const finalReply = finalReplyOf(branch);
-	if (!finalReply) return undefined;
+	if (signal.aborted || !finalReply?.trim()) return undefined;
 
-	const evidence = renderEvidence(branch, evidenceStart(branch, state.version));
-	const prompt = renderReviewPrompt(state.objective, finalReply, evidence);
-	const sessionId = options.sessionId();
-	const controller = new AbortController();
-	const onAbort = () => controller.abort();
-	signal.addEventListener("abort", onAbort, { once: true });
-	if (signal.aborted) controller.abort();
-	const timer = setTimeout(onAbort, REVIEW_TIMEOUT_MS);
+	const timeout = new AbortController();
+	const reviewSignal = AbortSignal.any([signal, timeout.signal]);
+	const timer = setTimeout(() => timeout.abort(), REVIEW_TIMEOUT_MS);
 	try {
-		const response = await withCredentialRedaction(
-			isSecretsScannerEnabled(cfgSecretsEnabled.get(options.settings)),
-			() =>
+		// Mint boundaries after the input exists; tag-like text within either section is literal.
+		const nonce = randomUUID().replaceAll("-", "").slice(0, 12);
+		const promptText = prompt.render(reviewUserPrompt, { objective, finalReply, nonce });
+		const response = await untilAborted(reviewSignal, () =>
+			withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(options.settings)), () =>
 				completeSideRequest(
 					options,
 					{
 						role: "smol",
 						systemPrompt: supervisorPrompt,
-						prompt,
+						prompt: promptText,
 						maxTokens: MAX_REVIEW_TOKENS,
 						temperature: 0,
-						routingSessionId: `${sessionId || "session"}-task-goal-review`,
+						routingSessionId: `${options.sessionId() || "session"}-task-goal-review`,
 						oneshotKind: "task_goal_review",
-						// A verdict is not decorative: one attempt only, so the role's chain cannot add
-						// hidden retries (or a differently configured model) behind the user's back.
 						maxAttempts: 1,
-						// A local primary stays on-device even when its review fails.
 						localBoundary: true,
 					},
-					controller.signal,
+					reviewSignal,
 				),
+			),
 		);
-		if (!response) return undefined;
-		if (controller.signal.aborted) return undefined;
+		if (!response || reviewSignal.aborted) return undefined;
 		return parseTaskGoalVerdict(extractTextContent(response));
 	} catch (error) {
-		if (!controller.signal.aborted) {
+		if (!reviewSignal.aborted) {
 			logger.debug("task goal review failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -205,6 +121,5 @@ export async function reviewTaskGoal(
 		return undefined;
 	} finally {
 		clearTimeout(timer);
-		signal.removeEventListener("abort", onAbort);
 	}
 }

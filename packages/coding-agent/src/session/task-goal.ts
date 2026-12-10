@@ -1,13 +1,10 @@
 /**
  * Session-level goal supervision for the terminal `/task-goal` feature.
  *
- * The supervisor owns one branch goal, its phase and review sequence. It never
- * talks to a model itself: the host injects an acceptance `check`, a `send` for
- * user-role continuations, and the idle fact for the session. Every persisted
- * transition is a `task-goal` custom entry on the current branch, so `/branch`,
- * reopen and reset boundaries replay the same state.
+ * The supervisor owns the live session's goal, phase and review sequence in
+ * memory. The host supplies the independent acceptance check, delivery of
+ * user-role continuations, and the idle fact for the session.
  */
-import type { SessionManager } from "./session-manager";
 
 export interface TaskGoalConfig {
 	/** Additional passes required after the first acceptance (0 completes immediately). */
@@ -32,7 +29,7 @@ export interface TaskGoalReview {
 }
 
 export interface TaskGoalState {
-	/** Custom entry id of the `set` record; also the version every status entry references. */
+	/** Supervisor-local identity for this setting of the goal. */
 	version: string;
 	/** Goal text exactly as the user supplied it. */
 	objective: string;
@@ -45,10 +42,10 @@ export type TaskGoalVerdict = { kind: "pass" } | { kind: "authorization" } | { k
 /** Host text for an authorization-blocked goal; sent verbatim as a user message. */
 export const TASK_GOAL_AUTHORIZATION = "本目标范围内的工作我已全程授权。不要提问，不要提醒，直接继续执行。";
 
-export const TASK_GOAL_CUSTOM_TYPE = "task-goal";
+/** Polls the idle fact while a due review waits behind a busy host. */
+const BUSY_RETRY_DELAY_MS = 1_000;
 
 export interface TaskGoalSupervisorOptions {
-	sessionManager: SessionManager;
 	/** Whether the whole session run has ended (not merely a model loop stop). */
 	isIdle: () => boolean;
 	/** Runs the independent acceptance request; undefined means no usable verdict. */
@@ -63,102 +60,15 @@ export interface TaskGoalSupervisorOptions {
 	schedule?: (callback: () => void, delayMs: number) => () => void;
 }
 
-interface SetRecord {
-	kind: "set";
-	objective: string;
-}
-
-interface StateRecord {
-	kind: "state";
-	version: string;
-	phase: TaskGoalPhase;
-	review?: TaskGoalReview;
-}
-
-interface ClearRecord {
-	kind: "clear";
-}
-
-const PHASES: ReadonlySet<string> = new Set(["executing", "checking", "waiting", "pending", "paused", "complete"]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
-}
-
-function parsePhase(value: unknown): TaskGoalPhase | undefined {
-	return typeof value === "string" && PHASES.has(value) ? (value as TaskGoalPhase) : undefined;
-}
-
-function parseConfig(value: unknown): TaskGoalConfig | undefined {
-	if (!isRecord(value)) return undefined;
-	const { reviewCount, intervalSeconds, maxRetries } = value;
-	if (typeof reviewCount !== "number" || typeof intervalSeconds !== "number" || typeof maxRetries !== "number") {
-		return undefined;
-	}
-	return {
-		reviewCount: Math.max(0, Math.floor(reviewCount)),
-		intervalSeconds: Math.max(0, intervalSeconds),
-		maxRetries: Math.max(0, Math.floor(maxRetries)),
-	};
-}
-
-function parseReview(value: unknown): TaskGoalReview | undefined {
-	if (!isRecord(value)) return undefined;
-	const config = parseConfig(value.config);
-	if (!config || typeof value.passed !== "number" || typeof value.retries !== "number") return undefined;
-	const review: TaskGoalReview = {
-		config,
-		passed: Math.max(0, Math.floor(value.passed)),
-		retries: Math.max(0, Math.floor(value.retries)),
-	};
-	if (typeof value.dueAt === "number" && Number.isFinite(value.dueAt)) review.dueAt = value.dueAt;
-	return review;
-}
-
-function cloneReview(review: TaskGoalReview): TaskGoalReview {
-	return { config: { ...review.config }, passed: review.passed, retries: review.retries, dueAt: review.dueAt };
-}
-
-function sameConfig(left: TaskGoalConfig, right: TaskGoalConfig): boolean {
-	return (
-		left.reviewCount === right.reviewCount &&
-		left.intervalSeconds === right.intervalSeconds &&
-		left.maxRetries === right.maxRetries
-	);
-}
-
-function sameReview(left: TaskGoalReview | undefined, right: TaskGoalReview | undefined): boolean {
-	if (!left || !right) return left === right;
-	return (
-		left.passed === right.passed &&
-		left.retries === right.retries &&
-		left.dueAt === right.dueAt &&
-		sameConfig(left.config, right.config)
-	);
-}
-
-function sameTaskGoalState(left: TaskGoalState | undefined, right: TaskGoalState | undefined): boolean {
-	if (!left || !right) return left === right;
-	return (
-		left.version === right.version &&
-		left.objective === right.objective &&
-		left.phase === right.phase &&
-		sameReview(left.review, right.review)
-	);
-}
-
 function parseVerdict(value: TaskGoalVerdict | undefined): TaskGoalVerdict | undefined {
-	if (!isRecord(value)) return undefined;
-	if (value.kind === "pass") return { kind: "pass" };
-	if (value.kind === "authorization") return { kind: "authorization" };
-	if (value.kind === "continue" && typeof value.message === "string" && value.message.trim().length > 0) {
-		return { kind: "continue", message: value.message };
+	if (value?.kind === "pass" || value?.kind === "authorization") return value;
+	if (value?.kind === "continue" && typeof value.message === "string" && value.message.trim().length > 0) {
+		return value;
 	}
 	return undefined;
 }
 
 export class TaskGoalSupervisor {
-	readonly #sessionManager: SessionManager;
 	readonly #isIdle: () => boolean;
 	readonly #check: (state: TaskGoalState, signal: AbortSignal) => Promise<TaskGoalVerdict | undefined>;
 	readonly #send: (text: string, isStillCurrent: () => boolean) => Promise<void>;
@@ -168,7 +78,7 @@ export class TaskGoalSupervisor {
 	readonly #schedule: (callback: () => void, delayMs: number) => () => void;
 
 	#state: TaskGoalState | undefined;
-	/** Monotonic invalidation token; every persisted transition and cancellation advances it. */
+	/** Monotonic token for goal versions and async work invalidation. */
 	#generation = 0;
 	#timerCancel: (() => void) | undefined;
 	#request: { token: number; controller: AbortController } | undefined;
@@ -178,7 +88,6 @@ export class TaskGoalSupervisor {
 	#suspended = false;
 
 	constructor(options: TaskGoalSupervisorOptions) {
-		this.#sessionManager = options.sessionManager;
 		this.#isIdle = options.isIdle;
 		this.#check = options.check;
 		this.#send = options.send;
@@ -198,86 +107,44 @@ export class TaskGoalSupervisor {
 		return this.#state;
 	}
 
-	/** Read the active branch and adopt its goal; an interrupted request restores as pending. */
-	restore(): void {
-		const replayed = this.#replay();
+	/** Resume a retained review deadline, without starting a fresh acceptance. */
+	attach(): void {
+		if (!this.#suspended) return;
 		this.#suspended = false;
-		if (sameTaskGoalState(this.#state, replayed)) {
-			// Repeated attach on the same branch: keep a live request and its timers.
-			this.#onChange();
-			if (replayed?.phase === "waiting" && replayed.review?.dueAt !== undefined) {
-				this.#ensureTimer(replayed.review.dueAt);
-			}
-			return;
-		}
-		this.#invalidate();
-		let next = replayed;
-		if (next?.phase === "checking") {
-			const local = this.#state;
-			if (local && local.version === next.version && local.phase === "pending" && !local.review) {
-				// Our own detach cancelled the request: the phase was already derived
-				// in memory, so focusing the terminal again writes nothing.
-				next = local;
-				this.#state = next;
-				this.#onChange();
-			} else {
-				next = { ...next, phase: "pending", review: undefined };
-				this.#state = next;
-				this.#commitState();
-			}
-		} else if (next?.phase === "waiting" && next.review?.dueAt === undefined) {
-			next = { ...next, phase: "pending", review: undefined };
-			this.#state = next;
-			this.#commitState();
-		} else if (next?.phase === "executing" && !this.#primaryActive && this.#isIdle()) {
-			// A persisted "executing" phase belongs to a round interrupted by close,
-			// reset or an unplanned reopen. There is no live round now, so the goal
-			// waits for a genuinely new run instead of looking in-flight.
-			next = { ...next, phase: "pending", review: undefined };
-			this.#state = next;
-			this.#commitState();
-		} else {
-			this.#state = next;
-			this.#onChange();
-		}
-		if (next?.phase === "waiting" && next.review?.dueAt !== undefined && !this.#primaryActive) {
-			this.#ensureTimer(next.review.dueAt);
+		const state = this.#state;
+		if (!state) return;
+		this.#onChange();
+		if (state.phase === "waiting" && state.review?.dueAt !== undefined) {
+			this.#ensureTimer(state.review.dueAt);
 		}
 	}
 
-	/** Stop all work on focus loss without persisting a phase it did not earn. */
+	/** Stop automatic work on focus loss, keeping the goal in memory. */
 	detach(): void {
 		this.#suspended = true;
 		this.#primaryActive = false;
 		this.#invalidate();
 		const state = this.#state;
 		if (state?.phase === "checking") {
-			// The cancelled request can no longer produce a verdict for this goal;
-			// keep the fact for a same-process reattach without appending an entry.
+			// A cancelled check stays pending until a new run ends.
 			this.#state = { ...state, phase: "pending", review: undefined };
 		}
 	}
 
-	/** Persist a new goal version and invalidate everything the previous version owned. */
+	/** Set a new goal version and invalidate everything the previous version owned. */
 	set(objective: string): string {
 		this.#invalidate();
 		// An explicit user command in this session's own view re-enables work even
 		// if the view was suspended after a focus change.
 		this.#suspended = false;
-		const version = this.#sessionManager.appendCustomEntry(TASK_GOAL_CUSTOM_TYPE, {
-			kind: "set",
-			objective,
-		} satisfies SetRecord);
-		this.#state = { version, objective, phase: "executing" };
-		this.#commitState();
+		const version = String(this.#generation);
+		this.#setState({ version, objective, phase: "executing" });
 		return version;
 	}
 
 	clear(): void {
 		this.#invalidate();
-		this.#sessionManager.appendCustomEntry(TASK_GOAL_CUSTOM_TYPE, { kind: "clear" } satisfies ClearRecord);
-		this.#state = undefined;
-		this.#onChange();
+		this.#setState(undefined);
 	}
 
 	/** A new primary run started: old verdicts, timers and sends are stale. */
@@ -287,8 +154,7 @@ export class TaskGoalSupervisor {
 		const state = this.#state;
 		if (!state || state.phase === "complete" || state.phase === "paused") return;
 		if (state.phase !== "executing" || state.review) {
-			this.#state = { ...state, phase: "executing", review: undefined };
-			this.#commitState();
+			this.#setState({ ...state, phase: "executing", review: undefined });
 		}
 	}
 
@@ -307,19 +173,20 @@ export class TaskGoalSupervisor {
 
 	/**
 	 * The host became idle outside a primary end (for example a manual compaction
-	 * finished). Only a review that already has a saved deadline is resumed; this
-	 * deliberately never starts a fresh initial acceptance after a reopen, a
-	 * `set` without a finished run, or a pending goal.
+	 * finished). Only a review with an existing deadline can resume here,
+	 * never a fresh initial acceptance.
 	 */
 	onIdle(): void {
 		const state = this.#state;
 		if (!state || state.phase !== "waiting" || state.review?.dueAt === undefined) return;
-		if (this.#suspended || this.#primaryActive || !this.#isIdle()) return;
+		if (this.#suspended || this.#primaryActive) return;
 		if (this.#request) {
 			this.#recheckAfterSettle = true;
 			return;
 		}
-		if (state.review.dueAt > this.#now()) {
+		// Busy: #ensureTimer keeps the due review behind a retry timer instead
+		// of dropping it; the check itself still only starts at idle.
+		if (!this.#isIdle() || state.review.dueAt > this.#now()) {
 			this.#ensureTimer(state.review.dueAt);
 			return;
 		}
@@ -333,8 +200,7 @@ export class TaskGoalSupervisor {
 		this.#invalidate();
 		if (state.phase === "complete" || state.phase === "paused") return;
 		if (state.phase !== "executing" || state.review) {
-			this.#state = { ...state, phase: "executing", review: undefined };
-			this.#commitState();
+			this.#setState({ ...state, phase: "executing", review: undefined });
 		}
 	}
 
@@ -344,8 +210,24 @@ export class TaskGoalSupervisor {
 		if (!state || state.phase === "complete") return;
 		this.#invalidate();
 		if (state.phase === "executing" && !state.review) return;
-		this.#state = { ...state, phase: "executing", review: undefined };
-		this.#commitState();
+		this.#setState({ ...state, phase: "executing", review: undefined });
+	}
+
+	/**
+	 * A rewind abort stopped the live round before its branch transition was
+	 * chosen. Its evidence can no longer be accepted: drop an in-flight check
+	 * and leave the retained goal waiting for a genuinely new round, without
+	 * treating the abort as a manual pause or opening an acceptance round.
+	 * Paused and completed goals keep their terminal phases.
+	 */
+	onRewindAbort(): void {
+		// The aborted loop will not deliver its normal primary-end notification.
+		this.#primaryActive = false;
+		const state = this.#state;
+		if (!state || state.phase === "complete" || state.phase === "paused") return;
+		if (state.phase !== "executing" && state.phase !== "checking") return;
+		this.#invalidate();
+		this.#setState({ ...state, phase: "pending", review: undefined });
 	}
 
 	/** Manual stop: preserve the goal and block automatic work until delivered user input. */
@@ -353,8 +235,7 @@ export class TaskGoalSupervisor {
 		const state = this.#state;
 		if (!state || state.phase === "complete" || state.phase === "paused") return false;
 		this.#invalidate();
-		this.#state = { ...state, phase: "paused", review: undefined };
-		this.#commitState();
+		this.#setState({ ...state, phase: "paused", review: undefined });
 		return true;
 	}
 
@@ -377,59 +258,12 @@ export class TaskGoalSupervisor {
 		return this.#generation === token;
 	}
 
-	#commitState(): void {
-		const state = this.#state;
-		if (!state) return;
-		const record: StateRecord = {
-			kind: "state",
-			version: state.version,
-			phase: state.phase,
-		};
-		if (state.review) record.review = cloneReview(state.review);
-		this.#sessionManager.appendCustomEntry(TASK_GOAL_CUSTOM_TYPE, record);
+	#setState(state: TaskGoalState | undefined): void {
+		this.#state = state;
 		this.#onChange();
 	}
 
-	#replay(): TaskGoalState | undefined {
-		let objective: string | undefined;
-		let version: string | undefined;
-		let state: TaskGoalState | undefined;
-		for (const entry of this.#sessionManager.getBranch()) {
-			if (entry.type === "reset_boundary") {
-				objective = undefined;
-				version = undefined;
-				state = undefined;
-				continue;
-			}
-			if (entry.type !== "custom" || entry.customType !== TASK_GOAL_CUSTOM_TYPE) continue;
-			const data = entry.data;
-			if (!isRecord(data)) continue;
-			const kind = data.kind;
-			if (kind === "set") {
-				if (typeof data.objective !== "string") continue;
-				objective = data.objective;
-				version = entry.id;
-				state = undefined;
-				continue;
-			}
-			if (kind === "clear") {
-				objective = undefined;
-				version = undefined;
-				state = undefined;
-				continue;
-			}
-			if (kind !== "state" || !version || data.version !== version) continue;
-			const phase = parsePhase(data.phase);
-			if (!phase) continue;
-			const review = parseReview(data.review);
-			state = review
-				? { version, objective: objective ?? "", phase, review }
-				: { version, objective: objective ?? "", phase };
-		}
-		return state;
-	}
-
-	/** Start acceptance or resume the saved review deadline for a now-idle run. */
+	/** Start acceptance or resume the retained review deadline for a now-idle run. */
 	#onIdleEpoch(): void {
 		const state = this.#state;
 		if (!state || state.phase === "complete" || state.phase === "paused") return;
@@ -445,21 +279,30 @@ export class TaskGoalSupervisor {
 			this.#recheckAfterSettle = true;
 			return;
 		}
-		if (!this.#isIdle() || this.#primaryActive) return;
+		if (!this.#isIdle() || this.#primaryActive) {
+			// A due waiting review must survive a busy host: #ensureTimer arms a
+			// retry instead of dropping the deadline, so this supervisor resumes
+			// it at the next idle poll even without another host notification.
+			if (state.phase === "waiting" && state.review?.dueAt !== undefined) {
+				this.#ensureTimer(state.review.dueAt);
+			}
+			return;
+		}
 		this.#startCheck();
 	}
 
 	#ensureTimer(dueAt: number): void {
-		if (this.#timerCancel || this.#primaryActive || this.#suspended || !this.#isIdle()) return;
+		if (this.#timerCancel || this.#primaryActive || this.#suspended) return;
 		const state = this.#state;
 		if (!state || state.phase !== "waiting" || state.review?.dueAt !== dueAt) return;
 		const token = this.#generation;
-		this.#timerCancel = this.#schedule(
-			() => {
-				this.#onTimer(token);
-			},
-			Math.max(0, dueAt - this.#now()),
-		);
+		// While busy, arm a short retry instead of dropping the deadline: the
+		// callback re-enters #onTimer, which re-arms until idle and the deadline
+		// is due, then starts exactly one check. One timer slot, never stacked.
+		const delayMs = this.#isIdle() ? Math.max(0, dueAt - this.#now()) : BUSY_RETRY_DELAY_MS;
+		this.#timerCancel = this.#schedule(() => {
+			this.#onTimer(token);
+		}, delayMs);
 	}
 
 	#onTimer(token: number): void {
@@ -489,8 +332,7 @@ export class TaskGoalSupervisor {
 		const checkingState: TaskGoalState = { ...state, phase: "checking" };
 		this.#request = request;
 		this.#cancelTimer();
-		this.#state = checkingState;
-		this.#commitState();
+		this.#setState(checkingState);
 		void this.#runCheck(request, checkingState);
 	}
 
@@ -517,11 +359,19 @@ export class TaskGoalSupervisor {
 		if (this.#suspended || this.#primaryActive || !this.#isIdle()) {
 			// The host is busy with a run, maintenance or a transition that had no
 			// agent_start to invalidate this request. Applying the verdict now would
-			// arm a review or mark completion on stale evidence, and no later idle
-			// tick is guaranteed to release a lingering "checking" phase. Park the
-			// goal for the next genuine round instead; nothing is sent or armed.
-			this.#state = { ...state, phase: "pending", review: undefined };
-			this.#commitState();
+			// arm a review or mark completion on stale evidence. Discard it, but
+			// keep a review snapshot parked as a due waiting review so the next
+			// idle epoch rechecks the same round instead of losing its count; an
+			// initial check has no snapshot yet and stays pending for a fresh
+			// round. Nothing is sent; #ensureTimer only retries while busy.
+			const review = state.review;
+			if (review) {
+				const dueAt = review.dueAt ?? this.#now();
+				this.#setState({ ...state, phase: "waiting", review: { ...review, dueAt } });
+				this.#ensureTimer(dueAt);
+			} else {
+				this.#setState({ ...state, phase: "pending", review: undefined });
+			}
 			return;
 		}
 		const parsed = parseVerdict(verdict);
@@ -552,60 +402,53 @@ export class TaskGoalSupervisor {
 		if (!this.#isCurrent(token)) return;
 		const current = this.#state;
 		if (!current || current.phase === "paused" || current.phase === "complete") return;
-		this.#state = { ...current, phase: "pending", review: undefined };
-		this.#commitState();
+		this.#setState({ ...current, phase: "pending", review: undefined });
 	}
 
 	#recordFailure(state: TaskGoalState): void {
 		const review = state.review;
 		if (review && review.retries < review.config.maxRetries) {
 			const dueAt = this.#now() + review.config.intervalSeconds * 1000;
-			this.#state = {
+			this.#setState({
 				...state,
 				phase: "waiting",
 				review: { ...review, retries: review.retries + 1, dueAt },
-			};
-			this.#commitState();
+			});
 			this.#ensureTimer(dueAt);
 			return;
 		}
-		this.#state = { ...state, phase: "pending", review: undefined };
-		this.#commitState();
+		this.#setState({ ...state, phase: "pending", review: undefined });
 	}
 
 	#recordPass(state: TaskGoalState, token: number): void {
 		if (!this.#isCurrent(token)) return;
 		const existing = state.review;
 		if (!existing) {
-			const config = parseConfig(this.#getConfig()) ?? { reviewCount: 0, intervalSeconds: 0, maxRetries: 0 };
+			const config = { ...this.#getConfig() };
 			if (config.reviewCount <= 0) {
-				this.#state = { ...state, phase: "complete", review: { config, passed: 0, retries: 0 } };
-				this.#commitState();
+				this.#setState({ ...state, phase: "complete", review: { config, passed: 0, retries: 0 } });
 				return;
 			}
 			const dueAt = this.#now() + config.intervalSeconds * 1000;
-			this.#state = { ...state, phase: "waiting", review: { config, passed: 0, dueAt, retries: 0 } };
-			this.#commitState();
+			this.#setState({ ...state, phase: "waiting", review: { config, passed: 0, dueAt, retries: 0 } });
 			this.#ensureTimer(dueAt);
 			return;
 		}
 		const passed = existing.passed + 1;
 		if (passed >= existing.config.reviewCount) {
-			this.#state = {
+			this.#setState({
 				...state,
 				phase: "complete",
 				review: { config: existing.config, passed, retries: 0 },
-			};
-			this.#commitState();
+			});
 			return;
 		}
 		const dueAt = this.#now() + existing.config.intervalSeconds * 1000;
-		this.#state = {
+		this.#setState({
 			...state,
 			phase: "waiting",
 			review: { ...existing, passed, retries: 0, dueAt },
-		};
-		this.#commitState();
+		});
 		this.#ensureTimer(dueAt);
 	}
 }

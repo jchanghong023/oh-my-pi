@@ -1,4 +1,4 @@
-import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
+import { clearSubmittedText, refuseImages, runWithDetachedDraft } from "./helpers/draft";
 import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
@@ -412,6 +412,7 @@ const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
 	getTuiAutocompleteDescription: ({ ctx }) => `Task goal: ${ctx.session.taskGoalState?.phase ?? "off"}`,
 	handleTui: async (command, runtime) => {
 		const { ctx } = runtime;
+		if (refuseImages(command, runtime)) return;
 		clearSubmittedText(runtime);
 		const { verb, rest } = parseTaskGoalCommand(command);
 		if (verb === "set") {
@@ -430,6 +431,10 @@ const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
 			return;
 		}
 		if (verb === "clear") {
+			if (rest.trim()) {
+				ctx.showWarning("Usage: /task-goal clear");
+				return;
+			}
 			ctx.session.clearTaskGoal();
 			ctx.showStatus("Task goal cleared.");
 			return;

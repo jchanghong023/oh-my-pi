@@ -1,11 +1,3 @@
-<objective>
-{{ objective | verbatim }}
-</objective>
+{{ objective | tagged("objective", nonce) }}
 
-<final-reply>
-{{ finalReply | verbatim }}
-</final-reply>
-
-<tool-evidence>
-{{ evidence | verbatim }}
-</tool-evidence>
+{{ finalReply | tagged("final-reply", nonce) }}

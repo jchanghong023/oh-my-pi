@@ -120,9 +120,20 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 		},
 		async waitFor(ready, timeoutMs = 5000) {
 			const deadline = Bun.nanoseconds() / 1e6 + timeoutMs;
-			while (!ready(screen())) {
+			while (true) {
+				// A disposed terminal ends the poll: dispose only runs from the owning
+				// test's teardown (after its own timeout already fired), so continuing
+				// would throw "used after dispose" inside the next test instead.
+				if (disposed) return;
+				let rows: string[];
+				try {
+					rows = screen();
+				} catch {
+					return;
+				}
+				if (ready(rows)) return;
 				if (Bun.nanoseconds() / 1e6 > deadline)
-					throw new Error(`screen never matched; viewport:\n${screen().join("\n")}`);
+					throw new Error(`screen never matched; viewport:\n${rows.join("\n")}`);
 				await Bun.sleep(5);
 			}
 		},

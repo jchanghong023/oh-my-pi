@@ -1,1 +1,1 @@
-{% if repeated %}`ask` 的同一表单在本次授权内已经超时，且没有有效推荐。{% else %}`ask` 等待 60 秒，未收到用户答复。{% endif %}按本次 `/goal-autopilot` 启动时授予的全程授权，自主决策并推进当前目标，不要重复提问。
+{% if repeated %}`ask` 的同一表单在{% if command == "/task-goal" %}当前目标内{% else %}本次授权内{% endif %}已经超时，且没有有效推荐。{% else %}`ask` 等待 60 秒，未收到用户答复。{% endif %}{% if command == "/task-goal" %}按当前 `{{command}}` 的既有授权范围{% else %}按本次 `{{command}}` 启动时授予的全程授权{% endif %}，自主决策并推进当前目标，不要重复提问。

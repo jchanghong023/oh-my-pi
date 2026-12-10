@@ -4,25 +4,21 @@
  * One observable user contract — set a multiline objective, let the primary run finish,
  * independently review it, deliver a queued `user` continuation, clear/pause, and recover
  * after a genuine user turn — runs unchanged in ordinary, Team and Vibe sessions. The
- * terminal renders exactly one short Chinese phase row, never the objective, and its
- * config dialog exposes only the three review settings. Review requests are driven
- * through the real `@smol` side-request seam (`instrumentedCompleteSimple`) so timing,
- * persistence and message roles are exercised end to end.
+ * terminal shows the setting in live chat only, renders exactly one short Chinese
+ * phase row, and exposes only the three review settings. The real `@smol`
+ * side-request seam (`instrumentedCompleteSimple`) exercises review timing,
+ * message roles, and which messages reach the session log end to end.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import { type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as agentCore from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Context, ImageContent, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockCall, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { ExtensionUISelectItem } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import {
-	TASK_GOAL_AUTHORIZATION,
-	type TaskGoalConfig,
-	type TaskGoalPhase,
-	type TaskGoalVerdict,
-} from "@oh-my-pi/pi-coding-agent/session/task-goal";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { TaskGoalConfig, TaskGoalPhase, TaskGoalVerdict } from "@oh-my-pi/pi-coding-agent/session/task-goal";
 import {
 	cfgTaskGoalIntervalSeconds,
 	cfgTaskGoalMaxRetries,
@@ -37,6 +33,13 @@ import { type } from "@oh-my-pi/omptype";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { pressKey } from "./helpers/mode-terminal";
 import { type ModeHarness, useModeHarness } from "./helpers/tcodingagen19";
+
+// These tests drive a real terminal, so one case routinely outlives bun's 5s default.
+// The internal screen waits keep their own 5s budget and must fail (with the viewport)
+// before the test timeout does instead of racing it.
+setDefaultTimeout(15_000);
+
+const AUTHORIZATION_TEXT = "本目标范围内的工作我已全程授权。不要提问，不要提醒，直接继续执行。";
 
 function stubTool(name: string): AgentTool {
 	return {
@@ -127,7 +130,17 @@ function configure(settings: Settings, config: Partial<TaskGoalConfig>): void {
 
 async function waitUntil(predicate: () => boolean, description: string, timeoutMs = 5000): Promise<void> {
 	const deadline = performance.now() + timeoutMs;
-	while (!predicate()) {
+	while (true) {
+		let done: boolean;
+		try {
+			done = predicate();
+		} catch (error) {
+			// The harness disposed the terminal under a test that already timed out;
+			// stop polling instead of throwing into the next test.
+			if (error instanceof Error && error.message.includes("used after dispose")) return;
+			throw error;
+		}
+		if (done) return;
 		if (performance.now() > deadline) throw new Error(`Timed out waiting for ${description}`);
 		await Bun.sleep(5);
 	}
@@ -174,17 +187,33 @@ function callUserTexts(call: MockCall): string[] {
 	return texts;
 }
 
-/** Open the mode, activate the variant, and enable supervision as the terminal attach does. */
+async function readSessionLog({ session: { sessionManager } }: ModeHarness) {
+	await sessionManager.flush();
+	const file = sessionManager.getSessionFile();
+	if (!file) throw new Error("Expected a file-backed session");
+	const jsonl = await Bun.file(file).text();
+	const entries = jsonl
+		.trim()
+		.split("\n")
+		.map(line => JSON.parse(line) as SessionEntry);
+	return { jsonl, entries };
+}
+
+function persistedUserTexts(entries: readonly SessionEntry[]): string[] {
+	return entries.flatMap(entry =>
+		entry.type === "message" && entry.message.role === "user" ? [messageText(entry.message)] : [],
+	);
+}
+
+/** Open the terminal on the main session, then activate the requested variant. */
 async function open(h: ModeHarness, variant: Variant): Promise<void> {
 	await h.mode.init({ suppressWelcomeIntro: true });
 	await variant.enter(h);
-	h.session.enableTaskGoal();
 }
 
-/** Queue a composer submission (slash command or plain prompt) and resolve when it settles. */
-function submit(h: ModeHarness, text: string): Promise<void> {
+/** Press Enter on the current draft and resolve when the submission settles. */
+function pressSubmit(h: ModeHarness): Promise<void> {
 	const { mode } = h;
-	mode.composer.setText(text);
 	const submitFn = mode.composer.onSubmit;
 	if (!submitFn) throw new Error("Composer has no submit handler");
 	const finished = Promise.withResolvers<void>();
@@ -196,19 +225,35 @@ function submit(h: ModeHarness, text: string): Promise<void> {
 	return finished.promise;
 }
 
+/** Queue a composer submission (slash command or plain prompt) and resolve when it settles. */
+function submit(h: ModeHarness, text: string): Promise<void> {
+	h.mode.composer.setText(text);
+	return pressSubmit(h);
+}
+
+/** Submit `text` carrying one attached image, as a paste into the composer would. */
+function submitWithImage(h: ModeHarness, text: string, image: ImageContent, link: string): Promise<void> {
+	h.mode.composer.setRichText([`${text} `, { type: "image", n: 1 }], [image], [link]);
+	return pressSubmit(h);
+}
+
 async function pressEscape(h: ModeHarness): Promise<void> {
 	h.term.press("escape");
 	await h.term.settle();
 }
 
 describe("InteractiveMode /task-goal", () => {
+	// 120 columns, not the harness default 100: the status row also carries the cwd
+	// path segment, whose length depends on where the caller runs the file from
+	// (repo root vs package dir) and must not crowd the task-goal stage out.
 	const h = useModeHarness({
+		terminal: { columns: 120, rows: 30 },
 		session: () => ({
 			settings: Settings.isolated({
 				modelRoles: { smol: "anthropic/claude-sonnet-4-5" },
 				"compaction.enabled": false,
 			}),
-			...toolConfig(["read", "todo"]),
+			...toolConfig(["read", "todo", "goal"], ["read", "todo"]),
 		}),
 	});
 
@@ -286,67 +331,83 @@ describe("InteractiveMode /task-goal", () => {
 		await pressEscape(h);
 		await waitForState(h, "paused");
 		await submit(h, "Please continue from the paused goal.");
-		await waitUntil(() => reviews.calls.length === 2, "the restored first review");
+		await waitUntil(() => reviews.calls.length === 2, "the new sequence's first review");
 		second.resolve();
 		await waitForState(h, "complete");
 		await waitForStatus(h, "目标已完成");
 	});
 
-	it.each(VARIANTS)(
-		"$name: keeps the objective verbatim and runs review → user continuation → completion",
-		async variant => {
-			const objective =
-				"Ship the importer.\nAcceptance:\n- tests cover nested headers\n- the changelog names the fix";
-			const continuation = "Add the missing nested-header test and name the fix in the changelog.";
-			const started = Promise.withResolvers<void>();
-			const releaseFirst = Promise.withResolvers<void>();
-			let primaryCalls = 0;
-			const primary = installPrimary(h, async call => {
-				primaryCalls = call + 1;
-				if (call === 0) {
-					started.resolve();
-					await releaseFirst.promise;
-				}
-				return "Implemented the objective.";
-			});
-			const reviewGate = Promise.withResolvers<void>();
-			configure(h.session.settings, { reviewCount: 0 });
-			await open(h, variant);
-			const reviews = installReviews(async call => {
-				if (call === 1) {
-					await reviewGate.promise;
-					return { kind: "continue", message: continuation };
-				}
-				return { kind: "pass" };
-			});
+	it.each(VARIANTS)("$name: shows the exact setting live, but logs only the user continuation", async variant => {
+		const objective = "Ship the importer.\nAcceptance:\n- tests cover nested headers\n- the changelog names the fix";
+		const continuation = "Add the missing nested-header test and name the fix in the changelog.";
+		const incompleteReply =
+			"The importer is implemented, but the nested-header test and changelog entry are missing.";
+		const finalReply = "Added the nested-header test and changelog entry.";
+		const started = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		let primaryCalls = 0;
+		const primary = installPrimary(h, async call => {
+			primaryCalls = call + 1;
+			if (call === 0) {
+				started.resolve();
+				await releaseFirst.promise;
+				return incompleteReply;
+			}
+			return finalReply;
+		});
+		const reviewGate = Promise.withResolvers<void>();
+		configure(h.session.settings, { reviewCount: 0 });
+		await open(h, variant);
+		const reviews = installReviews(async call => {
+			if (call === 1) {
+				await reviewGate.promise;
+				return { kind: "continue", message: continuation };
+			}
+			return { kind: "pass" };
+		});
 
-			const setting = submit(h, "/task-goal set " + objective);
-			await started.promise;
-			expect(h.session.taskGoalState?.phase).toBe("executing");
-			await waitForStatus(h, "目标执行中");
-			// The status never repeats the objective.
-			expect(h.term.screen().some(row => row.includes("目标执行中") && row.includes("nested headers"))).toBe(false);
-			releaseFirst.resolve();
-			await setting;
-			expect(callUserTexts(primary.calls[0]!)).toContain(objective);
+		const setting = submit(h, "/task-goal set " + objective);
+		await started.promise;
+		expect(h.session.taskGoalState?.phase).toBe("executing");
+		await waitForStatus(h, "目标执行中");
+		await h.term.waitFor(rows =>
+			["Ship the importer.", "tests cover nested headers", "the changelog names the fix"].every(line =>
+				rows.some(row => row.includes(line)),
+			),
+		);
+		// The status never repeats the objective.
+		expect(h.term.screen().some(row => row.includes("目标执行中") && row.includes("nested headers"))).toBe(false);
+		releaseFirst.resolve();
+		await setting;
+		expect(callUserTexts(primary.calls[0]!)).toContain(objective);
 
-			await waitForState(h, "checking");
-			await waitForStatus(h, "监督验收中");
-			expect(reviews.calls).toHaveLength(1);
-			expect(reviews.calls[0]!.prompt).toContain(objective);
-			expect(reviews.calls[0]!.prompt).toContain("Implemented the objective.");
-			reviewGate.resolve();
+		await waitForState(h, "checking");
+		await waitForStatus(h, "监督验收中");
+		await waitUntil(() => reviews.calls.length === 1, "the initial review request");
+		expect(reviews.calls[0]!.prompt).toContain(objective);
+		expect(reviews.calls[0]!.prompt).toContain(incompleteReply);
+		reviewGate.resolve();
 
-			await waitUntil(() => primaryCalls >= 2, "the continuation run");
-			expect(callUserTexts(primary.calls[1]!)).toContain(continuation);
-			expect(userTexts(h.session)).toContain(continuation);
-			expect(userTexts(h.session)).toContain(objective);
+		await waitUntil(() => primaryCalls >= 2, "the continuation run");
+		expect(callUserTexts(primary.calls[1]!)).toContain(continuation);
+		expect(userTexts(h.session)).toContain(continuation);
+		expect(userTexts(h.session)).toContain(objective);
 
-			await waitForState(h, "complete");
-			await waitForStatus(h, "目标已完成");
-			expect(h.session.taskGoalState?.objective).toBe(objective);
-		},
-	);
+		await waitForState(h, "complete");
+		await waitForStatus(h, "目标已完成");
+		expect(h.session.taskGoalState?.objective).toBe(objective);
+		expect(reviews.calls).toHaveLength(2);
+		expect(reviews.calls[1]!.prompt).toContain(finalReply);
+		expect(reviews.calls[1]!.prompt).not.toContain(incompleteReply);
+		expect(reviews.calls[1]!.prompt).not.toContain(continuation);
+
+		await submit(h, "/task-goal clear");
+		const { jsonl, entries } = await readSessionLog(h);
+		expect(jsonl).not.toContain(JSON.stringify(objective).slice(1, -1));
+		expect(entries.filter(entry => entry.type === "custom" && entry.customType === "task-goal")).toEqual([]);
+		expect(entries.filter(entry => entry.type === "model_usage" && entry.purpose === "task-goal-review")).toEqual([]);
+		expect(persistedUserTexts(entries)).toEqual([continuation]);
+	});
 
 	it.each(VARIANTS)(
 		"$name: queues a replacement while running and only the new version reaches review",
@@ -381,7 +442,7 @@ describe("InteractiveMode /task-goal", () => {
 			const replacing = submit(h, "/task-goal set " + secondObjective);
 			await waitUntil(
 				() => h.session.taskGoalState?.objective === secondObjective,
-				"the replacement objective to persist",
+				"the in-memory objective to be replaced",
 			);
 			expect(h.session.taskGoalState?.version).not.toBe(firstVersion);
 			// The queued replacement has not been delivered yet.
@@ -401,15 +462,19 @@ describe("InteractiveMode /task-goal", () => {
 			expect(h.session.taskGoalState?.objective).toBe(secondObjective);
 			expect(userTexts(h.session)).toContain(firstObjective);
 			expect(userTexts(h.session)).toContain(secondObjective);
+			const { jsonl } = await readSessionLog(h);
+			for (const objective of [firstObjective, secondObjective]) {
+				expect(jsonl).not.toContain(JSON.stringify(objective).slice(1, -1));
+			}
 		},
 	);
 
 	it.each(VARIANTS)(
-		"$name: Esc pauses while reviewing and a delivered user turn restores the first review after its run",
+		"$name: Esc pauses while reviewing and a delivered user turn starts a fresh review after its run",
 		async variant => {
 			const startedReview = Promise.withResolvers<void>();
 			const firstReview = Promise.withResolvers<void>();
-			const restoredReview = Promise.withResolvers<void>();
+			const nextReview = Promise.withResolvers<void>();
 			const primary = immediatePrimary(h);
 			configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
 			await open(h, variant);
@@ -419,7 +484,7 @@ describe("InteractiveMode /task-goal", () => {
 					await firstReview.promise;
 					return { kind: "pass" };
 				}
-				await restoredReview.promise;
+				await nextReview.promise;
 				return { kind: "pass" };
 			});
 
@@ -432,18 +497,20 @@ describe("InteractiveMode /task-goal", () => {
 			await waitForStatus(h, "目标已暂停");
 			expect(reviews.calls[0]!.signal?.aborted).toBe(true);
 			firstReview.resolve();
-			await Bun.sleep(60);
+			// Let the late verdict land (or not) and the terminal go quiet, then pin
+			// the observable outcome: still paused, no new run, status row intact.
+			await h.term.settle();
 			expect(h.session.taskGoalState?.phase).toBe("paused");
+			expect(h.term.screen().some(row => row.includes("目标已暂停"))).toBe(true);
 			expect(primary.calls).toHaveLength(1);
 			expect(paused.objective).toBe("Keep the checks green.");
 
 			// A genuine user turn lifts the manual pause; only its final idle starts a fresh review.
 			await submit(h, "I have more context for the goal.");
-			await waitUntil(() => reviews.calls.length === 2, "the restored review");
-			await waitForState(h, "checking");
-			const restored = h.session.taskGoalState!;
-			expect(restored.review?.passed ?? 0).toBe(0);
-			restoredReview.resolve();
+			await waitUntil(() => reviews.calls.length === 2, "the fresh review");
+			const checking = await waitForState(h, "checking");
+			expect(checking.review?.passed ?? 0).toBe(0);
+			nextReview.resolve();
 			await waitForState(h, "waiting");
 			await waitForStatus(h, /复核 1\/2 · \d+秒/);
 		},
@@ -451,12 +518,21 @@ describe("InteractiveMode /task-goal", () => {
 
 	it.each(VARIANTS)("$name: Esc pauses a scheduled review deadline and the countdown stops", async variant => {
 		immediatePrimary(h);
-		configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30 });
+		// A 3s interval (not the 30s default) so the captured deadline itself can
+		// pass inside the test: only then does "no second review" prove the timer
+		// was cancelled rather than merely not due yet.
+		configure(h.session.settings, { reviewCount: 2, intervalSeconds: 3 });
 		await open(h, variant);
+		// A paused loop is armed alongside: Esc must pause the goal, not the loop.
+		h.mode.loopModeEnabled = true;
+		h.mode.pauseLoop();
+		expect(h.mode.loopModePaused).toBe(true);
 		const reviews = installReviews(call => (call === 1 ? { kind: "pass" } : undefined));
 
 		await submit(h, "/task-goal set Keep the checks green.");
 		await waitForState(h, "waiting");
+		const dueAt = h.session.taskGoalState?.review?.dueAt;
+		expect(dueAt).toBeDefined();
 		await waitForStatus(h, /复核 1\/2 · \d+秒/);
 		expect(reviews.calls).toHaveLength(1);
 
@@ -464,9 +540,12 @@ describe("InteractiveMode /task-goal", () => {
 		await waitForState(h, "paused");
 		await waitForStatus(h, "目标已暂停");
 		await waitUntil(() => !h.term.screen().some(row => row.includes("复核 1/2")), "the countdown to clear");
-		await Bun.sleep(1_100);
+		await waitUntil(() => Date.now() >= dueAt! + 250, "the captured review deadline to pass");
 		expect(h.session.taskGoalState?.phase).toBe("paused");
 		expect(reviews.calls).toHaveLength(1);
+		// The already-paused loop is untouched by the goal pause.
+		expect(h.mode.loopModeEnabled).toBe(true);
+		expect(h.mode.loopModePaused).toBe(true);
 	});
 
 	it.each(VARIANTS)(
@@ -507,7 +586,7 @@ describe("InteractiveMode /task-goal", () => {
 			// No review, continuation or extra model call may follow the manual stop.
 			expect(reviews.calls).toHaveLength(0);
 			expect(primary.calls).toHaveLength(1);
-			expect(userTexts(h.session)).not.toContain(TASK_GOAL_AUTHORIZATION);
+			expect(userTexts(h.session)).not.toContain(AUTHORIZATION_TEXT);
 
 			// Only a genuine user turn lifts the pause; its actual final end opens review.
 			await submit(h, "The user resumes with their own context.");
@@ -519,7 +598,7 @@ describe("InteractiveMode /task-goal", () => {
 		},
 	);
 
-	it("keeps one short status row on a narrow terminal without displacing a higher-priority status", async () => {
+	it("yields its optional stage on a narrow terminal without displacing a higher-priority status", async () => {
 		immediatePrimary(h);
 		configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30 });
 		await open(h, VARIANTS[0]!);
@@ -533,32 +612,25 @@ describe("InteractiveMode /task-goal", () => {
 		const wideRows = await waitForStatus(h, /复核 1\/2 · \d+秒/);
 		const wideStatusRows = wideRows.filter(row => row.includes("复核 1/2"));
 		expect(wideStatusRows).toHaveLength(1);
-		expect(wideStatusRows[0]!.length).toBeLessThanOrEqual(100);
+		expect(wideStatusRows[0]!.length).toBeLessThanOrEqual(120);
 		expect(wideStatusRows[0]).toMatch(/复核 1\/2 · \d+秒/);
 		expect(wideStatusRows[0]).not.toContain("acceptance details");
 		const widePriorityRows = wideRows.filter(row => row.includes("PRIORITY KEEP"));
 		expect(widePriorityRows).toHaveLength(1);
 
 		h.term.resize(80, 24);
-		await Bun.sleep(80);
 		await h.term.settle();
 		const rows = h.term.screen();
-		const statusRows = rows.filter(row => row.includes("复核 1/2"));
-		// The low-priority optional stage may yield at this width; it never grows or wraps.
-		expect(statusRows.length).toBeLessThanOrEqual(wideStatusRows.length);
-		for (const row of statusRows) {
-			expect(row.length).toBeLessThanOrEqual(80);
-			expect(row).not.toContain("acceptance details");
-		}
+		// At this width the lowest-priority optional stage yields entirely instead
+		// of wrapping or growing: not even a truncated fragment remains.
+		expect(rows.some(row => row.includes("复核"))).toBe(false);
 		expect(rows.every(row => row.length <= 80)).toBe(true);
-		// The existing higher-priority fact is not displaced by the optional stage.
+		// The existing higher-priority fact is not displaced by the yielded stage:
+		// exactly its one row remains.
 		const priorityRows = rows.filter(row => row.includes("PRIORITY KEEP"));
 		expect(priorityRows).toHaveLength(widePriorityRows.length);
 		expect(priorityRows[0]!.length).toBeLessThanOrEqual(80);
-		// No extra status/fact row appears in place of the yielded stage.
-		expect(rows.filter(row => row.includes("复核 1/2") || row.includes("PRIORITY KEEP")).length).toBeLessThanOrEqual(
-			2,
-		);
+		expect(rows.filter(row => row.includes("复核 1/2") || row.includes("PRIORITY KEEP"))).toHaveLength(1);
 	});
 
 	it("does nothing without a target and clear withdraws an undelivered replacement", async () => {
@@ -596,20 +668,26 @@ describe("InteractiveMode /task-goal", () => {
 		const replacement = submit(h, "/task-goal set Second target.");
 		await waitUntil(
 			() => h.session.taskGoalState?.objective === "Second target.",
-			"the queued replacement to persist",
+			"the queued replacement to become the current goal",
 		);
 		await submit(h, "/task-goal clear");
 		expect(h.session.taskGoalState).toBeUndefined();
 		releaseFirst.resolve();
 		await Promise.all([firstSet, replacement]);
-		await Bun.sleep(80);
+		// Wait for the withdrawn run to actually settle (no active run, status row
+		// gone) before pinning that no second run or review followed it.
+		await waitUntil(
+			() => h.session.taskGoalState === undefined && !h.session.isRunActive,
+			"the withdrawn run to settle",
+		);
+		await h.term.waitFor(rows => !rows.some(row => row.includes("目标执行中") || row.includes("监督验收中")));
 		expect(primary.calls).toHaveLength(2);
 		expect(userTexts(h.session)).not.toContain("Second target.");
-		await waitUntil(
-			() => !h.term.screen().some(row => row.includes("目标执行中") || row.includes("监督验收中")),
-			"the task goal status to clear",
-		);
 		expect(reviews.calls).toHaveLength(0);
+		const { jsonl, entries } = await readSessionLog(h);
+		expect(jsonl).not.toContain("First target.");
+		expect(jsonl).not.toContain("Second target.");
+		expect(persistedUserTexts(entries)).toContain("Do the routine work.");
 	});
 
 	it("clear during an in-flight review suppresses the late verdict", async () => {
@@ -628,18 +706,21 @@ describe("InteractiveMode /task-goal", () => {
 		expect(h.session.taskGoalState).toBeUndefined();
 		expect(reviews.calls[0]!.signal?.aborted).toBe(true);
 		gate.resolve();
-		await Bun.sleep(80);
+		// Let the late verdict land (or not) and the terminal go quiet before
+		// asserting it neither revived the goal nor completed it on screen.
+		await h.term.settle();
 		expect(h.session.taskGoalState).toBeUndefined();
 		expect(primary.calls).toHaveLength(1);
 		expect(h.term.screen().join("\n")).not.toContain("目标已完成");
 	});
 
 	it.each(VARIANTS)(
-		"$name: a confirmation-requesting final reply gets the fixed authorization user message without touching tools",
+		"$name: a confirmation-requesting final reply gets the fixed authorization user message, tool roster and approvals unchanged",
 		async variant => {
 			// The final reply explicitly asks for confirmation, not a tool-permission denial.
 			const confirmationRequest = "Please confirm: should I proceed with the release?";
-			const primary = immediatePrimary(h, confirmationRequest);
+			const finalReply = "The release is published.";
+			const primary = installPrimary(h, call => (call === 0 ? confirmationRequest : finalReply));
 			configure(h.session.settings, { reviewCount: 0 });
 			await open(h, variant);
 			const reviews = installReviews(call => (call === 1 ? { kind: "authorization" } : { kind: "pass" }));
@@ -649,14 +730,216 @@ describe("InteractiveMode /task-goal", () => {
 			await submit(h, "/task-goal set Finish the release.");
 			await waitUntil(() => primary.calls.length >= 2, "the authorization continuation run");
 			expect(reviews.calls[0]!.prompt).toContain(confirmationRequest);
-			expect(userTexts(h.session).filter(text => text === TASK_GOAL_AUTHORIZATION)).toHaveLength(1);
-			expect(callUserTexts(primary.calls[1]!)).toContain(TASK_GOAL_AUTHORIZATION);
+			expect(userTexts(h.session).filter(text => text === AUTHORIZATION_TEXT)).toHaveLength(1);
+			expect(callUserTexts(primary.calls[1]!)).toContain(AUTHORIZATION_TEXT);
 			// Neither the tool roster nor a host approval changes: the payload approves nothing.
 			expect(h.session.getActiveToolNames().toSorted()).toEqual(toolsBefore);
 			expect(approvalDialog).not.toHaveBeenCalled();
 
 			await waitForState(h, "complete");
 			expect(reviews.calls).toHaveLength(2);
+			expect(reviews.calls[1]!.prompt).toContain(finalReply);
+			expect(reviews.calls[1]!.prompt).not.toContain(confirmationRequest);
+			expect(reviews.calls[1]!.prompt).not.toContain(AUTHORIZATION_TEXT);
+			const { entries } = await readSessionLog(h);
+			expect(persistedUserTexts(entries).filter(text => text === AUTHORIZATION_TEXT)).toHaveLength(1);
 		},
 	);
+
+	it("setting and clearing /task-goal leaves the active upstream /goal alone", async () => {
+		const upstreamObjective = "Publish the release notes.";
+		const taskObjective = "Verify the importer test coverage.";
+		immediatePrimary(h);
+		configure(h.session.settings, { reviewCount: 0 });
+		await open(h, VARIANTS[0]!);
+		const reviews = installReviews(() => ({ kind: "pass" }));
+
+		await submit(h, "/goal set " + upstreamObjective);
+		const upstreamGoal = h.session.getGoalModeState()?.goal;
+		expect(upstreamGoal?.objective).toBe(upstreamObjective);
+		expect(reviews.calls).toHaveLength(0);
+
+		await submit(h, "/task-goal set " + taskObjective);
+		await waitForState(h, "complete");
+		expect(reviews.calls[0]?.prompt).toContain(taskObjective);
+		await submit(h, "/task-goal clear");
+
+		expect(h.session.taskGoalState).toBeUndefined();
+		expect(h.session.getGoalModeState()).toMatchObject({
+			enabled: true,
+			goal: { id: upstreamGoal?.id, objective: upstreamObjective, status: "active" },
+		});
+		expect(h.session.getActiveToolNames()).toContain("goal");
+	});
+
+	it("ordinary: Esc pauses a checking goal first while a paused loop stays paused", async () => {
+		const startedReview = Promise.withResolvers<void>();
+		const firstReview = Promise.withResolvers<void>();
+		immediatePrimary(h);
+		configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
+		await open(h, VARIANTS[0]!);
+		h.mode.loopModeEnabled = true;
+		h.mode.pauseLoop();
+		expect(h.mode.loopModePaused).toBe(true);
+		const reviews = installReviews(async call => {
+			if (call === 1) {
+				startedReview.resolve();
+				await firstReview.promise;
+			}
+			return { kind: "pass" };
+		});
+
+		await submit(h, "/task-goal set Keep the checks green.");
+		await startedReview.promise;
+		await waitForState(h, "checking");
+		await waitForStatus(h, "监督验收中");
+		await pressEscape(h);
+		await waitForState(h, "paused");
+		await waitForStatus(h, "目标已暂停");
+		expect(reviews.calls[0]!.signal?.aborted).toBe(true);
+		// Esc paused the goal; the loop was already paused and stays exactly so.
+		expect(h.mode.loopModeEnabled).toBe(true);
+		expect(h.mode.loopModePaused).toBe(true);
+		firstReview.resolve();
+		await h.term.settle();
+		expect(h.session.taskGoalState?.phase).toBe("paused");
+		expect(h.mode.loopModeEnabled).toBe(true);
+		expect(h.mode.loopModePaused).toBe(true);
+	});
+
+	it.each([
+		{ phase: "checking", mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "paused" },
+		{ phase: "checking", mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "enabled idle" },
+		{ phase: "waiting", mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "paused" },
+		{ phase: "waiting", mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "enabled idle" },
+		{ phase: "checking", mode: "Python", draft: "$ print('keep-this-draft')", flag: "isPythonMode", loop: "paused" },
+		{ phase: "checking", mode: "btw", draft: "? keep this draft", flag: "isBtwMode", loop: "paused" },
+	] as const)(
+		"ordinary: one Esc pauses a $phase goal over a $mode draft with a $loop loop, keeping its text and mode",
+		async ({ phase, draft, flag, loop }) => {
+			const startedReview = Promise.withResolvers<void>();
+			const firstReview = Promise.withResolvers<void>();
+			const primary = immediatePrimary(h);
+			configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
+			await open(h, VARIANTS[0]!);
+			const reviews = installReviews(async call => {
+				if (call === 1) {
+					startedReview.resolve();
+					if (phase === "checking") await firstReview.promise;
+				}
+				return { kind: "pass" };
+			});
+
+			await submit(h, "/task-goal set Keep the checks green.");
+			if (phase === "checking") {
+				await startedReview.promise;
+				await waitForState(h, "checking");
+				await waitForStatus(h, "监督验收中");
+			} else {
+				await waitForState(h, "waiting");
+				await waitForStatus(h, /复核 1\/2 · \d+秒/);
+			}
+			expect(reviews.calls).toHaveLength(1);
+			// Arm loop mode only once the goal is already checking/waiting, so the set
+			// command cannot capture a loop body: either a paused loop or an idle one.
+			h.mode.loopModeEnabled = true;
+			if (loop === "paused") h.mode.pauseLoop();
+			const loopWasPaused = h.mode.loopModePaused;
+			expect(loopWasPaused).toBe(loop === "paused");
+
+			// An unsubmitted command draft: typing it enters the mode but never runs anything.
+			h.term.type(draft);
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe(draft);
+			expect(h.mode[flag]).toBe(true);
+
+			// A single Esc pauses the goal and aborts its in-flight check or countdown; the
+			// draft and its mode survive instead of being cleared as an orphaned command.
+			await pressEscape(h);
+			const paused = await waitForState(h, "paused");
+			await waitForStatus(h, "目标已暂停");
+			expect(paused.objective).toBe("Keep the checks green.");
+			expect(h.mode.composer.text()).toBe(draft);
+			expect(h.mode[flag]).toBe(true);
+			// The loop keeps exactly the state it had: Esc changed only the goal, and
+			// no new primary run started.
+			expect(h.mode.loopModeEnabled).toBe(true);
+			expect(h.mode.loopModePaused).toBe(loopWasPaused);
+			expect(primary.calls).toHaveLength(1);
+			if (phase === "checking") {
+				expect(reviews.calls[0]!.signal?.aborted).toBe(true);
+				firstReview.resolve();
+			} else {
+				await waitUntil(() => !h.term.screen().some(row => row.includes("复核 1/2")), "the countdown to clear");
+			}
+			await h.term.settle();
+			expect(h.session.taskGoalState?.phase).toBe("paused");
+			expect(h.mode.composer.text()).toBe(draft);
+			expect(h.mode[flag]).toBe(true);
+			expect(h.mode.loopModePaused).toBe(loopWasPaused);
+			// The late checking verdict and the cancelled countdown start no new review.
+			expect(reviews.calls).toHaveLength(1);
+		},
+	);
+
+	it("refuses image drafts for set, config and clear without changing the goal or losing the draft", async () => {
+		immediatePrimary(h);
+		configure(h.session.settings, { reviewCount: 0 });
+		await open(h, VARIANTS[0]!);
+		installReviews(() => ({ kind: "pass" }));
+		await submit(h, "/task-goal set Original target.");
+		await waitForState(h, "complete");
+
+		const warning = "/task-goal takes text only; remove the images to run it";
+		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		const link = "file:///shot.png";
+		const warningCount = () => h.term.text().split(warning).length - 1;
+		const expectDraftBack = (text: string) => {
+			expect(h.mode.composer.text()).toContain(text);
+			expect(h.mode.composer.pendingImages).toEqual([image]);
+			expect(h.mode.composer.pendingImageLinks).toEqual([link]);
+		};
+
+		// Image-carrying set: the original goal stands and the draft comes back intact.
+		await submitWithImage(h, "/task-goal set Replacement target.", image, link);
+		await waitUntil(() => warningCount() === 1, "the first image refusal warning");
+		expect(h.session.taskGoalState?.objective).toBe("Original target.");
+		expectDraftBack("/task-goal set Replacement target.");
+
+		// Image-carrying config: no selector opens and the settings are untouched.
+		const configBefore = readTaskGoalConfig(h.session.settings);
+		await submitWithImage(h, "/task-goal config", image, link);
+		await waitUntil(() => warningCount() === 2, "the second image refusal warning");
+		expect(h.term.screen().some(row => row.includes("Task goal checks"))).toBe(false);
+		expect(readTaskGoalConfig(h.session.settings)).toEqual(configBefore);
+		expectDraftBack("/task-goal config");
+
+		// Image-carrying clear: the goal survives and no cleared status is shown.
+		await submitWithImage(h, "/task-goal clear", image, link);
+		await waitUntil(() => warningCount() === 3, "the third image refusal warning");
+		expect(h.session.taskGoalState?.objective).toBe("Original target.");
+		expect(h.term.text()).not.toContain("Task goal cleared.");
+		expectDraftBack("/task-goal clear");
+	});
+
+	it("rejects clear with arguments and bare /task-goal, then a plain clear works", async () => {
+		immediatePrimary(h);
+		configure(h.session.settings, { reviewCount: 0 });
+		await open(h, VARIANTS[0]!);
+		installReviews(() => ({ kind: "pass" }));
+		await submit(h, "/task-goal set Original target.");
+		await waitForState(h, "complete");
+
+		await submit(h, "/task-goal clear now");
+		await waitForStatus(h, "Usage: /task-goal clear");
+		expect(h.session.taskGoalState?.objective).toBe("Original target.");
+
+		await submit(h, "/task-goal");
+		await waitForStatus(h, "Usage: /task-goal set <objective> | clear | config");
+		expect(h.session.taskGoalState?.objective).toBe("Original target.");
+
+		await submit(h, "/task-goal clear");
+		await waitForStatus(h, "Task goal cleared.");
+		expect(h.session.taskGoalState).toBeUndefined();
+	});
 });

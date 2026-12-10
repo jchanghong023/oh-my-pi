@@ -1244,7 +1244,9 @@ export class InputController {
 			return;
 		}
 
-		if (this.ctx.loopModeEnabled) {
+		// A merely enabled or already-paused loop must not swallow Esc from an idle task goal:
+		// fall through so the branches below keep their precedence and the idle goal branch pauses it.
+		if (this.ctx.loopModeEnabled && !this.#taskGoalOwnsEscapeOverLoop()) {
 			// Esc suspends the loop even mid-iteration: abort the live turn,
 			// then drop the captured prompt so the 800ms auto-resubmit never
 			// fires. Loop stays enabled (paused) — the next manual prompt
@@ -1296,6 +1298,8 @@ export class InputController {
 			});
 		} else if (this.ctx.session.isBashRunning) {
 			this.ctx.session.abortBash();
+		} else if (this.#pauseTaskGoalOverDraftMode(awaitingAsyncWork)) {
+			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.isBashMode) {
 			this.ctx.composer.setText("");
 			this.ctx.isBashMode = false;
@@ -1352,10 +1356,40 @@ export class InputController {
 	 * maintenance branches above already own it.
 	 */
 	#pauseIdleTaskGoal(): boolean {
-		if (this.ctx.editorAreaDialogOpen()) return false;
+		return this.#taskGoalPausable() && this.ctx.session.pauseTaskGoal();
+	}
+
+	/**
+	 * Esc over an unsubmitted `!` shell, `$` Python or `?` side-question draft pauses an eligible idle
+	 * goal before the draft-clearing branches, keeping the draft text and its mode. Only real work
+	 * keeps precedence: a running command, a live or background-waiting turn, and streaming are
+	 * handled above and below without reaching this branch. Without a goal the draft clears as before.
+	 */
+	#pauseTaskGoalOverDraftMode(awaitingAsyncWork: boolean): boolean {
+		if (!(this.ctx.isBashMode || this.ctx.isPythonMode || this.ctx.isBtwMode)) return false;
+		if (awaitingAsyncWork || this.ctx.session.isStreaming || this.ctx.session.isEvalRunning) return false;
+		return this.#pauseIdleTaskGoal();
+	}
+
+	/** Whether Esc may pause the goal: checking/waiting with no dialog holding Esc. Phase read first. */
+	#taskGoalPausable(): boolean {
 		const phase = this.ctx.session.taskGoalState?.phase;
 		if (phase !== "checking" && phase !== "waiting") return false;
-		return this.ctx.session.pauseTaskGoal();
+		return !this.ctx.editorAreaDialogOpen();
+	}
+
+	/**
+	 * Whether an idle task goal takes this Esc instead of the loop: the goal is pausable and the loop
+	 * has no live or pending iteration for Esc to cancel (streaming, a captured prompt awaiting or
+	 * deferring its next iteration, or a LoopN cycle). A merely enabled or already-paused loop would
+	 * only pause again, so the press falls through to {@link #pauseIdleTaskGoal} in its existing
+	 * precedence position; a live iteration keeps the loop branch, whose abort label also pauses the
+	 * goal. The goal-preempting press changes only the goal.
+	 */
+	#taskGoalOwnsEscapeOverLoop(): boolean {
+		if (this.ctx.session.isStreaming || this.ctx.loopNActive) return false;
+		if (!this.ctx.loopModePaused && this.ctx.loopPrompt !== undefined) return false;
+		return this.#taskGoalPausable();
 	}
 
 	/** The double-← gesture on an empty composer. */

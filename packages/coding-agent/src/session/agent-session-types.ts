@@ -541,8 +541,8 @@ export interface PromptOptions {
 	attribution?: MessageAttribution;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
-	/** Internal `/task-goal set`: delivered as a user message, never lifts a manual pause. */
-	taskGoalSet?: boolean;
+	/** Internal `/task-goal set` version: an in-memory user message that never lifts a manual pause. */
+	taskGoalSet?: string;
 	/** Internal task-goal continuation: agent-attributed user input the supervisor sent. */
 	taskGoalDelivery?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -645,8 +645,8 @@ export interface SendUserMessageOptions {
 	idleOnly?: boolean;
 	/** Deferred submission may be superseded before it reaches the agent. */
 	isStillCurrent?: () => boolean;
-	/** Internal `/task-goal set`: delivered as a user message, never lifts a manual pause. */
-	taskGoalSet?: boolean;
+	/** Internal `/task-goal set` version: an in-memory user message that never lifts a manual pause. */
+	taskGoalSet?: string;
 	/** Internal task-goal continuation: agent-attributed user input the supervisor sent. */
 	taskGoalDelivery?: boolean;
 }

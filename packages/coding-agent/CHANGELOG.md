@@ -42,7 +42,7 @@
 - Search `/tree` by tool intent and open a stored tool call's input, result, and status with `Alt+Enter`.
 - Added `/workspace`, `/minimal`, `/jchime`, `/sketch`, and `/loopn` for write-scope reminders, scoped prompts, draft drawings, and ordered prompt loops.
 - Added `/goal-autopilot` for unattended goals with token budgets, pause and resume, and a 60-second timeout for unanswered forms.
-- Added terminal-only `/task-goal set <objective>`, `/task-goal clear`, and `/task-goal config`: the full objective and supervision state persist on the session branch, an independent `@smol` supervisor reviews only after the agent truly finishes, gaps or permission stalls continue as ordinary user messages, manual stop pauses the goal, and the status line shows one short Chinese stage (`目标执行中`, `监督验收中`, `复核 X/Y · N秒`, `待复核`, `目标已暂停`, `目标已完成`) without the goal text. Sessions without a goal behave as before.
+- Added terminal-only `/task-goal set <objective>`, `/task-goal clear`, and `/task-goal config`. The objective is shown in chat and sent verbatim as a user message, but it and the review state live only in the current session and are not saved to its log. After the agent finishes, an independent `@smol` supervisor compares the objective and all acceptance criteria with only the last visible reply of that turn. It does not independently verify the work. Follow-ups for gaps or permission stalls are saved as ordinary user messages and do not change tool permissions. Manual stop pauses the goal, and the status line shows one short Chinese stage (`目标执行中`, `监督验收中`, `复核 X/Y · N秒`, `待复核`, `目标已暂停`, `目标已完成`) without the goal text. Sessions without a goal behave as before.
 - Added `/ultrathink`, `/orchestrate`, and `/workflowz` to send a task with an explicit working mode.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
 - On Windows, manually select CodeAgent with the current user's registry credentials or Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
@@ -50,6 +50,7 @@
 ### Changed
 
 - Bundled OpenSpec skills no longer appear in the system prompt by default; invoke them with `/skill:openspec` or a command such as `/skill:openspec-propose`.
+- During an active `/task-goal`, unanswered `ask` forms time out after 60 seconds. A valid explicit recommendation is used instead of any unsaved edits. Otherwise, the agent continues within its existing authorization and the same unanswered form does not reopen for that goal. Ordinary forms, plan mode, and tool approvals are unchanged.
 - Hide Secrets now defaults to off, so pasted credentials can enter the draft and be sent as plain text. Set `secrets.enabled` to `auto` to restore paste and `@s:` protection.
 - In compact terminal mode, file diffs appear above the todo list and yield space to todos, activity, and the composer in short windows.
 - Compact mode previews and expands only the latest group of consecutive file edits, keeping that group visible until a new one reports changes.
@@ -78,6 +79,7 @@
 
 ### Fixed
 
+- Compaction no longer injects the `/task-goal` objective into model requests; the supervisor still uses the in-memory goal. Escape can pause a review without discarding a command draft.
 - On Windows, a failed session append no longer truncates a replacement session file while rolling back partial bytes.
 - On Windows, deleting a session with SQL or Redis storage now removes its artifacts instead of leaving them orphaned after the transcript is gone.
 - Undo after rewinding returns to the original point in the session, even if it ended with an unanswered prompt.

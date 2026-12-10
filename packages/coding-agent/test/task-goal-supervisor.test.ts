@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import type { UserMessage } from "@oh-my-pi/pi-ai";
 import {
 	TASK_GOAL_AUTHORIZATION,
 	TaskGoalSupervisor,
@@ -7,8 +6,6 @@ import {
 	type TaskGoalState,
 	type TaskGoalVerdict,
 } from "@oh-my-pi/pi-coding-agent/session/task-goal";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
 
 type Deferred<T> = {
 	promise: Promise<T>;
@@ -84,8 +81,6 @@ interface SendCall {
 }
 
 interface SupervisorHarness {
-	dir: TempDir | undefined;
-	manager: SessionManager;
 	clock: FakeClock;
 	supervisor: TaskGoalSupervisor;
 	checks: CheckCall[];
@@ -96,21 +91,15 @@ interface SupervisorHarness {
 }
 
 function createHarness(options?: {
-	manager?: SessionManager;
-	clock?: FakeClock;
 	config?: TaskGoalConfig;
 	isIdle?: () => boolean;
 	deliver?: (text: string, isStillCurrent: () => boolean) => Promise<void>;
 }): SupervisorHarness {
-	const dir = options?.manager ? undefined : TempDir.createSync("pi-task-goal-");
-	const manager = options?.manager ?? SessionManager.create(dir!.path(), dir!.join("sessions"));
-	const clock = options?.clock ?? createClock();
+	const clock = createClock();
 	const checks: CheckCall[] = [];
 	const sends: SendCall[] = [];
 	const isIdle = options?.isIdle ?? (() => true);
 	const harness: SupervisorHarness = {
-		dir,
-		manager,
 		clock,
 		checks,
 		sends,
@@ -124,7 +113,6 @@ function createHarness(options?: {
 		supervisor: undefined as unknown as TaskGoalSupervisor,
 	};
 	harness.supervisor = new TaskGoalSupervisor({
-		sessionManager: manager,
 		isIdle,
 		check: (state, signal) => {
 			const result = deferred<TaskGoalVerdict | undefined>();
@@ -144,15 +132,6 @@ function createHarness(options?: {
 
 async function flush(): Promise<void> {
 	for (let index = 0; index < 12; index++) await Promise.resolve();
-}
-
-function userMessage(content: string): UserMessage {
-	return { role: "user", content, timestamp: 1 };
-}
-
-/** Live callers cross the lazy-write gate before an assistant row exists (AgentSession set). */
-async function materialize(harness: SupervisorHarness): Promise<void> {
-	await harness.manager.ensureOnDisk();
 }
 
 async function startRun(harness: SupervisorHarness): Promise<void> {
@@ -185,204 +164,18 @@ function stateOf(harness: SupervisorHarness): TaskGoalState {
 	return state;
 }
 
-describe("TaskGoalSupervisor persistence", () => {
-	it("persists the exact objective and replays it from the active branch only", async () => {
+describe("TaskGoalSupervisor attachment", () => {
+	it("keeps the exact objective in this supervisor only", () => {
 		const harness = createHarness();
-		await materialize(harness);
-		const root = harness.manager.appendMessage(userMessage("root"));
 		const objective = "改造会话监督\n验收 1：首次真正结束后验收\n验收 2：保留目标原文";
 		const version = harness.supervisor.set(objective);
-		expect(version).not.toBe("");
 		expect(harness.supervisor.state).toEqual({ version, objective, phase: "executing" });
-		expect(harness.checks).toHaveLength(0);
-		expect(harness.sends).toHaveLength(0);
 
-		const file = harness.manager.getSessionFile();
-		if (!file) throw new Error("Expected a session file");
-		await harness.manager.close();
-
-		const reopenedManager = await SessionManager.open(file);
-		const reopened = createHarness({ manager: reopenedManager, clock: harness.clock });
-		reopened.supervisor.restore();
-		expect(reopened.supervisor.state).toEqual({ version, objective, phase: "pending" });
-		reopened.supervisor.onIdle();
-		await flush();
-		expect(reopened.checks).toHaveLength(0);
-		expect(reopened.sends).toHaveLength(0);
-
-		const branchFile = reopenedManager.createBranchedSession(root);
-		if (!branchFile) throw new Error("Expected a branched session file");
-		await reopenedManager.close();
-		const branchManager = await SessionManager.open(branchFile);
-		const branch = createHarness({ manager: branchManager, clock: harness.clock });
-		branch.supervisor.restore();
-		expect(branch.supervisor.state).toBeUndefined();
-		const branchVersion = branch.supervisor.set("分支目标 B");
-		await branchManager.close();
-
-		const branchReopenedManager = await SessionManager.open(branchFile);
-		const branchReopened = createHarness({ manager: branchReopenedManager, clock: harness.clock });
-		branchReopened.supervisor.restore();
-		expect(branchReopened.supervisor.state).toEqual({
-			version: branchVersion,
-			objective: "分支目标 B",
-			phase: "pending",
-		});
-		await branchReopenedManager.close();
-
-		const resetManager = await SessionManager.open(file);
-		const beforeReset = createHarness({ manager: resetManager, clock: harness.clock });
-		beforeReset.supervisor.restore();
-		expect(beforeReset.supervisor.state?.objective).toBe(objective);
-		resetManager.appendResetBoundary();
-		await resetManager.close();
-		const afterResetManager = await SessionManager.open(file);
-		const afterReset = createHarness({ manager: afterResetManager, clock: harness.clock });
-		afterReset.supervisor.restore();
-		expect(afterReset.supervisor.state).toBeUndefined();
-		await afterResetManager.close();
-		harness.dir?.removeSync();
-	});
-
-	it("keys status replay by set version and honors clear tombstones", async () => {
-		const harness = createHarness();
-		await materialize(harness);
-		const versionA = harness.supervisor.set("目标 A");
-		harness.manager.appendCustomEntry("task-goal", {
-			kind: "state",
-			version: versionA,
-			phase: "complete",
-		});
-		const versionB = harness.supervisor.set("目标 B");
-		harness.manager.appendCustomEntry("task-goal", {
-			kind: "state",
-			version: versionA,
-			phase: "complete",
-		});
-		const afterReplace = createHarness({ manager: harness.manager, clock: harness.clock });
-		afterReplace.supervisor.restore();
-		expect(afterReplace.supervisor.state).toEqual({ version: versionB, objective: "目标 B", phase: "pending" });
-
-		harness.supervisor.clear();
-		expect(harness.supervisor.state).toBeUndefined();
-		harness.manager.appendCustomEntry("task-goal", {
-			kind: "state",
-			version: versionB,
-			phase: "complete",
-		});
-		const afterClear = createHarness({ manager: harness.manager, clock: harness.clock });
-		afterClear.supervisor.restore();
-		expect(afterClear.supervisor.state).toBeUndefined();
-
-		const file = harness.manager.getSessionFile();
-		if (!file) throw new Error("Expected a session file");
-		await harness.manager.close();
-		const reopened = await SessionManager.open(file);
-		const reopenedHarness = createHarness({ manager: reopened, clock: harness.clock });
-		reopenedHarness.supervisor.restore();
-		expect(reopenedHarness.supervisor.state).toBeUndefined();
-		await reopened.close();
-		harness.dir?.removeSync();
-	});
-
-	it("restores a paused goal without starting acceptance", async () => {
-		const harness = createHarness();
-		await materialize(harness);
-		harness.supervisor.set("重开仍暂停");
-		await startRun(harness);
-		expect(harness.checks).toHaveLength(1);
-		expect(harness.supervisor.pause()).toBe(true);
-		const file = harness.manager.getSessionFile();
-		if (!file) throw new Error("Expected a session file");
-		await harness.manager.close();
-
-		const reopenedManager = await SessionManager.open(file);
-		const reopened = createHarness({ manager: reopenedManager, clock: harness.clock });
-		reopened.supervisor.restore();
-		expect(reopened.supervisor.state?.phase).toBe("paused");
-		expect(reopened.checks).toHaveLength(0);
-		expect(reopened.clock.size()).toBe(0);
-		await reopenedManager.close();
-		harness.dir?.removeSync();
-	});
-
-	it("restores a future review deadline at its remaining delay", async () => {
-		const harness = createHarness({ config: { reviewCount: 1, intervalSeconds: 30, maxRetries: 0 } });
-		await materialize(harness);
-		harness.supervisor.set("保留期限");
-		await startRun(harness);
-		await resolveCheck(harness, 0, { kind: "pass" });
-		expect(harness.clock.pending()).toEqual([30_000]);
-		const file = harness.manager.getSessionFile();
-		if (!file) throw new Error("Expected a session file");
-		harness.supervisor.detach();
-		await harness.manager.close();
-
-		harness.clock.advance(10_000);
-		const reopenedManager = await SessionManager.open(file);
-		const reopened = createHarness({ manager: reopenedManager, clock: harness.clock });
-		reopened.supervisor.restore();
-		expect(reopened.clock.pending()).toEqual([20_000]);
-		reopened.supervisor.onIdle();
-		await flush();
-		expect(reopened.checks).toHaveLength(0);
-		expect(reopened.clock.pending()).toEqual([20_000]);
-		reopened.clock.advance(19_999);
-		await flush();
-		expect(reopened.checks).toHaveLength(0);
-		reopened.clock.advance(1);
-		await flush();
-		expect(reopened.checks).toHaveLength(1);
-		expect(stateOf(reopened).phase).toBe("checking");
-		await reopenedManager.close();
-		harness.dir?.removeSync();
-	});
-
-	it("restores an interrupted request as pending and a saved review deadline by remaining time", async () => {
-		const harness = createHarness({ config: { reviewCount: 1, intervalSeconds: 30, maxRetries: 0 } });
-		await materialize(harness);
-		harness.supervisor.set("继续交付");
-		await startRun(harness);
-		expect(harness.checks).toHaveLength(1);
-		const checkingFile = harness.manager.getSessionFile();
-		if (!checkingFile) throw new Error("Expected a session file");
-		expect(stateOf(harness).phase).toBe("checking");
-		await harness.manager.close();
-
-		const interruptedManager = await SessionManager.open(checkingFile);
-		const interrupted = createHarness({ manager: interruptedManager, clock: harness.clock });
-		interrupted.supervisor.restore();
-		expect(interrupted.supervisor.state?.phase).toBe("pending");
-		expect(interrupted.checks).toHaveLength(0);
-		expect(interrupted.clock.size()).toBe(0);
-		await interruptedManager.close();
-
-		const waiting = createHarness({ config: { reviewCount: 1, intervalSeconds: 30, maxRetries: 0 } });
-		await materialize(waiting);
-		waiting.supervisor.set("继续交付");
-		await startRun(waiting);
-		await resolveCheck(waiting, 0, { kind: "pass" });
-		expect(stateOf(waiting).phase).toBe("waiting");
-		expect(waiting.clock.pending()).toEqual([30_000]);
-		const waitingFile = waiting.manager.getSessionFile();
-		if (!waitingFile) throw new Error("Expected a session file");
-		waiting.supervisor.detach();
-		expect(waiting.clock.size()).toBe(0);
-		await waiting.manager.close();
-
-		waiting.clock.advance(45_000);
-		const resumedManager = await SessionManager.open(waitingFile);
-		const resumed = createHarness({ manager: resumedManager, clock: waiting.clock });
-		resumed.supervisor.restore();
-		expect(resumed.supervisor.state?.phase).toBe("waiting");
-		expect(resumed.clock.pending()).toEqual([0]);
-		resumed.clock.advance(0);
-		await flush();
-		expect(resumed.checks).toHaveLength(1);
-		expect(stateOf(resumed).phase).toBe("checking");
-		await resumedManager.close();
-		harness.dir?.removeSync();
-		waiting.dir?.removeSync();
+		const fresh = createHarness();
+		fresh.supervisor.attach();
+		expect(fresh.supervisor.state).toBeUndefined();
+		expect(fresh.checks).toHaveLength(0);
+		expect(fresh.clock.size()).toBe(0);
 	});
 });
 
@@ -403,6 +196,11 @@ describe("TaskGoalSupervisor review sequence", () => {
 			review: { config: { reviewCount: 0, intervalSeconds: 30, maxRetries: 1 }, passed: 0, retries: 0 },
 		});
 		expect(harness.clock.size()).toBe(0);
+
+		const completed = stateOf(harness);
+		harness.supervisor.detach();
+		harness.supervisor.attach();
+		expect(stateOf(harness)).toEqual(completed);
 
 		harness.supervisor.onPrimaryEnd();
 		harness.supervisor.onExternalSubmission();
@@ -458,6 +256,30 @@ describe("TaskGoalSupervisor review sequence", () => {
 		expect(stateOf(harness).phase).toBe("complete");
 		expect(stateOf(harness).review).toEqual({ config: configSnapshot, passed: 2, retries: 0 });
 		expect(harness.clock.size()).toBe(0);
+	});
+
+	it("intervalSeconds zero checks as soon as due and still respects the review count cap", async () => {
+		const harness = createHarness({ config: { reviewCount: 1, intervalSeconds: 0, maxRetries: 0 } });
+		harness.supervisor.set("零间隔复核");
+		await startRun(harness);
+		await resolveCheck(harness, 0, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("waiting");
+		expect(stateOf(harness).review?.dueAt).toBe(harness.clock.now());
+		expect(harness.clock.pending()).toEqual([0]);
+
+		harness.clock.advance(0);
+		await flush();
+		expect(harness.checks).toHaveLength(2);
+		expect(stateOf(harness).phase).toBe("checking");
+		await resolveCheck(harness, 1, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("complete");
+		expect(stateOf(harness).review).toMatchObject({ passed: 1 });
+		expect(harness.clock.size()).toBe(0);
+
+		harness.supervisor.onPrimaryEnd();
+		harness.clock.advance(60_000);
+		await flush();
+		expect(harness.checks).toHaveLength(2);
 	});
 
 	it("retries a failing review up to the cap, then waits for a new human round", async () => {
@@ -642,7 +464,7 @@ describe("TaskGoalSupervisor busy host", () => {
 		expect(stateOf(harness).phase).toBe("complete");
 	});
 
-	it("does not arm a review when the host is busy when its verdict lands", async () => {
+	it("preserves the review snapshot when a verdict lands while the host is busy and rechecks it at idle", async () => {
 		let idle = true;
 		const harness = createHarness({
 			config: { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 },
@@ -659,10 +481,27 @@ describe("TaskGoalSupervisor busy host", () => {
 		expect(harness.checks).toHaveLength(2);
 		idle = false;
 		await resolveCheck(harness, 1, { kind: "pass" });
-		expect(stateOf(harness).phase).toBe("pending");
-		expect(stateOf(harness).review).toBeUndefined();
-		expect(harness.clock.size()).toBe(0);
+		// The busy pass is discarded, not counted: the snapshot stays parked as a
+		// due waiting review behind a single busy-retry timer, with no send and
+		// no new check while the host is busy.
+		expect(stateOf(harness).phase).toBe("waiting");
+		expect(stateOf(harness).review?.config).toEqual({ reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
+		expect(stateOf(harness).review).toMatchObject({ passed: 0, retries: 0 });
+		expect(stateOf(harness).review?.dueAt).toBe(harness.clock.now());
+		expect(harness.clock.pending()).toEqual([1_000]);
 		expect(harness.sends).toHaveLength(0);
+		expect(harness.checks).toHaveLength(2);
+
+		idle = true;
+		harness.clock.advance(1_000);
+		await flush();
+		expect(harness.checks).toHaveLength(3);
+		expect(stateOf(harness).phase).toBe("checking");
+		expect(stateOf(harness).review?.passed).toBe(0);
+		await resolveCheck(harness, 2, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("waiting");
+		expect(stateOf(harness).review).toMatchObject({ passed: 1, retries: 0 });
+		expect(harness.clock.pending()).toEqual([30_000]);
 	});
 
 	it("a review timer firing while busy is resumed by onIdle", async () => {
@@ -681,7 +520,8 @@ describe("TaskGoalSupervisor busy host", () => {
 		await flush();
 		expect(harness.checks).toHaveLength(1);
 		expect(stateOf(harness).phase).toBe("waiting");
-		expect(harness.clock.size()).toBe(0);
+		// The due timer is not dropped: a single busy-retry timer replaces it.
+		expect(harness.clock.pending()).toEqual([1_000]);
 
 		// Maintenance finished without a new main run; the saved deadline is due.
 		idle = true;
@@ -694,6 +534,84 @@ describe("TaskGoalSupervisor busy host", () => {
 		expect(harness.checks).toHaveLength(2);
 		await resolveCheck(harness, 1, { kind: "pass" });
 		expect(stateOf(harness).phase).toBe("waiting");
+	});
+
+	it("a review timer firing while busy retries on its own until the host is idle", async () => {
+		let idle = true;
+		const harness = createHarness({
+			config: { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 },
+			isIdle: () => idle,
+		});
+		harness.supervisor.set("忙时到点不丢复核");
+		await startRun(harness);
+		await resolveCheck(harness, 0, { kind: "pass" });
+		expect(harness.clock.pending()).toEqual([30_000]);
+
+		idle = false;
+		harness.clock.advance(30_000);
+		await flush();
+		expect(harness.checks).toHaveLength(1);
+		expect(stateOf(harness).phase).toBe("waiting");
+		expect(stateOf(harness).review?.dueAt).toBe(harness.clock.now());
+		// The due timer is not dropped: one busy-retry timer replaces it, and a
+		// busy onIdle notification neither starts a check nor arms a second timer.
+		expect(harness.clock.pending()).toEqual([1_000]);
+		harness.supervisor.onIdle();
+		expect(harness.clock.pending()).toEqual([1_000]);
+
+		harness.clock.advance(5_000);
+		await flush();
+		expect(harness.checks).toHaveLength(1);
+		expect(stateOf(harness).phase).toBe("waiting");
+		expect(harness.clock.pending()).toEqual([1_000]);
+
+		// No host idle notification at all: the supervisor notices idle itself.
+		idle = true;
+		harness.clock.advance(999);
+		await flush();
+		expect(harness.checks).toHaveLength(1);
+		harness.clock.advance(1);
+		await flush();
+		expect(harness.checks).toHaveLength(2);
+		expect(stateOf(harness).phase).toBe("checking");
+		expect(stateOf(harness).review?.passed).toBe(0);
+		expect(harness.clock.size()).toBe(0);
+
+		harness.supervisor.onIdle();
+		await flush();
+		expect(harness.checks).toHaveLength(2);
+		await resolveCheck(harness, 1, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("waiting");
+		expect(stateOf(harness).review).toMatchObject({ passed: 1, retries: 0 });
+		expect(harness.clock.pending()).toEqual([30_000]);
+	});
+
+	it("intervalSeconds zero while busy waits for idle instead of dropping the due review", async () => {
+		let idle = true;
+		const harness = createHarness({
+			config: { reviewCount: 1, intervalSeconds: 0, maxRetries: 0 },
+			isIdle: () => idle,
+		});
+		harness.supervisor.set("零间隔忙时复核");
+		await startRun(harness);
+		await resolveCheck(harness, 0, { kind: "pass" });
+		expect(harness.clock.pending()).toEqual([0]);
+
+		idle = false;
+		harness.clock.advance(0);
+		await flush();
+		expect(harness.checks).toHaveLength(1);
+		expect(stateOf(harness).phase).toBe("waiting");
+		expect(harness.clock.pending()).toEqual([1_000]);
+
+		idle = true;
+		harness.clock.advance(1_000);
+		await flush();
+		expect(harness.checks).toHaveLength(2);
+		await resolveCheck(harness, 1, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("complete");
+		expect(stateOf(harness).review).toMatchObject({ passed: 1 });
+		expect(harness.clock.size()).toBe(0);
 	});
 
 	it("onIdle does not start a fresh initial acceptance", async () => {
@@ -758,11 +676,12 @@ describe("TaskGoalSupervisor invalidation", () => {
 
 	it("replacing a goal invalidates the old in-flight request without starting a second one", async () => {
 		const harness = createHarness();
-		harness.supervisor.set("旧目标");
+		const versionA = harness.supervisor.set("旧目标");
 		await startRun(harness);
 		expect(harness.checks).toHaveLength(1);
 
 		const versionB = harness.supervisor.set("新目标");
+		expect(versionB).not.toBe(versionA);
 		expect(stateOf(harness).version).toBe(versionB);
 		expect(stateOf(harness).objective).toBe("新目标");
 		expect(harness.checks[0].signal.aborted).toBe(true);
@@ -783,36 +702,26 @@ describe("TaskGoalSupervisor invalidation", () => {
 		expect(stateOf(harness).phase).toBe("complete");
 	});
 
-	it("clear leaves a tombstone that suppresses a late verdict and survives reopen", async () => {
+	it("clear invalidates a late continuation and leaves no goal to reattach", async () => {
 		const harness = createHarness();
-		await materialize(harness);
-		harness.supervisor.set("清除目标");
+		const version = harness.supervisor.set("清除目标");
 		await startRun(harness);
 		expect(harness.checks).toHaveLength(1);
 
 		harness.supervisor.clear();
 		expect(harness.supervisor.state).toBeUndefined();
 		expect(harness.checks[0].signal.aborted).toBe(true);
-		await resolveCheck(harness, 0, { kind: "pass" });
+		await resolveCheck(harness, 0, { kind: "continue", message: "请继续执行。" });
 		expect(harness.supervisor.state).toBeUndefined();
 		expect(harness.clock.size()).toBe(0);
 		expect(harness.sends).toHaveLength(0);
 
-		const file = harness.manager.getSessionFile();
-		if (!file) throw new Error("Expected a session file");
-		expect(
-			harness.manager
-				.getBranch()
-				.some(entry => entry.type === "custom" && entry.customType === "task-goal" && entry.data),
-		).toBe(true);
-		await harness.manager.close();
-		const reopened = await SessionManager.open(file);
-		const resumed = createHarness({ manager: reopened, clock: harness.clock });
-		resumed.supervisor.restore();
-		expect(resumed.supervisor.state).toBeUndefined();
-		expect(resumed.checks).toHaveLength(0);
-		await reopened.close();
-		harness.dir?.removeSync();
+		harness.supervisor.detach();
+		harness.supervisor.attach();
+		harness.supervisor.onPrimaryEnd();
+		expect(harness.supervisor.state).toBeUndefined();
+		expect(harness.checks).toHaveLength(1);
+		expect(harness.supervisor.set("清除目标")).not.toBe(version);
 	});
 
 	it("manual pause cancels work and only delivered user input resumes acceptance", async () => {
@@ -826,6 +735,10 @@ describe("TaskGoalSupervisor invalidation", () => {
 		expect(stateOf(harness).phase).toBe("paused");
 		expect(harness.clock.size()).toBe(0);
 		await resolveCheck(harness, 0, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("paused");
+
+		harness.supervisor.detach();
+		harness.supervisor.attach();
 		expect(stateOf(harness).phase).toBe("paused");
 
 		harness.supervisor.onExternalSubmission();
@@ -846,42 +759,56 @@ describe("TaskGoalSupervisor invalidation", () => {
 		expect(harness.supervisor.pause()).toBe(false);
 	});
 
-	it("detach stops timers without persisting a phase change", async () => {
+	it("detach stops a review timer and attach resumes the retained deadline once", async () => {
 		const harness = createHarness({ config: { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 } });
 		harness.supervisor.set("失焦不改状态");
 		await startRun(harness);
 		await resolveCheck(harness, 0, { kind: "pass" });
-		expect(stateOf(harness).phase).toBe("waiting");
-		const entriesBefore = harness.manager.getBranch().length;
+		const waiting = stateOf(harness);
+		expect(waiting.phase).toBe("waiting");
 		const changesBefore = harness.changes;
 
 		harness.supervisor.detach();
-		expect(harness.manager.getBranch().length).toBe(entriesBefore);
 		expect(harness.changes).toBe(changesBefore);
 		expect(harness.clock.size()).toBe(0);
-		expect(stateOf(harness).phase).toBe("waiting");
+		expect(stateOf(harness)).toEqual(waiting);
+		harness.clock.advance(10_000);
 
-		harness.supervisor.restore();
-		expect(harness.manager.getBranch().length).toBe(entriesBefore);
-		expect(stateOf(harness).phase).toBe("waiting");
-		expect(harness.clock.pending()).toEqual([30_000]);
+		harness.supervisor.attach();
+		harness.supervisor.attach();
+		expect(harness.changes).toBe(changesBefore + 1);
+		expect(stateOf(harness)).toEqual(waiting);
+		expect(harness.clock.pending()).toEqual([20_000]);
+		expect(harness.checks).toHaveLength(1);
+		harness.clock.advance(20_000);
+		await resolveCheck(harness, 1, { kind: "pass" });
+		expect(stateOf(harness).review?.passed).toBe(1);
+
+		harness.supervisor.detach();
+		harness.clock.advance(45_000);
+		expect(harness.checks).toHaveLength(2);
+		harness.supervisor.attach();
+		expect(harness.clock.pending()).toEqual([0]);
+		harness.clock.advance(0);
+		await resolveCheck(harness, 2, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("complete");
+		expect(stateOf(harness).review?.passed).toBe(2);
 	});
 
-	it("detach during an in-flight check derives pending without writing an entry", async () => {
+	it("reattach does not repeat a check cancelled during detach", async () => {
 		const harness = createHarness();
 		harness.supervisor.set("失焦取消验收");
 		await startRun(harness);
 		expect(harness.checks).toHaveLength(1);
-		const entriesBefore = harness.manager.getBranch().length;
+		harness.supervisor.attach();
+		expect(harness.checks[0].signal.aborted).toBe(false);
 
 		harness.supervisor.detach();
 		expect(harness.checks[0].signal.aborted).toBe(true);
 		expect(stateOf(harness).phase).toBe("pending");
-		expect(harness.manager.getBranch().length).toBe(entriesBefore);
 
-		harness.supervisor.restore();
+		harness.supervisor.attach();
 		expect(stateOf(harness).phase).toBe("pending");
-		expect(harness.manager.getBranch().length).toBe(entriesBefore);
 		await resolveCheck(harness, 0, { kind: "pass" });
 		expect(stateOf(harness).phase).toBe("pending");
 		expect(harness.checks).toHaveLength(1);

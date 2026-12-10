@@ -74,9 +74,18 @@ export function hasEarlierGoalAutopilotReview(request: GoalAutopilotRequest | Go
 /** Non-enumerable tag carried by exactly one batch's tool context. */
 export const GOAL_AUTOPILOT_REQUEST: unique symbol = Symbol("oh-my-pi.goalAutopilotRequest");
 
+/** Ask-only scope for a delivered `/task-goal`; never grants tool approvals. */
+export const TASK_GOAL_ASK_REQUEST: unique symbol = Symbol("oh-my-pi.taskGoalAskRequest");
+
+export interface TaskGoalAskRequest {
+	readonly scope: object;
+	isCurrent(): boolean;
+}
+
 declare module "@oh-my-pi/pi-agent-core" {
 	interface AgentToolContext {
 		[GOAL_AUTOPILOT_REQUEST]?: GoalAutopilotRequest | GoalAutopilotCompletionRequest;
+		[TASK_GOAL_ASK_REQUEST]?: TaskGoalAskRequest;
 	}
 }
 

@@ -1,15 +1,23 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFormDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	TASK_GOAL_AUTHORIZATION,
-	type TaskGoalState,
-	type TaskGoalVerdict,
-} from "@oh-my-pi/pi-coding-agent/session/task-goal";
+import { TASK_GOAL_AUTHORIZATION, type TaskGoalVerdict } from "@oh-my-pi/pi-coding-agent/session/task-goal";
 import * as taskGoalReview from "@oh-my-pi/pi-coding-agent/session/task-goal-review";
-import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { initTheme } from "../src/ui/theme/service";
+import { assistantMessage, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
+import { createModeTerminal } from "./helpers/mode-terminal";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const h = useSessionHarness();
 
@@ -36,6 +44,17 @@ function userTexts(messages: readonly AgentMessage[]): string[] {
 	return messages.filter(message => message.role === "user").map(message => textOf(message));
 }
 
+async function readLog(sessionManager: SessionManager) {
+	await sessionManager.flush();
+	return loadEntriesFromFile(sessionManager.getSessionFile()!, undefined, { throwIfMissing: true });
+}
+
+async function persistedUserTexts(sessionManager: SessionManager): Promise<string[]> {
+	return (await readLog(sessionManager)).flatMap(entry =>
+		entry.type === "message" && entry.message.role === "user" ? [textOf(entry.message)] : [],
+	);
+}
+
 async function waitFor(what: string, predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
 	const start = Date.now();
 	while (!predicate()) {
@@ -44,21 +63,17 @@ async function waitFor(what: string, predicate: () => boolean, timeoutMs = 3_000
 	}
 }
 
-/** Spy the supervisor's injected acceptance call; the options/branch arguments stay real. */
-function spyReview(handler: (state: TaskGoalState, signal: AbortSignal) => Promise<TaskGoalVerdict | undefined>) {
-	return vi
-		.spyOn(taskGoalReview, "reviewTaskGoal")
-		.mockImplementation(((...args: Parameters<typeof taskGoalReview.reviewTaskGoal>) =>
-			handler(args[2], args[3])) as typeof taskGoalReview.reviewTaskGoal);
+function spyReview(handler: typeof taskGoalReview.reviewTaskGoal) {
+	return vi.spyOn(taskGoalReview, "reviewTaskGoal").mockImplementation(handler);
 }
 
 describe("AgentSession task-goal lifecycle", () => {
-	it("materializes the current session with the goal on disk before the first model reply", async () => {
+	it("delivers verbatim setup live without recording it, but persists identical ordinary input", async () => {
 		vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
 		const firstReply = Promise.withResolvers<void>();
 		const releaseReply = Promise.withResolvers<void>();
 		const sessionManager = SessionManager.create(h.dir.path(), h.dir.path());
-		const { session } = h.create({
+		const { session, mock } = h.create({
 			sessionManager,
 			mock: {
 				handler: async () => {
@@ -69,39 +84,96 @@ describe("AgentSession task-goal lifecycle", () => {
 			},
 			settings: { "compaction.enabled": false, "retry.enabled": false },
 		});
+		const userEvents: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "user") userEvents.push(textOf(event.message));
+		});
 		session.enableTaskGoal();
-		const objective = "Persist the goal before the first reply.\n- Acceptance: the disk record exists.";
+		const objective = "Run the cobalt release pipeline.\n- Acceptance: publish its signed report.";
 		const run = session.setTaskGoal(objective);
 		try {
 			await firstReply.promise;
-			expect(sessionManager.isSessionOnDisk()).toBe(true);
-			const file = sessionManager.getSessionFile();
-			if (!file) throw new Error("Expected a materialized session file");
-			const entries = readFileSync(file, "utf8")
-				.split(/\r?\n/)
-				.filter(Boolean)
-				.map(
-					line =>
-						JSON.parse(line) as {
-							type?: string;
-							customType?: string;
-							data?: { kind?: string; objective?: string };
-						},
-				);
-			expect(
-				entries.some(
-					entry =>
-						entry.type === "custom" &&
-						entry.customType === "task-goal" &&
-						entry.data?.kind === "set" &&
-						entry.data.objective === objective,
-				),
-			).toBe(true);
+			await waitFor("the live user message event", () => userEvents.length > 0);
+			expect(userTexts(mock.calls[0]!.context.messages)).toEqual([objective]);
+			expect(userEvents).toEqual([objective]);
+			expect(sessionManager.isSessionOnDisk()).toBe(false);
 		} finally {
 			releaseReply.resolve();
 			await run;
 		}
 		await session.waitForIdle();
+
+		const entries = await readLog(sessionManager);
+		expect(entries.some(entry => entry.type === "message" && textOf(entry.message) === "Done.")).toBe(true);
+		expect(entries.filter(entry => entry.type === "custom" && entry.customType === "task-goal")).toEqual([]);
+		expect(entries.filter(entry => entry.type === "model_usage" && entry.purpose === "task-goal-review")).toEqual([]);
+		expect(readFileSync(sessionManager.getSessionFile()!, "utf8")).not.toContain(
+			JSON.stringify(objective).slice(1, -1),
+		);
+		session.clearTaskGoal();
+
+		await session.prompt(objective);
+		await session.waitForIdle();
+		expect(await persistedUserTexts(sessionManager)).toEqual([objective]);
+	});
+
+	it("reopens legacy setup records and chat without restoring a goal or rewriting the JSONL", async () => {
+		const review = vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
+		const fixture = SessionManager.create(h.dir.path(), h.dir.path());
+		const objective = "Legacy release objective.";
+		const version = fixture.appendCustomEntry("task-goal", { kind: "set", objective });
+		fixture.appendMessage({ role: "user", content: objective, timestamp: 1 });
+		fixture.appendMessage(assistantMessage(sonnet(), [{ type: "text", text: "Legacy release response." }]));
+		fixture.appendCustomEntry("task-goal", { kind: "state", version, phase: "pending" });
+		await fixture.ensureOnDisk();
+		await fixture.close();
+		const file = fixture.getSessionFile()!;
+		const original = readFileSync(file, "utf8");
+
+		const sessionManager = await SessionManager.open(file, h.dir.path(), undefined, { throwIfMissing: true });
+		const { session, mock } = h.create({ sessionManager, messages: sessionManager.buildSessionContext().messages });
+		session.enableTaskGoal();
+		await session.waitForIdle();
+		expect(session.taskGoalState).toBeUndefined();
+		expect(userTexts(session.messages)).toEqual([objective]);
+		expect(mock.calls).toHaveLength(0);
+		expect(review).not.toHaveBeenCalled();
+		await sessionManager.flush();
+		expect(readFileSync(file, "utf8")).toBe(original);
+	});
+
+	it("clears goals on new and switched sessions and does not restore them on return", async () => {
+		vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
+		const sessionManager = SessionManager.create(h.dir.path(), h.dir.path());
+		const { session } = h.create({ sessionManager, mock: { handler: { content: ["Done."] } } });
+		await session.setTaskGoal("Goal in the original session.");
+		const original = sessionManager.getSessionFile()!;
+
+		expect(await session.newSession()).toBe(true);
+		expect(session.taskGoalState).toBeUndefined();
+		await session.setTaskGoal("Goal in the new session.");
+		const next = sessionManager.getSessionFile()!;
+
+		expect(await session.switchSession(original, { keepModel: true })).toBe(true);
+		expect(session.taskGoalState).toBeUndefined();
+		expect(await session.switchSession(next, { keepModel: true })).toBe(true);
+		expect(session.taskGoalState).toBeUndefined();
+	});
+
+	it("clears the goal on a successful history move and does not restore it on return", async () => {
+		vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
+		const { session } = h.create();
+		await session.prompt("First round.");
+		const earlier = session.sessionManager.getLeafId()!;
+		await session.setTaskGoal("Goal on the later history.");
+		const later = session.sessionManager.getLeafId()!;
+
+		expect(await session.navigateTree(earlier, { exactLeaf: true })).toMatchObject({ cancelled: false });
+		expect(session.sessionManager.getLeafId()).toBe(earlier);
+		expect(session.taskGoalState).toBeUndefined();
+		expect(await session.navigateTree(later, { exactLeaf: true })).toMatchObject({ cancelled: false });
+		expect(session.sessionManager.getLeafId()).toBe(later);
+		expect(session.taskGoalState).toBeUndefined();
 	});
 
 	it("starts one acceptance only after the final idle, not during a gated tool or a session_stop continuation", async () => {
@@ -109,7 +181,9 @@ describe("AgentSession task-goal lifecycle", () => {
 		const reviewStarted = Promise.withResolvers<void>();
 		const idleAtReview: boolean[] = [];
 		const sessionRef: { current?: AgentSession } = {};
-		spyReview(async () => {
+		const objective = "Ship the release.\nAcceptance: the release tests pass.";
+		const finalReply = " \nAfter continuation.  ";
+		const review = spyReview(async () => {
 			reviews++;
 			const current = sessionRef.current;
 			idleAtReview.push(current?.isRunActive === false && current.isStreaming === false);
@@ -143,7 +217,7 @@ describe("AgentSession task-goal lifecycle", () => {
 				responses: [
 					{ content: [{ type: "toolCall", id: "gated-1", name: "gated", arguments: {} }] },
 					{ content: ["first settle"] },
-					{ content: ["after continuation"] },
+					{ content: [finalReply] },
 				],
 			},
 			settings: { "compaction.enabled": false, "retry.enabled": false },
@@ -151,7 +225,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		sessionRef.current = session;
 		session.enableTaskGoal();
 
-		const run = session.setTaskGoal("Ship the release.\nAcceptance: the release tests pass.");
+		const run = session.setTaskGoal(objective);
 		await toolEntered.promise;
 		await Bun.sleep(10);
 		expect(reviews).toBe(0);
@@ -161,6 +235,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		await reviewStarted.promise;
 
 		expect(reviews).toBe(1);
+		expect(review.mock.calls[0]?.slice(1, 3)).toEqual([objective, finalReply]);
 		expect(idleAtReview).toEqual([true]);
 		expect(agentEnds).toHaveLength(2);
 		expect(agentEnds[0]?.willContinue).toBe(true);
@@ -176,7 +251,7 @@ describe("AgentSession task-goal lifecycle", () => {
 			const held = Promise.withResolvers<TaskGoalVerdict | undefined>();
 			let reviews = 0;
 			let firstSignal: AbortSignal | undefined;
-			spyReview(async (_state, signal) => {
+			spyReview(async (_options, _objective, _finalReply, signal) => {
 				reviews++;
 				if (reviews === 1) {
 					firstSignal = signal;
@@ -278,9 +353,9 @@ describe("AgentSession task-goal lifecycle", () => {
 
 	it("delivers an authorization verdict verbatim as a visible user message without approving the denied tool", async () => {
 		let reviews = 0;
-		spyReview(async () => {
+		spyReview(async (_options, _objective, finalReply) => {
 			reviews++;
-			return reviews === 1 ? { kind: "authorization" } : undefined;
+			return finalReply === "I am blocked by a permission denial." ? { kind: "authorization" } : undefined;
 		});
 		let deniedCalls = 0;
 		const denied = stubTool("denied", async () => {
@@ -288,7 +363,9 @@ describe("AgentSession task-goal lifecycle", () => {
 			throw new Error("permission denied by policy");
 		});
 		const userEvents: string[] = [];
+		const sessionManager = SessionManager.create(h.dir.path(), h.dir.path());
 		const { session, mock } = h.create({
+			sessionManager,
 			tools: [denied],
 			mock: {
 				responses: [
@@ -316,10 +393,132 @@ describe("AgentSession task-goal lifecycle", () => {
 		).toHaveLength(1);
 		expect(userEvents.filter(text => text === TASK_GOAL_AUTHORIZATION)).toHaveLength(1);
 		expect(userTexts(session.messages).filter(text => text === TASK_GOAL_AUTHORIZATION)).toHaveLength(1);
+		expect(await persistedUserTexts(sessionManager)).toEqual([TASK_GOAL_AUTHORIZATION]);
 		// The fixed text authorizes the goal's scope; it does not fabricate an approval or retry the denied call.
 		expect(deniedCalls).toBe(1);
 		expect(JSON.stringify(session.messages)).toContain("permission denied by policy");
 		expect(reviews).toBe(2);
+	});
+
+	it("rechecks the last visible text even when a later assistant message in the same round is empty", async () => {
+		const objective = "Publish and verify the signed release.";
+		const finalReply = "\nThe signed release is published and verified.  ";
+		const review = spyReview(async () => ({ kind: "pass" }));
+		const verify = stubTool("verify");
+		const { session } = h.create({
+			tools: [verify],
+			mock: {
+				responses: [
+					{ content: [finalReply, { type: "toolCall", name: "verify", arguments: {} }] },
+					{ content: [{ type: "thinking", thinking: "Internal discussion only." }] },
+				],
+			},
+			settings: {
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"taskGoal.reviewCount": 1,
+				"taskGoal.intervalSeconds": 0,
+			},
+		});
+		await session.setTaskGoal(objective);
+		await waitFor("the recheck to complete the goal", () => session.taskGoalState?.phase === "complete");
+
+		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
+			[objective, finalReply],
+			[objective, finalReply],
+		]);
+	});
+
+	it.each([
+		["a prior success", "The report is published.", { kind: "pass" }],
+		["an old permission request", "Please approve release access.", undefined],
+	] as const)(
+		"leaves an invisible round pending after %s, even when a tool reports denial",
+		async (_, older, verdict) => {
+			const objective = "Publish the guarded release report.";
+			const review = spyReview(async (_options, _objective, finalReply) =>
+				finalReply === older ? verdict : undefined,
+			);
+			const denied = stubTool("denied", async () => {
+				throw new Error("Permission denied by release policy.");
+			});
+			const { session } = h.create({
+				tools: [denied],
+				mock: {
+					responses: [
+						{ content: [older] },
+						{ content: [{ type: "toolCall", name: "denied", arguments: {} }] },
+						{ content: [{ type: "thinking", thinking: "Not a visible reply." }] },
+					],
+				},
+				settings: {
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"taskGoal.reviewCount": 1,
+					"taskGoal.intervalSeconds": 60,
+				},
+			});
+			await session.setTaskGoal(objective);
+			const firstPhase = verdict ? "waiting" : "pending";
+			await waitFor("the old round's result", () => session.taskGoalState?.phase === firstPhase);
+
+			await session.prompt("Try the guarded work again.");
+			await session.waitForIdle();
+			await waitFor(
+				"the new round's result",
+				() => review.mock.calls.length === 2 && session.taskGoalState?.phase === "pending",
+			);
+
+			expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
+				[objective, older],
+				[objective, undefined],
+			]);
+			expect(
+				session.messages.some(
+					message => message.role === "toolResult" && textOf(message).includes("Permission denied"),
+				),
+			).toBe(true);
+			expect(userTexts(session.messages)).not.toContain(TASK_GOAL_AUTHORIZATION);
+		},
+	);
+
+	it.each(["steer", "replace"] as const)("discards replies preceding a queued %s during the same run", async mode => {
+		const toolEntered = Promise.withResolvers<void>();
+		const releaseTool = Promise.withResolvers<void>();
+		const gated = stubTool("gated", async () => {
+			toolEntered.resolve();
+			await releaseTool.promise;
+			return { content: [{ type: "text", text: "tool released" }] };
+		});
+		const review = spyReview(async () => undefined);
+		const initial = "Ship the release.";
+		const queued = "Publish only the release notes.";
+		const { session } = h.create({
+			tools: [gated],
+			mock: {
+				responses: [
+					{ content: ["Please approve shipping.", { type: "toolCall", name: "gated", arguments: {} }] },
+					{ content: [] },
+				],
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+		});
+		const run = session.setTaskGoal(initial);
+		try {
+			await toolEntered.promise;
+			if (mode === "steer") await session.steer(queued);
+			else await session.setTaskGoal(queued, "steer");
+		} finally {
+			releaseTool.resolve();
+			await run;
+		}
+		await session.waitForIdle();
+		await waitFor("a pending review", () => session.taskGoalState?.phase === "pending");
+
+		expect(userTexts(session.messages)).toContain(queued);
+		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
+			[mode === "replace" ? queued : initial, undefined],
+		]);
 	});
 
 	it("delivers a concrete continue verdict as a real user message and starts the next turn with it", async () => {
@@ -330,7 +529,9 @@ describe("AgentSession task-goal lifecycle", () => {
 			return reviews === 1 ? { kind: "continue", message: continueText } : undefined;
 		});
 		const userEvents: string[] = [];
+		const sessionManager = SessionManager.create(h.dir.path(), h.dir.path());
 		const { session, mock } = h.create({
+			sessionManager,
 			mock: { responses: [{ content: ["The release notes are still missing."] }, { content: ["Notes added."] }] },
 			settings: { "compaction.enabled": false, "retry.enabled": false },
 		});
@@ -350,6 +551,380 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(continuationUsers).toContain(continueText);
 		expect(userEvents.filter(text => text === continueText)).toHaveLength(1);
 		expect(userTexts(session.messages).filter(text => text === continueText)).toHaveLength(1);
+		expect(await persistedUserTexts(sessionManager)).toEqual([continueText]);
 		expect(reviews).toBe(2);
+	});
+
+	it("a resume abort does not pause the goal, but a genuine user interrupt still does", async () => {
+		let reviews = 0;
+		spyReview(async () => {
+			reviews++;
+			return undefined;
+		});
+		let calls = 0;
+		const firstStarted = Promise.withResolvers<void>();
+		const thirdStarted = Promise.withResolvers<void>();
+		const { session } = h.create({
+			mock: {
+				handler: async () => {
+					calls++;
+					if (calls === 1) {
+						firstStarted.resolve();
+						return { content: ["too late"], delayMs: 60_000 };
+					}
+					if (calls === 2) return { content: ["Resumed and done."] };
+					thirdStarted.resolve();
+					return { content: ["also too late"], delayMs: 60_000 };
+				},
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+		});
+		session.enableTaskGoal();
+
+		const run = session.setTaskGoal("Finish the objective.");
+		await firstStarted.promise;
+		// `.`/`c` continue interrupts the streaming turn with the user-interrupt
+		// label, then immediately resumes it: that internal abort is not a manual
+		// stop, so the goal must reach acceptance instead of persisting paused.
+		await session.resume();
+		await session.waitForIdle();
+		await waitFor("the acceptance after resume", () => reviews === 1);
+		await run;
+		expect(session.taskGoalState?.phase).toBe("pending");
+		expect(session.taskGoalState?.phase).not.toBe("paused");
+
+		// The default abort semantics are unchanged for a real operator stop.
+		const interrupted = session.prompt("Another round.");
+		await thirdStarted.promise;
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await interrupted.catch(() => {});
+		await session.waitForIdle();
+		expect(session.taskGoalState?.phase).toBe("paused");
+	});
+
+	it("a rewind abort leaves the stopped goal pending without auto-approval, and a new normal round evaluates it", async () => {
+		let reviews = 0;
+		spyReview(async () => {
+			reviews++;
+			return undefined;
+		});
+		const firstStarted = Promise.withResolvers<void>();
+		let calls = 0;
+		const { session } = h.create({
+			mock: {
+				handler: async () => {
+					calls++;
+					if (calls === 1) {
+						firstStarted.resolve();
+						return { content: ["Interrupted answer."], delayMs: 60_000 };
+					}
+					return { content: ["New round done."] };
+				},
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+		});
+		session.enableTaskGoal();
+
+		// The rewind flow aborts the running primary before the optional summary
+		// dialog; cancelling there must not leave the goal looking in-flight or
+		// start an acceptance on the abandoned evidence.
+		const run = session.setTaskGoal("Finish the rewound objective.").catch(() => {});
+		await firstStarted.promise;
+		await session.abortForRewind();
+		await run;
+		await session.waitForIdle();
+
+		expect(session.taskGoalState).toMatchObject({
+			objective: "Finish the rewound objective.",
+			phase: "pending",
+		});
+		expect(session.taskGoalState?.phase).not.toBe("paused");
+		await Bun.sleep(20);
+		expect(reviews).toBe(0);
+		expect(userTexts(session.messages)).not.toContain(TASK_GOAL_AUTHORIZATION);
+
+		// A genuinely new round remains evaluated from the first acceptance.
+		await session.prompt("A normal new round after the cancelled rewind.");
+		await session.waitForIdle();
+		await waitFor("the new round's acceptance", () => reviews === 1);
+	});
+
+	it("a cancelled rewind retains the goal but does not apply a late pass", async () => {
+		const held = Promise.withResolvers<TaskGoalVerdict | undefined>();
+		let signal: AbortSignal | undefined;
+		const review = spyReview(async (_options, _objective, _finalReply, reviewSignal) => {
+			signal = reviewSignal;
+			return held.promise;
+		});
+		const sessionManager = SessionManager.inMemory(h.dir.path());
+		const extensionRunner = await h.extensions(pi => {
+			pi.on("session_before_tree", async () => ({ cancel: true }));
+		}, sessionManager);
+		const { session, mock } = h.create({
+			sessionManager,
+			extensionRunner,
+			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+		});
+		await session.prompt("Round before the goal.");
+		const target = sessionManager.getLeafId()!;
+		const objective = "A goal whose check must not outlive the rewind.";
+		await session.setTaskGoal(objective);
+		await waitFor("the held acceptance", () => signal !== undefined);
+		const leafBefore = sessionManager.getLeafId();
+
+		await session.abortForRewind();
+		expect(await session.navigateTree(target, { exactLeaf: true })).toMatchObject({ cancelled: true });
+		expect(sessionManager.getLeafId()).toBe(leafBefore);
+		expect(signal?.aborted).toBe(true);
+
+		held.resolve({ kind: "pass" });
+		await Bun.sleep(0);
+		expect(session.taskGoalState).toMatchObject({ objective, phase: "pending" });
+		expect(review).toHaveBeenCalledTimes(1);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("a partial history move retains the goal but cannot continue from mismatched live history", async () => {
+		const held = Promise.withResolvers<TaskGoalVerdict | undefined>();
+		let signal: AbortSignal | undefined;
+		const stale = "STALE-HISTORY-CONTINUATION";
+		const review = spyReview(async (_options, _objective, _finalReply, reviewSignal) => {
+			if (signal) return { kind: "continue", message: stale };
+			signal = reviewSignal;
+			return held.promise;
+		});
+		const { session, mock } = h.create();
+		await session.prompt("Round before the goal.");
+		const target = session.sessionManager.getLeafId()!;
+		const objective = "Goal active before the failed history move.";
+		await session.setTaskGoal(objective);
+		await waitFor("the held acceptance", () => signal !== undefined);
+		const liveBefore = [...session.messages];
+
+		vi.spyOn(session, "replaceMessagesFromSessionContext").mockImplementationOnce(() => {
+			throw new Error("Failed to replace the live transcript.");
+		});
+		await expect(session.navigateTree(target, { exactLeaf: true })).rejects.toThrow(
+			"Failed to replace the live transcript.",
+		);
+		expect(session.sessionManager.getLeafId()).toBe(target);
+		expect(session.messages).toEqual(liveBefore);
+		expect(session.taskGoalState?.objective).toBe(objective);
+		expect(signal?.aborted).toBe(true);
+
+		held.resolve({ kind: "continue", message: stale });
+		await session.prompt("A normal round after the failed history move.");
+		await session.waitForIdle();
+		expect(review).toHaveBeenCalledTimes(1);
+		expect(mock.calls).toHaveLength(3);
+		expect(userTexts(session.messages)).not.toContain(stale);
+		expect(session.taskGoalState?.objective).toBe(objective);
+	});
+
+	it("a rewind abort keeps paused and completed goals in their terminal phases", async () => {
+		const review = vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
+		const pausedSession = h.create({
+			mock: { responses: [{ content: ["Done."] }] },
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+		}).session;
+		pausedSession.enableTaskGoal();
+		await pausedSession.setTaskGoal("Keep this paused.");
+		await pausedSession.waitForIdle();
+		expect(pausedSession.pauseTaskGoal()).toBe(true);
+
+		await pausedSession.abortForRewind();
+		expect(pausedSession.taskGoalState?.phase).toBe("paused");
+
+		review.mockResolvedValue({ kind: "pass" });
+		const completedSession = h.create({
+			mock: { responses: [{ content: ["Done."] }] },
+			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+		}).session;
+		completedSession.enableTaskGoal();
+		await completedSession.setTaskGoal("Complete this goal.");
+		await waitFor("the completed goal", () => completedSession.taskGoalState?.phase === "complete");
+
+		await completedSession.abortForRewind();
+		expect(completedSession.taskGoalState?.phase).toBe("complete");
+	});
+});
+
+describe("AgentSession task-goal ask", () => {
+	const kit = new LeanSessionKit("pi-task-goal-ask-", { keys: ["openai"] });
+	const recommended = '<form><label>Store <input name="store" required value="sqlite"></label></form>';
+	const noRecommendation = '<form><label>Store <input name="store" required></label></form>';
+	const timedOut = { data: { store: "unsent-draft" }, timedOut: true };
+	const done = { content: ["Done."] };
+	const ask = (id: string, html = recommended): MockResponse => ({
+		content: [{ type: "toolCall", id, name: "ask", arguments: { html } }],
+	});
+
+	afterEach(() => kit.disposeSessions());
+	afterAll(() => kit[Symbol.asyncDispose]());
+
+	async function openSession(
+		responses: MockResponse[],
+		dialogs: Pick<ExtensionUIContext, "formDialog"> & Partial<Pick<ExtensionUIContext, "select">>,
+	) {
+		const review = spyReview(async () => undefined);
+		const { session, setToolUIContext } = await kit.create({
+			hasUI: true,
+			toolNames: ["ask", "bash"],
+			settings: Settings.isolated({
+				"ask.notify": "off",
+				"ask.timeout": 30,
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"tools.approvalMode": "yolo",
+				"tools.approval": { bash: "prompt" },
+			}),
+		});
+		const ui = Object.assign(
+			createNoOpUIContext(() => false),
+			dialogs,
+		);
+		setToolUIContext(ui, true);
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {}, uiContext: ui });
+		const mock = createMockModel({ responses, handler: done });
+		session.agent.streamFn = mock.stream;
+		session.enableTaskGoal();
+		return { session, mock, review };
+	}
+
+	function resultOf(session: AgentSession, id: string) {
+		const result = session.messages.find(message => message.role === "toolResult" && message.toolCallId === id);
+		if (!result) throw new Error(`Missing result for ${id}`);
+		return result;
+	}
+
+	it("runs a real ask after /task-goal set and reviews the final reply, without taking over other policies", async () => {
+		initTheme();
+		await Settings.init({ inMemory: true, cwd: kit.dir.path(), overrides: { "ask.timeout": 30 } });
+		h.defer(resetSettingsForTest);
+		const deadlines: Array<number | undefined> = [];
+		const select = vi.fn<ExtensionUIContext["select"]>(async () => "Deny");
+		const manual = recommended.replace("Store", "Backup store");
+		const finalReply = "I configured SQLite and finished the release.";
+		const { session, mock, review } = await openSession(
+			[
+				ask("before"),
+				done,
+				ask("recommended"),
+				{ content: [finalReply] },
+				ask("unanswered", noRecommendation),
+				done,
+				ask("repeated", noRecommendation),
+				done,
+				ask("manual", manual),
+				done,
+				{ content: [{ type: "toolCall", id: "approval", name: "bash", arguments: { command: "echo approved" } }] },
+				done,
+				ask("plan"),
+				done,
+			],
+			{
+				select,
+				formDialog: async (html, options) => {
+					deadlines.push(options?.timeout);
+					return html === manual || options?.timeout === undefined ? { data: { store: "user-choice" } } : timedOut;
+				},
+			},
+		);
+
+		await session.prompt("Ask before setting a goal.");
+		expect(textOf(resultOf(session, "before"))).toContain('"store": "unsent-draft"');
+
+		const term = createModeTerminal();
+		h.defer(() => term.dispose());
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		const setupCall = mock.calls.length;
+		const objective = "Choose a store and finish the release.";
+		try {
+			const handled = await executeBuiltinSlashCommand(`/task-goal set ${objective}`, {
+				ctx: mode,
+				draftDetached: true,
+			});
+			expect(handled).toBe(true);
+			await waitFor("the goal acceptance after ask", () => review.mock.calls.length > 0);
+			await session.waitForIdle();
+		} finally {
+			// Release the terminal preview waiter; subsequent tools use the SDK's test UI.
+			mode.stop();
+		}
+		session.enableTaskGoal();
+		expect(userTexts(mock.calls[setupCall]!.context.messages)).toContainEqual(expect.stringContaining(objective));
+		const recommendation = textOf(resultOf(session, "recommended"));
+		expect(recommendation).toContain("explicit recommendation without a user submission");
+		expect(recommendation).toContain('"store": "sqlite"');
+		expect(recommendation).not.toContain("unsent-draft");
+		const continuedAfterAsk = mock.calls[setupCall + 1]!.context.messages.find(
+			message => message.role === "toolResult" && message.toolCallId === "recommended",
+		);
+		expect(textOf(continuedAfterAsk ?? {})).toContain(recommendation);
+		expect(review.mock.calls[0]?.slice(1, 3)).toEqual([objective, finalReply]);
+
+		await session.prompt("Ask a form without a recommendation.");
+		const unanswered = textOf(resultOf(session, "unanswered"));
+		expect(unanswered).toContain("`/task-goal`");
+		expect(unanswered).not.toContain("`/goal-autopilot`");
+		expect(unanswered).not.toContain("unsent-draft");
+		await session.prompt("Repeat that same unanswered form.");
+		expect(textOf(resultOf(session, "repeated"))).toContain("同一表单");
+
+		await session.prompt("Answer the backup store form manually.");
+		expect(textOf(resultOf(session, "manual"))).toContain('User answers:\n{\n  "store": "user-choice"');
+
+		await session.prompt("Run a command that still needs approval.");
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(resultOf(session, "approval")).toMatchObject({ isError: true });
+		expect(textOf(resultOf(session, "approval"))).toContain("denied by user");
+
+		session.setPlanModeState({ enabled: true, planFilePath: kit.dir.join("plan.md") });
+		await session.prompt("Ask in plan mode.");
+		// Plan mode may continue after the plain-text reply to request another decision.
+		await session.waitForIdle();
+		expect(textOf(resultOf(session, "plan"))).toContain('"store": "user-choice"');
+		session.setPlanModeState(undefined);
+
+		session.clearTaskGoal();
+		// Only offer this tool call after the plan loop has settled and the goal is cleared.
+		mock.push(ask("after"));
+		await session.prompt("Ask after clearing the goal.");
+		expect(deadlines).toEqual([30_000, 60_000, 60_000, 60_000, undefined, 30_000]);
+		expect(textOf(resultOf(session, "after"))).toContain('"store": "unsent-draft"');
+	});
+
+	it.each([
+		{ change: "clear", html: recommended },
+		{ change: "replace", html: noRecommendation },
+		{ change: "pause", html: recommended },
+	])("does not use the old form's timeout after $change", async ({ change, html }) => {
+		const opened = Promise.withResolvers<number | undefined>();
+		const answer = Promise.withResolvers<ExtensionFormDialogResult | undefined>();
+		const { session } = await openSession([ask("stale", html)], {
+			formDialog: (_html, options) => {
+				opened.resolve(options?.timeout);
+				return answer.promise;
+			},
+		});
+		const run = session.setTaskGoal("Choose a store for the old release.");
+		try {
+			expect(await Promise.race([opened.promise, run.then(() => undefined)])).toBe(60_000);
+			if (change === "clear") {
+				session.clearTaskGoal();
+			} else if (change === "replace") {
+				// A follow-up keeps the form open rather than cancelling it through user steering.
+				await session.setTaskGoal("Validate the new release.", "followUp");
+			} else {
+				expect(session.pauseTaskGoal()).toBe(true);
+			}
+			answer.resolve(timedOut);
+		} finally {
+			answer.resolve(undefined);
+			await run;
+		}
+		const result = resultOf(session, "stale");
+		expect(result).toMatchObject({ isError: true });
+		expect(textOf(result)).not.toMatch(/sqlite|unsent-draft|\/task-goal|\/goal-autopilot/);
 	});
 });

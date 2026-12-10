@@ -375,7 +375,8 @@ export function StatusBarPreview(props: {
 		collect("right", settings.rightSegments);
 		if (state.taskGoalStatus) {
 			const text = sanitizeStatusText(state.taskGoalStatus);
-			if (text) push("task_goal", "right", 0, { spans: [{ t: text, s: "accent" }] });
+			// Below jobs (order 0): the formal bar gives the goal the lowest priority, so it yields first.
+			if (text) push("task_goal", "right", -1, { spans: [{ t: text, s: "accent" }] });
 		}
 		const bar = (
 			<status key="bar" role="omp.status" transparent={settings.transparent === true}>
