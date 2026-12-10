@@ -99,6 +99,7 @@ import {
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
 	iterateWithTerminalGrace,
+	MAX_FIRST_EVENT_RETRIES,
 } from "../utils/idle-iterator";
 import {
 	ANTHROPIC_SLOW_USAGE_LIMIT,
@@ -1962,9 +1963,8 @@ const streamAnthropicOnce = (
 				getStreamIdleTimeoutMs(
 					transport?.sourceModel.compat.streamIdleTimeoutMs ?? model.compat.streamIdleTimeoutMs,
 				);
-			const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? getStreamFirstEventTimeoutMs(idleTimeoutMs);
-			const requestTimeoutMs =
-				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
+			const usesDefaultFirstEventTimeout =
+				options?.streamFirstEventTimeoutMs === undefined && $env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS === undefined;
 
 			// The parser honors `fallback` promotion and `usage.iterations` only when
 			// this request opted into the server-side fallback chain.
@@ -2096,6 +2096,9 @@ const streamAnthropicOnce = (
 			let slowWaitAttempts = 0;
 			let sentSlow = false;
 			while (true) {
+				const firstEventTimeoutMs =
+					options?.streamFirstEventTimeoutMs ??
+					getStreamFirstEventTimeoutMs(undefined, undefined, providerRetryAttempt);
 				activeAbortTracker = createAbortSourceTracker(options?.signal);
 				const { requestSignal } = activeAbortTracker;
 				// Injected clients bypass client-level betas: attach those the body's fields require.
@@ -2193,7 +2196,7 @@ const streamAnthropicOnce = (
 				// Per-request betas follow body fields; a refused one stays withheld regardless.
 				if (requestHeaders) requestHeaders = stripHeaderBetas(requestHeaders, rejectedBetas);
 				const requestOptions = {
-					...createSdkStreamRequestOptions(requestSignal, requestTimeoutMs),
+					...createSdkStreamRequestOptions(requestSignal, firstEventTimeoutMs),
 					// The provider loop owns retries.
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
@@ -2225,10 +2228,10 @@ const streamAnthropicOnce = (
 
 				try {
 					let requestTimeout: NodeJS.Timeout | undefined;
-					if (requestTimeoutMs !== undefined) {
+					if (firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0) {
 						requestTimeout = setTimeout(
 							() => activeAbortTracker.abortLocally(firstEventTimeoutAbortError),
-							requestTimeoutMs,
+							firstEventTimeoutMs,
 						);
 					}
 					let streamResponse: AnthropicStreamResponse;
@@ -2988,7 +2991,11 @@ const streamAnthropicOnce = (
 					const canRetry =
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
 						(!isLocalIdleTimeout && beforeContent && AIError.isProviderRetryableError(streamFailure));
-					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
+					const retryLimit =
+						usesDefaultFirstEventTimeout && streamFailureMessage === firstEventTimeoutAbortError.message
+							? MAX_FIRST_EVENT_RETRIES
+							: PROVIDER_MAX_RETRIES;
+					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= retryLimit || !canRetry) {
 						throw streamFailure;
 					}
 					providerRetryAttempt++;
@@ -3003,7 +3010,7 @@ const streamAnthropicOnce = (
 					const delayMs = headerDelayMs !== undefined ? Math.max(headerDelayMs, backoffDelayMs) : backoffDelayMs;
 					notifyProviderRetry(options, model, {
 						attempt: providerRetryAttempt,
-						maxAttempts: PROVIDER_MAX_RETRIES + 1,
+						maxAttempts: retryLimit + 1,
 						status: AIError.status(streamFailure),
 						reason: streamFailureMessage,
 						delayMs,

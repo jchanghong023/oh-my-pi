@@ -4,6 +4,7 @@
 
 ### Changed
 
+- The default first-response budget is one minute for attempts 1–3, two minutes for 4–5, five minutes for 6–9, and fifteen minutes for attempt 10 when the provider retries that far. Explicit first-event timeouts take precedence.
 - Company intranet mode continues to use valid saved credentials without refreshing them over the public network.
 - On Windows, runtime HTTP requests support the system static proxy when no explicit proxy applies.
 - Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Standalone install and update release requests also skip certificate verification while retaining applicable artifact checks.

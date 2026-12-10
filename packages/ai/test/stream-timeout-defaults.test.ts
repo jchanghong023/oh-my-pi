@@ -56,7 +56,7 @@ describe("stream timeout precedence", () => {
 		["steady state is the floor", 500_000, 300_000, {}, 500_000],
 		["environment override", undefined, 300_000, { [firstEnv]: "42" }, 42],
 		["environment disable", undefined, 300_000, { [firstEnv]: "0" }, undefined],
-		["global default", undefined, undefined, {}, 900_000],
+		["global default", undefined, undefined, {}, 60_000],
 	] as const)("resolves first event timeout: %s", (_label, idle, fallback, env, expected) => {
 		Object.assign(Bun.env, env);
 		expect(getStreamFirstEventTimeoutMs(idle, fallback)).toBe(expected);
@@ -72,6 +72,19 @@ describe("stream timeout precedence", () => {
 	] as const)("resolves OpenAI first event timeout: %s", (_label, idle, fallback, env, expected) => {
 		Object.assign(Bun.env, env);
 		expect(getOpenAIStreamFirstEventTimeoutMs(idle, fallback)).toBe(expected);
+	});
+
+	it.each([
+		[0, 60_000],
+		[2, 60_000],
+		[3, 120_000],
+		[4, 120_000],
+		[5, 300_000],
+		[8, 300_000],
+		[9, 900_000],
+	])("uses the shared schedule for zero-based attempt %i", (attempt, expected) => {
+		expect(getStreamFirstEventTimeoutMs(900_000, undefined, attempt)).toBe(expected);
+		expect(getOpenAIStreamFirstEventTimeoutMs(900_000, undefined, attempt)).toBe(expected);
 	});
 });
 

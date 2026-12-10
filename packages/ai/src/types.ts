@@ -806,12 +806,13 @@ export interface StreamOptions {
 	 * in the iterator while waiting for the first semantic stream event. Set to
 	 * `0` to disable both layers for this request. After the first semantic
 	 * event arrives, `streamIdleTimeoutMs` governs inter-event stalls. Falls
-	 * back to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to a 900s default.
+	 * back to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to the default
+	 * attempt schedule: 60s for attempts 1–3, 120s for 4–5, 300s for 6–9,
+	 * and 900s for 10.
 	 * OpenAI-family transports additionally honor
-	 * `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` as the most-specific override and
-	 * floor the first-event budget at the resolved idle (per-call
-	 * `streamIdleTimeoutMs` or `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`) so slow local
-	 * OpenAI-compatible servers are not undercut during prompt processing.
+	 * `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` as the most-specific override.
+	 * OpenAI idle configuration and model-specific fallbacks can retain the
+	 * idle floor for slow local backends.
 	 *
 	 * Iterator-level honored by: every built-in provider (via the lazy-stream
 	 * forwarder in `register-builtins`). SDK-request honored by:

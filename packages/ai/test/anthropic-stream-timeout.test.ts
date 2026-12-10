@@ -171,6 +171,20 @@ describe("anthropic first-event timeout retries", () => {
 		expect(result.errorMessage).not.toBe(FIRST_EVENT_TIMEOUT);
 		expect((result.errorMessage ?? "").toLowerCase()).toContain("abort");
 	});
+
+	it("stops after ten scheduled first-event timeouts", async () => {
+		const { client, calls } = fakeClient(() => new AIError.StreamTimeoutError(FIRST_EVENT_TIMEOUT));
+		const providerRetryWait = retryWait();
+
+		const result = await streamAnthropic(model, context, { client, providerRetryWait }).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe(FIRST_EVENT_TIMEOUT);
+		expect(providerRetryWait).toHaveBeenCalledTimes(9);
+		expect(calls.map(call => call.options?.timeout)).toEqual([
+			60_000, 60_000, 60_000, 120_000, 120_000, 300_000, 300_000, 300_000, 300_000, 900_000,
+		]);
+	});
 });
 
 describe("anthropic stream idle timeout", () => {

@@ -3,9 +3,15 @@ import * as AIError from "../error";
 import type { LocalWorkSource } from "./event-stream";
 
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 900_000;
-const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS = 900_000;
+const FIRST_EVENT_TIMEOUTS_MS = [60_000, 60_000, 60_000, 120_000, 120_000, 300_000, 300_000, 300_000, 300_000];
+export const MAX_FIRST_EVENT_RETRIES = FIRST_EVENT_TIMEOUTS_MS.length;
 /** Re-mint persistent race promises every N iterations (see hoisted-racer comment). */
 const RACER_REMINT_INTERVAL = 1024;
+
+/** Default first-event budget by zero-based attempt number. */
+function defaultFirstEventTimeoutMs(attempt: number): number {
+	return FIRST_EVENT_TIMEOUTS_MS[attempt] ?? 900_000;
+}
 
 function normalizeIdleTimeoutMs(value: string | undefined, fallback: number): number | undefined {
 	if (value === undefined) return fallback;
@@ -44,8 +50,8 @@ export function getOpenAIStreamIdleTimeoutMs(fallbackMs: number = DEFAULT_STREAM
 
 /**
  * Returns the timeout used while waiting for the first stream event.
- * The first token can legitimately take longer than later inter-event gaps,
- * so the default never undershoots the steady-state idle timeout.
+ * Default attempts use the scheduled budget, independent of the steady-state
+ * idle timeout. An explicit provider fallback can retain its idle floor.
  *
  * Set `PI_STREAM_FIRST_EVENT_TIMEOUT_MS=0` to disable the watchdog.
  *
@@ -56,9 +62,11 @@ export function getOpenAIStreamIdleTimeoutMs(fallbackMs: number = DEFAULT_STREAM
  */
 export function getStreamFirstEventTimeoutMs(
 	idleTimeoutMs?: number,
-	fallbackMs: number = DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS,
+	fallbackMs?: number,
+	attempt = 0,
 ): number | undefined {
-	const fallback = idleTimeoutMs === undefined ? fallbackMs : Math.max(fallbackMs, idleTimeoutMs);
+	const fallback =
+		fallbackMs === undefined ? defaultFirstEventTimeoutMs(attempt) : Math.max(fallbackMs, idleTimeoutMs ?? 0);
 	return normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, fallback);
 }
 
@@ -66,29 +74,35 @@ export function getStreamFirstEventTimeoutMs(
  * Returns the first-event timeout used for OpenAI-family streaming transports.
  *
  * Precedence: explicit `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` (including a
- * `"0"` disable) wins outright. Otherwise the resolved idle (caller-supplied
- * `idleTimeoutMs` — which itself already encompasses per-call
- * `streamIdleTimeoutMs` or `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS` resolved
- * upstream) floors the first-event budget so slow OpenAI-compatible servers
- * are not undercut by a shorter `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` or the
- * global default during prompt processing. A zero per-provider fallback
- * disables the first-event watchdog unless an environment override is set.
+ * `"0"` disable) wins outright. Explicit generic first-event or OpenAI idle
+ * configuration, and model-specific fallbacks, can retain the idle floor for
+ * slow OpenAI-compatible backends. A zero fallback disables the first-event
+ * watchdog unless an environment override is set.
  *
  * Returns `0` when an explicit env knob or per-provider fallback disables the
  * watchdog, preserving the sentinel through iterator timeout resolution.
  */
 export function getOpenAIStreamFirstEventTimeoutMs(
 	idleTimeoutMs?: number,
-	fallbackMs: number = DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS,
+	fallbackMs?: number,
+	attempt = 0,
 ): number | undefined {
+	const fallback = fallbackMs ?? defaultFirstEventTimeoutMs(attempt);
 	const openAIFirstEventRaw = $env.PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 	if (openAIFirstEventRaw !== undefined) {
-		return normalizeIdleTimeoutMs(openAIFirstEventRaw, fallbackMs) ?? 0;
+		return normalizeIdleTimeoutMs(openAIFirstEventRaw, fallback) ?? 0;
 	}
-	const base = normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, fallbackMs);
+	const genericFirstEventRaw = $env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
+	const base = normalizeIdleTimeoutMs(genericFirstEventRaw, fallback);
 	if (base === undefined || base <= 0) return 0;
-	if (idleTimeoutMs === undefined || idleTimeoutMs <= 0) return base;
-	return Math.max(base, idleTimeoutMs);
+	if (
+		fallbackMs === undefined &&
+		genericFirstEventRaw === undefined &&
+		$env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS === undefined
+	) {
+		return base;
+	}
+	return Math.max(base, idleTimeoutMs ?? 0);
 }
 
 /**
