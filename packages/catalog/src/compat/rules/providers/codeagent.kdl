@@ -18,7 +18,7 @@ provider "codeagent" {
 			supports-tools #true
 			input "text"
 			cost input=0 output=0 cache-read=0 cache-write=0
-			limits context=409600 max-tokens=65536
+			limits context=409600 max-tokens=49152
 		}
 	}
 }

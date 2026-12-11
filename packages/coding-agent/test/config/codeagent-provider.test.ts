@@ -53,7 +53,7 @@ function errorEvent(events: AssistantMessageEvent[]): ErrorEvent {
 	return event;
 }
 
-test("CodeAgent sends the gateway output cap and records streamed reasoning usage", async () => {
+test("CodeAgent sends the configured output cap and records streamed reasoning usage", async () => {
 	const requests: Record<string, unknown>[] = [];
 	const cache = new CodeAgentTokenCache(() => TOKEN_A);
 	const fetchResponse: NonNullable<OpenAICompletionsOptions["fetch"]> = async (_input, init) => {
@@ -71,7 +71,7 @@ test("CodeAgent sends the gateway output cap and records streamed reasoning usag
 
 	expect(result.stopReason).toBe("stop");
 	expect(result.usage).toMatchObject({ output: 41, totalTokens: 11281, reasoningTokens: 30 });
-	expect(requests[0]).toMatchObject({ max_tokens: 65536, tool_stream: true });
+	expect(requests[0]).toMatchObject({ max_tokens: 49152, tool_stream: true });
 	expect(requests[0]).not.toHaveProperty("max_completion_tokens");
 
 	await streamCodeAgent(

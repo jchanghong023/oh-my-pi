@@ -12,7 +12,7 @@
 
 #### Scenario: 按公司网关协议调用 CodeAgent
 - **WHEN** 用户选择内置 `deepseek-v4.1-flash-1017`
-- **THEN** 使用网关声明的 409600 token 总上下文和 65536 token 输出上限，满额输出时对应 344064 token 输入预算。请求通过 `max_tokens` 发送输出限额，并允许调用方设置更小的限额。
+- **THEN** 使用网关声明的 409600 token 总上下文。OMP 通过 `max_tokens` 发送 49152 token（48K）的默认输出上限，并允许调用方设置更小的限额。若网关按请求的输出上限预留空间，默认值对应 360448 token 的输入预算。
 - **AND** 请求发送 `tool_stream: true`，用户选择关闭思考时发送 `thinking.type: "disabled"`。
 - **AND** 用量优先采用 `completion_tokens_details.reasoning_tokens`，缺失时读取 `output_tokens_details.reasoning_tokens`。思考 token 只记明细，计入网关已报告的输出用量，不重复累加。
 

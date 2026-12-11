@@ -49,6 +49,7 @@
 
 ### Changed
 
+- CodeAgent now defaults to a 48K-token output limit.
 - Bundled OpenSpec skills no longer appear in the system prompt by default; invoke them with `/skill:openspec` or a command such as `/skill:openspec-propose`.
 - During an active `/task-goal`, unanswered `ask` forms time out after 60 seconds. A valid explicit recommendation is used instead of any unsaved edits. Otherwise, the agent continues within its existing authorization and the same unanswered form does not reopen for that goal. Ordinary forms, plan mode, and tool approvals are unchanged.
 - Hide Secrets now defaults to off, so pasted credentials can enter the draft and be sent as plain text. Set `secrets.enabled` to `auto` to restore paste and `@s:` protection.
