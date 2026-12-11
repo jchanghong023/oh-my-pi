@@ -176,11 +176,16 @@ describe("AgentSession queued steer delivery", () => {
 			},
 		});
 		const helpers = new UiHelpers(ctx);
-		new InputController(ctx, undefined, helpers).setupEditorSubmitHandler();
+		const controller = new InputController(ctx, undefined, helpers);
+		controller.setupEditorSubmitHandler();
 		return {
 			ctx,
 			submit: async (text: string) => {
 				await submitDraft(ctx.composer, text);
+			},
+			submitFollowUp: async (text: string) => {
+				ctx.composer.setText(text);
+				await controller.handleFollowUp();
 			},
 		};
 	}
@@ -353,13 +358,12 @@ describe("AgentSession queued steer delivery", () => {
 
 	it("stops a promoted streaming LoopN prompt without removing another message with the same text", async () => {
 		const { session } = createSession(["initial", "steering answer", "follow-up answer", "new cycle answer"]);
-		await session.goalRuntime.createGoal({ objective: "Wait for the current batch", autoOrchestrate: true });
 		const input = loopNInput(session);
 
 		const observed = await runWithYield(session, async () => {
 			await session.steer("duplicate");
 			const unrelated = session.agent.peekSteeringQueue()[0];
-			await input.submit("/loopn duplicate");
+			await input.submitFollowUp("/loopn duplicate");
 			const beforePromotion = session.getQueuedMessages().followUp;
 			const promoted = session.promoteQueuedMessage("duplicate");
 			await session.followUp("unrelated follow-up");
@@ -376,7 +380,8 @@ describe("AgentSession queued steer delivery", () => {
 		expect(observed.promoted).toBe(true);
 		expect(observed.afterStop).toMatchObject({ steering: ["duplicate"], followUp: ["unrelated follow-up"] });
 		expect(observed.keptOriginal).toBe(true);
-		expect(observed.afterRestart.followUp).toEqual(["unrelated follow-up", "restart"]);
+		expect(observed.afterRestart.followUp).toEqual(["unrelated follow-up"]);
+		expect(observed.afterRestart.steering).toEqual(["duplicate", "restart"]);
 		expect(userContents(session)).toEqual(texts("start", "duplicate", "unrelated follow-up", "restart"));
 	});
 

@@ -12,7 +12,6 @@ import { formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
-import type { AskToolDetails } from "../../tools/details/ask";
 import {
 	cardQuestion,
 	type FormAnswer,
@@ -36,9 +35,11 @@ import { registerToolPresenter } from "./registry";
 import { NoteText } from "./run";
 
 /** Ask result details. */
-export interface AskDetails extends Pick<AskToolDetails, "timedOut" | "usedRecommendation" | "repeatSkipped"> {
+export interface AskDetails {
 	readonly answers?: unknown;
 	readonly notes?: unknown;
+	/** The deadline submitted the form's current values instead of the user. */
+	readonly timedOut?: boolean;
 }
 
 interface AskArgs {
@@ -60,7 +61,7 @@ export interface AskTerm {
 	/** No answers in the details (cancelled, an error): a warning head over this text. */
 	readonly fallback?: string;
 	readonly answers?: readonly AskTermAnswer[];
-	readonly timeoutNotice?: string;
+	readonly timedOut?: boolean;
 	/** The form as streamed so far, drawn until the call runs. */
 	readonly draft?: HtmlForm;
 	/** The args still stream in. */
@@ -325,22 +326,14 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 		}
 		const notes = detailsNotes(result.details);
 		const passwords = passwordNames(form);
-		const timeoutNotice = result.details?.repeatSkipped
-			? "Autopilot skipped the repeated unanswered form"
-			: result.details?.timedOut
-				? answers.length === 0
-					? "timed out without an answer"
-					: result.details.usedRecommendation
-						? "Autopilot applied the recommendation after timeout — not a user choice"
-						: TIMED_OUT_NOTE
-				: undefined;
+		const timedOut = result.details?.timedOut === true;
 		const notesOf = (answer: FormAnswer): OptionNote[] =>
 			notes.filter(note => note.name === answer.name && note.question === answer.question);
 		return {
 			head:
 				deckHead(form) ??
 				askHead(answers[0]?.question, answers.length > 1 ? formatCount("question", answers.length) : undefined),
-			...(timeoutNotice ? { tone: "warning" as const } : {}),
+			...(timedOut ? { tone: "warning" as const } : {}),
 			body: [
 				answers.map((answer, index) => (
 					<AnswerSection
@@ -350,11 +343,11 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 						notes={notesOf(answer)}
 					/>
 				)),
-				timeoutNotice && <text spans={[{ t: timeoutNotice, s: "muted" }]} wrap="word" role="omp.tool.notice" />,
+				timedOut && <text spans={[{ t: TIMED_OUT_NOTE, s: "muted" }]} wrap="word" role="omp.tool.notice" />,
 			],
 			term: {
 				look: "ask",
-				timeoutNotice,
+				timedOut,
 				answers: answers.map(answer => ({
 					question: oneLine(answer.question),
 					shown: answerShown(answer, passwords),

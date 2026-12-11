@@ -61,7 +61,7 @@ function attachTeamLifecycle(session: AgentSession): TeamLifecycle {
 		await suspend();
 		// Restore the source's roster before the switch loads the target's tool setup.
 		await session.deactivateVibeTools(source.previousTools);
-		session.setVibeModeState(undefined);
+		await session.setVibeModeState(undefined);
 		active = undefined;
 		suspension = undefined;
 	}
@@ -71,7 +71,7 @@ function attachTeamLifecycle(session: AgentSession): TeamLifecycle {
 		if (session.isDisposed) return;
 		const team = { scope, previousTools };
 		active = team;
-		session.setVibeModeState({ enabled: true, workModeId: "team" });
+		await session.setVibeModeState({ enabled: true, workModeId: "team" });
 		return team;
 	}
 

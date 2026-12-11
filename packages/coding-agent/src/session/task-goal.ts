@@ -6,6 +6,8 @@
  * user-role continuations, and the idle fact for the session.
  */
 
+import unattendedBlock from "../prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
+
 export interface TaskGoalConfig {
 	/** Additional passes required after the first acceptance (0 completes immediately). */
 	reviewCount: number;
@@ -383,7 +385,8 @@ export class TaskGoalSupervisor {
 			this.#recordPass(state, token);
 			return;
 		}
-		const text = parsed.kind === "authorization" ? TASK_GOAL_AUTHORIZATION : parsed.message;
+		const text =
+			parsed.kind === "authorization" ? TASK_GOAL_AUTHORIZATION : parsed.message + "\n\n" + unattendedBlock;
 		try {
 			await this.#send(text, () => {
 				const current = this.#state;

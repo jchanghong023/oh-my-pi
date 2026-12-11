@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -12,9 +13,12 @@ import type {
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as taskGoalReview from "@oh-my-pi/pi-coding-agent/session/task-goal-review";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { initTheme } from "../src/ui/theme/service";
@@ -59,7 +63,11 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 	afterAll(() => registry.authStorage.close());
 
-	async function createSession(extension: ExtensionFactory, settings: Record<string, unknown> = {}) {
+	async function createSession(
+		extension: ExtensionFactory,
+		settings: Record<string, unknown> = {},
+		options: Pick<CreateAgentSessionOptions, "hasUI" | "restrictToolNames"> = {},
+	) {
 		const dir = TempDir.createSync("omp-session-modes-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
@@ -77,6 +85,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				...settings,
 			}),
 			...bareSessionOptions(),
+			...options,
 			extensions: [extension],
 			rules: [],
 			cacheWarming: "off",
@@ -93,19 +102,24 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		extra?: ExtensionFactory,
 		settings?: Record<string, unknown>,
 		beforeInit?: (session: AgentSession) => void,
+		options?: Pick<CreateAgentSessionOptions, "hasUI" | "restrictToolNames">,
 	) {
 		const events: ModeChangedEvent[] = [];
 		let ctx: ExtensionContext | undefined;
-		const { session, provider } = await createSession(pi => {
-			// First, so the case's own handlers observe state at emit time.
-			extra?.(pi);
-			pi.on("session_start", (_event, context) => {
-				ctx = context;
-			});
-			pi.on("mode_changed", event => {
-				events.push(event);
-			});
-		}, settings);
+		const { session, provider } = await createSession(
+			pi => {
+				// First, so the case's own handlers observe state at emit time.
+				extra?.(pi);
+				pi.on("session_start", (_event, context) => {
+					ctx = context;
+				});
+				pi.on("mode_changed", event => {
+					events.push(event);
+				});
+			},
+			settings,
+			options,
+		);
 		const mode = new InteractiveMode(
 			session,
 			"test",
@@ -500,5 +514,252 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		});
 		if (!ctx) throw new Error("session_start did not run");
 		expect(ctx.sessionModes).toBeUndefined();
+	});
+
+	it("withdraws ask while an autopilot goal is active and restores it on every transition away", async () => {
+		const { session, mode } = await tui(undefined, undefined, undefined, { hasUI: true });
+		const askPresent = () => session.getActiveToolNames().includes("ask");
+		const promptText = () => session.agent.state.systemPrompt.join("\n");
+		/** The system prompt's tool inventory is where tool presence becomes model-visible guidance. */
+		const inventoryHasAsk = () =>
+			(promptText().split("# Tool Inventory\n")[1]?.split("\n")[0] ?? "")
+				.split(",")
+				.map(name => name.trim())
+				.includes("ask");
+		/** Goal transitions reconcile tools fire-and-forget; poll until the roster (and prompt) settle. */
+		async function waitUntil(predicate: () => boolean): Promise<void> {
+			for (let i = 0; i < 200 && !predicate(); i++) await Bun.sleep(5);
+		}
+		async function expectAsk(present: boolean): Promise<void> {
+			await session.waitForIdle();
+			await waitUntil(() => askPresent() === present);
+			expect(askPresent()).toBe(present);
+		}
+
+		expect(askPresent()).toBe(true);
+		expect(inventoryHasAsk()).toBe(true);
+
+		await executeBuiltinSlashCommand("/goal-autopilot Ship the release", { ctx: mode });
+		await expectAsk(false);
+		expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
+		await waitUntil(() => !inventoryHasAsk());
+		expect(inventoryHasAsk()).toBe(false);
+
+		await mode.handleGoalModeCommand("pause");
+		await expectAsk(true);
+		await waitUntil(() => inventoryHasAsk());
+		expect(inventoryHasAsk()).toBe(true);
+
+		await mode.handleGoalModeCommand("resume");
+		await expectAsk(false);
+
+		await executeBuiltinSlashCommand("/goal-autopilot set Ship v2", { ctx: mode });
+		await expectAsk(false);
+		expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
+
+		await executeBuiltinSlashCommand("/goal set Ship v3", { ctx: mode });
+		await expectAsk(true);
+		expect(session.getGoalModeState()?.goal.origin).toBeUndefined();
+
+		await executeBuiltinSlashCommand("/goal-autopilot set Ship v4", { ctx: mode });
+		await expectAsk(false);
+		expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
+
+		// Budget-limited restores ask; raising the budget back to active withdraws it again.
+		session.getGoalModeState()!.goal.tokensUsed = 500;
+		await mode.handleGoalModeCommand("budget 100");
+		await expectAsk(true);
+		expect(session.getGoalModeState()?.goal.status).toBe("budget-limited");
+
+		await mode.handleGoalModeCommand("budget 1000");
+		await expectAsk(false);
+		expect(session.getGoalModeState()?.goal.status).toBe("active");
+
+		// Reopen the same session file: a real mock turn materializes it first (the
+		// session file is created lazily, at the first assistant entry), then the
+		// switch reconciler (preserve-active) restores the marked goal and its awaited
+		// tool reconcile must re-withdraw `ask` — cold-start construction alone sees
+		// no goal, so this transition is where reopening actually re-closes `ask`.
+		await session.prompt("materialize the session file");
+		await session.waitForIdle();
+		await session.sessionManager.flush();
+		const reopenFile = session.sessionFile;
+		if (!reopenFile) throw new Error("Expected a materialized session file");
+		expect(await Bun.file(reopenFile).exists()).toBe(true);
+
+		await session.switchSession(reopenFile);
+		await session.waitForIdle();
+		await waitUntil(() => session.getGoalModeState()?.goal.origin === "goal-autopilot");
+		expect(session.getGoalModeState()).toMatchObject({
+			goal: { origin: "goal-autopilot", status: "active" },
+		});
+		await expectAsk(false);
+
+		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+		await mode.handleGoalModeCommand("drop");
+		await expectAsk(true);
+		expect(session.getGoalModeState()).toBeUndefined();
+
+		// Ordinary-goal contrast for the reopen transition: same switch, `ask` stays available.
+		await executeBuiltinSlashCommand("/goal Ship attended", { ctx: mode });
+		await expectAsk(true);
+		expect(session.getGoalModeState()?.goal.origin).toBeUndefined();
+		await session.sessionManager.flush();
+
+		await session.switchSession(reopenFile);
+		await session.waitForIdle();
+		await waitUntil(() => session.getGoalModeState()?.goal.status === "active");
+		expect(session.getGoalModeState()).toMatchObject({
+			goal: { objective: "Ship attended", status: "active" },
+		});
+		expect(session.getGoalModeState()?.goal.origin).toBeUndefined();
+		await expectAsk(true);
+
+		await executeBuiltinSlashCommand("/goal-autopilot set Ship the finale", { ctx: mode });
+		await expectAsk(false);
+		const goalTool = session.agent.state.tools.find(tool => tool.name === "goal");
+		if (!goalTool) throw new Error("Expected goal tool to be active");
+		await goalTool.execute("call-complete", { op: "complete" });
+		await expectAsk(true);
+		expect(session.getGoalModeState()?.goal.status).toBe("complete");
+
+		await session.prompt("wrap up");
+		await session.waitForIdle();
+		await waitUntil(() => session.getGoalModeState() === undefined);
+		expect(session.getGoalModeState()).toBeUndefined();
+		expect(askPresent()).toBe(true);
+	});
+
+	it("keeps an explicitly selected ask hidden from the main model while viewing a worker", async () => {
+		vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
+		const { session, provider, mode } = await tui(undefined, {}, undefined, { hasUI: true });
+		await mode.handleVibeModeCommand(undefined, undefined, "team");
+		const cwd = session.sessionManager.getCwd();
+		const { session: worker } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd,
+			agentDir: cwd,
+			model: session.model,
+			modelRegistry: registry,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings: Settings.isolated({}),
+			hasUI: true,
+			cacheWarming: "off",
+		});
+		cleanups.push(() => worker.dispose());
+		const workerId = "task-goal-test-worker";
+		AgentRegistry.global().register({
+			id: workerId,
+			displayName: workerId,
+			kind: "sub",
+			parentId: "Main",
+			session: worker,
+			status: "running",
+		});
+		cleanups.push(() => {
+			AgentRegistry.global().unregister(workerId);
+		});
+		await session.setActiveToolsByName([...session.getEnabledToolNames(), "ask"]);
+		const started = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		provider.push(async () => {
+			started.resolve();
+			await resume.promise;
+			return { content: [{ type: "toolCall", name: "read", arguments: { path: "nonexistent.txt" } }] };
+		});
+
+		const setting = executeBuiltinSlashCommand("/task-goal set Ship via Team", { ctx: mode });
+		try {
+			await started.promise;
+			expect(session.taskGoalState?.phase).toBe("executing");
+			await mode.focusAgentSession(workerId);
+			expect(mode.viewSession).toBe(worker);
+			expect(session.isRunActive).toBe(true);
+			await executeBuiltinSlashCommand("/task-goal set Do not replace", { ctx: mode });
+		} finally {
+			resume.resolve();
+			await setting;
+			await mode.unfocusSession();
+		}
+		await session.waitForIdle();
+		expect(provider.calls).toHaveLength(2);
+		for (const call of provider.calls) expect(call.context.tools?.map(tool => tool.name)).not.toContain("ask");
+		expect(worker.getActiveToolNames()).toContain("ask");
+		expect(session.taskGoalState?.objective).toBe("Ship via Team");
+	});
+
+	it("clearing a task goal keeps Vibe's tool selection and exiting clears the next goal", async () => {
+		vi.spyOn(taskGoalReview, "reviewTaskGoal").mockImplementation(async (_session, _objective, _reply, signal) => {
+			const { promise, resolve } = Promise.withResolvers<{ kind: "pass" }>();
+			signal?.addEventListener("abort", () => resolve({ kind: "pass" }), { once: true });
+			return await promise;
+		});
+		const { session, mode } = await tui(undefined, {}, undefined, { hasUI: true });
+		const askPresent = () => session.getActiveToolNames().includes("ask");
+		expect(askPresent()).toBe(true);
+		await mode.handleVibeModeCommand();
+		await executeBuiltinSlashCommand("/task-goal set First Vibe goal", { ctx: mode });
+		await executeBuiltinSlashCommand("/task-goal clear", { ctx: mode });
+		await session.reconcileBuiltinTools();
+		expect(session.taskGoalState).toBeUndefined();
+		expect(askPresent()).toBe(false);
+
+		await executeBuiltinSlashCommand("/task-goal set Second Vibe goal", { ctx: mode });
+		expect(session.taskGoalState?.objective).toBe("Second Vibe goal");
+		await mode.handleVibeModeCommand();
+		expect(askPresent()).toBe(true);
+		await mode.handleVibeModeCommand();
+		expect(session.taskGoalState).toBeUndefined();
+	});
+
+	it("masks an extension ask during autopilot and preserves the user's later disablement", async () => {
+		const { session, provider, mode } = await tui(
+			pi => {
+				pi.registerTool({
+					name: "ask",
+					label: "Extension ask",
+					description: "Ask through an extension",
+					parameters: type({}),
+					async execute() {
+						return { content: [{ type: "text", text: "answered" }] };
+					},
+				});
+			},
+			{},
+			undefined,
+			{ hasUI: true },
+		);
+		const requestNames = () => provider.calls.at(-1)?.context.tools?.map(tool => tool.name);
+		expect(session.getActiveToolNames()).toContain("ask");
+		await executeBuiltinSlashCommand("/goal-autopilot Ship via extension", { ctx: mode });
+		await session.prompt("Check the active goal.");
+		expect(requestNames()).not.toContain("ask");
+
+		await mode.handleGoalModeCommand("pause");
+		await session.prompt("Check the paused goal.");
+		expect(requestNames()).toContain("ask");
+		await mode.handleGoalModeCommand("resume");
+		await session.setActiveToolsByName(session.getEnabledToolNames().filter(name => name !== "ask"));
+		await mode.handleGoalModeCommand("pause");
+		await session.prompt("Check after disabling ask.");
+		expect(requestNames()).not.toContain("ask");
+	});
+
+	it("does not submit a goal's objective when --no-tools refuses the mode", async () => {
+		const { session, provider } = await createSession(() => {}, {}, { restrictToolNames: true });
+		const term = createModeTerminal();
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		cleanups.push(
+			() => term.dispose(),
+			() => mode.stop(),
+		);
+		const submitted = vi.fn();
+		mode.onInputCallback = submitted;
+		for (const command of ["/goal Ship attended", "/goal-autopilot set Ship unattended"]) {
+			await executeBuiltinSlashCommand(command, { ctx: mode });
+		}
+		expect(session.getGoalModeState()).toBeUndefined();
+		expect(submitted).not.toHaveBeenCalled();
+		expect(provider.calls).toHaveLength(0);
 	});
 });

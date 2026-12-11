@@ -124,10 +124,9 @@ export type YieldCompaction = ConversationPosition & {
 	mode?: CompactMode;
 };
 
-/** Options of `/goal-autopilot`: unattended authorization is set only by the explicit command. */
+/** Options of `/goal-autopilot`: the explicit command marks the created/replaced goal's origin. */
 export interface GoalCommandOptions {
-	autoOrchestrate?: boolean;
-	streamingBehavior?: "steer" | "followUp";
+	autopilot?: boolean;
 }
 
 export type SubmittedUserInput = {
@@ -138,14 +137,16 @@ export type SubmittedUserInput = {
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
 	customType?: string;
+	/** Passed through to the session record only when a custom submission needs it. */
+	details?: Record<string, unknown>;
 	/** The `.`/`c` continue shortcut: dispatch through `session.resume()` instead of
 	 *  prompting with `text`, so no visible user turn is added. */
 	resume?: boolean;
 	display?: boolean;
 	/** Queue intent if the session is (or becomes) busy when this submission is
 	 *  dispatched: "steer" (interrupt the active turn) or "followUp" (process after
-	 *  it). Enter carries "followUp" during an active Autopilot goal, and "steer"
-	 *  otherwise. Background/continuation submits default to "followUp". */
+	 *  it). Normal user Enter carries "steer" to match the streaming-branch Enter;
+	 *  background/continuation submits omit it and default to "followUp". */
 	streamingBehavior?: "steer" | "followUp";
 	/** False sends the text literally: no extension command, template or skill rewrite. */
 	expandPromptTemplates?: boolean;
@@ -942,6 +943,7 @@ export interface InteractiveModeContext {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			customType?: string;
+			details?: Record<string, unknown>;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
@@ -1244,7 +1246,7 @@ export interface InteractiveModeContext {
 	setLoopPrompt(prompt: string): void;
 	armLoopAutoSubmit(): void;
 	disableLoopMode(message?: string): void;
-	cancelGoalContinuation(): void;
+	cancelGoalContinuation(options?: { autopilotOnly?: boolean }): void;
 	disableGoalMode(message?: string): void;
 	pauseLoop(): void;
 	handlePlanApproval(details: PlanApprovalDetails): Promise<void>;

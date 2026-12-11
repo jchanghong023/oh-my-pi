@@ -33,7 +33,6 @@ import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-role
 import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
-import { canBuildGoalAutoOrchestrateNotice } from "../../goals/autopilot-session";
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
@@ -641,11 +640,6 @@ export class InputController {
 	): void {
 		restoreDetachedDraft(this.ctx.composer, rich, images, imageLinks);
 		this.ctx.showError(error instanceof Error ? error.message : String(error));
-	}
-
-	#enterQueueMode(): "steer" | "followUp" {
-		// The session promotes follow-ups at the end of each active Autopilot batch.
-		return canBuildGoalAutoOrchestrateNotice(this.ctx.session.getLocalGoalModeState()) ? "followUp" : "steer";
 	}
 
 	/**
@@ -1414,7 +1408,10 @@ export class InputController {
 		this.#draftText = text;
 		// Typing signals an imminent turn; refresh the API connection now so
 		// the handshake overlaps composition instead of delaying the send.
-		if (text) this.ctx.session.prewarmModelConnection();
+		if (text) {
+			if (this.ctx.goalModeEnabled) this.ctx.cancelGoalContinuation({ autopilotOnly: true });
+			this.ctx.session.prewarmModelConnection();
+		}
 		if (wasComposing !== (text.trim() !== "")) this.ctx.syncIdleMaintenanceView();
 		const wasBashMode = this.ctx.isBashMode;
 		const wasPythonMode = this.ctx.isPythonMode;
@@ -1945,7 +1942,7 @@ export class InputController {
 				return;
 			}
 
-			const streamingBehavior = this.#enterQueueMode();
+			const streamingBehavior = "steer";
 			// Skill commands follow the same Enter queueing rules as free text.
 			// During compaction, queue immediately so bash/python/loop-mode branches do
 			// not consume the skill before the compaction-resume path re-parses it.
@@ -3199,6 +3196,9 @@ export class InputController {
 		richText: readonly RichTextPart[],
 		dispatch: (text: string, richText: readonly RichTextPart[]) => Promise<void>,
 	): Promise<void> {
+		if (this.ctx.goalModeEnabled && (text || richText.length > 0)) {
+			this.ctx.cancelGoalContinuation({ autopilotOnly: true });
+		}
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
 		try {

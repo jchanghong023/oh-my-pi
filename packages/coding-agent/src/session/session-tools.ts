@@ -171,6 +171,7 @@ export interface SessionToolsHost {
 	steeringArrivalRelease(seq: number): void;
 	queuedMessageCount(): number;
 	planModeEnabled(): boolean;
+	isGoalAskSuppressed?(): boolean;
 	model(): Model | undefined;
 	memoryBackendSession(): MemoryBackendStartOptions["session"];
 	clearInheritedProviderPromptCacheKey(): void;
@@ -1040,7 +1041,7 @@ export class SessionTools {
 	getActiveToolNames(): string[] {
 		return this.#host.agent.state.tools.map(t => t.name);
 	}
-	/** Enabled top-level and tool command names. */
+	/** Selected top-level and tool command names, before temporary goal-mode suppression. */
 	getEnabledToolNames(): string[] {
 		// Union live mounts so commands mounted out-of-band (plugins writing
 		// to toolCommands state directly) survive the next apply.
@@ -1196,6 +1197,17 @@ export class SessionTools {
 			() => undefined,
 		);
 		return operation;
+	}
+
+	/** Waits until every queued tool-registry mutation has applied (no-op inside a mutation). */
+	async drainToolRegistryMutations(): Promise<void> {
+		if (this.#toolRegistryMutationScope.getStore()) return;
+		let tail = this.#toolRegistryMutationTail;
+		for (;;) {
+			await tail;
+			if (this.#toolRegistryMutationTail === tail) return;
+			tail = this.#toolRegistryMutationTail;
+		}
 	}
 
 	/** Names of every registered tool. */
@@ -1853,23 +1865,28 @@ export class SessionTools {
 			const tool = this.#toolRegistry.get(name);
 			return tool ? [{ name, tool }] : [];
 		});
+		// Keep the selection so unblocking a goal neither enables an unselected ask
+		// nor loses one that was selected. Apply the mask to extensions as well.
+		const suppressAsk =
+			selectedTools.some(({ name }) => name === "ask") && this.#host.isGoalAskSuppressed?.() === true;
+		const availableTools = suppressAsk ? selectedTools.filter(({ name }) => name !== "ask") : selectedTools;
 		// Tool commands run inside the `bash` tool: mounting engages only while it
 		// is enabled and a tool that can run them is still there; every mountable
 		// tool presents top-level otherwise.
 		const commandTransportActive =
 			this.#toolCommands !== undefined &&
 			toolCommandHostAvailable(this.#builtInToolNames, this.#hasNativeTool) &&
-			selectedTools.some(({ name }) => name === "bash");
+			availableTools.some(({ name }) => name === "bash");
 		const isPresentationPinned = (name: string): boolean =>
 			this.#presentationPinnedToolNames?.has(name) === true || this.#runtimeSelectedToolNames?.has(name) === true;
 		// The setting, not a pin, decides MCP presentation: eval namespaces replace
 		// both surfaces whenever `eval` (essential, so never mounted) is selected.
 		const evalBound = new Set(
-			this.#bindsMcpToEval?.() === true && selectedTools.some(({ name }) => name === "eval")
-				? selectedTools.filter(({ tool }) => isEvalNamespaceTool(tool)).map(({ name }) => name)
+			this.#bindsMcpToEval?.() === true && availableTools.some(({ name }) => name === "eval")
+				? availableTools.filter(({ tool }) => isEvalNamespaceTool(tool)).map(({ name }) => name)
 				: [],
 		);
-		const mountEligible = selectedTools.filter(
+		const mountEligible = availableTools.filter(
 			({ name, tool }) =>
 				this.#toolCommands !== undefined &&
 				!evalBound.has(name) &&
@@ -1880,7 +1897,7 @@ export class SessionTools {
 		const transportDemotedNames = new Set(commandTransportActive ? [] : mountEligible.map(({ name }) => name));
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
-		for (const { name, tool } of selectedTools) {
+		for (const { name, tool } of availableTools) {
 			if (mountNames.has(name) || evalBound.has(name)) continue;
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
@@ -1901,6 +1918,7 @@ export class SessionTools {
 		const previousEvalBoundNames = this.#evalBoundNames;
 		const previousTransportDemotedNames = this.#transportDemotedNames;
 		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound]);
+		if (suppressAsk) this.#enabledToolNames.add("ask");
 		this.#evalBoundNames = evalBound;
 		this.#transportDemotedNames = transportDemotedNames;
 		this.#setMountedNames(mountNames);
@@ -1963,7 +1981,10 @@ export class SessionTools {
 				const signatureChanged = triggerSignature !== baselineSignature;
 				const freezeImplicitPromptRefresh =
 					refreshMode === "implicit" && signatureChanged && this.#implicitRebuildBinding() === "frozen";
-				if (freezeImplicitPromptRefresh) {
+				// A goal mask changes what the model can call, even if the rest of
+				// the roster uses a frozen prompt prefix.
+				const wasAskAvailable = previousActiveToolNames.includes("ask") || previousMounted.has("ask");
+				if (freezeImplicitPromptRefresh && !(suppressAsk && wasAskAvailable)) {
 					frozenSignature = triggerSignature;
 				} else if (refreshMode === "force" || signatureChanged) {
 					const signature = computeSignature(candidate);
@@ -3072,6 +3093,15 @@ export class SessionTools {
 			if (!refreshPrompt && !hasDelta) return;
 			const refreshMode: PromptRefreshMode = !refreshPrompt ? "implicit" : hasDelta ? "force" : "on-change";
 			await this.#applyActiveToolsByName([...enabled], refreshMode);
+		});
+	}
+
+	refreshGoalToolAvailability(): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			const selected = this.getEnabledToolNames();
+			if (selected.includes("ask") && !this.#host.isDisposed()) {
+				await this.#applyActiveToolsByName(selected, "on-change");
+			}
 		});
 	}
 

@@ -11,6 +11,8 @@
 - Windows 安装脚本和 `omp update` 在替换前发现安装目录内有 OMP 在运行时，先询问是否强制结束这些进程；确认后才结束并替换，拒绝或无法交互时保留原安装。
 - Removed the bundled repository Wiki generator, viewer, and query tools.
 - Removed the built-in acceptance advisor, the second advisor previously added in `/vibe` and `/team`. Only the original default advisor now runs; the unattended-work authorization injection is gone, and pressing Escape while idle no longer cancels a pending acceptance reminder (it falls through to the existing double-Escape actions).
+- `/goal-autopilot` keeps the same command and parameters as `/goal`: autopilot goals relax idle auto-continuation (stalls and all-blocked todos no longer block it, with a 10-second delay before resuming), show continuation messages visibly and deliver them to the model as user-role messages while keeping their internal automatic marking, attach the fixed unattended instruction block to every goal prompt, and disable `ask` while active (restored after pause, completion, deletion, or budget restriction); automatic approvals, automatic form answers, and the completion review gate remain removed.
+- `/task-goal` commands now run only in the main `/team` or `/vibe` session. Exiting the mode clears the goal; viewing a worker does not re-enable `ask` in the main session. Pausing, completing, or clearing a goal preserves the mode's original tool selection. Gap follow-ups append the unattended instructions; authorization follow-ups stay unchanged.
 
 ### Added
 
@@ -41,7 +43,6 @@
 - Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. `compact` is the default and shows current activity, tool summaries, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
 - Search `/tree` by tool intent and open a stored tool call's input, result, and status with `Alt+Enter`.
 - Added `/workspace`, `/minimal`, `/jchime`, `/sketch`, and `/loopn` for write-scope reminders, scoped prompts, draft drawings, and ordered prompt loops.
-- Added `/goal-autopilot` for unattended goals with token budgets, pause and resume, and a 60-second timeout for unanswered forms.
 - Added terminal-only `/task-goal set <objective>`, `/task-goal clear`, and `/task-goal config`. The objective is shown in chat and sent verbatim as a user message, but it and the review state live only in the current session and are not saved to its log. After the agent finishes, an independent `@smol` supervisor compares the objective and all acceptance criteria with only the last visible reply of that turn. It does not independently verify the work. Follow-ups for gaps or permission stalls are saved as ordinary user messages and do not change tool permissions. Manual stop pauses the goal, and the status line shows one short Chinese stage (`目标执行中`, `监督验收中`, `复核 X/Y · N秒`, `待复核`, `目标已暂停`, `目标已完成`) without the goal text. Sessions without a goal behave as before.
 - Added `/ultrathink`, `/orchestrate`, and `/workflowz` to send a task with an explicit working mode.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
@@ -51,7 +52,6 @@
 
 - CodeAgent now defaults to a 48K-token output limit.
 - Bundled OpenSpec skills no longer appear in the system prompt by default; invoke them with `/skill:openspec` or a command such as `/skill:openspec-propose`.
-- During an active `/task-goal`, unanswered `ask` forms time out after 60 seconds. A valid explicit recommendation is used instead of any unsaved edits. Otherwise, the agent continues within its existing authorization and the same unanswered form does not reopen for that goal. Ordinary forms, plan mode, and tool approvals are unchanged.
 - Hide Secrets now defaults to off, so pasted credentials can enter the draft and be sent as plain text. Set `secrets.enabled` to `auto` to restore paste and `@s:` protection.
 - In compact terminal mode, file diffs appear above the todo list and yield space to todos, activity, and the composer in short windows.
 - Compact mode previews and expands only the latest group of consecutive file edits, keeping that group visible until a new one reports changes.
@@ -129,7 +129,7 @@
 - Shared release builds reject ambiguous GNU/musl addon inputs while retaining upstream targets, Windows baseline addon support, and CNB's platform-specific variants.
 - `bun run pack:sdk` accepts local native builds and packages the selected addon under the filename the SDK runtime loads.
 - Unavailable company models respect model selection restrictions, and sessions keep their current model on reload or report why a saved model could not be restored.
-- Autopilot shows when a draft is queued behind a form and skips equivalent unanswered forms during the same run. Compact mode keeps tool summaries from the selected branch when navigating with `/tree`.
+- Compact mode keeps tool summaries from the selected branch when navigating with `/tree`.
 - CNB publishing reserves the lock path shared with older scripts before building or uploading.
 - CNB standalone installers and `omp update` detect overwritten binaries under the same tag by their asset timestamps. `bun run cnb` overwrites selected existing attachments without changing the release title or tag.
 - The status spinner and active-time counter stop when the session becomes idle, even if the terminal misses the run-end event.
@@ -154,7 +154,6 @@
 - `Alt+U` no longer replaces a draft that was edited, cleared, or sent while the rewrite was running.
 - `/dt` treats a missing `--base` value as an error instead of swallowing the next option, and leaves quoted `--lang` text inside the request. Batch command descriptions in the slash-command picker are in English.
 - `/collab2` no longer reports a relay reconnect when the service repeats `host-ready` on the same connection.
-- `/goal-autopilot` keeps startup drafts, delivers follow-up input after the current tool batch, and identifies form recommendations it adopts automatically.
 - Developer Test Agent batch commands wait for each queued file's background job to finish before starting the next file.
 - `omp superpowers` no longer fails to prepare the bundled Node launcher when two runs start at the same time.
 - `bun run local` no longer fails when another process still holds the native addon; it keeps the previous binary instead of leaving none.
@@ -185,7 +184,7 @@
 - With linked ancestors, LSP rename reports that the link moved rather than its target.
 - JS Eval completes when native code writes stdout without a trailing newline.
 - MCP reconnects established HTTP event listeners even when they have no event ID.
-- Autopilot starts fresh runs only when authorized, and cancelled LoopN prompts stay cancelled.
+- Cancelled LoopN prompts stay cancelled.
 - Scheduled prompts dequeue correctly and report hard-cap refusals; queued mode commands preserve drafts typed afterward.
 - `/requirements` disables `/tan` while active and applies deferred settings when you leave the mode.
 - Team respects user-configured limits on checks.
@@ -194,7 +193,6 @@
 - Esc cancels Acceptance runs; reviews use active-task evidence and retry inconclusive results.
 - Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
 - Mnemopi respects environment flags when resolving memory and embedding configuration.
-- `/goal-autopilot` limits its unattended authorization to the current goal: earlier refusals and operations needing separate approval, such as Git pushes or posting to GitHub, keep their original boundary.
 - Cursor MCP calls now respect the active work mode's tool roster, so document modes cannot use an MCP frame to run a withheld tool. OpenSpec writes are likewise blocked in plan mode while reads and archive previews remain available.
 - OpenWiki no longer reads or lists files through in-repository aliases that bypass ignore rules or Claims isolation, reports dangling links as missing, and honors an explicit cell timeout.
 - On Windows, system programs used for registry lookup, PowerShell updates, and proxy discovery launch from the system directory instead of a same-named executable in the current directory.

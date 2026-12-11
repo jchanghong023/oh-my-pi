@@ -100,7 +100,6 @@ function stubSession() {
 		extensionRunner: undefined as unknown,
 		customCommands: [] as unknown[],
 		promptTemplates: [] as unknown[],
-		getLocalGoalModeState: () => undefined,
 		prompt: vi.fn(async (_text: string, _options?: PromptOptionsLike): Promise<unknown> => undefined),
 		followUp: vi.fn(
 			async (_text: string, _images?: ImageContent[], _options?: Pick<PromptOptionsLike, "richText">) => {},

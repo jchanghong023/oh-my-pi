@@ -32,7 +32,6 @@ import {
 import {
 	type ChoiceField,
 	type HtmlForm,
-	implicitChoiceDefaults,
 	parseHtmlForm,
 	spansText,
 	type SwipeCard,
@@ -50,13 +49,11 @@ import type {
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
 } from "../extensibility/extensions";
-import { goalAutopilotRequest, TASK_GOAL_ASK_REQUEST } from "../goals/request-context";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { askTimeoutMs, cfgAskNotify } from "../modes/settings";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
-import autopilotAskTimeout from "../prompts/tools/ask-autopilot-timeout.md" with { type: "text" };
 import askSplitRadioGroupsTemplate from "../prompts/tools/ask-split-radio-groups.md" with { type: "text" };
 import askBooldeckInvalidTemplate from "../prompts/tools/ask-booldeck-invalid.md" with { type: "text" };
 import { renderAttachmentSourceNotice } from "../session/attachment-source-notice";
@@ -75,16 +72,6 @@ const NO_NAMED_CONTROLS_ERROR =
 
 const ASK_TIMED_OUT_UNANSWERED = "The ask timed out before the user answered its required fields; no answer was given.";
 const INVALID_ASK_ERROR = "Error: ask takes one `html` string holding a <form>.";
-
-// Scope repeated unanswered forms to the lifetime of one unattended goal.
-const unansweredForms = new WeakMap<object, Set<string>>();
-
-function unattendedUnansweredResult(command: string, repeated = false): AgentToolResult<AskToolDetails> {
-	return {
-		content: [{ type: "text", text: prompt.render(autopilotAskTimeout, { command, repeated }) }],
-		details: { answers: [], ...(repeated ? { repeatSkipped: true } : { timedOut: true }) },
-	};
-}
 
 // Window after the timeout deadline within which an `undefined` answer is
 // attributed to a UI-enforced timeout (for surfaces that close the dialog at
@@ -157,63 +144,6 @@ function splitRadioFieldsets(form: HtmlForm): { legend: string; names: string[] 
 		if (names.length > 1) split.push({ legend: spansText(section.title), names });
 	}
 	return split;
-}
-
-/**
- * Checked option indices of a choice field's default answer. A single choice
- * takes the last checked option, as a browser does.
- */
-function initialChoiceSelection(field: ChoiceField): Set<number> {
-	const checked = new Set<number>();
-	for (const [index, option] of field.options.entries()) {
-		if (!option.checked) continue;
-		if (!field.multi) checked.clear();
-		checked.add(index);
-	}
-	return checked;
-}
-
-/**
- * The form's own initial answers, or undefined unless at least one named
- * control has an explicit author recommendation and every control's initial
- * value is valid on its own.
- *
- * Validation walks controls individually: sharing a name does not let one
- * shadow another's `required`/type error, and an unnamed control still has to
- * be valid. Only values the author wrote count — checked options, `selected`
- * options and non-empty prefilled text; an option a single `<select>` picked
- * because nothing was marked is omitted rather than forwarded.
- */
-function explicitRecommendationData(form: HtmlForm): HtmlFormData | undefined {
-	const data: HtmlFormData = Object.create(null);
-	for (const [name, value] of form.hidden) data[name] = value;
-	let recommended = false;
-	for (const field of form.fields) {
-		if (field.kind === "text") {
-			const value = textValue(field, field.value);
-			if (fieldError(field, value) !== undefined) return undefined;
-			if (field.value.trim() === "" || !field.name) continue;
-			data[field.name] = value;
-			recommended = true;
-			continue;
-		}
-		const checked = initialChoiceSelection(field);
-		const value = choiceValue(field, checked);
-		if (fieldError(field, value) !== undefined) return undefined;
-		const explicit = new Set(
-			[...checked].filter(at => {
-				const option = field.options[at];
-				return option !== undefined && !option.disabled && !implicitChoiceDefaults.has(option);
-			}),
-		);
-		// A required choice whose only value came from the parser's default select
-		// entry has no author recommendation to submit.
-		if (field.required && explicit.size === 0) return undefined;
-		if (explicit.size === 0 || !field.name) continue;
-		data[field.name] = choiceValue(field, explicit)!;
-		recommended = true;
-	}
-	return recommended ? data : undefined;
 }
 
 /**
@@ -689,22 +619,12 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 
 		const extensionUi = context.ui;
 
-		// Determine timeout based on settings and plan mode. An active unattended
-		// goal gets a fixed idle deadline regardless of `ask.timeout`; a request
-		// that is already stale must not fall back to an ordinary ask.
+		// Determine timeout based on settings and plan mode
 		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
-		const autopilot = goalAutopilotRequest(context);
-		if (autopilot && !autopilot.isCurrent()) {
-			context.abort();
-			throw new ToolAbortError("Goal Autopilot run is no longer active.");
-		}
-		const taskGoal = planModeEnabled || autopilot ? undefined : context[TASK_GOAL_ASK_REQUEST];
-		if (taskGoal && !taskGoal.isCurrent()) throw new ToolAbortError("Task Goal is no longer active.");
-		const unattendedScope = planModeEnabled ? undefined : (autopilot?.run ?? taskGoal?.scope);
-		const unattendedCommand = taskGoal ? "/task-goal" : "/goal-autopilot";
-		const timeout = planModeEnabled ? undefined : unattendedScope ? 60_000 : askTimeoutMs(this.session.settings);
-		// A user steer closes the dialog without cancelling the turn. Autopilot
-		// follow-ups, peer IRC, asides and background jobs leave it open.
+		const timeout = planModeEnabled ? undefined : askTimeoutMs(this.session.settings);
+		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
+		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
+		// not the user's answer, so the dialog stays open for it.
 		const steeringSignal = context.toolCall?.steeringSignal;
 		const userSteering = new AbortController();
 		const onSteer = () => {
@@ -736,20 +656,13 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			throw new ToolAbortError("Ask tool was cancelled by the user");
 		};
 
-		const recommendation = unattendedScope ? explicitRecommendationData(form) : undefined;
-		const unansweredKey = unattendedScope && recommendation === undefined ? JSON.stringify(form) : undefined;
-		if (unattendedScope && unansweredKey !== undefined && unansweredForms.get(unattendedScope)?.has(unansweredKey)) {
-			if (!(autopilot ? await autopilot.currentAfterUsage() : taskGoal?.isCurrent()) || dialogSignal.aborted)
-				throw abortError();
-			return unattendedUnansweredResult(unattendedCommand, true);
-		}
-
 		// Send notification if waiting and not suppressed
-		if (!unattendedScope) this.#sendAskNotification();
+		this.#sendAskNotification();
 
-		// Ask vocalizes in every ordinary mode — it's the assistant addressing the
-		// user — gated only by speech.enabled. An unattended request stays silent.
-		if (!unattendedScope && cfgSpeechEnabled.get(this.session.settings)) {
+		// Speak the questions aloud before surfacing them. Ask vocalizes in every
+		// mode — it's the assistant addressing the user — gated only by speech.enabled
+		// (the vocalizer re-checks the setting and no-ops when disabled).
+		if (cfgSpeechEnabled.get(this.session.settings)) {
 			vocalizer.speak(
 				[...named.map(field => questions.get(field) ?? field.name), ...cards.map(cardQuestion)].join("\n"),
 			);
@@ -777,26 +690,8 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			throw error;
 		}
 		if (!answered) return cancelAsk();
-		const rendererData = answered.data;
-		// An ordinary timeout submits what the form holds; an empty required field means no answer.
-		// An unattended timeout stands in for an answer only when every control's own initial value
-		// is valid and at least one named control carries an explicit author recommendation. The renderer may
-		// have current, unsubmitted edits or notes: neither is forwarded; only the validated recommendation is.
-		// Missing or invalid recommendations leave the decision to the model without reopening the form.
-		const usedRecommendation = answered.timedOut === true && unattendedScope !== undefined;
-		if (usedRecommendation) {
-			if (!(autopilot ? await autopilot.currentAfterUsage() : taskGoal?.isCurrent()) || dialogSignal.aborted)
-				throw abortError();
-			if (recommendation === undefined) {
-				if (unansweredKey !== undefined) {
-					const unanswered = unansweredForms.get(unattendedScope) ?? new Set<string>();
-					unanswered.add(unansweredKey);
-					unansweredForms.set(unattendedScope, unanswered);
-				}
-				return unattendedUnansweredResult(unattendedCommand);
-			}
-			answered = { data: recommendation, timedOut: true };
-		} else if (answered.timedOut && named.some(field => fieldError(field, rendererData[field.name!]) !== undefined)) {
+		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
+		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {
 			return {
 				content: [{ type: "text", text: ASK_TIMED_OUT_UNANSWERED }],
 				details: { answers: [], timedOut: true },
@@ -829,25 +724,13 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			answers: formAnswers(form, data),
 			...(notes ? { notes: resultNotes } : {}),
 			...(answered.timedOut ? { timedOut: true } : {}),
-			...(usedRecommendation ? { usedRecommendation: true } : {}),
 		};
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,
-			usedRecommendation,
-			recommendationSource: taskGoal ? "Task Goal" : "Autopilot",
 			json: JSON.stringify(data, null, 2),
 			notes: notes && resultNotes.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
 		});
 		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
-		if (
-			answered.timedOut &&
-			unattendedScope &&
-			(!(autopilot && answerImages.length
-				? await autopilot.currentAfterUsage()
-				: (autopilot ?? taskGoal)?.isCurrent()) ||
-				dialogSignal.aborted)
-		)
-			throw abortError();
 		return { content: [{ type: "text", text }, ...imageBlocks], details };
 	}
 }

@@ -2555,6 +2555,9 @@
 				},
 				"tokenBudget": {
 					"type": "integer"
+				},
+				"origin": {
+					"const": "goal-autopilot"
 				}
 			},
 			"required": [

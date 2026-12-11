@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcGoalController, type RpcGoalSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
@@ -12,9 +13,11 @@ import {
 import type { RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isSessionSettled, type SessionSettleState } from "@oh-my-pi/pi-coding-agent/session/session-settle";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { settleFlags } from "./helpers/settle-session";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 function nextMacrotask(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -43,6 +46,37 @@ function goalState(objective: string, status: "active" | "paused" = "active", id
 }
 
 const toolsOf = (state: RpcSessionState) => state.dumpTools?.map(tool => tool.name) ?? [];
+
+test("an RPC UI session switching to a saved active autopilot omits ask from the next request", async () => {
+	await using kit = new LeanSessionKit("omp-rpc-autopilot-", { keys: ["openai"] });
+	const cwd = kit.dir.path();
+	const settings = Settings.isolated({ "goal.continuationModes": [], "compaction.enabled": false });
+	const provider = createMockModel({ handler: () => ({ content: ["done"] }) });
+	const saved = await kit.start({ settings, sessionManager: SessionManager.create(cwd, cwd) });
+	saved.agent.streamFn = provider.stream;
+	await saved.goalRuntime.createGoal({ objective: "Publish the release", origin: "goal-autopilot" });
+	await saved.prompt("Save the active goal.");
+	await saved.waitForIdle();
+	await saved.sessionManager.flush();
+	const file = saved.sessionFile;
+	if (!file) throw new Error("The source session was not materialized.");
+
+	const host = await kit.start({ hasUI: true, settings, sessionManager: SessionManager.create(cwd, cwd) });
+	host.agent.streamFn = provider.stream;
+	expect(host.getActiveToolNames()).toContain("ask");
+	const rpc = new RpcGoalController(host);
+	await rpc.beginSessionChange();
+	try {
+		expect(await host.switchSession(file)).toBe(true);
+	} finally {
+		await rpc.endSessionChange();
+	}
+	expect(host.getGoalModeState()?.goal).toMatchObject({ status: "active", origin: "goal-autopilot" });
+	await host.prompt("Resume from the RPC host.");
+	const request = provider.calls.at(-1)?.context;
+	expect(request?.tools?.map(tool => tool.name)).not.toContain("ask");
+	expect(request?.systemPrompt?.join("\n")).not.toMatch(/# Tool Inventory\n[^\n]*\bask\b/);
+});
 
 describe("RPC goal command", () => {
 	let client: RpcClient | undefined;

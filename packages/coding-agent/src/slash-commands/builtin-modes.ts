@@ -401,7 +401,7 @@ function parseTaskGoalCommand(command: { text: string }): { verb: string; rest: 
 const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
 	name: "task-goal",
 	icon: "goal",
-	description: "Set a session goal checked independently after the agent finishes (terminal only)",
+	description: "Set an independently checked goal in the /team or /vibe main session",
 	inlineHint: "set <objective> | clear | config",
 	allowArgs: true,
 	subcommands: subcommands({
@@ -409,11 +409,22 @@ const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
 		clear: "Clear the session goal and its checks",
 		config: "Show or edit the three review settings",
 	}),
-	getTuiAutocompleteDescription: ({ ctx }) => `Task goal: ${ctx.session.taskGoalState?.phase ?? "off"}`,
+	getTuiAutocompleteDescription: ({ ctx }) => {
+		if (ctx.planModeEnabled) return "Task goal: blocked by plan mode";
+		if (!ctx.session.allowsTaskGoal || ctx.viewSession !== ctx.session)
+			return "Task goal: /team or /vibe main session only";
+		return `Task goal: ${ctx.session.taskGoalState?.phase ?? "off"}`;
+	},
 	handleTui: async (command, runtime) => {
 		const { ctx } = runtime;
 		if (refuseImages(command, runtime)) return;
 		clearSubmittedText(runtime);
+		if (ctx.planModeEnabled || !ctx.session.allowsTaskGoal || ctx.viewSession !== ctx.session) {
+			ctx.showWarning(
+				ctx.planModeEnabled ? "Exit plan mode first." : "/task-goal requires the /team or /vibe main session.",
+			);
+			return;
+		}
 		const { verb, rest } = parseTaskGoalCommand(command);
 		if (verb === "set") {
 			if (!rest.trim()) {
@@ -535,6 +546,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
 			if (runtime.ctx.goalModeEnabled) return "Plan: blocked by goal mode";
+			const taskGoal = runtime.ctx.session.taskGoalState;
+			if (taskGoal && taskGoal.phase !== "complete") return "Plan: blocked by task-goal";
 			return "Plan: off";
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
@@ -554,14 +567,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		...GOAL_MODE_SLASH_COMMAND,
 		name: "goal-autopilot",
-		description:
-			"Manage a persistent goal with unattended orchestration saved in history and restored after compaction",
-		inlineHint: "<objective>|show|pause|resume|drop|budget",
-		handleTui: draftModeHandler((ctx, prompt, input, runtime) =>
-			ctx.handleGoalModeCommand(prompt, input, {
-				autoOrchestrate: true,
-				streamingBehavior: runtime.followUp ? "followUp" : "steer",
-			}),
+		handleTui: draftModeHandler((ctx, prompt, input) =>
+			ctx.handleGoalModeCommand(prompt, input, { autopilot: true }),
 		),
 	},
 	{

@@ -65,16 +65,9 @@ export const CHILLAX_NOTICE: string = chillaxNotice.trim();
 /** Hidden notice for "jevify": bulk classification through the eval kernel's `judge()`. */
 export const JEVIFY_NOTICE: string = jevifyNotice.trim();
 
-/**
- * Render the shared orchestration rules. `authority: "user"` drops the
- * system-notice framing because the guidance rides in an explicit user
- * request, never as harness authority.
- */
-export function renderOrchestrateNotice(
-	{ tools }: Pick<MagicKeywordContext, "tools">,
-	options: { authority?: "user" } = {},
-): string {
-	return prompt.render(orchestrateNotice, { tools, userAuthority: options.authority === "user" }).trim();
+/** Hidden notice for "orchestrate", naming only the tools the session actually exposes. */
+export function renderOrchestrateNotice({ tools }: Pick<MagicKeywordContext, "tools">): string {
+	return prompt.render(orchestrateNotice, { tools }).trim();
 }
 
 /** Hidden notice for "workflowz", shaped by the active tools and task/eval capabilities. */

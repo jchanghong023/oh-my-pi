@@ -2299,14 +2299,15 @@ func (v *ToolDescriptor) decodeFrom(raw map[string]json.RawMessage) error {
 
 // A tracked goal: its objective, lifecycle status, and resource accounting.
 type Goal struct {
-	ID              string     `json:"id"`
-	Objective       string     `json:"objective"`
-	Status          GoalStatus `json:"status"`
-	TokensUsed      int64      `json:"tokensUsed"`
-	TimeUsedSeconds float64    `json:"timeUsedSeconds"`
-	CreatedAt       int64      `json:"createdAt"`
-	UpdatedAt       int64      `json:"updatedAt"`
-	TokenBudget     *int64     `json:"tokenBudget,omitempty"`
+	ID              string      `json:"id"`
+	Objective       string      `json:"objective"`
+	Status          GoalStatus  `json:"status"`
+	TokensUsed      int64       `json:"tokensUsed"`
+	TimeUsedSeconds float64     `json:"timeUsedSeconds"`
+	CreatedAt       int64       `json:"createdAt"`
+	UpdatedAt       int64       `json:"updatedAt"`
+	TokenBudget     *int64      `json:"tokenBudget,omitempty"`
+	Origin          *GoalOrigin `json:"origin,omitempty"`
 }
 
 func (v *Goal) UnmarshalJSON(data []byte) error {
@@ -2324,11 +2325,31 @@ func (v *Goal) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("createdAt", &out.CreatedAt)
 	d.required("updatedAt", &out.UpdatedAt)
 	d.optional("tokenBudget", &out.TokenBudget)
+	d.optional("origin", &out.Origin)
 	if d.err != nil {
 		return d.err
 	}
 	*v = out
 	return nil
+}
+
+type GoalOrigin string
+
+const (
+	GoalOriginGoalAutopilot GoalOrigin = "goal-autopilot"
+)
+
+func (v *GoalOrigin) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GoalOrigin")
+	if err != nil {
+		return err
+	}
+	switch value := GoalOrigin(s); value {
+	case GoalOriginGoalAutopilot:
+		*v = value
+		return nil
+	}
+	return unknownValue("GoalOrigin", s)
 }
 
 // Session goal mode; `mode` is `"exiting"` while a completed goal unwinds.

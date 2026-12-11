@@ -12,12 +12,6 @@ import type {
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import {
-	attachGoalAutopilotRequest,
-	GoalAutopilotRequest,
-	type GoalAutopilotRun,
-	TASK_GOAL_ASK_REQUEST,
-} from "@oh-my-pi/pi-coding-agent/goals/request-context";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool, recoverAskHtml } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -83,7 +77,6 @@ interface PromptUi {
 	editor?: Editor;
 	abort?: () => void;
 	steeringSignal?: AbortSignal;
-	taskGoal?: AgentToolContext[typeof TASK_GOAL_ASK_REQUEST];
 }
 
 function createContext(args: PromptUi): AgentToolContext {
@@ -101,29 +94,11 @@ function createContext(args: PromptUi): AgentToolContext {
 		},
 		abort: args.abort ?? (() => {}),
 		...(args.steeringSignal ? { toolCall: { steeringSignal: args.steeringSignal } } : {}),
-		...(args.taskGoal ? { [TASK_GOAL_ASK_REQUEST]: args.taskGoal } : {}),
 	} as unknown as AgentToolContext;
 }
 
 function ask(ui: PromptUi, html = DB_FORM, overrides: Partial<ToolSession> = {}) {
 	return new AskTool(createSession(overrides)).execute("ask", { html }, undefined, undefined, createContext(ui));
-}
-
-function askInAutopilot(
-	html: string,
-	ui: PromptUi,
-	run: GoalAutopilotRun = { goalId: "autopilot-ask", sessionGeneration: 0 },
-) {
-	const context = createContext(ui);
-	attachGoalAutopilotRequest(
-		context,
-		new GoalAutopilotRequest(
-			run,
-			() => true,
-			async () => {},
-		),
-	);
-	return new AskTool(createSession()).execute("ask", { html }, undefined, undefined, context);
 }
 
 function label(option: ExtensionUISelectItem | undefined): string | undefined {
@@ -231,199 +206,6 @@ describe("AskTool form dialog", () => {
 		);
 		expect(text(result)).toContain("no answer was given");
 		expect(result.details).toEqual({ answers: [], timedOut: true });
-	});
-
-	it("reports Autopilot's validated recommendation without including unsubmitted changes", async () => {
-		const result = await askInAutopilot(DB_FORM, {
-			formDialog: async () => ({
-				data: { store: "redis", ttl: 7 },
-				notes: [{ name: "store", question: "Session store", option: "Redis", value: "redis", text: "draft" }],
-				timedOut: true,
-			}),
-		});
-
-		expect(text(result)).toContain("Autopilot applied the form's explicit recommendation without a user submission");
-		expect(text(result)).toContain(JSON.stringify({ store: "sqlite", ttl: 30 }, null, 2));
-		expect(text(result)).not.toContain("draft");
-		expect(result.details).toEqual({
-			answers: [
-				{ name: "store", question: "Session store", answer: "SQLite" },
-				{ name: "ttl", question: "Lifetime (days)", answer: "30" },
-			],
-			timedOut: true,
-			usedRecommendation: true,
-		});
-	});
-
-	it.each([
-		["an implicit select default", '<form><select name="store"><option value="redis">Redis</option></select></form>'],
-		["an invalid recommendation", DB_FORM.replace('value="30"', 'value="30" min="50" required')],
-	])("lets Autopilot continue without an answer after %s", async (_case, html) => {
-		const formDialog = vi.fn(async () => ({ data: { store: "redis", ttl: 75 }, timedOut: true }));
-		const abort = vi.fn();
-		const result = await askInAutopilot(html, { formDialog, abort });
-
-		expect(text(result)).toContain("自主决策并推进当前目标，不要重复提问");
-		expect(result.details).toEqual({ answers: [], timedOut: true });
-		expect(formDialog).toHaveBeenCalledTimes(1);
-		expect(abort).not.toHaveBeenCalled();
-	});
-
-	it("does not reopen the same unanswered form within one Autopilot authorization", async () => {
-		const run: GoalAutopilotRun = { goalId: "ask-retry", sessionGeneration: 0 };
-		const form = '<form><input name="setting" required></form>';
-		const differentForm = '<form><input name="other_setting" required></form>';
-		const formDialog = vi.fn(async () => ({ data: {}, timedOut: true }));
-
-		await askInAutopilot(form, { formDialog }, run);
-		const repeated = await askInAutopilot(` \n${form}\n `, { formDialog }, run);
-		expect(text(repeated)).toContain("同一表单在本次授权内已经超时");
-		expect(repeated.details).toEqual({ answers: [], repeatSkipped: true });
-		expect(formDialog.mock.calls).toHaveLength(1);
-
-		await askInAutopilot(differentForm, { formDialog }, run);
-		await askInAutopilot(form, { formDialog }, { ...run });
-		expect(formDialog.mock.calls).toHaveLength(3);
-	});
-
-	it("waits 60 seconds and applies only the Task Goal form's valid explicit recommendation", async () => {
-		const taskGoal = { scope: {}, isCurrent: () => true };
-		const formDialog = vi.fn<FormDialog>(async () => ({
-			data: { store: "redis", ttl: 7 },
-			notes: [{ name: "store", question: "Session store", option: "Redis", value: "redis", text: "draft" }],
-			timedOut: true,
-		}));
-		const result = await ask({ taskGoal, formDialog }, DB_FORM, {
-			settings: Settings.isolated({ "ask.timeout": 30, "ask.notify": "off" }),
-		});
-
-		expect(formDialog.mock.calls[0]?.[1]?.timeout).toBe(60_000);
-		expect(text(result)).toBe(
-			`No answer before the timeout. Task Goal applied the form's explicit recommendation without a user submission:\n${JSON.stringify({ store: "sqlite", ttl: 30 }, null, 2)}`,
-		);
-		expect(result.details).toMatchObject({ timedOut: true, usedRecommendation: true });
-	});
-
-	it("suppresses only unanswered forms in the same Task Goal version", async () => {
-		const html = DB_FORM.replace('value="30"', 'value="30" min="50" required');
-		const scope = {};
-		const formDialog = vi.fn<FormDialog>(async () => ({ data: { store: "redis", ttl: 75 }, timedOut: true }));
-		const first = await ask({ taskGoal: { scope, isCurrent: () => true }, formDialog }, html);
-		const repeated = await ask({ taskGoal: { scope, isCurrent: () => true }, formDialog }, `\n${html}\n`);
-		const newGoal = await ask({ taskGoal: { scope: {}, isCurrent: () => true }, formDialog }, html);
-		const ordinary = await ask({ formDialog }, html);
-
-		for (const unattended of [first, repeated, newGoal]) {
-			expect(text(unattended)).toContain("`/task-goal` 的既有授权范围");
-		}
-		expect(first.details).toEqual({ answers: [], timedOut: true });
-		expect(repeated.details).toEqual({ answers: [], repeatSkipped: true });
-		expect(newGoal.details).toEqual({ answers: [], timedOut: true });
-		expect(text(ordinary)).toContain("submitted the form's current values");
-		expect(formDialog.mock.calls.map(([, options]) => options?.timeout)).toEqual([60_000, 60_000, undefined]);
-	});
-
-	it("does not open a stale Task Goal form or return a cached continuation hint", async () => {
-		const html = '<form><input name="setting" required></form>';
-		const scope = {};
-		const formDialog = vi.fn<FormDialog>(async () => ({ data: {}, timedOut: true }));
-		await ask({ taskGoal: { scope, isCurrent: () => true }, formDialog }, html);
-
-		const abort = vi.fn();
-		const stale = { scope, isCurrent: () => false };
-		await expect(ask({ taskGoal: stale, formDialog, abort }, html)).rejects.toBeInstanceOf(ToolAbortError);
-		await expect(ask({ taskGoal: stale, formDialog, abort })).rejects.toBeInstanceOf(ToolAbortError);
-		expect(formDialog).toHaveBeenCalledTimes(1);
-		expect(abort).not.toHaveBeenCalled();
-	});
-
-	it.each([DB_FORM, '<form><input name="setting" required></form>'])(
-		"discards the timeout if the Task Goal becomes stale while the form is open (%s)",
-		async html => {
-			let current = true;
-			const taskGoal = { scope: {}, isCurrent: () => current };
-			const abort = vi.fn();
-			const outcome = ask(
-				{
-					taskGoal,
-					abort,
-					formDialog: async () => {
-						current = false;
-						return { data: {}, timedOut: true };
-					},
-				},
-				html,
-			);
-
-			await expect(outcome).rejects.toBeInstanceOf(ToolAbortError);
-			expect(abort).not.toHaveBeenCalled();
-		},
-	);
-
-	it("keeps actual Task Goal submissions and cancellations even if the goal changes while waiting", async () => {
-		let current = true;
-		const taskGoal = { scope: {}, isCurrent: () => current };
-		const data = { store: "redis", ttl: 7 };
-		const result = await ask({
-			taskGoal,
-			formDialog: async () => {
-				current = false;
-				return { data };
-			},
-		});
-		expect(text(result)).toBe(`User answers:\n${JSON.stringify(data, null, 2)}`);
-
-		current = true;
-		const abort = vi.fn();
-		const outcome = ask({
-			taskGoal,
-			abort,
-			formDialog: async () => {
-				current = false;
-				return undefined;
-			},
-		});
-		await expect(outcome).rejects.toThrow("Ask tool was cancelled by the user");
-		expect(abort).toHaveBeenCalledTimes(1);
-	});
-
-	it("does not enable the Task Goal countdown in plan mode", async () => {
-		const taskGoal = { scope: {}, isCurrent: () => true };
-		const formDialog = vi.fn<FormDialog>(async () => ({ data: { store: "redis" } }));
-		await ask({ taskGoal, formDialog }, DB_FORM, {
-			settings: Settings.isolated({ "ask.timeout": 30, "ask.notify": "off" }),
-			getPlanModeState: () => ({ enabled: true, planFilePath: "/tmp/plan.md" }),
-		});
-		expect(formDialog.mock.calls[0]?.[1]?.timeout).toBeUndefined();
-	});
-
-	it("keeps Autopilot's recommendation label and budget check when both goal tags are present", async () => {
-		let taskCurrent = false;
-		let autopilotCurrent = true;
-		let exhausted = false;
-		const context = createContext({
-			taskGoal: { scope: {}, isCurrent: () => taskCurrent },
-			formDialog: async () => ({ data: {}, timedOut: true }),
-		});
-		attachGoalAutopilotRequest(
-			context,
-			new GoalAutopilotRequest(
-				{ goalId: "ask-coexistence", sessionGeneration: 0 },
-				() => autopilotCurrent,
-				async () => {
-					if (exhausted) autopilotCurrent = false;
-				},
-			),
-		);
-		const execute = () =>
-			new AskTool(createSession()).execute("ask", { html: DB_FORM }, undefined, undefined, context);
-
-		const result = await execute();
-		expect(text(result)).toContain("Autopilot applied the form's explicit recommendation");
-		taskCurrent = true;
-		exhausted = true;
-		await expect(execute()).rejects.toBeInstanceOf(ToolAbortError);
-		await expect(execute()).rejects.toThrow("Goal Autopilot run is no longer active.");
 	});
 
 	it("aborts the turn when the user cancels the form", async () => {

@@ -84,6 +84,8 @@ describe("reviewTaskGoal", () => {
 		expect(prompt).toBe(
 			`<objective-${nonce}>\n${objective}\n</objective-${nonce}>\n\n<final-reply-${nonce}>\n${finalReply}\n</final-reply-${nonce}>`,
 		);
+		// 监督请求只带目标与最后回复：无人值守指令块只随缺项续办发出，不得混入验收请求。
+		expect(prompt).not.toContain("禁止停下来等待用户决策");
 
 		await reviewTaskGoal(sideRequestOptions(), objective, finalReply, new AbortController().signal);
 		expect(promptText(complete.mock.calls[1]![1].messages)).not.toContain(`<objective-${nonce}>`);

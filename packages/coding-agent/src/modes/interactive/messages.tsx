@@ -157,6 +157,12 @@ function customFace(
 	options: MessageFaceOptions | undefined,
 ): MessageFace | undefined {
 	const customType = message.customType;
+	if (
+		customType === "goal-continuation" &&
+		(message as CustomMessage<{ autopilotContinuation?: unknown }>).details?.autopilotContinuation === true
+	) {
+		return promptFace({ role: "user", content: message.content, timestamp: message.timestamp }, env, options, false);
+	}
 	if (customType === "async-result") {
 		const renderer = env.renderer(customType);
 		const output = signal<unknown>(undefined);
@@ -311,6 +317,7 @@ function promptFace(
 	message: Extract<AgentMessage, { role: "user" }>,
 	env: MessageFaceEnv,
 	options: MessageFaceOptions | undefined,
+	turnActions = true,
 ): MessageFace | undefined {
 	if (message.parentIrc) {
 		const parentIrc = message.parentIrc;
@@ -339,7 +346,8 @@ function promptFace(
 					hour12: env.hour12,
 					reaction,
 					actions: env.actions,
-					promptZones: env.promptZones,
+					turnActions,
+					promptZones: turnActions ? env.promptZones : false,
 					promptZoneKey: message,
 					magicKeywords: env.magicKeywords,
 					...(env.fleet ? { fleet: env.fleet } : {}),

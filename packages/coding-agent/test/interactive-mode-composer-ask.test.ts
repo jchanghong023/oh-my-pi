@@ -72,16 +72,16 @@ describe("composer under a waiting ask", () => {
 		expect([shows("omp.composer.skip"), shows("omp.composer.send")]).toEqual([false, true]);
 	});
 
-	it("offers to queue an Autopilot draft while the form is still waiting", async () => {
-		await h.mode.session.goalRuntime.createGoal({ objective: "Finish the job", autoOrchestrate: true });
+	it("offers to skip a draft while the form is still waiting", async () => {
 		const abort = new AbortController();
 		const form = h.mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
 		if (!form) throw new Error("the interactive mode offers no form dialog");
 		try {
 			h.mode.composer.setText("One more requirement");
 			const roles = composerRoles();
-			expect(roles.get("omp.composer.send")?.p).toMatchObject({ text: "Queue message" });
-			expect(roles.has("omp.composer.skip")).toBe(false);
+			expect(roles.get("omp.composer.skip")?.p).toMatchObject({ text: "Skip & send", actions: { click: "submit" } });
+			expect(roles.has("omp.composer.send")).toBe(false);
+			expect(roles.get("omp.composer.mode")?.c?.[0]?.p).toMatchObject({ spans: [{ t: "skips ask" }] });
 		} finally {
 			abort.abort();
 			await form;

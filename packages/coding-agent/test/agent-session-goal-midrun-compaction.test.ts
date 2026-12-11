@@ -11,7 +11,6 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
-import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -21,8 +20,6 @@ import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor"
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
-import { submitDraft } from "./helpers/tcodingagen16";
 
 const SUMMARY = "MID-RUN-COMPACTED";
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -239,7 +236,7 @@ describe("AgentSession mid-run threshold compaction", () => {
 			{ ...createAssistantMessage("RETAINED-ADJACENT-REPLY"), timestamp: now - 1 },
 		]);
 		session.setWorkspaceModeEnabled(true);
-		await session.goalRuntime.createGoal({ objective: "Keep the replay intact", autoOrchestrate: true });
+		await session.goalRuntime.createGoal({ objective: "Keep the replay intact" });
 		await session.prompt("Continue from the saved history");
 
 		const messages = observedContexts[0]!;
@@ -247,78 +244,6 @@ describe("AgentSession mid-run threshold compaction", () => {
 		expect(messages[1]).toContain("RETAINED-ADJACENT-REPLY");
 		expect(messages.slice(2).join("\n")).toContain("Keep the replay intact");
 		expect(messages.slice(2).join("\n")).toContain("Allowed write roots");
-	});
-
-	it("delivers an Autopilot Enter only after all tools complete and the goal survives compaction", async () => {
-		const firstStarted = Promise.withResolvers<void>();
-		const releaseFirst = Promise.withResolvers<void>();
-		const completed: string[] = [];
-		const schema = type({ cmd: "string" });
-		const tool: AgentTool<typeof schema> = {
-			name: "wait",
-			label: "Wait",
-			description: "Wait for the batch test to release the first call",
-			parameters: schema,
-			interruptible: true,
-			async execute(_id, { cmd }, signal) {
-				if (cmd === "first") {
-					firstStarted.resolve();
-					await releaseFirst.promise;
-				}
-				signal?.throwIfAborted();
-				completed.push(cmd);
-				return { content: [{ type: "text", text: `finished ${cmd}` }], details: {} };
-			},
-		};
-		const { session, nextContext, observedContexts } = createHarness(
-			{},
-			{
-				tool,
-				toolCalls: ["first", "second"].map(cmd => ({
-					type: "toolCall",
-					id: cmd,
-					name: tool.name,
-					arguments: { cmd },
-				})),
-			},
-		);
-		const goal = await session.goalRuntime.createGoal({ objective: "Ship the release", autoOrchestrate: true });
-		const ctx = createInteractiveModeContext({
-			session,
-			sessionManager: session.sessionManager,
-			withLocalSubmission: async (_text, submit) => submit(),
-			hasActiveBtw: () => false,
-			hasActiveOmfg: () => false,
-			isGuidedGoalInterviewActive: () => false,
-		});
-		new InputController(ctx).setupEditorSubmitHandler();
-		mockCompaction();
-
-		const supplement = "Include the migration notes";
-		const completedAtDelivery: string[][] = [];
-		session.subscribe(event => {
-			if (event.type !== "message_start" || event.message.role !== "user") return;
-			const { content } = event.message;
-			const isSupplement =
-				typeof content === "string"
-					? content === supplement
-					: content.some(part => part.type === "text" && part.text === supplement);
-			if (isSupplement) completedAtDelivery.push([...completed].sort());
-		});
-		const run = session.prompt("Begin the release");
-		try {
-			expect(await settles(firstStarted.promise)).toBe(true);
-			await submitDraft(ctx.composer, supplement);
-			expect(observedContexts).toHaveLength(1);
-		} finally {
-			releaseFirst.resolve();
-			await run;
-		}
-
-		expect(completedAtDelivery).toEqual([["first", "second"]]);
-		expect(nextContext()).toContain(SUMMARY);
-		expect(nextContext()).toContain(supplement);
-		expect(session.getLocalGoalModeState()).toMatchObject({ autoOrchestrate: true, goal: { id: goal.goal.id } });
 	});
 
 	it("continues below the mid-run threshold while message_end notifications remain pending", async () => {

@@ -2,27 +2,35 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as path from "node:path";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { messageFace, type MessageFaceEnv } from "../../src/modes/interactive/messages";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { normalizeCustomMessagePayload, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	normalizeCustomMessagePayload,
+	SKILL_PROMPT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { signal } from "@oh-my-pi/pi-tui";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
+import { nativeShell } from "../helpers/native-shell";
 
 interface InputWaiter {
 	done: Promise<void>;
@@ -121,6 +129,11 @@ describe("InteractiveMode goal mode integration", () => {
 		return mode.handleGoalModeCommand("Ship the release");
 	}
 
+	/** Start through the real `/goal-autopilot` alias, which marks the goal's origin. */
+	async function startAutopilotGoal(objective = "Ship the release"): Promise<void> {
+		await executeBuiltinSlashCommand(`/goal-autopilot ${objective}`, { ctx: mode });
+	}
+
 	/** Pause via the bare /goal menu; returns the selector spy for chaining further choices. */
 	async function pauseGoal() {
 		const selector = vi.spyOn(mode, "showHookSelector").mockResolvedValueOnce("Pause");
@@ -148,12 +161,12 @@ describe("InteractiveMode goal mode integration", () => {
 		return { done, input: () => resolved };
 	}
 
-	/** Arm the input waiter under fake timers, run `beforeFire`, then fire the 800ms continuation timer. */
-	async function fireContinuation(beforeFire?: () => void): Promise<InputWaiter> {
+	/** Arm the input waiter under fake timers, run `beforeFire`, then fire the continuation timer. */
+	async function fireContinuation(beforeFire?: () => void, delayMs = 800): Promise<InputWaiter> {
 		vi.useFakeTimers();
 		const waiter = await armInputWaiter();
 		beforeFire?.();
-		vi.advanceTimersByTime(800);
+		vi.advanceTimersByTime(delayMs);
 		await waitForMicrotasks();
 		return waiter;
 	}
@@ -175,50 +188,6 @@ describe("InteractiveMode goal mode integration", () => {
 
 		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer" });
 		expect(session.getGoalModeState()?.goal.status).toBe("active");
-	});
-
-	it("starts only the latest Autopilot objective after the run it arrived in has ended", async () => {
-		await initMode();
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const enteredAutopilot = Promise.withResolvers<boolean>();
-		let ended = false;
-		const unsubscribe = session.subscribe(event => {
-			if (event.type === "agent_end") ended = true;
-		});
-		const mock = createMockModel({
-			responses: [
-				async () => {
-					started.resolve();
-					await release.promise;
-					return { content: ["Old run finished."] };
-				},
-				() => {
-					enteredAutopilot.resolve(ended);
-					return { content: ["Goal run answered."] };
-				},
-			],
-		});
-		session.agent.streamFn = mock.stream;
-		const running = session.prompt("Previous unrelated task");
-		try {
-			await started.promise;
-			await mode.handleGoalModeCommand("Obsolete objective", undefined, { autoOrchestrate: true });
-			await mode.handleGoalModeCommand("Current objective", undefined, { autoOrchestrate: true });
-			expect(mock.calls).toHaveLength(1);
-		} finally {
-			release.resolve();
-			await running;
-		}
-		try {
-			expect(await enteredAutopilot.promise).toBe(true);
-			const request = JSON.stringify(mock.calls[1]?.context.messages);
-			expect(request).toContain("Current objective");
-			expect(request).not.toContain("Obsolete objective");
-			await session.waitForRunEnd();
-		} finally {
-			unsubscribe();
-		}
 	});
 
 	type DraftInput = Pick<SubmittedUserInput, "images" | "imageLinks">;
@@ -528,6 +497,326 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(fourth.input()).toBeUndefined();
 		submitInput("cleanup");
 		await fourth.done;
+	});
+
+	describe("autopilot goal continuations", () => {
+		const AUTOPILOT_DELAY = 10_000;
+
+		function faceEnv(): MessageFaceEnv {
+			return {
+				expanded: signal(false),
+				activityVisible: signal(true),
+				advisorCollapsedLines: signal(3),
+				renderer: () => undefined,
+				onRenderError: () => {},
+				imageLinks: () => undefined,
+				skillPath: () => undefined,
+				actions: signal(false),
+				hour12: signal<boolean | undefined>(undefined),
+				promptZones: signal(false),
+				magicKeywords: signal<readonly never[]>([]),
+				onUserAction: () => {},
+			};
+		}
+
+		/** Text-only model turn: no tool calls, so ordinary goals suppress the next continuation. */
+		function installTextOnlyStream(): void {
+			session.agent.streamFn = () => {
+				const message = createAssistantMessage("still working");
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "done", reason: "stop", message });
+				});
+				return stream;
+			};
+		}
+
+		/** Every turn repeats the same `todo view` call and result (identical tool evidence). */
+		function installIdenticalToolStream(): void {
+			let providerCall = 0;
+			// Alternate a `todo view` tool turn with a text-only turn, as the stall test does,
+			// so each continuation turn ends with the same tool evidence.
+			session.agent.streamFn = () => {
+				const index = providerCall++;
+				const toolTurn = index % 2 === 0;
+				const textTurn = createAssistantMessage("checking complete");
+				const message: AssistantMessage = toolTurn
+					? {
+							...textTurn,
+							content: [{ type: "toolCall", id: `call-${index}`, name: "todo", arguments: { op: "view" } }],
+							stopReason: "toolUse",
+						}
+					: textTurn;
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "done", reason: toolTurn ? "toolUse" : "stop", message });
+				});
+				return stream;
+			};
+		}
+
+		/** Fire one timer continuation and deliver it like the stall test above, preserving display/details. */
+		async function runAutopilotContinuation(): Promise<SubmittedUserInput> {
+			const waiter = await fireContinuation(undefined, AUTOPILOT_DELAY);
+			vi.useRealTimers();
+			const input = waiter.input();
+			if (input?.customType !== "goal-continuation") throw new Error("expected goal continuation");
+			expect(mode.markPendingSubmissionStarted(input)).toBe(true);
+			await session.promptCustomMessage({
+				customType: input.customType,
+				content: input.text,
+				display: input.display ?? false,
+				...(input.details ? { details: input.details } : {}),
+				attribution: "agent",
+			});
+			mode.finishPendingSubmission(input);
+			return input;
+		}
+
+		it("marks goals created or replaced through /goal-autopilot and restores the mark from session records", async () => {
+			await startAutopilotGoal();
+			expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
+
+			await executeBuiltinSlashCommand("/goal-autopilot set Ship the release v2", { ctx: mode });
+			expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
+
+			const context = session.sessionManager.buildSessionContext();
+			expect(context.mode).toBe("goal");
+			expect(goalFromModeData(context.modeData)?.origin).toBe("goal-autopilot");
+
+			await executeBuiltinSlashCommand("/goal set Ship the release attended", { ctx: mode });
+			expect(session.getGoalModeState()?.goal.origin).toBeUndefined();
+			expect(goalFromModeData(session.sessionManager.buildSessionContext().modeData)?.origin).toBeUndefined();
+		});
+
+		it("does not suppress the next continuation after a text-only autopilot turn", async () => {
+			await initMode();
+			await startAutopilotGoal();
+			installTextOnlyStream();
+
+			const first = await runAutopilotContinuation();
+			expect(first.details).toMatchObject({ autopilotContinuation: true });
+			await runAutopilotContinuation();
+			await runAutopilotContinuation();
+		});
+
+		it("does not suppress autopilot continuations when consecutive turns repeat identical tool evidence", async () => {
+			await initMode();
+			await session.setActiveToolsByName(["todo"]);
+			await startAutopilotGoal();
+			session.setTodoPhases([
+				{ name: "Verification", tasks: [{ content: "Run focused checks", status: "completed" }] },
+			]);
+			installIdenticalToolStream();
+
+			await runAutopilotContinuation();
+			await runAutopilotContinuation();
+			const third = await runAutopilotContinuation();
+			expect(third.customType).toBe("goal-continuation");
+		});
+
+		// TodoStatus has no "blocked" state; completed + abandoned leaves nothing actionable,
+		// which is the closest representable form of "every remaining todo is blocked".
+		it("continues an autopilot goal when no remaining todo task is actionable", async () => {
+			await initMode();
+			await startAutopilotGoal();
+			session.setTodoPhases([
+				{
+					name: "Verification",
+					tasks: [
+						{ content: "Run focused checks", status: "completed" },
+						{ content: "Waiting on the external API", status: "abandoned" },
+					],
+				},
+			]);
+
+			const waiter = await fireContinuation(undefined, AUTOPILOT_DELAY);
+			expect(waiter.input()).toMatchObject({
+				customType: "goal-continuation",
+				details: { autopilotContinuation: true },
+			});
+			vi.useRealTimers();
+			submitInput("cleanup");
+			await waiter.done;
+		});
+
+		it("waits the full 10 seconds before dispatching an autopilot continuation", async () => {
+			await startAutopilotGoal();
+			vi.useFakeTimers();
+			const waiter = await armInputWaiter();
+
+			vi.advanceTimersByTime(AUTOPILOT_DELAY - 1);
+			await waitForMicrotasks();
+			expect(waiter.input()).toBeUndefined();
+
+			vi.advanceTimersByTime(1);
+			await waitForMicrotasks();
+			expect(waiter.input()).toMatchObject({ customType: "goal-continuation" });
+		});
+
+		it("cancels a pending autopilot continuation when user input arrives during the delay", async () => {
+			await initMode();
+			await startAutopilotGoal();
+			vi.useFakeTimers();
+			const waiter = await armInputWaiter();
+			// The timer dispatches continuations through `onInputCallback`; count deliveries
+			// there so a second (continuation) delivery at the deadline fails this test.
+			// A `promptCustomMessage` spy could not fail here: with no main loop running in
+			// this harness, that method is only reached via `submitInteractiveInput`.
+			const deliveries: string[] = [];
+			const deliver = mode.onInputCallback;
+			mode.onInputCallback = input => {
+				deliveries.push(input.customType ?? input.text);
+				deliver?.(input);
+			};
+
+			vi.advanceTimersByTime(5_000);
+			submitInput("user interruption");
+			await waiter.done;
+			const userInput = waiter.input();
+			if (!userInput) throw new Error("expected the user input delivery");
+			expect(userInput.text).toBe("user interruption");
+			expect(deliveries).toEqual(["user interruption"]);
+
+			// Scheme A: reopen the readiness gate so a surviving timer CAN misfire.
+			// Delivery alone leaves the timer armed: the production callback cleared
+			// `onInputCallback` and `startPendingSubmission` left `#pendingSubmittedInput`
+			// set, so `#goalContinuationReady` would stay false at the deadline no
+			// matter what (the old assertion could not fail). The delivered input starts
+			// a turn, and `agent_start` is where production cancels the pending timer;
+			// this harness has no main loop, so emit that event as the turn-start seam.
+			// Then finish the submission (clears pending) and arm only a counting sink:
+			// the gate is fully open again. Failure path: if the agent_start
+			// cancellation wiring regresses, the timer fires at the deadline, the sink
+			// records "goal-continuation", and the final expect goes red.
+			session.agent.emitExternalEvent({ type: "agent_start" });
+			await waitForMicrotasks();
+			mode.finishPendingSubmission(userInput);
+			mode.onInputCallback = input => {
+				deliveries.push(input.customType ?? input.text);
+			};
+
+			vi.advanceTimersByTime(AUTOPILOT_DELAY);
+			await waitForMicrotasks();
+			expect(deliveries).toEqual(["user interruption"]);
+		});
+
+		it("cancels a pending autopilot continuation when the goal is paused during the delay", async () => {
+			await startAutopilotGoal();
+			vi.useFakeTimers();
+			const waiter = await armInputWaiter();
+
+			vi.advanceTimersByTime(5_000);
+			await mode.handleGoalModeCommand("pause");
+			vi.advanceTimersByTime(AUTOPILOT_DELAY);
+			await waitForMicrotasks();
+
+			expect(waiter.input()).toBeUndefined();
+			vi.useRealTimers();
+			submitInput("cleanup");
+			await waiter.done;
+		});
+
+		it("cancels the pending continuation while a local drop command waits for confirmation", async () => {
+			await initMode();
+			await startAutopilotGoal();
+			const answer = Promise.withResolvers<boolean>();
+			const confirm = vi.spyOn(mode, "showHookConfirm").mockReturnValue(answer.promise);
+			vi.useFakeTimers();
+			const waiter = await armInputWaiter();
+			vi.advanceTimersByTime(5_000);
+
+			const command = "/goal-autopilot drop";
+			mode.composer.onSubmit?.(command, [command]);
+			await waitForMicrotasks();
+			try {
+				expect(confirm).toHaveBeenCalled();
+				expect(mode.composer.text()).toBe("");
+				vi.advanceTimersByTime(AUTOPILOT_DELAY);
+				await waitForMicrotasks();
+				expect(waiter.input()).toBeUndefined();
+				expect(session.getGoalModeState()?.goal.status).toBe("active");
+			} finally {
+				answer.resolve(false);
+				vi.useRealTimers();
+				submitInput("cleanup");
+				await waiter.done;
+			}
+		});
+
+		it("records a timer-fired autopilot continuation as visible, user-role, and user-faced", async () => {
+			await initMode();
+			await startAutopilotGoal();
+			installTextOnlyStream();
+
+			const waiter = await fireContinuation(undefined, AUTOPILOT_DELAY);
+			vi.useRealTimers();
+			const input = waiter.input();
+			if (!input) throw new Error("expected autopilot continuation input");
+			await submitInteractiveInput(mode, session, input);
+			await session.waitForIdle();
+
+			const records = session.messages.filter(
+				message => message.role === "custom" && message.customType === "goal-continuation",
+			);
+			expect(records).toHaveLength(1);
+			const record = records[0];
+			if (!record || record.role !== "custom") throw new Error("expected recorded goal continuation");
+			expect(record.display).toBe(true);
+			expect(record.details).toMatchObject({ autopilotContinuation: true });
+			expect(record.content).toContain("Ship the release");
+			const converted = convertToLlm([record]);
+			expect(converted.map(message => message.role)).toEqual(["user"]);
+			// Attribution is the record's own ("agent" from the timer submission), passed
+			// through conversion rather than rewritten to a human "user".
+			const convertedFirst = converted[0];
+			if (!convertedFirst || convertedFirst.role !== "user") throw new Error("expected user-role conversion");
+			expect(convertedFirst.attribution).toEqual("agent");
+
+			// The prompt-bubble face (reaction-carrying, not the generic custom card) is what a
+			// real user message gets; a hidden ordinary continuation draws nothing.
+			expect(messageFace(record, faceEnv())?.reaction).toBeDefined();
+			expect(
+				messageFace({ role: "user", content: "hello", timestamp: record.timestamp }, faceEnv())?.reaction,
+			).toBeDefined();
+
+			// The same visible bubble can still be copied, but does not advertise
+			// history actions that require a persisted human prompt.
+			await using ui = await nativeShell();
+			ui.shell.transcript.append(() => messageFace(record, { ...faceEnv(), actions: signal(true) })?.face());
+			expect(ui.node("card").p).toMatchObject({
+				role: "omp.user",
+				actions: { hold: [{ id: "copy-message", label: "Copy message", icon: "copy" }] },
+			});
+			expect(() => ui.node("icon", "edit")).toThrow();
+		});
+
+		it("records a timer-fired ordinary continuation as hidden and developer-role", async () => {
+			await initMode();
+			await startGoal();
+			installTextOnlyStream();
+
+			const waiter = await fireContinuation();
+			vi.useRealTimers();
+			const input = waiter.input();
+			if (!input) throw new Error("expected ordinary goal continuation input");
+			await submitInteractiveInput(mode, session, input);
+			await session.waitForIdle();
+
+			const records = session.messages.filter(
+				message => message.role === "custom" && message.customType === "goal-continuation",
+			);
+			expect(records).toHaveLength(1);
+			const record = records[0];
+			if (!record || record.role !== "custom") throw new Error("expected recorded goal continuation");
+			expect(record.display).toBe(false);
+			expect(record.details).toBeUndefined();
+			// Role is the contract here; ordinary conversion attribution is baseline behavior and not asserted.
+			expect(convertToLlm([record]).map(message => message.role)).toEqual(["developer"]);
+			expect(messageFace(record, faceEnv())).toBeUndefined();
+		});
 	});
 
 	it("keeps goal and plan modes mutually exclusive, never submitting a blocked startup objective", async () => {

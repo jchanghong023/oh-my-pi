@@ -5,9 +5,11 @@ import {
 	renderGoalPrompt,
 	renderTrustedObjective,
 } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { GoalModeState, GoalRuntimeEvent, GoalTokenUsage } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
 import { escapeXmlText } from "@oh-my-pi/pi-utils";
+import unattendedBlock from "../../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 
 function usage(overrides: Partial<GoalTokenUsage> = {}): GoalTokenUsage {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...overrides };
@@ -253,4 +255,58 @@ describe("goal runtime", () => {
 		expect(next.goal.id).not.toBe("goal-1");
 		expect(h.persists.at(-1)?.state?.goal.objective).toBe("Second");
 	});
+
+	it("marks goals created or replaced with the autopilot origin and leaves ordinary goals unmarked", async () => {
+		const h = createHarness();
+		const created = await h.runtime.createGoal({ objective: "Ship unattended", origin: "goal-autopilot" });
+		expect(created.goal.origin).toBe("goal-autopilot");
+		expect(h.persists.at(-1)?.state?.goal.origin).toBe("goal-autopilot");
+
+		const replaced = await h.runtime.replaceGoal({ objective: "Ship attended" });
+		expect(replaced.goal.origin).toBeUndefined();
+
+		const remark = await h.runtime.replaceGoal({ objective: "Ship unattended again", origin: "goal-autopilot" });
+		expect(remark.goal.origin).toBe("goal-autopilot");
+	});
+
+	it("restores the autopilot origin from persisted mode data and leaves ordinary records unmarked", () => {
+		const persistedGoal = {
+			id: "goal-1",
+			objective: "Ship the release",
+			status: "active",
+			tokensUsed: 3,
+			timeUsedSeconds: 4,
+			createdAt: 5,
+			updatedAt: 6,
+		};
+
+		expect(goalFromModeData({ goal: { ...persistedGoal, origin: "goal-autopilot" } })?.origin).toBe("goal-autopilot");
+		expect(goalFromModeData({ goal: persistedGoal })?.origin).toBeUndefined();
+		expect(goalFromModeData({ goal: { ...persistedGoal, origin: "someone-else" } })?.origin).toBeUndefined();
+	});
+
+	it.each(["active", "continuation", "budget-limit"] as const)(
+		"appends the unattended instruction block to %s prompts of autopilot goals",
+		kind => {
+			const prompt = renderGoalPrompt(
+				kind,
+				goalState({ objective: "Ship <fast> & safely", origin: "goal-autopilot" }).goal,
+			);
+
+			// 口径：renderGoalPrompt 以空行拼块原文为尾、块文件自带尾换行不计，
+			// 故断言渲染结果以同一 .md 文件原文 trim 后版本结尾（全文比对，非锚点句）。
+			expect(prompt.endsWith(unattendedBlock.trim())).toBe(true);
+			expect(prompt).toContain("Ship &lt;fast&gt; &amp; safely");
+		},
+	);
+
+	it.each(["active", "continuation", "budget-limit"] as const)(
+		"does not append the unattended instruction block to %s prompts of ordinary goals",
+		kind => {
+			const prompt = renderGoalPrompt(kind, goalState({ objective: "Ship it" }).goal);
+
+			expect(prompt).not.toContain("禁止停下来等待用户决策");
+			expect(prompt).toContain("Ship it");
+		},
+	);
 });

@@ -11,6 +11,8 @@ export interface Goal {
 	timeUsedSeconds: number;
 	createdAt: number;
 	updatedAt: number;
+	/** Set only for goals created via `/goal-autopilot`; records the goal's source. */
+	origin?: "goal-autopilot";
 }
 
 /** Goal operation outcome displayed in the transcript. */

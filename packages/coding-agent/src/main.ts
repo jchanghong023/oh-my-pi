@@ -429,6 +429,7 @@ export async function submitInteractiveInput(
 				content: input.text,
 				display: input.display ?? false,
 				attribution: "agent" as const,
+				details: input.details,
 			};
 			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior });
 		} else if (input.resume) {

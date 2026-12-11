@@ -3022,6 +3022,8 @@ pub struct Goal {
 	pub updated_at: i64,
 	#[serde(rename = "tokenBudget", default, skip_serializing_if = "Option::is_none")]
 	pub token_budget: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub origin: Option<LitGoalAutopilot>,
 }
 
 /// Session goal mode; `mode` is `"exiting"` while a completed goal unwinds.
@@ -6202,6 +6204,27 @@ impl AssistantErrorEventReason {
 		match self {
 			Self::Aborted => "aborted",
 			Self::Error => "error",
+		}
+	}
+}
+
+/// The constant `"goal-autopilot"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitGoalAutopilot;
+
+impl Serialize for LitGoalAutopilot {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("goal-autopilot")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitGoalAutopilot {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("goal-autopilot") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"goal-autopilot\", got {value}")))
 		}
 	}
 }

@@ -1308,6 +1308,16 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 				});
 				return converted ? [converted] : [];
 			}
+			if (m.customType === "goal-continuation" && isRecord(m.details) && m.details.autopilotContinuation === true) {
+				return [
+					{
+						role: "user",
+						content: customMessageContentToLlmContent(m.content),
+						attribution: m.attribution,
+						timestamp: m.timestamp,
+					},
+				];
+			}
 			const split = convertImageBearingCustomMessage(m);
 			if (split) return split;
 			const converted = convertMessageToLlm(m);

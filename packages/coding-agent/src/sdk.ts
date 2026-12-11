@@ -5608,12 +5608,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
 			...cfgSampling.get(settings),
-			getToolContext: tc => {
-				const context = toolContextStore.getContext(tc);
-				// Only loop-dispatched main-session batches get an Autopilot tag.
-				session?.bindGoalAutopilotToolContext(context, tc);
-				return context;
-			},
+			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;

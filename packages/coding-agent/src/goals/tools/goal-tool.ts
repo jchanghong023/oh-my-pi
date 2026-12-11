@@ -10,13 +10,11 @@ import type {
 import { prompt } from "@oh-my-pi/pi-utils";
 
 import goalDescription from "../../prompts/tools/goal.md" with { type: "text" };
-import reviewBeforeCompletion from "../../prompts/goals/goal-autopilot-review.md" with { type: "text" };
 
 import type { ToolSession } from "../../tools";
 
 import { ToolError } from "../../tools/tool-errors";
 
-import { goalAutopilotCompletionRequest, goalAutopilotRequest } from "../request-context";
 import { completionBudgetReport, remainingTokens } from "../runtime";
 import type { Goal, GoalToolDetails } from "../../tools/details/goal";
 
@@ -82,7 +80,7 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 		params: GoalToolInput,
 		_signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<GoalToolDetails>,
-		context?: AgentToolContext,
+		_context?: AgentToolContext,
 	): Promise<AgentToolResult<GoalToolDetails>> {
 		const runtime = this.#session.getGoalRuntime?.();
 		if (!runtime) {
@@ -100,15 +98,13 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 			const paused = await runtime.pauseGoal();
 			response = buildGoalToolResponse(paused?.goal ?? null);
 		} else if (params.op === "resume") {
-			const resumed = await runtime.resumeGoal("tool", goalAutopilotRequest(context));
+			const resumed = await runtime.resumeGoal();
 			response = buildGoalToolResponse(resumed.goal);
 		} else if (params.op === "drop") {
 			const dropped = await runtime.dropGoal();
 			response = buildGoalToolResponse(dropped ?? null);
 		} else {
-			// A budget-limited response may finish an already reviewed goal, but holds no approval scope.
-			const request = goalAutopilotCompletionRequest(context) ?? goalAutopilotRequest(context);
-			const completed = await runtime.completeGoalFromTool(request);
+			const completed = await runtime.completeGoalFromTool();
 			response = buildGoalToolResponse(completed, { includeCompletionReport: true });
 		}
 		let text: string;
@@ -119,11 +115,6 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 			}
 			if (response.remainingTokens !== null) {
 				text += `\nRemaining tokens: ${response.remainingTokens}`;
-			}
-			// An unattended goal's first completion attempt only records the review. Hand the model
-			// the review checklist so it verifies every deliverable instead of retrying blindly.
-			if (params.op === "complete" && response.goal.status === "active") {
-				text += `\n\n${reviewBeforeCompletion.trim()}`;
 			}
 			if (response.completionBudgetReport) {
 				text += `\n\n${response.completionBudgetReport}`;

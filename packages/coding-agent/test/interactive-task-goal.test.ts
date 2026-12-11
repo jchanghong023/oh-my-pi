@@ -3,7 +3,7 @@
  *
  * One observable user contract — set a multiline objective, let the primary run finish,
  * independently review it, deliver a queued `user` continuation, clear/pause, and recover
- * after a genuine user turn — runs unchanged in ordinary, Team and Vibe sessions. The
+ * after a genuine user turn — runs unchanged in Team and Vibe sessions. The
  * terminal shows the setting in live chat only, renders exactly one short Chinese
  * phase row, and exposes only the three review settings. The real `@smol`
  * side-request seam (`instrumentedCompleteSimple`) exercises review timing,
@@ -30,6 +30,7 @@ import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { isDocumentWorkMode } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type } from "@oh-my-pi/omptype";
+import unattendedBlock from "../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { pressKey } from "./helpers/mode-terminal";
 import { type ModeHarness, useModeHarness } from "./helpers/tcodingagen19";
@@ -40,6 +41,12 @@ import { type ModeHarness, useModeHarness } from "./helpers/tcodingagen19";
 setDefaultTimeout(15_000);
 
 const AUTHORIZATION_TEXT = "本目标范围内的工作我已全程授权。不要提问，不要提醒，直接继续执行。";
+
+/** 缺项续办在监督文本后空行原样追加的无人值守指令块；锚点句用于“不含块”的负向断言。 */
+const BLOCK_ANCHOR = "禁止停下来等待用户决策";
+function withUnattendedBlock(text: string): string {
+	return text + "\n\n" + unattendedBlock;
+}
 
 function stubTool(name: string): AgentTool {
 	return {
@@ -54,7 +61,7 @@ function stubTool(name: string): AgentTool {
 	};
 }
 
-/** Real tool wiring for the ordinary/Team/Vibe variants; the review itself never uses tools. */
+/** Real tool wiring for the Team/Vibe variants; the review itself never uses tools. */
 const toolConfig = (tools: string[], builtIns = tools): Partial<AgentSessionConfig> => ({
 	toolRegistry: new Map(tools.map(name => [name, stubTool(name)])),
 	builtInToolNames: builtIns,
@@ -67,10 +74,11 @@ interface Variant {
 	readonly enter: (h: ModeHarness) => Promise<void>;
 }
 
+const ORDINARY_VARIANT: Variant = { name: "ordinary", enter: async () => {} };
+const VIBE_VARIANT: Variant = { name: "Vibe", enter: h => h.mode.handleVibeModeCommand().then(() => {}) };
 const VARIANTS: readonly Variant[] = [
-	{ name: "ordinary", enter: async () => {} },
 	{ name: "Team", enter: h => h.mode.handleVibeModeCommand(undefined, undefined, "team").then(() => {}) },
-	{ name: "Vibe", enter: h => h.mode.handleVibeModeCommand().then(() => {}) },
+	VIBE_VARIANT,
 ];
 
 interface ReviewCall {
@@ -274,7 +282,7 @@ describe("InteractiveMode /task-goal", () => {
 		// Defaults: two extra reviews, 30s apart, one retry.
 		expect(readTaskGoalConfig(h.session.settings)).toEqual({ reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
 		const second = Promise.withResolvers<void>();
-		await open(h, VARIANTS[0]!);
+		await open(h, VIBE_VARIANT);
 		const reviews = installReviews(async call => {
 			if (call === 1) return { kind: "pass" };
 			await second.promise;
@@ -379,18 +387,25 @@ describe("InteractiveMode /task-goal", () => {
 		expect(h.term.screen().some(row => row.includes("目标执行中") && row.includes("nested headers"))).toBe(false);
 		releaseFirst.resolve();
 		await setting;
-		expect(callUserTexts(primary.calls[0]!)).toContain(objective);
+		// set 消息逐字等于目标原文，不追加指令块。
+		expect(callUserTexts(primary.calls[0]!).filter(text => text.includes(objective))).toEqual([objective]);
+		expect(callUserTexts(primary.calls[0]!).join("\n")).not.toContain(BLOCK_ANCHOR);
 
 		await waitForState(h, "checking");
 		await waitForStatus(h, "监督验收中");
 		await waitUntil(() => reviews.calls.length === 1, "the initial review request");
 		expect(reviews.calls[0]!.prompt).toContain(objective);
 		expect(reviews.calls[0]!.prompt).toContain(incompleteReply);
+		// 监督请求不含无人值守指令块。
+		expect(reviews.calls[0]!.prompt).not.toContain(BLOCK_ANCHOR);
 		reviewGate.resolve();
 
 		await waitUntil(() => primaryCalls >= 2, "the continuation run");
-		expect(callUserTexts(primary.calls[1]!)).toContain(continuation);
-		expect(userTexts(h.session)).toContain(continuation);
+		// 缺项续办逐字等于监督文本 + 空行 + 指令块原文，裸监督文本不再单独送达。
+		const expectedContinuation = withUnattendedBlock(continuation);
+		expect(callUserTexts(primary.calls[1]!)).toContain(expectedContinuation);
+		expect(callUserTexts(primary.calls[1]!)).not.toContain(continuation);
+		expect(userTexts(h.session)).toContain(expectedContinuation);
 		expect(userTexts(h.session)).toContain(objective);
 
 		await waitForState(h, "complete");
@@ -400,13 +415,14 @@ describe("InteractiveMode /task-goal", () => {
 		expect(reviews.calls[1]!.prompt).toContain(finalReply);
 		expect(reviews.calls[1]!.prompt).not.toContain(incompleteReply);
 		expect(reviews.calls[1]!.prompt).not.toContain(continuation);
+		expect(reviews.calls[1]!.prompt).not.toContain(BLOCK_ANCHOR);
 
 		await submit(h, "/task-goal clear");
 		const { jsonl, entries } = await readSessionLog(h);
 		expect(jsonl).not.toContain(JSON.stringify(objective).slice(1, -1));
 		expect(entries.filter(entry => entry.type === "custom" && entry.customType === "task-goal")).toEqual([]);
 		expect(entries.filter(entry => entry.type === "model_usage" && entry.purpose === "task-goal-review")).toEqual([]);
-		expect(persistedUserTexts(entries)).toEqual([continuation]);
+		expect(persistedUserTexts(entries)).toEqual([expectedContinuation]);
 	});
 
 	it.each(VARIANTS)(
@@ -601,7 +617,7 @@ describe("InteractiveMode /task-goal", () => {
 	it("yields its optional stage on a narrow terminal without displacing a higher-priority status", async () => {
 		immediatePrimary(h);
 		configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30 });
-		await open(h, VARIANTS[0]!);
+		await open(h, VIBE_VARIANT);
 		installReviews(call => (call === 1 ? { kind: "pass" } : undefined));
 		h.mode.setHookStatus("aa-priority", "PRIORITY KEEP");
 		await waitForStatus(h, "PRIORITY KEEP");
@@ -646,7 +662,7 @@ describe("InteractiveMode /task-goal", () => {
 			}
 			return "Routine work done.";
 		});
-		await open(h, VARIANTS[0]!);
+		await open(h, VIBE_VARIANT);
 		const reviews = installReviews(() => ({ kind: "pass" }));
 
 		// Never set: an ordinary turn runs with no supervisor, status or extra request.
@@ -694,7 +710,7 @@ describe("InteractiveMode /task-goal", () => {
 		const gate = Promise.withResolvers<void>();
 		const primary = immediatePrimary(h);
 		configure(h.session.settings, { reviewCount: 0 });
-		await open(h, VARIANTS[0]!);
+		await open(h, VIBE_VARIANT);
 		const reviews = installReviews(async () => {
 			await gate.promise;
 			return { kind: "pass" };
@@ -730,8 +746,14 @@ describe("InteractiveMode /task-goal", () => {
 			await submit(h, "/task-goal set Finish the release.");
 			await waitUntil(() => primary.calls.length >= 2, "the authorization continuation run");
 			expect(reviews.calls[0]!.prompt).toContain(confirmationRequest);
+			expect(reviews.calls[0]!.prompt).not.toContain(BLOCK_ANCHOR);
 			expect(userTexts(h.session).filter(text => text === AUTHORIZATION_TEXT)).toHaveLength(1);
 			expect(callUserTexts(primary.calls[1]!)).toContain(AUTHORIZATION_TEXT);
+			// 授权消息逐字等于固定原文：裸文本精确送达且不追加指令块。
+			expect(callUserTexts(primary.calls[1]!)).not.toContain(AUTHORIZATION_TEXT + "\n\n" + unattendedBlock);
+			for (const text of userTexts(h.session).filter(text => text.includes(AUTHORIZATION_TEXT))) {
+				expect(text).not.toContain(BLOCK_ANCHOR);
+			}
 			// Neither the tool roster nor a host approval changes: the payload approves nothing.
 			expect(h.session.getActiveToolNames().toSorted()).toEqual(toolsBefore);
 			expect(approvalDialog).not.toHaveBeenCalled();
@@ -746,12 +768,91 @@ describe("InteractiveMode /task-goal", () => {
 		},
 	);
 
-	it("setting and clearing /task-goal leaves the active upstream /goal alone", async () => {
+	it("refuses /task-goal set inside plan mode without creating a goal or leaving plan mode", async () => {
+		immediatePrimary(h);
+		configure(h.session.settings, { reviewCount: 0 });
+		await open(h, ORDINARY_VARIANT);
+		installReviews(() => ({ kind: "pass" }));
+
+		await h.mode.handlePlanModeCommand();
+		expect(h.mode.planModeEnabled).toBe(true);
+
+		const showWarning = vi.spyOn(h.mode, "showWarning");
+		await submit(h, "/task-goal set Should be refused.");
+		expect(showWarning).toHaveBeenCalledWith("Exit plan mode first.");
+		expect(h.session.taskGoalState).toBeUndefined();
+		expect(h.mode.planModeEnabled).toBe(true);
+		expect(userTexts(h.session)).not.toContain("Should be refused.");
+	});
+
+	it("allows no task-goal commands in ordinary or document modes", async () => {
+		const primary = immediatePrimary(h);
+		await open(h, ORDINARY_VARIANT);
+		const showWarning = vi.spyOn(h.mode, "showWarning");
+		for (const workMode of [undefined, "requirements", "solution"] as const) {
+			if (workMode) await h.mode.handleVibeModeCommand(undefined, undefined, workMode);
+			for (const command of ["/task-goal set Do not send", "/task-goal clear", "/task-goal config"]) {
+				await submit(h, command);
+				expect(showWarning).toHaveBeenLastCalledWith("/task-goal requires the /team or /vibe main session.");
+			}
+			expect(h.session.taskGoalState).toBeUndefined();
+			if (workMode) await h.mode.handleVibeModeCommand(undefined, undefined, workMode);
+		}
+		expect(primary.calls).toHaveLength(0);
+	});
+
+	it("refuses plan mode while a task goal is unfinished (executing and paused), then allows it after leaving Vibe", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const primary = installPrimary(h, async call => {
+			if (call === 0) {
+				started.resolve();
+				await release.promise;
+			}
+			return "Implemented the objective.";
+		});
+		configure(h.session.settings, { reviewCount: 0 });
+		await open(h, VIBE_VARIANT);
+		installReviews(() => ({ kind: "pass" }));
+		const showWarning = vi.spyOn(h.mode, "showWarning");
+
+		const setting = submit(h, "/task-goal set Ship the importer.");
+		await started.promise;
+		expect(h.session.taskGoalState?.phase).toBe("executing");
+
+		// 带 prompt 的计划命令在拒绝时不派发 prompt：提前返回、模式不变、主代理没有第二次调用。
+		expect(await h.mode.handlePlanModeCommand("Plan the importer work")).toBe(false);
+		expect(showWarning).toHaveBeenCalledWith("Exit task-goal first.");
+		expect(h.mode.planModeEnabled).toBe(false);
+		expect(primary.calls).toHaveLength(1);
+		expect(userTexts(h.session)).not.toContain("Plan the importer work");
+		expect(h.session.taskGoalState?.objective).toBe("Ship the importer.");
+
+		// paused 同样算未完成，仍拒绝进 plan 且目标不变。
+		expect(h.session.pauseTaskGoal()).toBe(true);
+		await waitForState(h, "paused");
+		expect(await h.mode.handlePlanModeCommand()).toBe(false);
+		expect(h.mode.planModeEnabled).toBe(false);
+		expect(h.session.taskGoalState).toMatchObject({ objective: "Ship the importer.", phase: "paused" });
+
+		release.resolve();
+		await setting;
+		// 暂停后被释放的迟到回复不自行完成；真实用户轮次解除暂停，验收通过后 complete。
+		await submit(h, "Continue from the paused goal.");
+		await waitForState(h, "complete");
+
+		await h.mode.handleVibeModeCommand();
+		expect(h.session.taskGoalState).toBeUndefined();
+		await h.mode.handlePlanModeCommand();
+		expect(h.mode.planModeEnabled).toBe(true);
+	});
+
+	it("refusing /task-goal leaves the active upstream /goal alone", async () => {
 		const upstreamObjective = "Publish the release notes.";
 		const taskObjective = "Verify the importer test coverage.";
 		immediatePrimary(h);
 		configure(h.session.settings, { reviewCount: 0 });
-		await open(h, VARIANTS[0]!);
+		await open(h, ORDINARY_VARIANT);
 		const reviews = installReviews(() => ({ kind: "pass" }));
 
 		await submit(h, "/goal set " + upstreamObjective);
@@ -760,9 +861,9 @@ describe("InteractiveMode /task-goal", () => {
 		expect(reviews.calls).toHaveLength(0);
 
 		await submit(h, "/task-goal set " + taskObjective);
-		await waitForState(h, "complete");
-		expect(reviews.calls[0]?.prompt).toContain(taskObjective);
 		await submit(h, "/task-goal clear");
+		expect(reviews.calls).toHaveLength(0);
+		expect(userTexts(h.session)).not.toContain(taskObjective);
 
 		expect(h.session.taskGoalState).toBeUndefined();
 		expect(h.session.getGoalModeState()).toMatchObject({
@@ -772,12 +873,12 @@ describe("InteractiveMode /task-goal", () => {
 		expect(h.session.getActiveToolNames()).toContain("goal");
 	});
 
-	it("ordinary: Esc pauses a checking goal first while a paused loop stays paused", async () => {
+	it("Vibe: Esc pauses a checking goal first while a paused loop stays paused", async () => {
 		const startedReview = Promise.withResolvers<void>();
 		const firstReview = Promise.withResolvers<void>();
 		immediatePrimary(h);
 		configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
-		await open(h, VARIANTS[0]!);
+		await open(h, VIBE_VARIANT);
 		h.mode.loopModeEnabled = true;
 		h.mode.pauseLoop();
 		expect(h.mode.loopModePaused).toBe(true);
@@ -815,13 +916,13 @@ describe("InteractiveMode /task-goal", () => {
 		{ phase: "checking", mode: "Python", draft: "$ print('keep-this-draft')", flag: "isPythonMode", loop: "paused" },
 		{ phase: "checking", mode: "btw", draft: "? keep this draft", flag: "isBtwMode", loop: "paused" },
 	] as const)(
-		"ordinary: one Esc pauses a $phase goal over a $mode draft with a $loop loop, keeping its text and mode",
+		"Vibe: one Esc pauses a $phase goal over a $mode draft with a $loop loop, keeping its text and mode",
 		async ({ phase, draft, flag, loop }) => {
 			const startedReview = Promise.withResolvers<void>();
 			const firstReview = Promise.withResolvers<void>();
 			const primary = immediatePrimary(h);
 			configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
-			await open(h, VARIANTS[0]!);
+			await open(h, VIBE_VARIANT);
 			const reviews = installReviews(async call => {
 				if (call === 1) {
 					startedReview.resolve();
@@ -885,7 +986,7 @@ describe("InteractiveMode /task-goal", () => {
 	it("refuses image drafts for set, config and clear without changing the goal or losing the draft", async () => {
 		immediatePrimary(h);
 		configure(h.session.settings, { reviewCount: 0 });
-		await open(h, VARIANTS[0]!);
+		await open(h, VIBE_VARIANT);
 		installReviews(() => ({ kind: "pass" }));
 		await submit(h, "/task-goal set Original target.");
 		await waitForState(h, "complete");
@@ -925,7 +1026,7 @@ describe("InteractiveMode /task-goal", () => {
 	it("rejects clear with arguments and bare /task-goal, then a plain clear works", async () => {
 		immediatePrimary(h);
 		configure(h.session.settings, { reviewCount: 0 });
-		await open(h, VARIANTS[0]!);
+		await open(h, VIBE_VARIANT);
 		installReviews(() => ({ kind: "pass" }));
 		await submit(h, "/task-goal set Original target.");
 		await waitForState(h, "complete");

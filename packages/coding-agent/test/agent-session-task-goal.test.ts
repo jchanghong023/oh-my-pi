@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionFormDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -14,7 +14,14 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TASK_GOAL_AUTHORIZATION, type TaskGoalVerdict } from "@oh-my-pi/pi-coding-agent/session/task-goal";
 import * as taskGoalReview from "@oh-my-pi/pi-coding-agent/session/task-goal-review";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import unattendedBlock from "../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import { initTheme } from "../src/ui/theme/service";
+
+/** 缺项续办的送达文本：监督文本后空行原样追加无人值守指令块。指令块锚点句用于“不含块”的负向断言。 */
+const BLOCK_ANCHOR = "禁止停下来等待用户决策";
+function withUnattendedBlock(text: string): string {
+	return text + "\n\n" + unattendedBlock;
+}
 import { assistantMessage, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -69,7 +76,7 @@ function spyReview(handler: typeof taskGoalReview.reviewTaskGoal) {
 
 describe("AgentSession task-goal lifecycle", () => {
 	it("delivers verbatim setup live without recording it, but persists identical ordinary input", async () => {
-		vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
+		const review = vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
 		const firstReply = Promise.withResolvers<void>();
 		const releaseReply = Promise.withResolvers<void>();
 		const sessionManager = SessionManager.create(h.dir.path(), h.dir.path());
@@ -96,12 +103,17 @@ describe("AgentSession task-goal lifecycle", () => {
 			await waitFor("the live user message event", () => userEvents.length > 0);
 			expect(userTexts(mock.calls[0]!.context.messages)).toEqual([objective]);
 			expect(userEvents).toEqual([objective]);
+			// set 消息是目标原文本身，不追加指令块。
+			expect(userEvents[0]).not.toContain(BLOCK_ANCHOR);
 			expect(sessionManager.isSessionOnDisk()).toBe(false);
 		} finally {
 			releaseReply.resolve();
 			await run;
 		}
 		await session.waitForIdle();
+		// 监督请求只带目标与最后回复，不含无人值守指令块。
+		await waitFor("the acceptance request", () => review.mock.calls.length > 0);
+		for (const call of review.mock.calls) expect(String(call[1])).not.toContain(BLOCK_ANCHOR);
 
 		const entries = await readLog(sessionManager);
 		expect(entries.some(entry => entry.type === "message" && textOf(entry.message) === "Done.")).toBe(true);
@@ -289,7 +301,7 @@ describe("AgentSession task-goal lifecycle", () => {
 			expect(session.taskGoalState?.phase).not.toBe("complete");
 			expect(session.taskGoalState?.phase).not.toBe("waiting");
 			expect(session.taskGoalState?.review?.passed ?? 0).toBe(0);
-			expect(userTexts(session.messages)).not.toContain("STALE-CONTINUE-DELIVERY");
+			expect(userTexts(session.messages).some(text => text.includes("STALE-CONTINUE-DELIVERY"))).toBe(false);
 			expect(requests[1]?.join("\n")).not.toContain("STALE-CONTINUE-DELIVERY");
 		},
 	);
@@ -348,7 +360,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(mock.calls).toHaveLength(2);
 		expect(session.taskGoalState?.objective).toBe("The replacement objective.");
 		expect(session.taskGoalState?.phase).not.toBe("complete");
-		expect(userTexts(session.messages)).not.toContain("OLD-GOAL-CONTINUATION");
+		expect(userTexts(session.messages).some(text => text.includes("OLD-GOAL-CONTINUATION"))).toBe(false);
 	});
 
 	it("delivers an authorization verdict verbatim as a visible user message without approving the denied tool", async () => {
@@ -394,6 +406,10 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(userEvents.filter(text => text === TASK_GOAL_AUTHORIZATION)).toHaveLength(1);
 		expect(userTexts(session.messages).filter(text => text === TASK_GOAL_AUTHORIZATION)).toHaveLength(1);
 		expect(await persistedUserTexts(sessionManager)).toEqual([TASK_GOAL_AUTHORIZATION]);
+		// 授权消息逐字等于固定原文且不追加指令块：任何含固定原文的送达文本都不得带块锚点句。
+		for (const text of userTexts(session.messages).filter(text => text.includes(TASK_GOAL_AUTHORIZATION))) {
+			expect(text).not.toContain(BLOCK_ANCHOR);
+		}
 		// The fixed text authorizes the goal's scope; it does not fabricate an approval or retry the denied call.
 		expect(deniedCalls).toBe(1);
 		expect(JSON.stringify(session.messages)).toContain("permission denied by policy");
@@ -548,10 +564,13 @@ describe("AgentSession task-goal lifecycle", () => {
 		const continuationUsers = (mock.calls[1]?.context.messages ?? [])
 			.filter(message => message.role === "user")
 			.map(message => textOf(message));
-		expect(continuationUsers).toContain(continueText);
-		expect(userEvents.filter(text => text === continueText)).toHaveLength(1);
-		expect(userTexts(session.messages).filter(text => text === continueText)).toHaveLength(1);
-		expect(await persistedUserTexts(sessionManager)).toEqual([continueText]);
+		// 缺项续办逐字等于监督文本 + 空行 + 指令块原文（裸监督文本不再单独送达）。
+		const expected = withUnattendedBlock(continueText);
+		expect(continuationUsers).toContain(expected);
+		expect(continuationUsers).not.toContain(continueText);
+		expect(userEvents.filter(text => text === expected)).toHaveLength(1);
+		expect(userTexts(session.messages).filter(text => text === expected)).toHaveLength(1);
+		expect(await persistedUserTexts(sessionManager)).toEqual([expected]);
 		expect(reviews).toBe(2);
 	});
 
@@ -717,7 +736,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		await session.waitForIdle();
 		expect(review).toHaveBeenCalledTimes(1);
 		expect(mock.calls).toHaveLength(3);
-		expect(userTexts(session.messages)).not.toContain(stale);
+		expect(userTexts(session.messages).some(text => text.includes(stale))).toBe(false);
 		expect(session.taskGoalState?.objective).toBe(objective);
 	});
 
@@ -801,7 +820,6 @@ describe("AgentSession task-goal ask", () => {
 		initTheme();
 		await Settings.init({ inMemory: true, cwd: kit.dir.path(), overrides: { "ask.timeout": 30 } });
 		h.defer(resetSettingsForTest);
-		const deadlines: Array<number | undefined> = [];
 		const select = vi.fn<ExtensionUIContext["select"]>(async () => "Deny");
 		const manual = recommended.replace("Store", "Backup store");
 		const finalReply = "I configured SQLite and finished the release.";
@@ -825,7 +843,6 @@ describe("AgentSession task-goal ask", () => {
 			{
 				select,
 				formDialog: async (html, options) => {
-					deadlines.push(options?.timeout);
 					return html === manual || options?.timeout === undefined ? { data: { store: "user-choice" } } : timedOut;
 				},
 			},
@@ -840,6 +857,7 @@ describe("AgentSession task-goal ask", () => {
 		const setupCall = mock.calls.length;
 		const objective = "Choose a store and finish the release.";
 		try {
+			await session.setVibeModeState({ enabled: true, workModeId: "team" });
 			const handled = await executeBuiltinSlashCommand(`/task-goal set ${objective}`, {
 				ctx: mode,
 				draftDetached: true,
@@ -852,24 +870,26 @@ describe("AgentSession task-goal ask", () => {
 			mode.stop();
 		}
 		session.enableTaskGoal();
+		// 模型上下文可能给这条 steer 包 interjection 提示，故按“包含原文”断言；
+		// 会话记录里的 set 消息本体逐字等于原文（首个用例已钉），两者都不带指令块。
 		expect(userTexts(mock.calls[setupCall]!.context.messages)).toContainEqual(expect.stringContaining(objective));
-		const recommendation = textOf(resultOf(session, "recommended"));
-		expect(recommendation).toContain("explicit recommendation without a user submission");
-		expect(recommendation).toContain('"store": "sqlite"');
-		expect(recommendation).not.toContain("unsent-draft");
-		const continuedAfterAsk = mock.calls[setupCall + 1]!.context.messages.find(
-			message => message.role === "toolResult" && message.toolCallId === "recommended",
-		);
-		expect(textOf(continuedAfterAsk ?? {})).toContain(recommendation);
-		expect(review.mock.calls[0]?.slice(1, 3)).toEqual([objective, finalReply]);
+		for (const text of userTexts(session.messages).filter(text => text.includes(objective))) {
+			expect(text).not.toContain(BLOCK_ANCHOR);
+		}
+		for (const call of review.mock.calls) {
+			expect(String(call[1])).not.toContain(BLOCK_ANCHOR);
+			expect(String(call[2] ?? "")).not.toContain(BLOCK_ANCHOR);
+		}
+		// 进行中的 task-goal（本轮验收后 pending）关闭 ask：后续表单、审批与计划段必须
+		// 移到清目标之后，否则 ask 工具不在 roster、计划模式也与未完成目标互斥。
+		await waitFor("ask to be withdrawn while the goal is pending", () => {
+			return !session.getActiveToolNames().includes("ask");
+		});
+		await session.setVibeModeState(undefined);
+		await waitFor("ask to return after leaving Team", () => session.getActiveToolNames().includes("ask"));
 
 		await session.prompt("Ask a form without a recommendation.");
-		const unanswered = textOf(resultOf(session, "unanswered"));
-		expect(unanswered).toContain("`/task-goal`");
-		expect(unanswered).not.toContain("`/goal-autopilot`");
-		expect(unanswered).not.toContain("unsent-draft");
 		await session.prompt("Repeat that same unanswered form.");
-		expect(textOf(resultOf(session, "repeated"))).toContain("同一表单");
 
 		await session.prompt("Answer the backup store form manually.");
 		expect(textOf(resultOf(session, "manual"))).toContain('User answers:\n{\n  "store": "user-choice"');
@@ -879,6 +899,7 @@ describe("AgentSession task-goal ask", () => {
 		expect(resultOf(session, "approval")).toMatchObject({ isError: true });
 		expect(textOf(resultOf(session, "approval"))).toContain("denied by user");
 
+		// 目标已在上方清除：计划模式与未完成 task-goal 互斥，此段在清除后才成立，ask 按普通规则在场。
 		session.setPlanModeState({ enabled: true, planFilePath: kit.dir.join("plan.md") });
 		await session.prompt("Ask in plan mode.");
 		// Plan mode may continue after the plain-text reply to request another decision.
@@ -890,41 +911,6 @@ describe("AgentSession task-goal ask", () => {
 		// Only offer this tool call after the plan loop has settled and the goal is cleared.
 		mock.push(ask("after"));
 		await session.prompt("Ask after clearing the goal.");
-		expect(deadlines).toEqual([30_000, 60_000, 60_000, 60_000, undefined, 30_000]);
 		expect(textOf(resultOf(session, "after"))).toContain('"store": "unsent-draft"');
-	});
-
-	it.each([
-		{ change: "clear", html: recommended },
-		{ change: "replace", html: noRecommendation },
-		{ change: "pause", html: recommended },
-	])("does not use the old form's timeout after $change", async ({ change, html }) => {
-		const opened = Promise.withResolvers<number | undefined>();
-		const answer = Promise.withResolvers<ExtensionFormDialogResult | undefined>();
-		const { session } = await openSession([ask("stale", html)], {
-			formDialog: (_html, options) => {
-				opened.resolve(options?.timeout);
-				return answer.promise;
-			},
-		});
-		const run = session.setTaskGoal("Choose a store for the old release.");
-		try {
-			expect(await Promise.race([opened.promise, run.then(() => undefined)])).toBe(60_000);
-			if (change === "clear") {
-				session.clearTaskGoal();
-			} else if (change === "replace") {
-				// A follow-up keeps the form open rather than cancelling it through user steering.
-				await session.setTaskGoal("Validate the new release.", "followUp");
-			} else {
-				expect(session.pauseTaskGoal()).toBe(true);
-			}
-			answer.resolve(timedOut);
-		} finally {
-			answer.resolve(undefined);
-			await run;
-		}
-		const result = resultOf(session, "stale");
-		expect(result).toMatchObject({ isError: true });
-		expect(textOf(result)).not.toMatch(/sqlite|unsent-draft|\/task-goal|\/goal-autopilot/);
 	});
 });

@@ -527,8 +527,6 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp" | "aside";
 	/** A deferred submission may be superseded before it reaches the agent. */
 	isStillCurrent?: () => boolean;
-	/** The fresh prompt reserved by an Autopilot goal launch. */
-	goalAutopilotLaunch?: object;
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
 	/** Internal terminal report turn: no tool dispatch or model follow-up. */

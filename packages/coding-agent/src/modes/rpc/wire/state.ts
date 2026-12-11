@@ -59,6 +59,7 @@ export const stateDefs = {
 			objective: "string",
 			status: "GoalStatus",
 			"tokenBudget?": "number.integer",
+			"origin?": "'goal-autopilot'",
 			tokensUsed: "number.integer",
 			timeUsedSeconds: "number",
 			createdAt: "number.integer",

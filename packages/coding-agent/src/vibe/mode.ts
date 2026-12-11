@@ -44,7 +44,7 @@ export async function uninstallVibeMode(
 		if (session.isStreaming) await session.abort();
 		killed = await VibeSessionRegistry.global().killAll(parent, scope);
 		await session.deactivateVibeTools(previousTools);
-		session.setVibeModeState(undefined);
+		await session.setVibeModeState(undefined);
 	});
 	return killed;
 }

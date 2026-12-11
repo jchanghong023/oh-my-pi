@@ -455,6 +455,7 @@ export interface Goal {
 	createdAt: number;
 	updatedAt: number;
 	tokenBudget?: number;
+	origin?: "goal-autopilot";
 }
 
 /** Session goal mode; `mode` is `"exiting"` while a completed goal unwinds. */

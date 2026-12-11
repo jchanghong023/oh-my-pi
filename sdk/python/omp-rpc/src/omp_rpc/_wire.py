@@ -614,6 +614,7 @@ class Goal:
     created_at: int
     updated_at: int
     token_budget: int | None = None
+    origin: Literal["goal-autopilot"] | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2160,6 +2161,7 @@ def parse_goal(value: object, path: str = "Goal") -> Goal:
         created_at=required(payload, "createdAt", decode_int, path),
         updated_at=required(payload, "updatedAt", decode_int, path),
         token_budget=optional(payload, "tokenBudget", decode_int, path),
+        origin=optional(payload, "origin", cast('Decoder[Literal["goal-autopilot"]]', literal(frozenset({"goal-autopilot"}))), path),
     )
 
 

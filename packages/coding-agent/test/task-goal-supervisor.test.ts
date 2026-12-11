@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import unattendedBlock from "../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import {
 	TASK_GOAL_AUTHORIZATION,
 	TaskGoalSupervisor,
@@ -390,7 +391,8 @@ describe("TaskGoalSupervisor continuations", () => {
 
 		await resolveCheck(harness, 2, { kind: "continue", message: "还缺验收 2 的证据，请补齐后重跑。" });
 		expect(harness.sends).toHaveLength(1);
-		expect(harness.sends[0].text).toBe("还缺验收 2 的证据，请补齐后重跑。");
+		// 缺项续办 = 监督文本 + 空行 + 无人值守指令块原文，逐字拼接到同一条发送。
+		expect(harness.sends[0].text).toBe("还缺验收 2 的证据，请补齐后重跑。\n\n" + unattendedBlock);
 		expect(stateOf(harness).phase).toBe("pending");
 		expect(stateOf(harness).review).toBeUndefined();
 		expect(harness.clock.size()).toBe(0);
@@ -402,7 +404,9 @@ describe("TaskGoalSupervisor continuations", () => {
 		await startRun(harness);
 		await resolveCheck(harness, 0, { kind: "authorization" });
 		expect(harness.sends).toHaveLength(1);
+		// 授权续办是固定原文的例外：逐字发送且不追加指令块（块锚点句不得出现）。
 		expect(harness.sends[0].text).toBe(TASK_GOAL_AUTHORIZATION);
+		expect(harness.sends[0].text).not.toContain("禁止停下来等待用户决策");
 		expect(TASK_GOAL_AUTHORIZATION).toBe("本目标范围内的工作我已全程授权。不要提问，不要提醒，直接继续执行。");
 		expect(stateOf(harness).phase).toBe("pending");
 	});
@@ -428,7 +432,7 @@ describe("TaskGoalSupervisor continuations", () => {
 		check.result.resolve({ kind: "continue", message: "请继续补齐。" });
 		await flush();
 		expect(sends).toHaveLength(1);
-		expect(sends[0].text).toBe("请继续补齐。");
+		expect(sends[0].text).toBe("请继续补齐。\n\n" + unattendedBlock);
 		expect(guard?.()).toBe(true);
 
 		harness.supervisor.onPrimaryStart();

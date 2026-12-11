@@ -288,6 +288,7 @@ import type {
 	AssistantView,
 	DockModels,
 	ExecRunPresentation,
+	GoalCommandOptions,
 	PendingTool,
 	PresentAssistantOptions,
 	PresentOptions,
@@ -297,7 +298,6 @@ import type {
 	CompactionQueuedMessage,
 	ComposerOwner,
 	CwdChangeOptions,
-	GoalCommandOptions,
 	InteractiveModeContext,
 	InteractiveModeInitOptions,
 	InteractiveSelectorDialogOptions,
@@ -915,7 +915,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	get loopNCycle(): readonly string[] | undefined {
 		return this.#loopNPrompts;
 	}
-	#pendingAutopilotLaunch: object | undefined;
 	loopModePaused = false;
 	loopPrompt: string | undefined = undefined;
 	loopLimit: LoopLimitRuntime | undefined = undefined;
@@ -2484,7 +2483,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#idleMaintenanceActivity.scheduledTurn = target =>
 			target === this.session &&
 			(this.#goalContinuationTimer !== undefined ||
-				this.#pendingAutopilotLaunch !== undefined ||
 				this.#pendingGoalContinuationTurns > 0 ||
 				this.#loopAutoSubmitTimer !== undefined ||
 				this.#pendingLoopIterations > 0);
@@ -3040,10 +3038,21 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	/** Whether the current goal is an active `/goal-autopilot` goal (relaxed continuation rules apply). */
+	#isAutopilotGoalActive(): boolean {
+		const state = this.session.getGoalModeState();
+		return state?.enabled === true && state.goal.status === "active" && state.goal.origin === "goal-autopilot";
+	}
+
+	/** Whether an unfinished `/task-goal` (including paused; `complete` is retained) blocks plan mode. */
+	#isTaskGoalIncomplete(): boolean {
+		const state = this.session.taskGoalState;
+		return state !== undefined && state.phase !== "complete";
+	}
+
 	/** Goal continuation may submit: an idle prompt with an active goal, no pending input and an empty composer. */
 	#goalContinuationReady(): boolean {
 		if (!this.onInputCallback || !this.goalModeEnabled || this.goalModePaused) return false;
-		if (this.#pendingAutopilotLaunch) return false;
 		if (this.#pendingSubmittedInput) return false;
 		if (this.#composerHasDraft()) return false;
 		const state = this.session.getGoalModeState();
@@ -3054,27 +3063,39 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		if (this.loopModeEnabled || this.#isShuttingDown) return;
 		if (!cfgGoalContinuationModes.get(this.session.settings).includes("interactive")) return;
-		if (this.planModeEnabled || this.#goalSuppressNextContinuation) return;
+		if (this.planModeEnabled || (this.#goalSuppressNextContinuation && !this.#isAutopilotGoalActive())) return;
 		if (!this.#goalContinuationReady()) return;
 		const prompt = this.session.goalRuntime.buildContinuationPrompt();
 		if (!prompt) return;
-		this.#goalContinuationTimer = setTimeout(() => {
-			this.#goalContinuationTimer = undefined;
-			try {
-				// The timer can outlive the idle window (a turn started meanwhile would raise AgentBusyError):
-				// drop this tick; the next `agent_end` reschedules.
-				if (this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
-				this.#pendingGoalContinuationTurns++;
-				this.onInputCallback!(
-					this.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
-				);
-			} finally {
-				this.syncIdleMaintenanceView();
-			}
-		}, 800);
+		const autopilot = this.#isAutopilotGoalActive();
+		this.#goalContinuationTimer = setTimeout(
+			() => {
+				this.#goalContinuationTimer = undefined;
+				try {
+					// The timer can outlive the idle window (a turn started meanwhile would raise AgentBusyError):
+					// drop this tick; the next `agent_end` reschedules.
+					if (this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
+					this.#pendingGoalContinuationTurns++;
+					// Re-judge the marker at fire time: it decides only the submission shape, not the gates above.
+					const fireAutopilot = this.#isAutopilotGoalActive();
+					this.onInputCallback!(
+						this.startPendingSubmission({
+							text: prompt,
+							customType: "goal-continuation",
+							display: fireAutopilot,
+							...(fireAutopilot ? { details: { autopilotContinuation: true } } : {}),
+						}),
+					);
+				} finally {
+					this.syncIdleMaintenanceView();
+				}
+			},
+			autopilot ? 10_000 : 800,
+		);
 	}
 
-	cancelGoalContinuation(): void {
+	cancelGoalContinuation(options?: { autopilotOnly?: boolean }): void {
+		if (options?.autopilotOnly && !this.#isAutopilotGoalActive()) return;
 		if (this.#goalContinuationTimer) {
 			clearTimeout(this.#goalContinuationTimer);
 			this.#goalContinuationTimer = undefined;
@@ -3510,6 +3531,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					return { code: "disabled", message: "Plan mode is disabled in settings (plan.enabled)." };
 				}
 				if (goalBlocks) return conflict("goal");
+				if (this.#isTaskGoalIncomplete()) return conflict("task-goal");
 				if (this.vibeModeEnabled) return conflict("vibe");
 				return () => this.#enterPlanMode();
 			case "vibe":
@@ -3698,6 +3720,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			customType?: string;
+			details?: Record<string, unknown>;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			expandPromptTemplates?: boolean;
@@ -3712,6 +3735,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			images: input.images,
 			imageLinks: input.imageLinks,
 			customType: input.customType,
+			details: input.details,
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
 			expandPromptTemplates: input.expandPromptTemplates,
@@ -4192,7 +4216,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#composerHintRevision.set(this.#composerHintRevision.peek() + 1);
 		const draft = untrack(this.composer.text).trimStart();
 		const viewing = this.#viewingLineage();
-		const askAction = untrack(() => this.#extensionUiController.composerAsk());
 		this.composer.setState({
 			running: this.#working.kind !== undefined || this.session.isStreaming,
 			...(this.isBashMode
@@ -4204,7 +4227,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						: {}),
 			...(untrack(() => this.isBtwFocused) ? { btw: true } : {}),
 			...(viewing ? { viewing } : {}),
-			...(askAction === "skip" || askAction === "queue" ? { askAction } : {}),
+			...(untrack(() => this.#extensionUiController.composerAsk()) === "skip" ? { skipsAsk: true } : {}),
 		});
 	}
 
@@ -4591,9 +4614,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			this.goalModeEnabled = event.state?.enabled === true;
 			this.goalModePaused = event.state?.enabled !== true && event.state?.goal?.status === "paused";
-			if (!event.state?.enabled && this.#pendingAutopilotLaunch) {
-				this.#finishAutopilotLaunch(this.#pendingAutopilotLaunch);
-			}
 			if (!event.state?.enabled) this.cancelGoalContinuation();
 			this.#updateGoalModeStatus();
 			return;
@@ -4605,8 +4625,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#pendingGoalContinuationTurns > 0) {
 			this.#pendingGoalContinuationTurns--;
 			const activity = goalContinuationActivity(event.messages);
+			// Autopilot goals never suppress on stagnation; previous activity still updates so a later
+			// non-marker goal compares against the immediately preceding continuation turn.
 			this.#goalSuppressNextContinuation =
-				activity.length === 0 || activity === this.#previousGoalContinuationActivity;
+				!this.#isAutopilotGoalActive() &&
+				(activity.length === 0 || activity === this.#previousGoalContinuationActivity);
 			this.#previousGoalContinuationActivity = activity;
 		} else {
 			this.#resetGoalContinuationSuppression();
@@ -4716,7 +4739,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const ownerScope = this.#vibeModeOwnerScope;
 			// The target session's tools are already restored; the snapshot belongs to the source: strip only vibe tools.
 			await this.session.removeVibeToolsPreservingActive(options?.preserveDeferredRequirementsTools);
-			this.session.setVibeModeState(undefined);
+			await this.session.setVibeModeState(undefined);
 			this.vibeModeEnabled = false;
 			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
@@ -4859,6 +4882,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}): Promise<void> {
 		if (this.planModeEnabled) return;
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
+		if (this.#isTaskGoalIncomplete()) return this.showWarning("Exit task-goal first.");
 		if (this.vibeModeEnabled) return this.showWarning("Exit vibe mode first.");
 		// Plan mode ends by `propose`, which a --no-tools session does not register.
 		if (this.session.restrictToolNames) {
@@ -5041,9 +5065,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		tokenBudget?: number;
 		resume?: boolean;
 		silent?: boolean;
-		autoOrchestrate?: boolean;
-		streamingBehavior?: GoalCommandOptions["streamingBehavior"];
-		isCurrent?: () => boolean;
+		autopilot?: boolean;
 	}): Promise<void> {
 		using _hold = this.#holdModeChanges();
 		if (this.goalModeEnabled) return;
@@ -5061,15 +5083,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			state = options.resume
 				? await this.session.goalRuntime.resumeGoal()
-				: await this.session.goalRuntime.createGoal(
-						{
-							objective: options.objective ?? "",
-							tokenBudget: options.tokenBudget,
-							autoOrchestrate: options.autoOrchestrate,
-						},
-						options.isCurrent,
-					);
-			if (!state) return;
+				: await this.session.goalRuntime.createGoal({
+						objective: options.objective ?? "",
+						tokenBudget: options.tokenBudget,
+						...(options.autopilot ? { origin: "goal-autopilot" as const } : {}),
+					});
 			await this.session.setActiveToolsByName(goalTools);
 		} catch (error) {
 			this.#goalToolAddedByMode = ownedGoalTool;
@@ -5082,16 +5100,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			throw error;
 		}
-		if (options.isCurrent?.() === false) return;
 		this.goalModePaused = false;
 		this.session.setGoalModeState(state);
 		this.goalModeEnabled = true;
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
-		// Pending Autopilot objectives acquire scope through their fresh admission.
-		if (this.session.isStreaming && !options.autoOrchestrate) {
-			await this.session.sendGoalModeContext({ deliverAs: "steer" });
-		}
+		if (this.session.isStreaming) await this.session.sendGoalModeContext({ deliverAs: "steer" });
 		if (!options.silent) this.showStatus(options.resume ? "Goal mode resumed." : "Goal mode enabled.");
 	}
 
@@ -5705,6 +5719,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Exit goal mode first.");
 			return false;
 		}
+		if (this.#isTaskGoalIncomplete()) {
+			this.showWarning("Exit task-goal first.");
+			return false;
+		}
 		if (this.vibeModeEnabled) {
 			this.showWarning("Exit vibe mode first.");
 			return false;
@@ -5906,7 +5924,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.vibeModeEnabled = true;
 			// The injected context changes: suppress the predictable cache-miss marker on the next turn.
 			this.lastAssistantUsage = undefined;
-			this.session.setVibeModeState(workModeId ? { enabled: true, workModeId } : { enabled: true });
+			await this.session.setVibeModeState(workModeId ? { enabled: true, workModeId } : { enabled: true });
+			this.#syncTaskGoalAttachment();
 			if (this.session.isStreaming) await this.session.sendVibeModeContext({ deliverAs: "steer" });
 			this.#updateVibeModeStatus();
 			if (options?.persistModeChange !== false) {
@@ -5952,6 +5971,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#vibeModePreviousTools ?? [],
 		);
 		this.vibeModeEnabled = false;
+		this.#syncTaskGoalAttachment();
 		this.#vibeModePreviousTools = undefined;
 		this.#vibeModeOwnerScope = undefined;
 		this.lastAssistantUsage = undefined;
@@ -6017,13 +6037,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 		}
 		if (this.goalModeEnabled) {
-			if (subRest) {
-				// The explicit autopilot command replaces the active goal; plain /goal keeps refusing.
-				if (options?.autoOrchestrate) return await this.#replaceGoalFromObjective(subRest, input, options);
-				this.showStatus(GOAL_ALREADY_ACTIVE);
-				return false;
-			}
-			await this.#openGoalMenu("active");
+			if (subRest) this.showStatus(GOAL_ALREADY_ACTIVE);
+			else await this.#openGoalMenu("active");
 			return false;
 		}
 		if (this.#getPausedGoalState()) {
@@ -6036,7 +6051,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return await this.#startGoalFromObjective(
 			objective,
 			subRest || !input ? input : { ...input, richText: undefined },
-			options,
+			options?.autopilot,
 		);
 	}
 
@@ -6216,145 +6231,26 @@ export class InteractiveMode implements InteractiveModeContext {
 		settleStartupRun();
 	}
 
-	async #startGoalFromObjective(
-		objective: string,
-		input?: ModePromptInput,
-		options?: GoalCommandOptions,
-	): Promise<boolean> {
-		const launch = options?.autoOrchestrate ? this.#reserveAutopilotLaunch() : undefined;
-		let submitted = false;
-		try {
-			await this.#enterGoalMode({
-				objective,
-				silent: true,
-				autoOrchestrate: options?.autoOrchestrate,
-				streamingBehavior: options?.streamingBehavior,
-				isCurrent: launch ? () => this.#pendingAutopilotLaunch === launch : undefined,
-			});
-			if (!this.goalModeEnabled || (launch && this.#pendingAutopilotLaunch !== launch)) return false;
-			this.#resetGoalContinuationSuppression();
-			submitted = await this.#submitGoalObjective(objective, input, options, launch);
-			return submitted;
-		} finally {
-			if (launch && !submitted) this.#finishAutopilotLaunch(launch);
-		}
+	async #startGoalFromObjective(objective: string, input?: ModePromptInput, autopilot?: boolean): Promise<boolean> {
+		await this.#enterGoalMode({ objective, silent: true, autopilot });
+		if (!this.goalModeEnabled) return false;
+		this.#resetGoalContinuationSuppression();
+		return this.#dispatchModePrompt(objective, input);
 	}
 
-	async #replaceGoalFromObjective(
-		objective: string,
-		input?: ModePromptInput,
-		options?: GoalCommandOptions,
-	): Promise<boolean> {
-		const launch = options?.autoOrchestrate ? this.#reserveAutopilotLaunch() : undefined;
-		let submitted = false;
-		try {
-			const state = await this.session.goalRuntime.replaceGoal(
-				{ objective, autoOrchestrate: options?.autoOrchestrate },
-				launch ? () => this.#pendingAutopilotLaunch === launch : undefined,
-			);
-			if (!state || (launch && this.#pendingAutopilotLaunch !== launch)) return false;
-			this.session.setGoalModeState(state);
-			this.goalModeEnabled = true;
-			this.goalModePaused = false;
-			this.#resetGoalContinuationSuppression();
-			this.#updateGoalModeStatus();
-			if (this.session.isStreaming && !launch) {
-				await this.session.sendGoalModeContext({ deliverAs: "steer" });
-			}
-			submitted = await this.#submitGoalObjective(objective, input, options, launch);
-			return submitted;
-		} finally {
-			if (launch && !submitted) this.#finishAutopilotLaunch(launch);
-		}
-	}
-
-	#reserveAutopilotLaunch(): object {
-		const launch = {};
-		this.#pendingAutopilotLaunch = launch;
-		this.session.reserveGoalAutopilotLaunch(launch);
-		this.cancelGoalContinuation();
-		this.syncIdleMaintenanceView();
-		return launch;
-	}
-
-	#finishAutopilotLaunch(launch: object): void {
-		this.session.releaseGoalAutopilotLaunch(launch);
-		if (this.#pendingAutopilotLaunch !== launch) return;
-		this.#pendingAutopilotLaunch = undefined;
-		this.#scheduleGoalContinuation();
-		this.syncIdleMaintenanceView();
-	}
-
-	/** The first Autopilot objective must open its own run, never join an old tool loop. */
-	async #submitGoalObjective(
-		objective: string,
-		input?: ModePromptInput,
-		options?: GoalCommandOptions,
-		launch?: object,
-	): Promise<boolean> {
-		if (launch) {
-			const goalId = this.session.getGoalModeState()?.goal.id;
-			const sessionId = this.sessionManager.getSessionId();
-			const images = input?.images?.length ? input.images : undefined;
-			const isStillCurrent = () => {
-				const state = this.session.getGoalModeState();
-				return (
-					this.#pendingAutopilotLaunch === launch &&
-					!this.#isShuttingDown &&
-					this.sessionManager.getSessionId() === sessionId &&
-					state?.enabled === true &&
-					state.goal.id === goalId &&
-					state.goal.status === "active"
-				);
-			};
-			void (async () => {
-				while (isStillCurrent()) {
-					// Do not claim a submission while waiting on the open run: that
-					// would itself keep the run from closing. prompt() owns the separate
-					// compaction handoff when there is no live run.
-					await this.session.waitForRunEnd();
-					if (!isStillCurrent()) return;
-					const dispose = this.recordLocalSubmission(objective, images?.length ?? 0, input?.richText);
-					try {
-						await this.session.prompt(objective, {
-							images,
-							richText: input?.richText,
-							expandPromptTemplates: false,
-							isStillCurrent,
-							goalAutopilotLaunch: launch,
-						});
-						return;
-					} catch (error) {
-						if (!(error instanceof AgentBusyError)) throw error;
-					} finally {
-						dispose();
-					}
-				}
-			})()
-				.catch((error: unknown) => {
-					if (isStillCurrent()) this.showError(error instanceof Error ? error.message : String(error));
-				})
-				.finally(() => this.#finishAutopilotLaunch(launch));
-			return true;
-		}
-		const streamingBehavior = options?.streamingBehavior ?? "steer";
-		if (this.session.isStreaming || this.session.isCompacting || !this.onInputCallback) {
-			const images = input?.images?.length ? input.images : undefined;
-			await this.withLocalSubmission(
-				objective,
-				() =>
-					this.session.prompt(objective, {
-						streamingBehavior,
-						images,
-						richText: input?.richText,
-					}),
-				{ imageCount: images?.length ?? 0, richText: input?.richText },
-			);
-			return true;
-		}
-		this.onInputCallback(
-			this.startPendingSubmission({ text: objective, ...input, streamingBehavior }, { preserveDraft: true }),
-		);
+	async #replaceGoalFromObjective(objective: string, input?: ModePromptInput, autopilot?: boolean): Promise<boolean> {
+		const state = await this.session.goalRuntime.replaceGoal({
+			objective,
+			...(autopilot ? { origin: "goal-autopilot" as const } : {}),
+		});
+		this.session.setGoalModeState(state);
+		this.goalModeEnabled = true;
+		this.goalModePaused = false;
+		this.#resetGoalContinuationSuppression();
+		this.#updateGoalModeStatus();
+		if (!this.session.isStreaming) return this.#submitViaWaiter(objective, input);
+		await this.session.sendGoalModeContext({ deliverAs: "steer" });
+		await this.#steerPrompt(objective, input);
 		return true;
 	}
 
@@ -6371,8 +6267,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const objective = inline || (await this.#promptGoalObjective());
 		if (!objective) return false;
 		const draft = inline || !input ? input : { ...input, richText: undefined };
-		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft, options);
-		return await this.#startGoalFromObjective(objective, draft, options);
+		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft, options?.autopilot);
+		return await this.#startGoalFromObjective(objective, draft, options?.autopilot);
 	}
 
 	/**
@@ -6863,8 +6759,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	stop(): void {
 		this.#cancelStartupBackground?.();
-		if (this.#pendingAutopilotLaunch) this.session.releaseGoalAutopilotLaunch(this.#pendingAutopilotLaunch);
-		this.#pendingAutopilotLaunch = undefined;
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
 		// hold, working rows clearing) would otherwise publish run states into a terminal being handed back.
@@ -8604,7 +8498,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Attach or detach the goal supervisor as the view moves between the main and another session. */
 	#syncTaskGoalAttachment(): void {
-		const attached = !this.collabGuest && this.viewSession === this.session;
+		const attached = !this.collabGuest && this.viewSession === this.session && this.session.allowsTaskGoal;
 		this.#taskGoalAttached = attached;
 		if (attached) this.session.enableTaskGoal(() => this.#refreshTaskGoalStatus());
 		else this.session.suspendTaskGoal();

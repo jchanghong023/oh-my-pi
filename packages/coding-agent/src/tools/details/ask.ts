@@ -6,9 +6,6 @@ export interface AskToolDetails {
 	answers: FormAnswer[];
 	/** Notes attached to chosen options and cards; separate from the answer data. */
 	notes?: OptionNote[];
-	/** The deadline elapsed without a user submission. */
+	/** The deadline submitted the form's current values instead of the user. */
 	timedOut?: boolean;
-	repeatSkipped?: true;
-	/** Autopilot used the form's validated recommendation after the deadline. */
-	usedRecommendation?: true;
 }
