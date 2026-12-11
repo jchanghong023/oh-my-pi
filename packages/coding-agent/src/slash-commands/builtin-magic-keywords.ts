@@ -14,8 +14,10 @@ import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "../modes/settings";
  *
  * Registration is wired by the command registry.
  */
+/** Keyword ids that also expose a slash command (`/ultrathink`, `/orchestrate`, `/workflowz`). */
+const SLASH_COMMAND_KEYWORD_IDS: Record<string, true> = { ultrathink: true, orchestrate: true, workflow: true };
 export const magicKeywordCommands: ReadonlyArray<SlashCommandSpec> = MAGIC_KEYWORDS.filter(
-	keyword => "slashCommand" in keyword,
+	keyword => keyword.id in SLASH_COMMAND_KEYWORD_IDS,
 ).map(keyword => ({
 	name: keyword.word,
 	description: `Send the ${keyword.word} magic keyword`,

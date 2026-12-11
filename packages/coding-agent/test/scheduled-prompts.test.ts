@@ -439,6 +439,66 @@ describe("AgentSession scheduled prompts", () => {
 		}
 	});
 
+	it("retires a queued schedule taken back with takeQueuedMessage", async () => {
+		const time = manualClock();
+		const parked = parkResponse("interrupted task");
+		const { session, mock } = createTestSession({
+			config: { scheduledPromptClock: time.clock },
+			responses: [parked.respond],
+		});
+		onDispose(parked.release);
+		const running = session.prompt("previous task");
+		try {
+			await parked.entered;
+			const text = "take me back";
+			const scheduled = await queueDueSchedule(session, time, text);
+			expect(session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual([scheduled.id]);
+
+			expect(session.takeQueuedMessage(text, "followUp")?.text).toBe(text);
+			expect(session.scheduledPrompts.prompts).toEqual([]);
+
+			parked.release();
+			await running;
+			await session.waitForRunEnd();
+			await time.advance(BUSY_RETRY_MS);
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			parked.release();
+			session.scheduledPrompts.stop();
+		}
+	});
+
+	it("retires a queued schedule taken back with a plain clearQueue", async () => {
+		const time = manualClock();
+		const parked = parkResponse("interrupted task");
+		const { session, mock } = createTestSession({
+			config: { scheduledPromptClock: time.clock },
+			responses: [parked.respond],
+		});
+		onDispose(parked.release);
+		const running = session.prompt("previous task");
+		try {
+			await parked.entered;
+			const text = "clear me back";
+			const scheduled = await queueDueSchedule(session, time, text);
+			expect(session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual([scheduled.id]);
+
+			expect(session.clearQueue().followUp.map(message => message.text)).toEqual([text]);
+			expect(session.scheduledPrompts.prompts).toEqual([]);
+
+			parked.release();
+			await running;
+			await session.waitForRunEnd();
+			await time.advance(BUSY_RETRY_MS);
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			parked.release();
+			session.scheduledPrompts.stop();
+		}
+	});
+
 	it("keeps a due prompt across reopen when the previous run never admitted it", async () => {
 		const time = manualClock();
 		const parked = parkResponse("interrupted answer");

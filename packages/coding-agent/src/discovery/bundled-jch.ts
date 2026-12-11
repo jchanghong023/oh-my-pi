@@ -106,12 +106,27 @@ function prepareResources(root: string): Promise<string> {
 	return prepared;
 }
 
+/** Cheap self-heal check: every embedded resource file (all four `SKILL.md` plus linked docs) still exists. */
+async function allResourcesPresent(root: string): Promise<boolean> {
+	for (const skill of SKILLS) {
+		for (const resource of skill.resources) {
+			try {
+				if (!(await fs.stat(path.join(root, ...resource.path.split("/")))).isFile()) return false;
+			} catch {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 async function writeResources(root: string): Promise<string> {
 	const marker = path.join(root, ".complete");
 	if (
 		(await Bun.file(marker)
 			.text()
-			.catch(() => undefined)) === RESOURCE_VERSION
+			.catch(() => undefined)) === RESOURCE_VERSION &&
+		(await allResourcesPresent(root))
 	)
 		return root;
 	await fs.mkdir(root, { recursive: true });

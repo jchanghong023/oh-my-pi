@@ -461,6 +461,8 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	}
 	const cacheRetention = deriveCacheRetention(data);
 	if (cacheRetention !== undefined) options.cacheRetention = cacheRetention;
+	const thinkingProbe = data.thinking_probe ?? data.thinkingProbe;
+	if (thinkingProbe !== undefined) options.thinkingProbe = thinkingProbe;
 	// Anthropic clients commonly send `metadata: { user_id }`; forward verbatim
 	// so downstream providers (and our anthropic-passthrough fast-path) can
 	// preserve abuse-tracking signal.

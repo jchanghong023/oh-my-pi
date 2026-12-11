@@ -12,6 +12,7 @@ import type {
 import { OPEN_WIKI_DIR } from "../../../../vendor/openwiki/src/config/constants.js";
 import { isFileNotFoundError } from "../../../../vendor/openwiki/src/platform/fs-errors.js";
 import { OpenWikiIgnore } from "../../../../vendor/openwiki/src/agent/openwiki-ignore.js";
+import { isInside, isOpenWikiPath } from "./path-helpers.js";
 
 /** Options for the confined local backend. */
 export interface OpenWikiBackendOptions {
@@ -273,12 +274,6 @@ export class OpenWikiLocalShellBackend {
 	}
 }
 
-/** Whether a candidate path is the root itself or one of its descendants. */
-function isInside(root: string, candidate: string): boolean {
-	const relative = path.relative(root, candidate);
-	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
 /** Whether a virtual path resolves inside OpenWiki-owned Claims state. */
 export function isClaimsStatePath(filePath: string): boolean {
 	const normalized = normalizeVirtualPath(filePath).toLowerCase();
@@ -287,8 +282,7 @@ export function isClaimsStatePath(filePath: string): boolean {
 
 /** Whether a virtual path resolves inside the `openwiki/` docs tree. */
 export function isOpenWikiDocsPath(filePath: string): boolean {
-	const normalized = normalizeVirtualPath(filePath).slice(1);
-	return normalized === OPEN_WIKI_DIR || normalized.startsWith(`${OPEN_WIKI_DIR}/`);
+	return isOpenWikiPath(normalizeVirtualPath(filePath).slice(1));
 }
 
 /** Converts a model-facing path into one canonical absolute virtual path. */

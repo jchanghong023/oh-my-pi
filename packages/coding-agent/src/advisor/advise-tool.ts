@@ -242,11 +242,7 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 	 *   {@link ADVISOR_DEFAULT_BUDGET_PER_UPDATE}).
 	 */
 	constructor(
-		private readonly onAdvice: (
-			note: string,
-			severity: AdviseDetails["severity"] | undefined,
-			turn?: number,
-		) => unknown,
+		private readonly onAdvice: (note: string, severity: AdviseDetails["severity"] | undefined, turn?: number) => void,
 		guard?: AdvisorEmissionGuard,
 	) {
 		this.#guard = guard ?? new AdvisorEmissionGuard();
@@ -336,15 +332,8 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 		if (reservedIndex !== -1) this.#deferredNotes.splice(reservedIndex, 1);
 		const decision = this.#guard.admit(args.note, { rank, pending: false });
 		if (!decision.accepted) return this.#suppressed(args, decision.reason);
-		const routed = this.onAdvice(args.note, args.severity, this.#coveredTurn);
-		return this.#result(
-			routed === "staged"
-				? "Recorded for delivery if this review still applies when it finishes."
-				: routed === "cancelled"
-					? ADVISOR_ACK_CANCELLED
-					: ADVISOR_ACK_SENT,
-			args,
-		);
+		this.onAdvice(args.note, args.severity, this.#coveredTurn);
+		return this.#result(ADVISOR_ACK_SENT, args);
 	}
 
 	/** Route every withheld note, oldest first, without re-admission — each was

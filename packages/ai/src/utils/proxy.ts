@@ -1,4 +1,5 @@
 import * as net from "node:net";
+import * as path from "node:path";
 import * as tls from "node:tls";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { AbortError } from "../error/abort";
@@ -328,24 +329,30 @@ export function __resetWindowsSystemProxy(): void {
 /**
  * Resolve the per-user Windows system proxy once per process. Non-Windows
  * processes and any registry read failure resolve to `undefined`, leaving
- * every request on its default route.
+ * every request on its default route. A failed read (spawn error, timeout)
+ * is not cached, so the next call retries; only a successfully read result
+ * (including a resolved "no system proxy") is cached.
  */
 function readWindowsSystemProxy(): WindowsSystemProxy | undefined {
 	if (windowsSystemProxyReaderOverride) return windowsSystemProxyReaderOverride();
 	if (process.platform !== "win32") return undefined;
 	if (windowsSystemProxyCache !== null) return windowsSystemProxyCache;
-	let proxy: WindowsSystemProxy | undefined;
 	try {
-		const result = Bun.spawnSync(["reg.exe", "query", INTERNET_SETTINGS_KEY], {
+		const regExe = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+		const result = Bun.spawnSync([regExe, "query", INTERNET_SETTINGS_KEY], {
 			stdout: "pipe",
 			stderr: "ignore",
+			timeout: 2000,
 		});
-		proxy = result.exitCode === 0 ? parseInternetSettingsProxy(result.stdout.toString()) : undefined;
+		// A timeout surfaces as a null exit code, not a throw, so it lands here too.
+		if (result.exitCode !== 0) return undefined;
+		const proxy = parseInternetSettingsProxy(result.stdout.toString());
+		windowsSystemProxyCache = proxy;
+		return proxy;
 	} catch (error) {
 		logger.debug("windows system proxy read failed", { error: String(error) });
+		return undefined;
 	}
-	windowsSystemProxyCache = proxy;
-	return proxy;
 }
 
 /** Bare host:port and HTTP(S) proxies are usable by Bun HTTP fetch, SOCKS is not. */

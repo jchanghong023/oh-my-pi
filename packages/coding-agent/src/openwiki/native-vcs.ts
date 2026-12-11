@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { VcsCommitDetails, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { compareStrings, isOpenWikiPath } from "./path-helpers.js";
 
 type PathListing = {
 	tracked: string[];
@@ -43,7 +44,6 @@ export class OpenWikiVcsUnsupportedError extends Error {
 }
 
 const GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
-const OPEN_WIKI_DIR = "openwiki";
 
 const COMMIT_CONTEXT_MAX_COMMITS = 20;
 const COMMIT_CONTEXT_MAX_SUBJECT_CHARS = 200;
@@ -177,17 +177,8 @@ function parseStatus(output: string): Array<{ code: string; path: string }> {
 	return entries;
 }
 
-function isOpenWikiPath(candidate: string): boolean {
-	return candidate === OPEN_WIKI_DIR || candidate.startsWith(`${OPEN_WIKI_DIR}/`);
-}
-
 function normalizeGitPath(value: string): string {
 	return value.trim().replace(/\\/gu, "/");
-}
-
-/** Orders strings by UTF-16 code unit, as upstream fingerprint sorting does. */
-function compareStrings(left: string, right: string): number {
-	return left < right ? -1 : left > right ? 1 : 0;
 }
 
 async function bestEffort<T>(operation: () => Promise<T>, fallback: T): Promise<T> {

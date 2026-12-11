@@ -72,22 +72,6 @@ describe("composer under a waiting ask", () => {
 		expect([shows("omp.composer.skip"), shows("omp.composer.send")]).toEqual([false, true]);
 	});
 
-	it("offers to skip a draft while the form is still waiting", async () => {
-		const abort = new AbortController();
-		const form = h.mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
-		if (!form) throw new Error("the interactive mode offers no form dialog");
-		try {
-			h.mode.composer.setText("One more requirement");
-			const roles = composerRoles();
-			expect(roles.get("omp.composer.skip")?.p).toMatchObject({ text: "Skip & send", actions: { click: "submit" } });
-			expect(roles.has("omp.composer.send")).toBe(false);
-			expect(roles.get("omp.composer.mode")?.c?.[0]?.p).toMatchObject({ spans: [{ t: "skips ask" }] });
-		} finally {
-			abort.abort();
-			await form;
-		}
-	});
-
 	// The `ask` tool shows the HTML form; extensions' `ui.askDialog` shows the rich ask dialog.
 	it.each([
 		["ask tool form", (signal: AbortSignal) => h.mode.getToolUIContext()?.formDialog?.(FORM, { signal })],

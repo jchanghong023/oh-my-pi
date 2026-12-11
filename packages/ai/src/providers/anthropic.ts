@@ -95,11 +95,12 @@ import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { finalizeErrorMessage, type RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	FIRST_EVENT_TIMEOUT_ATTEMPT_COUNT,
 	getStreamFirstEventTimeoutMs,
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
 	iterateWithTerminalGrace,
-	MAX_FIRST_EVENT_RETRIES,
+	usesDefaultStreamFirstEventTimeout,
 } from "../utils/idle-iterator";
 import {
 	ANTHROPIC_SLOW_USAGE_LIMIT,
@@ -936,6 +937,9 @@ async function* observeDecodedAnthropicEvents(
 }
 
 const PROVIDER_MAX_RETRIES = 10;
+
+/** Retries on the default first-event schedule from the shared layered timeout table. */
+const FIRST_EVENT_TIMEOUT_MAX_RETRIES = FIRST_EVENT_TIMEOUT_ATTEMPT_COUNT;
 
 /** Idle-timeout multiple pings may extend the deadline without progress (#4900). */
 const PING_PROGRESS_MAX_IDLE_MULTIPLIER = 3;
@@ -1963,8 +1967,7 @@ const streamAnthropicOnce = (
 				getStreamIdleTimeoutMs(
 					transport?.sourceModel.compat.streamIdleTimeoutMs ?? model.compat.streamIdleTimeoutMs,
 				);
-			const usesDefaultFirstEventTimeout =
-				options?.streamFirstEventTimeoutMs === undefined && $env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS === undefined;
+			const usesDefaultFirstEventTimeout = usesDefaultStreamFirstEventTimeout(options?.streamFirstEventTimeoutMs);
 
 			// The parser honors `fallback` promotion and `usage.iterations` only when
 			// this request opted into the server-side fallback chain.
@@ -2098,7 +2101,12 @@ const streamAnthropicOnce = (
 			while (true) {
 				const firstEventTimeoutMs =
 					options?.streamFirstEventTimeoutMs ??
-					getStreamFirstEventTimeoutMs(undefined, undefined, providerRetryAttempt);
+					getStreamFirstEventTimeoutMs(
+						idleTimeoutMs,
+						undefined,
+						providerRetryAttempt,
+						options?.streamIdleTimeoutMs !== undefined,
+					);
 				activeAbortTracker = createAbortSourceTracker(options?.signal);
 				const { requestSignal } = activeAbortTracker;
 				// Injected clients bypass client-level betas: attach those the body's fields require.
@@ -2993,7 +3001,7 @@ const streamAnthropicOnce = (
 						(!isLocalIdleTimeout && beforeContent && AIError.isProviderRetryableError(streamFailure));
 					const retryLimit =
 						usesDefaultFirstEventTimeout && streamFailureMessage === firstEventTimeoutAbortError.message
-							? MAX_FIRST_EVENT_RETRIES
+							? FIRST_EVENT_TIMEOUT_MAX_RETRIES
 							: PROVIDER_MAX_RETRIES;
 					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= retryLimit || !canRetry) {
 						throw streamFailure;
@@ -4440,6 +4448,10 @@ export function streamBedrockAnthropicCompaction(
 			? (options.anthropicPrefixMismatchBehavior ?? "drop_block")
 			: undefined;
 	const compactionOptions = { ...options };
+	// The projected Anthropic spec drops the Bedrock compat; carry its idle
+	// window into the stream so the first-event budget floors at the model's
+	// allowance instead of the retry-tier default.
+	compactionOptions.streamIdleTimeoutMs ??= sourceModel.compat.streamIdleTimeoutMs;
 	delete compactionOptions.toolChoice;
 	delete compactionOptions.fallbacks;
 	return streamAnthropicOnce(anthropicModel, context, compactionOptions, {

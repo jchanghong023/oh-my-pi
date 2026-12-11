@@ -64,7 +64,6 @@ function advisorSession(options: AdvisorSessionOptions) {
 		sessionManager: SessionManager.inMemory(),
 		settings,
 		modelRegistry: createTestRegistry().modelRegistry,
-		advisorConfigs: [{ name: "Reviewer" }],
 		advisorStreamFn: advisorMock.stream,
 	});
 	onDispose(() => session.dispose());

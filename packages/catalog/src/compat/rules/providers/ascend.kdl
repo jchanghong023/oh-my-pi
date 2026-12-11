@@ -1,4 +1,4 @@
-// Ascend's fixed Anthropic-compatible roster; no public catalog discovery.
+// Ascend's Anthropic-compatible roster; no public catalog discovery.
 provider "ascend" {
 	default-model "minimax2.7"
 	env "ASCEND_API_KEY"
@@ -19,7 +19,7 @@ provider "ascend" {
 	}
 
 	// Runtime-synthesized only on Windows ordinary mode; never bundled for other platforms.
-	// Require verified TLS; never fall back to the legacy plaintext endpoint.
+	// A hand-written models.yml section may override the endpoint and model list (Ascend is not on the reserved-provider list); the Ascend transport enforces HTTPS and certificate verification, and plaintext endpoints are rejected at request time.
 	seed api="anthropic-messages" base-url="https://models.ascend.huawei.com" precedence="seed" bundle="never" {
 		model "minimax2.7" name="minimax2.7" {
 			reasoning #true

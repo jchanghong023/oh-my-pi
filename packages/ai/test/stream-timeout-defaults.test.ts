@@ -56,7 +56,7 @@ describe("stream timeout precedence", () => {
 		["steady state is the floor", 500_000, 300_000, {}, 500_000],
 		["environment override", undefined, 300_000, { [firstEnv]: "42" }, 42],
 		["environment disable", undefined, 300_000, { [firstEnv]: "0" }, undefined],
-		["global default", undefined, undefined, {}, 60_000],
+		["global default", undefined, undefined, {}, 900_000],
 	] as const)("resolves first event timeout: %s", (_label, idle, fallback, env, expected) => {
 		Object.assign(Bun.env, env);
 		expect(getStreamFirstEventTimeoutMs(idle, fallback)).toBe(expected);
@@ -85,6 +85,21 @@ describe("stream timeout precedence", () => {
 	])("uses the shared schedule for zero-based attempt %i", (attempt, expected) => {
 		expect(getStreamFirstEventTimeoutMs(900_000, undefined, attempt)).toBe(expected);
 		expect(getOpenAIStreamFirstEventTimeoutMs(900_000, undefined, attempt)).toBe(expected);
+	});
+
+	it("floors the tiered budget by an explicit caller idle timeout", () => {
+		expect(getStreamFirstEventTimeoutMs(500_000, undefined, 1, true)).toBe(500_000);
+		expect(getOpenAIStreamFirstEventTimeoutMs(500_000, undefined, 1, true)).toBe(500_000);
+	});
+
+	it("floors the tiered budget by an idle env var", () => {
+		Object.assign(Bun.env, { [idleEnv]: "400000" });
+		expect(getStreamFirstEventTimeoutMs(400_000, undefined, 0)).toBe(400_000);
+		expect(getOpenAIStreamFirstEventTimeoutMs(400_000, undefined, 0)).toBe(400_000);
+	});
+
+	it("uses the tiered budget on a completions retry's second round", () => {
+		expect(getOpenAIStreamFirstEventTimeoutMs(900_000, undefined, 1)).toBe(60_000);
 	});
 });
 

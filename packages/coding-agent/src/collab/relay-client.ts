@@ -957,9 +957,14 @@ export class CollabSocket {
 	#closeNumberedRoom(reason: string): void {
 		if (this.#closed || this.#pendingNumberedClose) return;
 		// Freeze sends and new input while delivering records already received.
+		// Only the send queue is revoked here: #discardPendingSends would also bump
+		// #roomGeneration, and the queued receive callbacks check that generation —
+		// bumping it now would drop every frame still decrypting, tail frames
+		// included. The terminal discard (generation bump included) happens in
+		// #failFatal once the chain has drained.
 		const draining = this.#recvChain;
 		this.#pendingNumberedClose = draining;
-		this.#discardPendingSends();
+		this.discardPendingSends();
 		this.#stopHeartbeat();
 		const ws = this.#ws;
 		this.#ws = null;

@@ -4,6 +4,7 @@ import {
 	finalizeSubprocessOutput,
 	SUBAGENT_WARNING_MISSING_YIELD,
 	SUBAGENT_WARNING_NULL_YIELD,
+	SUBAGENT_WARNING_EMPTY_MESSAGE,
 	SUBAGENT_WARNING_SCHEMA_OVERRIDDEN,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
 
@@ -164,6 +165,21 @@ describe("subagent warning injection", () => {
 		expect(JSON.parse(result.rawOutput)).toEqual({ verdict: "looks good" });
 		expect(result.stderr.startsWith("invalid output schema:")).toBe(true);
 	});
+
+	it.each(["", "  \n\n  "])(
+		"fails a plain-text reportOnly run answering with %j instead of an exitCode-0 empty report",
+		rawOutput => {
+			const result = finalize({
+				rawOutput,
+				exitCode: 0,
+				reportOnly: true,
+				outputSchema: undefined,
+			});
+			expect(result.exitCode).toBe(1);
+			expect(result.stderr).toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
+			expect(result.rawOutput).toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
+		},
+	);
 });
 
 describe("incremental typed yield sections", () => {

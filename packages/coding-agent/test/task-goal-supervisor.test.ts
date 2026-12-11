@@ -327,11 +327,13 @@ describe("TaskGoalSupervisor review sequence", () => {
 		expect(harness.clock.size()).toBe(0);
 	});
 
-	it("treats an empty continue text as an unusable verdict rather than sending it", async () => {
+	it("treats an unusable verdict as no verdict rather than sending it", async () => {
+		// The review layer rejects an empty continue message before it can
+		// reach the supervisor typed as a verdict; undefined is that outcome.
 		const harness = createHarness();
 		harness.supervisor.set("空正文");
 		await startRun(harness);
-		await resolveCheck(harness, 0, { kind: "continue", message: "  \n " });
+		await resolveCheck(harness, 0, undefined);
 		expect(stateOf(harness).phase).toBe("pending");
 		expect(harness.sends).toHaveLength(0);
 	});
@@ -815,6 +817,29 @@ describe("TaskGoalSupervisor invalidation", () => {
 		expect(stateOf(harness).phase).toBe("pending");
 		await resolveCheck(harness, 0, { kind: "pass" });
 		expect(stateOf(harness).phase).toBe("pending");
+		expect(harness.checks).toHaveLength(1);
+	});
+
+	it("runs one deferred acceptance on reattach when the run ended while detached", async () => {
+		const harness = createHarness();
+		harness.supervisor.set("失焦期间结束");
+		harness.supervisor.detach();
+		// The primary run ends while detached: no check may start yet.
+		harness.supervisor.onPrimaryEnd();
+		await flush();
+		expect(stateOf(harness).phase).toBe("executing");
+		expect(harness.checks).toHaveLength(0);
+
+		harness.supervisor.attach();
+		expect(harness.checks).toHaveLength(1);
+		expect(stateOf(harness).phase).toBe("checking");
+		await resolveCheck(harness, 0, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("complete");
+
+		// The deferred round is consumed once; a second attach starts nothing.
+		harness.supervisor.detach();
+		harness.supervisor.attach();
+		await flush();
 		expect(harness.checks).toHaveLength(1);
 	});
 

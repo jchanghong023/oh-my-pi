@@ -8,7 +8,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import { StencilCredential } from "../stencil/credential";
 import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
 
-const SPOTLIGHT_CLOUD_ORIGIN = new URL(DEFAULT_SPOTLIGHT_URL).origin;
+export const SPOTLIGHT_CLOUD_ORIGIN = new URL(DEFAULT_SPOTLIGHT_URL).origin;
 
 /** The destination a client actually uses: blank or whitespace-only values fall back to the public service. */
 export function effectiveSpotlightUrl(url?: string): string {

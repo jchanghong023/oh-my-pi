@@ -3,7 +3,7 @@
  * inherits their streams and tears them down on abort, postmortem cleanup,
  * or parent exit.
  */
-import { Process } from "@oh-my-pi/pi-natives";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { postmortem } from "@oh-my-pi/pi-utils";
 
 /** Minimal view of a Bun child the supervisor observes and signals. */
@@ -57,19 +57,40 @@ async function terminateProcess(
 	detached: boolean,
 	treeKill: boolean,
 ): Promise<void> {
-	if (child.exitCode !== null || child.signalCode !== null) return;
+	// No early return for an exited root: it can leave descendants (holding its
+	// pipes or process group) alive. `child.exited` is already resolved then, so
+	// the waits below settle immediately instead of blocking on the root.
 	if (treeKill && handle) {
-		// Native termination walks descendants on Windows and signals the owned
-		// POSIX group; it also covers a root that already exited. A stale native
-		// loader can throw synchronously as well as reject, so either failure
-		// falls through to the portable kill below.
-		let terminated = false;
-		try {
-			terminated = await handle.terminate({ group: detached, timeoutMs: 1000 });
-		} catch {}
-		if (terminated) {
-			await child.exited.catch(() => {});
-			return;
+		let rootExited = child.exitCode !== null || child.signalCode !== null;
+		if (!rootExited) {
+			try {
+				rootExited = handle.status() !== ProcessStatus.Running;
+			} catch {}
+		}
+		if (rootExited) {
+			// `terminate` reports success for an exited root without signalling
+			// its descendants, so sweep the pinned tree instead: the native walk
+			// finds surviving descendants by original identity and spares the
+			// host PID. A stale native loader can throw synchronously, which
+			// falls through to the portable kill below.
+			try {
+				handle.killTree();
+				await child.exited.catch(() => {});
+				return;
+			} catch {}
+		} else {
+			// Native termination walks descendants on Windows and signals the
+			// owned POSIX group. A stale native loader can throw synchronously
+			// as well as reject, so either failure falls through to the portable
+			// kill below.
+			let terminated = false;
+			try {
+				terminated = await handle.terminate({ group: detached, timeoutMs: 1000 });
+			} catch {}
+			if (terminated) {
+				await child.exited.catch(() => {});
+				return;
+			}
 		}
 	}
 	try {

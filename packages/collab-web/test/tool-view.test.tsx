@@ -155,6 +155,13 @@ it("shows timed-out ask answers, matching option notes and an explicit empty ans
 	expect(html).not.toContain("ignored malformed note");
 });
 
+it("shows the timeout text instead of an empty list when a timeout leaves no answers", () => {
+	const timeout = "The ask timed out before the user answered its required fields; no answer was given.";
+	const html = render("ask", { result: result({ answers: [] }, timeout) });
+	expect(html).toContain(timeout);
+	expect(html).not.toContain("tv-list");
+});
+
 it("shows clean source excerpts instead of the numbered fallback listing when search has no answer", () => {
 	const sources = [{ title: "Src", url: "https://example.com/a", snippet: "\n  first\t excerpt\n```\nsecond" }];
 	const html = render("web_search", {

@@ -25,8 +25,6 @@ interface ActiveRun {
 	filename: string;
 	/** Rejections floated by this run's cell code, captured before its result was sent. */
 	floatingRejections: unknown[];
-	/** First machine frame too large to transfer; forces this run to fail explicitly. */
-	frameFailure?: RunErrorPayload;
 }
 
 interface KernelToolSpec {
@@ -392,8 +390,6 @@ export class WorkerCore {
 		} finally {
 			this.#runs.delete(runId);
 			this.#rememberCellFile(filename);
-			if (active.frameFailure && result.ok)
-				result = { type: "result", runId, ok: false, error: active.frameFailure };
 			this.#sendFrame(result);
 		}
 	}
@@ -445,7 +441,6 @@ export class WorkerCore {
 				}
 				envelope = { ok: true, value: cloneable };
 			}
-			if (active.frameFailure) throw new ToolError(active.frameFailure.message);
 			this.#sendFrame({ type: "result", runId: msg.runId, ok: true, value: envelope });
 		} catch (error) {
 			this.#sendFrame({ type: "result", runId: msg.runId, ok: false, error: evalErrorPayload(error) });
@@ -473,15 +468,14 @@ export class WorkerCore {
 		} catch (error) {
 			// Non-serializable args (DataCloneError) and oversized frames both
 			// belong to this call alone: no reply will arrive, so fail it instead
-			// of stranding the pending entry, and fail the owning run explicitly
-			// rather than dropping the frame silently.
+			// of stranding the pending entry. A cell that catches the rejection
+			// continues normally; the run is not failed for it.
 			this.#pendingTools.delete(id);
 			if (error instanceof WorkerStdoutFrameTooLargeError) {
 				const failure: RunErrorPayload = {
 					message: `Tool call ${id} (${name}) cannot be transferred: ${error.message}`,
 					name: error.name,
 				};
-				active.frameFailure ??= failure;
 				this.#sendFrame({
 					type: "log",
 					level: "error",

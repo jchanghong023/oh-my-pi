@@ -86,6 +86,9 @@ describe("SDK slash commands", () => {
 		expect(catalog.filter(({ name }) => excludedCommands.includes(name))).toEqual([]);
 		const slashNames = (await commands.complete("/")).map(item => item.value.trim());
 		for (const name of excludedCommands) expect(slashNames).not.toContain(`/${name}`);
+		expect(slashNames).toEqual(
+			expect.arrayContaining(["/dt", "/generate-dt-files", "/generate-dt-dir", "/incremental-dt", "/cloud-dt-fix"]),
+		);
 		expect((await commands.complete("/eff")).map(item => item.value.trim())).toEqual(["/effort"]);
 		expect((await commands.complete("/models")).map(item => item.value.trim())).toContain("/models");
 		expect((await commands.complete("/session in")).map(item => item.value.trim())).toEqual(["/session info"]);
@@ -139,6 +142,14 @@ describe("SDK slash commands", () => {
 		expect(calls).toHaveLength(3);
 		expect(userTexts(calls[2]!.context.messages)).toContain(literal);
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+
+		const developerTest = "/generate-dt-files src/example.ts";
+		expect((await commands.submit(developerTest)).agentInvoked).toBe(true);
+		expect(calls).toHaveLength(4);
+		const testPrompt = userTexts(calls[3]!.context.messages).at(-1);
+		expect(testPrompt).toContain("src/example.ts");
+		expect(testPrompt).toContain("developer-test-agent");
+		expect(testPrompt).not.toBe(developerTest);
 	});
 
 	it("republishes edited task agents to an existing tool after SDK /reload-plugins", async () => {

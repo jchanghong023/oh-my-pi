@@ -75,7 +75,6 @@ describe("headless advisor drain with a fallback reviewer", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-			advisorConfigs: [{ name: "Reviewer" }],
 			advisorStreamFn: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) =>
 				(model.id === BACKUP_ADVISOR ? backupAdvisor : unavailableAdvisor).stream(model, context, options),
 		});

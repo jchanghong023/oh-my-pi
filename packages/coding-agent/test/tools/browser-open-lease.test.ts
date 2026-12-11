@@ -7,7 +7,7 @@ import { resolveCmuxKind } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/rp
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import * as probe from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
-import { getTabsMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { getTabsMapForTest, type TabSession } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import type { Browser } from "puppeteer-core";
@@ -44,6 +44,30 @@ function createBrowserHost() {
 			signal,
 		});
 }
+
+it("allows downloads through the relay connection of the open tab without reacquiring a browser", async () => {
+	const send = vi.fn(async (_method: string, _params: { origin: string }) => ({ settings: [{ setting: "allow" }] }));
+	const browser: registry.PuppeteerBrowserHandle = {
+		key: "relay:fixture",
+		kind: { kind: "relay", cdpUrl: "http://127.0.0.1:1" },
+		refCount: 1,
+		wsEndpoint: "ws://127.0.0.1:1",
+		browser: { _connection: { send, createSession: () => undefined } } as unknown as Browser,
+		stealth: { browserSession: null, override: null },
+	};
+	const acquire = spyOn(registry, "acquireBrowser").mockRejectedValue(new Error("No second connection expected"));
+	const tabs = getTabsMapForTest();
+	tabs.set("main", { state: "alive", browser } as TabSession);
+
+	try {
+		const result = await createBrowserHost()({ action: "allowDownloads", origin: "https://example.test/path" });
+		expect(send.mock.calls).toEqual([["OMP.allowDownloads", { origin: "https://example.test" }]]);
+		expect(result.details).toMatchObject({ value: [{ setting: "allow" }] });
+		expect(acquire).not.toHaveBeenCalled();
+	} finally {
+		tabs.delete("main");
+	}
+});
 
 let prevSocketPath: string | undefined;
 let prevTerminalOwner: string | undefined;

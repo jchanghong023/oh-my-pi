@@ -312,8 +312,8 @@ describe("browser native-window report", () => {
 		expect(text).toContain("Chrome's multiple-downloads prompt");
 		expect(text).toContain('"This site tried to download multiple files automatically"');
 		expect(text).toContain('Buttons: "Allow", "Block"');
-		expect(text).toContain("Chrome holds them pending the user's response.");
-		expect(text).not.toMatch(/browser\.(?:allowDownloads|chromeDialogs|answerChromeDialog)\b/);
+		expect(text).toContain("browser.allowDownloads(origin)");
+		expect(text).toContain('browser.answerChromeDialog("38", "<button>")');
 		expect(text).not.toContain("computer.");
 		// Named once: the call's end does not repeat it.
 		expect(await watch.endCall()).toEqual([]);

@@ -679,7 +679,9 @@ function testSessionOwnersDir(): string | undefined {
 testSessionOwnersDir();
 
 // Linux uses a single host path, even when /tmp is restricted. Do not fall
-// back to TMPDIR, HOME, or another parent on a per-launch or per-lease basis.
+// back to TMPDIR, HOME, or another parent on a per-launch or per-lease basis;
+// the only fallback is the latched config-root owners dir after the primary
+// namespace fails to prepare (see `fallbackSessionOwnersDir`).
 const SYSTEM_SESSION_TEMP = process.platform === "darwin" ? "/private/tmp" : "/var/tmp";
 
 function systemSessionTemp(): string {
@@ -695,10 +697,45 @@ function sessionOwnersDir(): string {
 	);
 }
 
+/**
+ * Config-root fallback for the system-temp primary namespace, latched for
+ * this process once a lease is established there. `null` while the primary
+ * namespace is usable. Test namespaces and Windows (whose primary already
+ * is the config owners dir) never degrade.
+ */
+let degradedSessionOwnersDir: string | undefined;
+let degradedSessionOwnersWarned = false;
+
+function fallbackSessionOwnersDir(): string | undefined {
+	if (process.platform === "win32" || testSessionOwnersDir()) return undefined;
+	const dir = getSessionOwnersDir();
+	return dir === sessionOwnersDir() ? undefined : dir;
+}
+
+/** Prepare a lease directory: the system-temp primary, or the config-root fallback via the legacy layout checks. */
+function prepareLeaseDirectory(dir: string, create: boolean, fallback: boolean): void {
+	if (!fallback) {
+		preparePrimaryDirectory(dir, create);
+		return;
+	}
+	if (process.platform === "win32") return;
+	if (!legacyDirectoryExists(dir, create)) {
+		throw new Error(`Unavailable fallback session ownership directory: ${dir}`);
+	}
+}
+
+function warnSessionOwnersDegraded(sessionId: string, cause: unknown, dir: string): void {
+	if (degradedSessionOwnersWarned) return;
+	degradedSessionOwnersWarned = true;
+	logger.warn(
+		"System temporary session ownership directory unavailable; degraded to the config-root session owners directory",
+		{ sessionId, dir, error: toError(cause).message },
+	);
+}
+
 function draftOwnersDir(): string {
-	return process.platform === "win32"
-		? (testSessionOwnersDir() ?? getLegacySessionOwnersDirs()[0])
-		: sessionOwnersDir();
+	if (process.platform === "win32") return testSessionOwnersDir() ?? getLegacySessionOwnersDirs()[0];
+	return degradedSessionOwnersDir ?? sessionOwnersDir();
 }
 
 /** Header IDs are untrusted. Keep the old filename and Windows/abstract-socket key encoding. */
@@ -836,12 +873,15 @@ function canHoldLegacyLease(dir: string, leasePath: string, create: boolean): bo
 	}
 }
 
-function acquireSessionLease(sessionId: string, file?: string, cwd?: string): FileLockHandle | null {
+function acquireSessionLeaseFrom(
+	sessionId: string,
+	primary: string,
+	fallback: boolean,
+	legacy: readonly string[],
+): FileLockHandle | null {
 	const name = sessionLeaseName(sessionId);
-	const legacy = legacySessionOwnersDirs(file, cwd);
-	const primary = sessionOwnersDir();
 	const leasePath = path.join(primary, name);
-	preparePrimaryDirectory(primary, true);
+	prepareLeaseDirectory(primary, true, fallback);
 	const windows = process.platform === "win32";
 	if (!windows) sessionLockFile(leasePath);
 	const lease = tryAcquireFileLock(leasePath);
@@ -878,6 +918,30 @@ function acquireSessionLease(sessionId: string, file?: string, cwd?: string): Fi
 	}
 }
 
+function acquireSessionLease(sessionId: string, file?: string, cwd?: string): FileLockHandle | null {
+	const legacy = legacySessionOwnersDirs(file, cwd);
+	if (degradedSessionOwnersDir) {
+		return acquireSessionLeaseFrom(sessionId, degradedSessionOwnersDir, true, legacy);
+	}
+	try {
+		return acquireSessionLeaseFrom(sessionId, sessionOwnersDir(), false, legacy);
+	} catch (primaryError) {
+		const fallback = fallbackSessionOwnersDir();
+		if (!fallback) throw primaryError;
+		try {
+			const lease = acquireSessionLeaseFrom(sessionId, fallback, true, legacy);
+			degradedSessionOwnersDir = fallback;
+			warnSessionOwnersDegraded(sessionId, primaryError, fallback);
+			return lease;
+		} catch (fallbackError) {
+			throw new Error(
+				`Session ownership lease unavailable in both the system temporary directory (${toError(primaryError).message}) and the config-root fallback ${fallback} (${toError(fallbackError).message})`,
+				{ cause: primaryError },
+			);
+		}
+	}
+}
+
 /** Take the session-ID lease without waiting. Maintenance may supply the journal it is about to touch. */
 export function tryAcquireSessionLease(sessionId: string, file?: string): FileLockHandle | null {
 	return acquireSessionLease(sessionId, file, file === undefined ? undefined : readSessionHeaderSync(file)?.cwd);
@@ -892,11 +956,11 @@ function probeSessionLease(sessionId: string, file?: string, cwd?: string): bool
 	const primary = sessionOwnersDir();
 	const name = sessionLeaseName(sessionId);
 	let unknown = false;
-	const observe = (dir: string, primaryNamespace: boolean) => {
+	const observe = (dir: string, mode: "primary" | "fallback" | "legacy") => {
 		try {
 			const leasePath = path.join(dir, name);
 			if (process.platform !== "win32") {
-				if (primaryNamespace) {
+				if (mode === "primary") {
 					preparePrimaryDirectory(dir, false);
 					sessionLockFile(leasePath);
 				} else if (legacyDirectoryExists(dir, false)) {
@@ -909,10 +973,17 @@ function probeSessionLease(sessionId: string, file?: string, cwd?: string): bool
 			return false;
 		}
 	};
-	if (observe(primary, true)) return true;
+	if (observe(primary, "primary")) return true;
+	if (
+		degradedSessionOwnersDir &&
+		degradedSessionOwnersDir !== primary &&
+		observe(degradedSessionOwnersDir, "fallback")
+	) {
+		return true;
+	}
 	try {
 		for (const dir of legacySessionOwnersDirs(file, cwd)) {
-			if (dir !== primary && observe(dir, false)) return true;
+			if (dir !== primary && observe(dir, "legacy")) return true;
 		}
 	} catch {
 		unknown = true;
@@ -969,7 +1040,8 @@ export function findActiveSessionDraft(
 ): string | undefined {
 	const primary = draftOwnersDir();
 	for (const dir of new Set([primary, ...legacySessionOwnersDirs()])) {
-		if (dir === primary && process.platform !== "win32") preparePrimaryDirectory(dir, false);
+		if (dir === primary && dir !== degradedSessionOwnersDir && process.platform !== "win32")
+			preparePrimaryDirectory(dir, false);
 		else if (!testSessionOwnersDir() && !legacyDirectoryExists(dir, false)) continue;
 		const draft = findActiveSessionDraftIn(dir, affected, materialized);
 		if (draft !== undefined) return draft;

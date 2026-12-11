@@ -255,6 +255,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		opts.forceReasoningOff = options.forceReasoningOff;
 	}
 	if (options.hideThinkingSummary !== undefined) opts.hideThinkingSummary = options.hideThinkingSummary;
+	if (options.thinkingProbe !== undefined) opts.thinkingProbe = options.thinkingProbe;
 	if (options.taskBudget !== undefined) opts.taskBudget = options.taskBudget;
 	if (options.anthropicPrefixMismatchBehavior !== undefined) {
 		opts.anthropicPrefixMismatchBehavior = options.anthropicPrefixMismatchBehavior;
@@ -344,71 +345,6 @@ function chatRouteRejection(model: Model<Api>): string | undefined {
 }
 
 // (handlePassthrough removed — see note above.)
-/**
- * A foreign chat wire cannot express provider-native signatures and payloads.
- * An embedded caller can retain the exact assistant tool turns and replay them
- * when the same conversation returns the corresponding tool results.
- */
-class EmbeddedToolTurns {
-	// A conversation may resend its entire history, so consuming a turn on the
-	// first replay loses signatures on later rounds. Keep recent turns instead,
-	// bounded both by count and by the approximate UTF-16 size of their payloads.
-	static readonly maxTurns = 2048;
-	static readonly maxBytes = 16 * 1024 * 1024;
-	#turns = new Map<string, { message: AssistantMessage; bytes: number }>();
-	#bytes = 0;
-	#closed = false;
-
-	#key(sessionId: string, message: AssistantMessage, toWireId?: (id: string) => string): string | undefined {
-		const calls = message.content.filter(part => part.type === "toolCall");
-		return calls.length > 0 && calls.every(call => call.id)
-			? JSON.stringify([
-					sessionId,
-					calls.map(call => [toWireId ? toWireId(call.id) : call.id, call.name, call.arguments]),
-				])
-			: undefined;
-	}
-
-	remember(sessionId: string, message: AssistantMessage, toWireId?: (id: string) => string): void {
-		if (this.#closed) return;
-		const key = this.#key(sessionId, message, toWireId);
-		if (!key) return;
-		const previous = this.#turns.get(key);
-		if (previous) {
-			this.#bytes -= previous.bytes;
-			this.#turns.delete(key);
-		}
-		const bytes = (key.length + JSON.stringify(message).length) * 2;
-		if (bytes > EmbeddedToolTurns.maxBytes) return;
-		this.#turns.set(key, { message, bytes });
-		this.#bytes += bytes;
-		while (this.#turns.size > EmbeddedToolTurns.maxTurns || this.#bytes > EmbeddedToolTurns.maxBytes) {
-			const oldest = this.#turns.keys().next().value;
-			if (oldest === undefined) break;
-			this.#bytes -= this.#turns.get(oldest)!.bytes;
-			this.#turns.delete(oldest);
-		}
-	}
-
-	restore(sessionId: string, context: Context): void {
-		context.messages = context.messages.map(message => {
-			if (message.role !== "assistant") return message;
-			const key = this.#key(sessionId, message);
-			if (!key) return message;
-			const turn = this.#turns.get(key);
-			if (!turn) return message;
-			this.#turns.delete(key);
-			this.#turns.set(key, turn);
-			return turn.message;
-		});
-	}
-
-	clear(): void {
-		this.#turns.clear();
-		this.#closed = true;
-		this.#bytes = 0;
-	}
-}
 
 /** How a chat route speaks its wire: log label, error envelope, and the non-streaming and SSE encoders. */
 interface GatewayTurnWire {
@@ -434,22 +370,12 @@ interface GatewayTurn {
 	startedAt: number;
 	peer: string;
 	wire: GatewayTurnWire;
-	/**
-	 * Provider-native tool turns retained for an in-process router, under the
-	 * conversation the client replays them with (see {@link EmbeddedToolTurns}).
-	 */
-	retainedTurns?: {
-		store: EmbeddedToolTurns;
-		sessionId: string;
-		toWireId?: (id: string) => string;
-	};
 }
 
 /**
  * Runs a chat turn for a gateway route and answers in its wire: one completion for a non-streaming
  * request, otherwise an SSE stream that takes over the provider-state lease (and a scoped client's
- * hold) until the turn settles. Records observed usage either way, and retains the assistant's
- * tool turns when the host replays them through an in-process router.
+ * hold) until the turn settles. Records observed usage either way.
  */
 async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
@@ -470,10 +396,6 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		try {
 			if (controller.signal.aborted) return aborted();
 			const message = await completeSimple(model, context, streamOpts);
-			const { retainedTurns } = turn;
-			if (retainedTurns && message.stopReason !== "error" && message.stopReason !== "aborted") {
-				retainedTurns.store.remember(retainedTurns.sessionId, message, retainedTurns.toWireId);
-			}
 			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
 			if (message.stopReason === "aborted" || message.stopReason === "error") {
 				const errorMessage =
@@ -538,31 +460,6 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			.finally(settle);
 		streamOwnsLease = true;
 
-		// Remember before exposing the terminal event: the client may immediately
-		// send tool results on another concurrent request when it sees that event.
-		const retainedTurns = turn.retainedTurns;
-		if (retainedTurns) {
-			const { store, sessionId, toWireId } = retainedTurns;
-			const iterate = events[Symbol.asyncIterator].bind(events);
-			let terminalSeen = false;
-			events[Symbol.asyncIterator] = async function* () {
-				for await (const event of { [Symbol.asyncIterator]: iterate }) {
-					if (event.type === "done") {
-						terminalSeen = true;
-						store.remember(sessionId, event.message, toWireId);
-					} else if (event.type === "error") {
-						terminalSeen = true;
-					}
-					yield event;
-				}
-				// Some providers end with a result but no terminal event.
-				const message = terminalSeen ? undefined : await events.result().catch(() => undefined);
-				if (message && message.stopReason !== "error" && message.stopReason !== "aborted") {
-					store.remember(sessionId, message, toWireId);
-				}
-			};
-		}
-
 		const sseStream = wire.encodeStream(events, {
 			signal: controller.signal,
 			onCancel: reason => {
@@ -595,7 +492,6 @@ async function handleFormatEndpoint(
 	req: Request,
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
-	toolTurns?: EmbeddedToolTurns,
 ): Promise<Response> {
 	const begun = await beginGatewayJsonRequest(req, route.module.formatError);
 	if (begun instanceof Response) return begun;
@@ -669,22 +565,7 @@ async function handleFormatEndpoint(
 	const clientKey = normalizeClientSessionKey(parsed.options.promptCacheKey);
 	const toolsJson = clientKey === undefined ? serializeTools(parsed.context) : undefined;
 	const sessionId = clientKey ?? deriveSessionId(parsed.modelId, parsed.context, toolsJson);
-	// When there is no explicit key, tool declarations can still change
-	// between turns, unlike the conversation seed.
-	const toolTurnSessionId = toolTurns
-		? JSON.stringify([
-				bootOpts.client?.name ?? null,
-				route.label,
-				parsed.modelId,
-				clientKey !== undefined,
-				clientKey ?? deriveSessionId(parsed.modelId, { messages: parsed.context.messages.slice(0, 1) }),
-			])
-		: sessionId;
-	// Responses wire ids drop the provider-native `|item_id`; remember under the
-	// id the client echoes back so restore matches the replayed `call_id`.
-	const rememberWireId = route.module === openaiResponses ? openaiResponses.wireCallId : undefined;
 	parsed.options.promptCacheKey = sessionId;
-	toolTurns?.restore(toolTurnSessionId, parsed.context);
 
 	// pi-ai's stream() does NOT consult AuthStorage — the caller (us) is
 	// expected to resolve the credential and pass it as `options.apiKey`.
@@ -702,7 +583,8 @@ async function handleFormatEndpoint(
 	if ("status" in apiKey) return route.module.formatError(apiKey.status, apiKey.type, apiKey.message);
 
 	const streamOpts = buildStreamOptions(parsed, model, controller.signal);
-	streamOpts.thinkingProbe = bootOpts.thinkingProbe;
+	streamOpts.thinkingProbe =
+		bootOpts.thinkingProbe === false ? false : (parsed.options.thinkingProbe ?? bootOpts.thinkingProbe);
 	// Only the upstream-bound options: `encodeStream` reads the caller's parsed
 	// request, and the Anthropic encoder answers its `anthropic-beta`.
 	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
@@ -753,9 +635,6 @@ async function handleFormatEndpoint(
 			encodeResponse: message => route.module.encodeResponse(message, parsed.modelId),
 			encodeStream: (events, control) => route.module.encodeStream(events, parsed.modelId, parsed.options, control),
 		},
-		retainedTurns: toolTurns
-			? { store: toolTurns, sessionId: toolTurnSessionId, toWireId: rememberWireId }
-			: undefined,
 	});
 }
 
@@ -1060,7 +939,6 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
  */
 export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
-	const toolTurns = hostOpts.preserveAssistantToolTurns ? new EmbeddedToolTurns() : undefined;
 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
 		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
@@ -1084,7 +962,7 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Provider-format dispatch.
 			const formatRoute = FORMAT_ROUTES[pathname];
 			if (formatRoute && req.method === "POST") {
-				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates, toolTurns);
+				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates);
 			}
 
 			// Pi-native fast path. Same auth + provider plumbing as the
@@ -1172,7 +1050,6 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 	return {
 		route,
 		close: () => {
-			toolTurns?.clear();
 			sessionStates.close();
 		},
 	};

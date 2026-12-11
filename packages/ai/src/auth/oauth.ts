@@ -322,22 +322,30 @@ export class OAuthAccounts implements OAuthApi {
 	}
 
 	/**
-	 * Resolve every stored OAuth credential for `provider` independently.
+	 * Resolve every stored OAuth credential allowed for `sessionId` independently.
 	 *
 	 * Refreshes credentials through the same broker/local path as
 	 * {@link OAuthAccounts.access}, but does not rank, round-robin, or
 	 * stop after the first usable account. Intended for diagnostics that must
-	 * exercise each stored account exactly once.
+	 * exercise each stored account exactly once. `credentialIds` narrows the
+	 * resolved set to those durable row ids, so unrelated logins are neither
+	 * refreshed nor soft-disabled.
 	 */
-	async accessAll(provider: string, options?: AuthApiKeyOptions): Promise<OAuthAccessResolution[]> {
-		if (this.#deps.overrides.has(provider)) {
+	async accessAll(
+		provider: string,
+		options?: AuthApiKeyOptions,
+		sessionId?: string,
+		credentialIds?: readonly number[],
+	): Promise<OAuthAccessResolution[]> {
+		if (this.#deps.overrides.suppressesOAuth(provider, this.#deps.affinity.isRestricted(provider, sessionId))) {
 			return [];
 		}
 		const providerKey = providerTypeKey(provider, "oauth");
 		return Promise.all(
-			this.#getStoredOAuthSelections(provider).map(selection =>
-				this.#resolveStoredOAuthAccess(provider, selection, providerKey, options),
-			),
+			this.#getStoredOAuthSelections(provider)
+				.filter(({ credential }) => this.#deps.affinity.allows(provider, sessionId, credential))
+				.filter(({ credentialId }) => credentialIds === undefined || credentialIds.includes(credentialId))
+				.map(selection => this.#resolveStoredOAuthAccess(provider, selection, providerKey, options)),
 		);
 	}
 

@@ -125,12 +125,7 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 				// test's teardown (after its own timeout already fired), so continuing
 				// would throw "used after dispose" inside the next test instead.
 				if (disposed) return;
-				let rows: string[];
-				try {
-					rows = screen();
-				} catch {
-					return;
-				}
+				const rows = screen();
 				if (ready(rows)) return;
 				if (Bun.nanoseconds() / 1e6 > deadline)
 					throw new Error(`screen never matched; viewport:\n${rows.join("\n")}`);

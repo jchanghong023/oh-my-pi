@@ -15,6 +15,7 @@ import {
 	STRING_VALUE_FLAGS,
 } from "../src/cli/flag-tables";
 import { CliUsageError } from "../src/cli/usage-error";
+import piPrompt from "../src/prompts/system/pi.md" with { type: "text" };
 
 describe("flag consumption agrees with the restart tables", () => {
 	for (const flag of STRING_VALUE_FLAGS) {
@@ -224,17 +225,19 @@ describe("--pi", () => {
 			pi: true,
 			noTools: true,
 			tools: ["read", "bash", "edit", "write"],
-			systemPrompt: expect.stringContaining("AGENTS.md"),
 			messages: ["continue"],
 			unrecognizedFlags: [],
 		});
-		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([undefined, undefined, undefined]);
+		expect(parsed.systemPrompt).toBe(piPrompt.trim());
+		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([true, true, true]);
 	});
 
 	const overrides = [
+		["--no-tools", ["--no-tools"]],
 		["--tools", ["--tools", "read"]],
 		["--system-prompt", ["--system-prompt", "custom"]],
 		["--system-prompt-template", ["--system-prompt-template", "/tmp/template.md"]],
+		["--append-system-prompt", ["--append-system-prompt", "custom"]],
 		["--plan-yolo", ["--plan-yolo"]],
 	] as const;
 

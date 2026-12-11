@@ -51,7 +51,7 @@ import {
 import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 
 /** Reserved hook key the interactive mode uses for `/task-goal`; it is drawn as a bar segment, not a hook row. */
-const TASK_GOAL_HOOK_KEY = "omp.task-goal";
+export const TASK_GOAL_HOOK_KEY = "omp.task-goal";
 /** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
 const VCS_READ_INTERVAL_MS = 5_000;
 /** With `usage.refreshInterval` off, cached usage is re-read at most this often (no endpoint polls). */

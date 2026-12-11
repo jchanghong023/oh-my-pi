@@ -134,25 +134,7 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
 
 **跳过规则**：
 
-1. **数据传输对象类**（DTO/VO/Entity/PO/DO/BO）
-   - 命名特征：类名以 DTO、VO、Entity、PO、DO、BO 结尾
-   - 内容特征：仅包含 getter/setter、简单字段定义、无业务方法
-
-2. **Mapper接口类**（MyBatis Mapper）
-   - 命名特征：类名以 Mapper 结尾，且是 interface
-   - 内容特征：仅定义数据库操作方法签名，无实现逻辑
-
-3. **常量类**（Constants/Constant）
-   - 命名特征：类名以 Constants、Constant 结尾
-   - 内容特征：仅包含 static final 常量定义
-
-4. **枚举类**（Enum）
-   - 命名特征：使用 enum 关键字定义
-   - 内容特征：仅包含枚举值定义，无复杂逻辑
-
-5. **接口定义类**（纯接口）
-   - 内容特征：仅定义方法签名，无默认实现，无业务逻辑
-
+{% block filterJava %}{% endblock %}
 **判断流程**：
 1. 从文件路径提取类名，检查是否符合跳过规则的命名特征
 2. 若符合命名特征，使用 `read` 从 `repoRoot` 下的实际文件路径进一步检查内容特征
@@ -291,8 +273,7 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
 
 ### 6. 串行执行任务
 
-按队列顺序逐个执行，每次只启动一个 `task`；`task` 异步返回后台 job（提示中的 `job <jobId>`）时，必须调用不带参数的 `wait` 等待该 job 结束、结果送达后，才可启动下一个；不得并发派发。
-
+{% block serialOpening %}{% endblock %}
 分支对比模式下，每次委托（含澄清后重委托）前 MUST 确认仓库的 `HEAD` 仍是 `headCommit`，且 `git -C q(repoRoot) --literal-pathspecs diff --quiet HEAD -- q(filename)` 成功。发现差异或检查错误则停止，不能对不一致的源码生成测试。委托 MUST 使用 `isolated: false`；子代理在读取前复查提交和目标源码，只允许修改测试。Python 本地模式在每次委托前核对目标源码仍与步骤 3 的分析一致；若已变化，重新分析该文件，不得使用旧范围。
 
 先用 `todo` 的 `view` 检查待办；若其他任务正进行，NEVER 用 `start` 改动其状态，直接派发当前任务，结束后仍用实际标题标记 `done`。
@@ -307,25 +288,8 @@ R 项在上述命令的 `--` 后传入 `q(oldFilename) q(filename)`，不能只�
 {"context":"按当前文件变更与用户约束串行执行增量单元测试任务，保持原有语言路由和覆盖率规则。","tasks":[{"agent":"developer-test-agent","isolated":false,"task":"<当前文件对应模式的完整 prompt>","solutionSpace":"按指定变更和覆盖率规则生成单元测试"}]}
 ```
 
-若当前 `task` 工具关闭了批量模式（`task.batch: false`，不接受 `tasks`/`context`），改为顶层 `agent` 与 `task` 字段调用，每次仍只启动一个任务。
-
-若子 Agent 返回缺失信息和待询问题，主 Agent 必须使用 `ask` 向用户收集答案，再将答案和当前文件任务重新委托给 `developer-test-agent`；不得猜测或将澄清请求视为完成。继续用不带参数的 `wait` 等待该文件处理结束后再执行下一个文件。
-
-记录结果后，用相同的待办文本标记完成（失败也标记完成，失败状态另行记录用于报告）：
-
-```json
-{"op":"done","task":"为 src/OrderService.java 生成增量测试"}
-```
-
-#### 错误处理
-
-|场景|处理方式|
-|---|---|
-|单个文件测试生成失败|标记任务完成，记录失败原因，继续执行下一个任务|
-|Agent 执行超时|记录超时，标记任务完成，继续执行下一个任务|
-
-**核心原则**：单个任务失败不阻塞后续任务执行。
-
+{% block fallbackDone %}{% endblock %}
+{% block errorHandling %}{% endblock %}
 ### 7. 输出执行报告
 
 所有任务执行完毕后，汇总输出执行报告：

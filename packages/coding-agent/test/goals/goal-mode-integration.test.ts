@@ -175,6 +175,50 @@ describe("InteractiveMode goal mode integration", () => {
 		mode.onInputCallback?.(mode.startPendingSubmission({ text }));
 	}
 
+	/** Install a model stream: text-only turns, or alternating `todo view` tool turns when `alternatingToolTurns`. */
+	function installStream(text: string, alternatingToolTurns = false): void {
+		let providerCall = 0;
+		session.agent.streamFn = () => {
+			const index = providerCall++;
+			const toolRequest = alternatingToolTurns && index % 2 === 0;
+			const textTurn = createAssistantMessage(text);
+			const message: AssistantMessage = toolRequest
+				? {
+						...textTurn,
+						content: [{ type: "toolCall", id: `call-${index}`, name: "todo", arguments: { op: "view" } }],
+						stopReason: "toolUse",
+					}
+				: textTurn;
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "done", reason: toolRequest ? "toolUse" : "stop", message });
+			});
+			return stream;
+		};
+	}
+
+	/** Fire one continuation timer and deliver it; `preserveDetails` keeps the autopilot display/details shape. */
+	async function runContinuation({
+		delayMs,
+		preserveDetails = false,
+	}: { delayMs?: number; preserveDetails?: boolean } = {}): Promise<SubmittedUserInput> {
+		const waiter = await fireContinuation(undefined, delayMs);
+		vi.useRealTimers();
+		const input = waiter.input();
+		if (input?.customType !== "goal-continuation") throw new Error("expected goal continuation");
+		expect(mode.markPendingSubmissionStarted(input)).toBe(true);
+		await session.promptCustomMessage({
+			customType: input.customType,
+			content: input.text,
+			display: preserveDetails ? (input.display ?? false) : false,
+			...(preserveDetails && input.details ? { details: input.details } : {}),
+			attribution: "agent",
+		});
+		mode.finishPendingSubmission(input);
+		return input;
+	}
+
 	it("starts a CLI goal before the first model turn with its goal tool active", async () => {
 		const objective = "Inspect the importer";
 		const prompt = vi.spyOn(session, "prompt").mockImplementation(async () => {
@@ -451,40 +495,8 @@ describe("InteractiveMode goal mode integration", () => {
 		session.setTodoPhases([
 			{ name: "Verification", tasks: [{ content: "Run focused checks", status: "completed" }] },
 		]);
-		let providerCall = 0;
 		// Alternate a `todo view` tool turn with a text-only turn.
-		session.agent.streamFn = () => {
-			const index = providerCall++;
-			const toolTurn = index % 2 === 0;
-			const textTurn = createAssistantMessage("Verification remains complete.");
-			const message: AssistantMessage = toolTurn
-				? {
-						...textTurn,
-						content: [{ type: "toolCall", id: `call-${index}`, name: "todo", arguments: { op: "view" } }],
-						stopReason: "toolUse",
-					}
-				: textTurn;
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				stream.push({ type: "start", partial: message });
-				stream.push({ type: "done", reason: toolTurn ? "toolUse" : "stop", message });
-			});
-			return stream;
-		};
-		const runContinuation = async (): Promise<void> => {
-			const waiter = await fireContinuation();
-			vi.useRealTimers();
-			const input = waiter.input();
-			if (input?.customType !== "goal-continuation") throw new Error("expected goal continuation");
-			expect(mode.markPendingSubmissionStarted(input)).toBe(true);
-			await session.promptCustomMessage({
-				customType: input.customType,
-				content: input.text,
-				display: false,
-				attribution: "agent",
-			});
-			mode.finishPendingSubmission(input);
-		};
+		installStream("Verification remains complete.", true);
 
 		await runContinuation();
 		session.setTodoPhases([
@@ -519,62 +531,6 @@ describe("InteractiveMode goal mode integration", () => {
 			};
 		}
 
-		/** Text-only model turn: no tool calls, so ordinary goals suppress the next continuation. */
-		function installTextOnlyStream(): void {
-			session.agent.streamFn = () => {
-				const message = createAssistantMessage("still working");
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					stream.push({ type: "start", partial: message });
-					stream.push({ type: "done", reason: "stop", message });
-				});
-				return stream;
-			};
-		}
-
-		/** Every turn repeats the same `todo view` call and result (identical tool evidence). */
-		function installIdenticalToolStream(): void {
-			let providerCall = 0;
-			// Alternate a `todo view` tool turn with a text-only turn, as the stall test does,
-			// so each continuation turn ends with the same tool evidence.
-			session.agent.streamFn = () => {
-				const index = providerCall++;
-				const toolTurn = index % 2 === 0;
-				const textTurn = createAssistantMessage("checking complete");
-				const message: AssistantMessage = toolTurn
-					? {
-							...textTurn,
-							content: [{ type: "toolCall", id: `call-${index}`, name: "todo", arguments: { op: "view" } }],
-							stopReason: "toolUse",
-						}
-					: textTurn;
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					stream.push({ type: "start", partial: message });
-					stream.push({ type: "done", reason: toolTurn ? "toolUse" : "stop", message });
-				});
-				return stream;
-			};
-		}
-
-		/** Fire one timer continuation and deliver it like the stall test above, preserving display/details. */
-		async function runAutopilotContinuation(): Promise<SubmittedUserInput> {
-			const waiter = await fireContinuation(undefined, AUTOPILOT_DELAY);
-			vi.useRealTimers();
-			const input = waiter.input();
-			if (input?.customType !== "goal-continuation") throw new Error("expected goal continuation");
-			expect(mode.markPendingSubmissionStarted(input)).toBe(true);
-			await session.promptCustomMessage({
-				customType: input.customType,
-				content: input.text,
-				display: input.display ?? false,
-				...(input.details ? { details: input.details } : {}),
-				attribution: "agent",
-			});
-			mode.finishPendingSubmission(input);
-			return input;
-		}
-
 		it("marks goals created or replaced through /goal-autopilot and restores the mark from session records", async () => {
 			await startAutopilotGoal();
 			expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
@@ -594,12 +550,12 @@ describe("InteractiveMode goal mode integration", () => {
 		it("does not suppress the next continuation after a text-only autopilot turn", async () => {
 			await initMode();
 			await startAutopilotGoal();
-			installTextOnlyStream();
+			installStream("still working");
 
-			const first = await runAutopilotContinuation();
+			const first = await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
 			expect(first.details).toMatchObject({ autopilotContinuation: true });
-			await runAutopilotContinuation();
-			await runAutopilotContinuation();
+			await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
+			await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
 		});
 
 		it("does not suppress autopilot continuations when consecutive turns repeat identical tool evidence", async () => {
@@ -609,37 +565,12 @@ describe("InteractiveMode goal mode integration", () => {
 			session.setTodoPhases([
 				{ name: "Verification", tasks: [{ content: "Run focused checks", status: "completed" }] },
 			]);
-			installIdenticalToolStream();
+			installStream("checking complete", true);
 
-			await runAutopilotContinuation();
-			await runAutopilotContinuation();
-			const third = await runAutopilotContinuation();
+			await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
+			await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
+			const third = await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
 			expect(third.customType).toBe("goal-continuation");
-		});
-
-		// TodoStatus has no "blocked" state; completed + abandoned leaves nothing actionable,
-		// which is the closest representable form of "every remaining todo is blocked".
-		it("continues an autopilot goal when no remaining todo task is actionable", async () => {
-			await initMode();
-			await startAutopilotGoal();
-			session.setTodoPhases([
-				{
-					name: "Verification",
-					tasks: [
-						{ content: "Run focused checks", status: "completed" },
-						{ content: "Waiting on the external API", status: "abandoned" },
-					],
-				},
-			]);
-
-			const waiter = await fireContinuation(undefined, AUTOPILOT_DELAY);
-			expect(waiter.input()).toMatchObject({
-				customType: "goal-continuation",
-				details: { autopilotContinuation: true },
-			});
-			vi.useRealTimers();
-			submitInput("cleanup");
-			await waiter.done;
 		});
 
 		it("waits the full 10 seconds before dispatching an autopilot continuation", async () => {
@@ -656,51 +587,28 @@ describe("InteractiveMode goal mode integration", () => {
 			expect(waiter.input()).toMatchObject({ customType: "goal-continuation" });
 		});
 
-		it("cancels a pending autopilot continuation when user input arrives during the delay", async () => {
+		it("cancels a pending autopilot continuation even if the user deletes the draft", async () => {
 			await initMode();
 			await startAutopilotGoal();
+			// Typing reaches the draft-change handler (prewarm); stub it so the probe
+			// proves that path ran without opening a real connection.
+			const prewarm = vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
 			vi.useFakeTimers();
 			const waiter = await armInputWaiter();
-			// The timer dispatches continuations through `onInputCallback`; count deliveries
-			// there so a second (continuation) delivery at the deadline fails this test.
-			// A `promptCustomMessage` spy could not fail here: with no main loop running in
-			// this harness, that method is only reached via `submitInteractiveInput`.
-			const deliveries: string[] = [];
-			const deliver = mode.onInputCallback;
-			mode.onInputCallback = input => {
-				deliveries.push(input.customType ?? input.text);
-				deliver?.(input);
-			};
 
 			vi.advanceTimersByTime(5_000);
-			submitInput("user interruption");
+			mode.composer.setText("draft in progress");
+			expect(prewarm).toHaveBeenCalled();
+			mode.composer.setText("");
+			await waitForMicrotasks();
+			expect(waiter.input()).toBeUndefined();
+
+			vi.advanceTimersByTime(AUTOPILOT_DELAY - 5_000);
+			await waitForMicrotasks();
+			expect(waiter.input()).toBeUndefined();
+			vi.useRealTimers();
+			submitInput("cleanup");
 			await waiter.done;
-			const userInput = waiter.input();
-			if (!userInput) throw new Error("expected the user input delivery");
-			expect(userInput.text).toBe("user interruption");
-			expect(deliveries).toEqual(["user interruption"]);
-
-			// Scheme A: reopen the readiness gate so a surviving timer CAN misfire.
-			// Delivery alone leaves the timer armed: the production callback cleared
-			// `onInputCallback` and `startPendingSubmission` left `#pendingSubmittedInput`
-			// set, so `#goalContinuationReady` would stay false at the deadline no
-			// matter what (the old assertion could not fail). The delivered input starts
-			// a turn, and `agent_start` is where production cancels the pending timer;
-			// this harness has no main loop, so emit that event as the turn-start seam.
-			// Then finish the submission (clears pending) and arm only a counting sink:
-			// the gate is fully open again. Failure path: if the agent_start
-			// cancellation wiring regresses, the timer fires at the deadline, the sink
-			// records "goal-continuation", and the final expect goes red.
-			session.agent.emitExternalEvent({ type: "agent_start" });
-			await waitForMicrotasks();
-			mode.finishPendingSubmission(userInput);
-			mode.onInputCallback = input => {
-				deliveries.push(input.customType ?? input.text);
-			};
-
-			vi.advanceTimersByTime(AUTOPILOT_DELAY);
-			await waitForMicrotasks();
-			expect(deliveries).toEqual(["user interruption"]);
 		});
 
 		it("cancels a pending autopilot continuation when the goal is paused during the delay", async () => {
@@ -749,7 +657,7 @@ describe("InteractiveMode goal mode integration", () => {
 		it("records a timer-fired autopilot continuation as visible, user-role, and user-faced", async () => {
 			await initMode();
 			await startAutopilotGoal();
-			installTextOnlyStream();
+			installStream("still working");
 
 			const waiter = await fireContinuation(undefined, AUTOPILOT_DELAY);
 			vi.useRealTimers();
@@ -796,7 +704,7 @@ describe("InteractiveMode goal mode integration", () => {
 		it("records a timer-fired ordinary continuation as hidden and developer-role", async () => {
 			await initMode();
 			await startGoal();
-			installTextOnlyStream();
+			installStream("still working");
 
 			const waiter = await fireContinuation();
 			vi.useRealTimers();

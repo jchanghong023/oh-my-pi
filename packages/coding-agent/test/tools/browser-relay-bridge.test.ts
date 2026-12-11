@@ -2330,9 +2330,10 @@ describe("RelayBridge downloads", () => {
 			method: "OMP.allowDownloads",
 			params: { origin: "https://bank.example" },
 		});
-		expect(cdp.reply(permission)).toMatchObject({
-			error: { code: -32601, message: "'OMP.allowDownloads' wasn't found" },
-		});
+		await flush();
+		expect(ext.rpcs("allowDownloads").map(rpc => rpc.url)).toEqual(["https://bank.example"]);
+		await ack(bridge, ext, "allowDownloads");
+		expect(cdp.reply(permission)?.result).toEqual({ settings: [{}] });
 		const id = sendCdp(bridge, connId, {
 			method: "OMP.armDownloads",
 			params: { targetId: pageId(1), armed: true, wait: true, frames: [], filename: "march.csv" },
@@ -2349,7 +2350,8 @@ describe("RelayBridge downloads", () => {
 		await flush();
 		// The name was for one download: Chrome no longer holds its choice.
 		expect(ext.rpcs("nameDownloads").map(rpc => rpc.active)).toEqual([true, false]);
-		expect(ext.rpcs("allowDownloads")).toEqual([]);
+		// Only the explicit permission request above granted downloads; the wait itself did not.
+		expect(ext.rpcs("allowDownloads")).toHaveLength(1);
 	});
 
 	it("tells an extension installed before download tracking to update, without asking it", async () => {

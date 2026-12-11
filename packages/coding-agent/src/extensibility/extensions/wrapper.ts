@@ -26,7 +26,6 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
-import { getToolApprovalScope, withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
@@ -264,9 +263,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		const secrets = context?.toolSecrets;
-		if (!secrets) return this.#executeWithApprovalTargets(toolCallId, params, signal, onUpdate, context);
+		if (!secrets) return this.#execute(toolCallId, params, signal, onUpdate, context);
 		try {
-			const result = await this.#executeWithApprovalTargets(
+			const result = await this.#execute(
 				toolCallId,
 				params,
 				signal,
@@ -292,19 +291,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			safe.stack = stack;
 			throw safe;
 		}
-	}
-
-	#executeWithApprovalTargets(
-		toolCallId: string,
-		params: Static<TParameters>,
-		signal: AbortSignal | undefined,
-		onUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined,
-		context: AgentToolContext | undefined,
-	): Promise<AgentToolResult<TDetails, TParameters>> {
-		if (this.tool.bindApprovalTargets) {
-			return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
-		}
-		return this.#execute(toolCallId, params, signal, onUpdate, context);
 	}
 
 	#observableArgs(params: unknown, context: AgentToolContext | undefined): Record<string, unknown> {
@@ -448,23 +434,17 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Check the actual target against local policy, but never let a masked target
 		// consume or create a cached grant, or reuse approval of different ACP input.
 		const privateApproval = privateParams !== effectiveParams || observableArgs !== displayedArgs;
-		// A delegated approval made before an opt-in binding cannot authorize its resolved targets.
 		const acpBypass =
-			this.tool.bindApprovalTargets === undefined &&
 			!privateApproval &&
 			context !== undefined &&
 			Object.hasOwn(context, "acpApprovedArgs") &&
 			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
 		const resolvedArgs = approvalArgs(privateParams, context);
-		if (this.tool.bindApprovalTargets) {
-			const scope = getToolApprovalScope()!;
-			try {
-				scope.binding = (await this.tool.bindApprovalTargets(resolvedArgs, signal)) ?? undefined;
-				signal?.throwIfAborted();
-			} catch (error) {
-				cancelPreflight();
-				throw error;
-			}
+		try {
+			this.tool.bindApprovalTargets?.(resolvedArgs);
+		} catch (error) {
+			cancelPreflight();
+			throw error;
 		}
 		const resolved = resolveApproval(
 			this.tool,

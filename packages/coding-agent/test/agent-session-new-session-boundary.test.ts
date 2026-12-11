@@ -304,6 +304,26 @@ describe("AgentSession.newSession boundary", () => {
 		},
 	);
 
+	it("forks a whole session through the SDK Team lifecycle even while vibe mode is active", async () => {
+		let beforeSwitchCalls = 0;
+		let afterSwitchCalls = 0;
+		const { session, sessionManager, previousId } = await sdkTeamTransitionHarness({
+			beforeSwitch: async () => {
+				beforeSwitchCalls++;
+			},
+			afterSwitch: async () => {
+				afterSwitchCalls++;
+			},
+		});
+		await session.setVibeModeState({ enabled: true });
+
+		expect(await session.fork()).toBe(true);
+
+		expect(beforeSwitchCalls).toBe(1);
+		expect(afterSwitchCalls).toBe(1);
+		expect(sessionManager.getSessionId()).not.toBe(previousId);
+	});
+
 	it("reconnects and reconciles when abort rejects after newSession disconnects the agent", async () => {
 		const { agent, session, sessionManager } = await createHarness();
 		const failure = new Error("abort refused");

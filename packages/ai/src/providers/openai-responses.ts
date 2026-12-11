@@ -700,6 +700,8 @@ interface ResponsesAttemptContext {
 	 * the map entry since (a model switch), and a retry must not put a fresh one back under that key.
 	 */
 	providerSessionState?: OpenAIResponsesProviderSessionState;
+	/** Zero-based count of requests issued for this stream; drives the tiered first-event budget. */
+	attempt?: number;
 }
 
 function isPreSendTransportFallback(error: unknown, signal: AbortSignal): boolean {
@@ -809,11 +811,18 @@ const streamOpenAIResponsesOnce = (
 				: "sse";
 			const idleTimeoutMs =
 				options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs);
-			const firstEventTimeoutMs =
+			let streamAttempt = attemptContext.attempt ?? 0;
+			let firstEventTimeoutMs =
 				options?.streamFirstEventTimeoutMs ??
-				getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, model.compat.streamFirstEventTimeoutMs);
-			const requestTimeoutMs =
+				getOpenAIStreamFirstEventTimeoutMs(
+					idleTimeoutMs,
+					model.compat.streamFirstEventTimeoutMs,
+					streamAttempt,
+					options?.streamIdleTimeoutMs !== undefined,
+				);
+			let requestTimeoutMs =
 				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
+			attemptContext.attempt = streamAttempt + 1;
 			if (attemptContext.mode === "websocket") {
 				const endpoint = new URL(requestUrl);
 				const scope = {
@@ -974,6 +983,18 @@ const streamOpenAIResponsesOnce = (
 				);
 				activeRequestParams = requestParams;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
+				firstEventTimeoutMs =
+					options?.streamFirstEventTimeoutMs ??
+					getOpenAIStreamFirstEventTimeoutMs(
+						idleTimeoutMs,
+						model.compat.streamFirstEventTimeoutMs,
+						streamAttempt,
+						options?.streamIdleTimeoutMs !== undefined,
+					);
+				requestTimeoutMs =
+					firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
+				streamAttempt++;
+				attemptContext.attempt = streamAttempt;
 				let requestTimeout: NodeJS.Timeout | undefined;
 				if (!useWebSocket && requestTimeoutMs !== undefined) {
 					requestTimeout = setTimeout(

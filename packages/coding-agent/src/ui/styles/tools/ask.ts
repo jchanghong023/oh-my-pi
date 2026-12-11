@@ -264,9 +264,14 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 	const width = cx.width;
 	const inner = frameInner(width);
 	const expanded = isExpanded(props);
-	const content = term.answers.flatMap(answer => answerRows(theme, answer, inner, expanded));
-	if (term.timedOut)
+	const answers = term.answers;
+	const content = answers.flatMap(answer => answerRows(theme, answer, inner, expanded));
+	if (term.timedOut && answers.length > 0)
 		content.push(...hangingWrap(" ", " ", theme.fg("dim", "auto-selected after timeout — not a user choice"), inner));
+	else if (term.timedOut)
+		content.push(
+			...hangingWrap(" ", " ", theme.fg("dim", "timed out before an answer — no answer was given"), inner),
+		);
 	const glyph = term.timedOut ? statusIcon(cx, "warning") : theme.fg("accent", theme.symbols.symbol("tool.ask"));
 	return {
 		rows: frameRows(theme, width, {

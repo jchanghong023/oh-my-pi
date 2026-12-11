@@ -782,11 +782,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	get availableSlots(): number {
 		if (this.#disposed) return 0;
-		let available = this.#maxRunningJobs;
-		for (const job of this.#jobs.values()) {
-			if (job.status === "running" && !job.queued) available--;
-		}
-		return Math.max(0, available);
+		return Math.max(0, this.#maxRunningJobs - this.#runningJobCount());
 	}
 
 	/**

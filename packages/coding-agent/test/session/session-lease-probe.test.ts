@@ -234,6 +234,72 @@ try {
 		},
 	);
 
+	it.skipIf(process.platform === "win32" || process.geteuid?.() === 0)(
+		"degrades to the config-root owners dir when the system temp namespace is unwritable or unsafe, and fails closed when both are unavailable",
+		async () => {
+			for (const mode of ["unwritable", "unsafe"] as const) {
+				using temp = TempDir.createSync("@omp-lease-degraded-");
+				const config = temp.join("config");
+				const env = isolatedOwnershipEnv(temp, config);
+				const systemTemp = env.PI_TEST_SESSION_OWNERS_TMP!;
+				fs.chmodSync(systemTemp, mode === "unwritable" ? 0o500 : 0o755);
+				try {
+					const child = await spawnScript(
+						temp,
+						"create-degraded",
+						uniqueId(`degraded-${mode}`),
+						`import { SessionManager } from ${JSON.stringify(SESSION_MANAGER_MODULE)};
+import * as fs from "node:fs";
+import * as path from "node:path";
+const manager = SessionManager.create(${JSON.stringify(temp.path())});
+try {
+	await manager.ensureOnDisk();
+	const fallback = path.join(process.env.HOME as string, ".omp", "run", "session-owners");
+	const entries = fs.existsSync(fallback) ? fs.readdirSync(fallback) : [];
+	process.stdout.write(JSON.stringify({ file: manager.getSessionFile(), entries }));
+} finally {
+	await manager.close();
+}`,
+						env,
+					);
+					const { file, entries } = JSON.parse(await outputOf(child)) as { file: string; entries: string[] };
+					expect(file).toStartWith(`${config}${path.sep}`);
+					expect(await Bun.file(file).exists()).toBe(true);
+					expect(entries.some(entry => entry.endsWith(".draft.json"))).toBe(true);
+					expect(fs.existsSync(path.join(systemTemp, `omp-session-owners-${process.geteuid!()}`))).toBe(false);
+				} finally {
+					fs.chmodSync(systemTemp, 0o700);
+				}
+			}
+			using temp = TempDir.createSync("@omp-lease-degraded-closed-");
+			const env = isolatedOwnershipEnv(temp, temp.join("config"));
+			const systemTemp = env.PI_TEST_SESSION_OWNERS_TMP!;
+			const homeConfig = path.join(env.HOME, ".omp");
+			fs.mkdirSync(homeConfig, { mode: 0o500 });
+			fs.chmodSync(systemTemp, 0o755);
+			try {
+				const child = await spawnScript(
+					temp,
+					"both-broken",
+					uniqueId("both-broken"),
+					`try {
+	new FileSessionStorage().claimSession(process.argv[2], process.argv[3]);
+	process.stdout.write(JSON.stringify({ error: "none" }));
+} catch (e) {
+	process.stdout.write(JSON.stringify({ error: (e as Error).name }));
+}`,
+					env,
+				);
+				const { error } = JSON.parse(await outputOf(child)) as { error: string };
+				expect(error).toBe("SessionLeaseUnavailableError");
+			} finally {
+				fs.chmodSync(systemTemp, 0o700);
+				fs.chmodSync(homeConfig, 0o700);
+			}
+		},
+		30_000,
+	);
+
 	it("contends on the same absolute journal across distinct writable config roots and read-only HOME", async () => {
 		using temp = TempDir.createSync("@omp-lease-cross-root-");
 		const id = uniqueId("cross-root");

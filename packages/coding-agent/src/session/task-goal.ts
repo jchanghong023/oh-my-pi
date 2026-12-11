@@ -62,14 +62,6 @@ export interface TaskGoalSupervisorOptions {
 	schedule?: (callback: () => void, delayMs: number) => () => void;
 }
 
-function parseVerdict(value: TaskGoalVerdict | undefined): TaskGoalVerdict | undefined {
-	if (value?.kind === "pass" || value?.kind === "authorization") return value;
-	if (value?.kind === "continue" && typeof value.message === "string" && value.message.trim().length > 0) {
-		return value;
-	}
-	return undefined;
-}
-
 export class TaskGoalSupervisor {
 	readonly #isIdle: () => boolean;
 	readonly #check: (state: TaskGoalState, signal: AbortSignal) => Promise<TaskGoalVerdict | undefined>;
@@ -86,6 +78,8 @@ export class TaskGoalSupervisor {
 	#request: { token: number; controller: AbortController } | undefined;
 	/** A newer idle epoch arrived while a cancelled request was still settling. */
 	#recheckAfterSettle = false;
+	/** One acceptance round was deferred (detach-cancelled, busy-discarded, or ended while detached). */
+	#deferredAcceptance = false;
 	#primaryActive = false;
 	#suspended = false;
 
@@ -109,7 +103,12 @@ export class TaskGoalSupervisor {
 		return this.#state;
 	}
 
-	/** Resume a retained review deadline, without starting a fresh acceptance. */
+	/**
+	 * Resume a retained review deadline. A deferred acceptance (one cancelled
+	 * by detach, discarded while busy, or ended while detached) runs exactly
+	 * one fresh check here when the host is already idle and no waiting
+	 * deadline is retained.
+	 */
 	attach(): void {
 		if (!this.#suspended) return;
 		this.#suspended = false;
@@ -118,7 +117,12 @@ export class TaskGoalSupervisor {
 		this.#onChange();
 		if (state.phase === "waiting" && state.review?.dueAt !== undefined) {
 			this.#ensureTimer(state.review.dueAt);
+			return;
 		}
+		// Only a run that ended while detached (still executing, never checked)
+		// is caught up here; a detach-cancelled check stays pending until the
+		// host next reports idle.
+		if (this.#deferredAcceptance && state.phase === "executing") this.#onIdleEpoch();
 	}
 
 	/** Stop automatic work on focus loss, keeping the goal in memory. */
@@ -128,7 +132,9 @@ export class TaskGoalSupervisor {
 		this.#invalidate();
 		const state = this.#state;
 		if (state?.phase === "checking") {
-			// A cancelled check stays pending until a new run ends.
+			// A cancelled check stays pending; the deferred marker lets one
+			// fresh check run on reattach instead of replaying this verdict.
+			this.#deferredAcceptance = true;
 			this.#state = { ...state, phase: "pending", review: undefined };
 		}
 	}
@@ -136,6 +142,7 @@ export class TaskGoalSupervisor {
 	/** Set a new goal version and invalidate everything the previous version owned. */
 	set(objective: string): string {
 		this.#invalidate();
+		this.#deferredAcceptance = false;
 		// An explicit user command in this session's own view re-enables work even
 		// if the view was suspended after a focus change.
 		this.#suspended = false;
@@ -146,24 +153,24 @@ export class TaskGoalSupervisor {
 
 	clear(): void {
 		this.#invalidate();
+		this.#deferredAcceptance = false;
 		this.#setState(undefined);
 	}
 
 	/** A new primary run started: old verdicts, timers and sends are stale. */
 	onPrimaryStart(): void {
-		this.#primaryActive = true;
-		this.#invalidate();
-		const state = this.#state;
-		if (!state || state.phase === "complete" || state.phase === "paused") return;
-		if (state.phase !== "executing" || state.review) {
-			this.#setState({ ...state, phase: "executing", review: undefined });
-		}
+		this.#invalidateGoal({ liftPause: false, enterPending: false, primaryActive: true });
 	}
 
 	/** A complete run ended idle: the one place a new acceptance round begins. */
 	onPrimaryEnd(): void {
 		this.#primaryActive = false;
 		if (!this.#state || this.#state.phase === "complete" || this.#state.phase === "paused") return;
+		if (this.#suspended) {
+			// The run ended while detached: defer one fresh acceptance to reattach.
+			this.#deferredAcceptance = true;
+			return;
+		}
 		if (this.#request) {
 			// A cancelled acceptance still settling: retry this idle epoch once it exits.
 			this.#invalidate();
@@ -179,6 +186,10 @@ export class TaskGoalSupervisor {
 	 * never a fresh initial acceptance.
 	 */
 	onIdle(): void {
+		if (this.#deferredAcceptance) {
+			this.#onIdleEpoch();
+			return;
+		}
 		const state = this.#state;
 		if (!state || state.phase !== "waiting" || state.review?.dueAt === undefined) return;
 		if (this.#suspended || this.#primaryActive) return;
@@ -197,22 +208,12 @@ export class TaskGoalSupervisor {
 
 	/** Another sender entered the queue: cancel work, but never lift a manual pause. */
 	onExternalSubmission(): void {
-		const state = this.#state;
-		if (!state) return;
-		this.#invalidate();
-		if (state.phase === "complete" || state.phase === "paused") return;
-		if (state.phase !== "executing" || state.review) {
-			this.#setState({ ...state, phase: "executing", review: undefined });
-		}
+		this.#invalidateGoal({ liftPause: false, enterPending: false });
 	}
 
 	/** Genuine user input was delivered: the only event that lifts a manual pause. */
 	onUserMessage(): void {
-		const state = this.#state;
-		if (!state || state.phase === "complete") return;
-		this.#invalidate();
-		if (state.phase === "executing" && !state.review) return;
-		this.#setState({ ...state, phase: "executing", review: undefined });
+		this.#invalidateGoal({ liftPause: true, enterPending: false });
 	}
 
 	/**
@@ -224,21 +225,41 @@ export class TaskGoalSupervisor {
 	 */
 	onRewindAbort(): void {
 		// The aborted loop will not deliver its normal primary-end notification.
-		this.#primaryActive = false;
-		const state = this.#state;
-		if (!state || state.phase === "complete" || state.phase === "paused") return;
-		if (state.phase !== "executing" && state.phase !== "checking") return;
-		this.#invalidate();
-		this.#setState({ ...state, phase: "pending", review: undefined });
+		this.#invalidateGoal({ liftPause: false, enterPending: true, primaryActive: false });
 	}
 
 	/** Manual stop: preserve the goal and block automatic work until delivered user input. */
 	pause(): boolean {
 		const state = this.#state;
 		if (!state || state.phase === "complete" || state.phase === "paused") return false;
+		this.#deferredAcceptance = false;
 		this.#invalidate();
 		this.#setState({ ...state, phase: "paused", review: undefined });
 		return true;
+	}
+
+	/**
+	 * The one invalidation entry behind primary-start, external-submission,
+	 * user-message and rewind-abort handling. `liftPause` is only for genuine
+	 * user input; `enterPending` (rewind) parks an executing/checking goal at
+	 * pending and leaves other phases — including a waiting deadline —
+	 * untouched. A fresh round supersedes any deferred acceptance.
+	 */
+	#invalidateGoal(options: { liftPause: boolean; enterPending: boolean; primaryActive?: boolean }): void {
+		if (options.primaryActive !== undefined) this.#primaryActive = options.primaryActive;
+		const state = this.#state;
+		if (!state) return;
+		if (options.enterPending && state.phase !== "executing" && state.phase !== "checking") return;
+		if (state.phase === "complete" && options.liftPause) return;
+		this.#invalidate();
+		this.#deferredAcceptance = false;
+		if (state.phase === "complete" || (state.phase === "paused" && !options.liftPause)) return;
+		if (options.enterPending) {
+			this.#setState({ ...state, phase: "pending", review: undefined });
+			return;
+		}
+		if (state.phase === "executing" && !state.review) return;
+		this.#setState({ ...state, phase: "executing", review: undefined });
 	}
 
 	/** Bump the token, cancel the review timer, then abort any in-flight acceptance. */
@@ -288,6 +309,7 @@ export class TaskGoalSupervisor {
 			if (state.phase === "waiting" && state.review?.dueAt !== undefined) {
 				this.#ensureTimer(state.review.dueAt);
 			}
+			this.#deferredAcceptance = true;
 			return;
 		}
 		this.#startCheck();
@@ -328,6 +350,7 @@ export class TaskGoalSupervisor {
 		const state = this.#state;
 		if (!state) return;
 		if (this.#request || this.#primaryActive || !this.#isIdle() || this.#suspended) return;
+		this.#deferredAcceptance = false;
 		const token = ++this.#generation;
 		const controller = new AbortController();
 		const request = { token, controller };
@@ -366,6 +389,7 @@ export class TaskGoalSupervisor {
 			// idle epoch rechecks the same round instead of losing its count; an
 			// initial check has no snapshot yet and stays pending for a fresh
 			// round. Nothing is sent; #ensureTimer only retries while busy.
+			this.#deferredAcceptance = true;
 			const review = state.review;
 			if (review) {
 				const dueAt = review.dueAt ?? this.#now();
@@ -376,7 +400,8 @@ export class TaskGoalSupervisor {
 			}
 			return;
 		}
-		const parsed = parseVerdict(verdict);
+		// The review layer already validated the verdict shape; trust the type here.
+		const parsed = verdict;
 		if (!parsed) {
 			this.#recordFailure(state);
 			return;

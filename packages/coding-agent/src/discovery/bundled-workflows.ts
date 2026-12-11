@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { registerProvider } from "../capability";
 import { type Skill, skillCapability } from "../capability/skill";
 import type { LoadContext, LoadResult } from "../capability/types";
+import { BUNDLED_WORKFLOW_DISCOVERY_NAMES } from "../spec-driven/bundled-workflow-inventory";
 import { getBundledWorkflowRoot } from "../spec-driven/bundled-workflows";
 import { scanSkillsFromDir } from "./helpers";
 
@@ -24,8 +25,9 @@ const DESCRIPTION = "Bundled OpenSpec and Superpowers skills";
 // Lowest priority: any authored user/project skill with the same name wins.
 const PRIORITY = 1;
 
-const WORKFLOWS = ["openspec", "superpowers"] as const;
-type BundledWorkflow = (typeof WORKFLOWS)[number];
+export { BUNDLED_WORKFLOW_DISCOVERY_NAMES };
+
+type BundledWorkflow = (typeof BUNDLED_WORKFLOW_DISCOVERY_NAMES)[number];
 
 async function loadWorkflowSkills(ctx: LoadContext, workflow: BundledWorkflow): Promise<LoadResult<Skill>> {
 	let root: string;
@@ -54,7 +56,9 @@ async function loadWorkflowSkills(ctx: LoadContext, workflow: BundledWorkflow): 
 }
 
 export async function loadBundledWorkflowSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
-	const results = await Promise.all(WORKFLOWS.map(workflow => loadWorkflowSkills(ctx, workflow)));
+	const results = await Promise.all(
+		BUNDLED_WORKFLOW_DISCOVERY_NAMES.map(workflow => loadWorkflowSkills(ctx, workflow)),
+	);
 	return {
 		items: results.flatMap(result => result.items),
 		warnings: results.flatMap(result => result.warnings ?? []),

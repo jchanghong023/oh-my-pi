@@ -396,6 +396,8 @@ export const openaiResponsesRequestSchema = type({
 	"text?": "unknown",
 	"top_logprobs?": "unknown",
 	"truncation?": "unknown",
+	"thinking_probe?": "boolean",
+	"thinkingProbe?": "boolean",
 });
 
 export type OpenAIResponsesTool = ResponsesTool;

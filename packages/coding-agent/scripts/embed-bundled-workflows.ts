@@ -1,6 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+	BUNDLED_WORKFLOW_DISCOVERY_NAMES,
+	SUPERPOWERS_SCRIPT_PATHS,
+} from "../src/spec-driven/bundled-workflow-inventory";
+import {
 	BUNDLED_WORKFLOW_MARKERS,
 	BUNDLED_WORKFLOW_NAMES,
 	bundledWorkflowArchiveDigest,
@@ -66,6 +70,8 @@ async function generate(): Promise<Record<string, string | Uint8Array>> {
 		files,
 	);
 
+	await checkBundledWorkflowConsistency(files.keys());
+
 	const sorted: Record<string, Uint8Array> = {};
 	for (const relative of Array.from(files.keys()).sort()) sorted[relative] = files.get(relative)!;
 	const archive = await new Bun.Archive(sorted, { compress: "gzip", level: GZIP_LEVEL }).bytes();
@@ -88,6 +94,51 @@ async function assertVendoredRoot(name: (typeof BUNDLED_WORKFLOW_NAMES)[number])
 		if (await Bun.file(path.join(root, ...marker.split("/"))).exists()) continue;
 		throw new Error(`Cannot embed bundled ${name} resources: missing ${path.join(root, marker)}`);
 	}
+}
+
+/**
+ * Build-time consistency gate: collected members must agree with
+ * `BUNDLED_WORKFLOW_NAMES`/markers, the discovery skill list, the Superpowers
+ * script whitelist, and the on-disk `vendor/` tree. Fails naming every diff.
+ */
+export async function checkBundledWorkflowConsistency(collected: Iterable<string>): Promise<void> {
+	const paths = new Set(collected);
+	const problems: string[] = [];
+	const names = BUNDLED_WORKFLOW_NAMES.join(", ");
+	const roots = new Set(Array.from(paths, relative => relative.split("/")[0]!));
+	for (const name of BUNDLED_WORKFLOW_NAMES) {
+		if (!roots.has(name))
+			problems.push(`bundled workflow "${name}" has no collected files (expected top-level roots: ${names})`);
+	}
+	for (const root of roots) {
+		if (!(BUNDLED_WORKFLOW_NAMES as readonly string[]).includes(root))
+			problems.push(`collected root "${root}" is not listed in BUNDLED_WORKFLOW_NAMES (${names})`);
+	}
+	for (const name of BUNDLED_WORKFLOW_NAMES) {
+		for (const marker of BUNDLED_WORKFLOW_MARKERS[name]) {
+			if (!paths.has(`${name}/${marker}`))
+				problems.push(
+					`marker "${marker}" of bundled workflow "${name}" was not collected (expected ${name}/${marker})`,
+				);
+		}
+		const vendorDir = path.join(vendorRoot, name);
+		const stat = await fs.stat(vendorDir).catch(() => undefined);
+		if (!stat?.isDirectory()) problems.push(`vendor tree is missing the "${name}" directory at ${vendorDir}`);
+	}
+	for (const name of BUNDLED_WORKFLOW_DISCOVERY_NAMES) {
+		if (!(BUNDLED_WORKFLOW_NAMES as readonly string[]).includes(name))
+			problems.push(`discovery workflow "${name}" is not listed in BUNDLED_WORKFLOW_NAMES (${names})`);
+		if (!Array.from(paths).some(relative => relative.startsWith(`${name}/skills/`)))
+			problems.push(`discovery workflow "${name}" has no collected skills under ${name}/skills/`);
+	}
+	for (const script of SUPERPOWERS_SCRIPT_PATHS) {
+		if (!paths.has(`superpowers/${script}`))
+			problems.push(`superpowers script whitelist entry "${script}" is not collected as superpowers/${script}`);
+	}
+	if (problems.length > 0)
+		throw new Error(
+			`Bundled workflow consistency check failed:\n${problems.map(problem => `- ${problem}`).join("\n")}`,
+		);
 }
 
 async function copyFile(source: string, relative: string, files: Map<string, Uint8Array>): Promise<void> {

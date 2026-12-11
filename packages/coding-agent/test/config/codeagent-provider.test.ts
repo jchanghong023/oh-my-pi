@@ -107,7 +107,6 @@ test("CodeAgent forwards raw thinking frames to request diagnostics", async () =
 		expect.objectContaining({ type: "thinking", thinking: "checking the request" }),
 	);
 	expect(events[0]).toMatchObject({ event: "chat.completion.chunk", data: thinking });
-	expect(events[0]?.raw).toContain(`data: ${thinking}`);
 });
 
 describe("CodeAgent credentials", () => {

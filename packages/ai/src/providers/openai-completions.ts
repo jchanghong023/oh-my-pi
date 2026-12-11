@@ -1055,6 +1055,7 @@ const streamOpenAICompletionsOnce = (
 	model: Model<"openai-completions">,
 	context: Context,
 	options?: OpenAICompletionsOptions,
+	attempt = 0,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
 
@@ -1087,10 +1088,16 @@ const streamOpenAICompletionsOnce = (
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const idleTimeoutFallbackMs = model.compat.streamIdleTimeoutMs;
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs(idleTimeoutFallbackMs);
-			const firstEventTimeoutMs =
+			let streamAttempt = attempt;
+			let firstEventTimeoutMs =
 				options?.streamFirstEventTimeoutMs ??
-				getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, model.compat.streamFirstEventTimeoutMs);
-			const requestTimeoutMs =
+				getOpenAIStreamFirstEventTimeoutMs(
+					idleTimeoutMs,
+					model.compat.streamFirstEventTimeoutMs,
+					streamAttempt,
+					options?.streamIdleTimeoutMs !== undefined,
+				);
+			let requestTimeoutMs =
 				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
 			const promptCacheSessionId = getOpenAIPromptCacheKey(options);
 			const {
@@ -1165,6 +1172,17 @@ const streamOpenAICompletionsOnce = (
 					headers: requestHeaders,
 					body: params,
 				};
+				firstEventTimeoutMs =
+					options?.streamFirstEventTimeoutMs ??
+					getOpenAIStreamFirstEventTimeoutMs(
+						idleTimeoutMs,
+						model.compat.streamFirstEventTimeoutMs,
+						streamAttempt,
+						options?.streamIdleTimeoutMs !== undefined,
+					);
+				requestTimeoutMs =
+					firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
+				streamAttempt++;
 				let requestTimeout: NodeJS.Timeout | undefined;
 				if (requestTimeoutMs !== undefined) {
 					requestTimeout = setTimeout(
@@ -2279,11 +2297,19 @@ function resolveOpenAICompletionsCompat(model: Model<"openai-completions">): Mod
  */
 export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (model, context, options) => {
 	const resolvedModel = resolveOpenAICompletionsCompat(model);
-	return withReplaySafeStreamRetry(resolvedModel, context, options, streamOpenAICompletionsOnce, {
-		retryEmptyCompletion: true,
-		retryProviderErrors: options?.maxHttpAttempts === undefined,
-		maxProviderErrorRetries: 1,
-	});
+	let replayAttempt = 0;
+	return withReplaySafeStreamRetry(
+		resolvedModel,
+		context,
+		options,
+		(attemptModel, attemptContext, attemptOptions) =>
+			streamOpenAICompletionsOnce(attemptModel, attemptContext, attemptOptions, replayAttempt++),
+		{
+			retryEmptyCompletion: true,
+			retryProviderErrors: options?.maxHttpAttempts === undefined,
+			maxProviderErrorRetries: 1,
+		},
+	);
 };
 
 function createRequestSetup(

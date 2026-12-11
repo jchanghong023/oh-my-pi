@@ -6,6 +6,6 @@ export interface AskToolDetails {
 	answers: FormAnswer[];
 	/** Notes attached to chosen options and cards; separate from the answer data. */
 	notes?: OptionNote[];
-	/** The deadline submitted the form's current values instead of the user. */
+	/** The deadline submitted the form's current values instead of the user; unset when a timeout left a required field empty and no answer was given. */
 	timedOut?: boolean;
 }

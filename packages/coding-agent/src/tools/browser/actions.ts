@@ -8,6 +8,7 @@ import { AgentRegistry } from "../../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../../registry/persisted-agents";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
+import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
 import {
 	type CdpTarget,
 	dedupeRelayTargets,
@@ -25,7 +26,7 @@ import {
 	normalizeConnectedCdpUrl,
 	releaseBrowser,
 } from "./registry";
-import { chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
+import { browserConnection, chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
 import { type EmulationViewport, viewportSchema } from "./viewport";
 import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
@@ -91,7 +92,9 @@ const tabCallStepSchema = type({
 });
 
 const browserSchema = type({
-	action: type("'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets'").describe("operation"),
+	action: type(
+		"'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets' | 'chromeDialogs' | 'answerChromeDialog' | 'allowDownloads'",
+	).describe("operation"),
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
 	"app?": type("string").describe(
@@ -128,6 +131,9 @@ const browserSchema = type({
 	"persist?": type("boolean").describe(
 		"keep tab live across turn settle and idle close; on a relay tab omp opened, keep it open after the session ends",
 	),
+	"dialog?": type("string").describe("answerChromeDialog: the popup id browser.chromeDialogs() listed"),
+	"button?": type("string").describe("answerChromeDialog: the button to press, or 'Escape'"),
+	"origin?": type("string").describe("allowDownloads: the site (origin or URL) that may download several files"),
 });
 
 export type BrowserParams = typeof browserSchema.infer;
@@ -172,6 +178,12 @@ export function describeBrowserCall(parameters: unknown, result: AgentToolResult
 			return "tabs";
 		case "targets":
 			return "targets";
+		case "chromeDialogs":
+			return "chromeDialogs";
+		case "answerChromeDialog":
+			return `answerChromeDialog(${JSON.stringify(parsed.dialog ?? "")}, ${JSON.stringify(parsed.button ?? "")})`;
+		case "allowDownloads":
+			return `allowDownloads(${JSON.stringify(parsed.origin ?? "")})`;
 	}
 }
 
@@ -301,6 +313,17 @@ export async function invokeBrowser(
 				return toolResult(details).done();
 			case "targets":
 				return await listTargets(session, parsed, details, timeoutMs, context.signal);
+			case "chromeDialogs":
+				details.value = await listChromeDialogs();
+				return toolResult(details).done();
+			case "answerChromeDialog":
+				if (parsed.dialog === undefined || parsed.button === undefined) {
+					throw new ToolError("browser.answerChromeDialog() needs a popup id and a button name");
+				}
+				details.value = await answerChromeDialog(parsed.dialog, parsed.button);
+				return toolResult(details).done();
+			case "allowDownloads":
+				return await allowDownloads(session, parsed, details, timeoutMs, context.signal);
 			case "run":
 			case "call":
 				return await runBrowser(session, name, parsed, details, timeoutMs, context);
@@ -895,6 +918,77 @@ async function listTargets(
 	} catch (error) {
 		if (signal?.aborted) throw error instanceof ToolAbortError ? error : new ToolAbortError();
 		if (timeoutSignal.aborted) throw new ToolError(`Listing browser targets timed out after ${timeoutMs}ms`);
+		throw error;
+	}
+}
+
+/**
+ * Let `params.origin` start several downloads in the user's Chrome without its "download multiple files" prompt:
+ * the relay sets Chrome's automatic-downloads setting for the site. Only the relay reaches Chrome's settings.
+ */
+async function allowDownloads(
+	session: ToolSession,
+	params: BrowserParams,
+	details: BrowserPreludeDetails,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<AgentToolResult<unknown>> {
+	let origin = "null";
+	try {
+		origin = new URL(params.origin ?? "").origin;
+	} catch {}
+	if (origin === "null") {
+		throw new ToolError(
+			`browser.allowDownloads() expects a site, such as "https://bank.example", got ${JSON.stringify(params.origin ?? "")}`,
+		);
+	}
+	const tab = params.app === undefined ? getTab(details.name) : undefined;
+	// This is a browser-level setting: it neither drives nor closes the tab, so reuse any alive relay tab's handle
+	// (even another agent's) instead of claiming the tab, which would refuse a shared `main`.
+	const boundRelay = tab?.state === "alive" && tab.browser.kind.kind === "relay" ? tab : undefined;
+	const resolved =
+		boundRelay?.browser.kind ?? (await resolveBrowserKind({ ...params, app: params.app ?? "relay" }, session));
+	if (resolved.kind !== "relay") {
+		throw new ToolError(
+			`browser.allowDownloads() sets the user's Chrome's automatic-downloads setting through the omp relay (app: "relay"); ${describeKind(resolved)} asks nobody before a download, so it has no such setting.`,
+		);
+	}
+	details.browser = resolved.kind;
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const callSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+	try {
+		const wslRelay = !boundRelay && automaticWslRelay(resolved, session);
+		const kind = wslRelay ? await resolveWslRelay(wslRelay, callSignal) : resolved;
+		const handle =
+			boundRelay?.browser ??
+			(await untilAborted(callSignal, () => acquireBrowser(kind, { cwd: session.cwd, signal: callSignal })));
+		holdBrowser(handle);
+		try {
+			if (!("browser" in handle)) throw new ToolError(`${describeKind(kind)} has no download settings.`);
+			const connection = browserConnection(handle.browser);
+			// Puppeteer's protocol map cannot express the relay-private method; the send signature is otherwise the same.
+			const send = connection.send as unknown as (
+				this: typeof connection,
+				method: string,
+				params: Record<string, unknown>,
+			) => Promise<unknown>;
+			const reply = await untilAborted(callSignal, () => send.call(connection, "OMP.allowDownloads", { origin }));
+			const settings = isRecord(reply) && Array.isArray(reply.settings) ? reply.settings : [];
+			details.value = settings;
+			const unknown = settings.some(setting => isRecord(setting) && setting.setting === null);
+			const blocked = settings.some(setting => isRecord(setting) && setting.setting === "block");
+			const text = blocked
+				? `Chrome still blocks ${origin} from starting several downloads: a policy holds the setting.`
+				: unknown
+					? `Chrome exposes no content settings to the omp extension in this browser, so omp could not change the setting for ${origin}; run \`omp browser-relay install\` and reload the extension in chrome://extensions.`
+					: `${origin} may now download several files without Chrome's "download multiple files" prompt.`;
+			return toolResult(details).text(text).done();
+		} finally {
+			await releaseBrowser(handle, { kill: false });
+		}
+	} catch (error) {
+		if (signal?.aborted) throw error instanceof ToolAbortError ? error : new ToolAbortError();
+		if (timeoutSignal.aborted) throw new ToolError(`browser.allowDownloads() timed out after ${timeoutMs}ms`);
 		throw error;
 	}
 }

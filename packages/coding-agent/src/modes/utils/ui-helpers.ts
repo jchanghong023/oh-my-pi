@@ -235,6 +235,14 @@ export function imageLinksForMessage(
 	});
 }
 
+/** The one `UiHelpers` instance registered for each mode context; its queued-LoopN state is per-context singleton state. */
+const sharedByContext = new WeakMap<InteractiveModeContext, UiHelpers>();
+
+/** Return the context's sole `UiHelpers`, creating and registering it on first use. */
+export function sharedUiHelpers(ctx: InteractiveModeContext): UiHelpers {
+	return sharedByContext.get(ctx) ?? new UiHelpers(ctx);
+}
+
 export class UiHelpers {
 	/**
 	 * Tail of the transcript-replay chain. A replay stages the transcript and swaps the live block
@@ -261,7 +269,9 @@ export class UiHelpers {
 	/** Session and model the last active-model notice named; cleared while no declaring provider serves. */
 	#activeModelNoticeKey: string | undefined;
 
-	constructor(private ctx: InteractiveModeContext) {}
+	constructor(private ctx: InteractiveModeContext) {
+		sharedByContext.set(ctx, this);
+	}
 
 	/**
 	 * Show a status message in the chat.

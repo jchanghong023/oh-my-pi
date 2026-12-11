@@ -44,6 +44,13 @@ export function isDocumentMode(session: Pick<ToolSession, "getVibeModeState">): 
 	return getDocumentMode(session) !== undefined;
 }
 
+/** Equality that is case- and separator-insensitive on Windows (where paths are), exact elsewhere. */
+function equalWin32(left: string, right: string): boolean {
+	if (process.platform !== "win32") return left === right;
+	const normalize = (value: string) => value.replaceAll("/", "\\").toLowerCase();
+	return normalize(left) === normalize(right);
+}
+
 function resolveDocumentWriteRoot(cwd: string): string | null {
 	try {
 		const canonicalCwd = realpathSync(cwd);
@@ -54,7 +61,7 @@ function resolveDocumentWriteRoot(cwd: string): string | null {
 			// Reject a linked parent even if areq does not exist yet.
 			if (!lstatSync(docs).isDirectory()) return null;
 			// Never adopt a symlink or junction as the writable root itself.
-			return lstatSync(root).isDirectory() && realpathSync(root) === root ? root : null;
+			return lstatSync(root).isDirectory() && equalWin32(realpathSync(root), root) ? root : null;
 		} catch (error) {
 			if (isEnoent(error)) return root;
 			throw error;
@@ -93,10 +100,11 @@ async function canonicalWritePath(absolutePath: string): Promise<string | undefi
 function isDocumentWriteTarget(target: string, root: string, mode: DocumentMode): boolean {
 	const name = path.basename(target);
 	const grandparent = path.dirname(path.dirname(target));
-	if (mode === "requirements") return name === "requirements.md" && grandparent === root;
-	return name === "sr-dependencies.json"
-		? grandparent === root
-		: SR_DOCUMENTS.has(name) && path.dirname(grandparent) === root;
+	if (mode === "requirements") return equalWin32(name, "requirements.md") && equalWin32(grandparent, root);
+	return equalWin32(name, "sr-dependencies.json")
+		? equalWin32(grandparent, root)
+		: SR_DOCUMENTS.has(process.platform === "win32" ? name.toLowerCase() : name) &&
+				equalWin32(path.dirname(grandparent), root);
 }
 
 /** Return the canonical target, or refuse it before any writes in the call. */

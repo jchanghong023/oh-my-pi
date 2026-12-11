@@ -54,6 +54,7 @@ function hasFinalResult(
  * take precedence over the defaults.
  */
 interface StreamLimits {
+	defaultFirstEventTimeoutMs?: number;
 	defaultIdleTimeoutMs?: number;
 	/**
 	 * The provider implementation already wraps its upstream transport with
@@ -72,10 +73,11 @@ interface StreamLimits {
  * Gemini Interactions: a signature-only thought step can be the only event for
  * minutes, but a stream Google answered and then held open on keep-alive
  * comments alone (which are not events) has gone on for Google's whole 3600 s
- * deadline. After the first event, fail a stream silent for 5 minutes as a
- * retryable stall. Env and caller overrides still win.
+ * deadline. Both watchdogs fail a stream silent for 5 minutes as a retryable
+ * stall. Env and caller overrides still win.
  */
 const GOOGLE_INTERACTIONS_STREAM_LIMITS: StreamLimits = {
+	defaultFirstEventTimeoutMs: 300_000,
 	defaultIdleTimeoutMs: 300_000,
 };
 
@@ -125,8 +127,18 @@ function forwardStream<TApi extends Api>(
 				? 0
 				: (options.streamFirstEventTimeoutMs ??
 					(limits?.openAIIdleEnvFloorsFirstEvent
-						? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs)
-						: getStreamFirstEventTimeoutMs(idleTimeoutMs)));
+						? getOpenAIStreamFirstEventTimeoutMs(
+								idleTimeoutMs,
+								limits?.defaultFirstEventTimeoutMs,
+								undefined,
+								options.streamIdleTimeoutMs !== undefined,
+							)
+						: getStreamFirstEventTimeoutMs(
+								idleTimeoutMs,
+								limits?.defaultFirstEventTimeoutMs,
+								undefined,
+								options.streamIdleTimeoutMs !== undefined,
+							)));
 			// Providers with a server-driven local tool bridge (e.g. the Cursor
 			// exec channel) mark their stream busy while a local tool runs; the
 			// watchdog must not read that silence as a provider stall (#4593).

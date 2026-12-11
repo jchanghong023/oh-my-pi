@@ -8,10 +8,8 @@ import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
 import { peekStencilAuth, type StencilCredential } from "../stencil/credential";
-import { effectiveSpotlightUrl, SpotlightClient, spotlightAccess } from "./client";
+import { effectiveSpotlightUrl, SPOTLIGHT_CLOUD_ORIGIN, SpotlightClient, spotlightAccess } from "./client";
 import { cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
-
-const SPOTLIGHT_CLOUD_ORIGIN = new URL(DEFAULT_SPOTLIGHT_URL).origin;
 
 /**
  * Whether policy permits Spotlight requests to `url`: `models.noSpotlight` / `models.offline` forbid them, except to

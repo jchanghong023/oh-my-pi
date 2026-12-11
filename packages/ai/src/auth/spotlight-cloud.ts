@@ -19,8 +19,28 @@ export async function resolveSpotlightCloudOAuth(
 ): Promise<OAuthAccess | undefined> {
 	const issuer = Bun.env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
 	if (issuer && issuer !== STENCIL_ISSUER) return undefined;
-	const oauth = await storage.oauth.access(STREAM_AUTH_PROVIDER, sessionId, { signal });
-	const tokenIssuer = oauth && decodeJwtPayload(oauth.accessToken)?.iss;
-	if (tokenIssuer === STENCIL_ISSUER || tokenIssuer === `${STENCIL_ISSUER}/`) return oauth;
+	const matchesCloudIssuer = (accessToken: string): boolean => {
+		const tokenIssuer = decodeJwtPayload(accessToken)?.iss;
+		return tokenIssuer === STENCIL_ISSUER || tokenIssuer === `${STENCIL_ISSUER}/`;
+	};
+	// Resolve only rows that already claim the public Stencil issuer, so an
+	// unrelated private-issuer login is never refreshed (or soft-disabled) here.
+	const credentialIds = storage.credentials
+		.list(STREAM_AUTH_PROVIDER)
+		.filter(entry => entry.credential.type === "oauth" && matchesCloudIssuer(entry.credential.access))
+		.map(entry => entry.id);
+	if (credentialIds.length === 0) return undefined;
+	const candidates = await storage.oauth.accessAll(STREAM_AUTH_PROVIDER, { signal }, sessionId, credentialIds);
+	for (const candidate of candidates) {
+		if (!candidate.ok || !matchesCloudIssuer(candidate.accessToken)) continue;
+		if (
+			sessionId !== undefined &&
+			candidate.credentialId !== undefined &&
+			!storage.sessions.permits(STREAM_AUTH_PROVIDER, sessionId, candidate.credentialId)
+		) {
+			continue;
+		}
+		return candidate;
+	}
 	return undefined;
 }

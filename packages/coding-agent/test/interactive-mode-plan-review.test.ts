@@ -32,6 +32,8 @@ import type { FollowUpOptions, QueueAdmissionOptions } from "@oh-my-pi/pi-coding
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { closeTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
@@ -229,6 +231,12 @@ describe("InteractiveMode plan review rendering", () => {
 		await mode?.shell.stop();
 		term?.dispose();
 		await session?.dispose();
+		// The session's model cache lives under the relay's temporary home; close
+		// it before that home is removed or Windows keeps the directory locked.
+		closeModelCache();
+		closeSessionIndex();
+		closeTranscriptIndex();
+		uninstallInMemoryRelay();
 		tempDir?.removeSync();
 		setKeybindings(KeybindingsManager.inMemory());
 	});
@@ -393,7 +401,6 @@ describe("InteractiveMode plan review rendering", () => {
 		afterEach(async () => {
 			await runDeferred();
 			closeModelCache();
-			uninstallInMemoryRelay();
 		});
 
 		it("offers the plan only to writers and executes their enabled pick once", async () => {

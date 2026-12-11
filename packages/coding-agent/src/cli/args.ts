@@ -285,18 +285,23 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	// regular restriction flags, so existing extension/goal validation still applies to the result.
 	if (result.pi) {
 		if (
+			result.noTools === true ||
 			result.tools !== undefined ||
 			result.systemPrompt !== undefined ||
 			result.systemPromptTemplate !== undefined ||
+			result.appendSystemPrompt !== undefined ||
 			result.planYolo === true
 		) {
 			throw new CliUsageError(
-				"--pi cannot be combined with --tools, --system-prompt, --system-prompt-template, or --plan-yolo.",
+				"--pi cannot be combined with --no-tools, --tools, --system-prompt, --system-prompt-template, --append-system-prompt, or --plan-yolo.",
 			);
 		}
 		result.noTools = true;
 		result.tools = ["read", "bash", "edit", "write"];
 		result.systemPrompt = piSystemPrompt.trim();
+		result.noSkills = true;
+		result.noRules = true;
+		result.noContextFiles = true;
 	}
 	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);
 	const trustedFlagSwallowed = [...(result.extensions ?? []), ...(result.hooks ?? [])].some(

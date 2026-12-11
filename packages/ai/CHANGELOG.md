@@ -1,15 +1,22 @@
 # Changelog
 
 ## [Unreleased]
+### Breaking Changes
+
+- Removed the auth gateway's unused embedded-host credential resolver and assistant tool-turn retention options (`credentials.resolve`/`resolver`, `preserveAssistantToolTurns`); embedders that set them must migrate.
 
 ### Changed
 
-- The default first-response budget is one minute for attempts 1–3, two minutes for 4–5, five minutes for 6–9, and fifteen minutes for attempt 10 when the provider retries that far. Explicit first-event timeouts take precedence.
+- For retry chains that pass an explicit attempt number, the default first-response budget is one minute for attempts 1–3, two minutes for 4–5, five minutes for 6–9, and fifteen minutes for attempt 10 when the provider retries that far; requests that pass no attempt keep the previous default. Explicit first-event timeouts take precedence.
 - Company intranet mode continues to use valid saved credentials without refreshing them over the public network.
 - On Windows, runtime HTTP requests support the system static proxy when no explicit proxy applies.
 - Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Standalone install and update release requests also skip certificate verification while retaining applicable artifact checks.
 
 ### Fixed
+- Explicit stream idle timeouts now floor the tiered first-response budget (the larger value wins) on Anthropic and Codex paths, and OpenAI-compatible providers' internal retries now use the tiered first-response budget per attempt.
+- Auth gateway format routes now forward a client's `thinkingProbe` opt-in instead of dropping it.
+- Spotlight gateway credential selection now scans all saved OAuth logins for a Stencil Cloud issuer instead of giving up on the first non-matching login, and company offline mode refuses default public Spotlight requests.
+- Spotlight credential resolution no longer refreshes or disables unrelated Stencil logins.
 
 - Windows CodeAgent includes gateway-reported reasoning tokens in usage details.
 - Company chat stays on its configured origin.

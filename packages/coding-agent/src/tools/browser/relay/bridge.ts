@@ -2114,9 +2114,13 @@ export class RelayBridge {
 				});
 				this.#reply(conn, msg, {});
 				return;
-			// The tab worker arms downloads on the root session so it can listen while Chrome keeps the tab detached.
+			// Relay-private download commands of the omp tab worker, on the root session so they work while Chrome keeps
+			// the tab detached (a PDF viewer): see `#armDownloads`, `#allowDownloads`.
 			case "OMP.armDownloads":
 				await this.#armDownloads(conn, msg);
+				return;
+			case "OMP.allowDownloads":
+				await this.#allowDownloads(conn, msg);
 				return;
 			case "Browser.setDownloadBehavior":
 				this.#reply(conn, msg, {});
@@ -2951,6 +2955,34 @@ export class RelayBridge {
 			return null;
 		}
 		return { tab, inst };
+	}
+
+	/** Answer `OMP.allowDownloads` (`{ origin }`) on the root session: every connected browser lets the site download freely. */
+	async #allowDownloads(conn: CdpConnection, msg: CdpCommand): Promise<void> {
+		const origin = msg.params?.origin;
+		if (typeof origin !== "string" || !origin) {
+			this.#replyError(conn, msg, "OMP.allowDownloads requires an origin");
+			return;
+		}
+		const instances = [...this.#instances.values()].filter(
+			inst => inst.socket && inst.info?.downloadsProtocol === DOWNLOADS_PROTOCOL_VERSION,
+		);
+		if (instances.length === 0) {
+			this.#replyError(
+				conn,
+				msg,
+				this.#instances.size === 0 ? "relay extension is not connected" : DOWNLOADS_OUTDATED,
+			);
+			return;
+		}
+		try {
+			const settings = await Promise.all(
+				instances.map(inst => this.#rpc({ op: "allowDownloads", url: origin }, inst)),
+			);
+			this.#reply(conn, msg, { settings });
+		} catch (err) {
+			this.#replyError(conn, msg, err instanceof Error ? err.message : String(err));
+		}
 	}
 
 	/** Tell instance `instanceId` whether to hold Chrome's filename choice for a name, when that changed. */

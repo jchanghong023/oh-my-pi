@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `AgentTool.bindApprovalTargets` is back to the simple synchronous form; the async approval-binding scope and its disposable cleanup were removed.
+
 ### Fixed
 
 - Fixed `scan` budget wrap-up failing with HTTP 400 on OpenCode Go after tool calls.

@@ -8,6 +8,7 @@
  * use Cloud's error envelope, `{ error: <code>, message }`, which the Spotlight client already reads.
  */
 import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { DEFAULT_SPOTLIGHT_URL, MAX_SPOTLIGHT_BODY_BYTES, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { readSpotlightCloudApiKey, resolveSpotlightCloudOAuth } from "../../auth/spotlight-cloud";
 import { assertProviderEnabled } from "../../registry/oauth";
@@ -28,6 +29,10 @@ const RELAYED_HEADERS = [
 	"x-ratelimit-reset",
 	"x-ratelimit-reset-ms",
 ] as const;
+
+/** This route's only upstream: the default public Spotlight cloud. */
+const UPSTREAM_URL = DEFAULT_SPOTLIGHT_URL;
+const SPOTLIGHT_CLOUD_ORIGIN = new URL(UPSTREAM_URL).origin;
 
 function spotlightError(status: number, code: string, message: string): Response {
 	return json(status, { error: code, message }, { "Cache-Control": "no-store" });
@@ -72,6 +77,8 @@ export async function handleSpotlight(
 		peer,
 		{ signal: controller.signal },
 		async () => {
+			// Company offline forbids the public cloud origin; this route has no other upstream.
+			if (isCompanyOffline() && new URL(UPSTREAM_URL).origin === SPOTLIGHT_CLOUD_ORIGIN) return undefined;
 			assertProviderEnabled(STREAM_AUTH_PROVIDER);
 			const credentialSession = client?.credentialSessionId(STREAM_AUTH_PROVIDER, sessionId) ?? sessionId;
 			// An account-bound client cannot fall back to a shared key.
@@ -93,7 +100,7 @@ export async function handleSpotlight(
 	const deadline = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
 	let upstream: Response;
 	try {
-		upstream = await (bootOpts.fetch ?? fetch)(DEFAULT_SPOTLIGHT_URL, {
+		upstream = await (bootOpts.fetch ?? fetch)(UPSTREAM_URL, {
 			method: "POST",
 			redirect: "error",
 			tls: { rejectUnauthorized: true },

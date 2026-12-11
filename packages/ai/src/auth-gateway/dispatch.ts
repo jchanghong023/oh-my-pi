@@ -69,23 +69,6 @@ export interface AuthGatewayRouteOptions {
 	/** Whether the host permits pi-native thinking probes; callers can still opt out. */
 	thinkingProbe?: boolean;
 	/**
-	 * Host-owned credential selection and retry policy, for an in-process router.
-	 * Scoped clients always use storage instead: the host resolver has no client
-	 * scope and cannot enforce their account restrictions.
-	 */
-	credentials?: {
-		resolve(
-			model: Model<Api>,
-			sessionId: string,
-			signal: AbortSignal,
-			serviceTier?: ServiceTier,
-		): Promise<ResolvedApiKey | undefined>;
-		/** Build the retry resolver with the credential already selected for this request. */
-		resolver(model: Model<Api>, sessionId: string, initialKey: ResolvedApiKey): ApiKeyResolver;
-	};
-	/** Retain provider-native assistant tool turns for this in-process router. */
-	preserveAssistantToolTurns?: boolean;
-	/**
 	 * The scoped client that sent this request, set per request by the HTTP
 	 * server: it narrows `resolveModel` / `listModels`, and every credential
 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
@@ -94,7 +77,7 @@ export interface AuthGatewayRouteOptions {
 }
 
 /** The route options a request's credential lookups read. */
-export type AuthGatewayCredentialOptions = Pick<AuthGatewayRouteOptions, "storage" | "client" | "credentials">;
+export type AuthGatewayCredentialOptions = Pick<AuthGatewayRouteOptions, "storage" | "client">;
 
 /** The HTTP server's options: the routes' plus its listener and inbound auth. */
 export interface AuthGatewayBootOptions extends AuthGatewayServerOptions, AuthGatewayRouteOptions {}
@@ -157,18 +140,7 @@ export async function resolveGatewayApiKey(
 	peer: string,
 	serviceTier?: ServiceTier,
 ): Promise<ResolvedApiKey | GatewayErrorClassification> {
-	// An in-process host selects the credential itself. Scoped clients never
-	// do: the host resolver has no client scope, so it cannot enforce their
-	// account restrictions.
-	const credentials = opts.credentials && !opts.client ? opts.credentials : undefined;
-	return resolveGatewayProviderKey(
-		opts,
-		model.provider,
-		sessionId,
-		peer,
-		modelKeyOptions(model, signal, serviceTier),
-		credentials ? () => credentials.resolve(model, sessionId, signal, serviceTier) : undefined,
-	);
+	return resolveGatewayProviderKey(opts, model.provider, sessionId, peer, modelKeyOptions(model, signal, serviceTier));
 }
 
 /**
@@ -295,16 +267,6 @@ export function buildGatewayApiKeyResolver(
 ): ApiKeyResolver {
 	if (initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined) {
 		return ({ error }) => (error === undefined ? initialKey : undefined);
-	}
-	if (opts.credentials && !opts.client) {
-		const resolver = opts.credentials.resolver(model, sessionId, initialKey);
-		return async context => {
-			if (context.error === undefined) return initialKey;
-			const value = await resolver({ ...context, signal: context.signal ?? requestSignal });
-			const resolved = typeof value === "string" ? { apiKey: value } : value;
-			if (resolved) onResolvedKey?.(resolved);
-			return resolved;
-		};
 	}
 	const { storage } = opts;
 	let lastKey = initialKey.apiKey;

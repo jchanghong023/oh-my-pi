@@ -490,15 +490,10 @@ export class AdvisorRuntime {
 	 * Send every held delta as one review without capturing a new boundary.
 	 * Headless callers flush before draining, so a final yield the review
 	 * cadence skipped is still reviewed before disposal.
-	 * An explicit empty-update prompt asks for a fresh verdict without new transcript data.
 	 */
-	flushHeld(emptyUpdate?: string): void {
+	flushHeld(): void {
 		if (this.disposed || this.#quotaExhausted || this.#halted) return;
-		this.#dispatch(
-			emptyUpdate !== undefined && this.#held.length === 0
-				? { text: emptyUpdate, rawMessages: [], renderRevision: this.#renderRevision, turns: 1, wip: false }
-				: undefined,
-		);
+		this.#dispatch(undefined);
 	}
 
 	/**

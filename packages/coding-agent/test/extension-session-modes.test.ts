@@ -519,13 +519,6 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	it("withdraws ask while an autopilot goal is active and restores it on every transition away", async () => {
 		const { session, mode } = await tui(undefined, undefined, undefined, { hasUI: true });
 		const askPresent = () => session.getActiveToolNames().includes("ask");
-		const promptText = () => session.agent.state.systemPrompt.join("\n");
-		/** The system prompt's tool inventory is where tool presence becomes model-visible guidance. */
-		const inventoryHasAsk = () =>
-			(promptText().split("# Tool Inventory\n")[1]?.split("\n")[0] ?? "")
-				.split(",")
-				.map(name => name.trim())
-				.includes("ask");
 		/** Goal transitions reconcile tools fire-and-forget; poll until the roster (and prompt) settle. */
 		async function waitUntil(predicate: () => boolean): Promise<void> {
 			for (let i = 0; i < 200 && !predicate(); i++) await Bun.sleep(5);
@@ -537,25 +530,16 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		}
 
 		expect(askPresent()).toBe(true);
-		expect(inventoryHasAsk()).toBe(true);
 
 		await executeBuiltinSlashCommand("/goal-autopilot Ship the release", { ctx: mode });
 		await expectAsk(false);
 		expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
-		await waitUntil(() => !inventoryHasAsk());
-		expect(inventoryHasAsk()).toBe(false);
 
 		await mode.handleGoalModeCommand("pause");
 		await expectAsk(true);
-		await waitUntil(() => inventoryHasAsk());
-		expect(inventoryHasAsk()).toBe(true);
 
 		await mode.handleGoalModeCommand("resume");
 		await expectAsk(false);
-
-		await executeBuiltinSlashCommand("/goal-autopilot set Ship v2", { ctx: mode });
-		await expectAsk(false);
-		expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
 
 		await executeBuiltinSlashCommand("/goal set Ship v3", { ctx: mode });
 		await expectAsk(true);

@@ -1,32 +1,7 @@
 schema: spec-driven
 
-# Project context (optional)
-# Add only constraints that should guide OpenSpec artifacts and workflows.
-# Include constraints an agent cannot infer by reading the code.
-# Keep general project documentation and discoverable codebase facts out.
-# Example:
-#   context: |
-#     Designs and tasks must cover Windows, macOS, and Linux
-#     Write all artifacts in Spanish
-
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always state what is out of scope
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
-
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+context: |
+  权威顺序以根 AGENTS.md 为准：openspec/、AGENTS.md、docs-zh-CN/quick-start-intranet.md、docs-zh-CN/intranet-environment.md 与 USER_FEATURES.md 为权威文档；docs-zh-CN/work-modes.md 仅为导览，冲突以 openspec/specs 为准。
+  同步远端指移动的 upstream/main；测试选择基线指 package.json 中固定的 upstreamBaseline SHA，两者不得混用（见 openspec/specs/upstream-bugfixes/spec.md）。
+  上游基线缺陷及其修复须记入 upstream-bugfixes 规格；fork 自有功能缺陷不记该规格，但用户可见修复须写入对应包 CHANGELOG。
+  不得修改上游 docs/；fork 文档只记 openspec/、docs-zh-CN/ 与根目录权威文档，改动须经用户明确授权。

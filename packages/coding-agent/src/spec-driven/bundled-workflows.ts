@@ -44,6 +44,8 @@ const SOURCE_PACKAGE_DIR = path.resolve(import.meta.dir, "../..");
 const SOURCE_ARCHIVE_PATTERN = /^bundled-workflows\.tar.*\.gz$/;
 const CACHE_DIRECTORY = path.join("cache", "bundled-workflows");
 const COMPLETE_MARKER = ".omp-complete";
+/** Full member manifest (`<relative>\t<size>` per line) written beside the complete marker. */
+const MANIFEST_FILE = ".omp-manifest";
 const DIGEST_DOMAIN = "omp-bundled-workflows-v1";
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/;
 const WINDOWS_INVALID_SEGMENT = /[<>:"|?*\u0001-\u001f]/;
@@ -206,10 +208,10 @@ async function extractArchive(archivePath: string, digest: string, cacheRoot: st
 					const missing = await firstMissingMarker(path.join(temporary, name), BUNDLED_WORKFLOW_MARKERS[name]);
 					if (missing) throw new Error(`Bundled workflow archive is incomplete (${missing})`);
 				}
+				await fs.writeFile(path.join(temporary, MANIFEST_FILE), manifestContents(members), { flag: "wx" });
 				await fs.writeFile(path.join(temporary, COMPLETE_MARKER), digest, { flag: "wx" });
-				// Publish atomically; live sessions may still hold a different digest.
-				await fs.rm(root, { recursive: true, force: true });
-				await fs.rename(temporary, root);
+				// Other digest directories may still be in use by older sessions.
+				await publishTree(temporary, root, cacheRoot);
 			} finally {
 				await fs.rm(temporary, { recursive: true, force: true });
 			}
@@ -290,7 +292,100 @@ async function isPublished(root: string, marker: string, digest: string): Promis
 	for (const name of BUNDLED_WORKFLOW_NAMES) {
 		if (await firstMissingMarker(path.join(root, name), BUNDLED_WORKFLOW_MARKERS[name])) return false;
 	}
+	// A tree published before the manifest existed (or with files deleted or
+	// truncated since) fails the full check and is re-extracted.
+	const manifest = await readManifest(root);
+	if (!manifest) return false;
+	for (const entry of manifest) {
+		try {
+			const stat = await fs.stat(path.join(root, ...entry.relative.split("/")));
+			if (!stat.isFile() || stat.size !== entry.size) return false;
+		} catch {
+			return false;
+		}
+	}
 	return true;
+}
+
+interface ManifestEntry {
+	readonly relative: string;
+	readonly size: number;
+}
+
+/** `<relative>\t<size>` lines for every archive member, sorted by path. */
+function manifestContents(members: Map<string, File>): string {
+	return (
+		Array.from(members.keys())
+			.sort()
+			.map(relative => `${relative}\t${members.get(relative)!.size}`)
+			.join("\n") + "\n"
+	);
+}
+
+async function readManifest(root: string): Promise<readonly ManifestEntry[] | undefined> {
+	let text: string;
+	try {
+		text = await fs.readFile(path.join(root, MANIFEST_FILE), "utf8");
+	} catch {
+		return undefined;
+	}
+	const entries: ManifestEntry[] = [];
+	const seen = new Set<string>();
+	for (const line of text.split("\n")) {
+		if (!line) continue;
+		const separator = line.indexOf("\t");
+		const relative = separator > 0 ? line.slice(0, separator) : "";
+		const size = Number(line.slice(separator + 1));
+		if (!relative || !Number.isSafeInteger(size) || size < 0 || seen.has(relative)) return undefined;
+		try {
+			assertArchiveMember(relative);
+		} catch {
+			return undefined;
+		}
+		seen.add(relative);
+		entries.push({ relative, size });
+	}
+	return entries.length > 0 ? entries : undefined;
+}
+
+/**
+ * Move the fully verified `temporary` tree into `root`, keeping any previous
+ * tree of the same digest available for rollback until the replacement lands.
+ * The previous tree is then deleted (best-effort — a
+ * tree still held open on Windows is left for the next prune instead of
+ * failing the publish).
+ */
+async function publishTree(temporary: string, root: string, cacheRoot: string): Promise<void> {
+	let stale: string | undefined;
+	try {
+		stale = path.join(cacheRoot, `.stale-${crypto.randomUUID()}`);
+		await fs.rename(root, stale);
+	} catch (error) {
+		stale = undefined;
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			// Present but not movable (locked): fall back to removing it so the
+			// rename below can still land; a failure here propagates.
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}
+	try {
+		await fs.rename(temporary, root);
+	} catch (error) {
+		if (stale) await fs.rename(stale, root).catch(() => {});
+		throw error;
+	}
+	if (stale) await fs.rm(stale, { recursive: true, force: true }).catch(() => {});
+	await pruneStaleTrees(cacheRoot).catch(() => {});
+}
+
+/** Remove leftovers from repairs, never resource roots another version may still use. */
+async function pruneStaleTrees(cacheRoot: string): Promise<void> {
+	const entries = await fs.readdir(cacheRoot, { withFileTypes: true });
+	for (const entry of entries) {
+		if (entry.isDirectory() && entry.name.startsWith(".stale-")) {
+			await fs.rm(path.join(cacheRoot, entry.name), { recursive: true, force: true }).catch(() => {});
+		}
+	}
 }
 
 async function firstMissingMarker(root: string, markers: readonly string[]): Promise<string | undefined> {

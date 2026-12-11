@@ -74,7 +74,6 @@ describe("advisor stale tool-result eviction", () => {
 				parameters: type({ "path?": "string" }),
 				execute: async () => ({ content: [{ type: "text", text: FILE_CONTENTS }], details: {} }),
 			}),
-			advisorConfigs: [{ name: "Reviewer" }],
 			advisorStreamFn: advisorMock.stream,
 		});
 		session = live;

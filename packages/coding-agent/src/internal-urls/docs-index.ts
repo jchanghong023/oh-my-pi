@@ -167,15 +167,9 @@ function getIndex(): DocsIndex {
 	return index;
 }
 
-let docFilenames: readonly string[] | undefined;
-
 /** Sorted list of available documentation file names. */
 export function getDocFilenames(): readonly string[] {
-	if (docFilenames === undefined) {
-		const { filenames } = getIndex();
-		docFilenames = filenames;
-	}
-	return docFilenames;
+	return getIndex().filenames;
 }
 
 /**

@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { type AuthGatewayClient, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
+import * as oauth from "@oh-my-pi/pi-ai/registry/oauth";
 import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
 import { withEnv } from "./helpers";
 import { type Gateway, GW_HEADERS, startGateway } from "./helpers/tai7";
@@ -165,15 +166,90 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(harness.calls).toHaveLength(0);
 	});
 
+	it("refuses the public cloud under OMP_OFFLINE with the no-credential envelope, without calling Cloud", async () => {
+		await withEnv({ OMP_OFFLINE: "1" }, async () => {
+			const harness = await boot();
+			const response = await harness.post("/v1/spotlight", REQUEST);
+
+			expect(response.status).toBe(401);
+			expect(await response.json()).toEqual({
+				error: "authentication_error",
+				message: "No credential available for provider stencil",
+			});
+			expect(harness.calls).toHaveLength(0);
+		});
+	});
+
+	it("walks every OAuth candidate to the first Stencil Cloud login, skipping a private-issuer login", async () => {
+		await withEnv(
+			{
+				OMP_OFFLINE: undefined,
+				STENCIL_AUTH_URL: undefined,
+				STENCIL_CLOUD_API_KEY: undefined,
+				STENCIL_API_KEY: undefined,
+			},
+			async () => {
+				const harness = await boot({ keys: {} });
+				const jwt = (issuer: string) =>
+					`fixture.${Buffer.from(JSON.stringify({ iss: issuer })).toString("base64url")}.${crypto.randomUUID()}`;
+				const privateAccess = jwt("https://issuer.example.test");
+				const cloudAccess = jwt("https://auth.stencil.so");
+				await harness.storage.credentials.set(
+					"stencil",
+					(
+						[
+							["spotlight-private", privateAccess],
+							["spotlight-cloud", cloudAccess],
+						] as const
+					).map(([accountId, access]) => ({
+						type: "oauth",
+						accountId,
+						access,
+						refresh: crypto.randomUUID(),
+						// The unrelated private login is already expired: resolving it would
+						// refresh — and on a definitive failure, soft-disable — that row.
+						expires: access === privateAccess ? Date.now() - 60_000 : Date.now() + 3_600_000,
+					})),
+				);
+
+				const refresh = spyOn(oauth, "refreshOAuthToken").mockRejectedValue(
+					new Error("invalid_grant: unrelated private-issuer login must not be refreshed"),
+				);
+				let response: Response;
+				try {
+					response = await harness.post("/v1/spotlight", REQUEST);
+					expect(refresh).not.toHaveBeenCalled();
+				} finally {
+					refresh.mockRestore();
+				}
+
+				expect(response.status).toBe(200);
+				expect(harness.calls).toHaveLength(1);
+				expect(harness.calls[0]?.auth).toBe(`Bearer ${cloudAccess}`);
+				// The private-issuer row is untouched: still stored, not soft-disabled.
+				const remaining = harness.storage.credentials.list("stencil").map(entry => entry.credential);
+				expect(remaining).toHaveLength(2);
+				expect(
+					remaining.some(
+						credential =>
+							credential.type === "oauth" &&
+							credential.accountId === "spotlight-private" &&
+							credential.access === privateAccess,
+					),
+				).toBe(true);
+			},
+		);
+	});
+
 	it.each([
-		{ issuer: "https://auth.stencil.so", status: 200 },
-		{ issuer: "https://issuer.example.test", status: 401 },
+		{ issuer: "https://auth.stencil.so", runtimeKey: false, status: 200 },
+		{ issuer: "https://auth.stencil.so", runtimeKey: true, status: 200 },
+		{ issuer: "https://issuer.example.test", runtimeKey: true, status: 401 },
 	])(
-		"serves an account-bound client with OAuth from $issuer only if it is Stencil Cloud",
-		async ({ issuer, status }) => {
+		"serves an account-bound client with OAuth from $issuer only if it is Stencil Cloud (runtime key: $runtimeKey)",
+		async ({ issuer, runtimeKey, status }) => {
 			await withEnv(
 				{
-					OMP_OFFLINE: "1",
 					STENCIL_AUTH_URL: undefined,
 					STENCIL_CLOUD_API_KEY: undefined,
 					STENCIL_API_KEY: crypto.randomUUID(),
@@ -182,19 +258,32 @@ describe("auth-gateway POST /v1/spotlight", () => {
 				async () => {
 					const accountId = "spotlight-fixture";
 					const harness = await boot({
+						keys: runtimeKey ? { stencil: "private-gateway-key" } : {},
 						clients: [{ ...client(["stencil/*"]), accounts: { stencil: [`account:${accountId}`] } }],
 					});
 					const payload = Buffer.from(JSON.stringify({ iss: issuer })).toString("base64url");
 					const access = `fixture.${payload}.${crypto.randomUUID()}`;
-					await harness.storage.credentials.set("stencil", {
-						type: "oauth",
-						accountId,
-						access,
-						refresh: crypto.randomUUID(),
-						expires: Date.now() + 3_600_000,
-					});
+					await harness.storage.credentials.set("stencil", [
+						{ type: "oauth", accountId, access, refresh: crypto.randomUUID(), expires: Date.now() + 3_600_000 },
+						{
+							type: "oauth",
+							accountId: "outside-client-scope",
+							access: "expired-access",
+							refresh: "expired-refresh",
+							expires: Date.now() - 60_000,
+						},
+					]);
 
-					const response = await asClient(harness, CLIENT_TOKEN);
+					const refresh = spyOn(oauth, "refreshOAuthToken").mockRejectedValue(
+						new Error("Unexpected OAuth refresh"),
+					);
+					let response: Response;
+					try {
+						response = await asClient(harness, CLIENT_TOKEN);
+						expect(refresh).not.toHaveBeenCalled();
+					} finally {
+						refresh.mockRestore();
+					}
 					expect(response.status).toBe(status);
 					if (status === 200) {
 						expect(harness.calls).toMatchObject([

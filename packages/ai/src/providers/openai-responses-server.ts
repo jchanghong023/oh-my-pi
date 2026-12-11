@@ -617,6 +617,8 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (data.service_tier !== undefined && isOpenAIServiceTier(data.service_tier)) {
 		options.serviceTier = data.service_tier;
 	}
+	const thinkingProbe = data.thinking_probe ?? data.thinkingProbe;
+	if (thinkingProbe !== undefined) options.thinkingProbe = thinkingProbe;
 	if (data.presence_penalty !== undefined) options.presencePenalty = data.presence_penalty;
 	if (data.frequency_penalty !== undefined) options.frequencyPenalty = data.frequency_penalty;
 	if (data.parallel_tool_calls !== undefined) options.parallelToolCalls = data.parallel_tool_calls;

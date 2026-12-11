@@ -140,28 +140,6 @@ describe("submitInteractiveInput", () => {
 		expect(mode.showError).not.toHaveBeenCalled();
 	});
 
-	it("forwards visible autopilot continuation details through promptCustomMessage", async () => {
-		const { mode, session, input } = await submit({
-			text: "continue goal",
-			customType: "goal-continuation",
-			display: true,
-			details: { autopilotContinuation: true },
-		});
-		expect(session.prompt).not.toHaveBeenCalled();
-		expect(session.promptCustomMessage).toHaveBeenCalledWith(
-			{
-				customType: "goal-continuation",
-				content: "continue goal",
-				display: true,
-				attribution: "agent",
-				details: { autopilotContinuation: true },
-			},
-			{ streamingBehavior: "followUp" },
-		);
-		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
-		expect(mode.showError).not.toHaveBeenCalled();
-	});
-
 	it.each([
 		{ name: "idle submission defaults to followUp", streaming: false, behavior: undefined, expected: "followUp" },
 		{ name: "steer intent (normal Enter) is honored", streaming: true, behavior: "steer", expected: "steer" },

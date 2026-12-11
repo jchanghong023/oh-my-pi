@@ -3,14 +3,16 @@ import * as AIError from "../error";
 import type { LocalWorkSource } from "./event-stream";
 
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 900_000;
+const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS = 900_000;
 const FIRST_EVENT_TIMEOUTS_MS = [60_000, 60_000, 60_000, 120_000, 120_000, 300_000, 300_000, 300_000, 300_000];
-export const MAX_FIRST_EVENT_RETRIES = FIRST_EVENT_TIMEOUTS_MS.length;
+/** Number of tiered first-event attempts before the legacy 900s default takes over. */
+export const FIRST_EVENT_TIMEOUT_ATTEMPT_COUNT = FIRST_EVENT_TIMEOUTS_MS.length;
 /** Re-mint persistent race promises every N iterations (see hoisted-racer comment). */
 const RACER_REMINT_INTERVAL = 1024;
 
 /** Default first-event budget by zero-based attempt number. */
 function defaultFirstEventTimeoutMs(attempt: number): number {
-	return FIRST_EVENT_TIMEOUTS_MS[attempt] ?? 900_000;
+	return FIRST_EVENT_TIMEOUTS_MS[attempt] ?? DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS;
 }
 
 function normalizeIdleTimeoutMs(value: string | undefined, fallback: number): number | undefined {
@@ -50,8 +52,13 @@ export function getOpenAIStreamIdleTimeoutMs(fallbackMs: number = DEFAULT_STREAM
 
 /**
  * Returns the timeout used while waiting for the first stream event.
- * Default attempts use the scheduled budget, independent of the steady-state
- * idle timeout. An explicit provider fallback can retain its idle floor.
+ * Only when `attempt` is explicitly supplied does the scheduled budget apply,
+ * independent of the steady-state idle timeout. Without an attempt, the
+ * legacy default applies: `fallbackMs` (or 900s) floored by the idle timeout.
+ * An explicit provider fallback can retain its idle floor.
+ * When the idle timeout comes from an explicit caller option
+ * (`idleTimeoutFloorsFirstEvent`) or an idle env var, it also floors the
+ * tiered budget: the schedule replaces only the default idle timeout.
  *
  * Set `PI_STREAM_FIRST_EVENT_TIMEOUT_MS=0` to disable the watchdog.
  *
@@ -63,11 +70,32 @@ export function getOpenAIStreamIdleTimeoutMs(fallbackMs: number = DEFAULT_STREAM
 export function getStreamFirstEventTimeoutMs(
 	idleTimeoutMs?: number,
 	fallbackMs?: number,
-	attempt = 0,
+	attempt?: number,
+	idleTimeoutFloorsFirstEvent?: boolean,
 ): number | undefined {
-	const fallback =
-		fallbackMs === undefined ? defaultFirstEventTimeoutMs(attempt) : Math.max(fallbackMs, idleTimeoutMs ?? 0);
+	let fallback: number;
+	if (attempt === undefined) {
+		const legacyFallback = fallbackMs ?? DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS;
+		fallback = idleTimeoutMs === undefined ? legacyFallback : Math.max(legacyFallback, idleTimeoutMs);
+	} else if (fallbackMs !== undefined) {
+		fallback = Math.max(fallbackMs, idleTimeoutMs ?? 0);
+	} else {
+		const tierMs = defaultFirstEventTimeoutMs(attempt);
+		const idleFloors =
+			idleTimeoutFloorsFirstEvent === true ||
+			$env.PI_STREAM_IDLE_TIMEOUT_MS !== undefined ||
+			$env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS !== undefined;
+		fallback = idleFloors ? Math.max(tierMs, idleTimeoutMs ?? 0) : tierMs;
+	}
 	return normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, fallback);
+}
+
+/**
+ * Whether the first-event budget comes from the default: no explicit caller
+ * timeout and no `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` env override.
+ */
+export function usesDefaultStreamFirstEventTimeout(explicitTimeoutMs: number | undefined): boolean {
+	return explicitTimeoutMs === undefined && $env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS === undefined;
 }
 
 /**
@@ -81,13 +109,22 @@ export function getStreamFirstEventTimeoutMs(
  *
  * Returns `0` when an explicit env knob or per-provider fallback disables the
  * watchdog, preserving the sentinel through iterator timeout resolution.
+ *
+ * Only when `attempt` is explicitly supplied does the scheduled budget apply.
+ * Without an attempt, the legacy default applies: `fallbackMs` (or 900s)
+ * floored by the resolved idle timeout. With an attempt, an idle timeout from
+ * an explicit caller option (`idleTimeoutFloorsFirstEvent`) or an idle env var
+ * floors the tiered budget; the schedule replaces only the default idle timeout.
  */
 export function getOpenAIStreamFirstEventTimeoutMs(
 	idleTimeoutMs?: number,
 	fallbackMs?: number,
-	attempt = 0,
+	attempt?: number,
+	idleTimeoutFloorsFirstEvent?: boolean,
 ): number | undefined {
-	const fallback = fallbackMs ?? defaultFirstEventTimeoutMs(attempt);
+	const fallback =
+		fallbackMs ??
+		(attempt === undefined ? DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS : defaultFirstEventTimeoutMs(attempt));
 	const openAIFirstEventRaw = $env.PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 	if (openAIFirstEventRaw !== undefined) {
 		return normalizeIdleTimeoutMs(openAIFirstEventRaw, fallback) ?? 0;
@@ -95,10 +132,16 @@ export function getOpenAIStreamFirstEventTimeoutMs(
 	const genericFirstEventRaw = $env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 	const base = normalizeIdleTimeoutMs(genericFirstEventRaw, fallback);
 	if (base === undefined || base <= 0) return 0;
+	if (attempt === undefined) {
+		if (idleTimeoutMs === undefined || idleTimeoutMs <= 0) return base;
+		return Math.max(base, idleTimeoutMs);
+	}
 	if (
 		fallbackMs === undefined &&
 		genericFirstEventRaw === undefined &&
-		$env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS === undefined
+		idleTimeoutFloorsFirstEvent !== true &&
+		$env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS === undefined &&
+		$env.PI_STREAM_IDLE_TIMEOUT_MS === undefined
 	) {
 		return base;
 	}

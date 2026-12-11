@@ -203,6 +203,8 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (data.service_tier !== undefined && isOpenAIServiceTier(data.service_tier)) {
 		options.serviceTier = data.service_tier;
 	}
+	const thinkingProbe = data.thinking_probe ?? data.thinkingProbe;
+	if (thinkingProbe !== undefined) options.thinkingProbe = thinkingProbe;
 	if (data.metadata !== undefined) options.metadata = data.metadata;
 	const cacheKey = resolvePromptCacheKey(body, headers);
 	if (cacheKey !== undefined) options.promptCacheKey = cacheKey;

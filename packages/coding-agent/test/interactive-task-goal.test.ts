@@ -346,7 +346,8 @@ describe("InteractiveMode /task-goal", () => {
 	});
 
 	it.each(VARIANTS)("$name: shows the exact setting live, but logs only the user continuation", async variant => {
-		const objective = "Ship the importer.\nAcceptance:\n- tests cover nested headers\n- the changelog names the fix";
+		const objective =
+			"    Ship the importer.\nAcceptance:\n- tests cover nested headers\n- the changelog names the fix";
 		const continuation = "Add the missing nested-header test and name the fix in the changelog.";
 		const incompleteReply =
 			"The importer is implemented, but the nested-header test and changelog entry are missing.";
@@ -374,7 +375,7 @@ describe("InteractiveMode /task-goal", () => {
 			return { kind: "pass" };
 		});
 
-		const setting = submit(h, "/task-goal set " + objective);
+		const setting = submit(h, "/task-goal set\n" + objective);
 		await started.promise;
 		expect(h.session.taskGoalState?.phase).toBe("executing");
 		await waitForStatus(h, "目标执行中");

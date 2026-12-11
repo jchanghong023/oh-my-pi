@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import { type } from "@oh-my-pi/omptype";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -10,7 +11,7 @@ import { type CustomTool, createAgentSession, type ExtensionFactory } from "@oh-
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 // `--no-tools` must give the model exactly the `--tools` names. It used to clear
@@ -96,5 +97,46 @@ describe("--no-tools", () => {
 	it("rejects explicit extensions, which a --no-tools session would not load", () => {
 		expect(() => parseArgs(["--no-tools", "-e", "./ext.ts"])).toThrow(CliUsageError);
 		expect(() => parseArgs(["--no-tools", "--hook", "./hook.ts"])).toThrow(CliUsageError);
+	});
+
+	it("--pi loads no context files, rules, skills or APPEND_SYSTEM.md", async () => {
+		const piDir = await TempDir.create("cli-pi-");
+		const originalProjectDir = process.cwd();
+		try {
+			await fs.mkdir(piDir.join(".omp"), { recursive: true });
+			await fs.writeFile(piDir.join("AGENTS.md"), "# Project instructions\n");
+			await fs.writeFile(piDir.join(".omp", "APPEND_SYSTEM.md"), "appended text\n");
+			setProjectDir(piDir.path());
+			const settings = Settings.isolated({});
+			const modelRegistry = new ModelRegistry(authStorage, piDir.join("models.yml"));
+			const warn = () => {};
+
+			const restricted = await buildSessionOptions(
+				parseArgs(["--pi", "--cwd", piDir.path()]),
+				[],
+				undefined,
+				modelRegistry,
+				settings,
+				warn,
+			);
+			expect(restricted.noContextFiles).toBe(true);
+			expect(restricted.rules).toEqual([]);
+			expect(restricted.skills).toEqual([]);
+			expect(restricted.appendSystemPrompt).toBeUndefined();
+
+			// Control: the same launch without --pi does discover the project append prompt.
+			const plain = await buildSessionOptions(
+				parseArgs(["--cwd", piDir.path()]),
+				[],
+				undefined,
+				modelRegistry,
+				settings,
+				warn,
+			);
+			expect(plain.appendSystemPrompt).toContain("appended text");
+		} finally {
+			setProjectDir(originalProjectDir);
+			await piDir.remove();
+		}
 	});
 });

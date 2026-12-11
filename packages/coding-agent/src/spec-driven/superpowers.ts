@@ -12,28 +12,11 @@ import * as path from "node:path";
 import { getAgentDir, pathIsWithinLexical, TempDir } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { resolveExecutablePath } from "../subprocess/worker-client";
+import { SUPERPOWERS_SCRIPT_PATHS } from "./bundled-workflow-inventory";
 import { getBundledWorkflowRoot } from "./bundled-workflows";
 import { runSupervisedProcess } from "./process-supervisor";
 
-/**
- * Immutable inventory of runnable entrypoints under `vendor/superpowers`.
- * Support-only files such as `brainstorming/scripts/helper.js` (injected into
- * the served page by `server.cjs`) and the `.ts` debugging example are not
- * scripts a user can run through `omp superpowers`.
- */
-const SUPERPOWERS_SCRIPT_PATHS: ReadonlySet<string> = new Set([
-	"skills/brainstorming/scripts/server.cjs",
-	"skills/brainstorming/scripts/start-server.sh",
-	"skills/brainstorming/scripts/stop-server.sh",
-	"skills/executing-plans/scripts/task-done",
-	"skills/executing-plans/scripts/task-start",
-	"skills/subagent-driven-development/scripts/review-package",
-	"skills/subagent-driven-development/scripts/sdd-repo",
-	"skills/subagent-driven-development/scripts/sdd-workspace",
-	"skills/subagent-driven-development/scripts/task-brief",
-	"skills/systematic-debugging/find-polluter.sh",
-	"skills/writing-skills/render-graphs.js",
-]);
+export { SUPERPOWERS_SCRIPT_PATHS };
 
 /** Capture for SDK calls, inherit output for streaming, or also inherit terminal input. */
 export type SuperpowersProcessIO = "capture" | "stream" | "terminal";

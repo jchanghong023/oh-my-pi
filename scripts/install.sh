@@ -26,7 +26,7 @@ set -e
 # certificate verification.
 # Installer progress is logged separately from omp's application logs.
 
-REPO="can1357/oh-my-pi"
+REPO="jchanghong023/oh-my-pi"
 PACKAGE="@oh-my-pi/pi-coding-agent"
 INSTALL_DIR="${PI_INSTALL_DIR:-$HOME/.local/bin}"
 MIN_BUN_VERSION="1.4.4"
@@ -64,10 +64,6 @@ INSTALL_LOG_DIR=""
 TMP_BINARY=""
 CANDIDATE_VERIFIED=false
 SOURCE_TMP_DIR=""
-# Force-kill consent is remembered for the target install directory only for
-# this invocation; generic retry answers never grant it.
-INSTALL_FORCE_KILL_APPROVED=false
-INSTALL_FORCE_KILL_TARGET=""
 
 normalized_log_setting() (
     value="$1"
@@ -561,8 +557,8 @@ resolve_release_source() {
     CNB_RELEASES="https://$CNB_HOST/$install_repo/-/releases"
 }
 
-# Detect sessions using the installed Linux binary before atomically replacing
-# its directory entry. Terminate only confirmed processes from this install.
+# Detect sessions using the installed Linux binary before replacing its
+# directory entry. Running sessions keep using the previous inode; only warn.
 find_running_omp() {
     OMP_PROCESS_DETECTION_AVAILABLE=false
     PIDS=""
@@ -619,42 +615,20 @@ confirm_install_retry() {
     confirm_install_action 'Resolve the issue and retry installation?'
 }
 
-wait_for_omp_exit() {
-    while :; do
-        find_running_omp
-        if [ "$OMP_PROCESS_DETECTION_AVAILABLE" != true ]; then
-            printf '%s\n' 'Cannot check for running omp sessions because /proc is unavailable.' >&2
-            if ! confirm_install_retry; then return 1; fi
-            continue
-        fi
-        [ -n "$PIDS" ] || return 0
-        printf '%s\n' "Running omp sessions at ${INSTALL_OMP} (PIDs:${PIDS})." >&2
-        if [ "$INSTALL_FORCE_KILL_APPROVED" = true ] && [ "$INSTALL_FORCE_KILL_TARGET" = "$INSTALL_OMP" ]; then
-            install_log INFO force_kill_confirmation "result=reused target=$INSTALL_OMP"
-        else
-            if ! confirm_install_action 'Force close these sessions before continuing installation?'; then
-                if [ -t 0 ]; then
-                    printf '%s\n' "Installation stopped without closing omp. Close the running omp sessions at ${INSTALL_OMP} normally, then retry the installation." >&2
-                fi
-                return 1
-            fi
-            INSTALL_FORCE_KILL_APPROVED=true
-            INSTALL_FORCE_KILL_TARGET="$INSTALL_OMP"
-            install_log INFO force_kill_confirmation "result=approved target=$INSTALL_OMP"
-        fi
-        for install_pid in $PIDS; do
-            install_process_image="$(readlink "/proc/$install_pid/exe" 2>/dev/null)" || continue
-            case "$install_process_image" in
-                "$INSTALL_OMP"|"$INSTALL_OMP (deleted)")
-                    if ! kill -KILL "$install_pid"; then
-                        printf '%s\n' "Could not close omp process $install_pid." >&2
-                    fi
-                    ;;
-            esac
-        done
-        # Give signalled processes time to exit before the next check.
-        sleep 0.2
-    done
+# Replacing via mv does not disturb running processes: they keep the old
+# inode and continue on the previous version until restarted. Never kill or
+# wait for them; only warn so the user knows to restart to pick up the update.
+warn_running_omp() {
+    find_running_omp
+    if [ "$OMP_PROCESS_DETECTION_AVAILABLE" != true ]; then
+        printf '%s\n' 'Cannot check for running omp sessions because /proc is unavailable; continuing installation.' >&2
+        install_log WARN running_omp_detection_unavailable 'result=unavailable'
+        return 0
+    fi
+    [ -n "$PIDS" ] || return 0
+    install_log WARN running_omp_detected "target=$INSTALL_OMP result=running"
+    printf '%s\n' "Running omp sessions at ${INSTALL_OMP} (PIDs:${PIDS})." "They will keep running the previous version until restarted; restart them to use the newly installed version. Installation continues without closing them." >&2
+    return 0
 }
 
 retry_install_step() {
@@ -1335,8 +1309,10 @@ install_binary() {
     install_log INFO atomic_replace_started 'target=installed strategy=rename result=started'
 
     # Treat omp as the exact destination, never as a directory to move into.
+    # mv replaces the directory entry, so any running omp keeps the old inode;
+    # warn once before replacing, then proceed without waiting or killing.
+    warn_running_omp
     while :; do
-        wait_for_omp_exit
         if mv -fT -- "$TMP_BINARY" "${INSTALL_DIR}/omp"; then
             TMP_BINARY=""
             break
@@ -1351,7 +1327,6 @@ install_binary() {
         fi
     done
     install_log INFO atomic_replace_completed 'target=installed result=success'
-    wait_for_omp_exit
 
     echo ""
     echo "✓ Installed omp to ${INSTALL_DIR}/omp"

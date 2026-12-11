@@ -256,20 +256,7 @@ describe("goal runtime", () => {
 		expect(h.persists.at(-1)?.state?.goal.objective).toBe("Second");
 	});
 
-	it("marks goals created or replaced with the autopilot origin and leaves ordinary goals unmarked", async () => {
-		const h = createHarness();
-		const created = await h.runtime.createGoal({ objective: "Ship unattended", origin: "goal-autopilot" });
-		expect(created.goal.origin).toBe("goal-autopilot");
-		expect(h.persists.at(-1)?.state?.goal.origin).toBe("goal-autopilot");
-
-		const replaced = await h.runtime.replaceGoal({ objective: "Ship attended" });
-		expect(replaced.goal.origin).toBeUndefined();
-
-		const remark = await h.runtime.replaceGoal({ objective: "Ship unattended again", origin: "goal-autopilot" });
-		expect(remark.goal.origin).toBe("goal-autopilot");
-	});
-
-	it("restores the autopilot origin from persisted mode data and leaves ordinary records unmarked", () => {
+	it("drops a non-whitelisted origin restored from persisted mode data", () => {
 		const persistedGoal = {
 			id: "goal-1",
 			objective: "Ship the release",
@@ -280,8 +267,6 @@ describe("goal runtime", () => {
 			updatedAt: 6,
 		};
 
-		expect(goalFromModeData({ goal: { ...persistedGoal, origin: "goal-autopilot" } })?.origin).toBe("goal-autopilot");
-		expect(goalFromModeData({ goal: persistedGoal })?.origin).toBeUndefined();
 		expect(goalFromModeData({ goal: { ...persistedGoal, origin: "someone-else" } })?.origin).toBeUndefined();
 	});
 

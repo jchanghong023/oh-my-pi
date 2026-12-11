@@ -4,6 +4,7 @@ import {
 	parseIncrementalArgs,
 	requiredCloudTool,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-developer-test";
+import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type {
 	ParsedSlashCommand,
 	SlashCommandResult,
@@ -94,6 +95,35 @@ describe("restored Developer Test batch commands", () => {
 		expect(output).toHaveBeenCalledWith(expect.stringContaining('missing required tool "codecovcli"'));
 	});
 
+	it("cuts only the --lang option so the request stays byte-for-byte", async () => {
+		const { runtime } = createRuntime();
+		const request = '请修复 "a  b"   的测试，\n保留    连续空格';
+		const text = promptOf(await handler("dt")(command("dt", `--lang=python ${request}`), runtime));
+
+		expect(text).toContain(request);
+		expect(text).toContain("- 目标语言：Python");
+		expect(text).not.toContain("--lang=python");
+	});
+
+	it("removes a mid-request --lang without reflowing the surrounding text", async () => {
+		const { runtime } = createRuntime();
+		const text = promptOf(await handler("dt")(command("dt", '修复 "a  b"   --lang cpp   然后  继续'), runtime));
+
+		expect(text).toContain('修复 "a  b"   然后  继续');
+		expect(text).toContain("- 目标语言：C/C++");
+	});
+
+	it("keeps a --lang quoted into the request as request text", async () => {
+		const { runtime } = createRuntime();
+		const request = '修复 "check --lang behavior"   的测试';
+		const text = promptOf(await handler("dt")(command("dt", request), runtime));
+
+		expect(text).toContain(request);
+		// The static prompt example mentions the heading; the generated constraint
+		// section before the request must not.
+		expect(text.slice(0, text.indexOf("用户请求原文"))).not.toContain("- 目标语言：");
+	});
+
 	it("refuses /dt cloud-fix when codecheck is unavailable", async () => {
 		vi.spyOn(Bun, "which").mockReturnValue(null);
 		const { runtime, output } = createRuntime();
@@ -104,5 +134,36 @@ describe("restored Developer Test batch commands", () => {
 
 		expect(result).toEqual({ consumed: true, failed: true });
 		expect(output).toHaveBeenCalledWith(expect.stringContaining('missing required tool "codecheck"'));
+	});
+
+	it("registers the five commands in the terminal and renders the shared batch sections", async () => {
+		const expected = ["dt", "generate-dt-files", "generate-dt-dir", "incremental-dt", "cloud-dt-fix"];
+		expect(BUILTIN_DEVELOPER_TEST_SLASH_COMMANDS.map(command => command.name)).toEqual(expected);
+		const terminalNames = BUILTIN_SLASH_COMMANDS_INTERNAL.map(command => command.name);
+		for (const name of expected) expect(terminalNames).toContain(name);
+
+		const { runtime } = createRuntime();
+		const cases = [
+			["generate-dt-files", "src/a.py", "为 src/core/OrderService.cpp 生成单元测试"],
+			["generate-dt-dir", "src/core", "为 src/core/OrderService.cpp 全量生成单元测试"],
+			["incremental-dt", "--base release/1.0", "为 src/OrderService.java 生成增量测试"],
+		] as const;
+		for (const [name, args, todoExample] of cases) {
+			const text = promptOf(await handler(name)(command(name, args), runtime));
+			expect(text).toContain("Mapper接口类");
+			expect(text).toContain("task.batch: false");
+			expect(text).toContain("单个任务失败不阻塞后续任务执行");
+			expect(text).toContain(`"task":"${todoExample}"`);
+			expect(text).not.toContain("{% block");
+		}
+		for (const name of ["generate-dt-files", "generate-dt-dir"]) {
+			const text = promptOf(await handler(name)(command(name, "x"), runtime));
+			expect(text).toContain("C/C++ 过滤规则");
+			expect(text).toContain("任务执行结果");
+		}
+		const incrementalText = promptOf(
+			await handler("incremental-dt")(command("incremental-dt", "--base release/1.0"), runtime),
+		);
+		expect(incrementalText).not.toContain("C/C++ 过滤规则");
 	});
 });

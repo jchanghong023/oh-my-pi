@@ -32,21 +32,25 @@ function statusLine(mode: InteractiveMode, columns = 100): string {
 
 describe("InteractiveMode todo HUD", () => {
 	// The compact todo follows the terminal's height: the shell runs on a terminal the tests resize.
-	const harness = useModeHarness({ eventBus: true, terminal: { columns: 120, rows: 24 } });
 	let session: AgentSession;
 	let mode: InteractiveMode;
 	const extraModes: InteractiveMode[] = [];
 
-	beforeEach(() => {
-		({ mode, session } = harness);
-	});
-
+	// Registered before the harness's own teardown so reopened shells stop while
+	// the global settings singleton is still initialized.
 	afterEach(async () => {
 		vi.useRealTimers();
 		for (const extra of extraModes.splice(0)) {
 			extra.stop();
+			await extra.shell.stop();
 			await extra.session.dispose();
 		}
+	});
+
+	const harness = useModeHarness({ eventBus: true, terminal: { columns: 120, rows: 24 } });
+
+	beforeEach(() => {
+		({ mode, session } = harness);
 	});
 
 	const render = () => todoRows(mode).join("\n");
@@ -81,7 +85,11 @@ describe("InteractiveMode todo HUD", () => {
 	/** Rebuilds session and mode from the persisted session file. */
 	async function reopen(): Promise<void> {
 		await session.sessionManager.flush();
-		session = newSession(await SessionManager.open(session.sessionManager.getSessionFile()!));
+		const sessionFile = session.sessionManager.getSessionFile()!;
+		// A fresh load replaces the mode that still owns live reactive effects.
+		mode.stop();
+		await session.dispose();
+		session = newSession(await SessionManager.open(sessionFile));
 		mode = new InteractiveMode(
 			session,
 			"test",

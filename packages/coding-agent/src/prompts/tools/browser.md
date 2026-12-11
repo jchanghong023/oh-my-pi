@@ -7,6 +7,7 @@ Drive real browser tabs; start with `const tab = await browser.open({ name, url 
 
 ```
 await browser.open({name, url, app, argv, target, viewport, wait_until, dialogs, allowed_domains, init_scripts, downloads, user_agent, insecure, headed, timeout, persist}) → BrowserTab
+await browser.chromeDialogs()  await browser.answerChromeDialog(id, button)  await browser.allowDownloads(origin)
 browser.tab(name) → handle of an already-open tab (sync; never opens)
 await browser.tabs() → managed tabs
 await browser.targets({app?, timeout?}) → [{target, title, url, …}]
@@ -87,11 +88,11 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 ## Dialogs & Downloads
 - Native dialogs (no `dialogs` policy): `alert`/`beforeunload` auto-accept; `confirm`/`prompt` block page calls until `handleDialog`.
 - In-page modals: `pageDialogs()` lists active dialogs (`selector` scopes clicks inside); inside `tab.run`, `tab.onDialog(fn)` subscribes to newly shown ones and returns unsubscribe (Chromium).
-- Native browser popups outside the page (macOS visible/relay): a call reports text and buttons when Accessibility permits; browser helpers cannot answer them. For native `<select>` menus or pickers, use `select`/`fill`.
+- Browser popups (macOS visible/relay): `chromeDialogs()` lists OS popups outside the page; `answerChromeDialog(id, button)` clicks a button (case-insensitive) or `"Escape"` to dismiss. For native `<select>` menus or pickers, use `select`/`fill`.
 - `waitForDownload` blocks the tab until a download ends → MUST start it and the triggering click in ONE `tab.run`:
   `const dl = tab.waitForDownload(); await tab.click(selector); return await dl;`.
   Check `state === "complete"` before reading `path`. `dir` (cwd-relative) and `filename` move/name the file locally.
-- `downloads()` lists all tab downloads (including `interrupted`/`blocked` and `fetchFile` saves). PDF viewer / attachment links auto-save as downloads (leave via `back()`/`goto()`). Relay downloads from pages and popups: if Chrome holds them behind a multiple-downloads prompt, the user must respond in Chrome.
+- `downloads()` lists all tab downloads (including `interrupted`/`blocked` and `fetchFile` saves). PDF viewer / attachment links auto-save as downloads (leave via `back()`/`goto()`). `browser.allowDownloads(origin)` pre-allows multi-file downloads in relay.
 - `fetchFile(url)`: downloads same-site/CORS URLs using page cookies (Chromium only).
 
 ## Browsers

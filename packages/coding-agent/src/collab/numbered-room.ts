@@ -72,11 +72,6 @@ export class NumberedRoomClient {
 		this.#authority = `${this.#host}:${PORT}`;
 	}
 
-	/** `host:port` of the trusted-network service. */
-	get authority(): string {
-		return this.#authority;
-	}
-
 	socketUrl(roomId: string): string {
 		return `ws://${this.#authority}/r/${roomId}`;
 	}

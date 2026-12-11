@@ -38,7 +38,7 @@ import { NoteText } from "./run";
 export interface AskDetails {
 	readonly answers?: unknown;
 	readonly notes?: unknown;
-	/** The deadline submitted the form's current values instead of the user. */
+	/** The deadline submitted the form's current values instead of the user; unset when a timeout left a required field empty. */
 	readonly timedOut?: boolean;
 }
 
@@ -61,6 +61,7 @@ export interface AskTerm {
 	/** No answers in the details (cancelled, an error): a warning head over this text. */
 	readonly fallback?: string;
 	readonly answers?: readonly AskTermAnswer[];
+	/** A deadline ended the ask: its current values were submitted, or (with no answers) nothing was. */
 	readonly timedOut?: boolean;
 	/** The form as streamed so far, drawn until the call runs. */
 	readonly draft?: HtmlForm;
@@ -69,6 +70,7 @@ export interface AskTerm {
 }
 
 const TIMED_OUT_NOTE = "auto-selected after timeout — not a user choice";
+const TIMED_OUT_UNANSWERED_NOTE = "timed out before an answer — no answer was given";
 const NO_ANSWER = "(no answer)";
 
 /** Model-authored text made safe for a row: no controls, tabs expanded. */
@@ -327,13 +329,17 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 		const notes = detailsNotes(result.details);
 		const passwords = passwordNames(form);
 		const timedOut = result.details?.timedOut === true;
+		// No answers: a deadline submitted nothing. Legacy results mark that with `timedOut`; current
+		// ones leave it unset on a result whose text says the ask timed out unanswered.
+		const unansweredTimeout =
+			answers.length === 0 && (timedOut || resultText(result).includes("timed out before the user answered"));
 		const notesOf = (answer: FormAnswer): OptionNote[] =>
 			notes.filter(note => note.name === answer.name && note.question === answer.question);
 		return {
 			head:
 				deckHead(form) ??
 				askHead(answers[0]?.question, answers.length > 1 ? formatCount("question", answers.length) : undefined),
-			...(timedOut ? { tone: "warning" as const } : {}),
+			...(timedOut || unansweredTimeout ? { tone: "warning" as const } : {}),
 			body: [
 				answers.map((answer, index) => (
 					<AnswerSection
@@ -343,11 +349,16 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 						notes={notesOf(answer)}
 					/>
 				)),
-				timedOut && <text spans={[{ t: TIMED_OUT_NOTE, s: "muted" }]} wrap="word" role="omp.tool.notice" />,
+				timedOut && answers.length > 0 && (
+					<text spans={[{ t: TIMED_OUT_NOTE, s: "muted" }]} wrap="word" role="omp.tool.notice" />
+				),
+				unansweredTimeout && (
+					<text spans={[{ t: TIMED_OUT_UNANSWERED_NOTE, s: "muted" }]} wrap="word" role="omp.tool.notice" />
+				),
 			],
 			term: {
 				look: "ask",
-				timedOut,
+				timedOut: timedOut || unansweredTimeout,
 				answers: answers.map(answer => ({
 					question: oneLine(answer.question),
 					shown: answerShown(answer, passwords),

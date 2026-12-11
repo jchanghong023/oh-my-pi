@@ -806,9 +806,13 @@ export interface StreamOptions {
 	 * in the iterator while waiting for the first semantic stream event. Set to
 	 * `0` to disable both layers for this request. After the first semantic
 	 * event arrives, `streamIdleTimeoutMs` governs inter-event stalls. Falls
-	 * back to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to the default
-	 * attempt schedule: 60s for attempts 1–3, 120s for 4–5, 300s for 6–9,
-	 * and 900s for 10.
+	 * back to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to a 900s default.
+	 * Only providers that pass an explicit attempt number use the layered
+	 * schedule (60s for attempts 1–3, 120s for 4–5, 300s for 6–9, and 900s
+	 * for 10); calls without an attempt keep the 900s default. An idle timeout
+	 * from an explicit `streamIdleTimeoutMs` option or an idle env var floors
+	 * the tiered budget (`max(tier, idle)`); the schedule replaces only the
+	 * default idle timeout.
 	 * OpenAI-family transports additionally honor
 	 * `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` as the most-specific override.
 	 * OpenAI idle configuration and model-specific fallbacks can retain the

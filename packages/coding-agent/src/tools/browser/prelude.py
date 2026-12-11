@@ -702,6 +702,31 @@ def _make_browser():
             value = details.get("value")
             return value if isinstance(value, list) else []
 
+        async def chromeDialogs(self):
+            """List the browser's native popups over omp's tabs (macOS): id, tab, kind, title, text, buttons, size."""
+            details = await _invoke("chromeDialogs", {}, quiet=True)
+            value = details.get("value")
+            return value if isinstance(value, list) else []
+
+        async def answerChromeDialog(self, id, button):
+            """Press `button` (case-insensitive; "Escape" dismisses) in popup `id`, an id chromeDialogs() listed."""
+            if not isinstance(id, (str, int)) or isinstance(id, bool) or str(id) == "":
+                raise TypeError("browser.answerChromeDialog() expects the popup id browser.chromeDialogs() listed")
+            if not isinstance(button, str) or not button.strip():
+                raise TypeError('browser.answerChromeDialog() expects a button name, such as "Allow" or "Escape"')
+            details = await _invoke(
+                "answerChromeDialog", {"dialog": str(id), "button": button}, quiet=True
+            )
+            return details.get("value")
+
+        async def allowDownloads(self, origin):
+            """Let `origin` start several downloads in the user's Chrome without its prompt (relay only)."""
+            if not isinstance(origin, str) or not origin:
+                raise TypeError('browser.allowDownloads() expects a site, such as "https://bank.example"')
+            details = await _invoke("allowDownloads", {"origin": origin})
+            value = details.get("value")
+            return value if isinstance(value, list) else []
+
         async def close(self, *, name=None, all=None, kill=None, timeout=None):
             """Close one or all managed browser tabs."""
             if name is not None:
