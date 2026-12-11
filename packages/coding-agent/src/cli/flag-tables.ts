@@ -91,7 +91,7 @@ const BOOLEAN_FIELDS = {
 	"--from-agy": "fromAgy",
 	"--no-session": "noSession",
 	"--no-tools": "noTools",
-	/** Shorter base system prompt; all other startup behavior matches a normal launch. */
+	/** Pi-style four-tool launch with a shorter base prompt; other startup behavior matches a normal launch. */
 	"--pi": "pi",
 	"--no-lsp": "noLsp",
 	"--no-pty": "noPty",

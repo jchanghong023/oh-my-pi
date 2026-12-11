@@ -281,9 +281,19 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
 	}
 
-	// `--pi` swaps in the shorter base prompt; an explicit prompt input keeps its normal priority.
-	if (result.pi && result.systemPrompt === undefined && result.systemPromptTemplate === undefined) {
-		result.systemPrompt = piSystemPrompt.trim();
+	// `--pi` fixes the tool surface to the four built-ins and swaps in the shorter base prompt;
+	// explicit prompt inputs keep their normal priority.
+	if (result.pi) {
+		if (result.noTools === true || result.tools !== undefined || result.planYolo === true) {
+			throw new CliUsageError(
+				"--pi fixes the tool surface to read, bash, edit, and write; it cannot be combined with --no-tools, --tools, or --plan-yolo.",
+			);
+		}
+		result.noTools = true;
+		result.tools = ["read", "bash", "edit", "write"];
+		if (result.systemPrompt === undefined && result.systemPromptTemplate === undefined) {
+			result.systemPrompt = piSystemPrompt.trim();
+		}
 	}
 	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);
 	const trustedFlagSwallowed = [...(result.extensions ?? []), ...(result.hooks ?? [])].some(

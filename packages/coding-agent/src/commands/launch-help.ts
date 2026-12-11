@@ -91,7 +91,8 @@ export const launchHelp = {
 				"Allow only the built-in tools named in --tools; load no MCP, LSP, extensions, custom tools or memory",
 		}),
 		pi: Flags.boolean({
-			description: "Use a shorter base system prompt; all other startup behavior is unchanged",
+			description:
+				"Use a shorter base system prompt with only read, bash, edit, and write; all other startup behavior is unchanged",
 		}),
 		"no-judge": Flags.boolean({ description: "Restrict judge calls to the active model's provider" }),
 		"no-spotlight": Flags.boolean({ description: "Restrict Spotlight calls to the active model's provider" }),

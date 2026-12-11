@@ -291,23 +291,33 @@ Todo 提示词 MUST 引导模型使用现有任务的精确标题执行 `start`�
 - **WHEN** 用户显式配置 `secrets.enabled` 为 `auto` 或 `on`，并粘贴同样的文本
 - **THEN** 仍按现有流程检测并保护命中的密钥；`on` 的额外扫描行为不变。
 
+### Requirement: `--pi` 固定四工具
+
+OMP MUST 接受无值启动参数 `--pi`，只对本次启动生效。`--pi` MUST 将主会话工具白名单固定为 `read`、`bash`、`edit`、`write`；模型、工具权限、既有网络策略等其他启动行为 MUST 与普通启动一致。`--pi` MUST NOT 与 `--no-tools`、`--tools` 或 `--plan-yolo` 组合，因为工具面必须固定为四个内置工具。
+
+#### Scenario: 四工具启动
+- **WHEN** 在普通环境、仅指定 `--offline`、启用 `OMP_OFFLINE` 或两者并用时以 `--pi` 启动
+- **THEN** 主会话可用工具只有 `read`、`bash`、`edit`、`write`；模型与网络策略不变。
+
+#### Scenario: 工具面和计划模式覆盖被拒绝
+- **WHEN** 将 `--pi` 与 `--no-tools`、`--tools` 或 `--plan-yolo` 组合，无论顺序
+- **THEN** 启动在创建会话前报参数冲突。
+
+#### Scenario: `--` 之后的 `--pi`
+- **WHEN** `--pi` 出现在 `--` 之后
+- **THEN** 它作为普通消息文本处理，不启用四工具或短提示。
+
 ### Requirement: `--pi` 较短基础系统提示
 
-OMP MUST 接受无值启动参数 `--pi`，只对本次启动生效。`--pi` MUST 仅将基础系统提示替换为内置的较短提示 `pi.md`；工具、技能、规则、项目上下文文件、追加提示、模型选择、工具权限、既有网络策略等所有其他启动行为 MUST 与相同条件下的普通启动一致。`--pi` MUST NOT 设置工具白名单、`--no-tools`、`--no-skills`、`--no-rules` 或 `--no-context-files`，也 MUST NOT 对系统指令总长度设上限，或因为 `--skill`/`--skills` 等输入超限而拒绝启动。
+`--pi` MUST 将基础系统提示替换为内置的较短提示 `pi.md`；技能、规则、项目上下文文件、追加提示、模型与网络策略等 MUST 与相同条件下的普通启动一致。`--pi` MUST NOT 设置 `--no-skills`、`--no-rules` 或 `--no-context-files`，也 MUST NOT 对系统指令总长度设上限，或因为 `--skill`/`--skills` 等输入超限而拒绝启动。显式 `--system-prompt` 或 `--system-prompt-template` MUST 按普通优先级取代短提示；`--append-system-prompt`、显式扩展和钩子按普通规则生效。
 
-用户显式提供 `--system-prompt` 或 `--system-prompt-template` 时，该提示 MUST 按普通优先级生效并取代短提示。`--pi` MUST NOT 与 `--tools`、`--no-tools`、`--append-system-prompt`、`--plan-yolo`、扩展或启动目标产生新的参数冲突。
-
-#### Scenario: 默认使用短提示且保留普通启动行为
+#### Scenario: 默认使用短提示
 - **WHEN** 在普通环境、仅指定 `--offline`、启用 `OMP_OFFLINE` 或两者并用时以 `--pi` 启动
-- **THEN** 基础系统提示为较短的 `pi.md`；工具、技能、规则、项目上下文、`APPEND_SYSTEM.md`、模型与网络策略均与相同条件下不带 `--pi` 的启动一致，不限制系统指令总长度。
+- **THEN** 基础系统提示为较短的 `pi.md`；技能、规则、项目上下文、`APPEND_SYSTEM.md`、模型与网络策略均与相同条件下不带 `--pi` 的启动一致，不限制系统指令总长度。
 
 #### Scenario: 显式提示覆盖短提示
 - **WHEN** 将 `--pi` 与 `--system-prompt` 或 `--system-prompt-template` 组合，无论顺序
 - **THEN** 显式提示按普通优先级生效，不再使用 `pi.md`，且不报参数冲突。
-
-#### Scenario: 其他参数照常生效
-- **WHEN** 将 `--pi` 与 `--tools`、`--no-tools`、`--append-system-prompt`、`--plan-yolo`、显式扩展、钩子或启动目标组合
-- **THEN** 各参数按普通启动的既有规则生效，`--pi` 不新增冲突拒绝；位于 `--` 之后的 `--pi` 仍是普通消息文本。
 
 #### Scenario: 普通启动保持兼容
 - **WHEN** 未指定 `--pi`

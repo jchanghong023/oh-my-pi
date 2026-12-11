@@ -219,7 +219,7 @@ it.each([
 });
 
 describe("--pi", () => {
-	it("selects the shorter base prompt without restricting the launch", () => {
+	it("selects the shorter base prompt with the four-tool launch", () => {
 		const parsed = parseArgs(["--pi", "continue"]);
 		expect(parsed).toMatchObject({
 			pi: true,
@@ -227,13 +227,9 @@ describe("--pi", () => {
 			unrecognizedFlags: [],
 		});
 		expect(parsed.systemPrompt).toBe(piPrompt.trim());
-		expect([parsed.noTools, parsed.tools, parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-		]);
+		expect(parsed.noTools).toBe(true);
+		expect(parsed.tools).toEqual(["read", "bash", "edit", "write"]);
+		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([undefined, undefined, undefined]);
 	});
 
 	it("keeps an explicit system prompt or template regardless of order", () => {
@@ -255,12 +251,18 @@ describe("--pi", () => {
 		}
 	});
 
-	it("accepts tool, append-prompt, and plan-yolo overrides", () => {
+	it("rejects tool-surface and plan-yolo overrides but accepts prompt and append overrides", () => {
+		for (const override of [["--no-tools"], ["--tools", "read"], ["--plan-yolo"]]) {
+			for (const combined of [
+				[...override, "--pi"],
+				["--pi", ...override],
+			]) {
+				expect(() => parseArgs(combined)).toThrow(CliUsageError);
+			}
+		}
 		for (const override of [
-			["--no-tools"],
-			["--tools", "read"],
 			["--append-system-prompt", "extra"],
-			["--plan-yolo"],
+			["--system-prompt", "custom"],
 		]) {
 			for (const combined of [
 				[...override, "--pi"],

@@ -24,9 +24,8 @@ describe("--pi launch prompt", () => {
 			);
 			expect(options.customSystemPrompt).toBe(piPrompt.trim());
 			expect(options.systemPrompt).toBeUndefined();
-			expect(options.toolNames).toBeUndefined();
-			expect(options.skills).toBeUndefined();
-			expect(options.rules).toBeUndefined();
+			expect(options.toolNames).toEqual(["read", "bash", "edit", "write"]);
+			expect(options.restrictToolNames).toBe(true);
 		} finally {
 			authStorage.close();
 			await tempDir.remove();
