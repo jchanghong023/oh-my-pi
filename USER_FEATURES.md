@@ -75,7 +75,7 @@
 | UF-65 | `/team` 可开关、附带任务并继续交互，可派 `fast`、`good`、`scout` 和 `minireviewer`（不提供 `reviewer`）；有在途工作时退出先确认。完整行为见 `openspec/specs/specialist-team-mode/spec.md`。 |
 | UF-66 | Todo 指引要求用现有任务的精确标题操作，标题未命中时先查看清单再重试；修订计划用追加或移除保留完成状态，并说明重新初始化会替换清单及重置状态。无效追加参数会提示非空 `items`、可选 `phase` 及可用示例。 |
 | UF-67 | `/task-goal` 仅限 Team/Vibe 主会话，与计划模式互斥；进行期间关闭 `ask`，暂停/完成恢复原工具选择，缺项续办附无人值守指令块。完整行为见 `openspec/specs/session-task-goal/spec.md`。 |
-| UF-68 | 用 `omp --pi` 精简启动：主会话仅有 `read`、`bash`、`edit`、`write` 四个工具与短系统提示，与工具/提示覆盖参数冲突时报错。完整行为见 `openspec/specs/fork-runtime/spec.md`。 |
+| UF-68 | 用 `omp --pi` 换用较短的基础系统提示，其他启动行为同普通模式，不限制长度。完整行为见 `openspec/specs/fork-runtime/spec.md`。 |
 | UF-69 | 用 `/solution` 从已有 `docs/areq/<ir-id>/requirements.md` 需求稿拆分 SR 方案（查证用只读 `scout`，仅在你明确要求时派 `reviewer` 审查）；找不到需求稿先询问。完整行为见 `openspec/specs/restricted-document-planning/spec.md`。 |
 | UF-70 | 用 `/minireview` 以 `minireviewer` 做精简审查：参数/菜单/输出与 `/review` 一致，只报告符合门槛的发现。完整行为见 `openspec/specs/personal-commands/spec.md`。 |
 | UF-71 | 在已启用 JS Eval 的会话中通过 Eval 调用内置 OpenWiki 生成/查询 Wiki（或加载 `/skill:openwiki`），并用 `omp openwiki visualize` 本机浏览或静态导出；无需另装工具。完整行为见 `openspec/specs/openwiki/spec.md`。 |

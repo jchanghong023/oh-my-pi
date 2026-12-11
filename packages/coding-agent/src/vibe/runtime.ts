@@ -810,16 +810,49 @@ export class VibeSessionRegistry {
 			const key = scopeKey(scope, spawn.id);
 			if (this.#records.has(key)) continue;
 			const existing = AgentRegistry.global().get(spawn.id);
+			// A ref rebuilt from the transcript on disk carries no runtime spawner
+			// identity. This parent's lifecycle event and the child transcript above
+			// already prove the worker is ours, so it is resumable; the rebind below
+			// keeps later sends resolving to this parent session.
 			const existingIsResumable =
 				existing?.kind === "sub" &&
 				existing.parentId === scope.ownerId &&
 				existing.sessionFile === childSessionFile &&
-				(session.parentSessionKey === undefined || existing.parentSessionKey === session.parentSessionKey) &&
+				(session.parentSessionKey === undefined ||
+					existing.parentSessionKey === session.parentSessionKey ||
+					(existing.parentSessionKey === undefined && existing.session === null)) &&
 				agentTranscriptStorage(existing) === sessionStorage &&
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
 			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, spawn.cli);
+			// Re-register the detached ref so its restored record carries this
+			// session's runtime key.
+			const rebound =
+				existingIsResumable &&
+				existing &&
+				existing.session === null &&
+				existing.parentSessionKey === undefined &&
+				session.parentSessionKey !== undefined
+					? AgentRegistry.global().register({
+							id: existing.id,
+							displayName: existing.displayName,
+							kind: existing.kind,
+							parentId: existing.parentId,
+							parentSessionKey: session.parentSessionKey,
+							session: null,
+							sessionFile: existing.sessionFile,
+							sessionStorage,
+							status: existing.status,
+							history: existing.history,
+							activity: existing.activity,
+							createdAt: existing.createdAt,
+							lastActivity: existing.lastActivity,
+							lifecycle: existing.lifecycle,
+							runsElsewhere: existing.runsElsewhere,
+						})
+					: undefined;
 			const ref =
+				rebound ??
 				existing ??
 				AgentRegistry.global().register({
 					id: spawn.id,
@@ -857,7 +890,12 @@ export class VibeSessionRegistry {
 				ownerId: scope.ownerId,
 				parentSessionId: scope.parentSessionId,
 				parentSessionFile: scope.parentSessionFile,
-				parentSessionKey: session.parentSessionKey,
+				parentSessionKey:
+					session.parentSessionKey === undefined
+						? undefined
+						: existingIsResumable
+							? ref.parentSessionKey
+							: session.parentSessionKey,
 				childSessionFile,
 				sessionStorage,
 				agent,

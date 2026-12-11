@@ -13,8 +13,13 @@ interface Room {
 	claim?: { number: string; secret: string };
 }
 
-/** Offline numbered-room HTTP registry and opaque WebSocket relay. */
-export function startNumberedRoomService() {
+/**
+ * Offline numbered-room HTTP registry and opaque WebSocket relay.
+ * `hostCloseDelayMs` postpones releasing a closed host's room and number, to
+ * emulate a service that has not yet processed the disconnect.
+ */
+export function startNumberedRoomService(options: { hostCloseDelayMs?: number } = {}) {
+	const hostCloseDelayMs = options.hostCloseDelayMs ?? 0;
 	const rooms = new Map<string, Room>();
 	const numbers = new Map<string, Room>();
 	const server = Bun.serve({
@@ -91,12 +96,19 @@ export function startNumberedRoomService() {
 				const room = rooms.get(id);
 				if (!room) return;
 				if (room.host === ws) {
-					rooms.delete(id);
-					if (room.claim) numbers.delete(room.claim.number);
-					for (const guest of room.guests.values()) {
-						guest.send(JSON.stringify({ t: "room-closed" }));
-						guest.close(4001, "room closed");
-					}
+					const release = () => {
+						// A later room may already own this id (and number); never
+						// tear that one down from this stale close handler.
+						if (rooms.get(id) !== room) return;
+						rooms.delete(id);
+						if (room.claim && numbers.get(room.claim.number) === room) numbers.delete(room.claim.number);
+						for (const guest of room.guests.values()) {
+							guest.send(JSON.stringify({ t: "room-closed" }));
+							guest.close(4001, "room closed");
+						}
+					};
+					if (hostCloseDelayMs > 0) setTimeout(release, hostCloseDelayMs);
+					else release();
 				} else if (room.guests.delete(peer)) {
 					room.host.send(JSON.stringify({ t: "peer-left", peer }));
 				}
@@ -110,6 +122,8 @@ export function startNumberedRoomService() {
 			if (!room) throw new Error(`No live host to disconnect for ${roomNumber}`);
 			room.host.terminate();
 		},
+		/** Whether the service still maps `roomNumber` to a live room. */
+		hasNumber: (roomNumber: string) => numbers.has(roomNumber),
 		stop: () => server.stop(true),
 	};
 }

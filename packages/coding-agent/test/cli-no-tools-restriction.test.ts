@@ -12,6 +12,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import piPrompt from "../src/prompts/system/pi.md" with { type: "text" };
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 // `--no-tools` must give the model exactly the `--tools` names. It used to clear
@@ -99,7 +100,7 @@ describe("--no-tools", () => {
 		expect(() => parseArgs(["--no-tools", "--hook", "./hook.ts"])).toThrow(CliUsageError);
 	});
 
-	it("--pi loads no context files, rules, skills or APPEND_SYSTEM.md", async () => {
+	it("--pi keeps context files, rules, skills and APPEND_SYSTEM.md like a normal launch", async () => {
 		const piDir = await TempDir.create("cli-pi-");
 		const originalProjectDir = process.cwd();
 		try {
@@ -111,7 +112,7 @@ describe("--no-tools", () => {
 			const modelRegistry = new ModelRegistry(authStorage, piDir.join("models.yml"));
 			const warn = () => {};
 
-			const restricted = await buildSessionOptions(
+			const piOptions = await buildSessionOptions(
 				parseArgs(["--pi", "--cwd", piDir.path()]),
 				[],
 				undefined,
@@ -119,12 +120,14 @@ describe("--no-tools", () => {
 				settings,
 				warn,
 			);
-			expect(restricted.noContextFiles).toBe(true);
-			expect(restricted.rules).toEqual([]);
-			expect(restricted.skills).toEqual([]);
-			expect(restricted.appendSystemPrompt).toBeUndefined();
+			expect(piOptions.customSystemPrompt).toBe(piPrompt.trim());
+			expect(piOptions.systemPrompt).toBeUndefined();
+			expect(piOptions.appendSystemPrompt).toContain("appended text");
+			expect(piOptions.toolNames).toBeUndefined();
+			expect(piOptions.skills).toBeUndefined();
+			expect(piOptions.rules).toBeUndefined();
 
-			// Control: the same launch without --pi does discover the project append prompt.
+			// Control: the same launch without --pi uses the same prompt inputs.
 			const plain = await buildSessionOptions(
 				parseArgs(["--cwd", piDir.path()]),
 				[],
@@ -133,7 +136,8 @@ describe("--no-tools", () => {
 				settings,
 				warn,
 			);
-			expect(plain.appendSystemPrompt).toContain("appended text");
+			expect(plain.appendSystemPrompt).toBe(piOptions.appendSystemPrompt);
+			expect(plain.customSystemPrompt).toBeUndefined();
 		} finally {
 			setProjectDir(originalProjectDir);
 			await piDir.remove();

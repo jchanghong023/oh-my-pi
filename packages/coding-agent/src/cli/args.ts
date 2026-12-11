@@ -281,27 +281,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
 	}
 
-	// `--pi` is a one-shot restricted launch: reject explicit overrides before it fills in the
-	// regular restriction flags, so existing extension/goal validation still applies to the result.
-	if (result.pi) {
-		if (
-			result.noTools === true ||
-			result.tools !== undefined ||
-			result.systemPrompt !== undefined ||
-			result.systemPromptTemplate !== undefined ||
-			result.appendSystemPrompt !== undefined ||
-			result.planYolo === true
-		) {
-			throw new CliUsageError(
-				"--pi cannot be combined with --no-tools, --tools, --system-prompt, --system-prompt-template, --append-system-prompt, or --plan-yolo.",
-			);
-		}
-		result.noTools = true;
-		result.tools = ["read", "bash", "edit", "write"];
+	// `--pi` swaps in the shorter base prompt; an explicit prompt input keeps its normal priority.
+	if (result.pi && result.systemPrompt === undefined && result.systemPromptTemplate === undefined) {
 		result.systemPrompt = piSystemPrompt.trim();
-		result.noSkills = true;
-		result.noRules = true;
-		result.noContextFiles = true;
 	}
 	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);
 	const trustedFlagSwallowed = [...(result.extensions ?? []), ...(result.hooks ?? [])].some(

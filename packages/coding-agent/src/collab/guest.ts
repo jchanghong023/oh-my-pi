@@ -39,6 +39,7 @@ import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mir
 import { setSessionTerminalTitle } from "../utils/title-generator";
 import { importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
+import { NumberedRoomError } from "./numbered-room";
 import {
 	type AgentSnapshot,
 	COLLAB_PROTO,
@@ -67,6 +68,19 @@ export const COLLAB_GUEST_ALLOWED_COMMANDS: Record<string, true> = {
 	exit: true,
 	quit: true,
 };
+
+/**
+ * A join that reached the replica switch while a local compaction still runs.
+ * Switching now would let the pass commit its summary into the replica's
+ * session, so the join is refused and the user retries after it settles.
+ */
+class CollabJoinCompactingError extends Error {
+	constructor() {
+		super("Collab join is unavailable while the session is compacting; retry when compaction finishes");
+		this.name = "CollabJoinCompactingError";
+	}
+}
+
 /**
  * How long the guest waits for the host's small `welcome` frame before giving
  * up on the join. The welcome carries metadata only (`entryCount`, header,
@@ -340,7 +354,14 @@ export class CollabGuestLink {
 	 * host that grants only read access is refused rather than entering stale.
 	 */
 	async joinNumberedRoom(parsed: ParsedCollabLink): Promise<void> {
-		await this.#join(parsed, true);
+		try {
+			await this.#join(parsed, true);
+		} catch (err) {
+			// The slash command surfaces only `NumberedRoomError` text; keep the
+			// retry instruction instead of collapsing it to "room unavailable".
+			if (err instanceof CollabJoinCompactingError) throw new NumberedRoomError(err.message);
+			throw err;
+		}
 	}
 
 	async #join(parsed: ParsedCollabLink, numberedRoom: boolean): Promise<void> {
@@ -573,6 +594,13 @@ export class CollabGuestLink {
 		this.#pendingSnapshot = null;
 		this.#clearSnapshotProgressTimer();
 		if (!pending || this.#left) return;
+		const firstActivation = !this.#replicaActivated;
+		// A numbered join can bypass the compaction queue. Adopting the replica
+		// while a pass is still running lets its summary commit into the new
+		// session, so refuse this join and let the user retry once it settles.
+		if (firstActivation && (this.#ctx.session.isCompacting || this.#ctx.session.isBackgroundCompacting)) {
+			throw new CollabJoinCompactingError();
+		}
 		const replicaPath = path.join(getConfigRootDir(), "collab", `${this.#roomId}-${this.#replicaId}.jsonl`);
 		// A child of the host's session, as a sibling move is.
 		const header = {
@@ -599,7 +627,6 @@ export class CollabGuestLink {
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.
-		const firstActivation = !this.#replicaActivated;
 		const switched = await this.#ctx.session.switchSession(replicaPath, { preserveLocalCwd: true, keepModel: true });
 		if (switched === false) {
 			throw new Error("Collab replica activation was cancelled");

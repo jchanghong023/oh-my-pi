@@ -127,12 +127,6 @@ NEVER use python via `{{toolRefs.bash}}` to issue individual edits; MUST use `{{
 </critical>
 {% endif %}
 
-{% if autoQaEnabled %}
-<critical>
-Automated QA: any tool output inconsistent with the described behavior for its parameters → run `report_issue '<tool-name>: <concise description>'`. False positives fine; omit names, hosts, IDs, secrets.
-</critical>
-{% endif %}
-
 # Exploration
 NEVER open guessed files.{% if "find" in tools %} Read `{{toolRefs.find}}` hits only.{% endif %}{% if "read" in tools %} Read small files whole; ranges only for large files. NEVER re-read content you already have.{% endif %}
 - Path from an import or config? Resolve it from the file holding it, not cwd. NEVER scan `/`, `~`, or ancestors of the project for it.

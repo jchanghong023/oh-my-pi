@@ -644,24 +644,10 @@ fn wait_sync(
 	{
 		std::thread::sleep(Duration::from_millis(10));
 	}
-	let collect = |reader: Option<SyncReader>, patch_limit: Option<usize>| {
-		reader.map_or_else(
-			|| Ok(String::new()),
-			|reader| {
-				if reader.thread.is_finished() {
-					let _ = reader.thread.join();
-				}
-				let mut output = reader.output.lock().unwrap();
-				match patch_limit {
-					Some(limit) => output.take_patch(limit),
-					None => Ok(output.take()),
-				}
-			},
-		)
-	};
 	let [stdout, stderr] = readers;
-	let stderr = collect(stderr, None)?;
-	let stdout = collect(stdout, patch_limit.filter(|_| status.is_some_and(|s| s.success())))?;
+	let stderr = collect_sync_reader(stderr, None)?;
+	let stdout =
+		collect_sync_reader(stdout, patch_limit.filter(|_| status.is_some_and(|s| s.success())))?;
 	let Some(status) = status else {
 		return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
 	};
@@ -671,6 +657,36 @@ fn wait_sync(
 struct SyncReader {
 	thread: std::thread::JoinHandle<()>,
 	output: Arc<Mutex<OutputCapture>>,
+}
+
+/// Collect one drained stream.
+///
+/// A patch is replayed verbatim, so bytes captured while a descendant still
+/// holds the pipe may be only a prefix of the real patch: refuse that prefix
+/// instead of letting it stand in for the whole diff. Diagnostics keep the
+/// established bounded-drain behavior.
+fn collect_sync_reader(reader: Option<SyncReader>, patch_limit: Option<usize>) -> Result<String> {
+	let Some(reader) = reader else {
+		return Ok(String::new());
+	};
+	let finished = reader.thread.is_finished();
+	if finished {
+		let _ = reader.thread.join();
+	}
+	let mut output = reader.output.lock().unwrap();
+	match patch_limit {
+		Some(_) if !finished => {
+			// Stop the reader before detaching it; it would otherwise poll a
+			// pipe a descendant may hold open forever.
+			output.closed = true;
+			Err(Error::backend(
+				"git diff: patch output is incomplete",
+				"a child process kept the output pipe open past the drain grace",
+			))
+		},
+		Some(limit) => output.take_patch(limit),
+		None => Ok(output.take()),
+	}
 }
 
 /// Drain a child stream on a helper thread, mirroring [`read_capped`].
@@ -1052,6 +1068,29 @@ mod tests {
 		}
 		assert!(reader.thread.is_finished(), "reader thread survived output collection");
 		reader.thread.join().expect("reader finished");
+		drop(write);
+	}
+
+	#[test]
+	fn patch_collection_refuses_a_prefix_while_the_pipe_stays_open() {
+		use std::io::Write;
+
+		let (read, mut write) = std::io::pipe().expect("pipe");
+		let reader =
+			spawn_sync_reader("git-cli-test", Some(read), OUTPUT_LIMIT_BYTES).expect("reader");
+		let prefix = b"diff --git a/x b/x\n";
+		write.write_all(prefix).expect("write patch prefix");
+		let capture = Arc::clone(&reader.output);
+		let deadline = std::time::Instant::now() + Duration::from_secs(1);
+		while capture.lock().unwrap().retained.len() < prefix.len()
+			&& std::time::Instant::now() < deadline
+		{
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		assert_eq!(capture.lock().unwrap().retained.len(), prefix.len());
+		let err = collect_sync_reader(Some(reader), Some(OUTPUT_LIMIT_BYTES))
+			.expect_err("a still-draining reader must not yield a patch");
+		assert!(matches!(err, Error::Backend { .. }), "unexpected error: {err:?}");
 		drop(write);
 	}
 

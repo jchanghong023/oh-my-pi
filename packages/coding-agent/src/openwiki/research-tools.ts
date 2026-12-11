@@ -13,6 +13,7 @@ const vcs = createNativeVcs();
 const CanonicalString = z.string().trim().min(1);
 const SOURCE_PATH_LIMIT = 500;
 const MAX_SOURCE_BYTES = 64 * 1024;
+/** Only this prefix of a file is readable; `offset` can never select lines past it. */
 const MAX_SOURCE_FILE_BYTES = 1024 * 1024;
 
 export const SourcePathsInput = z

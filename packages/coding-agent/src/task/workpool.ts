@@ -389,6 +389,8 @@ export class WorkPool {
 				batch.id,
 				async ({ signal, reportProgress, markRunning }) => {
 					try {
+						// Unreachable with the local manager: a remote manager's closed RPC or
+						// transport failure lands here so the batch is not left running.
 						await markRunning();
 					} catch (error) {
 						throw this.#rejectBatch(agent, batch, error);

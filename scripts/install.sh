@@ -3,7 +3,7 @@ set -e
 
 # OMP Coding Agent Installer
 # Usage: sh scripts/install.sh [--binary [--ref <release-tag>]]
-#        sh scripts/install.sh --source [--ref <tag|commit|branch>]
+#        sh scripts/install.sh --source --ref <tag|commit|branch>
 #        sh scripts/install.sh --uninstall [--purge]
 #
 # Options:
@@ -12,7 +12,9 @@ set -e
 #                  `jchanghong/bin`, release `omp`; only Linux glibc x64 is
 #                  supported. Set PI_UPDATE_REPOSITORY=owner/repository[@tag]
 #                  to install from another public CNB source.
-#   --source       Install via bun (installs bun if needed)
+#   --source       Install via bun (installs bun if needed). Pass --ref to
+#                  build this fork from GitHub; without it, bun installs the
+#                  npm package instead.
 #   --ref <tag>    Binary mode: a published CNB release tag (default `omp`).
 #                  Source mode: a tag, commit or branch.
 #   -r <tag>       Shorthand for --ref
@@ -1068,7 +1070,7 @@ install_binary() {
 
     OS="$(uname -s)"
     case "$OS" in
-        Darwin) echo "macOS has no CNB standalone binary; use --source to install with bun."; exit 1 ;;
+        Darwin) echo "macOS has no CNB standalone binary; use --source --ref <branch> to build this fork with bun (a bare --source installs the npm package)."; exit 1 ;;
         Linux) ;;
         *) echo "Unsupported OS: $OS"; exit 1 ;;
     esac

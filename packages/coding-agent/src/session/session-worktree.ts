@@ -180,6 +180,10 @@ async function recordSessionWorktreeOwner(gitDir: string, session: string | unde
  * Whether `session` created the checkout whose admin directory is `gitDir`: its
  * `owned` marker plus a sidecar naming that session. A marker without an owner
  * (written by an older build) or owned by another session proves nothing.
+ *
+ * This is a deliberate compatibility limit: worktrees created before the
+ * sidecar existed, and worktrees whose session id changed after a fork, are
+ * never retroactively claimed, so no session can delete another's worktree.
  */
 async function sessionOwnsWorktree(gitDir: string, session: string | undefined): Promise<boolean> {
 	if (!session || (await readSessionWorktreeMarker(gitDir)) !== "owned") return false;

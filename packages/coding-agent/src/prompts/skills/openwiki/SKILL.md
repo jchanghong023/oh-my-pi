@@ -51,8 +51,10 @@ the same page twice. You keep the durable `next_page → submit_page` loop and t
    major systems and relationships are grounded; do not inventory every file.
    - Use `openwiki_source_paths` `{"paths":["src/"],"limit":200}` and `openwiki_read_source`
      `{"path":"src/foo.ts","offset":1,"limit":200}` for repository discovery and evidence. These are filtered by
-     the repository and `.openwikiignore`; never read ignored paths with another tool. `truncated: true` means narrow
-     the hints and fetch the rest with more calls.
+     the repository and `.openwikiignore`; never read ignored paths with another tool. Each file exposes only its
+     first 1 MiB, and `offset` selects lines inside that window only; it cannot reach content beyond it. When
+     `truncated: true`, narrow the hints or switch to another file, and never retry a larger `offset` hoping to read
+     the rest.
    - When begin reports `changedPathsTruncated: true`, call `openwiki_changed_paths` `{"runId":"…"}` for the
      complete filtered list; never substitute a shell diff. `claimIssuePages` names every page with a Claims issue;
      those pages join the plan and their page jobs name the Claims needing attention.

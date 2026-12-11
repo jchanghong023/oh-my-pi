@@ -195,6 +195,105 @@ describe("vibe worker spawn options", () => {
 		}
 	});
 
+	it("resumes an SDK Team worker restored without a parent session key", async () => {
+		using temp = TempDir.createSync("@omp-vibe-sdk-team-");
+		const jobs = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = SessionManager.create(temp.path(), temp.path());
+		try {
+			await manager.ensureOnDisk();
+			const parentFile = manager.getSessionFile()!;
+			const artifacts = parentFile.slice(0, -6);
+			await fs.mkdir(artifacts, { recursive: true });
+			const id = "TeamWorker";
+			const childSessionFile = `${id}.jsonl`;
+			await Bun.write(
+				path.join(artifacts, childSessionFile),
+				[
+					{
+						type: "session",
+						version: CURRENT_SESSION_VERSION,
+						id,
+						cwd: temp.path(),
+						timestamp: new Date().toISOString(),
+						parentSession: parentFile,
+					},
+					{
+						type: "session_init",
+						id: "init",
+						parentId: null,
+						timestamp: new Date().toISOString(),
+						systemPrompt: [],
+						task: "Work",
+						tools: ["read"],
+						agent: "task",
+					},
+				]
+					.map(entry => JSON.stringify(entry))
+					.join("\n") + "\n",
+			);
+			const base = { version: 1, ownerId: MAIN_AGENT_ID, parentSessionId: manager.getSessionId() };
+			manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, {
+				...base,
+				action: "spawn",
+				id,
+				cli: "good",
+				agent: "task",
+				childSessionFile,
+				createdAt: Date.now(),
+			});
+			manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, { ...base, action: "turn-settled", id, turn: 1 });
+
+			// A disk scan rebuilds the worker's ref from its transcript, without the
+			// live spawner identity a preceding process had.
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: null,
+				sessionFile: path.join(artifacts, childSessionFile),
+				status: "parked",
+			});
+			const restartedParent = {
+				...vibeParent(jobs, {
+					sessionManager: manager,
+					getSessionId: () => manager.getSessionId(),
+					getSessionFile: () => parentFile,
+				}),
+				parentSessionKey: "restarted-sdk-team:1",
+			};
+
+			expect(await VibeSessionRegistry.global().rehydrate(restartedParent)).toBe(1);
+			// The disk-restored ref is rebound to this SDK Team parent session so a
+			// later send resolves it instead of reporting an id collision.
+			expect(AgentRegistry.global().get(id)?.parentSessionKey).toBe("restarted-sdk-team:1");
+
+			vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options =>
+				finishedVibeRun({
+					index: options.index ?? 0,
+					id: options.id,
+					agent: options.agent,
+					task: options.message,
+				}),
+			);
+			const outcome = await VibeSessionRegistry.global().send(restartedParent, { session: id, message: "continue" });
+			expect(outcome).toMatchObject({ id, mode: "turn" });
+			await jobs.waitForAll();
+
+			// Only a ref without runtime identity is rebound; one already bound to
+			// another parent session still collides.
+			VibeSessionRegistry.resetGlobalForTests();
+			const otherParent = { ...restartedParent, parentSessionKey: "other-sdk-team:1" };
+			await VibeSessionRegistry.global().rehydrate(otherParent);
+			await expect(
+				VibeSessionRegistry.global().send(otherParent, { session: id, message: "continue" }),
+			).rejects.toThrow("no longer resolves to this parent session");
+		} finally {
+			await jobs.dispose({ timeoutMs: 100 });
+			await manager.close();
+		}
+	});
+
 	it("rehydrates persisted Vibe workers from old and new profiles", async () => {
 		using temp = TempDir.createSync("@omp-vibe-rehydrate-");
 		const jobs = new AsyncJobManager({ onJobComplete: () => {} });

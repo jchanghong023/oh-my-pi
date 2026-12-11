@@ -7,6 +7,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fsp from "node:fs/promises";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
+import { NumberedRoomError } from "@oh-my-pi/pi-coding-agent/collab/numbered-room";
+import { parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -107,5 +109,22 @@ describe("collab guest resync rollback", () => {
 		expect(takeDisplaceable).toHaveBeenCalledTimes(1);
 		for (const seal of seals) expect(seal).toHaveBeenCalledTimes(1);
 		expect(ctx.shell.transcript.blocks()).toEqual(expect.arrayContaining([pending.block, displaceable.block]));
+	});
+});
+
+describe("collab guest join boundary", () => {
+	it("refuses a numbered join during compaction before adopting the replica", async () => {
+		const switchSession = mock(async () => true);
+		const ctx = guestContext({ session: { isCompacting: true, switchSession } });
+		const room = await welcomingRoom("join-compacting-room");
+		const parsed = parseCollabLink(room.link);
+		if ("error" in parsed) throw new Error(parsed.error);
+
+		const failure = await new CollabGuestLink(ctx).joinNumberedRoom(parsed).catch(err => err);
+
+		expect(failure).toBeInstanceOf(NumberedRoomError);
+		if (!(failure instanceof Error)) throw new Error("expected the join to fail");
+		expect(failure.message).toContain("retry when compaction finishes");
+		expect(switchSession).not.toHaveBeenCalled();
 	});
 });

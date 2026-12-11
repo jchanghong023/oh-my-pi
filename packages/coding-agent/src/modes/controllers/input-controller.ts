@@ -3000,8 +3000,10 @@ export class InputController {
 			restoreStaleSubmission();
 			return;
 		}
-		// `/collab2 join|stop` must not wait for (or queue behind) compaction: it
-		// only touches the room socket, never the session.
+		// `/collab2` must not wait for (or queue behind) compaction, where a room
+		// number could reach the pending-message display: stop only touches the
+		// socket, and join refuses itself in `guest.ts` while a local compaction
+		// still runs rather than switching the replica out from under it.
 		if (
 			sameConversation &&
 			(this.ctx.session.isCompacting || this.ctx.yieldCompaction) &&

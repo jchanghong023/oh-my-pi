@@ -46,6 +46,8 @@ OMP_FORCE_RUST_TASKS=1 bun run test    # 全量本地 TS + Rust 测试（nextest
 
 This repo contains multiple packages, but **`packages/coding-agent/`** is the primary focus. Unless otherwise specified, assume work refers to this package.
 
+`.cnb.yml` 与 `.ide/Dockerfile` 是 CNB 云端开发环境文件，不属于产品交付/用户功能；修改它们不需要产品规格。
+
 **Terminology**: When the user says "agent" or asks "why is agent doing X", they mean the **coding-agent package implementation**, not you (the assistant). The coding-agent is a CLI tool — questions about its behavior refer to code in `packages/coding-agent/`, not your current session.
 
 ### Package Structure

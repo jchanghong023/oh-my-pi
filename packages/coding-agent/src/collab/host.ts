@@ -187,6 +187,15 @@ function progressKey(data: unknown): string | undefined {
 	return `bus-progress:${data.progress.id}`;
 }
 const CONNECT_TIMEOUT_MS = 15_000;
+/**
+ * A numbered room's transport is terminated without a close acknowledgement.
+ * The service releases the number when it observes that disconnect, so `stop()`
+ * waits this bounded settle before resolving; otherwise an immediately
+ * restarted room can register before the old claim is gone and be refused
+ * as occupied.
+ */
+const NUMBERED_ROOM_CLOSE_SETTLE_MS = 200;
+
 /** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
 export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
@@ -778,8 +787,14 @@ export class CollabHost {
 			// Revocation is immediate: drop buffered application frames and close
 			// without a goodbye so the service releases the number with this room.
 			this.#registration?.abort();
-			socket?.discardPendingSends();
-			socket?.close();
+			if (socket) {
+				socket.discardPendingSends();
+				socket.close();
+				// The transport has no close ack. Keep `stop()` pending until the
+				// service has had time to observe the disconnect and drop the
+				// number, so a same-number start right after it is safe.
+				await Bun.sleep(NUMBERED_ROOM_CLOSE_SETTLE_MS);
+			}
 		} else if (socket) {
 			// Revocation drops queued application data; only the goodbye may drain.
 			socket.discardPendingSends();

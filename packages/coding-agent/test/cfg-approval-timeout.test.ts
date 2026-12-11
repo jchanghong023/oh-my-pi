@@ -10,7 +10,6 @@ import { type MCPAuthHandler, MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/m
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { resolveAutoQaConsent, setAutoQaConsentHandler } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
@@ -154,7 +153,7 @@ describe("cfg:// approval prompt wiring", () => {
 		60_000,
 	);
 
-	it("runs the cfg://, auto-QA and MCP sign-in prompts as waits for the user", async () => {
+	it("runs the cfg:// and MCP sign-in prompts as waits for the user", async () => {
 		const manager = new MCPManager(tmp, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 		const setAuthHandler = spyOn(manager, "setAuthHandler");
 		await startMode(undefined, manager);
@@ -164,16 +163,7 @@ describe("cfg:// approval prompt wiring", () => {
 
 		await driveWrite();
 		expect(waits).toHaveBeenCalledTimes(1);
-		await resolveAutoQaConsent(undefined, {
-			tool: "read",
-			report: "selector dropped a line",
-			source: "builtin",
-			model: "unknown",
-			version: "0.0.0",
-		});
-		expect(waits).toHaveBeenCalledTimes(2);
 		await authHandler!("server", { wwwAuthenticate: [] });
-		expect(waits).toHaveBeenCalledTimes(3);
-		setAutoQaConsentHandler(null);
+		expect(waits).toHaveBeenCalledTimes(2);
 	}, 60_000);
 });

@@ -177,7 +177,6 @@ import {
 	TRUNCATE_LENGTHS,
 } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
-import { type AutoQaGrievance, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
 import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
@@ -686,18 +685,6 @@ const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
 const CFG_APPROVE_SESSION = "Always for this session";
 const CFG_APPROVE_ONCE = "Allow once";
 const CFG_DENY = "Deny";
-const AUTOQA_SHOW_FULL_REPORT = "Show full report";
-/** The consent prompt previews this much of a report; longer ones offer {@link AUTOQA_SHOW_FULL_REPORT}. */
-const AUTOQA_PREVIEW_MAX_LINES = 8;
-const AUTOQA_PREVIEW_MAX_CHARS = 600;
-
-/** The report bounded to the consent prompt's preview, or `undefined` when it already fits. */
-function autoQaReportPreview(report: string): string | undefined {
-	const lines = report.split("\n");
-	let preview = lines.length > AUTOQA_PREVIEW_MAX_LINES ? lines.slice(0, AUTOQA_PREVIEW_MAX_LINES).join("\n") : report;
-	if (preview.length > AUTOQA_PREVIEW_MAX_CHARS) preview = preview.slice(0, AUTOQA_PREVIEW_MAX_CHARS);
-	return preview.length < report.length ? `${preview.trimEnd()}…` : undefined;
-}
 
 const PLAN_FILENAME_SYSTEM_PROMPT = prompt.render(planFilenamePrompt);
 
@@ -876,9 +863,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	get hideToolActivity(): boolean {
 		return this.toolActivity === "hidden";
-	}
-	set hideToolActivity(hidden: boolean) {
-		this.#display.toolActivity.set(hidden ? "hidden" : "detailed");
 	}
 	get toolActivity(): ToolActivityMode {
 		return this.#display.toolActivity();
@@ -2509,11 +2493,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		// session's own recorder: postmortem callbacks run in reverse registration order).
 		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => this.#signalTeardown!(reason));
 
-		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
-		setAutoQaConsentHandler(
-			grievance => this.session.waitForUser(() => this.#promptAutoQaConsent(grievance)),
-			Settings.instance,
-		);
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
 		setCfgApprovalHost({
 			// A timed prompt settles on its own, so it stays agent time like a timed `ask`.
@@ -6641,72 +6620,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		closePlanReview();
 	}
 
-	/** Consent-prompt variants `[headline, reassurance]`; the second line always states the same scope. */
-	static #AUTOQA_CONSENT_PROMPTS: ReadonlyArray<readonly [string, string]> = [
-		[
-			"🧾 Your agent drafted a strongly worded letter to one of its tools.",
-			"Mail it to the devs? Just the tool name + the grievance, nothing personal.",
-		],
-		[
-			"🕵️ Your agent caught a tool acting suspicious.",
-			"Tip off the devs? Tool name + the evidence, no personal info.",
-		],
-		[
-			"👻 Your agent swears one of its tools is haunted.",
-			"Call in the devs for an exorcism? Tool name + the spooky bit, nothing personal.",
-		],
-		["🫖 Your agent has tea about a tool.", "Spill it to the devs? Tool name + the tea, never anything personal."],
-		[
-			"🦆 Your agent explained a tool to its rubber duck. The duck is also confused.",
-			"Escalate past the duck to the devs? Tool name + the confusion, no personal info.",
-		],
-		[
-			"📟 Your agent is asking to speak to a tool's manager.",
-			"Put the call through to the devs? Tool name + the complaint, nothing personal.",
-		],
-		[
-			"🧂 Your agent is extremely salty about a tool.",
-			"Let it salt the devs' inbox? Tool name + what soured it, no personal info.",
-		],
-		[
-			"🐛 Your agent found a bug. A real one. In a tool.",
-			"Hand the specimen to the devs? Tool name + where it crawled out, nothing personal.",
-		],
-		[
-			"🍿 Your agent just watched a tool pull a plot twist nobody asked for.",
-			"Send the devs a spoiler? Tool name + what happened, never anything personal.",
-		],
-		[
-			"📉 Your agent's opinion of a tool just crashed.",
-			"Send the post-mortem to the devs? Tool name + what tanked it, no personal info.",
-		],
-	];
-
-	/**
-	 * The report_tool_issue consent popup (mirrored to writable `/collab` guests). Shows the grievance that
-	 * triggered it, with every field that gets sent; a long report is previewed until the user asks for all of it.
-	 */
-	async #promptAutoQaConsent(grievance: AutoQaGrievance): Promise<boolean | null> {
-		const pool = InteractiveMode.#AUTOQA_CONSENT_PROMPTS;
-		const [headline, body] = pool[Math.floor(Math.random() * pool.length)];
-		let preview = autoQaReportPreview(grievance.report);
-		for (;;) {
-			const payload = [
-				`Tool: ${grievance.tool} (${grievance.source})`,
-				preview ?? grievance.report,
-				`Model: ${grievance.model} · omp ${grievance.version}`,
-			].join("\n");
-			const choice = await this.#extensionUiController.showCollabAwareSelector(
-				`${headline}\n${body}\n\n${payload}\n\nYes also sends later reports without asking; review them with \`omp grievances\`.`,
-				preview === undefined ? ["Yes", "No"] : ["Yes", "No", AUTOQA_SHOW_FULL_REPORT],
-				undefined,
-				{ kind: "permission" },
-			);
-			if (choice !== AUTOQA_SHOW_FULL_REPORT) return choice === "Yes";
-			preview = undefined;
-		}
-	}
-
 	/**
 	 * Ask to approve one `cfg://` change (collab guests too; first answer wins). Dismissal, a turn abort or a stop
 	 * denies; an `ask.timeout` expiry drops the write as `timeout`.
@@ -6802,7 +6715,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.unsubscribe?.();
 		this.#cleanupUnsubscribe?.();
 		// Process-global handlers must not outlive this instance.
-		setAutoQaConsentHandler(null, null);
 		setCfgApprovalHost(null);
 		this.#disposeImageBlobWriter?.();
 		this.#disposeImageBlobWriter = undefined;

@@ -219,36 +219,58 @@ it.each([
 });
 
 describe("--pi", () => {
-	it("canonicalizes to the restricted launch and keeps positional text", () => {
+	it("selects the shorter base prompt without restricting the launch", () => {
 		const parsed = parseArgs(["--pi", "continue"]);
 		expect(parsed).toMatchObject({
 			pi: true,
-			noTools: true,
-			tools: ["read", "bash", "edit", "write"],
 			messages: ["continue"],
 			unrecognizedFlags: [],
 		});
 		expect(parsed.systemPrompt).toBe(piPrompt.trim());
-		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([true, true, true]);
+		expect([parsed.noTools, parsed.tools, parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+		]);
 	});
 
-	const overrides = [
-		["--no-tools", ["--no-tools"]],
-		["--tools", ["--tools", "read"]],
-		["--system-prompt", ["--system-prompt", "custom"]],
-		["--system-prompt-template", ["--system-prompt-template", "/tmp/template.md"]],
-		["--append-system-prompt", ["--append-system-prompt", "custom"]],
-		["--plan-yolo", ["--plan-yolo"]],
-	] as const;
-
-	it.each(overrides)("rejects an explicit %s regardless of order", (_flag, argv) => {
+	it("keeps an explicit system prompt or template regardless of order", () => {
 		for (const combined of [
-			[...argv, "--pi"],
-			["--pi", ...argv],
+			["--system-prompt", "custom", "--pi"],
+			["--pi", "--system-prompt", "custom"],
 		]) {
-			expect(() => parseArgs([...combined])).toThrow(/--pi cannot be combined/);
+			const parsed = parseArgs(combined);
+			expect(parsed.systemPrompt).toBe("custom");
+			expect(parsed.systemPromptTemplate).toBeUndefined();
+		}
+		for (const combined of [
+			["--system-prompt-template", "/tmp/template.md", "--pi"],
+			["--pi", "--system-prompt-template", "/tmp/template.md"],
+		]) {
+			const parsed = parseArgs(combined);
+			expect(parsed.systemPrompt).toBeUndefined();
+			expect(parsed.systemPromptTemplate).toBe("/tmp/template.md");
 		}
 	});
+
+	it("accepts tool, append-prompt, and plan-yolo overrides", () => {
+		for (const override of [
+			["--no-tools"],
+			["--tools", "read"],
+			["--append-system-prompt", "extra"],
+			["--plan-yolo"],
+		]) {
+			for (const combined of [
+				[...override, "--pi"],
+				["--pi", ...override],
+			]) {
+				expect(() => parseArgs(combined)).not.toThrow();
+			}
+		}
+	});
+
 	it("treats --pi after -- as literal text", () => {
 		const parsed = parseArgs(["--", "--pi", "--tools", "read"]);
 		expect(parsed.messages).toEqual(["--pi", "--tools", "read"]);

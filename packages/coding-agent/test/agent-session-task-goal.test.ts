@@ -1,7 +1,8 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { readFileSync } from "node:fs";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, StreamFn } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
@@ -535,6 +536,68 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
 			[mode === "replace" ? queued : initial, undefined],
 		]);
+	});
+
+	it("judges a replacement target only by replies produced after its set message arrives", async () => {
+		const initial = "Ship the original release.";
+		const replacement = "Ship only the replacement release.";
+		const oldReply = "Original release progress.";
+		const duringReplacementReply = "Still describing the original release.";
+		const replacementReply = "The replacement release is published.";
+		const review = spyReview(async () => ({ kind: "pass" }));
+		const scripted = createMockModel({
+			responses: [
+				{ content: [oldReply, { type: "toolCall", name: "progress", arguments: {} }] },
+				{ content: [replacementReply] },
+			],
+		});
+		// The second response streams while the user replaces the goal, so it ends
+		// before the queued set message is delivered. Only the third response answers
+		// the replacement goal, and only it may be judged.
+		const secondReplyStreaming = Promise.withResolvers<void>();
+		const releaseSecondReply = Promise.withResolvers<void>();
+		let calls = 0;
+		const streamFn: StreamFn = (model, context, options) => {
+			calls++;
+			if (calls !== 2) return scripted.stream(model, context, options);
+			const partial = assistantMessage(sonnet(), [{ type: "text", text: duringReplacementReply }]);
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial });
+				stream.push({ type: "text_start", contentIndex: 0, partial });
+				stream.push({ type: "text_delta", contentIndex: 0, delta: duringReplacementReply, partial });
+				secondReplyStreaming.resolve();
+				void releaseSecondReply.promise.then(() => {
+					stream.push({ type: "text_end", contentIndex: 0, content: duringReplacementReply, partial });
+					stream.push({ type: "done", reason: "stop", message: partial });
+				});
+			});
+			return stream;
+		};
+		const { session } = h.create({
+			streamFn,
+			tools: [stubTool("progress")],
+			settings: {
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"taskGoal.reviewCount": 0,
+				"taskGoal.intervalSeconds": 0,
+			},
+		});
+		const run = session.setTaskGoal(initial);
+		await secondReplyStreaming.promise;
+		await session.setTaskGoal(replacement, "steer");
+		// The old reply that ended before the replacement was reset with the goal;
+		// this one ends after it but before its set message reaches the transcript.
+		expect(userTexts(session.messages)).not.toContain(replacement);
+		releaseSecondReply.resolve();
+		await run;
+		await session.waitForIdle();
+		await waitFor("the replacement acceptance", () => review.mock.calls.length > 0);
+
+		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([[replacement, replacementReply]]);
+		expect(session.taskGoalState?.phase).toBe("complete");
+		expect(userTexts(session.messages)).toContain(replacement);
 	});
 
 	it("takes a queued set back on Esc, restoring ask and a fresh acceptance", async () => {
