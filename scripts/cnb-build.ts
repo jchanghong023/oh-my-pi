@@ -12,8 +12,6 @@ export type Source = { commit: string };
 type Build = {
 	stage: string;
 	source: Source;
-	releaseVersion: string;
-	updateRepository: string;
 	assets: readonly CnbAssetName[];
 };
 
@@ -61,17 +59,13 @@ async function verifySource(env: NodeJS.ProcessEnv, source: Source): Promise<voi
 	}
 }
 
-async function buildCnbHost({ stage, source, releaseVersion, updateRepository, assets }: Build): Promise<void> {
+async function buildCnbHost({ stage, source, assets }: Build): Promise<void> {
 	const platform = linux ? "linux" : "win32";
 	const { binary, sdk } = CNB_RELEASE_PLATFORMS[platform];
 	if (!assets.length || assets.some(name => name !== binary && name !== sdk)) {
 		throw new Error(`Invalid ${host} asset selection.`);
 	}
-	const env: NodeJS.ProcessEnv = {
-		...process.env,
-		RELEASE_VERSION: releaseVersion,
-		UPDATE_REPOSITORY: updateRepository,
-	};
+	const env: NodeJS.ProcessEnv = { ...process.env };
 	delete env.CNB_TOKEN;
 	env.OMP_RELEASE_NATIVE_DIR = path.join(root, "packages/natives/native");
 
@@ -90,19 +84,17 @@ async function buildCnbHost({ stage, source, releaseVersion, updateRepository, a
 }
 
 if (import.meta.main) {
-	const [stage, commit, bun, revision, releaseVersion, updateRepository, ...names] = process.argv.slice(2);
+	const [stage, commit, bun, revision, ...names] = process.argv.slice(2);
 	if (
 		(!linux && process.platform !== "win32") ||
 		process.arch !== CNB_RELEASE_ARCH ||
 		!stage ||
 		!commit ||
-		!releaseVersion ||
-		!updateRepository ||
 		!names.every((name): name is CnbAssetName => CNB_ASSET_NAMES.some(asset => asset === name))
 	) {
 		throw new Error(`Invalid CNB ${host} build parameters.`);
 	}
 	if (bun !== "-" && (Bun.version !== bun || Bun.revision !== revision))
 		throw new Error(`${host} Bun changed after preflight.`);
-	await buildCnbHost({ stage, source: { commit }, releaseVersion, updateRepository, assets: names });
+	await buildCnbHost({ stage, source: { commit }, assets: names });
 }

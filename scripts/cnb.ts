@@ -12,7 +12,6 @@ import {
 	type CnbAssetName,
 } from "../packages/coding-agent/src/cli/cnb-release-contract";
 import type { Source } from "./cnb-build";
-import { releaseVersionFrom } from "./cnb-version";
 
 const root = path.resolve(import.meta.dir, "..");
 const distro = "Ubuntu-24.04";
@@ -348,15 +347,6 @@ async function main(): Promise<void> {
 			if (Bun.version !== remoteBun!.version || Bun.revision !== remoteBun!.revision)
 				throw new Error("Windows and WSL Bun version and revision must match before building both hosts.");
 		}
-		const packageVersion = async () =>
-			JSON.parse(
-				await safeGit(wsl, windows.value ? "Windows" : "Linux", [
-					"show",
-					`${source.commit}:packages/utils/package.json`,
-				]),
-			).version as unknown;
-		const releaseVersion = releaseVersionFrom(process.env.RELEASE_VERSION || (await packageVersion()));
-		const updateRepository = `${repo}@${tag}`;
 		const release = await getRelease(repo, tag, assets);
 		temp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cnb-"));
 		const stage = temp;
@@ -371,8 +361,6 @@ async function main(): Promise<void> {
 						source.commit,
 						Bun.version,
 						Bun.revision,
-						releaseVersion,
-						updateRepository,
 						...windowsAssets,
 					],
 					root,
@@ -392,8 +380,6 @@ async function main(): Promise<void> {
 						source.commit,
 						remoteBun?.version ?? "-",
 						remoteBun?.revision ?? "-",
-						releaseVersion,
-						updateRepository,
 						...linuxAssets,
 					),
 					root,
