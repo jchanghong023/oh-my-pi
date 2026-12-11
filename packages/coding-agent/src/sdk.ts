@@ -328,6 +328,7 @@ import {
 	buildSystemPrompt as buildSystemPromptInternal,
 	cfgSystemPromptInputs,
 	composeAppendPrompt,
+	type IntranetNoticeMode,
 	loadProjectContextFiles as loadContextFilesInternal,
 	projectSystemPromptToolMetadata,
 	withoutAgentsMd,
@@ -825,6 +826,8 @@ export interface CreateAgentSessionOptions {
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
+	/** Company-intranet guidance variant appended to provider requests; `--pi` selects the compressed one. */
+	intranetNotice?: IntranetNoticeMode;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
 	customSystemPrompt?: string;
 	/** Already-loaded text appended through the bundled system prompt templates. */
@@ -5017,6 +5020,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: "",
 				resolvedCustomPrompt: options.customSystemPrompt,
 				systemPromptTemplate: options.systemPromptTemplate,
+				intranetNotice: options.intranetNotice,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
 				hiddenSkills: session?.hiddenSkillNames,
@@ -5361,7 +5365,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// A static systemPrompt or a before_agent_start override replaces the built
 				// blocks after construction; keep the company notice on the final request
 				// without touching the override's own text.
-				const systemPromptWithNotice = appendOfflineSystemNotice(transformed.systemPrompt);
+				const systemPromptWithNotice = appendOfflineSystemNotice(transformed.systemPrompt, options.intranetNotice);
 				if (systemPromptWithNotice !== transformed.systemPrompt) {
 					transformed = { ...transformed, systemPrompt: systemPromptWithNotice };
 				}

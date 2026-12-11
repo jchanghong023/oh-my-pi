@@ -16,6 +16,7 @@ import {
 	canAutoCreateWorktree,
 	createSessionWorktree,
 	decideWorktreeExit,
+	formatSessionWorktreeSummary,
 	inspectSessionWorktree,
 	planWorktreeExit,
 	removeExitWorktrees,
@@ -275,6 +276,39 @@ describe("session worktree helpers (real git)", () => {
 		expect(other.path).toBe(cwd);
 		await expect(removeSessionWorktree(wt, false)).rejects.toThrow("another session reused it");
 		expect(await exists(wt.path)).toBe(true);
+	});
+
+	it("keeps a worktree owned when the same session reuses it from inside the checkout", async () => {
+		const settings = Settings.isolated(NO_OVNFS);
+		const wt = await createSessionWorktree(repo, settings, branch, { session: "session-a" });
+
+		const again = await createSessionWorktree(wt.path, settings, branch, { session: "session-a" });
+		expect(again).toMatchObject({ path: wt.path, created: false });
+
+		// Exit cleanup must still remove it: a second `/wt` may not hand it to "another session".
+		await removeSessionWorktree(wt, false);
+		expect(await exists(wt.path)).toBe(false);
+	});
+
+	it("marks a worktree another session reached as shared", async () => {
+		const settings = Settings.isolated(NO_OVNFS);
+		const wt = await createSessionWorktree(repo, settings, branch, { session: "session-a" });
+
+		const other = await createSessionWorktree(wt.path, settings, branch, { session: "session-b" });
+		expect(other).toMatchObject({ path: wt.path, created: false });
+		await expect(removeSessionWorktree(wt, false)).rejects.toThrow("another session reused it");
+		expect(await exists(wt.path)).toBe(true);
+	});
+
+	it("summarizes a branch-tip worktree differently from a clean-HEAD one", async () => {
+		git(repo, "branch", "wt/existing");
+		const existing = await createSessionWorktree(repo, Settings.isolated(NO_OVNFS), "wt/existing");
+		expect(existing.createdBranch).toBe(false);
+		expect(formatSessionWorktreeSummary(existing)).toContain("started from the branch tip");
+		expect(formatSessionWorktreeSummary(existing)).not.toContain("clean HEAD");
+
+		const fresh = await create("wt/fresh");
+		expect(formatSessionWorktreeSummary(fresh)).toContain("started from clean HEAD");
 	});
 
 	it("plans newest first and removes from inside the newest worktree", async () => {

@@ -218,6 +218,9 @@ function startRevival(
 					? buildWorkPoolOutputSchema(init.workPoolYieldItems)
 					: init.outputSchema,
 				outputSchemaMode: init.outputSchemaMode,
+				// A revived definition always reports `source: "user"`, so the tool-less
+				// budget wrap-up of a restored bundled scan comes from its spawn contract.
+				reportOnlyOnBudgetStop: init.reportOnlyOnBudgetStop,
 				signal,
 				eventBus: options.eventBus,
 				subagentEventBus: options.subagentEventBus,

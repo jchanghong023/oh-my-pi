@@ -1014,6 +1014,9 @@ describe("/wt", () => {
 			expect(abort).not.toHaveBeenCalled();
 			expect(session._sentMessages).toHaveLength(1);
 			expect(output.at(-1)).toContain(`Reused worktree ${movedTo} on branch feature/x`);
+			// The same session's second `/wt` keeps the worktree owned, so exit cleanup still manages it.
+			const gitDir = await git("-C", movedTo, "rev-parse", "--absolute-git-dir");
+			expect((await Bun.file(path.join(gitDir, "omp-session-worktree")).text()).trim()).toBe("owned");
 			expect(await Bun.file(path.join(movedTo, "worktree-local.txt")).text()).toBe("worktree edit\n");
 			expect(await Bun.file(path.join(repoDir, "untracked.txt")).text()).toBe("new\n");
 		}));

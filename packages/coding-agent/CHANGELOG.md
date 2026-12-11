@@ -7,16 +7,17 @@
 - Removed `worktree.cleanSource`; `/wt` always leaves staged, unstaged, and untracked changes in the source checkout.
 - Removed startup update checks and automatic app updates. Use `omp update --check` to check manually and `omp update` to install an update.
 - Removed the SDK `skipPythonPreflight` option. Python is now discovered only when Python Eval runs.
+- SDK `advertiseVibeTools` is now `{ workModeId }` instead of a boolean.
 - Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
 - Windows 安装脚本和 `omp update` 在替换前发现安装目录内有 OMP 在运行时，先询问是否强制结束这些进程；确认后才结束并替换，拒绝或无法交互时保留原安装。
-- Removed the bundled repository Wiki generator, viewer, and query tools.
+- Replaced the bundled repository Wiki generator, viewer, and query tools with Eval-based OpenWiki; use `/skill:openwiki` and `omp openwiki visualize` instead.
 - Removed the built-in acceptance advisor, the second advisor previously added in `/vibe` and `/team`. Only the original default advisor now runs; the unattended-work authorization injection is gone, and pressing Escape while idle no longer cancels a pending acceptance reminder (it falls through to the existing double-Escape actions).
 - `/goal-autopilot` keeps the same command and parameters as `/goal`: autopilot goals relax idle auto-continuation (stalls and all-blocked todos no longer block it, with a 10-second delay before resuming), show continuation messages visibly and deliver them to the model as user-role messages while keeping their internal automatic marking, attach the fixed unattended instruction block to every goal prompt, and disable `ask` while active (restored after pause, completion, deletion, or budget restriction); automatic approvals, automatic form answers, and the completion review gate remain removed.
-- `/task-goal` commands now run only in the main `/team` or `/vibe` session. Exiting the mode clears the goal; viewing a worker does not re-enable `ask` in the main session. Pausing, completing, or clearing a goal preserves the mode's original tool selection. Gap follow-ups append the unattended instructions; authorization follow-ups stay unchanged.
 
 ### Added
 
 - Added `omp --pi` to launch with only `read`, `bash`, `edit`, and `write` and a short system prompt that calls for concise, plain-language replies.
+- Added `allowReadOnlyMCP` for SDK hosts to accept explicitly supplied read-only MCP proxies in a restricted session.
 - Added `createSessionCommands()` for SDK hosts to complete and run session commands, invoke skills, and toggle `/team` with host-managed exit confirmation.
 - Added built-in OpenWiki generation, updates, resumption, and queries for the current project through JavaScript Eval, with `/skill:openwiki` for instructions and `omp openwiki visualize` for local browsing and static export.
 - Added `session.promptSubagent()` for SDK hosts to message a subagent directly and keep chatting after its task finishes.
@@ -43,7 +44,7 @@
 - Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. `compact` is the default and shows current activity, tool summaries, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
 - Search `/tree` by tool intent and open a stored tool call's input, result, and status with `Alt+Enter`.
 - Added `/workspace`, `/minimal`, `/jchime`, `/sketch`, and `/loopn` for write-scope reminders, scoped prompts, draft drawings, and ordered prompt loops.
-- Added terminal-only `/task-goal set <objective>`, `/task-goal clear`, and `/task-goal config`. The objective is shown in chat and sent verbatim as a user message, but it and the review state live only in the current session and are not saved to its log. After the agent finishes, an independent `@smol` supervisor compares the objective and all acceptance criteria with only the last visible reply of that turn. It does not independently verify the work. Follow-ups for gaps or permission stalls are saved as ordinary user messages and do not change tool permissions. Manual stop pauses the goal, and the status line shows one short Chinese stage (`目标执行中`, `监督验收中`, `复核 X/Y · N秒`, `待复核`, `目标已暂停`, `目标已完成`) without the goal text. Sessions without a goal behave as before.
+- Added terminal-only `/task-goal set <objective>`, `/task-goal clear`, and `/task-goal config`, which run only in the main `/team` or `/vibe` session. Exiting the mode clears the goal; viewing a worker keeps the main session's goal and does not re-enable `ask` there. An unfinished goal (including a paused one) is mutually exclusive with plan mode. The objective is shown in chat and sent verbatim as a user message, but it and the review state live only in the current session and are not saved to its log. After the agent finishes, an independent `@smol` supervisor compares the objective and all acceptance criteria with only the last visible reply of that turn. It does not independently verify the work. While the goal is in progress, `ask` is unavailable to the main agent; pausing, completing, or clearing the goal only lifts that restriction and preserves the mode's and user's original tool selection. Gap follow-ups append the fixed unattended instruction block verbatim after the gap text, while authorization follow-ups keep their fixed wording unchanged and append no block; both are saved as ordinary user messages. Manual stop pauses the goal, and the status line shows one short Chinese stage (`目标执行中`, `监督验收中`, `复核 X/Y · N秒`, `待复核`, `目标已暂停`, `目标已完成`) without the goal text. Sessions without a goal behave as before.
 - Added `/ultrathink`, `/orchestrate`, and `/workflowz` to send a task with an explicit working mode.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
 - On Windows, manually select CodeAgent with the current user's registry credentials or Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
@@ -79,6 +80,16 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+- `omp --pi` now loads only the four-tool short prompt: it skips project context, skills, rules, and `APPEND_SYSTEM.md`, and rejects `--append-system-prompt`.
+- An `ask` request that times out without an answer now shows its result text in collaboration Web views and exports.
+- `browser.allowDownloads()` no longer fails when another agent's `main` tab is open.
+- `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.
+- `/task-goal` acceptance that was deferred while you viewed a worker now runs once when you return to the main session idle, instead of staying stuck on “running”.
+- Taking a queued scheduled prompt back (including via RPC) now cancels its schedule, so the text is not sent again automatically.
+- Forking an SDK session while Team mode is active now suspends and restores Team like new/branch, instead of being blocked.
+- The Linux standalone installer no longer force-closes running OMP sessions; it warns and continues, and running sessions keep the old executable until restart.
+- Closing a numbered collab room now delivers already-queued frames to guests before they return to their local session.
+- Restored browser chrome-dialog helpers (`chromeDialogs`, `answerChromeDialog`, `allowDownloads`) across the tool actions, browser preludes, relay bridge, and prompts.
 
 - Compaction no longer injects the `/task-goal` objective into model requests; the supervisor still uses the in-memory goal. Escape can pause a review without discarding a command draft.
 - On Windows, a failed session append no longer truncates a replacement session file while rolling back partial bytes.
@@ -94,7 +105,7 @@
 - Existing extension flags named `--skill` no longer consume the root command’s profile selection or load unintended skills.
 - Repeated explicit skill paths with the same skill name use the last path consistently in completion and execution, including after reload.
 - If you press Enter and then cancel a stalled file paste, the message includes every path without waiting for slow files to finish loading. Late results do not change your next draft.
-- `/requirements` keeps MCP tools off the director's toolset even when servers are added or refreshed, and blocks Cursor from listing or reading MCP resources directly. Entry and resume notices identify `/requirements` and its read-only `scout`; the exit notice names `/requirements`.
+- `/requirements` keeps MCP tools off the director's toolset even when servers are added or refreshed, and blocks Cursor from listing or reading MCP resources directly. Entry and resume notices identify `/requirements` and its read-only `scan`; the exit notice names `/requirements`.
 - Windows installer retries reuse verified CNB downloads and explain file-lock failures and recovery steps in Chinese.
 - Standalone installers and binary updates ask before force-closing OMP sessions or retrying a failed replacement, and wait for the sessions to exit before replacing the executable.
 - CNB installers and the updater display binary publication times in Beijing time. CNB updates on Windows also consult automatic system proxy settings when no explicit or static proxy applies.
@@ -116,7 +127,7 @@
 - Compact mode prioritizes changed filenames over long diff previews, so later edits remain visible when the diff area fills up.
 - Restored `/vibe` toggling during entry and enabled structured review reports in `/team`.
 - `/requirements` honors an explicit tool allowlist, confines Cursor file mutations, and retains native edit path recovery. Retired work modes no longer leave workers available to a new mode.
-- `/team` stops canceled assignments without waiting for unrelated work, and `/requirements` retries scout assignments when background jobs free up.
+- `/team` stops canceled assignments without waiting for unrelated work, and `/requirements` verifies facts with read-only `scan`.
 - `/tan` retains the current work mode's worker choices in its cloned tool schema.
 - `omp mv` skips abandoned session draft markers, including partially written ones.
 - Package-manager update checks verify registry certificates before sending credentials.
@@ -145,7 +156,7 @@
 - Windows JS Eval no longer drops output printed before a cancelled cell is killed; every output frame now reaches the session before the cancellation settles.
 - Marketplace plugin details shorten install paths to `~` on Windows instead of showing the absolute home directory.
 - Compact display mode now honors the session's own `display.toolActivity` setting instead of the process-wide default, so SDK and embedded sessions start in their configured mode
-- Python discovery on Windows skips Microsoft Store execution aliases instead of selecting a `WindowsApps` stub that only opens the Store
+- Python discovery on Windows orders Microsoft Store execution aliases last, so a real interpreter is preferred over a `WindowsApps` stub that only opens the Store
 - Compact mode's activity rows keep their full text and the `+N (/jobs)` marker inside the frame.
 - A backgrounded command no longer occupies compact mode's action line while it also shows as a job row.
 - Compact mode keeps running tools visible ahead of completed ones, preserves the dock on replay of the same branch, and recomputes it after a `/tree` jump. Compaction, retry, and interruption report their state on the OMP row.
@@ -190,7 +201,7 @@
 - Team respects user-configured limits on checks.
 - Workpool refusals are reported, and shared `/wt` operations preserve safety checks.
 - Anthropic replay preserves signed content alongside workspace and goal reminders.
-- Esc cancels Acceptance runs; reviews use active-task evidence and retry inconclusive results.
+- Esc cancels task-goal supervision runs; reviews use active-task evidence and retry inconclusive results.
 - Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
 - Mnemopi respects environment flags when resolving memory and embedding configuration.
 - Cursor MCP calls now respect the active work mode's tool roster, so document modes cannot use an MCP frame to run a withheld tool. OpenSpec writes are likewise blocked in plan mode while reads and archive previews remain available.
@@ -199,7 +210,7 @@
 - Install scripts accept `n` or Enter to decline force-closing running OMP sessions, reuse that consent for retries in the same install directory, and remove an idle install lock on uninstall so an empty directory and its PATH entry can be cleaned up.
 - A failed attempt to start a new, forked, or branched session leaves the original session connected and usable.
 - Session lock acquisition failures no longer split a session into new files with every write; writes stop with the underlying error instead.
-- Acceptance reviews wait until subagents and background jobs started by the run finish instead of reviewing work still in progress.
+- Task-goal supervision reviews wait until subagents and background jobs started by the run finish instead of reviewing work still in progress.
 - Prompt optimization clears its status when you submit the original draft instead of leaving the notice behind.
 - Compact mode shortens long file paths in tool summaries so more activity fits on screen.
 - Sketch reports a failed submission accurately instead of saying the drawing was kept.

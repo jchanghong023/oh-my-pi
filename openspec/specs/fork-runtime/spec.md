@@ -36,11 +36,27 @@
 
 #### Scenario: Linux 普通模式与单次模型离线
 - **WHEN** Linux 上未启用公司内网模式，包括仅指定 `--offline`，且 Agent Bash 命令未显式指定 locale
-- **THEN** `LANG` 和 `LC_ALL` 仍默认为 `C.UTF-8`。
+- **THEN** 优先使用 `C.UTF-8`。探测到不可用时，优先使用已安装的 UTF-8 字符类别，其余类别保持 `C`；没有可用的 UTF-8 locale 时使用 `C`。无法列举主机 locale 时保留 `C.UTF-8` 默认值。
 
 #### Scenario: 非 Linux 平台
 - **WHEN** 在 macOS 或 Windows 上启用公司内网模式，且 Agent Bash 命令未显式指定 locale
 - **THEN** 仍使用各平台原有的 locale 默认值。
+
+### Requirement: 内网 Bash 会话自动初始化 Environment Modules
+
+仅当启用公司内网模式（`OMP_OFFLINE`）、使用内嵌 Bash，且 Red Zone Modules 初始化脚本 `/software/hicad/modules/1.0/lnx/3.2.6/init/bash` 可读时，OMP MUST 在每个新的内网 Bash 工具会话加载该脚本一次。加载失败 MUST 按现有 shell 环境继续执行命令，不使命令失败。同一会话的后续调用 MUST 复用已加载的 `module` 函数与环境；新建会话或重启 MUST 重新尝试。脚本不可读、未启用 `OMP_OFFLINE`、目标 Shell 不是内嵌 Bash（例如用户 Shell 路由到 zsh/fish 的 `!` 命令）时 MUST 沿用既有 shell 环境。手输 `!` 命令的 Shell 选择与用户 Shell 启动文件行为 MUST 保持不变。
+
+#### Scenario: 新会话加载一次并在会话内保留
+- **WHEN** `OMP_OFFLINE` 下初始化脚本可读，Agent Bash 首次创建 Shell 会话并执行命令，随后在同一会话执行 `module load`
+- **THEN** 首次调用已按脚本加载 Modules；后续调用直接使用该会话已有的 `module` 函数与已加载模块环境，不重复加载。
+
+#### Scenario: 脚本不可读或加载失败
+- **WHEN** 初始化脚本不可读，或加载过程失败
+- **THEN** 命令仍按现有 shell 环境执行；不可读时不尝试加载，失败时不中断该命令。
+
+#### Scenario: 其他运行模式、Shell 与平台
+- **WHEN** 未启用 `OMP_OFFLINE`、目标 Shell 不是内嵌 Bash，或脚本不存在
+- **THEN** 不加载该脚本，沿用既有 shell 环境；其他平台的 locale 与 Shell 默认值不变，用户 Shell 启动文件不被改写。
 
 ### Requirement: 内网 URL 读取不委托远程阅读器
 
@@ -81,6 +97,22 @@ OMP 的原生 addon 与 WASM grammar MUST 跟随 `OMP_CONFIG_ROOT`、profile 与
 #### Scenario: 配置根、profile 与内网缓存
 - **WHEN** 设置了 `OMP_CONFIG_ROOT` 或 profile，或在 Linux 公司内网模式运行
 - **THEN** 已解压的 addon 位于持久或 XDG 缓存根；启用内网缓存时，grammar 目录使用 `/dev/shm/omp-<用户编号>`，并与 `getNativeGrammarsDir()` 指向同一位置。
+
+### Requirement: 会话所有权租约目录与降级
+
+Unix 上 OMP MUST 优先在按用户隔离的系统临时目录建立会话 ID 租约。该命名空间无法准备（不安全、只读或无权）时 MUST 降级到配置根下的会话所有权目录，在本进程内固定该降级，并且只记录一次告警。已降级时后续租约 MUST 继续使用降级目录。两个位置都无法建立租约时，会话写入 MUST 失败关闭，并在错误中报告两个位置，MUST NOT 把它当作可恢复的争用。Windows 与测试命名空间 MUST 继续使用原有租约目录。既有旧命名空间 MUST 继续被观察，并在可写时继续获取以兼容旧进程；只读的旧命名空间 MUST 只被观察。既有租约日志与诊断 MUST 保留。
+
+#### Scenario: 系统临时目录不可用
+- **WHEN** Unix 上系统临时租约目录不安全、只读或无法创建，而配置根下的会话所有权目录可写
+- **THEN** 租约在配置根目录建立，记录一次降级告警；后续新会话继续使用该目录，命令与会话写入正常。
+
+#### Scenario: 两处都无法建立租约
+- **WHEN** 系统临时目录与配置根下的会话所有权目录都无法建立租约
+- **THEN** 会话启动或写入失败关闭并指出两个位置，不创建或覆盖会话日志，也不把它当作另一进程持有租约。
+
+#### Scenario: 旧进程仍持有旧命名空间租约
+- **WHEN** 旧版本进程在既有旧命名空间中持有同一会话 ID 的租约
+- **THEN** 新进程观察到该租约并拒绝重复获取；旧命名空间可写时新进程仍按既有规则参与租约，只读时只观察。
 
 ### Requirement: 常用能力的运行默认值
 
@@ -258,3 +290,47 @@ Todo 提示词 MUST 引导模型使用现有任务的精确标题执行 `start`�
 #### Scenario: 显式选择时保留原有保护
 - **WHEN** 用户显式配置 `secrets.enabled` 为 `auto` 或 `on`，并粘贴同样的文本
 - **THEN** 仍按现有流程检测并保护命中的密钥；`on` 的额外扫描行为不变。
+
+### Requirement: 通用四工具精简启动
+
+OMP MUST 接受无值启动参数 `--pi`，只对本次启动生效。无论是否启用公司内网模式或指定 `--offline`，主会话的工具白名单 MUST 固定为 `read`、`bash`、`edit`、`write`，不得加入其他工具或通过 Bash 挂载其他 OMP 工具。`--pi` MUST NOT 改变模型选择、工具权限、既有网络策略或默认启动行为。
+
+#### Scenario: 不同部署模式使用同一开关
+- **WHEN** 在普通环境、仅指定 `--offline`、启用 `OMP_OFFLINE` 或两者并用时以 `--pi` 启动
+- **THEN** 模型可调用的主会话工具仅有固定四个；已配置的 MCP、扩展、语言服务、自定义工具、记忆和自动学习不得扩大工具面；各模式原有的模型和网络策略不变。
+
+#### Scenario: 显式覆盖固定工具或提示
+- **WHEN** 将 `--pi` 与 `--tools`、`--system-prompt`、`--system-prompt-template` 或 `--append-system-prompt` 中任一参数组合，无论顺序
+- **THEN** 启动在创建会话前报参数冲突，不接受按参数顺序覆盖。
+
+#### Scenario: 沿用严格工具模式的限制
+- **WHEN** 将 `--pi` 与显式扩展、钩子、启动目标或要求计划工具的 `--plan-yolo` 组合
+- **THEN** 启动报参数冲突，不为此追加工具；但位于 `--` 之后的 `--pi` 是普通消息文本，不启用精简启动。
+
+#### Scenario: 普通启动保持兼容
+- **WHEN** 未指定 `--pi`
+- **THEN** 保留既有工具、提示词、项目上下文及启动参数行为。
+
+### Requirement: 精简启动系统指令上限
+
+`--pi` MUST 使用参考 Pi 的短提示，明确四工具分工、按需读取适用项目规则、变更后验证和简洁汇报。不自动拼入项目指令、技能、规则或配置的追加提示。实际送往模型的全部会话系统指令（含环境附加说明）MUST 不长于固定的 Pi v1.9.0 默认四工具无可选上下文基线，按 Unicode 字符数比较；工具定义及其协议编码不计入。MUST NOT 通过截断指令达标。
+
+#### Scenario: 项目带有长上下文
+- **WHEN** 以 `--pi` 在含任意长度项目指令、技能、规则及 `APPEND_SYSTEM.md` 的工作区启动并发送请求
+- **THEN** 系统指令不自动包含这些内容，仍指引模型使用 `read` 主动读取适用的项目指令，且系统指令总长不超过基线。
+
+#### Scenario: 环境附加说明参与长度比较
+- **WHEN** 在普通环境、仅指定 `--offline`、启用 `OMP_OFFLINE` 或两者并用的环境中发送 `--pi` 主会话请求
+- **THEN** 实际系统指令总长均不超过基线。公司内网环境继续收到适用的内网约束；Linux 专用与 csh/tcsh 专用指引保持现有触发条件。只有 `--offline` 时不得注入公司内网说明。
+
+### Requirement: 内网模式公共 Spotlight 停用
+
+公司内网模式（`OMP_OFFLINE`）MUST 拒绝向公共 Spotlight 端点（默认 Stencil Cloud）发请求；用户显式配置的自定义网关 Spotlight 地址 MUST 仍可使用。普通模式行为不变。
+
+#### Scenario: 内网模式使用公共端点
+- **WHEN** 启用 `OMP_OFFLINE` 且 Spotlight 地址为默认公共端点（或未配置自定义网关）
+- **THEN** 不发送 Spotlight 请求，按无 Spotlight 的本地排序/整形回退。
+
+#### Scenario: 内网模式使用自配网关
+- **WHEN** 启用 `OMP_OFFLINE` 且显式配置了自定义网关 Spotlight 地址（`spotlight.url` / `STENCIL_SPOTLIGHT_URL`）
+- **THEN** 允许向该网关发 Spotlight 请求。

@@ -82,6 +82,14 @@ describe("InteractiveMode vibe mode toggle", () => {
 	let streamFn: StreamFn | undefined;
 	let storage: FileSessionStorage;
 	const fixtures: Fixture[] = [];
+
+	// Registered before the harness's own teardown so extra shells stop while the
+	// global settings singleton is still initialized.
+	afterEach(async () => {
+		while (fixtures.length > 0) await close(fixtures[0]!);
+		VibeSessionRegistry.resetGlobalForTests();
+	});
+
 	const h = useModeHarness({
 		eventBus: true,
 		sessionManager: dir => SessionManager.create(dir, dir, (storage = new FileSessionStorage())),
@@ -100,11 +108,6 @@ describe("InteractiveMode vibe mode toggle", () => {
 		VibeSessionRegistry.resetGlobalForTests();
 		// prompt() preflights credentials via modelRegistry.getApiKey.
 		vi.spyOn(h.modelRegistry, "getApiKey").mockResolvedValue("test-key");
-	});
-
-	afterEach(async () => {
-		while (fixtures.length > 0) await close(fixtures[0]!);
-		VibeSessionRegistry.resetGlobalForTests();
 	});
 
 	/** Route a decoded Enter and observe its async handler separately. */
@@ -915,7 +918,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 			await submitCommand(`/${command} Must not run either`);
 			expect(session.getVibeModeState()).toBeUndefined();
-			if (command === "requirements" || command === "solution") {
+			if (command !== "vibe") {
 				expect(status).toHaveBeenCalledWith(`/${command} mode disabled.`);
 			}
 			expect(session.getActiveToolNames().toSorted()).toEqual(ordinary);

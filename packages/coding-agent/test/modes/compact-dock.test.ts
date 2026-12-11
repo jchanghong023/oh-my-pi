@@ -1,9 +1,21 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
-import { CompactDock, type CompactDockContext } from "@oh-my-pi/pi-coding-agent/modes/interactive/compact-dock";
+import {
+	CompactDock,
+	type CompactDockContext,
+	compactIconWidth,
+} from "@oh-my-pi/pi-coding-agent/modes/interactive/compact-dock";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AsyncJobSnapshot, AsyncJobSnapshotItem } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { createRoot, jsx, resolveChildren } from "@oh-my-pi/pi-tui";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
+import "../../src/ui/styles/dock/compact";
+import type { CompactRowTerm } from "../../src/ui/styles/dock/compact";
 import { initTheme } from "../../src/ui/theme/service";
 
 const usage: Usage = {
@@ -105,6 +117,86 @@ function finish(pending: TestTool, options: { details?: unknown; isError?: boole
 
 beforeAll(() => {
 	initTheme();
+});
+
+/** Paint compact rows through the registered terminal look at one width. */
+function paintCompactRows(theme: Theme, terms: readonly CompactRowTerm[]): string[] {
+	const env = staticEnvironment(theme, { now: 1_700_000_000_000, spinnerInterval: 80 });
+	return createRoot(dispose => {
+		try {
+			return terms.map(term => {
+				const node = jsx("row", { role: "omp.compact.row", term });
+				const [root] = resolveChildren(node)();
+				return root ? stripEscapes(paintNode(env, root, 80).rows.join("\n")).trimEnd() : "";
+			});
+		} finally {
+			dispose();
+		}
+	});
+}
+
+describe("CompactDock row layout", () => {
+	it.each([
+		["unicode", loadThemeSync("dark"), 2],
+		["ascii", loadThemeSync("dark", { symbolPreset: "ascii" }), 3],
+	] as const)("right-aligns every status glyph in the %s icon cell", (_name, theme, iconWidth) => {
+		expect(compactIconWidth(theme.symbols)).toBe(iconWidth);
+		const terms: CompactRowTerm[] = [
+			{
+				tag: "done",
+				text: "alpha",
+				tagWidth: 6,
+				iconWidth,
+				pad: true,
+				tone: "success",
+				detailTone: "text",
+				animated: false,
+				icon: "status.success",
+			},
+			{
+				tag: "cancel",
+				text: "beta",
+				tagWidth: 6,
+				iconWidth,
+				pad: true,
+				tone: "warning",
+				detailTone: "text",
+				animated: false,
+				icon: "status.pending",
+			},
+			{
+				tag: "think",
+				text: "gamma",
+				tagWidth: 6,
+				iconWidth,
+				pad: true,
+				tone: "muted",
+				detailTone: "text",
+				animated: false,
+			},
+			{
+				tag: "bg",
+				text: "delta",
+				tagWidth: 6,
+				iconWidth,
+				pad: true,
+				tone: "accent",
+				detailTone: "text",
+				animated: false,
+				iconRunning: true,
+			},
+		];
+
+		const rows = paintCompactRows(theme, terms);
+		const columnOf = (row: string, value: string) => visibleWidth(row.slice(0, row.indexOf(value)));
+		const tagStarts = rows.map((row, index) => columnOf(row, terms[index]!.tag));
+		expect(new Set(tagStarts).size).toBe(1);
+		expect(tagStarts[0]).toBeGreaterThan(0);
+
+		const successStart = columnOf(rows[0]!, theme.symbols.symbol("status.success"));
+		const pendingStart = columnOf(rows[1]!, theme.symbols.symbol("status.pending"));
+		expect(successStart - pendingStart).toBe(iconWidth - visibleWidth(theme.symbols.symbol("status.success")));
+	});
 });
 
 describe("CompactDock six-row content", () => {

@@ -327,13 +327,15 @@ impl SpawnLog {
 	/// The tracked external `pid` is about to be reaped or let go of.
 	#[cfg(unix)]
 	fn release(&self, pid: u32, completed: bool) {
-		// Unique: every other unreleased record is of an unreaped process.
+		// Unique among tracked records: every other unreleased one is of an
+		// unreaped process. A `nohup` record is never released by `Tracked`,
+		// so after a pid recycle the release must not bind to it first.
 		if let Some(spawn) = self
 			.0
 			.lock()
 			.spawns
 			.iter_mut()
-			.find(|s| s.pid == pid && s.released.is_none())
+			.find(|s| s.pid == pid && !s.detached && s.released.is_none())
 		{
 			// Take the cutoff under the scan lock so a concurrent scan cannot
 			// move it earlier than the final surviving member's start.
@@ -981,6 +983,36 @@ mod tests {
 			log.adopt(&[2], 1);
 			assert_eq!(log.has_live(&[1]), expected);
 		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn release_skips_a_detached_namesake() {
+		// A `nohup` record is never released by `Tracked`, so after a pid
+		// recycle it still precedes the tracked record: the release must bind
+		// to the latter, whose later `sweep` alone decides what to kill.
+		let log = SpawnLog::default();
+		{
+			let mut state = log.0.lock();
+			for detached in [true, false] {
+				state.spawns.push(Spawn {
+					label: 2,
+					pid: 0,
+					group: None,
+					detached,
+					start: None,
+					released: None,
+				});
+			}
+		}
+		log.release(0, false);
+		let state = log.0.lock();
+		let released: Vec<bool> = state
+			.spawns
+			.iter()
+			.map(|spawn| spawn.released.is_some())
+			.collect();
+		assert_eq!(released, [false, true]);
 	}
 
 	#[test]

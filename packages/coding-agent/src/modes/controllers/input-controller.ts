@@ -105,7 +105,7 @@ import {
 	nextDisplayMode,
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
-import { materializeImageChipLinks, UiHelpers } from "../utils/ui-helpers";
+import { materializeImageChipLinks, sharedUiHelpers } from "../utils/ui-helpers";
 import {
 	extractImagePastePathsFromText,
 	extractImagePathFromText,
@@ -323,7 +323,7 @@ export class InputController {
 			readMacFileUrls: readMacFileUrlsFromClipboard,
 			isTerminalLocal: isClipboardTerminalLocal,
 		},
-		private readonly uiHelpers = new UiHelpers(ctx),
+		private readonly uiHelpers = sharedUiHelpers(ctx),
 	) {}
 
 	/** Resolve the current tiny role at use time so project/session reloads cannot leave a stale model. */
@@ -687,6 +687,34 @@ export class InputController {
 		if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
 		return result === true ? undefined : result;
 	}
+	/**
+	 * Run a builtin slash command for one submission entry (editor Enter or the
+	 * follow-up key) and settle a `/loopn` first item as literal prompt text.
+	 * Returns the remaining prompt plus the started cycle, or `undefined` when
+	 * the command consumed the input or a LoopN cycle failed to start or stay
+	 * current; either way the caller stops dispatching this submission.
+	 * Errors propagate for the caller's entry-specific draft handling.
+	 */
+	async #runBuiltinSlashCommandForEntry(
+		text: string,
+		commandName: string | undefined,
+		richText: readonly RichTextPart[] | undefined,
+		runtime: Omit<Parameters<typeof executeBuiltinSlashCommand>[1], "ctx">,
+	): Promise<{ remaining: string; loopNCycle?: InteractiveModeContext["loopNCycle"] } | undefined> {
+		const execution = executeBuiltinSlashCommand(text, { ...runtime, ctx: this.ctx });
+		// The handler starts the cycle synchronously; its result crosses an await.
+		const startedCycle = commandName === "loopn" ? this.ctx.loopNCycle : undefined;
+		const slashResult = await execution;
+		// A returned string is the remaining prompt; history keeps the original
+		// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
+		const remaining = this.#settleSlashCommand(text, slashResult, richText);
+		if (remaining === undefined) return undefined;
+		if (commandName === "loopn" && typeof slashResult === "string") {
+			if (!startedCycle || startedCycle !== this.ctx.loopNCycle) return undefined;
+			return { remaining, loopNCycle: startedCycle };
+		}
+		return { remaining };
+	}
 
 	/** Whether the composer's field holds keyboard focus. */
 	#composerFocused(): boolean {
@@ -833,7 +861,7 @@ export class InputController {
 			void this.cycleRoleModel("forward");
 			return true;
 		}
-		if (km.matches(key, "app.thinking.cycle") && !this.ctx.composer.completing()) {
+		if (km.matches(key, "app.thinking.cycle")) {
 			this.cycleThinkingFromComposer();
 			return true;
 		}
@@ -1866,13 +1894,20 @@ export class InputController {
 			if (text) {
 				this.#recordSlashCommandUsage(text);
 				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
-				let slashResult: string | boolean;
-				let startedCycle: InteractiveModeContext["loopNCycle"];
 				try {
-					const execution = executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
-					// The handler starts the cycle synchronously; its result crosses an await.
-					if (submittedMode === "loopn") startedCycle = this.ctx.loopNCycle;
-					slashResult = await execution;
+					const settled = await this.#runBuiltinSlashCommandForEntry(text, submittedMode, richText, {
+						input,
+						draftDetached,
+					});
+					if (settled === undefined) return;
+					loopNCycle = settled.loopNCycle;
+					const remaining = settled.remaining;
+					if (remaining !== text) {
+						richText = text.endsWith(remaining)
+							? stripDraftPrefix(richText, text.length - remaining.length)
+							: undefined;
+						text = remaining;
+					}
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
@@ -1882,20 +1917,6 @@ export class InputController {
 					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 					return;
-				}
-				// A returned string is the remaining prompt; history keeps the original
-				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
-				const remaining = this.#settleSlashCommand(text, slashResult, richText);
-				if (remaining === undefined) return;
-				if (submittedMode === "loopn" && typeof slashResult === "string") {
-					if (!startedCycle || startedCycle !== this.ctx.loopNCycle) return;
-					loopNCycle = startedCycle;
-				}
-				if (remaining !== text) {
-					richText = text.endsWith(remaining)
-						? stripDraftPrefix(richText, text.length - remaining.length)
-						: undefined;
-					text = remaining;
 				}
 			}
 			// The first item of `/loopn` is literal even when it looks like a command.
@@ -3008,20 +3029,14 @@ export class InputController {
 		if (text) {
 			try {
 				const input = { richText, images, imageLinks };
-				const execution = executeBuiltinSlashCommand(text, {
-					ctx: this.ctx,
+				const settled = await this.#runBuiltinSlashCommandForEntry(text, queuedCommand, richText, {
 					input,
 					draftDetached: true,
 					followUp: origin,
 				});
-				const startedCycle = queuedCommand === "loopn" ? this.ctx.loopNCycle : undefined;
-				const slashResult = await execution;
-				const remaining = this.#settleSlashCommand(text, slashResult, richText);
-				if (remaining === undefined) return;
-				if (queuedCommand === "loopn" && typeof slashResult === "string") {
-					if (!startedCycle || startedCycle !== this.ctx.loopNCycle) return;
-					loopNCycle = startedCycle;
-				}
+				if (settled === undefined) return;
+				loopNCycle = settled.loopNCycle;
+				const remaining = settled.remaining;
 				if (remaining !== text) {
 					richText = text.endsWith(remaining)
 						? stripDraftPrefix(richText, text.length - remaining.length)
@@ -4190,7 +4205,12 @@ export class InputController {
 	}
 
 	toggleToolOutputExpansion(): void {
-		if (this.ctx.displayMode === "compact" && this.ctx.toggleCompactDetails()) return;
+		if (this.ctx.displayMode === "compact") {
+			if (!this.ctx.toggleCompactDetails()) {
+				this.ctx.showStatus("No diff to expand in this turn — compact already shows the tool summary");
+			}
+			return;
+		}
 		if (this.ctx.hideToolActivity) {
 			const visibilityKey = actionKey("app.tools.toggleVisibility", this.ctx.keybindings);
 			const visibilityHint = visibilityKey ? `${visibilityKey} or /settings` : "/settings";

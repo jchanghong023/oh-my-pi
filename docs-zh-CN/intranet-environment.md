@@ -1,6 +1,6 @@
 # 内网开发环境要点
 
-> 由内网机器实测快照精简、脱敏而来，仅保留 OMP Fork 开发与验收需要的信息。已移除主机名、用户名、IP、UID、进程号等标识；容量与性能为采集时快照。
+> 由内网机器实测快照精简、脱敏而来，仅保留 OMP Fork 开发与验收需要的信息。已移除主机名、用户名、编号，产品内置内网服务地址除外；容量与性能为采集时快照。
 
 ## 机器与系统
 
@@ -27,7 +27,7 @@
 - 内网 DNS 只解析内部地址。软件依赖从现有模块、NFS 软件目录或离线包获取。
 - 二进制由人工从外网传入内网，在目标机上直接运行；内网不执行在线安装或自更新。
 - 内网有内部局域网和浏览器，浏览器只能访问内网 HTTP(S) 服务。
-- `OMP_OFFLINE=1` 关闭的是 OMP 的 Web Search/Browser 工具和自动更新，不影响机器浏览器访问内网系统。
+- Fork 不提供自动更新；普通模式可手动 `omp update`，内网模式停用全部更新入口。`OMP_OFFLINE=1` 关闭的是 OMP 的 Web Search/Browser 工具，不影响机器浏览器访问内网系统。
 
 ## 存储约束（硬性）
 
@@ -63,7 +63,7 @@
 
 多用户机器，home 配额小，必须把持久数据移出 home：
 
-- `OMP_OFFLINE=1`：红区离线模式，关闭 Web Search / Browser 与自动更新。
+- `OMP_OFFLINE=1`：红区离线模式，关闭 Web Search / Browser 与全部更新入口（Fork 不提供自动更新；普通模式可手动 `omp update`）。
 - `OMP_CONFIG_ROOT`：指向个人 NFS 目录，存放配置、凭据、会话。
 - 性能数据使用 `/dev/shm/omp-<UID>`（模型目录缓存、统计、日志）。
 
@@ -73,13 +73,13 @@
 
 EDA 和编译工具通过 Environment Modules 加载，软件安装在共享 NFS，如 `/software/public` 和 `/software/cadence`。先用 `mav`（`module avail`）查可用版本，再用 `ma <模块>`（`module load <模块>`）加载。脚本使用已初始化的 `module` 命令，非交互环境先确认初始化入口。
 
-每个 OMP Bash 工具会话只需在首次使用 Modules 前执行一次：
+每个 OMP Bash 工具会话在 `OMP_OFFLINE` 下且初始化脚本可读时，会自动加载一次 Modules：
 
 ```bash
 source /software/hicad/modules/1.0/lnx/3.2.6/init/bash
 ```
 
-同一会话会跨调用保留 `module` 函数和已加载模块的环境，后续直接用 `module avail`、`module load` 和 `module list`。新建会话或重启 OMP 后需要重新初始化。显式启动 `bash -c` 时，子 shell 可继承已导出的变量。子 shell 若要调用 `module`，默认需要在其中单独初始化。
+用户无需手动 `source`。同一会话会跨调用保留 `module` 函数和已加载模块的环境，后续直接用 `module avail`、`module load` 和 `module list`。初始化失败时按现有 shell 环境继续；新建会话或重启 OMP 后会重新尝试。显式启动 `bash -c` 时，子 shell 可继承已导出的变量。子 shell 若要调用 `module`，默认需要在其中单独初始化。
 
 用户的 `~/.cshrc` 可预载 VCS、Verdi、GCC 和 `python/3.13.1`。Sailor/DDF 需加载对应模块后才能定位 `ddf`。旧项目使用 Anaconda Python 3.6，选解释器时以项目要求为准。
 

@@ -131,7 +131,6 @@ export function getCachedPythonKernelAvailability(
 	interpreter: string | undefined,
 	settings: Settings,
 ): PythonKernelAvailability | undefined {
-	if (availabilityCache.size === 0) return undefined;
 	return availabilityCache.get(availabilityKey(cwd, interpreter, settings));
 }
 

@@ -1494,10 +1494,11 @@ export async function buildSessionOptions(
 		parsed.systemPrompt ?? (discoveredOverride?.kind === "text" ? discoveredOverride.path : undefined);
 	const templatePath =
 		parsed.systemPromptTemplate ?? (discoveredOverride?.kind === "template" ? discoveredOverride.path : undefined);
-	const appendPromptSource =
-		parsed.appendSystemPrompt ??
-		findConfigFile("APPEND_SYSTEM.md", { user: false }) ??
-		findConfigFile("APPEND_SYSTEM.md", { user: true });
+	const appendPromptSource = parsed.pi
+		? undefined
+		: (parsed.appendSystemPrompt ??
+			findConfigFile("APPEND_SYSTEM.md", { user: false }) ??
+			findConfigFile("APPEND_SYSTEM.md", { user: true }));
 	const titleSystemPromptSource = discoverTitleSystemPromptFile(cwd);
 	const [resolvedSystemPrompt, resolvedAppendPrompt, titleSystemPrompt, resolvedSystemPromptTemplate] =
 		await Promise.all([
@@ -1675,7 +1676,14 @@ export async function buildSessionOptions(
 
 	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);
 
-	applyResolvedSystemPromptInputs(options, resolvedSystemPrompt, resolvedAppendPrompt);
+	if (parsed.pi) {
+		// A fixed prompt replaces the default rendering outright: `--pi` must not
+		// regain project context or an append block the length baseline excludes.
+		options.systemPrompt = resolvedSystemPrompt;
+		options.intranetNotice = "short";
+	} else {
+		applyResolvedSystemPromptInputs(options, resolvedSystemPrompt, resolvedAppendPrompt);
+	}
 	if (resolvedSystemPromptTemplate !== undefined) options.systemPromptTemplate = resolvedSystemPromptTemplate;
 	// First-input titling and replan-driven title refresh both read this one field.
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;

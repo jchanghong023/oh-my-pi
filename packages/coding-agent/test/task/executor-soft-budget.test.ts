@@ -18,6 +18,7 @@ import {
 	buildBudgetNotice,
 	type ExecutorOptions,
 	resolveSoftRequestBudget,
+	runSubagentFollowUpTurn,
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { cfgTaskAgentSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -315,6 +316,68 @@ describe("runSubprocess soft request budget", () => {
 		const result = await runScout("EarlyScan", fake, { agent: scanAgent, settings: Settings.isolated() });
 
 		expect(result).toMatchObject({ exitCode: 0, requests: 1, output: "Found the owner in the route table." });
+	});
+
+	it("persists a bundled scan's tool-less budget wrap-up on its spawn contract for revival", async () => {
+		const scan = scoutSession(handle => handle.say(assistantText("Found the route.")));
+		const scanInit = vi.spyOn(scan.session.sessionManager, "appendSessionInit");
+		await runScout("PersistedScan", scan, { agent: scanAgent, settings: Settings.isolated() });
+		expect(scanInit).toHaveBeenCalledWith(expect.objectContaining({ reportOnlyOnBudgetStop: true }));
+
+		const scout = scoutSession(handle => handle.say(assistantText("Found the route.")));
+		const scoutInit = vi.spyOn(scout.session.sessionManager, "appendSessionInit");
+		await runScout("PersistedScout", scout, { settings: Settings.isolated() });
+		expect(scoutInit.mock.calls[0]?.[0]?.reportOnlyOnBudgetStop).toBeUndefined();
+	});
+
+	it("keeps a revived scan's tool-less budget wrap-up on the follow-up path", async () => {
+		let explored = 0;
+		let stoppedBeforeReport = false;
+		const fake = fakeSession({
+			onPrompt: (handle, index) => {
+				if (index === 1) {
+					while (handle.aborts === 0 && explored < 10) {
+						explored += 1;
+						handle.say(assistantText(`exploring ${explored}`));
+					}
+					return;
+				}
+				stoppedBeforeReport = handle.aborts === 1;
+				handle.say(assistantText("The route exists; ownership is unverified."));
+			},
+			extra: {
+				model: { api: "anthropic-messages" },
+				setWorkPoolYieldItems: async () => {},
+				getWorkPoolYieldItems: () => [],
+			},
+		});
+		const id = "RevivedBudgetScan";
+		AgentRegistry.global().register({ id, displayName: id, kind: "sub", status: "idle", session: fake.session });
+		try {
+			const result = await runSubagentFollowUpTurn({
+				id,
+				// A cold-revived definition always reports `source: "user"`.
+				agent: { name: "scan", description: "", systemPrompt: "test", source: "user" },
+				message: "scan the routes",
+				softRequestBudget: 2,
+				softRequestBudgetNotice: false,
+				reportOnlyOnBudgetStop: true,
+			});
+
+			expect(stoppedBeforeReport).toBe(true);
+			expect(explored).toBe(3);
+			expect(fake.prompts).toHaveLength(2);
+			// A tool-less report: no `yield` tool choice and no tool definitions on the wrap-up request.
+			expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true, reportOnly: true });
+			expect(fake.prompts[1]?.options?.toolChoice).toBeUndefined();
+			expect(result).toMatchObject({
+				exitCode: 0,
+				aborted: false,
+				output: "The route exists; ownership is unverified.",
+			});
+		} finally {
+			AgentRegistry.global().unregister(id);
+		}
 	});
 
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {

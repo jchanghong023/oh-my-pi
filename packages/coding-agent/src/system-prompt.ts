@@ -35,6 +35,7 @@ import activeRepoContextTemplate from "./prompts/system/active-repo-context.md" 
 import customSystemPromptTemplate from "./prompts/system/custom-system-prompt.md" with { type: "text" };
 import defaultPersonality from "./prompts/system/personalities/default.md" with { type: "text" };
 import friendlyPersonality from "./prompts/system/personalities/friendly.md" with { type: "text" };
+import offlineNoticeShortTemplate from "./prompts/system/offline-notice-short.md" with { type: "text" };
 import offlineNoticeTemplate from "./prompts/system/offline-notice.md" with { type: "text" };
 import pragmaticPersonality from "./prompts/system/personalities/pragmatic.md" with { type: "text" };
 import projectPromptTemplate from "./prompts/system/project-prompt.md" with { type: "text" };
@@ -657,6 +658,8 @@ export interface BuildSystemPromptOptions {
 	 * the main agent verifies once after all subagents land, so parallel children don't storm the CPU.
 	 */
 	subagent?: boolean;
+	/** Company-intranet guidance variant appended to the prompt. Default: `full`. */
+	intranetNotice?: IntranetNoticeMode;
 }
 
 /** Result of building provider-facing system prompt messages. */
@@ -677,17 +680,23 @@ export interface BuildSystemPromptResult {
 	inlinedToolInventory?: string;
 }
 
+/** Which company-intranet guidance block a session appends: the full notice or the `--pi` compression. */
+export type IntranetNoticeMode = "full" | "short";
+
 /**
  * Guidance block for company-intranet mode. OMP_OFFLINE is a deployment mode,
  * not the one-shot `--offline` model switch, so this never reacts to the flag.
  */
-function renderOfflineSystemNotice(): string | undefined {
+function renderOfflineSystemNotice(mode: IntranetNoticeMode = "full"): string | undefined {
 	if (!isCompanyOffline()) return undefined;
 	const linux = process.platform === "linux";
 	// The user's login shell only shapes command guidance; it never selects the
 	// `bash` tool's execution language.
 	const shell = path.posix.basename($env.SHELL ?? "");
-	return prompt.render(offlineNoticeTemplate, { linux, csh: shell === "csh" || shell === "tcsh" }).trim();
+	const csh = shell === "csh" || shell === "tcsh";
+	return mode === "short"
+		? prompt.render(offlineNoticeShortTemplate, { linux, csh }).trim()
+		: prompt.render(offlineNoticeTemplate, { linux, csh }).trim();
 }
 
 /**
@@ -696,8 +705,11 @@ function renderOfflineSystemNotice(): string | undefined {
  * extension override, and a prompt that already carries the notice is returned
  * unchanged so no request repeats it.
  */
-export function appendOfflineSystemNotice(systemPrompt: string[] | undefined): string[] | undefined {
-	const notice = renderOfflineSystemNotice();
+export function appendOfflineSystemNotice(
+	systemPrompt: string[] | undefined,
+	mode: IntranetNoticeMode = "full",
+): string[] | undefined {
+	const notice = renderOfflineSystemNotice(mode);
 	if (!notice || systemPrompt?.some(block => block.includes(notice))) return systemPrompt;
 	return [...(systemPrompt ?? []), notice];
 }
@@ -809,6 +821,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		autoQaEnabled = false,
 		ovnfs,
 		subagent = false,
+		intranetNotice = "full",
 		activeRepoContext: providedActiveRepoContext,
 	} = options;
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
@@ -1246,7 +1259,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// Company-intranet guidance rides the shared prompt blocks. The provider
 	// transform repeats this call for overrides that replace the prompt after
 	// the builder; both paths share one append check.
-	const finalSystemPrompt = appendOfflineSystemNotice(systemPrompt) ?? systemPrompt;
+	const finalSystemPrompt = appendOfflineSystemNotice(systemPrompt, intranetNotice) ?? systemPrompt;
 
 	// Claim delivery only when the rendered block 0 actually carries the tool-command
 	// catalog, so a template that references {{toolCommandDocs}} keeps mount-notice

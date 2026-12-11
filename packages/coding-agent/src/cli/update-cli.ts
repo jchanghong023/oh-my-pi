@@ -1227,6 +1227,7 @@ async function confirmUpdateRetry(question: string): Promise<boolean> {
 	try {
 		for (;;) {
 			const answer = await promptLine(rl, `${question} [y/n] `, undefined, "Update cancelled");
+			if (/^n(?:o)?$/i.test(answer.trim())) return false;
 			if (/^y(?:es)?$/i.test(answer.trim())) return true;
 			console.log("Enter y to confirm, or press Ctrl+C to cancel the update.");
 		}
@@ -1475,8 +1476,7 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 	const installDir = path.dirname(path.resolve(options.targetPath));
 	const targetDir = tryRealpath(installDir) ?? installDir;
 	const windows = process.platform === "win32";
-	const checkProcesses = () =>
-		windows ? closeRunningOmpBeforeReplacement(steps, targetDir) : waitForLinuxInstallOmpExit(options.targetPath);
+	const checkProcesses = () => (windows ? closeRunningOmpBeforeReplacement(steps, targetDir) : Promise.resolve());
 	const confirmMoveRetry = async (error: unknown, filePath: string) => {
 		if (windows) {
 			await retryForcedReplacement(steps, error, filePath, targetDir);
@@ -1553,42 +1553,6 @@ async function retryForcedReplacement(steps: ForceTerminateSteps, error: unknown
 		await steps.terminate(targetDir, processes);
 	} catch (err) {
 		reportTerminationFailure(err, targetDir);
-	}
-}
-
-async function waitForLinuxInstallOmpExit(targetPath: string): Promise<void> {
-	if (process.platform !== "linux") return;
-	const target = tryRealpath(targetPath) ?? targetPath;
-	for (;;) {
-		const processes = await retryUpdateStep("Could not query running OMP processes", async () => {
-			const entries = await fs.promises.readdir("/proc");
-			const matching: OmpProcessInfo[] = [];
-			for (const pid of entries) {
-				if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
-				const image = await fs.promises.readlink(`/proc/${pid}/exe`).catch(() => undefined);
-				const executable = image?.replace(/ \(deleted\)$/, "");
-				if (
-					executable === target ||
-					(executable?.startsWith(`${target}.`) && /^(?:\d+\.)*bak$/.test(executable.slice(target.length + 1)))
-				) {
-					if (image) matching.push({ pid: Number(pid), executablePath: image });
-				}
-			}
-			return matching;
-		});
-		if (!processes.length) return;
-		if (!(await confirmForcedTermination(path.dirname(target), processes))) {
-			throw new Error(`Update cancelled: ${APP_NAME} sessions are still running at ${target}.`);
-		}
-		for (const { pid, executablePath } of processes) {
-			try {
-				const currentImage = await fs.promises.readlink(`/proc/${pid}/exe`).catch(() => undefined);
-				if (currentImage === executablePath) process.kill(pid, "SIGKILL");
-			} catch (error) {
-				console.log(chalk.yellow(`Could not close ${APP_NAME} process ${pid}: ${updateFailureDetail(error)}`));
-			}
-		}
-		await Bun.sleep(200);
 	}
 }
 
@@ -2435,8 +2399,8 @@ export async function updateViaShimTakeover(
  */
 function installerHint(): string {
 	return process.platform === "win32"
-		? "& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary"
-		: "curl -fsSL https://omp.sh/install | sh -s -- --binary";
+		? "& ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Binary"
+		: "curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.sh | sh -s -- --binary";
 }
 
 /** Persisted channel, or undefined when settings are unavailable (SDK/test embedding without `Settings.init()`). */

@@ -26,8 +26,10 @@ import { type CompactToolSummary, summarizeCompactTool } from "../compact-tool-s
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
 import { toolCallSummary } from "../view-model/overlays/agent-activity";
-import { type CompactRow, mountCompactDock } from "./compact-dock-view";
+import { type CompactRow, compactIconWidth, mountCompactDock } from "./compact-dock-view";
 import type { SessionStatusLine } from "./status-line";
+
+export { compactIconWidth };
 
 type ModelStage = "waiting" | "thinking" | "replying" | "tool-arguments";
 
@@ -54,9 +56,9 @@ const ROW_TAGS = ["think", "omp", "wait", "bg", "done", "failed", "cancel"] as c
 /** The tag cell the block painter reserves (`COMPACT_TAG_WIDTH` in its view pins the same width). */
 const TAG_WIDTH = Math.max(...ROW_TAGS.map(tag => visibleWidth(tag)));
 
-/** Cells the block painter draws before a row's text: pad, status glyph, tag cell, tag gap. */
+/** Cells the block painter draws before a row's text: pad, icon cell, icon gap, tag cell, tag gap. */
 function rowLead(width: number): number {
-	return (width > 1 ? 1 : 0) + 2 + TAG_WIDTH + 2;
+	return (width > 1 ? 1 : 0) + compactIconWidth(currentTheme().symbols) + 1 + TAG_WIDTH + 2;
 }
 
 /** Cut a row's text to the budget the painter leaves, so its own truncate never eats content. */

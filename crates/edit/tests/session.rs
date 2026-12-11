@@ -610,6 +610,114 @@ async fn requirements_mode_checks_staged_recovery_targets() {
 	}
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_document_root_matches_its_disk_case() {
+	// The host may spell the plan root with different casing than the
+	// directory on disk (`docs/areq` vs `Docs\Areq`).
+	let mut ws = Workspace::new(EditMode::ApplyPatch);
+	let requirements = "Docs/Areq/current/requirements.md";
+	ws.write(requirements, "one\n");
+	ws.config.policy.plan_active = true;
+	ws.config.policy.plan_writable_roots = vec![ws.cwd().join("docs/areq")];
+	let mut session = ws.session();
+	session.set_args_json(
+		&serde_json::json!({
+			"input": "*** Begin Patch\n\
+				*** Update File: docs/areq/current/requirements.md\n@@\n-one\n+two\n\
+				*** End Patch"
+		})
+		.to_string(),
+	);
+	session.finish();
+	session
+		.apply(
+			ApplyRequest { document_mode: Some(DocumentMode::Requirements), ..Default::default() },
+			&DiskWriter::default(),
+		)
+		.await
+		.expect("the document root matches its on-disk case");
+	assert_eq!(ws.read(requirements).as_deref(), Some("two\n"));
+
+	// Case-insensitive root matching does not widen the fixed layout.
+	let unfixed = "docs/areq/current/review.md";
+	let mut session = ws.session();
+	session.set_args_json(
+		&serde_json::json!({
+			"input": format!("*** Begin Patch\n*** Add File: {unfixed}\n+two\n*** End Patch")
+		})
+		.to_string(),
+	);
+	session.finish();
+	let err = session
+		.apply(
+			ApplyRequest { document_mode: Some(DocumentMode::Requirements), ..Default::default() },
+			&DiskWriter::default(),
+		)
+		.await
+		.expect_err("only requirements.md is writable under the document root");
+	assert_eq!(err.kind(), "plan_mode", "{err}");
+	assert!(!ws.cwd().join(unfixed).exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_document_root_strips_missing_components_case_insensitively() {
+	// `docs` exists but `areq` does not, so the physical root keeps the
+	// configured spelling (`docs\areq`) while the target keeps the payload's
+	// (`Docs\Areq`); the prefix must still strip.
+	let mut ws = Workspace::new(EditMode::ApplyPatch);
+	ws.write("docs/keep.txt", "keep\n");
+	let requirements = "Docs/Areq/current/requirements.md";
+	ws.config.policy.plan_active = true;
+	ws.config.policy.plan_writable_roots = vec![ws.cwd().join("docs/areq")];
+	let mut session = ws.session();
+	session.set_args_json(
+		&serde_json::json!({
+			"input": format!("*** Begin Patch\n*** Add File: {requirements}\n+two\n*** End Patch")
+		})
+		.to_string(),
+	);
+	session.finish();
+	session
+		.apply(
+			ApplyRequest { document_mode: Some(DocumentMode::Requirements), ..Default::default() },
+			&DiskWriter::default(),
+		)
+		.await
+		.expect("a missing document root matches case-insensitively");
+	assert_eq!(ws.read(requirements).as_deref(), Some("two\n"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_document_root_stays_case_sensitive_across_missing_components() {
+	// Same shape as the Windows case, but Unix path components are distinct by
+	// case even though `areq` is missing from disk.
+	let mut ws = Workspace::new(EditMode::ApplyPatch);
+	ws.write("docs/keep.txt", "keep\n");
+	let requirements = "docs/Areq/current/requirements.md";
+	ws.config.policy.plan_active = true;
+	ws.config.policy.plan_writable_roots = vec![ws.cwd().join("docs/areq")];
+	let mut session = ws.session();
+	session.set_args_json(
+		&serde_json::json!({
+			"input": format!("*** Begin Patch\n*** Add File: {requirements}\n+two\n*** End Patch")
+		})
+		.to_string(),
+	);
+	session.finish();
+	let err = session
+		.apply(
+			ApplyRequest { document_mode: Some(DocumentMode::Requirements), ..Default::default() },
+			&DiskWriter::default(),
+		)
+		.await
+		.expect_err("Unix compares the missing component's case");
+	assert_eq!(err.kind(), "plan_mode", "{err}");
+	assert!(!ws.cwd().join(requirements).exists());
+}
+
 const DOCUMENT_ROOT: &str = "docs/areq";
 const SOLUTION_IR: &str = "docs/areq/current";
 
@@ -652,6 +760,54 @@ async fn solution_mode_allows_the_fixed_document_layout() {
 	for (path, text) in additions {
 		assert_eq!(ws.read(&format!("{DOCUMENT_ROOT}/{path}")), Some(format!("{text}\n")));
 	}
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_solution_mode_allows_uppercase_fixed_filenames() {
+	let ws = solution_workspace();
+	let proposal = format!("{SOLUTION_IR}/custom-scope/PROPOSAL.MD");
+	ws.write(&proposal, "one\n");
+	let mut input = format!("*** Begin Patch\n*** Update File: {proposal}\n@@\n-one\n+two\n");
+	let additions = [
+		("current/SR-DEPENDENCIES.JSON", "{}"),
+		("current/custom-scope/DESIGN.MD", "design"),
+		("other-ir/custom-scope/Spec.md", "spec"),
+	];
+	for (path, text) in additions {
+		writeln!(input, "*** Add File: {DOCUMENT_ROOT}/{path}\n+{text}").unwrap();
+	}
+	input.push_str("*** End Patch");
+	let mut session = ws.session();
+	session.set_args_json(&serde_json::json!({ "input": input }).to_string());
+	session.finish();
+	session
+		.apply(
+			ApplyRequest { document_mode: Some(DocumentMode::Solution), ..Default::default() },
+			&DiskWriter::default(),
+		)
+		.await
+		.expect("Windows fixed filenames match ASCII-case-insensitively");
+	assert_eq!(ws.read(&proposal).as_deref(), Some("two\n"));
+	for (path, text) in additions {
+		assert_eq!(ws.read(&format!("{DOCUMENT_ROOT}/{path}")), Some(format!("{text}\n")));
+	}
+
+	// Case-insensitivity does not widen the fixed layout itself.
+	let outside = format!("{SOLUTION_IR}/custom-scope/REVIEW.MD");
+	let mut session = ws.session();
+	let input = format!("*** Begin Patch\n*** Add File: {outside}\n+two\n*** End Patch");
+	session.set_args_json(&serde_json::json!({ "input": input }).to_string());
+	session.finish();
+	let err = session
+		.apply(
+			ApplyRequest { document_mode: Some(DocumentMode::Solution), ..Default::default() },
+			&DiskWriter::default(),
+		)
+		.await
+		.expect_err("a non-fixed filename stays refused even in uppercase");
+	assert_eq!(err.kind(), "plan_mode", "{err}");
+	assert!(!ws.cwd().join(&outside).exists());
 }
 
 #[tokio::test]

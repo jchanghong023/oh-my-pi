@@ -42,6 +42,7 @@ async function writeSubagent(
 	messages: Message[],
 	agent?: string,
 	parentToolCallId?: string,
+	reportOnlyOnBudgetStop?: boolean,
 ): Promise<string> {
 	const file = path.join(mainFile.slice(0, -6), `${id}.jsonl`);
 	const manager = await SessionManager.open(file, undefined, undefined, {
@@ -55,6 +56,7 @@ async function writeSubagent(
 		tools: ["read", "yield"],
 		agent,
 		parentToolCallId,
+		reportOnlyOnBudgetStop,
 	});
 	for (const message of messages) manager.appendMessage(message);
 	await manager.close();
@@ -62,7 +64,7 @@ async function writeSubagent(
 }
 
 describe("restoreSession (omp --restore)", () => {
-	const ids = ["Cut", "Done", "Killed", "Fresh", "Kid", "Later"];
+	const ids = ["Cut", "Done", "Killed", "Fresh", "Kid", "Later", "Scan"];
 	let root: AgentSession | undefined;
 	let authStorage: AuthStorage | undefined;
 	let tempDir: TempDir | undefined;
@@ -176,6 +178,41 @@ describe("restoreSession (omp --restore)", () => {
 		await manager.getJob("Cut")!.promise;
 		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
 		expect(delivered).toEqual(["Cut"]);
+		await active.close();
+	});
+
+	it("carries a restored bundled scan's tool-less budget wrap-up from its persisted contract", async () => {
+		setSystemTime(new Date("2026-10-09T00:00:00Z"));
+		tempDir = TempDir.createSync("pi-restore-scan-budget-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		recordSessionActivation(main);
+		setSystemTime();
+		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
+		const mainFile = main.getSessionFile();
+		if (!mainFile) throw new Error("Expected a persisted session file");
+		await writeSubagent(mainFile, cwd, "Scan", cutOff, "scan", undefined, true);
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+
+		manager = new AsyncJobManager({});
+		const followUp = vi
+			.spyOn(executorModule, "runSubagentFollowUpTurn")
+			.mockImplementation(async ({ id }) => taskResult(id, id, { agentSource: "user", task: `${id} task` }));
+		const session = {
+			sessionManager: active,
+			asyncJobManager: manager,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: async () => false,
+		} as unknown as AgentSession;
+
+		expect((await restoreSession(session)).subagents).toEqual(["Scan"]);
+		// The revived definition reports `source: "user"`; the spawn-time answer keeps the tool-less stop.
+		expect(followUp).toHaveBeenCalledWith(
+			expect.objectContaining({ id: "Scan", restore: true, softRequestBudget: 4, reportOnlyOnBudgetStop: true }),
+		);
+		await manager.getJob("Scan")!.promise;
 		await active.close();
 	});
 

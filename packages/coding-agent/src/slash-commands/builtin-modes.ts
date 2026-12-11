@@ -12,6 +12,7 @@ import {
 	splitCliModelSpeed,
 } from "../config/model-resolver";
 import { type ModelSpeed, modelSpeedError } from "../config/service-tier";
+import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import {
 	applyModelPreset,
@@ -315,40 +316,15 @@ const SAMPLING_PARAMETERS = [
 	accepts: (value: number) => boolean;
 }>;
 
-type TaskGoalConfigKey = "reviewCount" | "intervalSeconds" | "maxRetries";
-
 const TASK_GOAL_CONFIG_FIELDS: ReadonlyArray<{
-	key: TaskGoalConfigKey;
 	label: string;
+	cfg: Setting<number>;
 	max: number;
 }> = [
-	{ key: "reviewCount", label: "Extra reviews", max: TASK_GOAL_REVIEW_COUNT_MAX },
-	{ key: "intervalSeconds", label: "Review interval (seconds)", max: TASK_GOAL_INTERVAL_SECONDS_MAX },
-	{ key: "maxRetries", label: "Review retries", max: TASK_GOAL_MAX_RETRIES_MAX },
+	{ label: "Extra reviews", cfg: cfgTaskGoalReviewCount, max: TASK_GOAL_REVIEW_COUNT_MAX },
+	{ label: "Review interval (seconds)", cfg: cfgTaskGoalIntervalSeconds, max: TASK_GOAL_INTERVAL_SECONDS_MAX },
+	{ label: "Review retries", cfg: cfgTaskGoalMaxRetries, max: TASK_GOAL_MAX_RETRIES_MAX },
 ];
-
-function taskGoalConfigValue(key: TaskGoalConfigKey, config: TaskGoalConfig): number {
-	return config[key];
-}
-
-function parseTaskGoalConfigValue(
-	field: (typeof TASK_GOAL_CONFIG_FIELDS)[number],
-	raw: string,
-): number | { error: string } {
-	const text = raw.trim();
-	if (!/^\d+$/.test(text)) return { error: `${field.label} must be a non-negative integer.` };
-	const value = Number(text);
-	if (!Number.isSafeInteger(value) || value > field.max) {
-		return { error: `${field.label} must be at most ${field.max}.` };
-	}
-	return value;
-}
-
-function setTaskGoalConfigValue(settings: Settings, key: TaskGoalConfigKey, value: number): void {
-	if (key === "reviewCount") cfgTaskGoalReviewCount.set(settings, value);
-	else if (key === "intervalSeconds") cfgTaskGoalIntervalSeconds.set(settings, value);
-	else cfgTaskGoalMaxRetries.set(settings, value);
-}
 
 function formatTaskGoalConfig(config: TaskGoalConfig): string {
 	return `Task goal checks: extra reviews ${config.reviewCount}, interval ${config.intervalSeconds}s, retries ${config.maxRetries}`;
@@ -358,10 +334,9 @@ function formatTaskGoalConfig(config: TaskGoalConfig): string {
 async function configureTaskGoal(runtime: TuiSlashCommandRuntime): Promise<void> {
 	const { ctx } = runtime;
 	const settings = ctx.settings;
-	const current = readTaskGoalConfig(settings);
 	const rows = TASK_GOAL_CONFIG_FIELDS.map(field => ({
 		field,
-		label: `${field.label}: ${taskGoalConfigValue(field.key, current)}`,
+		label: `${field.label}: ${field.cfg.get(settings)}`,
 	}));
 	const choice = await ctx.showHookSelector(
 		"Task goal checks",
@@ -372,30 +347,34 @@ async function configureTaskGoal(runtime: TuiSlashCommandRuntime): Promise<void>
 	if (!picked) return;
 	const raw = await ctx.showHookInput(
 		`${picked.field.label} (0–${picked.field.max})`,
-		String(current[picked.field.key]),
+		String(picked.field.cfg.get(settings)),
 	);
 	if (raw === undefined || raw.trim() === "") return;
-	const value = parseTaskGoalConfigValue(picked.field, raw);
-	if (typeof value !== "number") {
-		ctx.showWarning(value.error);
+	try {
+		picked.field.cfg.set(settings, picked.field.cfg.parse(raw));
+	} catch (error) {
+		ctx.showWarning(errorMessage(error));
 		return;
 	}
-	setTaskGoalConfigValue(settings, picked.field.key, value);
 	ctx.showStatus(formatTaskGoalConfig(readTaskGoalConfig(settings)));
 }
 
-/** Split `/task-goal <verb> <rest>` from the raw text so `set` keeps the objective's bytes. */
-function parseTaskGoalCommand(command: { text: string }): { verb: string; rest: string } {
-	const body = command.text.slice(1);
-	const separator = body.search(/[:\s]/);
+/** Why `/task-goal` is blocked in `ctx`: plan mode wins over the session-kind check. */
+function taskGoalBlock(ctx: InteractiveModeContext): "plan" | "session" | undefined {
+	if (ctx.planModeEnabled) return "plan";
+	if (!ctx.session.allowsTaskGoal || ctx.viewSession !== ctx.session) return "session";
+	return undefined;
+}
+
+/** Split the raw command without trimming the pasted objective. */
+function parseTaskGoalCommand(text: string): { verb: string; rest: string } {
+	const separator = text.search(/[:\s]/);
 	if (separator === -1) return { verb: "", rest: "" };
-	let tail = body.slice(separator + 1).replace(/^[:\t ]+/, "");
+	const tail = text.slice(separator + 1).replace(/^[:\t ]+/, "");
 	const match = /^(\S+)([\s\S]*)$/.exec(tail);
 	if (!match) return { verb: "", rest: "" };
-	tail = (match[2] ?? "").replace(/^[ \t]+/, "");
-	if (tail.startsWith("\r\n")) tail = tail.slice(2);
-	else if (tail.startsWith("\n")) tail = tail.slice(1);
-	return { verb: match[1]!.toLowerCase(), rest: tail };
+	const rest = match[2]!.replace(/^[ \t]+/, "").replace(/^\r?\n/, "");
+	return { verb: match[1]!.toLowerCase(), rest };
 }
 
 const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
@@ -410,22 +389,23 @@ const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
 		config: "Show or edit the three review settings",
 	}),
 	getTuiAutocompleteDescription: ({ ctx }) => {
-		if (ctx.planModeEnabled) return "Task goal: blocked by plan mode";
-		if (!ctx.session.allowsTaskGoal || ctx.viewSession !== ctx.session)
-			return "Task goal: /team or /vibe main session only";
+		const block = taskGoalBlock(ctx);
+		if (block === "plan") return "Task goal: blocked by plan mode";
+		if (block === "session") return "Task goal: /team or /vibe main session only";
 		return `Task goal: ${ctx.session.taskGoalState?.phase ?? "off"}`;
 	},
 	handleTui: async (command, runtime) => {
 		const { ctx } = runtime;
 		if (refuseImages(command, runtime)) return;
 		clearSubmittedText(runtime);
-		if (ctx.planModeEnabled || !ctx.session.allowsTaskGoal || ctx.viewSession !== ctx.session) {
+		const block = taskGoalBlock(ctx);
+		if (block) {
 			ctx.showWarning(
-				ctx.planModeEnabled ? "Exit plan mode first." : "/task-goal requires the /team or /vibe main session.",
+				block === "plan" ? "Exit plan mode first." : "/task-goal requires the /team or /vibe main session.",
 			);
 			return;
 		}
-		const { verb, rest } = parseTaskGoalCommand(command);
+		const { verb, rest } = parseTaskGoalCommand(command.text);
 		if (verb === "set") {
 			if (!rest.trim()) {
 				ctx.showWarning("Usage: /task-goal set <objective>");
@@ -675,7 +655,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "switch",
 		icon: "swap",
 		get description() {
-			return `Switch model for this session (same as ${formatKeyHint("alt+p")}); accepts fuzzy ids, provider/id, @role, :level, :speed`;
+			return `Switch model for this session (same as ${formatKeyHint("ctrl+t")}); accepts fuzzy ids, provider/id, @role, :level, :speed`;
 		},
 		acpDescription: "Switch model for this session only",
 		acpInputHint: "[model]",
@@ -984,7 +964,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "effort",
 		icon: "gauge",
 		get description() {
-			return `Set reasoning effort (thinking level, intelligence) for this session; ${formatKeyHint("shift+tab")} cycles levels`;
+			return `Set reasoning effort (thinking level, intelligence) for this session; ${formatKeyHint("alt+e")} cycles levels`;
 		},
 		acpDescription: "Set or show reasoning effort (thinking level, intelligence)",
 		acpInputHint: "[level]",

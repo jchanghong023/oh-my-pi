@@ -8,10 +8,10 @@
 
 ### Requirement: 新建或删除会话前退出工作模式
 
-终端中开启 `/vibe`、`/team` 或 `/requirements` 时，`/new` 和 `/delete` MUST 先完成当前模式的退出并停止该模式的工作者，再处理会话。模式还在进入时，MUST 等待进入完成再退出。已有持久化记录时，`/new` MUST 保留旧会话，`/delete` MUST 删除旧会话。
+终端中开启 `/vibe`、`/solution`、`/team` 或 `/requirements` 时，`/new` 和 `/delete` MUST 先完成当前模式的退出并停止该模式的工作者，再处理会话。模式还在进入时，MUST 等待进入完成再退出。已有持久化记录时，`/new` MUST 保留旧会话，`/delete` MUST 删除旧会话。
 
 #### Scenario: 在工作模式中保留会话并新建
-- **WHEN** 用户在任一上述工作模式中对已持久化的会话执行 `/new`
+- **WHEN** 用户在 `/solution` 或任一其他上述工作模式中对已持久化的会话执行 `/new`
 - **THEN** 停止该模式的工作者并开启新会话；旧会话仍可恢复，且不恢复已退出的模式。
 
 #### Scenario: 在工作模式中删除当前会话
@@ -236,10 +236,6 @@ OMP 行 MUST 显示实际动作：执行工具、压缩上下文、重试、等�
 #### Scenario: 显式开启轮次用时
 - **WHEN** 用户将 `display.showTurnTime` 设为 `true` 并完成一轮对话
 - **THEN** 对话中显示该轮用时。
-
-#### Scenario: 使用会话目标监督
-- **WHEN** 用户在终端设置 `/task-goal` 目标并进入执行、验收、复核、待复核、暂停或完成阶段
-- **THEN** 状态区按 `session-task-goal` 显示对应的单行简短中文状态；空间不足时裁剪，不换行或挤掉既有更高优先级状态。其他内置界面语言、终端状态区布局和行数规则不变。
 
 ### Requirement: 公司内网终端兼容行为
 

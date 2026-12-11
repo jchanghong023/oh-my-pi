@@ -153,7 +153,9 @@ export function persistedAgentName(displayName: string, init: PersistedSessionIn
 /**
  * The agent definition a cold-revived subagent's monitored turns report (IRC wakes,
  * `omp --restore`): persisted files predate an agent-source field, so frames carry
- * the runtime-neutral `user` source; the name is the registry ref's.
+ * the runtime-neutral `user` source; the name is the registry ref's. Anything the
+ * executor inferred from that source (the bundled `scan` tool-less budget wrap-up)
+ * therefore travels in the persisted contract, never through this definition.
  */
 export function persistedAgentDefinition(displayName: string, init: PersistedSessionInit): AgentDefinition {
 	return {

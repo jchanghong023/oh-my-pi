@@ -558,9 +558,21 @@ describe("migrateRenamedInstall transaction", () => {
 	it.each<[NodeJS.Platform, number[], boolean[], RegExp, string]>([
 		// A failed new install leaves the old one untouched.
 		["linux", [1], [], /left untouched/, "install"],
-		["linux", [0, 0], [false, false], /curl -fsSL https:\/\/omp\.sh\/install/, restored],
+		[
+			"linux",
+			[0, 0],
+			[false, false],
+			/curl -fsSL https:\/\/cnb\.cool\/jchanghong\/oh-my-pi\/-\/git\/raw\/main\/scripts\/install\.sh/,
+			restored,
+		],
 		// Windows gets the PowerShell hint and never a `| sh` pipe.
-		["win32", [0, 0], [false, false], /^(?!.*\| sh).*irm https:\/\/omp\.sh\/install\.ps1/s, restored],
+		[
+			"win32",
+			[0, 0],
+			[false, false],
+			/^(?!.*\| sh).*irm https:\/\/cnb\.cool\/jchanghong\/oh-my-pi\/-\/git\/raw\/main\/scripts\/install\.ps1/s,
+			restored,
+		],
 	])("on %s, install %j / verify %j aborts with %s", async (platform, install, verify, hint, calls) => {
 		const scripted = scriptedSteps(install, verify);
 		await withPlatform(platform, () =>

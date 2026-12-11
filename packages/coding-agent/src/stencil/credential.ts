@@ -34,11 +34,15 @@ export function peekStencilAuth(
 		if (cloudKey) return { status: "present", token: cloudKey };
 		const issuer = env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
 		if (issuer && issuer !== SPOTLIGHT_CLOUD_ISSUER) return { status: "missing" };
-		const cred = authStorage?.credentials.get(STREAM_AUTH_PROVIDER);
-		const token = cred?.type === "oauth" ? cred.access : undefined;
-		const tokenIssuer = token ? decodeJwtPayload(token)?.iss : undefined;
-		if (tokenIssuer === SPOTLIGHT_CLOUD_ISSUER || tokenIssuer === `${SPOTLIGHT_CLOUD_ISSUER}/`) {
-			return { status: "present", token };
+		const matchesCloudIssuer = (accessToken: string): boolean => {
+			const tokenIssuer = decodeJwtPayload(accessToken)?.iss;
+			return tokenIssuer === SPOTLIGHT_CLOUD_ISSUER || tokenIssuer === `${SPOTLIGHT_CLOUD_ISSUER}/`;
+		};
+		for (const entry of authStorage?.credentials.list(STREAM_AUTH_PROVIDER) ?? []) {
+			const credential = entry.credential;
+			if (credential.type === "oauth" && matchesCloudIssuer(credential.access)) {
+				return { status: "present", token: credential.access };
+			}
 		}
 		return { status: "missing" };
 	}

@@ -18,7 +18,7 @@ const harness = () =>
 
 describe("/model and /switch slash commands", () => {
 	it.each([
-		// /model opens the setup picker for role and thinking assignment; /switch mirrors alt+p.
+		// /model opens the setup picker for role and thinking assignment; /switch mirrors ctrl+t.
 		["/model", []],
 		["/switch", [{ temporaryOnly: true }]],
 	])("%s opens its model selector", async (input, args) => {

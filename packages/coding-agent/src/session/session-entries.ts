@@ -511,6 +511,13 @@ export interface PersistedSessionInit {
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
 	 */
 	parentToolCallId?: string;
+	/**
+	 * True when a soft-budget stop wraps up with one tool-less report instead of a forced `yield`
+	 * (the bundled `scan` contract). A cold-revived agent reports `source: "user"`, so revival reads
+	 * the spawn-time answer here rather than re-deriving it from the agent identity. Absent on older
+	 * files and ordinary agents.
+	 */
+	reportOnlyOnBudgetStop?: boolean;
 }
 
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */

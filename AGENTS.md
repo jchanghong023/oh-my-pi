@@ -9,7 +9,7 @@
 - 上游基线测试失败时，只修复用户能感知到的真实业务缺陷；测试断言、测试夹具或基线测试自身的平台假设不算业务缺陷，不得修改上游基线测试代码来让失败消失。为适配 fork 自有行为（默认值、能力开关、bundled 资源、平台运行通道等）而调整测试不属于此禁止范围。
 - 在满足 Fork 需求的前提下，必须选择与上游差异最小的实现。禁止过度设计或扩大改动范围；能改一个文件完成，就不要改两个。仅在确有必要时新增测试。
 - 不得修改上游的 `docs/`。Fork 自身的需求文档只记录在 `openspec/`，内网快速指南只记录在 `docs-zh-CN/quick-start-intranet.md`；修改代码前，必须阅读 `openspec/` 中与当前需求相关的目录和文档。
-- `openspec/`、根目录 `AGENTS.md`、`docs-zh-CN/quick-start-intranet.md` 和 `USER_FEATURES.md` 是本项目的权威文档，与 `openspec/` 需求文档同等管理，未经用户明确授权不得修改。
+- `openspec/`、根目录 `AGENTS.md`、`docs-zh-CN/quick-start-intranet.md`、`docs-zh-CN/intranet-environment.md`（验收环境权威）和 `USER_FEATURES.md` 是本项目的权威文档，与 `openspec/` 需求文档同等管理，未经用户明确授权不得修改。`docs-zh-CN/work-modes.md` 仅为导览，与规格冲突时以 `openspec/specs/` 为准。
 - 代码审查默认不涵盖仓库中任何 `vendor/` 目录下的文件（含所有子目录）；仅在用户明确要求审查这些文件时，才将其纳入审查范围。
 - 审查前按范围读取现行 OpenSpec 和适用项目规则。缺陷必须说明本次变更违反了哪项需求或既有用户可见契约，以及用户会看到什么后果；不得把有意设计、未承诺的行为或仅缺测试覆盖当成产品缺陷。
 - 分开判断缺陷置信度、触发概率和用户影响，并写明受支持的触发场景。缺少目标环境依据的，只记为条件性风险；`minireviewer` 不报告低于中等触发概率的缺陷。
@@ -36,7 +36,7 @@ OMP_FORCE_RUST_TASKS=1 bun run test    # 全量本地 TS + Rust 测试（nextest
 ```
 
 - 变量逐条生效；PowerShell 需先 `$env:OMP_FORCE_RUST_TASKS=1`。
-- `bun run test` 是全量本地 TS，不是 fork 改动范围。
+- `bun run test` 是全量本地 TS + Rust，不是 fork 改动范围。
 - 禁止 `tsc`；Rust 测试须走 `bun run test:rs`，禁止裸 `cargo test`。
 - TUI 显示和交互测试优先复用现有进程内真实 `InteractiveMode` 测试（`test/helpers/mode-terminal.ts`、`test/interactive-terminal-e2e.test.ts`），用 `bun test` 运行；Windows 同样适用。
 - 只有需要验证真实 PTY/ConPTY 行为（尺寸、粘贴、鼠标等），且现有测试覆盖不到时，才先用 `bun run dev` 启动，再用 `tui-test` 做本机验收；不得为此编译完整二进制。
@@ -259,6 +259,12 @@ Rules for TS code:
 - An id that no selector can isolate gets an exact-id `models` residue rule with a comment — never a special case in TS.
 - Equal-rank rule overlaps throw `AmbiguousOverlapError` at resolve time; fix with an explicit `priority=` in KDL, not code.
 - After editing rules: `bun run gen:compat` and commit `rules.json` alongside the `.kdl` change.
+
+## Shell Command Behavior Lives in the Builtins
+
+**NEVER pattern-match bash command text in TypeScript** to detect, rewrite, or annotate what a command does (flag misuse, argument quirks, output fixes). Regexes and tokenizers over the raw string miss quoting, expansion, variables, aliases, and wrappers (`xargs`, `timeout`), and drift from the utility's real argument model.
+
+Fix the command in its Rust builtin, `crates/builtins/src/<cmd>.rs`: `rewrite_argv` sees the expanded argv before clap parses it and can refuse with a usage error; `run` owns output and diagnostics. Derive flag facts (which options take values, aliases) from the utility's clap `Command`, never a copied table. Example: `refuse_grep_recursion` in `crates/builtins/src/rg.rs` rejects grep-style `rg -rn`.
 
 ## Generated Files
 

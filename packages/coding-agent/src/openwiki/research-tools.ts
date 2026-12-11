@@ -4,6 +4,7 @@ import { z } from "zod";
 import { isReadableGitCommit } from "../../../../vendor/openwiki/src/agent/utils.js";
 import { OpenWikiIgnore } from "../../../../vendor/openwiki/src/agent/openwiki-ignore.js";
 import { createNativeVcs } from "./native-vcs.js";
+import { compareStrings, isInside, isOpenWikiPath } from "./path-helpers.js";
 import { readRepositoryRunState } from "../../../../vendor/openwiki/src/generation/run-state.js";
 import { HostIntegrationError } from "../../../../vendor/openwiki/src/integrations/core/errors.js";
 import { isFileNotFoundError } from "../../../../vendor/openwiki/src/platform/fs-errors.js";
@@ -62,7 +63,7 @@ export interface ChangedPathsResponse {
 /** Lists model-visible source paths under one active repository boundary. */
 export async function listSourcePaths(root: string, input: SourcePathsRequest): Promise<SourcePathsResponse> {
 	const ignore = await OpenWikiIgnore.load(root);
-	const hints = input.paths?.map(normalizeRepoPath);
+	const hints = input.paths?.map(value => normalizeRepoPath(value).replace(/\/+$/u, ""));
 	const { tracked, untracked } = await vcs.listPaths(root);
 	const candidates = new Set([...tracked, ...untracked].map(normalizeRepoPath));
 
@@ -122,7 +123,7 @@ export async function readSourceFile(root: string, input: ReadSourceRequest): Pr
 	try {
 		const buffer = Buffer.alloc(Math.min(MAX_SOURCE_FILE_BYTES, stats.size));
 		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-		const complete = bytesRead < MAX_SOURCE_FILE_BYTES;
+		const complete = bytesRead >= stats.size;
 		const raw = buffer.subarray(0, bytesRead).toString("utf8");
 		const startLine = input.offset ?? 1;
 		const lines = raw.split(/\r?\n/u);
@@ -137,11 +138,6 @@ export async function readSourceFile(root: string, input: ReadSourceRequest): Pr
 	} finally {
 		await handle.close();
 	}
-}
-
-function isInside(root: string, candidate: string): boolean {
-	const relative = path.relative(root, candidate);
-	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
 /** Returns the complete filtered change window for an active durable run. */
@@ -179,14 +175,6 @@ function normalizeRepoPath(value: string): string {
 	return normalized;
 }
 
-function isOpenWikiPath(value: string): boolean {
-	return value === "openwiki" || value.startsWith("openwiki/");
-}
-
-function compareStrings(left: string, right: string): number {
-	return left < right ? -1 : left > right ? 1 : 0;
-}
-
 async function assertNoEscapingSymlink(root: string, host: string): Promise<void> {
 	const relative = path.relative(root, host);
 	let current = root;
@@ -208,7 +196,7 @@ async function assertNoEscapingSymlink(root: string, host: string): Promise<void
 				}
 				throw error;
 			}
-			if (real !== root && path.relative(root, real).startsWith("..")) {
+			if (!isInside(root, real)) {
 				throw new HostIntegrationError(
 					"invalid_input",
 					"The source path leaves the repository through a symbolic link.",

@@ -1110,6 +1110,16 @@ describe("InputController global editor actions", () => {
 		await Promise.resolve();
 		expect(t.ctx.showStatus).toHaveBeenCalledWith("/local is host-only during a collab session");
 	});
+
+	it("cycles thinking on Alt+E while the completion popup is open", () => {
+		const t = wired();
+		const cycle = vi.fn(() => undefined);
+		Object.assign(t.session, { cycleThinkingLevel: cycle });
+		t.editor.completing = () => true;
+
+		expect(t.press("alt+e")).toBe("composer");
+		expect(cycle).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("InputController draft optimization", () => {

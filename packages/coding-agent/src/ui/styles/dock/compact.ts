@@ -2,8 +2,8 @@
  * Terminal look of the compact activity block (`col` role
  * `omp.compact.activity`): the upstream tool frame around the rows, with the
  * block's live state choosing the border. Each row is a `row` role
- * `omp.compact.row`: its tag in its tone, two cells, then the text — swept
- * while the row is live and still otherwise.
+ * `omp.compact.row`: its status glyph in a fixed cell, its tag in its tone,
+ * then the text — swept while the row is live and still otherwise.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -21,6 +21,8 @@ export type CompactRowTerm = {
 	readonly tag: string;
 	readonly text: string;
 	readonly tagWidth: number;
+	/** Fixed cell the status glyph is right-aligned in, then one space. */
+	readonly iconWidth?: number;
 	readonly pad: boolean;
 	/** Theme token for the tag. */
 	readonly tone: string;
@@ -40,6 +42,7 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 	if (!term) return EMPTY_BLOCK;
 	const theme = cx.theme;
 	const tagWidth = term.tagWidth ?? 0;
+	const iconWidth = Math.max(1, term.iconWidth ?? 0);
 	const tagText = term.tag ?? "";
 	const textValue = term.text ?? "";
 	const tone = term.tone ?? "muted";
@@ -53,6 +56,7 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 			: term.icon
 				? theme.symbols.symbol(term.icon)
 				: "";
+	const iconPad = " ".repeat(Math.max(0, iconWidth - visibleWidth(icon)));
 	if (term.tool) {
 		const { clock, name, took, startedAt } = term.tool;
 		const elapsed = startedAt === undefined ? took : `${Math.max(0, Math.floor((cx.now(true) - startedAt) / 1000))}s`;
@@ -63,13 +67,13 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 				clock,
 				title: name,
 				summary: textValue,
-				glyph: { text: icon, color: tone },
+				glyph: { text: `${iconPad}${icon}`, color: tone },
 			},
 			Math.max(1, cx.width - visibleWidth(tail)),
 		);
 		return { rows: [truncate(row + tail, cx.width)] };
 	}
-	const iconSlot = icon ? `${theme.fg(tone, icon)} ` : "  ";
+	const iconSlot = `${iconPad}${icon ? theme.fg(tone, icon) : ""} `;
 	const pad = term.pad === true ? " " : "";
 	const tag = tagText
 		? `${tagText}${" ".repeat(Math.max(0, tagWidth - visibleWidth(tagText)))}  `

@@ -508,7 +508,7 @@ import { applyFileLinkSetting } from "../utils/file-links";
 import { openPath } from "../utils/open";
 import { AppFrame } from "./interactive/frame";
 import { CompactDock } from "./interactive/compact-dock";
-import { SessionStatusLine } from "./interactive/status-line";
+import { SessionStatusLine, TASK_GOAL_HOOK_KEY } from "./interactive/status-line";
 import type { MessageFaceEnv } from "./interactive/messages";
 import { type DisplayFlags, TranscriptPresenter } from "./interactive/transcript";
 import { TranscriptReplica } from "./interactive/transcript-replica";
@@ -605,8 +605,6 @@ type LiveUiSettings = SettingValueOf<typeof cfgLiveUiSettings>;
 const STILL_CLOSING_DELAY_MS = 3_000;
 /** Status-line row of the `/schedule`d prompts' countdown. */
 const SCHEDULED_PROMPTS_STATUS_KEY = "omp.schedule";
-/** The single short `/task-goal` stage row; its Chinese wording is fixed by the task-goal spec. */
-const TASK_GOAL_STATUS_KEY = "omp.task-goal";
 
 /** One-line `/task-goal` stage: no goal text, criteria, or diagnostics, and no more rows. */
 function taskGoalStageText(state: TaskGoalState | undefined, now: number): string | undefined {
@@ -1442,13 +1440,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	setCollabGuest(guest: CollabGuestLink | undefined): void {
 		this.#collabGuest = guest;
 		// `/task-goal` supervision is host-only; a replica never starts checks or timers.
-		if (guest) {
-			this.#taskGoalAttached = false;
-			this.session.suspendTaskGoal();
-			this.#refreshTaskGoalStatus();
-		} else {
-			this.#syncTaskGoalAttachment();
-		}
+		this.#syncTaskGoalAttachment();
 		if (!guest) this.#syncTranscriptPresenters();
 	}
 	#streamPublisher: StreamPublisher | undefined;
@@ -1733,8 +1725,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#observerUiSyncTimer?: NodeJS.Timeout;
 	/** Repaints the `/task-goal` review countdown once a second while a review waits. */
 	#taskGoalStatusTimer?: NodeJS.Timeout;
-	/** Whether the view currently shows the main session, whose goal the terminal supervises. */
-	#taskGoalAttached = false;
 	/** Feeds the dock tray; idle unless a native host advertises `tray`. */
 	readonly #tray: TrayFeed;
 	/** The fleet's threads in the transcript: unfolded agents and job cards, mention states, receipts. */
@@ -5963,7 +5953,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const inFlight = this.#vibeModeEntry;
 		if (inFlight) await inFlight.promise;
 		const workModeId = this.session.getVibeModeState()?.workModeId;
-		const modeLabel = isDocumentWorkMode(workModeId) ? `/${workModeId}` : "Vibe";
+		const modeLabel = workModeId !== undefined ? `/${workModeId}` : "Vibe";
 		const killed = await uninstallVibeMode(
 			this.session,
 			vibeParentSession(this.session),
@@ -6033,7 +6023,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				sub,
 				subRest,
 				input ? { ...input, richText: stripDraftPrefix(input.richText, sub.length) } : undefined,
-				options,
+				options?.autopilot,
 			);
 		}
 		if (this.goalModeEnabled) {
@@ -6110,9 +6100,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		sub: GoalSubcommand,
 		rest: string,
 		input?: ModePromptInput,
-		options?: GoalCommandOptions,
+		autopilot?: boolean,
 	): Promise<boolean> {
-		if (sub === "set") return await this.#handleGoalSetSubcommand(rest, input, options);
+		if (sub === "set") return await this.#handleGoalSetSubcommand(rest, input, autopilot);
 		if (sub !== "budget") await this.#goalActions[sub]();
 		else if (!this.goalModeEnabled) {
 			this.showWarning(
@@ -6254,11 +6244,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
-	async #handleGoalSetSubcommand(
-		rest: string,
-		input?: ModePromptInput,
-		options?: GoalCommandOptions,
-	): Promise<boolean> {
+	async #handleGoalSetSubcommand(rest: string, input?: ModePromptInput, autopilot?: boolean): Promise<boolean> {
 		if (!this.goalModeEnabled && this.#getPausedGoalState()) {
 			this.showWarning(GOAL_RESUME_FIRST);
 			return false;
@@ -6267,8 +6253,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const objective = inline || (await this.#promptGoalObjective());
 		if (!objective) return false;
 		const draft = inline || !input ? input : { ...input, richText: undefined };
-		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft, options?.autopilot);
-		return await this.#startGoalFromObjective(objective, draft, options?.autopilot);
+		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft, autopilot);
+		return await this.#startGoalFromObjective(objective, draft, autopilot);
 	}
 
 	/**
@@ -6793,7 +6779,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		this.#stopTaskGoalStatusTimer();
 		this.session.suspendTaskGoal();
-		this.setHookStatus(TASK_GOAL_STATUS_KEY, undefined);
+		this.setHookStatus(TASK_GOAL_HOOK_KEY, undefined);
 		clearInterval(this.#jobsSheetTimer);
 		this.#jobsSheetTimer = undefined;
 		this.#sttController?.dispose();
@@ -7875,10 +7861,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					"Create a worktree for this session?",
 					"Work happens on a new wt/* branch; this checkout stays untouched.",
 				))
-			) {
-				return;
-			}
-			await this.handleWorktreeCommand();
+			)
+				await this.handleWorktreeCommand();
 		} catch (err) {
 			this.showWarning(`Worktree not created: ${errorMessage(err)}`);
 		}
@@ -8471,12 +8455,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Project the main session's `/task-goal` phase onto the one existing status row, with a scoped countdown. */
 	#refreshTaskGoalStatus(): void {
 		this.#stopTaskGoalStatusTimer();
-		if (!this.#taskGoalAttached || this.viewSession !== this.session) {
-			this.setHookStatus(TASK_GOAL_STATUS_KEY, undefined);
+		const attachable = !this.collabGuest && this.viewSession === this.session && this.session.allowsTaskGoal;
+		if (!attachable) {
+			this.setHookStatus(TASK_GOAL_HOOK_KEY, undefined);
 			return;
 		}
 		const state = this.session.taskGoalState;
-		this.setHookStatus(TASK_GOAL_STATUS_KEY, taskGoalStageText(state, Date.now()));
+		this.setHookStatus(TASK_GOAL_HOOK_KEY, taskGoalStageText(state, Date.now()));
 		const dueAt = state?.phase === "waiting" ? state.review?.dueAt : undefined;
 		if (dueAt === undefined) return;
 		const tick = (): void => {
@@ -8486,7 +8471,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#refreshTaskGoalStatus();
 				return;
 			}
-			this.setHookStatus(TASK_GOAL_STATUS_KEY, taskGoalStageText(current, Date.now()));
+			this.setHookStatus(TASK_GOAL_HOOK_KEY, taskGoalStageText(current, Date.now()));
 			// The supervisor's own change callback ends the countdown; until then 0秒 is the last frame.
 			if (Date.now() >= currentDueAt) return;
 			this.#taskGoalStatusTimer = setTimeout(tick, 1_000);
@@ -8499,7 +8484,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Attach or detach the goal supervisor as the view moves between the main and another session. */
 	#syncTaskGoalAttachment(): void {
 		const attached = !this.collabGuest && this.viewSession === this.session && this.session.allowsTaskGoal;
-		this.#taskGoalAttached = attached;
 		if (attached) this.session.enableTaskGoal(() => this.#refreshTaskGoalStatus());
 		else this.session.suspendTaskGoal();
 		this.#refreshTaskGoalStatus();

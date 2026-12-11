@@ -12,7 +12,7 @@
 use std::{
 	borrow::Cow,
 	collections::HashMap,
-	ffi::OsString,
+	ffi::{OsStr, OsString},
 	path::{Component, Path, PathBuf, Prefix},
 };
 
@@ -265,33 +265,35 @@ impl PathPolicy {
 			return false;
 		};
 		self.plan_writable_roots.iter().any(|root| {
-			let Ok(relative) = target.strip_prefix(root) else {
+			// Do not adopt a substituted symlink or junction as the document root.
+			let Some(physical_root) = physical_path(root, true) else {
 				return false;
 			};
-			// Do not adopt a substituted symlink or junction as the document root.
-			if physical_path(root, true).as_ref() != Some(root) {
+			if !same_physical_path(&physical_root, root) {
 				return false;
 			}
+			let Some(relative) = strip_physical_prefix(&target, &physical_root) else {
+				return false;
+			};
 			let mut parts = relative.components();
 			let Some(Component::Normal(_)) = parts.next() else {
 				return false;
 			};
 			match (mode, parts.next(), parts.next(), parts.next()) {
 				(DocumentMode::Requirements, Some(Component::Normal(name)), None, None) => {
-					name == "requirements.md"
+					fixed_name_eq(name, "requirements.md")
 				},
 				(DocumentMode::Solution, Some(Component::Normal(name)), None, None) => {
-					name == "sr-dependencies.json"
+					fixed_name_eq(name, "sr-dependencies.json")
 				},
 				(
 					DocumentMode::Solution,
 					Some(Component::Normal(_)),
 					Some(Component::Normal(name)),
 					None,
-				) => matches!(
-					name.to_str(),
-					Some("proposal.md" | "design.md" | "tasks.md" | "test-plan.md" | "spec.md")
-				),
+				) => ["proposal.md", "design.md", "tasks.md", "test-plan.md", "spec.md"]
+					.iter()
+					.any(|fixed| fixed_name_eq(name, fixed)),
 				_ => false,
 			}
 		})
@@ -596,6 +598,74 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 fn is_within(path: &Path, root: &Path) -> bool {
 	path == root || path.starts_with(root)
+}
+
+/// Whether the canonical spelling `physical` names the same path as the
+/// configured `root`. Windows filesystems are case-insensitive (and the TS
+/// plan-mode guard compares its document root there), so components compare
+/// ASCII-case-insensitively; Unix stays exact. A symlink or junction
+/// substitution still changes a component and is refused.
+fn same_physical_path(physical: &Path, root: &Path) -> bool {
+	// `physical_path` strips the Windows verbatim prefix; a caller-supplied
+	// root may still carry it, and that spelling names the same directory.
+	let root = strip_windows_verbatim_path(root.to_path_buf());
+	let root = root.as_path();
+	if physical == root {
+		return true;
+	}
+	if !cfg!(windows) {
+		return false;
+	}
+	let mut physical = physical.components();
+	let mut root = root.components();
+	loop {
+		match (physical.next(), root.next()) {
+			(None, None) => return true,
+			(Some(a), Some(b)) => {
+				let (a, b) = (a.as_os_str().as_encoded_bytes(), b.as_os_str().as_encoded_bytes());
+				if !a.eq_ignore_ascii_case(b) {
+					return false;
+				}
+			},
+			_ => return false,
+		}
+	}
+}
+
+/// Strip `root` from `path` like [`Path::strip_prefix`], except that components
+/// compare ASCII-case-insensitively on Windows, where `same_physical_path`
+/// accepts the same spellings. [`physical_path`] keeps the caller's spelling
+/// for missing tail components, so a document root below a present parent can
+/// differ in case from the target it must match.
+fn strip_physical_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+	if !cfg!(windows) {
+		return path.strip_prefix(root).ok().map(Path::to_path_buf);
+	}
+	let mut remaining = path.components();
+	for expected in root.components() {
+		let actual = remaining.next()?;
+		if !actual
+			.as_os_str()
+			.as_encoded_bytes()
+			.eq_ignore_ascii_case(expected.as_os_str().as_encoded_bytes())
+		{
+			return None;
+		}
+	}
+	Some(remaining.as_path().to_path_buf())
+}
+
+/// Fixed document filename check. Windows filesystems are case-insensitive
+/// (and the TS plan-mode guard compares case-insensitively there), so the
+/// fixed names match ASCII-case-insensitively on Windows; Unix stays exact.
+fn fixed_name_eq(name: &OsStr, fixed: &str) -> bool {
+	if cfg!(windows) {
+		name
+			.to_str()
+			.is_some_and(|name| name.eq_ignore_ascii_case(fixed))
+	} else {
+		name == fixed
+	}
 }
 
 /// Trailing-suffix matcher for a missing authored path: the host walks

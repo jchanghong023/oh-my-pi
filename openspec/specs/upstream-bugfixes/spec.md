@@ -4,6 +4,8 @@
 
 记录 fork 相对上游基线（`upstream/main`）修复的缺陷，使上游同步时能判断保留、移除或回馈上游，并避免同一缺陷被重复修复。
 
+基线用词统一：本文「同步远端」指随同步移动的 `upstream/main`；「测试选择基线」指 `package.json` 中固定的 `upstreamBaseline` SHA（测试范围选择用），两者不得混用。
+
 ## Requirements
 
 ### Requirement: 上游基线缺陷修复记录
@@ -29,6 +31,28 @@
 初始记录来自此前 45 项审查中已修复、可在上游发布版确认的缺陷；各条「基线」是已确认受影响的版本，不随同步变更。「验证」保留对应历史验收结果，不代表在 v19.4.4 重新执行。初始审查引用的 Windows 根目录 `bun run check` 通过，`bun run test:changed` 11,563 通过、326 跳过、0 失败；Windows Rust 验收 6,867 通过、21 跳过，文档测试 8 通过、30 忽略；Ubuntu Rust 验收 8,236 通过、58 失败、68 跳过，不视为 Linux 整体通过。
 
 v19.4.9（`67e3ac158b31c811b126d7e0e201ce62c60001b7`）复核：保留现有本地修复。Git 的 `core.hooksPath` 展开修复没有改变 Reftable 补丁读取；Browser Relay 共用每个标签页的调试连接，没有替代浮层按当前会话归属路由；粘贴新增的密钥选项没有改变批量取消与回退的次序。上游仍未改动 Unix 超时的进程身份判断、VFS 重新打开、公共 Spotlight 和 Mnemopi 凭据选择、子代理恢复集合持久化及 JS Eval 子进程输出通道。上游会话导航改为原地移动，没有替代定时提示的持久确认或 SDK 按根会话释放子代理。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
+
+v19.4.11（`466650e50829dfbc461ec28540dc2394d9cabe0f`）复核：保留现有本地修复，未发现上游替代。相比 v19.4.10，v19.4.11 的 `crates/` 变更只有 `crates/natives/src/hpatch/mod.rs`，没有改动 Unix 超时的进程身份、VFS 宿主文件池、文档根与固定文件名匹配、fold 的 UTF-8 locale 选择或 xkb 的 memfd 测试。本轮确认的 Rust 变更：`crates/vfs/src/{fs,file}.rs` 仍移除 VFS 宿主文件池；`crates/edit/src/path_policy.rs` 的文档根与固定文件名在 Windows 上按 ASCII 大小写不敏感、Unix 上精确；`crates/builtins/src/fold.rs` 的 UTF-8 测试在 `C.UTF-8` 不可加载时回退 `en_US.UTF-8`；`crates/natives/src/desktop/linux/wayland/xkb.rs` 的 memfd 测试改用 `SYS_memfd_create` 系统调用。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
+
+##### CentOS 7 缺少 C.UTF-8 时 fold 多字节测试按字节计列
+
+- 基线：`466650e50829dfbc461ec28540dc2394d9cabe0f`（v19.4.11；`crates/builtins/src/fold.rs` 的 `utf8_locale()` 在 Linux 固定使用 `C.UTF-8`）。
+- 症状：CentOS 7 的 `locale -a` 只有 `C`、`en_US.utf8`、`POSIX`，`fold` 的多字节用例在无法加载的 `C.UTF-8` 下按字节计列，CJK 宽度与换行断言失败。
+- 根因：测试 helper 假设 Linux 门禁镜像总能加载 `C.UTF-8`，未探测可加载性；CentOS 7 只提供 `en_US.UTF-8`（`en_US.utf8`）名称。
+- 本地修复：`crates/builtins/src/fold.rs` 的 `utf8_locale()` 先用 `crate::locale::locale_loadable("C.UTF-8", libc::LC_CTYPE_MASK)` 探测，不可加载时回退 `en_US.UTF-8`，并在 Unix 断言该 locale 可加载；产品 `fold` 实现不变。
+- 验证：未在本轮重新运行；建议在没有 `C.UTF-8` 的 CentOS 7 上运行 `cargo test -p omp-builtins utf8_locale_counts_display_columns_and_never_splits_characters`。
+- 上游状态：未提交。
+- 移除条件：上游测试自行选择主机可加载的 UTF-8 locale，或在最低 glibc CI 环境覆盖该用例后删除本地回退。
+
+##### Windows 文档根与固定文件名按大小写不敏感匹配
+
+- 基线：`466650e50829dfbc461ec28540dc2394d9cabe0f`（v19.4.11；`crates/edit/src/path_policy.rs` 与 pin 一致，无该规则）。
+- 症状：Windows 上文档根的实际磁盘大小写与补丁/配置中的拼写不同（如磁盘为 `Docs/Areq/...`、输入为 `docs/areq/...`），或固定文件名写成 `PROPOSAL.MD`（在大小写不敏感文件系统上就是同一文件），原生 `write`/`edit` 在预览后按策略拒绝整次调用；计划模式 TS 侧已按大小写不敏感比较。
+- 根因：Rust 文档策略对文档根做逐字节前缀剥离，并与固定文件名做 `OsStr` 精确比较；Windows 文件系统及 TS 守卫均大小写不敏感。
+- 本地修复：`crates/edit/src/path_policy.rs` 用 `same_physical_path` 按组件 ASCII 大小写不敏感比较文档根，`strip_physical_prefix` 解析相对路径，`fixed_name_eq` 在 Windows 上大小写不敏感匹配固定文件名；Unix 保持精确，符号链接或联接替换仍被拒绝。测试见 `crates/edit/tests/session.rs` 的 `windows_document_root_matches_its_disk_case`、`windows_document_root_strips_missing_components_case_insensitively`、`windows_solution_mode_allows_uppercase_fixed_filenames` 与 Unix 的 `unix_document_root_stays_case_sensitive_across_missing_components`。
+- 验证：未在本轮重新运行；建议 Windows 上 `cargo test -p omp-edit --test session windows_`，Unix 上运行 `unix_document_root_stays_case_sensitive_across_missing_components`。用户可见行为见 `restricted-document-planning` 规格。
+- 上游状态：未提交。
+- 移除条件：上游在文档策略中按宿主文件系统语义比较文档根与固定文件名，且上述 Windows 与 Unix 用例在对应平台通过。
 
 ##### Windows session deletion leaves artifacts orphaned in SQL/Redis storage
 
@@ -245,11 +269,11 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 基线：`828ffec8b1`（v19.3.0；`upstream/main` `c1d4e56d48` 同样存在）
 - 分类：上游测试平台假设，本地适配保留。
 - 症状：CentOS 7（glibc 2.17）运行 `bun run test:rs`，`omp-natives` lib test 以 `rust-lld: error: undefined symbol: memfd_create` 链接失败，引用 `crates/natives/src/desktop/linux/wayland/xkb.rs` 的 `reads_the_keymap_from_the_start_of_a_shared_fd`；nextest 未开始。
-- 根因：`memfd_create` 是 glibc 2.27 加入的符号，测试直接调用 `libc::memfd_create`；上游 Linux 门禁使用较新 glibc。
+- 根因：`memfd_create` 是 glibc 2.27 加入的符号，测试直接调用 `libc::memfd_create`；该 syscall 还需要 Linux ≥3.17 的内核。上游 Linux 门禁使用较新 glibc 与内核。
 - 本地修复：该测试改用 `libc::syscall(libc::SYS_memfd_create, c"xkb".as_ptr(), 0)`，并用 `RawFd::try_from(fd).ok().filter(|&fd| fd >= 0).expect("memfd_create failed")` 校验返回值；写法与 `crates/shell/src/sys/spawn/unix/measure.rs` 一致，产品代码不变。
 - 验证：CentOS 7 WSL2（glibc 2.17，内核 6.18）`bun run fmt:rs` exit 0；`bun run test:rs` 编译通过并执行 8148 条，8141 pass / 7 fail / 68 skip。7 条失败均为环境/平台：rsync 3 条与 `omp-vcs` detach 用例因 root 绕过权限/所有权检查、`omp-vcs` signing 用例因 OpenSSH 7.4 无 `ssh-keygen -Y`、`omp-shell` obash 用例因 CentOS 7 bash 4.2 使用 `BASH_FUNC_f()` 格式而 obash 导出 `BASH_FUNC_f%%`、`omp-natives` family-kill 用例的 SIGHUP 断言在当前 WSL/shell 环境失败（根因未进一步定位）；均与 memfd 修复无关。日志 `/root/omp-test-rs2.log`。
 - 上游状态：未提交
-- 本轮复核：保留。相同上游用例仍直接引用 `libc::memfd_create`，本地使用系统调用。CentOS 7 实机待复验。
+- 本轮复核：保留。相同上游用例仍直接引用 `libc::memfd_create`，本地使用系统调用。v19.4.11（`466650e50829`）的 `xkb.rs` 未改动，v19.4.10→v19.4.11 的 Rust 变更也不含该文件。CentOS 7 实机待复验。
 - 移除条件：上游测试改用 glibc 2.17 可用的 syscall 形式，或在最低 glibc CI 环境运行该测试后删除本地适配。
 
 ##### Rust 测试在 Windows 下的 POSIX/平台假设
@@ -393,3 +417,489 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
   - 持久化补充验证：在 Windows 上用一个 Bun 进程打开两个项目的三个文件会话，以本地模拟模型并发对话，三份聊天记录分别落盘。关闭 A 的一个会话只回收其所属子代理，B 的子代理仍可获取，B 仍能继续对话；重新打开 A 的会话后可沿原记录继续对话。全部关闭后，从全新的 Bun 进程按项目列出历史并打开三份记录，确认各自的会话 ID、工作目录和两轮完整对话均正确，未串话。
 - 上游状态：本地修复未提交上游；未核验是否已有等效上游修复。
 - 移除条件：上游在并存顶层会话关闭时按根会话释放子代理，并通过双会话回归。
+
+**本轮复核（v19.4.4，`a9fcb2a51bc7`；仅源码对照，未重新运行验证）：** 保留本文件七项本地修复（`62df94d76d`）。上游未替代 PTY 启动失败时的程序名诊断、普通 Linux Bash 的 locale 回退、Windows direnv 路径列表处理或 Eval 并发发布时对完整匹配脚本的复用。`f1bfc3c6a3` 修正 Windows 重启时的 `--cwd` 转发，未解除静态帮助经 dotenv 提前加载原生 addon 的依赖。`b77d0c383c` 让 daemon 套接字权限错误立即返回，但仍未将客户端解析的绝对 `OMP_DAEMON_DIR` 传给子进程。远端 MCP HTTP GET 监听重连的修复不涉及本地租约；最后一个本地连接断开时仍需等待它触发的空闲服务停止，不能提前停止仍共享或在用的服务。
+
+### Requirement: PTY 启动失败时指明可执行文件
+
+PTY 启动失败时 MUST 报告未能启动的可执行文件并保留系统错误，不在新增的诊断上下文中包含命令参数。
+
+#### Scenario: 不存在的可执行文件
+- **WHEN** PTY 请求启动不存在的程序，且系统错误没有包含程序名
+- **THEN** 失败消息仍指出该程序，且该启动失败不占用会话名。
+
+##### 缺陷记录
+
+- 基线：`95ebe3e61d`（v19.4.3）。
+- 症状：中文 Windows 上失败消息只有系统错误，不能判断哪个程序没有启动。
+- 根因：原生 PTY 把子进程创建错误原样返回，缺少启动目标。
+- 本地修复：`crates/natives/src/pty.rs::run_pty_sync` 在既有错误上补充程序名，保留清理逻辑。
+- 验证：Windows `bun run build:native` 后运行 `bun test ./.omp/tests/tui.test.ts --parallel=1 --timeout=30000 -t 'cleans up a failed executable launch and permits reusing its session name'`，1 通过。原 `missing.exe` 断言及会话名复用均未修改。
+- 上游状态：未提交。
+- 移除条件：上游提供等效诊断且原启动失败与会话名复用用例通过。
+
+### Requirement: 本地 MCP 断开等待其不再共享的服务退出
+
+显式断开最后一个本地 MCP 连接时，若本地服务已开始停止，断开 MUST 在该停止完成后返回。仍共享或正在执行工作的服务 MUST NOT 因此被提前终止。
+
+#### Scenario: 最后一个本地连接断开
+- **WHEN** 当前连接释放最后一份租约，且空闲服务随即开始停止
+- **THEN** 断开等待服务退出，调用方可释放该服务的工作目录与文件。
+
+##### 缺陷记录
+
+- 基线：`95ebe3e61d`（v19.4.3）。
+- 症状：`disconnectAll()` 已返回，但 Windows 上本地 MCP 子进程仍可能占用工作目录，清理报 `EBUSY`。
+- 根因：`LocalMcpHost.release()` 与 `HostLink.close()` 未将已启动的停止操作传递给等待断开的调用方。
+- 本地修复：`packages/coding-agent/src/mcp/{link.ts,host/contract.ts,host/local.ts}` 先交付断开，再等待最后一个本地租约实际触发的停止。
+- 验证：Windows、CentOS 7 分别运行 `bun test ./test/mcp-manager-notification-listeners.test.ts ./test/mcp-host/local-host.test.ts ./test/mcp-host/integration-local.test.ts ./test/mcp-host/link-transport.test.ts --parallel=1 --timeout=30000`（`packages/coding-agent`），各 35 通过、0 失败。原 Windows 失败用例保留目录清理和通知断言。
+- 上游状态：未提交。
+- 移除条件：上游的本地断开等待服务退出，同时保留共享/在用服务的独立生命周期。
+
+### Requirement: Windows 的静态 CLI 帮助不依赖原生 addon
+
+Windows 上静态帮助 MUST 能在原生 addon 不可用时显示；读取启动 dotenv 不得为此触发 Windows 原生路径展开，也不得改变实际子进程的项目路径比较。
+
+#### Scenario: 禁用 addon 显示帮助
+- **WHEN** Windows 上 Bun 禁用 addons，并启动带 `--help` 的 CLI
+- **THEN** CLI 正常显示帮助并退出，不因加载 addon 失败而退出。
+
+##### 缺陷记录
+
+- 基线：`95ebe3e61d`（v19.4.3）。
+- 症状：`bun --no-addons … --help` 报无法加载 Windows 原生 addon；同一场景 `--version` 正常。
+- 根因：启动阶段读取 profile dotenv 时，项目路径的 8.3 展开过早触发原生加载。
+- 本地修复：`packages/utils/src/{dirs,dotenv-pin}.ts` 先使用可访问的 cwd 读取 dotenv，在实际需要比较子 Shell 的 dotenv 来源时才规范化路径。
+- 验证：Windows、CentOS 7 的 `eval/process-entry-import.test.ts`、`cli-preset-flag.test.ts`、`profile-bootstrap.test.ts` 各 47 通过；`dirs.test.ts`、`procmgr.test.ts`、`env.test.ts` 分别 53、56 通过。原 `--no-addons --help` 用例未改。
+- 上游状态：未提交。
+- 移除条件：上游静态帮助与 profile 启动不再需要原生 addon，且子 Shell 仍能正确区分 dotenv 来源。
+
+### Requirement: 普通 Linux Bash 不默认注入已知不可用的 locale
+
+普通 Linux Agent Bash 没有显式 locale 时，若检测到 `C.UTF-8` 不可用，MUST 选用可用的 locale，不得把此选择应用到已有明确约定的内网 locale 或用户指定的 locale。
+
+#### Scenario: CentOS 7 只有 en_US.utf8
+- **WHEN** 普通 Linux Agent Bash 启动，主机没有 `C.UTF-8`，但装有 `en_US.utf8`
+- **THEN** 子进程使用可用的 UTF-8 字符类别，排序类别保持 `C`，不会因 OMP 注入的 locale 在 stderr 输出启动告警。
+
+##### 缺陷记录
+
+- 基线：`95ebe3e61d`（v19.4.3）。
+- 症状：CentOS 7 外部 shell 即使成功也打印 `setlocale` 警告，污染 stderr。
+- 根因：普通 Linux 无条件注入 `LANG=LC_ALL=C.UTF-8`，但该名称在本机不可用。
+- 本地修复：`packages/coding-agent/src/exec/non-interactive-env.ts` 缓存主机 locale 探测结果，优先保留 `C.UTF-8`，否则用可用的 UTF-8 字符类别或 `C`，保持明确指定的值与原内网规则。
+- 验证：CentOS 7 的 `locale -a` 只含 `C`、`en_US.utf8`、`POSIX`。`bun test ./test/non-interactive-env.test.ts ./test/commit-selective-shell.test.ts --parallel=1 --timeout=30000`（`packages/coding-agent`）26 通过、0 失败，覆盖真实 `/bin/sh` 的空 stderr 和排序 locale，并通过原先被告警阻断的两条归因用例。
+- 上游状态：未提交。
+- 移除条件：上游能在缺少 `C.UTF-8` 的 Linux 保持有效默认 locale 与各调用方的既有优先级。
+
+### Requirement: direnv 保留 Windows 路径列表的分隔和盘符
+
+Windows 下 direnv 的 PATH 等路径列表 MUST 以 `;` 分隔，添加和移除操作不得把盘符冒号当作列表分隔符。Unix 的路径列表行为不变。
+
+#### Scenario: 路径列表包含多个盘符
+- **WHEN** `.envrc` 向 Windows 路径列表添加本项目目录和来自其他盘的目录，再移除匹配的旧目录
+- **THEN** 每条路径保留完整盘符，匹配项被移除，其余项和顺序按原规则保留。
+
+##### 缺陷记录
+
+- 基线：`95ebe3e61d`（v19.4.3）。
+- 症状：加载 `.envrc` 后，Windows PATH 项被冒号误接或拆开，命令可能无法查找。
+- 根因：内置 direnv 标准库对 Windows 也用 `:` 分割和拼接路径列表。
+- 本地修复：原生 direnv 标准库按平台处理路径列表，Windows 新增项保留原生分隔符；Unix 保持原行为。
+- 验证：Windows 重建 addon 后 `bun test ./test/direnv.test.ts ./test/non-interactive-env.test.ts --parallel=1 --timeout=30000`（`packages/coding-agent`）48 通过、0 失败，包含未修改的原失败用例及跨盘 PATH、用户变量、MANPATH 的新增回归。CentOS 7 `test/direnv.test.ts` 30 通过、1 个 Windows 专用回归跳过。
+- 上游状态：未提交。
+- 移除条件：上游原生 Windows `.envrc` 保留各盘符和路径列表边界，跨盘用例通过。
+
+### Requirement: daemon 客户端和子进程使用同一运行目录
+
+客户端启动 daemon 时 MUST 使用同一个已解析的绝对运行目录连接客户端与 daemon，不能要求两者从各自 cwd 或 home 重新得出相同路径。
+
+#### Scenario: 子进程的 cwd 或 home 不同
+- **WHEN** OMP 客户端在启动 cwd 中计算出 daemon 运行目录，后台进程以不同的 cwd 或 home 启动
+- **THEN** 后台进程监听客户端预期的端点，Bash 不因访问错误端点而等待启动超时。
+
+##### 缺陷记录
+
+- 基线：`95ebe3e61d`（v19.4.3）。
+- 症状：Windows 上 Bash 在子代理运行和复活后各停滞约 10 秒；使用相对 `OMP_DAEMON_DIR` 也会遇到子进程切换 cwd 后的重解析差异。
+- 根因：客户端在当前进程计算端点，但 `spawnDaemon` 未把其绝对运行目录传给子进程。
+- 本地修复：`packages/coding-agent/src/daemon/client.ts::spawnDaemon` 向后台进程传递客户端已解析的绝对 `OMP_DAEMON_DIR`。
+- 验证：Windows 诊断确认模型和复活正确到达 Bash，两次各等待约 10 秒；撤除全部诊断后，原 `test/task/parked-subagent-shell-release.test.ts` 1 通过，`test/daemon/client.test.ts` 和 `test/daemon/touch.test.ts` 10 通过。CentOS 7 同三文件 11 通过。以上均以 `--parallel=1 --timeout=30000` 运行。未单独对相对目录参数运行 CLI 用例。
+- 上游状态：未提交。
+- 移除条件：上游让 daemon 启动直接使用客户端解析的运行目录，原 Windows 复活和 daemon 专项均通过。
+
+### Requirement: 并发 Eval 调用可以共享首次发布的文件跟踪脚本
+
+并发启动的 Eval 调用 MUST 能使用同一套完整的内容哈希缓存脚本。若没有成功发布的匹配脚本，发布错误 MUST 继续报告。
+
+#### Scenario: Windows 上两个 Eval 同时填充空缓存
+- **WHEN** 同一会话的两次 Eval 同时准备文件跟踪，且缓存中还没有所需脚本
+- **THEN** 一次发布的完整脚本可以供两个调用使用，两次 Eval 各自报告其子进程修改的文件。
+
+##### 缺陷记录
+
+- 基线：`95ebe3e61d`（v19.4.3）。
+- 症状：两个 Eval 首次同时执行时，其中一个可能在脚本准备阶段失败，另一个等待共同条件直至超时。
+- 根因：两次调用都发现内容哈希目录中的 `sitecustomize.py` 缺失，分别写临时文件；Windows 上后一次原子重命名在目标先被发布后报 `EPERM`。
+- 本地修复：`packages/coding-agent/src/eval/touch-hook/stage.ts` 仅在 Windows 重命名报 `EPERM` 且目标文件内容与应发布脚本相同时复用目标；清理败方临时文件，不忽略目标不存在、内容不符或其他错误。
+- 验证：Windows 私有 19.4.3 daemon 的冷缓存诊断修复前捕获 `rename …sitecustomize.py.<id>.tmp -> …sitecustomize.py: EPERM`。修复后同一诊断 4/4 通过，各自归因 `cell1.txt`、`cell2.txt`；私有 daemon 下原样运行 `bun test ./test/eval/file-changes.test.ts -t 'two overlapping cells' --parallel=1 --timeout=30000`，1 通过。CentOS 7 同一原用例 1 通过；`test/eval/touch-hook.test.ts` Windows 3 通过、14 跳过，CentOS 7 16 通过、1 跳过。共享的 19.4.1 daemon 未修改，其触碰端点缺失是单独的环境问题。
+- 上游状态：未提交。
+- 移除条件：上游在 Windows 并发发布内容哈希脚本时能安全复用已发布的完整文件，且继续报告真实的写入错误。
+
+### Requirement: 非 Git 隔离目录的文本补丁跳过未变更条目
+
+非 Git 隔离目录生成文本差异时，文件类型与内容均未改变的条目 MUST 不出现在差异中，即使修改时间不同。实际新增、删除或类型转换 MUST 继续生成可重放的补丁。
+
+#### Scenario: 仅更新时间的文件与新增符号链接相邻
+- **WHEN** 非 Git 隔离目录中的文本文件只改变修改时间，同时新增一个符号链接
+- **THEN** 补丁不包含该文本文件的记录；应用补丁后原文件不变，新增条目为预期目标的符号链接。
+
+##### 缺陷记录
+
+- 基线：`a9fcb2a51bc7`（v19.4.4）。
+- 症状：重放非 Git 隔离目录的补丁时，仅修改时间不同的普通文件可能让 `git apply` 误读下一条新增符号链接的补丁并拒绝应用。
+- 根因：修改时间不同使文件进入内容对比；类型和文本内容相同的文件仍生成孤立的 `diff --git` 头，没有有效的补丁正文。
+- 本地修复：`crates/iso/src/diff.rs::plain_change` 不返回类型和文本均相同的修改项，保持新增、删除、类型转换和二进制处理。
+- 验证：CentOS 7 上，确定性时间差下的符号链接新增、删除、双向类型转换及空文件增删均经实际 `git apply` 验证通过。适配独立的 SIGHUP 测试夹具后，全量 nextest 8,364 通过、0 失败（验收记录：CentOS 7 夹具适配后全量验收）。
+- 上游状态：未提交。
+- 移除条件：上游省略无内容及类型变化的文本条目，且可重放上述相邻变更和空文件增删。
+
+### Requirement: ACP 关闭只清理原始空会话
+
+ACP 显式关闭时 MUST 只清理由该连接的 `session/new` 创建、仍对应原文件且没有持久内容的空会话。加载、恢复、分叉或切换到的既有会话不得因从未发给模型提示而被清理。
+
+#### Scenario: ACP 关闭只有 Team 模式记录的会话
+
+- **WHEN** ACP 客户端加载、恢复或切换到只有 SDK Team 模式记录的已保存会话后关闭它
+- **THEN** SDK 仍可列出并重新打开该会话，恢复保存的 Team 模式。
+
+##### 缺陷记录
+
+- 基线：v19.4.7 `b9b6b55799`，引入于 `16ecbee2f7`。
+- 症状：关闭 ACP 加载的无消息会话可能删除原日志和附件，无法恢复已保存的工作模式。
+- 根因：`session/close` 无条件标记当前会话可删除，且通用空草稿判定将模式记录视为启动元数据。
+- 本地修复：`acp-agent.ts` 与 `session-manager.ts` 只标记 `session/new` 的原始文件和会话标头；删除时仍在锁内复核文件状态。
+- 回归验证：`acp-agent.test.ts`、`session-manager/close-drop-empty.test.ts`。
+- 上游状态：本地修复未提交上游。
+- v19.4.9 复核：上游为 ACP 增加延迟生命周期通知及计划模型选择，没有限制已加载会话的空文件删除条件。保留原文件与标头身份校验。
+- 移除条件：上游在相同加载、恢复和切换路径上保留既有会话，且仍清理原始空占位会话。
+
+### Requirement: 丢弃推测启动不得终止同名已有子代理
+
+丢弃未派发或未完成的推测任务 MUST 只释放该次启动实际创建或接管的子代理实例，不得用名称或父代理 ID 代替实例身份。
+
+#### Scenario: 未获后台名额的同名推测启动被丢弃
+
+- **WHEN** 已有子代理在运行，另一会话准备同名推测任务但未获后台名额，该推测任务随后被丢弃
+- **THEN** 已有子代理保持注册及活动；若被丢弃任务已启动自己的子代理，则只回收其自身实例。
+
+##### 缺陷记录
+
+- 基线：v19.4.7 `b9b6b55799`，推测任务收尾源自 `98ded4aee2`。
+- 症状：改写推测任务参数可能使另一 SDK 会话的同名子代理被终止。
+- 根因：收尾按子代理 ID 和父代理 ID 找对象，不能区分未执行的推测任务和已存在的实例。
+- 本地修复：`task/{index,executor,structured-subagent}.ts` 从实际启动传递精确的注册引用，未注册则不清理，实例不匹配则不释放。
+- 回归验证：`task/speculative-launch.test.ts`，覆盖前台推测启动回收和未获名额的同名任务不影响其他实例。
+- 上游状态：本地修复未提交上游。
+- v19.4.9 复核：上游新增子代理后台收尾策略与 MCP 范围，没有以精确注册引用约束推测任务的释放。保留本地释放条件。
+- 移除条件：上游只回收被丢弃任务的确切注册实例，且未注册或同名的其他实例不受影响。
+
+### Requirement: 根命令启动保留扩展的 skill 参数归属
+
+若已加载的扩展注册了 `--skill`，根命令 MUST 按现有扩展参数规则解释该标志。没有扩展接管时，`--skill <路径>` 仍可重复指定技能。
+
+#### Scenario: 扩展布尔标志之后选择配置档
+
+- **WHEN** 扩展声明布尔 `--skill`，用户在根命令传入 `--skill -P work`
+- **THEN** 扩展收到开启标志，OMP 使用 `work` 配置档，不将预解析的参数当成技能路径。
+
+##### 缺陷记录
+
+- 基线：v19.4.7 `b9b6b55799`，引入于 `8255f2bbac`。
+- 症状：扩展已有的 `--skill` 可能吞掉配置档参数或普通提示，启动时也可能将预解析的值当显式技能路径加载。
+- 根因：配置档预解析把新内置参数当作固定的字符串标志，普通启动也没有用扩展感知解析的最终路径替换预解析结果。
+- 本地修复：`cli/{args,flag-tables}.ts` 与 `main.ts` 保留配置档参数边界，先解析归属再在根命令会话应用技能路径。
+- 回归验证：`profile-bootstrap.test.ts`、`cli-non-tty-launch.test.ts`。
+- 上游状态：本地修复未提交上游。
+- v19.4.9 复核：上游没有改动 `cli/{args,flag-tables}.ts` 的归属解析，根命令变更不替代显式技能路径的最终应用。
+- 移除条件：上游在根命令预解析、扩展参数接管和会话创建期间使用一致的归属与参数边界。
+
+### Requirement: 显式同名技能只注册一个命令
+
+多个显式技能路径包含同名技能时，最后指定的路径 MUST 覆盖先前路径和发现的同名技能。补全、执行及重新发现后 MUST 使用同一技能。
+
+#### Scenario: 两个显式技能路径提供同名技能
+
+- **WHEN** 宿主或 CLI 按顺序指定两个同名技能并运行对应技能命令
+- **THEN** 只出一个补全项，执行最后指定的技能；重载后不变。
+
+##### 缺陷记录
+
+- 基线：v19.4.7 `b9b6b55799`，引入于 `8255f2bbac`。
+- 症状：同名技能出现两条补全，在终端和 SDK／RPC／ACP 还可能运行不同文件。
+- 根因：显式路径合并未按名称去重，不同调用方分别选择首项和末项。
+- 本地修复：`extensibility/skills.ts` 的 `withExplicitSkills` 在共享入口统一按名称选择，保持显式路径优先。
+- 回归验证：`sdk-skills.test.ts`，覆盖补全、执行和重载。
+- 上游状态：本地修复未提交上游。
+- v19.4.9 复核：上游没有改动 `withExplicitSkills` 所在模块，保留最后一个同名显式路径优先。
+- 移除条件：上游统一显式技能同名优先级，并在各调用面及重载后得到相同结果。
+
+### Requirement: 相对 resume 路径的 profile 归属按 `--cwd` 目标解析
+
+从任意工作目录启动时，`--cwd <root> --resume <相对路径>` 的自动 profile 归属判定 MUST 使用与会话打开相同的目标目录解析。在上游修复前，用户 MUST 使用绝对 `--resume` 路径，或从 `--cwd` 根目录启动，使两次解析一致，避免选中错误的 profile。
+
+#### Scenario: 从外部目录以相对路径恢复会话
+
+- **WHEN** 在另一目录运行 `omp --cwd <root> --resume profiles/work/agent/sessions/s.jsonl`，且继承 `OMP_PROFILE=home`
+- **THEN** pinned v19.4.10 的 profile 归属判定按启动目录解析，可能选中 `home` 的设置与凭据，或误报 `--profile` 冲突；使用绝对 `--resume` 路径或从 `<root>` 启动不受影响。
+
+##### 缺陷记录
+
+- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
+- 症状：从外部目录以 `--cwd` 加相对 `--resume` 启动时，自动的 profile 归属可能指向错误的 profile，导致使用其设置与凭据或误报冲突。
+- 根因：pinned `packages/coding-agent/src/cli.ts:528` 对原始（可能相对的）参数直接调用 `profileOwningPath(extracted.resume)`；`main.ts:1775` 先以 `applyStartupCwd` 应用 `--cwd`，`main.ts:1344` 才用 `SessionManager.open(sessionArg, ...)` 打开会话，因此相对路径只在 opener 中按目标 cwd 解析。基线 `67e3ac158b31c811b126d7e0e201ce62c60001b7` 与 fork HEAD `be9394ba54059f6f324cfc7f5de37b2cd2813a24` 中 `profileOwningPath` 出现次数为 0，缺陷由 pinned 新功能引入，不破坏 fork 既有契约。
+- 本地修复：未做。针对该上游问题的草稿补丁已撤回。
+- 验证：仅静态对照 pinned 的两条路径；未运行 CLI，未观察实际错误 profile 或冲突。变通为绝对 `--resume` 路径，或从 `--cwd` 根目录启动。
+- 上游状态：未提交；缺陷在 pinned release 中仍存在。
+- v19.4.10 复核：仅记录上游缺陷，本合并未加入本地修复。
+- 移除条件：上游在调用 `profileOwningPath` 前按 `--cwd` 目标解析相对 `--resume`，且 profile 归属与 `SessionManager.open` 的解析一致，并有覆盖从外部目录启动该组合的回归用例。
+
+### Requirement: Spotlight 预检识别任一有效 Cloud 登录
+
+Spotlight 预检 MUST 按与 Cloud 请求相同的 issuer 规则遍历已缓存的 Stencil 登录，接受任一符合 Cloud issuer 的 OAuth 行作为可用凭据；只存在私有 issuer 登录时 MUST 报告无凭据。MUST NOT 因首个缓存行为私有 issuer 登录而把可用的 Cloud 账户误判为不可用。
+
+#### Scenario: 私有 issuer 登录排在 Cloud 登录之前
+
+- **WHEN** 同一 profile 的 Stencil 登录行中，私有 issuer 登录在前、`https://auth.stencil.so` 的 OAuth 登录在后
+- **THEN** 预检返回后者作为 Cloud 凭据，`/compact spotlight` 不因首个缓存行的 issuer 不匹配而被隐藏；全部登录都是私有 issuer 时仍报告无凭据。
+
+##### 缺陷记录
+
+- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
+- 症状：同一 profile 的首个缓存 Stencil 登录来自私有 issuer 时，预检读不到其后的 Cloud 登录，`/compact spotlight` 可能被隐藏，即使实际 Cloud 请求可使用该账户。
+- 根因：pinned 的 `peekStencilAuth` 用 `authStorage.credentials.get(STREAM_AUTH_PROVIDER)` 只读首个缓存行（`packages/coding-agent/src/stencil/credential.ts`），再以单个判定查询（`packages/coding-agent/src/spotlight/access.ts`），不会查看其他符合 Cloud issuer 的登录行。
+- 本地修复：`packages/coding-agent/src/stencil/credential.ts` 的 `peekStencilAuth` 在 `spotlight-cloud` 范围改为遍历 `authStorage.credentials.list(STREAM_AUTH_PROVIDER)`，仅接受 issuer 为 `https://auth.stencil.so`（含尾斜杠）的 OAuth 行并返回其 token；全部为私有 issuer 时仍返回 `missing`。Cloud 请求的 issuer 过滤与 `spotlight/access.ts` 的单判定查询未改。
+- 验证：`bun test packages/coding-agent/test/spotlight/credential-preflight.test.ts`：私有 issuer 在前、Cloud 登录在后时预检返回 Cloud token；全部为私有 issuer 时仍为 missing。
+- 上游状态：未提交；精确 pin 中预检仍只读首个缓存行。
+- 本轮复核：v19.4.11（`466650e50829`）未改动 `stencil/credential.ts`、`spotlight/` 或 `spotlight-cloud.ts`，缺陷仍在。
+- 移除条件：上游预检按 issuer 遍历全部登录行（或使用与发送时一致的已解析账户），使私有 issuer 登录在前时仍能识别可用 Cloud 账户，并有对应回归用例。
+
+### Requirement: Windows 全量 Rust 门禁的 omp-ast 语料样本阈值稳定
+
+Windows 完整 checkout 上的 omp-ast 基线测试 MUST NOT 因 walker 可见语料和文件大小导致的采样量波动而硬失败；上游修复前，该失败按平台/fixture 假设记录，不得通过修改上游断言或注入语料消除。
+
+#### Scenario: 语料采样式在 40 个文件阈值处失败
+
+- **WHEN** Windows 全量 Rust 门禁运行 `omp-ast block::tests::pruned_walk_matches_unpruned_on_repo_corpus_sample`
+- **THEN** `crates/ast/src/block.rs:1540` 的 `files.len() > 40` 在本次观测得到 38，等价性比较尚未执行即失败；该结果只观察到一次，不称为 flaky，也不归因于任意目录顺序。
+
+##### 缺陷记录
+
+- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
+- 症状：全量 Windows Rust 门禁 `cargo nextest`（命令见 `.tmp/test-rs.log:12`）为 7011 passed / 1 failed / 27 skipped；唯一失败是上述用例，失败块见 `.tmp/test-rs.log:63541–63560`。
+- 根因：上游基线测试的数据相关启发式。`repo_files(Some(768*1024))`（`crates/ast/src/block.rs:1457–1507`）按 `gitignore:true`、`skip_git:true`、默认剪枝隐藏项、仅留 `.ts/.py/.rs`，先 `files.sort()`（`:1485`），再以 `len/240` 跨步取样、跳过空与 `>64 KiB` 文件、达 768 KiB 即停；38 是该语料与预算下的样本量。`files.sort()` 已归一化目录顺序，目录顺序本身不是致因。
+- 本地修复（测试侧采样器）：`crates/ast/src/block.rs` 的测试辅助 `repo_files` 由按 768 KiB 字节预算跨步取样改为按样本数取样：形参 `byte_budget`→`max_sample`，先过滤空文件与 >64 KiB 文件（仍按 `files.sort()` 排序），再以 `eligible[i * eligible.len() / max_sample]` 均匀取 48 个文件；调用点 `:1534` 改为 `repo_files(Some(48))`。`files.len() > 40` 与 comparisons `> 300` 断言未降低，未注入伪造语料，未改产品 walker。此为先前“生成确定性且有界语料”方向的本地实现，不代表上游已修复。
+- 验证：2026-12-10 Windows 实际环境聚焦 `bun run test:rs -E 'test(pruned_walk_matches_unpruned_on_repo_corpus_sample)'` → 1 passed / 7038 skipped、exit 0；同日 `OMP_FORCE_RUST_TASKS=1 bun run test:rs` 全量 7012 passed / 27 project skips / 0 fail、doctests 通过，`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0。先前只读 blob/语料对照结论仍成立：测试 blob `7c68b85e4f82289aac2971e209e54176f5f69f8f` 与 walker 在 pin/原 fork 中一致；本轮变更仅在该测试辅助函数与调用点，未改断言或产品代码。原全量失败（38 样本）与 `.tmp/test-rs.log:12`、`:63541–63560` 保留为历史观察；历史 runner 副本存于证据目录 `pre-existing-test-rs.log`，当前 `.tmp/test-rs.log` 为通过后的运行日志。
+- Windows 全量验收（2026-12-10）：真实继承 TEMP/PATH/python3、原生 19.4.10 addon，串行执行，未新增排除/过滤、未改超时或 TEMP。`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0（格式/类型/静态，仅既有 unused-import/unused-dependency 告警）；`bun run test:ts` 256 chunks 全通过、0 失败；`OMP_FORCE_RUST_TASKS=1 bun run test:rs` nextest 7012 passed / 27 project skips / 0 fail、doctests 通过。全文件聚焦：plan-review 82/0、recap-journal 12/0、perf aggregate+report 12/0（两文件）、openrouter-oauth 4/0、advisor-toggle 42/0、Rust 语料样本 1/0。证据：`F:/Temp/User/omp-verify-userfix-20261210-134931-24460/final-summary.txt`（含 F1–F6、07-check、08-test-ts、09-test-rs 日志）。原全量失败 runner 日志的历史副本为该目录 `pre-existing-test-ts.log` / `pre-existing-test-rs.log`；仓库 `.tmp/test-ts.log` / `.tmp/test-rs.log` 现为通过后的运行日志。上述修复仅在当前本地工作树，上游仍为未提交/未接受，不表示后续 release 已修复。
+- 上游状态：未提交；精确 pin 中仍为相同断言，不推断当前远端 tip。
+- v19.4.10 复核：归为上游平台/data fixture，不作为产品缺陷或合并回归。
+- 移除条件：上游调整采样或阈值使该用例在 Windows 完整 checkout 稳定通过，或不再作为门禁硬失败。
+
+### Requirement: OpenRouter OAuth fixture 遵循双栈回退契约
+
+生产实现允许 `portFallback:true` 时，OpenRouter OAuth fixture MUST 接受登录流程实际广播的回调端口。未出现端口不可用提示时，fixture MUST 仍断言固定 `54549`。本地修复 MUST NOT 弱化生产回调实现，也不得删除对固定端口路径的断言。
+
+#### Scenario: 固定端口被生产回退为随机端口
+
+- **WHEN** Windows 全量 TS 的 `packages/ai` chunk 运行 `packages/ai/test/openrouter-oauth.test.ts`
+- **THEN** 登录流程出现端口不可用提示时，fixture 接受生产广播的回调端口，该端口为合法 1–65535 且不等于 `54549`；未出现该提示时仍断言固定 `54549`。
+
+##### 缺陷记录
+
+- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
+- 症状：`bun scripts/ci-test-ts.ts local-ts` 的 `packages/ai` chunk（`bun test --parallel=8 --timeout=30000`）观测 7975 pass / 230 skip / 1 fail / 22930 expect()，8206 tests across 566 files，exit 1；唯一失败见 `.tmp/test-ts.log:50–71`。
+- 根因：fixture 在 `openrouter-oauth.test.ts:7–15` 用 `Bun.serve({ port, hostname: "localhost", ... }).stop(true)` 做单地址族、事后探测，并在 `loginWith` 完成后才断言固定端口。生产 `packages/ai/src/registry/oauth/callback-server.ts:555–597` 绑定 `127.0.0.1`，并在 `ipv6LoopbackAvailable()` 时追加 `::1`；任一 companion `EADDRINUSE` 触发端口 0 回退并广播实际端口（`:408–433`）。规则 `packages/catalog/src/compat/rules/auth/openrouter.kdl:6,10,14` 与编译产物 `portFallback:true` 允许该端口；`canBind("localhost")` 不等于登录时双栈可持有该端口。54549 的实际占用/保留方未做 socket 检查，不作断言。
+- 本地修复（测试 fixture）：`packages/ai/test/openrouter-oauth.test.ts` 移除 `canBind("localhost")` 的单地址族事后探测，改为在 `loginWith` 中收集 `onProgress` 消息：若未出现端口 unavailable 提示则断言固定 54549，若出现则断言实际回调端口为合法 1–65535 且不等于 54549；生产 `callback-server.ts` 的双栈绑定与 `portFallback:true` 契约未改。该实现与“验证登录流程实际广播并绑定的 loopback 回调”方向一致，仍不强制产品固定端口。
+- 验证：2026-12-10 Windows 实际环境聚焦 `bun test packages/ai/test/openrouter-oauth.test.ts`（全文件、`--parallel=1 --timeout=30000`）→ 4 pass / 0 fail、exit 0；同日 `bun run test:ts` 256 chunks 全通过 / 0 失败，`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0。原先 `:35` 期望 54549、实得 64088 的全量失败与 `.tmp/test-ts.log:50–71` 保留为历史观察；未做 socket 占用检查，54549 的实际占用方仍不作断言；历史 runner 副本为证据目录 `pre-existing-test-ts.log`，当前 `.tmp/test-ts.log` 为通过后的运行日志。
+- 上游状态：未提交；精确 pin 中仍为相同断言与双栈回退实现。
+- v19.4.10 复核：归为上游平台/fixture，不是合并引入。
+- 移除条件：上游 fixture 按生产双栈契约在登录前验证端口，或按 `portFallback:true` 接受实际广播端口，且该用例在 Windows 完整主机稳定通过。
+
+### Requirement: Windows 测试清理在删除临时 home 前关闭共享模型缓存
+
+上游 collab 与 idle recap fixture MUST NOT 在 Windows 删除临时 home 时仍持有共享 `models.db` 连接；上游修复前，该类失败按 fixture 清理假设记录，不得通过增加重试或改 TEMP 路径掩盖。
+
+#### Scenario: 临时 home 删除撞上共享模型缓存连接
+
+- **WHEN** collab plan-review 与 idle recap journal 用例的 `afterEach` 删除各自临时 home
+- **THEN** `fs.rmSync` 抛 `EBUSY`（errno -4082），残留目录含 `.omp/agent/models.db`；collab 相邻用例另出现 `RangeError`，后者仅为推断的级联，未证实生产递归。
+
+##### 缺陷记录
+
+- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
+- 症状：共 14 条失败。collab：UI/TUI chunk 15/59 的 `interactive-mode-plan-review.test.ts:394` 三处 `EBUSY`（`.tmp/test-ts.log:381,402,423`）与相邻三处 `RangeError`（`:393,414,435`），日志 `:369–436`；recap：8 个 `the idle recap journal of a session with an agent dir of its own` 用例在 `test/helpers/session-dirs-3.ts:35` 的 `removeSyncWithRetries` 报 `EBUSY`（`:3602–3682`）。这些失败保留为先前全量结果；2026-12-10 已针对两类 fixture 加入本地清理修复并复测，见下。
+- 根因：collab `beforeAll` 的 `new ModelRegistry(authStorage)`（`interactive-mode-plan-review.test.ts:197`）未传 `cacheDbPath`，重定向 homedir 后默认 DB 落入 relay home；recap 的 `scopedSession()`（`src/config/model-registry.ts:1035–1036`）同样解析到 `<temp-agent-dir>/models.db`。`model-cache.ts:410–425` 明确要求 Windows 删除 agent 目录前调用 `closeModelCache()`，两类 fixture 均未调用；`runDeferred()` 只等 `host.stop()`。持有者由代码与残留文件推断，未做进程句柄快照。
+- 独立 A/B：临时 `models.db` 保持打开时直接 `rm` 触发 EBUSY（1.6ms）；关闭 auth 并调用 `closeModelCache()` 后，项目 `TempDir.remove` 为 0.8ms。仅说明共享句柄生命周期，不声称这两套套件已全绿。
+- 本地修复（测试 fixture）：collab 在 `interactive-mode-plan-review.test.ts:394` 的 `afterEach` 中 `await runDeferred()` 之后、卸载 relay 之前新增 `closeModelCache()`；recap 在 `test/session/recap-journal-storage.test.ts:51` 的 `afterEach` 中 `HistoryStorage.close()` 之后、`sqliteClient.end()` 之前新增 `closeModelCache()`。两者只关闭 fixture 自身持有的 scoped shared model cache，未改 `model-registry.ts`、生产 reclaim 路径、重试次数、TEMP 或测试断言。上游处置方向（未提交）仍为在删除临时 home 前关闭共享缓存或指定稳定 `cacheDbPath`。
+- 本地修复结果（advisor fixture 为历史证据）：fork 侧仅调整 advisor 测试夹具（非 model-registry，也非上述 collab/recap），修正先前 Windows hook 超时与状态断言；fork 的 120×50ms（6s）对比 pin 的 40×50ms（2s）只放大既有句柄保留耗时，不是成因。代表性用例从 6.320552s 降至 0.124224s，临时目录被删除；官方 `bun run ci:test:coding-agent:singleton --full` 在一个进程中运行 160 files，1859 pass / 13 skip / 0 fail、445.01s，未改超时或分组；`bun run fmt:ts` 与 `bun run check`（默认含 TS/Rust）通过。该 445.01s 仅为 advisor-only 的旧全量证据，不能证明 collab/recap 已通过；此前全量非绿当时未被重跑，现已由 2026-12-10 全量复核替代。
+- 验证：2026-12-10 Windows 实际环境聚焦 `bun test packages/coding-agent/test/interactive-mode-plan-review.test.ts` → 82 pass / 0 fail、12.06s、exit 0；`bun test packages/coding-agent/test/session/recap-journal-storage.test.ts` → 12 pass / 0 fail、2.25s、exit 0；`bun test packages/coding-agent/test/advisor-toggle.test.ts` → 42 pass / 0 fail、2.85s、exit 0。同日 `bun run test:ts` 256 chunks 全通过 / 0 失败，`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0。原 14 条失败与文件行号保留为历史观察；先前只读源码/blob/残留目录结论仍成立（`in-memory-relay.ts`、`session-dirs-3.ts` blob `de41a64…` 在 fork/pin 中相同；重试次数差异只延迟失败，不是致因），本轮未做进程句柄快照，但两类 fixture 已在真实 Windows 环境通过。历史 runner 副本为证据目录 `pre-existing-test-ts.log`，当前 `.tmp/test-ts.log` 为通过后的运行日志。
+- 上游状态：未提交；精确 pin 中两类 fixture 均未关闭共享缓存。
+- v19.4.10 复核：perf 清理另立记录（其 DB 在 `finally` 显式关闭），不与本条合并。
+- 移除条件：上游在两类套件删除临时 home 前关闭共享模型缓存（或指定稳定 cacheDbPath），且 Windows 全量运行中这 14 条失败不再出现。
+
+### Requirement: perf 测试清理在删除临时目录前释放 SQLite 句柄
+
+上游 perf fixture MUST NOT 在 Windows 以立即 `fs.rm` 删除仍可能被 SQLite/Bun 延迟释放的临时目录；上游修复前，该类失败按 fixture 清理假设记录，不得改产品 reclaim 路径或测试断言。
+
+#### Scenario: perf 临时目录在 teardown 删除失败
+
+- **WHEN** `packages/coding-agent/test/perf/aggregate.test.ts:35` 与 `test/perf/report.test.ts:25` 的 `afterEach` 立即删除目录
+- **THEN** 观察到 4 条 `EBUSY`（errno -4082），残留目录仅含 32,768 字节 `perf.db`，无 WAL 或锁文件；数据断言与生产 reclaim 断言均通过。
+
+##### 缺陷记录
+
+- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
+- 症状：`aggregate.test.ts:35`（`.tmp/test-ts.log:3265–3287`）与 `report.test.ts:25`（`:3308–3330`）共 4 条 teardown `EBUSY`；失败发生在清理而非断言。
+- 根因：上游 fixture 立即删除目录，而 `bun:sqlite` 句柄释放尚未可观测；“延迟释放”与证据一致，但未证明进程级持有者或精确占用来源，不声称确定性复现。生产 `aggregatePerfDir()` 与 `loadPerfReport()` 均在 `finally` 关闭 DB（`src/perf/aggregate.ts:59,156–158`；`src/perf/report.ts:135–149`），`queryReport` 完整消费迭代器（`:152–170,263+`），WAL `FileLock` 也在 `finally` 释放。
+- 本地修复（测试 fixture）：`packages/coding-agent/test/perf/aggregate.test.ts:35` 与 `test/perf/report.test.ts:25` 的 `afterEach` 从立即 `await fs.rm(dir, { recursive: true, force: true })` 改为仓库已有的 `await removeWithRetries(dir)`（分别从 `@oh-my-pi/pi-utils` 导入）；未改产品 reclaim 路径、测试断言、DB 关闭顺序或 TEMP。上游处置方向（未提交）为在 `finally` 显式关闭 DB 后调用健壮删除；显式 `finally` 关闭仍为 pin 原状。
+- 验证：2026-12-10 Windows 实际环境聚焦 `bun test packages/coding-agent/test/perf/aggregate.test.ts packages/coding-agent/test/perf/report.test.ts` → 两文件合计 12 pass / 0 fail、447ms、exit 0；同日 `bun run test:ts` 256 chunks 全通过 / 0 失败，`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0。原 4 条 `EBUSY` 与 `.tmp/test-ts.log:3265–3287`、`:3308–3330` 保留为历史观察，未证明进程级持有者；四个相关文件与两份测试为 pin 新增、与 pin 一致且无 fork delta 的旧结论仍成立，本轮仅在两份测试的 teardown 加入 `removeWithRetries`。历史 runner 副本为证据目录 `pre-existing-test-ts.log`，当前 `.tmp/test-ts.log` 为通过后的运行日志。
+- 上游状态：未提交；精确 pin 中仍为立即删除 fixture。
+- v19.4.10 复核：与共享模型缓存清理不同，此处已有显式 `finally` 关闭，分开记录。
+- 移除条件：上游在 perf teardown 中先释放 SQLite 句柄再删除目录，且 Windows 全量运行中这四处不再失败；或采用等效 GC-aware 清理且不影响断言。
+
+### Requirement: Windows 追加回滚以精确文件身份保护被替换文件
+
+追加回滚在 Windows 上 MUST 以精确文件身份识别被替换文件并拒绝回滚；上游修复前不得通过改测试断言或夹具掩盖该风险。
+
+#### Scenario: 追加写入失败且会话文件被替换
+
+- **WHEN** `packages/coding-agent/test/session-storage.test.ts` 的 `FileSessionStorage writer` 回滚用例在 Windows 触发一次性 `ftruncateSync` 失败并把 `openSync(fpath, "r+")` 重定向到替换文件
+- **THEN** 原 pin 的非 bigint `fstatSync` 身份守卫未拒绝替换文件，实收原始 `disk full` 而非期望的 AggregateError 消息（`.tmp/test-ts.log:3584–3592`）。
+
+##### 缺陷记录
+
+- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10；fork HEAD `be9394ba` 同样存在）。
+- 症状：回滚身份守卫未区分两个文件，`ftruncateSync(rollbackFd, originalSize)` 在替换文件上执行，原始写入错误在 `:525` 重新抛出；替换文件被截断至 4 字节的后果由代码推断，本次在 `:222` 先失败故未观测。
+- 根因：`packages/coding-agent/src/session/session-storage.ts` 的回滚守卫用非 bigint `fs.fstatSync` 比较 `dev`/`ino`；同文件既有身份惯例（`statPathByHandle` `:328`、`#heldFile` `:389`、`#reopenIfReplaced` `:452`、锁检查 `:1302`，注释明确 bigint 保留 Windows 64 位文件 ID 精度）使用 `{ bigint: true }`，回滚守卫是唯一例外。测试 blob `f60e6060…` 与守卫在 fork 与 pin 中逐字节一致，非合并引入。
+- 本地修复：已应用——`packages/coding-agent/src/session/session-storage.ts:508–509` 两处 `fstatSync` 均加 `{ bigint: true }`，并更新 `packages/coding-agent/CHANGELOG.md`；未改测试夹具。
+- 验证：修复后 `bun test packages/coding-agent/test/session-storage.test.ts`（固定 fixture 未改）→ 37 pass / 1 skip / 0 fail；直接调用方 `bun test packages/coding-agent/test/session/sql-session-storage-manager.test.ts -t "saves the entry with the rewrite's next full write when its append fails"` → 1 pass / 7 skip / 0 fail。前者包含回滚后替换会话内容未被改写的断言（`:223`），故替换会话数据保留已由该测试覆盖；原始失败仍来自 Windows 全量运行日志 `.tmp/test-ts.log:3584–3592`，未被抹去。
+- 上游状态：未提交；精确 pin 中仍为非 bigint 比较。
+- v19.4.10 复核：属实际产品缺陷（可能截断替换文件），与 fixture 类问题分开归类。
+- 移除条件：上游在追加回滚守卫中使用 bigint 或等效精确身份，使替换文件被拒绝且不被截断，且固定 fixture 在 Windows 通过。
+
+### Requirement: Shell 子作业准入的跨 root 容量语义明确
+
+Shell 子进程登记 MUST NOT 被描述为 fork 原有的全局硬启动前保证；pin 新增的子进程登记使用启动前按 run 的剩余槽位快照，上游修复前并发 Shell roots 可超额注册，该限制保持未修补。
+
+#### Scenario: 两个 Shell roots 同帧读取末位快照
+
+- **WHEN** 两个并发 Shell roots 各自调用 `admit()` 并读取相同的 `availableSlots`
+- **THEN** 两者都可启动并以 `admitted: true` 注册，登记行数超过 root 上限；该结论仅来自源码对照，未在 Windows 运行时复现。
+
+##### 缺陷记录
+
+- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10；fork HEAD `be9394ba` 用于对照）。
+- 症状：pin 首次把 `&`/`nohup` 子进程纳入全局登记，但 `packages/coding-agent/src/exec/shell-job-controller.ts:188–196` 的 `admit()` 返回快照并注明并发 roots 各取当前空闲槽位，`:336` 以 `admitted: true` 注册；`bash-executor.ts:1109–1110` 传 `observeJobs`/`jobLimit`，`async/job-manager.ts:393,750` 对 admitted 作业跳过 JS 上限检查，pin blob 无补偿 `this.cancel(id)`。
+- 根因：快照不是跨 root 保留；上游注释说明若保留全部空闲槽位会使忙碌 shell 的子进程饥饿。原 fork 没有 `shell-job-controller.ts`、无 `observeJobs`/`jobLimit`、原生侧无 `job_limit`/`unit_limit`/`admission`，`&`/`nohup` 作为 OS 残留进程处理（`exec/session-processes.ts:36–52,68–91,138–199`）；其严格启动前拒绝（`async/job-manager.ts:717–718`、`:777–779`）只覆盖当时登记的显式工具作业。不可声称保留了覆盖 shell 子进程的全局硬保证。
+- 本地修复：缺陷保持未修补。合并中临时的 post-start cancel（`job-manager.ts:892–896`，新的 kill 行为、可能产生部分输出）及其专用测试已移除；当前行为回到 pin 对新登记 Shell 子作业的处理，未重写 fork 严格规格。显式 TS 作业的严格限制仍由 `async/job-manager.ts:832` 的 `!options.admitted` 守卫保留。
+- 验证：仅只读 `git show`/grep/blob 对照；未运行测试、未做并发实测。
+- 上游状态：未提交；精确 pin 中仍是快照且无补偿取消。
+- v19.4.10 复核：归类为上游限制而非合并回归；旧版实现的严格上限只覆盖当时登记的工具作业；规格原文未改。
+- 移除条件：上游在各 root/worker 间共享预启动原子上限（或等效机制），使并发 Shell roots 不能读取同一末位快照超额登记。
+
+### Requirement: Linux seccomp tracking reports its actual capabilities
+
+Linux shell filesystem change tracking MUST report seccomp tracking as unsupported when `process_vm_readv` cannot read syscall arguments, even if the kernel supports seccomp user notifications.
+
+#### Scenario: Kernel exposes notifications without process memory reads
+
+- **WHEN** seccomp user notifications are available but a process cannot read its own memory with `process_vm_readv`
+- **THEN** seccomp filesystem tracking is reported as unavailable and does not silently claim to capture child process changes.
+
+##### 缺陷记录
+
+- 基线：`917c501a5006798502bd9dec1c36babe6cd7c076`。
+- 症状：子进程写文件后，Linux 文件变更收集器报告为空，而能力探测仍返回支持。
+- 根因：`seccomp::supported()` 检查了内核版本和 user-notify 动作，但没有检查读取 syscall 参数所需的 `process_vm_readv`。
+- 本地修复：`crates/shell/src/sys/spawn/unix/seccomp.rs` 将 `/proc` 工作目录解析和自读 `process_vm_readv` 纳入能力探测。
+- 验证：`bun run fmt` 与 `OMP_FORCE_RUST_TASKS=1 bun run check` 通过；相关 Rust 定向用例 7/7 通过。全量测试未完成，先前运行在执行环境断开时中止并记录了失败；本次按用户要求未重跑。
+- 上游状态：未提交。
+- 本轮复核：此环境的 `process_vm_readv` 自读返回 `ENOSYS`；安装的 seccomp user-notify listener 可以正常接收写入通知。
+- v19.4.9 复核：上游的 Python 预启动池改动在 Unix 派生路径，不检查记录器的 `process_vm_readv` 能力；`seccomp.rs` 未变，保留探测。
+- 移除条件：上游在能力探测中确认 `process_vm_readv` 可用，或提供不依赖该 syscall 的路径读取方案。
+
+### Requirement: GitHub 提及查询不占用工作区子目录
+
+OMP 在 Git 工作区的子目录中加载 GitHub `@` 提及时，MUST 以当前 Git 工作区根目录运行用于提及的 `gh` 查询，不得将该子目录用作后台查询的进程工作目录。
+
+#### Scenario: 后台提及查询期间删除子目录
+- **WHEN** Windows 上从 Git 工作区子目录打开 OMP，后台加载 GitHub PR 或 Issue 提及
+- **THEN** 查询仍使用该 Git 工作区的仓库配置，后台 `gh` 查询不会因将子目录作为工作目录而阻止其删除。
+
+##### 缺陷记录
+
+- 基线：`95ebe3e61da61c2d6e1bfaee8e95f604db5312f0`（v19.4.3）。
+- 症状：从 Git 工作区的子目录打开 OMP 后，GitHub 提及预加载期间，Windows 删除或移动该子目录可能因 `EBUSY` 失败。
+- 根因：提及预加载确认当前目录属于 Git 工作区后，仍在子目录内启动后台 `gh repo view`，导致 Windows 在进程运行期间锁住该目录。
+- 本地修复：GitHub 提及的仓库解析、索引刷新和实时查询使用当前 Git 工作区的根目录；显式调用的 GitHub 工具不变。
+- 验证：Windows 清理诊断捕获到工作目录为目标子目录的 `gh` 进程，以及删除空目录时的 `EBUSY`。修复后，`unified-mentions.test.ts` 53 通过，覆盖子目录预加载和索引结果；`extension-session-modes.test.ts` 18 通过，包含原先清理失败的两例。
+- 上游状态：本地修复未提交上游。
+- 本轮复核：v19.4.4（`a9fcb2a51bc7`）的 `GithubMentionPart` 仍以当前子目录运行提及查询；保留 `f93c82eedf` 随合并引入的工作区根目录解析。仅源码对照，未重新运行验证。
+- 移除条件：上游改用当前 Git 工作区根目录运行提及的后台查询，或以等效方式避免这些进程锁住工作区子目录。
+
+### Requirement: Windows 跨项目会话列表包含长路径项目
+
+在 Windows 上，跨项目会话列表 MUST 包含可读的长路径项目会话目录中的已保存会话，并继续返回普通绝对文件路径。
+
+#### Scenario: 两个项目的会话目录分别为 259 和 260 个字符
+
+- **WHEN** 两个项目各保存两条会话，普通绝对会话目录路径分别为 259 和 260 个字符，宿主在同一进程调用一次 `SessionManager.listAll()`
+- **THEN** 列表返回两项目的全部四条会话，且四条会话的文件路径均为普通绝对路径，不带 Windows 扩展路径前缀。
+
+##### 缺陷记录
+
+- 基线：OMP SDK 19.4.4（现场基线 `63ae988b0b45`）；本地 `upstream` 基线 `52b733a8e7` 仍使用相同的扫描调用。
+- 症状：Windows 上，长路径项目已保存的会话不出现在跨项目最近列表，但日志仍在磁盘上；同进程中的短路径项目会话正常列出。
+- 根因：Bun 1.4.4 用 260 个字符的普通 Win32 路径作为 `Bun.Glob.scan()` 的工作目录时报告 `ENOENT`；会话扫描将其视为该项目目录不可用并跳过。259 个字符时不触发。
+- 本地修复：`session-listing.ts` 的 `scanBucketFiles()` 仅将扫描工作目录转换为 Windows 扩展路径，对外仍用原目录拼接文件路径；不改变分组、排序、权限处理或恢复流程。
+- 验证：Windows x64 上定向运行 `session-bucket-isolation.test.ts`、`session-symlinked-transcripts.test.ts` 和 `picker-title-index.test.ts`，19 通过、2 跳过、0 失败。边界回归用 `SessionManager` 写入四个真实会话，再验证一次 `listAll()` 返回四条记录及其普通绝对路径。
+- 上游状态：本地修复未提交上游。
+- 移除条件：上游或其受支持的 Bun 版本能完整扫描长路径项目且仍返回普通绝对路径，移除本地补丁后 Windows 边界回归仍通过。
+
+### Requirement: 创建指定 ID 的会话时不得重复使用正在保存的草稿 ID
+
+会话通过显式 ID 启动或新建时，若该 ID 的活跃草稿在查找期间落盘并关闭，OMP MUST NOT 将该 ID 判为可用于创建新会话。已找到且作用域允许恢复的会话仍可恢复。
+
+#### Scenario: 原持有者在扫描后保存并关闭
+- **WHEN** 请求新建指定 UUID 的会话，且原活跃草稿在被扫描的目录返回结果后写入记录并释放所有权锁
+- **THEN** 拒绝将该 UUID 用于新会话，并提示该 ID 正在使用。
+
+##### 缺陷记录
+
+- 基线：`fc690c544c205744005b58e890d0592726500290`（v19.4.2），由 `5870d0d4de` 引入。
+- 症状：草稿在目录扫描之后、所有权检查之前落盘并关闭时，新会话可能重复使用其 UUID，后续按 ID 恢复存在歧义。
+- 根因：共享的显式 ID 解析器只在扫描完成后检查会话所有权锁，错过了扫描开始时仍持锁的草稿。
+- 本地修复：`resolveExplicitSessionId` 在扫描前后都检查所有权；任一检查发现正在使用时，不创建同 ID 会话，已找到的允许恢复的会话不受影响。
+- 验证：Windows 上 `session-explicit-id.test.ts` 的回归用例通过，在目录扫描取到结果后写入草稿并释放真实所有权锁，确认拒绝重复 ID。
+- 上游状态：本地修复未提交上游。
+- 本轮复核：v19.4.4（`a9fcb2a51bc7`）的 `resolveExplicitSessionId` 仍只在扫描后检查所有权锁；保留 `ceda1ede83` 随合并引入的扫描前检查，不改变允许恢复的范围。仅源码对照，未重新运行验证。
+- 移除条件：上游能防止草稿在查找过程中落盘并关闭时重复分配其 ID，同时保留允许范围内的恢复行为。
+
+### Requirement: rsync 返回与已确定结果一致的退出码
+
+内置 `rsync` MUST 按已经确定的结果退出；传输期间处理的取消 MUST 返回退出码 20 并报告取消，之后到达的取消 MUST NOT 覆盖已确定的结果。
+
+#### Scenario: 本地传输完成后才收到取消
+- **WHEN** 本地复制已决定成功，宿主在停止工作子进程时才请求取消
+- **THEN** 命令仍报告成功，不返回没有对应诊断的取消退出码。
+
+##### 缺陷记录
+
+- 基线：`18935d2b860988bcee2e621dbd660e30753031b1`。
+- 症状：已完成的复制可能返回 20，却没有输出取消诊断。
+- 根因：会话确定结果后，入口再次读取宿主取消标记并覆写退出码。
+- 本地修复：`crates/builtins/src/rsync/session.rs` 在判定取消的阶段统一返回退出码及诊断，入口不再重新判定已完成的传输。
+- 验证：回归用例 `late_host_cancellation_keeps_completed_copy_success` 覆盖收尾阶段取消；`cancelled_run_exits_20` 覆盖启动时已取消的场景。
+- 上游状态：未提交。
+- 本轮复核：v19.4.4（`a9fcb2a51bc7`）的 `run` 仍可在会话返回后根据取消标记覆写退出码；保留 `0a0bc2122f`，由确定结果的阶段同时决定退出码和取消诊断。仅源码对照，未重新运行验证。
+- 移除条件：上游使用同一结果决定取消诊断与退出码，且晚到的取消不覆写已确定的结果。

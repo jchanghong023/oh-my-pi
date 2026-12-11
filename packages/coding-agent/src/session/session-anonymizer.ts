@@ -88,6 +88,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"resolvedModelIsFallback",
 		"perCallModel",
 		"taskEffortCeiling",
+		"reportOnlyOnBudgetStop",
 		"display",
 		"synthetic",
 		"steering",

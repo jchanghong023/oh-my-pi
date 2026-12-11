@@ -47,6 +47,25 @@ describe("InputController tool output expansion", () => {
 		expect(ctx.toolOutputExpanded).toBe(false);
 		expect(showStatus).not.toHaveBeenCalled();
 	});
+
+	it("reports a turn with no diff instead of claiming compact tool activity is hidden", () => {
+		const showStatus = vi.fn();
+		const toggleCompactDetails = vi.fn(() => false);
+		const ctx = {
+			displayMode: "compact",
+			hideToolActivity: true,
+			toolOutputExpanded: false,
+			toggleCompactDetails,
+			showStatus,
+		} as unknown as InteractiveModeContext;
+
+		new InputController(ctx).toggleToolOutputExpansion();
+
+		expect(toggleCompactDetails).toHaveBeenCalledTimes(1);
+		expect(ctx.toolOutputExpanded).toBe(false);
+		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("No diff to expand"));
+		expect(showStatus).not.toHaveBeenCalledWith(expect.stringContaining("Tool activity is hidden"));
+	});
 });
 
 describe("InputController display mode cycle", () => {

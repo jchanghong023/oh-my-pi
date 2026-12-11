@@ -8,7 +8,12 @@ import delegationTemplate from "../prompts/developer-test-agent/dt.md" with { ty
 import dirTemplate from "../prompts/developer-test-agent/generate-dt-dir.md" with { type: "text" };
 import filesTemplate from "../prompts/developer-test-agent/generate-dt-files.md" with { type: "text" };
 import incrementalTemplate from "../prompts/developer-test-agent/incremental-dt.md" with { type: "text" };
-import { parseCommandArgs } from "../utils/command-args";
+import errorHandlingShared from "../prompts/developer-test-agent/shared-dt-error-handling.md" with { type: "text" };
+import fallbackDoneShared from "../prompts/developer-test-agent/shared-dt-fallback-done.md" with { type: "text" };
+import filterJavaShared from "../prompts/developer-test-agent/shared-dt-filter-java.md" with { type: "text" };
+import filterRestShared from "../prompts/developer-test-agent/shared-dt-filter-rest.md" with { type: "text" };
+import reportResultsShared from "../prompts/developer-test-agent/shared-dt-report-results.md" with { type: "text" };
+import serialOpeningShared from "../prompts/developer-test-agent/shared-dt-serial-opening.md" with { type: "text" };
 import { usage } from "./helpers/parse";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime, SlashCommandSpec } from "./types";
 
@@ -79,32 +84,97 @@ const USAGE = [
 const LANGUAGE_OPTION_TOKEN = /^--(?:lang|language)(?:=(.*))?$/i;
 const LANGUAGE_OPTION_ERROR = "Expected exactly one --lang/--language option with a value.";
 
+/** A `parseCommandArgs` token with the raw input span it came from. */
+interface RawArgument {
+	value: string;
+	/** Index of the token's first raw character, its opening quote included. */
+	start: number;
+	/** Index just past the token's last raw character, its closing quote included. */
+	end: number;
+}
+
+/** Index of the quote that ends the argument opened at `open`, or -1 when none does. */
+function findClosingQuote(input: string, open: number): number {
+	const quote = input[open];
+	for (let i = open + 1; i < input.length; i++) {
+		const next = input[i + 1];
+		if (input[i] === quote && (next === undefined || next === " " || next === "\t")) return i;
+	}
+	return -1;
+}
+
 /**
- * `--lang`/`--language` anywhere in the argument string, stripped before dispatch.
+ * `parseCommandArgs` tokens with their raw spans: `/dt` forwards the request
+ * verbatim, so only an option's own characters may be cut. Quoting follows the
+ * same rule, which keeps a `--lang` quoted into the request as request text.
+ */
+function rawArguments(input: string): RawArgument[] {
+	const args: RawArgument[] = [];
+	let value = "";
+	let start = -1;
+	let end = -1;
+	const flush = () => {
+		if (!value) return;
+		args.push({ value, start, end });
+		value = "";
+		start = -1;
+		end = -1;
+	};
+	for (let i = 0; i < input.length; i++) {
+		const char = input[i]!;
+		if ((char === '"' || char === "'") && (!value || value.endsWith("="))) {
+			if (start === -1) start = i;
+			const close = findClosingQuote(input, i);
+			if (close === -1) {
+				value += char;
+			} else {
+				value += input.slice(i + 1, close);
+				i = close;
+			}
+			end = i + 1;
+		} else if (char === " " || char === "\t") {
+			flush();
+		} else {
+			if (start === -1) start = i;
+			value += char;
+			end = i + 1;
+		}
+	}
+	flush();
+	return args;
+}
+
+/**
+ * `--lang`/`--language` anywhere in the argument string, cut out before dispatch.
  *
- * Tokens come from `parseCommandArgs`, so options quoted as part of the request
- * (`/dt fix "check --lang behavior"`) are request text, not options.
+ * Only the option's own raw characters are removed, so the request reaches the
+ * agent with its quotes, repeated spaces, and newlines untouched. A `--lang`
+ * quoted as part of the request (`/dt fix "check --lang behavior"`) is text.
  */
 function extractLanguage(input: string): { request: string; language?: string } | { error: string } {
-	const tokens = parseCommandArgs(input);
+	const tokens = rawArguments(input);
 	const options: Array<{ index: number; inline?: string }> = [];
 	for (let index = 0; index < tokens.length; index++) {
-		const match = LANGUAGE_OPTION_TOKEN.exec(tokens[index]!);
+		const match = LANGUAGE_OPTION_TOKEN.exec(tokens[index]!.value);
 		if (match) options.push({ index, inline: match[1] });
 	}
 	if (options.length === 0) return { request: input };
 	if (options.length > 1) return { error: LANGUAGE_OPTION_ERROR };
 	const [option] = options;
-	const value = option.inline ?? tokens[option.index + 1];
-	const consumed = option.inline === undefined && value !== undefined ? 2 : 1;
+	const optionToken = tokens[option.index]!;
+	const valueToken = option.inline === undefined ? tokens[option.index + 1] : undefined;
+	const value = option.inline ?? valueToken?.value;
 	if (value === undefined || value === "") return { error: LANGUAGE_OPTION_ERROR };
 	const language = LANGUAGE_ALIASES[value.toLowerCase()];
 	if (!language) {
 		const expected = Object.keys(LANGUAGE_ALIASES).join("|");
 		return { error: `Unknown --lang value "${value}". Expected one of: ${expected}.` };
 	}
-	const request = tokens.filter((_, index) => index < option.index || index >= option.index + consumed).join(" ");
-	return { request, language };
+	// The spaces or tabs after the option separated it from the request; dropping
+	// them keeps `fix --lang py "a  b"` from gaining a double space.
+	let end = valueToken?.end ?? optionToken.end;
+	while (input[end] === " " || input[end] === "\t") end++;
+	return { request: input.slice(0, optionToken.start) + input.slice(end), language };
 }
 
 function parseIntent(input: string): { intent?: Intent; request: string } {
@@ -173,11 +243,33 @@ export function parseIncrementalArgs(input: string): { request: string; base: st
 	return { request, base: values[0]! };
 }
 
-function batchHandler(template: string, usageText: string) {
+/** Fill the shared batch-workflow anchors (`{% block … %}`) from `prompts/developer-test-agent/shared-dt-*.md`. */
+function renderBatch(
+	template: string,
+	context: Record<string, unknown>,
+	fills: Readonly<Record<string, string | prompt.Fragment>>,
+): string {
+	const document = prompt.doc(template, context);
+	for (const [name, part] of Object.entries(fills)) document.block(name).replace(part);
+	return document.render();
+}
+
+function batchFills(todoExample: string) {
+	return {
+		filterJava: filterJavaShared,
+		filterRest: filterRestShared,
+		serialOpening: serialOpeningShared,
+		fallbackDone: prompt.fragment(fallbackDoneShared, { todoExample }),
+		errorHandling: errorHandlingShared,
+		reportResults: reportResultsShared,
+	};
+}
+
+function batchHandler(template: string, usageText: string, todoExample: string) {
 	return async (command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> => {
 		const request = command.args.trim();
 		if (!request) return usage(usageText, runtime);
-		return { prompt: prompt.render(template, { rawArguments: request }) };
+		return { prompt: renderBatch(template, { rawArguments: request }, batchFills(todoExample)) };
 	};
 }
 
@@ -216,7 +308,18 @@ async function dispatchIncremental(
 ): Promise<SlashCommandResult> {
 	const parsed = parseIncrementalArgs(command.args);
 	if ("error" in parsed) return usage(`${parsed.error}\n\n${INCREMENTAL_USAGE}`, runtime);
-	return { prompt: prompt.render(incrementalTemplate, { rawArguments: parsed.request, base: parsed.base }) };
+	return {
+		prompt: renderBatch(
+			incrementalTemplate,
+			{ rawArguments: parsed.request, base: parsed.base },
+			{
+				filterJava: filterJavaShared,
+				serialOpening: serialOpeningShared,
+				fallbackDone: prompt.fragment(fallbackDoneShared, { todoExample: "为 src/OrderService.java 生成增量测试" }),
+				errorHandling: errorHandlingShared,
+			},
+		),
+	};
 }
 
 async function dispatch(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
@@ -272,14 +375,14 @@ export const BUILTIN_DEVELOPER_TEST_SLASH_COMMANDS: ReadonlyArray<SlashCommandSp
 		icon: "skill",
 		description: "Generate unit tests for selected files in sequence and report the results",
 		allowArgs: true,
-		handle: batchHandler(filesTemplate, FILES_USAGE),
+		handle: batchHandler(filesTemplate, FILES_USAGE, "为 src/core/OrderService.cpp 生成单元测试"),
 	},
 	{
 		name: "generate-dt-dir",
 		icon: "skill",
 		description: "Generate unit tests for a directory one file at a time and report the results",
 		allowArgs: true,
-		handle: batchHandler(dirTemplate, DIR_USAGE),
+		handle: batchHandler(dirTemplate, DIR_USAGE, "为 src/core/OrderService.cpp 全量生成单元测试"),
 	},
 	{
 		name: "incremental-dt",

@@ -275,6 +275,16 @@ export function softRequestBudgetFor(
 /** Extra requests allowed after a budget stop for the forced yield to land before the run is hard-aborted. */
 export const BUDGET_STOP_GRACE_REQUESTS = 5;
 
+/**
+ * Whether `agent` is the bundled `scan` scout, whose soft-budget stop wraps up
+ * with one tool-less report instead of a forced `yield` (see
+ * {@link driveSessionToResult}). A cold-revived agent reports no source, so
+ * its persisted contract carries this answer instead.
+ */
+function reportsOnlyOnBudgetStop(agent: AgentDefinition): boolean {
+	return agent.name === "scan" && agent.source === "bundled";
+}
+
 /** Steering notice injected when a subagent crosses its soft request budget. */
 export function buildBudgetNotice(requests: number, budget: number): string {
 	return `[budget notice] You have used ${requests} requests in this run (soft budget: ${budget}). Wrap up now: finish the current step and deliver your final report. At ${Math.ceil(budget * 1.5)} requests the run is force-stopped and you will be asked to report whatever you have.`;
@@ -3388,6 +3398,18 @@ async function driveSessionToResult(
 							});
 							exitCode = report.exitCode;
 							error = report.stderr || undefined;
+							// A plain-text report turn that answered with no text is an explicit
+							// failure, never an exitCode-0 empty report.
+							if (!structured && !text.trim()) {
+								report = {
+									...report,
+									rawOutput: SUBAGENT_WARNING_EMPTY_MESSAGE,
+									exitCode: 1,
+									stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
+								};
+								exitCode = 1;
+								error = SUBAGENT_WARNING_EMPTY_MESSAGE;
+							}
 						}
 					}
 				} catch (err) {
@@ -4825,6 +4847,13 @@ export interface FollowUpTurnOptions {
 	completionProbe?: boolean;
 	softRequestBudget?: number;
 	softRequestBudgetNotice?: boolean;
+	/**
+	 * Wrap a soft-budget stop up with one tool-less report instead of a forced
+	 * `yield` (the bundled `scan` contract). Unset: infer from `agent`, which a
+	 * cold-revived agent cannot — its definition always reports `source: "user"`,
+	 * so its persisted contract supplies this answer.
+	 */
+	reportOnlyOnBudgetStop?: boolean;
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 }
@@ -5008,7 +5037,7 @@ async function driveFollowUpTurn(
 				outputSchema: options.outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				outputSchemaSource: options.outputSchemaSource,
-				reportOnlyOnBudgetStop: agent.name === "scan" && agent.source === "bundled",
+				reportOnlyOnBudgetStop: options.reportOnlyOnBudgetStop ?? reportsOnlyOnBudgetStop(agent),
 				restore: options.restore,
 				continuing: options.continuing,
 				steps: options.steps,
@@ -6446,6 +6475,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// even when the workspace was retained for recovery.
 				isolated: worktree !== undefined || undefined,
 				parentToolCallId: options.parentToolCallId,
+				// A revived agent always reports `source: "user"`, so its budget wrap-up must
+				// travel in the contract instead of being re-derived from the agent identity.
+				...(reportsOnlyOnBudgetStop(agent) ? { reportOnlyOnBudgetStop: true } : undefined),
 			});
 
 			abortSignal.addEventListener(
@@ -6510,7 +6542,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				outputSchemaSource: options.outputSchemaSource,
-				reportOnlyOnBudgetStop: agent.name === "scan" && agent.source === "bundled",
+				reportOnlyOnBudgetStop: reportsOnlyOnBudgetStop(agent),
 				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
 				pendingJobs,

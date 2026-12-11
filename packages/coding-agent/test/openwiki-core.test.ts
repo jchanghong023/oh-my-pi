@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createOpenWikiSession, type OpenWikiApprovalScope, type OpenWikiSession } from "../src/openwiki/core.js";
 import { OpenWikiLocalShellBackend } from "../src/openwiki/confined-fs-backend.js";
-import { readSourceFile } from "../src/openwiki/research-tools.js";
+import { listSourcePaths, readSourceFile } from "../src/openwiki/research-tools.js";
 import { OpenWikiIgnore } from "../../../vendor/openwiki/src/agent/openwiki-ignore.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
@@ -108,6 +108,48 @@ describe("embedded OpenWiki core contract", () => {
 		const visible = await readSourceFile(root, { root, path: "src/a.ts" });
 		expect(visible.content).toContain("export const a = 1;");
 		expect(visible.truncated).toBe(false);
+	});
+
+	test("source path hints ignore a trailing slash", async () => {
+		const root = await wikiRepository();
+
+		const withSlash = await listSourcePaths(root, { root, paths: ["src/"] });
+		const withoutSlash = await listSourcePaths(root, { root, paths: ["src"] });
+
+		expect(withSlash.paths.length).toBeGreaterThan(0);
+		expect(withSlash.paths).toEqual(withoutSlash.paths);
+		expect(withSlash.paths).toContain("src/a.ts");
+	});
+
+	test("a source file exactly at the read limit is complete", async () => {
+		const root = await temporaryDirectory();
+		const limit = 1024 * 1024;
+		await writeFile(path.join(root, "exact.ts"), `first\n${"x".repeat(limit - 6)}`, "utf8");
+		await writeFile(path.join(root, "over.ts"), `first\n${"x".repeat(limit - 5)}`, "utf8");
+
+		const exact = await readSourceFile(root, { root, path: "exact.ts", limit: 1 });
+		expect(exact.content).toBe("first");
+		expect(exact.truncated).toBe(false);
+
+		const oversizeSelected = await readSourceFile(root, { root, path: "exact.ts" });
+		expect(oversizeSelected.truncated).toBe(true);
+
+		const over = await readSourceFile(root, { root, path: "over.ts", limit: 1 });
+		expect(over.content).toBe("first");
+		expect(over.truncated).toBe(true);
+	});
+
+	test("a leading ..foo filename at the repository root is inside, not an escape", async () => {
+		const root = await temporaryDirectory();
+		await writeFile(path.join(root, "..foo.md"), "# dotdot\n", "utf8");
+		const source = await readSourceFile(root, { root, path: "..foo.md" });
+		expect(source.content).toContain("# dotdot");
+
+		const backend = new OpenWikiLocalShellBackend({ rootDir: root });
+		const written = await backend.write("/openwiki/..foo.md", "# written\n");
+		expect(written.error).toBeUndefined();
+		const read = await backend.readRaw("/openwiki/..foo.md");
+		expect(read.data?.content).toContain("# written");
 	});
 
 	test("approval observes the canonical Git root from a subdirectory", async () => {

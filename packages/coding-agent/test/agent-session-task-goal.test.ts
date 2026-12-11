@@ -537,6 +537,92 @@ describe("AgentSession task-goal lifecycle", () => {
 		]);
 	});
 
+	it("takes a queued set back on Esc, restoring ask and a fresh acceptance", async () => {
+		const review = spyReview(async () => ({ kind: "pass" }));
+		const firstStarted = Promise.withResolvers<void>();
+		let calls = 0;
+		const { session, mock } = h.create({
+			mock: {
+				handler: async () => {
+					calls++;
+					if (calls === 1) {
+						firstStarted.resolve();
+						return { content: ["still working"], delayMs: 60_000 };
+					}
+					return { content: [calls === 2 ? "Ordinary answer." : "Goal finished."] };
+				},
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+		});
+		session.enableTaskGoal();
+		const running = session.prompt("Start the long task.");
+		await firstStarted.promise;
+
+		const objective = "Ship the queued objective.";
+		await session.setTaskGoal(objective, "steer");
+		expect(session.taskGoalState?.phase).toBe("executing");
+
+		// Esc: the editor takes the undelivered set message back. The goal must not
+		// stay latched in `executing`, where `ask` stays suppressed forever.
+		const restored = session.clearQueue({ forInterrupt: true });
+		expect(restored.steering.map(message => message.text)).toContain(objective);
+		expect(session.taskGoalState).toBeUndefined();
+		expect(session.queuedMessageCount).toBe(0);
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await session.waitForIdle();
+		await running.catch(() => {});
+
+		// The withdrawn set message never reached the model, so nothing starts a goal.
+		expect(mock.calls).toHaveLength(1);
+		expect(review).not.toHaveBeenCalled();
+		await session.prompt("Ordinary follow-up.");
+		await session.waitForIdle();
+		expect(review).not.toHaveBeenCalled();
+
+		// A later goal owns a normal round and its own acceptance.
+		await session.setTaskGoal("Publish the release notes.");
+		await waitFor("the fresh acceptance", () => session.taskGoalState?.phase === "complete");
+		expect(review.mock.calls.map(call => call[1])).toEqual(["Publish the release notes."]);
+	});
+
+	it.each([
+		["pop", (session: AgentSession) => session.popLastQueuedMessage()],
+		["take", (session: AgentSession) => session.takeQueuedMessage("Ship the queued objective.", "followUp")],
+		[
+			"identity withdrawal",
+			(session: AgentSession) => {
+				const message = session.agent.peekFollowUpQueue().at(-1);
+				if (message) session.withdrawQueuedMessage(message);
+			},
+		],
+		["group drop", (session: AgentSession) => session.dropQueuedMessages([...session.agent.peekFollowUpQueue()])],
+	] as const)("clears the goal latch when a queued set is removed by %s", async (_, remove) => {
+		const review = spyReview(async () => undefined);
+		const firstStarted = Promise.withResolvers<void>();
+		const { session } = h.create({
+			mock: {
+				handler: async () => {
+					firstStarted.resolve();
+					return { content: ["still working"], delayMs: 60_000 };
+				},
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+		});
+		session.enableTaskGoal();
+		const running = session.prompt("Start the long task.");
+		await firstStarted.promise;
+		await session.setTaskGoal("Ship the queued objective.", "followUp");
+		expect(session.taskGoalState?.phase).toBe("executing");
+
+		remove(session);
+		expect(session.taskGoalState).toBeUndefined();
+		expect(session.queuedMessageCount).toBe(0);
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await session.waitForIdle();
+		await running.catch(() => {});
+		expect(review).not.toHaveBeenCalled();
+	});
+
 	it("delivers a concrete continue verdict as a real user message and starts the next turn with it", async () => {
 		const continueText = "Add the missing release notes and rerun the acceptance tests.";
 		let reviews = 0;
@@ -765,6 +851,45 @@ describe("AgentSession task-goal lifecycle", () => {
 
 		await completedSession.abortForRewind();
 		expect(completedSession.taskGoalState?.phase).toBe("complete");
+	});
+
+	it("runs the deferred acceptance exactly once when the primary run ended while detached", async () => {
+		const review = vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue({ kind: "pass" });
+		const firstReply = Promise.withResolvers<void>();
+		const releaseReply = Promise.withResolvers<void>();
+		const { session } = h.create({
+			mock: {
+				handler: async () => {
+					firstReply.resolve();
+					await releaseReply.promise;
+					return { content: ["Done."] };
+				},
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+		});
+		session.enableTaskGoal();
+		const run = session.setTaskGoal("Finish while detached.");
+		try {
+			await firstReply.promise;
+			session.suspendTaskGoal();
+			releaseReply.resolve();
+			await run;
+			await session.waitForIdle();
+			expect(review).toHaveBeenCalledTimes(0);
+
+			session.enableTaskGoal();
+			await waitFor("the deferred acceptance", () => session.taskGoalState?.phase === "complete");
+			expect(review).toHaveBeenCalledTimes(1);
+
+			// A second detach/attach cycle must not replay the acceptance.
+			session.suspendTaskGoal();
+			session.enableTaskGoal();
+			await session.waitForIdle();
+			expect(review).toHaveBeenCalledTimes(1);
+		} finally {
+			releaseReply.resolve();
+			await run.catch(() => {});
+		}
 	});
 });
 

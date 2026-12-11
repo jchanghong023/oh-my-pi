@@ -30,7 +30,9 @@ afterAll(() => {
 	setCurrentTheme(restoreTheme);
 });
 
-const fakeHost = (options: { webLink?: string; webViewLink?: string; access?: "view" | "control" } = {}) =>
+const fakeHost = (
+	options: { webLink?: string; webViewLink?: string; access?: "view" | "control"; numberedRoom?: boolean } = {},
+) =>
 	({
 		link: "relay.example.com/r/full-control",
 		viewLink: "relay.example.com/r/read-only",
@@ -38,6 +40,7 @@ const fakeHost = (options: { webLink?: string; webViewLink?: string; access?: "v
 		webViewLink: options.webViewLink ?? "https://my.omp.sh/#read-only",
 		participants: [{ name: "host", role: "host" }],
 		access: options.access ?? "control",
+		numberedRoom: options.numberedRoom ?? false,
 	}) as unknown as Host;
 
 /** Makes every CollabHost started from now on publish `host`'s links. */
@@ -45,7 +48,7 @@ function mockStartedHostLinks(
 	host = fakeHost({ webLink: "https://my.omp.sh/#started-full", webViewLink: "https://my.omp.sh/#started-view" }),
 ) {
 	vi.spyOn(CollabHost.prototype, "start").mockImplementation(function (this: CollabHost): Promise<void> {
-		for (const key of ["link", "viewLink", "webLink", "webViewLink", "participants"] as const) {
+		for (const key of ["link", "viewLink", "webLink", "webViewLink", "participants", "numberedRoom"] as const) {
 			Object.defineProperty(this, key, { value: host[key], configurable: true });
 		}
 		return Promise.resolve();
@@ -94,6 +97,12 @@ describe("/collab slash command QR code rendering", () => {
 		const { status } = await collab("/collab status", fakeHost({ access: "view" }));
 		expect(status).toContain("my.omp.sh/#read-only");
 		expect(status).not.toContain("my.omp.sh/#full-control");
+	});
+
+	it("status names a numbered room instead of printing its empty link", async () => {
+		const { status } = await collab("/collab status", fakeHost({ numberedRoom: true, webLink: "", webViewLink: "" }));
+		expect(status).toContain("numbered room (no shareable link)");
+		expect(status).not.toContain("my.omp.sh");
 	});
 
 	it("starts hosting and prints a one-shot full-control QR", async () => {

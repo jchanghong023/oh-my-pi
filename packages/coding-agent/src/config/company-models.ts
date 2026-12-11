@@ -12,12 +12,10 @@ import {
 import { cfgDisabledProviders } from "./model-settings";
 import type { Settings } from "./settings";
 
-// These are retrieval models, not Anthropic Messages models or tool-calling agents.
+// The company lane's retrieval model, used for Mnemopi embeddings (not Anthropic
+// Messages models or tool-calling agents).
 export const COMPANY_RETRIEVAL_MODELS = [
 	{ id: "Qwen3-Embedding-8B", type: "embedding", input: ["text"], contextWindow: 32768, dimensions: 4096 },
-	{ id: "Qwen3-Reranker-8B", type: "rerank", input: ["text"], contextWindow: 32768 },
-	{ id: "Qwen3-VL-Embedding-2B", type: "embedding", input: ["text", "image"], contextWindow: 32768, dimensions: 2048 },
-	{ id: "Qwen3-VL-Reranker-2B", type: "rerank", input: ["text", "image"], contextWindow: 32768 },
 ] as const;
 
 /** Process default for company chat rows whose KDL declares no context window;
@@ -89,10 +87,6 @@ export async function initializeModelLane(
 
 export function canUseCompanyModels(settings: Settings): boolean {
 	return getCompanyConfig() !== undefined && !cfgDisabledProviders.get(settings).includes(COMPANY_PROVIDER_ID);
-}
-
-export function getCompanyChatModelIds(): string[] {
-	return getCompanyConfig() ? seedModels(COMPANY_PROVIDER_ID).map(model => model.id) : [];
 }
 
 export function getCompanyChatModels(): Model<"anthropic-messages">[] {

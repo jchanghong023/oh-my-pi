@@ -256,7 +256,7 @@ if ($PSVersionTable.PSVersion -lt [version]"5.1") {
     throw "Windows PowerShell 5.1 or newer is required (found $($PSVersionTable.PSVersion)). Install PowerShell 7 from https://aka.ms/powershell and re-run the installer."
 }
 
-$Repo = "can1357/oh-my-pi"
+$Repo = "jchanghong023/oh-my-pi"
 $Package = "@oh-my-pi/pi-coding-agent"
 $InstallDir = if ($env:PI_INSTALL_DIR) { $env:PI_INSTALL_DIR } else { "$env:LOCALAPPDATA\omp" }
 $MinimumBunVersion = "1.4.4"
@@ -547,23 +547,27 @@ function Invoke-InstallWebRequest {
     $useDefaultProxyCredentials = $false
     if ($callerProxy -and -not $callerProxy.IsBypassed($Uri)) {
         $proxyUri = $callerProxy.GetProxy($Uri)
-        $proxyAddress = $proxyUri.AbsoluteUri
-        $credentials = $callerProxy.Credentials
-        if ($credentials) {
-            $useDefaultProxyCredentials = [object]::ReferenceEquals($credentials, [Net.CredentialCache]::DefaultNetworkCredentials)
-            if (-not $useDefaultProxyCredentials) {
-                # Snapshot only credentials selected for this proxy and each
-                # registered auth scheme. Keep passwords as SecureStrings
-                # across the job boundary; never stringify or log them.
-                foreach ($module in [Net.AuthenticationManager]::RegisteredModules) {
-                    $scheme = $module.AuthenticationType
-                    $credential = $credentials.GetCredential($proxyUri, $scheme)
-                    if ($credential) {
-                        $proxyCredentials[$scheme] = @{
-                            UseDefault = [object]::ReferenceEquals($credential, [Net.CredentialCache]::DefaultNetworkCredentials)
-                            UserName = $credential.UserName
-                            Password = $credential.SecurePassword
-                            Domain = $credential.Domain
+        # The Windows proxy resolver can return null for a direct connection
+        # even when IsBypassed returns false; leave ProxyAddress empty then.
+        if ($proxyUri) {
+            $proxyAddress = $proxyUri.AbsoluteUri
+            $credentials = $callerProxy.Credentials
+            if ($credentials) {
+                $useDefaultProxyCredentials = [object]::ReferenceEquals($credentials, [Net.CredentialCache]::DefaultNetworkCredentials)
+                if (-not $useDefaultProxyCredentials) {
+                    # Snapshot only credentials selected for this proxy and each
+                    # registered auth scheme. Keep passwords as SecureStrings
+                    # across the job boundary; never stringify or log them.
+                    foreach ($module in [Net.AuthenticationManager]::RegisteredModules) {
+                        $scheme = $module.AuthenticationType
+                        $credential = $credentials.GetCredential($proxyUri, $scheme)
+                        if ($credential) {
+                            $proxyCredentials[$scheme] = @{
+                                UseDefault = [object]::ReferenceEquals($credential, [Net.CredentialCache]::DefaultNetworkCredentials)
+                                UserName = $credential.UserName
+                                Password = $credential.SecurePassword
+                                Domain = $credential.Domain
+                            }
                         }
                     }
                 }
@@ -580,8 +584,9 @@ function Invoke-InstallWebRequest {
             if ($ProxyAddress) {
                 # Keep the OS proxy object (including redirect routing) if it
                 # already selects the same endpoint for this request.
+                $childProxyUri = if ($childProxy) { $childProxy.GetProxy($Uri) } else { $null }
                 if (-not $childProxy -or $childProxy.IsBypassed($Uri) -or
-                    $childProxy.GetProxy($Uri).AbsoluteUri -ne $ProxyAddress) {
+                    -not $childProxyUri -or $childProxyUri.AbsoluteUri -ne $ProxyAddress) {
                     $childProxy = [Net.WebProxy]::new([Uri]$ProxyAddress)
                     [Net.WebRequest]::DefaultWebProxy = $childProxy
                 }

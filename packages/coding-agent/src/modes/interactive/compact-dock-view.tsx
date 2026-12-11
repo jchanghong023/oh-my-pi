@@ -1,5 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
+import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
@@ -34,6 +35,21 @@ const empty = () => [];
 /** Widest content tag (`cancel`/`failed`), pinned so rows never re-align between frames. */
 const COMPACT_TAG_WIDTH = 6;
 
+/** The status glyph keys a compact row can draw, plus the running spinner's frames. */
+const COMPACT_ICON_KEYS = ["status.success", "status.error", "status.pending", "tool.delete", "tool.move"] as const;
+
+/**
+ * Width of the compact icon cell: the widest status glyph or spinner frame the
+ * theme can draw, so a block mixing success, pending, and running rows keeps
+ * its tags in one column.
+ */
+export function compactIconWidth(symbols: SymbolSet): number {
+	let width = 1;
+	for (const key of COMPACT_ICON_KEYS) width = Math.max(width, visibleWidth(symbols.symbol(key)));
+	for (const frame of symbols.spinnerFrames) width = Math.max(width, visibleWidth(frame));
+	return width;
+}
+
 /** Rows owned by the live dock; none of them enters the transcript. */
 export function mountCompactDock(
 	dock: Dock,
@@ -65,7 +81,9 @@ export function mountCompactDock(
 							const rows = activity(width);
 							if (rows.length === 0) return undefined;
 							const headText = head() ?? "";
+							const theme = currentTheme();
 							const tagWidth = Math.max(COMPACT_TAG_WIDTH, ...rows.map(row => visibleWidth(row.tag)));
+							const iconWidth = compactIconWidth(theme.symbols);
 							const pad = width > 1 ? " " : "";
 							return rows.map((row, index) => {
 								const tag = row.tag
@@ -76,6 +94,7 @@ export function mountCompactDock(
 									tag: row.tag,
 									text: row.text,
 									tagWidth,
+									iconWidth,
 									pad: pad !== "",
 									tone: row.tone,
 									detailTone: row.detailTone,
@@ -88,12 +107,15 @@ export function mountCompactDock(
 								const icon = row.iconRunning ? (
 									<spinner key="icon" style="starburst" tone={row.tone as TspTone} />
 								) : row.icon ? (
-									<text
-										key="icon"
-										spans={[{ t: currentTheme().symbols.symbol(row.icon), s: row.tone }]}
-										wrap="none"
-									/>
+									<text key="icon" spans={[{ t: theme.symbols.symbol(row.icon), s: row.tone }]} wrap="none" />
 								) : null;
+								// The spinner draws one cell here; a static glyph may be narrower than the cell.
+								const iconCells = row.iconRunning
+									? 1
+									: row.icon
+										? visibleWidth(theme.symbols.symbol(row.icon))
+										: 0;
+								const iconPad = " ".repeat(Math.max(0, iconWidth - iconCells));
 								const tool = row.tool;
 								return (
 									<row
@@ -110,8 +132,9 @@ export function mountCompactDock(
 										) : pad ? (
 											<text key="pad" text={pad} wrap="none" />
 										) : null}
-										{icon ?? <text key="icon" text="  " wrap="none" />}
-										{icon ? <text key="iconGap" text=" " wrap="none" /> : null}
+										<text key="iconPad" text={iconPad} wrap="none" />
+										{icon}
+										<text key="iconGap" text=" " wrap="none" />
 										<text
 											key="lead"
 											spans={[{ t: tool ? `${tool.name} ` : tag, s: tool ? "muted" : row.tone }]}
