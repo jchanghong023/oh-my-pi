@@ -77,6 +77,7 @@ export interface PersistedSubagentReviveContext {
 	settings: Settings;
 	/** LSP policy of the top-level session; revived subagents inherit it rather than defaulting on. */
 	enableLsp: boolean;
+	piMode?: boolean;
 	/**
 	 * Shared event bus feeding RPC/collab subagent subscriptions. Passed through
 	 * to the wake-turn monitor so an IRC send to a cold-revived subagent emits
@@ -124,6 +125,7 @@ export interface PersistedReviveSpec {
 	readonly preparedExtensions: readonly PreparedExtension[] | undefined;
 	/** {@link root}'s `allowRestrictedExtensionTools` policy, applied when the revived contract is restricted. */
 	readonly allowRestrictedExtensionTools: boolean;
+	readonly piMode?: boolean;
 	readonly authStorage: AuthStorage;
 	readonly modelRegistry: ModelRegistry;
 	readonly settings: Settings;
@@ -241,6 +243,7 @@ export function createPersistedSubagentReviverFactory(
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
 				preparedExtensions: ctx.session.preparedExtensions,
 				allowRestrictedExtensionTools: ctx.session.allowRestrictedExtensionTools,
+				piMode: ctx.piMode,
 				authStorage: ctx.authStorage,
 				modelRegistry: ctx.modelRegistry,
 				settings: ctx.settings,
@@ -534,6 +537,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			outputSchema: init.outputSchema,
 			outputSchemaMode: init.outputSchemaMode,
 			restrictToolNames: restrictToolNames || undefined,
+			piMode: spec.piMode,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
 			// Persisted workers replay their original prompts, which may still advertise Auto-QA.

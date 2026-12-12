@@ -12,7 +12,6 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
-import piPrompt from "../src/prompts/system/pi.md" with { type: "text" };
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 // `--no-tools` must give the model exactly the `--tools` names. It used to clear
@@ -120,7 +119,6 @@ describe("--no-tools", () => {
 				settings,
 				warn,
 			);
-			expect(piOptions.customSystemPrompt).toBe(piPrompt.trim());
 			expect(piOptions.systemPrompt).toBeUndefined();
 			expect(piOptions.appendSystemPrompt).toContain("appended text");
 			expect(piOptions.toolNames).toEqual(["read", "bash", "edit", "write", "task", "wait"]);

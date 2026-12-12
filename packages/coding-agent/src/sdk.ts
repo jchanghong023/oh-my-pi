@@ -1008,6 +1008,8 @@ export interface CreateAgentSessionOptions {
 	mountedToolNames?: string[];
 	/** Limit the session to explicitly supplied tool names, without discovered extras. */
 	restrictToolNames?: boolean;
+	/** Use the `--pi` defaults when a spawned agent does not declare tools. */
+	piMode?: boolean;
 	/**
 	 * Permit only caller-supplied SDK custom tools inside a restricted session.
 	 * They must still be named in {@link toolNames}; discovered extensions, MCP,
@@ -2967,6 +2969,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session?.getFindHintVisible();
 			},
 			restrictToolNames,
+			piMode: options.piMode,
 			allowRestrictedExtensionTools,
 			get hasEditTool() {
 				if (isDocumentMode(toolSession) && activeToolNames.has("edit")) {

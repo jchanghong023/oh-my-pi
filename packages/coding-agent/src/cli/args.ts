@@ -2,7 +2,7 @@
  * CLI argument parsing and validation
  */
 import * as path from "node:path";
-import { $env, APP_NAME } from "@oh-my-pi/pi-utils";
+import { $env, APP_NAME, prompt } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { MotionMode } from "../config/motion-presets";
 import type { ServiceTierOpenAISettingValue } from "../config/service-tier";
@@ -292,7 +292,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		result.noTools = true;
 		result.tools = ["read", "bash", "edit", "write", "task", "wait"];
 		if (result.systemPrompt === undefined && result.systemPromptTemplate === undefined) {
-			result.systemPrompt = piSystemPrompt.trim();
+			result.systemPrompt = prompt.render(piSystemPrompt, { delegation: true }).trim();
 		}
 	}
 	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);

@@ -6,23 +6,32 @@ import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { appendOfflineSystemNotice } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { prompt, TempDir } from "@oh-my-pi/pi-utils";
 import offlineNoticeFull from "../src/prompts/system/offline-notice.md" with { type: "text" };
-import piPrompt from "../src/prompts/system/pi.md" with { type: "text" };
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 describe("--pi launch prompt", () => {
-	it("uses the shorter base prompt without restricting the launch", async () => {
+	it.each([
+		{ name: "short base prompt with delegation", systemPrompt: undefined },
+		{ name: "explicit system prompt", systemPrompt: "Use this user-provided prompt." },
+	])("uses the $name and keeps all six root tools", async ({ systemPrompt }) => {
 		const tempDir = await TempDir.create("pi-launch-prompt-");
 		const authStorage = createInMemoryAuthStorage();
 		try {
 			const options = await buildSessionOptions(
-				parseArgs(["--pi", "--cwd", tempDir.path()]),
+				parseArgs(["--pi", "--cwd", tempDir.path(), ...(systemPrompt ? ["--system-prompt", systemPrompt] : [])]),
 				[],
 				undefined,
 				new ModelRegistry(authStorage, tempDir.join("models.yml")),
 				Settings.isolated({}),
 				() => {},
 			);
-			expect(options.customSystemPrompt).toBe(piPrompt.trim());
+			if (systemPrompt === undefined) {
+				expect(options.customSystemPrompt).toContain("You are a coding assistant in OMP.");
+				expect(options.customSystemPrompt).toContain("`task`: delegate independent work to a subagent.");
+				expect(options.customSystemPrompt).toContain("`wait`: wait for background results.");
+			} else {
+				expect(options.customSystemPrompt).toBe(systemPrompt);
+			}
+			expect(options.piMode).toBe(true);
 			expect(options.systemPrompt).toBeUndefined();
 			expect(options.toolNames).toEqual(["read", "bash", "edit", "write", "task", "wait"]);
 			expect(options.restrictToolNames).toBe(true);

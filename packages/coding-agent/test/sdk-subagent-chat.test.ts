@@ -36,7 +36,7 @@ function userTurns(session: AgentSession, userAuthoredOnly = false): string[] {
 		);
 }
 
-function quietOptions(): Partial<CreateAgentSessionOptions> {
+function quietOptions(settings: Readonly<Record<string, unknown>> = {}): Partial<CreateAgentSessionOptions> {
 	return {
 		bindProcessState: false,
 		cacheWarming: "off",
@@ -55,6 +55,7 @@ function quietOptions(): Partial<CreateAgentSessionOptions> {
 			"task.workerThreads": 0,
 			"todo.enabled": false,
 			"todo.reminders": false,
+			...settings,
 		}),
 	};
 }
@@ -218,6 +219,165 @@ describe("SDK subagent chat", () => {
 			releaseFirstStep.resolve();
 			await spawn.catch(() => {});
 			stopReading();
+		}
+	});
+
+	type DispatchCase = {
+		name: string;
+		mode?: "normal" | "restricted";
+		tools?: string[];
+		expectedTools?: string[];
+		shortPrompt?: true;
+		editMode?: "none";
+		structured?: true;
+	};
+
+	it.each<DispatchCase>([
+		{
+			name: "--pi with omitted tools",
+			expectedTools: ["bash", "edit", "read", "write"],
+			shortPrompt: true,
+		},
+		{ name: "--pi with explicit named tools", tools: ["grep"], expectedTools: ["grep"] },
+		{ name: "--pi with explicit empty tools", tools: [], expectedTools: [] },
+		{ name: "normal mode with omitted tools", mode: "normal" },
+		{ name: "non-pi restricted mode with omitted tools", mode: "restricted", expectedTools: [] },
+		{
+			name: "--pi with editing disabled",
+			editMode: "none",
+			expectedTools: ["bash", "read", "write"],
+			shortPrompt: true,
+		},
+		{
+			name: "--pi with an explicit structured result",
+			structured: true,
+			expectedTools: ["bash", "edit", "read", "write", "yield"],
+			shortPrompt: true,
+		},
+	])("dispatches the expected child request: $name", async testCase => {
+		const assignment = "Report the fixture's status.";
+		const sharedContext = "The fixture is an offline smoke sample.";
+		const role = "You are the fixture inspector.";
+		const parentPrompt = "This custom base is only for the parent.";
+		const data = { status: "fixture is ready" };
+		const childRequests: Context[] = [];
+		const childModel = createMockModel({
+			id: "sdk-dispatch-child",
+			handler(context) {
+				// The assignment ends the worker's user turn but is enclosed in the auxiliary label request.
+				if (
+					!context.messages.some(
+						message => message.role === "user" && textOf(message).trimEnd().endsWith(assignment),
+					)
+				) {
+					return { content: ["Fixture inspection"] };
+				}
+				childRequests.push(context);
+				if (context.tools?.some(tool => tool.name === "yield")) {
+					return { content: [{ type: "toolCall", name: "yield", arguments: { data } }] };
+				}
+				return { content: ["Fixture inspection complete."] };
+			},
+		});
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([childModel]);
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({
+			agents: [
+				{
+					name: "task",
+					description: "Inspect the fixture",
+					systemPrompt: role,
+					source: "bundled",
+					model: [`mock/${childModel.id}`],
+					...(testCase.tools === undefined ? {} : { tools: testCase.tools }),
+					blocking: true,
+					memory: false,
+				},
+			],
+			projectAgentsDir: null,
+		});
+		let delegated = false;
+		const parentModel = createMockModel({
+			id: "sdk-dispatch-parent",
+			handler(context) {
+				if (delegated || !context.tools?.some(tool => tool.name === "task")) return { content: ["Noted."] };
+				delegated = true;
+				return {
+					content: [
+						{
+							type: "toolCall",
+							name: "task",
+							arguments: {
+								context: sharedContext,
+								tasks: [
+									{
+										name: CHILD,
+										agent: "task",
+										task: assignment,
+										solutionSpace: "Report the status; do not change the fixture.",
+										...(testCase.structured
+											? {
+													outputSchema: {
+														type: "object",
+														required: ["status"],
+														properties: { status: { type: "string" } },
+													},
+													schemaMode: "strict",
+												}
+											: {}),
+									},
+								],
+							},
+						},
+					],
+				};
+			},
+		});
+		const session = await kit.start({
+			...quietOptions({
+				"task.batch": true,
+				"task.structured": testCase.structured ?? false,
+				"tools.commands": false,
+				...(testCase.editMode ? { "edit.mode": testCase.editMode } : {}),
+			}),
+			model: parentModel,
+			customSystemPrompt: parentPrompt,
+			toolNames: ["task"],
+			restrictToolNames: testCase.mode !== "normal",
+			...(testCase.mode === undefined ? { piMode: true } : {}),
+			sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("sessions")),
+		});
+		await session.prompt("Delegate a fixture inspection.");
+
+		const request = childRequests[0];
+		if (!request) throw new Error("Expected the dispatched assignment to reach the child model");
+		const toolNames = (request.tools ?? []).map(tool => tool.name).sort();
+		if (testCase.expectedTools) {
+			expect(toolNames).toEqual(testCase.expectedTools);
+		} else {
+			expect(toolNames).toEqual(expect.arrayContaining(["bash", "edit", "grep", "read", "write"]));
+			expect(toolNames).not.toContain("yield");
+		}
+		const systemPrompt = request.systemPrompt?.join("\n");
+		expect(systemPrompt).toContain(role);
+		expect(systemPrompt).toContain(sharedContext);
+		expect(systemPrompt).not.toContain(parentPrompt);
+		const baseMarker = "You are a coding assistant in OMP.";
+		if (testCase.shortPrompt) {
+			expect(systemPrompt).toContain(baseMarker);
+			expect(systemPrompt).not.toContain("`task`: delegate");
+			expect(systemPrompt).not.toContain("`wait`: wait");
+		} else {
+			expect(systemPrompt).not.toContain(baseMarker);
+		}
+
+		const taskResult = session.agent.state.messages.findLast(
+			message => message.role === "toolResult" && message.toolName === "task",
+		);
+		expect(taskResult).toMatchObject({ isError: false, details: { results: [{ exitCode: 0 }] } });
+		if (testCase.structured) {
+			expect(taskResult).toMatchObject({
+				details: { results: [{ structuredOutput: { source: "caller", status: "valid", data } }] },
+			});
 		}
 	});
 

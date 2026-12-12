@@ -74,6 +74,7 @@ import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
+import piSystemPrompt from "../prompts/system/pi.md" with { type: "text" };
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
@@ -619,6 +620,7 @@ export interface ExecutorOptions {
 	 * tool, suppressing discovered and always-included capabilities.
 	 */
 	restrictToolNames?: boolean;
+	piMode?: boolean;
 	/** With {@link restrictToolNames}, admit tools registered by the child's bound extensions. */
 	allowRestrictedExtensionTools?: boolean;
 	signal?: AbortSignal;
@@ -5678,7 +5680,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
-	const restrictToolNames = options.restrictToolNames === true;
+	const piDefaults = options.piMode === true && agent.tools === undefined;
+	const restrictToolNames = piDefaults || options.restrictToolNames === true;
 	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
 
 	// Add tools if specified. Unstructured runs never get `yield`, even when
@@ -5690,6 +5693,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		if (agent.spawns !== undefined && !toolNames.includes("task") && !atMaxDepth) {
 			toolNames = [...toolNames, "task"];
 		}
+	} else if (piDefaults) {
+		toolNames = ["read", "bash", "edit", "write"];
 	}
 
 	if (atMaxDepth && toolNames?.includes("task")) {
@@ -5708,7 +5713,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Restricted sessions own their explicit list and are never widened.
 	if (
 		toolNames &&
-		!options.restrictToolNames &&
+		!restrictToolNames &&
 		!toolNames.includes("wait") &&
 		(toolNames.includes("task") || toolNames.includes("bash"))
 	) {
@@ -6198,9 +6203,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					// warm after the subagent settles; the user's `off` still wins.
 					cacheWarming: "streaming",
 					toolNames,
+					customSystemPrompt: piDefaults ? prompt.render(piSystemPrompt, { delegation: false }).trim() : undefined,
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
+					piMode: options.piMode,
 					allowRestrictedExtensionTools: options.allowRestrictedExtensionTools,
 					requireYieldTool: structured,
 					contextFiles: options.contextFiles,

@@ -817,6 +817,7 @@ function buildExecutorOptions(
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
 		restrictToolNames,
+		piMode: session.piMode,
 		// The opt-in belongs to a restricted parent; plan mode restricting an
 		// unrestricted parent's child does not admit extension tools.
 		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,

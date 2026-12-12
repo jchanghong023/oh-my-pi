@@ -15,7 +15,6 @@ import {
 	STRING_VALUE_FLAGS,
 } from "../src/cli/flag-tables";
 import { CliUsageError } from "../src/cli/usage-error";
-import piPrompt from "../src/prompts/system/pi.md" with { type: "text" };
 
 describe("flag consumption agrees with the restart tables", () => {
 	for (const flag of STRING_VALUE_FLAGS) {
@@ -226,7 +225,7 @@ describe("--pi", () => {
 			messages: ["continue"],
 			unrecognizedFlags: [],
 		});
-		expect(parsed.systemPrompt).toBe(piPrompt.trim());
+		expect(parsed.systemPrompt).toContain("`task`: delegate independent work");
 		expect(parsed.noTools).toBe(true);
 		expect(parsed.tools).toEqual(["read", "bash", "edit", "write", "task", "wait"]);
 		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([undefined, undefined, undefined]);
