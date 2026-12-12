@@ -104,6 +104,15 @@ export interface SlashCommandRuntime {
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
 }
 
+/** The conversation and composer that owned an input before extension hooks could yield. */
+export interface TuiSubmissionOrigin {
+	position: ConversationPosition;
+	session: InteractiveModeContext["session"];
+	generation: number;
+	dialogSignal: AbortSignal;
+	focusedAgentId: string | undefined;
+}
+
 /**
  * Runtime for TUI-only handlers (`handleTui`). The TUI dispatcher synthesizes a
  * `SlashCommandRuntime` from `ctx` when a spec has only `handle`.
@@ -116,10 +125,12 @@ export interface TuiSlashCommandRuntime {
 	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
 	draftDetached?: boolean;
-	/** Called once this submission has entered the builtin drawing handler. */
-	onTermDrawDispatch?: () => void;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
+	/** Do not open a local canvas when replaying queued text. */
+	replay?: true;
+	/** Releases submission ordering once a long-running local command owns the input. */
+	onAdmitted?: () => void;
 }
 
 // Handlers are unions of a result-returning and a void-returning function type so a bare

@@ -155,11 +155,9 @@ import {
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import {
+	addTuiTerminalSlashCommand,
 	BUILTIN_SLASH_COMMAND_RESERVED_NAMES,
 	buildTuiBuiltinSlashCommands,
-	buildTuiTermDrawFallback,
-	isTuiTermDrawFallback,
-	TERMDRAW_COMMAND_NAME,
 } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
@@ -1446,7 +1444,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** First queued panel the preview shows; Esc hides earlier ones (they still mount at the settle). */
 	#pendingCommandOutputPreviewFrom = 0;
 	#pendingSlashCommands: SlashCommand[] = [];
-	#termDrawAutocompleteAvailable = false;
 	#slashIconPreset: string | undefined;
 	#baseAutocompleteProvider: AutocompleteProvider | undefined;
 	/** Extension-registered provider factories, applied in registration order (#4919). */
@@ -1674,7 +1671,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	clearTransientSessionUi(options?: { viewOnly?: boolean; sessionReplaced?: boolean }): void {
 		// A focus attach/detach is the terminal's ownership handover for `/task-goal`.
-		if (options?.viewOnly) this.#syncTaskGoalAttachment();
+		if (options?.viewOnly) {
+			this.#syncTaskGoalAttachment();
+			if (this.#baseAutocompleteProvider) this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
+		}
 		this.#hideSessionInfo();
 		this.#working.clear();
 		this.#compactDock.clear();
@@ -2941,36 +2941,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// Commands and aliases resolve before template expansion: skip templates any command token shadows.
 		const commands = [...this.#pendingSlashCommands, ...fileSlashCommands];
-		const termDraw = buildTuiTermDrawFallback(
+		addTuiTerminalSlashCommand(
 			this,
-			() => void this.#inputController.runInlineBuiltin(TERMDRAW_COMMAND_NAME),
+			commands,
+			name => void this.#inputController.runInlineBuiltin(name),
+			slashIconFields("action"),
 		);
-		this.#termDrawAutocompleteAvailable = termDraw !== undefined;
-		const terminalPlugin = !this.shell.native() && this.session.extensionRunner?.getCommand(TERMDRAW_COMMAND_NAME);
-		if (termDraw || terminalPlugin) {
-			// The first ordinary match owns arguments (extension, then custom, then file).
-			// When drawing owns the bare name, expose only its row, but retain that argument path.
-			const sameName = commands.findIndex(command => command.name === TERMDRAW_COMMAND_NAME);
-			if (termDraw) {
-				const argumentCommand = commands[sameName];
-				const fallback = {
-					...termDraw,
-					...slashIconFields("action"),
-					...(argumentCommand && {
-						allowArgs: true,
-						getArgumentCompletions: argumentCommand.getArgumentCompletions,
-						getInlineHint: argumentCommand.getInlineHint,
-					}),
-				};
-				if (sameName === -1) commands.push(fallback);
-				else commands[sameName] = fallback;
-			}
-			if (sameName !== -1) {
-				for (let i = commands.length - 1; i > sameName; i--) {
-					if (commands[i]?.name === TERMDRAW_COMMAND_NAME) commands.splice(i, 1);
-				}
-			}
-		}
 		const reservedNames = new Set(commands.flatMap(command => [command.name, ...(command.aliases ?? [])]));
 		const promptTemplateCommands: SlashCommand[] = this.session.promptTemplates
 			.filter(template => !reservedNames.has(template.name))
@@ -4327,12 +4303,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A focused subagent's view fades the outline so the borrowed session reads as such.
 		this.composer.setBorderColor(color, this.focusedAgentId !== undefined);
 		this.syncComposerState();
-		if (
-			this.#baseAutocompleteProvider &&
-			this.#termDrawAutocompleteAvailable !== isTuiTermDrawFallback(this, `/${TERMDRAW_COMMAND_NAME}`)
-		) {
-			this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
-		}
 	}
 
 	/** Refresh the composer's mode chips and pending cold-resume/model-switch compaction indicator. */

@@ -1,3 +1,4 @@
+import { rm } from "node:fs/promises";
 import * as path from "node:path";
 import type { BunPlugin } from "bun";
 import type { NativeEmbedTarget } from "../../natives/scripts/embed-native";
@@ -8,8 +9,10 @@ const LIBRARY_NAMES: Readonly<Record<string, string>> = {
 	win32: "opentui.dll",
 };
 
-// This is the native path binding in the pinned @opentui/core bundle. Replace
-// it only in standalone builds, since Bun cannot embed a computed package path.
+const OPENTUI_CORE_JS = /[/\\]node_modules[/\\]@opentui[/\\]core[/\\](?!.*[/\\]node_modules[/\\]).+\.js$/;
+
+// Match the binding, not the generated chunk name: Bun cannot embed a
+// computed package path in standalone builds.
 const NATIVE_BINDING = `var module = await import(\`@opentui/core-\${process.platform}-\${process.arch}/index.ts\`);
 var targetLibPath = module.default;`;
 
@@ -23,11 +26,19 @@ export function embedTermDrawNative({ platform, arch }: NativeEmbedTarget): BunP
 	return {
 		name: "omp-embed-termdraw-native",
 		setup(build) {
-			build.onLoad({ filter: /[/\\]@opentui[/\\]core[/\\]index-kgg0v67t\.js$/ }, async ({ path: sourcePath }) => {
+			let replacedIn: string | undefined;
+			build.onLoad({ filter: OPENTUI_CORE_JS }, async ({ path: sourcePath }) => {
 				const source = await Bun.file(sourcePath).text();
-				if (!source.includes(NATIVE_BINDING)) {
-					throw new Error(`Cannot embed the native OpenTUI library: the loader in ${sourcePath} has changed.`);
+				const offset = source.indexOf(NATIVE_BINDING);
+				if (offset === -1) return;
+				const end = offset + NATIVE_BINDING.length;
+				if (replacedIn || source.indexOf(NATIVE_BINDING, end) !== -1) {
+					const first = replacedIn ?? sourcePath;
+					throw new Error(
+						`Cannot embed the native OpenTUI library: multiple loader bindings in ${first}${first === sourcePath ? "" : ` and ${sourcePath}`}.`,
+					);
 				}
+				replacedIn = sourcePath;
 				const libraryName = LIBRARY_NAMES[platform];
 				if (!libraryName) throw new Error(`No native OpenTUI library for ${platform}-${arch}.`);
 				const packageName = `@opentui/core-${platform}-${arch}`;
@@ -55,9 +66,16 @@ export function embedTermDrawNative({ platform, arch }: NativeEmbedTarget): BunP
 					binding += "var targetLibPath = ompOpenTUIAsset;";
 				}
 				return {
-					contents: source.replace(NATIVE_BINDING, () => binding),
+					contents: source.slice(0, offset) + binding + source.slice(end),
 					loader: "js",
 				};
+			});
+			build.onEnd(async result => {
+				if (!result.success || replacedIn) return;
+				// Bun writes the executable before onEnd. Do not leave a broken
+				// standalone binary at the requested output path.
+				if (build.config.compile) await rm(result.outputs[0].path, { force: true });
+				throw new Error("Cannot embed the native OpenTUI library: no loader binding found in @opentui/core.");
 			});
 		},
 	};

@@ -116,6 +116,24 @@ describe("drawing submissions", () => {
 		expect(worker).not.toHaveBeenCalled();
 	});
 
+	it.each([false, true])("replays => /termdraw through a registered plugin (retry: %s)", async willRetry => {
+		const draw = vi.fn(async (_args: string) => {});
+		const h = await setup(pi => {
+			pi.registerCommand("termdraw", { description: "Draw from the extension", handler: draw });
+		});
+		const worker = cancellingWorker();
+		markCompactionPending(h.mode);
+		h.mode.composer.setText("=> /termdraw");
+		await pressEnter(h);
+		expect(draw).not.toHaveBeenCalled();
+
+		h.mode.yieldCompaction = undefined;
+		await h.mode.flushCompactionQueue({ willRetry });
+		expect(draw).toHaveBeenCalledTimes(1);
+		expect(draw).toHaveBeenCalledWith("", expect.anything());
+		expect(worker).not.toHaveBeenCalled();
+	});
+
 	it.each(["enter", "ctrl+enter"] as const)(
 		"runs pending compaction while a canvas opened by %s stays open",
 		async key => {
