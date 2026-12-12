@@ -98,21 +98,21 @@ OMP 的原生 addon 与 WASM grammar MUST 跟随 `OMP_CONFIG_ROOT`、profile 与
 - **WHEN** 设置了 `OMP_CONFIG_ROOT` 或 profile，或在 Linux 公司内网模式运行
 - **THEN** 已解压的 addon 位于持久或 XDG 缓存根；启用内网缓存时，grammar 目录使用 `/dev/shm/omp-<用户编号>`，并与 `getNativeGrammarsDir()` 指向同一位置。
 
-### Requirement: 会话所有权租约目录与降级
+### Requirement: 会话所有权租约由 daemon 协调
 
-Unix 上 OMP MUST 优先在按用户隔离的系统临时目录建立会话 ID 租约。该命名空间无法准备（不安全、只读或无权）时 MUST 降级到配置根下的会话所有权目录，在本进程内固定该降级，并且只记录一次告警。已降级时后续租约 MUST 继续使用降级目录。两个位置都无法建立租约时，会话写入 MUST 失败关闭，并在错误中报告两个位置，MUST NOT 把它当作可恢复的争用。Windows 与测试命名空间 MUST 继续使用原有租约目录。既有旧命名空间 MUST 继续被观察，并在可写时继续获取以兼容旧进程；只读的旧命名空间 MUST 只被观察。既有租约日志与诊断 MUST 保留。
+OMP MUST 通过 omp daemon 的 profile 级会话租约协调跨进程的会话 ID 所有权和活动项目移动。租约按 profile 与 `session:<id>` 区分；daemon 可用时，重复索取 MUST 被拒绝，项目移动 MUST 先冻结相关写入者再发布新路径，连接丢失或 broker 报错时写入 MUST 失败关闭，MUST NOT 退化为无保护写入。没有可达 daemon 时，索取只在本进程 realm 内生效，并在 daemon 出现后补登记；此时 MUST NOT 声称具备跨进程保护。OMP MUST NOT 创建、探测或降级到磁盘上的会话所有权租约目录，既有此类目录 MUST 被忽略。
 
-#### Scenario: 系统临时目录不可用
-- **WHEN** Unix 上系统临时租约目录不安全、只读或无法创建，而配置根下的会话所有权目录可写
-- **THEN** 租约在配置根目录建立，记录一次降级告警；后续新会话继续使用该目录，命令与会话写入正常。
+#### Scenario: daemon 可用时两个进程竞争同一会话
+- **WHEN** 同一 profile 的两个 omp 进程先后写入同一会话 ID
+- **THEN** 第一个进程持有 daemon 租约；第二个进程的索取被拒绝并按既有规则移到新的会话文件，不会混写同一日志。
 
-#### Scenario: 两处都无法建立租约
-- **WHEN** 系统临时目录与配置根下的会话所有权目录都无法建立租约
-- **THEN** 会话启动或写入失败关闭并指出两个位置，不创建或覆盖会话日志，也不把它当作另一进程持有租约。
+#### Scenario: 没有可达 daemon
+- **WHEN** daemon 不可达而进程写入会话
+- **THEN** 该进程只在自身 realm 内记录索取，并在 daemon 出现后补登记；在此之前没有跨进程文件锁，也不会创建磁盘租约目录。
 
-#### Scenario: 旧进程仍持有旧命名空间租约
-- **WHEN** 旧版本进程在既有旧命名空间中持有同一会话 ID 的租约
-- **THEN** 新进程观察到该租约并拒绝重复获取；旧命名空间可写时新进程仍按既有规则参与租约，只读时只观察。
+#### Scenario: 租约连接丢失
+- **WHEN** 已连接 daemon 的租约在写入期间连接丢失或 broker 返回错误
+- **THEN** 会话写入失败关闭并报告错误，不回退到无锁写入或新的磁盘租约目录。
 
 ### Requirement: 常用能力的运行默认值
 

@@ -34,6 +34,8 @@ v19.4.9（`67e3ac158b31c811b126d7e0e201ce62c60001b7`）复核：保留现有本�
 
 v19.4.11（`466650e50829dfbc461ec28540dc2394d9cabe0f`）复核：保留现有本地修复，未发现上游替代。相比 v19.4.10，v19.4.11 的 `crates/` 变更只有 `crates/natives/src/hpatch/mod.rs`，没有改动 Unix 超时的进程身份、VFS 宿主文件池、文档根与固定文件名匹配、fold 的 UTF-8 locale 选择或 xkb 的 memfd 测试。本轮确认的 Rust 变更：`crates/vfs/src/{fs,file}.rs` 仍移除 VFS 宿主文件池；`crates/edit/src/path_policy.rs` 的文档根与固定文件名在 Windows 上按 ASCII 大小写不敏感、Unix 上精确；`crates/builtins/src/fold.rs` 的 UTF-8 测试在 `C.UTF-8` 不可加载时回退 `en_US.UTF-8`；`crates/natives/src/desktop/linux/wayland/xkb.rs` 的 memfd 测试改用 `SYS_memfd_create` 系统调用。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
 
+v19.5.1（`1260b67459232c47a4bfacc979d95c929f6e3525`）复核：本次仅对合并冲突实际触及的上游文件做源码对照，其余条目未逐条重新实测，状态与移除条件不变。上游本版将以磁盘租约目录为载体的会话所有权改为 daemon 内存租约（`packages/coding-agent/src/session/lease-client.ts`；`packages/utils/CHANGELOG.md` 明确删除 `getSessionOwnersDir()`），原 fork-runtime 的租约目录要求已按该架构改写。`session-manager` 的 ACP 关闭只清理原始空会话仍无上游替代：上游 `dropOnCloseIfEmpty()` 不携带 stub 文件与标头身份，也没有命名工作模式的保留规则，保留本地修复。会话导航的精确末端（`exactLeaf`）与 Undo 恢复仍为 fork 行为，v19.5.1 未提供等价选项。
+
 ##### CentOS 7 缺少 C.UTF-8 时 fold 多字节测试按字节计列
 
 - 基线：`466650e50829dfbc461ec28540dc2394d9cabe0f`（v19.4.11；`crates/builtins/src/fold.rs` 的 `utf8_locale()` 在 Linux 固定使用 `C.UTF-8`）。
