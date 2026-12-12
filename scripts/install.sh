@@ -550,7 +550,8 @@ resolve_release_source() {
     RELEASE_TAG="${REF:-$install_tag_default}"
     case "$RELEASE_TAG" in
         ""|.|*..*|*//*|*/|*[!A-Za-z0-9._+/-]*|[!A-Za-z0-9]*)
-            echo "Invalid release tag: $RELEASE_TAG" >&2            exit 1
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
             ;;
     esac
     CNB_RELEASES="https://$CNB_HOST/$install_repo/-/releases"
@@ -853,7 +854,8 @@ assert_safe_state_root() {
             ;;
     esac
     if [ -n "$unsafe" ]; then
-        echo "Refusing to delete omp's state at $1: it contains the home directory (check PI_CONFIG_DIR)"        exit 1
+        echo "Refusing to delete omp's state at $1: it contains the home directory (check PI_CONFIG_DIR)"
+        exit 1
     fi
 }
 # Delete omp's state directories with --purge, or when an interactive user
@@ -866,7 +868,8 @@ remove_state() {
         # XDG paths can also overlap the custom root (including via aliases).
         # Do not recursively purge state when directory ownership is ambiguous.
         echo "Keeping state for custom OMP_CONFIG_ROOT: $state_root"
-        return 0    fi
+        return 0
+    fi
     set --
     state_root="$(normalize_absolute_path "$HOME/${PI_CONFIG_DIR:-.omp}")"
     if [ -d "$state_root" ]; then
