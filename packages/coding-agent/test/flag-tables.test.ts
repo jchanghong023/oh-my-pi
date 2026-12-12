@@ -219,7 +219,7 @@ it.each([
 });
 
 describe("--pi", () => {
-	it("selects the shorter base prompt with the four-tool launch", () => {
+	it("selects the shorter base prompt with the six-tool launch", () => {
 		const parsed = parseArgs(["--pi", "continue"]);
 		expect(parsed).toMatchObject({
 			pi: true,
@@ -228,7 +228,7 @@ describe("--pi", () => {
 		});
 		expect(parsed.systemPrompt).toBe(piPrompt.trim());
 		expect(parsed.noTools).toBe(true);
-		expect(parsed.tools).toEqual(["read", "bash", "edit", "write"]);
+		expect(parsed.tools).toEqual(["read", "bash", "edit", "write", "task", "wait"]);
 		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([undefined, undefined, undefined]);
 	});
 

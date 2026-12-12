@@ -24,7 +24,7 @@ describe("--pi launch prompt", () => {
 			);
 			expect(options.customSystemPrompt).toBe(piPrompt.trim());
 			expect(options.systemPrompt).toBeUndefined();
-			expect(options.toolNames).toEqual(["read", "bash", "edit", "write"]);
+			expect(options.toolNames).toEqual(["read", "bash", "edit", "write", "task", "wait"]);
 			expect(options.restrictToolNames).toBe(true);
 		} finally {
 			authStorage.close();

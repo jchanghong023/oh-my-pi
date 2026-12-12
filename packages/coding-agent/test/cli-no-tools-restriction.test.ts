@@ -123,7 +123,7 @@ describe("--no-tools", () => {
 			expect(piOptions.customSystemPrompt).toBe(piPrompt.trim());
 			expect(piOptions.systemPrompt).toBeUndefined();
 			expect(piOptions.appendSystemPrompt).toContain("appended text");
-			expect(piOptions.toolNames).toEqual(["read", "bash", "edit", "write"]);
+			expect(piOptions.toolNames).toEqual(["read", "bash", "edit", "write", "task", "wait"]);
 			expect(piOptions.restrictToolNames).toBe(true);
 
 			// Control: the same launch without --pi uses the same prompt inputs.

@@ -281,16 +281,16 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
 	}
 
-	// `--pi` fixes the tool surface to the four built-ins and swaps in the shorter base prompt;
+	// `--pi` fixes the tool surface to the six built-ins and swaps in the shorter base prompt;
 	// explicit prompt inputs keep their normal priority.
 	if (result.pi) {
 		if (result.noTools === true || result.tools !== undefined || result.planYolo === true) {
 			throw new CliUsageError(
-				"--pi fixes the tool surface to read, bash, edit, and write; it cannot be combined with --no-tools, --tools, or --plan-yolo.",
+				"--pi fixes the tool surface to read, bash, edit, write, task, and wait; it cannot be combined with --no-tools, --tools, or --plan-yolo.",
 			);
 		}
 		result.noTools = true;
-		result.tools = ["read", "bash", "edit", "write"];
+		result.tools = ["read", "bash", "edit", "write", "task", "wait"];
 		if (result.systemPrompt === undefined && result.systemPromptTemplate === undefined) {
 			result.systemPrompt = piSystemPrompt.trim();
 		}

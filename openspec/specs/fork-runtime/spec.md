@@ -291,13 +291,13 @@ Todo 提示词 MUST 引导模型使用现有任务的精确标题执行 `start`�
 - **WHEN** 用户显式配置 `secrets.enabled` 为 `auto` 或 `on`，并粘贴同样的文本
 - **THEN** 仍按现有流程检测并保护命中的密钥；`on` 的额外扫描行为不变。
 
-### Requirement: `--pi` 固定四工具
+### Requirement: `--pi` 固定六工具
 
-OMP MUST 接受无值启动参数 `--pi`，只对本次启动生效。`--pi` MUST 将主会话工具白名单固定为 `read`、`bash`、`edit`、`write`；模型、工具权限、既有网络策略等其他启动行为 MUST 与普通启动一致。`--pi` MUST NOT 与 `--no-tools`、`--tools` 或 `--plan-yolo` 组合，因为工具面必须固定为四个内置工具。
+OMP MUST 接受无值启动参数 `--pi`，只对本次启动生效。`--pi` MUST 将主会话工具白名单固定为 `read`、`bash`、`edit`、`write`、`task`、`wait`；模型、工具权限、既有网络策略等其他启动行为 MUST 与普通启动一致。`--pi` MUST NOT 提供 `ask`、`vibe_*` 或其他通信工具，子代理能力只限 `task` 派工与 `wait` 等待结果。`--pi` MUST NOT 与 `--no-tools`、`--tools` 或 `--plan-yolo` 组合，因为工具面必须固定为六个内置工具。
 
-#### Scenario: 四工具启动
+#### Scenario: 六工具启动
 - **WHEN** 在普通环境、仅指定 `--offline`、启用 `OMP_OFFLINE` 或两者并用时以 `--pi` 启动
-- **THEN** 主会话可用工具只有 `read`、`bash`、`edit`、`write`；模型与网络策略不变。
+- **THEN** 主会话可用工具只有 `read`、`bash`、`edit`、`write`、`task`、`wait`；不提供 `ask`、`vibe_*` 或其他通信工具；模型与网络策略不变。
 
 #### Scenario: 工具面和计划模式覆盖被拒绝
 - **WHEN** 将 `--pi` 与 `--no-tools`、`--tools` 或 `--plan-yolo` 组合，无论顺序

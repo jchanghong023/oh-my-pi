@@ -16,7 +16,7 @@
 
 ### Added
 
-- Added `omp --pi` to launch with only `read`, `bash`, `edit`, and `write` and a shorter base system prompt; prompt length is not capped and all other startup behavior matches a normal launch.
+- Added `omp --pi` to launch with only `read`, `bash`, `edit`, `write`, `task`, and `wait` and a shorter base system prompt; `task`/`wait` provide basic subagent delegation without communication tools, prompt length is not capped, and all other startup behavior matches a normal launch.
 - Added `allowReadOnlyMCP` for SDK hosts to accept explicitly supplied read-only MCP proxies in a restricted session.
 - Added `createSessionCommands()` for SDK hosts to complete and run session commands, invoke skills, and toggle `/team` with host-managed exit confirmation.
 - Added built-in OpenWiki generation, updates, resumption, and queries for the current project through JavaScript Eval, with `/skill:openwiki` for instructions and `omp openwiki visualize` for local browsing and static export.
@@ -80,7 +80,7 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
-- `omp --pi` now keeps the four-tool surface and the shorter base prompt while loading project context, skills, rules, and `APPEND_SYSTEM.md`; prompt and append overrides are accepted, while `--tools`, `--no-tools`, and `--plan-yolo` conflict with the fixed tool surface.
+- `omp --pi` now keeps the six-tool surface (`read`, `bash`, `edit`, `write`, `task`, `wait`) and the shorter base prompt while loading project context, skills, rules, and `APPEND_SYSTEM.md`; `task`/`wait` add subagent delegation without communication tools, prompt and append overrides are accepted, while `--tools`, `--no-tools`, and `--plan-yolo` conflict with the fixed tool surface.
 - An `ask` request that times out without an answer now shows its result text in collaboration Web views and exports.
 - `browser.allowDownloads()` no longer fails when another agent's `main` tab is open.
 - `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.

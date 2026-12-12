@@ -92,7 +92,7 @@ export const launchHelp = {
 		}),
 		pi: Flags.boolean({
 			description:
-				"Use a shorter base system prompt with only read, bash, edit, and write; all other startup behavior is unchanged",
+				"Use a shorter base system prompt with only read, bash, edit, write, task, and wait; no communication tools",
 		}),
 		"no-judge": Flags.boolean({ description: "Restrict judge calls to the active model's provider" }),
 		"no-spotlight": Flags.boolean({ description: "Restrict Spotlight calls to the active model's provider" }),

@@ -55,6 +55,14 @@ describe("createTools", () => {
 		vi.restoreAllMocks();
 	});
 
+	it("creates the six --pi tools without communication tools", async () => {
+		const requested = ["read", "bash", "edit", "write", "task", "wait"];
+		const names = await toolNames({ restrictToolNames: true }, {}, requested);
+		expect(new Set(names)).toEqual(new Set(requested));
+		expect(names).not.toContain("ask");
+		expect(names).not.toContain("vibe_spawn");
+	});
+
 	it("creates all builtin tools by default", async () => {
 		// Tool-command mounting (default-on) would move discoverables like lsp and web_search into bash commands.
 		const names = await toolNames({}, { "tools.commands": false });
