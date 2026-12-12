@@ -1,6 +1,7 @@
 import { type EditInspection, editInspect } from "@oh-my-pi/pi-natives";
 import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { FileDiagnosticsResult } from "./lsp";
+import type { FormattedWrite } from "./write";
 import type { OutputMeta } from "../output-meta-format";
 import {
 	HASHLINE_TAG_SUFFIX_RE,
@@ -64,6 +65,7 @@ export interface EditToolPerFileResult {
 
 /** Diff, diagnostics, and snapshots returned by an edit. */
 export interface EditToolDetails {
+	formattedWrites?: FormattedWrite[];
 	/** Unified diff of the changes made, if available. */
 	diff: string;
 	/** The file changed, but its diff would exceed the transcript preview budget. */

@@ -83,6 +83,7 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+- Compact mode shows numbered writes alongside edits, uses the available height, and reflects batch formatting. Restored writes also recognize home-relative paths and label submitted or truncated previews.
 - `omp --pi` now keeps the six-tool surface (`read`, `bash`, `edit`, `write`, `task`, `wait`) and the shorter base prompt while loading project context, skills, rules, and `APPEND_SYSTEM.md`; `task`/`wait` add subagent delegation without communication tools, prompt and append overrides are accepted, while `--tools`, `--no-tools`, and `--plan-yolo` conflict with the fixed tool surface.
 - An `ask` request that times out without an answer now shows its result text in collaboration Web views and exports.
 - `browser.allowDownloads()` no longer fails when another agent's `main` tab is open.

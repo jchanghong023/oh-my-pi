@@ -47,6 +47,8 @@ interface WriteTerm {
 	/** The head spins (the call's args are still streaming in). */
 	readonly spinning?: boolean;
 	readonly executable?: boolean;
+	/** Provenance or truncation of a stored content preview. */
+	readonly previewNote?: string;
 }
 
 /** An error message as a detail line: `Error:` dropped, cut, two cells in. */
@@ -134,6 +136,7 @@ function paintWrite(node: UiNode, cx: PaintContext): Block {
 		const source = children.find(child => child.kind === "code");
 		const progress = children.find(child => child.kind === "text");
 		const code = source ? sourceRows(cx, source, term, expanded, inner) : [];
+		if (term.previewNote) lines.push(theme.fg("dim", truncate(term.previewNote, inner)));
 		if (progress) lines.push(theme.fg("muted", replaceTabs(truncate(nodePlain(progress), LINE_MAX))), "", "");
 		lines.push(...code);
 		const section = children.find(child => child.kind === "section");

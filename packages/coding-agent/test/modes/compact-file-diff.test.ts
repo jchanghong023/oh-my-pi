@@ -1,11 +1,17 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { CompactFileDiff, type CompactDiffContext } from "@oh-my-pi/pi-coding-agent/modes/compact-file-diff";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { JOB_RESULT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { UiNode } from "@oh-my-pi/pi-tui";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { Settings } from "../../src/config/settings";
+import { EditTool } from "../../src/edit";
+import * as lspConfig from "../../src/lsp/config";
+import { WriteTool } from "../../src/tools/write";
+import { toolSession } from "../helpers/Ucodingagen27";
 import type { BashToolDetails } from "../../src/tools/details/bash";
 import type { EvalToolDetails } from "../../src/tools/details/eval";
 import { FileChanges } from "../../src/tools/file-changes";
@@ -91,6 +97,86 @@ async function fileChangeDispatch(file: string, before: string | null, after: st
 }
 
 describe("CompactFileDiff live rendering", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it.each(["write", "edit"])(
+		"shows earlier writes after a final %s formats the batch, live and on replay",
+		async last => {
+			initTheme();
+			using tmp = TempDir.createSync("compact-format-");
+			const session = toolSession(tmp.path(), {
+				enableLsp: true,
+				settings: Settings.isolated({
+					"lsp.enabled": true,
+					"lsp.formatOnWrite": true,
+					"lsp.diagnosticsOnWrite": false,
+					"lsp.diagnosticsOnEdit": false,
+				}),
+			});
+			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+				[
+					"formatter",
+					{
+						command: "test-formatter",
+						fileTypes: ["ts"],
+						rootMarkers: [],
+						createClient: () => ({
+							format: async (_path, content) => content.replace("value=1", "value = 1;"),
+							lint: async () => [],
+						}),
+					},
+				],
+			]);
+			const toolCalls = [
+				{ id: "first", name: "write" },
+				{ id: "last", name: last },
+			];
+			const context = (index: number) =>
+				({ toolCall: { batchId: tmp.path(), index, total: 2, toolCalls } }) as AgentToolContext;
+			const tool = new WriteTool(session);
+			const content = [...Array.from({ length: 11 }, (_, i) => `// line ${i + 1}`), "const value=1"].join("\n");
+			const messages: AgentMessage[] = [{ role: "user", content: "Write files", timestamp: 1 }];
+			let available = 30;
+			const live = makeDiff(() => available, messages);
+			const first = await tool.execute("first", { path: "first.ts", content }, undefined, undefined, context(0));
+			const start = { type: "tool_execution_end", toolCallId: "first", toolName: "write", result: first } as const;
+			deliver(live, start);
+			messages.push(resultMessage(start, 2));
+			expect(text(live)).toMatch(/12\s+const value=1/);
+			const result =
+				last === "write"
+					? await tool.execute(
+							"last",
+							{ path: "last.ts", content: "const other = 2;" },
+							undefined,
+							undefined,
+							context(1),
+						)
+					: await new EditTool(session, "patch").execute(
+							"last",
+							{ path: "last.ts", edits: [{ op: "create", diff: "+const other = 2;" }] },
+							undefined,
+							undefined,
+							context(1),
+						);
+			expect(result.isError).not.toBe(true);
+			const end = { type: "tool_execution_end", toolCallId: "last", toolName: last, result } as const;
+			deliver(live, end);
+			expect(await Bun.file(tmp.join("first.ts")).text()).toContain("const value = 1;");
+			expect(text(live)).toMatch(/12\s+const value = 1;/);
+			live.restore(messages);
+			expect(text(live)).toMatch(/12\s+const value = 1;/);
+			messages.push(resultMessage(end, 3));
+			const replay = makeDiff(() => 30, messages);
+			replay.restore(structuredClone(messages));
+			expect(text(replay)).toBe(text(live));
+			available = 8;
+			expect(live.render(80).length).toBeLessThanOrEqual(available);
+			expect(text(live)).not.toContain("const value = 1;");
+		},
+	);
+
 	it("draws the upstream card by default and caps it to the rows", () => {
 		initTheme();
 		const file = path.resolve("a.ts");
@@ -341,8 +427,8 @@ describe("CompactFileDiff live rendering", () => {
 		expect(liveText).toContain("SECOND_NESTED");
 		expect(liveText).toContain("SHELL_CHANGE");
 		expect(liveText).toMatch(/Delete:.*old-file\.ts/);
-		expect(liveText).toMatch(/Create:.*new-file\.ts/);
-		expect(liveText.match(/Create:.*eval-file\.ts/g)).toHaveLength(1);
+		expect(liveText).toMatch(/Write:.*new-file\.ts/);
+		expect(liveText.match(/Write:.*eval-file\.ts/g)).toHaveLength(1);
 		expect(liveText).toContain("EVAL_CHANGE");
 		expect(liveText).toContain("MOVED_CONTENT");
 		expect(liveText).not.toContain("Move:");

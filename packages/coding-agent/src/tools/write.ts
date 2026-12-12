@@ -55,7 +55,7 @@ import { approvalTargetKey } from "./approval-targets";
 import { assertEditableFile } from "./auto-generated-guard";
 import { recoverConflictUriPrefix } from "./conflict-detect";
 import { splitPathAndSel } from "./details/read";
-import type { WriteToolDetails } from "./details/write";
+import type { FormattedWrite, WriteToolDetails } from "./details/write";
 import { docTopicsReadable } from "./doc-topics";
 import { isReadTruncationNotice } from "./hashline-format";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
@@ -75,6 +75,7 @@ import {
 	updateRowByKey,
 	updateRowByRowId,
 } from "./sqlite-reader";
+import { truncateHead } from "./streaming-output";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
@@ -773,6 +774,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			emitWriteProgress(writeBytes, displayPath, absolutePath);
 
 			const before = this.session.recordFileChange ? await readSnapshot(absolutePath) : undefined;
+			const formattedWrites: FormattedWrite[] = [];
+			const filePreview = (text: string): FormattedWrite["filePreview"] => {
+				if (before?.text === text) return null;
+				const { content, truncated } = truncateHead(text);
+				return { content, truncated: truncated === true };
+			};
 			const fileResult = (
 				finalContent: string,
 				bytes: number,
@@ -799,6 +806,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					content: [{ type: "text", text: lines.filter(Boolean).join("\n") }],
 					details: {
 						resolvedPath: absolutePath,
+						filePreview: filePreview(finalContent),
+						...(formattedWrites.length && { formattedWrites }),
 						madeExecutable: madeExecutable || undefined,
 						...(diagnostics && {
 							diagnostics,
@@ -828,7 +837,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				writeContent,
 				signal,
 				undefined,
-				batchRequest,
+				batchRequest && {
+					...batchRequest,
+					formattedWrites,
+					writePreview: text => ({ toolCallId, resolvedPath: absolutePath, filePreview: filePreview(text) }),
+				},
 				dst => deferred?.begin(dst),
 				async committed => {
 					madeExecutable = await maybeMarkExecutableForShebang(absolutePath, committed);

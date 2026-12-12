@@ -43,6 +43,7 @@ import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { isRemoteTextWritable, remoteMirrorPath, remoteMirrorUrl, writeRemoteMirror } from "./remote-mirror";
 import { createLspWritethrough, flushLspWritethroughBatch, type WritethroughCallback, writethroughNoop } from "../lsp";
 import { type FileDiagnosticsResult } from "../tools/details/lsp";
+import type { FormattedWrite } from "../tools/details/write";
 import { notifyWorkspaceWatchedFiles } from "../lsp/client";
 import { FileChangeType } from "../lsp/types";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
@@ -826,6 +827,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const current = open;
 		const editSession = open.native;
 		const batch = getLspBatchRequest(context?.toolCall);
+		const formattedWrites: FormattedWrite[] = [];
 		const resolveCheckoutNotice = createCheckoutNotice(this.session.cwd);
 		const checkoutNotices = new Map<string, string>();
 		let outcome;
@@ -842,7 +844,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 						path: request.path,
 					});
 				}
-				const response = await this.#write(request, current, signal);
+				const response = await this.#write(request, current, formattedWrites, signal);
 				const notice = resolveCheckoutNotice?.({
 					path: request.path,
 					moveTo: request.moveTo,
@@ -857,7 +859,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				throw new ToolError(documentWriteError(documentScope.mode));
 			}
 			if (outcome.isError && batch?.flush) {
-				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal, formattedWrites);
 			}
 		} catch (error) {
 			if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
@@ -870,12 +872,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (outcome.isError) {
 			return {
 				content: [{ type: "text", text: outcome.text }],
-				details: { diff: "", errorKind: outcome.errorKind },
+				details: { diff: "", errorKind: outcome.errorKind, ...(formattedWrites.length && { formattedWrites }) },
 				isError: true,
 			};
 		}
 
 		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		if (details && formattedWrites.length) details.formattedWrites = formattedWrites;
 		const result: AgentToolResult<EditToolDetails, TInput> = {
 			content: [{ type: "text", text: outcome.text }],
 			...(details ? { details } : {}),
@@ -1259,7 +1262,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return { written: request.content };
 	}
 
-	async #write(request: EditWriteRequest, call: EditCall, signal?: AbortSignal): Promise<EditWriteResponse> {
+	async #write(
+		request: EditWriteRequest,
+		call: EditCall,
+		formattedWrites: FormattedWrite[],
+		signal?: AbortSignal,
+	): Promise<EditWriteResponse> {
 		const fetched = call.fetched.get(request.path);
 		if (fetched) return this.#writeRemote(fetched, request, signal);
 		const unfetched = remoteMirrorUrl(request.path);
@@ -1292,7 +1300,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			this.session.bumpFileMutationVersion?.(request.path);
 			const diagnostics =
 				request.flushLsp && request.lspBatchId
-					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
+					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal, formattedWrites)
 					: undefined;
 			return {
 				written: "",
@@ -1330,7 +1338,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			this.session.bumpFileMutationVersion?.(request.moveTo);
 			const diagnostics =
 				request.flushLsp && request.lspBatchId
-					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
+					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal, formattedWrites)
 					: undefined;
 			return {
 				written: request.content,
@@ -1371,7 +1379,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			request.content,
 			signal,
 			Bun.file(request.path),
-			request.lspBatchId ? { id: request.lspBatchId, flush: request.flushLsp } : undefined,
+			request.lspBatchId ? { id: request.lspBatchId, flush: request.flushLsp, formattedWrites } : undefined,
 			destination => {
 				if (destination !== request.path) return undefined;
 				began = true;

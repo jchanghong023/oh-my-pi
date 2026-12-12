@@ -26,6 +26,7 @@ import {
 	unreportedSummary,
 } from "./diagnostics";
 import { type FileDiagnosticsResult, FileFormatResult } from "../tools/details/lsp";
+import type { FormattedWrite } from "../tools/details/write";
 import { notifyFileSaved, splitServers, syncFileContent } from "./servers";
 import { FileChangeType, type LspClient, type ServerConfig } from "./types";
 import { summarizeDiagnosticMessages } from "./utils";
@@ -162,6 +163,7 @@ export async function writethroughNoop(
 
 interface PendingWritethrough {
 	dst: string;
+	writePreview?: LspWritethroughBatchRequest["writePreview"];
 	file?: BunFile;
 	changeType: FileChangeType;
 	/**
@@ -180,6 +182,9 @@ interface RunLspWritethroughOptions {
 interface LspWritethroughBatchRequest {
 	id: string;
 	flush: boolean;
+	/** Earlier writes provide the preview builder; the flushing call collects only changed previews. */
+	writePreview?: (text: string) => FormattedWrite;
+	formattedWrites?: FormattedWrite[];
 }
 
 interface LspWritethroughBatchState {
@@ -210,14 +215,16 @@ export async function flushLspWritethroughBatch(
 	id: string,
 	cwd: string,
 	signal?: AbortSignal,
+	formattedWrites?: FormattedWrite[],
 ): Promise<FileDiagnosticsResult | undefined> {
 	const state = writethroughBatches.get(id);
 	if (!state) {
 		return undefined;
 	}
 	writethroughBatches.delete(id);
-	return (await flushWritethroughBatch(Array.from(state.entries.values()), "", cwd, state.options, signal))
-		.diagnostics;
+	return (
+		await flushWritethroughBatch(Array.from(state.entries.values()), "", cwd, state.options, signal, formattedWrites)
+	).diagnostics;
 }
 
 function mergeDiagnostics(
@@ -667,6 +674,7 @@ async function flushWritethroughBatch(
 	cwd: string,
 	options: ResolvedWritethroughOptions,
 	signal?: AbortSignal,
+	formattedWrites?: FormattedWrite[],
 	getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
 	onCommitted?: WritethroughCommitHook,
 ): Promise<WritethroughResult> {
@@ -710,6 +718,10 @@ async function flushWritethroughBatch(
 			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
 		);
 		finalContents.set(entry.dst, diag.finalContent);
+		// Do not attribute a later, unrelated rewrite of the file to the original call.
+		if (entry.writePreview && content === entry.content && diag.finalContent !== content) {
+			formattedWrites?.push(entry.writePreview(diag.finalContent));
+		}
 		if (entry.dst === requestedDst && diag.formatted) {
 			requestedFormatted = true;
 		}
@@ -784,6 +796,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 							cwd,
 							pending.options,
 							signal,
+							batch.formattedWrites,
 							getDeferred,
 						);
 					} catch (flushError) {
@@ -798,7 +811,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		}
 
 		const state = getOrCreateWritethroughBatch(batch.id, resolvedOptions);
-		state.entries.set(dst, { dst, file, changeType, content });
+		state.entries.set(dst, { dst, file, changeType, content, writePreview: batch.writePreview });
 		if (!batch.flush) {
 			// The flush formats and diagnoses this entry after this call returns, so
 			// these bytes are the call's result: run its hook on them now.
@@ -812,6 +825,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 			cwd,
 			state.options,
 			signal,
+			batch.formattedWrites,
 			getDeferred,
 			onCommitted,
 		);

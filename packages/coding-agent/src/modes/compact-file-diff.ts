@@ -1,7 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { editDiffString } from "@oh-my-pi/pi-natives";
 import { UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
@@ -10,6 +9,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { normalizeToLF, stripBom } from "../edit/normalize";
+import { InternalUrlRouter } from "../internal-urls";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { isUserAuthoredMessage } from "../session/messages";
 import {
@@ -20,14 +20,19 @@ import {
 	type ToolResultFrame,
 } from "../session/transcript/tool-execution";
 import { DIFF_OMITTED_NOTICE, diffStats, type Operation } from "../tools/details/edit";
+import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
+import { resolveToCwd } from "../tools/path-utils";
+import { truncateHead } from "../tools/streaming-output";
 import {
 	bashFileChangeDispatches as fileChangeDispatches,
 	type ToolCommandDispatch,
 	toolCommandDispatches,
 } from "../tools/tool-commands";
 import type { EditBodyPart, EditCard, EditTerm } from "../ui/tools/edit";
+import { type WriteDetails, writePresenter } from "../ui/tools/write";
 import "../ui/styles/tools/block";
 import "../ui/styles/tools/edit";
+import "../ui/styles/tools/write";
 import { shortenPath } from "../utils/render-utils";
 import type { InteractiveModeContext } from "./types";
 
@@ -41,11 +46,15 @@ interface TurnToolDiff {
 	readonly op?: Operation;
 	readonly sourcePath?: string;
 	readonly move?: string;
+	readonly write?: { readonly content: string; readonly note?: string; readonly details: WriteDetails };
 }
 
 interface TurnCall {
 	readonly name: string;
+	args?: unknown;
 	diffs?: readonly TurnToolDiff[];
+	/** A later batch flush can supersede an already persisted write result. */
+	formatted?: boolean;
 }
 
 const NO_DIFFS: readonly TurnToolDiff[] = [];
@@ -223,7 +232,7 @@ export class CompactFileDiff {
 		if (!this.#sameTurn(origin, current)) return;
 		this.#enterTurn(current);
 		if (event.type === "tool_execution_start") {
-			this.#registerCall(event.toolCallId, event.toolName);
+			this.#registerCall(event.toolCallId, event.toolName, event.args);
 			return;
 		}
 		this.#toolOrigins.delete(event);
@@ -289,8 +298,8 @@ export class CompactFileDiff {
 			if (sameTurn) {
 				for (const [id, live] of previous) {
 					const call = this.#calls.get(id);
-					if (call) call.diffs ??= live.diffs;
-					else this.#calls.set(id, live);
+					if (!call || live.formatted) this.#calls.set(id, live);
+					else call.diffs ??= live.diffs;
 				}
 			}
 		}
@@ -300,12 +309,13 @@ export class CompactFileDiff {
 		this.onChange();
 	}
 
-	#registerCall(id: string, name: string): TurnCall {
+	#registerCall(id: string, name: string, args?: unknown): TurnCall {
 		let call = this.#calls.get(id);
 		if (!call) {
 			call = { name };
 			this.#calls.set(id, call);
 		}
+		if (args !== undefined && name === "write") call.args = args;
 		return call;
 	}
 
@@ -313,13 +323,11 @@ export class CompactFileDiff {
 		let hasDiffs = false;
 		for (const block of message.content) {
 			if (block.type !== "toolCall") continue;
-			const call = this.#calls.get(block.id);
 			// A provider can finish local calls before declaring the whole tool sequence.
-			if (call) {
-				this.#calls.delete(block.id);
-				hasDiffs ||= !!call.diffs?.length;
-			}
-			this.#calls.set(block.id, call ?? { name: block.name });
+			const call = this.#registerCall(block.id, block.name, block.arguments);
+			hasDiffs ||= !!call.diffs?.length;
+			this.#calls.delete(block.id);
+			this.#calls.set(block.id, call);
 		}
 		return hasDiffs;
 	}
@@ -327,8 +335,30 @@ export class CompactFileDiff {
 	#recordResult(id: string, name: string, result: unknown, isError?: boolean): boolean {
 		const call = this.#registerCall(id, name);
 		if (call.diffs !== undefined || (!isFileTool(name) && !isSnapshotTool(name))) return false;
-		call.diffs = this.#collectResult(name, result, isError);
-		return call.diffs.length > 0;
+		call.diffs = this.#collectResult(call, result, isError);
+		let changed = call.diffs.length > 0;
+		// The flushing edit/write carries the final text for earlier writes, including
+		// when the formatter restored a file to its original contents.
+		if (
+			isFileTool(name) &&
+			isRecord(result) &&
+			isRecord(result.details) &&
+			Array.isArray(result.details.formattedWrites)
+		) {
+			for (const update of result.details.formattedWrites) {
+				if (!isRecord(update) || typeof update.toolCallId !== "string") continue;
+				const earlier = this.#calls.get(update.toolCallId);
+				if (earlier?.name !== "write" || !earlier.diffs) continue;
+				const previous = earlier.diffs[0];
+				if (previous && (!previous.write || previous.path !== update.resolvedPath)) continue;
+				const changes: TurnToolDiff[] = [];
+				this.#collectDetails(changes, "write", { ...previous?.write?.details, ...update });
+				earlier.diffs = changes;
+				earlier.formatted = true;
+				changed = true;
+			}
+		}
+		return changed;
 	}
 
 	#selectBatch(notify = true): void {
@@ -343,7 +373,14 @@ export class CompactFileDiff {
 				boundary = call;
 			}
 		}
-		if (!last) return;
+		if (!last) {
+			if (this.#batch.length) {
+				this.#batch = NO_DIFFS;
+				this.#resetPreview();
+				if (notify) this.onChange();
+			}
+			return;
+		}
 		const batch: TurnToolDiff[] = [];
 		let inBatch = batchBoundary === undefined;
 		for (const call of this.#calls.values()) {
@@ -422,7 +459,8 @@ export class CompactFileDiff {
 		return false;
 	}
 
-	#collectResult(toolName: string, result: unknown, isError: boolean | undefined): readonly TurnToolDiff[] {
+	#collectResult(call: TurnCall, result: unknown, isError: boolean | undefined): readonly TurnToolDiff[] {
+		const toolName = call.name;
 		if (isSnapshotTool(toolName)) {
 			// The tool can fail after it or a child has already changed a file.
 			const changes: TurnToolDiff[] = [];
@@ -433,7 +471,42 @@ export class CompactFileDiff {
 		if (isError || isToolDiffResultError(result) || !isRecord(result)) return NO_DIFFS;
 		const changes: TurnToolDiff[] = [];
 		this.#collectDetails(changes, toolName, result.details);
+		if (changes.length === 0 && toolName === "write") this.#collectRecordedWrite(changes, call.args, result.details);
 		return changes;
+	}
+
+	#collectRecordedWrite(changes: TurnToolDiff[], args: unknown, details: unknown): void {
+		if (
+			!isRecord(details) ||
+			details.filePreview !== undefined ||
+			details.touchesNoFiles === true ||
+			details.cancelled === true ||
+			isToolDiffResultError(details) ||
+			!isRecord(args) ||
+			typeof args.path !== "string" ||
+			typeof args.content !== "string" ||
+			typeof details.resolvedPath !== "string"
+		)
+			return;
+		const target = details.resolvedPath;
+		const cwd = this.ctx.viewSession.sessionManager.getCwd();
+		// Replay only confirmed local files, never the container of an archive member or database row.
+		try {
+			const submitted = InternalUrlRouter.instance().peelWriteSelector(unwrapHashlineHeaderPath(args.path), "write");
+			const paths = path.win32.isAbsolute(target) && !path.posix.isAbsolute(target) ? path.win32 : path;
+			const resolved =
+				paths === path.win32 && process.platform !== "win32"
+					? paths.resolve(cwd, submitted)
+					: resolveToCwd(submitted, cwd);
+			if (paths.normalize(resolved) !== paths.normalize(target)) return;
+		} catch {
+			return;
+		}
+		const { content, truncated } = truncateHead(args.content);
+		const note = truncated
+			? "Submitted text (truncated; final file was not recorded)"
+			: "Submitted text (final file was not recorded)";
+		this.#appendWrite(changes, target, content, details, note);
 	}
 
 	#collectDispatches(changes: TurnToolDiff[], dispatches: readonly ToolCommandDispatch[], nestedCount?: number): void {
@@ -460,13 +533,21 @@ export class CompactFileDiff {
 		if (isToolDiffResultError(details)) return;
 		if (toolName === "write") {
 			const file = details.resolvedPath;
+			const preview = details.filePreview;
+			if (preview !== undefined) {
+				if (typeof file === "string" && isRecord(preview) && typeof preview.content === "string") {
+					this.#appendWrite(
+						changes,
+						file,
+						preview.content,
+						details,
+						preview.truncated === true ? "Write preview truncated" : undefined,
+					);
+				}
+				return;
+			}
 			if (typeof details.diff !== "string" && typeof file === "string" && typeof nativeWriteContent === "string") {
-				const { diff, firstChangedLine } = editDiffString(
-					"",
-					normalizeToLF(stripBom(nativeWriteContent).text),
-					file,
-				);
-				this.#append(changes, { path: file, op: "create", diff, firstChangedLine }, nestedCount);
+				this.#appendWrite(changes, file, nativeWriteContent, details);
 			} else {
 				this.#append(changes, details, nestedCount, file);
 			}
@@ -477,6 +558,24 @@ export class CompactFileDiff {
 			return;
 		}
 		this.#append(changes, details, nestedCount);
+	}
+
+	#appendWrite(
+		changes: TurnToolDiff[],
+		file: string,
+		content: string,
+		details: Record<string, unknown>,
+		note?: string,
+	): void {
+		changes.push({
+			path: file,
+			diff: "",
+			write: {
+				content: sanitizeText(normalizeToLF(stripBom(content).text)),
+				details: { ...details, resolvedPath: file },
+				note,
+			},
+		});
 	}
 
 	#append(changes: TurnToolDiff[], file: unknown, nestedCount = 0, resolvedPath?: unknown): void {
@@ -630,20 +729,41 @@ export class CompactFileDiff {
 			cached.hyperlinks === hyperlinks
 		)
 			return cached.rows;
-		const node = new UiNode("tool", {
-			role: "omp.tool.edit",
-			name: "edit",
-			status: "done",
-			term: {
-				look: "edit",
-				margin: false,
-				expanded: view === "expanded",
-				edit: { cards: [this.#editCard(change, cwd, view === "header")] } satisfies EditTerm,
-			},
-		});
-		const rows = renderBlock(node, width, { env: staticEnvironment(theme, { hyperlinks }) }).rows;
+		const node = change.write
+			? this.#writeCard(change.path, change.write, view)
+			: new UiNode("tool", {
+					role: "omp.tool.edit",
+					name: "edit",
+					status: "done",
+					term: {
+						look: "edit",
+						margin: false,
+						expanded: view === "expanded",
+						edit: { cards: [this.#editCard(change, cwd, view === "header")] } satisfies EditTerm,
+					},
+				});
+		const rows = node ? renderBlock(node, width, { env: staticEnvironment(theme, { hyperlinks }) }).rows : [];
 		this.#cards.set(change, { width, view, cwd, theme, hyperlinks, rows });
 		return rows;
+	}
+
+	#writeCard(file: string, write: NonNullable<TurnToolDiff["write"]>, view: CardView): UiNode | undefined {
+		// Compact owns the row budget; the transcript's six-line fold must not clip a fitted card.
+		const expanded = view !== "header";
+		const card = writePresenter.result?.(
+			{ content: [], details: write.details },
+			{ expanded, isPartial: false, argsComplete: true, executionStarted: true },
+			{ path: file, content: write.content },
+		);
+		if (!card) return;
+		return new UiNode("tool", {
+			role: "omp.tool.write",
+			name: "write",
+			status: "done",
+			meta: card.head?.meta,
+			term: { ...card.term, margin: false, expanded, previewNote: write.note },
+			children: view === "header" ? undefined : card.body,
+		});
 	}
 
 	render(width: number): readonly string[] {

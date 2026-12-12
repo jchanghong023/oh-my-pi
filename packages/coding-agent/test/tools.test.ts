@@ -1081,6 +1081,42 @@ describe("Coding Agent Tools", () => {
 			expect(getTextOutput(result)).toContain("Successfully wrote");
 			expect(getTextOutput(result)).toContain("write-test.txt");
 			expect(fs.readFileSync(testFile, "utf-8")).toBe("Test content");
+			await Bun.write(testFile, Buffer.from("\uFEFFalpha\r\n", "utf16le"));
+			const overwrite = await writeTool.execute("overwrite", { path: testFile, content: "Replacement" });
+			expect(overwrite.details).not.toHaveProperty("fileDiff");
+			expect(result.details).toMatchObject({ filePreview: { content: "Test content", truncated: false } });
+			expect(overwrite.details).toMatchObject({ filePreview: { content: "Replacement", truncated: false } });
+			expect(await Bun.file(testFile).text()).toBe("Replacement");
+		});
+
+		it("does not read a large replaced file in full just to preview the write", async () => {
+			const filePath = path.join(testDir, "large-write-target.txt");
+			await Bun.write(filePath, "old line\n".repeat(90_000));
+			const originalFile = Bun.file;
+			const fullReads: string[] = [];
+			const fileSpy = vi.spyOn(Bun, "file").mockImplementation((input, options) => {
+				const file = originalFile(input as string, options);
+				if (input !== filePath) return file;
+				return new Proxy(file, {
+					get(target, key) {
+						const value = Reflect.get(target, key, target);
+						if (key === "bytes" || key === "text" || key === "arrayBuffer") {
+							return () => {
+								fullReads.push(key);
+								return value.call(target);
+							};
+						}
+						return typeof value === "function" ? value.bind(target) : value;
+					},
+				});
+			});
+			try {
+				await writeTool.execute("large-overwrite", { path: filePath, content: "small replacement" });
+			} finally {
+				fileSpy.mockRestore();
+			}
+			expect(fullReads).toEqual([]);
+			expect(await Bun.file(filePath).text()).toBe("small replacement");
 		});
 
 		it.skipIf(process.platform === "win32")(
