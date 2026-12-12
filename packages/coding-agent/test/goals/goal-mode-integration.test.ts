@@ -21,11 +21,13 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { signal } from "@oh-my-pi/pi-tui";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import unattendedBlock from "../../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";
@@ -85,7 +87,8 @@ describe("InteractiveMode goal mode integration", () => {
 		const toolRegistry = new Map<string, Tool>(tools.map(tool => [tool.name, tool] as const));
 		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
 		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools, messages: [] } }),
+			// Use the terminal's conversion: the core default discards hidden goal context.
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools, messages: [] }, convertToLlm }),
 			sessionManager: SessionManager.create(cwd, cwd),
 			settings,
 			modelRegistry,
@@ -101,7 +104,9 @@ describe("InteractiveMode goal mode integration", () => {
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),
 		};
-		for (const tool of await createTools(toolSession, ["todo"])) toolRegistry.set(tool.name, tool);
+		for (const tool of await createTools({ ...toolSession, advertiseHeadlessAsk: true }, ["todo", "ask"])) {
+			toolRegistry.set(tool.name, tool);
+		}
 		toolRegistry.set("goal", new GoalTool(toolSession) as unknown as Tool);
 	});
 
@@ -506,9 +511,435 @@ describe("InteractiveMode goal mode integration", () => {
 		await runContinuation();
 
 		const fourth = await fireContinuation();
+		await executeBuiltinSlashCommand("/goal-queue Review the release notes", { ctx: mode });
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
 		expect(fourth.input()).toBeUndefined();
 		submitInput("cleanup");
 		await fourth.done;
+	});
+
+	describe("queued goal handoff", () => {
+		const first = "Inspect the importer";
+		const second = "Audit the export\nAcceptance: report any missing fields.";
+		const third = "/clear stale caches";
+		const finish = "Finish the current goal now";
+		const buffered = "Check the operator's follow-up first";
+		const spend = "Spend the goal's token budget";
+
+		function command(input: string): Promise<unknown> {
+			return executeBuiltinSlashCommand(input, { ctx: mode });
+		}
+
+		async function until(predicate: () => boolean, description: string): Promise<void> {
+			const deadline = performance.now() + 2_000;
+			while (!predicate()) {
+				if (performance.now() >= deadline) throw new Error(`Did not observe ${description}`);
+				await Bun.sleep(1);
+			}
+		}
+
+		function recordRequests(
+			beforeReply?: (objective: string, completing: boolean) => Promise<void> | undefined,
+			failText?: string,
+		) {
+			const requests: { text: string | undefined; tools: string[]; context: string }[] = [];
+			session.agent.streamFn = (_model, context) => {
+				const user = context.messages.findLast(message => message.role === "user");
+				const text =
+					typeof user?.content === "string"
+						? user.content
+						: user?.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+				requests.push({
+					text,
+					tools: (context.tools ?? []).map(tool => tool.name),
+					context: JSON.stringify(context),
+				});
+
+				const goal = session.getGoalModeState()?.goal;
+				const complete = text === finish && goal?.status === "active";
+				const message = createAssistantMessage("Work noted.");
+				if (complete) {
+					message.content = [
+						{ type: "toolCall", id: `complete-${goal.id}`, name: "goal", arguments: { op: "complete" } },
+					];
+					message.stopReason = "toolUse";
+				} else if (text === spend) {
+					message.usage.input = message.usage.totalTokens = 2;
+				}
+
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(async () => {
+					stream.push({ type: "start", partial: message });
+					if (goal && (complete || goal.status === "complete")) await beforeReply?.(goal.objective, complete);
+					if (failText !== undefined && text === failText) {
+						message.stopReason = "error";
+						message.errorMessage = "The model rejected the delivered objective";
+						stream.push({ type: "error", reason: "error", error: message });
+					} else {
+						stream.push({ type: "done", reason: complete ? "toolUse" : "stop", message });
+					}
+				});
+				return stream;
+			};
+			return requests;
+		}
+
+		async function start(commandName = "goal"): Promise<void> {
+			await initMode();
+			vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
+			await session.setActiveToolsByName(["read", "ask"]);
+			const waiter = mode.getUserInput();
+			await command(`/${commandName} ${first}`);
+			await submitInteractiveInput(mode, session, await waiter);
+			await session.waitForIdle();
+		}
+
+		async function expectQueue(...objectives: string[]): Promise<string | undefined> {
+			const status = vi.spyOn(mode, "showStatus");
+			await command("/goal-queue");
+			const listing = status.mock.lastCall?.[0];
+			if (objectives.length === 0) {
+				expect(listing).toBe("Goal queue is empty.");
+			} else {
+				for (const [index, objective] of objectives.entries()) {
+					expect(listing).toContain(`${index + 1}. ${objective}`);
+				}
+			}
+			return listing;
+		}
+
+		it.each(["goal", "goal-autopilot"])(
+			"delivers /%s objectives once and preserves their tool policy",
+			async name => {
+				const releaseCompletion = Promise.withResolvers<void>();
+				const releaseReply = Promise.withResolvers<void>();
+				let completionCall = false;
+				let finalReply = false;
+				const requests = recordRequests((objective, completing) => {
+					if (objective !== first) return;
+					if (completing) {
+						completionCall = true;
+						return releaseCompletion.promise;
+					}
+					finalReply = true;
+					return releaseReply.promise;
+				});
+				await start(name);
+				let handoffInput: Promise<SubmittedUserInput> | undefined;
+				await command(`/goal-queue ${second}`);
+				await session.waitForIdle();
+				await expectQueue(second);
+				expect(requests.map(request => request.text)).toEqual([first]);
+
+				const finishing = session.prompt(finish);
+				try {
+					await until(() => completionCall, "completion tool call");
+					mode.composer.setText(`/goal-queue ${third}`);
+					mode.composer.submit();
+					await mode.waitForSubmissionDispatches();
+					releaseCompletion.resolve();
+					await until(() => finalReply, "final reply following goal completion");
+					expect(session.getGoalModeState()?.goal.status).toBe("complete");
+					expect(requests.every(request => !request.context.includes("Audit the export"))).toBe(true);
+					expect(requests.every(request => !request.context.includes(third))).toBe(true);
+
+					releaseReply.resolve();
+					await finishing;
+					await session.waitForIdle();
+					expect(session.getGoalModeState()).toBeUndefined();
+					await expectQueue(second, third);
+					expect(requests.some(request => request.text === second)).toBe(false);
+
+					mode.composer.setText("My unsent note");
+					handoffInput = mode.getUserInput();
+					// Running another slash command would itself submit and clear this draft.
+					await waitForMicrotasks();
+					expect(session.getGoalModeState()).toBeUndefined();
+					expect(mode.composer.text()).toBe("My unsent note");
+
+					const releaseDrain = Promise.withResolvers<void>();
+					const heldDrain = session.withQueueDrainPaused(() => releaseDrain.promise);
+					try {
+						await session.followUp(buffered);
+						mode.composer.setText("");
+						await expectQueue(second, third);
+						expect(requests.some(request => request.text === second)).toBe(false);
+					} finally {
+						releaseDrain.resolve();
+						await heldDrain;
+					}
+
+					await until(() => requests.some(request => request.text === second), "second objective dispatch");
+					await session.waitForIdle();
+					await expectQueue(third);
+					expect(requests.some(request => request.text === third)).toBe(false);
+
+					await session.prompt(finish);
+					await until(() => requests.some(request => request.text === third), "third objective dispatch");
+					await session.waitForIdle();
+					await session.prompt(finish);
+					await session.waitForIdle();
+					await expectQueue();
+					expect(session.getGoalModeState()).toBeUndefined();
+
+					const objectives = [first, buffered, second, third];
+					const starts = requests.filter(
+						request => request.text !== undefined && objectives.includes(request.text),
+					);
+					expect(starts.map(request => request.text)).toEqual([first, buffered, second, third]);
+					for (const request of starts) {
+						const active = request.text !== buffered;
+						expect(request.tools).toContain("read");
+						expect(request.tools.includes("goal")).toBe(active);
+						expect(request.tools.includes("ask")).toBe(!active || name === "goal");
+					}
+					for (const request of starts.filter(request => request.text === second || request.text === third)) {
+						expect(request.context.includes(JSON.stringify(unattendedBlock.trim()).slice(1, -1))).toBe(
+							name === "goal-autopilot",
+						);
+					}
+				} finally {
+					releaseCompletion.resolve();
+					releaseReply.resolve();
+					await finishing;
+					submitInput("cleanup");
+					await handoffInput;
+				}
+			},
+		);
+
+		it("waits for a background dependency and post-prompt cleanup after goal exit", async () => {
+			const requests = recordRequests();
+			await start();
+			await command(`/goal-queue ${second}`);
+			await session.prompt(finish);
+			await until(() => !session.getGoalModeState(), "first goal exit");
+			const jobs = vi.spyOn(session, "hasUnsettledAsyncJobTree").mockReturnValue(true);
+			const waiter = await armInputWaiter();
+			const cleanup = Promise.withResolvers<void>();
+			try {
+				await until(() => jobs.mock.calls.length > 0, "background dependency check");
+				expect(session.getGoalModeState()).toBeUndefined();
+				session.trackPostPromptTaskForTests(cleanup.promise);
+				jobs.mockReturnValue(false);
+				mode.syncIdleMaintenanceView();
+				await waitForMicrotasks();
+				expect(session.getGoalModeState()).toBeUndefined();
+				cleanup.resolve();
+				await until(() => requests.some(request => request.text === second), "handoff after cleanup");
+				await session.waitForIdle();
+				expect(requests.filter(request => request.text === second)).toHaveLength(1);
+			} finally {
+				cleanup.resolve();
+				submitInput("cleanup");
+				await waiter.done;
+			}
+		});
+
+		it("restarts the full autopilot continuation delay after a composer queue command", async () => {
+			const requests = recordRequests();
+			await start("goal-autopilot");
+			const status = vi.spyOn(mode, "showStatus");
+			vi.useFakeTimers();
+			const waiter = await armInputWaiter();
+			vi.advanceTimersByTime(5_000);
+			const enqueue = `/goal-queue ${second}`;
+			mode.composer.setText(enqueue);
+			mode.composer.submit();
+			await mode.waitForSubmissionDispatches();
+			expect(status).toHaveBeenCalledWith("Queued goal #1.");
+			vi.advanceTimersByTime(9_999);
+			await waitForMicrotasks();
+			expect(waiter.input()).toBeUndefined();
+			vi.advanceTimersByTime(1);
+			await waitForMicrotasks();
+			const input = waiter.input();
+			expect(input).toMatchObject({ customType: "goal-continuation", details: { autopilotContinuation: true } });
+			if (!input) throw new Error("Expected the continuation of the current goal");
+			expect(input.text).toContain(first);
+			expect(input.text).not.toContain(second);
+			vi.useRealTimers();
+			await submitInteractiveInput(mode, session, input);
+			await session.waitForIdle();
+			await expectQueue(second);
+			expect(requests.some(request => request.text === second)).toBe(false);
+		});
+
+		it("keeps queued goals through pause, a rejected replacement, and budget exhaustion", async () => {
+			const requests = recordRequests();
+			await start();
+			const waiter = mode.getUserInput();
+			try {
+				await command(`/goal-queue ${second}`);
+				await command("/goal pause");
+				await command("/goal set Rejected replacement");
+				expect(session.getGoalModeState()?.goal).toMatchObject({ objective: first, status: "paused" });
+				await expectQueue(second);
+				await command("/goal resume");
+				await command("/goal budget 1");
+				await session.prompt(spend);
+				await session.waitForIdle();
+				expect(session.getGoalModeState()?.goal).toMatchObject({ objective: first, status: "budget-limited" });
+				await expectQueue(second);
+				expect(requests.some(request => request.text === second)).toBe(false);
+				await command("/goal budget off");
+				expect(session.getGoalModeState()?.goal).toMatchObject({ objective: first, status: "active" });
+				await session.prompt(finish);
+				await until(
+					() => requests.some(request => request.text === second),
+					"queued goal after resumed goal completed",
+				);
+				await session.waitForIdle();
+			} finally {
+				submitInput("cleanup");
+				await waiter;
+			}
+		});
+
+		it.each(["drop", "replace"])("invalidates the old queue after a successful manual %s", async action => {
+			const requests = recordRequests();
+			await start();
+			await command(`/goal-queue ${second}`);
+			vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+			const replacement = "Investigate the fresh objective";
+			const received = mode.getUserInput();
+			try {
+				if (action === "drop") {
+					await command("/goal drop");
+					await command(`/goal ${replacement}`);
+				} else {
+					await command(`/goal set ${replacement}`);
+				}
+				await expectQueue();
+				await submitInteractiveInput(mode, session, await received);
+				const waiter = mode.getUserInput();
+				try {
+					await session.prompt(finish);
+					await session.waitForIdle();
+					await expectQueue();
+					expect(requests.filter(request => request.text === replacement)).toHaveLength(1);
+					expect(requests.some(request => request.text === second)).toBe(false);
+				} finally {
+					submitInput("cleanup");
+					await waiter;
+				}
+			} finally {
+				submitInput("cleanup");
+				await received;
+			}
+		});
+
+		it("rolls back failed queue starts and lets overlapping retries deliver only the original head", async () => {
+			cfgRetryEnabled.set(session.settings, false);
+			const requests = recordRequests(undefined, second);
+			await start("goal-autopilot");
+			const waiter = mode.getUserInput();
+			const warning = vi.spyOn(mode, "showWarning");
+			const releaseRetry = Promise.withResolvers<void>();
+			try {
+				await command(`/goal-queue ${second}`);
+				await command(`/goal-queue ${third}`);
+				const create = session.goalRuntime.createGoal.bind(session.goalRuntime);
+				vi.spyOn(session.goalRuntime, "createGoal").mockRejectedValueOnce(new Error("Goal creation refused"));
+				await session.prompt(finish);
+				await until(
+					() => warning.mock.calls.some(([message]) => message.includes("Goal creation refused")),
+					"goal creation failure",
+				);
+				expect(await expectQueue(second, third)).toMatch(/failed/i);
+				expect(session.getGoalModeState()).toBeUndefined();
+
+				vi.spyOn(modelRegistry, "getApiKey").mockRejectedValueOnce(new Error("Initial delivery refused"));
+				await command("/goal-queue retry");
+				await until(
+					() => warning.mock.calls.some(([message]) => message.includes("Initial delivery refused")),
+					"initial delivery failure",
+				);
+				expect(await expectQueue(second, third)).toMatch(/failed/i);
+				expect(session.getGoalModeState()).toBeUndefined();
+				expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "ask"]));
+				expect(session.getActiveToolNames()).not.toContain("goal");
+
+				await session.prompt("Another idle cycle");
+				expect(requests.some(request => request.text === second || request.text === third)).toBe(false);
+
+				let retryStarted = false;
+				vi.spyOn(session.goalRuntime, "createGoal").mockImplementationOnce(async input => {
+					retryStarted = true;
+					await releaseRetry.promise;
+					return create(input);
+				});
+				await command("/goal-queue retry");
+				await until(() => retryStarted, "overlapping retry window");
+				await command("/goal-queue retry");
+				await expectQueue(second, third);
+				releaseRetry.resolve();
+
+				await until(() => requests.some(request => request.text === second), "retried objective dispatch");
+				await session.waitForIdle();
+				expect(session.messages).toContainEqual(
+					expect.objectContaining({
+						role: "assistant",
+						errorMessage: "The model rejected the delivered objective",
+					}),
+				);
+				await command("/goal-queue retry");
+				await expectQueue(third);
+				expect(requests.filter(request => request.text === second)).toHaveLength(1);
+				expect(requests.some(request => request.text === third)).toBe(false);
+				expect(session.getGoalModeState()?.goal.objective).toBe(second);
+			} finally {
+				releaseRetry.resolve();
+				submitInput("cleanup");
+				await waiter;
+			}
+		});
+
+		it.each(["clear", "replace"])("discards an in-flight start after manual %s", async action => {
+			const requests = recordRequests();
+			await start();
+			const waiter = mode.getUserInput();
+			let delivering = false;
+			const release = Promise.withResolvers<void>();
+			const returned = Promise.withResolvers<void>();
+			const deliver = session.startQueuedGoal.bind(session);
+			vi.spyOn(session, "startQueuedGoal").mockImplementationOnce(async (...args) => {
+				delivering = true;
+				await release.promise;
+				try {
+					return await deliver(...args);
+				} finally {
+					returned.resolve();
+				}
+			});
+
+			try {
+				await command(`/goal-queue ${second}`);
+				await session.prompt(finish);
+				await until(() => delivering, "start awaiting delivery");
+				const replacement = "Investigate a later objective";
+				if (action === "replace") await command(`/goal set ${replacement}`);
+				else await command("/goal-queue clear");
+				release.resolve();
+				await returned.promise;
+				if (action === "replace") {
+					await submitInteractiveInput(mode, session, await waiter);
+					expect(session.getGoalModeState()?.goal.objective).toBe(replacement);
+					expect(requests.filter(request => request.text === replacement)).toHaveLength(1);
+				} else {
+					await until(() => !session.getGoalModeState(), "withdrawal of the unsubmitted goal");
+					await session.prompt("Ordinary work after clearing the queue");
+				}
+				await session.waitForIdle();
+				await expectQueue();
+				expect(requests.some(request => request.text === second)).toBe(false);
+			} finally {
+				release.resolve();
+				submitInput("cleanup");
+				await waiter;
+			}
+		});
 	});
 
 	describe("autopilot goal continuations", () => {

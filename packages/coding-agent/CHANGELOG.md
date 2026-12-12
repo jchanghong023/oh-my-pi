@@ -16,6 +16,7 @@
 
 ### Added
 
+- Added terminal `/goal-queue <objective>` to line up goals one at a time behind the current `/goal`, `/goal-autopilot`, or `/task-goal`. The next goal starts in the same mode after the current one completes and the session is idle. Use `/goal-queue` to list waiting goals, `clear` to discard them, or `retry` to retry a failed start. Waiting goals are not saved when you leave the session.
 - Added `/termdraw` for full-screen character drawing in text terminals. Insert a drawing anywhere in the current draft without sending, or cancel without losing your place. An enabled `/termdraw` plugin still takes priority; the built-in works offline in supported standalone builds.
 - Added `omp --pi` to launch with only `read`, `bash`, `edit`, `write`, `task`, and `wait` and a shorter base system prompt; `task`/`wait` provide basic subagent delegation without communication tools, prompt length is not capped, and all other startup behavior matches a normal launch.
 - Added `allowReadOnlyMCP` for SDK hosts to accept explicitly supplied read-only MCP proxies in a restricted session.
@@ -86,6 +87,7 @@
 - An `ask` request that times out without an answer now shows its result text in collaboration Web views and exports.
 - `browser.allowDownloads()` no longer fails when another agent's `main` tab is open.
 - `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.
+- Pressing Esc before the first reply now pauses `/task-goal` or a goal with waiting objectives instead of rewinding the conversation and losing the queue.
 - `/task-goal` acceptance that was deferred while you viewed a worker now runs once when you return to the main session idle, instead of staying stuck on “running”.
 - Taking a queued scheduled prompt back (including via RPC) now cancels its schedule, so the text is not sent again automatically.
 - Forking an SDK session while Team mode is active now suspends and restores Team like new/branch, instead of being blocked.

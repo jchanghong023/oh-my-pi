@@ -138,8 +138,7 @@ const REMOTE_CLIPBOARD_STATUS =
 	"Clipboard here belongs to the SSH host — use your terminal's paste shortcut to paste from your machine";
 
 /**
- * Slash commands that may carry secrets in their arguments should never be
- * persisted to history.
+ * Keep secret-bearing commands and terminal goal-queue submissions out of history.
  *
  * - /login accepts three callback forms (redirect URL, query string, raw auth
  *   code) — all can contain OAuth code=/state= params.
@@ -158,6 +157,7 @@ export function shouldSkipHistory(slashText: string): boolean {
 	const sep = firstWs === -1 ? firstColon : firstColon === -1 ? firstWs : Math.min(firstWs, firstColon);
 	const name = sep === -1 ? body : body.slice(0, sep);
 	const hasArgs = sep !== -1;
+	if (name === "goal-queue") return true;
 	// /login <anything> — parseCallbackInput() accepts redirect URLs, query
 	// strings (?code=...), and raw auth codes, all of which carry secrets.
 	if (name === "login" && hasArgs) return true;
@@ -237,6 +237,7 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	...WORK_MODE_IDS,
 	"goal",
 	"goal-autopilot",
+	"goal-queue",
 	"guided-goal",
 	"tan",
 	"btw",
@@ -364,6 +365,10 @@ export class InputController {
 	#submissionHookOrder: Promise<void> = Promise.resolve();
 	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
+
+	get hasSubmissionDispatches(): boolean {
+		return this.#submissionDispatches.size !== 0;
+	}
 
 	/** Return the last full editor snapshot delivered by its change contract. */
 	getDraftText(): string {
@@ -1744,6 +1749,17 @@ export class InputController {
 		return Boolean(text || images?.length || richText?.length);
 	}
 
+	/** Consume real goal-queue input locally before input hooks or destination routing. */
+	#runGoalQueueCommand(
+		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		liveDraft = false,
+	): Promise<string | boolean> | undefined {
+		const { text } = draft;
+		if (!text.startsWith("/goal-queue") || parseSlashCommand(text)?.name !== "goal-queue") return undefined;
+		if (liveDraft) this.#clearDraft();
+		return executeBuiltinSlashCommand(text, { ctx: this.ctx, input: draft, draftDetached: true });
+	}
+
 	setupEditorSubmitHandler(): void {
 		const submit = async (
 			raw: string,
@@ -1770,6 +1786,11 @@ export class InputController {
 			const hasPendingImages = Boolean(inputImages?.length);
 			// The user is at the keyboard: peers this instance is talking to get a fresh wake budget.
 			if (text || hasPendingImages || richText?.length) agentMesh()?.noteUserInput();
+			const goalQueue = this.#runGoalQueueCommand(draft);
+			if (goalQueue) {
+				await goalQueue;
+				return;
+			}
 			if (
 				(!isSettingsInitialized() || cfgEmojiAutocomplete.get(settings)) &&
 				text &&
@@ -2978,6 +2999,12 @@ export class InputController {
 		const draft = this.#captureDraft(composer.expandedText().trim(), composer.richText());
 		const { text, richText, images, imageLinks } = draft;
 		if (!text && !images && !richText?.length) return;
+
+		const goalQueue = this.#runGoalQueueCommand(draft, true);
+		if (goalQueue) {
+			await goalQueue;
+			return;
+		}
 
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {

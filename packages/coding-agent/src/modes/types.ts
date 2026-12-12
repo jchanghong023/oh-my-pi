@@ -1272,6 +1272,7 @@ export interface InteractiveModeContext {
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 		options?: GoalCommandOptions,
 	): Promise<boolean>;
+	handleGoalQueueCommand(objective: string): void;
 	handleGuidedGoalCommand(
 		rest?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,

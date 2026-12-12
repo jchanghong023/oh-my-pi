@@ -550,6 +550,18 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	vibeModeToggle(),
 	...WORK_MODE_IDS.map(vibeModeToggle),
 	GOAL_MODE_SLASH_COMMAND,
+	{
+		name: "goal-queue",
+		icon: "goal",
+		description: "Queue goals to start after the current goal completes; list, clear, or retry waiting goals",
+		inlineHint: "[<objective> | clear | retry]",
+		allowArgs: true,
+		handleTui: (command, runtime) => {
+			if (refuseImages(command, runtime)) return;
+			clearSubmittedText(runtime);
+			runtime.ctx.handleGoalQueueCommand(command.args);
+		},
+	},
 	TASK_GOAL_SLASH_COMMAND,
 	{
 		...GOAL_MODE_SLASH_COMMAND,

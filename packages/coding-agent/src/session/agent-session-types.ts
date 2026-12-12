@@ -530,6 +530,8 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp" | "aside";
 	/** A deferred submission may be superseded before it reaches the agent. */
 	isStillCurrent?: () => boolean;
+	/** Internal goal queue dispatch: idle only, never restore to the editor, notify when the turn goes live. */
+	onGoalQueueDelivered?: () => void;
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
 	/** Internal terminal report turn: no tool dispatch or model follow-up. */
@@ -646,6 +648,7 @@ export interface SendUserMessageOptions {
 	idleOnly?: boolean;
 	/** Deferred submission may be superseded before it reaches the agent. */
 	isStillCurrent?: () => boolean;
+	onGoalQueueDelivered?: PromptOptions["onGoalQueueDelivered"];
 	/** Internal `/task-goal set` version: an in-memory user message that never lifts a manual pause. */
 	taskGoalSet?: string;
 	/** Internal task-goal continuation: agent-attributed user input the supervisor sent. */

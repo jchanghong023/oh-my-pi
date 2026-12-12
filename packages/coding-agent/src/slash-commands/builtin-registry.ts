@@ -384,6 +384,9 @@ async function dispatchBuiltinSlashCommand(
 	command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name),
 ): Promise<string | boolean> {
 	if (!command) return false;
+	// Direct goal-queue submissions never enter a message queue; a replayed
+	// invocation is literal message text (for example, the body of `/queue`).
+	if (runtime.replay && command.name === "goal-queue") return parsed.text;
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	if (runtime.inline) {
 		if (!command.inline || command.name !== parsed.name) return false;

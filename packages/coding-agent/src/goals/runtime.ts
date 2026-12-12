@@ -400,11 +400,13 @@ export class GoalRuntime {
 		objective: string;
 		tokenBudget?: number;
 		origin?: "goal-autopilot";
+		isStillCurrent?: () => boolean;
 	}): Promise<GoalModeState> {
 		const objective = input.objective.trim();
 		if (!objective) throw new Error("objective is required when op=create");
 		validateTokenBudget(input.tokenBudget);
 		return await this.#withAccounting(async () => {
+			if (input.isStillCurrent?.() === false) throw new Error("Goal start cancelled.");
 			const existing = this.#host.getState();
 			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
 				throw new Error("cannot create a new goal because this session already has a goal");
@@ -473,6 +475,16 @@ export class GoalRuntime {
 			this.#budgetReportedFor = undefined;
 			await this.#commitState(state, { persist: "goal_paused" });
 			return state;
+		});
+	}
+
+	/** Roll back only the goal whose initial prompt never made it to the agent. Not a user drop. */
+	async discardUndeliveredGoal(id: string): Promise<boolean> {
+		return this.#withAccounting(async () => {
+			if (this.#host.getState()?.goal.id !== id) return false;
+			this.clearAccounting();
+			await this.#commitState(undefined, { persist: "none", emit: false });
+			return true;
 		});
 	}
 

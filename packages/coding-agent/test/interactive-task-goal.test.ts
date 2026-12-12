@@ -10,14 +10,17 @@
  * message roles, and which messages reach the session log end to end.
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
-import { type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as agentCore from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Context, ImageContent, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockCall, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { ExtensionUISelectItem } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TaskGoalConfig, TaskGoalPhase, TaskGoalVerdict } from "@oh-my-pi/pi-coding-agent/session/task-goal";
 import {
 	cfgTaskGoalIntervalSeconds,
@@ -274,6 +277,293 @@ describe("InteractiveMode /task-goal", () => {
 
 	afterEach(() => {
 		VibeSessionRegistry.resetGlobalForTests();
+	});
+
+	describe("/goal-queue with supervised goals", () => {
+		const first = "Ship the importer.";
+		const next = "Document the importer.\nAcceptance:\n- Include a migration example.";
+		const last = "clear stale release notes";
+		const empty = "Goal queue is empty.";
+
+		it.each([
+			{ name: "Team", variant: VARIANTS[0]!, extraReviews: 2 },
+			{ name: "Vibe", variant: VIBE_VARIANT, extraReviews: 0 },
+		])("$name: hands off only after all $extraReviews extra reviews", async ({ variant, extraReviews }) => {
+			const releasePrimary = Promise.withResolvers<void>();
+			const acceptanceCount = extraReviews + 1;
+			const passes = Array.from({ length: acceptanceCount + 1 }, () => Promise.withResolvers<void>());
+			const primary = installPrimary(h, async call => {
+				if (call === 0) await releasePrimary.promise;
+				return `Finished delivery ${call + 1}.`;
+			});
+			configure(h.session.settings, { reviewCount: extraReviews, intervalSeconds: 0 });
+			await open(h, variant);
+			await h.session.sessionManager.ensureOnDisk();
+			const reviews = installReviews(async call => {
+				await passes[call - 1]?.promise;
+				return { kind: "pass" };
+			});
+
+			const setting = submit(h, "/task-goal set " + first);
+			try {
+				await waitUntil(() => primary.calls.length === 1, "the initial work to start");
+				await submit(h, "/goal-queue " + next);
+				await waitForStatus(h, "Queued goal #1.");
+				await submit(h, "/goal-queue " + last);
+				await submit(h, "/goal-queue");
+				const listing = (await waitForStatus(h, /2[.)]\s+clear stale release notes/)).join("\n");
+				expect(listing).toMatch(
+					/1[.)]\s+Document the importer[\s\S]+Include a migration example[\s\S]+2[.)]\s+clear stale release notes/,
+				);
+				expect(userTexts(h.session)).toEqual([first]);
+
+				releasePrimary.resolve();
+				await setting;
+				const before = await readSessionLog(h);
+				expect(before.jsonl).not.toContain("Document the importer");
+				expect(before.jsonl).not.toContain(last);
+				for (let i = 0; i < acceptanceCount; i++) {
+					await waitUntil(() => reviews.calls.length > i, `review ${i + 1} of the first goal`);
+					expect(reviews.calls[i]!.prompt).toContain(first);
+					expect(reviews.calls[i]!.prompt).not.toContain("Document the importer");
+					expect(reviews.calls[i]!.prompt).not.toContain(last);
+					expect(primary.calls).toHaveLength(1);
+					expect(userTexts(h.session)).toEqual([first]);
+					if (extraReviews === 0) {
+						h.term.type("x");
+						await waitUntil(() => h.mode.composer.text() === "x", "the unsubmitted draft");
+					}
+					passes[i]!.resolve();
+				}
+
+				if (extraReviews === 0) {
+					// Clearing a draft is not a new turn and must be enough to unblock the handoff.
+					await waitForStatus(h, "目标已完成");
+					expect(primary.calls).toHaveLength(1);
+					expect(h.mode.composer.text()).toBe("x");
+					h.term.press("backspace");
+				}
+				await waitUntil(() => reviews.calls.length > acceptanceCount, "the next goal's initial review");
+				expect(primary.calls).toHaveLength(2);
+				expect(callUserTexts(primary.calls[1]!).at(-1)).toBe(next);
+				expect(userTexts(h.session)).toEqual([first, next]);
+				const nextReview = reviews.calls[acceptanceCount]!.prompt;
+				expect(nextReview).toContain(next);
+				expect(nextReview).toContain("Finished delivery 2.");
+				expect(nextReview).not.toContain(first);
+				expect(nextReview).not.toContain(last);
+
+				passes[acceptanceCount]!.resolve();
+				await waitUntil(
+					() => reviews.calls.length === acceptanceCount * 3,
+					"the three goals to get their own complete review sequences",
+				);
+				await waitForStatus(h, "目标已完成");
+				expect(primary.calls.map(call => callUserTexts(call).at(-1))).toEqual([first, next, last]);
+				expect(userTexts(h.session)).toEqual([first, next, last]);
+				const after = await readSessionLog(h);
+				expect(after.jsonl).not.toContain("Document the importer");
+				expect(after.jsonl).not.toContain(last);
+				expect(persistedUserTexts(after.entries)).toEqual([]);
+				await submit(h, "/goal-queue");
+				await waitForStatus(h, empty);
+			} finally {
+				releasePrimary.resolve();
+				for (const pass of passes) pass.resolve();
+			}
+		});
+
+		it("keeps the queue through pause, pending and missing-item work on the first goal", async () => {
+			const missing = "Add the importer's migration test.";
+			const interruptedPass = Promise.withResolvers<void>();
+			const finalPass = Promise.withResolvers<void>();
+			const primary = immediatePrimary(h);
+			configure(h.session.settings, { reviewCount: 0 });
+			await open(h, VIBE_VARIANT);
+			const reviews = installReviews(async call => {
+				if (call === 1) await interruptedPass.promise;
+				if (call === 2) return undefined;
+				if (call === 3) return { kind: "continue", message: missing };
+				if (call === 4) await finalPass.promise;
+				return { kind: "pass" };
+			});
+
+			try {
+				await submit(h, "/task-goal set " + first);
+				await waitForStatus(h, "监督验收中");
+				await submit(h, "/goal-queue " + next);
+				await waitForStatus(h, "Queued goal #1.");
+				await pressEscape(h);
+				await waitForStatus(h, "目标已暂停");
+				interruptedPass.resolve();
+				await submit(h, "/task-goal set");
+				await waitForStatus(h, /Usage: \/task-goal set/);
+				await submit(h, "/goal-queue");
+				await waitForStatus(h, /1[.)]\s+Document the importer/);
+				expect(primary.calls).toHaveLength(1);
+
+				await submit(h, "Continue the importer work.");
+				await waitForStatus(h, "待复核");
+				expect(primary.calls).toHaveLength(2);
+				await submit(h, "Check the remaining acceptance criteria.");
+				await waitUntil(() => reviews.calls.length === 4, "the review after missing-item work");
+				expect(primary.calls).toHaveLength(4);
+				expect(callUserTexts(primary.calls[3]!).at(-1)).toBe(withUnattendedBlock(missing));
+				expect(reviews.calls.every(call => call.prompt.includes(first))).toBe(true);
+				expect(reviews.calls.some(call => call.prompt.includes("Document the importer"))).toBe(false);
+				expect(userTexts(h.session)).not.toContain(next);
+
+				finalPass.resolve();
+				await waitUntil(() => reviews.calls.length === 5, "the follow-up goal's independent review");
+				await waitForStatus(h, "目标已完成");
+				expect(callUserTexts(primary.calls[4]!).at(-1)).toBe(next);
+				expect(reviews.calls[4]!.prompt).toContain(next);
+			} finally {
+				interruptedPass.resolve();
+				finalPass.resolve();
+			}
+		});
+
+		it.each(["queue clear", "goal clear", "replacement", "mode exit", "history move", "session reopen"] as const)(
+			"%s invalidates waiting work before a late pass returns",
+			async boundary => {
+				const latePass = Promise.withResolvers<void>();
+				const primary = immediatePrimary(h);
+				const replacement = "Publish the revised import guide.";
+				configure(h.session.settings, { reviewCount: 0 });
+				await open(h, VIBE_VARIANT);
+				const reviews = installReviews(async call => {
+					if (call === 1) await latePass.promise;
+					return { kind: "pass" };
+				});
+				let earlier: string | null = null;
+				if (boundary === "history move") {
+					await submit(h, "Create a history checkpoint.");
+					earlier = h.session.sessionManager.getLeafId();
+					expect(earlier).toBeTruthy();
+				}
+
+				await submit(h, "/task-goal set " + first);
+				await waitUntil(() => reviews.calls.length === 1, "the review to start");
+				await submit(h, "/goal-queue " + next);
+				await waitForStatus(h, "Queued goal #1.");
+				const callsBeforeBoundary = primary.calls.length;
+				try {
+					switch (boundary) {
+						case "queue clear":
+							await submit(h, "/goal-queue clear");
+							break;
+						case "goal clear":
+							await submit(h, "/task-goal clear");
+							break;
+						case "replacement":
+							await submit(h, "/task-goal set " + replacement);
+							break;
+						case "mode exit":
+							await submit(h, "/vibe");
+							await waitForStatus(h, "Vibe mode disabled.");
+							await submit(h, "/vibe");
+							break;
+						case "history move": {
+							const later = h.session.sessionManager.getLeafId()!;
+							expect(await h.session.navigateTree(earlier!, { exactLeaf: true })).toMatchObject({
+								cancelled: false,
+							});
+							expect(await h.session.navigateTree(later, { exactLeaf: true })).toMatchObject({
+								cancelled: false,
+							});
+							break;
+						}
+						case "session reopen": {
+							await expect(h.session.newSession()).rejects.toThrow(/Exit vibe mode first/i);
+							await submit(h, "/goal-queue");
+							await waitForStatus(h, /1[.)]\s+Document the importer/);
+							await submit(h, "/vibe");
+							await waitForStatus(h, "Vibe mode disabled.");
+							const { sessionManager } = h.session;
+							await sessionManager.ensureOnDisk();
+							const original = sessionManager.getSessionFile()!;
+							expect(await h.session.newSession()).toBe(true);
+							expect(await h.session.switchSession(original, { keepModel: true })).toBe(true);
+							break;
+						}
+					}
+
+					latePass.resolve();
+					if (boundary === "queue clear" || boundary === "replacement") {
+						await waitForStatus(h, "目标已完成");
+					}
+					await submit(h, "/goal-queue");
+					await waitForStatus(h, empty);
+					expect(primary.calls).toHaveLength(callsBeforeBoundary + (boundary === "replacement" ? 1 : 0));
+					if (boundary === "replacement") {
+						expect(callUserTexts(primary.calls.at(-1)!).at(-1)).toBe(replacement);
+					}
+					expect(userTexts(h.session)).not.toContain(next);
+				} finally {
+					latePass.resolve();
+				}
+			},
+		);
+
+		it("rejects an addition from a worker view and preserves the main queue on return", async () => {
+			const latePass = Promise.withResolvers<void>();
+			const primary = immediatePrimary(h);
+			const workerModel = createMockModel();
+			const worker = new AgentSession({
+				agent: new Agent({
+					initialState: { model: h.model, systemPrompt: [], tools: [], messages: [] },
+					streamFn: workerModel.stream,
+				}),
+				agentKind: "sub",
+				agentId: "goal-queue-worker",
+				sessionManager: SessionManager.inMemory(h.dir),
+				settings: Settings.isolated(),
+				modelRegistry: h.modelRegistry,
+			});
+			const registry = AgentRegistry.global();
+			const ref = registry.register({
+				id: "goal-queue-worker",
+				displayName: "goal-queue-worker",
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: worker,
+			});
+			try {
+				configure(h.session.settings, { reviewCount: 0 });
+				await open(h, VARIANTS[0]!);
+				installReviews(async call => {
+					if (call === 1) await latePass.promise;
+					return { kind: "pass" };
+				});
+				await submit(h, "/task-goal set " + first);
+				await waitForStatus(h, "监督验收中");
+				await submit(h, "/goal-queue " + next);
+				await waitForStatus(h, "Queued goal #1.");
+
+				await h.mode.focusAgentSession(ref.id);
+				expect(h.mode.viewSession).toBe(worker);
+				await submit(h, "/goal-queue Do not run this from worker view.");
+				await waitForStatus(h, /main session/i);
+				expect(workerModel.calls).toHaveLength(0);
+				await h.mode.unfocusSession();
+				await submit(h, "/goal-queue");
+				await waitForStatus(h, /1[.)]\s+Document the importer/);
+
+				latePass.resolve();
+				await waitUntil(() => primary.calls.length === 2, "the main session to take its queued goal");
+				await waitForStatus(h, "目标已完成");
+				expect(userTexts(h.session)).toEqual([first, next]);
+				expect(workerModel.calls).toHaveLength(0);
+				await submit(h, "/goal-queue");
+				await waitForStatus(h, empty);
+			} finally {
+				latePass.resolve();
+				await h.mode.unfocusSession();
+				registry.unregister(ref.id, ref);
+				await worker.dispose();
+			}
+		});
 	});
 
 	it("shows exactly the three review settings and applies edits to the next review sequence", async () => {
