@@ -86,7 +86,7 @@ test("compact automatic thinking distinguishes pending, low and high in the mode
 			const bar = preview(undefined);
 			for (const level of [undefined, "low", "high"]) {
 				facts.set({ ...facts(), autoResolvedLevel: level });
-				const effort = level ? symbols.symbol(`thinking.${level}`).split(" ")[0] : "";
+				const effort = level ? ` ${symbols.symbol(`thinking.${level}`).split(" ")[0]}` : "";
 				expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${auto}${effort} Opus`);
 			}
 		} finally {
@@ -125,6 +125,31 @@ test("a pinned thinking level is a suffix by default and folds into the icon whe
 			const folded = row();
 			expect(folded.indexOf("high")).toBeLessThan(folded.indexOf("Opus"));
 			expect(folded).not.toContain(dot);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("compact pinned thinking keeps its icon separated from the model name", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
+	const { symbols } = env.theme();
+	const settings: StatusLineSettings = {
+		preset: "custom",
+		leftSegments: ["model"],
+		rightSegments: [],
+		compactThinkingLevel: true,
+	};
+	createRoot(dispose => {
+		try {
+			const { preview } = createStatusLine({
+				settings: () => settings,
+				facts: () => corpusStatusFacts(),
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+			});
+			const bar = preview(undefined);
+			const effort = symbols.symbol("thinking.high").split(" ")[0];
+			expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${effort} Opus`);
 		} finally {
 			dispose();
 		}

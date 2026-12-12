@@ -69,6 +69,11 @@ export interface MnemopiEmbeddingRuntimeOptions {
 	 */
 	queryPrefix?: string;
 	/**
+	 * Override `MNEMOPI_DENSE_MIN_COSINE`: cosine a memory needs to count as a dense recall hit.
+	 * Defaults to 0.5 for Qwen3 and Harrier embedders and 0.65 for others.
+	 */
+	denseMinCosine?: number;
+	/**
 	 * Override `MNEMOPI_EMBEDDING_INPUT_TYPE`: send `input_type` with API requests, `query` for
 	 * recall queries and `passage` for stored memories. NVIDIA NIM asymmetric embedders reject
 	 * requests without it.
@@ -107,6 +112,7 @@ export interface ResolvedMnemopiEmbeddingRuntimeOptions {
 	maxInputChars?: number;
 	batchSize?: number;
 	queryPrefix?: string;
+	denseMinCosine?: number;
 	inputType?: boolean;
 	onRequestFailed?: (failure: EmbeddingRequestFailure) => void;
 }

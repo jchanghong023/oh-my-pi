@@ -256,6 +256,9 @@ export class TestDaemon {
 		}
 		delete env[DAEMON_TCP_ENV];
 		delete env[DAEMON_RESUME_ENV];
+		// The test daemon must resolve this fixture's agent dir, never the developer's named profile.
+		delete env.OMP_PROFILE;
+		delete env.PI_PROFILE;
 		env[DAEMON_DIR_ENV] = this.dir;
 		env.PI_TEST_RUNTIME = "1";
 		env.PI_CODING_AGENT_DIR = path.join(this.root, "agent");

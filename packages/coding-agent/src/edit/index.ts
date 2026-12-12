@@ -67,7 +67,7 @@ import {
 } from "../tools/plan-mode-guard";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
-import { type EditMode } from "../tools/details/edit";
+import { type EditMode, getPatchInputMode } from "../tools/details/edit";
 import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
@@ -494,6 +494,7 @@ const PATCH_FILE_HEADER = /^\*\*\* (Add|Update|Delete) File: (.*)$/;
 
 /** The file headers of a `*** Begin Patch` payload (apply_patch, sloppy's patch form). */
 function patchFileHeaders(input: string): Array<{ kind: string; path: string }> {
+	if (getPatchInputMode(input) !== "apply_patch") return [];
 	const headers: Array<{ kind: string; path: string }> = [];
 	for (const line of input.split("\n")) {
 		const match = PATCH_FILE_HEADER.exec(line.replace(/\r$/, ""));

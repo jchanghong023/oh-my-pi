@@ -11,9 +11,7 @@ import {
 	getConfigRootDir,
 	getDaemonDir,
 	getForeignConfigReviewedPath,
-	getLegacySessionOwnersDirs,
 	getPredictStateDir,
-	getSessionOwnersDir,
 	getSessionsDir,
 	getSkillDescriptionsDbPath,
 	getTaskAgentsCachePath,
@@ -167,13 +165,11 @@ describe("XDG-aware runtime paths", () => {
 		expect(getAuthBrokerSnapshotCachePath()).toBe(override);
 	});
 
-	it("fork regression: absolute and home-relative config roots relocate persisted data without splitting session ownership", async () => {
-		const app = await setupXdg("XDG_STATE_HOME", "state");
-		const expected = path.join(xdgPlatform ? app : path.dirname(defaultAgentDir), "run", "session-owners");
+	it("fork regression: absolute and home-relative config roots relocate persisted data", async () => {
+		await setupXdg("XDG_STATE_HOME", "state");
 		const restoreDirs = __saveDirsForTests();
 		try {
 			setProfile(undefined);
-			expect(getSessionOwnersDir()).toBe(expected);
 			const absolute = path.join(tempRoot, "custom");
 			const homeRelative = `~/${configDir}-alternate`;
 			for (const [override, root] of [
@@ -185,10 +181,6 @@ describe("XDG-aware runtime paths", () => {
 				expect(getConfigRootDir()).toBe(root);
 				expect(getAgentDbPath()).toBe(path.join(root, "agent", "agent.db"));
 				expect(getSessionsDir()).toBe(path.join(root, "agent", "sessions"));
-				expect(getSessionOwnersDir()).toBe(expected);
-				expect(getLegacySessionOwnersDirs()).toEqual(
-					expect.arrayContaining([expected, path.join(root, "run", "session-owners")]),
-				);
 				expect(getDaemonDir()).toBe(path.join(root, "run", "daemon"));
 			}
 		} finally {

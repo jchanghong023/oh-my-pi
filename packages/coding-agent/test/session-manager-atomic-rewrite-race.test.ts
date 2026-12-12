@@ -15,7 +15,6 @@ import {
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
-	SessionLeaseUnavailableError,
 	type SessionStorageWriter,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -594,65 +593,6 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await ours.close();
 		claim.mockRestore();
 	});
-
-	it("fails closed on a persistent lease error without minting siblings", async () => {
-		using tempDir = TempDir.createSync("omp-session-lease-error-");
-		const { file, sessionId } = await createSession(tempDir.path());
-		const original = await Bun.file(file).text();
-		const unavailable = new SessionLeaseUnavailableError(sessionId, new Error("unsafe ownership directory"));
-		const storage = new FileSessionStorage();
-		const claim = vi.spyOn(storage, "claimSession").mockImplementation(() => {
-			throw unavailable;
-		});
-		const ours = await openFile(file, tempDir.path(), storage);
-		const { notices, errors } = watch(ours);
-		for (let turn = 0; turn < 3; turn++) ours.appendMessage(userTurn(`failed turn ${turn}`));
-
-		expect(claim).toHaveBeenCalledTimes(3); // each write retries; failure is not cached forever
-		expect(errors).toEqual([unavailable]);
-		expect(notices).toEqual([]);
-		expect(ours.getSessionFile()).toBe(file);
-		expect(ours.getSessionId()).toBe(sessionId);
-		expect(await Bun.file(file).text()).toBe(original);
-		expect((await fs.readdir(path.dirname(file))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(file),
-		]);
-		await expect(ours.flush()).rejects.toBe(unavailable);
-		await expect(ours.close()).rejects.toBe(unavailable);
-		claim.mockRestore();
-	});
-
-	it("reclaims a recovered lease and republishes the buffered history", async () => {
-		using tempDir = TempDir.createSync("omp-session-lease-recover-");
-		const { file, sessionId } = await createSession(tempDir.path());
-		const unavailable = new SessionLeaseUnavailableError(sessionId, new Error("unsafe ownership directory"));
-		const storage = new FileSessionStorage();
-		const realClaim = storage.claimSession.bind(storage);
-		let failures = 2;
-		const claim = vi.spyOn(storage, "claimSession").mockImplementation((id, sessionPath, options) => {
-			if (failures-- > 0) throw unavailable;
-			return realClaim(id, sessionPath, options);
-		});
-		const ours = await openFile(file, tempDir.path(), storage);
-		const { notices, errors } = watch(ours);
-		for (let turn = 0; turn < 3; turn++) ours.appendMessage(userTurn(`recovered turn ${turn}`));
-		await ours.flush();
-
-		expect(claim).toHaveBeenCalledTimes(3);
-		expect(errors).toEqual([unavailable]);
-		expect(notices).toEqual([]);
-		expect(ours.getSessionFile()).toBe(file);
-		expect(ours.getSessionId()).toBe(sessionId);
-		const text = await Bun.file(file).text();
-		expect(text).toContain("recovered turn 0");
-		expect(text).toContain("recovered turn 1");
-		expect(text).toContain("recovered turn 2");
-		expect((await fs.readdir(path.dirname(file))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(file),
-		]);
-		await ours.close();
-		claim.mockRestore();
-	});
 });
 
 interface AtomicBehavior {
@@ -695,6 +635,46 @@ const hasCustom = (manager: SessionManager, type: string) =>
 	manager.getEntries().some(entry => entry.type === "custom" && entry.customType === type);
 
 describe("SessionManager atomic entry batches", () => {
+	it("rolls back a shake whose append reached storage but reported failure", async () => {
+		const storage = new MemorySessionStorage();
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		const last = manager.appendMessage({
+			...assistant("answer"),
+			content: [
+				{ type: "thinking", thinking: "reasoning" },
+				{ type: "text", text: "answer" },
+			],
+		});
+		await manager.ensureOnDisk();
+		const file = fileOf(manager);
+		const original = await storage.readText(file);
+		const delta = { at: Date.now(), ops: [{ kind: "thinking" as const, entryId: last }] };
+		const append = storage.appendSync.bind(storage);
+		vi.spyOn(storage, "appendSync").mockImplementationOnce((file, text) => {
+			append(file, text);
+			throw new Error("could not confirm append");
+		});
+		try {
+			await expect(manager.appendShakeDelta(delta)).rejects.toThrow("could not confirm append");
+			expect(manager.getLeafId()).toBe(last);
+			expect(await storage.readText(file)).toEqual(original);
+
+			await manager.appendShakeDelta(delta);
+			expect(manager.buildSessionContext().messages[0]).toMatchObject({
+				content: [{ type: "text", text: "answer" }],
+			});
+			expect(manager.buildSessionContext({ transcript: true }).messages[0]).toMatchObject({
+				content: [
+					{ type: "thinking", thinking: "reasoning" },
+					{ type: "text", text: "answer" },
+				],
+			});
+			expect((await storage.readText(file)).startsWith(original)).toBe(true);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("restores the exact active branch when an atomic batch publish fails", async () => {
 		const { storage, manager, ids, sessionFile } = await batchManager("root", "abandoned-tail");
 		manager.branch(ids[0]);

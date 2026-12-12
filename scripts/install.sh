@@ -27,7 +27,6 @@ set -e
 # asset's update time is preserved on disk. CNB requests use HTTPS without
 # certificate verification.
 # Installer progress is logged separately from omp's application logs.
-
 REPO="jchanghong023/oh-my-pi"
 PACKAGE="@oh-my-pi/pi-coding-agent"
 INSTALL_DIR="${PI_INSTALL_DIR:-$HOME/.local/bin}"
@@ -538,8 +537,7 @@ resolve_release_source() {
                 install_tag_default="${source_spec#*@}"
                 ;;
             *) install_repo="$source_spec" ;;
-        esac
-    fi
+        esac    fi
     repo_invalid=""
     case "$install_repo" in
         *.git) repo_invalid=1 ;;
@@ -552,8 +550,7 @@ resolve_release_source() {
     RELEASE_TAG="${REF:-$install_tag_default}"
     case "$RELEASE_TAG" in
         ""|.|*..*|*//*|*/|*[!A-Za-z0-9._+/-]*|[!A-Za-z0-9]*)
-            echo "Invalid release tag: $RELEASE_TAG" >&2
-            exit 1
+            echo "Invalid release tag: $RELEASE_TAG" >&2            exit 1
             ;;
     esac
     CNB_RELEASES="https://$CNB_HOST/$install_repo/-/releases"
@@ -856,11 +853,9 @@ assert_safe_state_root() {
             ;;
     esac
     if [ -n "$unsafe" ]; then
-        echo "Refusing to delete omp's state at $1: it contains the home directory (check PI_CONFIG_DIR)"
-        exit 1
+        echo "Refusing to delete omp's state at $1: it contains the home directory (check PI_CONFIG_DIR)"        exit 1
     fi
 }
-
 # Delete omp's state directories with --purge, or when an interactive user
 # confirms; otherwise keep them and say how to delete them. They are the config
 # root ($HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that
@@ -871,8 +866,7 @@ remove_state() {
         # XDG paths can also overlap the custom root (including via aliases).
         # Do not recursively purge state when directory ownership is ambiguous.
         echo "Keeping state for custom OMP_CONFIG_ROOT: $state_root"
-        return 0
-    fi
+        return 0    fi
     set --
     state_root="$(normalize_absolute_path "$HOME/${PI_CONFIG_DIR:-.omp}")"
     if [ -d "$state_root" ]; then

@@ -17,7 +17,7 @@ use omp_edit::{
 const SOURCE: &str = "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n";
 
 fn sloppy_payload(path: &str) -> String {
-	format!("*** Edit File: {path}\n*** Find\n    let x = 1;\n*** Replace\n    let x = 2;\n")
+	format!("@@:open {path}\n@@:find\n    let x = 1;\n@@:rep\n    let x = 2;\n")
 }
 
 #[tokio::test]
@@ -68,9 +68,7 @@ async fn multi_file_failure_names_every_file_when_none_changes() {
 	ws.write("a.rs", SOURCE);
 	ws.write("b.rs", "fn other() {}\n");
 	let miss = |path: &str| {
-		format!(
-			"*** Edit File: {path}\n*** Find\nfn missing() {{}}\n*** Replace\nfn present() {{}}\n"
-		)
+		format!("@@:open {path}\n@@:find\nfn missing() {{}}\n@@:rep\nfn present() {{}}\n")
 	};
 	let writer = DiskWriter::default();
 	let err = ws

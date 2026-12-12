@@ -1,30 +1,21 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
-import {
-	getLegacySessionOwnersDirs,
-	getSessionOwnersDir,
-	getSessionsDir,
-	getTestTempDir,
-} from "@oh-my-pi/pi-utils/dirs";
-import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
-import {
-	acquireFileLockSync,
-	type FileLockHandle,
-	isFileLockHeld,
-	tryAcquireFileLock,
-	withFileLockSync,
-} from "@oh-my-pi/pi-utils/file-lock";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
-import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { readSessionHeaderIdSync, readSessionHeaderSync } from "./session-header-id";
-import { resolveManagedSessionRoot } from "./session-paths";
+import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
+export {
+	isSessionLeaseHeld,
+	probeSessionLeases,
+	tryAcquireSessionLease,
+	type SessionLeaseReport,
+} from "./lease-client";
+import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 
@@ -253,9 +244,8 @@ export interface SessionStorage {
 		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void>;
 	/**
-	 * Run a synchronous session mutation under the backend's cross-process
-	 * lock. Optional because only backends with a process-shared lock can
-	 * participate in close-time draft GC.
+	 * Serialize a synchronous mutation with the backend's writers. File storage
+	 * coordinates across processes when a daemon is running, otherwise only locally.
 	 */
 	withSessionFileLockSync?<T>(sessionPath: string, operation: () => T): T;
 	/**
@@ -264,17 +254,22 @@ export interface SessionStorage {
 	 * while another live process holds the claim, or when `sessionPath` now
 	 * holds a different session (another session was moved onto it), so the
 	 * caller's appends would land in that session's journal; `SessionManager`
-	 * then moves its session to a sibling instead of writing that file. A
-	 * genuine failure to establish the claim throws
-	 * {@link SessionLeaseUnavailableError}: it is not a writable state and
-	 * must never be conflated with contention. Optional because only backends
-	 * with a process-owned lock can tell that another process writes a session.
+	 * then moves its session to a sibling instead of writing that file.
+	 * File storage registers managed writers for move notifications and refuses
+	 * on broker errors. Without a daemon the claim protects only this realm;
+	 * live drafts and descriptors enroll when a daemon later appears.
 	 */
 	claimSession?(
 		sessionId: string,
 		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null;
+	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
+	updateSessionOwner?(
+		sessionId: string,
+		sessionPath: string,
+		options: { draftCwd: string; draftDirectories: readonly string[] },
+	): void;
 	/**
 	 * Whether another live process holds the claim (see `claimSession`) on the
 	 * session journaled at `sessionPath`, observed without taking it, so the
@@ -289,7 +284,7 @@ export interface SessionStorage {
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
+	openWriter(path: string, options?: SessionWriterOptions): SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
 	 * visible. Sync backends (file, memory) return immediately because their
@@ -301,12 +296,23 @@ export interface SessionStorage {
 	drain(): Promise<void>;
 }
 
-// FinalizationRegistry to clean up leaked file descriptors
-const writerRegistry = new FinalizationRegistry<number>(fd => {
+interface SessionWriterOptions {
+	flags?: "a" | "w";
+	onError?: (err: Error) => void;
+	/** SessionManager closes its descriptor before acknowledging a move freeze. */
+	managed?: boolean;
+}
+
+const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandle }>(({ fd, lease }) => {
 	try {
 		fs.closeSync(fd);
 	} catch {
 		// Ignore - fd may already be closed or invalid
+	}
+	try {
+		lease?.release();
+	} catch (error) {
+		logger.warn("Could not release an abandoned session writer", { error: toError(error).message });
 	}
 });
 
@@ -351,21 +357,24 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 */
 	#dirIdentity: { ino: bigint; dev: bigint; birthtimeNs: bigint };
 	#fpath: string;
-	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
+	readonly #lease: LeaseHandle | undefined;
+	readonly #publishPath: string;
+	readonly #profile: string;
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
 
 	constructor(
 		fpath: string,
-		options?: {
-			flags?: "a" | "w";
-			onError?: (err: Error) => void;
-			publishLock?: (append: () => void, landed: () => boolean) => void;
-		},
+		publishPath: string,
+		profile: string,
+		options?: SessionWriterOptions,
+		lease?: LeaseHandle,
 	) {
 		this.#fpath = fpath;
-		this.#publishLock = options?.publishLock;
+		this.#publishPath = publishPath;
+		this.#profile = profile;
+		this.#lease = lease;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
 		// Ensure parent directory exists
@@ -381,7 +390,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			SESSION_WRITE_FLAGS | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
 		);
 		// Register for cleanup if abandoned without close()
-		writerRegistry.register(this, this.#fd, this);
+		writerRegistry.register(this, { fd: this.#fd, lease }, this);
 	}
 
 	#heldFile(): { ino: bigint; dev: bigint } {
@@ -427,7 +436,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 *
 	 * A missing path in the same directory lost just the journal: throws
 	 * {@link SessionFileMissingError} so the caller republishes it. A directory
-	 * that is gone or was recreated (the append lock's gate re-creates it) was
+	 * that is gone or was recreated by another process was
 	 * removed with the session: a session delete takes its artifacts directory,
 	 * subagent journals included, and that stays removed.
 	 *
@@ -448,7 +457,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#fd = nextFd;
 		this.#heldIdentity = undefined;
 		this.#pathIdentity = undefined;
-		writerRegistry.register(this, nextFd, this);
+		writerRegistry.register(this, { fd: nextFd, lease: this.#lease }, this);
 		const next = fs.fstatSync(nextFd, { bigint: true });
 		this.#heldIdentity = { ino: next.ino, dev: next.dev };
 		return Number(next.size);
@@ -465,15 +474,6 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		}
 		const kept = this.#dirIdentity;
 		return dir.ino === kept.ino && dir.dev === kept.dev && dir.birthtimeNs === kept.birthtimeNs;
-	}
-
-	/**
-	 * Whether the descriptor the last append wrote through is still the file the
-	 * session path names. A vanished path counts as landed: nothing replaced it,
-	 * and the next append reports a deleted journal through `#reopenIfReplaced`.
-	 */
-	#holdsLivePath(): boolean {
-		return this.#pathNamesHeld() !== false;
 	}
 
 	#recordError(err: unknown): Error {
@@ -536,13 +536,13 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// The publish lock serializes the append against a concurrent rewrite's
 		// check-then-rename, which would otherwise erase the appended turn.
 		try {
-			if (this.#publishLock) {
-				this.#publishLock(
-					() => this.#writeNow(line, this.#reopenIfReplaced()),
-					() => this.#holdsLivePath(),
-				);
+			if (this.#lease) {
+				// The managed writer holds the publish lease with its descriptor: no
+				// per-line IPC, open or release. A lost daemon connection fails closed.
+				this.#lease.assertHeld();
+				this.#writeNow(line, this.#reopenIfReplaced());
 			} else {
-				this.#writeNow(line, fs.fstatSync(this.#fd).size);
+				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
 			}
 		} catch (err) {
 			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
@@ -577,6 +577,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		} catch {
 			// Ignore close errors
 		}
+		this.#lease?.release();
 		if (this.#error) throw this.#error;
 	}
 
@@ -585,513 +586,20 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	}
 }
 
-/**
- * Cross-process publish serialization for the file backend. The guard-then-
- * rename sequence in `writeTextSync`/`writeTextAtomic` is synchronous (no
- * in-process interleave is possible), but a second terminal runs in another
- * process: without a shared lock its append can land between our freshness
- * check and our rename, and the rename then erases it.
- *
- * Exclusion comes in two layers. The outer layer is a process-owned OS gate
- * held from before the lockfile claim until after release: the kernel
- * reclaims it on process exit (including SIGKILL), so no wall-clock age
- * heuristic decides liveness and no unlink races ownership (F2). The inner
- * layer is the lockfile protocol below, kept so writers on a previous
- * binary still interoperate through the same file they always have; among
- * current writers the gate serializes the whole claim, which also closes
- * the two-reclaimer unlink race (rJDh). Against a previous-binary peer the
- * protocol degrades to its released semantics, documented on the steal
- * path. Appends claim the lockfile only when a previous-binary publisher
- * can be in flight (see `#withAppendLock`), so a transcript line does not
- * create and unlink a file beside the session. The window that remains is
- * non-cooperating writers (plain editors), against which the size check
- * still fails closed whenever the skew is detectable.
- *
- * The region is held for microseconds and never yields, so in-process
- * contention is impossible; cross-process contention fails closed after a
- * short bounded wait instead of blocking the turn loop.
- */
-const SESSION_PUBLISH_LOCK_WAIT_MS = 500;
-const SESSION_PUBLISH_LOCK_POLL_MS = 2;
-
-const publishLockSleepBuffer = new Int32Array(new SharedArrayBuffer(4));
-
-function sleepSyncMs(ms: number): void {
-	if ("sleepSync" in Bun && typeof Bun.sleepSync === "function") {
-		Bun.sleepSync(ms);
-		return;
-	}
-	Atomics.wait(publishLockSleepBuffer, 0, 0, ms);
+/** All cooperating publishers of a file, including its managed append descriptor, use this key. */
+function acquirePublishLease(profile: string, target: string, managed = false): LeaseHandle {
+	const lease = claimLease(profile, `publish:${target}`, { share: true, managed });
+	if (!lease) throw new SessionLockError(target, "another writer holds the publish lease");
+	return lease;
 }
 
-function publishLockPid(content: string): number | undefined {
-	const match = /^(\d+):(\d+)\s*$/.exec(content);
-	if (!match) return undefined;
-	const pid = Number.parseInt(match[1], 10);
-	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
-}
-
-/**
- * This process's ownership leases by session id, shared by every
- * `FileSessionStorage` instance: managers in one process share one lease per
- * session and only ever contend with other processes. The OS reclaims a lease
- * when its process exits, so a crashed owner never blocks a later claim.
- */
-const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number; draftMarker?: string }>();
-
-/**
- * A genuine failure to establish a session ownership lease, as opposed to
- * `claimSession` returning `null` because another live process holds it.
- * The session cannot be written safely while one of these is in effect.
- */
-export class SessionLeaseUnavailableError extends Error {
-	readonly sessionId: string;
-
-	constructor(sessionId: string, cause: unknown) {
-		super(`Session ownership lease unavailable for ${sessionId}: ${toError(cause).message}`, { cause });
-		this.name = "SessionLeaseUnavailableError";
-		this.sessionId = sessionId;
-	}
-}
-
-const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
-const TEST_SESSION_TEMP_ENV = "PI_TEST_SESSION_OWNERS_TMP";
-/** Suffix of the draft marker written beside a claimed session's lease. */
-const DRAFT_MARKER_SUFFIX = ".draft.json";
-
-/**
- * A test run never touches the real state dir for session ownership leases:
- * bun test processes use one per-user directory in the OS temp dir. It is
- * exported when this module loads, before a test can spawn an omp process,
- * so spawned processes meet the same leases. Session ids are unique, so
- * concurrent test processes can share it, and it is reused across runs (bun
- * test fires no exit hook to remove it).
- */
-function testSessionOwnersDir(): string | undefined {
-	const exported = process.env[TEST_SESSION_OWNERS_DIR_ENV];
-	if (exported) return exported;
-	// The compatibility fixture uses the normal namespace layout in a private test parent.
-	if (!isBunTestRuntime() || process.env[TEST_SESSION_TEMP_ENV]) return undefined;
-	const dir = getTestTempDir("omp-test-session-owners");
-	process.env[TEST_SESSION_OWNERS_DIR_ENV] = dir;
-	return dir;
-}
-testSessionOwnersDir();
-
-// Linux uses a single host path, even when /tmp is restricted. Do not fall
-// back to TMPDIR, HOME, or another parent on a per-launch or per-lease basis;
-// the only fallback is the latched config-root owners dir after the primary
-// namespace fails to prepare (see `fallbackSessionOwnersDir`).
-const SYSTEM_SESSION_TEMP = process.platform === "darwin" ? "/private/tmp" : "/var/tmp";
-
-function systemSessionTemp(): string {
-	return (isBunTestRuntime() && process.env[TEST_SESSION_TEMP_ENV]) || SYSTEM_SESSION_TEMP;
-}
-
-function sessionOwnersDir(): string {
-	return (
-		testSessionOwnersDir() ??
-		(process.platform === "win32"
-			? getSessionOwnersDir()
-			: path.join(systemSessionTemp(), `omp-session-owners-${process.geteuid!()}`))
-	);
-}
-
-/**
- * Config-root fallback for the system-temp primary namespace, latched for
- * this process once a lease is established there. `null` while the primary
- * namespace is usable. Test namespaces and Windows (whose primary already
- * is the config owners dir) never degrade.
- */
-let degradedSessionOwnersDir: string | undefined;
-let degradedSessionOwnersWarned = false;
-
-function fallbackSessionOwnersDir(): string | undefined {
-	if (process.platform === "win32" || testSessionOwnersDir()) return undefined;
-	const dir = getSessionOwnersDir();
-	return dir === sessionOwnersDir() ? undefined : dir;
-}
-
-/** Prepare a lease directory: the system-temp primary, or the config-root fallback via the legacy layout checks. */
-function prepareLeaseDirectory(dir: string, create: boolean, fallback: boolean): void {
-	if (!fallback) {
-		preparePrimaryDirectory(dir, create);
-		return;
-	}
-	if (process.platform === "win32") return;
-	if (!legacyDirectoryExists(dir, create)) {
-		throw new Error(`Unavailable fallback session ownership directory: ${dir}`);
-	}
-}
-
-function warnSessionOwnersDegraded(sessionId: string, cause: unknown, dir: string): void {
-	if (degradedSessionOwnersWarned) return;
-	degradedSessionOwnersWarned = true;
-	logger.warn(
-		"System temporary session ownership directory unavailable; degraded to the config-root session owners directory",
-		{ sessionId, dir, error: toError(cause).message },
-	);
-}
-
-function draftOwnersDir(): string {
-	if (process.platform === "win32") return testSessionOwnersDir() ?? getLegacySessionOwnersDirs()[0];
-	return degradedSessionOwnersDir ?? sessionOwnersDir();
-}
-
-/** Header IDs are untrusted. Keep the old filename and Windows/abstract-socket key encoding. */
-function sessionLeaseName(sessionId: string): string {
-	return /^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
-		? sessionId
-		: `h-${Bun.hash.wyhash(sessionId).toString(16).padStart(16, "0")}`;
-}
-
-function assertUserDirectory(dir: string, stat: fs.Stats, privateDir = false): void {
-	if (stat.isDirectory()) {
-		if (process.platform === "win32") return;
-		const owned = stat.uid === process.geteuid!() || (!privateDir && stat.uid === 0);
-		if (owned && (stat.mode & (privateDir ? 0o077 : 0o022)) === 0) return;
-	}
-	throw new Error(`Unsafe session ownership directory: ${dir}`);
-}
-
-function preparePrimaryDirectory(dir: string, create: boolean): void {
-	if (process.platform === "win32") return; // Native mutex names are lexical; no filesystem lookup.
-	const testDir = testSessionOwnersDir();
-	if (!testDir) {
-		const temp = systemSessionTemp();
-		const parent = fs.lstatSync(temp);
-		if (temp !== SYSTEM_SESSION_TEMP) {
-			assertUserDirectory(temp, parent, true);
-		} else {
-			const sticky = (parent.mode & 0o1000) !== 0;
-			const linux = process.platform === "linux";
-			if (!parent.isDirectory() || parent.uid !== 0 || (!sticky && (linux || (parent.mode & 0o022) !== 0))) {
-				throw new Error(`Unsafe system session ownership parent: ${temp}`);
-			}
-			if (linux && create) fs.accessSync(temp, fs.constants.W_OK | fs.constants.X_OK);
-		}
-	}
-	if (create) {
-		try {
-			fs.mkdirSync(dir, { mode: 0o700, recursive: testDir !== undefined });
-		} catch (error) {
-			if (!hasFsCode(error, "EEXIST")) throw error;
-		}
-	}
-	const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
-	if (stat) assertUserDirectory(dir, stat, true);
-}
-
-function readOnlyNamespace(error: unknown): boolean {
-	return hasFsCode(error, "EROFS") || hasFsCode(error, "EACCES") || hasFsCode(error, "EPERM");
-}
-
-/** Validate the ownership suffix and create it only for explicitly known legacy namespaces. */
-function legacyDirectoryExists(dir: string, create: boolean): boolean {
-	const run = path.dirname(dir);
-	const root = path.dirname(run);
-	let rootStat = fs.lstatSync(root, { throwIfNoEntry: false });
-	if (!rootStat && create) {
-		try {
-			fs.mkdirSync(root, { mode: 0o700 });
-		} catch (error) {
-			if (isEnoent(error) || readOnlyNamespace(error)) return false;
-			if (!hasFsCode(error, "EEXIST")) throw error;
-		}
-		rootStat = fs.lstatSync(root, { throwIfNoEntry: false });
-	}
-	if (!rootStat) return false;
-	assertUserDirectory(root, rootStat);
-	for (const step of [run, dir]) {
-		let stat = fs.lstatSync(step, { throwIfNoEntry: false });
-		if (!stat && create) {
-			try {
-				fs.mkdirSync(step, { mode: 0o700 });
-			} catch (error) {
-				if (readOnlyNamespace(error)) return false;
-				if (!hasFsCode(error, "EEXIST")) throw error;
-			}
-			stat = fs.lstatSync(step, { throwIfNoEntry: false });
-		}
-		if (!stat) return false;
-		assertUserDirectory(step, stat, step === dir);
-	}
-	return true;
-}
-
-function sessionLockFile(leasePath: string): string | undefined {
-	const file = `${leasePath}.lock`;
-	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-	if (!stat) return undefined;
-	if (!stat.isFile() || stat.uid !== process.geteuid!() || (stat.mode & 0o022) !== 0) {
-		throw new Error(`Unsafe session ownership lock: ${file}`);
-	}
-	return file;
-}
-
-/** Discover only a recognized managed journal bucket and its fixed config layout, not arbitrary ancestors. */
-function journalOwnersDirs(file: string, cwd: string): string[] {
-	let physicalFile: string;
+function withPublishLease<T>(profile: string, target: string, operation: () => T): T {
+	const lease = acquirePublishLease(profile, target);
 	try {
-		physicalFile = fs.realpathSync(file);
-	} catch (error) {
-		if (isEnoent(error)) return [];
-		throw error;
-	}
-	const bucket = path.dirname(physicalFile);
-	const sessions = path.dirname(bucket);
-	if (path.basename(sessions) !== "sessions") return [];
-	const agent = path.dirname(sessions);
-	if (path.basename(agent) !== "agent" || !resolveManagedSessionRoot(bucket, cwd)) return [];
-	const config = path.dirname(agent);
-	const profiles = path.dirname(config);
-	// A default config root can itself be named profiles/<name>. If both exact
-	// layouts are plausible, consider both; never enumerate surrounding roots.
-	const roots = path.basename(profiles) === "profiles" ? [path.dirname(profiles), config] : [config];
-	const dirs = roots.map(root => path.join(root, "run", "session-owners"));
-	return process.platform === "win32" ? dirs : dirs.filter(dir => fs.lstatSync(dir, { throwIfNoEntry: false }));
-}
-
-function legacySessionOwnersDirs(file?: string, cwd?: string): readonly string[] {
-	if (testSessionOwnersDir()) return [];
-	const known = getLegacySessionOwnersDirs();
-	if (!file || !cwd || !path.isAbsolute(cwd)) return known;
-	const origins = journalOwnersDirs(file, cwd).filter(dir => !known.includes(dir));
-	return origins.length > 0 ? [...known, ...origins] : known;
-}
-
-/** An old read-only namespace is observed, never taken as an independent fallback. */
-function canHoldLegacyLease(dir: string, leasePath: string, create: boolean): boolean {
-	if (!legacyDirectoryExists(dir, create)) return false;
-	const file = sessionLockFile(leasePath);
-	try {
-		fs.accessSync(file ?? dir, fs.constants.W_OK);
-		return true;
-	} catch (error) {
-		if (readOnlyNamespace(error)) return false;
-		throw error;
-	}
-}
-
-function acquireSessionLeaseFrom(
-	sessionId: string,
-	primary: string,
-	fallback: boolean,
-	legacy: readonly string[],
-): FileLockHandle | null {
-	const name = sessionLeaseName(sessionId);
-	const leasePath = path.join(primary, name);
-	prepareLeaseDirectory(primary, true, fallback);
-	const windows = process.platform === "win32";
-	if (!windows) sessionLockFile(leasePath);
-	const lease = tryAcquireFileLock(leasePath);
-	if (!lease) return null;
-	if (legacy.length === 0) return lease;
-	const leases = [lease];
-	let acquired = false;
-	const release = () => {
-		for (let i = leases.length - 1; i >= 0; i--) leases[i].release();
-	};
-	try {
-		const heldDirs = new Set([windows ? primary : fs.realpathSync(primary)]);
-		for (const dir of legacy) {
-			if (dir === primary) continue;
-			const candidate = path.join(dir, name);
-			// A managed journal can reveal an existing legacy directory, but never
-			// authorizes creating the ownership directory hierarchy in that root.
-			const create = getLegacySessionOwnersDirs().includes(dir);
-			if (!windows && !canHoldLegacyLease(dir, candidate, create)) {
-				if (isFileLockHeld(candidate)) return null; // Includes pre-sidecar Linux owners.
-				continue;
-			}
-			const identity = windows ? dir : fs.realpathSync(dir);
-			if (heldDirs.has(identity)) continue;
-			const legacyLease = tryAcquireFileLock(candidate);
-			if (!legacyLease) return null;
-			heldDirs.add(identity);
-			leases.push(legacyLease);
-		}
-		acquired = true;
-		return { release };
+		return operation();
 	} finally {
-		if (!acquired) release();
+		lease.release();
 	}
-}
-
-function acquireSessionLease(sessionId: string, file?: string, cwd?: string): FileLockHandle | null {
-	const legacy = legacySessionOwnersDirs(file, cwd);
-	if (degradedSessionOwnersDir) {
-		return acquireSessionLeaseFrom(sessionId, degradedSessionOwnersDir, true, legacy);
-	}
-	try {
-		return acquireSessionLeaseFrom(sessionId, sessionOwnersDir(), false, legacy);
-	} catch (primaryError) {
-		const fallback = fallbackSessionOwnersDir();
-		if (!fallback) throw primaryError;
-		try {
-			const lease = acquireSessionLeaseFrom(sessionId, fallback, true, legacy);
-			degradedSessionOwnersDir = fallback;
-			warnSessionOwnersDegraded(sessionId, primaryError, fallback);
-			return lease;
-		} catch (fallbackError) {
-			throw new Error(
-				`Session ownership lease unavailable in both the system temporary directory (${toError(primaryError).message}) and the config-root fallback ${fallback} (${toError(fallbackError).message})`,
-				{ cause: primaryError },
-			);
-		}
-	}
-}
-
-/** Take the session-ID lease without waiting. Maintenance may supply the journal it is about to touch. */
-export function tryAcquireSessionLease(sessionId: string, file?: string): FileLockHandle | null {
-	return acquireSessionLease(sessionId, file, file === undefined ? undefined : readSessionHeaderSync(file)?.cwd);
-}
-
-/** Observe without taking any lock; `null` means an applicable namespace could not be probed. */
-export function isSessionLeaseHeld(sessionId: string, file?: string): boolean | null {
-	return probeSessionLease(sessionId, file, file === undefined ? undefined : readSessionHeaderSync(file)?.cwd);
-}
-
-function probeSessionLease(sessionId: string, file?: string, cwd?: string): boolean | null {
-	const primary = sessionOwnersDir();
-	const name = sessionLeaseName(sessionId);
-	let unknown = false;
-	const observe = (dir: string, mode: "primary" | "fallback" | "legacy") => {
-		try {
-			const leasePath = path.join(dir, name);
-			if (process.platform !== "win32") {
-				if (mode === "primary") {
-					preparePrimaryDirectory(dir, false);
-					sessionLockFile(leasePath);
-				} else if (legacyDirectoryExists(dir, false)) {
-					sessionLockFile(leasePath);
-				}
-			}
-			return isFileLockHeld(leasePath);
-		} catch {
-			unknown = true;
-			return false;
-		}
-	};
-	if (observe(primary, "primary")) return true;
-	if (
-		degradedSessionOwnersDir &&
-		degradedSessionOwnersDir !== primary &&
-		observe(degradedSessionOwnersDir, "fallback")
-	) {
-		return true;
-	}
-	try {
-		for (const dir of legacySessionOwnersDirs(file, cwd)) {
-			if (dir !== primary && observe(dir, "legacy")) return true;
-		}
-	} catch {
-		unknown = true;
-	}
-	return unknown ? null : false;
-}
-
-/** Session ids whose lease is held, and those whose lease could not be probed; the rest are free. */
-export interface SessionLeaseReport {
-	held: string[];
-	unknown: string[];
-}
-
-/** `isSessionLeaseHeld` over many ids, for `omp session lease` and RPC `get_session_lease`. */
-export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseReport {
-	const report: SessionLeaseReport = { held: [], unknown: [] };
-	for (const id of sessionIds) {
-		const held = isSessionLeaseHeld(id);
-		if (held === null) report.unknown.push(id);
-		else if (held) report.held.push(id);
-	}
-	return report;
-}
-
-/** Serialize draft registration against project moves in this profile. */
-export function tryAcquireProjectMoveLock(): FileLockHandle | null {
-	return tryAcquireFileLock(projectMoveLockPath());
-}
-
-/**
- * The project-move lock for registering a draft. Another session start holds it
- * for milliseconds, so concurrent starts take turns; a project move holds it
- * for its whole run, so a start during one fails.
- */
-function acquireDraftMoveLock(): FileLockHandle {
-	const lockPath = projectMoveLockPath();
-	try {
-		return acquireFileLockSync(lockPath, { retries: 40, retryDelayMs: 25 });
-	} catch {
-		throw new Error("Cannot start an OMP session during a project move; retry shortly");
-	}
-}
-
-function projectMoveLockPath(): string {
-	const sessions = getSessionsDir();
-	fs.mkdirSync(sessions, { recursive: true });
-	return path.join(sessions, ".project-move");
-}
-
-/** Check draft ownership while the caller holds the project-move lock. */
-export function findActiveSessionDraft(
-	affected: (cwd: string) => boolean,
-	materialized?: ReadonlySet<string>,
-): string | undefined {
-	const primary = draftOwnersDir();
-	for (const dir of new Set([primary, ...legacySessionOwnersDirs()])) {
-		if (dir === primary && dir !== degradedSessionOwnersDir && process.platform !== "win32")
-			preparePrimaryDirectory(dir, false);
-		else if (!testSessionOwnersDir() && !legacyDirectoryExists(dir, false)) continue;
-		const draft = findActiveSessionDraftIn(dir, affected, materialized);
-		if (draft !== undefined) return draft;
-	}
-	return undefined;
-}
-
-function findActiveSessionDraftIn(
-	dir: string,
-	affected: (cwd: string) => boolean,
-	materialized?: ReadonlySet<string>,
-): string | undefined {
-	let names: string[];
-	try {
-		names = fs.readdirSync(dir);
-	} catch (error) {
-		if (isEnoent(error)) return undefined;
-		throw error;
-	}
-	for (const name of names) {
-		if (!name.endsWith(DRAFT_MARKER_SUFFIX)) continue;
-		const file = path.join(dir, name);
-		try {
-			// The marker's basename is the lease path's basename, including hashed IDs.
-			// A dead owner can leave a stale or partially written marker; don't open it.
-			const leasePath = file.slice(0, -DRAFT_MARKER_SUFFIX.length);
-			if (process.platform !== "win32") sessionLockFile(leasePath);
-			if (!isFileLockHeld(leasePath)) continue;
-		} catch {
-			// An indeterminate probe must not let a move proceed past a live draft.
-		}
-		try {
-			if (!fs.lstatSync(file).isFile()) throw new Error(`Unsafe session draft marker: ${file}`);
-			const draft: { id?: unknown; cwd?: unknown; directories?: unknown } = JSON.parse(
-				fs.readFileSync(file, "utf-8"),
-			);
-			if (
-				typeof draft.id === "string" &&
-				!materialized?.has(draft.id) &&
-				((typeof draft.cwd === "string" && affected(draft.cwd)) ||
-					(Array.isArray(draft.directories) &&
-						draft.directories.some(dir => typeof dir === "string" && affected(dir)))) &&
-				isSessionLeaseHeld(draft.id) !== false
-			)
-				return draft.id;
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-		}
-	}
-	return undefined;
 }
 
 /** Approximate size (UTF-16 units synchronously, bytes through a sink) buffered per staging-file write when streaming a body. */
@@ -1178,6 +686,9 @@ function logSessionDeleteStage(
 }
 
 export class FileSessionStorage implements SessionStorage {
+	/** Maintenance of an explicit --agent-dir must use that profile's broker namespace. */
+	constructor(readonly profile?: string) {}
+
 	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		let actualSize: number | null;
@@ -1192,253 +703,8 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	#publishLockPath(fpath: string): string {
-		return path.join(path.dirname(fpath), `.${path.basename(fpath)}.lock`);
-	}
-
-	/**
-	 * Run `task` (the freshness check through the final rename) while holding
-	 * the cross-process publish lock for `fpath`. The OS gate is acquired
-	 * first and released last, so the lockfile claim below only ever runs
-	 * while this process provably owns the name.
-	 */
-	#withPublishLock(fpath: string, task: () => void): void {
-		const lockPath = this.#publishLockPath(fpath);
-		// The lock lives beside the session file: the directory may not exist
-		// yet when the first publish creates it (writeTextSync creates it for
-		// the temp file, but the lock claim runs first). Match that behavior
-		// so a first publish to a new directory does not fail with ENOENT.
-		this.ensureDirSync(path.dirname(lockPath));
-		const osGate = this.#acquireOsPublishLock(fpath, this.#osGatePath(lockPath));
-		try {
-			this.#acquirePublishLock(fpath, lockPath);
-			try {
-				task();
-			} finally {
-				this.#releasePublishLock(fpath, lockPath);
-			}
-		} finally {
-			osGate.release();
-		}
-	}
-
-	#releasePublishLock(fpath: string, lockPath: string): void {
-		try {
-			fs.unlinkSync(lockPath);
-		} catch (err) {
-			if (!isEnoent(err)) {
-				logger.warn("Failed to remove session publish lock", { sessionFile: fpath, lockPath });
-			}
-		}
-	}
-
-	/**
-	 * Run `append` under the OS gate, claiming the lockfile only when a
-	 * previous-binary publisher may overlap it. Current publishers hold the
-	 * gate across their freshness check and rename, so among current writers
-	 * the gate alone excludes them and an append touches nothing beside the
-	 * session. A previous binary takes only the lockfile, so its claim stays
-	 * observable: an append that finds the lockfile waits for it exactly as
-	 * before, and one that saw it appear (or saw the path renamed away from
-	 * the descriptor it wrote through) waits for that publisher to finish and
-	 * re-appends to whatever file it published when the line did not survive.
-	 * That reproduces the serial order "their publish, then our append" the
-	 * lockfile used to enforce, and fails closed when the holder outlives the
-	 * bounded wait.
-	 *
-	 * `lockPath` and `gatePath` are the writer's precomputed
-	 * {@link #publishLockPath} and {@link #osGatePath}. The held descriptor
-	 * already lives in the session directory, so the directory is recreated
-	 * only when acquiring the gate fails (the `flock` sidecar needs it).
-	 */
-	#withAppendLock(fpath: string, lockPath: string, gatePath: string, append: () => void, landed: () => boolean): void {
-		let osGate: NativeFileLock;
-		try {
-			osGate = this.#acquireOsPublishLock(fpath, gatePath);
-		} catch (err) {
-			if (err instanceof SessionLockError) throw err;
-			this.ensureDirSync(path.dirname(lockPath));
-			osGate = this.#acquireOsPublishLock(fpath, gatePath);
-		}
-		try {
-			let appended = false;
-			if (!fs.existsSync(lockPath)) {
-				append();
-				appended = true;
-				// Lockfile before identity: a previous-binary publisher whose
-				// freshness check preceded our write holds the lockfile through its
-				// rename, so it is either still visible here or has already moved
-				// the path off our descriptor.
-				if (!fs.existsSync(lockPath) && landed()) return;
-			}
-			this.#acquirePublishLock(fpath, lockPath);
-			try {
-				if (!appended || !landed()) append();
-			} finally {
-				this.#releasePublishLock(fpath, lockPath);
-			}
-		} finally {
-			osGate.release();
-		}
-	}
-
-	/**
-	 * Claim the process-owned gate at `gatePath` ({@link #osGatePath}) for
-	 * `fpath`, failing closed after the same bounded wait the lockfile claim
-	 * uses. The native handle keeps ownership, never the file content, so
-	 * suspension and SIGKILL cannot strand it as stealable.
-	 */
-	#acquireOsPublishLock(fpath: string, gatePath: string): NativeFileLock {
-		const deadline = Date.now() + SESSION_PUBLISH_LOCK_WAIT_MS;
-		for (;;) {
-			const gate = NativeFileLock.tryAcquire(gatePath);
-			if (gate.acquired) return gate;
-			gate.release();
-			if (Date.now() >= deadline) {
-				throw new SessionLockError(fpath, "another writer holds the publish lock");
-			}
-			sleepSyncMs(SESSION_PUBLISH_LOCK_POLL_MS);
-		}
-	}
-
-	/**
-	 * Sidecar carrying the OS gate. It lives beside the lockfile (same trust
-	 * domain). Platforms backed by `flock(2)` require this path to remain
-	 * persistent: unlinking it after release can race a successor that already
-	 * opened the old inode, allowing a third process to lock a new inode at the
-	 * same path concurrently. Only handle ownership matters, so a
-	 * crash-orphaned sidecar is inert and the next acquire simply reopens it.
-	 */
-	#osGatePath(lockPath: string): string {
-		return `${lockPath}.os`;
-	}
-
-	#acquirePublishLock(fpath: string, lockPath: string): void {
-		const deadline = Date.now() + SESSION_PUBLISH_LOCK_WAIT_MS;
-		for (;;) {
-			if (this.#createPublishLock(lockPath)) return;
-			if (Date.now() >= deadline) {
-				throw new SessionLockError(fpath, "another writer holds the publish lock");
-			}
-			sleepSyncMs(SESSION_PUBLISH_LOCK_POLL_MS);
-		}
-	}
-
-	#createPublishLock(lockPath: string): boolean {
-		if (this.#tryCreatePublishLock(lockPath)) return true;
-		if (!this.#stealStalePublishLock(lockPath)) return false;
-		return this.#tryCreatePublishLock(lockPath);
-	}
-
-	/**
-	 * Claim the lock name and record its holder. Returns false when another
-	 * holder already owns the name. A failure to record the holder removes the
-	 * file it just created, so no caller meets a contentless lock it can
-	 * neither attribute to a live pid nor safely steal.
-	 */
-	#tryCreatePublishLock(lockPath: string): boolean {
-		let fd: number;
-		try {
-			fd = fs.openSync(lockPath, "wx", 0o600);
-		} catch (err) {
-			if (!hasFsCode(err, "EEXIST")) throw toError(err);
-			return false;
-		}
-		const record = `${process.pid}:${Date.now()}\n`;
-		try {
-			fs.writeFileSync(fd, record);
-		} catch (err) {
-			try {
-				fs.closeSync(fd);
-			} catch {
-				// Descriptor unusable after the failed write; the unlink matters.
-			}
-			try {
-				fs.unlinkSync(lockPath);
-			} catch {
-				// A concurrent steal already removed it.
-			}
-			throw toError(err);
-		}
-		// Verify the record survived: a concurrent stale-lock steal may have
-		// removed our file between create and write (a POSIX fd write succeeds
-		// on the unlinked inode), in which case we hold nothing. Retry instead
-		// of entering the region unexclusively (hV-oE). The path still naming
-		// our inode proves the record is there (holders only ever create and
-		// unlink lock files). Both identities are read through descriptors:
-		// by-name stat can report a different dev/ino than the handle for the
-		// same file (Windows FSLogix profile disks). Our descriptor stays open
-		// until after the comparison so the inode cannot be freed and its number
-		// reused by a successor's file; bigint keeps 64-bit Windows file IDs exact.
-		try {
-			const held = fs.fstatSync(fd, { bigint: true });
-			const named = statPathByHandle(lockPath);
-			if (!named) return false;
-			return held.ino === named.ino && held.dev === named.dev;
-		} catch {
-			// Removed under us: hold nothing, retry.
-			return false;
-		} finally {
-			try {
-				fs.closeSync(fd);
-			} catch {
-				// Ignore close errors; the lock content is already written.
-			}
-		}
-	}
-
-	/**
-	 * Remove the lock only when its holder is verifiably dead. Returns whether
-	 * the caller should retry acquisition: true when the lock vanished (ours
-	 * to take) or was stolen, false when a live holder owns it.
-	 */
-	#stealStalePublishLock(lockPath: string): boolean {
-		let content: string;
-		try {
-			content = fs.readFileSync(lockPath, "utf8");
-		} catch (err) {
-			return !!isEnoent(err);
-		}
-		const pid = publishLockPid(content);
-		if (pid !== undefined) {
-			if (isPidAlive(pid)) return false;
-		} else if (!this.#isOrphanedPublishLock(lockPath)) {
-			// Contentless or malformed with a fresh mtime: a live acquirer may
-			// still be between create and record. Only a file older than any
-			// live acquisition can be a crash orphan (hV-oE).
-			return false;
-		}
-		// Re-read immediately before removal: a concurrent recovery may have
-		// replaced the dead holder's file with a live lock since the first
-		// read. Remove only what was verified (rJDh).
-		try {
-			if (fs.readFileSync(lockPath, "utf8") !== content) return false;
-		} catch (err) {
-			return !!isEnoent(err);
-		}
-		try {
-			fs.unlinkSync(lockPath);
-			return true;
-		} catch (err) {
-			return !!isEnoent(err);
-		}
-	}
-
-	/**
-	 * Whether a contentless or malformed lock file is old enough that no live
-	 * acquirer could own it: holders write their record microseconds after
-	 * create and release after a check-and-rename critical section, so
-	 * anything older than the full acquisition wait budget is a crash orphan.
-	 */
-	#isOrphanedPublishLock(lockPath: string): boolean {
-		let mtimeMs: number;
-		try {
-			mtimeMs = fs.statSync(lockPath).mtimeMs;
-		} catch {
-			// Vanished mid-check; the steal path re-verifies before removal.
-			return true;
-		}
-		return Date.now() - mtimeMs > SESSION_PUBLISH_LOCK_WAIT_MS;
+	#withPublishLock<T>(fpath: string, operation: () => T): T {
+		return withPublishLease(this.profile ?? getSessionsDir(), path.resolve(fpath), operation);
 	}
 
 	ensureDirSync(dir: string): void {
@@ -1512,22 +778,21 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
-		const fd = fs.openSync(fpath, "r+");
-		try {
-			const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
-			let offset = 0;
-			while (offset < buf.length) {
-				const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-				if (written === 0) {
-					throw new Error("Short write");
+		const target = sessionPublishTarget(fpath);
+		this.#withPublishLock(target, () => {
+			const fd = fs.openSync(target, "r+");
+			try {
+				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
+				let offset = 0;
+				while (offset < buf.length) {
+					const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+					if (written === 0) throw new Error("Short write");
+					offset += written;
 				}
-				offset += written;
+			} finally {
+				fs.closeSync(fd);
 			}
-		} catch (err) {
-			throw toError(err);
-		} finally {
-			fs.closeSync(fd);
-		}
+		});
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -1763,18 +1028,29 @@ export class FileSessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
-	openWriter(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
-		const lockPath = this.#publishLockPath(fpath);
-		const gatePath = this.#osGatePath(lockPath);
-		return new FileSessionStorageWriter(fpath, {
-			...options,
-			publishLock: (append, landed) => this.#withAppendLock(fpath, lockPath, gatePath, append, landed),
-		});
+	openWriter(fpath: string, options?: SessionWriterOptions): SessionStorageWriter {
+		const target = path.resolve(sessionPublishTarget(fpath));
+		const profile = this.profile ?? getSessionsDir();
+		const lease = acquirePublishLease(profile, target, options?.managed);
+		try {
+			const writer = new FileSessionStorageWriter(
+				fpath,
+				target,
+				profile,
+				options,
+				options?.managed ? lease : undefined,
+			);
+			if (!options?.managed) lease.release();
+			return writer;
+		} catch (error) {
+			lease.release();
+			throw error;
+		}
 	}
 
-	/** Run a synchronous session mutation under its cross-process lock. */
+	/** Serialize close-time draft collection against the first durable append. */
 	withSessionFileLockSync<T>(sessionPath: string, operation: () => T): T {
-		return withFileLockSync(sessionPath, operation);
+		return this.#withPublishLock(sessionPublishTarget(sessionPath), operation);
 	}
 
 	/**
@@ -1793,90 +1069,47 @@ export class FileSessionStorage implements SessionStorage {
 		return replaced;
 	}
 
-	/**
-	 * The OS drops every lease when its holder dies. Existing journals with an
-	 * unavailable lease are treated as owned elsewhere, never as writable.
-	 */
+	/** Share one daemon ownership claim between managers of this session in this realm. */
 	claimSession(
 		sessionId: string,
 		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null {
-		const onDisk = readSessionHeaderSync(sessionPath);
-		if (onDisk !== undefined && onDisk.id !== sessionId) return null;
-		let held = sessionLeases.get(sessionId);
-		let draftMarker: string | undefined;
-		if (!held) {
-			let lease: FileLockHandle | null = null;
-			const draftCwd = onDisk === undefined ? options?.draftCwd : undefined;
-			const moveLock = draftCwd === undefined ? undefined : acquireDraftMoveLock();
-			try {
-				lease = acquireSessionLease(sessionId, sessionPath, onDisk?.cwd);
-				if (lease && draftCwd !== undefined) {
-					const dir = draftOwnersDir();
-					if (process.platform === "win32") {
-						if (testSessionOwnersDir()) {
-							fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-						} else if (!legacyDirectoryExists(dir, true)) {
-							throw new Error(`Cannot register a session draft in ${dir}`);
-						}
-					}
-					const marker = path.join(dir, `${sessionLeaseName(sessionId)}${DRAFT_MARKER_SUFFIX}`);
-					const previous = fs.lstatSync(marker, { throwIfNoEntry: false });
-					if (previous && !previous.isFile()) throw new Error(`Unsafe session draft marker: ${marker}`);
-					const fd = fs.openSync(
-						marker,
-						fs.constants.O_CREAT |
-							fs.constants.O_WRONLY |
-							(previous ? fs.constants.O_TRUNC : fs.constants.O_EXCL) |
-							(fs.constants.O_NOFOLLOW ?? 0),
-						0o600,
-					);
-					try {
-						fs.writeFileSync(
-							fd,
-							JSON.stringify({ id: sessionId, cwd: draftCwd, directories: options?.draftDirectories }),
-						);
-					} finally {
-						fs.closeSync(fd);
-					}
-					draftMarker = marker;
-				}
-			} catch (err) {
-				lease?.release();
-				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
-				if (draftCwd !== undefined) throw err;
-				throw new SessionLeaseUnavailableError(sessionId, err);
-			} finally {
-				moveLock?.release();
-			}
-			if (!lease) return null;
-			held = { lease, holders: 0, draftMarker };
-			sessionLeases.set(sessionId, held);
-		}
-		const claim = held;
-		claim.holders++;
-		let released = false;
-		return () => {
-			if (released) return;
-			released = true;
-			if (--claim.holders > 0) return;
-			sessionLeases.delete(sessionId);
-			try {
-				if (claim.draftMarker) fs.rmSync(claim.draftMarker, { force: true });
-			} catch (error) {
-				logger.debug("Could not remove session draft marker", { sessionId, error: toError(error).message });
-			} finally {
-				claim.lease.release();
-			}
-		};
+		const onDisk = readSessionHeaderIdSync(sessionPath);
+		if (onDisk !== undefined && onDisk !== sessionId) return null;
+		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, {
+			share: true,
+			managed: options?.managed,
+			session: {
+				id: sessionId,
+				file: path.resolve(sessionPath),
+				cwd: options?.draftCwd,
+				directories: options?.draftDirectories,
+			},
+		});
+		return lease?.release ?? null;
 	}
 
-	/** Fail closed for an existing journal when its ownership cannot be observed. */
+	updateSessionOwner(
+		sessionId: string,
+		sessionPath: string,
+		options: { draftCwd: string; draftDirectories: readonly string[] },
+	): void {
+		updateSessionOwner(this.profile ?? getSessionsDir(), {
+			id: sessionId,
+			file: path.resolve(sessionPath),
+			cwd: options.draftCwd,
+			directories: options.draftDirectories,
+		});
+	}
+
+	/** A session claimed by this realm is not owned elsewhere. */
 	isSessionOwnedElsewhere(sessionPath: string): boolean {
-		const header = readSessionHeaderSync(sessionPath);
-		if (!header || sessionLeases.has(header.id)) return false;
-		return probeSessionLease(header.id, sessionPath, header.cwd) !== false;
+		const sessionId = readSessionHeaderIdSync(sessionPath);
+		const profile = this.profile ?? getSessionsDir();
+		if (sessionId === undefined || localLeaseHeld(profile, `session:${sessionId}`)) return false;
+		const { held, unknown } = probeSessionLeases([sessionId], profile);
+		return held.length !== 0 || unknown.length !== 0;
 	}
 
 	/**

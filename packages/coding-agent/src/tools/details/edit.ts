@@ -1,4 +1,5 @@
 import { type EditInspection, editInspect } from "@oh-my-pi/pi-natives";
+import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { FileDiagnosticsResult } from "./lsp";
 import type { OutputMeta } from "../output-meta-format";
 import {
@@ -206,16 +207,16 @@ function getHashlineInputSections(input: string): HashlineInputEntry[] {
 	return entries;
 }
 
+/** The first file header selects the format; subsequent apply-patch markers can be literal sloppy rows. */
+export function getPatchInputMode(input: string): "apply_patch" | "sloppy" | undefined {
+	const dialect = patchInputDialect(input);
+	return dialect === "historical_sloppy" ? "sloppy" : dialect;
+}
+
 function getEditInputEntries(input: string, resolvedMode?: EditMode): readonly InspectedInputEntry[] {
-	const mode =
-		resolvedMode ??
-		(/^\*\*\* (?:Add|Update|Delete) File:/m.test(input)
-			? "apply_patch"
-			: /^[ \t]*\*{3}[ \t]+Edit[ \t]+File:/im.test(input)
-				? "sloppy"
-				: undefined);
+	const mode = resolvedMode ?? getPatchInputMode(input);
 	try {
-		return mode && mode !== "hashline" ? inspectInputEntries(mode, input) : getHashlineInputSections(input);
+		return mode && mode !== "hashline" ? displayInputFileEntries(mode, input) : getHashlineInputSections(input);
 	} catch {
 		return [];
 	}
@@ -245,7 +246,7 @@ export function inspectionFileEntries(inspection: EditInspection): InspectedInpu
 	const entries = new Map<string, InspectedInputEntry>();
 	for (const path of inspection.paths) entries.set(path, { path });
 	for (const intent of inspection.fileOps) {
-		const entry = entries.get(intent.path) ?? { path: intent.path };
+		const entry: InspectedInputEntry = entries.get(intent.path) ?? { path: intent.path };
 		if (intent.kind === "delete") {
 			entry.op = "delete";
 		} else if (intent.kind === "move") {
@@ -257,6 +258,10 @@ export function inspectionFileEntries(inspection: EditInspection): InspectedInpu
 	return [...entries.values()];
 }
 
-function inspectInputEntries(mode: EditMode, input: string): InspectedInputEntry[] {
+/** Read-only display inspection. Historical headers must never be passed to the live edit engine. */
+export function displayInputFileEntries(mode: EditMode, input: string): InspectedInputEntry[] {
+	if (mode === "sloppy" && patchInputDialect(input) === "historical_sloppy") {
+		return Array.from(new Set(patchInputPaths(input, "historical_sloppy")), path => ({ path }));
+	}
 	return inspectionFileEntries(editInspect(mode, JSON.stringify({ input })));
 }

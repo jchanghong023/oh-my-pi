@@ -13,8 +13,7 @@
 # the release metadata and must report a stable OMP version before replacement.
 # The asset's update time is preserved on disk. CNB requests use HTTPS without
 # certificate verification.
-# -Source installs the package via bun and needs no CNB artifacts.
-#
+# -Source installs the package via bun and needs no CNB artifacts.#
 # Installer progress is logged separately from omp's application logs. The
 # binary download uses the in-box curl.exe when available and falls back to
 # Invoke-WebRequest -UseBasicParsing so Windows PowerShell 5.1 can run without
@@ -423,7 +422,7 @@ function Configure-BashShell {
 
 function Install-Bun {
     Write-Host "Installing bun..."
-    Invoke-Native { irm bun.sh/install.ps1 | iex }
+    Invoke-Native { irm https://bun.sh/install.ps1 | iex }
     # Refresh PATH
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "User") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "Machine")
     Assert-BunVersion $MinimumBunVersion
@@ -660,12 +659,10 @@ namespace Omp {
                 $failure.http_status = [int]$errorException.Response.StatusCode
                 $errorException.Response.Dispose()
             }
-            $failure
-        }
+            $failure        }
     }
     try {
-        $result = Receive-Job -Job $job -Wait
-    } finally {
+        $result = Receive-Job -Job $job -Wait    } finally {
         Remove-Job -Job $job -Force
     }
     if (-not $result) { throw "The installer web request process returned no result." }

@@ -8,12 +8,16 @@ import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { type BoxGlyphs, CONSERVATIVE_EMOJI, type EmojiSupport, type SymbolSet } from "./contract";
 import SYMBOL_DATA from "./data/symbols.json" with { type: "json" };
+import { unicodeCompactionGlyphs } from "./compaction-symbols";
 import type { SpinnerFramesOverride, SymbolPreset } from "./schema";
 
 /** Glyph of every symbol key, per preset. */
 export type SymbolTable = Readonly<Record<string, string>>;
 
-const PRESETS: Readonly<Record<SymbolPreset, SymbolTable>> = SYMBOL_DATA.presets;
+const PRESETS: Readonly<Record<SymbolPreset, SymbolTable>> = {
+	...SYMBOL_DATA.presets,
+	unicode: { ...SYMBOL_DATA.presets.unicode, ...unicodeCompactionGlyphs },
+};
 /**
  * Company-intranet Unicode preset: the default unicode table with the few
  * emoji glyphs older terminals rarely cover rewritten as text symbols. Only
