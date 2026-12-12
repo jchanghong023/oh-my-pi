@@ -659,10 +659,12 @@ namespace Omp {
                 $failure.http_status = [int]$errorException.Response.StatusCode
                 $errorException.Response.Dispose()
             }
-            $failure        }
+            $failure
+        }
     }
     try {
-        $result = Receive-Job -Job $job -Wait    } finally {
+        $result = Receive-Job -Job $job -Wait
+    } finally {
         Remove-Job -Job $job -Force
     }
     if (-not $result) { throw "The installer web request process returned no result." }
