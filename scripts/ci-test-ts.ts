@@ -3,6 +3,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { type TestLog, openTestLog } from "./test-log";
 
@@ -1316,7 +1317,11 @@ async function runTestCommandsInParallel(
 	if (log) {
 		const tsCount = commands.length - Number(commands.some(command => command.rust));
 		const tsFailures = failures - Number(rustFailed);
-		log.write(`${slowTests}${formatSummaryFooter(tsCount - tsFailures, tsFailures, totalSeconds)}\n`);
+		log.write(
+			stripVTControlCharacters(
+				`${slowTests}${formatSummaryFooter(tsCount - tsFailures, tsFailures, totalSeconds)}\n`,
+			),
+		);
 	}
 
 	if (quiet || log) {

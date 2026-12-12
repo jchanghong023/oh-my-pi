@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
-import { getAgentDir, getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 export function useMcpConfigFixture() {
 	let root: TempDir;
@@ -87,30 +87,42 @@ export function isolatedCliEnv(home: string, ...extraUnset: string[]): Record<st
 }
 
 export function useStatsSandbox(close: () => void, ...extraUnset: string[]): void {
-	let temp: TempDir;
-	let previousAgentDir: string;
-	let previousEnv: Array<[string, string | undefined]>;
+	const keys = [
+		...xdgPaths.filter(key => key !== "XDG_CONFIG_HOME"),
+		"PI_CONFIG_DIR",
+		"OMP_CONFIG_ROOT",
+		"OMP_OFFLINE",
+		...extraUnset,
+	];
+	let temp: TempDir | undefined;
+	let restoreDirs: (() => void) | undefined;
+	let previousEnv: Array<[string, string | undefined]> = [];
 	beforeEach(() => {
-		temp = TempDir.createSync("omp-stats-sandbox-");
-		previousAgentDir = getAgentDir();
-		const keys = [
-			...xdgPaths.filter(key => key !== "XDG_CONFIG_HOME"),
-			"PI_CONFIG_DIR",
-			"PI_CODING_AGENT_DIR",
-			...extraUnset,
-		];
+		restoreDirs = __saveDirsForTests();
 		previousEnv = keys.map(key => [key, process.env[key]]);
+		close();
+		temp = TempDir.createSync("omp-stats-sandbox-");
 		for (const key of keys) delete process.env[key];
-		process.env.PI_CONFIG_DIR = path.relative(os.homedir(), temp.join("config"));
+
+		// Workers inherit these paths. TEMP may be on another Windows drive,
+		// which cannot be expressed by the home-relative PI_CONFIG_DIR.
+		process.env.OMP_CONFIG_ROOT = temp.join("config");
 		setAgentDir(temp.join("config", "agent"));
 	});
 	afterEach(() => {
-		close();
-		setAgentDir(previousAgentDir);
-		for (const [key, value] of previousEnv) {
-			if (value === undefined) delete process.env[key];
-			else process.env[key] = value;
+		try {
+			close();
+		} finally {
+			for (const [key, value] of previousEnv) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+			restoreDirs?.();
+			restoreDirs = undefined;
+			previousEnv = [];
+			const dir = temp;
+			temp = undefined;
+			dir?.removeSync();
 		}
-		temp.removeSync();
 	});
 }

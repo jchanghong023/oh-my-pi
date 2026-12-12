@@ -167,7 +167,7 @@ function getIndex(): DocsIndex {
 	return index;
 }
 
-/** Sorted list of available documentation file names. */
+/** Sorted list of available documentation file names (relative to `docs/`). */
 export function getDocFilenames(): readonly string[] {
 	return getIndex().filenames;
 }

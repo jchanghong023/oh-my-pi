@@ -104,14 +104,29 @@ test.each([undefined, "", "   "])(
 				JSON.stringify({ spotlight: { url: spotlightUrl } }),
 			);
 		}
-		const { code, stdout, stderr } = await spot(dir.path(), undefined, "row\n", {
+		const { code, stdout, stderr } = await spot(dir.path(), undefined, "", {
 			OMP_OFFLINE: "1",
 			STENCIL_SPOTLIGHT_URL: undefined,
 			STENCIL_CLOUD_API_KEY: undefined,
 		});
 		expect(code).toBe(1);
 		expect(stdout).toBe("");
-		expect(stderr).toContain("OMP_OFFLINE");
+		expect(stderr).toContain("disabled in company offline mode (OMP_OFFLINE)");
+	},
+);
+
+test.each(["noSpotlight", "offline"])(
+	"spot reports models.%s when it blocks a custom gateway under OMP_OFFLINE",
+	async setting => {
+		using dir = TempDir.createSync("omp-spot-offline-gateway-denied-");
+		await Bun.write(path.join(dir.path(), ".omp", "settings.json"), JSON.stringify({ models: { [setting]: true } }));
+		const { code, stdout, stderr } = await spot(dir.path(), new URL("http://127.0.0.1:1"), "", {
+			OMP_OFFLINE: "1",
+		});
+		expect(code).toBe(1);
+		expect(stdout).toBe("");
+		expect(stderr).toContain(`disabled by settings (models.${setting})`);
+		expect(stderr).not.toContain("OMP_OFFLINE");
 	},
 );
 

@@ -8,7 +8,7 @@ import chalk, { type ChalkInstance } from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import { closeDaemonClient } from "../daemon/client";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
-import { createSpotlightClient, spotlightAllowed } from "../spotlight/access";
+import { createSpotlightClient, spotlightDenialReason } from "../spotlight/access";
 import { SpotlightError } from "../spotlight/client";
 import { shapeProbeFor } from "../spotlight/shape";
 import { scorableLines } from "../spotlight/shape/run";
@@ -172,12 +172,13 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	const label = cmd.name?.trim() || (path ?? "stdin");
 	const cwd = process.cwd();
 	const settings = await Settings.init({ cwd });
-	if (!spotlightAllowed(settings)) {
+	const denial = spotlightDenialReason(settings);
+	if (denial !== undefined) {
 		console.error(
 			chalk.red(
-				isCompanyOffline()
+				denial === "OMP_OFFLINE"
 					? "Error: Spotlight calls are disabled in company offline mode (OMP_OFFLINE)"
-					: "Error: Spotlight calls are disabled by settings (models.noSpotlight / models.offline)",
+					: `Error: Spotlight calls are disabled by settings (${isCompanyOffline() ? denial : "models.noSpotlight / models.offline"})`,
 			),
 		);
 		process.exit(1);

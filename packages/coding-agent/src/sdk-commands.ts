@@ -180,6 +180,14 @@ export async function createSessionCommands(
 				output.push(message);
 			};
 			if (command.name === "team") {
+				if (!team.isAvailable()) {
+					report(
+						parsed.args
+							? `/team is unavailable in this session. Input was not submitted:\n${text}`
+							: "/team is unavailable in this session.",
+					);
+					return { agentInvoked: false, output, failed: true };
+				}
 				return { agentInvoked: await team.toggle(parsed.args, promptOptions, report), output };
 			}
 			const sessionId = session.sessionId;

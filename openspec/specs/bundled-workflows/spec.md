@@ -40,7 +40,7 @@ OMP MUST 默认提供权限与 `read` 相同的顶层 `openspec` 工具。工具
 
 ### Requirement: 内置 OpenSpec 快速流程
 
-OMP MUST 随内置 OpenSpec 提供名为 `fast` 的流程，无需项目安装或复制流程文件。探索后仅在用户明确选择 `fast` 时才用它创建变更；未选择时沿用项目默认流程。`fast` 的规划正文 MUST 只包含沿用现有需求和场景格式的规格差异及沿用复选框格式的 `tasks.md`，两类产物就绪后才进入实施。
+OMP MUST 随内置 OpenSpec 提供名为 `fast` 的流程，无需项目安装或复制流程文件。探索后仅在用户明确选择 `fast` 时才用它创建变更；未选择时沿用项目默认流程。`fast` 的规划正文 MUST 只包含沿用现有需求和场景格式的规格差异及沿用复选框格式的 `tasks.md`。任务清单 MUST 以规格差异为前置，两类产物均存在后才允许进入实施。
 
 #### Scenario: 在无本地流程定义的项目显式选用
 - **WHEN** 用户通过 `/skill:openspec-explore` 明确选择 `fast` 并要求创建规格和任务，且项目没有自定义流程
@@ -51,8 +51,8 @@ OMP MUST 随内置 OpenSpec 提供名为 `fast` 的流程，无需项目安装�
 - **THEN** 仍使用项目配置的默认流程；没有另设默认流程的项目仍用 `spec-driven`，不会自动切换到 `fast`。
 
 #### Scenario: 规格差异未就绪
-- **WHEN** 用户尝试实施 `fast` 变更，但规格差异或任务清单尚未就绪
-- **THEN** 实施入口报告缺失产物，不开始实施。
+- **WHEN** 用户尝试实施 `fast` 变更，但规格差异或任务清单尚未写入
+- **THEN** 实施入口报告缺失产物，不开始实施；即使已有 `tasks.md`，缺少规格差异仍会阻止实施。
 
 ### Requirement: 快速流程的校验和归档
 
@@ -85,7 +85,7 @@ OMP MUST 提供可手动调用的 Developer Test Agent（如 `/dt`），用于 P
 #### Scenario: 批量生成单元测试
 - **WHEN** 用户用 `/generate-dt-files <文件...>`、`/generate-dt-dir <目录>` 或 `/incremental-dt [--base <分支>]` 发起批量任务
 - **THEN** 按文件顺序建立队列并串行调度 `developer-test-agent`，单个文件失败不阻塞后续文件，结束后输出统一执行报告。
-- **AND** `/incremental-dt` 在宿主不提供 `ask` 时停止并说明原因，不自行猜测本地变更或分支对比模式。
+- **AND** 文件和目录入口支持 Python、Java、C/C++ 和 Go；`/incremental-dt` 只将变更的 Java 和 Python 业务源码纳入队列。增量入口先用 `ask` 确认本地变更或分支对比；宿主不提供 `ask` 时停止并说明原因，不猜测模式。
 
 #### Scenario: 直接调用云端修复
 - **WHEN** 用户用 `/cloud-dt-fix <url>` 或 `/dt cloud-fix <url>` 发起修复

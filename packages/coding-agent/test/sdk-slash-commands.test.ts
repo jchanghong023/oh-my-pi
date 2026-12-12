@@ -287,6 +287,32 @@ describe("SDK slash commands", () => {
 		}
 	});
 
+	it("rejects unavailable Team input without losing the task or prompting the model", async () => {
+		await using kit = new LeanSessionKit("@pi-sdk-slash-team-unavailable-", { keys: ["anthropic"] });
+		const { session, calls } = await startSession(kit, { toolNames: ["read"], restrictToolNames: true });
+		const commands = await createSessionCommands(session);
+		const task = "Inspect the entrypoint.\nKeep the output short.";
+		const input = `/team ${task}`;
+		expect(commands.getAvailableCommands().some(({ name }) => name === "team")).toBe(false);
+		expect(await commands.complete("/te")).not.toContainEqual(expect.objectContaining({ label: "team" }));
+		expect(await commands.submit(input, { isStillCurrent: () => false })).toEqual({
+			agentInvoked: false,
+			output: [],
+		});
+
+		const result = await commands.submit(input, { isStillCurrent: () => true });
+		expect(result).toMatchObject({ agentInvoked: false, failed: true });
+		expect(result.output.join("\n")).toContain("unavailable");
+		expect(result.output.join("\n")).toContain(input);
+		expect(session.getVibeModeState()).toBeUndefined();
+		expect(session.agent.state.messages).toEqual([]);
+		expect(calls).toHaveLength(0);
+
+		expect((await commands.submit(task)).agentInvoked).toBe(true);
+		expect(calls).toHaveLength(1);
+		expect(userTexts(calls[0]!.context.messages)).toEqual([task]);
+	});
+
 	it("applies Team before the first task, restores on switch and reopen, and exits idle without confirming", async () => {
 		await using kit = new LeanSessionKit("@pi-sdk-slash-team-", { keys: ["anthropic"] });
 		const cwd = kit.dir.path();
@@ -314,7 +340,15 @@ describe("SDK slash commands", () => {
 		expect(confirmations).toBe(0);
 
 		const task = "Inspect the project entrypoint.";
-		expect((await commands.submit(`/team ${task}`)).agentInvoked).toBe(true);
+		const input = `/team ${task}`;
+		expect(await commands.submit(input, { isStillCurrent: () => false })).toEqual({
+			agentInvoked: false,
+			output: [],
+		});
+		expect(session.getVibeModeState()).toBeUndefined();
+		expect(calls).toHaveLength(0);
+
+		expect((await commands.submit(input, { isStillCurrent: () => true })).agentInvoked).toBe(true);
 		await session.waitForIdle();
 		expect(calls).toHaveLength(1);
 		const context = calls[0]!.context;

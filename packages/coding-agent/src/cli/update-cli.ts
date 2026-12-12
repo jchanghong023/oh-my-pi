@@ -245,7 +245,7 @@ export interface OmpProcessInfo {
 export interface ForceTerminateSteps {
 	list: (targetDir: string) => Promise<OmpProcessInfo[]>;
 	confirm: (targetDir: string, processes: readonly OmpProcessInfo[]) => Promise<boolean>;
-	terminate: (targetDir: string, processes?: readonly OmpProcessInfo[]) => Promise<void>;
+	terminate: (targetDir: string, processes: readonly OmpProcessInfo[]) => Promise<void>;
 }
 
 async function getBunGlobalBinDir(): Promise<string | undefined> {
@@ -1259,8 +1259,9 @@ async function confirmForcedTermination(targetDir: string, processes: readonly O
 	for (const proc of processes) {
 		console.log(chalk.yellow(`Running ${APP_NAME} process ${proc.pid}: ${proc.executablePath}`));
 	}
-	if (!processes.length) return confirmUpdateRetry("Resolve the issue and retry the replacement?");
-	return confirmUpdateRetry(`Force close these ${APP_NAME} processes in ${targetDir} before continuing the update?`);
+	return confirmUpdateRetry(
+		`Force close ${APP_NAME} processes in ${targetDir} during this update, including any that start later?`,
+	);
 }
 
 // Pass paths and the PID as data, not as fragments of a -Command string.
@@ -1337,13 +1338,7 @@ async function listInstallOmpProcesses(targetDir: string): Promise<OmpProcessInf
 	return found;
 }
 
-async function terminateInstallOmpProcesses(targetDir: string, processes?: readonly OmpProcessInfo[]): Promise<void> {
-	processes ??= await listInstallOmpProcesses(targetDir);
-	if (processes.length === 0) {
-		console.log(chalk.yellow(`No ${APP_NAME} processes found in ${targetDir}; another program may hold the target`));
-		logger.warn("No omp processes found for forced update retry", { targetDir });
-		return;
-	}
+async function terminateInstallOmpProcesses(targetDir: string, processes: readonly OmpProcessInfo[]): Promise<void> {
 	for (const proc of processes) {
 		console.log(chalk.yellow(`Closing ${APP_NAME} process ${proc.pid}: ${proc.executablePath}`));
 		logger.warn("Force-closing omp process for update retry", {
@@ -1383,9 +1378,11 @@ async function terminateInstallOmpProcesses(targetDir: string, processes?: reado
 	}
 }
 
-function defaultForceTerminateSteps(): ForceTerminateSteps {
-	return { list: listInstallOmpProcesses, confirm: confirmForcedTermination, terminate: terminateInstallOmpProcesses };
-}
+const defaultForceTerminateSteps: ForceTerminateSteps = {
+	list: listInstallOmpProcesses,
+	confirm: confirmForcedTermination,
+	terminate: terminateInstallOmpProcesses,
+};
 
 type BinarySwapResult =
 	| { kind: "ok"; verification: InstalledVersionVerification }
@@ -1459,16 +1456,52 @@ function nextRetryPaths(options: BinaryReplacementOptions, round: number) {
 	};
 }
 
-function reportForcedRetryFailure(error: unknown, targetPath: string): void {
-	const detail = updateFailureDetail(error);
-	console.log(chalk.yellow(`Could not replace ${targetPath}: ${detail}`));
-	logger.warn("Binary replacement failed before forced retry", { targetPath, error: detail });
-}
+const REPLACEMENT_RETRY_QUESTION = "Resolve the issue and retry the replacement?";
 
-function reportTerminationFailure(error: unknown, targetDir: string): void {
-	const detail = updateFailureDetail(error);
-	console.log(chalk.yellow(`Could not close ${APP_NAME} processes in ${targetDir}: ${detail}`));
-	logger.warn("Forced process termination failed", { targetDir, error: detail });
+/** Both replacement paths share consent only within one swap and one resolved directory. */
+function replacementProcessChecks(targetPath: string, steps = defaultForceTerminateSteps) {
+	const windows = process.platform === "win32";
+	const installDir = path.dirname(path.resolve(targetPath));
+	const targetDir = windows ? (tryRealpath(installDir) ?? installDir) : installDir;
+	let forceCloseApproved = false;
+	const list = () => retryUpdateStep("Could not query running OMP processes", () => steps.list(targetDir));
+	const close = async (processes: readonly OmpProcessInfo[], onDecline: () => unknown) => {
+		if (!forceCloseApproved) {
+			if (!(await steps.confirm(targetDir, processes))) throw onDecline();
+			forceCloseApproved = true;
+		}
+		await waitForInstallOmpExit(steps, targetDir, processes, list);
+	};
+	return {
+		async checkProcesses() {
+			if (!windows) return;
+			const processes = await list();
+			if (processes.length === 0) return;
+			await close(
+				processes,
+				() => new Error(`Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`),
+			);
+		},
+		async confirmMoveRetry(error: unknown, filePath: string) {
+			const detail = updateFailureDetail(error);
+			console.log(chalk.yellow(`Could not replace ${filePath}: ${detail}`));
+			if (windows) {
+				logger.warn("Binary replacement failed before retry", { targetPath: filePath, error: detail });
+				const processes = await list();
+				if (processes.length > 0) {
+					await close(processes, () => error);
+					return;
+				}
+				console.log(
+					chalk.yellow(`No ${APP_NAME} processes found in ${targetDir}; another program may hold the target`),
+				);
+				logger.warn("No omp processes found for update retry", { targetDir });
+			}
+			// Just as in the installer, retrying a move without a process to
+			// close needs manual intervention, not force-close authorization.
+			if (!(await confirmUpdateRetry(REPLACEMENT_RETRY_QUESTION))) throw error;
+		},
+	};
 }
 
 /**
@@ -1478,19 +1511,7 @@ function reportTerminationFailure(error: unknown, targetDir: string): void {
  * With consent, a failed swap still retries with fresh artifact names.
  */
 export async function replaceBinaryForUpdate(options: BinaryReplacementOptions): Promise<InstalledVersionVerification> {
-	const steps = options.forceTerminate ?? defaultForceTerminateSteps();
-	const installDir = path.dirname(path.resolve(options.targetPath));
-	const targetDir = tryRealpath(installDir) ?? installDir;
-	const windows = process.platform === "win32";
-	const checkProcesses = () => (windows ? closeRunningOmpBeforeReplacement(steps, targetDir) : Promise.resolve());
-	const confirmMoveRetry = async (error: unknown, filePath: string) => {
-		if (windows) {
-			await retryForcedReplacement(steps, error, filePath, targetDir);
-		} else {
-			console.log(chalk.yellow(`Could not replace ${filePath}: ${updateFailureDetail(error)}`));
-			if (!(await confirmUpdateRetry("Resolve the issue and retry the replacement?"))) throw error;
-		}
-	};
+	const { checkProcesses, confirmMoveRetry } = replacementProcessChecks(options.targetPath, options.forceTerminate);
 
 	let currentTempPath = options.tempPath;
 	for (let round = 0; ; round++) {
@@ -1523,42 +1544,39 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 	}
 }
 
-async function closeRunningOmpBeforeReplacement(steps: ForceTerminateSteps, targetDir: string): Promise<void> {
-	const processes = await retryUpdateStep("Could not query running OMP processes", () => steps.list(targetDir));
-	if (processes.length === 0) return;
-	if (!(await steps.confirm(targetDir, processes))) {
-		throw new Error(`Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`);
-	}
-	await waitForInstallOmpExit(steps, targetDir, processes);
-}
-
 async function waitForInstallOmpExit(
 	steps: ForceTerminateSteps,
 	targetDir: string,
 	processes: readonly OmpProcessInfo[],
+	list: () => Promise<OmpProcessInfo[]>,
 ): Promise<void> {
+	let stalled = false;
 	for (;;) {
 		try {
 			await steps.terminate(targetDir, processes);
 		} catch (err) {
-			reportTerminationFailure(err, targetDir);
+			const detail = updateFailureDetail(err);
+			console.log(chalk.yellow(`Could not close ${APP_NAME} processes in ${targetDir}: ${detail}`));
+			logger.warn("Forced process termination failed", { targetDir, processes, error: detail });
 		}
-		processes = await retryUpdateStep("Could not query running OMP processes", () => steps.list(targetDir));
-		if (processes.length === 0) return;
-		if (!(await steps.confirm(targetDir, processes))) {
-			throw new Error(`Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`);
+		const remaining = await list();
+		if (remaining.length === 0) return;
+		const madeProgress = processes.some(
+			proc => !remaining.some(other => other.pid === proc.pid && other.executablePath === proc.executablePath),
+		);
+		// Give a stalled stop one automatic retry, but let the user resolve a
+		// persistent failure rather than repeatedly stopping the same images.
+		if (stalled && !madeProgress) {
+			const images = remaining.map(proc => `${proc.pid}: ${proc.executablePath}`).join(", ");
+			const reason = `${APP_NAME} processes are still running in ${targetDir} (${images})`;
+			console.log(chalk.yellow(reason));
+			logger.warn("Omp processes still running after termination retries", { targetDir, processes: remaining });
+			if (!(await confirmUpdateRetry(REPLACEMENT_RETRY_QUESTION))) throw new Error(reason);
+			stalled = false;
+		} else {
+			stalled = !madeProgress;
 		}
-	}
-}
-
-async function retryForcedReplacement(steps: ForceTerminateSteps, error: unknown, filePath: string, targetDir: string) {
-	reportForcedRetryFailure(error, filePath);
-	const processes = await retryUpdateStep("Could not query running OMP processes", () => steps.list(targetDir));
-	if (!(await steps.confirm(targetDir, processes))) throw error;
-	try {
-		await steps.terminate(targetDir, processes);
-	} catch (err) {
-		reportTerminationFailure(err, targetDir);
+		processes = remaining;
 	}
 }
 
@@ -2434,16 +2452,14 @@ export async function updateViaShimTakeover(
 				fs.promises.utimes(tempPath, updatedAt, updatedAt),
 			);
 		}
-		const steps = defaultForceTerminateSteps();
-		const installDir = path.resolve(launcherDir);
-		const targetDir = tryRealpath(installDir) ?? installDir;
+		const { checkProcesses, confirmMoveRetry } = replacementProcessChecks(exePath);
 		for (;;) {
-			if (process.platform === "win32") await closeRunningOmpBeforeReplacement(steps, targetDir);
+			await checkProcesses();
 			try {
 				await fs.promises.rename(tempPath, exePath);
 				break;
 			} catch (error) {
-				await retryForcedReplacement(steps, error, exePath, targetDir);
+				await confirmMoveRetry(error, exePath);
 			}
 		}
 		// Retire the shims so PATH resolution lands on the new exe. Renamed, not
@@ -2493,7 +2509,7 @@ export async function updateViaShimTakeover(
 			await unlinkIfExists(exePath);
 			throw new Error(`${updateFailureDetail(error)}; restored previous ${APP_NAME} launcher`, { cause: error });
 		}
-		if (process.platform === "win32") await closeRunningOmpBeforeReplacement(steps, targetDir);
+		await checkProcesses();
 		for (const { backup } of retired) {
 			await removeBackupBestEffort(backup);
 		}

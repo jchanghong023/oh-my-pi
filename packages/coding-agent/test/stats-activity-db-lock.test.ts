@@ -1,47 +1,11 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as path from "node:path";
+import { beforeEach, describe, expect, it } from "bun:test";
 import { closeDb, initDb, insertMessageStats, STATS_BUSY_TIMEOUT_MS_ENV } from "@oh-my-pi/omp-stats/db";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
-import { getAgentDir, getStatsDbPath, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { loadDailyActivity } from "../src/stats/activity-client";
 import type { StatsActivityWorkerOutbound } from "../src/stats/activity-protocol";
-
-// The activity worker resolves stats.db from the environment it inherits, so the
-// temp agent directory goes through an absolute OMP_CONFIG_ROOT, and XDG overrides
-// are cleared so the default profile cannot redirect it to a shared XDG data dir.
-const XDG_KEYS = ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] as const;
-const originalAgentDir = getAgentDir();
-const originalEnv: Record<string, string | undefined> = {};
-let tempDir: TempDir | undefined;
-
-beforeEach(async () => {
-	tempDir = TempDir.createSync("@omp-stats-activity-lock-");
-	for (const key of [...XDG_KEYS, "PI_CONFIG_DIR", "OMP_CONFIG_ROOT", STATS_BUSY_TIMEOUT_MS_ENV]) {
-		originalEnv[key] = process.env[key];
-		delete process.env[key];
-	}
-	// TEMP can live on another drive on Windows, where `path.relative(os.homedir(), …)`
-	// yields an absolute path that home-relative PI_CONFIG_DIR cannot express.
-	const configRoot = tempDir.join("config");
-	process.env.OMP_CONFIG_ROOT = configRoot;
-	setAgentDir(path.join(configRoot, "agent"));
-	await initDb();
-	insertMessageStats([request(Date.now() - 60 * 60_000)]);
-	// The worker runs in a fresh process: no connection of its own is open yet.
-	closeDb();
-});
-
-afterEach(() => {
-	closeDb();
-	for (const [key, value] of Object.entries(originalEnv)) {
-		if (value === undefined) delete process.env[key];
-		else process.env[key] = value;
-	}
-	setAgentDir(originalAgentDir);
-	tempDir?.removeSync();
-	tempDir = undefined;
-});
+import { useStatsSandbox } from "./helpers/Ucodingagen29";
 
 function request(timestamp: number): MessageStats {
 	return {
@@ -87,6 +51,15 @@ function requests(event: StatsActivityWorkerOutbound | undefined): number {
 }
 
 describe("/usage activity load", () => {
+	useStatsSandbox(closeDb, STATS_BUSY_TIMEOUT_MS_ENV);
+
+	beforeEach(async () => {
+		await initDb();
+		insertMessageStats([request(Date.now() - 60 * 60_000)]);
+		// The worker runs in a fresh process: no connection of its own is open yet.
+		closeDb();
+	});
+
 	it("paints the stored history while another process holds the write lock", async () => {
 		// The sync's connection would otherwise wait out the production 5s busy
 		// timeout before failing; the worker inherits this from the environment.

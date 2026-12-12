@@ -293,7 +293,7 @@ Todo 提示词 MUST 引导模型使用现有任务的精确标题执行 `start`�
 
 ### Requirement: `--pi` 固定六工具
 
-OMP MUST 接受无值启动参数 `--pi`，只对本次启动生效。`--pi` MUST 将主会话工具白名单固定为 `read`、`bash`、`edit`、`write`、`task`、`wait`；模型、工具权限、既有网络策略等其他启动行为 MUST 与普通启动一致。`--pi` MUST NOT 提供 `ask`、`vibe_*` 或其他通信工具，子代理能力只限 `task` 派工与 `wait` 等待结果。`--pi` MUST NOT 与 `--no-tools`、`--tools` 或 `--plan-yolo` 组合，因为工具面必须固定为六个内置工具。
+OMP MUST 接受无值启动参数 `--pi`，只对本次启动生效。`--pi` MUST 将主会话工具白名单固定为 `read`、`bash`、`edit`、`write`、`task`、`wait`；模型、工具权限、既有网络策略等其他启动行为 MUST 与普通启动一致。主会话 MUST NOT 获得 `ask`、`vibe_*` 或其他通信工具，仅通过 `task` 派工和 `wait` 等待结果。`--pi` MUST NOT 与 `--no-tools`、`--tools` 或 `--plan-yolo` 组合，因为主会话工具面必须固定为六个内置工具。
 
 #### Scenario: 六工具启动
 - **WHEN** 在普通环境、仅指定 `--offline`、启用 `OMP_OFFLINE` 或两者并用时以 `--pi` 启动
@@ -305,7 +305,7 @@ OMP MUST 接受无值启动参数 `--pi`，只对本次启动生效。`--pi` MUS
 
 #### Scenario: `--` 之后的 `--pi`
 - **WHEN** `--pi` 出现在 `--` 之后
-- **THEN** 它作为普通消息文本处理，不启用四工具或短提示。
+- **THEN** 它作为普通消息文本处理，不启用主会话六工具白名单、未声明工具的子代理四工具默认值或短提示。
 
 ### Requirement: `--pi` 较短基础系统提示
 

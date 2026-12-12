@@ -14,6 +14,7 @@ import filterJavaShared from "../prompts/developer-test-agent/shared-dt-filter-j
 import filterRestShared from "../prompts/developer-test-agent/shared-dt-filter-rest.md" with { type: "text" };
 import reportResultsShared from "../prompts/developer-test-agent/shared-dt-report-results.md" with { type: "text" };
 import serialOpeningShared from "../prompts/developer-test-agent/shared-dt-serial-opening.md" with { type: "text" };
+import { parseCommandArgsWithSpans } from "../utils/command-args";
 import { usage } from "./helpers/parse";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime, SlashCommandSpec } from "./types";
 
@@ -84,66 +85,6 @@ const USAGE = [
 const LANGUAGE_OPTION_TOKEN = /^--(?:lang|language)(?:=(.*))?$/i;
 const LANGUAGE_OPTION_ERROR = "Expected exactly one --lang/--language option with a value.";
 
-/** A `parseCommandArgs` token with the raw input span it came from. */
-interface RawArgument {
-	value: string;
-	/** Index of the token's first raw character, its opening quote included. */
-	start: number;
-	/** Index just past the token's last raw character, its closing quote included. */
-	end: number;
-}
-
-/** Index of the quote that ends the argument opened at `open`, or -1 when none does. */
-function findClosingQuote(input: string, open: number): number {
-	const quote = input[open];
-	for (let i = open + 1; i < input.length; i++) {
-		const next = input[i + 1];
-		if (input[i] === quote && (next === undefined || next === " " || next === "\t")) return i;
-	}
-	return -1;
-}
-
-/**
- * `parseCommandArgs` tokens with their raw spans: `/dt` forwards the request
- * verbatim, so only an option's own characters may be cut. Quoting follows the
- * same rule, which keeps a `--lang` quoted into the request as request text.
- */
-function rawArguments(input: string): RawArgument[] {
-	const args: RawArgument[] = [];
-	let value = "";
-	let start = -1;
-	let end = -1;
-	const flush = () => {
-		if (!value) return;
-		args.push({ value, start, end });
-		value = "";
-		start = -1;
-		end = -1;
-	};
-	for (let i = 0; i < input.length; i++) {
-		const char = input[i]!;
-		if ((char === '"' || char === "'") && (!value || value.endsWith("="))) {
-			if (start === -1) start = i;
-			const close = findClosingQuote(input, i);
-			if (close === -1) {
-				value += char;
-			} else {
-				value += input.slice(i + 1, close);
-				i = close;
-			}
-			end = i + 1;
-		} else if (char === " " || char === "\t") {
-			flush();
-		} else {
-			if (start === -1) start = i;
-			value += char;
-			end = i + 1;
-		}
-	}
-	flush();
-	return args;
-}
-
 /**
  * `--lang`/`--language` anywhere in the argument string, cut out before dispatch.
  *
@@ -152,7 +93,7 @@ function rawArguments(input: string): RawArgument[] {
  * quoted as part of the request (`/dt fix "check --lang behavior"`) is text.
  */
 function extractLanguage(input: string): { request: string; language?: string } | { error: string } {
-	const tokens = rawArguments(input);
+	const tokens = parseCommandArgsWithSpans(input);
 	const options: Array<{ index: number; inline?: string }> = [];
 	for (let index = 0; index < tokens.length; index++) {
 		const match = LANGUAGE_OPTION_TOKEN.exec(tokens[index]!.value);

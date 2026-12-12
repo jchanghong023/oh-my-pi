@@ -49,12 +49,14 @@ the same page twice. You keep the durable `next_page → submit_page` loop and t
 2. On `phase: "planning"`, map manifests, directories, entrypoints and public surfaces; trace representative flows
    through callers, state, failure handling, configuration and integrations; then check focused tests. Stop once the
    major systems and relationships are grounded; do not inventory every file.
-   - Use `openwiki_source_paths` `{"paths":["src/"],"limit":200}` and `openwiki_read_source`
-     `{"path":"src/foo.ts","offset":1,"limit":200}` for repository discovery and evidence. These are filtered by
-     the repository and `.openwikiignore`; never read ignored paths with another tool. Each file exposes only its
-     first 1 MiB, and `offset` selects lines inside that window only; it cannot reach content beyond it. When
-     `truncated: true`, narrow the hints or switch to another file, and never retry a larger `offset` hoping to read
-     the rest.
+   - For discovery, use `openwiki_source_paths` `{"paths":["src/"],"limit":200}`. If `truncated: true`, narrow the
+     path hints or raise `limit` (max 500). For evidence, use `openwiki_read_source`
+     `{"path":"src/foo.ts","offset":1,"limit":200}`. Both honor `.openwikiignore`; NEVER bypass it with another tool.
+   - Source reads: `offset` is a 1-based line number; `limit` caps lines per call (max 2,000). Page with successive
+     offsets within the first 1 MiB of the file, even if `truncated` is false. Content past that window is unreadable
+     at any offset. `truncated: true` means the selected text exceeded the 65,536 UTF-16 code-unit response cap, the
+     file exceeded the 1 MiB window, or both. Lower `limit` to recover clipped lines within the window; use another
+     source if needed evidence is outside it.
    - When begin reports `changedPathsTruncated: true`, call `openwiki_changed_paths` `{"runId":"…"}` for the
      complete filtered list; never substitute a shell diff. `claimIssuePages` names every page with a Claims issue;
      those pages join the plan and their page jobs name the Claims needing attention.

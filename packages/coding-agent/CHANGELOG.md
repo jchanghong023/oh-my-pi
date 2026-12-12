@@ -77,7 +77,7 @@
 - The startup wizard, LSP, and AI-assisted commits are off by default; Python is checked only when Python Eval starts.
 - A root session runs at most 32 background jobs, including its subagents' jobs; `async.maxJobs` can lower the limit.
 - `/wt <branch>` reuses an existing checkout or creates one from committed state without transferring local changes. If it changes directories, queued input resumes in the destination after the move notice; reusing the current checkout does not interrupt the turn.
-- The terminal defaults to a rounded composer, a left-aligned status bar, and per-turn timings; company intranet mode favors compatible Unicode symbols and disables automatic renaming on replan and terminal state exchange by default.
+- The terminal defaults to a rounded composer and a left-aligned status bar. Per-turn timings are off by default; enable them with `display.showTurnTime`. Company intranet mode favors compatible Unicode symbols and disables automatic renaming on replan and terminal state exchange by default.
 - The built-in terminal UI uses English and retains Chinese tips, new-feature headings, and font reminders in the welcome area.
 - Unknown-model thinking probes are opt-in. Session memory defaults to multilingual embeddings, with the company service available when enabled and no explicit vector settings are supplied.
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
@@ -89,7 +89,10 @@
 - `browser.allowDownloads()` no longer fails when another agent's `main` tab is open.
 - `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.
 - Pressing Esc before the first reply now pauses `/task-goal` or a goal with waiting objectives instead of rewinding the conversation and losing the queue.
-- `/task-goal` acceptance that was deferred while you viewed a worker now runs once when you return to the main session idle, instead of staying stuck on “running”.
+- `/task-goal` resumes acceptance when you return from a worker to the idle main session, without losing progress or picking up settings changes mid-review.
+- An unavailable SDK `/team` command now reports why it did not run instead of silently discarding the task.
+- Reads and searches in the same tool batch now wait for earlier OpenSpec changes to finish writing.
+- `omp spot` now distinguishes a disabled Spotlight setting from a gateway blocked by company intranet mode.
 - Taking a queued scheduled prompt back (including via RPC) now cancels its schedule, so the text is not sent again automatically.
 - Forking an SDK session while Team mode is active now suspends and restores Team like new/branch, instead of being blocked.
 - The Linux standalone installer no longer force-closes running OMP sessions; it warns and continues, and running sessions keep the old executable until restart.
@@ -112,7 +115,7 @@
 - If you press Enter and then cancel a stalled file paste, the message includes every path without waiting for slow files to finish loading. Late results do not change your next draft.
 - `/requirements` keeps MCP tools off the director's toolset even when servers are added or refreshed, and blocks Cursor from listing or reading MCP resources directly. Entry and resume notices identify `/requirements` and its read-only `scan`; the exit notice names `/requirements`.
 - Windows installer retries reuse verified CNB downloads and explain file-lock failures and recovery steps in Chinese.
-- Standalone installers and binary updates ask before force-closing OMP sessions or retrying a failed replacement, and wait for the sessions to exit before replacing the executable.
+- Windows standalone installers and `omp update` ask before force-closing OMP sessions, reuse that confirmation for retries in the same installation directory, and wait for those sessions to exit before reporting success.
 - CNB installers and the updater display binary publication times in Beijing time. CNB updates on Windows also consult automatic system proxy settings when no explicit or static proxy applies.
 - Local MCP disconnect waits for its last server process to exit so its working directory can be reused immediately.
 - On Linux without `C.UTF-8`, Bash uses an installed locale rather than emitting startup warnings.

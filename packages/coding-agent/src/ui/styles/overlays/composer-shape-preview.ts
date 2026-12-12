@@ -14,6 +14,7 @@ import { PREVIEW_PROMPT, type ComposerShapePreviewLook } from "../../overlays/co
 import {
 	type ComposerChromeContext,
 	type ComposerStatusContent,
+	appendComposerStatusOverflow,
 	composerRowLines,
 	composerShape,
 	type StatusAttachment,
@@ -69,23 +70,7 @@ export function composerShapePreviewRows(theme: Theme, id: string, width: number
 	const rows: string[] = [];
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
-	for (const row of content?.overflow ?? []) {
-		if (!shape.sideBorders) {
-			rows.push(spaces(side) + row);
-			continue;
-		}
-		const width = visibleWidth(row);
-		const rendered = shape.row({
-			...chrome,
-			text: row,
-			pad: spaces(Math.max(0, contentWidth - width)),
-			gutter: spaces(gutterWidth),
-			first: false,
-			last: false,
-			overflow: Math.max(0, width - contentWidth),
-		});
-		rows.push(...(Array.isArray(rendered) ? rendered : rendered.rows));
-	}
+	appendComposerStatusOverflow(rows, shape, chrome, side, contentWidth, gutterWidth);
 	rows.push(
 		...composerRowLines(shape, {
 			...chrome,

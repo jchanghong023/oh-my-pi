@@ -113,6 +113,15 @@ describe("restored Developer Test batch commands", () => {
 		expect(text).toContain("- 目标语言：C/C++");
 	});
 
+	it("preserves empty request quotes when removing a quoted --language value", async () => {
+		const { runtime } = createRuntime();
+		const args = '修复 ""\t--language "cpp"\t"a  b"\n然后  继续';
+		const text = promptOf(await handler("dt")(command("dt", args), runtime));
+
+		expect(text).toContain('修复 ""\t"a  b"\n然后  继续');
+		expect(text).toContain("- 目标语言：C/C++");
+	});
+
 	it("keeps a --lang quoted into the request as request text", async () => {
 		const { runtime } = createRuntime();
 		const request = '修复 "check --lang behavior"   的测试';

@@ -17,7 +17,7 @@
  */
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import type { BoxGlyphs, Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { spaces, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 
 /** Pre-styled status content a shape shows in its top chrome. */
 export interface ComposerStatusContent {
@@ -127,6 +127,39 @@ export interface ComposerShape {
 export function composerRowLines(shape: ComposerShape, cx: ComposerRowContext): readonly string[] {
 	const rendered = shape.row(cx);
 	return Array.isArray(rendered) ? rendered : rendered.rows;
+}
+
+/** Append the status rows that did not fit the top chrome, before the editor's first row. */
+export function appendComposerStatusOverflow(
+	rows: string[],
+	shape: ComposerShape,
+	chrome: ComposerChromeContext,
+	side: number,
+	contentWidth: number,
+	gutterWidth: number,
+): void {
+	const overflow = chrome.status?.overflow;
+	if (!overflow?.length) return;
+	if (!shape.sideBorders) {
+		const indent = spaces(side);
+		for (const text of overflow) rows.push(indent + text);
+		return;
+	}
+	const gutter = spaces(gutterWidth);
+	for (const text of overflow) {
+		const width = visibleWidth(text);
+		rows.push(
+			...composerRowLines(shape, {
+				...chrome,
+				text,
+				pad: spaces(contentWidth - width),
+				gutter,
+				first: false,
+				last: false,
+				overflow: Math.max(0, width - contentWidth),
+			}),
+		);
+	}
 }
 
 const shapes = new Map<string, ComposerShape>();

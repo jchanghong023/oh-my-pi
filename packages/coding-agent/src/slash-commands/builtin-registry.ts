@@ -422,10 +422,7 @@ async function dispatchBuiltinSlashCommand(
 		const facts = { session, sessionManager, settings, cwd: sessionManager.getCwd() };
 		return promptOrConsumed(await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, facts, command, true)));
 	}
-	if (command.handleTui) {
-		const result = command.handleTui(parsed, runtime);
-		return promptOrConsumed(await result);
-	}
+	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
 		// No TUI-specific override: adapt the text-mode `handle`, routing output
 		// through `ctx.showStatus` and clearing the editor after the call.

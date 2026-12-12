@@ -12,23 +12,27 @@ import { effectiveSpotlightUrl, SPOTLIGHT_CLOUD_ORIGIN, SpotlightClient, spotlig
 import { cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
 
 /**
- * Whether policy permits Spotlight requests to `url`: `models.noSpotlight` / `models.offline` forbid them, except to
+ * The policy that prevents Spotlight requests to `url`, if any. `models.noSpotlight` / `models.offline` forbid them, except to
  * the default endpoint for a session whose model Stencil itself serves (`sessionProvider` is `stencil`). Company
  * offline mode (`OMP_OFFLINE`) also forbids the public cloud origin at every call site, but leaves custom gateways.
  */
-export function spotlightAllowed(
+export function spotlightDenialReason(
 	settings: Settings,
 	sessionProvider?: string,
 	url = cfgSpotlightUrl.get(settings),
-): boolean {
+): "OMP_OFFLINE" | "models.noSpotlight" | "models.offline" | undefined {
 	const destination = effectiveSpotlightUrl(url);
 	if (isCompanyOffline() && URL.canParse(destination) && new URL(destination).origin === SPOTLIGHT_CLOUD_ORIGIN) {
-		return false;
+		return "OMP_OFFLINE";
 	}
-	return (
-		(!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-		(destination === DEFAULT_SPOTLIGHT_URL && sessionProvider === "stencil")
-	);
+	if (destination === DEFAULT_SPOTLIGHT_URL && sessionProvider === "stencil") return undefined;
+	if (cfgNoSpotlight.get(settings)) return "models.noSpotlight";
+	if (cfgOffline.get(settings)) return "models.offline";
+	return undefined;
+}
+
+export function spotlightAllowed(settings: Settings, sessionProvider?: string, url?: string): boolean {
+	return spotlightDenialReason(settings, sessionProvider, url) === undefined;
 }
 
 /** Options for {@link createSpotlightClient}. */

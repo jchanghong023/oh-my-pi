@@ -23,11 +23,11 @@ setenv PATH "$HOME/.local/bin:$PATH"
 omp --version
 ```
 
-**启动**。先执行到 `ide agent`，等代理就绪，再把 `/path/to/project` 换成你的项目目录，执行最后两行：
+**启动**。先把 `/tmpdata/your-account/omp-data` 换成 home 之外可写、仅授权用户可访问的个人 NFS 绝对路径。执行到 `ide agent`，等代理就绪，再把 `/path/to/project` 换成你的项目目录，执行最后两行：
 
 ```tcsh
 setenv OMP_OFFLINE 1
-setenv OMP_CONFIG_ROOT "$HOME/omp-data"
+setenv OMP_CONFIG_ROOT "/tmpdata/your-account/omp-data"
 ma dmas_ide
 ide agent
 cd /path/to/project
@@ -38,7 +38,7 @@ omp
 
 ### 环境变量与数据
 
-- `OMP_CONFIG_ROOT`：持久数据目录，存放配置、凭据和会话。
+- `OMP_CONFIG_ROOT`：在个人 NFS 目录中持久存放配置、凭据和会话；不要存到配额较小的 home。见[内网存储约束](intranet-environment.md#存储约束硬性)。
 - 红区 Linux 默认将缓存、运行日志和统计放在 `/dev/shm/omp-<UID>`，避免写入网络盘。
 
 红区模式会暂时关闭 Web Search 和 Browser。可以让 Agent 用 `read` 读取可达的内网 HTTP(S) 地址，`fetch.enabled` 默认开启，并遵循你的显式设置。
@@ -169,7 +169,7 @@ Windows 的输出文件名以 `.exe` 结尾。
 - `Esc`：中断当前任务。已有排队消息时，排队消息回到输入框。
 - `Esc Esc`：输入框为空时打开对话回退面板。选定回退点会在当前会话内回退，并把原路径保留为同一会话文件的分支；`Undo` 可回到回退前。
 - `Ctrl+T`：临时切换当前会话的模型。
-- `Shift+Tab`：切换计划模式。
+- `Shift+Tab`：切换计划模式。输入框聚焦且 `@` 补全未输入搜索词时（包括只输入分类前缀），优先反向轮换补全分类，不切换计划模式。
 - `Ctrl+O`：展开或收起改动或工具详情。
 - `Ctrl+Q`：将后续消息加入队列。
 - `Ctrl+R`：搜索历史提示词；启用 Vim 编辑模式时，普通模式下用于重做，搜索历史用 `/` 或 `?`。

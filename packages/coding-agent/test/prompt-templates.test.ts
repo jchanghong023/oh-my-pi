@@ -133,9 +133,10 @@ describe("parseCommandArgs", () => {
 		expect(parseCommandArgs("a\tb\tc")).toEqual(["a", "b", "c"]);
 	});
 
-	test("should handle quoted empty string", () => {
-		// Note: Empty quotes are skipped by current implementation
-		expect(parseCommandArgs('"" " "')).toEqual([" "]);
+	test("skips empty quoted arguments only in default mode", () => {
+		const input = `before ""\t'' " " after`;
+		expect(parseCommandArgs(input)).toEqual(["before", " ", "after"]);
+		expect(parseCommandArgs(input, { strict: true })).toEqual(["before", "", "", " ", "after"]);
 	});
 
 	test("should handle arguments with special characters", () => {

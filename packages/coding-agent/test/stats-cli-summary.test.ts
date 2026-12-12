@@ -1,42 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { closeDb } from "@oh-my-pi/omp-stats";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { runStatsCommand } from "../src/cli/stats-cli";
-
-const XDG_KEYS = ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] as const;
+import { useStatsSandbox } from "./helpers/Ucodingagen29";
 
 // Regression: `omp stats --summary` carried its own printer copy that lacked the
 // unpriced-usage fix, so subscription-only usage with no reference price (e.g.
 // SuperGrok) printed as a real `$0.0000` charge instead of `N/A`.
 describe("omp stats --summary", () => {
-	const originalAgentDir = getAgentDir();
-	const originalEnv: Record<string, string | undefined> = {};
-	let tempDir: TempDir;
-
-	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-stats-summary-");
-		for (const key of [...XDG_KEYS, "PI_CONFIG_DIR", "OMP_CONFIG_ROOT"]) {
-			originalEnv[key] = process.env[key];
-			delete process.env[key];
-		}
-		// TEMP can live on another drive on Windows, where `path.relative(os.homedir(), …)`
-		// yields an absolute path that home-relative PI_CONFIG_DIR cannot express.
-		const configRoot = tempDir.join("config");
-		process.env.OMP_CONFIG_ROOT = configRoot;
-		setAgentDir(path.join(configRoot, "agent"));
-	});
-
-	afterEach(() => {
-		closeDb();
-		for (const [key, value] of Object.entries(originalEnv)) {
-			if (value === undefined) delete process.env[key];
-			else process.env[key] = value;
-		}
-		setAgentDir(originalAgentDir);
-		tempDir.removeSync();
-	});
+	useStatsSandbox(closeDb);
 
 	it("prints unpriced subscription usage as N/A, not a zero-dollar charge", async () => {
 		const dir = path.join(getSessionsDir(), "--tmp--summary--");

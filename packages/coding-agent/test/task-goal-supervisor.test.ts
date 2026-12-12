@@ -317,7 +317,7 @@ describe("TaskGoalSupervisor review sequence", () => {
 		expect(stateOf(harness).review).toMatchObject({ passed: 0, retries: 0 });
 	});
 
-	it("treats a missing first verdict as pending without marking completion", async () => {
+	it("leaves a missing or unusable initial verdict pending", async () => {
 		const harness = createHarness();
 		harness.supervisor.set("无判定");
 		await startRun(harness);
@@ -325,17 +325,6 @@ describe("TaskGoalSupervisor review sequence", () => {
 		expect(stateOf(harness).phase).toBe("pending");
 		expect(harness.sends).toHaveLength(0);
 		expect(harness.clock.size()).toBe(0);
-	});
-
-	it("treats an unusable verdict as no verdict rather than sending it", async () => {
-		// The review layer rejects an empty continue message before it can
-		// reach the supervisor typed as a verdict; undefined is that outcome.
-		const harness = createHarness();
-		harness.supervisor.set("空正文");
-		await startRun(harness);
-		await resolveCheck(harness, 0, undefined);
-		expect(stateOf(harness).phase).toBe("pending");
-		expect(harness.sends).toHaveLength(0);
 	});
 
 	it("a new external submission cancels a scheduled review", async () => {
@@ -801,7 +790,50 @@ describe("TaskGoalSupervisor invalidation", () => {
 		expect(stateOf(harness).review?.passed).toBe(2);
 	});
 
-	it("reattach does not repeat a check cancelled during detach", async () => {
+	it("resumes a detached repeat check with the same passed count, config snapshot and retries", async () => {
+		const config = { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 };
+		const harness = createHarness({ config });
+		harness.supervisor.set("失焦期间保留第二次复核");
+		await startRun(harness);
+		await resolveCheck(harness, 0, { kind: "pass" });
+		harness.clock.advance(30_000);
+		await resolveCheck(harness, 1, { kind: "pass" });
+		harness.clock.advance(30_000);
+		await rejectCheck(harness, 2);
+		harness.clock.advance(30_000);
+
+		harness.supervisor.detach();
+		expect(harness.checks[3].signal.aborted).toBe(true);
+		expect(stateOf(harness).phase).toBe("waiting");
+		expect(stateOf(harness).review).toEqual({ config, passed: 1, retries: 1, dueAt: harness.clock.now() });
+		harness.config = { reviewCount: 0, intervalSeconds: 5, maxRetries: 5 };
+		harness.clock.advance(60_000);
+		expect(harness.checks).toHaveLength(4);
+
+		// The returning main view reports idle, but cannot overlap the cancelled call.
+		harness.supervisor.attach();
+		harness.supervisor.onIdle();
+		expect(harness.checks).toHaveLength(4);
+		await resolveCheck(harness, 3, { kind: "pass" });
+		expect(harness.checks).toHaveLength(5);
+		expect(stateOf(harness).phase).toBe("checking");
+		expect(harness.checks[4].state.review).toEqual({
+			config,
+			passed: 1,
+			retries: 1,
+			dueAt: harness.clock.now() - 60_000,
+		});
+
+		// The stale pass did not complete the goal; the new failure exhausts
+		// the original round's retry budget rather than opening a fresh one.
+		await resolveCheck(harness, 4, undefined);
+		expect(stateOf(harness).phase).toBe("pending");
+		harness.clock.advance(60_000);
+		expect(harness.checks).toHaveLength(5);
+		expect(harness.sends).toHaveLength(0);
+	});
+
+	it("a cancelled initial check starts fresh only when the returning view reports idle", async () => {
 		const harness = createHarness();
 		harness.supervisor.set("失焦取消验收");
 		await startRun(harness);
@@ -818,6 +850,12 @@ describe("TaskGoalSupervisor invalidation", () => {
 		await resolveCheck(harness, 0, { kind: "pass" });
 		expect(stateOf(harness).phase).toBe("pending");
 		expect(harness.checks).toHaveLength(1);
+
+		harness.supervisor.onIdle();
+		expect(harness.checks).toHaveLength(2);
+		expect(harness.checks[1].state.review).toBeUndefined();
+		await resolveCheck(harness, 1, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("complete");
 	});
 
 	it("runs one deferred acceptance on reattach when the run ended while detached", async () => {

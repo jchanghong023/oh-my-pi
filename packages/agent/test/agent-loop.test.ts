@@ -1599,6 +1599,22 @@ describe("agentLoop with AgentMessage", () => {
 		effect: ToolEffect;
 	}>([
 		{ label: "a declared effect over the approval tier", spec: { effect: "read", approval: "exec" }, effect: "read" },
+		{
+			label: "a declared effect resolved with the call's args",
+			spec: { effect: args => (args === callArgs ? "read" : "exec"), approval: "write" },
+			args: callArgs,
+			effect: "read",
+		},
+		{
+			label: "write when the effect resolver throws",
+			spec: {
+				effect: () => {
+					throw new Error("unparseable args");
+				},
+				approval: "read",
+			},
+			effect: "write",
+		},
 		{ label: "a static approval tier", spec: { approval: "write" }, effect: "write" },
 		{ label: "an approval decision's tier", spec: { approval: { tier: "read", reason: "lists" } }, effect: "read" },
 		{

@@ -103,12 +103,7 @@ export class TaskGoalSupervisor {
 		return this.#state;
 	}
 
-	/**
-	 * Resume a retained review deadline. A deferred acceptance (one cancelled
-	 * by detach, discarded while busy, or ended while detached) runs exactly
-	 * one fresh check here when the host is already idle and no waiting
-	 * deadline is retained.
-	 */
+	/** Resume a retained review deadline or catch up a run that ended while detached. */
 	attach(): void {
 		if (!this.#suspended) return;
 		this.#suspended = false;
@@ -132,10 +127,10 @@ export class TaskGoalSupervisor {
 		this.#invalidate();
 		const state = this.#state;
 		if (state?.phase === "checking") {
-			// A cancelled check stays pending; the deferred marker lets one
-			// fresh check run on reattach instead of replaying this verdict.
-			this.#deferredAcceptance = true;
-			this.#state = { ...state, phase: "pending", review: undefined };
+			// A repeat check is already due; park its round without spending a
+			// retry. An initial check stays pending until the host reports idle.
+			this.#deferredAcceptance = !state.review;
+			this.#state = { ...state, phase: state.review ? "waiting" : "pending" };
 		}
 	}
 
@@ -181,9 +176,8 @@ export class TaskGoalSupervisor {
 	}
 
 	/**
-	 * The host became idle outside a primary end (for example a manual compaction
-	 * finished). Only a review with an existing deadline can resume here,
-	 * never a fresh initial acceptance.
+	 * The host became idle outside a primary end (for example on reattach).
+	 * Resume only a deferred acceptance or a review with an existing deadline.
 	 */
 	onIdle(): void {
 		if (this.#deferredAcceptance) {

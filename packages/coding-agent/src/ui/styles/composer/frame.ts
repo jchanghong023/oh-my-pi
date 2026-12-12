@@ -15,7 +15,13 @@ import { type Block, type Cell, defineRolePainter, EMPTY_BLOCK, type PaintContex
 import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
-import { type ComposerChromeContext, type ComposerStatus, caretOverflow, composerShape } from "./shapes";
+import {
+	type ComposerChromeContext,
+	type ComposerStatus,
+	appendComposerStatusOverflow,
+	caretOverflow,
+	composerShape,
+} from "./shapes";
 
 /** Terminal-only facts of the composer node (its `term` prop). */
 export type ComposerTerm = {
@@ -93,24 +99,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const rows: string[] = [];
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
-	// Status rows the top chrome could not hold wrap inside the shape's side chrome.
-	for (const row of status?.overflow ?? []) {
-		if (!shape.sideBorders) {
-			rows.push(" ".repeat(side) + row);
-			continue;
-		}
-		const width = visibleWidth(row);
-		const rendered = shape.row({
-			...chrome,
-			text: row,
-			pad: " ".repeat(Math.max(0, contentWidth - width)),
-			gutter: " ".repeat(gutterWidth),
-			first: false,
-			last: false,
-			overflow: Math.max(0, width - contentWidth),
-		});
-		rows.push(...(Array.isArray(rendered) ? rendered : rendered.rows));
-	}
+	appendComposerStatusOverflow(rows, shape, chrome, side, contentWidth, gutterWidth);
 	let cursor: Cell | undefined;
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;

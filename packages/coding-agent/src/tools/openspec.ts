@@ -97,12 +97,12 @@ function validateAction(args: OpenSpecArgs): asserts args is OpenSpecArgs & Open
 	}
 }
 
-function mutatesWorkspace(action: unknown, preview: unknown): boolean {
-	return action === "init" || action === "new_change" || (action === "archive" && preview !== true);
+function openSpecEffect({ action, preview }: Readonly<Record<string, unknown>>): "read" | "write" {
+	return action === "init" || action === "new_change" || (action === "archive" && preview !== true) ? "write" : "read";
 }
 
-function assertPlanModeWritable(session: ToolSession, action: unknown, preview: unknown): void {
-	if (mutatesWorkspace(action, preview) && session.getPlanModeState?.()?.enabled === true) {
+function assertPlanModeWritable(session: ToolSession, effect: "read" | "write"): void {
+	if (effect === "write" && session.getPlanModeState?.()?.enabled === true) {
 		throw new ToolError(PLAN_MODE_READ_ONLY_ERROR);
 	}
 }
@@ -114,6 +114,7 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 	readonly summary = "Inspect and manage OpenSpec changes and specifications";
 	readonly loadMode = "essential";
 	readonly approval = "read";
+	readonly effect = openSpecEffect;
 	readonly intent = "omit";
 	readonly parameters = openSpecSchema;
 	// Provider strict mode would require placeholder values for unused action fields.
@@ -134,22 +135,13 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 		const parsed = openSpecSchema(params);
 		if (parsed instanceof type.errors) invalidArgs(parsed.summary);
 		validateAction(parsed);
-		assertPlanModeWritable(this.session, parsed.action, parsed.preview);
-		// OpenSpec resolves its project root and schema paths at runtime. Keep read approval, but also
-		// observe earlier OpenSpec mutations, which the batch classifies as reads.
-		const earlier = earlierCalls(
-			context,
-			signal,
-			mutatesWorkspace(parsed.action, parsed.preview)
-				? OBSERVED_BY.write
-				: call =>
-						OBSERVED_BY.read(call) ||
-						(call.tool instanceof OpenSpecTool && mutatesWorkspace(call.args.action, call.args.preview)),
-		);
+		const effect = this.effect(parsed);
+		assertPlanModeWritable(this.session, effect);
+		const earlier = earlierCalls(context, signal, OBSERVED_BY[effect]);
 		if (earlier) await earlier;
 		signal?.throwIfAborted();
 		// A mode switch (e.g. ACP) can land while waiting for earlier calls of the batch; recheck live state.
-		assertPlanModeWritable(this.session, parsed.action, parsed.preview);
+		assertPlanModeWritable(this.session, effect);
 		const details = await runBundledOpenSpec(this.session.cwd, this.session.agentDir, parsed);
 		return {
 			content: [{ type: "text", text: JSON.stringify(details) }],
