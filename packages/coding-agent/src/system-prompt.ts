@@ -714,8 +714,11 @@ export function appendOfflineSystemNotice(systemPrompt: string[] | undefined): s
 export function providerSystemPrompt(blocks: string[] | undefined): string[] | undefined {
 	const systemPrompt = appendOfflineSystemNotice(blocks);
 	const role = userRole.trim();
-	if (!systemPrompt?.length || systemPrompt[0] === role) return systemPrompt;
-	return [role, ...systemPrompt];
+	if (!systemPrompt?.length) return systemPrompt;
+	const atStart = systemPrompt[0] === role;
+	const atEnd = systemPrompt.at(-1) === role;
+	if (atStart && atEnd) return systemPrompt;
+	return [...(atStart ? [] : [role]), ...systemPrompt, ...(atEnd ? [] : [role])];
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
