@@ -53,6 +53,7 @@
 
 ### Changed
 
+- OMP now treats you as the product user and decision-maker rather than assuming you wrote the code or documentation, including with `--pi` and custom prompts.
 - In `omp --pi`, subagents that do not declare tools get `read`, `bash`, `edit`, and `write` by default and use the shorter base prompt.
 - CodeAgent now defaults to a 48K-token output limit.
 - Bundled OpenSpec skills no longer appear in the system prompt by default; invoke them with `/skill:openspec` or a command such as `/skill:openspec-propose`.

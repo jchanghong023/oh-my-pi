@@ -323,13 +323,13 @@ import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-
 import { createSpeculativeToolExecutionConfig } from "./speculation/host";
 import { closeAllConnections } from "./ssh/connection-manager";
 import {
-	appendOfflineSystemNotice,
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
 	cfgSystemPromptInputs,
 	composeAppendPrompt,
 	loadProjectContextFiles as loadContextFilesInternal,
 	projectSystemPromptToolMetadata,
+	providerSystemPrompt,
 	withoutAgentsMd,
 } from "./system-prompt";
 import type { AgentDefinition } from "./task/types";
@@ -5371,10 +5371,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
-				// A static systemPrompt or a before_agent_start override replaces the built
-				// blocks after construction; keep the company notice on the final request
-				// without touching the override's own text.
-				const systemPromptWithNotice = appendOfflineSystemNotice(transformed.systemPrompt);
+				const systemPromptWithNotice = providerSystemPrompt(transformed.systemPrompt);
 				if (systemPromptWithNotice !== transformed.systemPrompt) {
 					transformed = { ...transformed, systemPrompt: systemPromptWithNotice };
 				}

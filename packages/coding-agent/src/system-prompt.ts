@@ -40,6 +40,7 @@ import pragmaticPersonality from "./prompts/system/personalities/pragmatic.md" w
 import projectPromptTemplate from "./prompts/system/project-prompt.md" with { type: "text" };
 import systemPromptTemplate from "./prompts/system/system-prompt.md" with { type: "text" };
 import userAppendPromptTemplate from "./prompts/system/user-append.md" with { type: "text" };
+import userRole from "./prompts/system/user-role.md" with { type: "text" };
 import type { SystemPromptSource, SystemPromptSources } from "./session/context-usage";
 import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
@@ -707,6 +708,14 @@ export function appendOfflineSystemNotice(systemPrompt: string[] | undefined): s
 	const notice = renderOfflineSystemNotice();
 	if (!notice || systemPrompt?.some(block => block.includes(notice))) return systemPrompt;
 	return [...(systemPrompt ?? []), notice];
+}
+
+/** Apply after session and extension overrides, leaving template source offsets intact. */
+export function providerSystemPrompt(blocks: string[] | undefined): string[] | undefined {
+	const systemPrompt = appendOfflineSystemNotice(blocks);
+	const role = userRole.trim();
+	if (!systemPrompt?.length || systemPrompt[0] === role) return systemPrompt;
+	return [role, ...systemPrompt];
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
