@@ -2086,6 +2086,17 @@ export class ExtensionRunner {
 		return true;
 	}
 
+	/** Observe command registrations from the active extensions of this session's runtime. */
+	onCommandMetadataChanged(listener: () => void): () => void {
+		const notify = (extension: Extension) => {
+			if (this.extensions.includes(extension)) listener();
+		};
+		this.runtime.onCommandRegistered = notify;
+		return () => {
+			if (this.runtime.onCommandRegistered === notify) this.runtime.onCommandRegistered = undefined;
+		};
+	}
+
 	getRegisteredCommands(reserved?: ReadonlySet<string>): RegisteredCommand[] {
 		this.#commandDiagnostics = [];
 

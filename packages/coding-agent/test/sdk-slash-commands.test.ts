@@ -22,7 +22,7 @@ import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { WORK_MODES } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
-const excludedCommands = ["move", "wt", "worktree", "settings", "vibe", "requirements"];
+const excludedCommands = ["move", "wt", "worktree", "settings", "vibe", "requirements", "termdraw"];
 const directoryCommands = ["move", "wt", "worktree"];
 
 function reasoningModel(id: "claude-sonnet-4-5" | "claude-sonnet-4-6") {

@@ -1932,7 +1932,7 @@ export class Composer {
 			this.#forceFiles = !regular;
 			if (regular && before.includes("/")) {
 				const result = commandName
-					? provider.trySyncSlashCompletion?.(before)
+					? provider.trySyncSlashCompletion?.(before, lines, line, col)
 					: provider.trySyncMidPromptSlashCompletion?.(lines, line, col);
 				if (result) {
 					show(result);

@@ -818,7 +818,7 @@ describe("Hindsight retain outbox", () => {
 		vi.spyOn(atomicFile, "writeFileAtomically").mockImplementation(async (filePath, content, mode) => {
 			// Park the second item's publication with the batch half-written; the
 			// concurrent drain below runs to completion before the call fails and rolls back.
-			if (content.includes("second of the failed batch")) {
+			if (typeof content === "string" && content.includes("second of the failed batch")) {
 				midBatch.resolve();
 				await drainerSettled.promise;
 				throw new Error("simulated outbox write failure");

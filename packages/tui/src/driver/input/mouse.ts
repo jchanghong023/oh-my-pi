@@ -36,3 +36,12 @@ export function decodeMouse(seq: string): MouseEvent | null {
 	}
 	return null;
 }
+
+/** Encode a mouse event at a local (0-based) cell as an SGR report. */
+export function encodeSgrMouse({ row, col, button, action, mods }: MouseEvent): string {
+	const wheel = WHEEL.indexOf(button);
+	let code = wheel < 0 ? BUTTONS.indexOf(button) : 64 + wheel;
+	if (action === "drag" || action === "move") code |= 32;
+	for (const mod of mods) code |= mod === "shift" ? 4 : mod === "alt" ? 8 : 16;
+	return `\x1b[<${code};${col + 1};${row + 1}${action === "release" ? "m" : "M"}`;
+}

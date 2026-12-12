@@ -163,6 +163,36 @@ describe("composer completion sources", () => {
 		expect(sent).toEqual([]);
 	});
 
+	test("Enter removes only an opted-in leading action before the rest of the draft", () => {
+		const ran: string[] = [];
+		const sent: string[] = [];
+		const composer = new Composer({
+			autocomplete: prompt([
+				{ name: "termdraw", runInline: () => ran.push("draw"), inlineAtDraftStart: true },
+				{ name: "ultrafast", runInline: () => ran.push("toggle") },
+			]),
+			onSubmit: text => sent.push(text.trim()),
+		});
+		composer.setText("  notes\nkeep this");
+		composer.setCursor(1);
+		type(composer, "/termdraw", "\r");
+		expect([composer.text(), composer.cursor()]).toEqual(["  notes\nkeep this", 1]);
+		expect(ran).toEqual(["draw"]);
+		expect(sent).toEqual([]);
+
+		composer.setText("");
+		type(composer, "/termdraw", "\r");
+		expect(sent).toEqual(["/termdraw"]);
+		expect(ran).toEqual(["draw"]);
+
+		composer.setText(" notes");
+		composer.setCursor(0);
+		type(composer, "/ultrafast", "\r");
+		expect(composer.text().trim().split(/\s+/)).toEqual(["/ultrafast", "notes"]);
+		expect(ran).toEqual(["draw"]);
+		expect(sent).toEqual(["/termdraw"]);
+	});
+
 	test("Tab spells out a bare inline command; arguments with no action row stay in the prompt", () => {
 		const sent: string[] = [];
 		let runs = 0;

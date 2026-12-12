@@ -18,6 +18,8 @@ export interface OverlayOptions {
 	readonly focus?: boolean | ((root: UiNode) => UiNode);
 	/** Defer terminal focus requests from views this fullscreen overlay hides until it closes. */
 	readonly blockUnderlyingFocus?: boolean;
+	/** Give the focused overlay keyboard and paste before shell input interceptors. */
+	readonly exclusiveKeyboard?: boolean;
 	/**
 	 * Mouse reporting while this screen is on top; omitted overlays inherit the underlying setting.
 	 * Read-only text screens that take no pointer input pass `off`: the terminal then selects
@@ -48,6 +50,7 @@ export interface FocusHost {
 interface OverlayEntry extends ViewEntry {
 	readonly mouse: MouseTracking | undefined;
 	readonly blockUnderlyingFocus: boolean;
+	readonly exclusiveKeyboard: boolean;
 	previous: UiNode | null;
 	readonly handle: OverlayHandle;
 }
@@ -85,6 +88,17 @@ export class Overlays {
 		else this.#focus.focus(node);
 	}
 
+	/** Whether the focused overlay owns keyboard and paste without interception. */
+	ownsKeyboard(): boolean {
+		const focused = this.#focus.focused();
+		return (
+			focused !== null &&
+			this.#list
+				.peek()
+				.some(entry => entry.exclusiveKeyboard && (focused === entry.node || within(focused, entry.node)))
+		);
+	}
+
 	/** Mount an overlay on top; `factory` must build exactly one node. */
 	show(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		const view = mountNode(factory, "An overlay");
@@ -119,6 +133,7 @@ export class Overlays {
 			handle,
 			mouse: options?.mouse,
 			blockUnderlyingFocus: options?.blockUnderlyingFocus ?? false,
+			exclusiveKeyboard: options?.exclusiveKeyboard ?? false,
 			previous: this.#focus.focused(),
 		};
 		this.#list.push(entry);

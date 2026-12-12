@@ -165,19 +165,11 @@ export function resolveXdgRoot(value, profile) {
 	}
 }
 
-/**
- * Directories the native loader uses.
- *
- * `addonCacheDir` holds the platform addon and never points into `/dev/shm`,
- * which may be mounted `noexec`. `nativesDir` additionally serves the WASM
- * grammar directory, so it follows the intranet cache root (and therefore
- * `pi-utils` `getNativeGrammarsDir()`) when one is active.
- */
-export function resolveNativeDirs() {
-	const override = resolveNativesDirOverride();
-	if (override) return { nativesDir: override, addonCacheDir: override };
+function activeProfile() {
+	return safeProfile(process.env.OMP_PROFILE ?? process.env.PI_PROFILE);
+}
 
-	const profile = safeProfile(process.env.OMP_PROFILE ?? process.env.PI_PROFILE);
+function resolvePersistentNativeAddonCacheDir(profile) {
 	const baseRoot = resolvePersistentRoot();
 	const configRoot = profile ? path.join(baseRoot, "profiles", profile) : baseRoot;
 	const defaultAgentDir = path.join(configRoot, "agent");
@@ -197,10 +189,24 @@ export function resolveNativeDirs() {
 			? resolveXdgRoot(process.env.XDG_CACHE_HOME, profile)
 			: undefined;
 
-	const persistentCache = xdgCache ?? configRoot;
+	return path.join(xdgCache ?? configRoot, "natives");
+}
+
+/** Platform addon cache, without resolving the separate WASM grammar cache. */
+export function resolveNativeAddonCacheDir() {
+	return resolveNativesDirOverride() ?? resolvePersistentNativeAddonCacheDir(activeProfile());
+}
+
+/**
+ * The platform addon stays on the persistent cache root, since `/dev/shm`
+ * may be mounted `noexec`. The WASM grammar cache can use shared memory.
+ */
+export function resolveNativeDirs() {
+	const override = resolveNativesDirOverride();
+	if (override) return { nativesDir: override, addonCacheDir: override };
+
+	const profile = activeProfile();
+	const addonCacheDir = resolvePersistentNativeAddonCacheDir(profile);
 	const cacheRoot = resolveCacheRoot(profile);
-	return {
-		nativesDir: path.join(cacheRoot ?? persistentCache, "natives"),
-		addonCacheDir: path.join(persistentCache, "natives"),
-	};
+	return { nativesDir: cacheRoot ? path.join(cacheRoot, "natives") : addonCacheDir, addonCacheDir };
 }

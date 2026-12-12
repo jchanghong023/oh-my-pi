@@ -128,6 +128,7 @@ export class ExtensionRuntimeNotInitializedError extends Error {
 export class ExtensionRuntime implements IExtensionRuntime {
 	flagValues = new Map<string, boolean | string>();
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
+	onCommandRegistered?: NonNullable<IExtensionRuntime["onCommandRegistered"]>;
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -275,6 +276,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		},
 	): void {
 		this.extension.commands.set(name, { name, ...options, extensionPath: this.extension.path });
+		this.runtime.onCommandRegistered?.(this.extension);
 	}
 
 	setLabel(label: string): void {

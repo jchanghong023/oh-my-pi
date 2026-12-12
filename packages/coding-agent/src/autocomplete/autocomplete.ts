@@ -158,6 +158,8 @@ export type ModelMentionCompletion =
 export interface SlashCommand {
 	/** Offer this command's bare invocation as an action in a draft. */
 	runInline?: () => void;
+	/** Also offer an exact leading token as an inline action when draft text follows it. */
+	inlineAtDraftStart?: true;
 	name: string;
 	aliases?: string[];
 	description?: string;
@@ -218,7 +220,12 @@ export interface AutocompleteProvider {
 	 * Mirrors the command-name branch of {@link getSuggestions}, including the bare `/` listing and
 	 * the collapsed `/skill:` namespace row. Returns null outside a command-name token or with no match.
 	 */
-	trySyncSlashCompletion?(textBeforeCursor: string): { items: AutocompleteItem[]; prefix: string } | null;
+	trySyncSlashCompletion?(
+		textBeforeCursor: string,
+		lines?: string[],
+		cursorLine?: number,
+		cursorCol?: number,
+	): { items: AutocompleteItem[]; prefix: string } | null;
 	/** Synchronously resolve mid-prompt slash completions at the caret. */
 	trySyncMidPromptSlashCompletion?(
 		lines: string[],
@@ -536,6 +543,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	#commands: CommandEntry[];
 	#basePath: string;
 	#commandUsage?: (name: string) => number;
+	#leadingDraftActions?: Map<string, () => void>;
 	#previousSlash?: { prefix: string; candidates: CommandEntry[] };
 	// Intentionally separate from omp-natives cache: this cache is a local,
 	// per-directory readdir fast-path for prefix completions. Global fuzzy
@@ -554,6 +562,11 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		this.#commands = commands;
 		this.#basePath = basePath;
 		this.#commandUsage = options?.commandUsage;
+		for (const command of commands) {
+			if ("name" in command && command.inlineAtDraftStart && command.runInline) {
+				(this.#leadingDraftActions ??= new Map()).set(command.name, command.runInline);
+			}
+		}
 	}
 
 	#submittedSlashCompletions(lowerPrefix: string): AutocompleteItem[] {
@@ -589,20 +602,9 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			const spaceIndex = commandText.indexOf(" ");
 
 			if (spaceIndex === -1) {
-				// No space yet - complete command names
-				const prefix = commandText.slice(1); // Remove the "/"
-				const lowerPrefix = prefix.toLowerCase();
-
-				const matches = this.#submittedSlashCompletions(lowerPrefix);
-
-				if (matches.length > 0) {
-					return {
-						items: matches,
-						// Preserve the full text-before-cursor for submitted slash
-						// commands so the editor's Enter-staleness check still applies
-						// completion for `  /sk`.
-						prefix: textBeforeCursor,
-					};
+				const names = this.trySyncSlashCompletion(textBeforeCursor, lines, cursorLine, cursorCol);
+				if (names) {
+					return names;
 				}
 				if (!commandText.slice(1).includes("/")) {
 					return null;
@@ -726,7 +728,8 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const isMidPromptSlashLookup =
 			(item.inlineAction?.accept === "enter" || item.value.startsWith("skill:")) &&
 			trailingSlashStart !== null &&
-			hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, trailingSlashStart) &&
+			(hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, trailingSlashStart) ||
+				(item.inlineAction !== undefined && this.#leadingDraftActions?.has(item.value))) &&
 			findTrailingSlashCommandStart(prefix) !== null;
 
 		if (isMidPromptSlashLookup && trailingSlashStart !== null) {
@@ -1228,16 +1231,35 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		return this.#midPromptSlashSuggestions(lines, cursorLine, textBeforeCursor, start);
 	}
 
-	trySyncSlashCompletion(textBeforeCursor: string): { items: AutocompleteItem[]; prefix: string } | null {
+	trySyncSlashCompletion(
+		textBeforeCursor: string,
+		lines?: string[],
+		cursorLine = 0,
+		cursorCol = textBeforeCursor.length,
+	): { items: AutocompleteItem[]; prefix: string } | null {
 		const slashStart = findLeadingSlashCommandStart(textBeforeCursor);
 		if (slashStart === null) return null;
 		const commandText = textBeforeCursor.slice(slashStart);
 		if (commandText.includes(" ")) return null; // Only complete command name, not args
 
-		const lowerPrefix = commandText.slice(1).toLowerCase();
-		const matches = this.#submittedSlashCompletions(lowerPrefix);
+		const name = commandText.slice(1);
+		const matches = this.#submittedSlashCompletions(name.toLowerCase());
 
 		if (matches.length === 0) return null;
+		const run = this.#leadingDraftActions?.get(name);
+		if (run && lines) {
+			const currentLine = lines[cursorLine] ?? "";
+			if (!/\S/.test(currentLine.charAt(cursorCol))) {
+				let hasBody = /\S/.test(currentLine.slice(cursorCol));
+				for (let line = cursorLine + 1; !hasBody && line < lines.length; line++) {
+					hasBody = /\S/.test(lines[line]!);
+				}
+				const match = hasBody && matches.find(item => item.value === name);
+				if (match) {
+					return { items: [{ ...match, inlineAction: { accept: "enter", run } }], prefix: commandText };
+				}
+			}
+		}
 		// Mirror `getSuggestions`: preserve leading whitespace so the editor's
 		// sync apply path passes the full text-before-cursor through.
 		return { items: matches, prefix: textBeforeCursor };

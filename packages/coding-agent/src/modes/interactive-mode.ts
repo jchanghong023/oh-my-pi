@@ -154,7 +154,13 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
+import {
+	BUILTIN_SLASH_COMMAND_RESERVED_NAMES,
+	buildTuiBuiltinSlashCommands,
+	buildTuiTermDrawFallback,
+	isTuiTermDrawFallback,
+	TERMDRAW_COMMAND_NAME,
+} from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
@@ -1440,6 +1446,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** First queued panel the preview shows; Esc hides earlier ones (they still mount at the settle). */
 	#pendingCommandOutputPreviewFrom = 0;
 	#pendingSlashCommands: SlashCommand[] = [];
+	#termDrawAutocompleteAvailable = false;
 	#slashIconPreset: string | undefined;
 	#baseAutocompleteProvider: AutocompleteProvider | undefined;
 	/** Extension-registered provider factories, applied in registration order (#4919). */
@@ -2031,6 +2038,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.hideThinkingBlock = cfgHideThinkingBlock.get(settings);
 		this.syncDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(this.settings)));
 		this.#inputController = new InputController(this, undefined, this.#uiHelpers);
+		this.#effect(() => {
+			this.shell.native();
+			untrack(() => {
+				if (!this.#baseAutocompleteProvider) return;
+				this.#pendingSlashCommands = this.#buildPendingSlashCommands();
+				this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
+			});
+		});
 		this.collabController = new CollabController(this);
 		this.session.setPromptDropped?.(prompt => this.restoreDroppedPrompt(prompt));
 		this.#observerRegistry = new SessionObserverRegistry();
@@ -2208,6 +2223,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			effect(fn);
 			this.#eventBusUnsubscribers.push(dispose);
 		});
+	}
+
+	get dialogSignal(): AbortSignal {
+		return this.#dialogLifetime.signal;
 	}
 
 	async #startShell(clearHistory: boolean): Promise<void> {
@@ -2545,6 +2564,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			persistentSettings: Settings.instance,
 		});
 
+		const refreshCommandAutocomplete = () => {
+			this.#pendingSlashCommands = this.#buildPendingSlashCommands();
+			this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
+		};
+		this.#eventBusUnsubscribers.push(this.session.subscribeCommandMetadataChanged(refreshCommandAutocomplete));
+		const extensionRunner = this.session.extensionRunner;
+		if (extensionRunner) {
+			this.#eventBusUnsubscribers.push(extensionRunner.onCommandMetadataChanged(refreshCommandAutocomplete));
+		}
 		await logger.time(
 			"InteractiveMode.init:slashCommands",
 			this.refreshSlashCommandState.bind(this),
@@ -2667,7 +2695,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (options.autoStartCollab === true) this.collabController.autoStart();
 
 		await logger.time("InteractiveMode.init:hooks", () => this.initHooksAndCustomTools());
-		const extensionRunner = this.session.extensionRunner;
 		if (extensionRunner) {
 			const syncWidgets = () =>
 				this.hud.widgets.setOwnerVisibility(owner => !extensionRunner.isExtensionSuspended(owner));
@@ -2678,6 +2705,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.#applyExtensionLinks();
 					this.#redrawExtensionLinks();
 					this.#syncTranscriptPresenters();
+					refreshCommandAutocomplete();
 				}),
 			);
 		}
@@ -2751,10 +2779,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 			cfgLiveUiSettings.listen(this.settings, (next, previous) => this.#applyUiSettingChanges(next, previous)),
 			cfgModelRoles.listen(this.settings, () => this.#reapplyPlanModeModelOnRoleChange()),
-			this.session.subscribeCommandMetadataChanged(() => {
-				this.#pendingSlashCommands = this.#buildPendingSlashCommands();
-				this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
-			}),
 			onThemeChange(change => {
 				this.composer.relabel();
 				this.#refreshSlashCommandIcons();
@@ -2858,15 +2882,16 @@ export class InteractiveMode implements InteractiveModeContext {
 			...slashIconFields("extension"),
 			getArgumentCompletions: cmd.getArgumentCompletions,
 		}));
-		const customCommands: SlashCommand[] = this.session.customCommands.map(loaded => {
+		const customCommands: SlashCommand[] = [];
+		for (const loaded of this.session.customCommands) {
 			const complete = loaded.command.getArgumentCompletions?.bind(loaded.command);
-			return {
+			customCommands.push({
 				name: loaded.command.name,
 				description: `${loaded.command.description} (${loaded.source})`,
 				...slashIconFields(loaded.path.startsWith("mcp:") ? "mcp" : "prompt"),
 				getArgumentCompletions: complete && (prefix => complete(prefix, this.sessionManager.getCwd())),
-			};
-		});
+			});
+		}
 		this.skillCommands.clear();
 		const skillCommandList: SlashCommand[] = [];
 		if (this.session.skillsSettings?.enableSkillCommands !== false) {
@@ -2892,6 +2917,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			? [...preloaded]
 			: await loadSlashCommands({ cwd: basePath, extensionRoots: this.session.effectiveExtensionRoots });
 		this.session.setSlashCommands(fileCommands);
+		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 		this.#rebuildSlashCommandAutocomplete(basePath);
 	}
 
@@ -2902,18 +2928,49 @@ export class InteractiveMode implements InteractiveModeContext {
 		const fileCommands = this.session.slashCommands;
 		this.fileSlashCommands = new Set(fileCommands.map(cmd => cmd.name));
 		const promptIcon = slashIconFields("prompt");
-		const fileSlashCommands: SlashCommand[] = fileCommands.map(cmd => {
+		const fileSlashCommands: SlashCommand[] = [];
+		for (const cmd of fileCommands) {
 			const argumentHint = cmd.argumentHint ? replaceTabs(cmd.argumentHint).replace(/[\r\n]+/g, " ") : undefined;
-			return {
+			fileSlashCommands.push({
 				name: cmd.name,
 				description: cmd.description,
 				...promptIcon,
 				argumentHint,
 				getInlineHint: argumentHint ? buildStaticInlineHint(argumentHint) : undefined,
-			};
-		});
+			});
+		}
 		// Commands and aliases resolve before template expansion: skip templates any command token shadows.
 		const commands = [...this.#pendingSlashCommands, ...fileSlashCommands];
+		const termDraw = buildTuiTermDrawFallback(
+			this,
+			() => void this.#inputController.runInlineBuiltin(TERMDRAW_COMMAND_NAME),
+		);
+		this.#termDrawAutocompleteAvailable = termDraw !== undefined;
+		const terminalPlugin = !this.shell.native() && this.session.extensionRunner?.getCommand(TERMDRAW_COMMAND_NAME);
+		if (termDraw || terminalPlugin) {
+			// The first ordinary match owns arguments (extension, then custom, then file).
+			// When drawing owns the bare name, expose only its row, but retain that argument path.
+			const sameName = commands.findIndex(command => command.name === TERMDRAW_COMMAND_NAME);
+			if (termDraw) {
+				const argumentCommand = commands[sameName];
+				const fallback = {
+					...termDraw,
+					...slashIconFields("action"),
+					...(argumentCommand && {
+						allowArgs: true,
+						getArgumentCompletions: argumentCommand.getArgumentCompletions,
+						getInlineHint: argumentCommand.getInlineHint,
+					}),
+				};
+				if (sameName === -1) commands.push(fallback);
+				else commands[sameName] = fallback;
+			}
+			if (sameName !== -1) {
+				for (let i = commands.length - 1; i > sameName; i--) {
+					if (commands[i]?.name === TERMDRAW_COMMAND_NAME) commands.splice(i, 1);
+				}
+			}
+		}
 		const reservedNames = new Set(commands.flatMap(command => [command.name, ...(command.aliases ?? [])]));
 		const promptTemplateCommands: SlashCommand[] = this.session.promptTemplates
 			.filter(template => !reservedNames.has(template.name))
@@ -4270,6 +4327,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A focused subagent's view fades the outline so the borrowed session reads as such.
 		this.composer.setBorderColor(color, this.focusedAgentId !== undefined);
 		this.syncComposerState();
+		if (
+			this.#baseAutocompleteProvider &&
+			this.#termDrawAutocompleteAvailable !== isTuiTermDrawFallback(this, `/${TERMDRAW_COMMAND_NAME}`)
+		) {
+			this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
+		}
 	}
 
 	/** Refresh the composer's mode chips and pending cold-resume/model-switch compaction indicator. */

@@ -528,6 +528,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		yieldCompaction: undefined,
 		compactionQueuedMessages: [],
 		shutdownRequested: false,
+		dialogSignal: new AbortController().signal,
 		rebuildChatFromMessages: vi.fn(),
 		renderInitialMessages: vi.fn(async () => {}),
 		parkView: vi.fn(),

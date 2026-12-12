@@ -853,7 +853,8 @@ jobs:
               key: bun-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
               restore-keys: |
                  bun-${{ runner.os }}-
-         - run: bun install --frozen-lockfile
+         # The build host must also install OpenTUI's optional target-platform libraries.
+         - run: bun install --frozen-lockfile --os='*' --cpu='*'
          - name: Install prebuilt native addon(s)
            uses: ./.github/actions/native-artifacts
            with:
@@ -975,6 +976,7 @@ jobs:
               runtime_dir="$(mktemp -d)"
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --version
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --smoke-test
+              OMP_OFFLINE=1 HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --smoke-test-termdraw
          # ci-macos-sign.sh signs ad hoc whenever its step lacks the APPLE_*
          # credentials, so an ad-hoc binary while the secrets exist means they
          # stopped reaching it.
@@ -1006,6 +1008,7 @@ jobs:
                 runtime_dir="$(mktemp -d)"
                 HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" omp --version
                 HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" omp --smoke-test
+                OMP_OFFLINE=1 HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" omp --smoke-test-termdraw
               '
          - name: Smoke release binary (Windows)
            if: runner.os == 'Windows'
@@ -1040,6 +1043,9 @@ jobs:
               & $env:BINARY --version
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               & $env:BINARY --smoke-test
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $env:OMP_OFFLINE = '1'
+              & $env:BINARY --smoke-test-termdraw
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               # The addon the binary wrote under the smoke HOME and loaded.
               $addons = @(Get-ChildItem -LiteralPath $runtimeDir -Recurse -File -Filter 'pi_natives.*.node')

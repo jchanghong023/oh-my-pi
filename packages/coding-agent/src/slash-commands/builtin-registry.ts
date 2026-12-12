@@ -4,6 +4,7 @@ import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
 import type { InteractiveModeContext } from "../modes/types";
 import { isLocalAgentSession } from "../session/agent-session-handle";
+import { runTermDraw } from "../termdraw/command";
 import { collab2Commands } from "./builtin-collab2";
 import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
@@ -68,6 +69,50 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...personalCommands,
 	...BUILTIN_CONTROL_SLASH_COMMANDS,
 ];
+
+// Session-local terminal fallback, never a reserved name or a cross-mode command.
+export const TERMDRAW_COMMAND_NAME = "termdraw";
+const TERMDRAW_INVOCATION = `/${TERMDRAW_COMMAND_NAME}`;
+const TERMDRAW_COMMAND: SlashCommandSpec = {
+	name: TERMDRAW_COMMAND_NAME,
+	description: "Draw an ASCII diagram and insert it into the draft",
+	allowArgs: false,
+	inline: true,
+	handleTui: runTermDraw,
+};
+
+function hasTermDrawExtension(ctx: InteractiveModeContext): boolean {
+	return ctx.session.extensionRunner?.getCommand(TERMDRAW_COMMAND_NAME) !== undefined;
+}
+
+export function isTermDrawInvocation(
+	text: string,
+	richText?: NonNullable<TuiSlashCommandRuntime["input"]>["richText"],
+): boolean {
+	if (!text.startsWith(TERMDRAW_INVOCATION)) return false;
+	if (text.trimEnd() === TERMDRAW_INVOCATION) return true;
+	if (!richText) return false;
+	// The submission serializer represents draft images/videos as wire tags, not slash args.
+	let plain = "";
+	for (const part of richText) {
+		if (typeof part === "string") plain += part;
+		else if (part.type !== "image" && part.type !== "video") return false;
+	}
+	return plain.trim() === TERMDRAW_INVOCATION;
+}
+
+export function isTuiTermDrawFallback(
+	ctx: InteractiveModeContext,
+	text: string,
+	richText?: NonNullable<TuiSlashCommandRuntime["input"]>["richText"],
+): boolean {
+	return (
+		(!ctx.focusedAgentId || ctx.approvalOwnsComposer === true) &&
+		isTermDrawInvocation(text, richText) &&
+		!ctx.shell.native() &&
+		!hasTermDrawExtension(ctx)
+	);
+}
 
 const BUILTIN_SLASH_COMMAND_LOOKUP = new Map<string, SlashCommandSpec>();
 for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
@@ -185,6 +230,17 @@ export function buildTuiBuiltinSlashCommands(
 	});
 }
 
+export function buildTuiTermDrawFallback(ctx: InteractiveModeContext, runInline: () => void): SlashCommand | undefined {
+	if (!isTuiTermDrawFallback(ctx, TERMDRAW_INVOCATION)) return undefined;
+	return {
+		name: TERMDRAW_COMMAND_NAME,
+		description: TERMDRAW_COMMAND.description,
+		allowArgs: false,
+		runInline,
+		inlineAtDraftStart: true,
+	};
+}
+
 /**
  * Unified registry exposed for cross-mode tooling. Each spec carries at least
  * one of `handle` / `handleTui`. The TUI dispatcher prefers `handleTui`; the
@@ -204,7 +260,9 @@ export async function executeBuiltinSlashCommand(
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused" = "main",
 ): Promise<string | boolean> {
-	const parsed = parseSlashCommand(text);
+	const parsed = isTermDrawInvocation(text, runtime.input?.richText)
+		? { name: TERMDRAW_COMMAND_NAME, args: "", text }
+		: parseSlashCommand(text);
 	return parsed ? dispatchBuiltinSlashCommand(parsed, runtime, target) : false;
 }
 
@@ -227,7 +285,37 @@ async function dispatchBuiltinSlashCommand(
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused",
 ): Promise<string | boolean> {
-	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
+	let command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
+	if (!command && parsed.name === TERMDRAW_COMMAND_NAME) {
+		const { ctx } = runtime;
+		if (target === "focused" || ctx.shell.native() || !isTermDrawInvocation(parsed.text, runtime.input?.richText)) {
+			return false;
+		}
+		const { session, dialogSignal } = ctx;
+		const sessionId = ctx.sessionManager.getSessionId();
+		const sessionGeneration = session.sessionTransitionGeneration;
+		const isCurrent = () =>
+			!dialogSignal.aborted &&
+			ctx.sessionManager.getSessionId() === sessionId &&
+			session.sessionTransitionGeneration === sessionGeneration &&
+			(!ctx.focusedAgentId || ctx.approvalOwnsComposer === true) &&
+			!ctx.shell.native();
+		if (session.hasPendingDeferredExtensions) await session.loadDeferredExtensions();
+		if (!isCurrent()) return true;
+		if (hasTermDrawExtension(ctx)) {
+			if (!runtime.inline || ctx.collabGuest) return false;
+			// A previously displayed inline fallback can be picked while a plugin is loading.
+			// Route the selection through the extension without submitting the surrounding draft.
+			await session.prompt(parsed.text, {
+				isStillCurrent: () => isCurrent() && hasTermDrawExtension(ctx),
+			});
+			return true;
+		}
+		command = TERMDRAW_COMMAND;
+		// Media placeholders were matched against the structured draft above; they aren't arguments.
+		parsed = { name: parsed.name, args: "", text: TERMDRAW_INVOCATION };
+		if (!runtime.inline) runtime = { ...runtime, draftDetached: true };
+	}
 	if (!command) return false;
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	if (runtime.inline) {
@@ -264,7 +352,11 @@ async function dispatchBuiltinSlashCommand(
 		const facts = { session, sessionManager, settings, cwd: sessionManager.getCwd() };
 		return promptOrConsumed(await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, facts, command, true)));
 	}
-	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
+	if (command.handleTui) {
+		const result = command.handleTui(parsed, runtime);
+		if (command === TERMDRAW_COMMAND) runtime.onTermDrawDispatch?.();
+		return promptOrConsumed(await result);
+	}
 	if (command.handle) {
 		// No TUI-specific override: adapt the text-mode `handle`, routing output
 		// through `ctx.showStatus` and clearing the editor after the call.

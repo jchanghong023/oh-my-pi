@@ -16,6 +16,7 @@
 
 ### Added
 
+- Added `/termdraw` for full-screen character drawing in text terminals. Insert a drawing anywhere in the current draft without sending, or cancel without losing your place. An enabled `/termdraw` plugin still takes priority; the built-in works offline in supported standalone builds.
 - Added `omp --pi` to launch with only `read`, `bash`, `edit`, `write`, `task`, and `wait` and a shorter base system prompt; `task`/`wait` provide basic subagent delegation without communication tools, prompt length is not capped, and all other startup behavior matches a normal launch.
 - Added `allowReadOnlyMCP` for SDK hosts to accept explicitly supplied read-only MCP proxies in a restricted session.
 - Added `createSessionCommands()` for SDK hosts to complete and run session commands, invoke skills, and toggle `/team` with host-managed exit confirmation.

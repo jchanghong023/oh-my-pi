@@ -116,6 +116,8 @@ export interface TuiSlashCommandRuntime {
 	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
 	draftDetached?: boolean;
+	/** Called once this submission has entered the builtin drawing handler. */
+	onTermDrawDispatch?: () => void;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
 }

@@ -63,6 +63,7 @@ import {
 	SESSION_LEASE_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
+	TERMDRAW_WORKER_ARG,
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
@@ -76,6 +77,8 @@ import type * as SessionLeaseClient from "./session/lease-client";
 import type * as SuperpowersCli from "./spec-driven/superpowers";
 import { encodeWorkerStdoutFrame } from "./subprocess/stdout-frame";
 import type * as WorkerClient from "./subprocess/worker-client";
+import type * as TermDrawClient from "./termdraw/client";
+import type * as TermDrawWorker from "./termdraw/worker-entry";
 import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
 
 // Capture OSC7577_TOKEN into memory and remove it from process.env before any
@@ -307,6 +310,13 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		if (parentPort) installWorkerInbox(parentPort);
 		const { startComputerWorker } = await import("./tools/computer/worker-entry");
 		startComputerWorker();
+		return true;
+	}
+	if (arg === TERMDRAW_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (!parentPort) throw new Error("termDRAW must run in a worker thread");
+		const { startTermDrawWorkerEntry }: typeof TermDrawWorker = require("./termdraw/worker-entry");
+		startTermDrawWorkerEntry(parentPort);
 		return true;
 	}
 	if (arg === JS_EVAL_WORKER_ARG) {
@@ -688,6 +698,13 @@ export async function runCli(argv: string[]): Promise<void> {
 			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
 			process.exitCode = 1;
 		}
+		return;
+	}
+
+	if (resolvedArgv[0] === "--smoke-test-termdraw") {
+		const { smokeTestTermDrawWorker }: typeof TermDrawClient = require("./termdraw/client");
+		await smokeTestTermDrawWorker();
+		process.stdout.write("smoke-test-termdraw: ok\n");
 		return;
 	}
 

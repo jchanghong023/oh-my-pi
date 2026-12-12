@@ -335,6 +335,7 @@ export class Shell {
 	 * consumed it. A replacement continues through the older interceptors, then the focus path.
 	 */
 	#intercept(event: InputEvent, from: number): boolean {
+		if ((event.type === "key" || event.type === "paste") && this.overlays.ownsKeyboard()) return false;
 		const list = [...this.#interceptors];
 		for (let i = Math.min(from, list.length - 1); i >= 0; i--) {
 			const result = list[i]!(event);

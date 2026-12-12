@@ -440,8 +440,8 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 	trySyncMidPromptSlashCompletion(lines: string[], cursorLine: number, cursorCol: number) {
 		return this.#baseProvider.trySyncMidPromptSlashCompletion(lines, cursorLine, cursorCol);
 	}
-	trySyncSlashCompletion(textBeforeCursor: string): { items: AutocompleteItem[]; prefix: string } | null {
-		return this.#baseProvider.trySyncSlashCompletion?.(textBeforeCursor) ?? null;
+	trySyncSlashCompletion(textBeforeCursor: string, lines?: string[], cursorLine?: number, cursorCol?: number) {
+		return this.#baseProvider.trySyncSlashCompletion(textBeforeCursor, lines, cursorLine, cursorCol);
 	}
 	/**
 	 * `^` mention rows for the token at the cursor. While a discovery retry runs, the current

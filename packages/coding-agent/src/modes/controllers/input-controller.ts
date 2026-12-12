@@ -44,7 +44,10 @@ import { cfgHideThinkingBlock } from "../../session/settings";
 import {
 	executeBuiltinSlashCommand,
 	executeInlineBuiltinSlashCommand,
+	isTermDrawInvocation,
+	isTuiTermDrawFallback,
 	lookupBuiltinSlashCommand,
+	TERMDRAW_COMMAND_NAME,
 } from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
@@ -1692,11 +1695,26 @@ export class InputController {
 		);
 	}
 
+	/** Snapshot the draft's session before input hooks or deferred extensions can yield. */
+	#captureTermDrawOrigin(): () => boolean {
+		const { session, dialogSignal, focusedAgentId } = this.ctx;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		const generation = session.sessionTransitionGeneration;
+		return () =>
+			!dialogSignal.aborted &&
+			this.ctx.session === session &&
+			this.ctx.sessionManager.getSessionId() === sessionId &&
+			session.sessionTransitionGeneration === generation &&
+			!session.isSessionTransitioning &&
+			this.ctx.focusedAgentId === focusedAgentId;
+	}
+
 	async #runInputHandlers(
 		text: string,
-		images?: ImageContent[],
-		imageLinks?: (string | undefined)[],
-		richText?: readonly RichTextPart[],
+		images: ImageContent[] | undefined,
+		imageLinks: (string | undefined)[] | undefined,
+		richText: readonly RichTextPart[] | undefined,
+		isTermDrawOriginCurrent: () => boolean,
 	): Promise<
 		| {
 				text: string;
@@ -1706,6 +1724,7 @@ export class InputController {
 		  }
 		| undefined
 	> {
+		const submittedTermDraw = isTermDrawInvocation(text, richText);
 		const masked = this.ctx.session.obfuscator?.obfuscate(text) ?? text;
 		const result = await this.ctx.session.extensionRunner?.emitInput(masked, images, "interactive");
 		if (result?.handled) return undefined;
@@ -1714,6 +1733,7 @@ export class InputController {
 			// Extension input hooks still exchange provider-style media references.
 			richText = images?.length ? flattenRichText(legacyTextToRichText(text)) : undefined;
 		}
+		if ((submittedTermDraw || isTermDrawInvocation(text, richText)) && !isTermDrawOriginCurrent()) return undefined;
 		if (result?.images !== undefined) {
 			images = result.images;
 			imageLinks = await materializeImageChipLinks(images, this.ctx.sessionManager);
@@ -1723,7 +1743,12 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (raw: string, document: readonly RichTextPart[]) => {
+		const submit = async (
+			raw: string,
+			document: readonly RichTextPart[],
+			admitted: () => void,
+			isTermDrawOriginCurrent: () => boolean,
+		) => {
 			// The composer cleared the draft before handing it over: a rewrite still in
 			// flight must not land on the text that replaces it. Notify on cancel so the
 			// keyed "Optimizing…" notice is replaced instead of left stuck in the transcript.
@@ -1869,6 +1894,7 @@ export class InputController {
 			const runner = this.ctx.session.extensionRunner;
 			let hasInputImages = Boolean(inputImages?.length);
 			let loopNCycle: InteractiveModeContext["loopNCycle"];
+			const submittedTermDraw = isTermDrawInvocation(text, richText);
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
 			// `/queue` placement behind a queued `/compact` must follow the order the user sent them.
@@ -1877,24 +1903,29 @@ export class InputController {
 			this.#submissionHookOrder = hooksDone.promise;
 			try {
 				await earlier;
+				if (submittedTermDraw && !isTermDrawOriginCurrent()) return;
 				// A startup-deferred extension's input hook must see the first submission.
-				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
+				if (this.ctx.session.hasPendingDeferredExtensions) {
+					await this.ctx.session.loadDeferredExtensions();
+					if (submittedTermDraw && !isTermDrawOriginCurrent()) return;
+				}
 				// A numbered-room join carries a room credential; never route it through extensions.
 				if (runner?.hasHandlers("input") && parseSlashCommand(text)?.name !== "collab2") {
-					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks, richText);
-					if (!input) {
-						// The handler consumed the submission. The editor text was reset
-						// before this callback ran, so anything in it now is a newer draft;
-						// only the submitted attachments are dropped, and only while they
-						// are still the live prefix.
-						return;
-					}
+					const input = await this.#runInputHandlers(
+						text,
+						inputImages,
+						inputImageLinks,
+						richText,
+						isTermDrawOriginCurrent,
+					);
+					if (!input) return;
 					({ text, richText, images: inputImages, imageLinks: inputImageLinks } = input);
 					hasInputImages = (inputImages?.length ?? 0) > 0;
 				}
 			} finally {
 				hooksDone.resolve();
 			}
+			if ((submittedTermDraw || isTermDrawInvocation(text, richText)) && !isTermDrawOriginCurrent()) return;
 			const submittedMode = parseSlashCommand(text)?.name;
 			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
 
@@ -1922,6 +1953,8 @@ export class InputController {
 				return;
 			}
 			if (bareSlashCommand) text = bareSlashCommand.command;
+			const termDraw = isTermDrawInvocation(text, richText);
+			if (termDraw && !isTermDrawOriginCurrent()) return;
 
 			// Handle built-in slash commands
 			if (text) {
@@ -1931,6 +1964,7 @@ export class InputController {
 					const settled = await this.#runBuiltinSlashCommandForEntry(text, submittedMode, richText, {
 						input,
 						draftDetached,
+						onTermDrawDispatch: admitted,
 					});
 					if (settled === undefined) return;
 					loopNCycle = settled.loopNCycle;
@@ -1946,8 +1980,10 @@ export class InputController {
 					// this caller — the one that took the draft's images out of the
 					// editor before dispatch — restores the submission and reports
 					// the error, mirroring `handleFollowUp`'s Ctrl+Enter path.
-					if (!draftDetached) throw error;
-					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+					if (!draftDetached && !termDraw) throw error;
+					if (!termDraw || isTermDrawOriginCurrent()) {
+						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+					}
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 					return;
 				}
@@ -2234,7 +2270,11 @@ export class InputController {
 		}
 		if (!isSettingsInitialized() || !cfgBareSlashCommands.get(settings)) return undefined;
 		for (const token of folded === text ? [text] : [text, folded]) {
-			if (lookupBuiltinSlashCommand(token) || this.#isKnownNonBuiltinSlashCommandToken(token)) {
+			if (
+				lookupBuiltinSlashCommand(token) ||
+				this.#isKnownNonBuiltinSlashCommandToken(token) ||
+				(token === TERMDRAW_COMMAND_NAME && isTuiTermDrawFallback(this.ctx, `/${token}`))
+			) {
 				return {
 					command: `/${token}`,
 					confirm: !emptySession && armed !== text,
@@ -2316,6 +2356,7 @@ export class InputController {
 
 	/** Whether `text` dispatches to a builtin, matching executeBuiltinSlashCommand(). */
 	#matchesBuiltinSlashCommand(text: string): boolean {
+		if (isTuiTermDrawFallback(this.ctx, text)) return true;
 		const parsed = parseSlashCommand(text);
 		if (!parsed) return false;
 		const builtin = lookupBuiltinSlashCommand(parsed.name);
@@ -2632,7 +2673,11 @@ export class InputController {
 		// left in the queue keep theirs so their delivery echo is still recognized
 		// as local and does not blank the editor the dequeue just restored to.
 		this.ctx.locallySubmittedUserSignatures.delete(`${popped.text}\u0000${popped.images?.length ?? 0}`);
-		this.#restoreEntriesToEditor([popped], { queued: this.#restoresAsQueued(popped) });
+		const queuedTermDraw = popped.queue === "followUp" && !this.ctx.focusedAgentId && this.#isQueuedTermDraw(popped);
+		this.#restoreEntriesToEditor([popped], {
+			queued: queuedTermDraw || this.#restoresAsQueued(popped),
+			keepQueuePrefix: queuedTermDraw,
+		});
 		this.ctx.showStatus("Restored last queued message to editor");
 	}
 
@@ -2652,6 +2697,19 @@ export class InputController {
 				popped.richText === undefined ? undefined : flattenRichText(popped.richText),
 			)
 		);
+	}
+
+	#isQueuedTermDraw(entry: RestoredQueuedMessage): boolean {
+		return isTermDrawInvocation(
+			entry.text,
+			entry.richText === undefined ? undefined : flattenRichText(entry.richText),
+		);
+	}
+
+	#restoreFollowUpAsDraft(entry: RestoredQueuedMessage): RestoredQueuedMessage {
+		if (!this.#isQueuedTermDraw(entry)) return entry;
+		// This command reached the follow-up queue as a message, not as a canvas request.
+		return { ...entry, richText: formatQueuedRichText([entry.richText ?? legacyTextToRichText(entry.text)]) };
 	}
 
 	/**
@@ -2956,6 +3014,8 @@ export class InputController {
 			return;
 		}
 
+		const isTermDrawOriginCurrent = this.#captureTermDrawOrigin();
+		const submittedTermDraw = isTermDrawInvocation(text, richText);
 		// Detach before the first await: another Ctrl+Enter cannot submit the
 		// same draft, and later typing belongs to the next submission.
 		this.#clearDraft();
@@ -2977,15 +3037,27 @@ export class InputController {
 			this.#submissionHookOrder = hooksDone.promise;
 			try {
 				await earlier;
-				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
+				if (submittedTermDraw && !isTermDrawOriginCurrent()) return;
+				if (this.ctx.session.hasPendingDeferredExtensions) {
+					await this.ctx.session.loadDeferredExtensions();
+					if (submittedTermDraw && !isTermDrawOriginCurrent()) return;
+				}
 				// Numbered-room joins stay local: the room code is a credential.
 				if (this.ctx.session.extensionRunner?.hasHandlers("input") && parseSlashCommand(text)?.name !== "collab2") {
 					try {
-						const input = await this.#runInputHandlers(text, images, imageLinks, richText);
+						const input = await this.#runInputHandlers(
+							text,
+							images,
+							imageLinks,
+							richText,
+							isTermDrawOriginCurrent,
+						);
 						if (!input) return;
 						({ text, richText, images, imageLinks } = input);
 					} catch (error) {
-						restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+						if (!submittedTermDraw || isTermDrawOriginCurrent()) {
+							restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+						}
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 						return;
 					}
@@ -2993,7 +3065,8 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
-			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted);
+			if ((submittedTermDraw || isTermDrawInvocation(text, richText)) && !isTermDrawOriginCurrent()) return;
+			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted, isTermDrawOriginCurrent);
 		} finally {
 			admitted();
 		}
@@ -3007,6 +3080,7 @@ export class InputController {
 		imageLinks: (string | undefined)[] | undefined,
 		origin: ConversationPosition,
 		admitted: () => void,
+		isTermDrawOriginCurrent: () => boolean,
 	): Promise<void> {
 		// Ctrl+Enter detached the draft before the first await, so a side command
 		// has no editor state left to release; a render failure hands it back.
@@ -3033,9 +3107,10 @@ export class InputController {
 			this.ctx.showStatus("Conversation changed: queued input returned to the editor");
 		};
 		const sameConversation = continuesConversation(this.ctx.sessionManager, origin);
+		const termDraw = isTermDrawInvocation(text, richText);
 		// A stale /compact goes to its own handler, which returns the draft and warns.
 		if (!sameConversation && queuedCommand !== "compact") {
-			restoreStaleSubmission();
+			if (!termDraw) restoreStaleSubmission();
 			return;
 		}
 		// `/collab2` must not wait for (or queue behind) compaction, where a room
@@ -3048,7 +3123,8 @@ export class InputController {
 			!shouldSkipHistory(text) &&
 			queuedCommand !== "collab2" &&
 			queuedCommand !== "loopn" &&
-			queuedCommand !== "secrets"
+			queuedCommand !== "secrets" &&
+			!isTuiTermDrawFallback(this.ctx, text, richText)
 		) {
 			if (
 				text &&
@@ -3073,6 +3149,7 @@ export class InputController {
 					input,
 					draftDetached: true,
 					followUp: origin,
+					onTermDrawDispatch: admitted,
 				});
 				if (settled === undefined) return;
 				loopNCycle = settled.loopNCycle;
@@ -3084,7 +3161,9 @@ export class InputController {
 					text = remaining;
 				}
 			} catch (error) {
-				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+				if (!termDraw || isTermDrawOriginCurrent()) {
+					restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+				}
 				this.ctx.showError(error instanceof Error ? error.message : String(error));
 				return;
 			}
@@ -3202,9 +3281,9 @@ export class InputController {
 		const allQueued = [
 			...steering,
 			...compactionQueued.filter(e => e.mode === "steer"),
-			...followUp,
+			...followUp.map(entry => this.#restoreFollowUpAsDraft(entry)),
 			...(yieldCompaction ? [yieldCompaction] : []),
-			...compactionQueued.filter(e => e.mode === "followUp"),
+			...compactionQueued.filter(e => e.mode === "followUp").map(entry => this.#restoreFollowUpAsDraft(entry)),
 		];
 		this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
 		return allQueued.length;
@@ -3220,7 +3299,9 @@ export class InputController {
 		detached?: readonly CompactionQueuedMessage[],
 	): void {
 		if (detached) {
-			if (this.#restoreEntriesToEditor(detached)) this.ctx.showStatus(status);
+			if (this.#restoreEntriesToEditor(detached.map(entry => this.#restoreCompactionEntry(entry)))) {
+				this.ctx.showStatus(status);
+			}
 			return;
 		}
 		const request = this.ctx.yieldCompaction;
@@ -3229,8 +3310,15 @@ export class InputController {
 		if (!request && held.length === 0) return;
 		this.ctx.yieldCompaction = undefined;
 		this.ctx.compactionQueuedMessages = [];
-		this.#restoreEntriesToEditor([...(request ? [request] : []), ...held]);
+		this.#restoreEntriesToEditor([
+			...(request ? [request] : []),
+			...held.map(entry => this.#restoreCompactionEntry(entry)),
+		]);
 		this.ctx.showStatus(status);
+	}
+
+	#restoreCompactionEntry(entry: CompactionQueuedMessage): RestoredQueuedMessage {
+		return entry.mode === "followUp" ? this.#restoreFollowUpAsDraft(entry) : entry;
 	}
 
 	/** A queued `/compact` whose conversation is gone (switch, tree move) goes back to the editor. */
@@ -3248,8 +3336,8 @@ export class InputController {
 	}
 
 	/**
-	 * Resolves once every submission (Enter or the follow-up key) reached the session (prompt or
-	 * custom-message admission, or the pending-submission hand-off) or finished dispatching locally.
+	 * Resolves once every submission reached the session, finished dispatching locally,
+	 * or handed off to the local drawing canvas (which does not enqueue a message).
 	 */
 	async waitForSubmissionDispatches(): Promise<void> {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);
@@ -3259,23 +3347,31 @@ export class InputController {
 	async #trackSubmission(
 		text: string,
 		richText: readonly RichTextPart[],
-		dispatch: (text: string, richText: readonly RichTextPart[]) => Promise<void>,
+		dispatch: (
+			text: string,
+			richText: readonly RichTextPart[],
+			admitted: () => void,
+			isTermDrawOriginCurrent: () => boolean,
+		) => Promise<void>,
 	): Promise<void> {
+		const isTermDrawOriginCurrent = this.#captureTermDrawOrigin();
 		if (this.ctx.goalModeEnabled && (text || richText.length > 0)) {
 			this.ctx.cancelGoalContinuation({ autopilotOnly: true });
 		}
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
+		const admitted = () => {
+			if (this.#submissionDispatches.delete(done.promise)) done.resolve();
+		};
 		try {
-			await dispatch(text, richText);
+			await dispatch(text, richText, admitted, isTermDrawOriginCurrent);
 		} catch (error) {
 			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
 			logger.error("Interactive submission failed", { err: error });
-			this.#restoreResetSubmission(richText ?? text);
+			if (!isTermDrawInvocation(text, richText) || isTermDrawOriginCurrent()) this.#restoreResetSubmission(richText);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
-			this.#submissionDispatches.delete(done.promise);
-			done.resolve();
+			admitted();
 		}
 	}
 
@@ -4052,6 +4148,7 @@ export class InputController {
 		const parsedName = parseSlashCommand(text)?.name;
 		const builtin = parsedName ? lookupBuiltinSlashCommand(parsedName) : undefined;
 		if (builtin) commandUsage.record(builtin.name);
+		else if (isTuiTermDrawFallback(this.ctx, text)) commandUsage.record(TERMDRAW_COMMAND_NAME);
 	}
 
 	createAutocompleteProvider(commands: SlashCommand[], basePath: string): AutocompleteProvider {

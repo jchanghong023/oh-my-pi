@@ -177,7 +177,11 @@ export async function replaceFileWithAside(
  * that mode, so the destination stays readable only by its owner even when it
  * carries a secret.
  */
-export async function writeFileAtomically(filePath: string, content: string, mode: number = 0o600): Promise<void> {
+export async function writeFileAtomically(
+	filePath: string,
+	content: string | Uint8Array,
+	mode: number = 0o600,
+): Promise<void> {
 	const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 	let removeTemp = false;
 	try {

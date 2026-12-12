@@ -47,7 +47,11 @@ import {
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
-import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import {
+	executeBuiltinSlashCommand,
+	isTermDrawInvocation,
+	lookupBuiltinSlashCommand,
+} from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
@@ -1700,21 +1704,35 @@ export class UiHelpers {
 		const isLoopNBuiltin = commandName === "loopn";
 		const workMode = parseWorkModeId(commandName) !== undefined;
 		if (workMode || isLoopNBuiltin) onEntryOwned(message);
-		const handling = executeBuiltinSlashCommand(text, {
-			ctx: this.ctx,
-			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
-			draftDetached: true,
-		});
+		// Queued text must not open the local canvas during replay. An extension
+		// command still takes the normal slash-command delivery path.
+		const queuedTermDraw = isTermDrawInvocation(text, message.richText);
+		if (queuedTermDraw && !this.ctx.shell.native() && this.ctx.session.hasPendingDeferredExtensions) {
+			await this.ctx.session.loadDeferredExtensions();
+			if (!canDispatch()) return false;
+		}
+		const handling = queuedTermDraw
+			? undefined
+			: executeBuiltinSlashCommand(text, {
+					ctx: this.ctx,
+					input:
+						message.images || message.richText
+							? { images: message.images, richText: message.richText }
+							: undefined,
+					draftDetached: true,
+				});
 		// `/loopn` enters synchronously, but awaiting its result lets Esc or a
 		// new `/loopn` replace the cycle before the body is handed to the session.
 		const executedCycle = isLoopNBuiltin ? this.ctx.loopNCycle : undefined;
-		const builtin = await (workMode
-			? handling.catch((error: unknown) => {
-					restoreDetachedDraft(this.ctx.composer, message.richText ?? message.text, message.images);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-					return true;
-				})
-			: handling);
+		const builtin = !handling
+			? false
+			: await (workMode
+					? handling.catch((error: unknown) => {
+							restoreDetachedDraft(this.ctx.composer, message.richText ?? message.text, message.images);
+							this.ctx.showError(error instanceof Error ? error.message : String(error));
+							return true;
+						})
+					: handling);
 		if (builtin === true) {
 			onEntryOwned(message);
 			this.#parkLoopOnLocalConsume(message.text, false);
