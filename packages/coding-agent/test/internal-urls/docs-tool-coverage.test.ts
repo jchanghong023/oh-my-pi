@@ -8,7 +8,7 @@ const docsToolsDir = path.resolve(import.meta.dir, "../../../../docs/tools");
 // These SDK-injected tools are not registered in BUILTIN_TOOL_NAMES.
 const customTools = ["generate_image", "tts"];
 const forkToolDocs: Readonly<Record<string, string>> = {
-	openspec: path.resolve(docsToolsDir, "../../docs-zh-CN/quick-start-intranet.md"),
+	openspec: path.resolve(docsToolsDir, "../../fork-docs/quick-start-intranet.md"),
 };
 
 it.each([...BUILTIN_TOOL_NAMES, ...customTools])("documents tool %s", name => {
