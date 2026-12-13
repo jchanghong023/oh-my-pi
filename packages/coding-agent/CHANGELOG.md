@@ -52,6 +52,7 @@
 
 ### Changed
 
+- The ordinary terminal session's `tok/s` status now includes its active `task` subagents; Team and Vibe readouts are unchanged.
 - Compact terminal mode keeps filenames readable in narrow windows, makes room for replies on short screens, and folds changes and completed tasks during final answers.
 - Compact mode groups repeated successes, shows up to two activity lines after a successful reply, and lets you browse individual calls with F4. Short terminals keep cancel and retry keys visible, support paging expanded todos, and show file change counts and navigation.
 - Task delegation now follows the selected model unless configured otherwise. When enabled, the default advisor can see the main agent's reasoning. Unknown models can be probed automatically for thinking support.

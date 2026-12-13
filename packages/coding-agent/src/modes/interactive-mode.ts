@@ -206,7 +206,7 @@ import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
 import { resumeCommand } from "../utils/resume-command";
 import { messageHasDisplayableThinking } from "../session/transcript/thinking-display";
-import type { TokenRateReading } from "../utils/token-rate";
+import { calculateTokensPerSecond, type TokenRateReading } from "../utils/token-rate";
 import {
 	type DialogKind,
 	disposeProgramStatus,
@@ -1897,6 +1897,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.statusLine.onResetExpiryNotice = notice => this.showWarning(notice);
 		this.statusLine.setAutoCompactEnabled(session.autoCompactionEnabled);
 		this.statusLine.setModes({
+			taskWorkerTokenRate: () => this.#taskWorkerTokenRate(),
 			vibeWorkerTokenRate: () => aggregateVibeWorkerTokensPerSecond(this.session.getAgentId() ?? MAIN_AGENT_ID),
 		});
 		this.statusLine.onCodexResetFireworks = event => {
@@ -4668,6 +4669,24 @@ export class InteractiveMode implements InteractiveModeContext {
 		return lineage;
 	}
 
+	#taskWorkerTokenRate(): number | null {
+		if (this.collabGuest) return null;
+		const rootId = this.session.sessionId;
+		const rootFile = this.session.sessionFile;
+		let total: number | null = null;
+		for (const ref of AgentRegistry.global().list()) {
+			const worker = ref.session;
+			if (ref.kind !== "sub" || !worker?.isStreaming) continue;
+			// Task launches carry their parent tool call on the session's observer bus.
+			if (this.#observerRegistry.getSession(ref.id)?.parentToolCallId === undefined) continue;
+			const workerRoot = ref.history?.rootSessionId;
+			if (workerRoot !== undefined ? workerRoot !== rootId : rootFile && !isSessionTreeRef(ref, rootFile)) continue;
+			const rate = calculateTokensPerSecond(worker.messages, true);
+			if (rate !== null) total = (total ?? 0) + rate;
+		}
+		return total;
+	}
+
 	#subagentTreeCost = 0;
 	#subagentTreeAiu: AiuTotals | undefined;
 
@@ -4901,6 +4920,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#flushObserverUiSync(): void {
 		this.syncRunningSubagentBadge();
+		if (!this.collabGuest) this.statusLine.refreshTaskTokenRate();
 		// Only the pending-todo highlight reads subagent descriptions: repaint, but never re-sync HUD state
 		// (that would re-arm the auto-clear timer).
 		const descriptionsChanged = this.#getActiveSubagentDescriptions().join("\n") !== this.#todoHudSubagentKey;

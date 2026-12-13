@@ -119,6 +119,7 @@ export interface StatusModes {
 	subagentTreeCost?: number;
 	/** AI credits of the subagent tree, from the same roll-up as {@link subagentTreeCost}. */
 	subagentTreeAiu?: AiuTotals;
+	taskWorkerTokenRate?: () => number | null;
 	vibeWorkerTokenRate?: () => number | null;
 }
 
@@ -364,6 +365,12 @@ export class SessionStatusLine implements StatusLineModel {
 	/** A job widget or the running job roster changed independently of the conversation. */
 	refreshJobs(): void {
 		this.#queueBump("tool");
+	}
+
+	refreshTaskTokenRate(): void {
+		if (!this.#modes.peek().vibe && !this.#focusedAgentId && this.#segments().includes("token_rate")) {
+			this.#queueBump("tool");
+		}
 	}
 
 	refreshVcs(): void {
@@ -880,7 +887,10 @@ export class SessionStatusLine implements StatusLineModel {
 	#tokensPerSecond(modes: StatusModes): number | null {
 		const vibe = modes.vibe ? modes.vibeWorkerTokenRate?.() : null;
 		if (vibe !== null && vibe !== undefined) return vibe;
-		return statusLineHost.calculateTokensPerSecond(this.#session.messages, this.#session.isStreaming === true);
+		const own = statusLineHost.calculateTokensPerSecond(this.#session.messages, this.#session.isStreaming === true);
+		if (modes.vibe || this.#focusedAgentId || !this.#segments().includes("token_rate")) return own;
+		const workers = modes.taskWorkerTokenRate?.();
+		return workers == null ? own : (own ?? 0) + workers;
 	}
 
 	// ─── VCS ────────────────────────────────────────────────────────────────
