@@ -378,11 +378,15 @@ async function publishTree(temporary: string, root: string, cacheRoot: string): 
 	await pruneStaleTrees(cacheRoot).catch(() => {});
 }
 
-/** Remove leftovers from repairs, never resource roots another version may still use. */
+/**
+ * Remove leftovers from repairs and extractions interrupted by a crash, never
+ * resource roots another version may still use. Callers hold the publish lock,
+ * so no live extraction into this cache root can own an `.extract-` tree here.
+ */
 async function pruneStaleTrees(cacheRoot: string): Promise<void> {
 	const entries = await fs.readdir(cacheRoot, { withFileTypes: true });
 	for (const entry of entries) {
-		if (entry.isDirectory() && entry.name.startsWith(".stale-")) {
+		if (entry.isDirectory() && (entry.name.startsWith(".stale-") || entry.name.startsWith(".extract-"))) {
 			await fs.rm(path.join(cacheRoot, entry.name), { recursive: true, force: true }).catch(() => {});
 		}
 	}

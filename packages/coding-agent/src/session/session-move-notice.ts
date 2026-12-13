@@ -31,8 +31,8 @@ export function isEmptySession(session: Pick<AgentSession, "messages" | "isStrea
 }
 
 /** Render the model-facing notice text for a move. */
-export function renderSessionMoveNotice({ fromCwd, cwd }: SessionMoveDetails): string {
-	return prompt.render(moveNoticeTemplate, { fromCwd, cwd }).trim();
+export function renderSessionMoveNotice(details: SessionMoveDetails): string {
+	return prompt.render(moveNoticeTemplate, details).trim();
 }
 
 /**

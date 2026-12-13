@@ -1196,12 +1196,13 @@ describe("AgentSession task-goal ask", () => {
 		return result;
 	}
 
-	it("runs a real ask after /task-goal set and reviews the final reply, without taking over other policies", async () => {
+	it("runs a real ask before /task-goal set, refuses a forced ask while the goal is active, and does not take over other policies", async () => {
 		initTheme();
 		await Settings.init({ inMemory: true, cwd: kit.dir.path(), overrides: { "ask.timeout": 30 } });
 		h.defer(resetSettingsForTest);
 		const select = vi.fn<ExtensionUIContext["select"]>(async () => "Deny");
 		const manual = recommended.replace("Store", "Backup store");
+		const formDialogs: string[] = [];
 		const finalReply = "I configured SQLite and finished the release.";
 		const { session, mock, review } = await openSession(
 			[
@@ -1223,6 +1224,7 @@ describe("AgentSession task-goal ask", () => {
 			{
 				select,
 				formDialog: async (html, options) => {
+					formDialogs.push(html);
 					return html === manual || options?.timeout === undefined ? { data: { store: "user-choice" } } : timedOut;
 				},
 			},
@@ -1230,6 +1232,7 @@ describe("AgentSession task-goal ask", () => {
 
 		await session.prompt("Ask before setting a goal.");
 		expect(textOf(resultOf(session, "before"))).toContain('"store": "unsent-draft"');
+		const formsBeforeGoal = formDialogs.length;
 
 		const term = createModeTerminal();
 		h.defer(() => term.dispose());
@@ -1245,6 +1248,9 @@ describe("AgentSession task-goal ask", () => {
 			expect(handled).toBe(true);
 			await waitFor("the goal acceptance after ask", () => review.mock.calls.length > 0);
 			await session.waitForIdle();
+			// The goal-executing round scripted an ask: with the tool withdrawn no form
+			// may be opened for it, whether the call errors or never reaches a tool.
+			expect(formDialogs).toHaveLength(formsBeforeGoal);
 		} finally {
 			// Release the terminal preview waiter; subsequent tools use the SDK's test UI.
 			mode.stop();

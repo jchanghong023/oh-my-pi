@@ -1923,6 +1923,7 @@ export class CommandController {
 			} finally {
 				if (shown) this.ctx.clearWorking("maintenance");
 			}
+			if (worktree.ownershipWarning) this.ctx.showWarning(worktree.ownershipWarning);
 			if (worktree.cloneError) {
 				logger.warn("worktree clone fell back to plain checkout", {
 					path: worktree.path,

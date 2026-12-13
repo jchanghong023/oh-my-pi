@@ -338,11 +338,6 @@ export function formatTurnUsage(
 	summary: TurnUsageSummary,
 	items: ReadonlySet<UsageItem> = DEFAULT_USAGE_ITEM_SET,
 ): { text: string; title: string } | undefined {
-	if (summary.input === undefined) {
-		if (summary.elapsedMs === undefined) return undefined;
-		const elapsed = formatDuration(summary.elapsedMs);
-		return { text: `${elapsed} this turn`, title: `This turn: ${elapsed}` };
-	}
 	const tokens = summary.input + summary.output;
 	const cost =
 		items.has("turn.cost") && summary.cost > 0

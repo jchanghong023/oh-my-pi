@@ -120,36 +120,44 @@ describe("prefix-aware idle compaction routing", () => {
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
 		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
-		// Spotlight is known to serve the account; an unknown one would send a real access probe.
-		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const shake = vi.spyOn(session, "shake").mockResolvedValue({
-			mode: "elide",
-			toolResultsDropped: 1,
-			blocksDropped: 0,
-			tokensFreed: 100,
-			usedSpotlight: true,
-		});
-		const original = session.model!;
-		const other = getBundledModel("openai", "gpt-4o-mini")!;
-		await session.setModel(other);
-		await session.setModel(original);
-		await session.prompt("still on the original model");
-		expect(shake).not.toHaveBeenCalled();
+		// Public Spotlight needs its dedicated key; the generic stencil key above is gateway-only.
+		const previousCloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
+		Bun.env.STENCIL_CLOUD_API_KEY = "test-cloud-token";
+		try {
+			// Spotlight is known to serve the account; an unknown one would send a real access probe.
+			vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
+			vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+			const shake = vi.spyOn(session, "shake").mockResolvedValue({
+				mode: "elide",
+				toolResultsDropped: 1,
+				blocksDropped: 0,
+				tokensFreed: 100,
+				usedSpotlight: true,
+			});
+			const original = session.model!;
+			const other = getBundledModel("openai", "gpt-4o-mini")!;
+			await session.setModel(other);
+			await session.setModel(original);
+			await session.prompt("still on the original model");
+			expect(shake).not.toHaveBeenCalled();
 
-		await session.setModel(other);
-		await session.promptCustomMessage({ customType: "agent-notice", content: "system update", display: false });
-		await session.prompt("delegated continuation", { attribution: "agent" });
-		expect(shake).not.toHaveBeenCalled();
-		await session.prompt("new model followup");
-		expect(shake).toHaveBeenCalledTimes(1);
-		expect(shake).toHaveBeenCalledWith(
-			"elide",
-			expect.objectContaining({ useSpotlight: true, query: "new model followup" }),
-		);
-		await session.setModel(other);
-		await session.prompt("same model again");
-		expect(shake).toHaveBeenCalledTimes(1);
+			await session.setModel(other);
+			await session.promptCustomMessage({ customType: "agent-notice", content: "system update", display: false });
+			await session.prompt("delegated continuation", { attribution: "agent" });
+			expect(shake).not.toHaveBeenCalled();
+			await session.prompt("new model followup");
+			expect(shake).toHaveBeenCalledTimes(1);
+			expect(shake).toHaveBeenCalledWith(
+				"elide",
+				expect.objectContaining({ useSpotlight: true, query: "new model followup" }),
+			);
+			await session.setModel(other);
+			await session.prompt("same model again");
+			expect(shake).toHaveBeenCalledTimes(1);
+		} finally {
+			if (previousCloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
+			else Bun.env.STENCIL_CLOUD_API_KEY = previousCloudKey;
+		}
 	});
 
 	it("exposes and cancels pending cold-resume and model-switch compaction before submission", async () => {

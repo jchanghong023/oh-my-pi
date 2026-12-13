@@ -17,6 +17,8 @@ import { signedManifestRoutes, TEST_RELEASE_KEY } from "./build-manifest-fixture
 
 const npmjs = fixedNpmRegistry();
 const NOT_FOUND = () => new Response(null, { status: 404, statusText: "Not Found" });
+/** The CNB asset this host would use, resolved once: forcing another platform must not change it. */
+const cnbHostBinary = await cnbBinaryNameForHost(await currentBuildHost());
 
 type FetchInit = RequestInit | BunFetchRequestInit;
 
@@ -203,6 +205,13 @@ describe("runUpdateCommand version source", () => {
 		return { urls: urlsOf(requests), check, signed, installed, next, logs, binary: await Bun.file(ompPath).text() };
 	}
 
+	/** Assertions shared by every build-service install, reachable on hosts where CNB publishes no asset. */
+	function expectBuildServiceInstall(run: Awaited<ReturnType<typeof updateStandalone>>, version: string): void {
+		expect(run.urls).toEqual([run.check, ...run.signed.keys(), "https://r2.test/omp"]);
+		expect(run.binary).toBe(run.next);
+		expect(run.logs.some(line => line.includes(`Updated to ${version}`))).toBe(true);
+	}
+
 	it.skipIf(process.platform === "win32")(
 		"updates a standalone binary from CNB when published, else the build service, without asking npm",
 		async () => {
@@ -269,9 +278,7 @@ describe("runUpdateCommand version source", () => {
 
 			const run = await updateStandalone("999.0.0", false);
 
-			expect(run.urls).toEqual([run.check, ...run.signed.keys(), "https://r2.test/omp"]);
-			expect(run.binary).toBe(run.next);
-			expect(run.logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
+			expectBuildServiceInstall(run, "999.0.0");
 		},
 	);
 
@@ -284,6 +291,54 @@ describe("runUpdateCommand version source", () => {
 			expect(run.urls).not.toContain("https://r2.test/omp");
 			expect(run.binary).toBe(run.installed);
 			expect(run.logs.some(line => line.includes("Not downgrading to 0.0.1"))).toBe(true);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")("updates from the build service where CNB publishes no asset", async () => {
+		withPlatform("darwin");
+		const run = await updateStandalone("999.0.0", false);
+
+		expectBuildServiceInstall(run, "999.0.0");
+	});
+
+	it.skipIf(cnbHostBinary === undefined)(
+		"reports the CNB build as available when --force --check hits the published timestamp",
+		async () => {
+			const ompPath = path.join(await isolatePath(), process.platform === "win32" ? "omp.exe" : "omp");
+			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
+			await fs.chmod(ompPath, 0o755);
+			const publishedAt = new Date("2026-10-02T00:00:00Z");
+			await fs.utimes(ompPath, publishedAt, publishedAt);
+			process.env.PI_UPDATE_REPOSITORY = "jchanghong/bin@omp";
+			const metadataUrl = "https://cnb.cool/jchanghong/bin/-/releases/tags/omp";
+			const requests = stubFetch(url =>
+				url === metadataUrl
+					? Response.json({
+							tag_name: "omp",
+							name: "v1.0.0",
+							assets: [
+								{
+									name: cnbHostBinary,
+									updated_at: publishedAt.toISOString().replace(".000Z", "Z"),
+									size: 10,
+									hash_algo: "sha256",
+									hash_value: "a".repeat(64),
+								},
+							],
+						})
+					: NOT_FOUND(),
+			);
+			const logs = quiet();
+
+			const outcome = await runUpdateCommand({ force: true, check: true });
+			expect(outcome).toEqual({
+				kind: "available",
+				updatedAt: publishedAt.toISOString(),
+			});
+			expect(urlsOf(requests)).toEqual([metadataUrl]);
+			expect(logs.some(line => line.includes("New binary available") || line.includes("Forcing reinstall"))).toBe(
+				true,
+			);
 		},
 	);
 });

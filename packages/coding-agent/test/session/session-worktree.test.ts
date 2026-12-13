@@ -160,6 +160,31 @@ describe("session worktree helpers (real git)", () => {
 		expect(branchSha(repo, branch)).toBeNull();
 	});
 
+	it("reports creation when the ownership marker cannot be written", async () => {
+		const writeFile = fs.writeFile.bind(fs);
+		vi.spyOn(fs, "writeFile").mockImplementation(((...args: Parameters<typeof fs.writeFile>) =>
+			String(args[0]).endsWith("omp-session-worktree")
+				? Promise.reject(new Error("read-only"))
+				: writeFile(...args)) as typeof fs.writeFile);
+		const wt = await createSessionWorktree(repo, Settings.isolated(NO_OVNFS), branch, { session: "session-1" });
+		expect(wt.created).toBe(true);
+		expect(wt.ownershipWarning).toContain("ownership unconfirmed");
+		expect(wt.ownershipWarning).toContain("will not be removed automatically on exit");
+		expect(await exists(wt.path)).toBe(true);
+		expect(worktreePaths(repo)).toContain(wt.path);
+		expect(branchSha(repo, branch)).toBe(wt.baseCommit);
+		const warnings: string[] = [];
+		expect(
+			await planWorktreeExit(
+				[wt],
+				"remove",
+				async () => true,
+				message => warnings.push(message),
+			),
+		).toEqual([]);
+		expect(warnings).toEqual([`Kept worktree ${shortenPath(wt.path)}: its ownership marker is missing.`]);
+	});
+
 	it("keeps the branch at the new commit when the worktree moved", async () => {
 		const wt = await create();
 		await commitFile(wt.path, "new.txt");
@@ -205,7 +230,7 @@ describe("session worktree helpers (real git)", () => {
 		const wt = await create();
 		await fs.rm(wt.path, { recursive: true, force: true });
 		git(repo, "worktree", "prune");
-		await expect(removeSessionWorktree(wt, false)).rejects.toThrow();
+		await expect(removeSessionWorktree(wt, false)).rejects.toThrow(`branch '${branch}' was kept`);
 		expect(branchSha(repo, branch)).toBe(wt.baseCommit);
 	});
 
@@ -540,8 +565,9 @@ describe("session worktree helpers (real git)", () => {
 		await fs.rm(wt.path, { recursive: true, force: true });
 		git(repo, "worktree", "prune");
 		const messages = await removeExitWorktrees(plan);
+		expect(messages.join("\n")).toContain("Kept worktree");
 		expect(messages.join("\n")).toContain(shortenPath(wt.path));
-		expect(messages.join("\n")).toContain(branch);
+		expect(messages.join("\n")).toContain(`branch '${branch}' was kept`);
 		expect(branchSha(repo, branch)).toBe(wt.baseCommit);
 	});
 

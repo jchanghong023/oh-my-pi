@@ -3543,22 +3543,6 @@ export class InputController {
 		}
 	}
 
-	/** Land `imageData` in chip `load`, tagged with its `source` file, with its chip link and pixel size. */
-	async #landAttachment(load: AttachmentLoad, imageData: ImageContent, source?: ImageAttachmentSource): Promise<void> {
-		const image: ImageContent = source
-			? tagImageAttachmentSource(imageData, source.path, source.kind, {
-					keptPath: source.keptPath,
-					videoId: source.videoId,
-				})
-			: { type: "image", data: imageData.data, mimeType: imageData.mimeType };
-		// The source URL stays on the image for the model; the chip opens the file itself,
-		// or a stable blob copy of the original bytes behind an internal URL (else the payload).
-		const [imageLink] = await materializeImageChipLinks([image], this.ctx.sessionManager);
-		load.progress(0.95);
-		const dims = await this.#imageDimensions(imageData);
-		load.land(image, dims && { w: dims.width, h: dims.height }, imageLink);
-	}
-
 	/** Probe pixel dimensions for the marker label (`[Image #N, WxH]`). Returns undefined when the
 	 *  header can't be decoded, so the caller falls back to a bare `[Image #N]`. */
 	async #imageDimensions(image: ImageContent): Promise<{ width: number; height: number } | undefined> {
@@ -3719,7 +3703,6 @@ export class InputController {
 				const meta = await probeVideo(absolutePath, probeSignal);
 				if (!meta.videoCodec && meta.audioCodec) {
 					// Audio-only WebM container: drop the video chip and attach through the audio pipeline.
-					hold?.release();
 					await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath));
 					return null;
 				}
@@ -3742,7 +3725,8 @@ export class InputController {
 	async #attachPastedAudio(pastedPath: string, hold?: PasteHold, mimeOverride?: string): Promise<void> {
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
 		const load = this.ctx.composer.beginAudioAttachment();
-		hold?.release();
+		// A batch keeps its hold until every path lands; a lone audio paste releases at its chip.
+		hold?.chipReady();
 		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
 		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
 		try {

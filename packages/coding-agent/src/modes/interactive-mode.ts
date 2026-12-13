@@ -1558,6 +1558,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#planReviewAnnotationState = new Map<string, PlanReviewAnnotationState>();
 	/** Annotation state held until the associated queued refinement actually starts. */
 	#planReviewAnnotationStateBySubmission = new WeakMap<SubmittedUserInput, string>();
+	/** Deterministic /schedule refusals waiting for the main view and an unaddressed draft. */
+	#pendingScheduledHandbacks: { prompt: DroppedPrompt; sessionId: string }[] = [];
 	readonly lspServers: LspStartupServerInfo[] | undefined = undefined;
 	mcpManager?: MCPManager;
 	readonly #toolUiContextSetter: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
@@ -1724,7 +1726,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (options?.viewOnly) {
 			this.#syncTaskGoalAttachment();
 			if (this.#baseAutocompleteProvider) this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
+			this.#flushScheduledHandbacks();
 		}
+		// A replaced session never takes another session's held refusals.
+		if (options?.sessionReplaced) this.#pendingScheduledHandbacks = [];
 		this.#hideSessionInfo();
 		this.#working.clear();
 		this.#compactDock.clear();
@@ -2109,6 +2114,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.hideThinkingBlock = cfgHideThinkingBlock.get(settings);
 		this.syncDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(this.settings)));
 		this.#inputController = new InputController(this, undefined, this.#uiHelpers);
+		this.#effect(() => {
+			this.composer.address();
+			untrack(() => this.#flushScheduledHandbacks());
+		});
 		this.#effect(() => {
 			this.shell.native();
 			untrack(() => {
@@ -4188,10 +4197,38 @@ export class InteractiveMode implements InteractiveModeContext {
 		return false;
 	}
 
+	/** Hand a held deterministic /schedule refusal to the editor once the main session owns it. */
+	#flushScheduledHandbacks(): void {
+		if (this.#pendingScheduledHandbacks.length === 0) return;
+		// A pending handback belongs to the session it was refused in: never pour it into a
+		// replacement session's editor, whose scheduler never owned that schedule.
+		const sessionId = this.sessionManager.getSessionId();
+		for (const pending of this.#pendingScheduledHandbacks.splice(0)) {
+			if (pending.sessionId !== sessionId) continue;
+			const prompt = pending.prompt;
+			if (this.collabGuest || this.focusedAgentId || this.viewSession !== this.session) {
+				this.#pendingScheduledHandbacks.push(pending);
+				continue;
+			}
+			if (this.composer.address()) {
+				this.#pendingScheduledHandbacks.push(pending);
+				continue;
+			}
+			if (prompt.reason) this.showError(prompt.reason);
+			this.#inputController.restoreScheduledPromptToEditor(prompt.text);
+			prompt.acceptScheduledHandback?.();
+		}
+	}
+
 	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		if (prompt.acceptScheduledHandback) {
-			if (this.focusedAgentId || this.composer.address()) return;
+			// The schedule belongs to the main session: hold it while another agent's view or an
+			// addressed draft would take the text, and flush once the editor can take it.
+			if (this.focusedAgentId || this.composer.address()) {
+				this.#pendingScheduledHandbacks.push({ prompt, sessionId: this.sessionManager.getSessionId() });
+				return;
+			}
 			// Same reason line an ordinary dropped prompt shows: a deterministic
 			// refusal ended this schedule, it did not just go quiet.
 			if (prompt.reason) this.showError(prompt.reason);

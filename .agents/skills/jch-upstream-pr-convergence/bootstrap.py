@@ -722,26 +722,27 @@ def main(argv):
             sys.stderr.write(f"目标脚本不存在：{argv[0]}\n")
             sys.exit(EXIT_FAILURE)
         rest = argv[1:]
+    # The .runtime candidate resolves under the skill's own installation, never
+    # the caller's repository; -m resolves from the caller's working directory.
     root = Path(__file__).resolve().parent
     if _is_suitable(sys.version_info[:2]):
         executable, prefix = sys.executable, []
         major, minor = sys.version_info[0], sys.version_info[1]
         _log(f"当前解释器 {major}.{minor} 满足要求，直接使用", verbose)
     else:
-        selected = _discover(str(Path(__file__).resolve().parent), verbose)
+        selected = _discover(str(root), verbose)
         if selected is None:
             _report_failure()
             sys.exit(EXIT_FAILURE)
         executable, prefix = selected
     head = [executable, *prefix, "-B"]
     if module_mode:
-        # Run -m from the repository root so Python can find installer packages.
+        # Resolve -m from the caller's working directory, not the skill directory.
         command = [*head, MODULE_FLAG, module_name, *rest]
         if os.name == "posix":
-            os.chdir(str(root))
             with contextlib.suppress(OSError):
                 os.execv(executable, [executable, *command[1:]])
-        sys.exit(_run_fallback(command, str(root)))
+        sys.exit(_run_fallback(command, str(Path.cwd())))
     command = [*head, target, *rest]
     if os.name == "posix":
         with contextlib.suppress(OSError):

@@ -5,7 +5,7 @@ import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { sanitizeDisplayLines, sanitizeDisplayWarnings, shortenPath } from "../utils/render-utils";
-import { $which, hashPath, isEnoent } from "@oh-my-pi/pi-utils";
+import { $which, hashPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgWorktreeBase, type cfgWorktreeOnExit } from "../task/settings";
@@ -46,6 +46,12 @@ export type SessionWorktreeResult = SessionWorktree & {
 	 * after ours was deleted.
 	 */
 	session?: string;
+	/**
+	 * Set when the checkout was created but its ownership marker or owner
+	 * sidecar could not be written. The worktree is kept on exit instead of
+	 * removed; callers show this warning when the creation succeeds.
+	 */
+	ownershipWarning?: string;
 	[pendingHook]?: PendingWorktreeHook;
 };
 
@@ -374,10 +380,25 @@ async function createLinkedSessionWorktree(
 		keepChanges: false,
 	});
 	const canonicalPath = await fs.realpath(worktreePath);
-	// A failed marker write leaves the new checkout unowned; never remove it here.
 	const { gitDir } = vcs.requireGit(canonicalPath).info();
-	await fs.writeFile(sessionWorktreeMarker(gitDir), "owned");
-	await recordSessionWorktreeOwner(gitDir, session);
+	// The checkout and branch already exist: a failed marker or owner write only
+	// leaves them unowned, so report the creation and let exit cleanup keep it
+	// with a warning instead of claiming the creation failed.
+	let ownershipWarning: string | undefined;
+	const noteOwnershipFailure = (error: unknown) => {
+		const detail = error instanceof Error ? error.message : String(error);
+		ownershipWarning ??= sanitizeDisplayWarnings([
+			`Worktree created; ownership unconfirmed, so it will not be removed automatically on exit.${detail ? ` (${detail})` : ""}`,
+		])[0];
+	};
+	await fs.writeFile(sessionWorktreeMarker(gitDir), "owned").catch(error => {
+		logger.warn("worktree created without an ownership marker", { path: canonicalPath, error });
+		noteOwnershipFailure(error);
+	});
+	await recordSessionWorktreeOwner(gitDir, session).catch(error => {
+		logger.warn("worktree created without an owner record", { path: canonicalPath, error });
+		noteOwnershipFailure(error);
+	});
 	const worktree: SessionWorktreeResult = {
 		path: canonicalPath,
 		branch,
@@ -389,6 +410,7 @@ async function createLinkedSessionWorktree(
 		created: true,
 		createdBranch,
 		session,
+		ownershipWarning,
 	};
 	if (session) {
 		const pending = { gitDir, worktree };

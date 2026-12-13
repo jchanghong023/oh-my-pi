@@ -1442,6 +1442,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#taskGoalOnChange: (() => void) | undefined;
 	/** In-flight goal-induced tool reconcile; the pre-model hook awaits this one only. */
 	#goalToolRefresh: Promise<void> | undefined;
+	/** Last ask-suppression state applied to the roster; only flips need a reconcile. */
+	#appliedGoalAskSuppression = false;
 	/** Admitted submissions owned by the supervisor's controlled send. */
 	#taskGoalOwnAdmissions = 0;
 	/** The run ended but an admitted submission still held the session; open its acceptance when it clears. */
@@ -7775,7 +7777,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			send: (text, isStillCurrent) => this.#sendTaskGoalMessage(text, isStillCurrent),
 			onChange: () => {
 				this.#taskGoalOnChange?.();
-				this.#refreshGoalToolAvailability();
+				this.#syncGoalAskSuppression();
 			},
 		}));
 	}
@@ -10526,9 +10528,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	setGoalModeState(state: GoalModeState | undefined): void {
-		const wasSuppressed = this.#isGoalAskSuppressed();
 		this.#goalModeState = state;
-		if (wasSuppressed !== this.#isGoalAskSuppressed()) this.#refreshGoalToolAvailability();
+		this.#syncGoalAskSuppression();
 	}
 
 	#isGoalAskSuppressed(): boolean {
@@ -10538,6 +10539,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(goal?.origin === "goal-autopilot" && goal.status === "active") ||
 			(taskPhase !== undefined && taskPhase !== "paused" && taskPhase !== "complete")
 		);
+	}
+
+	/** Reconcile the roster only when the goal's ask suppression actually flips. */
+	#syncGoalAskSuppression(): void {
+		const suppressed = this.#isGoalAskSuppressed();
+		if (suppressed === this.#appliedGoalAskSuppression) return;
+		this.#appliedGoalAskSuppression = suppressed;
+		this.#refreshGoalToolAvailability();
 	}
 
 	#refreshGoalToolAvailability(): void {

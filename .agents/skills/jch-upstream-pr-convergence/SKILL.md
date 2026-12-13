@@ -702,10 +702,10 @@ The identification of suspected stuck does not rely on the local status and dire
 Self-healing re-pushing upper limit:
 
 ```text
-The same PR may be automatically repaired and re-pushed at most 3 times cumulatively across calls (Section 20.1).
+The same PR may be automatically repaired and re-pushed at most 3 times per repair chain across calls (Section 20.1).
 (May only occur if CI fails quickly and has concluded)
 Still failed after the third re-push → AUTO_BLOCKED, truthfully explain the remaining issues
-→ Later scheduled calls report the blocker without resetting the limit; manual intervention is required before further automatic repair pushes.
+→ Later scheduled calls report the blocker without resetting the limit; manual intervention is required before further automatic repair pushes. A current head pushed by the user after the block starts a new repair chain at 0/3 (Section 20.1); scheduled or automatic pushes never reset it.
 ```
 
 ### 17.6 It is prohibited to reduce quality for the sake of green CI
@@ -746,7 +746,7 @@ conversations and maintainer comments alongside CI.
 
 Clear, local technical requests within the PR's goal may be implemented
 automatically (renamed call, null check, formatter, missing boundary test).
-These repair pushes share Section 17.5's cumulative limit of 3; they do not
+These repair pushes share Section 17.5's per-chain limit of 3; they do not
 receive a separate allowance.
 
 ### 18.3 Design review requires manual work
@@ -821,7 +821,7 @@ MERGE_STATE
 
 If after performing an automated action the state returns exactly to the same fact fingerprint: the same action must not be performed mechanically again and should be re-attributed or marked AUTO_BLOCKED.
 
-When comparing fingerprints for this no-progress rule, exclude HEAD_SHA: every repair push creates a new HEAD_SHA, so compare FAILED_REQUIRED_CHECKS, ERROR_SIGNATURE, REVIEW_DECISION and MERGE_STATE only — a PR returning to the same failure signature after a repair push has made no progress even though HEAD_SHA changed. Additionally, count cumulative automatic repair pushes across invocations from the GitHub-visible PR history; after 3 total repair pushes for one PR, mark it AUTO_BLOCKED instead of pushing again.
+When comparing fingerprints for this no-progress rule, exclude HEAD_SHA: every repair push creates a new HEAD_SHA, so compare FAILED_REQUIRED_CHECKS, ERROR_SIGNATURE, REVIEW_DECISION and MERGE_STATE only — a PR returning to the same failure signature after a repair push has made no progress even though HEAD_SHA changed. Additionally, count cumulative automatic repair pushes across invocations from the GitHub-visible PR history. Only commits carrying the automatic-repair trailer in Section 20.3 count; a base-sync rebase preserves that trailer on the commits it moves. Count the trailer-bearing commits on the current head after the latest non-trailer commit on its first-parent history, ignoring any base-sync merge commit this Skill created there. A user-pushed head after a block therefore starts a new chain at 0/3, while scheduled or automatic pushes never reset the chain. After 3 repair pushes in the current chain, mark the PR AUTO_BLOCKED instead of pushing again.
 
 ### 20.2 Every modification must make progress
 
@@ -832,6 +832,14 @@ Every commit MUST identify the explicit blocker it solves; otherwise do not comm
 Use minimum necessary CI/conflict repairs and upstream commit-message conventions.
 Do not amend user history or squash by default. Apply the signing/DCO rules in
 [history-maintenance.md, Section 13.3](references/history-maintenance.md#133-rebase-method-and-commit-processing).
+
+Every automatic CI or review repair commit MUST include the trailer
+`Convergence-Repair: <failed-check-or-reason>` so Section 20.1 can attribute it
+across invocations. Add the trailer only to new repair commits; never rewrite
+existing messages to add it. Upstream commit conventions take precedence
+(Section 4.3); if they forbid the trailer, report that automatic repair pushes
+cannot be attributed and mark the PR AUTO_BLOCKED (human decision required)
+before exceeding the chain limit.
 
 ---
 

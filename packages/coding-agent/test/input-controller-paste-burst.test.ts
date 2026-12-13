@@ -421,6 +421,52 @@ describe("Enter during an audio-only WebM paste", () => {
 	});
 });
 
+describe("Enter during a multi-path paste whose audio lands first", () => {
+	const AUDIO_READY: audio.PreparedAudioResult = {
+		audio: { type: "audio", data: "YXVkaW8=", mimeType: "audio/mpeg" },
+		meta: {
+			durationSec: 3,
+			audioCodec: undefined,
+			sampleRate: 44100,
+			channels: 1,
+			bitrate: 128000,
+			formatName: "mp3",
+		},
+		transcoded: false,
+		waveform: [0.2, 0.8, 0.5],
+	};
+
+	it("holds Enter until the later paths land, submitting the whole batch", async () => {
+		using dir = TempDir.createSync("omp-paste-audio-batch-");
+		const [audioPath, imagePath] = ["clip.mp3", "shot.png"].map(name => join(dir.path(), name).replaceAll("\\", "/"));
+		await Bun.write(audioPath, "");
+		await Bun.write(imagePath, PNG_1X1);
+		const { ctx, term, submitted, enter } = setup();
+		const preparing = gate();
+		vi.spyOn(audio, "prepareAudioContent").mockImplementationOnce(async () => {
+			await preparing.hold();
+			return AUDIO_READY;
+		});
+		try {
+			term.paste([audioPath, imagePath].map(path => `"${path}"`).join("\n"));
+			await preparing.entered;
+			// The audio chip is in the draft while the rest of the batch is still loading:
+			// Enter must wait for the whole paste, not submit the audio on its own.
+			enter(false);
+			expect(submitted).toEqual([]);
+
+			preparing.release();
+			for (let i = 0; i < 400 && submitted.length === 0; i++) await Bun.sleep(5);
+			expect(submitted).toHaveLength(1);
+			expect(submitted[0]).toMatch(/^<AUD id="1"[^>]*\/> <IMG id="1"[^>]*\/> $/);
+			expect(ctx.composer.text()).toBe("");
+		} finally {
+			preparing.release();
+			term.dispose();
+		}
+	});
+});
+
 describe("an image the terminal pastes (OSC 5522)", () => {
 	it("shows its chip while the bytes arrive, keeps typing, and holds Enter and what follows until it lands", async () => {
 		const { ctx, term, submitted, enter } = setup();

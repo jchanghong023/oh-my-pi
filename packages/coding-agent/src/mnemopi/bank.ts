@@ -41,7 +41,6 @@ class RemoteMnemopiBank extends remoteClass<MnemopiBankProtocol>()({
 	forget: "call",
 	invalidate: "call",
 	recallEnhanced: "call",
-	embedQuery: "call",
 	embedQueries: "call",
 	formatContext: "call",
 	getStats: "call",
@@ -195,11 +194,6 @@ export class MnemopiBank {
 
 	recallEnhanced(query: string, limit: number, options: MnemopiRecallOptions = {}): Promise<RecallResult[]> {
 		return this.#run(bank => bank.recallEnhanced(query, limit, options));
-	}
-
-	/** The query vector recall would derive; null when embeddings are off or failed. */
-	embedQuery(query: string): Promise<number[] | null> {
-		return this.#run(bank => bank.embedQuery(query));
 	}
 
 	/** The query vectors recall would derive for `queries` from one request; null rows when embeddings are off or failed. */

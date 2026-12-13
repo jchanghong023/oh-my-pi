@@ -56,10 +56,6 @@ const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
 	forget: (bank, id) => bank.forget(id),
 	invalidate: (bank, id, replacementId) => bank.beam.invalidate(id, replacementId),
 	recallEnhanced: (bank, query, limit, options) => bank.recallEnhanced(query, limit, options),
-	embedQuery: async (bank, query) => {
-		const vector = await bank.embedQuery(query);
-		return vector && Array.from(vector);
-	},
 	embedQueries: async (bank, queries) => {
 		const { embedQueries } = await loadMnemopi();
 		const vectors = await withMnemopiRuntimeOptions(bank.runtimeOptions, () => embedQueries(queries));

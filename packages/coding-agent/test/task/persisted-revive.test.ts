@@ -638,6 +638,19 @@ describe("persisted subagent revival", () => {
 		expect(budget).toBe(100);
 	});
 
+	it("carries a revived scan's tool-less budget wrap-up into its wake monitor", async () => {
+		let budget: number | undefined;
+		let reportOnlyOnBudgetStop: boolean | undefined;
+		vi.spyOn(executorModule, "attachIrcWakeTurnMonitor").mockImplementation((_session, options) => {
+			budget = options.softRequestBudget;
+			reportOnlyOnBudgetStop = options.reportOnlyOnBudgetStop;
+		});
+		stubCreate();
+		await revivePersisted({ agent: "scan", reportOnlyOnBudgetStop: true });
+		expect(budget).toBe(4);
+		expect(reportOnlyOnBudgetStop).toBe(true);
+	});
+
 	it("restores the live account pool for the persisted agent name, so a revived agent stays restricted", async () => {
 		const created = stubCreate();
 		const pools = { scout: { anthropic: ["email:a@example.com|org:org-a"] }, other: { anthropic: [] } };

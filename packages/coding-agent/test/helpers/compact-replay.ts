@@ -6,6 +6,7 @@
  * owns the run lifecycle, the transcript append, the todo HUD update and the
  * frame barrier; callers inspect frames through `onFrame`.
  */
+import { isAbsolute } from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -136,7 +137,7 @@ export async function replayCompact(
 	mode.setToolActivity("compact");
 	void mode.getUserInput();
 
-	const { entries } = await loadSessionFile(`${fixtureDir}/${recording}`);
+	const { entries } = await loadSessionFile(isAbsolute(recording) ? recording : `${fixtureDir}/${recording}`);
 	const dispatch = (event: AgentSessionEvent) => mode.eventController.dispatchSessionEvent(event);
 	const frame = async (value: ReplayFrame) => {
 		await mode.shell.nextFrame();

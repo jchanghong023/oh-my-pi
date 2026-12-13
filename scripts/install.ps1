@@ -1188,7 +1188,7 @@ function Install-Binary {
             }
         }
 
-        $candidateVersion = Get-CandidateBinaryVersion -TargetPath $TmpPath
+        $null = Get-CandidateBinaryVersion -TargetPath $TmpPath
         $verified = $true
         if ([IO.File]::GetLastWriteTimeUtc($TmpPath) -ne $updatedAt) {
             Set-InstallStage "candidate_timestamp"
@@ -1466,7 +1466,7 @@ function Uninstall-Binary {
     }
     if ($lockRemoved -and (Test-Path -LiteralPath $InstallDir -PathType Container) -and
         -not (Get-ChildItem -LiteralPath $InstallDir -Force | Select-Object -First 1)) {
-        Remove-EmptyInstallDirectory $InstallDir
+        $null = Remove-EmptyInstallDirectory $InstallDir
     }
     if ($pathOwned) {
         $guard = Enter-InstallPathGuard

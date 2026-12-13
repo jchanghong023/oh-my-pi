@@ -1944,8 +1944,10 @@ export class EventController {
 	}
 
 	async #handleAgentStart(_event: Extract<AgentSessionEvent, { type: "agent_start" }>): Promise<void> {
-		// A run that never settled leaves its rows without a Δ; the next run starts fresh.
-		this.#pendingRequests.length = 0;
+		// A run that never settled leaves its live rows without a Δ; the next run starts fresh.
+		// An inherited row (a replayed open run) has no block yet and was never drawn: it still
+		// belongs to that run, so keep it for the next end to print rather than drop it unseen.
+		this.#pendingRequests = this.#pendingRequests.filter(entry => entry.block === undefined);
 		// A loop started before the interrupt landed; that abort ends this loop
 		// as a plain user interrupt. Only main's run waits on outside work.
 		if (this.ctx.viewSession === this.ctx.session) this.#stoppedWaiting = false;

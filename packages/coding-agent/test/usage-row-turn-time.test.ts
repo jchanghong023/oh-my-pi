@@ -338,6 +338,19 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 
+	it("keeps a replayed open run's request row after its wake starts the next run", async () => {
+		const { ctx, controller, helpers, streamState } = createFixture();
+		streamState.isStreaming = true;
+		streamState.runStartedAt = PROMPT_AT;
+		controller.resetTranscriptAnchors();
+		helpers.renderSessionContext({ messages: [userMessage(), assistantMessage()] } as SessionContext);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		// The parked run wakes: its inherited row has no block yet, so the new run must not drop it.
+		await controller.handleEvent({ type: "agent_start" });
+		await controller.handleEvent({ type: "agent_end", messages: [] });
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
 	it("shows the live elapsed time without token usage until the timing setting is turned off", async () => {
 		cfgDisplayUsageItems.set(settings, ["request.delta"]);
 		const { ctx, controller } = createFixture();

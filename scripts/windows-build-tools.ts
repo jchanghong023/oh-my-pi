@@ -14,6 +14,8 @@ export function ensureWindowsBuildTools(): void {
 		"Installer",
 		"vswhere.exe",
 	);
+	// VS Installer is optional for hermetic/Bazel builds; never fail the probe.
+	if (!fs.existsSync(vswhere)) return;
 	const probe = Bun.spawnSync(
 		[vswhere, "-latest", "-products", "*", "-requires", vcToolsComponent, "-property", "installationPath"],
 		{ stdout: "pipe", stderr: "pipe" },

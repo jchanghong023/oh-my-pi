@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Isolated regression checks for the install.ps1 force-kill wait loop.
@@ -42,7 +42,10 @@ function Assert-True {
 $installScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1'
 $parseErrors = $null
 $tokens = $null
-$installAst = [System.Management.Automation.Language.Parser]::ParseFile($installScript, [ref]$tokens, [ref]$parseErrors)
+# install.ps1 is BOM-free UTF-8, which Windows PowerShell 5.1 misreads as ANSI
+# in ParseFile; read it as UTF-8 first, as the installer itself does.
+$installSource = [IO.File]::ReadAllText($installScript, [Text.Encoding]::UTF8)
+$installAst = [System.Management.Automation.Language.Parser]::ParseInput($installSource, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw "install.ps1 does not parse: $($parseErrors[0].Message)" }
 # The installer keeps its real body in a single-quoted here-string. Locate that
 # node by syntax (not by delimiter text), so renaming a delimiter cannot make

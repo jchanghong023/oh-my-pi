@@ -976,18 +976,9 @@ install_binary() {
             ;;
     esac
 
-    # --ssl-no-revoke requires curl 7.44 or newer and only applies to Schannel.
     CURL_INFO="$(curl --version 2>/dev/null)" || CURL_INFO=""
     CURL_VERSION="$(printf '%s\n' "$CURL_INFO" | awk 'NR==1 {print $2}')"
     CURL_VERSION="${CURL_VERSION%%-*}"
-    CURL_SSL_NO_REVOKE=""
-    case "$CURL_INFO" in
-        *Schannel*)
-            if [ -n "$CURL_VERSION" ] && version_ge "$CURL_VERSION" "7.44.0"; then
-                CURL_SSL_NO_REVOKE="--ssl-no-revoke"
-            fi
-            ;;
-    esac
 
     # Fresh installs may not have the target directory yet; create it before
     # writing the temporary download or the final binary.
@@ -1031,7 +1022,7 @@ install_binary() {
     fi
     if [ -z "$REUSED_CANDIDATE" ]; then
         echo "Downloading ${BINARY}..."
-        if ! curl -q -g "$CURL_FAIL_FLAG" --proto '=https' --insecure $CURL_SSL_NO_REVOKE --connect-timeout 10 --speed-limit 1024 --speed-time 30 --progress-bar "$BINARY_URL" -o "$TMP_BINARY"; then
+        if ! curl -q -g "$CURL_FAIL_FLAG" --proto '=https' --insecure --connect-timeout 10 --speed-limit 1024 --speed-time 30 --progress-bar "$BINARY_URL" -o "$TMP_BINARY"; then
             echo ""
             echo "✗ Download failed" >&2
             echo "  Target: ${INSTALL_DIR}/omp" >&2

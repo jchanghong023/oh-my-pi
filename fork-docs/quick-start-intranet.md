@@ -40,6 +40,7 @@ omp
 
 - `OMP_CONFIG_ROOT`：在个人 NFS 目录中持久存放配置、凭据和会话；不要存到配额较小的 home。见[内网存储约束](intranet-environment.md#存储约束硬性)。
 - 红区 Linux 默认将缓存、运行日志和统计放在 `/dev/shm/omp-<UID>`，避免写入网络盘。
+- `OMP_LOG_LEVEL`：内网模式默认只记录警告和错误。排障时，在 tcsh 中运行 `env OMP_LOG_LEVEL=info omp` 启动 OMP；需要更详细的日志时，把 `info` 换成 `debug`。设置仅对本次启动生效。
 
 `OMP_OFFLINE=1` 启用公司内网模式，关闭 Web Search、Browser、`omp update`（含 `--check`）和公网凭据刷新。可以让 Agent 用 `read` 读取可达的内网 HTTP(S) 地址，`fetch.enabled` 默认开启，并遵循你的显式设置。`--offline` 只覆盖本次运行的模型离线设置，不能替代 `OMP_OFFLINE=1`。
 

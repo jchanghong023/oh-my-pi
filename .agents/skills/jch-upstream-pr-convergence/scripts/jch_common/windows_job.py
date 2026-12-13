@@ -66,6 +66,8 @@ def api(name: str, arguments: tuple[object, ...], result: object) -> Function:
 @final
 class Job:
     def __init__(self) -> None:
+        self.stopped = False
+        self.joined = False
         self.handle: int = api(
             "CreateJobObjectW", (ctypes.c_void_p, ctypes.c_wchar_p), ctypes.c_void_p
         )(None, None)
@@ -102,12 +104,15 @@ class Job:
         finally:
             _ = api("CloseHandle", (ctypes.c_void_p,), ctypes.c_int)(process)
 
-    def stop(self) -> None:
+    def stop(self, deadline: float | None = None) -> bool:
+        if self.stopped:
+            return self.joined
         terminate = api(
             "TerminateJobObject", (ctypes.c_void_p, ctypes.c_uint32), ctypes.c_int
         )
         if not terminate(self.handle, 1):
             raise ctypes.WinError(ctypes.get_last_error())
+        self.stopped = True
         query = api(
             "QueryInformationJobObject",
             (
@@ -130,7 +135,10 @@ class Job:
             ):
                 raise ctypes.WinError(ctypes.get_last_error())
             if not accounting.active:
-                return
+                self.joined = True
+                return True
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
             time.sleep(0.01)
 
     def close(self) -> None:
@@ -138,13 +146,15 @@ class Job:
 
 
 @contextmanager
-def assigned_job(pid: int) -> Generator[Job]:
+def assigned_job(
+    pid: int, deadline: float | None = None
+) -> Generator[Job]:
     job = Job()
     try:
         job.prepare(pid)
         try:
             yield job
         finally:
-            job.stop()
+            _ = job.stop(deadline)
     finally:
         job.close()

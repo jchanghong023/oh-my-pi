@@ -76,6 +76,7 @@ def run(
         msg = "Command argv must not be empty."
         raise ValueError(msg)
     started = time.monotonic()
+    deadline = None if timeout is None else started + timeout
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     command = [executable(argv[0], cwd=cwd), *argv[1:]]
     windows = os.name == "nt"
@@ -95,14 +96,15 @@ def run(
         stderr=subprocess.PIPE,
         start_new_session=os.name != "nt",
     )
+    job = None
     status = "COMPLETED"
     try:
-        with assigned_job(process.pid) if windows else contextlib.nullcontext() as job:
+        with assigned_job(process.pid, deadline) if windows else contextlib.nullcontext() as job:
             try:
                 remaining_timeout = (
                     None
-                    if timeout is None
-                    else max(0.001, timeout - (time.monotonic() - started))
+                    if deadline is None
+                    else max(0.001, deadline - time.monotonic())
                 )
                 stdout, stderr = process.communicate(
                     input=b"1" if windows else None,
@@ -110,7 +112,7 @@ def run(
                 )
             except subprocess.TimeoutExpired:
                 if job is not None:
-                    job.stop()
+                    job.stop(deadline)
                 else:
                     stop_tree(process)
                 stdout, stderr = process.communicate(timeout=10)
@@ -123,6 +125,14 @@ def run(
         if not windows:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
+    if status == "COMPLETED" and job is not None and not job.joined:
+        # Terminated children outlived the caller's budget: not a clean completion.
+        raise subprocess.TimeoutExpired(
+            argv,
+            timeout,
+            output=stdout.decode("utf-8", "replace"),
+            stderr=stderr.decode("utf-8", "replace"),
+        )
     return {
         "status": status,
         "exit_code": process.returncode,

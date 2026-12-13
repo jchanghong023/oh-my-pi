@@ -12,9 +12,9 @@ retained; commits made on a detached worktree HEAD that exist on no branch
 would become unreachable after removal even when the status is clean.
 
 ```text
-skill-owned and clean with HEAD at the PR head SHA → git worktree remove <path>
+skill-owned, clean, and HEAD at the PR head SHA or reachable from a ref that will be retained → git worktree remove <path>
 skill-owned and dirty → MUST be retained and reported MERGED_BUT_DIRTY_WORKTREE
-skill-owned with unpushed local commits → MUST be retained and reported MERGED_BUT_UNPUSHED_HEAD
+skill-owned with local commits unreachable from any retained ref → MUST be retained and reported MERGED_BUT_UNPUSHED_HEAD
 ownership unproven → MUST be retained and listed in the report
 ```
 

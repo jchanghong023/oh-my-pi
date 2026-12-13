@@ -95,7 +95,7 @@ export function requestUsage(
 }
 
 /** A finished turn's totals, the native `omp.turn.usage` line under its last answer. */
-export interface TurnUsageTotals {
+export interface TurnUsageSummary {
 	/** Prompt→yield wall time; undefined when either end is unknown. */
 	readonly elapsedMs: number | undefined;
 	/**
@@ -109,18 +109,6 @@ export interface TurnUsageTotals {
 	/** Billed cost in dollars. */
 	readonly cost: number;
 }
-
-/** A finished turn's native footer may show only elapsed time, without token counters or cost. */
-export type TurnUsageSummary =
-	| TurnUsageTotals
-	| { readonly elapsedMs: number; readonly input?: never; readonly output?: never; readonly cost?: never }
-	/** Counters and time are both hidden: the footer keeps only its copy control. */
-	| {
-			readonly elapsedMs?: never;
-			readonly input?: never;
-			readonly output?: never;
-			readonly cost?: never;
-	  };
 
 /**
  * A turn's clock and totals. {@link observe} starts a turn at its prompt; {@link add} sums its

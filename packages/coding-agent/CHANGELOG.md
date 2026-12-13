@@ -320,6 +320,19 @@
 - Eval cells keep receiving later responses after an oversized line of worker output with no newline.
 - `/reload-plugins` rediscovers task agents with the session's current directory and extension roots.
 - Incremental Developer Test branch comparisons use a valid three-dot Git range, so the diff binds to the resolved base and head commits.
+- `omp update --check --force` now reports the CNB build as available when it was published in the same second as the local binary, instead of claiming it is already up to date.
+- On Windows, an update that has verified and installed the standalone build but still finds running processes now reports that partial completion with the cleanup command instead of a cancelled update, and uninstalling when nothing is installed reports that accurately.
+- A replayed open run's live elapsed-time row is kept when the run wakes, so the usage line is not lost at the next run's start.
+- Compact mode counts each edited source file once, ignoring move destinations and repeated sections.
+- A multi-path paste whose audio finishes first now waits for the remaining paths and submits the whole batch in one message.
+- A scheduled prompt rejected because its model is unavailable is held until the main session and an unaddressed editor are available, instead of being placed into an agent view or a replacement session.
+- `/generate-dt-files` now lists files with unsupported extensions as invalid instead of creating tasks for them.
+- `/jchime` labels the detected process as the parent process, which is not always the terminal emulator.
+- If `/wt` creates a worktree but cannot record ownership, it reports that the worktree was created and will not be removed automatically on exit.
+- `/sketch` pastes images at native resolution up to the canvas limits instead of shrinking them to 1000x600.
+- A `scan` agent woken by an interrupt still returns its evidence report when it stops at its request budget.
+- The bundled direnv standard library's `PATH_rm` now removes backslash-separated Windows PATH entries.
+- `omp --license` and the packaged notices now include `jsdom`, `marked`, and `mermaid`.
 
 ### Removed
 

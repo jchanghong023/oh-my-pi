@@ -122,9 +122,9 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		const root = tmp();
 		await allowedEnvrc(
 			root,
-			"export PATH='E:\\keep one;F:\\drop;G:\\keep two' MANPATH='F:\\man'\n" +
+			"export PATH='E:\\keep one;H:\\exact;H:exact;I:\\rm\\sub;K:\\double;\\\\srv\\share;F:\\drop;G:\\keep two' MANPATH='F:\\man'\n" +
 				"PATH_add bin 'D:/tools/../tools/bin' '/d/msys tools' '/mnt/f/mnt tools'\n" +
-				"PATH_rm 'F:*drop'\n" +
+				"PATH_rm 'F:*drop' 'H:\\exact' 'I:\\rm\\*' 'K:\\\\double' '\\\\srv\\share'\n" +
 				"export EXTRA_PATH='D:\\old;G:\\drop;G:\\other'\n" +
 				"path_add EXTRA_PATH 'E:\\new'\n" +
 				"path_rm EXTRA_PATH '*drop'\n" +
@@ -138,6 +138,8 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 			"D:\\msys tools",
 			"F:\\mnt tools",
 			"E:\\keep one",
+			// A drive-relative entry is not the same path as the backslashed one.
+			"H:exact",
 			"G:\\keep two",
 		]);
 		expect(diff?.set.EXTRA_PATH?.split(path.delimiter)).toEqual(["E:\\new", "D:\\old", "G:\\other"]);

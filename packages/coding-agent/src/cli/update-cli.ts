@@ -1532,7 +1532,14 @@ function replacementProcessChecks(targetPath: string, steps = defaultForceTermin
 			if (processes.length === 0) return;
 			await close(
 				processes,
-				() => new Error(`Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`),
+				() =>
+					new Error(
+						// After a verified swap there is nothing left to cancel; only
+						// the remaining images keep the update from finishing.
+						ignoreVerifiedTarget
+							? `close the running ${APP_NAME} processes in ${targetDir} and retry.`
+							: `Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`,
+					),
 				scan,
 			);
 		},
@@ -2586,13 +2593,35 @@ export async function updateViaShimTakeover(
 			await unlinkIfExists(exePath);
 			throw new Error(`${updateFailureDetail(error)}; restored previous ${APP_NAME} launcher`, { cause: error });
 		}
-		await checkProcesses(true);
+		let finalCheckError: unknown;
+		try {
+			await checkProcesses(true);
+		} catch (error) {
+			finalCheckError = error;
+		}
 		for (const { backup } of retired) {
 			await removeBackupBestEffort(backup);
 		}
 		// Reclaim exe backups and retired-shim leftovers from earlier attempts.
 		for (const ext of [".exe", "", ".cmd", ".ps1", ".bat"]) {
 			await sweepStaleUpdateArtifacts(path.join(launcherDir, `${APP_NAME}${ext}`));
+		}
+		if (finalCheckError) {
+			// The exe is verified and the launchers are retired; only the final
+			// process sweep failed. Report the partial completion (as
+			// replaceBinaryForUpdate does) instead of a cancelled update, and name
+			// any retired launcher a live handle kept from being removed.
+			const leftovers: string[] = [];
+			for (const { backup } of retired) if (await existsAtPath(backup)) leftovers.push(backup);
+			const aside = leftovers.length
+				? ` Launcher backups may remain at ${leftovers.join(", ")}; once unused, remove them with: ` +
+					`${leftovers.map(asideCleanupCommand).join("; ")} (a later successful update reclaims them automatically).`
+				: "";
+			throw new Error(
+				`${APP_NAME} ${version} was verified and installed at ${exePath}, but the final process check did not pass ` +
+					`(${updateFailureDetail(finalCheckError)}). Close the remaining ${APP_NAME} processes in ${launcherDir} and restart.${aside}`,
+				{ cause: finalCheckError },
+			);
 		}
 	} finally {
 		lock.release();
@@ -2735,7 +2764,7 @@ async function announceCnbOffer(
 	const localTime = targetPath ? Math.floor((await fs.promises.stat(targetPath)).mtimeMs / 1000) * 1000 : -Infinity;
 	const comparison = updatedAt.getTime() - localTime;
 	const published = formatCnbPublishedTime(updatedAt);
-	if (comparison < 0 || (comparison === 0 && (!request.force || request.check))) {
+	if (comparison < 0 || (comparison === 0 && !request.force)) {
 		const icon = currentTheme().symbols.symbol("status.success");
 		console.log(chalk.green(`${icon} Already up to date`));
 		console.log(chalk.dim(`Published binary time: ${published}`));

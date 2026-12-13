@@ -280,8 +280,9 @@ describe("recorded compact terminal", () => {
 	}, 30_000);
 
 	it("ignores extension custom metadata as a class", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "compact-unknown-custom-"));
 		const name = "session-unknown-custom.jsonl";
-		const file = path.join(import.meta.dir, "fixtures/tui-replay/tool-coverage", name);
+		const file = path.join(dir, name);
 		const stamp = "2026-01-01T00:00:00.000Z";
 		await Bun.write(
 			file,
@@ -293,15 +294,16 @@ describe("recorded compact terminal", () => {
 				.join("\n") + "\n",
 		);
 		try {
-			await replayCompact(fixture, name, async () => {});
+			await replayCompact(fixture, file, async () => {});
 		} finally {
-			await fs.rm(file, { force: true });
+			await fs.rm(dir, { recursive: true, force: true });
 		}
 	}, 30_000);
 
 	it("fails loudly on an unrecognized custom message", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "compact-unknown-custom-"));
 		const name = "session-unknown-custom-message.jsonl";
-		const file = path.join(import.meta.dir, "fixtures/tui-replay/tool-coverage", name);
+		const file = path.join(dir, name);
 		const stamp = "2026-01-01T00:00:00.000Z";
 		await Bun.write(
 			file,
@@ -321,11 +323,11 @@ describe("recorded compact terminal", () => {
 				.join("\n") + "\n",
 		);
 		try {
-			await expect(replayCompact(fixture, name, async () => {})).rejects.toThrow(
+			await expect(replayCompact(fixture, file, async () => {})).rejects.toThrow(
 				"unrecognized custom_message unseen-message",
 			);
 		} finally {
-			await fs.rm(file, { force: true });
+			await fs.rm(dir, { recursive: true, force: true });
 		}
 	}, 30_000);
 });

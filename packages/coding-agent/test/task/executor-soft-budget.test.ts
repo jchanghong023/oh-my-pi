@@ -724,6 +724,55 @@ describe("runSubprocess soft request budget", () => {
 		expect((await relay)?.body).toMatch(/Soft request budget exceeded \(3 requests; budget 2\)/);
 		expect(lifecycleFrames.at(-1)?.status).toBe("aborted");
 	});
+
+	it("a scan wake turn stopped on budget still delivers one tool-less report", async () => {
+		const id = "WakeBudgetScan";
+		const report = "The route exists; ownership is unverified.";
+		const eventBus = new EventBus();
+		const lifecycleFrames: Array<{ status?: string }> = [];
+		eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame => lifecycleFrames.push(frame as { status?: string }));
+		const fake = scoutSession(handle => {
+			// The tool-less wrap-up: its text is the report.
+			if (handle.prompts.at(-1)?.options?.reportOnly) {
+				handle.say(assistantText(report));
+				return;
+			}
+			// A direct wake prompt would burn past the bundled scan budget's 1.5x stop.
+			for (let request = 1; request <= 6; request++) handle.say(assistantText(`exploring ${request}`));
+		});
+		AgentRegistry.global().register({
+			id: "PeerAgent",
+			displayName: "PeerAgent",
+			kind: "sub",
+			session: null,
+			status: "idle",
+		});
+		AgentRegistry.global().register({ id, displayName: id, kind: "sub", session: fake.session, status: "running" });
+		attachIrcWakeTurnMonitor(fake.session, {
+			id,
+			agent: scanAgent,
+			softRequestBudget: 4,
+			softRequestBudgetNotice: false,
+			reportOnlyOnBudgetStop: true,
+			eventBus,
+		});
+		const finishTurn = fake.wakeObserver()?.([ircRecord("PeerAgent", "scan the routes", "msg-1")]);
+		if (!finishTurn) throw new Error("wake turn was not observed");
+
+		for (let request = 1; request <= 6; request++) fake.say(assistantText(`exploring ${request}`));
+		expect(fake.aborts).toBe(1);
+
+		const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
+		await finishTurn(undefined);
+
+		expect(fake.aborts).toBe(1);
+		expect(fake.prompts).toHaveLength(1);
+		expect(fake.prompts[0]?.options).toMatchObject({ synthetic: true, reportOnly: true });
+		expect(fake.prompts[0]?.options?.toolChoice).toBeUndefined();
+		expect(fake.prompts[0]?.text).toContain("Tools disabled");
+		expect((await relay)?.body).toContain(report);
+		expect(lifecycleFrames.at(-1)?.status).toBe("completed");
+	});
 });
 
 describe("resolveSoftRequestBudget", () => {

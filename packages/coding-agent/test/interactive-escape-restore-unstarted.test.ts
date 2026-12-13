@@ -86,4 +86,127 @@ describe("Scheduled prompt handback", () => {
 			await h.dispose();
 		}
 	});
+
+	it("holds the refusal while an agent is viewed and restores it on return to the main session", async () => {
+		const h = await createModeHarness({});
+		try {
+			const shown = vi.spyOn(h.mode, "showError").mockImplementation(() => {});
+			let accepted = false;
+			const reason = "No API key found for anthropic.";
+			const prompt = {
+				text: "send this later",
+				reason,
+				acceptScheduledHandback: () => {
+					accepted = true;
+				},
+			};
+			Object.defineProperty(h.mode, "focusedAgentId", { configurable: true, get: () => "agent-1" });
+			h.mode.restoreDroppedPrompt(prompt);
+			expect(h.mode.composer.text()).toBe("");
+			expect(shown).not.toHaveBeenCalled();
+			expect(accepted).toBe(false);
+
+			// Staying in an agent view (another clear) must not steal the schedule from the main editor.
+			h.mode.clearTransientSessionUi({ viewOnly: true });
+			expect(h.mode.composer.text()).toBe("");
+			expect(accepted).toBe(false);
+
+			Object.defineProperty(h.mode, "focusedAgentId", { configurable: true, get: () => undefined });
+			h.mode.clearTransientSessionUi({ viewOnly: true });
+			expect(shown).toHaveBeenCalledWith(reason);
+			expect(accepted).toBe(true);
+			expect(h.mode.composer.text()).toBe("send this later");
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("holds the refusal while the draft addresses an agent and restores it once the address clears", async () => {
+		const h = await createModeHarness({});
+		try {
+			const shown = vi.spyOn(h.mode, "showError").mockImplementation(() => {});
+			let accepted = false;
+			h.mode.composer.setAddressee(() => ({ doing: "" }));
+			h.mode.composer.addressTo("worker-1");
+			expect(h.mode.composer.address()).toBeDefined();
+
+			h.mode.restoreDroppedPrompt({
+				text: "send this later",
+				reason: "The provider is disabled.",
+				acceptScheduledHandback: () => {
+					accepted = true;
+				},
+			});
+			h.mode.clearTransientSessionUi({ viewOnly: true });
+			expect(h.mode.composer.text()).not.toContain("send this later");
+			expect(accepted).toBe(false);
+
+			h.mode.composer.clearAddress();
+			await until(() => h.mode.composer.text() === "send this later");
+			expect(shown).toHaveBeenCalledWith("The provider is disabled.");
+			expect(accepted).toBe(true);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("drops a held refusal instead of pouring it into a replacement session", async () => {
+		const h = await createModeHarness({});
+		try {
+			const shown = vi.spyOn(h.mode, "showError").mockImplementation(() => {});
+			let accepted = false;
+			let sessionId = "session-a";
+			vi.spyOn(h.mode.sessionManager, "getSessionId").mockImplementation(() => sessionId);
+			Object.defineProperty(h.mode, "focusedAgentId", { configurable: true, get: () => "agent-1" });
+			h.mode.restoreDroppedPrompt({
+				text: "send this later",
+				reason: "No API key found for anthropic.",
+				acceptScheduledHandback: () => {
+					accepted = true;
+				},
+			});
+
+			// Another session took the transcript before the view returned to main.
+			sessionId = "session-b";
+			Object.defineProperty(h.mode, "focusedAgentId", { configurable: true, get: () => undefined });
+			h.mode.clearTransientSessionUi({ viewOnly: true });
+			expect(h.mode.composer.text()).toBe("");
+			expect(shown).not.toHaveBeenCalled();
+			expect(accepted).toBe(false);
+
+			// Nothing stale resurfaces even if an old id is seen again later.
+			sessionId = "session-a";
+			h.mode.clearTransientSessionUi({ viewOnly: true });
+			expect(h.mode.composer.text()).toBe("");
+			expect(accepted).toBe(false);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("clears held refusals when the session is replaced while the draft is addressed", async () => {
+		const h = await createModeHarness({});
+		try {
+			const shown = vi.spyOn(h.mode, "showError").mockImplementation(() => {});
+			let accepted = false;
+			h.mode.composer.setAddressee(() => ({ doing: "" }));
+			h.mode.composer.addressTo("worker-1");
+			h.mode.restoreDroppedPrompt({
+				text: "send this later",
+				reason: "The provider is disabled.",
+				acceptScheduledHandback: () => {
+					accepted = true;
+				},
+			});
+
+			h.mode.clearTransientSessionUi({ sessionReplaced: true });
+			h.mode.composer.clearAddress();
+			await until(() => h.mode.composer.address() === undefined);
+			expect(h.mode.composer.text()).not.toContain("send this later");
+			expect(shown).not.toHaveBeenCalled();
+			expect(accepted).toBe(false);
+		} finally {
+			await h.dispose();
+		}
+	});
 });

@@ -4,7 +4,7 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import { splitMagicSections } from "../edit/magic-sections";
 import {
-	getEditInputPaths,
+	getEditInputSourcePaths,
 	getEditInputTarget,
 	getPatchInputMode,
 	type InspectedInputEntry,
@@ -198,7 +198,7 @@ function freeformEdit(name: string, fields: Fields) {
 	const paths = magic
 		? [...new Set(splitMagicSections(input).runs.map(run => run.path))]
 		: patch === undefined
-			? getEditInputPaths(input).filter(path => path !== first?.rename)
+			? getEditInputSourcePaths(input)
 			: [...new Set(patchInputPaths(input))].filter(path => path !== first?.rename);
 	const result = { input, paths, first };
 	editTargets.set(fields, result);
@@ -206,12 +206,7 @@ function freeformEdit(name: string, fields: Fields) {
 }
 
 /** Project only request-side intent, commands and known operation/target fields. */
-export function summarizeCompactTool(
-	name: string,
-	args: unknown,
-	intent?: unknown,
-	operation?: string,
-): CompactToolSummary {
+export function summarizeCompactTool(name: string, args: unknown, intent?: unknown): CompactToolSummary {
 	const fields = fieldsOf(args);
 	const description = firstText(intent, fields.i, fields.intent, fields.title);
 	const edit = freeformEdit(name, fields);
@@ -232,7 +227,7 @@ export function summarizeCompactTool(
 			},
 		};
 	}
-	const command = firstText(operation, fields.command, name === "eval" ? fields.code : undefined);
+	const command = firstText(fields.command, name === "eval" ? fields.code : undefined);
 	if (command)
 		return { detail: description && comparable(description) !== comparable(command) ? description : "", command };
 	return { detail: description ?? fallback(name, fields) };

@@ -974,6 +974,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 				const worker = command === "requirements" ? "scan" : "scout";
 				expect(status).toHaveBeenCalledWith(
 					expect.stringMatching(new RegExp(`^/${command}\\b.*\\bread-only ${worker}\\b`)),
+					{ kind: "state" },
 				);
 			}
 			expect((await suggestion(command, prefix))?.description).toBe(`${label}: on`);
@@ -993,7 +994,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await submitCommand(`/${command} Must not run either`);
 			expect(session.getVibeModeState()).toBeUndefined();
 			if (command !== "vibe") {
-				expect(status).toHaveBeenCalledWith(`/${command} mode disabled.`);
+				expect(status).toHaveBeenCalledWith(`/${command} mode disabled.`, { kind: "state" });
 			}
 			expect(session.getActiveToolNames().toSorted()).toEqual(ordinary);
 			expect((await suggestion(command, prefix))?.description).toBe(`${label}: off`);
@@ -1202,6 +1203,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 				const worker = command === "requirements" ? "scan" : "scout";
 				expect(status).toHaveBeenCalledWith(
 					expect.stringMatching(new RegExp(`^/${command}\\b.*\\bread-only ${worker}\\b`)),
+					{ kind: "state" },
 				);
 			}
 			await h.term.waitFor(rows => showsMode(rows, command));

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -13,6 +13,7 @@ import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import { reportTextView } from "../src/modes/controllers/command-views";
+import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 import { withEnv } from "./helpers/Ucodingagen4";
@@ -35,6 +36,8 @@ function directTerminalEnv(): Record<string, undefined> {
 
 describe("libkitty end-to-end", () => {
 	const fixture = interactiveFixture("pi-libkitty-e2e-", { columns: 120, rows: 32 });
+	const compactRows = (mode: typeof fixture.mode) =>
+		(mode.shell.rowsBelow("widgetsAbove") ?? 0) - (mode.shell.rowsBelow("compact") ?? 0);
 
 	const buffer = (): string[] => [...fixture.term.scrollback(), ...fixture.term.screen()];
 	const viewport = (): string[] => fixture.term.screen();
@@ -237,14 +240,7 @@ describe("libkitty end-to-end", () => {
 		fixture.start({ columns: 120, rows: 10 });
 		const { mode, term } = fixture;
 		const session = fixture.session;
-		const usage: Usage = {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
+		const usage = ZERO_USAGE;
 		const TOOL_MARKER = "RETIRED_TOOL_ACTIVITY_MARKER";
 		const TOOL_INTENT = "Preparing retirement fixture";
 		const callId = "retired-tool-call";
@@ -1275,13 +1271,12 @@ describe("libkitty end-to-end", () => {
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
 		await term.settle();
-		const compactRows = () => (mode.shell.rowsBelow("widgetsAbove") ?? 0) - (mode.shell.rowsBelow("compact") ?? 0);
 		const summary = "Inspecting the compact state before acting.";
 		const restored = assistant([{ type: "thinking", thinking: summary }]);
 
 		// A new session starts with no compact rows; the OMP row appears with activity.
 		expect(mode.hud.status.compact()).toBe(true);
-		expect(compactRows()).toBe(0);
+		expect(compactRows(mode)).toBe(0);
 		term.press("alt+p");
 		await term.waitFor(() => mode.hideThinkingBlock);
 		const prompt = { role: "user", content: "Resume the compact fixture.", timestamp: 0 } as const;
@@ -1290,12 +1285,12 @@ describe("libkitty end-to-end", () => {
 		session.agent.state.messages.push(prompt, restored);
 		await mode.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
 		await term.waitFor(rows => rows.some(row => row.includes("think") && row.includes(summary)));
-		expect(compactRows()).toBe(4);
+		expect(compactRows(mode)).toBe(4);
 
 		mode.setToolActivity("clean");
 		await term.settle();
 		expect(mode.hud.status.compact()).toBe(false);
-		expect(compactRows()).toBe(0);
+		expect(compactRows(mode)).toBe(0);
 
 		mode.setToolActivity("compact");
 		await term.waitFor(
@@ -1304,7 +1299,7 @@ describe("libkitty end-to-end", () => {
 				rows.some(row => row.includes("omp") && row.includes("Waiting for input")),
 		);
 		expect(mode.hud.status.compact()).toBe(true);
-		expect(compactRows()).toBe(4);
+		expect(compactRows(mode)).toBe(4);
 		const rows = viewport();
 
 		// The block is drawn in the upstream frame: a head naming it and closed box borders.
@@ -1332,15 +1327,7 @@ describe("libkitty end-to-end", () => {
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
 		await term.settle();
-		const compactRows = () => (mode.shell.rowsBelow("widgetsAbove") ?? 0) - (mode.shell.rowsBelow("compact") ?? 0);
-		const usage: Usage = {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
+		const usage = ZERO_USAGE;
 		const summary = "Reviewing the fixture plan before acting.";
 		const thinking: AssistantMessage = {
 			role: "assistant",
@@ -1422,7 +1409,7 @@ describe("libkitty end-to-end", () => {
 
 		// Six content rows: the thinking line, the OMP row, and one row per call; the
 		// frame adds two border rows. No call contributes an output or error body.
-		expect(compactRows()).toBe(8);
+		expect(compactRows(mode)).toBe(8);
 		const rows = viewport();
 		const line = (needle: string): string => {
 			const found = rows.filter(row => row.includes(needle));
@@ -1458,10 +1445,10 @@ describe("libkitty end-to-end", () => {
 		// the same four rows instead of dropping the history.
 		mode.setToolActivity("clean");
 		await term.settle();
-		expect(compactRows()).toBe(0);
+		expect(compactRows(mode)).toBe(0);
 		mode.setToolActivity("compact");
 		await term.waitFor(rows => paths.every(path => rows.some(row => row.includes(path))));
-		expect(compactRows()).toBe(8);
+		expect(compactRows(mode)).toBe(8);
 	});
 
 	it("shows running tasks and tools, then freezes their rows at a settled height", async () => {
@@ -1470,17 +1457,9 @@ describe("libkitty end-to-end", () => {
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
 		await term.settle();
-		const compactRows = () => (mode.shell.rowsBelow("widgetsAbove") ?? 0) - (mode.shell.rowsBelow("compact") ?? 0);
 		const delivery = { queued: 0, delivering: false, pendingJobIds: [] };
 		const job = { id: "job-1", type: "bash", status: "running", label: "bun run task", startTime: 1 };
-		const usage: Usage = {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
+		const usage = ZERO_USAGE;
 		const toolPath = "src/frozen.ts";
 		const toolIntent = "Inspect frozen history";
 		session.sessionManager.appendMessage({
@@ -1527,13 +1506,13 @@ describe("libkitty end-to-end", () => {
 		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
 		await term.waitFor(rows => rows.some(row => row.includes("bg") && row.includes("bun run task")));
 		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
-		const runningHeight = compactRows();
+		const runningHeight = compactRows(mode);
 
 		// The job settles: its row freezes with the terminal state and the block keeps its height.
 		stub({ getAsyncJobSnapshot: () => ({ running: [], recent: [{ ...job, status: "completed" }], delivery }) });
 		repaint();
 		await term.waitFor(rows => rows.some(row => row.includes("done") && row.includes("bun run task")));
-		expect(compactRows()).toBe(runningHeight);
+		expect(compactRows(mode)).toBe(runningHeight);
 
 		// A compaction can hide the call in the transcript while its record remains on this branch.
 		const kept = session.sessionManager.appendMessage({
@@ -1545,16 +1524,16 @@ describe("libkitty end-to-end", () => {
 		mode.rebuildChatFromMessages();
 		await term.waitFor(rows => rows.some(row => row.includes("Kept after compaction")));
 		expect(viewport().some(row => row.includes(toolPath) && row.includes(toolIntent))).toBe(true);
-		expect(compactRows()).toBe(runningHeight);
+		expect(compactRows(mode)).toBe(runningHeight);
 
 		// Ended transcript calls stay rows; leaving compact and returning replays them.
 		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
 		mode.setToolActivity("clean");
 		await term.settle();
-		expect(compactRows()).toBe(0);
+		expect(compactRows(mode)).toBe(0);
 		mode.setToolActivity("compact");
 		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
-		expect(compactRows()).toBe(runningHeight);
+		expect(compactRows(mode)).toBe(runningHeight);
 
 		for (const content of ["Jump here after compaction", "Latest after compaction"]) {
 			session.sessionManager.appendMessage({ role: "user", content, timestamp: 4 });
@@ -1583,7 +1562,7 @@ describe("libkitty end-to-end", () => {
 				rows.some(row => row.includes("Navigated to selected point")) && !rows.some(row => row.includes(toolPath)),
 			1000,
 		);
-		expect(compactRows()).toBeLessThan(runningHeight);
+		expect(compactRows(mode)).toBeLessThan(runningHeight);
 	});
 
 	it("keeps a reply above an open ask form in scrollback or on screen", async () => {
@@ -1598,14 +1577,7 @@ describe("libkitty end-to-end", () => {
 			api: "anthropic-messages",
 			provider: "anthropic",
 			model: "claude-sonnet",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
+			usage: ZERO_USAGE,
 			stopReason: "stop",
 			timestamp: 1,
 		});

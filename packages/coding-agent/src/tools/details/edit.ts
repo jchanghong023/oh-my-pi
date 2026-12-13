@@ -243,6 +243,15 @@ export function getEditInputPaths(input: string, resolvedMode?: EditMode): reado
 	return paths;
 }
 
+/** Distinct source files of an edit input; move destinations and repeated sections are not counted. */
+export function getEditInputSourcePaths(input: string, resolvedMode?: EditMode): string[] {
+	const paths: string[] = [];
+	for (const entry of getEditInputEntries(input, resolvedMode)) {
+		if (entry.path && !paths.includes(entry.path)) paths.push(entry.path);
+	}
+	return paths;
+}
+
 /** One entry per file of a native edit inspection, delete and move intents folded in; shared with the TUI presenter. */
 export function inspectionFileEntries(inspection: EditInspection): InspectedInputEntry[] {
 	const entries = new Map<string, InspectedInputEntry>();

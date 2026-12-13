@@ -734,7 +734,7 @@ PATH_rm() {
 #
 # Works like PATH_rm except that it's for an arbitrary <varname>.
 path_rm() {
-  local path i discard var_name="$1"
+  local path i discard var_name="$1" pattern escaped start j
   # split existing paths into an array
   declare -a path_array
   IFS=$__direnv_path_sep read -ra path_array <<<"${!1}"
@@ -742,6 +742,33 @@ path_rm() {
 
   patterns=("$@")
   results=()
+
+  # On Windows `\` separates path entries, but in a bash glob a single `\`
+  # escapes the next character. Escape each separator for the glob, treating a
+  # doubled one as the single separator it spells, except for a UNC path's
+  # leading `\\`.
+  if [[ $__direnv_path_sep == ';' ]]; then
+    for i in "${!patterns[@]}"; do
+      pattern=${patterns[i]}
+      escaped=""
+      start=0
+      if [[ ${pattern:0:2} == "\\\\" && ${pattern:2:1} != "\\" ]]; then
+        escaped="\\\\\\\\"
+        start=2
+      fi
+      for ((j = start; j < ${#pattern}; j++)); do
+        if [[ ${pattern:j:1} == "\\" ]]; then
+          if [[ ${pattern:j+1:1} == "\\" ]]; then
+            j=$((j + 1))
+          fi
+          escaped+="\\\\"
+        else
+          escaped+=${pattern:j:1}
+        fi
+      done
+      patterns[i]=$escaped
+    done
+  fi
 
   # iterate over path entries, discard entries that match any of the patterns
   # shellcheck disable=SC2068

@@ -1,4 +1,3 @@
-import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
 import type { Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
@@ -40,20 +39,11 @@ export const COMPANY_OFFLINE_ROLE_DEFAULTS: Readonly<Record<string, string>> = {
 };
 
 let chatModels: Model<"anthropic-messages">[] | undefined;
-const contextWindowKey = "omp.company-models.contextWindow";
 
-/** Set before registry initialization; workers inherit this process-only override. */
-export function setCompanyChatContextWindow(contextWindow: number): void {
-	if (getEnvironmentData(contextWindowKey) === contextWindow) return;
-	setEnvironmentData(contextWindowKey, contextWindow);
-	chatModels = undefined;
-}
-
-/** Prepare the shared snapshot and context window before any model registry consumes them. */
+/** Prepare the shared offline snapshot before any model registry consumes it. */
 export async function initializeCompanyModelLane(offline: boolean): Promise<string | undefined> {
 	await setCompanyOfflineEnabled(offline);
 	if (!offline) return undefined;
-	setCompanyChatContextWindow(COMPANY_OFFLINE_CONTEXT_WINDOW);
 	return getCompanyConfigError();
 }
 
@@ -95,10 +85,7 @@ export function getCompanyChatModels(): Model<"anthropic-messages">[] {
 		buildModel({
 			...spec,
 			// KDL limits are authoritative; the lane default only fills rows without one.
-			contextWindow:
-				spec.contextWindow ??
-				(getEnvironmentData(contextWindowKey) as number | undefined) ??
-				COMPANY_OFFLINE_CONTEXT_WINDOW,
+			contextWindow: spec.contextWindow ?? COMPANY_OFFLINE_CONTEXT_WINDOW,
 			baseUrl: config.baseUrl,
 		}),
 	));

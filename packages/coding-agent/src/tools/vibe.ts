@@ -52,7 +52,9 @@ const vibeSendSchema = type({
 
 const vibeWaitSchema = type({
 	"sessions?": type("string[]").describe("session ids to watch; omit to watch every session with a turn in flight"),
-	"timeout?": type("number > 0").describe("max seconds to wait (default 600 with named sessions, otherwise 30)"),
+	"timeout?": type("number > 0").describe(
+		"max seconds to wait (default 600 with named sessions (capped by tools.maxTimeout), otherwise 30)",
+	),
 });
 
 const vibeKillSchema = type({

@@ -210,9 +210,6 @@ SOFTWARE.
       var lastX = 0;
       var lastY = 0;
       var endpoint = window.location.pathname;
-      var DEFAULT_WIDTH = 1000;
-      var DEFAULT_HEIGHT = 600;
-
       function setStatus(state, message) {
         status.setAttribute('data-state', state);
         status.textContent = message;
@@ -425,12 +422,6 @@ SOFTWARE.
         function failed(message, code) {
           if (!received()) return;
           if (code === 500 || (code === 410 && !terminalError)) terminalError = message;
-          // The other request may still confirm which action closed the session.
-          if (pending || cancelling) {
-            cancelButton.disabled = cancelling || !!terminalError;
-            if (pending) setStatus('pending', '正在添加绘图附件…');
-            return;
-          }
           finished = !!terminalError;
           sendButton.disabled = finished;
           cancelButton.disabled = finished;
@@ -541,9 +532,13 @@ SOFTWARE.
           pasting = false;
           if (finished || cancelling) return;
           finishStroke();
-          var scale = Math.min(DEFAULT_WIDTH / image.width, DEFAULT_HEIGHT / image.height, 1);
-          canvas.width = Math.max(1, Math.round(image.width * scale));
-          canvas.height = Math.max(1, Math.round(image.height * scale));
+          // Paste at native resolution; the canvas bounds keep the bitmap manageable
+          // and the resize handle can still shrink an oversized attachment.
+          const scale = Math.min(1, MAX_SIDE / image.width, MAX_SIDE / image.height,
+            Math.sqrt(MAX_PIXELS / (image.width * image.height)));
+          // Floor both sides so independent rounding cannot exceed the pixel budget.
+          canvas.width = Math.max(1, Math.floor(image.width * scale));
+          canvas.height = Math.max(1, Math.floor(image.height * scale));
           whiteBackground();
           ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
           saveState();

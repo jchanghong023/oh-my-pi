@@ -474,25 +474,28 @@ describe("AgentSession python cleanup", () => {
 		const originalKernel = new FakeKernel();
 		const targetKernel = new FakeKernel();
 		mockKernelStart(originalKernel, targetKernel);
-		const targetManager = SessionManager.create(cwd, tempDir.join("sessions"));
+		// A different working directory reaches onCwdChange after the target has been adopted;
+		// refusing the change rolls the switch back once the callback started target work.
+		const targetCwd = tempDir.join("target-project");
+		fs.mkdirSync(targetCwd, { recursive: true });
+		const targetManager = SessionManager.create(targetCwd, tempDir.join("sessions"));
 		targetManager.appendMessage({ role: "user", content: "target", timestamp: 1 });
-		await targetManager.flush();
+		await targetManager.ensureOnDisk();
 		const targetSessionFile = targetManager.getSessionFile()!;
 		await targetManager.close();
-		const session = await createSession({ persisted: true, switchHookCode: "print('target')" });
-		// Fail the first step after the hook while the target is adopted, forcing rollback.
-		const replaceMessages = session.agent.replaceMessages.bind(session.agent);
-		let failed = false;
-		vi.spyOn(session.agent, "replaceMessages").mockImplementation(messages => {
-			if (!failed && session.sessionFile === targetSessionFile) {
-				failed = true;
-				throw new Error("replace failed");
-			}
-			replaceMessages(messages);
-		});
+		const session = await createSession({ persisted: true });
 
 		await session.executePython("print('original')");
-		await expect(session.switchSession(targetSessionFile)).rejects.toThrow("replace failed");
+		let startedForTarget = false;
+		const switched = await session.switchSession(targetSessionFile, {
+			onCwdChange: async () => {
+				startedForTarget = true;
+				await session.executePython("print('target')");
+				return false;
+			},
+		});
+		expect(switched).toBe(false);
+		expect(startedForTarget).toBe(true);
 		expect(session.sessionFile).not.toBe(targetSessionFile);
 		await targetKernel.whenDead();
 		await session.executePython("print('after')");

@@ -826,6 +826,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			} catch (err) {
 				return usage(`Worktree creation failed: ${errorMessage(err)}`, runtime);
 			}
+			if (worktree.ownershipWarning) await runtime.output(`Warning: ${worktree.ownershipWarning}`);
 			// The session may already live in the worktree it asked for.
 			if (path.resolve(worktree.path) !== path.resolve(sourceCwd)) {
 				const failure = await relocateHeadlessSession(runtime, worktree.path);

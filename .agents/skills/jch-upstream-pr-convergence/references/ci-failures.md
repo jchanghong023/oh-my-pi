@@ -22,7 +22,7 @@ INFRA_FAILURE runner failure / network error / registry timeout / download failu
 The service is temporarily unavailable → can be rerun when there is sufficient transient evidence
 
 FLAKY_TEST Consider flaky only if there is clear evidence
-→ cannot rerun until green
+→ may be rerun under Section 17.7's acknowledged-flaky rule and attempt limit; never rerun repeatedly until green
 
 SECRET_OR_PERMISSION fork PR has no secret / workflow etc. maintainer approval /
 Insufficient token permissions/external CI does not allow contributor rerun

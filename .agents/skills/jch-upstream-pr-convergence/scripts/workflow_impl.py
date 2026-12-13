@@ -9,10 +9,12 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Generator
@@ -46,7 +48,19 @@ class CloneCheckout:
 
     def initialize(self, deadline: float) -> tuple[Path, bool]:
         created = lstat_path(self.path) is None
-        if created:
+        if not created:
+            admin, _marker = self.verify(deadline)
+            return admin, created
+        # Build the clone under a private staging name so an interruption never
+        # leaves a marker-free directory at the shared fixed path. Publish only
+        # after the ownership record is written, and never replace the fixed
+        # path if something appeared there meanwhile.
+        staging = Path(
+            tempfile.mkdtemp(
+                prefix=f"{self.path.name}.partial-", dir=self.source.parent
+            )
+        )
+        try:
             _ = git(
                 self.source.parent,
                 "clone",
@@ -54,16 +68,35 @@ class CloneCheckout:
                 "--no-checkout",
                 "--",
                 self.upstream_url,
-                str(self.path),
+                str(staging),
                 timeout=time_left(deadline),
             )
-        admin, _marker = self.verify(deadline, created=created)
-        return admin, created
+            _admin, _marker = self.verify(deadline, created=True, checkout=staging)
+            self.publish(staging)
+        except BaseException:
+            self.discard(staging)
+            raise
+        return self.path / ".git", True
+
+    def publish(self, staging: Path) -> None:
+        """Move a fully initialized clone to the fixed path without replacing."""
+        if lstat_path(self.path) is not None:
+            msg = f"Shared clone path appeared during initialization: {self.path}"
+            raise ValueError(msg)
+        os.rename(staging, self.path)
+
+    def discard(self, staging: Path) -> None:
+        """Remove only the staging clone this initialization created."""
+        entry = lstat_path(staging)
+        if entry is None or is_link_stat(entry) or not stat.S_ISDIR(entry.st_mode):
+            return
+        with contextlib.suppress(OSError):
+            shutil.rmtree(staging)
 
     def verify(
-        self, deadline: float, *, created: bool = False
+        self, deadline: float, *, created: bool = False, checkout: Path | None = None
     ) -> tuple[Path, dict[str, object]]:
-        cwd = self.path
+        cwd = self.path if checkout is None else checkout
         admin = cwd / ".git"
         marker_path = admin / "jch-upstream-pr-extractor" / "clone.json"
         for directory in (cwd, admin, marker_path.parent):

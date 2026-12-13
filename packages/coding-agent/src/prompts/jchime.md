@@ -16,7 +16,7 @@ sed -n 's/^PRETTY_NAME=//p; s/^NAME=//p; s/^VERSION_ID=//p' /etc/os-release 2>/d
 printf 'JCH_IME_SESSION: DISPLAY=%s WAYLAND_DISPLAY=%s XDG_SESSION_TYPE=%s XDG_CURRENT_DESKTOP=%s TERM=%s SHELL=%s\n' "${DISPLAY-}" "${WAYLAND_DISPLAY-}" "${XDG_SESSION_TYPE-}" "${XDG_CURRENT_DESKTOP-}" "${TERM-}" "${SHELL-}"
 printf 'JCH_IME_USER: uid=%s user=%s tty=%s\n' "$(id -u 2>/dev/null || echo unknown)" "$(id -un 2>/dev/null || echo unknown)" "$(tty 2>/dev/null || echo unknown)"
 printf 'JCH_IME_BUS_ENV: DBUS_SESSION_BUS_ADDRESS=%s IBUS_ADDRESS=%s\n' "${DBUS_SESSION_BUS_ADDRESS-}" "${IBUS_ADDRESS-}"
-printf 'JCH_IME_TERMINAL: %s\n' "$(ps -o comm= -p "${PPID:-0}" 2>/dev/null || echo unknown)"
+printf 'JCH_IME_PARENT: %s\n' "$(ps -o comm= -p "${PPID:-0}" 2>/dev/null || echo unknown)"
 if command -v ibus >/dev/null 2>&1; then
   echo "JCH_IME_IBUS: $(command -v ibus)"
   ibus version 2>&1 | head -1
@@ -39,7 +39,7 @@ JCH_IME_ENV
 
 ## 第二步：报告并取得明确确认
 
-在未做任何修改的前提下，向我报告实际结果：系统与发行版、用户与 UID、当前 DISPLAY 及会话类型、终端、IBus 路径与版本、检测到的 IBus 中文组件，以及是否存在当前用户的 IBus daemon。MUST 把 CentOS 7、GNOME Terminal、IBus 1.5.17 和 `libpinyin` 当作待核实参考，而不是本次检测结论。
+在未做任何修改的前提下，向我报告实际结果：系统与发行版、用户与 UID、当前 DISPLAY 及会话类型、父进程（`JCH_IME_PARENT`，不一定是终端模拟器）、IBus 路径与版本、检测到的 IBus 中文组件，以及是否存在当前用户的 IBus daemon。MUST 把 CentOS 7、GNOME Terminal、IBus 1.5.17 和 `libpinyin` 当作待核实参考，而不是本次检测结论。
 
 随后逐项请求我的明确确认：
 

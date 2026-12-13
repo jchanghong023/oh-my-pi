@@ -3980,6 +3980,12 @@ export interface IrcWakeTurnMonitorOptions {
 	completionProbe?: boolean;
 	softRequestBudget?: number;
 	softRequestBudgetNotice?: boolean;
+	/**
+	 * Wrap a soft-budget stop up with one tool-less report instead of a
+	 * budget-failure result (the bundled `scan` contract). A cold-revived
+	 * agent reports no source, so its persisted contract supplies the answer.
+	 */
+	reportOnlyOnBudgetStop?: boolean;
 	/** Absent = the session has no `yield` tool; see {@link usesYield}. */
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
@@ -4460,6 +4466,77 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			record.role === "user" ? record.attribution === "user" : record.role === "developer" && record.userInitiated,
 		);
 		return async turnError => {
+			// A soft-budget stop on an undriven turn owes the bundled `scan` the
+			// same one tool-less wrap-up the driven paths send: no driver runs
+			// here, so ask for the report before the budget failure is settled.
+			// A cancelled or hard-aborted turn gets no wrap-up.
+			let budgetReport: FinalizeSubprocessOutputResult | undefined;
+			if (
+				options.reportOnlyOnBudgetStop === true &&
+				turnMonitor.budgetStopRequested() &&
+				!turnMonitor.abortSignal.aborted &&
+				!turnMonitor.runtimeLimitExceeded() &&
+				!turnMonitor.yieldCalled()
+			) {
+				const structured = usesYield(options.outputSchema);
+				const lastBefore = session.getLastAssistantMessage();
+				try {
+					await remindUntilYield({
+						session,
+						structured,
+						yielded: () => turnMonitor.yieldCalled(),
+						stopped: () => turnMonitor.abortSignal.aborted,
+						budgetStop: {
+							requested: () => turnMonitor.budgetStopRequested(),
+							wait: () => turnMonitor.waitForBudgetStop(),
+						},
+						reportOnly: () => true,
+						reportSchema: structured && options.outputSchema ? JSON.stringify(options.outputSchema) : undefined,
+						send: async (reminder, promptOptions) => {
+							await session.prompt(reminder, { ...promptOptions, runCommands: false, throwOnDrop: true });
+							await session.waitForIdle();
+						},
+					});
+					const reply = session.getLastAssistantMessage();
+					// The wrap-up turn runs no tools, so a reply that still carries a
+					// tool call ends the same way: its text is the report.
+					if (reply && reply !== lastBefore && reply.stopReason !== "error" && reply.stopReason !== "aborted") {
+						const text = reply.content
+							.filter(block => block.type === "text")
+							.map(block => block.text)
+							.join("\n");
+						budgetReport = finalizeSubprocessOutput({
+							rawOutput: text,
+							exitCode: 0,
+							stderr: "",
+							doneAborted: false,
+							signalAborted: false,
+							reportOnly: true,
+							yieldItems: turnMonitor.yieldInvalidatedByAsync()
+								? undefined
+								: recordedYields(turnMonitor.progress),
+							outputSchema: options.outputSchema,
+							outputSchemaMode: options.outputSchemaMode,
+							outputSchemaSource: options.outputSchemaSource,
+						});
+						// A plain-text wrap-up that answered with no text is an explicit
+						// failure, never an exitCode-0 empty report.
+						if (!structured && !text.trim()) {
+							budgetReport = {
+								...budgetReport,
+								rawOutput: SUBAGENT_WARNING_EMPTY_MESSAGE,
+								exitCode: 1,
+								stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
+							};
+						}
+					}
+				} catch (error) {
+					logger.warn("IRC wake-turn budget wrap-up failed", {
+						id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
 			unsubscribeTurn();
 			unsubscribeParentSteer();
 			const activeSession = turnMonitor.takeActiveSession();
@@ -4467,7 +4544,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const lastAssistant = session.getLastAssistantMessage();
 			const yielded = turnMonitor.yieldCalled();
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
-			const budgetExceeded = turnMonitor.abortKind() === "budget";
+			const budgetExceeded = budgetReport === undefined && turnMonitor.abortKind() === "budget";
 			const aborted =
 				runtimeLimitExceeded || budgetExceeded || (lastAssistant?.stopReason === "aborted" && !yielded);
 			// Two error lanes. `error` carries full diagnostics (a thrown turn
@@ -4479,9 +4556,16 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					? attributeSubagentError(lastAssistant.errorMessage, lastAssistant)
 					: undefined;
 			const reportedError = providerError ?? turnMonitor.terminalError();
-			const thrown = reportedError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
+			const thrown =
+				budgetReport === undefined && reportedError === undefined && turnError !== undefined && !yielded
+					? turnError
+					: undefined;
 			const unanswered =
-				!aborted && reportedError === undefined && thrown === undefined && turnMonitor.hasUnansweredToolResult();
+				budgetReport === undefined &&
+				!aborted &&
+				reportedError === undefined &&
+				thrown === undefined &&
+				turnMonitor.hasUnansweredToolResult();
 			const settledError = unanswered ? UNANSWERED_TOOL_RESULT : reportedError;
 			const error =
 				settledError ??
@@ -4504,6 +4588,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// is; the session's last assistant text stands in only when the monitor
 			// saw no assistant message, never for narration it set aside.
 			const turnText =
+				budgetReport?.rawOutput ??
 				turnMonitor.lastReportTurnText() ??
 				(turnMonitor.sawAssistantMessage() ? undefined : turnMonitor.lastAssistantSalvageText()) ??
 				"";
@@ -4515,10 +4600,11 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					monitor: turnMonitor,
 					discardSupersededYield: true,
 					done: {
-						exitCode: aborted || error ? 1 : 0,
-						error,
+						exitCode: budgetReport ? budgetReport.exitCode : aborted || error ? 1 : 0,
+						error: budgetReport ? budgetReport.stderr || undefined : error,
 						aborted,
 						abortReason,
+						report: budgetReport,
 						durationMs: Date.now() - turnStartTime,
 					},
 					index,
@@ -5821,6 +5907,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		maxRuntimeMs,
 		softRequestBudget,
 		softRequestBudgetNotice,
+		reportOnlyOnBudgetStop: reportsOnlyOnBudgetStop(agent),
 		outputSchema,
 		outputSchemaMode: options.outputSchemaMode,
 		outputSchemaSource: options.outputSchemaSource,

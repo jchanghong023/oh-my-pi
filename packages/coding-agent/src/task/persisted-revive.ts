@@ -649,6 +649,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		agent: persistedAgentDefinition(ref.displayName, init),
 		completionProbe: isCompletionProbeEnabled(spec.settings, taskDepth - 1),
 		...persistedAgentRequestBudget(ref.displayName, init, spec.settings),
+		reportOnlyOnBudgetStop: init.reportOnlyOnBudgetStop === true,
 		eventBus: spec.eventBus,
 		subagentEventBus: spec.subagentEventBus,
 		sessionFile,
