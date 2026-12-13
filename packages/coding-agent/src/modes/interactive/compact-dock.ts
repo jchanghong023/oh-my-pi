@@ -1,10 +1,11 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai";
+import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Accessor, computed, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { replaceTabs, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncateMiddle, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus } from "@oh-my-pi/pi-wire";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
@@ -12,16 +13,16 @@ import { jobDisplayLabel } from "../../async/job-label";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
 import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session-types";
+import { isUserAuthoredMessage } from "../../session/messages";
 import { isSettledJobFrame } from "../../session/transcript/tool-execution";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
 import type { CoordinationDetails, JobSnapshot } from "../../tools/details/wait";
 import { backgroundSpec } from "../../ui/dock/status";
 import { type WorkingSpec, workingMessage } from "../../ui/dock/working";
-import { keyLabel } from "../../ui/keys/hints";
+import { expandKeyLabel, keyLabel } from "../../ui/keys/hints";
 import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-hub-model";
-import { shortenPath } from "../../utils/render-utils";
-import { truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
-import { CompactFileDiff } from "../compact-file-diff";
+import { truncateToWidth } from "../../utils/text-width";
+import { compactDisplayPath, CompactFileDiff } from "../compact-file-diff";
 import { type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
@@ -92,11 +93,12 @@ type JobGroup = {
 };
 
 type DatedRow = { row: CompactRow; at: number };
-type CompactToolRow = DatedRow & { id: string };
+type CompactToolRow = DatedRow & { id: string; count?: number; operation?: string };
 
 const isLiveTool = (status: TspCardStatus): boolean => status === "running" || status === "pending";
 
 function toolRow(
+	cwd: string,
 	name: string,
 	args: unknown,
 	calledAt: number,
@@ -115,6 +117,7 @@ function toolRow(
 	const gist = activitySummary(summary);
 	const file = summarizeCompactTool(name, args).file;
 	let target = file?.path;
+	let destination: string | undefined;
 	let operation: "tool.delete" | "tool.move" | undefined;
 	if (name === "edit" || name === "apply_patch") {
 		const first = Array.isArray(meta?.perFileResults) ? meta.perFileResults[0] : undefined;
@@ -126,7 +129,7 @@ function toolRow(
 			request?.rename ?? (typeof result?.move === "string" ? result.move : source ? resultPath : undefined);
 		target ??= request?.path ?? source ?? resultPath;
 		if (target && move) {
-			target = `${shortenPath(target)} → ${shortenPath(move)}`;
+			destination = compactDisplayPath(cwd, move);
 			operation = "tool.move";
 		} else if ((result?.op ?? request?.op) === "delete") {
 			operation = "tool.delete";
@@ -134,12 +137,10 @@ function toolRow(
 	} else if (name === "write" && !target && typeof meta?.resolvedPath === "string") {
 		target = meta.resolvedPath;
 	}
-	if (target) {
-		if (operation !== "tool.move") target = shortenPath(target);
-		target += file?.countSuffix ?? "";
-	}
+	const source = target && compactDisplayPath(cwd, target);
 	const intent = summary.summaryIsToolIntent ? gist : file?.intent;
-	const text = target ? (intent && intent !== target ? `${target} · ${intent}` : target) : gist;
+	const suffix = (file?.countSuffix ?? "") + (intent && intent !== target ? ` · ${intent}` : "");
+	const text = source ? source + (destination ? ` → ${destination}` : "") + suffix : gist;
 	const icon =
 		status === "done"
 			? (operation ?? "status.success")
@@ -165,6 +166,9 @@ function toolRow(
 			tool: {
 				name: clean(name),
 				clock: activityClock(calledAt),
+				file: source
+					? { path: clean(source), move: destination && clean(destination), suffix: clean(suffix) }
+					: undefined,
 				took,
 				startedAt: status === "running" ? startedAt : undefined,
 			},
@@ -187,6 +191,7 @@ export interface CompactDockContext {
 	readonly keybindings: InteractiveModeContext["keybindings"];
 	readonly hyperlinks: () => boolean;
 	readonly transcriptEntry: InteractiveModeContext["transcriptEntry"];
+	readonly setTodoExpanded: InteractiveModeContext["setTodoExpanded"];
 }
 
 function clean(value: string): string {
@@ -195,8 +200,28 @@ function clean(value: string): string {
 
 function fitThinkingLine(text: string, width: number): string {
 	if (!text || width <= 0) return "";
-	const rows = wrapTextWithAnsi(text, width);
-	return rows.findLast(row => row.trim() && visibleWidth(row) <= width)?.trim() ?? "";
+	if (visibleWidth(text) <= width) return text;
+	const sentence = text.match(/(?:[。！？]|[.!?]\s+)\s*([^。！？.!?]+[。！？.!?])$/u)?.[1];
+	if (sentence && visibleWidth(sentence) <= width && visibleWidth(sentence) >= width / 3) return sentence;
+	return truncateMiddle(text, width);
+}
+
+function withKey(text: string, key: string, width: number): string {
+	const room = width - visibleWidth(key) - 1;
+	return room > 0 ? `${truncateToWidth(text, room)} ${key}` : key;
+}
+
+function pageFor(key: string, current: number, last: number): number | undefined {
+	switch (key) {
+		case "home":
+			return 0;
+		case "end":
+			return last;
+		case "pageUp":
+			return Math.max(0, Math.min(current, last) - 1);
+		case "pageDown":
+			return Math.min(last, current + 1);
+	}
 }
 
 function outcomeOf(messages: readonly AgentMessage[]): string | undefined {
@@ -291,17 +316,62 @@ function compactThinkingLine(source: string, proseOnly: boolean): string {
 	return line ? clean(line).trim() : "";
 }
 
+function replyRows(rows: number): number {
+	if (rows >= 40) return 12;
+	if (rows >= 30) return 10;
+	if (rows >= 24) return 8;
+	if (rows >= 18) return 5;
+	return rows >= 12 ? 3 : 0;
+}
+
+interface CompletedTurn {
+	calls: number;
+	duration: string;
+}
+
+function completedTurn(messages: readonly AgentMessage[]): CompletedTurn | undefined {
+	const last = messages.at(-1);
+	if (last?.role !== "assistant" || last.stopReason !== "stop" || !readingAnswer(last)) return undefined;
+	let calls = 0;
+	let duration = "";
+	for (let i = messages.length - 2; i >= 0; i--) {
+		const message = messages[i]!;
+		if (isUserAuthoredMessage(message)) {
+			if (message.role === "user" && message.timestamp > 0 && last.timestamp > message.timestamp) {
+				duration = ` · ${formatDuration(last.timestamp - message.timestamp)}`;
+			}
+			break;
+		}
+		if (message.role === "toolResult") calls++;
+	}
+	return { calls, duration };
+}
+
+function readingAnswer(message: AgentMessage | null | undefined): boolean {
+	if (message?.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted")
+		return false;
+	const block = message.content.at(-1);
+	if (block?.type !== "text" || !block.text) return false;
+	const phase = parseTextSignature(block.textSignature)?.phase;
+	return phase === undefined || phase === "final_answer";
+}
+
 /** Owns the live six-row activity block without changing session or transcript facts. */
 export class CompactDock {
 	readonly #active = signal(false);
+	readonly #reading = signal(false);
+	readonly #historyPage = signal<number | undefined>(undefined);
+	#lastPage = 0;
+	#completed?: CompletedTurn;
 	readonly #diff: CompactFileDiff;
 	readonly #calls = new Map<string, TrackedCall>();
 	readonly #jobs = new Map<string, JobGroup>();
 	#frozenTools: readonly CompactToolRow[] = [];
 	readonly #toolRowsEpoch = signal(0);
+	readonly #browsing = computed(() => this.#historyPage() !== undefined);
 	readonly #toolRows = computed(() => {
 		this.#toolRowsEpoch();
-		return this.#recentTools(4);
+		return this.#recentTools(this.#browsing() ? Infinity : 4);
 	});
 	#stage: ModelStage | null = null;
 	#started = false;
@@ -321,18 +391,45 @@ export class CompactDock {
 		private readonly trailer: Accessor<string | undefined> = () => undefined,
 	) {
 		const invalidate = () => this.invalidate();
+		// Measure bottom-up. No slot reads the height of itself or anything above it.
+		const todo = ctx.hud.todo;
+		todo.rowBudget = computed(() => {
+			if (!this.#active() || ctx.shell.native()) return Infinity;
+			if (todo.expanded()) {
+				return Math.max(0, ctx.shell.size().rows - (ctx.shell.rowsBelow("todo") ?? 0));
+			}
+			const view = todo.window();
+			if (view && view.closed === view.total && this.#reading()) return 0;
+			const { rows } = ctx.shell.size();
+			const below = ctx.shell.rowsBelow(todo.compact() ? "status" : "todo") ?? 0;
+			const room = rows - below - (this.#diff.expanded() ? 0 : replyRows(rows));
+			if (room < 1) return 0;
+			if (rows < 24) return 1;
+			// Fold the task tree before a multi-line change preview loses its last detail row.
+			if (!this.#diff.hasChanges()) return room;
+			const changeRows = this.#reading() && !this.#diff.expanded() ? 1 : 2;
+			return Math.max(1, room - changeRows);
+		});
 		const terminalDiffRows = computed(() => {
 			const { rows } = ctx.shell.size();
 			return Math.max(0, rows - (ctx.shell.rowsBelow("compactDiff") ?? rows));
 		});
 		this.#diff = new CompactFileDiff(
 			ctx,
-			() => (ctx.shell.native() ? this.#nativeDiffRows() : terminalDiffRows()),
+			expanded => {
+				if (ctx.shell.native()) return this.#nativeDiffRows();
+				const available = terminalDiffRows();
+				if (expanded || ctx.statusLine.activityState().awaiting) return available;
+				const { rows } = ctx.shell.size();
+				const room = Math.max(0, available - replyRows(rows));
+				return rows < 18 || this.#reading() ? Math.min(1, room) : room;
+			},
 			() => {
 				const view = ctx.viewSession;
 				return isLocalAgentSession(view) ? view.sessionManager.branchNavigationRevision : null;
 			},
 			invalidate,
+			() => expandKeyLabel(currentTheme(), ctx.keybindings),
 		);
 		const repaint = mountCompactDock(
 			ctx.shell.dock,
@@ -342,7 +439,16 @@ export class CompactDock {
 			width => this.#activityRows(width),
 			width => this.#diff.render(width),
 			() => ctx.interruptFromPointer(),
-			() => this.trailer(),
+			() => {
+				if (this.#historyPage() !== undefined)
+					return `Tools ${Math.min(this.#historyPage()!, this.#lastPage) + 1}/${this.#lastPage + 1} · PgUp/PgDn · Esc`;
+				const trailer = this.trailer();
+				if (ctx.shell.native() || trailer) return trailer;
+				const key = ctx.keybindings.keysFor("app.tools.activity")[0];
+				return key && this.#toolRows().frozen.length
+					? `Compact · ${keyLabel(currentTheme(), key)} tools`
+					: undefined;
+			},
 		);
 		// Wake-state refreshes arrive only as repaints; this is where a countdown
 		// rejected while work was pending gets armed once the dock settles.
@@ -356,6 +462,7 @@ export class CompactDock {
 	setActive(active: boolean): void {
 		if (this.#active.peek() === active) return;
 		this.#active.set(active);
+		if (!active) this.#historyPage.set(undefined);
 		if (active) {
 			this.#syncJobs();
 			this.restore();
@@ -371,6 +478,23 @@ export class CompactDock {
 
 	observe(event: AgentSessionEvent): void {
 		this.#stage = nextModelStage(this.#stage, event);
+		if (event.type === "agent_end" && !this.#viewRunActive()) {
+			this.#completed = completedTurn(event.messages);
+		} else if (
+			event.type === "agent_start" ||
+			event.type === "turn_start" ||
+			event.type === "message_start" ||
+			event.type === "tool_execution_start"
+		) {
+			this.#completed = undefined;
+			if (event.type === "agent_start" || (event.type === "message_start" && event.message.role === "user"))
+				this.#historyPage.set(undefined);
+		}
+		if (event.type === "message_update" || event.type === "message_end" || event.type === "message_start") {
+			this.#reading.set(readingAnswer(event.message));
+		} else if (event.type === "turn_start" || event.type === "tool_execution_start") {
+			this.#reading.set(false);
+		}
 		this.#trackCalls(event);
 		this.#trackThinking(event);
 		// Diffs stay current for a switch into compact mid-turn.
@@ -384,6 +508,11 @@ export class CompactDock {
 		this.#seedPendingCalls();
 		const state = this.ctx.viewSession.agent.state;
 		this.#diff.restore(state.messages);
+		this.#reading.set(readingAnswer(state.streamMessage ?? (transcriptMessages ?? state.messages).at(-1)));
+		this.#completed =
+			!state.streamMessage && !this.#viewRunActive()
+				? completedTurn(transcriptMessages ?? state.messages)
+				: undefined;
 		this.#seedHistory(transcriptMessages ?? state.messages, transcriptMessages !== undefined);
 		this.#toolRowsEpoch.set(this.#toolRowsEpoch.peek() + 1);
 		if (this.#outcome === undefined && !this.#viewRunActive()) {
@@ -398,6 +527,9 @@ export class CompactDock {
 		this.#calls.clear();
 		this.#stage = null;
 		this.#started = false;
+		this.#completed = undefined;
+		this.#historyPage.set(undefined);
+		this.#reading.set(false);
 		this.#summary = "";
 		this.#outcome = undefined;
 		this.#nativeActivityHeight = 0;
@@ -421,10 +553,39 @@ export class CompactDock {
 	}
 
 	handleKey(key: string): boolean {
-		// Up/Down belong to the composer (history and cursor movement); the diff
-		// scrolls with PageUp/PageDown/Home/End and closes on Esc.
-		if (key === "up" || key === "down") return false;
-		return this.#active.peek() && this.#diff.handleKey(key);
+		if (!this.#active.peek() || key === "up" || key === "down") return false;
+		const { shell, composer, hud, keybindings } = this.ctx;
+		if (shell.native()) return this.#diff.handleKey(key);
+		if (shell.focused() !== composer.field || composer.completing() || this.ctx.statusLine.activityState().awaiting)
+			return false;
+		const history = this.#historyPage.peek();
+		if (keybindings.matchesId(key, "app.tools.activity")) {
+			this.#historyPage.set(history === undefined ? 0 : undefined);
+			return true;
+		}
+		if (history !== undefined) {
+			if (key === "escape") this.#historyPage.set(undefined);
+			else {
+				const next = pageFor(key, history, this.#lastPage);
+				if (next === undefined) return false;
+				this.#historyPage.set(next);
+			}
+			return true;
+		}
+		if (hud.todo.expanded() && hud.todo.window()) {
+			if (key === "escape") {
+				this.ctx.setTodoExpanded(false);
+				return true;
+			}
+			if (hud.todo.lastPage > 0) {
+				const next = pageFor(key, hud.todo.page.peek(), hud.todo.lastPage);
+				if (next !== undefined) {
+					hud.todo.page.set(next);
+					return true;
+				}
+			}
+		}
+		return this.#diff.handleKey(key);
 	}
 
 	/** The rows this block paints at `width`: summary, OMP action, then up to four content rows. */
@@ -433,7 +594,9 @@ export class CompactDock {
 	}
 
 	toggleDetails(): boolean {
-		return this.#active.peek() && this.#diff.toggle();
+		if (!this.#active.peek()) return false;
+		this.#historyPage.set(undefined);
+		return this.#diff.toggle();
 	}
 
 	#syncJobs(): void {
@@ -665,7 +828,39 @@ export class CompactDock {
 		const textWidth = Math.max(1, contentWidth - rowLead(width));
 		const activity = this.ctx.statusLine.activityState();
 		const rows: CompactRow[] = [];
-		const summary = fitThinkingLine(this.#summary, textWidth);
+		const { shell } = this.ctx;
+		const height = shell.size().rows;
+		const cap = height >= 24 ? 6 : height >= 18 ? 4 : height >= 12 ? 3 : 2;
+		const below = frame ? shell.rowsBelow("compact") : undefined;
+		const fixed = below === undefined ? 0 : below + (shell.rowsBelow("status", "compact") ?? 0);
+		const limit = below === undefined ? 6 : Math.min(cap, height - fixed - replyRows(height) - 2);
+		if (limit < 1) return [];
+		const history = this.#historyPage();
+		if (history !== undefined) {
+			const { live, frozen } = this.#toolRows();
+			const count = live.length + frozen.length;
+			const size = Math.min(limit, 4);
+			this.#lastPage = Math.max(0, Math.ceil(count / size) - 1);
+			const start = Math.min(history, this.#lastPage) * size;
+			if (!count) return [{ tag: "omp", text: "No tools · Esc", tone: "muted", detailTone: "text" }];
+			for (let index = start; index < Math.min(start + size, count); index++) {
+				rows.push((live[index] ?? frozen[index - live.length]!).row);
+			}
+			return rows;
+		}
+		const maintenance = this.#maintenance();
+		const completed =
+			frame !== 0 &&
+			this.#completed &&
+			!maintenance &&
+			!this.#outcome &&
+			!activity.awaiting &&
+			!this.#viewRunActive() &&
+			!this.#calls.size &&
+			!this.ctx.viewSession.getAsyncJobSnapshot({ recentLimit: 0 })?.running.length &&
+			!this.#toolRows().live.length &&
+			this.#completed;
+		const summary = !completed && limit >= 3 ? fitThinkingLine(this.#summary, textWidth) : "";
 		if (summary) {
 			rows.push({
 				tag: "think",
@@ -675,18 +870,33 @@ export class CompactDock {
 				animated: activity.running && !activity.awaiting,
 			});
 		}
-		const maintenance = this.#maintenance();
-		if (this.#started || maintenance) rows.push(this.#ompRow(activity, maintenance));
+		if (completed) {
+			const { calls, duration } = completed;
+			const label = calls ? `Completed · ${calls} call${calls === 1 ? "" : "s"}` : "Completed";
+			const short = calls ? `Completed ×${calls}` : "Completed";
+			const text =
+				visibleWidth(label + duration) <= textWidth
+					? label + duration
+					: visibleWidth(short + duration) <= textWidth
+						? short + duration
+						: label;
+			rows.push({ tag: "omp", text, tone: "success", detailTone: "muted" });
+		} else if (this.#started || maintenance) rows.push(this.#ompRow(activity, maintenance, textWidth));
 		if (rows.length === 0) {
 			this.#nativeActivityHeight = 0;
 			return [];
 		}
-		rows.push(...this.#contentRows(textWidth, 4));
+		const slots = Math.min(completed ? Math.min(1, completed.calls) : 4, limit - rows.length);
+		if (slots > 0) rows.push(...this.#contentRows(textWidth, slots));
 		this.#nativeActivityHeight = frame === 0 ? rows.length : 0;
 		return rows.map(row => fitRow(row, textWidth));
 	}
 
-	#ompRow(activity: { running: boolean; awaiting: boolean }, maintenance: WorkingSpec | undefined): CompactRow {
+	#ompRow(
+		activity: { running: boolean; awaiting: boolean },
+		maintenance: WorkingSpec | undefined,
+		width: number,
+	): CompactRow {
 		if (activity.awaiting) {
 			return {
 				tag: "omp",
@@ -697,7 +907,19 @@ export class CompactDock {
 			};
 		}
 		if (maintenance) {
-			const text = clean(workingMessage(maintenance, Date.now(), key => keyLabel(currentTheme(), key)));
+			const now = Date.now();
+			let text = clean(workingMessage(maintenance, now, key => keyLabel(currentTheme(), key)));
+			if (maintenance.interruptKey && visibleWidth(text) > width) {
+				const variant = maintenance.variant;
+				const key = keyLabel(currentTheme(), maintenance.interruptKey);
+				const short =
+					variant?.kind === "retry"
+						? `Retry ${formatDuration(Math.max(0, variant.delayMs - (now - maintenance.startedAt)))} (${variant.attempt}/${variant.max})`
+						: variant?.kind === "compaction"
+							? "Compacting"
+							: text;
+				text = withKey(short, key, width);
+			}
 			return {
 				tag: "omp",
 				text,
@@ -722,10 +944,17 @@ export class CompactDock {
 			const { call, running } = current;
 			const summary = summarizeCompactTool(call.name, call.args, call.intent);
 			const category = categoryOf(call.name, summary, call.started);
-			const target =
-				summary.command ?? (summary.file ? shortenPath(summary.file.path) : undefined) ?? summary.detail;
 			const extra = running > 1 ? ` +${running - 1}` : "";
-			const text = [ACTION_WORDS[category], call.name, target].filter(Boolean).join(" · ");
+			const lead = `${ACTION_WORDS[category]} · ${call.name}`;
+			const target =
+				summary.command ??
+				(summary.file
+					? truncateStart(
+							compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), summary.file.path),
+							width - visibleWidth(lead + extra) - 3,
+						)
+					: summary.detail);
+			const text = target ? `${lead} · ${target}` : lead;
 			return {
 				tag: "omp",
 				text: clean(`${text}${extra}`),
@@ -746,7 +975,7 @@ export class CompactDock {
 		if (this.#outcome) {
 			return {
 				tag: "omp",
-				text: this.#outcomeText(),
+				text: this.#outcomeText(width),
 				tone: this.#outcome.startsWith("Failed") ? "error" : "warning",
 				detailTone: "text",
 				animated: false,
@@ -770,12 +999,14 @@ export class CompactDock {
 		};
 	}
 
-	#outcomeText(): string {
-		let text = this.#outcome ?? "";
+	#outcomeText(width: number): string {
+		const text = this.#outcome ?? "";
 		if (!text) return "";
 		if (!this.ctx.viewSession.isStreaming && this.ctx.viewSession.hasAbortedToolCallTail) {
 			const key = this.ctx.keybindings.keysFor("app.retry")[0] ?? "f5";
-			text += ` · ${keyLabel(currentTheme(), key)} to retry`;
+			const hint = keyLabel(currentTheme(), key);
+			const full = `${text} · ${hint} to retry`;
+			return visibleWidth(full) <= width ? full : withKey(text, hint, width);
 		}
 		return text;
 	}
@@ -899,42 +1130,77 @@ export class CompactDock {
 		const live: CompactToolRow[] = [];
 		const frozen: CompactToolRow[] = [];
 		const retained = new Map(this.#frozenTools.map(row => [row.id, row]));
-		const fits = (status: TspCardStatus, at: number): boolean =>
-			isLiveTool(status) ? live.length < limit : frozen.length < limit || at > frozen.at(-1)!.at;
-		const keep = (id: string, row: DatedRow, status: TspCardStatus): void => {
+		const groupSuccesses = Number.isFinite(limit) && !this.ctx.shell.native();
+		let previous: CompactToolRow | undefined;
+		const fits = (status: TspCardStatus, at: number): boolean => {
+			if (isLiveTool(status)) return live.length < limit;
+			return frozen.length < limit || at > frozen.at(-1)!.at || previous !== undefined;
+		};
+		const keep = (id: string, item: DatedRow, status: TspCardStatus, operation?: string): void => {
+			const last = previous;
+			previous = undefined;
 			if (isLiveTool(status)) {
-				live.push({ id, ...row });
+				live.push({ id, ...item });
 				return;
 			}
-			const index = frozen.findIndex(item => row.at > item.at);
-			if (index < 0) frozen.push({ id, ...row });
-			else frozen.splice(index, 0, { id, ...row });
-			if (frozen.length > limit) frozen.pop();
+			const current: CompactToolRow = { id, ...item, operation };
+			if (!Number.isFinite(limit)) {
+				frozen.push(current);
+				return;
+			}
+			const success = groupSuccesses && status === "done" && item.row.tone === "muted";
+			if (
+				success &&
+				last &&
+				last.row.tool?.name === item.row.tool?.name &&
+				last.row.icon === item.row.icon &&
+				last.operation === operation
+			) {
+				previous = last;
+				last.count = (last.count ?? 1) + 1;
+				if (item.at > last.at) {
+					Object.assign(last, item, { id });
+					frozen.sort((a, b) => b.at - a.at);
+				}
+				return;
+			}
+			const index = frozen.findIndex(other => item.at > other.at);
+			if (index < 0) frozen.push(current);
+			else frozen.splice(index, 0, current);
+			const dropped = frozen.length > limit ? frozen.pop() : undefined;
+			if (success && dropped !== current) previous = current;
 		};
 		const blocks = this.ctx.shell.transcript.shownBlocks();
+		const cwd = this.ctx.viewSession.sessionManager.getCwd();
 		for (let index = blocks.length - 1; index >= 0; index--) {
 			const entry = this.ctx.transcriptEntry(blocks[index]!);
-			if (entry?.kind !== "tool") continue;
+			if (entry?.kind !== "tool") {
+				if (entry?.kind === "exec" || (entry?.kind === "message" && isUserAuthoredMessage(entry.message)))
+					previous = undefined;
+				continue;
+			}
 			const { call, group } = entry.tool;
 			if (call) {
 				retained.delete(call.id);
 				const status = call.status();
 				const facts = call.facts;
 				const settledAt = facts.settledAt();
-				if (!fits(status, settledAt ?? call.calledAt) || call.hidesActivity() || facts.presentation() === "hidden")
+				if (
+					!fits(status, settledAt ?? call.calledAt) ||
+					call.hidesActivity() ||
+					facts.presentation() === "hidden"
+				) {
+					previous = undefined;
 					continue;
+				}
+				const details = facts.result()?.details;
+				const result =
+					isRecord(details) && Array.isArray(details.perFileResults) ? details.perFileResults[0] : details;
 				keep(
 					call.id,
-					toolRow(
-						call.name,
-						facts.args(),
-						call.calledAt,
-						status,
-						facts.result()?.details,
-						facts.startedAt(),
-						settledAt,
-					),
+					toolRow(cwd, call.name, facts.args(), call.calledAt, status, details, facts.startedAt(), settledAt),
 					status,
+					isRecord(result) && typeof result.op === "string" ? result.op : undefined,
 				);
 			} else if (group) {
 				const entries = group.entries();
@@ -951,10 +1217,14 @@ export class CompactDock {
 							: read.status === "error"
 								? "error"
 								: "done";
-					if (!fits(status, read.settledAt ?? read.timestamp) || group.presentation(read) === "hidden") continue;
+					if (!fits(status, read.settledAt ?? read.timestamp) || group.presentation(read) === "hidden") {
+						previous = undefined;
+						continue;
+					}
 					keep(
 						read.id,
 						toolRow(
+							cwd,
 							"read",
 							read.args,
 							read.timestamp,
@@ -971,11 +1241,13 @@ export class CompactDock {
 		if (retained.size > 0) {
 			// A view rebuild may collapse committed cards.
 			for (const row of this.#frozenToolsOnBranch(retained)) {
+				previous = undefined;
 				if (fits("done", row.at)) keep(row.id, row, "done");
 			}
 		}
+		if (!Number.isFinite(limit)) return { live, frozen: frozen.sort((a, b) => b.at - a.at) };
 		this.#frozenTools = frozen;
-		return { live, frozen: this.#frozenTools };
+		return { live, frozen };
 	}
 
 	#frozenToolsOnBranch(rows: Map<string, CompactToolRow>): CompactToolRow[] {
@@ -1008,7 +1280,14 @@ export class CompactDock {
 		const { live, frozen: tools } = this.#toolRows();
 		for (const { row } of live.slice(0, limit - rows.length)) rows.push(row);
 		if (rows.length === limit) return rows;
-		const frozen: DatedRow[] = [...tools];
+		const frozen: DatedRow[] = tools.map(item => {
+			const tool = item.row.tool;
+			if (!tool || !item.count) return item;
+			return {
+				at: item.at,
+				row: { ...item.row, tool: { ...tool, name: `${tool.name} ×${item.count}`, took: undefined } },
+			};
+		});
 		const jobs = [...this.#jobs.values()].filter(job => !job.active).sort((a, b) => b.seen - a.seen);
 		for (const job of jobs) frozen.push({ row: this.#jobRow(job), at: job.endedAt ?? 0 });
 		frozen.sort((a, b) => b.at - a.at);

@@ -46,6 +46,10 @@ export class TodoHudModel {
 	readonly hidden = signal(false);
 	/** The terminal is shorter than {@link TODO_COMPACT_ROWS}: the status row carries the plan. */
 	readonly compact = signal(false);
+	/** Terminal compact mode allocates space after measuring the activity and input below this slot. */
+	rowBudget?: Accessor<number>;
+	readonly page = signal(0);
+	lastPage = 0;
 	/** Descriptions of the running subagents: a pending task they match lights up. */
 	readonly descriptions = signal<readonly string[]>([]);
 

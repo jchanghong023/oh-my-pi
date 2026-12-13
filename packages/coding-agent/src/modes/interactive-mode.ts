@@ -2042,13 +2042,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncEditorMaxHeight();
 		this.#effect(() => {
 			const { rows } = this.shell.size();
-			this.shell.native();
+			const expandTodo = !this.shell.native() && this.hud.status.compact() && this.hud.todo.expanded();
 			// Tern lays figures out itself: its rasters keep their full size.
 			const figureRows = nativeRendering() ? undefined : computeFigureMaxRows(rows);
 			untrack(() => {
 				this.#display.figureRows.set(figureRows);
 				this.#syncEditorMaxHeight();
-				this.hud.todo.compact.set(rows < TODO_COMPACT_ROWS);
+				this.hud.todo.compact.set(rows < TODO_COMPACT_ROWS && !expandTodo);
 				this.hud.deferred.maxRows.set(deferredMaxRows(rows));
 			});
 		});
@@ -8852,6 +8852,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	setTodoExpanded(expanded: boolean): void {
 		this.todoExpanded = expanded;
+		this.hud.todo.page.set(0);
 		if (expanded) {
 			const owner = this.#todoPhasesOwner ?? this.viewSession;
 			this.#cancelTodoAutoClearTimer();

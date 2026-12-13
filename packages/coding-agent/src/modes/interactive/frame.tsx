@@ -344,7 +344,13 @@ export class AppFrame {
 		const shown = (this.#barLine = signal(statusLine));
 		const view: StatusLineView = { settings: () => shown().settings(), facts: () => shown().facts() };
 		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
-		const line = createStatusLine({ settings: view.settings, facts: view.facts, placement });
+		const line = createStatusLine({
+			settings: view.settings,
+			facts: view.facts,
+			placement,
+			compactColumns: () =>
+				this.hud.status.compact() && !this.shell.native() ? this.shell.size().columns : undefined,
+		});
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
@@ -623,15 +629,15 @@ export class AppFrame {
 		dock
 			.slot("attachments")
 			.set(() => (this.shell.native() ? undefined : <ComposerChips composer={this.composer} />));
-		dock
-			.slot("editorGap")
-			.set(() => (
+		dock.slot("editorGap").set(() => (
+			<Show when={() => !hud.status.compact() || this.shell.size().rows >= 18}>
 				<EditorGap
 					widgets={hud.widgets}
 					statusOccupied={() => hud.status.occupied() || (!hud.status.compact() && hud.jobs.visible().length > 0)}
 					band={() => composerShape(this.#shape()).id === "band"}
 				/>
-			));
+			</Show>
+		));
 		dock.slot("widgetsAbove").set(() => <HookWidgets model={hud.widgets} placement="aboveEditor" />);
 		dock.slot("widgetsBelow").set(() => <HookWidgets model={hud.widgets} placement="belowEditor" />);
 		dock.slot("composer").set(() => (

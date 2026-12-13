@@ -1001,7 +1001,9 @@ export class EventController {
 	}
 
 	#getReadGroup(): PendingTool {
-		if (!this.#lastReadGroup) this.#lastReadGroup = this.ctx.presentReadGroup();
+		// Publish the block and its transcript entry together. Compact subscribes to
+		// the group's reads when it first sees the block, before the next tool arrives.
+		if (!this.#lastReadGroup) this.#lastReadGroup = batch(() => this.ctx.presentReadGroup());
 		return this.#lastReadGroup;
 	}
 

@@ -281,7 +281,7 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const gap = Math.max(0, width - fit.leftWidth - fit.rightWidth);
 	// A boxed bar keeps its context labels and then wraps what the row could not hold.
 	const overflow =
-		look.attachment === "top-border"
+		look.attachment === "top-border" && !look.compact
 			? statusOverflow(cx, embedded && gap < gaugeWidth ? look.segs : segs, fit, sep)
 			: [];
 	if (fit.left.length === 0 && fit.right.length === 0 && overflow.length === 0) return EMPTY_BLOCK;

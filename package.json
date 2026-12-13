@@ -84,7 +84,7 @@
 		"pack:sdk": "bun scripts/pack-sdk.ts",
 		"test": "bun scripts/ci-test-ts.ts local",
 		"test:ts": "bun scripts/ci-test-ts.ts local-ts",
-		"test:tui": "bun test packages/coding-agent/test/compact-tui-replay.test.ts && bun test packages/coding-agent/test/interactive-terminal-e2e.test.ts",
+		"test:tui": "bun test packages/coding-agent/test/compact-tui-replay.test.ts packages/coding-agent/test/compact-interactions.test.ts packages/coding-agent/test/compact-agents.test.ts packages/coding-agent/test/compact-states.test.ts packages/coding-agent/test/modes/compact-dock.test.ts packages/coding-agent/test/modes/compact-file-diff.test.ts && bun test packages/coding-agent/test/interactive-terminal-e2e.test.ts",
 		"test:tern": "OMP_REQUIRE_TERN=1 bun test packages/coding-agent/test/tern-interactions.test.ts",
 		"test:rs": "bun scripts/run-rs-task.ts test:rs",
 		"check": "bun run --parallel check:ts check:rs",

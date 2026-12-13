@@ -8,6 +8,7 @@ import type { Dock } from "../../ui/shell/dock";
 
 export interface CompactToolLine {
 	readonly clock: string;
+	readonly file?: { path: string; move?: string; suffix: string };
 	readonly name: string;
 	readonly took?: string;
 	readonly startedAt?: number;

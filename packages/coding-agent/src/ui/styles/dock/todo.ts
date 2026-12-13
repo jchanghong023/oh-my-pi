@@ -14,7 +14,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { terminalPaddingX } from "../terminal-padding";
 import type { TodoItem } from "../../../tools/details/todo";
@@ -149,7 +149,24 @@ function paintTodoHud(node: UiNode, cx: PaintContext): Block {
 	const model = termOf<{ todo: TodoHudModel }>(node).todo;
 	const view = model?.window();
 	if (!model || !view || model.compact()) return EMPTY_BLOCK;
-	return { rows: todoHudRows(cx.theme, view, cx.width) };
+	const budget = model.rowBudget?.() ?? Infinity;
+	if (budget < 1) return EMPTY_BLOCK;
+	if (model.expanded() && Number.isFinite(budget)) {
+		const all = todoHudRows(cx.theme, view, cx.width);
+		const size = Math.max(1, budget - 1);
+		model.lastPage = Math.max(0, Math.ceil((all.length - 2) / size) - 1);
+		const page = Math.min(model.page(), model.lastPage);
+		const start = 2 + page * size;
+		const rows = all.slice(start, start + size);
+		if (budget > 1) {
+			const nav = model.lastPage ? `${page + 1}/${model.lastPage + 1} · PgUp/PgDn · ` : "";
+			rows.unshift(truncate(`${all[1]} ${nav}Esc`, cx.width));
+		}
+		return { rows };
+	}
+	const rows = budget > 1 ? todoHudRows(cx.theme, view, cx.width) : undefined;
+	if (rows && rows.length <= budget) return { rows };
+	return { rows: [truncate(todoCompactLine(cx.theme, view), cx.width)] };
 }
 
 defineRolePainter("col", "omp.hud.todo", paintTodoHud);

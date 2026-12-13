@@ -31,7 +31,7 @@ function paintActivity(node: UiNode, cx: PaintContext): Block {
 	if (!model) return EMPTY_BLOCK;
 	if (model.compact()) {
 		const todo = model.todo;
-		const view = todo?.compact() ? todo.window() : undefined;
+		const view = todo?.compact() && todo.rowBudget?.() !== 0 ? todo.window() : undefined;
 		return view ? { rows: [dockRight("", todoCompactLine(cx.theme, view), cx.width)] } : EMPTY_BLOCK;
 	}
 	const status = node.children().find(child => roleOf(child) === "omp.hud.status");

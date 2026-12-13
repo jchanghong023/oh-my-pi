@@ -1,0 +1,211 @@
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { formatDuration } from "@oh-my-pi/pi-utils";
+import type { AgentSessionEvent } from "../src/session/agent-session-events";
+import { keyLabel } from "../src/ui/keys/hints";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { compactCapture } from "./helpers/compact-capture";
+import { interactiveFixture } from "./helpers/ucodingagen25";
+
+describe("compact terminal states", () => {
+	const fixture = interactiveFixture("compact-states-", { columns: 160, rows: 60 });
+	const dispatch = (event: AgentSessionEvent) => fixture.mode.eventController.dispatchSessionEvent(event);
+	const refresh = () => dispatch({ type: "queue_update", steering: [], followUp: [], liveSteered: 0 });
+	const compact = () => {
+		const { mode, term } = fixture;
+		const rows = term.screen();
+		return rows.slice(
+			rows.length - (mode.shell.rowsBelow("widgetsAbove") ?? 0),
+			rows.length - (mode.shell.rowsBelow("compact") ?? 0),
+		);
+	};
+	const omp = () => compact().find(row => /\bomp\s/.test(row)) ?? "";
+	const tool = (needle: string) => compact().find(row => row.includes(needle) && /\d\d:\d\d:\d\d/.test(row)) ?? "";
+	const glyph = (name: string) => currentTheme().symbols.symbol(name);
+	const color = (line: string, token: string) => {
+		const x = line.indexOf(token);
+		const y = fixture.term.screen().indexOf(line);
+		if (x < 0 || y < 0) throw new Error(`Missing ${token} in ${line}`);
+		const fg = fixture.term.engine.cell(Bun.stringWidth(line.slice(0, x)), y)?.fg;
+		expect(fg).toBeDefined();
+		return fg;
+	};
+	async function begin(name: string, args: Record<string, unknown>) {
+		await dispatch({ type: "turn_start" });
+		const id = `${name}-${fixture.session.agent.state.messages.length}`;
+		const message: Message = {
+			...createAssistantMessage(""),
+			content: [{ type: "toolCall", name, id, arguments: args }],
+			stopReason: "toolUse",
+		};
+		await dispatch({ type: "message_start", message });
+		fixture.session.agent.appendMessage(message);
+		fixture.session.sessionManager.appendMessage(message);
+		await dispatch({ type: "message_end", message });
+		const call = { toolName: name, toolCallId: id };
+		await dispatch({ type: "tool_execution_start", ...call, args });
+		return async (details: unknown, error?: string) => {
+			const result: Message = {
+				role: "toolResult",
+				...call,
+				content: error ? [{ type: "text", text: error }] : [],
+				details,
+				isError: !!error,
+				timestamp: Date.now(),
+			};
+			await dispatch({ type: "tool_execution_end", ...call, result, isError: !!error });
+			fixture.session.agent.appendMessage(result);
+			fixture.session.sessionManager.appendMessage(result);
+			await dispatch({ type: "message_end", message: result });
+		};
+	}
+	afterEach(() => setSystemTime());
+	function scenario(name: string, run: (mark: (label: string) => Promise<void>) => Promise<void>) {
+		it(name, async () => {
+			const { mode, term } = fixture;
+			const capture = compactCapture(term, `states-${name.split(" ")[0]}`);
+			try {
+				await mode.init({ suppressWelcomeIntro: true });
+				mode.setToolActivity("compact");
+				void mode.getUserInput();
+				await run(async label => {
+					await mode.shell.nextFrame();
+					capture.frame(label);
+				});
+			} finally {
+				await capture.save();
+			}
+		});
+	}
+	scenario("failure keeps error details out of the tool row and shows the failed turn", async mark => {
+		const finish = await begin("write", { path: "out.ts", content: "x" });
+		await finish({ resolvedPath: "out.ts" }, "disk full");
+		await mark("tool failure");
+		const failed = tool("out.ts");
+		expect(failed).toContain(glyph("status.error"));
+		expect(failed).not.toContain("disk full");
+		await dispatch({
+			type: "agent_end",
+			messages: [{ ...createAssistantMessage(""), stopReason: "error", errorMessage: "boom" }],
+		});
+		await mark("turn failure");
+		expect(omp()).toContain("Failed: boom");
+		expect(color(omp(), "omp")).toEqual(color(tool("out.ts"), glyph("status.error")));
+	});
+	scenario("cancellation stops the tool and offers a retry on an interrupted tail", async mark => {
+		const finish = await begin("bash", { command: "sleep 30" });
+		await finish({ cancelled: true });
+		await mark("cancelled");
+		expect(tool("sleep 30")).toContain(glyph("status.pending"));
+		const { mode, session } = fixture;
+		Object.defineProperty(session, "hasAbortedToolCallTail", { configurable: true, value: true });
+		await dispatch({ type: "agent_end", messages: [{ ...createAssistantMessage(""), stopReason: "aborted" }] });
+		await mark("interrupted");
+		expect(omp()).toContain("Interrupted");
+		expect(omp()).toContain(`${keyLabel(currentTheme(), mode.keybindings.keysFor("app.retry")[0] ?? "f5")} to retry`);
+		fixture.term.resize(40, 12);
+		await fixture.term.settle();
+		expect(omp()).toContain(keyLabel(currentTheme(), mode.keybindings.keysFor("app.retry")[0] ?? "f5"));
+		Reflect.deleteProperty(session, "hasAbortedToolCallTail");
+		await dispatch({ type: "agent_start" });
+		await mark("new run");
+		expect(omp()).not.toContain("to retry");
+	});
+	scenario("retry countdown advances and disappears after recovery", async mark => {
+		const now = Date.now();
+		setSystemTime(now);
+		await dispatch({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 3000,
+			errorMessage: "socket closed",
+		});
+		for (const elapsed of [0, 1000, 3000]) {
+			setSystemTime(now + elapsed);
+			await refresh();
+			await mark(`retry +${elapsed}ms`);
+			expect(omp()).toContain(`Retrying (1/3) in ${formatDuration(3000 - elapsed)}`);
+			expect(omp()).toContain("to cancel");
+		}
+		fixture.term.resize(40, 12);
+		await fixture.term.settle();
+		expect(omp()).toContain(keyLabel(currentTheme(), "escape"));
+		expect(omp()).toContain(formatDuration(0));
+		await dispatch({ type: "auto_retry_end", success: true, attempt: 2 });
+		await mark("recovered");
+		expect(omp()).not.toContain("Retrying");
+	});
+	scenario("animation follows a running tool, pauses the action on questions and freezes on success", async mark => {
+		const { mode, term } = fixture;
+		const finish = await begin("read", { path: "await.ts", i: "Inspect parser" });
+		await mark("reading");
+		expect(omp()).toContain("Reading");
+		const spinner = () => currentTheme().symbols.spinnerFrames.find(frame => tool("await.ts").includes(frame));
+		const first = spinner();
+		expect(first).toBeDefined();
+		await term.waitFor(() => spinner() !== undefined && spinner() !== first);
+		await mark("next spinner");
+		mode.statusLine.setAwaitingAnswer(true);
+		await refresh();
+		await mark("question");
+		expect(omp()).toContain("Waiting for your answer");
+		const waiting = omp();
+		const tone = color(waiting, "Waiting");
+		const paused = spinner();
+		await term.waitFor(() => spinner() !== paused);
+		expect(omp()).toBe(waiting);
+		expect(color(omp(), "Waiting")).toEqual(tone);
+		mode.statusLine.setAwaitingAnswer(false);
+		await refresh();
+		await mark("answered");
+		expect(omp()).toContain("Reading");
+		await finish({});
+		await mark("success");
+		const settled = tool("await.ts");
+		expect(settled).toContain(glyph("status.success"));
+		await refresh();
+		await mark("frozen");
+		expect(tool("await.ts")).toBe(settled);
+	});
+	scenario("file operations retain paths, glyphs and tone after resize", async mark => {
+		const { term } = fixture;
+		const remove = await begin("edit", { path: "obsolete.ts" });
+		await remove({ op: "delete", path: "obsolete.ts" });
+		await mark("delete");
+		const move = await begin("edit", { path: "old.ts", rename: "new.ts", i: "Rename module" });
+		await move({ op: "update", path: "new.ts", sourcePath: "old.ts" });
+		await mark("move");
+		const moved = tool("old.ts");
+		expect(moved).toContain("old.ts → new.ts");
+		expect(color(tool("obsolete.ts"), glyph("tool.delete"))).toEqual(color(moved, glyph("tool.move")));
+		term.resize(5, 60);
+		await term.waitFor(() => compact().length === 0);
+		await mark("too narrow");
+		term.resize(160, 60);
+		await term.waitFor(() => tool("old.ts") === moved);
+		await mark("restored");
+		expect(tool("obsolete.ts")).toContain(glyph("tool.delete"));
+	});
+	scenario("compaction names the stop key and reports cancellation", async mark => {
+		await dispatch({ type: "auto_compaction_start", action: "context-full", reason: "threshold" });
+		await mark("compacting");
+		expect(omp()).toContain("Compacting");
+		expect(omp()).toContain("to cancel");
+		fixture.term.resize(40, 12);
+		await fixture.term.settle();
+		expect(omp()).toContain(keyLabel(currentTheme(), "escape"));
+		fixture.term.resize(160, 60);
+		await fixture.term.settle();
+		await dispatch({
+			type: "auto_compaction_end",
+			action: "context-full",
+			aborted: true,
+			willRetry: false,
+			result: undefined,
+		});
+		await mark("cancelled");
+		expect(omp()).toContain("Compaction cancelled");
+	});
+});

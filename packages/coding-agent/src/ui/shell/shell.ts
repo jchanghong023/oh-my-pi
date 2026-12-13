@@ -277,12 +277,13 @@ export class Shell {
 	 * Rows the terminal dock draws below `slot` at the current width (the composer and the chrome
 	 * under it); undefined natively or before start.
 	 */
-	rowsBelow(slot: DockSlot): number | undefined {
+	rowsBelow(slot: DockSlot, before?: DockSlot): number | undefined {
 		const host = this.#host;
 		if (!host || this.#native()) return undefined;
 		const { columns } = this.#size();
 		let rows = 0;
-		for (let i = TERMINAL_DOCK.indexOf(slot) + 1; i < TERMINAL_DOCK.length; i++) {
+		const end = before ? TERMINAL_DOCK.indexOf(before) : TERMINAL_DOCK.length;
+		for (let i = TERMINAL_DOCK.indexOf(slot) + 1; i < end; i++) {
 			for (const node of this.dock.terminalViews[i]!()) rows += host.measureRows(node, columns) ?? 0;
 		}
 		return rows;

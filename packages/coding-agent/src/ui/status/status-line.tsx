@@ -137,6 +137,7 @@ export interface StatusLineProps {
 	readonly settings: Accessor<StatusLineSettings>;
 	readonly facts: Accessor<StatusFacts>;
 	readonly placement: Accessor<StatusPlacement>;
+	readonly compactColumns?: Accessor<number | undefined>;
 }
 
 /** The status line's terminal chrome around a composer, drawn on demand. */
@@ -150,6 +151,7 @@ export interface StatusChrome {
 /** Terminal look facts of a top attachment (`omp.status.top`). */
 export type StatusTopLook = {
 	readonly attachment: StatusAttachment;
+	readonly compact?: boolean;
 	/** The bar's segments. */
 	readonly segs: readonly UiNode[];
 	readonly separator: StatusLineSeparatorStyle;
@@ -206,7 +208,38 @@ export function createStatusLine(props: StatusLineProps): {
 	/** The bar as a shape shows it: in its top `attachment`, or the full standalone bar without one. */
 	preview(attachment: StatusAttachment | undefined): UiNode;
 } {
-	const segs = computed(() => statusSegs(props.settings(), props.facts()));
+	const compact = computed(() => {
+		const width = props.compactColumns?.();
+		return width && width < 120 && (props.settings().preset ?? "default") === "default" ? width : undefined;
+	});
+	const segs = computed(() => {
+		const width = compact();
+		const settings = props.settings();
+		const facts = props.facts();
+		if (!width) return statusSegs(settings, facts);
+		const options = settings.segmentOptions;
+		const model = options?.model;
+		const items = statusSegs(
+			{
+				...settings,
+				segmentOptions: {
+					...options,
+					model: {
+						...model,
+						...(width < 60 ? { showThinkingLevel: false } : {}),
+						maxLength: Math.min(model?.maxLength ?? Infinity, Math.max(6, Math.floor(width / 3))),
+					},
+				},
+			},
+			facts,
+		);
+		return items.filter(({ key }) => {
+			if (key === "token_rate" || key === "cache_hit") return false;
+			if (key === "path" || key === "time_spent") return width >= 80;
+			if (key === "git" || key === "subagents" || key === "mode") return width >= 60;
+			return true;
+		});
+	});
 	const { byKey, keys } = keyedItems(segs);
 	const hooks = computed(() =>
 		(props.settings().showHookStatus ?? true) ? props.facts().hooks.filter(text => sanitizeStatusText(text)) : [],
@@ -221,6 +254,7 @@ export function createStatusLine(props: StatusLineProps): {
 			const facts = props.facts();
 			return {
 				attachment,
+				compact: compact() !== undefined,
 				segs: barSegs(),
 				separator: separator(),
 				transparent: settings.transparent === true,

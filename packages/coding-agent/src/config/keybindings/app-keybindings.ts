@@ -18,6 +18,7 @@ interface AppKeybindings {
 	"app.model.select": true;
 	"app.model.selectTemporary": true;
 	"app.tools.expand": true;
+	"app.tools.activity": true;
 	"app.tools.toggleVisibility": true;
 	"app.ask.hide": true;
 	"app.ask.note": true;
@@ -136,6 +137,10 @@ export const KEYBINDINGS = {
 	"app.model.selectTemporary": {
 		defaultKeys: "ctrl+t",
 		description: "Select temporary model for current session",
+	},
+	"app.tools.activity": {
+		defaultKeys: "f4",
+		description: "Browse individual tool calls in compact mode",
 	},
 	"app.tools.expand": {
 		defaultKeys: "ctrl+o",

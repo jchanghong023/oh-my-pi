@@ -202,26 +202,19 @@ describe("CompactDock row layout", () => {
 });
 
 describe("CompactDock six-row content", () => {
-	it("shows a thinking summary, the OMP row, and at most four tool summaries", () => {
+	it("groups consecutive successes but preserves failures and later operations separately", () => {
 		const { dock, context } = makeDock({});
 		for (let index = 1; index <= 5; index++) {
 			finish(presentTool(context, "bash", { command: `echo ${index}` }));
 		}
 
-		const rows = dock.render(120);
-		expect(rows.map(row => row.tag)).toEqual(["think", "omp", "tool", "tool", "tool", "tool"]);
-		const tools = rows.filter(row => row.tag === "tool");
-		expect(tools).toHaveLength(4);
-		expect(rows.some(row => row.tag === "")).toBe(false);
-		for (const row of tools) {
-			expect(row.tool?.name).toBe("bash");
-			expect(row.tool?.clock).toMatch(/^\d{2}:\d{2}:\d{2}$/);
-			expect(row.tool?.took).not.toBeUndefined();
-			expect(row.icon).toBe("status.success");
-			expect(row.iconRunning).toBe(false);
-			expect(row.text).toContain("echo");
-		}
-		expect(new Set(tools.map(row => row.text)).size).toBe(4);
+		finish(presentTool(context, "bash", { command: "false" }), { isError: true });
+		finish(presentTool(context, "bash", { command: "echo recovered" }));
+		const tools = dock.render(120).filter(row => row.tag === "tool");
+		expect(tools.map(row => row.tool?.name)).toEqual(["bash", "bash", "bash ×5"]);
+		expect(tools.map(row => row.icon)).toEqual(["status.success", "status.error", "status.success"]);
+		expect(tools[2]?.text).toContain("echo 5");
+		expect(tools[0]?.tool?.took).toBeDefined();
 	});
 
 	it("hides the dock at five columns and redraws retained rows when width returns", () => {
@@ -344,7 +337,8 @@ describe("CompactDock six-row content", () => {
 		}
 
 		const before = dock.render(120).filter(row => row.tag === "tool");
-		expect(before.map(row => row.text)).toEqual(["echo 1", "echo 5", "echo 4", "echo 3"]);
+		expect(before.map(row => row.text)).toEqual(["echo 1"]);
+		expect(before[0]?.tool?.name).toBe("bash ×5");
 		expect(before.every(row => row.animated !== true && row.icon === "status.success")).toBe(true);
 
 		context.setToolActivity("detailed");
@@ -542,6 +536,12 @@ describe("CompactDock thinking summary", () => {
 		content: [{ type: "thinking", thinking }],
 	});
 
+	it("keeps a complete recent sentence or both ends rather than a lone wrapped word", () => {
+		const { dock } = makeDock({ messages: [reasoning(`${"Long explanation ".repeat(8)}blocking.`)] });
+		expect(dock.render(60)[0]?.text).toMatch(/^Long explanation.*….*blocking\.$/);
+		dock.restore([reasoning(`${"Existing context ".repeat(6)}done. Checking the final change.`)]);
+		expect(dock.render(60)[0]?.text).toBe("Checking the final change.");
+	});
 	it("keeps only valid streamed summaries while thinking bodies are hidden", () => {
 		const { dock } = makeDock({
 			messages: [],

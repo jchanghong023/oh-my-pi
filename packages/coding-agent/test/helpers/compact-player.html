@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OMP · 紧凑模式回放</title>
+<style>
+:root {color-scheme:dark;font:15px system-ui;background:#16191e;color:#eee}
+body {margin:16px} header,main {display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header {padding-bottom:12px} main {align-items:start;flex-wrap:nowrap}
+button,select {font:inherit;padding:5px 10px} input[type=range] {flex:1;min-width:140px}
+section {min-width:0;flex:1} canvas {max-width:100%;display:block;margin-top:8px}
+output {font-variant-numeric:tabular-nums} small {color:#bec5d0}
+</style>
+<header>
+<button id="back">上一帧</button><button id="play">播放</button><button id="next">下一帧</button>
+<select id="speed" aria-label="速度"><option value="0">快速</option><option value="1">原时序</option><option value="5">5 倍</option><option value="20">20 倍</option></select>
+<input id="seek" type="range" aria-label="当前帧" min="0" value="0"><output id="count"></output>
+<button id="png">保存 PNG</button></header>
+<header><select id="events" aria-label="跳到事件"></select><label>对照旧回放 <input id="file" type="file" accept=".html"></label>
+<small>左右键逐帧 · 时间来自记录或操作采集，流式分片为模拟</small></header>
+<pre id="problem" role="alert" hidden></pre>
+<main><section hidden><output id="reference"></output><canvas id="old"></canvas></section>
+<section><output id="label"></output><canvas id="current"></canvas></section></main>
+<script type="application/json" id="recording">__RECORDING__</script>
+<script>
+const $ = id => document.getElementById(id);
+const data = JSON.parse($('recording').textContent), frames = data.frames;
+const palette = '000000 cd0000 00cd00 cdcd00 0000ee cd00cd 00cdcd e5e5e5 7f7f7f ff0000 00ff00 ffff00 5c5cff ff00ff 00ffff ffffff'.split(' ').map(c=>'#'+c);
+for (const r of [0,95,135,175,215,255]) for (const g of [0,95,135,175,215,255]) for (const b of [0,95,135,175,215,255]) palette.push(`rgb(${r},${g},${b})`);
+for(let i=8;i<240;i+=10) palette.push(`rgb(${i},${i},${i})`);
+const color = (v, fallback) => typeof v==='number' ? palette[v] : v ?? fallback;
+function paint(canvas, recording, frame) {
+ canvas.width = frame.columns * 10; canvas.height = frame.lines.length * 20;
+ const ctx = canvas.getContext('2d'); ctx.fillStyle='#101216'; ctx.fillRect(0,0,canvas.width,canvas.height);
+ frame.lines.forEach((line,y)=>{
+  for(const [x,text,fg,bg,s,w] of recording.rows[line]) {
+   let ink=color(fg,'#eee'), paper=color(bg,'#101216'); if(s&8) [ink,paper]=[paper,ink];
+   ctx.fillStyle=paper; ctx.fillRect(x*10,y*20,w*10,20);
+   ctx.fillStyle=ink; ctx.globalAlpha=s&2?.65:1;
+   ctx.font=`${s&4?'italic ':''}${s&1?'bold ':''}16px "CaskaydiaCove Nerd Font Mono", Consolas, monospace`;
+   ctx.fillText(text,x*10,y*20+16,w*10);
+   if(s&16)ctx.fillRect(x*10,y*20+18,w*10,1);
+   if(s&32)ctx.fillRect(x*10,y*20+10,w*10,1);
+   ctx.globalAlpha=1;
+  }
+ });
+}
+let index=0, timer, baseline;
+$('seek').max=frames.length-1;
+frames.forEach((f,i)=>$('events').add(new Option(`${i+1} · ${f.label}`,i)));
+function show(i) {
+ index=Math.min(frames.length-1,Math.max(0,i)); const f=frames[index];
+ $('seek').value=$('events').value=index; $('count').value=`${index+1} / ${frames.length}`;
+ $('label').value=`${f.columns}×${f.lines.length} · ${f.label} · +${((f.time-frames[0].time)/1000).toFixed(2)}s`;
+ paint($('current'),data,f);
+ if(baseline){
+  const n=frames.slice(0,index).filter(a=>a.label===f.label).length;
+  const prior=baseline.frames.filter(a=>a.label===f.label)[n];
+  $('old').hidden=!prior; $('reference').value=prior?`对照 ${prior.columns}×${prior.lines.length} · ${prior.label}`:'对照中无相应事件';
+  if(prior){
+   paint($('old'),baseline,prior);
+   const changes=[];
+   for(let y=0;y<Math.max(f.lines.length,prior.lines.length);y++){
+    if(JSON.stringify(data.rows[f.lines[y]])!==JSON.stringify(baseline.rows[prior.lines[y]]))changes.push(y+1);
+   }
+   $('reference').value+=changes.length?` · 变化行（含时间与动画）：${changes.join(', ')}`:' · 画面一致';
+  }
+ }
+}
+function stop(){clearTimeout(timer); timer=undefined; $('play').textContent='播放'}
+function schedule(){
+ if(index===frames.length-1)return stop();
+ const speed=Number($('speed').value);
+ timer=setTimeout(()=>{show(index+1);schedule()},speed?Math.max(16,(frames[index+1].time-frames[index].time)/speed):80);
+}
+$('play').onclick=()=>{if(timer)return stop(); if(index===frames.length-1)show(0); $('play').textContent='暂停'; schedule()};
+$('speed').onchange=()=>{if(timer){clearTimeout(timer);schedule()}};
+$('seek').oninput=$('events').onchange=e=>{stop();show(Number(e.target.value))};
+$('back').onclick=()=>{stop();show(index-1)}; $('next').onclick=()=>{stop();show(index+1)};
+document.onkeydown=e=>{if(e.target.matches('input,select'))return; if(e.key==='ArrowLeft')$('back').click();if(e.key==='ArrowRight')$('next').click()};
+$('file').onchange=async e=>{
+ stop(); const file=e.target.files[0]; if(!file)return;
+ $('old').parentElement.hidden=false;
+ try {const raw=(await file.text()).split('id="recording">')[1].split('</'+'script>')[0];baseline=JSON.parse(raw);show(index)}
+ catch {baseline=undefined;$('old').hidden=true;$('reference').value='无法读取对照文件，请选择本工具生成的 HTML'}
+};
+$('png').onclick=()=>{const a=document.createElement('a');a.href=$('current').toDataURL();a.download=`compact-${index+1}.png`;a.click()};
+if(data.problem){$('problem').hidden=false;$('problem').textContent=data.problem}
+show(data.problem?frames.length-2:0);
+</script>
+</html>

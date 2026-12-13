@@ -1,10 +1,10 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { UiNode } from "@oh-my-pi/pi-tui";
+import { signal, UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -93,7 +93,7 @@ export interface CompactDiffContext {
 	readonly hyperlinks: () => boolean;
 }
 
-function displayPath(cwd: string, file: string): string {
+export function compactDisplayPath(cwd: string, file: string): string {
 	const relative = path.isAbsolute(file) ? path.relative(cwd, file) : file;
 	return replaceTabs(
 		sanitizeText(relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? shortenPath(file) : relative),
@@ -136,14 +136,25 @@ function isSnapshotTool(name: string): boolean {
  * `Ctrl+O` expands the displayed batch, Esc folds it back.
  */
 export class CompactFileDiff {
-	#batch: readonly TurnToolDiff[] = NO_DIFFS;
+	readonly #changes = signal<readonly TurnToolDiff[]>(NO_DIFFS);
+	get #batch(): readonly TurnToolDiff[] {
+		return this.#changes();
+	}
+	set #batch(batch: readonly TurnToolDiff[]) {
+		this.#stats = undefined;
+		this.#changes.set(batch);
+	}
 	#calls = new Map<string, TurnCall>();
 	#owner?: TurnOwner;
 	#toolOrigins = new WeakMap<ToolEvent, TurnOwner>();
 	#launches = new Map<string, TurnOwner>();
 	// Once the tool returns, the job ID keeps its ownership independent of later tool-call IDs.
 	#jobs = new Map<string, TurnOwner>();
-	#expanded = false;
+	readonly expanded = signal(false);
+	#stats?: { types: string; lines: string };
+	hasChanges(): boolean {
+		return this.#batch.length > 0;
+	}
 	#offset = 0;
 	#maxOffset = 0;
 	#page = 0;
@@ -161,10 +172,11 @@ export class CompactFileDiff {
 
 	constructor(
 		private readonly ctx: CompactDiffContext,
-		private readonly availableRows: () => number,
+		private readonly availableRows: (expanded: boolean) => number,
 		/** Local journal revision; a worker mirror exposes its selected path instead. */
 		private readonly localNavigationRevision: () => number | null,
 		private readonly onChange: () => void = () => {},
+		private readonly expandKey?: () => string,
 	) {}
 
 	/** Capture ownership before serialized UI work can lag behind the session. */
@@ -612,8 +624,8 @@ export class CompactFileDiff {
 	}
 
 	close(): void {
-		if (!this.#expanded) return;
-		this.#expanded = false;
+		if (!this.expanded()) return;
+		this.expanded.set(false);
 		this.#offset = 0;
 		this.#maxOffset = 0;
 		this.onChange();
@@ -630,32 +642,32 @@ export class CompactFileDiff {
 	}
 
 	#resetPreview(): void {
-		this.#expanded = false;
+		this.expanded.set(false);
 		this.#offset = 0;
 		this.#maxOffset = 0;
 		this.#cards = new WeakMap();
 	}
 
 	toggle(): boolean {
-		if (this.#expanded) {
+		if (this.expanded()) {
 			this.close();
 			return true;
 		}
 		if (
 			this.#batch.length === 0 ||
 			this.ctx.shell.size().columns < 2 ||
-			this.availableRows() < (this.ctx.shell.native() ? 2 : 1) ||
+			this.availableRows(true) < (this.ctx.shell.native() ? 2 : 1) ||
 			this.ctx.shell.focused() !== this.ctx.composer.field
 		)
 			return false;
-		this.#expanded = true;
+		this.expanded.set(true);
 		this.#offset = 0;
 		this.onChange();
 		return true;
 	}
 
 	handleKey(key: string): boolean {
-		if (!this.#expanded || this.#batch.length === 0 || this.ctx.shell.focused() !== this.ctx.composer.field)
+		if (!this.expanded() || this.#batch.length === 0 || this.ctx.shell.focused() !== this.ctx.composer.field)
 			return false;
 		// A fitted-out terminal diff must leave navigation and dismissal to the visible UI.
 		if (this.ctx.composer.completing() || (this.#page === 0 && (key !== "escape" || !this.ctx.shell.native())))
@@ -701,8 +713,8 @@ export class CompactFileDiff {
 		return {
 			kind: inline ? "inline" : "card",
 			title: change.move && !change.diff && change.op !== "delete" ? "Move" : operationTitle(change.op),
-			path: displayPath(cwd, origin),
-			rename: change.move ? displayPath(cwd, change.move) : undefined,
+			path: compactDisplayPath(cwd, origin),
+			rename: change.move ? compactDisplayPath(cwd, change.move) : undefined,
 			link: {
 				path: path.resolve(cwd, origin),
 				rename: change.move ? path.resolve(cwd, change.move) : undefined,
@@ -763,33 +775,104 @@ export class CompactFileDiff {
 			name: "write",
 			status: "done",
 			meta: card.head?.meta,
-			term: { ...card.term, margin: false, expanded, previewNote: write.note },
+			term: {
+				...card.term,
+				compactPath: compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), file),
+				margin: false,
+				expanded,
+				previewNote: write.note,
+			},
 			children: view === "header" ? undefined : card.body,
 		});
 	}
 
 	render(width: number): readonly string[] {
 		if (this.ctx.displayMode !== "compact" || this.#batch.length === 0) return [];
-		const availableRows = width < 1 ? 0 : this.availableRows();
+		const availableRows = width < 1 ? 0 : this.availableRows(this.expanded());
 		if (availableRows < 1) {
 			this.#page = 0;
 			return [];
 		}
 		// Keep the header and one detail or overflow row in short terminals.
 		// A space survives the terminal renderer's trimming of empty leading dock rows.
-		const gap = !this.ctx.shell.native() && availableRows > 2 ? [" "] : [];
+		const gap =
+			!this.ctx.shell.native() && availableRows > 2 && (this.expanded() || availableRows > this.#batch.length)
+				? [" "]
+				: [];
 		const maxRows = availableRows - gap.length;
 		const bodyWidth = Math.max(1, width);
-		if (!this.#expanded) return [...gap, ...this.#previewRows(bodyWidth, maxRows)];
-		const rows: string[] = [];
-		for (const change of this.#batch) {
-			if (rows.length > 0) rows.push("");
-			rows.push(...this.#cardRows(change, bodyWidth, "expanded"));
+		if (!this.expanded()) {
+			if (availableRows === 1 && !this.ctx.shell.native() && this.expandKey)
+				return [this.#summary(width, this.expandKey())];
+			return [...gap, ...this.#previewRows(bodyWidth, maxRows)];
 		}
-		this.#page = Math.min(maxRows, rows.length);
+		const rows: string[] = [];
+		const navigation = !this.ctx.shell.native() && availableRows > 1;
+		const ends: number[] = [];
+		for (const change of this.#batch) {
+			if (rows.length > 0 && availableRows > 2) rows.push("");
+			rows.push(...this.#cardRows(change, bodyWidth, "expanded"));
+			ends.push(rows.length);
+		}
+		this.#page = Math.min(availableRows - Number(navigation), rows.length);
 		this.#maxOffset = Math.max(0, rows.length - this.#page);
 		this.#offset = Math.min(this.#offset, this.#maxOffset);
-		return [...gap, ...rows.slice(this.#offset, this.#offset + this.#page)];
+		const end = this.#offset + this.#page;
+		const page = rows.slice(this.#offset, end);
+		if (navigation && page.length) {
+			const index = ends.findIndex(last => last > this.#offset);
+			const change = this.#batch[index]!;
+			const file = compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), change.move ?? change.path);
+			const position = `${index + 1}/${ends.length} · ${this.#offset + 1}–${end}/${rows.length}`;
+			const hint = width >= 60 ? "PgUp/PgDn · Esc" : "Esc";
+			const tail = ` · ${position} · ${hint}`;
+			const label = truncateStart(file, width - visibleWidth(tail));
+			page.push(currentTheme().fg("muted", truncateStart(label + tail, width)));
+		}
+		return page;
+	}
+
+	#summary(width: number, key: string): string {
+		if (this.#stats === undefined) {
+			let added = 0;
+			let removed = 0;
+			let known = 0;
+			const kinds = { Create: 0, Edit: 0, Delete: 0, Move: 0, Write: 0 };
+			for (const change of this.#batch) {
+				if (change.write) kinds.Write++;
+				else if (change.move || (change.sourcePath && change.sourcePath !== change.path)) kinds.Move++;
+				else if (change.op === "create") kinds.Create++;
+				else if (change.op === "delete") kinds.Delete++;
+				else kinds.Edit++;
+				if (!change.diff || change.diffOmitted) continue;
+				const stats = diffStats(change.diff);
+				added += stats.added;
+				removed += stats.removed;
+				known++;
+			}
+			const types = Object.entries(kinds)
+				.flatMap(([name, total]) => (total ? [this.#batch.length === 1 ? name : `${name} ${total}`] : []))
+				.join(" · ");
+			const lines = known ? ` +${added}/-${removed}${known < this.#batch.length ? " (partial)" : ""}` : "";
+			this.#stats = { types, lines };
+		}
+		const count = this.#batch.length;
+		const { types, lines } = this.#stats;
+		const hint = ` · ${key}`;
+		const room = Math.max(0, width - visibleWidth(hint));
+		let label: string;
+		if (count === 1) {
+			const change = this.#batch[0]!;
+			const file = compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), change.move ?? change.path);
+			const prefix = `${types} `;
+			const stats = visibleWidth(prefix + lines) + 8 <= room ? lines : "";
+			label = prefix + truncateStart(file, room - visibleWidth(prefix + stats)) + stats;
+		} else {
+			label = `${count} changes`;
+			if (visibleWidth(`${label} · ${types}`) <= room) label += ` · ${types}`;
+			if (visibleWidth(label + lines) <= room) label += lines;
+		}
+		return currentTheme().fg("muted", truncate(label, room) + truncate(hint, width));
 	}
 
 	#previewRows(width: number, maxRows: number): readonly string[] {

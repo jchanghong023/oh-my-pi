@@ -15,7 +15,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
-import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, truncateStart, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatDuration } from "@oh-my-pi/pi-utils";
@@ -40,6 +40,7 @@ const RECEIPTS_COLLAPSED = 8;
 
 interface WriteTerm {
 	readonly path?: string;
+	readonly compactPath?: string;
 	/** The file the head's path links to. */
 	readonly link?: string;
 	readonly call?: boolean;
@@ -106,7 +107,12 @@ function fileHead(cx: PaintContext, props: ToolProps, term: WriteTerm): string {
 	const rawPath = term.path ?? "";
 	const lang = languageFromPath(rawPath);
 	const icon = theme.fg("muted", theme.symbols.langIcon(term.call ? (lang ?? "text") : lang));
-	let description = `${icon} ${rawPath ? fileLink(cx, theme.fg("accent", rawPath), term.link) : theme.fg("toolOutput", "…")}`;
+	// The frame edges and surrounding spaces take seven cells. Keep the original link and syntax language.
+	const path =
+		term.compactPath === undefined
+			? rawPath
+			: truncateStart(term.compactPath, cx.width - 7 - visibleWidth(`${glyph} Write: ${icon} `));
+	let description = `${icon} ${path ? fileLink(cx, theme.fg("accent", path), term.link) : theme.fg("toolOutput", "…")}`;
 	if (!term.call && !failed) {
 		const lines = props.meta?.[0];
 		if (lines !== undefined) description += theme.fg("dim", ` · ${typeof lines === "string" ? lines : ""}`);

@@ -41,7 +41,13 @@ function makeDiff(
 		composer: { field, completing: () => false },
 		hyperlinks: () => true,
 	};
-	return new CompactFileDiff(ctx, availableRows, () => sessionManager.branchNavigationRevision);
+	return new CompactFileDiff(
+		ctx,
+		availableRows,
+		() => sessionManager.branchNavigationRevision,
+		undefined,
+		() => "Ctrl+O",
+	);
 }
 
 function editEvent(id: string, file: string, diff = "@@ -1 +1 @@\n-old\n+new\n") {
@@ -243,6 +249,23 @@ describe("CompactFileDiff live rendering", () => {
 		},
 	);
 
+	it("distinguishes partial totals from writes and keeps the current file visible while paging", () => {
+		initTheme();
+		let available = 1;
+		const diff = makeDiff(() => available);
+		deliver(diff, editEvent("first", "first.ts"));
+		deliver(diff, {
+			...editEvent("second", "second.ts"),
+			toolName: "write",
+			result: { content: [], details: { resolvedPath: "second.ts", filePreview: { content: "line\n".repeat(20) } } },
+		});
+		expect(text(diff)).toContain("Edit 1 · Write 1 +1/-1 (partial)");
+		available = 4;
+		diff.toggle();
+		expect(text(diff)).toContain("first.ts · 1/2");
+		diff.handleKey("end");
+		expect(text(diff)).toMatch(/second\.ts · 2\/2 · \d+–\d+\/\d+ · PgUp\/PgDn · Esc/);
+	});
 	it("draws the upstream card by default and caps it to the rows", () => {
 		initTheme();
 		const file = path.resolve("a.ts");
@@ -285,7 +308,7 @@ describe("CompactFileDiff live rendering", () => {
 		available = 2;
 		expect(text(tall)).toMatch(/\+2 more files\n.*Edit:.*d\.ts/);
 		available = 1;
-		expect(text(tall)).toMatch(/^[^\n]*Edit:.*d\.ts[^\n]*$/);
+		expect(text(tall)).toBe("3 changes · Edit 3 +180/-0 · Ctrl+O");
 	});
 
 	it("uses the live area's spare rows instead of folding a long edit preview", () => {

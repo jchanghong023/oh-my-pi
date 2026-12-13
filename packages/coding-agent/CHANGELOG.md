@@ -52,6 +52,8 @@
 
 ### Changed
 
+- Compact terminal mode keeps filenames readable in narrow windows, makes room for replies on short screens, and folds changes and completed tasks during final answers.
+- Compact mode groups repeated successes, shows up to two activity lines after a successful reply, and lets you browse individual calls with F4. Short terminals keep cancel and retry keys visible, support paging expanded todos, and show file change counts and navigation.
 - Task delegation now follows the selected model unless configured otherwise. When enabled, the default advisor can see the main agent's reasoning. Unknown models can be probed automatically for thinking support.
 - OMP now treats you as the product user and decision-maker rather than assuming you wrote the code or documentation, including with `--pi` and custom prompts.
 - In `omp --pi`, subagents that do not declare tools get `read`, `bash`, `edit`, and `write` by default and use the shorter base prompt.
@@ -83,6 +85,7 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+- Compact mode shows the first file read immediately instead of waiting for another tool call.
 - Multi-step tasks no longer stop at an intermediate JSON report, and reviewers keep findings submitted before their final result.
 - Custom `scan` agents keep their configured request budget. Team follow-up turns honor configured worker budgets, and batches that never launch no longer link to unrelated workers.
 - Refusing a session switch leaves Team and Vibe workers and pending work intact. A new main turn invalidates old goal reviews even while you are viewing a worker.

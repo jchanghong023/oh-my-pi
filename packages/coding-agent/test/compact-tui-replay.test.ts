@@ -1,15 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Message, ToolCall } from "@oh-my-pi/pi-ai";
+import type { Message } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "../src/session/exit-diagnostics";
-import { loadSessionFile } from "../src/session/session-loader";
-import { committedTodoPhases } from "../src/tools/todo";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { compactCapture } from "./helpers/compact-capture";
+import { replayCompact } from "./helpers/compact-replay";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 
-const fixtureDir = `${import.meta.dir}/fixtures/tui-replay/tool-coverage`;
 const editSequence = [
 	"edit",
 	"edit",
@@ -32,118 +31,154 @@ const editedFiles = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
 describe("recorded compact terminal", () => {
 	const fixture = interactiveFixture("compact-tui-replay-", { columns: 160, rows: 60 });
 
-	for (const recording of ["session.jsonl", "session/ToolcovAgentA.jsonl", "session/ToolcovAgentB.jsonl"]) {
-		it(`checks the frame at every recorded tool start and result in ${recording}`, async () => {
-			const { entries } = await loadSessionFile(`${fixtureDir}/${recording}`);
-			const { mode, session, term } = fixture;
-			await mode.init({ suppressWelcomeIntro: true });
-			mode.setToolActivity("compact");
-			void mode.getUserInput();
-
-			const results = entries.flatMap(entry =>
-				entry.type === "message" && entry.message.role === "toolResult" ? [entry.message.toolName] : [],
-			);
-			const batchStart = results.findIndex((_, index) =>
-				editSequence.every((tool, offset) => results[index + offset] === tool),
-			);
-			expect(batchStart, "recorded edit/read sequence").toBeGreaterThanOrEqual(0);
-
-			const dispatch = mode.eventController.dispatchSessionEvent.bind(mode.eventController);
-			const calls = new Map<string, ToolCall>();
-			const running = new Set<string>();
-			let completed = 0;
-
-			const diffHeaders = () =>
-				term.screen().flatMap(row => Bun.stripANSI(row).match(/(?:Edit|Create|Write):.*?([a-e]\.txt)/)?.[1] ?? []);
-			const checkFrame = async (checkpoint: string) => {
-				await mode.shell.nextFrame();
-				const screen = term.screen();
-				const end = screen.length - (mode.shell.rowsBelow("compact") ?? 0);
-				const start = screen.length - (mode.shell.rowsBelow("widgetsAbove") ?? 0);
-				const statusRows = screen.slice(start, end);
-				expect(statusRows.length, checkpoint).toBeLessThanOrEqual(8); // Six content rows and the frame.
-				expect(
-					statusRows.filter(row => /\b\d{2}:\d{2}:\d{2} \S+ /.test(row)).length,
-					checkpoint,
-				).toBeLessThanOrEqual(4);
-				expect(statusRows.join("\n"), checkpoint).not.toMatch(/[+-]\d+\|.*edited[12]/);
-				const batchStep = completed - batchStart;
-				if (batchStep >= 4 && batchStep <= 10) {
-					const files = batchStep === 4 ? editedFiles.slice(0, 4) : editedFiles;
-					expect(diffHeaders(), checkpoint).toEqual(files);
-					if (batchStep >= 5) {
-						expect(screen.join("\n"), checkpoint).toMatch(/Write:.*e\.txt.*3 lines/);
-						expect(screen.join("\n"), checkpoint).toMatch(/\b1\s+echo sample E/);
-						expect(screen.join("\n"), checkpoint).toContain("Submitted text");
-					}
-					expect(term.screen().join("\n"), checkpoint).not.toContain("alpha edited2");
-				} else if (batchStep >= 11 && batchStep <= 15) {
-					expect(diffHeaders(), checkpoint).toEqual(editedFiles.slice(0, batchStep - 10));
-					expect(term.screen().join("\n"), checkpoint).toContain("alpha edited2");
-				}
-				if (batchStep >= 4 && batchStep <= 15) {
-					expect(term.scrollback().join("\n"), checkpoint).not.toMatch(/(?:Edit|Create|Write):.*?[a-e]\.txt/);
-				}
-			};
-
-			for (const entry of entries) {
-				if (entry.type === "custom" && entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE) {
-					const data = entry.data;
-					if (!isRecord(data) || typeof data.toolCallId !== "string") throw new Error("Invalid tool start");
-					const call = calls.get(data.toolCallId);
-					if (!call || running.has(call.id)) throw new Error(`Unexpected tool start: ${data.toolCallId}`);
-					running.add(call.id);
-					await dispatch({
-						type: "tool_execution_start",
-						toolCallId: call.id,
-						toolName: call.name,
-						args: call.arguments,
-						intent: typeof data.intent === "string" ? data.intent : call.intent,
-					});
-					await checkFrame(`${call.name} ${call.id} start`);
-					continue;
-				}
-				if (entry.type !== "message") continue;
-				const { message } = entry;
-				if (message.role === "user" || message.role === "assistant") {
-					await dispatch({ type: "message_start", message });
-					if (message.role === "assistant") {
-						for (const block of message.content) {
-							if (block.type === "toolCall") calls.set(block.id, block);
+	const main = "session.jsonl";
+	const sizes = [
+		[200, 60],
+		[160, 60],
+		[120, 40],
+		[100, 30],
+		[80, 24],
+		[60, 20],
+		[40, 12],
+	] as const;
+	for (const recording of [main, "session/ToolcovAgentA.jsonl", "session/ToolcovAgentB.jsonl"]) {
+		for (const [columns, rows] of recording === main ? sizes : [[160, 60] as const]) {
+			it(`keeps the live activity, edits and input visible during ${recording} at ${columns}x${rows}`, async () => {
+				if (columns !== 160) fixture.start({ columns, rows });
+				const { mode, term } = fixture;
+				const capture = compactCapture(term, `${path.basename(recording, ".jsonl")}-${columns}x${rows}`);
+				let height = 0;
+				let batch = 0;
+				let summarySeen = false;
+				let inputRow: number | undefined;
+				const draft = "草稿-42";
+				let previous = "";
+				let failure: unknown;
+				try {
+					await replayCompact(fixture, recording, async frame => {
+						const { phase, name, message } = frame;
+						if (phase === "user" && inputRow === undefined) {
+							term.paste(draft);
+							await term.waitFor(lines => lines.some(line => line.includes(draft)));
 						}
-					}
-				} else if (message.role === "toolResult") {
-					const { toolCallId, toolName, content, details, isError } = message;
-					expect(running.delete(toolCallId), `${toolName} ${toolCallId} result without a start`).toBe(true);
-					// In a live turn the todo tool commits its state before emitting this result.
-					const phases = toolName === "todo" && !isError ? committedTodoPhases(message) : undefined;
-					if (phases) session.setTodoPhases(phases);
-					await dispatch({
-						type: "tool_execution_end",
-						toolCallId,
-						toolName,
-						result: { content, details },
-						isError,
+						const label = `${phase} ${name} #${frame.completed}`;
+						capture.frame(label, frame.time);
+						if (failure) throw failure;
+						const screen = term.screen();
+						const current = screen.join("\n");
+						const bottom = mode.shell.rowsBelow("compact");
+						const above = mode.shell.rowsBelow("widgetsAbove");
+						try {
+							if (phase === "user" && height === 0) {
+								expect(current).toContain(draft);
+								return;
+							}
+							if (bottom == null || above == null) throw new Error("missing compact layout");
+							const status = screen.slice(Math.max(0, screen.length - above), screen.length - bottom);
+							const toolRows = status.filter(row => /\b\d\d:\d\d:\d\d\s+\S+ /.test(row));
+							expect(status.length).toBeLessThanOrEqual(8);
+							expect(toolRows.length).toBeLessThanOrEqual(4);
+							expect(status.join("\n")).not.toMatch(/[+-]\d+\|.*edited[12]/);
+							if (rows === 12) {
+								expect(status.length).toBeLessThanOrEqual(5);
+								if (status.length) {
+									expect(status[0]).toContain(currentTheme().symbols.box.topLeft);
+									expect(status.at(-1)).toContain(currentTheme().symbols.box.bottomLeft);
+								}
+							} else {
+								expect(status.length).toBeGreaterThanOrEqual(3);
+								height = status.length;
+								expect(status.filter(row => /\bomp\s/.test(row))).toHaveLength(1);
+								if (status.some(row => /\bthink\b/.test(row))) summarySeen = true;
+								if (summarySeen && phase !== "idle")
+									expect(status.filter(row => /\bthink\b/.test(row))).toHaveLength(1);
+								for (const row of status) expect(Bun.stringWidth(row)).toBe(Bun.stringWidth(status[0]!));
+								if (phase === "idle") {
+									expect(status.join("\n")).toContain("Completed");
+									expect(status).toHaveLength(4);
+									expect(status.join("\n")).not.toMatch(/\bthink\b/);
+								}
+							}
+							expect(bottom).toBeGreaterThan(0);
+							const position = screen.findIndex(row => row.includes(draft));
+							expect(position).toBeGreaterThanOrEqual(screen.length - bottom);
+							// Until the viewport fills, inline output grows down the page.
+							// Once full, new transcript rows must not displace the input.
+							if (screen.length === rows) {
+								inputRow ??= position;
+								expect(position).toBe(inputRow);
+							}
+							if (phase === "start" && name === "read" && batch === 5 && columns >= 100) {
+								const firstRead = toolRows.find(row => row.includes(" read ") && row.includes("a.txt"));
+								expect(firstRead).toBeDefined();
+								expect(currentTheme().symbols.spinnerFrames.some(icon => firstRead?.includes(icon))).toBe(true);
+							}
+							if (phase === "job" && name === "task" && columns >= 100) {
+								expect(
+									toolRows.some(row =>
+										row.includes(`${currentTheme().symbols.symbol("status.success")} task `),
+									),
+								).toBe(true);
+							}
+							if (phase === "result" && message?.role === "toolResult") {
+								if (name === "todo" && isRecord(message.details) && message.details.op === "init" && rows >= 30)
+									expect(current).toContain("建临时根目录 main/agent-a/agent-b");
+								if (
+									!batch &&
+									name === "edit" &&
+									isRecord(message.details) &&
+									String(message.details.newText).startsWith("alpha edited1")
+								)
+									batch = 1;
+								else if (batch && batch <= editSequence.length) batch++;
+								if (batch >= 1 && batch <= editSequence.length) {
+									expect(name).toBe(editSequence[batch - 1]);
+									const file = editedFiles[(batch - 1) % 5]!;
+									if (columns >= 60) {
+										const row = status.find(
+											row => row.includes(` ${name} `) && row.includes(file) && !row.includes("omp "),
+										);
+										expect(row).toContain(currentTheme().symbols.symbol("status.success"));
+										if (recording === main) expect(row).toContain(`S${String(batch).padStart(2, "0")}`);
+									}
+									if (batch === 5 && rows === 20) expect(current).toMatch(/Write:.*e\.txt/);
+									if (rows >= 20 && (batch === 4 || batch === 10 || batch === 15)) {
+										expect(status.join("\n")).toContain(`${name} ×${batch === 4 ? 4 : 5}`);
+										expect(status.length).toBeLessThanOrEqual(rows === 20 ? 6 : 8);
+									}
+								}
+							}
+							if (batch >= 1 && batch <= 15 && rows === 60) {
+								const headers = screen.flatMap(
+									row => row.match(/(?:Edit|Create|Write):.*?([a-e]\.txt)/)?.[1] ?? [],
+								);
+								expect(headers).toEqual(editedFiles.slice(0, batch > 10 ? batch - 10 : Math.min(5, batch)));
+								if (batch >= 5 && batch <= 10) {
+									expect(current).toMatch(/Write:.*e\.txt.*3 lines/);
+									expect(current).toMatch(/\b1\s+echo sample E/);
+									expect(current).toContain("Submitted text");
+								}
+								expect(current.includes("alpha edited2")).toBe(batch > 10);
+								expect(term.scrollback().join("\n")).not.toMatch(/(?:Edit|Create|Write):.*?[a-e]\.txt/);
+							}
+							if (phase === "idle") {
+								expect(batch).toBeGreaterThanOrEqual(15);
+								if (recording === main && rows >= 20) expect(summarySeen).toBe(true);
+							}
+						} catch (error) {
+							// Keep the following frame too: a transient disappearance is otherwise hard to diagnose.
+							failure = new Error(`${label} ${frame.id}\nBefore:\n${previous}\nAt failure:\n${current}`, {
+								cause: error,
+							});
+						}
+						previous = current;
 					});
-				} else {
-					continue;
+					if (failure) throw failure;
+				} finally {
+					await capture.save(failure);
 				}
-				session.agent.appendMessage(message);
-				session.sessionManager.appendMessage(message);
-				await dispatch({ type: "message_end", message });
-				if (message.role !== "toolResult") continue;
-				completed++;
-				await checkFrame(`${message.toolName} ${message.toolCallId} result`);
-
-				if (message.toolName === "todo" && isRecord(message.details) && message.details.op === "init") {
-					expect(term.screen().join("\n"), "recorded todo initialization").toContain(
-						"建临时根目录 main/agent-a/agent-b",
-					);
-				}
-			}
-			expect(running.size).toBe(0);
-			expect(completed).toBe(results.length);
-		}, 30_000);
+			}, 30_000);
+		}
 	}
 
 	it("restores a home-relative legacy write and labels its truncated submitted text", async () => {

@@ -524,10 +524,11 @@ describe("libkitty end-to-end", () => {
 		const { isHeader, isBody, isDiffRow } = await showLongCompactDiff("one-row-diff.ts");
 		const room = mode.commandReportRows();
 		if (room === undefined) throw new Error("Expected an inline terminal row budget");
-		// With no other cards between the diff and report slots, they share the same available room.
-		term.resize(term.engine.columns, term.engine.rows - room + 1);
-		await term.waitFor(rows => rows.some(isHeader) && !rows.some(isBody));
-		expect(viewport().filter(isDiffRow)).toHaveLength(1);
+		// The short layout also releases the editor gap. Fit exactly one change row.
+		term.resize(term.engine.columns, term.engine.rows - room);
+		await term.waitFor(rows => rows.some(row => row.includes("one-row-diff.ts") && row.includes("+70/-0")));
+		expect(viewport().some(isHeader)).toBe(false);
+		expect(viewport().some(isBody)).toBe(false);
 		expect(mode.commandReportRows()).toBe(1);
 
 		term.press("ctrl+o");
@@ -644,7 +645,7 @@ describe("libkitty end-to-end", () => {
 		const diffRows = (screen: readonly string[]) => screen.filter(row => row.includes("BUDGET_CHANGE_")).length;
 		const expectProtected = (screen: readonly string[], firstDraftLine: string = draft[0]) => {
 			const text = screen.join("\n");
-			for (const marker of [summary, "Waiting for input", ...activityPaths, firstDraftLine, draft[1]]) {
+			for (const marker of [summary, "Waiting for input", "read ×4", activityPaths[3]!, firstDraftLine, draft[1]]) {
 				expect(text).toContain(marker);
 			}
 		};
@@ -685,19 +686,21 @@ describe("libkitty end-to-end", () => {
 		await term.settle();
 		const folded = viewport();
 		expect(folded.join("\n")).not.toContain(wrapEnd);
-		expectProtected(folded);
+		for (const marker of [summary, "Waiting for input", activityPaths[3]!, ...draft])
+			expect(folded.join("\n")).toContain(marker);
+		expect(folded.join("\n")).not.toContain(activityPaths[0]!);
 
-		// In the folded view the summary is the first protected row. Remove the space
-		// above it, not any of the space needed by the activity block and the draft.
+		// The shortest layout also releases the thinking line. Leave no room for a diff.
 		const summaryRow = folded.findIndex(isSummary);
 		expect(summaryRow).toBeGreaterThan(0);
-		term.resize(columns, foldedRows - summaryRow);
+		term.resize(columns, foldedRows - summaryRow - 1);
 		await term.settle();
 		const shortest = viewport();
 		expect(shortest.some(isSummary)).toBe(true);
 		expect(shortest.join("\n")).not.toContain("Edit:");
 		expect(diffRows(shortest)).toBe(0);
-		expectProtected(shortest);
+		for (const marker of ["Waiting for input", activityPaths[3]!, ...draft])
+			expect(shortest.join("\n")).toContain(marker);
 
 		// The hidden diff must let PageUp move the caret into the first draft line.
 		term.press("pageup");
@@ -717,6 +720,113 @@ describe("libkitty end-to-end", () => {
 		}
 		expect(viewport().join("\n")).toContain(tail);
 		expectProtected(viewport(), editedDraftLine);
+	});
+
+	it("keeps reply space, file identity and a usable draft across compact breakpoints", async () => {
+		const { mode, term, session } = fixture;
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Review the files", timestamp: 0 },
+			assistant([{ type: "thinking", thinking: "Inspecting changes" }]),
+		];
+		const root = `${session.sessionManager.getCwd()}/long-parent-directory/extra-long-component`;
+		for (const [i, path] of ["left/config.ts", "right/config.ts", "old.ts", "last.ts"].entries()) {
+			const source = `${root}/${path}`;
+			const move = i === 2 ? `${root}/new.ts` : undefined;
+			const id = `layout-${i}`;
+			messages.push(
+				assistant(
+					[{ type: "toolCall", id, name: "edit", arguments: { path: source, i: "Verify configuration" } }],
+					"toolUse",
+				),
+				{
+					role: "toolResult",
+					toolName: "edit",
+					toolCallId: id,
+					isError: false,
+					timestamp: 10 + i,
+					content: [],
+					details: { path: move ?? source, sourcePath: move && source, op: "update", diff: "+1| configured" },
+				},
+			);
+		}
+		const answer = Array.from({ length: 30 }, (_, i) => `ANSWER-${i}`).join("\n\n");
+		messages.push(assistant([{ type: "text", text: answer }]));
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		session.agent.state.messages.push(...messages);
+		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
+		mode.setTodos([{ content: "Check config", status: "in_progress" }]);
+		term.paste("KEEP_DRAFT");
+		await term.waitFor(rows => rows.some(row => row.includes("KEEP_DRAFT")));
+		for (const [width, height, minimum] of [
+			[120, 40, 12],
+			[60, 30, 10],
+			[80, 24, 8],
+			[60, 20, 5],
+			[40, 12, 3],
+			[40, 10, 0],
+			[120, 40, 12],
+		] as const) {
+			term.resize(width, height);
+			await term.settle();
+			const text = viewport().join("\n");
+			expect(text).toContain("KEEP_DRAFT");
+			expect(height - (mode.shell.rowsBelow("pendingMessages") ?? height)).toBeGreaterThanOrEqual(minimum);
+			if (minimum) expect(text).toContain("ANSWER-29");
+			if (height >= 20) {
+				expect(text).toContain("Check config");
+				expect(text).toContain("4 changes");
+				expect(text).not.toContain("configured");
+			}
+			expect(text).toContain("Completed");
+			if (width < 60) {
+				expect(text).toContain("Sonnet");
+				expect(text).not.toContain("git main");
+				expect(mode.shell.rowsBelow("compact")).toBeLessThanOrEqual(3);
+			}
+			if (height >= 24) {
+				expect(text).toContain("Edit 3 · Move 1");
+				term.feed("\x1bOS");
+				await term.waitFor(rows => rows.some(row => row.includes("Tools 1/")));
+				const history = viewport().join("\n");
+				expect(history).toMatch(/left[\\/]config\.ts/);
+				expect(history).toMatch(/right[\\/]config\.ts/);
+				expect(history).toMatch(/old\.ts → .*new\.ts/);
+				term.press("escape");
+				await term.waitFor(rows => rows.some(row => row.includes("Completed")));
+			}
+		}
+		mode.setTodos([{ content: "Check config", status: "completed" }]);
+		await term.settle();
+		expect(viewport().join("\n")).not.toContain("TODO");
+		term.press("ctrl+o");
+		await term.waitFor(rows => rows.some(row => row.includes("configured")));
+		expect(viewport().join("\n")).toMatch(/config\.ts · 1\/4 · 1–\d+\/\d+ · PgUp\/PgDn · Esc/);
+		term.press("escape");
+		await term.waitFor(rows => rows.some(row => row.includes("4 changes")));
+	});
+
+	it("pages a manually expanded plan in a short window and returns to the draft on Escape", async () => {
+		fixture.start({ columns: 60, rows: 12 });
+		const { mode, term } = fixture;
+		await draft("KEEP_PLAN_DRAFT");
+		mode.setTodos(Array.from({ length: 20 }, (_, i) => ({ content: `step-${i + 1}`, status: "pending" as const })));
+		await mode.handleTodoCommand("expand");
+		await term.waitFor(rows => rows.some(row => row.includes("PgUp/PgDn")));
+		expect(viewport().join("\n")).toContain("step-1");
+		term.press("end");
+		await term.waitFor(rows => rows.some(row => row.includes("step-20")));
+		term.press("pageup");
+		await term.settle();
+		expect(viewport().join("\n")).not.toContain("step-20");
+		term.press("pagedown");
+		await term.waitFor(rows => rows.some(row => row.includes("step-20")));
+		term.press("home");
+		await term.waitFor(rows => rows.some(row => /\bstep-1\b/.test(row)));
+		term.press("escape");
+		await term.waitFor(rows => rows.some(row => row.includes("TODO 0/20")));
+		expect(viewport().join("\n")).toContain("KEEP_PLAN_DRAFT");
+		expect(mode.todoExpanded).toBe(false);
 	});
 
 	it("previews and expands only the latest compact edit batch on the same screen", async () => {
@@ -862,7 +972,7 @@ describe("libkitty end-to-end", () => {
 		await mode.renderInitialMessages({ clearTerminalHistory: true });
 
 		const showsCard = (rows: readonly string[], file: string) =>
-			rows.some(row => row.includes("Edit:") && row.includes(file));
+			rows.some(row => row.includes("+1/-1 · Ctrl+O") && row.includes(file));
 		const liveEdit = async (file: string) => {
 			await mode.eventController.handleEvent({
 				type: "tool_execution_end",
@@ -871,7 +981,12 @@ describe("libkitty end-to-end", () => {
 				result: { content: [], details: { path: file, op: "update", diff: "@@ -1 +1 @@\n-old\n+live\n" } },
 				isError: false,
 			});
-			await term.waitFor(rows => showsCard(rows, file));
+			// A late edit can extend the restored batch. Inspect the files, not just its count.
+			await term.settle();
+			term.press("ctrl+o");
+			await term.waitFor(rows => rows.some(row => row.includes("Edit:") && row.includes(file)));
+			term.press("escape");
+			await term.settle();
 		};
 		const jump = async (label: string, leaf: string, file: string, options?: { entryTab: boolean }) => {
 			term.type("/tree");
