@@ -204,6 +204,10 @@ export class MnemopiBank {
 
 	/** The query vectors recall would derive for `queries` from one request; null rows when embeddings are off or failed. */
 	embedQueries(queries: readonly string[]): Promise<Array<number[] | null>> {
+		// Explicitly disabled embeddings have no worker-side work to wait for.
+		if (!this.#closed && (this.#options.noEmbeddings === true || this.#options.embeddings === false)) {
+			return Promise.resolve(queries.map(() => null));
+		}
 		return this.#run(bank => bank.embedQueries([...queries]));
 	}
 

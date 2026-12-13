@@ -90,6 +90,7 @@
 - In company intranet mode, `omp commit` honors company model defaults and `omp compress --model` recognizes company models.
 - Closing one SDK session no longer prevents other sessions from waking parked agents.
 - If the first memory bank cannot embed a query, other banks can still recall by keyword.
+- With embeddings disabled, keyword recall no longer waits for a worker to compute unused query vectors.
 - Switching sessions during a queued drawing command restores the draft, and `/display` refuses images without discarding them.
 - Step summaries survive the end of a turn, and compact Tern shows the completed turn's tool count and elapsed time.
 - Narrow compact status bars stay on one line, and settings show legacy `hidden` as `Clean`.
