@@ -33,14 +33,19 @@ function noteMarker(theme: Theme, count: number): string {
 }
 
 /** A task as the HUD lists it: box and text in its status color, then its note marker. */
-export function todoLine(theme: Theme, todo: TodoItem, matched: boolean): string {
+export function todoLine(theme: Theme, todo: TodoItem, matched: boolean, compactMode = false): string {
 	const symbols = theme.symbols;
 	const unchecked = symbols.symbol("checkbox.unchecked");
 	const content = replaceTabs(todo.content);
 	const marker = noteMarker(theme, todo.notes?.length ?? 0);
+	if (compactMode && (todo.status === "in_progress" || (todo.status === "pending" && matched))) {
+		return theme.style("strong", theme.fg("text", `${symbols.symbol("nav.cursor")} ${content}`)) + marker;
+	}
 	switch (todo.status) {
-		case "completed":
-			return `${theme.fg("success", `${symbols.symbol("checkbox.checked")} ${theme.style("strike", content)}`)}${marker}`;
+		case "completed": {
+			const checked = `${symbols.symbol("checkbox.checked")} ${theme.style("strike", content)}`;
+			return (compactMode ? theme.style("faint", theme.fg("dim", checked)) : theme.fg("success", checked)) + marker;
+		}
 		case "abandoned":
 			return `${theme.fg("error", `${unchecked} ${theme.style("strike", content)}`)}${marker}`;
 		case "in_progress":
@@ -61,7 +66,7 @@ interface ContentRow {
 	readonly opens: boolean;
 }
 
-function windowRows(theme: Theme, view: TodoWindow): ContentRow[] {
+function windowRows(theme: Theme, view: TodoWindow, compactMode: boolean): ContentRow[] {
 	const tree = theme.symbols;
 	const dim = (text: string): string => theme.fg("dim", text);
 	const rows: ContentRow[] = [];
@@ -77,7 +82,7 @@ function windowRows(theme: Theme, view: TodoWindow): ContentRow[] {
 		});
 		const tasks = stage.tasks;
 		if (!tasks) continue;
-		const lines = tasks.items.map(todo => todoLine(theme, todo, view.matched(todo)));
+		const lines = tasks.items.map(todo => todoLine(theme, todo, view.matched(todo), compactMode));
 		if (tasks.summary) lines.push(theme.fg("muted", tasks.summary));
 		lines.forEach((body, index) => {
 			const last = index === lines.length - 1;
@@ -104,10 +109,10 @@ function windowRows(theme: Theme, view: TodoWindow): ContentRow[] {
 }
 
 /** The HUD's rows at `width` (see the module docs). */
-export function todoHudRows(theme: Theme, view: TodoWindow, width: number): string[] {
+export function todoHudRows(theme: Theme, view: TodoWindow, width: number, compactMode = false): string[] {
 	const tree = theme.symbols;
 	const vertical = tree.symbol("tree.vertical");
-	const content = windowRows(theme, view);
+	const content = windowRows(theme, view, compactMode);
 	const tail = `${tree.symbol("tree.hook")}${tree.symbol("tree.horizontal").repeat(Math.max(0, TAIL - 1))}`;
 	// Overall progress fills the path: down the spine, round the bend, out along the tail.
 	const path = content.length + TAIL;
@@ -136,11 +141,11 @@ export function todoHudRows(theme: Theme, view: TodoWindow, width: number): stri
 }
 
 /** `TODO 2/5 · ☐ next task` (or `☑ done`): the plan folded into the status row. */
-export function todoCompactLine(theme: Theme, view: TodoWindow): string {
+export function todoCompactLine(theme: Theme, view: TodoWindow, compactMode = false): string {
 	const header = `${theme.style("strong", theme.fg("accent", "TODO"))} ${theme.fg("dim", `${view.closed}/${view.total}`)}`;
 	const next = nextTodo(view.phases);
 	const task = next
-		? todoLine(theme, next, view.matched(next))
+		? todoLine(theme, next, view.matched(next), compactMode)
 		: theme.fg("success", `${theme.symbols.symbol("checkbox.checked")} done`);
 	return `${header} ${theme.fg("dim", "·")} ${task}`;
 }
@@ -151,8 +156,10 @@ function paintTodoHud(node: UiNode, cx: PaintContext): Block {
 	if (!model || !view || model.compact()) return EMPTY_BLOCK;
 	const budget = model.rowBudget?.() ?? Infinity;
 	if (budget < 1) return EMPTY_BLOCK;
-	if (model.expanded() && Number.isFinite(budget)) {
-		const all = todoHudRows(cx.theme, view, cx.width);
+	// Only the terminal compact display sets a finite budget. model.compact() means a short window in any mode.
+	const compactMode = Number.isFinite(budget);
+	if (model.expanded() && compactMode) {
+		const all = todoHudRows(cx.theme, view, cx.width, compactMode);
 		const size = Math.max(1, budget - 1);
 		model.lastPage = Math.max(0, Math.ceil((all.length - 2) / size) - 1);
 		const page = Math.min(model.page(), model.lastPage);
@@ -164,9 +171,9 @@ function paintTodoHud(node: UiNode, cx: PaintContext): Block {
 		}
 		return { rows };
 	}
-	const rows = budget > 1 ? todoHudRows(cx.theme, view, cx.width) : undefined;
+	const rows = budget > 1 ? todoHudRows(cx.theme, view, cx.width, compactMode) : undefined;
 	if (rows && rows.length <= budget) return { rows };
-	return { rows: [truncate(todoCompactLine(cx.theme, view), cx.width)] };
+	return { rows: [truncate(todoCompactLine(cx.theme, view, compactMode), cx.width)] };
 }
 
 defineRolePainter("col", "omp.hud.todo", paintTodoHud);

@@ -63,7 +63,8 @@ function fileLine(
 	const needed = (parentWidth + suffixWidth <= room ? parentWidth : names) + suffixWidth;
 	if (room < names + suffixWidth + visibleWidth(tail)) tail = "";
 	room -= visibleWidth(tail);
-	const time = room >= needed + visibleWidth(clock) + 1 ? `${cx.theme.fg("dim", clock)} ` : "";
+	const time =
+		room >= needed + visibleWidth(clock) + 1 ? `${cx.theme.style("faint", cx.theme.fg("dim", clock))} ` : "";
 	room -= visibleWidth(time);
 	const budget = Math.min(room, Math.max(names, room - suffixWidth));
 	const fit = (value: string, cells: number) => {
@@ -116,24 +117,25 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 		const { clock, name, took, startedAt } = term.tool;
 		const elapsed = startedAt === undefined ? took : `${Math.max(0, Math.floor((cx.now(true) - startedAt) / 1000))}s`;
 		// A duration up to 59m59s keeps the same right edge on every tick.
-		const tail = elapsed ? theme.fg("muted", ` ${elapsed.padStart(6)}`) : "";
+		const tail = elapsed ? theme.style("faint", theme.fg("dim", ` ${elapsed.padStart(6)}`)) : "";
 		if (term.tool.file) {
-			return { rows: [fileLine(cx, tone, term.tool, iconPad + icon, tail)] };
+			const row = fileLine(cx, tone, term.tool, iconPad + icon, tail);
+			return { rows: [tone === "muted" ? theme.style("faint", row) : row] };
 		}
 		const bodyWidth = Math.max(1, cx.width - visibleWidth(tail));
 		const row = recentActivityRow(
 			theme,
 			{
-				clock,
+				clock: theme.style("faint", clock),
 				title: name,
 				summary: textValue,
 				glyph: { text: `${iconPad}${icon}`, color: tone },
 			},
 			bodyWidth,
-			tone === "error" ? "error" : "muted",
+			tone === "error" ? "error" : iconRunning ? "text" : "muted",
 			tone === "muted" ? "muted" : undefined,
 		);
-		const body = iconRunning ? theme.style("strong", row) : row;
+		const body = iconRunning ? theme.style("strong", row) : tone === "muted" ? theme.style("faint", row) : row;
 		return { rows: [truncate(body, bodyWidth, "…", true) + tail] };
 	}
 	const iconSlot = `${iconPad}${icon ? theme.fg(tone, icon) : ""} `;

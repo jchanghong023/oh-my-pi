@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Accessor, computed, signal } from "@oh-my-pi/pi-tui";
@@ -939,17 +940,22 @@ export class CompactDock {
 			const now = Date.now();
 			const { variant, interruptKey } = maintenance;
 			let text: string;
+			let countdown = "";
 			if (variant?.kind === "retry") {
-				const remaining = formatDuration(Math.max(0, variant.delayMs - (now - maintenance.startedAt)));
-				text = `${remaining} 后重试 (${variant.attempt}/${variant.max})`;
-				if (variant.reason) text += ` · ${clean(variant.reason)}`;
+				const seconds = Math.ceil((variant.delayMs - (now - maintenance.startedAt)) / 1000);
+				countdown = seconds > 0 ? `${seconds} 秒后重试` : "正在重试";
+				text = `${countdown} (${variant.attempt}/${variant.max})`;
+				if (variant.reason) {
+					const timeout = AIError.is(AIError.classify(variant.reason), AIError.Flag.Timeout);
+					text += ` · ${timeout ? "响应超时" : clean(variant.reason)}`;
+				}
 			} else {
 				text = variant?.kind === "compaction" ? "正在压缩上下文…" : clean(workingLabel(maintenance));
 			}
 			if (interruptKey) {
-				const key = keyLabel(currentTheme(), interruptKey);
+				const key = interruptKey === "escape" ? "Esc" : keyLabel(currentTheme(), interruptKey);
 				const hint = `${key} 取消`;
-				text = withKey(text, visibleWidth(text + " " + hint) <= width ? hint : key, width);
+				text = withKey(text, visibleWidth(`${countdown}… ${hint}`) <= width ? hint : key, width);
 			}
 			return {
 				tag: "omp",

@@ -291,6 +291,11 @@ describe("CompactFileDiff live rendering", () => {
 		const clippedRows = text(clipped).split("\n");
 		expect(clippedRows).toHaveLength(2);
 		expect(clippedRows[0]).toContain("Edit:");
+		const longName = "component-".repeat(5) + "detail.ts";
+		const crowded = makeDiff(() => 2);
+		deliver(crowded, editEvent("crowded", path.resolve(longName), long));
+		expect(text(crowded).split("\n")[0]).toContain("detail.ts");
+		expect(text(crowded).split("\n")[0]).toContain("+60");
 
 		const wider = makeDiff(() => 3);
 		deliver(wider, editEvent("wider", path.resolve("clipped.ts"), long));
@@ -306,13 +311,14 @@ describe("CompactFileDiff live rendering", () => {
 		deliver(tall, editEvent("2", path.resolve("b.ts"), long));
 		deliver(tall, editEvent("3", path.resolve("c.ts"), long));
 		expect(tall.render(80).length).toBeLessThanOrEqual(available);
+		expect(text(tall)).toContain("Ctrl+O 展开");
 		expect(text(tall)).toMatch(/Edit:.*b\.ts[\s\S]*Edit:.*c\.ts/);
 
 		deliver(tall, editEvent("4", path.resolve("d.ts"), long));
 		available = 2;
 		expect(text(tall)).toMatch(/另有 2 个文件\n.*Edit:.*d\.ts/);
 		available = 1;
-		expect(text(tall)).toBe("3 项变更 · 修改 3 +180/-0 · Ctrl+O");
+		expect(text(tall)).toBe("3 项变更 · 修改 3 +180/-0 · Ctrl+O 展开");
 	});
 
 	it("uses the live area's spare rows instead of folding a long edit preview", () => {
@@ -324,6 +330,7 @@ describe("CompactFileDiff live rendering", () => {
 
 		const shown = text(diff);
 		expect(shown).toContain("SPARE_PREVIEW_ROW_44");
+		expect(shown).not.toContain("Ctrl+O 展开");
 		expect(shown).not.toContain("more line");
 	});
 

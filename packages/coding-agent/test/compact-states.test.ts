@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { AgentSessionEvent } from "../src/session/agent-session-events";
 import { keyLabel } from "../src/ui/keys/hints";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -121,19 +120,20 @@ describe("compact terminal states", () => {
 			attempt: 1,
 			maxAttempts: 3,
 			delayMs: 3000,
-			errorMessage: "socket closed",
+			errorMessage: "Stream timed out while waiting for the first event",
 		});
 		for (const elapsed of [0, 1000, 3000]) {
 			setSystemTime(now + elapsed);
 			await refresh();
 			await mark(`retry +${elapsed}ms`);
-			expect(omp()).toContain(`${formatDuration(3000 - elapsed)} 后重试 (1/3)`);
-			expect(omp()).toContain("取消");
+			expect(omp()).toContain(elapsed === 3000 ? "正在重试 (1/3)" : `${3 - elapsed / 1000} 秒后重试 (1/3)`);
+			expect(omp()).toContain("响应超时");
+			expect(omp()).toContain("Esc 取消");
 		}
 		fixture.term.resize(40, 12);
 		await fixture.term.settle();
-		expect(omp()).toContain(keyLabel(currentTheme(), "escape"));
-		expect(omp()).toContain(formatDuration(0));
+		expect(omp()).toContain("Esc 取消");
+		expect(omp()).toContain("正在重试");
 		await dispatch({ type: "auto_retry_end", success: true, attempt: 2 });
 		await mark("recovered");
 		expect(omp()).not.toContain("重试");
@@ -202,7 +202,7 @@ describe("compact terminal states", () => {
 		expect(omp()).toContain("取消");
 		fixture.term.resize(40, 12);
 		await fixture.term.settle();
-		expect(omp()).toContain(keyLabel(currentTheme(), "escape"));
+		expect(omp()).toContain("Esc 取消");
 		fixture.term.resize(160, 60);
 		await fixture.term.settle();
 		await dispatch({

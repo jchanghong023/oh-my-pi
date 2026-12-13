@@ -372,6 +372,7 @@ describe("libkitty end-to-end", () => {
 
 		const expectOrdered = () => {
 			const rows = viewport();
+			expect(rows.join("\n")).toContain(`${currentTheme().symbols.symbol("nav.cursor")} ${todo}`);
 			let previous = -1;
 			for (const marker of [prompt, change, todo, "等待输入", draft]) {
 				const next = rows.findIndex(row => row.includes(marker));
@@ -386,10 +387,13 @@ describe("libkitty end-to-end", () => {
 		};
 		expectOrdered();
 
-		mode.setToolActivity("clean");
-		await term.settle();
+		for (const display of ["detailed", "concise", "clean"] as const) {
+			mode.setToolActivity(display);
+			await term.settle();
+			expect(term.text()).toContain(`${currentTheme().symbols.symbol("checkbox.unchecked")} ${todo}`);
+			expect(term.text()).toContain(draft);
+		}
 		expect(term.text()).not.toContain(change);
-		expect(term.text()).toContain(draft);
 		mode.keybindings.setUserBindings({ "app.tools.toggleVisibility": "alt+o" });
 		term.press("alt+o");
 		await term.waitFor(rows => rows.some(row => row.includes(change)));

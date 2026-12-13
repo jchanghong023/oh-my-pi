@@ -4,7 +4,8 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal, UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
-import { replaceTabs, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { replaceTabs, sliceColumns, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -873,7 +874,7 @@ export class CompactFileDiff {
 		}
 		const count = this.#batch.length;
 		const { types, lines } = this.#stats;
-		const hint = ` · ${key}`;
+		const hint = ` · ${key} 展开`;
 		const room = Math.max(0, width - visibleWidth(hint));
 		let label: string;
 		if (count === 1) {
@@ -894,6 +895,7 @@ export class CompactFileDiff {
 		const count = this.#batch.length;
 		const hidden = count > maxRows ? count - Math.max(1, maxRows - 1) : 0;
 		const showOverflow = hidden > 0 && maxRows > 1;
+		let clipped = showOverflow;
 		const theme = currentTheme();
 		let remaining = maxRows - Number(showOverflow);
 		const rows: string[] = [];
@@ -901,10 +903,32 @@ export class CompactFileDiff {
 		// first. Reverse at the end to keep the visible edits in execution order.
 		for (let index = count - 1; index >= hidden; index--) {
 			const room = remaining - (index - hidden);
-			const card = this.#cardRows(this.#batch[index]!, width, room === 1 ? "header" : "preview");
+			const change = this.#batch[index]!;
+			const card = this.#cardRows(change, width, room === 1 ? "header" : "preview");
+			if (
+				card.length > room ||
+				(room === 1 && (change.write || change.diffOmitted || (change.diff && change.op !== "delete")))
+			)
+				clipped = true;
 			const shownRows = Math.min(room, card.length);
 			for (let row = shownRows - 1; row >= 0; row--) rows.push(card[row]!);
 			remaining -= shownRows;
+		}
+		const header = rows.at(-1);
+		if (clipped && header && this.expandKey && !this.ctx.shell.native()) {
+			// Use spare border cells only: never overwrite a long filename, its stats or the frame corner.
+			const hint = ` … ${this.expandKey()} 展开 `;
+			const end = width - 2;
+			const room = end - visibleWidth(hint);
+			if (
+				room > 0 &&
+				!stripEscapes(sliceColumns(header, room, end))
+					.replaceAll(theme.symbols.box.horizontal, "")
+					.trim()
+			) {
+				rows[rows.length - 1] =
+					truncate(header, room, "", true) + theme.fg("muted", hint) + sliceColumns(header, end, width);
+			}
 		}
 		if (showOverflow) rows.push(theme.fg("muted", `另有 ${hidden} 个文件`));
 		return rows.reverse();

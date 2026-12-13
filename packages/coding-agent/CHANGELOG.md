@@ -52,6 +52,8 @@
 
 ### Changed
 
+- Compact terminal mode highlights current work, dims completed tasks and timings, labels clipped change previews with the expand shortcut, and keeps cancellation instructions visible during retries.
+
 - Compact mode avoids repeating visible tool calls, aligns durations on the right, shows elapsed time across grouped calls, and highlights failed tool names.
 
 - Compact mode identifies the focused subagent in the activity header, highlights current work and filenames, shortens long paths, fits more diff lines, and shows Chinese status messages and per-file progress. F4 and expanded changes retain the full path when space permits.
