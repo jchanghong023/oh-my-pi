@@ -60,6 +60,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 - Navigation and re-renders invalidate `id`/`ref` handles → re-observe before acting.
 - A cover refusal lists the banner's buttons when available: click one (e.g. `text/Accept` scoped to the refusal's selector) and retry. For transient overlays on `click`/`dblclick`, pass `waitUnobscured: ms`.
 - `<select>`: MUST use `select(selector, …values)`, NEVER `fill`. Accepts strings (value or label), `{value}`, `{label}`, or `{index}` (returns array for `multiple`).
+- Date and color inputs: use `fill(selector, value)`, not browser popup helpers.
 - `form(selector?)`: structured fields (labels + current values), hidden inputs, submit buttons; omitted → all forms plus loose controls.
 - `extract`: without a selector, filter, or outline, returns the main article if it contains most of the page's text, otherwise the whole visible page.
 - `clickAt`/`mouseMove`/`drag` `{x, y}`: latest-screenshot coordinates; pass `{css: true}` for DOM-measured (`box`/`evaluate`) coordinates after a scaled screenshot.
@@ -88,7 +89,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 ## Dialogs & Downloads
 - Native dialogs (no `dialogs` policy): `alert`/`beforeunload` auto-accept; `confirm`/`prompt` block page calls until `handleDialog`.
 - In-page modals: `pageDialogs()` lists active dialogs (`selector` scopes clicks inside); inside `tab.run`, `tab.onDialog(fn)` subscribes to newly shown ones and returns unsubscribe (Chromium).
-- Browser popups (macOS visible/relay): `chromeDialogs()` lists OS popups outside the page; `answerChromeDialog(id, button)` clicks a button (case-insensitive) or `"Escape"` to dismiss. Use `select` for native `<select>` menus and `fill` for date or color input pickers.
+- Browser popups (macOS visible/relay): `chromeDialogs()` lists OS popups outside the page; `answerChromeDialog(id, button)` clicks a button (case-insensitive) or `"Escape"` to dismiss.
 - `waitForDownload` blocks the tab until a download ends → MUST start it and the triggering click in ONE `tab.run`:
   `const dl = tab.waitForDownload(); await tab.click(selector); return await dl;`.
   Check `state === "complete"` before reading `path`. `dir` (cwd-relative) and `filename` move/name the file locally.

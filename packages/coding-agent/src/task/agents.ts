@@ -44,8 +44,6 @@ function buildAgentContent(def: EmbeddedAgentDef): string {
 }
 
 const EMBEDDED_AGENT_DEFS: EmbeddedAgentDef[] = [
-	{ fileName: "scout.md", template: scoutMd },
-	{ fileName: "scan.md", template: scanMd },
 	{ fileName: "reviewer.md", template: reviewerMd },
 	{ fileName: "security-reviewer.md", template: securityReviewerMd },
 	{ fileName: "developer-test-agent.md", template: developerTestAgentMd },
@@ -135,9 +133,18 @@ export function loadBundledAgents(): AgentDefinition[] {
 	if (bundledAgentsCache !== null) {
 		return bundledAgentsCache;
 	}
-	bundledAgentsCache = EMBEDDED_AGENT_DEFS.map(def =>
-		parseAgent(`embedded:${def.fileName}`, buildAgentContent(def), "bundled"),
-	);
+	const scout = parseAgent("embedded:scout.md", prompt.render(scoutMd), "bundled");
+	bundledAgentsCache = [
+		scout,
+		{
+			...scout,
+			name: "scan",
+			description: "Fast read-only exploration for focused questions; returns evidence and gaps for handoff.",
+			systemPrompt: prompt.render(scanMd).trim(),
+			filePath: "embedded:scan.md",
+		},
+		...EMBEDDED_AGENT_DEFS.map(def => parseAgent(`embedded:${def.fileName}`, buildAgentContent(def), "bundled")),
+	];
 	return bundledAgentsCache;
 }
 

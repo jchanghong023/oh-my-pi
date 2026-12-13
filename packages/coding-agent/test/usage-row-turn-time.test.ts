@@ -104,18 +104,7 @@ describe("transcript replay turn elapsed", () => {
 		overrides: Record<string, unknown> = {},
 		displayMode: DisplayMode = "detailed",
 	): string {
-		const showTokens = overrides["display.showTokenUsage"] === true;
-		const turnTime = overrides["display.showTurnTime"] === true;
-		const items = USAGE_ITEMS.filter(
-			item => (turnTime && item === "request.delta") || (showTokens && item !== "request.delta"),
-		);
-		const ctx = createInteractiveModeContext({
-			settings: Settings.isolated({
-				"display.usage.items": items,
-				...overrides,
-			}),
-			displayMode,
-		});
+		const ctx = createInteractiveModeContext({ settings: Settings.isolated(overrides), displayMode });
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = message => helpers.addMessageToChat(message);
 		helpers.renderSessionContext({ messages } as SessionContext);
@@ -124,6 +113,8 @@ describe("transcript replay turn elapsed", () => {
 
 	const user = userMessage();
 	const reply = assistantMessage();
+	const itemsWithoutDelta = USAGE_ITEMS.filter(item => item !== "request.delta");
+
 	it.each([
 		["enabled", [user, reply], true, 1],
 		["disabled", [user, reply], false, 0],
@@ -153,13 +144,13 @@ describe("transcript replay turn elapsed", () => {
 			2,
 		],
 	] satisfies Array<[string, AgentMessage[], boolean, number]>)("%s", (_name, messages, enabled, count) => {
-		const rendered = replay(messages, { "display.showTokenUsage": true, "display.showTurnTime": enabled });
+		const rendered = replay(messages, { "display.usage.items": enabled ? USAGE_ITEMS : itemsWithoutDelta });
 		if (_name === "enabled") expect(rendered).toContain(USAGE_LABEL);
 		expect(elapsedRows(rendered)).toEqual(Array.from({ length: count }, () => TURN_ELAPSED_LABEL));
 	});
 
 	it.each(["detailed", "concise", "clean", "compact"] as const)(
-		"hides elapsed time by default and shows only the completed turn when enabled in %s mode",
+		"shows no Δ by default and shows it only on the completed turn when selected in %s mode",
 		mode => {
 			const request = assistantMessage({
 				content: [{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "notes.txt" } }],
@@ -175,30 +166,47 @@ describe("transcript replay turn elapsed", () => {
 				isError: false,
 			};
 			const messages = [user, request, result, reply];
-			expect(elapsedRows(replay(messages, {}, mode))).toEqual([]);
-			const enabled = replay(messages, { "display.showTurnTime": true }, mode);
+			const defaults = replay(messages, {}, mode);
+			expect(defaults).toMatch(/1m.*this turn/);
+			expect(elapsedRows(defaults)).toEqual([]);
+
+			const enabled = replay(messages, { "display.usage.items": ["request.delta"] }, mode);
 			expect(elapsedRows(enabled)).toEqual([TURN_ELAPSED_LABEL]);
 			expect(enabled).not.toContain(USAGE_LABEL);
 		},
 	);
 
+	it("does not enable Δ when only the old Turn time setting is present", () => {
+		const rendered = replay([user, reply], { "display.showTurnTime": true });
+		expect(rendered).toMatch(/1m.*this turn/);
+		expect(elapsedRows(rendered)).toEqual([]);
+	});
+
+	it("hides both kinds of elapsed time when Usage Lines is off", () => {
+		const rendered = replay([user, reply], {
+			"display.usage.enabled": false,
+			"display.usage.items": ["turn.time", "request.delta"],
+		});
+		expect(rendered).not.toContain("this turn");
+		expect(elapsedRows(rendered)).toEqual([]);
+	});
+
 	it("replays a reply's persisted completion time without inventing an outside wait", () => {
 		const first = assistantMessage({ timestamp: PROMPT_AT + 5_000, completedAt: PROMPT_AT + 10_000 });
-		const settings = { "display.showTurnTime": true };
+		const settings = { "display.usage.items": ["request.delta"] };
 		expect(elapsedRows(replay([user, first], settings, "compact"))).toEqual(["Δ 10.0s"]);
 	});
 
 	it("keeps the elapsed time but does not print zero counters for an unbilled reply", () => {
 		const rendered = replay([user, assistantMessage({ usage: createAssistantMessage("done").usage })], {
-			"display.showTokenUsage": true,
-			"display.showTurnTime": true,
+			"display.usage.items": USAGE_ITEMS,
 		});
 		const metrics = rendered.split("\n").find(line => line.includes("Δ "));
 		expect(metrics?.trim()).toBe(TURN_ELAPSED_LABEL);
 	});
 
 	it("can show usage without elapsed time", () => {
-		const rendered = replay([user, reply], { "display.showTokenUsage": true, "display.showTurnTime": false });
+		const rendered = replay([user, reply], { "display.usage.items": ["request.input"] });
 		expect(rendered).toContain(USAGE_LABEL);
 		expect(elapsedRows(rendered)).toEqual([]);
 	});

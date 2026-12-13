@@ -465,9 +465,8 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	useEffect(() => {
 		if (booted || !settings.ready) return;
 		let alive = true;
-		void refresh().then(async ({ tab, sessions, hostList }) => {
-			if (!alive) return;
-			const opened = await openOverlayOwner();
+		// Claim the short-lived click before waiting for background state such as the relay's host list.
+		void Promise.all([openOverlayOwner(), refresh()]).then(([opened, { tab, sessions, hostList }]) => {
 			if (!alive) return;
 			setBooted(true);
 			if (opened || sessionRef.current !== null) return;

@@ -145,7 +145,7 @@ async function setFullProcessName(): Promise<void> {
 
 /**
  * Install proxy routing for all network commands; runtime TLS defaults are
- * not applied to installer or updater entry points.
+ * not applied to the application updater.
  */
 async function installNetworkBootstrap(runtimeTls: boolean): Promise<void> {
 	// Latency boundary: proxy socket/error modules are unnecessary before the first frame.
@@ -158,15 +158,12 @@ async function installNetworkBootstrap(runtimeTls: boolean): Promise<void> {
 }
 
 /**
- * Whether this invocation is ordinary runtime traffic, which may use the
- * relaxed TLS default, rather than an installer/updater release-metadata path.
- * Resolves the canonical top-level command (the same scan `runCli` later uses
- * to rewrite argv), so `omp --cwd <dir> update` cannot be mistaken for a
- * launch before the subcommand is hoisted.
+ * Use runtime TLS defaults except when running `omp update`. Resolve the
+ * command using the same scan as argv rewriting, so `omp --cwd <dir> update`
+ * is excluded too. `omp install` installs plugins, not application releases.
  */
 function allowsRuntimeTls(argv: readonly string[]): boolean {
-	const command = resolveTopLevelCommand(argv);
-	return command !== "update" && command !== "install";
+	return resolveTopLevelCommand(argv) !== "update";
 }
 
 // Worker-host entry declaration (Worker threads and worker subprocesses

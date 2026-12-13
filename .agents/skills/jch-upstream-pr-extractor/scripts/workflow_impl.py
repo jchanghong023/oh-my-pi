@@ -4,13 +4,14 @@ import argparse
 import hashlib
 import json
 import math
+import sys
 import time
 from pathlib import Path
 from typing import cast
 
+from jch_common.streams import configure_utf8_streams
 from jch_common.workflow import (
     held_lock,
-    json_main,
     record,
     save_record,
     strings,
@@ -198,6 +199,18 @@ def action(request: dict[str, object]) -> dict[str, object]:
     return result
 
 
+def main() -> int:
+    configure_utf8_streams(sys.stdin, errors="strict")
+    configure_utf8_streams(sys.stdout, sys.stderr, errors="backslashreplace")
+    try:
+        result = action(record(cast("object", json.load(sys.stdin))))
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(json.dumps({"status": "BLOCKED", "error": str(error)}), flush=True)
+        return 2
+    print(json.dumps(result), flush=True)
+    return 0
+
+
 if __name__ == "__main__":
     _ = argparse.ArgumentParser(description=__doc__).parse_args()
-    raise SystemExit(json_main(action))
+    raise SystemExit(main())

@@ -594,6 +594,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => (runtime.ctx.loopNActive ? "LoopN: on" : "LoopN: off"),
 		handleTui: (command, runtime) => {
+			if (refuseImages(command, runtime)) return;
 			const prompt = runtime.ctx.handleLoopNCommand(command.args);
 			clearSubmittedText(runtime);
 			if (prompt) return { prompt };

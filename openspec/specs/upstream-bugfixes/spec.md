@@ -276,18 +276,6 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 本轮复核：本地上游仍有对应断言差异，历史验证保留为测试证据。后续按 `AGENTS.md` 逐项确认改动是否覆盖 fork 自有的路径或序列化行为。仅修正基线测试平台假设的差异应交上游处理，并复核本地保留理由。本轮未在 Windows 重新实测。
 - 移除条件：上游断言不再依赖 POSIX 路径表示，且这些用例仍覆盖原有路径和序列化约定。
 
-##### 子代理近期输出预览误删真实退出码行
-
-- 基线：`828ffec8b1`（v19.3.0）
-- 分类：上游源码缺陷，本地修复保留。
-- 症状：子代理近期输出中真实包含 `[exit code 0]` 或 `[took 1.2s]` 的行被任务卡片当作运行器提示删除，用户看不到代理的原始输出。
-- 根因：`packages/coding-agent/src/ui/tools/task/rows.ts` 的 `recentOutputText` 只按行文本正则剥离尾部提示，未区分结构化运行器元数据与代理正文。
-- 本地修复：当前 `recentOutputText` 不再解析近期输出中的运行器提示模式，保留正文（`ed72695226`）。结构化的最终任务结果仍由自己的渲染入口处理。
-- 验证：早期实现在 Windows x64、Bun 1.4.4 上 `bun test packages/coding-agent/test/ui/tools/task-recent-output.test.ts` 1 pass / 0 fail；真实 `[took 2.5s]` 和 `[exit code 0]` 保留，生成截断提示仍被剥离。
-- 上游状态：已提交 [PR #21405](https://github.com/can1357/oh-my-pi/pull/21405)。
-- 本轮复核：保留。上游 `recentOutputText` 仍按文本剥离尾部提示，未覆盖正文与提示长相相同的场景。当前候选待复验。
-- 移除条件：上游改为按结构化元数据过滤运行器提示后删除本地改动。
-
 ##### CentOS 7（glibc 2.17）下 xkb memfd 测试无法链接
 
 - 基线：`828ffec8b1`（v19.3.0；`upstream/main` `c1d4e56d48` 同样存在）

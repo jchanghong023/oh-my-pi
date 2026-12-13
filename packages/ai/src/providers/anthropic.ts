@@ -2128,20 +2128,14 @@ const streamAnthropicOnce = (
 			let slowWaitAttempts = 0;
 			let sentSlow = false;
 			while (true) {
-				// A compaction transport projects another spec (and drops its compat)
-				// onto this stream: it streams only after summarizing the whole
-				// history, so the source model's idle allowance floors the tiered
-				// first-event budget. `idleTimeoutMs` already resolved a caller option
-				// or idle env var over it; a zero allowance adds no floor.
-				const transportIdleTimeoutMs = transport?.sourceModel.compat.streamIdleTimeoutMs;
+				// Bedrock native compaction does not replay failed streams, so keep the
+				// legacy first-event budget, floored by the source model's resolved idle timeout.
 				const firstEventTimeoutMs =
 					options?.streamFirstEventTimeoutMs ??
 					getStreamFirstEventTimeoutMs(
 						idleTimeoutMs,
-						transportIdleTimeoutMs !== undefined && transportIdleTimeoutMs > 0
-							? transportIdleTimeoutMs
-							: undefined,
-						providerRetryAttempt,
+						undefined,
+						transport ? undefined : providerRetryAttempt,
 						options?.streamIdleTimeoutMs !== undefined,
 					);
 				activeAbortTracker = createAbortSourceTracker(options?.signal);

@@ -608,6 +608,21 @@ describe("Bedrock native compaction transport", () => {
 			});
 		}));
 
+	it("keeps the default fifteen-minute first-event deadline for Bedrock compaction with a shorter model idle timeout", () =>
+		withFakeTimers(async () => {
+			const model = getBundledModel<"bedrock-converse-stream">("amazon-bedrock", "us.anthropic.claude-opus-5-5");
+			if (!model) throw new Error("Expected bundled Bedrock Claude Opus 5.5");
+			const { fetch, requestSignal } = gatedFetch([], { respond: false });
+			const pending = completeSimple(model, BEDROCK_TEST_CONTEXT, {
+				apiKey: "bedrock-test-token",
+				anthropicCompaction: {},
+				fetch,
+			});
+
+			expectAbortsAfter(await requestSignal, 900_000);
+			expect((await pending).stopReason).toBe("error");
+		}));
+
 	it("does not let the model idle window shadow an idle env setting", () =>
 		withFakeTimers(async () => {
 			const model = bedrockTestModel({ compat: { supportsServerCompaction: true, streamIdleTimeoutMs: 600_000 } });

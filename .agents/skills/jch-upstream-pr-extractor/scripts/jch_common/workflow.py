@@ -4,14 +4,11 @@ import contextlib
 import json
 import math
 import os
-import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from pathlib import Path
 from typing import cast
-
-from jch_common.streams import configure_utf8_streams
 
 
 def record(value: object) -> dict[str, object]:
@@ -98,23 +95,3 @@ def held_lock(path: Path) -> Generator[None]:
             lock_descriptor(fd, release=True)
     finally:
         os.close(fd)
-
-
-def json_main(action: Callable[[dict[str, object]], dict[str, object]]) -> int:
-    """Run a single JSON request without converting failures into successful records."""
-    configure_utf8_streams(sys.stdin, errors="strict")
-    configure_utf8_streams(sys.stdout, sys.stderr, errors="backslashreplace")
-    try:
-        result = action(record(cast("object", json.load(sys.stdin))))
-    except (
-        OSError,
-        ValueError,
-        TypeError,
-        KeyError,
-        subprocess.TimeoutExpired,
-    ) as error:
-        print(json.dumps({"status": "BLOCKED", "error": str(error)}), flush=True)
-        return 2
-    print(json.dumps(result, ensure_ascii=True), flush=True)
-    code = result.get("exit_code", 0)
-    return (128 - code if code < 0 else code) if isinstance(code, int) else 0

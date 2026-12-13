@@ -488,8 +488,8 @@ export function leadingSubcommandIndex(argv: readonly string[]): number {
  * everything the resolver would forward as a prompt resolves to `launch`.
  *
  * Startup policy (the relaxed runtime TLS default) must key off this, not
- * `argv[0]`, or a leading flag would make `update`/`install` look like an
- * ordinary launch before argv is hoisted.
+ * `argv[0]`, or a leading flag would make `update` look like an ordinary
+ * launch before argv is hoisted.
  */
 export function resolveTopLevelCommand(argv: readonly string[]): string {
 	const index = leadingSubcommandIndex(argv);

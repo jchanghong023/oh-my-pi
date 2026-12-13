@@ -204,34 +204,6 @@ def owned_worktree(
         msg = "Worktree must be inside this repository's maintenance namespace."
         raise ValueError(msg)
     pr = text_field(request, "pr")
-    if request["action"] == "create":
-        if target.exists():
-            msg = "Refusing to claim an existing directory."
-            raise ValueError(msg)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        result = run(
-            [
-                "git",
-                "worktree",
-                "add",
-                "--detach",
-                str(target),
-                text_field(request, "head_sha"),
-            ],
-            cwd,
-            time_left(deadline),
-        )
-        if result["exit_code"] != 0:
-            return result
-        admin = (target / query(target, "rev-parse", "--git-dir")).resolve()
-        save_record(
-            admin / "jch-pr-convergence.json",
-            {
-                "pr": pr,
-                "path": str(target),
-                "created": datetime.datetime.now(datetime.UTC).isoformat(),
-            },
-        )
     admin = (target / query(target, "rev-parse", "--git-dir")).resolve()
     common = (target / query(target, "rev-parse", "--git-common-dir")).resolve()
     expected_common = (cwd / query(cwd, "rev-parse", "--git-common-dir")).resolve()
@@ -262,12 +234,8 @@ def query_git(cwd: Path, deadline: float, *arguments: str) -> str:
 def legacy_identity(
     request: dict[str, object], session: Session, cwd: Path, deadline: float
 ) -> tuple[Path, dict[str, object]] | None:
-    action = request.get("action")
-    if action in ("create", "owned") and text_field(request, "pr") != session.pr:
+    if request["action"] == "owned" and text_field(request, "pr") != session.pr:
         msg = "Requested PR does not match this session."
-        raise ValueError(msg)
-    if action == "create" and cwd != session.root:
-        msg = "Worktree creation must run from the main repository root."
         raise ValueError(msg)
     if Path(query_git(cwd, deadline, "rev-parse", "--show-toplevel")).resolve() != cwd:
         msg = "cwd must be a worktree root."
@@ -310,6 +278,9 @@ def _dispatch(
     candidates: RebaseCandidates | None = None,
 ) -> dict[str, object]:
     action = text_field(request, "action")
+    if action not in ("run", "push", "owned"):
+        msg = "Expected run, push, owned, or close."
+        raise ValueError(msg)
     raw_cwd = Path(text_field(request, "cwd"))
     clone = session.clone
     if clone is None:
@@ -320,11 +291,11 @@ def _dispatch(
         if cwd != clone.path:
             msg = "Shared checkout requests must use the fixed sibling clone as cwd."
             raise ValueError(msg)
-        if action in ("create", "owned"):
-            msg = "Shared checkout sessions do not support worktree create or owned."
+        if action == "owned":
+            msg = "Shared checkout sessions do not support legacy worktree ownership checks."
             raise ValueError(msg)
         identity = clone.verify(deadline)
-    if action in ("create", "owned"):
+    if action == "owned":
         return owned_worktree(request, cwd, session.namespace, deadline)
     if action == "run":
         argv = strings(request.get("argv"))
@@ -334,10 +305,7 @@ def _dispatch(
         if remaining <= 0:
             raise subprocess.TimeoutExpired(argv, 0)
         return run(argv, cwd, remaining)
-    if action == "push":
-        return push(request, cwd, deadline)
-    msg = "Expected run, push, create, owned, or close."
-    raise ValueError(msg)
+    return push(request, cwd, deadline)
 
 
 def push(request: dict[str, object], cwd: Path, deadline: float) -> dict[str, object]:
@@ -382,9 +350,7 @@ def dispatch(
     try:
         if session.clone is None:
             cwd = Path(text_field(request, "cwd")).resolve()
-            action = request.get("action")
-            exact_push = action == "push"
-            if action == "create" or (cwd == session.root and not exact_push):
+            if cwd == session.root and request.get("action") != "push":
                 with metadata_lock(
                     session.common / "jch-pr-convergence.write.lock", deadline
                 ):

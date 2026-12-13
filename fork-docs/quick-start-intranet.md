@@ -158,7 +158,7 @@ Windows 的输出文件名以 `.exe` 结尾。
 - **测试插件（Developer Test Agent）**：用 `/dt` 生成或修复 Python、Java、C/C++ 和 Go 单元测试。
 - **复用技能**：自动发现项目 `.codex/skills/` 和 Claude Code 用户目录中的技能，同一来源优先使用项目技能。
 - **串行脚本**：内网 Team 会话用 `/skill:jch-run-csh-serial` 按依赖顺序执行 C Shell 脚本并核对业务日志。见[内置工作流](../openspec/specs/bundled-workflows/spec.md)。
-- **内置记忆**：红区启用记忆且公司认证有效时，可复用公司向量模型；显式向量配置仍优先。
+- **内置记忆**：使用 Mnemopi 本地记忆时，本 Fork 的 `mnemopi.embeddingVariant` 默认是 `multilingual`，可跨语言检索记忆；[上游记忆参考](../docs/mnemosyne-memory-backend.md)中的 `en` 不是本 Fork 的默认值。红区启用记忆且公司认证有效时，可复用公司向量模型；显式向量配置仍优先。
 
 ### 多代理与目标
 

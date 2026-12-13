@@ -85,13 +85,17 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+- After a failed history switch, `/task-goal` resumes checking new replies when you send another message.
+- Sending `/task-goal set` with Ctrl+Enter after removing audio preserves trailing whitespace.
+- OpenWiki now explains when approval needs an interactive session instead of reporting that you declined.
+- `omp install` and `omp plugin install` now honor the same certificate settings for remote plugins.
 - Compact mode shows the first file read immediately instead of waiting for another tool call.
 - Multi-step tasks no longer stop at an intermediate JSON report, and reviewers keep findings submitted before their final result.
 - In company intranet mode, `omp commit` honors company model defaults and `omp compress --model` recognizes company models.
 - Closing one SDK session no longer prevents other sessions from waking parked agents.
 - If the first memory bank cannot embed a query, other banks can still recall by keyword.
 - With embeddings disabled, keyword recall no longer waits for a worker to compute unused query vectors.
-- Switching sessions during a queued drawing command restores the draft, and `/display` refuses images without discarding them.
+- Switching sessions during a queued drawing command restores the draft, and `/display` and `/loopn` refuse images without discarding them.
 - Step summaries survive the end of a turn, and compact Tern shows the completed turn's tool count and elapsed time.
 - Narrow compact status bars stay on one line, and settings show legacy `hidden` as `Clean`.
 - Non-Bash intranet commands no longer wait for the Bash Modules initialization script.

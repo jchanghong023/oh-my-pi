@@ -1686,7 +1686,7 @@ export class InputController {
 		const compactedAudios = richText ? compactAudioAtoms(richText, pendingAudios.length) : null;
 		if (compactedAudios) {
 			richText = compactedAudios.richText;
-			text = richTextToLlmText(richText).trim();
+			text = normalizeSubmissionText(richTextToLlmText(richText));
 		}
 		const images = compacted ? compacted.keep.map(i => pendingImages[i]!) : [...pendingImages];
 		const imageLinks = compacted ? compacted.keep.map(i => pendingImageLinks[i]) : [...pendingImageLinks];

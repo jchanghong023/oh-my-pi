@@ -97,14 +97,19 @@ def wait_for_file(path, timeout=30):
     assert path.exists(), f"child did not reach synchronization point: {path}"
 
 
-def create_worktree(process, responses, root, target, pr, sha):
-    send_request(process, {
-        "action": "create", "cwd": str(root), "timeout": 30,
-        "path": str(target), "pr": str(pr), "head_sha": sha,
-    })
-    result = receive_response(responses)
-    assert result["status"] == "OWNED", result
-    assert Path(result["path"]) == target
+def legacy_worktree(root, target, pr, sha):
+    """Set up a worktree and ownership marker left by an older skill release."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    git(root, "worktree", "add", "--detach", str(target), sha)
+    admin = (target / git(target, "rev-parse", "--git-dir")).resolve()
+    (admin / "jch-pr-convergence.json").write_text(
+        json.dumps({
+            "pr": str(pr), "path": str(target.resolve()),
+            "created": "2026-01-01T00:00:00+00:00",
+        }),
+        encoding="utf-8",
+    )
+    return admin
 
 
 def gated_command(entered, release):
@@ -211,7 +216,7 @@ def test_timeout_releases_lock_and_does_not_report_completed(tmp_path):
 
 @pytest.mark.centos
 @requires_worktrees
-def test_created_marker_and_pinned_push(tmp_path):
+def test_legacy_ownership_and_stale_push_lease(tmp_path):
     root = repository(tmp_path / "repo")
     remote = tmp_path / "remote.git"
     remote.mkdir()
@@ -219,11 +224,8 @@ def test_created_marker_and_pinned_push(tmp_path):
     git(root, "push", str(remote), "HEAD:refs/heads/pr")
     sha = git(root, "rev-parse", "HEAD")
     target = tmp_path / ".pr-maintenance/repo/pr-1"
-    # Each request shares its timeout across all ownership/lease Git probes.
-    # Use the documented success budgets rather than a startup-speed bound.
+    legacy_worktree(root, target, 1, sha)
     requests = [
-        {"action": "create", "cwd": str(root), "timeout": 30,
-         "path": str(target), "pr": "1", "head_sha": sha},
         {"action": "owned", "cwd": str(root), "timeout": 30,
          "path": str(target), "pr": "1"},
         {"action": "push", "cwd": str(target), "timeout": 60,
@@ -236,14 +238,16 @@ def test_created_marker_and_pinned_push(tmp_path):
                             capture_output=True, text=True, timeout=150)
     assert result.returncode == 2, result.stderr
     values = list(map(json.loads, result.stdout.splitlines()))
-    assert [v["status"] for v in values] == ["LOCKED", "OWNED", "OWNED", "AUTO_BLOCKED"]
+    assert [v["status"] for v in values] == ["LOCKED", "OWNED", "AUTO_BLOCKED"]
+    assert Path(values[1]["path"]) == target.resolve()
+    assert values[1]["dirty"] is False
     assert git(remote, "rev-parse", "refs/heads/pr") == sha
     assert target.is_dir()
 
 
 @pytest.mark.centos
 @requires_worktrees
-def test_created_worktree_pushes_pinned_commit_to_local_remote(tmp_path):
+def test_legacy_worktree_pushes_pinned_commit_to_local_remote(tmp_path):
     root = repository(tmp_path / "repo")
     remote = tmp_path / "remote.git"
     remote.mkdir()
@@ -252,6 +256,7 @@ def test_created_worktree_pushes_pinned_commit_to_local_remote(tmp_path):
     original_remote_sha = git(remote, "rev-parse", "refs/heads/pr")
     original_user_branch = git(root, "symbolic-ref", "HEAD")
     target = tmp_path / ".pr-maintenance/repo/pr-1"
+    legacy_worktree(root, target, 1, original_remote_sha)
     commit_argv = [
         shutil.which("git"), "-c", "commit.gpgsign=false", "commit", "-am",
         "Pinned local maintenance",
@@ -262,19 +267,12 @@ def test_created_worktree_pushes_pinned_commit_to_local_remote(tmp_path):
         f"subprocess.run({commit_argv!r}, check=True)"
     )
     with workflow_session(tmp_path, root, 1) as (process, responses):
-        for request in (
-            {"action": "create", "cwd": str(root), "timeout": 30,
-             "path": str(target), "pr": "1", "head_sha": original_remote_sha},
-            {"action": "owned", "cwd": str(root), "timeout": 30,
-             "path": str(target), "pr": "1"},
-            {"action": "run", "cwd": str(target), "timeout": 30,
-             "argv": [sys.executable, "-B", "-c", commit]},
-        ):
-            send_request(process, request)
-            result = receive_response(responses)
-            assert result["status"] in ("OWNED", "COMPLETED"), result
-            if request["action"] == "run":
-                assert result["exit_code"] == 0, result
+        send_request(process, {
+            "action": "run", "cwd": str(target), "timeout": 30,
+            "argv": [sys.executable, "-B", "-c", commit],
+        })
+        result = receive_response(responses)
+        assert result["status"] == "COMPLETED" and result["exit_code"] == 0, result
         pinned_sha = git(target, "rev-parse", "HEAD")
         assert pinned_sha != original_remote_sha
         send_request(process, {
@@ -368,26 +366,21 @@ def test_owned_rejects_marker_worktree_attached_to_user_branch(tmp_path):
     root = repository(tmp_path / "repo")
     sha = git(root, "rev-parse", "HEAD")
     target = tmp_path / ".pr-maintenance/repo/pr-1"
-    requests = [
-        {"action": "create", "cwd": str(root), "timeout": 30,
-         "path": str(target), "pr": "1", "head_sha": sha},
-        {"action": "run", "cwd": str(target), "timeout": 30,
-         "argv": ["git", "checkout", "-b", "user-work"]},
-        {"action": "owned", "cwd": str(root), "timeout": 30,
-         "path": str(target), "pr": "1"},
-    ]
+    legacy_worktree(root, target, 1, sha)
+    git(target, "checkout", "-b", "user-work")
+    request = {
+        "action": "owned", "cwd": str(root), "timeout": 30,
+        "path": str(target), "pr": "1",
+    }
     result = subprocess.run(
         workflow_command(root),
-        input="\n".join(map(json.dumps, requests)) + "\n", cwd=tmp_path,
+        input=json.dumps(request) + "\n", cwd=tmp_path,
         env=environment(tmp_path), capture_output=True, text=True,
-        encoding="utf-8", timeout=150,
+        encoding="utf-8", timeout=45,
     )
     assert result.returncode == 2, result.stdout + result.stderr
     values = list(map(json.loads, result.stdout.splitlines()))
-    assert [value["status"] for value in values] == [
-        "LOCKED", "OWNED", "COMPLETED", "AUTO_BLOCKED"
-    ]
-    assert values[2]["exit_code"] == 0
+    assert [value["status"] for value in values] == ["LOCKED", "AUTO_BLOCKED"]
     assert values[-1]["error"]
     assert git(target, "symbolic-ref", "HEAD") == "refs/heads/user-work"
     assert git(target, "rev-parse", "HEAD") == sha
@@ -598,6 +591,7 @@ def _conflicting_rebase_repo(tmp_path):
 def test_owned_conflicting_rebase_recovers_before_window_unlocks(tmp_path, ending):
     root, feature, upstream = _conflicting_rebase_repo(tmp_path)
     target = tmp_path / ".pr-maintenance/repo/pr-1"
+    legacy_worktree(root, target, 1, feature)
     env = environment(tmp_path)
     if ending == "abort-failure":
         programs = tmp_path / "programs"
@@ -620,8 +614,8 @@ def test_owned_conflicting_rebase_recovers_before_window_unlocks(tmp_path, endin
         env["PATH"] = str(programs) + os.pathsep + env["PATH"]
     if ending == "idle-timeout":
         # Control only the standard-library clock/output boundary in the deployed
-        # CLI process. Real worktree setup must finish before logical idle expiry;
-        # recovery still has only the original budget's reserved 24 seconds.
+        # CLI process. Recovery still has only the original budget's reserved
+        # 24 seconds after logical idle expiry.
         clock = tmp_path / "clock"
         clock.mkdir()
         # The CLI child only records what it observed; the parent test owns
@@ -703,17 +697,13 @@ def test_owned_conflicting_rebase_recovers_before_window_unlocks(tmp_path, endin
         locked = json.loads(process.stdout.readline())
         received.append(locked)
         assert locked["status"] == "LOCKED"
-        for request, status in [
-            ({"action": "create", "cwd": str(root), "timeout": 30,
-              "path": str(target), "pr": "1", "head_sha": feature}, "OWNED"),
-            ({"action": "run", "cwd": str(target), "timeout": 30,
-              "argv": ["git", "rebase", upstream]}, "COMPLETED"),
-        ]:
-            process.stdin.write(json.dumps(request) + "\n")
-            process.stdin.flush()
-            value = json.loads(process.stdout.readline())
-            received.append(value)
-            assert value["status"] == status, value
+        send_request(process, {
+            "action": "run", "cwd": str(target), "timeout": 30,
+            "argv": ["git", "rebase", upstream],
+        })
+        value = json.loads(process.stdout.readline())
+        received.append(value)
+        assert value["status"] == "COMPLETED", value
         assert value["exit_code"] != 0
         if ending == "idle-timeout":
             # Recorded before advancing the clock: recovery can already have
@@ -796,16 +786,7 @@ def test_timeout_preserves_rebases_not_started_in_owned_session(tmp_path, owners
     if ownership != "user-worktree":
         owner = 2 if ownership == "other-pr-owned-rebase" else 1
         target = tmp_path / f".pr-maintenance/repo/pr-{owner}"
-        create = {
-            "action": "create", "cwd": str(root), "timeout": 30,
-            "path": str(target), "pr": str(owner), "head_sha": feature,
-        }
-        created = subprocess.run(
-            workflow_command(root, pr=owner),
-            input=json.dumps(create) + "\n", cwd=tmp_path, env=environment(tmp_path),
-            capture_output=True, text=True, encoding="utf-8", timeout=60,
-        )
-        assert created.returncode == 0, created.stdout + created.stderr
+        legacy_worktree(root, target, owner, feature)
     else:
         target = tmp_path / "user-worktree"
         git(root, "worktree", "add", "--detach", str(target), feature)
@@ -854,12 +835,12 @@ def test_different_pr_workers_repair_rebase_and_push_concurrently(tmp_path):
     for pr in (1, 2):
         git(root, "push", str(remote), f"HEAD:refs/heads/pr-{pr}")
     targets = [tmp_path / f".pr-maintenance/repo/pr-{pr}" for pr in (1, 2)]
+    for pr, target in enumerate(targets, 1):
+        legacy_worktree(root, target, pr, original_sha)
     rendezvous = [tmp_path / f"repair-{pr}.ready" for pr in (1, 2)]
     with workflow_session(tmp_path, root, 1) as first, \
             workflow_session(tmp_path, root, 2) as second:
         sessions = [first, second]
-        for pr, (process, responses), target in zip((1, 2), sessions, targets):
-            create_worktree(process, responses, root, target, pr, original_sha)
         # A sequential/global writer cannot pass: each live repair waits until
         # the other worktree's command has actually started, not just its session.
         for pr, (process, _responses), target, entered in zip(
@@ -920,19 +901,17 @@ def test_different_pr_workers_repair_rebase_and_push_concurrently(tmp_path):
 
 @pytest.mark.centos
 @requires_worktrees
-@pytest.mark.parametrize("shared_action", ["run", "create"])
-def test_shared_metadata_queues_but_owned_local_commands_do_not(tmp_path, shared_action):
+def test_shared_metadata_queues_but_owned_local_commands_do_not(tmp_path):
     root = repository(tmp_path / "repo")
     sha = git(root, "rev-parse", "HEAD")
     target = tmp_path / ".pr-maintenance/repo/pr-2"
-    extra_target = tmp_path / ".pr-maintenance/repo/pr-2-extra"
+    legacy_worktree(root, target, 2, sha)
     entered, release = tmp_path / "root-entered", tmp_path / "root-release"
     shared_ran = tmp_path / "shared-ran"
     with workflow_session(tmp_path, root, 1) as first, \
             workflow_session(tmp_path, root, 2) as second:
         first_process, first_responses = first
         second_process, second_responses = second
-        create_worktree(second_process, second_responses, root, target, 2, sha)
         send_request(first_process, {
             "action": "run", "cwd": str(root), "timeout": 30,
             "argv": gated_command(entered, release),
@@ -950,19 +929,16 @@ def test_shared_metadata_queues_but_owned_local_commands_do_not(tmp_path, shared
             assert not release.exists()
             with pytest.raises(queue.Empty):
                 first_responses.get(timeout=0.2)
-            request = {"action": shared_action, "cwd": str(root), "timeout": 30}
-            if shared_action == "create":
-                request.update(path=str(extra_target), pr="2", head_sha=sha)
-            else:
-                request["argv"] = [
+            send_request(second_process, {
+                "action": "run", "cwd": str(root), "timeout": 30,
+                "argv": [
                     sys.executable, "-B", "-c",
                     "from pathlib import Path; "
                     f"Path({str(shared_ran)!r}).touch(); print('shared')",
-                ]
-            send_request(second_process, request)
+                ],
+            })
             with pytest.raises(queue.Empty):
                 second_responses.get(timeout=0.5)
-            assert not extra_target.exists()
             assert not shared_ran.exists()
         finally:
             release.touch()
@@ -970,13 +946,9 @@ def test_shared_metadata_queues_but_owned_local_commands_do_not(tmp_path, shared
         assert first_result["status"] == "COMPLETED", first_result
         assert first_result["exit_code"] == 0, first_result
         queued = receive_response(second_responses)
-        if shared_action == "create":
-            assert queued["status"] == "OWNED", queued
-            assert extra_target.is_dir()
-        else:
-            assert queued["status"] == "COMPLETED", queued
-            assert queued["exit_code"] == 0, queued
-            assert shared_ran.is_file()
+        assert queued["status"] == "COMPLETED", queued
+        assert queued["exit_code"] == 0, queued
+        assert shared_ran.is_file()
         assert (root / ".git/jch-pr-convergence.write.lock").is_file()
 
 
@@ -1028,8 +1000,8 @@ def test_linked_worktree_cannot_start_an_independent_session(tmp_path):
     root = repository(tmp_path / "repo")
     sha = git(root, "rev-parse", "HEAD")
     target = tmp_path / ".pr-maintenance/repo/pr-1"
-    with workflow_session(tmp_path, root, 1) as session:
-        create_worktree(*session, root, target, 1, sha)
+    legacy_worktree(root, target, 1, sha)
+    with workflow_session(tmp_path, root, 1):
         rival = subprocess.run(
             workflow_command(target, pr=2, budget=30),
             input='{"action":"close"}\n', cwd=tmp_path, env=environment(tmp_path),
@@ -1077,20 +1049,15 @@ def test_invalid_session_cli_is_rejected_before_writes(tmp_path, invalid):
 
 
 @requires_worktrees
-@pytest.mark.parametrize("action", ["create", "owned"])
 @pytest.mark.parametrize("requested_pr", ["0", "2"])
-def test_ownership_request_pr_must_match_session_before_mutation(
-    tmp_path, action, requested_pr,
-):
+def test_ownership_request_pr_must_match_session(tmp_path, requested_pr):
     root = repository(tmp_path / "repo")
     sha = git(root, "rev-parse", "HEAD")
     target = tmp_path / ".pr-maintenance/repo/pr-1"
-    if action == "owned":
-        with workflow_session(tmp_path, root, 1) as session:
-            create_worktree(*session, root, target, 1, sha)
+    legacy_worktree(root, target, 1, sha)
     request = {
-        "action": action, "cwd": str(root), "timeout": 30,
-        "path": str(target), "pr": requested_pr, "head_sha": sha,
+        "action": "owned", "cwd": str(root), "timeout": 30,
+        "path": str(target), "pr": requested_pr,
     }
     result = subprocess.run(
         workflow_command(root), input=json.dumps(request) + "\n",
@@ -1101,13 +1068,7 @@ def test_ownership_request_pr_must_match_session_before_mutation(
     values = [json.loads(line) for line in result.stdout.splitlines()]
     assert [value["status"] for value in values] == ["LOCKED", "AUTO_BLOCKED"]
     assert values[-1]["error"]
-    if action == "create":
-        assert not target.exists()
-    else:
-        admin = (target / git(target, "rev-parse", "--git-dir")).resolve()
-        marker = json.loads((admin / "jch-pr-convergence.json").read_text(encoding="utf-8"))
-        assert marker["pr"] == "1"
-        assert git(target, "rev-parse", "HEAD") == sha
+    assert git(target, "rev-parse", "HEAD") == sha
 
 
 @requires_worktrees
@@ -1120,9 +1081,8 @@ def test_worktree_run_requires_matching_positive_pr_and_detached_identity(tmp_pa
     sha = git(root, "rev-parse", "HEAD")
     target = tmp_path / ".pr-maintenance/repo/pr-1"
     forbidden = tmp_path / "must-not-run"
+    admin = legacy_worktree(root, target, 1, sha)
     with workflow_session(tmp_path, root, 1) as session:
-        create_worktree(*session, root, target, 1, sha)
-        admin = (target / git(target, "rev-parse", "--git-dir")).resolve()
         marker_path = admin / "jch-pr-convergence.json"
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
         if identity == "missing-marker":
@@ -1154,20 +1114,18 @@ def test_worktree_run_requires_matching_positive_pr_and_detached_identity(tmp_pa
 
 
 @requires_worktrees
-def test_create_requires_canonical_root_even_from_owned_worktree(tmp_path):
+def test_create_is_rejected_even_from_canonical_root(tmp_path):
     root = repository(tmp_path / "repo")
     sha = git(root, "rev-parse", "HEAD")
     target = tmp_path / ".pr-maintenance/repo/pr-1"
-    extra_target = tmp_path / ".pr-maintenance/repo/pr-1-extra"
-    with workflow_session(tmp_path, root, 1) as session:
-        create_worktree(*session, root, target, 1, sha)
-        process, responses = session
+    before = git(root, "worktree", "list")
+    with workflow_session(tmp_path, root, 1) as (process, responses):
         send_request(process, {
-            "action": "create", "cwd": str(target), "timeout": 30,
-            "path": str(extra_target), "pr": "1", "head_sha": sha,
+            "action": "create", "cwd": str(root), "timeout": 30,
+            "path": str(target), "pr": "1", "head_sha": sha,
         })
         result = receive_response(responses)
         assert result["status"] == "AUTO_BLOCKED", result
         assert process.wait(timeout=10) == 2
-    assert not extra_target.exists()
-    assert git(root, "rev-parse", "HEAD") == sha
+    assert not target.exists()
+    assert git(root, "worktree", "list") == before

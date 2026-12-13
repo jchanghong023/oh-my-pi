@@ -12,6 +12,7 @@ import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
 
 const packageDir = path.join(import.meta.dir, "..");
 const defaultOutDir = path.join(packageDir, "dist");
+const docsIndexFilename = "docs-index.generated.txt";
 const shebang = "#!/usr/bin/env bun\n";
 // Remove old inline-viewer sidecars left in an existing output directory.
 const obsoleteHtmlExportAssetPattern =
@@ -85,6 +86,7 @@ async function cleanBundleOutputs(outDir: string): Promise<void> {
 			.filter(
 				entry =>
 					entry === "cli.js" ||
+					entry === docsIndexFilename ||
 					entry === "openwiki-core.js" ||
 					entry === "openwiki-viewer.js" ||
 					entry === "openspec-vendor.js" ||
@@ -181,7 +183,7 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 			throw new Error(`CLI bundle failed:\n${output.logs.map(log => log.message).join("\n")}`);
 		}
 		await ensureShebang(cliPath);
-		await Bun.write(path.join(outDir, "docs-index.generated.txt"), docsPayload.payload);
+		await Bun.write(path.join(outDir, docsIndexFilename), docsPayload.payload);
 	} finally {
 		await runCommand(["bun", "--cwd=../stats", "run", "gen:stats:reset"]);
 	}

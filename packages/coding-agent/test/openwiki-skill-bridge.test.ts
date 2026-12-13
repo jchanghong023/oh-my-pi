@@ -34,6 +34,40 @@ describe("structured OpenWiki eval cells", () => {
 		}
 	});
 
+	it("explains how to approve an OpenWiki call when no interactive UI is available", async () => {
+		await initRepo(sandbox.dir());
+		await commitFiles(sandbox.dir(), { "example.ts": "export const example = 1;\n" });
+		const call = { language: "js" as const, code: 'openwiki({"op":"openwiki_source_paths","input":{}})' };
+		const prompted = new EvalTool(sandbox.session({ "eval.js": true, "tools.approval": { openwiki: "prompt" } }));
+		await expect(prompted.execute("prompted", call)).rejects.toThrow(
+			"OpenWiki requires approval but no interactive UI is available.\n" +
+				"Set tools.approval.openwiki: allow or use an interactive UI to approve the call.",
+		);
+
+		const allowed = new EvalTool(sandbox.session({ "eval.js": true, "tools.approval": { openwiki: "allow" } }));
+		const result = await allowed.execute("allowed", call);
+		const output = result.content[0];
+		if (output?.type !== "text") throw new Error("Expected OpenWiki source paths");
+		expect(JSON.parse(output.text)).toMatchObject({ paths: ["example.ts"] });
+	});
+
+	it("requires an interactive UI for restricted OpenWiki folders even with per-tool allow", async () => {
+		await initRepo(sandbox.dir());
+		const tool = new EvalTool(
+			sandbox.session({
+				"eval.js": true,
+				"tools.approval": { openwiki: "allow" },
+				"tools.restrictedFolders": [sandbox.dir()],
+			}),
+		);
+		await expect(
+			tool.execute("restricted", {
+				language: "js",
+				code: 'openwiki({"op":"openwiki_source_paths","input":{}})',
+			}),
+		).rejects.toThrow("Use an interactive UI to approve access to the restricted folder.");
+	});
+
 	it("refuses generation from a bare Git repository inside a worktree", async () => {
 		const outer = path.join(sandbox.dir(), "outer");
 		const bare = path.join(outer, "nested.git");

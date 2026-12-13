@@ -15,6 +15,7 @@ import {
 	STRING_VALUE_FLAGS,
 } from "../src/cli/flag-tables";
 import { CliUsageError } from "../src/cli/usage-error";
+import { BUILTIN_TOOL_NAMES } from "../src/tools/builtin-names";
 
 describe("flag consumption agrees with the restart tables", () => {
 	for (const flag of STRING_VALUE_FLAGS) {
@@ -75,11 +76,15 @@ describe("--tools", () => {
 		validateToolNames(requested!, ["grep", "find", "custom_tool"]);
 	});
 
-	it("distinguishes unavailable built-ins and lists built-ins separately from other registered tools", () => {
+	it("distinguishes unavailable built-ins and lists the complete catalog separately from other registered tools", () => {
 		expect(() => validateToolNames(["missing"], ["read"])).toThrow(/Unknown tool in --tools: missing/);
 		expect(() => validateToolNames(["eval"], ["read"])).toThrow("Built-in tool unavailable in this session: eval.");
-		expect(() => validateToolNames(["python"], ["goal", "custom_tool"])).toThrow(
-			/Built-in tools: (?=[^\n]*\bopenspec\b)(?=[^\n]*\bedit\b)[^\n]+\. Other registered tools: goal, custom_tool\./,
+		const diagnostic = [
+			"Unknown tool in --tools: python.",
+			`Built-in tools: ${BUILTIN_TOOL_NAMES.join(", ")}. Other registered tools: goal, custom_tool.`,
+		].join("\n");
+		expect(() => validateToolNames(["python"], ["read", "goal", "custom_tool"])).toThrow(
+			new RegExp(`^${RegExp.escape(diagnostic)}$`),
 		);
 	});
 });

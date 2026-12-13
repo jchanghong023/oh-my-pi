@@ -57,8 +57,17 @@ async function approveOpenWikiScope(scope: OpenWikiApprovalScope, evalContext: E
 	const resolved = resolveApproval(subject, args, approvalMode, userPolicies, undefined, restrictions, context);
 	if (resolved.policy === "deny") throw denyError(resolved, subject.name);
 	if (resolved.policy !== "prompt") return;
-	const { answer } = await requestEvalHostApproval(subject, args, resolved, approvalMode, evalContext, false);
-	if (answer === "deny") throw new ToolError("OpenWiki operation was rejected by the user.");
+	const { answer, by } = await requestEvalHostApproval(subject, args, resolved, approvalMode, evalContext, false);
+	if (context?.hasUI === false || !context?.ui) {
+		const guidance =
+			resolved.source === "restriction"
+				? `Reason: ${resolved.reason}\nUse an interactive UI to approve access to the restricted folder.`
+				: "Set tools.approval.openwiki: allow or use an interactive UI to approve the call.";
+		throw new ToolError(`OpenWiki requires approval but no interactive UI is available.\n${guidance}`);
+	}
+	if (answer === "deny") {
+		throw new ToolError(`OpenWiki operation was rejected by ${by === "extension" ? "an extension" : "the user"}.`);
+	}
 }
 
 const coreSessions = new WeakMap<ToolSession, OpenWikiSession>();

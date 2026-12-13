@@ -3,14 +3,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import {
-	cfgDisplayToolActivity,
-	cfgConfirmInterrupt,
-	isCleanTranscript,
-	transcriptToolActivity,
-	type DisplayMode,
-	type ToolActivityMode,
-} from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgConfirmInterrupt, type DisplayMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
@@ -53,31 +46,9 @@ const KEYS: KeybindingsConfig = {
 
 function createContext(options: InputContextOptions = {}) {
 	const t = createInputContext({ keys: KEYS, ...options });
-	// The merged controller reads the live display mode; the shared stub only carries `toolActivity`.
-	let displayMode: DisplayMode = "detailed";
-	let toolActivity: ToolActivityMode = transcriptToolActivity(displayMode);
-	Object.defineProperties(t.ctx, {
-		toolActivity: {
-			get: () => toolActivity,
-			set: (value: ToolActivityMode) => {
-				toolActivity = value;
-			},
-		},
-		hideToolActivity: { get: () => toolActivity === "hidden" },
-		displayMode: { get: () => displayMode },
-		cleanTranscript: { get: () => isCleanTranscript(displayMode) },
-		setToolActivity: {
-			value(this: InteractiveModeContext, next: DisplayMode) {
-				if (displayMode !== next) {
-					displayMode = next;
-					toolActivity = transcriptToolActivity(next);
-					this.toolOutputExpanded = false;
-				}
-				cfgDisplayToolActivity.set(this.settings, next);
-			},
-		},
-	});
-	return t;
+	const setToolActivity = vi.fn<InteractiveModeContext["setToolActivity"]>();
+	Object.assign(t.ctx, { displayMode: "detailed" satisfies DisplayMode, hideToolActivity: false, setToolActivity });
+	return { ...t, setToolActivity };
 }
 
 /** A context with the controller's key handlers installed. */
@@ -605,7 +576,7 @@ describe("InputController keybinding setup", () => {
 	});
 
 	it("refuses /display with a pasted image without changing the mode or discarding the draft", async () => {
-		const { ctx, editor } = createContext();
+		const { ctx, editor, setToolActivity } = createContext();
 		new InputController(ctx).setupEditorSubmitHandler();
 		const image: ImageContent = { type: "image", mimeType: "image/png", data: TINY_PNG };
 		editor.pendingImages.push(image);
@@ -613,7 +584,7 @@ describe("InputController keybinding setup", () => {
 
 		await submitDraft(editor, "/display clean [Image #1]");
 
-		expect(ctx.displayMode).toBe("detailed");
+		expect(setToolActivity).not.toHaveBeenCalled();
 		expect(ctx.showWarning).toHaveBeenCalledWith("/display takes text only; remove the images to run it");
 		expect(editor.text()).toStartWith("/display clean");
 		expect(editor.pendingImages).toEqual([image]);
@@ -655,6 +626,18 @@ describe("InputController keybinding setup", () => {
 
 		expect(setTaskGoal).toHaveBeenCalledWith(objective, delivery);
 		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("preserves task-goal trailing whitespace on Ctrl+Enter after an audio chip is removed", async () => {
+		const setTaskGoal = vi.fn(async () => {});
+		const t = createContext({ session: { allowsTaskGoal: true, setTaskGoal } });
+		const objective = "Verify the literal footer  \n\n";
+		t.editor.attachAudio({ type: "audio", data: base64("draft"), mimeType: "audio/mpeg" });
+		t.editor.setText(`/task-goal set\n${objective}`);
+
+		await new InputController(t.ctx).handleFollowUp();
+
+		expect(setTaskGoal).toHaveBeenCalledWith(objective, "followUp");
 	});
 
 	it("hands input queued during a compaction back to the editor on a session reset", () => {
@@ -1075,9 +1058,7 @@ describe("InputController global editor actions", () => {
 		expect(t.press("ctrl+g")).toBe("global");
 		expect(openExternalEditor).toHaveBeenCalledTimes(1);
 		expect(t.press("ctrl+shift+o")).toBe("global");
-		expect(t.ctx.displayMode).toBe("concise");
-		expect(t.ctx.toolActivity).toBe("concise");
-		expect(cfgDisplayToolActivity.get(t.ctx.settings)).toBe("concise");
+		expect(t.setToolActivity).toHaveBeenCalledWith("concise");
 		expect(t.press("alt+l")).toBe("global");
 		expect(t.ctx.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
 		expect(t.press("ctrl+shift+d")).toBe("global");
@@ -1105,8 +1086,7 @@ describe("InputController global editor actions", () => {
 		expect(t.press("alt+l")).toBe("focused");
 		expect(t.press("ctrl+shift+o")).toBe("focused");
 		expect(t.ctx.resetDisplayAfterAppearanceRefresh).not.toHaveBeenCalled();
-		expect(t.ctx.displayMode).toBe("detailed");
-		expect(t.ctx.toolActivity).toBe("detailed");
+		expect(t.setToolActivity).not.toHaveBeenCalled();
 
 		// A remapped display reset reaches the app again.
 		t.setKeys({ "app.display.reset": ["ctrl+l"] });

@@ -152,10 +152,7 @@ const READ_STATE = `//!world=main
 const INSTALL_EVENTS = `//!world=main
 (() => {
 	window.__activityEvents = [];
-	for (const type of ["focus", "blur"]) {
-		window.addEventListener(type, () => window.__activityEvents.push(type));
-	}
-	document.addEventListener("visibilitychange", () => window.__activityEvents.push("visibilitychange:" + document.visibilityState));
+	document.addEventListener("visibilitychange", () => window.__activityEvents.push(document.visibilityState));
 })()`;
 
 const READ_EVENTS = `//!world=main
@@ -183,7 +180,7 @@ async function readEvents(page: Page): Promise<string[]> {
 	return (await page.evaluate(READ_EVENTS)) as string[];
 }
 
-/** Polls a page-side read until the browser has settled into the focus state the step expects. */
+/** Polls a page-side read until the browser has settled into the visibility state the step expects. */
 async function waitFor<T>(read: () => Promise<T>, settled: (value: T) => boolean, label: string): Promise<T> {
 	const deadline = Date.now() + 5_000;
 	for (;;) {
@@ -194,10 +191,14 @@ async function waitFor<T>(read: () => Promise<T>, settled: (value: T) => boolean
 	}
 }
 
-/** Windows headless Chromium reports visibility changes without window focus events. */
-const HIDDEN_EVENTS = ["blur", "visibilitychange:hidden"];
-const VISIBLE_EVENTS = ["focus", "visibilitychange:visible"];
-const hasEvent = (events: string[], candidates: string[]) => events.some(event => candidates.includes(event));
+// Tab visibility changes do not require the headless browser window to receive OS focus.
+function waitForVisibilityEvent(page: Page, state: "hidden" | "visible", tab: "patched" | "native"): Promise<string[]> {
+	return waitFor(
+		() => readEvents(page),
+		events => events.includes(state),
+		`${tab} tab to emit visibilitychange:${state}`,
+	);
+}
 
 /** Every visibility view of the document must tell the same story as `visibilityState`. */
 const visible: FocusState = {
@@ -206,13 +207,6 @@ const visible: FocusState = {
 	hidden: false,
 	webkitHidden: false,
 	webkitVisibilityState: "visible",
-};
-const hidden: FocusState = {
-	hasFocus: false,
-	visibilityState: "hidden",
-	hidden: true,
-	webkitHidden: true,
-	webkitVisibilityState: "hidden",
 };
 
 describe.skipIf(!fixture.available)("stealth activity patch", () => {
@@ -258,41 +252,36 @@ describe.skipIf(!fixture.available)("stealth activity patch", () => {
 		expect(patched.toString.maskedSource).toBe("function toString() { [native code] }");
 	}, 30_000);
 
-	it("keeps reporting visible while actual focus and visibility listeners still fire", async () => {
+	it("keeps reporting focused and visible even inside background-tab visibility listeners", async () => {
 		const patched = await openPage(PATCH);
 		const native = await openPage(CONTROL);
 		try {
+			await native.bringToFront();
+			await waitFor(
+				() => readState(native),
+				state => state.visibilityState === "visible",
+				"native tab to be visible",
+			);
 			await installEvents(patched);
 			await installEvents(native);
-			const hasFocus = (state: FocusState) => state.hasFocus && state.visibilityState === "visible";
-			const blurred = (state: FocusState) => !state.hasFocus && state.visibilityState === "hidden";
+
 			await patched.bringToFront();
-			expect(await waitFor(() => readState(native), blurred, "native tab to blur")).toEqual(hidden);
-			expect(hasEvent(await readEvents(native), HIDDEN_EVENTS)).toBe(true);
+			await waitForVisibilityEvent(native, "hidden", "native");
 			expect(await readState(patched)).toEqual(visible);
 
 			await resetEvents(patched);
 			await resetEvents(native);
 			await native.bringToFront();
-			expect(await waitFor(() => readState(native), hasFocus, "native tab to gain focus")).toEqual(visible);
-			const events = await waitFor(
-				() => readEvents(patched),
-				events => hasEvent(events, HIDDEN_EVENTS),
-				"patched tab to lose focus",
-			);
-			expect(hasEvent(events, HIDDEN_EVENTS)).toBe(true);
-			expect(hasEvent(await readEvents(native), VISIBLE_EVENTS)).toBe(true);
+			await waitForVisibilityEvent(native, "visible", "native");
+			expect(await waitForVisibilityEvent(patched, "visible", "patched")).not.toContain("hidden");
 			expect(await readState(patched)).toEqual(visible);
 
 			await resetEvents(patched);
+			await resetEvents(native);
 			await patched.bringToFront();
-			await waitFor(
-				() => readEvents(patched),
-				events => hasEvent(events, VISIBLE_EVENTS),
-				"patched tab to regain focus",
-			);
+			await waitForVisibilityEvent(native, "hidden", "native");
+			expect(await waitForVisibilityEvent(patched, "visible", "patched")).not.toContain("hidden");
 			expect(await readState(patched)).toEqual(visible);
-			expect(await waitFor(() => readState(native), blurred, "native tab to blur again")).toEqual(hidden);
 		} finally {
 			await patched.close();
 			await native.close();

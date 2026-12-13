@@ -1005,16 +1005,36 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(mock.calls).toHaveLength(2);
 	});
 
-	it("a partial history move retains the goal but cannot continue from mismatched live history", async () => {
+	it("a partial history move discards stale acceptance and reviews fresh user rounds", async () => {
 		const held = Promise.withResolvers<TaskGoalVerdict | undefined>();
 		let signal: AbortSignal | undefined;
 		const stale = "STALE-HISTORY-CONTINUATION";
-		const review = spyReview(async (_options, _objective, _finalReply, reviewSignal) => {
-			if (signal) return { kind: "continue", message: stale };
-			signal = reviewSignal;
-			return held.promise;
+		const oldReply = "Report from the old branch.";
+		const freshReply = "Report from the new user round.";
+		const review = spyReview(async (_options, _objective, finalReply, reviewSignal) => {
+			if (finalReply === oldReply) {
+				signal = reviewSignal;
+				return held.promise;
+			}
+			return finalReply === freshReply ? { kind: "pass" } : undefined;
 		});
-		const { session, mock } = h.create();
+		const tools = [stubTool("ask"), stubTool("verify")];
+		const { session, mock } = h.create({
+			tools,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+			mock: {
+				responses: [
+					{ content: ["History checkpoint."] },
+					{ content: [oldReply] },
+					{ content: ["Background update after the failed move."] },
+					{ content: [{ type: "toolCall", name: "verify", arguments: {} }] },
+					{ content: [{ type: "thinking", thinking: "Not a visible reply." }] },
+				],
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+		});
+		await session.setVibeModeState({ enabled: true, workModeId: "team" });
+		expect(session.getActiveToolNames()).toContain("ask");
 		await session.prompt("Round before the goal.");
 		const target = session.sessionManager.getLeafId()!;
 		const objective = "Goal active before the failed history move.";
@@ -1034,12 +1054,31 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(signal?.aborted).toBe(true);
 
 		held.resolve({ kind: "continue", message: stale });
-		await session.prompt("A normal round after the failed history move.");
+		await session.sendUserMessage("A background notification.", { attribution: "agent" });
 		await session.waitForIdle();
-		expect(review).toHaveBeenCalledTimes(1);
 		expect(mock.calls).toHaveLength(3);
+		expect(review).toHaveBeenCalledTimes(1);
+		expect(session.getActiveToolNames()).not.toContain("ask");
+
+		await session.prompt("A user round with no visible reply.");
+		await session.waitForIdle();
+		await waitFor("the empty round to leave the goal pending", () => session.taskGoalState?.phase === "pending");
+		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
+			[objective, oldReply],
+			[objective, undefined],
+		]);
+
+		mock.push({ content: [freshReply] });
+		await session.prompt("A user round with fresh evidence.");
+		await session.waitForIdle();
+		await waitFor("the goal to complete on fresh evidence", () => session.taskGoalState?.phase === "complete");
+		await waitFor("ask to return after completion", () => session.getActiveToolNames().includes("ask"));
+		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
+			[objective, oldReply],
+			[objective, undefined],
+			[objective, freshReply],
+		]);
 		expect(userTexts(session.messages).some(text => text.includes(stale))).toBe(false);
-		expect(session.taskGoalState?.objective).toBe(objective);
 	});
 
 	it("a rewind abort keeps paused and completed goals in their terminal phases", async () => {

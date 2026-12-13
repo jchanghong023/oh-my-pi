@@ -36,7 +36,7 @@ RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" \
     && mkdir -p /usr/local/bun-node-fallback-bin \
     && ln -sf /opt/bun/bin/bun /usr/local/bun-node-fallback-bin/node
 
-# 3. Rust：channel / 组件 / 目标全部以仓库的 rust-toolchain.toml 为准
+# 3. Rust：channel 读取仓库的 rust-toolchain.toml；镜像预装的组件和目标见下方安装命令。
 COPY rust-toolchain.toml /opt/omp-toolchain/
 RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
     && sh /tmp/rustup-init.sh -y --no-modify-path --default-toolchain none --profile minimal \

@@ -78,6 +78,7 @@ describe("bundled agent parsing", () => {
 			["task", "task", "anthropic/sonnet"],
 			["sonic", "smol", "fast/hy3"],
 			["scout", "smol", "fast/hy3"],
+			["scan", "smol", "fast/hy3"],
 			["reviewer", "slow", "codex/sol"],
 		] as const) {
 			const agent = getBundledAgent(name);

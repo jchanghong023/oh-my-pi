@@ -28,8 +28,3 @@ def lstat_path(path: str | PathLike[str]) -> os.stat_result | None:
 def lexical_absolute(path: str | PathLike[str]) -> Path:
     """Collapse lexical components without expanding a home or following links."""
     return Path(os.path.normpath(str(Path(path).absolute())))
-
-
-def stat_identity(value: os.stat_result) -> tuple[int, int]:
-    """Return the device and inode identity of an observed node."""
-    return value.st_dev, value.st_ino

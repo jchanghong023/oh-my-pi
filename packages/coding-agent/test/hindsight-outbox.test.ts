@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -32,9 +32,6 @@ let onRequest: (() => void) | undefined;
 let server: Bun.Server<undefined>;
 const states: HindsightSessionState[] = [];
 
-// Server shutdown plus TempDir removal retries can exceed the 5s hook budget under 16-way parallel load.
-setDefaultTimeout(30_000);
-
 beforeEach(() => {
 	temp = TempDir.createSync("hindsight-outbox-test-");
 	requests = [];
@@ -58,13 +55,14 @@ beforeEach(() => {
 	});
 });
 
+// Windows TempDir removal retries can exceed the default 5s hook budget.
 afterEach(async () => {
 	for (const state of states) state.dispose();
 	states.length = 0;
 	server.stop(true);
 	vi.restoreAllMocks();
 	await temp.remove();
-});
+}, 30_000);
 
 function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a", entries: unknown[] = []) {
 	const settings = Settings.isolated({

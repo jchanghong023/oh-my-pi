@@ -1435,7 +1435,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#taskGoal: TaskGoalSupervisor | undefined;
 	/** Interactive attach is active; repeated `enableTaskGoal()` calls are no-ops. */
 	#taskGoalEnabled = false;
-	/** Undefined until setup is delivered, false after a partial history move, null before any visible reply. */
+	/** Undefined until setup is delivered; false after a partial history move until fresh user input; null without a visible reply. */
 	#taskGoalFinalReply: string | null | false | undefined;
 	/** Terminal repaint hook; the TUI owns its own projection and never sees a generic session event. */
 	#taskGoalOnChange: (() => void) | undefined;
@@ -7819,12 +7819,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		if (typeof this.#taskGoalFinalReply === "string") this.#taskGoalFinalReply = null;
-		const supervisor = this.#taskGoal;
-		if (!this.#taskGoalEnabled || !supervisor?.state) return;
 		const epoch = this.#taskGoalInputEpoch.get(message);
 		if (epoch !== undefined && epoch < this.#taskGoalPauseEpoch) return;
+		// A failed history move detached the supervisor and invalidated the old
+		// reply. Only delivered user input in the current context admits new evidence.
+		const recovering = this.#taskGoalFinalReply === false;
+		if (recovering) {
+			if (this.#activeAgentPromptGeneration !== this.#promptGeneration) return;
+			this.#taskGoalFinalReply = null;
+		}
+		const supervisor = this.#taskGoal;
+		if (!this.#taskGoalEnabled || !supervisor?.state) return;
 		this.#taskGoalInputEpoch.delete(message);
 		supervisor.onUserMessage();
+		if (recovering) supervisor.attach();
 	}
 
 	/** Withdraw a set message that has not reached the model; delivered history stays. */

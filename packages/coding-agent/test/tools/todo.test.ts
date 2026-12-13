@@ -390,9 +390,10 @@ describe("TodoTool lenient argument shapes", () => {
 		[{ op: "append", tasks: ["Second"] }, ['unknown field "tasks"']],
 		[{ op: "append", items: '["Second"]' }, ["Invalid todo arguments"]],
 	] as const)("errors on %j without changing state", async (args, messages) => {
-		const { session, run } = setup(work);
+		const { session, run } = setup(structuredClone(work));
 		const result = await run(args);
 		expect(result.isError).toBe(true);
+		expect(session.getTodoPhases?.()).toEqual(work);
 		const feedback = text(result);
 		for (const message of messages) expect(feedback).toContain(message);
 		if ("op" in args && args.op === "append") {
@@ -400,10 +401,10 @@ describe("TodoTool lenient argument shapes", () => {
 			expect(feedback).toContain('Add "phase"');
 			const example = feedback.match(/\{"op":"append",[^}]+\}/)?.[0];
 			if (!example) throw new Error("No append example in validation feedback");
-			const retry = await setup(work).run(JSON.parse(example));
+			const retry = await run(JSON.parse(example));
 			expect(retry.isError).toBeUndefined();
+			expect(session.getTodoPhases?.()).not.toEqual(work);
 		}
-		expect(session.getTodoPhases?.()).toEqual(work);
 	});
 
 	it("keeps op required and tolerates stray empty items at the schema boundary, deferring to execute", () => {

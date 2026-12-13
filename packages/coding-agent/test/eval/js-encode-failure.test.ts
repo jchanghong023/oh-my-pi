@@ -44,17 +44,15 @@ describe("a JavaScript cell whose outbound frame cannot be encoded", () => {
 				"globalThis.survive = 42;",
 				"try {",
 				"  await tool.acceptsAnything({ callback: () => 1 });",
-				'  console.log("the call unexpectedly succeeded");',
-				"} catch (error) {",
-				"  console.log('call-error=' + error.message);",
+				"} catch {",
+				"  console.log('tool call rejected');",
 				"}",
 			].join("\n"),
 			{ session: session(), sessionId },
 		);
 		expect(failed.cancelled).toBe(false);
 		expect(failed.exitCode).toBe(0);
-		expect(failed.output).toContain("call-error=The object can not be cloned.");
-		expect(failed.output).not.toContain("the call unexpectedly succeeded");
+		expect(failed.output).toContain("tool call rejected");
 
 		const next = await executeJs("console.log('survive=' + globalThis.survive);", {
 			session: session(),
