@@ -52,6 +52,7 @@ packages/ai/test/.temp-images/
 *.db-wal
 
 # Project specific
+/openspec/changes/archive/
 !.omp/
 .omp/plugins/
 .pi_config/
