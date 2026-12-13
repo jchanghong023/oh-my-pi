@@ -106,18 +106,8 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 function Body({ args, result }: ToolRenderProps): ReactNode {
 	const details = detailsRecord(result);
 	const answers = answersOf(details);
-	const notes = notesOf(details);
-	if (answers) {
-		// A timeout that left every required field unanswered records `answers: []`
-		// (older results also set `timedOut`) — there is nothing to list, so show
-		// the outcome text.
-		if (answers.length === 0) {
-			return result ? (
-				<ResultText result={result} maxLines={10} />
-			) : (
-				<Note tone="warn">timed out before an answer — no answer was given</Note>
-			);
-		}
+	if (answers?.length) {
+		const notes = notesOf(details);
 		return (
 			<>
 				<div className="tv-list">
@@ -147,6 +137,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 			</>
 		);
 	}
+	// A timeout with no answers still carries the outcome text.
 	if (result) return <ResultText result={result} maxLines={10} />;
 	const html = str(args.html);
 	if (html === null) return <InvalidArg what="html" />;

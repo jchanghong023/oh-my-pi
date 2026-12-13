@@ -22,6 +22,9 @@ const OVERLAY_SCRIPT = "overlay.js";
 /** Give a panel already showing the owner one local round trip to accept Stop. */
 const PANEL_STOP_ACK_MS = 300;
 
+/** Allow a newly opened panel to boot without carrying a click over to unrelated reopens. */
+const PANEL_OPEN_INTENT_MS = 5_000;
+
 /** What a tab's overlay was last told to show. */
 interface StoredActivity {
 	activity: Exclude<TabActivity, { state: "idle" }>;
@@ -237,7 +240,7 @@ export function installOverlayEvents(
 	acceptStop(request: PanelRequestMap["acceptOverlayStop"][0], port: chrome.runtime.Port): Promise<boolean>;
 } {
 	// Open is consumed by a listening panel or during boot. Keep the tab, not the potentially stale owner.
-	const opened = new Map<number, number>();
+	const opened = new Map<number, { tabId: number; expiresAt: number }>();
 	const offers = new Map<string, { tabId: number; sessionKey: string; port: chrome.runtime.Port; accept(): void }>();
 	// The page may still show the previous tag while Chrome delivers the next activity update.
 	const withDisplayedStopOwner = async (
@@ -309,10 +312,11 @@ export function installOverlayEvents(
 		switch (message.op) {
 			case "open": {
 				const { windowId } = tab;
-				opened.set(windowId, tabId);
+				const intent = { tabId, expiresAt: Date.now() + PANEL_OPEN_INTENT_MS };
+				opened.set(windowId, intent);
 				// Called synchronously so the click in the page still counts as the user gesture `open` requires.
 				chrome.sidePanel.open({ windowId }).catch(() => {
-					if (!deps.hasPanel(windowId) && opened.get(windowId) === tabId) opened.delete(windowId);
+					if (!deps.hasPanel(windowId) && opened.get(windowId) === intent) opened.delete(windowId);
 				});
 				deps.emit({ event: "overlay", windowId, tabId, action: "open" });
 				break;
@@ -339,10 +343,11 @@ export function installOverlayEvents(
 	});
 	return {
 		async takeOpen(windowId) {
-			const tabId = opened.get(windowId);
-			if (tabId === undefined) return null;
+			const intent = opened.get(windowId);
+			if (intent === undefined) return null;
 			opened.delete(windowId);
-			return await sessions.withTabOwner(tabId, session => session ?? null);
+			if (Date.now() >= intent.expiresAt) return null;
+			return await sessions.withTabOwner(intent.tabId, session => session ?? null);
 		},
 		async acceptStop({ token, sessionKey, commandId }, port) {
 			const offer = offers.get(token);

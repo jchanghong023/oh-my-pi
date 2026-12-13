@@ -88,7 +88,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 ## Dialogs & Downloads
 - Native dialogs (no `dialogs` policy): `alert`/`beforeunload` auto-accept; `confirm`/`prompt` block page calls until `handleDialog`.
 - In-page modals: `pageDialogs()` lists active dialogs (`selector` scopes clicks inside); inside `tab.run`, `tab.onDialog(fn)` subscribes to newly shown ones and returns unsubscribe (Chromium).
-- Browser popups (macOS visible/relay): `chromeDialogs()` lists OS popups outside the page; `answerChromeDialog(id, button)` clicks a button (case-insensitive) or `"Escape"` to dismiss. For native `<select>` menus or pickers, use `select`/`fill`.
+- Browser popups (macOS visible/relay): `chromeDialogs()` lists OS popups outside the page; `answerChromeDialog(id, button)` clicks a button (case-insensitive) or `"Escape"` to dismiss. Use `select` for native `<select>` menus and `fill` for date or color input pickers.
 - `waitForDownload` blocks the tab until a download ends → MUST start it and the triggering click in ONE `tab.run`:
   `const dl = tab.waitForDownload(); await tab.click(selector); return await dl;`.
   Check `state === "complete"` before reading `path`. `dir` (cwd-relative) and `filename` move/name the file locally.

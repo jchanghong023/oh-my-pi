@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
 	type FromNativeHost,
 	type OverlayCommand,
@@ -207,6 +207,17 @@ test("Stop follows RPC and collab owners across windows without granting the des
 		ack = Promise.withResolvers();
 		click({ op: "stop", owner: collabOwner }, 17);
 		expect(await ack.promise).toEqual({ tabId: 17, delivered: false });
+
+		// The panel missed this click. A later boot in the same window must choose normally.
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now);
+		try {
+			click({ op: "open" });
+			clock.mockReturnValue(now + 60_000);
+			expect(await overlay.takeOpen(3)).toBeNull();
+		} finally {
+			clock.mockRestore();
+		}
 	} finally {
 		const sessionKeys = (await sessions.list()).map(session => session.sessionKey);
 		for (const key of sessionKeys) await sessions.close(key);
