@@ -16,17 +16,19 @@ import { type Skill, skillCapability } from "../../capability/skill";
 import type { LoadContext, LoadResult } from "../../capability/types";
 import { scanSkillsFromDir } from "../../discovery/helpers";
 import developerTestAgentMd from "../../prompts/agents/developer-test-agent.md" with { type: "text" };
-import { BUNDLED_DEVELOPER_TEST_NAMESPACE, getDeveloperTestAgentRoot } from "./developer-test-agent-resources";
+import { getBundledWorkflowRoot } from "../../spec-driven/bundled-workflows";
 
 export { developerTestAgentMd };
-export { BUNDLED_DEVELOPER_TEST_NAMESPACE, getDeveloperTestAgentRoot } from "./developer-test-agent-resources";
+
+/** Namespace used by bundled stage skills and `skill://` resource URLs. */
+export const BUNDLED_DEVELOPER_TEST_NAMESPACE = "bundled-developer-test-agent";
 
 const PROVIDER_ID = "developer-test-agent";
 
 export async function loadDeveloperTestSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	let root: string;
 	try {
-		root = await getDeveloperTestAgentRoot(ctx.agentDir);
+		root = await getBundledWorkflowRoot("developer-test-agent", ctx.agentDir);
 	} catch (error) {
 		return {
 			items: [],

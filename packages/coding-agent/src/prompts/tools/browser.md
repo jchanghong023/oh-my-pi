@@ -7,10 +7,10 @@ Drive real browser tabs; start with `const tab = await browser.open({ name, url 
 
 ```
 await browser.open({name, url, app, argv, target, viewport, wait_until, dialogs, allowed_domains, init_scripts, downloads, user_agent, insecure, headed, timeout, persist}) → BrowserTab
-await browser.chromeDialogs()  await browser.answerChromeDialog(id, button)  await browser.allowDownloads(origin)
 browser.tab(name) → handle of an already-open tab (sync; never opens)
 await browser.tabs() → managed tabs
 await browser.targets({app?, timeout?}) → [{target, title, url, …}]
+await browser.chromeDialogs()  await browser.answerChromeDialog(id, button)  await browser.allowDownloads(origin)
 await browser.close({name, all, kill, timeout})
 
 BrowserTab (all awaited except id, ref, frame):

@@ -23,34 +23,26 @@ import {
 	removeSessionWorktree,
 	runSessionWorktreeHook,
 	type SessionWorktreeState,
-	type WorktreeExitAction,
-	type WorktreeExitPolicy,
 } from "../../src/session/session-worktree";
 import { managedGitWorktrees } from "../../src/worktree/git-managed";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 const clean: SessionWorktreeState = { dirty: false, moved: false, offBranch: false };
+const allSet: SessionWorktreeState = { dirty: true, moved: true, offBranch: true };
 
 /** Setting overrides under which `/wt` makes linked git worktrees even where ovnfs is installed. */
 const NO_OVNFS = { "ovnfs.path": "/nonexistent/ovnfs" };
 
-const rows: [name: string, policy: WorktreeExitPolicy, state: SessionWorktreeState, expected: WorktreeExitAction][] = [
-	["keep ignores state", "keep", { dirty: true, moved: true, offBranch: true }, "keep"],
-	["ask prompts even when clean", "ask", clean, "prompt"],
-	["remove removes a clean worktree", "remove", clean, "remove"],
-	["remove prompts when dirty", "remove", { ...clean, dirty: true }, "prompt"],
-	["remove prompts when the branch moved", "remove", { ...clean, moved: true }, "prompt"],
-	["remove prompts when HEAD left the branch", "remove", { ...clean, offBranch: true }, "prompt"],
-	[
-		"force removes without prompting whatever the state",
-		"force",
-		{ dirty: true, moved: true, offBranch: true },
-		"remove",
-	],
-];
-
 describe("decideWorktreeExit", () => {
-	it.each(rows)("%s", (_name, policy, state, action) => {
+	it.each([
+		["keep ignores state", "keep", allSet, "keep"],
+		["ask prompts even when clean", "ask", clean, "prompt"],
+		["remove removes a clean worktree", "remove", clean, "remove"],
+		["remove prompts when dirty", "remove", { ...clean, dirty: true }, "prompt"],
+		["remove prompts when the branch moved", "remove", { ...clean, moved: true }, "prompt"],
+		["remove prompts when HEAD left the branch", "remove", { ...clean, offBranch: true }, "prompt"],
+		["force removes without prompting whatever the state", "force", allSet, "remove"],
+	] as const)("%s", (_name, policy, state, action) => {
 		expect(decideWorktreeExit(policy, state)).toBe(action);
 	});
 });
@@ -86,10 +78,12 @@ const exists = (p: string) =>
 		() => false,
 	);
 
+/** Commits a new file `name`; returns the new HEAD. */
 const commitFile = async (cwd: string, name: string) => {
 	await Bun.write(path.join(cwd, name), "x\n");
 	git(cwd, "add", ".");
 	git(cwd, "commit", "-q", "-m", `add ${name}`);
+	return git(cwd, "rev-parse", "HEAD");
 };
 
 /** Gives `repo` its own hooks directory, so the host's global hooks never run, with `script` as `post-checkout`. */
@@ -187,8 +181,7 @@ describe("session worktree helpers (real git)", () => {
 
 	it("keeps the branch at the new commit when the worktree moved", async () => {
 		const wt = await create();
-		await commitFile(wt.path, "new.txt");
-		const tip = git(wt.path, "rev-parse", "HEAD");
+		const tip = await commitFile(wt.path, "new.txt");
 		expect(await inspectSessionWorktree(wt)).toEqual({ ...clean, moved: true });
 		await removeSessionWorktree(wt, true);
 		expect(await exists(wt.path)).toBe(false);
@@ -516,8 +509,7 @@ describe("session worktree helpers (real git)", () => {
 
 	it("removes a confirmed dirty worktree, keeps a moved branch, and names it in the resume note", async () => {
 		const wt = await create();
-		await commitFile(wt.path, "work.txt");
-		const tip = git(wt.path, "rev-parse", "HEAD");
+		const tip = await commitFile(wt.path, "work.txt");
 		await Bun.write(path.join(wt.path, "dirty.txt"), "d\n");
 		const plan = await planWorktreeExit(
 			[wt],
@@ -536,8 +528,7 @@ describe("session worktree helpers (real git)", () => {
 
 	it("force-removes a dirty worktree without prompting, even after late edits, and keeps a moved branch", async () => {
 		const wt = await create();
-		await commitFile(wt.path, "work.txt");
-		const tip = git(wt.path, "rev-parse", "HEAD");
+		const tip = await commitFile(wt.path, "work.txt");
 		await Bun.write(path.join(wt.path, "dirty.txt"), "d\n");
 		const plan = await planWorktreeExit(
 			[wt],
@@ -760,8 +751,7 @@ describe("session worktree helpers (ovnfs checkout)", () => {
 
 	it("copies a moved checkout's branch into the source repo before removing it", async () => {
 		const wt = await createSessionWorktree(repo, settings, branch);
-		await commitFile(wt.path, "work.txt");
-		const tip = git(wt.path, "rev-parse", "HEAD");
+		const tip = await commitFile(wt.path, "work.txt");
 		expect(await inspectSessionWorktree(wt)).toEqual({ ...clean, moved: true });
 
 		await removeSessionWorktree(wt, true);

@@ -17,8 +17,6 @@ import { SUPERPOWERS_SCRIPT_PATHS } from "./bundled-workflow-inventory";
 import { getBundledWorkflowRoot } from "./bundled-workflows";
 import { runSupervisedProcess } from "./process-supervisor";
 
-export { SUPERPOWERS_SCRIPT_PATHS };
-
 /** Capture for SDK calls, inherit output for streaming, or also inherit terminal input. */
 export type SuperpowersProcessIO = "capture" | "stream" | "terminal";
 

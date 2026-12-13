@@ -12,7 +12,7 @@ import type { JSXNode, UiEvent } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../../tools/output-meta-format";
-import { stripOutputNotice, stripRawOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
+import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
 import { readShellWord } from "../../tools/shell-tokenize";
 import {
 	type BashAccess,
@@ -36,6 +36,7 @@ import {
 	RunOutput,
 	type RunState,
 	shellLineText,
+	stripRawOutputNotice,
 } from "./run";
 
 /** Shell result details the presenter reads. */

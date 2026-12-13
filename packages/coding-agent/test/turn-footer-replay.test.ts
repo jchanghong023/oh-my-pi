@@ -52,7 +52,7 @@ afterAll(() => resetSettingsForTest());
 
 describe("rebuilt transcript turn footers", () => {
 	it("gives every turn's answer its footer, with that turn's totals", () => {
-		const ctx = createInteractiveModeContext({ settings: Settings.isolated({ "display.showTokenUsage": true }) });
+		const ctx = createInteractiveModeContext();
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
 		helpers.renderSessionContext({

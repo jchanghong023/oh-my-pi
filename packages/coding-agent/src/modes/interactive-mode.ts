@@ -2977,16 +2977,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			...slashIconFields("extension"),
 			getArgumentCompletions: cmd.getArgumentCompletions,
 		}));
-		const customCommands: SlashCommand[] = [];
-		for (const loaded of this.session.customCommands) {
+		const customCommands: SlashCommand[] = this.session.customCommands.map(loaded => {
 			const complete = loaded.command.getArgumentCompletions?.bind(loaded.command);
-			customCommands.push({
+			return {
 				name: loaded.command.name,
 				description: `${loaded.command.description} (${loaded.source})`,
 				...slashIconFields(loaded.path.startsWith("mcp:") ? "mcp" : "prompt"),
 				getArgumentCompletions: complete && (prefix => complete(prefix, this.sessionManager.getCwd())),
-			});
-		}
+			};
+		});
 		this.skillCommands.clear();
 		const skillCommandList: SlashCommand[] = [];
 		if (this.session.skillsSettings?.enableSkillCommands !== false) {
@@ -3023,17 +3022,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		const fileCommands = this.session.slashCommands;
 		this.fileSlashCommands = new Set(fileCommands.map(cmd => cmd.name));
 		const promptIcon = slashIconFields("prompt");
-		const fileSlashCommands: SlashCommand[] = [];
-		for (const cmd of fileCommands) {
+		const fileSlashCommands: SlashCommand[] = fileCommands.map(cmd => {
 			const argumentHint = cmd.argumentHint ? replaceTabs(cmd.argumentHint).replace(/[\r\n]+/g, " ") : undefined;
-			fileSlashCommands.push({
+			return {
 				name: cmd.name,
 				description: cmd.description,
 				...promptIcon,
 				argumentHint,
 				getInlineHint: argumentHint ? buildStaticInlineHint(argumentHint) : undefined,
-			});
-		}
+			};
+		});
 		// Commands and aliases resolve before template expansion: skip templates any command token shadows.
 		const commands = [...this.#pendingSlashCommands, ...fileSlashCommands];
 		addTuiTerminalSlashCommand(

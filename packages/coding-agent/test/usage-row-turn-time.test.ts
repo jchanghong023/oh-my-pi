@@ -1,6 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -43,7 +42,7 @@ function assistantMessage(overrides: Partial<AssistantFixture> = {}): AssistantF
 	};
 }
 
-const userMessage = (): UserMessage => ({ role: "user", content: "build it", timestamp: PROMPT_AT });
+const userMessage = (): AgentMessage => ({ role: "user", content: "build it", timestamp: PROMPT_AT });
 const developer = (synthetic: boolean, userInitiated?: boolean): AgentMessage => ({
 	role: "developer",
 	content: "continue",

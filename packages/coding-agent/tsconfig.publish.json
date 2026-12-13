@@ -28,7 +28,6 @@
 		"src/openwiki/native-vcs.test.ts",
 		"src/openwiki/research-tools.ts",
 		"src/openwiki/visualizer/assets.ts",
-		"src/openwiki/visualizer/assets.generated.ts",
-		"../../vendor/openwiki/src/visualize/client.ts"
+		"src/openwiki/visualizer/assets.generated.ts"
 	]
 }

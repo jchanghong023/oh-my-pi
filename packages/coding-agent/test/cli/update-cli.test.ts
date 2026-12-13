@@ -218,7 +218,6 @@ describe("runUpdateCommand version source", () => {
 			const ompPath = path.join(await isolatePath(), "omp");
 			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
 			await fs.chmod(ompPath, 0o755);
-			const next = "#!/bin/sh\necho omp/999.0.0\n";
 			const host = await currentBuildHost();
 			const logs = quiet();
 			const binaryName = await cnbBinaryNameForHost(host);

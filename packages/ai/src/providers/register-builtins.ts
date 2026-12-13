@@ -50,8 +50,10 @@ function hasFinalResult(
 }
 
 /**
- * Provider-specific idle behavior. Caller options and environment overrides
- * take precedence over the defaults.
+ * floor used when neither caller option nor env var pins a value. Generic env
+ * vars (`PI_STREAM_FIRST_EVENT_TIMEOUT_MS`, `PI_STREAM_IDLE_TIMEOUT_MS`) still
+ * take precedence unless a provider opts into OpenAI-family idle flooring for
+ * local backends that users historically tuned with `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`.
  */
 interface StreamLimits {
 	defaultFirstEventTimeoutMs?: number;
@@ -127,18 +129,8 @@ function forwardStream<TApi extends Api>(
 				? 0
 				: (options.streamFirstEventTimeoutMs ??
 					(limits?.openAIIdleEnvFloorsFirstEvent
-						? getOpenAIStreamFirstEventTimeoutMs(
-								idleTimeoutMs,
-								limits?.defaultFirstEventTimeoutMs,
-								undefined,
-								options.streamIdleTimeoutMs !== undefined,
-							)
-						: getStreamFirstEventTimeoutMs(
-								idleTimeoutMs,
-								limits?.defaultFirstEventTimeoutMs,
-								undefined,
-								options.streamIdleTimeoutMs !== undefined,
-							)));
+						? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, limits.defaultFirstEventTimeoutMs)
+						: getStreamFirstEventTimeoutMs(idleTimeoutMs, limits?.defaultFirstEventTimeoutMs)));
 			// Providers with a server-driven local tool bridge (e.g. the Cursor
 			// exec channel) mark their stream busy while a local tool runs; the
 			// watchdog must not read that silence as a provider stall (#4593).

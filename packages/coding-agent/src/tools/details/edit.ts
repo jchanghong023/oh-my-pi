@@ -1,4 +1,4 @@
-import { type EditInspection, editInspect } from "@oh-my-pi/pi-natives";
+import { editInspect } from "@oh-my-pi/pi-natives";
 import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { FileDiagnosticsResult } from "./lsp";
 import type { FormattedWrite } from "./write";
@@ -252,12 +252,16 @@ export function getEditInputSourcePaths(input: string, resolvedMode?: EditMode):
 	return paths;
 }
 
-/** One entry per file of a native edit inspection, delete and move intents folded in; shared with the TUI presenter. */
-export function inspectionFileEntries(inspection: EditInspection): InspectedInputEntry[] {
+/** Read-only display inspection. Historical headers must never be passed to the live edit engine. */
+export function displayInputFileEntries(mode: EditMode, input: string): InspectedInputEntry[] {
+	if (mode === "sloppy" && patchInputDialect(input) === "historical_sloppy") {
+		return Array.from(new Set(patchInputPaths(input, "historical_sloppy")), path => ({ path }));
+	}
+	const inspection = editInspect(mode, JSON.stringify({ input }));
 	const entries = new Map<string, InspectedInputEntry>();
 	for (const path of inspection.paths) entries.set(path, { path });
 	for (const intent of inspection.fileOps) {
-		const entry: InspectedInputEntry = entries.get(intent.path) ?? { path: intent.path };
+		const entry = entries.get(intent.path) ?? { path: intent.path };
 		if (intent.kind === "delete") {
 			entry.op = "delete";
 		} else if (intent.kind === "move") {
@@ -267,12 +271,4 @@ export function inspectionFileEntries(inspection: EditInspection): InspectedInpu
 		entries.set(intent.path, entry);
 	}
 	return [...entries.values()];
-}
-
-/** Read-only display inspection. Historical headers must never be passed to the live edit engine. */
-export function displayInputFileEntries(mode: EditMode, input: string): InspectedInputEntry[] {
-	if (mode === "sloppy" && patchInputDialect(input) === "historical_sloppy") {
-		return Array.from(new Set(patchInputPaths(input, "historical_sloppy")), path => ({ path }));
-	}
-	return inspectionFileEntries(editInspect(mode, JSON.stringify({ input })));
 }

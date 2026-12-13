@@ -263,9 +263,6 @@ export function buildGatewayApiKeyResolver(
 	peer: string,
 	onResolvedKey?: (resolved: ResolvedApiKey) => void,
 ): ApiKeyResolver {
-	if (initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined) {
-		return ({ error }) => (error === undefined ? initialKey : undefined);
-	}
 	const { storage } = opts;
 	let lastKey = initialKey.apiKey;
 	// One resolver serves many requests, and they fail out of order, so the
@@ -273,6 +270,9 @@ export function buildGatewayApiKeyResolver(
 	const provenance = createOAuthProvenance();
 	provenance.record(initialKey);
 	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
+		if (initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined) {
+			return error === undefined ? initialKey : undefined;
+		}
 		const sig = signal ?? requestSignal;
 		// Only the bearer the failed request actually sent names the rejected
 		// token; a caller that cannot report it keeps the previous behaviour.

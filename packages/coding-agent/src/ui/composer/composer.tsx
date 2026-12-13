@@ -738,7 +738,7 @@ export class Composer {
 		this.#stepHistory("undo");
 	}
 
-	#snapshot(): VimSnapshot & { document: AtomDocument } {
+	#snapshot(): VimSnapshot {
 		const document = this.#document.peek();
 		return { text: document.text, cursor: this.#cursor(), document, media: this.#snapshotNestedMedia(document) };
 	}

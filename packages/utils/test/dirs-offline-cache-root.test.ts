@@ -1,5 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -12,131 +11,24 @@ import {
 	setProfile,
 } from "@oh-my-pi/pi-utils/dirs";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
-import { saveEnv } from "./helpers/Uutils2";
-
-const SHM_ROOT = path.join("/dev/shm");
-const UID = 1234;
-const ENV_KEYS = [
-	"OMP_OFFLINE",
-	"OMP_CONFIG_ROOT",
-	"PI_CONFIG_DIR",
-	"OMP_PROFILE",
-	"PI_PROFILE",
-	"PI_CODING_AGENT_DIR",
-	"PI_NATIVES_DIR",
-	"XDG_DATA_HOME",
-	"XDG_STATE_HOME",
-	"XDG_CACHE_HOME",
-] as const;
-
-/** Replace the read-only `process.platform` with a mutable stub and restore it afterwards. */
-function stubPlatform(initial: NodeJS.Platform): { set(value: NodeJS.Platform): void; restore(): void } {
-	const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
-	let value = initial;
-	Object.defineProperty(process, "platform", {
-		configurable: true,
-		enumerable: descriptor?.enumerable ?? true,
-		get: () => value,
-	});
-	return {
-		set(next) {
-			value = next;
-		},
-		restore() {
-			if (descriptor) Object.defineProperty(process, "platform", descriptor);
-		},
-	};
-}
-
-interface VirtualEntry {
-	mode: number;
-	uid: number;
-}
-
-const DIRECTORY_MODE = 0o040000;
-
-/**
- * In-memory stand-in for `/dev/shm` so the Linux intranet-cache rules can be
- * exercised on any host without creating real shared-memory files.
- */
-function createVirtualSharedMemory(rootUid = 0, rootMode = DIRECTORY_MODE | 0o41777) {
-	const entries = new Map<string, VirtualEntry>();
-	const entryKey = (target: fs.PathLike) => path.normalize(String(target));
-	entries.set(entryKey(SHM_ROOT), { mode: rootMode, uid: rootUid });
-
-	const lstat = spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike) => {
-		const entry = entries.get(entryKey(target));
-		if (!entry) {
-			const error = new Error(`ENOENT: ${String(target)}`) as NodeJS.ErrnoException;
-			error.code = "ENOENT";
-			throw error;
-		}
-		return {
-			mode: entry.mode,
-			uid: entry.uid,
-			isDirectory: () => (entry.mode & DIRECTORY_MODE) === DIRECTORY_MODE,
-			isSymbolicLink: () => false,
-		} as unknown as fs.Stats;
-	}) as typeof fs.lstatSync);
-
-	const mkdir = spyOn(fs, "mkdirSync").mockImplementation(((
-		target: fs.PathLike,
-		options?: fs.Mode | fs.MakeDirectoryOptions,
-	) => {
-		const key = entryKey(target);
-		if (entries.has(key)) {
-			const error = new Error(`EEXIST: ${String(target)}`) as NodeJS.ErrnoException;
-			error.code = "EEXIST";
-			throw error;
-		}
-		const modeOption = typeof options === "object" ? options.mode : undefined;
-		const mode = typeof modeOption === "number" ? modeOption : typeof options === "number" ? options : 0o777;
-		entries.set(key, { mode: DIRECTORY_MODE | (mode & 0o777), uid: UID });
-	}) as typeof fs.mkdirSync);
-
-	return { entries, lstat, mkdir };
-}
-
-function stubUid(value: number): () => void {
-	const names = ["getuid", "geteuid"] as const;
-	const descriptors = names.map(name => [name, Object.getOwnPropertyDescriptor(process, name)] as const);
-	for (const name of names)
-		Object.defineProperty(process, name, { configurable: true, writable: true, value: () => value });
-	return () => {
-		for (const [name, descriptor] of descriptors) {
-			if (descriptor) Object.defineProperty(process, name, descriptor);
-			else Reflect.deleteProperty(process, name);
-		}
-	};
-}
+import { DIRECTORY_MODE, mockSharedMemory, SHM_ROOT, UID, type VirtualSharedMemory } from "./helpers/offline-cache";
 
 describe("Linux intranet cache root (/dev/shm)", () => {
 	let configRoot = "";
-	let restoreEnv: () => void;
 	let restoreDirs: () => void;
-	let restoreUid: () => void;
-	let platform: ReturnType<typeof stubPlatform>;
-	let shm: ReturnType<typeof createVirtualSharedMemory>;
+	let shm: VirtualSharedMemory;
 	let privateRoot = "";
 
 	beforeEach(() => {
 		restoreDirs = __saveDirsForTests();
-		restoreEnv = saveEnv(...ENV_KEYS);
-		for (const key of ENV_KEYS) delete process.env[key];
+		shm = mockSharedMemory();
 		configRoot = path.join(os.tmpdir(), `omp-shm-test-${Snowflake.next()}`);
 		privateRoot = path.join(SHM_ROOT, `omp-${UID}`);
-		shm = createVirtualSharedMemory();
-		restoreUid = stubUid(UID);
-		platform = stubPlatform("linux");
 		__resetDirsFromEnvForTests();
 	});
 
 	afterEach(() => {
-		platform.restore();
-		shm.lstat.mockRestore();
-		shm.mkdir.mockRestore();
-		restoreUid();
-		restoreEnv();
+		shm.restore();
 		restoreDirs();
 		refreshDirsFromEnv();
 	});
@@ -207,7 +99,7 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 	});
 
 	it("keeps the configured root on non-Linux platforms", () => {
-		platform.set("darwin");
+		shm.platform = "darwin";
 		process.env.OMP_OFFLINE = "1";
 		process.env.OMP_CONFIG_ROOT = configRoot;
 		refreshDirsFromEnv();

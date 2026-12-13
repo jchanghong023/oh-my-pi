@@ -1119,13 +1119,7 @@ export class Agent {
 		if (messages.length === 0) return messages;
 		const runController = this.#abortController;
 		if (!prepare) {
-			this.#queuedMessageDeliveries.add({
-				queue,
-				controller: runController,
-				messages,
-				next: 0,
-				additional: [],
-			});
+			this.#queuedMessageDeliveries.add({ queue, controller: runController, messages, next: 0, additional: [] });
 			this.#emitQueueChanged();
 			return messages;
 		}

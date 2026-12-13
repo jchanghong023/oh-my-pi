@@ -172,14 +172,6 @@ function fileTargets(name: string, fields: Fields): string[] {
 		if (paths.length) return paths;
 	}
 	if (single) return [single];
-	if (Array.isArray(fields.files)) {
-		return fields.files.flatMap(item => {
-			if (typeof item === "string") return item.trim() ? [item] : [];
-			const nested = fieldsOf(item);
-			const path = firstText(nested.path, nested.file, nested.file_path);
-			return path ? [path] : [];
-		});
-	}
 	return [];
 }
 

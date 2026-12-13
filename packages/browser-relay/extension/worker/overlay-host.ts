@@ -347,7 +347,7 @@ export function installOverlayEvents(
 			if (intent === undefined) return null;
 			opened.delete(windowId);
 			if (Date.now() >= intent.expiresAt) return null;
-			return await sessions.withTabOwner(intent.tabId, session => session ?? null);
+			return (await sessions.forTab(intent.tabId)) ?? null;
 		},
 		async acceptStop({ token, sessionKey, commandId }, port) {
 			const offer = offers.get(token);

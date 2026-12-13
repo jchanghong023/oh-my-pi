@@ -749,7 +749,7 @@ function reasoningItemId(part: ThinkingContent): string {
  * the wire: third-party clients validate the `call_id` charset
  * (`^[a-zA-Z0-9_-]+$`) or echo it to other backends, and `|` fails both.
  */
-export function wireCallId(id: string): string {
+function wireCallId(id: string): string {
 	const sep = id.indexOf("|");
 	return sep >= 0 ? id.slice(0, sep) : id;
 }

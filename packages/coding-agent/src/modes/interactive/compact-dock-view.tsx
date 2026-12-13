@@ -31,8 +31,6 @@ export interface CompactRow {
 	readonly iconRunning?: boolean;
 }
 
-const empty = () => [];
-
 /** Widest content tag (`cancel`/`failed`), pinned so rows never re-align between frames. */
 const COMPACT_TAG_WIDTH = 6;
 
@@ -57,10 +55,10 @@ export function mountCompactDock(
 	native: Accessor<boolean>,
 	visible: Accessor<boolean>,
 	columns: Accessor<number>,
-	activity: (width: number) => readonly CompactRow[] = empty,
-	diff: (width: number) => readonly string[] = empty,
-	onInterrupt: () => void = () => {},
-	head: Accessor<string | undefined> = () => undefined,
+	activity: (width: number) => readonly CompactRow[],
+	diff: (width: number) => readonly string[],
+	onInterrupt: () => void,
+	head: Accessor<string | undefined>,
 ): () => void {
 	const revision = signal(0);
 	const paint = (render: (width: number) => readonly string[]) => (width: number) => {

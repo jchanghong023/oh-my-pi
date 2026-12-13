@@ -688,9 +688,9 @@ export type ToolName = BuiltinToolName;
  * reconcile. Memory-backend tools other than `learn` follow `memory.backend` through
  * the memory backend's own tool replacement instead.
  */
-export const SETTINGS_GATED_BUILTIN_TOOL_NAMES = (Object.keys(BUILTIN_TOOLS) as (keyof typeof BUILTIN_TOOLS)[]).filter(
-	name => name === "learn" || !(MEMORY_BACKEND_TOOL_NAMES as readonly string[]).includes(name),
-);
+export const SETTINGS_GATED_BUILTIN_TOOL_NAMES: readonly BuiltinToolName[] = (
+	Object.keys(BUILTIN_TOOLS) as BuiltinToolName[]
+).filter(name => name === "learn" || !(MEMORY_BACKEND_TOOL_NAMES as readonly string[]).includes(name));
 
 /** Built-in tool selection {@link createTools} constructs for a session under its current settings. */
 export interface BuiltinToolPlan {

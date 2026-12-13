@@ -10,6 +10,7 @@ import {
 	type ToNativeHost,
 	type WorkerToPanel,
 } from "../extension/messages";
+import { overlayOpenKeepsCurrent } from "../extension/panel/sessions/index";
 import { installOverlayEvents, setActivity } from "../extension/worker/overlay-host";
 import { PanelHub } from "../extension/worker/panel-hub";
 import { RPC_ABORT_LINE, RpcSessions } from "../extension/worker/rpc-sessions";
@@ -223,4 +224,26 @@ test("Stop follows RPC and collab owners across windows without granting the des
 		for (const key of sessionKeys) await sessions.close(key);
 		restoreChrome();
 	}
+});
+
+const collab = { kind: "collab", id: "room-1" } as const;
+const rpc = { kind: "rpc", id: "panel-chat" } as const;
+
+test("an overlay Open keeps the chat the panel shows when that chat owns the tab", () => {
+	// A collaboration chat working in tab 7 must not be replaced by an older RPC session that still lists it.
+	expect(overlayOpenKeepsCurrent(collab, [7, 8], "older-chat", 7)).toBe(true);
+	// The worker's owner is authoritative for RPC, even when the panel's stored tabs are stale or empty.
+	expect(overlayOpenKeepsCurrent(rpc, [7], "panel-chat", 7)).toBe(true);
+	expect(overlayOpenKeepsCurrent(rpc, [8], "panel-chat", 7)).toBe(true);
+	expect(overlayOpenKeepsCurrent(rpc, undefined, "panel-chat", 7)).toBe(true);
+});
+
+test("an overlay Open moves to the tab's owner when it is another chat", () => {
+	expect(overlayOpenKeepsCurrent(collab, [8], "older-chat", 7)).toBe(false);
+	expect(overlayOpenKeepsCurrent(collab, undefined, "older-chat", 7)).toBe(false);
+	// A tab another chat took over must move to that chat even if the old chat still lists it.
+	expect(overlayOpenKeepsCurrent(rpc, [7], "new-chat", 7)).toBe(false);
+	expect(overlayOpenKeepsCurrent(rpc, [8], "older-chat", 7)).toBe(false);
+	expect(overlayOpenKeepsCurrent(rpc, undefined, "older-chat", undefined)).toBe(false);
+	expect(overlayOpenKeepsCurrent(null, undefined, "older-chat", 7)).toBe(false);
 });

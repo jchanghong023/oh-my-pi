@@ -27,6 +27,7 @@ class FakeWorker implements PanelWorker {
 	readonly sent: Sent[] = [];
 	readonly closed: string[] = [];
 	#listeners = new Set<(event: PanelEvent) => void>();
+	acceptOverlayStop = true;
 	onSend?: (command: Sent) => void;
 
 	request: PanelWorker["request"] = async (op, fields) => {
@@ -36,6 +37,7 @@ class FakeWorker implements PanelWorker {
 			this.onSend?.(command);
 		}
 		if (op === "acceptOverlayStop" && "commandId" in fields && typeof fields.commandId === "string") {
+			if (!this.acceptOverlayStop) return false as never;
 			const command: Sent = { type: "abort_and_restore_queue", id: fields.commandId };
 			this.sent.push(command);
 			this.onSend?.(command);
@@ -168,31 +170,43 @@ it("ignores other sessions and coalesces refreshes while one fetch is in flight"
 	expect(worker.last("get_entries").since).toBe("e3");
 });
 
-it.each(["composer", "overlay"])(
-	"steers with image attachments and restores the queue on an acknowledged %s Stop",
-	async source => {
-		const { worker, session, snap } = await attached();
-		const image = { type: "image" as const, data: "iVBORw0K", mimeType: "image/png" };
-		session.prompt("what is this?", [image]);
-		expect(worker.last("prompt")).toMatchObject({
-			message: "what is this?",
-			images: [image],
-			streamingBehavior: "steer",
-		});
+it("steers with image attachments and restores the queue only after stop is acknowledged", async () => {
+	const { worker, session, snap } = await attached();
+	const image = { type: "image" as const, data: "iVBORw0K", mimeType: "image/png" };
+	session.prompt("what is this?", [image]);
+	expect(worker.last("prompt")).toMatchObject({
+		message: "what is this?",
+		images: [image],
+		streamingBehavior: "steer",
+	});
 
-		const stop = session.abort(source === "overlay" ? "stop-offer" : undefined);
-		expect(snap().state?.isAborting).toBe(true);
-		worker.respond("abort_and_restore_queue", {
-			steering: [{ text: "fix the header" }],
-			followUp: [{ text: "then deploy", images: [image] }],
-		});
-		expect(await stop).toEqual([
-			{ text: "fix the header", images: [] },
-			{ text: "then deploy", images: [image] },
-		]);
-		expect(snap().state?.isAborting).toBeUndefined();
-	},
-);
+	const stop = session.abort();
+	expect(snap().state?.isAborting).toBe(true);
+	worker.respond("abort_and_restore_queue", {
+		steering: [{ text: "fix the header" }],
+		followUp: [{ text: "then deploy", images: [image] }],
+	});
+	expect(await stop).toEqual([
+		{ text: "fix the header", images: [] },
+		{ text: "then deploy", images: [image] },
+	]);
+	expect(snap().state?.isAborting).toBeUndefined();
+});
+
+it("sends an overlay Stop through its offer and restores the queue on acknowledgment", async () => {
+	const { worker, session } = await attached();
+	const stop = session.abort("stop-offer");
+	worker.respond("abort_and_restore_queue", { steering: [{ text: "fix" }], followUp: [] });
+	expect(await stop).toEqual([{ text: "fix", images: [] }]);
+});
+
+it("restores nothing when the worker no longer offers the overlay Stop", async () => {
+	const { worker, session, snap } = await attached();
+	worker.acceptOverlayStop = false;
+	expect(await session.abort("stale-offer")).toEqual([]);
+	expect(worker.sent.some(command => command.type === "abort_and_restore_queue")).toBe(false);
+	expect(snap().state?.isAborting).toBeUndefined();
+});
 
 it("queues RPC dialogs, encodes answers by type, and handles withdrawn or unsupported forms", async () => {
 	const { worker, session, snap } = await attached();

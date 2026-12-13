@@ -26,22 +26,8 @@ it("prints the OMP license with CLI, OpenWiki and native notices on the exact to
 
 	expect(exitCode).toBe(0);
 	expect(stderr).toBe("");
-	const header = "OMP License and Third-Party Notices\n\n";
-	expect(stdout.startsWith(header)).toBe(true);
-	const at = (text: string) => stdout.indexOf(text.trimEnd());
-	const licenseAt = at(license);
-	const cliAt = at(cliNotices);
-	const nativesAt = at(nativesNotices);
-	expect(licenseAt).toBe(header.length);
-	expect(cliAt).toBeGreaterThan(licenseAt);
-	expect(nativesAt).toBeGreaterThan(cliAt);
-	for (const text of vendorTexts) {
-		const vendorAt = at(text.replace(/[ \t]+$/gm, ""));
-		expect(vendorAt).toBeGreaterThan(cliAt);
-		expect(vendorAt).toBeLessThan(nativesAt);
-	}
-	expect(stdout).toContain("MPL-2.0 OR Apache-2.0");
-	expect(stdout).toContain("Mozilla Public License Version 2.0");
-	expect(stdout).toContain("Apache License");
-	expect(stdout.endsWith(`${nativesNotices.trimEnd()}\n`)).toBe(true);
+	const sections = [license, cliNotices, nativesNotices].map(text => text.trimEnd());
+	expect(stdout).toBe(`OMP License and Third-Party Notices\n\n${sections.join("\n\n")}\n`);
+	// The shipped CLI notices embed the vendored OpenWiki materials they cite.
+	for (const text of vendorTexts) expect(cliNotices).toContain(text.replace(/[ \t]+$/gm, ""));
 });

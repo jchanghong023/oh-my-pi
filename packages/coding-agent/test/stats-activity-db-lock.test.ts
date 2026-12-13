@@ -5,7 +5,15 @@ import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import { getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { loadDailyActivity } from "../src/stats/activity-client";
 import type { StatsActivityWorkerOutbound } from "../src/stats/activity-protocol";
+
 import { useStatsSandbox } from "./helpers/Ucodingagen29";
+
+useStatsSandbox(closeDb, STATS_BUSY_TIMEOUT_MS_ENV);
+beforeEach(async () => {
+	await initDb();
+	insertMessageStats([request(Date.now() - 60 * 60_000)]);
+	closeDb();
+});
 
 function request(timestamp: number): MessageStats {
 	return {
@@ -51,15 +59,6 @@ function requests(event: StatsActivityWorkerOutbound | undefined): number {
 }
 
 describe("/usage activity load", () => {
-	useStatsSandbox(closeDb, STATS_BUSY_TIMEOUT_MS_ENV);
-
-	beforeEach(async () => {
-		await initDb();
-		insertMessageStats([request(Date.now() - 60 * 60_000)]);
-		// The worker runs in a fresh process: no connection of its own is open yet.
-		closeDb();
-	});
-
 	it("paints the stored history while another process holds the write lock", async () => {
 		// The sync's connection would otherwise wait out the production 5s busy
 		// timeout before failing; the worker inherits this from the environment.

@@ -25,8 +25,6 @@ const DESCRIPTION = "Bundled OpenSpec and Superpowers skills";
 // Lowest priority: any authored user/project skill with the same name wins.
 const PRIORITY = 1;
 
-export { BUNDLED_WORKFLOW_DISCOVERY_NAMES };
-
 type BundledWorkflow = (typeof BUNDLED_WORKFLOW_DISCOVERY_NAMES)[number];
 
 async function loadWorkflowSkills(ctx: LoadContext, workflow: BundledWorkflow): Promise<LoadResult<Skill>> {

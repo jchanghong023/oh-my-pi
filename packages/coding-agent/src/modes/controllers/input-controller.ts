@@ -143,7 +143,8 @@ const REMOTE_CLIPBOARD_STATUS =
 	"Clipboard here belongs to the SSH host — use your terminal's paste shortcut to paste from your machine";
 
 /**
- * Keep secret-bearing commands and terminal goal-queue submissions out of history.
+ * Slash commands that may carry secrets in their arguments should never be
+ * persisted to history.
  *
  * - /login accepts three callback forms (redirect URL, query string, raw auth
  *   code) — all can contain OAuth code=/state= params.
@@ -162,6 +163,7 @@ export function shouldSkipHistory(slashText: string): boolean {
 	const sep = firstWs === -1 ? firstColon : firstColon === -1 ? firstWs : Math.min(firstWs, firstColon);
 	const name = sep === -1 ? body : body.slice(0, sep);
 	const hasArgs = sep !== -1;
+	// Terminal goal-queue submissions also stay out of history.
 	if (name === "goal-queue") return true;
 	// /login <anything> — parseCallbackInput() accepts redirect URLs, query
 	// strings (?code=...), and raw auth codes, all of which carry secrets.
@@ -674,12 +676,12 @@ export class InputController {
 	}
 
 	/**
-	 * Dispatches `text` as a prompt (queued while streaming, sent directly when idle).
+	 * Dispatches `text` as a steering prompt (queued behind a running turn, sent directly when idle).
+	 * The forwarding callback shares the draft recovery path with dispatch.
 	 * LoopN dispatch shares the compaction queue's admission and cancellation rules.
 	 */
-	async #dispatchMainPrompt(
+	async #promptSteer(
 		text: string,
-		streamingBehavior: "steer" | "followUp",
 		richText: readonly RichTextPart[] | undefined,
 		images: ImageContent[] | undefined,
 		imageLinks: readonly (string | undefined)[] | undefined,
@@ -694,7 +696,7 @@ export class InputController {
 				text,
 				() =>
 					this.ctx.session.prompt(text, {
-						streamingBehavior,
+						streamingBehavior: "steer",
 						images,
 						audios,
 						richText,
@@ -2098,7 +2100,6 @@ export class InputController {
 				return;
 			}
 
-			const streamingBehavior = "steer";
 			// Skill commands follow the same Enter queueing rules as free text.
 			// During compaction, queue immediately so bash/python/loop-mode branches do
 			// not consume the skill before the compaction-resume path re-parses it.
@@ -2110,10 +2111,10 @@ export class InputController {
 				}
 				if (this.ctx.session.isCompacting) {
 					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-					this.ctx.queueCompactionMessage(text, streamingBehavior, images, { richText });
+					this.ctx.queueCompactionMessage(text, "steer", images, { richText });
 					return;
 				}
-				if (await this.#invokeSkillCommand(text, streamingBehavior, inputImages, inputImageLinks, { richText })) {
+				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, { richText })) {
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -2171,7 +2172,7 @@ export class InputController {
 				// LoopN's first item is literal: arm it now and mark the queued entry so
 				// the drain sends it as prompt text instead of running it as a command.
 				if (loopNEntry) this.ctx.setLoopPrompt(text);
-				this.ctx.queueCompactionMessage(text, streamingBehavior, images, {
+				this.ctx.queueCompactionMessage(text, "steer", images, {
 					richText,
 					// Enter already reset the editor; text there now is newer typing.
 					preserveDraft: true,
@@ -2199,7 +2200,8 @@ export class InputController {
 				return;
 			}
 
-			// prompt() expands templates and queues into the active turn.
+			// If streaming, use prompt() with steer behavior
+			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.ctx.session.isStreaming) {
 				this.ctx.composer.addToHistory(text, richText);
 				// Enter already cleared the editor synchronously. A later clear here
@@ -2209,9 +2211,8 @@ export class InputController {
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
 				// the streaming/queue path.
-				await this.#dispatchMainPrompt(
+				await this.#promptSteer(
 					text,
-					streamingBehavior,
 					richText,
 					images,
 					inputImageLinks,
@@ -2252,8 +2253,11 @@ export class InputController {
 				// Include any pending images from clipboard paste
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				// Render user message immediately, then let session events catch up.
-				// A background turn can start before submitInteractiveInput dispatches
-				// this message. Keep the same queueing behavior as a streaming Enter.
+				// Tag the submission as "steer": this is a normal Enter the controller
+				// believed was idle, but a background turn can start in the gap before
+				// `submitInteractiveInput` dispatches it. Steering matches the
+				// streaming-branch Enter (above) and keeps the message from throwing
+				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
 					{
 						text,
@@ -2261,7 +2265,7 @@ export class InputController {
 						images,
 						imageLinks: inputImageLinks,
 						audios: inputAudios,
-						streamingBehavior,
+						streamingBehavior: "steer",
 						...(loopNCycle ? this.uiHelpers.loopNPromptOptions(loopNCycle) : {}),
 					},
 					{ clearEditor: false },
@@ -2272,15 +2276,15 @@ export class InputController {
 				// epilogue, retry backoff, or a scheduled continue) with the agent
 				// momentarily idle. The editor already cleared itself on Enter, so
 				// falling through here would silently swallow the message. Submit a
-				// real prompt directly and keep the same queueing behavior if a
-				// background turn starts in the gap.
+				// real prompt directly; if a background turn starts in the gap,
+				// `streamingBehavior: "steer"` preserves the typed-message queueing
+				// semantics instead of throwing AgentBusyError.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				const parkLoop = () => {
 					if (this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 				};
-				await this.#dispatchMainPrompt(
+				await this.#promptSteer(
 					text,
-					streamingBehavior,
 					richText,
 					images,
 					inputImageLinks,
@@ -3391,7 +3395,8 @@ export class InputController {
 	}
 
 	/**
-	 * Resolves once every submission reached the session or handed off its input to a local command.
+	 * Resolves once every submission (Enter or the follow-up key) reached the session (prompt or
+	 * custom-message admission, or the pending-submission hand-off) or finished dispatching locally.
 	 */
 	async waitForSubmissionDispatches(): Promise<void> {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);

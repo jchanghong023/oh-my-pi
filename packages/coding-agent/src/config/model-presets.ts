@@ -306,41 +306,36 @@ function pickAutomaticDefault(session: ModelPresetSession, candidates: Model[]):
 
 /**
  * Resolve a default model and thinking selector against the prospective role assignments.
- * An implicit process default is a preference; fall back to automatic selection if unusable.
  * Without an explicit `:level` on the selector, the preset's own `defaultThinkingLevel`
  * applies even when a higher layer still decides the setting — the switch is for this
  * session; the shadowing layer is reported separately.
  */
 function resolvePresetDefault(
-	settings: Settings,
 	session: ModelPresetSession,
 	candidates: Model[],
 	preset: ModelPreset,
-	{
-		roleValue,
-		implicit,
-		roleLookup,
-	}: { roleValue: string | undefined; implicit: boolean; roleLookup: ModelRoleLookup },
+	roleValue: string | undefined,
+	options: { settings: Settings; roleLookup: ModelRoleLookup },
 ): { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | string {
 	const fallbackLevel =
-		preset.defaultThinkingLevel ?? parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings));
-	if (roleValue) {
-		const resolved = resolveModelRoleValue(roleValue, candidates, { settings, roleLookup });
-		if (!resolved.model) {
-			if (!implicit) return `default model \`${roleValue}\` is not available`;
-		} else if (!session.modelRegistry.hasConfiguredAuth(resolved.model)) {
-			if (!implicit) return `no credentials for ${resolved.model.provider}/${resolved.model.id}`;
-		} else {
-			return {
-				model: resolved.model,
-				thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : fallbackLevel,
-			};
-		}
+		preset.defaultThinkingLevel ?? parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(options.settings));
+	if (!roleValue) {
+		const model = pickAutomaticDefault(session, candidates);
+		return model
+			? { model, thinkingLevel: automaticThinkingLevel(model, fallbackLevel) }
+			: "no model with configured credentials is available";
 	}
-	const model = pickAutomaticDefault(session, candidates);
-	return model
-		? { model, thinkingLevel: automaticThinkingLevel(model, fallbackLevel) }
-		: "no model with configured credentials is available";
+	const resolved = resolveModelRoleValue(roleValue, candidates, options);
+	if (!resolved.model) return `default model \`${roleValue}\` is not available`;
+	if (!session.modelRegistry.hasConfiguredAuth(resolved.model)) {
+		return `no credentials for ${resolved.model.provider}/${resolved.model.id}`;
+	}
+	return {
+		model: resolved.model,
+		thinkingLevel: resolved.explicitThinkingLevel
+			? resolved.thinkingLevel
+			: automaticThinkingLevel(resolved.model, fallbackLevel),
+	};
 }
 
 function shadowedRoles(settings: Settings, preset: ModelPreset): ModelPresetShadowedRole[] {
@@ -397,24 +392,21 @@ async function applyModelPresetLocked(
 	const prospective = settings.previewModelRoles(preset.modelRoles);
 	const roleLookup: ModelRoleLookup = prospective;
 	const candidates = roleModelCandidates(session, roleLookup);
+	const options = { settings, roleLookup };
 	const presetDefault = Object.hasOwn(preset.modelRoles, "default") ? preset.modelRoles.default : undefined;
 	const effectiveDefault = roleLookup.getModelRole("default");
-	const source = prospective.getModelRoleProvenance("default");
 	if (presetDefault && presetDefault !== effectiveDefault) {
-		const result = resolvePresetDefault(settings, session, candidates, preset, {
-			roleValue: presetDefault,
-			implicit: false,
-			roleLookup,
-		});
+		const result = resolvePresetDefault(session, candidates, preset, presetDefault, options);
 		if (typeof result === "string") return { kind: "unavailable", reason: result };
 	}
-	const live = resolvePresetDefault(settings, session, candidates, preset, {
-		roleValue: effectiveDefault,
-		implicit: source === "default",
-		roleLookup,
-	});
+	let live = resolvePresetDefault(session, candidates, preset, effectiveDefault, options);
+	const source = prospective.getModelRoleProvenance("default");
+	// An implicit process default is a preference, not a required selector.
+	if (typeof live === "string" && source === "default" && effectiveDefault) {
+		live = resolvePresetDefault(session, candidates, preset, undefined, options);
+	}
 	if (typeof live === "string") {
-		// When an explicit layer will still decide `default`, name it: the user never chose that model in the preset.
+		// When another layer will still decide `default`, name it: the user never chose that model in the preset.
 		const reason =
 			source !== "default" && effectiveDefault !== undefined && effectiveDefault !== presetDefault
 				? `${live} (default set by ${SOURCE_LABELS[source]})`

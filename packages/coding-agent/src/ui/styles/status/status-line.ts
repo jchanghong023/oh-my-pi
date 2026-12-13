@@ -30,11 +30,11 @@ function blendHex(from: string, to: string, t: number): string {
 	return out;
 }
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sanitizeInlineStatusText } from "../../../modes/view-model/chrome/shared";
 import { sessionAccentHex } from "../../status/accent";
 import { BRAND_FADE_MS } from "../../status/facts";
 import type { IconPiece, LookPiece, SegLook } from "../../status/look";
+import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import type { StatusBarLook, StatusHookLook, StatusPanelLook } from "../../status/status-line";
 import { statusOverflow } from "./top";
 

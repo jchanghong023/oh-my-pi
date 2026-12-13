@@ -8,7 +8,7 @@ import { Recap } from "../../ui/transcript/messages/notices";
 
 const usageInputs = Symbol("transcript.usageInputs");
 
-export interface UsageBlock extends TranscriptBlock {
+interface UsageBlock extends TranscriptBlock {
 	[usageInputs]?: UsageRowProps;
 }
 
@@ -21,7 +21,7 @@ export function presentKeyedRow(host: Pick<ReplayTarget, "present" | "shell">, k
 }
 
 /** Mount or retain a usage row. A late step caption changes only the row recording that particular request. */
-export function presentUsageRow(host: Pick<ReplayTarget, "present" | "shell">, props: UsageRowProps): UsageBlock {
+export function presentUsageRow(host: Pick<ReplayTarget, "present" | "shell">, props: UsageRowProps): TranscriptBlock {
 	const key = `usage:${props.timestamp ?? ""}`;
 	const transcript = host.shell.transcript;
 	const same = (block: UsageBlock) => {
@@ -36,7 +36,7 @@ export function presentUsageRow(host: Pick<ReplayTarget, "present" | "shell">, p
 		);
 	};
 	const reused = transcript.reuse(key, same);
-	if (reused) return reused as UsageBlock;
+	if (reused) return reused;
 	const block: UsageBlock = host.present(() => (
 		<col>
 			<UsageRow {...props} />

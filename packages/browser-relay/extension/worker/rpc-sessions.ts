@@ -76,13 +76,12 @@ export class RpcSessions {
 		return this.#live.has(sessionKey);
 	}
 
-	/** Look up and use the current owner in one worker turn, without yielding between lookup and dispatch. */
-	async withTabOwner<T>(tabId: number, use: (session: RpcSessionInfo | undefined) => T): Promise<Awaited<T>> {
+	/** The running session that works in `tabId`, if any. */
+	async forTab(tabId: number): Promise<RpcSessionInfo | undefined> {
 		const sessions = await this.list();
-		const owner = sessions.find(
+		return sessions.find(
 			session => !session.exited && this.#live.has(session.sessionKey) && session.tabIds.includes(tabId),
 		);
-		return await use(owner);
 	}
 
 	/**

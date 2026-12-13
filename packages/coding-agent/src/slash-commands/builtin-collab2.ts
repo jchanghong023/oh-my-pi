@@ -26,7 +26,7 @@ const collab2Command: SlashCommandSpec = {
 		const [verb, argument, extra] = command.args.trim().split(/\s+/);
 		const joining = verb === "join";
 		const stopping = verb === "stop" && argument === undefined;
-		const roomNumber = joining ? argument : verb;
+		const roomNumber = (joining ? argument : verb) ?? "";
 		if (!stopping && (!roomNumber || !isCollab2RoomNumber(roomNumber) || (joining ? extra : argument))) {
 			ctx.showError(COLLAB2_USAGE);
 			return;
@@ -35,10 +35,6 @@ const collab2Command: SlashCommandSpec = {
 			if (stopping) {
 				const stopped = await ctx.collabController.stopNumberedRoom();
 				ctx.showStatus(stopped ? "Collab2 room stopped" : "No hosted Collab2 room to stop");
-				return;
-			}
-			if (!roomNumber) {
-				ctx.showError(COLLAB2_USAGE);
 				return;
 			}
 			if (joining) {

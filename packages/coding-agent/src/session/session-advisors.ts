@@ -694,6 +694,7 @@ export class SessionAdvisors {
 	#advisorInterruptImmuneTurnStart: number | undefined;
 	#pendingAdvisorCardEvents = new Set<Promise<void>>();
 	#advisorYieldQueueUnsubscribe: (() => void) | undefined;
+
 	constructor(host: SessionAdvisorsHost, options: SessionAdvisorsOptions) {
 		this.#host = host;
 		this.#advisorEnabled = options.enabled;
@@ -2117,21 +2118,25 @@ export class SessionAdvisors {
 	}
 
 	#stopAdvisorRuntime(): void {
-		const closes = this.#advisors.map(advisor => this.#disposeAdvisor(advisor));
+		// Detach each recorder feed BEFORE aborting its advisor agent: dispose() aborts
+		// the loop, and an abort emits a final `message_end` we must not enqueue against
+		// a closing recorder (it would reopen and resurrect an already-released file).
+		const closes: Promise<void>[] = [];
+		for (const a of this.#advisors) {
+			a.agentUnsubscribe?.();
+			a.agentUnsubscribe = undefined;
+			a.runtime.dispose();
+			// Torn down for good: a rebuild builds a fresh slate.
+			a.releaseToolState?.();
+			// Capture each close so dispose()/`/delete` can await the queued open+append+close —
+			// the last advisor turn would otherwise be lost on a fast process exit.
+			a.recorderClosed = a.recorder.close();
+			closes.push(a.recorderClosed);
+		}
 		this.#advisorRecorderClosed = Promise.all([this.#advisorRecorderClosed, ...closes]).then(() => {});
 		this.#advisors = [];
 		this.#advisorYieldQueueUnsubscribe?.();
 		this.#advisorYieldQueueUnsubscribe = undefined;
-	}
-
-	#disposeAdvisor(advisor: ActiveAdvisor): Promise<void> {
-		// Detach before dispose aborts the agent and emits its last message_end.
-		advisor.agentUnsubscribe?.();
-		advisor.agentUnsubscribe = undefined;
-		advisor.runtime.dispose();
-		advisor.releaseToolState?.();
-		advisor.recorderClosed = advisor.recorder.close();
-		return advisor.recorderClosed;
 	}
 
 	#recordAdvisorCost(advisor: ActiveAdvisor, message: AssistantMessage): void {

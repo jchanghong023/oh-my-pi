@@ -44,15 +44,16 @@ const NOW = 1_700_000_000_000;
 const env = staticEnvironment(loadThemeSync("dark"));
 const realNow = Date.now;
 
-// Key hints draw macOS modifier glyphs (`⌥↑`) here on every host; Linux spells them out (`Alt+↑`).
 beforeAll(() => {
-	setKeyHintPlatform("darwin");
 	Date.now = () => NOW;
 });
 afterAll(() => {
 	Date.now = realNow;
-	setKeyHintPlatform(undefined);
 });
+
+// Key hints draw macOS modifier glyphs (`⌥↑`) here on every host; Linux spells them out (`Alt+↑`).
+beforeAll(() => setKeyHintPlatform("darwin"));
+afterAll(() => setKeyHintPlatform(undefined));
 
 /** A described node in the corpus form. */
 interface DescribedNode {

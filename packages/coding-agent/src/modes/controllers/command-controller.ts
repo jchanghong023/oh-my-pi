@@ -82,7 +82,6 @@ import {
 	sessionWorktreeForEntry,
 	type SessionWorktreeResult,
 } from "../../session/session-worktree";
-
 import {
 	codexUsagePlan,
 	formatActiveAccountLabel,

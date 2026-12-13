@@ -12,7 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 /** Config directory name (`~/.omp`) when `PI_CONFIG_DIR` is unset. */
-export const DEFAULT_CONFIG_DIR_NAME = ".omp";
+const DEFAULT_CONFIG_DIR_NAME = ".omp";
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?$/i;
@@ -45,7 +45,7 @@ function normalizePersistentRoot(root) {
  * invalid and Windows-reserved names throw so a stray export cannot escape the
  * config root.
  */
-export function normalizeProfileName(profile) {
+function normalizeProfileName(profile) {
 	const normalized = profile?.trim();
 	if (!normalized || normalized === "default") return undefined;
 	if (
@@ -73,24 +73,24 @@ function safeProfile(profile) {
 }
 
 /** Expand `~`; keep any absolute value (including a Windows current-drive root). */
-export function resolveAbsoluteDir(value) {
+function resolveAbsoluteDir(value) {
 	const dir = expandDirectory(value);
 	return dir && path.isAbsolute(dir) ? path.normalize(dir) : undefined;
 }
 
 /** `PI_NATIVES_DIR`, preserving the historical acceptance of a current-drive root. */
-export function resolveNativesDirOverride() {
+function resolveNativesDirOverride() {
 	return resolveAbsoluteDir(process.env.PI_NATIVES_DIR);
 }
 
 /** Explicit `OMP_CONFIG_ROOT`; relative paths and Windows current-drive roots are ignored. */
-export function resolveConfigRootOverride() {
+function resolveConfigRootOverride() {
 	const dir = expandDirectory(process.env.OMP_CONFIG_ROOT);
 	return dir && isFullyQualifiedDir(dir) ? normalizePersistentRoot(dir) : undefined;
 }
 
 /** Persistent data root: `OMP_CONFIG_ROOT` or `~/<PI_CONFIG_DIR|.omp>`. */
-export function resolvePersistentRoot() {
+function resolvePersistentRoot() {
 	return (
 		resolveConfigRootOverride() ??
 		normalizePersistentRoot(path.join(os.homedir(), process.env.PI_CONFIG_DIR || DEFAULT_CONFIG_DIR_NAME))
@@ -104,7 +104,7 @@ export function offlineFromEnv() {
 }
 
 /** Per-user Linux shared-memory root. */
-export function resolveLinuxPrivateCacheRoot() {
+function resolveLinuxPrivateCacheRoot() {
 	if (process.platform !== "linux" || typeof process.getuid !== "function") return undefined;
 	return path.join(LINUX_SHARED_MEMORY_ROOT, `omp-${process.getuid()}`);
 }
@@ -155,7 +155,7 @@ function resolveCacheRoot(profile) {
 }
 
 /** An existing migrated XDG root for this profile, or `undefined`. */
-export function resolveXdgRoot(value, profile) {
+function resolveXdgRoot(value, profile) {
 	if (!value) return undefined;
 	try {
 		const root = profile ? path.join(value, "omp", "profiles", profile) : path.join(value, "omp");

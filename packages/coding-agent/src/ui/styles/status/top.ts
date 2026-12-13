@@ -72,6 +72,9 @@ function bgSgr(theme: Theme, key: string): string {
 	return styled.slice(0, styled.indexOf("\u0000"));
 }
 
+/** Live-work badges the bar adds in front of the configured right segments. */
+const BADGES = new Set(["jobs", "task_goal"]);
+
 const isContext = (node: UiNode) => node.key() === "context_pct" || node.key() === "context_total";
 
 function embeddedPercent(percent: number): string {
@@ -262,7 +265,7 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 		look.contextLine === "embedded" &&
 		look.context.window > 0 &&
 		segs.some(isContext) &&
-		segs.some(seg => !isContext(seg) && seg.key() !== "jobs" && seg.key() !== "task_goal");
+		segs.some(seg => !isContext(seg) && !BADGES.has(seg.key() ?? ""));
 	if (embedded) segs = segs.filter(seg => !isContext(seg));
 	const gaugeWidth = embedded ? embeddedWidth(look.context) : 0;
 

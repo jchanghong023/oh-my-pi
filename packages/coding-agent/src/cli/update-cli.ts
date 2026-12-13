@@ -13,6 +13,7 @@ import {
 	$which,
 	APP_NAME,
 	compareVersions,
+	errorMessage,
 	formatBytes,
 	getProjectDir,
 	getUpdateStateDir,
@@ -1260,7 +1261,7 @@ async function retryUpdateStep<T>(action: string, run: () => Promise<T>): Promis
 		try {
 			return await run();
 		} catch (error) {
-			console.log(chalk.yellow(`${action}: ${updateFailureDetail(error)}`));
+			console.log(chalk.yellow(`${action}: ${errorMessage(error)}`));
 			if (!(await confirmUpdateRetry("Resolve the issue and retry installation?"))) throw error;
 		}
 	}
@@ -1316,10 +1317,6 @@ async function runPowerShellForUpdate(script: string, env: Record<string, string
 		child.exited,
 	]);
 	return { stdout, stderr, exitCode };
-}
-
-function updateFailureDetail(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 /** Literal-path cleanup command for a previous image left aside by a verified swap. */
@@ -1396,7 +1393,7 @@ async function terminateInstallOmpProcesses(targetDir: string, processes: readon
 				logger.info("Force-closed omp process", { processId: proc.pid, executablePath: proc.executablePath });
 			}
 		} catch (err) {
-			const detail = updateFailureDetail(err);
+			const detail = errorMessage(err);
 			console.log(chalk.yellow(`Could not close process ${proc.pid} (${proc.executablePath}): ${detail}`));
 			logger.warn("Could not force-close omp process", {
 				pid: proc.pid,
@@ -1463,13 +1460,13 @@ async function replaceBinaryOnce(
 				if (candidatePlaced) await unlinkIfExists(options.targetPath);
 				await fs.promises.rename(options.backupPath, options.targetPath);
 				if (candidatePlaced) {
-					failure = new Error(`${updateFailureDetail(err)}; restored previous ${APP_NAME} binary`, { cause: err });
+					failure = new Error(`${errorMessage(err)}; restored previous ${APP_NAME} binary`, { cause: err });
 				}
 			} else if (candidatePlaced) {
 				// A vacated launcher has no previous binary to restore. Keep the
 				// digest-checked download available for recovery, but fail the update.
 				failure = new Error(
-					`${updateFailureDetail(err)}; no previous binary to restore. The download remains at ${options.targetPath}. ` +
+					`${errorMessage(err)}; no previous binary to restore. The download remains at ${options.targetPath}. ` +
 						`If it starts, retry with \`${APP_NAME} update --force\`; otherwise move it aside and reinstall.`,
 					{ cause: err },
 				);
@@ -1544,7 +1541,7 @@ function replacementProcessChecks(targetPath: string, steps = defaultForceTermin
 			);
 		},
 		async confirmMoveRetry(error: unknown, filePath: string) {
-			const detail = updateFailureDetail(error);
+			const detail = errorMessage(error);
 			console.log(chalk.yellow(`Could not replace ${filePath}: ${detail}`));
 			if (windows) {
 				logger.warn("Binary replacement failed before retry", { targetPath: filePath, error: detail });
@@ -1609,7 +1606,7 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 						`(a later successful update reclaims it automatically).`
 					: "";
 				throw new Error(
-					`${updateFailureDetail(err)}; ${APP_NAME} ${options.expectedVersion} was verified and installed at ${options.targetPath}, ` +
+					`${errorMessage(err)}; ${APP_NAME} ${options.expectedVersion} was verified and installed at ${options.targetPath}, ` +
 						`but the final process check did not pass. Close the remaining ${APP_NAME} processes in ${path.dirname(options.targetPath)} and restart.${aside}`,
 					{ cause: err },
 				);
@@ -1635,7 +1632,7 @@ async function waitForInstallOmpExit(
 		try {
 			await steps.terminate(targetDir, processes);
 		} catch (err) {
-			const detail = updateFailureDetail(err);
+			const detail = errorMessage(err);
 			console.log(chalk.yellow(`Could not close ${APP_NAME} processes in ${targetDir}: ${detail}`));
 			logger.warn("Forced process termination failed", { targetDir, processes, error: detail });
 		}
@@ -2591,7 +2588,7 @@ export async function updateViaShimTakeover(
 				} catch {}
 			}
 			await unlinkIfExists(exePath);
-			throw new Error(`${updateFailureDetail(error)}; restored previous ${APP_NAME} launcher`, { cause: error });
+			throw new Error(`${errorMessage(error)}; restored previous ${APP_NAME} launcher`, { cause: error });
 		}
 		let finalCheckError: unknown;
 		try {
@@ -2619,7 +2616,7 @@ export async function updateViaShimTakeover(
 				: "";
 			throw new Error(
 				`${APP_NAME} ${version} was verified and installed at ${exePath}, but the final process check did not pass ` +
-					`(${updateFailureDetail(finalCheckError)}). Close the remaining ${APP_NAME} processes in ${launcherDir} and restart.${aside}`,
+					`(${errorMessage(finalCheckError)}). Close the remaining ${APP_NAME} processes in ${launcherDir} and restart.${aside}`,
 				{ cause: finalCheckError },
 			);
 		}

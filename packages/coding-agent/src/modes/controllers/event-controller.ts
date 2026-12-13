@@ -101,7 +101,7 @@ import {
 } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { type UsageBlock, presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
+import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
@@ -336,7 +336,8 @@ function renderArgsWithIntent(args: unknown, intent: string | undefined): unknow
 }
 
 /** Identity of a reply across retries: when it was sent, by which model, how it ended. */
-function messagePersistenceKey(message: AssistantMessage | undefined): string | undefined {
+function messagePersistenceKey(view: AssistantView): string | undefined {
+	const message = view.message.peek();
 	if (!message) return undefined;
 	return [
 		"assistant",
@@ -380,7 +381,7 @@ export class EventController {
 		message: AssistantMessage;
 		startedAt: number | undefined;
 		request: RequestUsage;
-		block?: UsageBlock;
+		block?: TranscriptBlock;
 		summary?: Signal<string | undefined>;
 	}> = [];
 	/** When the last completed run ended; stale turn clocks are dropped against it. */
@@ -524,6 +525,10 @@ export class EventController {
 	#mainCompacting = false;
 	/** Keeps the compact dock's wait label live while the run is paused on outside work. */
 	#unsubscribeAsyncWait?: () => void;
+	/**
+	 * A focused session other than main has an open run, as its view events report
+	 * it; reseeded on every focus change ({@link retargetView}). False while main is viewed.
+	 */
 	#viewRunning = false;
 	/** A focused session other than main runs an auto-compaction. False while main is viewed. */
 	#viewCompacting = false;
@@ -1909,7 +1914,7 @@ export class EventController {
 
 	#trackRetrySupersededAssistantComponent(component: AssistantView | undefined): void {
 		if (!component) return;
-		const persistenceKey = messagePersistenceKey(component.message.peek());
+		const persistenceKey = messagePersistenceKey(component);
 		if (persistenceKey) this.#retrySupersededAssistantComponents.set(persistenceKey, component);
 		if (!this.#retrySupersededAssistantQueue.includes(component)) {
 			this.#retrySupersededAssistantQueue.push(component);
@@ -1930,7 +1935,7 @@ export class EventController {
 		while (this.#retrySupersededAssistantQueue.length > 0) {
 			const component = this.#retrySupersededAssistantQueue.shift();
 			if (!component) continue;
-			const key = messagePersistenceKey(component.message.peek());
+			const key = messagePersistenceKey(component);
 			if (key && this.#retrySupersededAssistantComponents.get(key) !== component) continue;
 			if (key) this.#retrySupersededAssistantComponents.delete(key);
 			return component;
@@ -2448,7 +2453,7 @@ export class EventController {
 		message: AssistantMessage,
 		startedAt: number | undefined,
 		request: RequestUsage,
-		block?: UsageBlock,
+		block?: TranscriptBlock,
 	): void {
 		this.#pendingRequests.push({ message, startedAt, request, block });
 	}

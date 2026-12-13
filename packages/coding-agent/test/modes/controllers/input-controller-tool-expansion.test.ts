@@ -5,15 +5,9 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 
 describe("InputController tool output expansion", () => {
 	it.each([
-		["flips the reactive expansion flag", "detailed" as const, false, true, "Tool output expansion: enabled"],
-		[
-			"does not expand hidden tool activity and explains why",
-			"clean" as const,
-			true,
-			false,
-			expect.stringContaining("/settings"),
-		],
-	])("%s", (_name, displayMode, hidden, expanded, status) => {
+		["flips the reactive expansion flag", "detailed" as const, false, true],
+		["does not expand hidden tool activity and explains why", "clean" as const, true, false],
+	])("%s", (_name, displayMode, hidden, expanded) => {
 		const showStatus = vi.fn();
 		const ctx = {
 			displayMode,

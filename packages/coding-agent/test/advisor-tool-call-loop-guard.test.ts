@@ -149,11 +149,11 @@ describe("advisor tool-call loop guard", () => {
 				...Array.from({ length: 3 }, () => ({ content: ["primary complete"] })),
 			],
 		});
-		const advisorMock = createMockModel({ provider: "anthropic", handler: { content: [] } });
+		const advisorMock = createMockModel({ provider: "anthropic" });
 		const contexts: Context[] = [];
 		const reviewStarts: Context[] = [];
 		let turn = 0;
-		const advisorStreamFn: StreamFn = (model, context, _streamOptions) => {
+		const advisorStreamFn: StreamFn = (_model, context) => {
 			contexts.push(context);
 			const isReviewStart = context.messages.at(-1)?.role === "user";
 			if (isReviewStart) reviewStarts.push(context);

@@ -15,7 +15,7 @@
 - SDK `advertiseVibeTools` is now `{ workModeId }` instead of a boolean.
 - Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
 - Windows 安装脚本和 `omp update` 在替换前发现安装目录内有 OMP 在运行时，先询问是否强制结束这些进程；确认后才结束并替换，拒绝或无法交互时保留原安装。
-- Replaced the bundled repository Wiki generator, viewer, and query tools with Eval-based OpenWiki; use `/skill:openwiki` and `omp openwiki visualize` instead.
+- OpenWiki replaces the repository Wiki tools. Use the bundled `/skill:openwiki` to generate, update, resume, or query the current project's Wiki through JavaScript Eval, and `omp openwiki visualize` to browse or export it locally.
 - `/goal-autopilot` keeps the same command and parameters as `/goal`: autopilot goals relax idle auto-continuation (stalls and all-blocked todos no longer block it, with a 10-second delay before resuming), show continuation messages visibly and deliver them to the model as user-role messages while keeping their internal automatic marking, attach the fixed unattended instruction block to every goal prompt, and disable `ask` while active (restored after pause, completion, deletion, or budget restriction); automatic approvals, automatic form answers, and the completion review gate remain removed.
 
 ### Added
@@ -27,14 +27,12 @@
 - Added `omp --pi` to launch with only `read`, `bash`, `edit`, `write`, `task`, and `wait` and a shorter base system prompt; `task`/`wait` provide basic subagent delegation without communication tools, prompt length is not capped, and all other startup behavior matches a normal launch.
 - Added `allowReadOnlyMCP` for SDK hosts to accept explicitly supplied read-only MCP proxies in a restricted session.
 - Added `createSessionCommands()` for SDK hosts to complete and run session commands, invoke skills, and toggle `/team` with host-managed exit confirmation.
-- Added built-in OpenWiki generation, updates, resumption, and queries for the current project through JavaScript Eval, with `/skill:openwiki` for instructions and `omp openwiki visualize` for local browsing and static export.
 - Added `session.promptSubagent()` for SDK hosts to message a subagent directly and keep chatting after its task finishes.
 - Added an opt-in `fast` OpenSpec workflow for small changes that need only a spec delta and task list. The default workflow is unchanged.
 - Added the manual `/skill:jch-run-csh-serial` skill for running intranet C Shell scripts step by step in `/team`, with normal C Shell startup, business-log verification, and retries from the affected step.
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
 - Added `bun run cnb` and `bun run pack:sdk` for CNB publishing and SDK ZIPs.
 - Compact mode keeps the latest valid thinking summary visible and updating even when `Alt+P` hides the thinking body.
-- Company intranet sessions include Linux NFS/`/dev/shm` and csh/tcsh terminal guidance in the system prompt.
 - Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search and browser tools are unavailable, and enabled HTTP tools remain available.
 - For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
@@ -54,12 +52,11 @@
 
 ### Changed
 
-- Bundled JCH skills are described as also including OpenWiki, so the skill list reflects what ships.
 - A Linux install that fails can be rerun to reuse the matching verified download by its SHA-256 digest instead of downloading again.
-- When an update has already installed the new binary but the final process check fails, the error says the new version is installed and gives the command to remove the old backup once it is no longer in use.
+- If the final process check fails after a Windows binary or launcher update, OMP reports the new version as installed, not cancelled, and shows how to remove any backup once it is no longer in use.
 - Scheduled prompts, queued goals, and slash commands rejected by an expired preflight now return to the editor with the reason instead of being replayed later.
 - `bun run test:rs` run locally without Rust case selectors now writes full nextest and doctest output to `.tmp/test-rs.log` in the repository root and shows only that log path in the terminal (plus a `Running test:rs` line); open the log to see results and failures. A failing nextest run no longer skips the doctest pass. CI runs and explicit Rust case selectors keep their previous terminal output.
-- The ordinary terminal session's `tok/s` status now includes its active `task` subagents; Team and Vibe readouts are unchanged.
+- The ordinary terminal session's `tok/s` status includes streaming `task` and `workpool` subagents. Team and Vibe readouts are unchanged.
 - Compact terminal mode keeps filenames readable in narrow windows, makes room for replies on short screens, and folds changes and completed tasks during final answers.
 - Compact mode groups repeated successes, shows up to two activity lines after a successful reply, and lets you browse individual calls with F4. Short terminals keep cancel and retry keys visible, support paging expanded todos, and show file change counts and navigation.
 - Task delegation now follows the selected model unless configured otherwise. When enabled, the default advisor can see the main agent's reasoning. Unknown models can be probed automatically for thinking support.
@@ -73,7 +70,7 @@
 - `vibe_wait` defaults to ten minutes when given worker IDs and no timeout. Workers continue running if the wait times out or is interrupted.
 
 - Disabled automatic tool issue reporting (`report_issue`) in all sessions.
-- The intranet system prompt now uses English and explains C Shell startup for EDA projects.
+- The English intranet system prompt covers Linux NFS, `/dev/shm`, and csh/tcsh startup for EDA projects.
 - On Linux in company intranet mode, agent Bash defaults to `en_US.UTF-8` for csh script compatibility; explicit locale settings and manually entered `!` commands keep their existing behavior.
 - `/new` and `/delete` exit the active work mode and stop its workers. `/delete` removes the saved session, or keeps the conversation open if there is nothing on disk to delete.
 - Increased the default advisor interruption cooldown from 3 to 10 primary turns.
@@ -85,7 +82,7 @@
 - OSC 7501 program status probes once each time reporting is enabled and sends status only after the terminal confirms support.
 - Standalone installers and the standalone `omp update` path skip TLS certificate verification on release-service metadata, download redirects, and binary or patch downloads. Artifact checks still run before replacement, and TTY downloads show received and total bytes.
 - The startup wizard, LSP, and AI-assisted commits are off by default; Python is checked only when Python Eval starts.
-- A root session runs at most 32 background jobs, including its subagents' jobs; `async.maxJobs` can lower the limit.
+- A main session and its subagents share 32 background job slots by default. `async.maxJobs` can lower the limit; `/maxconcurrency` can temporarily raise it for the current session.
 - `/wt <branch>` reuses an existing checkout or creates one from committed state without transferring local changes. If it changes directories, queued input resumes in the destination after the move notice; reusing the current checkout does not interrupt the turn.
 - The terminal defaults to a rounded composer and a left-aligned status bar. Usage Lines includes Turn time by default; select Request delta (`request.delta`) in Usage Items for Δ. Company intranet mode favors compatible Unicode symbols and disables automatic renaming on replan and terminal state exchange by default.
 - The built-in terminal UI uses English and retains Chinese tips, new-feature headings, and font reminders in the welcome area.
@@ -93,7 +90,6 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
-- 主会话底栏的 `tok/s` 现在也计入正在输出的 `workpool` 子代理。
 - When the Windows installer's forced process termination makes no progress across several checks, it stops retrying, lists the remaining processes, and offers manual handling followed by a retry check or exit.
 - OpenWiki reads ordinary in-repository file links that are not excluded by ignore rules while still refusing ignored or escaping paths.
 - Slash-command completions for conflicting work modes now show which active mode blocks them instead of showing “off”.
@@ -101,7 +97,6 @@
 - Usage lines survive transcript rebuilds and view switches without losing or mixing turns' data.
 - A corrupt or incomplete Git worktree registration now says the checkout was left in place rather than removed and gives guidance for checking and recovering it.
 - A file read no longer sends the same editor bridge request twice.
-- Raising `/maxconcurrency` above 32 now increases the current session's shared background job limit instead of rejecting the 33rd task.
 - Subagent conversations show shared instructions and submitted answers without expanding tools, and no longer report normal completion as an interruption.
 - After a failed history switch, `/task-goal` resumes checking new replies when you send another message.
 - Sending `/task-goal set` with Ctrl+Enter after removing audio preserves trailing whitespace.
@@ -321,7 +316,7 @@
 - `/reload-plugins` rediscovers task agents with the session's current directory and extension roots.
 - Incremental Developer Test branch comparisons use a valid three-dot Git range, so the diff binds to the resolved base and head commits.
 - `omp update --check --force` now reports the CNB build as available when it was published in the same second as the local binary, instead of claiming it is already up to date.
-- On Windows, an update that has verified and installed the standalone build but still finds running processes now reports that partial completion with the cleanup command instead of a cancelled update, and uninstalling when nothing is installed reports that accurately.
+- The Windows uninstaller no longer reports success when nothing was installed.
 - A replayed open run's live elapsed-time row is kept when the run wakes, so the usage line is not lost at the next run's start.
 - Compact mode counts each edited source file once, ignoring move destinations and repeated sections.
 - A multi-path paste whose audio finishes first now waits for the remaining paths and submits the whole batch in one message.

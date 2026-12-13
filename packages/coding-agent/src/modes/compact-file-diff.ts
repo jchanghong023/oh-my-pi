@@ -538,10 +538,6 @@ export class CompactFileDiff {
 		nativeWriteContent?: unknown,
 	): void {
 		if (!isRecord(details) || details.cancelled === true || details.touchesNoFiles === true) return;
-		if (toolName === "write" && Array.isArray(details.conflictChanges)) {
-			for (const file of details.conflictChanges) this.#append(changes, file, nestedCount);
-			return;
-		}
 		if (isToolDiffResultError(details)) return;
 		if (toolName === "write") {
 			const file = details.resolvedPath;

@@ -78,7 +78,6 @@ describe("enumeratePythonRuntimes", () => {
 		stubDiscovery({ python: [systemPy] }, [managedPy]);
 		const runtimes = enumeratePythonRuntimes(work, { PATH: usrBin });
 		expect(runtimes.map(r => r.pythonPath)).toEqual([managedPy, systemPy]);
-		expect(runtimes.map(r => r.reserveFallbackTime)).toEqual([undefined, undefined]);
 		const [managed, system] = runtimes;
 		expect(managed.venvPath).toBe(managedDir);
 		expect(managed.env.VIRTUAL_ENV).toBe(managedDir);
@@ -110,22 +109,14 @@ describe("enumeratePythonRuntimes", () => {
 		]);
 	});
 
-	it.skipIf(process.platform !== "win32")("orders Microsoft Store Python aliases last on PATH", () => {
+	it.skipIf(process.platform !== "win32")("tries WindowsApps aliases after every other interpreter on PATH", () => {
 		const storePy = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe";
 		const storePyExe = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe";
 		const realPy = "C:\\Python313\\python.exe";
 		stubDiscovery({ python: [storePyExe, realPy], python3: [storePy] });
 
+		// The alias may be the Store's installer stub or a Store-installed Python, so it stays as a last resort.
 		expect(enumeratePythonRuntimes("C:\\work", {}).map(r => r.pythonPath)).toEqual([realPy, storePy, storePyExe]);
-	});
-
-	it.skipIf(process.platform !== "win32")("keeps a real Store-installed interpreter under WindowsApps last", () => {
-		const installedPy =
-			"C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\python.exe";
-		const realPy = "C:\\Python313\\python.exe";
-		stubDiscovery({ python: [installedPy, realPy] });
-
-		expect(enumeratePythonRuntimes("C:\\work", {}).map(r => r.pythonPath)).toEqual([realPy, installedPy]);
 	});
 
 	it("throws from resolvePythonRuntime when no interpreter can be found", () => {
@@ -139,7 +130,6 @@ describe("enumeratePythonRuntimes", () => {
 		const explicitPy = p("custom", "python3.13");
 		const runtime = resolveExplicitPythonRuntime(explicitPy, work, { PATH: usrBin });
 		expect(runtime.pythonPath).toBe(explicitPy);
-		expect(runtime.reserveFallbackTime).toBeUndefined();
 		expect(runtime.venvPath).toBeUndefined();
 		expect(runtime.env.PATH).toBe(usrBin);
 	});

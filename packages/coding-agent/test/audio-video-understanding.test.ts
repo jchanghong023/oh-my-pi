@@ -271,14 +271,14 @@ describeMedia("client-side video_read and native audio understanding", () => {
 
 	test("ReadTool returns AudioContent / VideoContent on gpt-6.3-astra and degrades cleanly on earlier models", async () => {
 		const mediaSession = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sess-read" };
-		const makeTool = (model: Model, videoReadActive = true) =>
+		const makeTool = (model: Model) =>
 			new ReadTool({
 				cwd: tmpDir,
 				hasUI: false,
 				settings: Settings.isolated(),
 				getActiveModel: () => model,
 				keepMediaFile: (p: string, kind: "video" | "audio") => persistSessionMediaFile(p, kind, mediaSession),
-				isToolActive: (name: string) => name !== "video_read" || videoReadActive,
+				isToolActive: () => true,
 			} as unknown as ToolSession);
 
 		const audioRes = await makeTool(astraModel).execute("r1", { path: wavAudioPath });

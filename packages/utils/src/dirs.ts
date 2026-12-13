@@ -234,7 +234,6 @@ function isTrustedSharedMemoryRoot(): boolean {
  * rather than using it.
  */
 function resolveCacheRoot(profile: string | undefined): string | undefined {
-	if (!isCompanyOffline()) return undefined;
 	const root = resolveLinuxPrivateCacheRoot();
 	const uid = typeof process.geteuid === "function" ? process.geteuid() : undefined;
 	if (!root || !isTrustedSharedMemoryRoot() || uid === undefined || !isPrivateCacheRoot(root, uid)) return undefined;
@@ -528,23 +527,16 @@ const REMOTE_SUBDIR = "remote";
 class DirResolver {
 	readonly configRoot: string;
 	readonly agentDir: string;
-	/** Linux intranet cache root; caches and run logs live here instead of configRoot. */
-	#cacheRootByOffline = new Map<boolean, string | undefined>();
-	/** Whether `OMP_OFFLINE` was true when the per-path caches below were filled. */
-	#offline = isCompanyOffline();
-	/** Cache root for executable helpers; /dev/shm may be mounted noexec. */
-	readonly executableCacheRoot: string;
-
-	// XDG overrides captured at construction. Without XDG, paths fall back to
-	// configRoot / agentDir; the `cache` category additionally depends on the
-	// live {@link cacheRoot} getter so an `OMP_OFFLINE` flip moves every derived
-	// path (natives, models.db, logs, stats) with the predicate.
 	readonly #profile: string | undefined;
-	readonly #xdgData: string | undefined;
-	readonly #xdgState: string | undefined;
-	readonly #xdgCache: string | undefined;
+	#offline = isCompanyOffline();
+	/** Resolve shared memory only on first intranet use. Null means no safe root. */
+	#intranetCacheRoot: string | null | undefined;
+
+	// Per-category base dirs. Without XDG, all three equal configRoot / agentDir.
+	// With XDG on Linux, they point to $XDG_*_HOME/omp/.
+	readonly rootDirs: Readonly<Record<XdgCategory, string>>;
+	readonly #agentDirs: Record<XdgCategory, string>;
 	readonly baseRootDirs: Readonly<Record<XdgCategory, string>>;
-	readonly persistentRootDirs: Readonly<Record<XdgCategory, string>>;
 
 	// Memoized subdirectory paths, keyed by category first: one subdir string resolves to a different base per category.
 	readonly #rootCache: Record<XdgCategory | "config", Map<string, string>> = {
@@ -608,9 +600,13 @@ class DirResolver {
 			xdgCache = resolveIf("XDG_CACHE_HOME");
 		}
 
-		// Machine-global paths use the base XDG app root, never a profile or agent-dir override.
+		// XDG choice for machine-global paths (daemon scopes shared by every
+		// process): keyed only on the base app root, independent of both the
+		// profile and any agent-dir override, so every omp process on the machine
+		// agrees on one location. These hold process-scoped runtime state
+		// (sockets, tokens), so there is no migration to protect.
 		const resolveBase = (envVar: string) => {
-			if (!xdgPlatform) return undefined;
+			if (!useXdg) return undefined;
 			const value = process.env[envVar];
 			if (!value) return undefined;
 			try {
@@ -620,69 +616,36 @@ class DirResolver {
 			return undefined;
 		};
 
-		this.#xdgData = xdgData;
-		this.#xdgState = xdgState;
-		this.#xdgCache = xdgCache;
-		this.persistentRootDirs = {
+		this.rootDirs = {
 			data: xdgData ?? this.configRoot,
 			state: xdgState ?? this.configRoot,
 			cache: xdgCache ?? this.configRoot,
 		};
-		// Executable helpers stay off /dev/shm, which may be mounted noexec.
-		this.executableCacheRoot = this.persistentRootDirs.cache;
+		// XDG flattens the agent/ prefix: ~/.omp/agent/sessions → $XDG_DATA_HOME/omp/sessions
+		this.#agentDirs = {
+			data: xdgData ?? this.agentDir,
+			state: xdgState ?? this.agentDir,
+			cache: xdgCache ?? this.agentDir,
+		};
 		const baseRoot = getBaseConfigRoot();
 		this.baseRootDirs = {
-			data: (useXdg ? resolveBase("XDG_DATA_HOME") : undefined) ?? baseRoot,
-			state: (useXdg ? resolveBase("XDG_STATE_HOME") : undefined) ?? baseRoot,
-			cache: (useXdg ? resolveBase("XDG_CACHE_HOME") : undefined) ?? baseRoot,
+			data: resolveBase("XDG_DATA_HOME") ?? baseRoot,
+			state: resolveBase("XDG_STATE_HOME") ?? baseRoot,
+			cache: resolveBase("XDG_CACHE_HOME") ?? baseRoot,
 		};
 	}
 
-	/**
-	 * Linux intranet cache root; caches and run logs live here instead of configRoot.
-	 *
-	 * {@link resolveCacheRoot} validates and, when needed, creates the Linux
-	 * shared-memory root, per-user directory, and `profiles/<name>` container, so
-	 * it is a filesystem operation, not path math. It is therefore resolved lazily
-	 * and memoized per `OMP_OFFLINE` value: a resolver constructed under one
-	 * predicate that is queried after a flip re-resolves exactly once for the new
-	 * value, and every derived path (natives, models.db, logs, stats) reads this
-	 * getter so it moves with the live predicate.
-	 */
+	/** Only runtime caches move when OMP_OFFLINE changes; rootDirs stays persistent. */
 	get cacheRoot(): string | undefined {
-		const offline = this.#liveOffline();
-		if (this.#cacheRootByOffline.has(offline)) return this.#cacheRootByOffline.get(offline);
-		const root = resolveCacheRoot(this.#profile);
-		this.#cacheRootByOffline.set(offline, root);
-		return root;
-	}
-
-	/** Detect an `OMP_OFFLINE` flip and invalidate only the paths that can move. */
-	#liveOffline(): boolean {
 		const offline = isCompanyOffline();
 		if (offline !== this.#offline) {
 			this.#offline = offline;
 			this.#rootCache.cache.clear();
 			this.#agentCache.cache.clear();
 		}
-		return offline;
-	}
-
-	/** Config-root base for a path category; `cache` follows the live intranet root. */
-	#rootBase(xdg?: XdgCategory): string {
-		if (xdg === "cache") return this.cacheRoot ?? this.persistentRootDirs.cache;
-		return xdg ? this.persistentRootDirs[xdg] : this.configRoot;
-	}
-
-	/** Agent base for a path category; `cache` follows the live intranet root. */
-	#agentBase(xdg?: XdgCategory): string {
-		if (xdg === "cache") {
-			const root = this.cacheRoot;
-			return root ? path.join(root, "agent") : (this.#xdgCache ?? this.agentDir);
-		}
-		if (xdg === "data") return this.#xdgData ?? this.agentDir;
-		if (xdg === "state") return this.#xdgState ?? this.agentDir;
-		return this.agentDir;
+		if (!offline) return undefined;
+		if (this.#intranetCacheRoot === undefined) this.#intranetCacheRoot = resolveCacheRoot(this.#profile) ?? null;
+		return this.#intranetCacheRoot ?? undefined;
 	}
 
 	/** Profile-independent config-root subdirectory, with optional XDG override. Shared across profiles. */
@@ -692,11 +655,12 @@ class DirResolver {
 
 	/** Config-root subdirectory, with optional XDG override. */
 	rootSubdir(subdir: string, xdg?: XdgCategory): string {
-		if (xdg === "cache") this.#liveOffline();
+		const shared = xdg === "cache" ? this.cacheRoot : undefined;
 		const cache = this.#rootCache[xdg ?? "config"];
 		const cached = cache.get(subdir);
 		if (cached) return cached;
-		const result = path.join(this.#rootBase(xdg), subdir);
+		const base = xdg ? this.rootDirs[xdg] : this.configRoot;
+		const result = path.join(shared ?? base, subdir);
 		cache.set(subdir, result);
 		return result;
 	}
@@ -704,11 +668,12 @@ class DirResolver {
 	/** Agent subdirectory, with optional XDG override. */
 	agentSubdir(userAgentDir: string | undefined, subdir: string, xdg?: XdgCategory): string {
 		if (!userAgentDir || userAgentDir === this.agentDir) {
-			if (xdg === "cache") this.#liveOffline();
+			const shared = xdg === "cache" ? this.cacheRoot : undefined;
 			const cache = this.#agentCache[xdg ?? "config"];
 			const cached = cache.get(subdir);
 			if (cached) return cached;
-			const result = path.join(this.#agentBase(xdg), subdir);
+			const base = xdg ? this.#agentDirs[xdg] : this.agentDir;
+			const result = shared ? path.join(shared, "agent", subdir) : path.join(base, subdir);
 			cache.set(subdir, result);
 			return result;
 		}
@@ -818,7 +783,7 @@ export function getManagedFileChangeRoots(): { stateRoots: string[]; workRoots: 
 	const base = getBaseConfigRoot();
 	const stateRoots = new Set([base, dirs.configRoot, dirs.agentDir]);
 	for (const category of ["data", "state", "cache"] as const) {
-		stateRoots.add(dirs.persistentRootDirs[category]);
+		stateRoots.add(dirs.rootDirs[category]);
 		stateRoots.add(dirs.baseRootDirs[category]);
 	}
 	const cacheRoot = dirs.cacheRoot;
@@ -829,7 +794,7 @@ export function getManagedFileChangeRoots(): { stateRoots: string[]; workRoots: 
 	// Legacy and XDG layouts can coexist after migration. Keep managed checkouts
 	// visible in either, but don't treat a state/cache root as a checkout base.
 	const workRoots = new Set([getWorktreesDir(), getRemoteDir()]);
-	for (const root of new Set([base, dirs.configRoot, dirs.baseRootDirs.data, dirs.persistentRootDirs.data])) {
+	for (const root of new Set([base, dirs.configRoot, dirs.baseRootDirs.data, dirs.rootDirs.data])) {
 		workRoots.add(path.join(root, WORKTREES_SUBDIR));
 		workRoots.add(path.join(root, REMOTE_SUBDIR));
 	}
@@ -990,7 +955,9 @@ export function getDebugSignalDir(): string {
 }
 
 /**
- * State directory for self-update, including the lock that serializes manual installs.
+ * Get the self-update state directory (~/.omp/update): the background
+ * auto-update's status file and worker log, and the lock that keeps two
+ * installs (`omp update`, auto-update) from running at once.
  */
 export function getUpdateStateDir(): string {
 	return dirs.rootSubdir("update", "state");
@@ -1259,7 +1226,7 @@ export function getLegacyPiExtensionCacheDbPath(): string {
 export function getAuthBrokerSnapshotCachePath(): string {
 	const override = process.env.OMP_AUTH_BROKER_SNAPSHOT_CACHE;
 	if (override) return override;
-	return path.join(dirs.executableCacheRoot, "cache", "auth-broker-snapshot.enc");
+	return path.join(dirs.rootDirs.cache, "cache", "auth-broker-snapshot.enc");
 }
 
 /**
@@ -1278,7 +1245,8 @@ export function getAvatarCacheDir(): string {
 
 /** Get the directory holding the `bun` stub a compiled omp appends to its JS eval kernel's PATH (~/.omp/cache/bun-stub). */
 export function getBunStubDir(): string {
-	return path.join(dirs.executableCacheRoot, "cache", "bun-stub");
+	// Executable helpers stay off /dev/shm, which may be mounted noexec.
+	return path.join(dirs.rootDirs.cache, "cache", "bun-stub");
 }
 
 /** Get the local FastEmbed model cache directory (~/.omp/cache/fastembed). */

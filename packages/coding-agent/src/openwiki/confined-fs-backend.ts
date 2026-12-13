@@ -22,7 +22,6 @@ export interface OpenWikiBackendOptions {
 
 interface ResolvedPath {
 	host: string;
-	rel: string;
 	virtual: string;
 }
 
@@ -217,7 +216,7 @@ export class OpenWikiLocalShellBackend {
 		const symlinkCheck = await this.#noEscapingSymlink(root, host);
 		if (symlinkCheck === "missing") return "file_not_found";
 		if (!symlinkCheck) return `Path escapes the OpenWiki workspace: ${filePath}`;
-		return { host, rel, virtual };
+		return { host, virtual };
 	}
 
 	#root(): Promise<string> {

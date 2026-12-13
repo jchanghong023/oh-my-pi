@@ -395,7 +395,20 @@ export class UiHelpers {
 		if (native && delivery === "terminal") return;
 		const transcript = this.ctx.shell.transcript;
 		const action = options?.action;
-		const factory = this.#statusFactory(message, options);
+		const factory = () =>
+			jsx(StatusNotice, {
+				message,
+				...(options?.dim === false ? {} : { color: "dim" }),
+				delivery,
+				...(action
+					? {
+							action: { act: action.act, label: action.label },
+							onAction: (act: string) => {
+								if (act === action.act) action.run();
+							},
+						}
+					: {}),
+			});
 
 		if (options?.until && native) {
 			const block = this.#presentNotice(factory);
@@ -405,6 +418,7 @@ export class UiHelpers {
 			void options.until.then(withdraw, withdraw);
 			return;
 		}
+
 		const key = options?.key;
 		if (key !== undefined) {
 			const keyed = this.#keyedStatuses.get(key);
@@ -419,24 +433,6 @@ export class UiHelpers {
 		if (collapse) this.#withdrawLastStatus();
 		const block = this.#presentNotice(factory);
 		this.#lastStatus = collapse ? block : undefined;
-	}
-
-	#statusFactory(message: string, options?: ShowStatusOptions): () => ReturnType<typeof jsx> {
-		const action = options?.action;
-		return () =>
-			jsx(StatusNotice, {
-				message,
-				...(options?.dim === false ? {} : { color: "dim" }),
-				delivery: statusDelivery(message, options),
-				...(action
-					? {
-							action: { act: action.act, label: action.label },
-							onAction: (act: string) => {
-								if (act === action.act) action.run();
-							},
-						}
-					: {}),
-			});
 	}
 
 	clearKeyedStatus(key: string): "removed" | "retired" | "missing" {
