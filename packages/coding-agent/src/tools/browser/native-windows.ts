@@ -551,12 +551,15 @@ function within(window: Frame, tab: Frame): boolean {
 	);
 }
 
-/** `window`'s size in screen points. */
+/** `window`'s size as notices and `browser.chromeDialogs()` report it. */
 export function windowSize(window: Frame): string {
 	return `${Math.round(window.width)}x${Math.round(window.height)}`;
 }
 
-/** Reports what the browser raised outside the page; includes inspection guidance if the computer tool is available. */
+/**
+ * What the browser raised, when, what it says, and how the agent answers it: the page cannot reach it,
+ * `browser.answerChromeDialog` can; `computer` adds the computer tool's handle, only when the session has that prelude.
+ */
 export function renderNotice(
 	window: DesktopRosterWindow,
 	previous: boolean,

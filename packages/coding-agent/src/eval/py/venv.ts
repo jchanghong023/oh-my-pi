@@ -4,7 +4,7 @@ import { $which, $whichAll, isEnoent, type RuntimeInstallPhase, withFileLock } f
 import { $ } from "bun";
 
 /**
- * Python executables found on PATH, with Windows `WindowsApps` execution aliases last. That folder holds
+ * Python executables found on `PATH`, with Windows `WindowsApps` execution aliases last. That folder holds
  * the Microsoft Store's installer stub (which opens the Store instead of running Python) as well as a
  * Store-installed Python, so an alias is kept, but any other interpreter is preferred over it.
  */
@@ -36,9 +36,9 @@ async function readReadyMarker(file: string): Promise<string | undefined> {
 
 async function systemPython(options: ManagedVenvOptions): Promise<string> {
 	const { min, below } = options.python;
-	// The version probe also rejects the Store's installer stub, which exits non-zero.
 	const probe =
 		"import sys; lo,hi=(tuple(map(int,v.split('.'))) for v in sys.argv[1:]); sys.exit(0 if lo <= sys.version_info[:2] < hi else 1)";
+	// The version probe also rejects the Store's installer stub, which exits non-zero.
 	for (const python of new Set(systemPythonCandidates())) {
 		const check = await $`${python} -c ${probe} ${min} ${below}`.quiet().nothrow();
 		if (check.exitCode === 0) return python;

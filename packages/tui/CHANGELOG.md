@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Wrapping long unbroken tool-detail lines no longer repeatedly scans the same text when a dialog opens or resizes.
+- Long lines wrap faster when opening or resizing the `/annotate` dialog.
 
 ## [19.6.0] - 2026-12-12
 

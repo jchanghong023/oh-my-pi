@@ -166,9 +166,7 @@ const KNOWN_TOOL_NAMES = new Set<string>(BUILTIN_TOOL_NAMES);
 /**
  * Keep only valid tool names from an advisor's `tools` list, dropping unknowns
  * with a warning. The advisor is a full agent, so any built tool may be granted;
- * the runtime further filters to what is actually available this session — a
- * default-off built-in only arrives when its setting is enabled, because its
- * factory then returns null.
+ * the runtime further filters to what's actually available this session.
  * `undefined` means "use the default subset" (read/grep/glob); only an explicit
  * raw empty list means "no tools".
  */

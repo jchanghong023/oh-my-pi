@@ -49,9 +49,7 @@ curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.s
 & ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Binary
 ```
 
-安装脚本会按 CNB 发布中的 SHA-256 校验下载的二进制，确认后才替换现有安装；Windows 上安装目录内有 OMP 在运行时，只有你同意才结束进程，其他平台继续运行的程序保留旧可执行文件直到重启。不支持 Alpine 等 musl 系统。传入 `--source`（PowerShell：`-Source`）改为用 bun 安装：不带 `--ref` 时安装 npm 包，带 `--ref <tag|commit|branch>`（`-Ref`）时按该版本构建本 fork。固定独立版时在上述命令后加 `--ref <tag>`（PowerShell：`-Binary -Ref <tag>`）。本 fork 不会在启动时检查或安装更新；用 `omp update --check` 检查，`omp update` 安装。
-
-本 fork：Windows x64 · Linux glibc x64 · Bun ≥ 1.4.4（源码安装）
+安装脚本会按 CNB 发布中的 SHA-256 校验下载的二进制，确认后才替换现有安装；Windows 上安装目录内有 OMP 在运行时，只有你同意才结束进程，其他平台继续运行的程序保留旧可执行文件直到重启。不支持 Alpine 等 musl 系统。传入 `--source`（PowerShell：`-Source`）改为用 Bun ≥ 1.4.4 安装：不带 `--ref` 时安装 npm 包，带 `--ref <tag|commit|branch>`（`-Ref`）时按该版本构建本 fork。固定独立版时在上述命令后加 `--ref <tag>`（PowerShell：`-Binary -Ref <tag>`）。本 fork 不会在启动时检查或安装更新；用 `omp update --check` 检查，`omp update` 安装。
 
 **Homebrew、Bun、Nix、mise（上游）**
 
@@ -63,7 +61,7 @@ curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.s
 brew install can1357/tap/omp
 ```
 
-**Bun**
+**Bun（推荐）**
 
 ```sh
 bun install -g @oh-my-pi/pi-coding-agent

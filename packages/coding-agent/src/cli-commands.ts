@@ -519,8 +519,9 @@ const CONFIG_OVERLAY_COMMANDS: ReadonlySet<string> = new Set(["config", "models"
  * whose strict parser would otherwise reject them with a cryptic
  * `node:util.parseArgs` error (#8891). Tokens the launch tables don't recognize
  * are kept, so a subcommand's own leading flags still reach it.
+ * Superpowers uses `captureCwd` to apply a stripped `--cwd` to its script.
  */
-function stripLaunchGlobalFlags(sub: string, leading: readonly string[]): string[] {
+function stripLaunchGlobalFlags(sub: string, leading: readonly string[], captureCwd?: (cwd: string) => void): string[] {
 	const keepsConfig = CONFIG_OVERLAY_COMMANDS.has(sub);
 	const kept: string[] = [];
 	for (let index = 0; index < leading.length; index += 1) {
@@ -531,7 +532,13 @@ function stripLaunchGlobalFlags(sub: string, leading: readonly string[]): string
 			continue;
 		}
 		if (isLaunchGlobalFlag(arg)) {
-			if (flagConsumesValue(arg, leading[index + 1])) index += 1;
+			const next = leading[index + 1];
+			if (flagConsumesValue(arg, next)) {
+				if (arg === "--cwd") captureCwd?.(next);
+				index += 1;
+			} else if (captureCwd && arg.startsWith("--cwd=")) {
+				captureCwd(arg.slice("--cwd=".length));
+			}
 			continue;
 		}
 		kept.push(arg);
@@ -564,29 +571,10 @@ export function resolveSuperpowersInvocation(
 	const commandIndex = leadingSubcommandIndex(argv);
 	if (commandIndex < 0 || argv[commandIndex] !== "superpowers") return undefined;
 
-	const forwarded: string[] = [];
 	let cwd: string | undefined;
-	const leading = argv.slice(0, commandIndex);
-	for (let index = 0; index < leading.length; index += 1) {
-		const arg = leading[index];
-		if (arg === "--cwd") {
-			const value = leading[index + 1];
-			if (value !== undefined && flagConsumesValue(arg, value)) {
-				cwd = value;
-				index += 1;
-			}
-			continue;
-		}
-		if (arg.startsWith("--cwd=")) {
-			cwd = arg.slice("--cwd=".length);
-			continue;
-		}
-		if (isLaunchGlobalFlag(arg)) {
-			if (flagConsumesValue(arg, leading[index + 1])) index += 1;
-			continue;
-		}
-		forwarded.push(arg);
-	}
+	const forwarded = stripLaunchGlobalFlags("superpowers", argv.slice(0, commandIndex), value => {
+		cwd = value;
+	});
 	return {
 		args: [...forwarded, ...argv.slice(commandIndex + 1)],
 		cwd: cwd === undefined ? undefined : path.resolve(invocationCwd ?? getAccessibleCwd(), cwd),

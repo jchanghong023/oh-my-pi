@@ -30,10 +30,6 @@ const RELAYED_HEADERS = [
 	"x-ratelimit-reset-ms",
 ] as const;
 
-/** This route's only upstream: the default public Spotlight cloud. */
-const UPSTREAM_URL = DEFAULT_SPOTLIGHT_URL;
-const SPOTLIGHT_CLOUD_ORIGIN = new URL(UPSTREAM_URL).origin;
-
 function spotlightError(status: number, code: string, message: string): Response {
 	return json(status, { error: code, message }, { "Cache-Control": "no-store" });
 }
@@ -78,7 +74,7 @@ export async function handleSpotlight(
 		{ signal: controller.signal },
 		async () => {
 			// Company offline forbids the public cloud origin; this route has no other upstream.
-			if (isCompanyOffline() && new URL(UPSTREAM_URL).origin === SPOTLIGHT_CLOUD_ORIGIN) return undefined;
+			if (isCompanyOffline()) return undefined;
 			assertProviderEnabled(STREAM_AUTH_PROVIDER);
 			const credentialSession = client?.credentialSessionId(STREAM_AUTH_PROVIDER, sessionId) ?? sessionId;
 			// An account-bound client cannot fall back to a shared key.
@@ -100,7 +96,7 @@ export async function handleSpotlight(
 	const deadline = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
 	let upstream: Response;
 	try {
-		upstream = await (bootOpts.fetch ?? fetch)(UPSTREAM_URL, {
+		upstream = await (bootOpts.fetch ?? fetch)(DEFAULT_SPOTLIGHT_URL, {
 			method: "POST",
 			redirect: "error",
 			tls: { rejectUnauthorized: true },

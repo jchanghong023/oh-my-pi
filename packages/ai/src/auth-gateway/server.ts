@@ -1043,12 +1043,7 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			return json(500, { error: "internal error" });
 		}
 	};
-	return {
-		route,
-		close: () => {
-			sessionStates.close();
-		},
-	};
+	return { route, close: () => sessionStates.close() };
 }
 
 export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServerHandle {

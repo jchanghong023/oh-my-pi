@@ -52,9 +52,7 @@ curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.s
 & ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Binary
 ```
 
-The install scripts check the downloaded binary's SHA-256 from the CNB release before replacing the installed one. On Windows, a running OMP in the install directory is closed only after you agree; elsewhere it keeps running the old executable until restart. Alpine and other musl systems are not supported. `--source` (PowerShell: `-Source`) installs with bun instead: without `--ref` it installs the npm package, and with `--ref <tag|commit|branch>` (`-Ref`) it builds this fork at that revision. Pin a binary release by adding `--ref <tag>` to that command (PowerShell: `-Binary -Ref <tag>`). This fork does not check for or install updates at startup; run `omp update --check` to check and `omp update` to install.
-
-This fork: Windows x64 · Linux glibc x64 · Bun ≥ 1.4.4 (source installs)
+The install scripts check the downloaded binary's SHA-256 from the CNB release before replacing the installed one. On Windows, a running OMP in the install directory is closed only after you agree; elsewhere it keeps running the old executable until restart. Alpine and other musl systems are not supported. `--source` (PowerShell: `-Source`) installs with Bun ≥ 1.4.4 instead: without `--ref` it installs the npm package, and with `--ref <tag|commit|branch>` (`-Ref`) it builds this fork at that revision. Pin a binary release by adding `--ref <tag>` to that command (PowerShell: `-Binary -Ref <tag>`). This fork does not check for or install updates at startup; run `omp update --check` to check and `omp update` to install.
 
 **Homebrew, Bun, Nix, mise (upstream)**
 
@@ -66,7 +64,7 @@ The entries below install upstream omp from `can1357/oh-my-pi`, not this fork.
 brew install can1357/tap/omp
 ```
 
-**Bun**
+**Bun (recommended)**
 
 ```sh
 bun install -g @oh-my-pi/pi-coding-agent
