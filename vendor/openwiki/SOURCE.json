@@ -3,7 +3,6 @@
   "upstream": "langchain-ai/openwiki",
   "commit": "2fa8776fdb2e96a8d0b7f7b2fb3f38306ee5af39",
   "license": "MIT (see LICENSE)",
-  "patch": "patches/openwiki-omp.patch",
   "included": [
     "src/agent/*",
     "src/claims/brains/code/*",
@@ -27,7 +26,6 @@
     "assets/visualizer/* (pinned browser dependencies and licenses; see assets/visualizer/NOTICE.txt)"
   ],
   "adaptations": [
-    "The patch applies to the selected upstream src/ files, not the complete upstream tree.",
     "The host's dispatch, confined filesystem, Git, source reads and viewer asset loading live in packages/coding-agent/src/openwiki/.",
     "Vendored changes connect those adapters and preserve upstream lifecycle and viewing while omitting independent model, installer and scheduling features."
   ],
