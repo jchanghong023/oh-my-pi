@@ -38,6 +38,16 @@ v19.5.1（`1260b67459232c47a4bfacc979d95c929f6e3525`）复核：本次仅对合�
 
 v19.6.0（`f8e5b80af1229795be26731e0904864a0090f3de`）复核：仅对批量粘贴取消与 ACP 显式关闭两条记录做源码对照，未重跑测试。相较上次同步点 `09b153697ccc1e51916f3ac3caddbd1ca632ece9`，上游 `input-controller.ts` 仅新增 `/precise` 的草稿分派，取消粘贴仍立即释放暂存输入，不替代 fork 在路径回退后才重放输入的修复。上游 ACP 关闭仍调用无参 `dropOnCloseIfEmpty()`，未替代 fork 对原始空占位会话文件与标头的校验。两条修复继续保留；其余条目未逐条复核。
 
+##### Esc 紧接光标位置回复时被误识别为 Alt+F3
+
+- 基线：v19.6.0（`f8e5b80af122`）。
+- 症状：在终端按 Esc 退出工具历史时，若光标查询回复紧随按键到达，历史面板可能仍然打开。
+- 根因：输入分词器将 Esc 和数字开头的光标位置回复合成一个组合键，解码器无法识别其中的回复。实测 `ESC ESC [1;1R` 被识别为 Alt+F3。
+- 本地修复：仅在等待光标位置时，`packages/tui/src/driver/input/decoder.ts` 将已确认的光标回复与前面的 Esc 分开交付；没有待处理查询时保留组合键解析。
+- 验证：Windows 单跑 `bun test packages/coding-agent/test/interactive-terminal-e2e.test.ts -t 'keeps reply space'`，66 项断言通过，覆盖工具历史退出、连续缩放、草稿保留和差异视图关闭。
+- 上游状态：未提交。
+- 移除条件：上游能在保留正常组合键的同时分别交付 Esc 和待处理的光标回复，且上述用例通过。
+
 ##### 已知被拒绝的首个 Stencil Cloud 登录遮蔽后续可用账号
 
 - 基线：`72c608d70e`（`peekStencilAuth(..., "spotlight-cloud")` 只检查首个符合 issuer 的 Cloud 登录，`resolveSpotlightCloudOAuth` 只返回首个合格登录）。

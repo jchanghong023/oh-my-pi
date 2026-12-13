@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Escape now closes open panels even when a terminal cursor position reply arrives immediately after the keypress.
 - Long lines wrap faster when opening or resizing the `/annotate` dialog.
 
 ## [19.6.0] - 2026-12-12

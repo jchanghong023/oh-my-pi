@@ -154,6 +154,15 @@ export class InputDecoder {
 			this.#sink.input({ type: "mouse", mouse });
 			return;
 		}
+		// A pending Esc and a cursor report can arrive as one Meta-F3 sequence.
+		if (this.cprPending && seq.startsWith("\x1b\x1b[")) {
+			const report = parseReply(seq.slice(1), true);
+			if (report?.type === "cpr") {
+				this.#classify("\x1b", false);
+				this.#sink.reply(report);
+				return;
+			}
+		}
 		const reply = parseReply(seq, this.cprPending);
 		if (reply) {
 			this.#sink.reply(reply);
