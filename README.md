@@ -136,7 +136,7 @@ omp completions fish > ~/.config/fish/completions/omp.fish
 
 ## Configuration and shortcuts in this fork
 
-The [settings reference](docs/settings.md) and [keyboard shortcuts reference](docs/keybindings.md) describe **upstream OMP**. If you installed this fork, use the defaults below and see the [fork feature list](USER_FEATURES.md) for other differences.
+The [settings reference](docs/settings.md) and [keyboard shortcuts reference](docs/keybindings.md) describe **upstream OMP**. If you installed this fork, use the defaults below and see the [fork feature list](docs-zh-CN/quick-start-intranet.md#6-本-fork-的主要功能) for other differences.
 
 | Setting or shortcut | Behavior in this fork |
 | --- | --- |

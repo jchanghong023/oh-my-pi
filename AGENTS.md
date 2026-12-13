@@ -9,7 +9,7 @@
 - 上游基线测试失败时，只修复用户能感知到的真实业务缺陷；测试断言、测试夹具或基线测试自身的平台假设不算业务缺陷，不得修改上游基线测试代码来让失败消失。为适配 fork 自有行为（默认值、能力开关、bundled 资源、平台运行通道等）而调整测试不属于此禁止范围。
 - 在满足 Fork 需求的前提下，必须选择与上游差异最小的实现。禁止过度设计或扩大改动范围；能改一个文件完成，就不要改两个。仅在确有必要时新增测试。
 - 不得修改上游的 `docs/`。Fork 自身的需求文档只记录在 `openspec/`，内网快速指南只记录在 `docs-zh-CN/quick-start-intranet.md`；修改代码前，必须阅读 `openspec/` 中与当前需求相关的目录和文档。
-- `openspec/`、根目录 `AGENTS.md`、`docs-zh-CN/quick-start-intranet.md`、`docs-zh-CN/intranet-environment.md`（验收环境权威）和 `USER_FEATURES.md` 是本项目的权威文档，与 `openspec/` 需求文档同等管理，未经用户明确授权不得修改。`docs-zh-CN/work-modes.md` 仅为导览，与规格冲突时以 `openspec/specs/` 为准。
+- `openspec/`、根目录 `AGENTS.md`、`docs-zh-CN/quick-start-intranet.md`（内网快启与功能清单）和 `docs-zh-CN/intranet-environment.md`（验收环境权威）是本项目的权威文档，未经用户明确授权不得修改。`docs-zh-CN/work-modes.md` 仅为导览，功能清单和导览与规格冲突时以 `openspec/specs/` 为准。
 - 代码审查默认不涵盖仓库中任何 `vendor/` 目录下的文件（含所有子目录）；仅在用户明确要求审查这些文件时，才将其纳入审查范围。
 - 审查前按范围读取现行 OpenSpec 和适用项目规则。缺陷必须说明本次变更违反了哪项需求或既有用户可见契约，以及用户会看到什么后果；不得把有意设计、未承诺的行为或仅缺测试覆盖当成产品缺陷。
 - 分开判断缺陷置信度、触发概率和用户影响，并写明受支持的触发场景。缺少目标环境依据的，只记为条件性风险；`minireviewer` 不报告低于中等触发概率的缺陷。
