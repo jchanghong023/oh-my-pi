@@ -2560,26 +2560,6 @@ async function streamAssistantResponse(
 	// workspace-scoped provider discovery; falls back to the static `cwd` when unset.
 	const effectiveCwd = config.getCwd?.() ?? config.cwd;
 
-	const chatStepNumber = stepCounter.count;
-	stepCounter.count += 1;
-	const chatSpan = startChatSpan(telemetry, model, {
-		parent: invokeAgentSpan,
-		stepNumber: chatStepNumber,
-		request: {
-			maxTokens: config.maxTokens,
-			temperature: effectiveTemperature,
-			topP: config.topP,
-			topK: config.topK,
-			presencePenalty: config.presencePenalty,
-			serviceTier: effectiveServiceTier,
-			reasoningEffort: typeof config.reasoning === "string" ? config.reasoning : undefined,
-			toolChoice: effectiveToolChoice,
-			tools: llmContext.tools,
-			systemPrompt: llmContext.systemPrompt,
-			messages: llmContext.messages,
-		},
-	});
-
 	// Wrap the user-supplied onResponse so we always observe response headers
 	// for telemetry (`ChatUsageEvent.headers`, gateway auto-detection) without
 	// stealing them from the configured hook.
@@ -2639,6 +2619,32 @@ async function streamAssistantResponse(
 		if (additionalContext !== undefined) context.messages.push(createAdditionalContextMessage(additionalContext));
 	};
 
+	assertInputsCurrent?.();
+	onProviderStart?.();
+	// Read once after the delivery checkpoint so a `chillax` steer reaches both the request and its span.
+	const effectiveReasoning = config.getReasoning?.() ?? config.reasoning;
+	const effectiveDisableReasoning = config.getDisableReasoning?.() ?? config.disableReasoning;
+
+	const chatStepNumber = stepCounter.count;
+	stepCounter.count += 1;
+	const chatSpan = startChatSpan(telemetry, model, {
+		parent: invokeAgentSpan,
+		stepNumber: chatStepNumber,
+		request: {
+			maxTokens: config.maxTokens,
+			temperature: effectiveTemperature,
+			topP: config.topP,
+			topK: config.topK,
+			presencePenalty: config.presencePenalty,
+			serviceTier: effectiveServiceTier,
+			reasoningEffort: typeof effectiveReasoning === "string" ? effectiveReasoning : undefined,
+			toolChoice: effectiveToolChoice,
+			tools: llmContext.tools,
+			systemPrompt: llmContext.systemPrompt,
+			messages: llmContext.messages,
+		},
+	});
+
 	const finishChat = async (message: AssistantMessage): Promise<void> => {
 		await finishChatSpan(telemetry, chatSpan, message, {
 			stepNumber: chatStepNumber,
@@ -2651,11 +2657,6 @@ async function streamAssistantResponse(
 
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
-			assertInputsCurrent?.();
-			onProviderStart?.();
-			// Read after the delivery checkpoint so per-delivery work (a `chillax` steer) reaches this request.
-			const effectiveReasoning = config.getReasoning?.() ?? config.reasoning;
-			const effectiveDisableReasoning = config.getDisableReasoning?.() ?? config.disableReasoning;
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,

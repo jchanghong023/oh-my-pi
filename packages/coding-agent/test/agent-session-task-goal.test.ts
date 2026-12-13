@@ -9,7 +9,7 @@ import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/ext
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TASK_GOAL_AUTHORIZATION, type TaskGoalVerdict } from "@oh-my-pi/pi-coding-agent/session/task-goal";
@@ -783,6 +783,54 @@ describe("AgentSession task-goal lifecycle", () => {
 		await interrupted.catch(() => {});
 		await session.waitForIdle();
 		expect(session.taskGoalState?.phase).toBe("paused");
+	});
+
+	it("keeps a goal paused when an older queued skill runs and resumes on a new skill invocation", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const review = spyReview(async () => ({ kind: "pass" }));
+		const { session, mock } = h.create({
+			mock: {
+				responses: [
+					async () => {
+						started.resolve();
+						await release.promise;
+						return { content: ["Initial reply."] };
+					},
+					{ content: ["Queued skill reply."] },
+					{ content: ["New skill reply."] },
+				],
+			},
+			settings: { "compaction.enabled": false },
+		});
+		const skill = {
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: "Run the skill.",
+			display: true,
+			attribution: "user" as const,
+		};
+		session.enableTaskGoal();
+		const active = session.setTaskGoal("Finish the objective.");
+		try {
+			await started.promise;
+			await session.promptCustomMessage(skill, { streamingBehavior: "followUp" });
+			expect(session.pauseTaskGoal()).toBe(true);
+		} finally {
+			release.resolve();
+			await active;
+		}
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(session.messages.some(message => message.role === "custom" && textOf(message) === skill.content)).toBe(
+			true,
+		);
+		expect(session.taskGoalState?.phase).toBe("paused");
+		expect(review).not.toHaveBeenCalled();
+
+		await session.promptCustomMessage(skill);
+		await waitFor("acceptance after the new skill", () => session.taskGoalState?.phase === "complete");
+		expect(review.mock.calls.map(call => call[2])).toEqual(["New skill reply."]);
 	});
 
 	it("delivers a scheduled prompt without resuming a paused goal, then resumes on manual input", async () => {

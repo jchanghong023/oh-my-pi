@@ -4,6 +4,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import {
 	type ChatUsageEvent,
@@ -131,6 +132,27 @@ describe("agent-loop OTEL instrumentation", () => {
 	it("emits no spans when telemetry is unset (zero-cost path)", async () => {
 		await run([{ content: ["ok"] }], { telemetry: undefined });
 		expect(exporter.getFinishedSpans()).toHaveLength(0);
+	});
+
+	it("records the reasoning effort selected when queued steering is delivered", async () => {
+		const mock = createMockModel({ responses: [{ content: ["ok"] }] });
+		const agent = new Agent({
+			initialState: { model: mock.model, thinkingLevel: ThinkingLevel.Low },
+			streamFn: mock.stream,
+			telemetry: {},
+		});
+		agent.prepareQueuedMessages = () => ({
+			commit: () => [],
+			onDelivered: () => agent.setThinkingLevel(ThinkingLevel.High),
+		});
+		agent.steer(createUserMessage("think harder"));
+
+		await agent.continue();
+
+		expect(mock.calls.map(call => call.options?.reasoning)).toEqual([ThinkingLevel.High]);
+		expect(spansByName(`chat ${mock.id}`).map(span => span.attributes[OmpGenAIAttr.RequestReasoningEffort])).toEqual([
+			ThinkingLevel.High,
+		]);
 	});
 
 	it("emits invoke_agent → chat hierarchy with OTEL and omp.gen_ai extension attributes", async () => {

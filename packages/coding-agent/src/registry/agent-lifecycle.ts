@@ -734,7 +734,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * it does not destroy it: {@link ensureLive} (a message, Hub revive/focus)
 	 * reopens the transcript.
 	 */
-	async release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean> {
+	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean> {
+		return this.#release(id, expected, options, this.#teardown.signal);
+	}
+
+	async #release(
+		id: string,
+		expected: AgentRefExpectation | undefined,
+		options: AgentReleaseOptions | undefined,
+		wait: AbortSignal,
+	): Promise<boolean> {
 		const adopted = this.#adopted.get(id);
 		const current = this.#registry.get(id);
 		const currentMatches =
@@ -754,7 +763,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		fence[kind]++;
 		try {
-			await this.#releaseRef(id, ref, adopted, options);
+			await this.#releaseRef(id, ref, adopted, options, wait);
 			return true;
 		} finally {
 			fence[kind]--;
@@ -767,6 +776,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		ref: AgentRef,
 		adopted: AdoptedAgent | undefined,
 		options: AgentReleaseOptions | undefined,
+		wait: AbortSignal,
 	): Promise<void> {
 		const onRelease = adopted && adopted.ref === ref ? adopted.onRelease : undefined;
 		if (adopted?.ref === ref) {
@@ -807,13 +817,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// dispose the captured session, even when tombstone persistence fails.
 			if (live) {
 				try {
-					await live.dispose(options?.dispose, this.#teardown.signal);
+					await live.dispose(options?.dispose, wait);
 				} catch (error) {
 					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
 				}
 			}
 			try {
-				await onRelease?.(this.#teardown.signal);
+				await onRelease?.(wait);
 			} catch (error) {
 				logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
 					id,
@@ -855,23 +865,26 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// teardown, not stopped: its session records a process exit, so
 		// `omp --restore` goes on with it.
 		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
-		// Several disposes (two hosts closing at once): the holds go at the latest deadline any of
-		// them asked for, when that dispose's own deadline fires. The waits below end on the same
-		// signal, so the holds drop in the dispatch that ends them.
-		this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
 		const deadline = AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
-		deadline.addEventListener(
-			"abort",
-			() => {
-				if (deadlineAt === this.#teardownAt) this.#teardown.abort();
-			},
-			{ once: true },
-		);
+		const teardown = this.#teardown.signal;
+		// A root close only bounds its own cleanup, never the other roots' revivals.
+		const wait = rootSessionIds === undefined ? teardown : AbortSignal.any([deadline, teardown]);
+		if (rootSessionIds === undefined) {
+			// When full disposes overlap, worker holds end at their latest deadline.
+			this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
+			deadline.addEventListener(
+				"abort",
+				() => {
+					if (deadlineAt === this.#teardownAt) this.#teardown.abort();
+				},
+				{ once: true },
+			);
+		}
 		await Promise.all(
 			Array.from(refs, async ref => {
 				if (this.#releasing.get(ref)?.removals) return;
 				const id = ref.id;
-				const release = this.release(id, ref, ref.status === "running" ? cutOff : undefined).then(() => {});
+				const release = this.#release(id, ref, ref.status === "running" ? cutOff : undefined, wait).then(() => {});
 				try {
 					await untilAborted(deadline, () => release);
 				} catch (error) {

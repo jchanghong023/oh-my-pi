@@ -2,12 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AgentTool.effect` can now determine a call's effect from its prepared arguments, and `QueuedMessagePreparation.before` can insert context immediately before each queued message.
+
 ### Changed
 
 - `AgentTool.bindApprovalTargets` is back to the simple synchronous form; the async approval-binding scope and its disposable cleanup were removed.
 
 ### Fixed
 
+- Request telemetry now shows the thinking effort actually used after queued input changes it.
 - Queued input withdrawn during request preparation no longer reaches the model or transcript, and other messages in the batch are prepared again with only the input still being delivered.
 - Fixed `scan` budget wrap-up failing with HTTP 400 on OpenCode Go after tool calls.
 

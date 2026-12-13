@@ -7803,10 +7803,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Track this user message's submission epoch (or exclude one that never lifts a pause). */
-	#markTaskGoalInput(message: AgentMessage, setVersion?: string): void {
-		if (message.role !== "user" || message.attribution === "agent") return;
+	#markTaskGoalInput(message: AgentMessage, setVersion?: string, pauseEpoch = this.#taskGoalPauseEpoch): void {
+		if (!isUserAuthoredMessage(message) || (message.role === "user" && message.attribution === "agent")) return;
 		if (setVersion !== undefined) this.#taskGoalSetVersions.set(message, setVersion);
-		else this.#taskGoalInputEpoch.set(message, this.#taskGoalPauseEpoch);
+		else this.#taskGoalInputEpoch.set(message, pauseEpoch);
 	}
 
 	/** A genuine user-authored message reached the transcript: only this lifts a manual pause. */
@@ -11079,15 +11079,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws Error if streaming and no streamingBehavior specified
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 *
-	 * Returns `false` when the command was fully handled locally (extension or
-	 * custom-TS command consumed without calling the LLM). Returns `true` when
-	 * the prompt was forwarded to the agent — either directly or queued as a
-	 * steer/follow-up. Callers that render a UI or manage turn lifecycle (e.g.
-	 * the ACP agent) use this to know whether to expect an `agent_end` event.
-	 *
-	 * A prompt dropped before dispatch also resolves `true` unless `throwOnDrop`
-	 * is set. RPC sets it and reports the drop from the {@link PromptDroppedError}
-	 * rejection.
+	 * Returns `false` for a locally handled command, a superseded submission, or a
+	 * prompt that could not join the queue. A forwarded prompt returns `true`.
+	 * Some drops during prompt preparation hand back the prompt and still return
+	 * `true` without starting a turn. RPC sets `throwOnDrop` to report these drops
+	 * via a {@link PromptDroppedError} rejection instead.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return this.#admitSubmission(() => this.#prompt(text, options), {
@@ -11754,19 +11750,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 		},
 	): Promise<boolean> {
-		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
+		const pauseEpoch = this.#taskGoalPauseEpoch;
+		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, pauseEpoch));
 	}
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<
-			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop" | "isStillCurrent"
-		> & {
-			queueChipText?: string;
-			queueOnly?: boolean;
-			onPromptQueued?: PromptOptions["onPromptQueued"];
-		},
+		options:
+			| (Pick<
+					PromptOptions,
+					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop" | "isStillCurrent"
+			  > & {
+					queueChipText?: string;
+					queueOnly?: boolean;
+					onPromptQueued?: PromptOptions["onPromptQueued"];
+			  })
+			| undefined,
+		pauseEpoch: number,
 	): Promise<boolean> {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
@@ -11776,9 +11776,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// prompts and the CLI initial message must not start during a blocking compaction.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
+			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps, pauseEpoch);
 			try {
-				return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
+				return await this.#dispatchCustomPrompt(message, options, outcome, followUps, pauseEpoch);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -11828,6 +11828,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		pauseEpoch: number,
 	): Promise<boolean> {
 		if (options?.isStillCurrent?.() === false) {
 			followUps?.handBack();
@@ -11869,7 +11870,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				throw new AgentBusyError();
 			}
 
-			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
+			const queued = await this.#queueCustomMessage(message, streamingBehavior, pauseEpoch, {
 				queueChipText: options?.queueChipText,
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -11924,7 +11925,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
-			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
+			const queued = await this.#queueCustomMessage(message, streamingBehavior, pauseEpoch, {
 				queueChipText: options?.queueChipText,
 				preprocessed: { content: preparedMessage.content },
 				prependMessages: queuedNotices,
@@ -11939,6 +11940,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = queued;
 			return queued || options?.isStillCurrent === undefined;
 		}
+		this.#markTaskGoalInput(preparedMessage, undefined, pauseEpoch);
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -13839,6 +13841,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #queueCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		deliverAs: "steer" | "followUp" | "aside",
+		pauseEpoch: number,
 		options?: {
 			queueChipText?: string;
 			/** Content already normalized by the caller; skips re-normalizing. */
@@ -13883,6 +13886,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: await this.#normalizeAgentMessageImages(appMessage);
 		if (deliverAs === "aside" && (await this.#sessionGenerationChanged(sessionGeneration))) return false;
 		if (options?.isStillCurrent?.() === false) return false;
+		this.#markTaskGoalInput(normalizedAppMessage, undefined, pauseEpoch);
 		if (deliverAs === "aside") {
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
@@ -14592,6 +14596,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (index >= 0) {
 			this.#withdrawTaskGoalSetMessage(message);
 			this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(pending, index));
+			this.#retireDequeuedSchedule(message);
 			this.#reconcileQueuedMessageDrain();
 			return true;
 		}
@@ -14603,6 +14608,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#heldQueuedMessages.delete(held[i]);
 			this.#withdrawnHeldMessages.add(held[i]);
 		}
+		this.#retireDequeuedSchedule(message);
 		return true;
 	}
 

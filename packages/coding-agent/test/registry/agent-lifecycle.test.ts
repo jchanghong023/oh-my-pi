@@ -273,6 +273,51 @@ describe("AgentLifecycleManager", () => {
 		});
 	});
 
+	it("revives a parked agent from another root after a scoped close deadline", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const deadline = new AbortController();
+		const closed = makeSessionStub();
+		const revived = makeSessionStub();
+		const a = sub("Closed-Root-Agent", { status: "idle", session: closed.session, history: { rootSessionId: "a" } });
+		const b = sub("Open-Root-Agent", { history: { rootSessionId: "b" } });
+		let releaseWait: AbortSignal | undefined;
+		manager.adopt(
+			a.id,
+			{
+				idleTtlMs: 0,
+				onRelease: async wait => {
+					releaseWait = wait;
+				},
+			},
+			a,
+		);
+		manager.adopt(
+			b.id,
+			{
+				idleTtlMs: 0,
+				revive: async (_ref, wait) => {
+					wait?.throwIfAborted();
+					return revived.session;
+				},
+			},
+			b,
+		);
+		try {
+			const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+			const closing = manager.releaseRootSessions(new Set(["a"]));
+			timeout.mockRestore();
+			await closing;
+			expect(closed.disposeCalls()).toBe(1);
+			expect(registry.get(a.id)).toBeUndefined();
+
+			deadline.abort();
+			expect(await manager.ensureLive(b.id)).toBe(revived.session);
+			expect(releaseWait?.aborted).toBe(true);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
 	it("reclaimDeadCorpse frees a parked, session-less, unadopted id and refuses live/adopted refs (#8490)", async () => {
 		// Registered running, then parked with no session and no adoption: unrevivable, it would poison its id.
 		const corpse = sub("Corpse-Sub", { status: "running" });
