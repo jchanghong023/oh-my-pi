@@ -904,6 +904,14 @@ function Exit-InstallPathGuard {
     try { $Guard.ReleaseMutex() } finally { $Guard.Dispose() }
 }
 
+function Get-InstallPathComparisonKey {
+    param([string]$Entry)
+    $Entry = $Entry.Replace("/", "\")
+    # Keep a drive root distinct from a drive-relative entry ("C:").
+    if ($Entry -match '^[A-Z]:\\+$') { return $Entry.Substring(0, 3) }
+    return $Entry.TrimEnd("\")
+}
+
 function Set-InstallEnvironment {
     Set-InstallStage "environment"
     Write-InstallLog INFO environment_update_started @{ target = "user_path" }
@@ -911,10 +919,15 @@ function Set-InstallEnvironment {
     try {
         # Re-read inside the per-user guard: install and uninstall share it.
         $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        # Literal membership, not a wildcard match: an install dir containing `[`, `]`,
-        # `*` or `?` would otherwise match a different PATH entry (or never match),
-        # so the entry would be added on every run — or never added at all.
-        $needsRestart = -not (@($UserPath -split ";") -contains $InstallDir)
+        # Compare literal entries using the same spelling rules as uninstall.
+        $target = Get-InstallPathComparisonKey ([IO.Path]::GetFullPath($InstallDir))
+        $needsRestart = $true
+        foreach ($entry in ($UserPath -split ";")) {
+            if ((Get-InstallPathComparisonKey $entry) -ieq $target) {
+                $needsRestart = $false
+                break
+            }
+        }
         if ($needsRestart) {
             Write-Host "Adding $InstallDir to PATH..."
             # A missing user PATH (or one ending in ";") must not produce an empty
@@ -1062,7 +1075,8 @@ function Request-InstallForceKill {
 }
 
 # Only processes whose actual executable image is inside the target directory
-# and named omp.exe or a backup from either installer are in scope.
+# and named omp.exe, a retained verified download the recovery text tells users
+# to run, or a backup from either installer are in scope.
 function Get-InstallTargetProcesses {
     param([Parameter(Mandatory = $true)][string]$InstallDirectory)
     $directory = [IO.Path]::GetFullPath($InstallDirectory)
@@ -1074,7 +1088,7 @@ function Get-InstallTargetProcesses {
         try { $fullImage = [IO.Path]::GetFullPath($image) } catch { continue }
         if (-not [string]::Equals([IO.Path]::GetDirectoryName($fullImage), $directory, [StringComparison]::OrdinalIgnoreCase)) { continue }
         $fileName = [IO.Path]::GetFileName($fullImage)
-        if ($fileName -ine 'omp.exe' -and $fileName -notmatch '^\.omp\.old\..+\.exe$|^omp\.exe(?:\.\d+)*\.bak$') { continue }
+        if ($fileName -ine 'omp.exe' -and $fileName -notmatch '^\.omp\.old\..+\.exe$|^omp\.exe(?:\.\d+)*\.bak$|^\.omp\.tmp\.\d+\.[0-9a-f]{32}\.exe$') { continue }
         try {
             $found += [pscustomobject]@{
                 ProcessId = [int]$info.ProcessId
@@ -1617,16 +1631,16 @@ function Remove-UserPathEntry {
     param([string]$Dir, [switch]$DryRun)
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if (-not $userPath) { return "absent" }
-    $target = [IO.Path]::GetFullPath($Dir).TrimEnd("\")
+    $target = Get-InstallPathComparisonKey ([IO.Path]::GetFullPath($Dir))
     $entries = @($userPath -split ";")
-    $matched = @($entries | Where-Object { $_.TrimEnd("\") -ieq $target })
+    $matched = @($entries | Where-Object { (Get-InstallPathComparisonKey $_) -ieq $target })
     if ($matched.Count -eq 0) { return "absent" }
     if ($matched.Count -gt 1) {
         Write-Host "[WARN] $Dir appears $($matched.Count) times in your user PATH; duplicate ownership is ambiguous, so none were removed." -ForegroundColor Yellow
         return "kept"
     }
     if ($DryRun) { return "kept" }
-    $kept = @($entries | Where-Object { $_.TrimEnd("\") -ine $target })
+    $kept = @($entries | Where-Object { $_ -cne $matched[0] })
     Write-Host "Removing $Dir from your user PATH"
     try {
         [Environment]::SetEnvironmentVariable("Path", ($kept -join ";"), "User")
@@ -1639,28 +1653,21 @@ function Remove-UserPathEntry {
 }
 
 
-# Delete the installer-owned zero-byte lock. An active installer holds it with
-# FileShare.None, so opening here fails and leaves the lock alone. Holding
-# FileShare.Delete across the delete closes the probe/delete gap.
-function Remove-InstallerFile {
-    param([string]$Path, [string]$Description)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $true }
-    $handle = $null
+# Take the installer-owned lock before uninstalling anything. An active
+# installer holds it with FileShare.None, so this open fails while its
+# installation is still intact. Holding FileShare.Delete blocks new installs
+# and lets this same handle remove the zero-byte lock once the files are gone.
+function Enter-UninstallLock {
+    param([Parameter(Mandatory = $true)][string]$InstallDirectory)
+    if (-not (Test-Path -LiteralPath $InstallDirectory -PathType Container)) { return $null }
+    $path = Join-Path $InstallDirectory ".omp.install.lock"
     try {
-        $handle = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Delete)
-        if ($handle.Length -ne 0) {
-            Write-Host "[WARN] $Path is not an empty $Description; leaving it in place." -ForegroundColor Yellow
-            Write-InstallLog WARN uninstall_marker_unexpected @{ result = "kept"; path = $Path }
-            return $false
-        }
-        [IO.File]::Delete($Path)
-        return $true
+        return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Delete)
+    } catch [IO.DirectoryNotFoundException] {
+        # A concurrent uninstall removed the empty directory first.
+        return $null
     } catch [IO.IOException], [UnauthorizedAccessException] {
-        Write-Host "[WARN] $Path is in use or cannot be removed; keeping $Description and the install directory. Close other installers and re-run the uninstall." -ForegroundColor Yellow
-        Write-InstallLog WARN uninstall_marker_busy @{ result = "kept"; path = $Path; error = $_.Exception.Message }
-        return $false
-    } finally {
-        if ($handle) { $handle.Dispose() }
+        throw "无法卸载：无法锁定安装目录 $InstallDirectory（$($_.Exception.Message)）。请等待其他安装结束，并确认当前账户有该目录的写权限，再重新运行卸载命令。"
     }
 }
 
@@ -1691,20 +1698,39 @@ function Uninstall-Binary {
     if (Test-Path -LiteralPath $exe -PathType Container) {
         throw "Refusing to remove a directory at $exe"
     }
-    $found = Test-Path -LiteralPath $exe
-    if ($found) {
-        Remove-OmpPath $exe
-    }
-    Remove-UpdateLeftovers $exe
-    # Ownership lives in HKCU, independent of the directory being deleted.
-    # No credential (legacy install or PATH added by hand) means keep PATH.
-    $pathOwned = Test-InstallPathOwnership $InstallDir
-    if (Test-Path -LiteralPath $InstallDir -PathType Container) {
-        Clear-InstallAsides
-    }
+    # Discover an active installer before removing files it may still need.
+    $lockPath = Join-Path $InstallDir ".omp.install.lock"
+    $lockHandle = Enter-UninstallLock $InstallDir
     $lockRemoved = $true
-    if (Test-Path -LiteralPath $InstallDir -PathType Container) {
-        $lockRemoved = Remove-InstallerFile (Join-Path $InstallDir ".omp.install.lock") "installer lock"
+    try {
+        $found = Test-Path -LiteralPath $exe
+        if ($found) {
+            Remove-OmpPath $exe
+        }
+        Remove-UpdateLeftovers $exe
+        # Ownership lives in HKCU, independent of the directory being deleted.
+        # No credential (legacy install or PATH added by hand) means keep PATH.
+        $pathOwned = Test-InstallPathOwnership $InstallDir
+        if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+            Clear-InstallAsides
+        }
+        if ($lockHandle) {
+            if ($lockHandle.Length -ne 0) {
+                Write-Host "[WARN] $lockPath is not an empty installer lock; leaving it in place." -ForegroundColor Yellow
+                Write-InstallLog WARN uninstall_marker_unexpected @{ result = "kept"; path = $lockPath }
+                $lockRemoved = $false
+            } else {
+                try {
+                    [IO.File]::Delete($lockPath)
+                } catch [IO.IOException], [UnauthorizedAccessException] {
+                    Write-Host "[WARN] $lockPath cannot be removed; keeping the install directory." -ForegroundColor Yellow
+                    Write-InstallLog WARN uninstall_marker_busy @{ result = "kept"; path = $lockPath; error = $_.Exception.Message }
+                    $lockRemoved = $false
+                }
+            }
+        }
+    } finally {
+        if ($lockHandle) { $lockHandle.Dispose() }
     }
     if ($lockRemoved -and (Test-Path -LiteralPath $InstallDir -PathType Container) -and
         -not (Get-ChildItem -LiteralPath $InstallDir -Force | Select-Object -First 1)) {

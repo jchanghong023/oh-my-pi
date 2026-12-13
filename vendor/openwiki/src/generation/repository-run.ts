@@ -160,11 +160,11 @@ export interface ActiveRepositoryRun {
 /**
  * Pages sharing one committed source baseline and changed-path window.
  */
-export interface RepositoryPageUpdateWindow {
+export interface RepositoryPageChangeWindow {
   /**
-   * Last committed Git HEAD through which these pages are known correct.
+   * Recorded page coverage checkpoint. Its commit may be unavailable locally.
    *
-   * @default undefined when no trustworthy baseline exists.
+   * @default undefined when there is no recorded baseline.
    */
   baseGitHead?: string;
 
@@ -179,17 +179,19 @@ export interface RepositoryPageUpdateWindow {
   changedPaths: string[];
 
   /**
+   * Whether the planner must review without a bounded historical baseline.
+   */
+  fullReview: boolean;
+}
+
+export interface RepositoryPageUpdateWindow extends RepositoryPageChangeWindow {
+  /**
    * Newest commit messages after the baseline, as hints for the planner.
    *
    * Empty for full-review windows, while `.openwikiignore` is active, and when
    * the history lookup fails.
    */
   commits: RepositoryCommitContext[];
-
-  /**
-   * Whether the planner must review without a bounded historical baseline.
-   */
-  fullReview: boolean;
 }
 
 /**
@@ -247,7 +249,7 @@ export interface ActiveBeginView {
   wikiGoal?: string;
 
   /**
-   * Repository paths changed since the previous successful Git HEAD.
+   * Union of the source paths changed across all page update windows.
    */
   changedPaths: string[];
 
@@ -897,17 +899,24 @@ async function toActiveBeginView(
   resumed: boolean,
 ): Promise<ActiveBeginView> {
   const pages = run.state.plan?.pages ?? [];
-  const pageUpdateWindows =
-    run.state.mode === "update"
-      ? await getRepositoryPageUpdateWindows(
-          run.root,
-          run.ignore,
-          run.state.initialPages,
-        )
-      : [];
-  const changedPaths = [
-    ...new Set(pageUpdateWindows.flatMap((window) => window.changedPaths)),
-  ].sort(compareCodeUnits);
+  const { changedPaths, windows } = await getRepositoryPageChanges(
+    run.root,
+    run.ignore,
+    run.state,
+  );
+  const pageUpdateWindows: RepositoryPageUpdateWindow[] = [];
+  for (const window of windows) {
+    pageUpdateWindows.push({
+      ...window,
+      commits: window.fullReview
+        ? []
+        : await getRepositoryCommitContext(
+            run.root,
+            run.ignore,
+            window.baseGitHead,
+          ),
+    });
+  }
   return {
     status: "active",
     runId: run.state.runId,
@@ -928,47 +937,45 @@ async function toActiveBeginView(
 }
 
 /**
- * Groups existing pages by their committed Git baseline for update planning.
- *
- * @param root - Absolute repository root.
- * @param ignore - Active repository read boundary.
- * @param pages - Factual pages present when the run began.
- * @returns Stable baseline cohorts with their visible changed paths.
+ * Computes planning paths and their page coverage for the run's update baselines.
  */
-async function getRepositoryPageUpdateWindows(
+export async function getRepositoryPageChanges(
   root: string,
   ignore: OpenWikiIgnore,
-  pages: readonly string[],
-): Promise<RepositoryPageUpdateWindow[]> {
+  state: Pick<RepositoryRunState, "mode" | "initialPages">,
+): Promise<{ changedPaths: string[]; windows: RepositoryPageChangeWindow[] }> {
+  if (state.mode !== "update" || state.initialPages.length === 0) {
+    return { changedPaths: [], windows: [] };
+  }
   const manifest = await readRepositoryPageManifest(root);
   const pagesByBaseline = new Map<string, string[]>();
-  for (const page of pages) {
+  for (const page of state.initialPages) {
     const baseline = manifest.pages[page]?.gitHead ?? "";
-    const group = pagesByBaseline.get(baseline) ?? [];
-    group.push(page);
-    pagesByBaseline.set(baseline, group);
+    const group = pagesByBaseline.get(baseline);
+    if (group) group.push(page);
+    else pagesByBaseline.set(baseline, [page]);
   }
 
-  const windows: RepositoryPageUpdateWindow[] = [];
-  const baselines = [...pagesByBaseline.keys()].sort(compareCodeUnits);
-  for (const baseline of baselines) {
-    const fullReview =
-      baseline.length === 0 || !(await isReadableGitCommit(root, baseline));
+  const windows: RepositoryPageChangeWindow[] = [];
+  const union = new Set<string>();
+  for (const [baseline, pages] of [...pagesByBaseline].sort(([left], [right]) =>
+    compareCodeUnits(left, right),
+  )) {
+    const fullReview = !baseline || !(await isReadableGitCommit(root, baseline));
+    const changedPaths = await getRepositoryChangedPaths(
+      root,
+      ignore,
+      fullReview ? undefined : baseline,
+    );
     windows.push({
       ...(baseline ? { baseGitHead: baseline } : {}),
-      pages: [...(pagesByBaseline.get(baseline) ?? [])].sort(compareCodeUnits),
-      changedPaths: await getRepositoryChangedPaths(
-        root,
-        ignore,
-        baseline || undefined,
-      ),
-      commits: fullReview
-        ? []
-        : await getRepositoryCommitContext(root, ignore, baseline),
+      pages: pages.sort(compareCodeUnits),
+      changedPaths,
       fullReview,
     });
+    for (const changedPath of changedPaths) union.add(changedPath);
   }
-  return windows;
+  return { changedPaths: [...union].sort(compareCodeUnits), windows };
 }
 
 /**
@@ -1585,19 +1592,23 @@ function sameResourceSet(
  * `.run.json` is removed last; every earlier failure leaves the run resumable.
  *
  * @param run - Active run whose ordered page queue is complete.
- * @returns Successful completion result after all durable gates pass.
+ * @returns Durable completion, or interruption if the published Wiki needs a new update.
  */
 export async function finishRepositoryRun(
   run: ActiveRepositoryRun,
   signal?: AbortSignal,
-): Promise<{ status: "complete"; sourceChanged?: true }> {
+): Promise<RepositoryRunFinishResult> {
   return withRunMutation(run, () => finishRepositoryRunUnlocked(run, signal), signal);
 }
+
+type RepositoryRunFinishResult =
+  | { status: "complete" }
+  | { status: "interrupted"; sourceChanged: true };
 
 async function finishRepositoryRunUnlocked(
   run: ActiveRepositoryRun,
   signal?: AbortSignal,
-): Promise<{ status: "complete"; sourceChanged?: true }> {
+): Promise<RepositoryRunFinishResult> {
   const plan = run.state.plan;
   assertNotAborted(signal);
   if (!plan) {
@@ -1704,7 +1715,7 @@ async function finishRepositoryRunUnlocked(
   assertNotAborted(signal);
   await removeRepositoryRunState(run.root);
   return sourceChanged
-    ? { status: "complete", sourceChanged: true }
+    ? { status: "interrupted", sourceChanged: true }
     : { status: "complete" };
 }
 

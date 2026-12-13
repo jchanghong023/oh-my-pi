@@ -41,7 +41,7 @@ export interface HostActiveBeginView extends Omit<
   changedPaths: string[];
 
   /**
-   * Exact number of repository paths changed since the previous run.
+   * Exact number of distinct paths changed across the page update windows.
    */
   changedPathCount: number;
 
@@ -75,8 +75,8 @@ export interface HostActiveBeginView extends Omit<
  * Bounds the lists of an active begin view for host transports.
  *
  * Totals stay exact. Planning and page jobs read the run's own state, so a host
- * loses no required work: omitted paths come from its own Git, and each page's
- * Claims come back from `openwiki_next_page`.
+ * loses no required work: the complete change windows and union can be fetched
+ * by the host, and each page's Claims come back from `openwiki_next_page`.
  *
  * @param view - Full view the in-process planner consumes.
  * @returns Copy whose lists hold at most the host limits.

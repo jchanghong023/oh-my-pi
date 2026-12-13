@@ -34,7 +34,7 @@ cd /path/to/project
 omp
 ```
 
-三行 `setenv` 可放入 `~/.tcshrc`。红区更新时重新传入二进制并执行安装命令。
+三行 `setenv` 可追加到现有的 `~/.cshrc`，保留其中的 Environment Modules 初始化。不要为了这几行新建 `~/.tcshrc`：该文件存在时，tcsh 不会自动读取 `~/.cshrc`。红区更新时重新传入二进制并执行安装命令。
 
 ### 环境变量与数据
 

@@ -218,6 +218,12 @@ realpath.absolute() {
   while (($#)); do
     if [[ $__direnv_path_sep == ';' ]]; then
       set -- "${1//\\//}" "${@:2}"
+      # The shell resolves MSYS drive aliases (`/d/x`, `/mnt/d/x`) to that drive.
+      # Prefixing the current drive instead would point PATH at another disk.
+      if [[ $1 =~ ^/(mnt/)?([a-zA-Z])(/.*)?$ ]]; then
+        set -- "${BASH_REMATCH[2]^}:${BASH_REMATCH[3]:-/}" "${@:2}"
+        continue
+      fi
       if [[ $1 == [a-zA-Z]:/* ]]; then
         REPLY=${1:0:3}
         drive_path=${1:2}

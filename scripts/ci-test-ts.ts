@@ -1276,7 +1276,11 @@ async function runTestCommandsInParallel(
 				slowTests: report?.slowTests ?? [],
 			};
 			const failed = result.exitCode !== 0 || result.timedOut;
-			if (chunkLog && result.timedOut) chunkLog.write(outcome.output);
+			if (result.timedOut) {
+				if (chunkLog) chunkLog.write(outcome.output);
+				// Rust owns a separate log; the parent watchdog cannot write through the killed child.
+				else if (log) process.stderr.write(outcome.output);
+			}
 			chunkLog?.write(`[${testCommand.label}] ${failed ? `FAILED (exit ${result.exitCode})` : "passed"}\n`);
 			if (quiet || log) {
 				let msg = `${formatProgressLine(outcome)}\n`;
@@ -1398,14 +1402,27 @@ if (isDryRun) {
 	const runs: CommandRun[] = [];
 	let log: TestLog | undefined;
 	try {
+		// A local run's TypeScript batches share one log; the Rust task keeps its own.
+		// A log that cannot be opened ends only the batches that write it, so the run
+		// still reports the other language and exits non-zero with the reason.
+		let runnable = testCommands;
 		if (localTestMode && testCommands.some(command => !command.rust)) {
-			log = openTestLog(repoRoot, "ts");
+			try {
+				log = openTestLog(repoRoot, "ts");
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				console.error(`${reason}; skipping the TypeScript batches that write it`);
+				process.exitCode = 1;
+				runnable = testCommands.filter(command => command.rust);
+			}
 		}
-		if (pooled || localTestMode) {
-			const commands = pooled ? dispatchOrder(testCommands, await getTimingHistory()) : testCommands;
-			await runTestCommandsInParallel(commands, poolWidth, junitDir, runs, log);
-		} else {
-			await runTestCommandsSequentially(testCommands, junitDir, runs);
+		if (runnable.length > 0) {
+			if (pooled || localTestMode) {
+				const commands = pooled ? dispatchOrder(runnable, await getTimingHistory()) : runnable;
+				await runTestCommandsInParallel(commands, poolWidth, junitDir, runs, log);
+			} else {
+				await runTestCommandsSequentially(runnable, junitDir, runs);
+			}
 		}
 	} finally {
 		log?.close();

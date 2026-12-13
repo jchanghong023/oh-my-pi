@@ -1,5 +1,7 @@
 //! Read-side operations on [`GitRepo`](super::GitRepo).
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::{
 	collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
 	path::{Path, PathBuf},
@@ -298,7 +300,10 @@ impl GitRepo {
 	/// with `Trust::Full` regardless — fall back to the in-process walk (never
 	/// for reftable repos, which are unreadable in-process).
 	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
-		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES)
+		// Unlike the capped dirty probe, this output is the return value:
+		// callers parse records or count entries, so a truncated capture would
+		// silently hide changes. Retain all of it.
+		self.status_porcelain_capped(options, usize::MAX)
 	}
 
 	/// [`Self::status_porcelain`] with an explicit retention cap for the
@@ -601,15 +606,29 @@ impl GitRepo {
 		admins.sort_by_key(std::fs::DirEntry::file_name);
 		for admin in admins {
 			let dir = admin.path();
-			let Ok(pointer) = std::fs::read_to_string(dir.join("gitdir")) else {
+			let Ok(pointer) = std::fs::read(dir.join("gitdir")) else {
 				continue;
 			};
-			let dotgit = PathBuf::from(pointer.trim());
-			let Some(root) = dotgit.parent().map(Path::to_owned) else {
+			let pointer = pointer.trim_ascii_end();
+			#[cfg(unix)]
+			let dotgit = Path::new(std::ffi::OsStr::from_bytes(pointer));
+			#[cfg(not(unix))]
+			let Ok(dotgit) = std::str::from_utf8(pointer).map(Path::new) else {
 				continue;
 			};
-			let head = parse_head_with_refs(&dir.join("HEAD"), &self.info().common_dir)?;
-			out.push(entry_from_head(root, &head));
+			let Some(parent) = dotgit.parent() else {
+				continue;
+			};
+			// A relative back-pointer is relative to this registration, not the
+			// caller.
+			let root = super::normalize_path(&dir.join(parent));
+			// Keep the known path even when creation stopped before writing HEAD.
+			out.push(match parse_head_with_refs(&dir.join("HEAD"), &self.info().common_dir) {
+				Ok(head) => entry_from_head(root, &head),
+				Err(_) => {
+					WorktreeEntry { path: root, head: None, branch: None, detached: false }
+				},
+			});
 		}
 		Ok(out)
 	}
@@ -2528,13 +2547,21 @@ mod tests {
 		let linked = dir.path().join("linked");
 		let linked_text = linked.to_string_lossy().into_owned();
 		git(dir.path(), &["worktree", "add", "-b", "linked-branch", &linked_text])?;
+		let admin = repo.info().common_dir.join("worktrees");
+		fs::write(admin.join("linked").join("gitdir"), "../../../linked/.git\n")?;
+		// A concurrent registration may only have its back-pointer on disk.
+		let incomplete = admin.join("incomplete");
+		fs::create_dir(&incomplete)?;
+		fs::write(incomplete.join("gitdir"), "../../../incomplete/.git\n")?;
 		let worktrees = repo.worktrees()?;
-		assert_eq!(worktrees.len(), 2);
+		assert_eq!(worktrees.len(), 3);
 		assert_eq!(worktrees[0].path, dir.path());
-		// git records the real path, with `/` separators on Windows; compare
-		// resolved locations rather than spellings.
-		assert_eq!(worktrees[1].path.canonicalize()?, linked.canonicalize()?);
-		assert_eq!(worktrees[1].branch.as_deref(), Some("refs/heads/linked-branch"));
+		assert_eq!(worktrees[1].path, dir.path().join("incomplete"));
+		assert_eq!(worktrees[1].head, None);
+		assert_eq!(worktrees[1].branch, None);
+		assert!(!worktrees[1].detached);
+		assert_eq!(worktrees[2].path, linked);
+		assert_eq!(worktrees[2].branch.as_deref(), Some("refs/heads/linked-branch"));
 		Ok(())
 	}
 

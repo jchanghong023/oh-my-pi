@@ -223,7 +223,7 @@ export class HostSessionManager {
    * Strictly finalizes the active run and clears process-local state.
    *
    * @param input - Exact active run identity.
-   * @returns Successful durable completion result.
+   * @returns Durable completion or an interruption requiring a new update.
    */
   async finish(input: RunRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {
     return this.runOperation(async () => {

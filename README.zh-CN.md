@@ -35,15 +35,29 @@
 
 ## 安装
 
-**macOS · Linux**
+**Windows x64 · Linux glibc x64（本 fork）**
+
+本 fork 只为 Windows x64 和 Linux glibc x64 发布独立版，来自 CNB 发布仓库 `jchanghong/bin`，无需预装 Bun：
 
 ```sh
-curl -fsSL https://omp.sh/install | sh
+# Linux glibc x64
+curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.sh | sh -s -- --binary
 ```
 
-安装脚本会从 `build.stencil.so` 下载预编译二进制，并在安装前校验其 SHA-256；如需改用 bun 安装软件包，请传入 `--source`（PowerShell：`-Source`）。可通过 `curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v<version>` 固定某个版本（PowerShell：`-Binary -Ref v<version>`）。
+```powershell
+# Windows x64
+& ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Binary
+```
 
-> **Alpine / musl：** 预编译的 musl 二进制动态链接 `libstdc++`/`libgcc`，而原生 Alpine 并不自带。请先安装：`apk add libstdc++ libgcc`。
+安装脚本会按 CNB 发布中的 SHA-256 校验下载的二进制，确认后才替换现有安装；Windows 上安装目录内有 OMP 在运行时，只有你同意才结束进程，其他平台继续运行的程序保留旧可执行文件直到重启。不支持 Alpine 等 musl 系统。传入 `--source`（PowerShell：`-Source`）改为用 bun 安装：不带 `--ref` 时安装 npm 包，带 `--ref <tag|commit|branch>`（`-Ref`）时按该版本构建本 fork。固定独立版时在上述命令后加 `--ref <tag>`（PowerShell：`-Binary -Ref <tag>`）。本 fork 不会在启动时检查或安装更新；用 `omp update --check` 检查，`omp update` 安装。
+
+本 fork：Windows x64 · Linux glibc x64 · Bun ≥ 1.4.4（源码安装）
+
+> **Windows 本地构建（`bun run local`）：** 这是维护者命令，与上面的安装脚本无关。Windows 拒绝直接替换正在运行的映像时，它先把旧映像改名为 `omp.exe.old.<uuid>`，再发布新构建；若在这两步之间中断，`omp.exe` 可能缺失，且没有任何错误输出。恢复前先确认 `omp.exe` 确实不存在，并核对 `.old.<uuid>` 的时间与那次中断的安装相符，再把它改回 `omp.exe`（或重新运行 `bun run local` 发布新构建）。不要覆盖已存在的 `omp.exe`。替换无法回滚时，命令会打印恢复文件路径。
+
+**Homebrew、Bun、Nix、mise（上游）**
+
+以下入口安装的是来自 `can1357/oh-my-pi` 的上游 omp，不是本 fork。
 
 **Homebrew**
 
@@ -51,7 +65,7 @@ curl -fsSL https://omp.sh/install | sh
 brew install can1357/tap/omp
 ```
 
-**Bun（推荐）**
+**Bun**
 
 ```sh
 bun install -g @oh-my-pi/pi-coding-agent
@@ -82,33 +96,25 @@ Flake 使用者可以使用 `packages.<system>.omp`、`overlays.default`、`nixo
 }
 ```
 
-**Windows（PowerShell）**
-
-```powershell
-irm https://omp.sh/install.ps1 | iex
-```
-
 **固定版本（mise）**
 
 ```sh
 mise use -g github:can1357/oh-my-pi
 ```
 
-macOS · Linux · Windows · bun ≥ 1.4.4
-
 ### 卸载
 
 ```sh
-curl -fsSL https://omp.sh/install | sh -s -- --uninstall
+curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.sh | sh -s -- --uninstall
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Uninstall
+& ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Uninstall
 ```
 
 安装脚本当初装了什么，卸载程序就清什么：独立二进制（`~/.local/bin/omp`，或 `$PI_INSTALL_DIR/omp`；Windows 上是 `%LOCALAPPDATA%\omp\omp.exe`，以及安装程序加进用户 `PATH` 的条目），或者 bun 全局包。npm 全局安装的 `@oh-my-pi/pi-coding-agent` 也会一并移除。Homebrew 安装的，卸载程序会打印 `brew uninstall omp`，由你自己执行。
 
-omp 的状态都放在 `~/.omp`（如果设置了 `$HOME/$PI_CONFIG_DIR`，就是那个目录；如果运行过 `omp config init-xdg`，还会用到 `$XDG_*_HOME/omp`）：会话、设置、凭据、缓存，还有 omp 创建的 git worktree。这些状态默认保留，只有你在提示里确认，才会删除；提示只在交互式运行时出现（PowerShell，或 `sh install.sh --uninstall`）。`curl … | sh` 这类运行从不弹提示，因此不会自行删掉状态。想卸载时把状态一并删掉、又不想被问，就加上 `--purge`（PowerShell：`-Purge`）。你自己添加的 shell 补全文件和 `PATH` 条目会原样保留。
+omp 默认把状态放在 `~/.omp`（如果设置了 `$HOME/$PI_CONFIG_DIR`，就是那个目录；如果运行过 `omp config init-xdg`，还会用到 `$XDG_*_HOME/omp`）：会话、设置、凭据、缓存，还有 omp 创建的 git worktree。这些状态默认保留，只有你在提示里确认，才会删除；提示只在交互式运行时出现（PowerShell，或 `sh install.sh --uninstall`）。`curl … | sh` 这类运行从不弹提示，因此不会自行删掉状态。要跳过确认并删除状态，请加上 `--purge`（PowerShell：`-Purge`）。如果 `OMP_CONFIG_ROOT` 指定了有效路径，即使加上该选项，卸载程序也会跳过状态清理，并显示保留的路径。你自己添加的 shell 补全文件和 `PATH` 条目会原样保留。
 
 ### Shell 补全
 

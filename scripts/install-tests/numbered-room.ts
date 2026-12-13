@@ -193,6 +193,9 @@ async function loadClients() {
 			settings,
 			session,
 			sessionManager: manager,
+			// Fork submissions capture this signal in their origin; a fixture has
+			// no dialog to dismiss, so it stays unaborted for the whole run.
+			dialogSignal: new AbortController().signal,
 			skillCommands: new Map(),
 			fileSlashCommands: new Map(),
 			get collabHost() {

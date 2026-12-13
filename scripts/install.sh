@@ -63,6 +63,7 @@ INSTALL_VERSION=unspecified
 INSTALL_LOG=""
 INSTALL_LOG_DIR=""
 TMP_BINARY=""
+SMOKE_STDERR=""
 CANDIDATE_VERIFIED=false
 SOURCE_TMP_DIR=""
 
@@ -266,6 +267,7 @@ install_finish() {
         fi
         SOURCE_TMP_DIR=""
     fi
+    if [ -n "$SMOKE_STDERR" ]; then rm -f -- "$SMOKE_STDERR" || :; fi
     if [ -n "$TMP_BINARY" ] && [ "$CANDIDATE_VERIFIED" != true ]; then
         if rm -f "$TMP_BINARY"; then
             install_log INFO cleanup_completed 'target=candidate result=removed'
@@ -1280,15 +1282,21 @@ install_binary() {
     INSTALL_STAGE_MS="$(install_now_ms)"
     install_log INFO binary_probe_started 'target=candidate argument=version'
 
-    # Verify the downloaded binary can actually start before replacing the
-    # installed one.
-    if SMOKE_OUTPUT="$("$TMP_BINARY" --version)"; then
+    # Keep stdout separate for the version check, but include stderr in the
+    # failure details (e.g. if the dynamic loader cannot start the binary).
+    SMOKE_STDERR="$(mktemp "$TMP_BINARY.stderr.XXXXXX")"
+    if SMOKE_OUTPUT="$("$TMP_BINARY" --version 2>"$SMOKE_STDERR")"; then
+        cat "$SMOKE_STDERR" >&2
         install_log INFO binary_probe_completed 'target=candidate result=started exit_code=0'
     else
         install_log ERROR binary_probe_failed "target=candidate result=failed exit_code=$?"
-        echo ""
-        echo "✗ The downloaded omp binary cannot start:"
-        echo "$SMOKE_OUTPUT" | sed 's/^/    /'
+        {
+            printf '\n%s\n' '✗ The downloaded omp binary cannot start:'
+            {
+                if [ -n "$SMOKE_OUTPUT" ]; then printf '%s\n' "$SMOKE_OUTPUT"; fi
+                cat "$SMOKE_STDERR"
+            } | sed 's/^/    /'
+        } >&2
         exit 1
     fi
     INSTALL_STAGE=candidate_version

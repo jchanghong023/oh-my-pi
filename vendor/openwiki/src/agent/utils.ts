@@ -132,19 +132,19 @@ export async function getUpdateNoopStatus(
   }
 
   const { status: statusEntries } = await vcs.listPaths(cwd);
-  const meaningfulStatus = statusEntries
-    .map(({ code, path }) => `${code} ${path}`)
-    .filter((line) => !isUpdateMetadataStatusLine(line))
-    .filter((line) => !lineReferencesIgnoredPath(line, openWikiIgnore));
-  if (meaningfulStatus.length > 0) {
+  if (
+    statusEntries.some(
+      ({ path }) =>
+        path !== PAGE_MANIFEST_PATH &&
+        path !== UPDATE_METADATA_PATH &&
+        !openWikiIgnore.ignores(path),
+    )
+  ) {
     return { shouldSkip: false, reason: "worktree has changes" };
   }
 
   if (head !== lastUpdate.gitHead) {
-    const committedPaths = await getChangedPathsSinceLastUpdate(
-      cwd,
-      lastUpdate.gitHead,
-    );
+    const committedPaths = await vcs.committedPaths(cwd, lastUpdate.gitHead);
 
     if (
       committedPaths.length === 0 ||
@@ -692,23 +692,6 @@ async function getGitHead(cwd: string): Promise<string | undefined> {
 
 
 /**
- * Matches the two-character status code emitted by the native VCS seam and
- * joined with one space before the repository-relative path.
- */
-const GIT_STATUS_LINE_PATTERN = /^[ !?ACDMRTU]{1,2} (.+)$/u;
-
-function isUpdateMetadataStatusLine(line: string): boolean {
-  const statusPath = (GIT_STATUS_LINE_PATTERN.exec(line)?.[1] ?? line).trim();
-  const normalizedPath = statusPath.replace(/\\/gu, "/");
-
-  return [PAGE_MANIFEST_PATH, UPDATE_METADATA_PATH].some(
-    (metadataPath) =>
-      normalizedPath === metadataPath ||
-      normalizedPath.endsWith(` -> ${metadataPath}`),
-  );
-}
-
-/**
  * Returns whether a recorded baseline names a commit this clone can read.
  *
  * A shallow clone or rewritten history can leave a page's recorded baseline
@@ -740,13 +723,9 @@ export async function getRepositoryChangedPaths(
   baseGitHead?: string,
 ): Promise<string[]> {
   const paths = await vcs.changedPaths(cwd, baseGitHead);
-
-  return paths
-    .map(normalizeGitPath)
-    .filter(Boolean)
-    .filter((candidate) => !isOpenWikiPath(candidate))
-    .filter((candidate) => !openWikiIgnore.ignores(candidate))
-    .sort(compareFingerprintStrings);
+  return openWikiIgnore.isActive
+    ? paths.filter((candidate) => !openWikiIgnore.ignores(candidate))
+    : paths;
 }
 
 /**
@@ -790,73 +769,9 @@ export async function getRepositoryCommitContext(
   return vcs.commitContext(cwd, baseGitHead);
 }
 
-
-async function getChangedPathsSinceLastUpdate(
-  cwd: string,
-  gitHead: string,
-): Promise<string[]> {
-  const paths = await vcs.committedPaths(cwd, gitHead);
-  return paths.map(normalizeGitPath).filter(Boolean);
-}
-
 function isOpenWikiPath(changedPath: string): boolean {
   return (
     changedPath === OPEN_WIKI_DIR || changedPath.startsWith(`${OPEN_WIKI_DIR}/`)
   );
-}
-
-function normalizeGitPath(value: string): string {
-  return value.trim().replace(/\\/gu, "/");
-}
-
-/**
- * Whether a single line of git output names at least one ignored path.
- */
-function lineReferencesIgnoredPath(
-  line: string,
-  openWikiIgnore: OpenWikiIgnore,
-): boolean {
-  return extractGitPaths(line).some((changedPath) =>
-    openWikiIgnore.ignores(changedPath),
-  );
-}
-
-/**
- * Pulls the file path(s) out of one line of `git status --short` or
- * `--name-status` output.
- *
- * Handles both the two-column short-status format and the letter-prefixed
- * name-status format, and returns an empty array for lines that carry no path
- * (such as `--oneline` commit headers). Rename lines yield both the old and new
- * paths so that either side matching a rule excludes the line.
- */
-function extractGitPaths(line: string): string[] {
-  const shortStatusMatch = /^(?:[ MARCUD?!]{2})\s+(.+)$/u.exec(line);
-  const nameStatusMatch = /^(?:[ACDMRTUXB]\d*)\s+(.+)$/u.exec(line.trim());
-  const pathsText = shortStatusMatch?.[1] ?? nameStatusMatch?.[1];
-
-  if (!pathsText) {
-    return [];
-  }
-
-  return splitGitPaths(pathsText).map(normalizeGitPath).filter(Boolean);
-}
-
-/**
- * Splits the path portion of a git line into individual paths.
- *
- * `--name-status` separates a rename's source and target with a tab, while
- * `git status --short` uses ` -> `; a plain single path is returned as-is.
- */
-function splitGitPaths(pathsText: string): string[] {
-  if (pathsText.includes("\t")) {
-    return pathsText.split("\t");
-  }
-
-  if (pathsText.includes(" -> ")) {
-    return pathsText.split(" -> ");
-  }
-
-  return [pathsText];
 }
 

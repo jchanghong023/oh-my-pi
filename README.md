@@ -38,15 +38,29 @@ The most capable agent surface that ships. Continuously tuned by real-world use 
 
 ## Install
 
-**macOS · Linux**
+**Windows x64 · Linux glibc x64 (this fork)**
+
+This fork publishes standalone binaries for Windows x64 and Linux glibc x64 only, from the CNB release repository `jchanghong/bin`. Install without Bun:
 
 ```sh
-curl -fsSL https://omp.sh/install | sh
+# Linux glibc x64
+curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.sh | sh -s -- --binary
 ```
 
-The install scripts fetch the prebuilt binary from `build.stencil.so` and check its SHA-256 before installing it; pass `--source` (PowerShell: `-Source`) to install the package with bun instead. Pin a release with `curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v<version>` (PowerShell: `-Binary -Ref v<version>`).
+```powershell
+# Windows x64
+& ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Binary
+```
 
-> **Alpine / musl:** the prebuilt musl binary links `libstdc++`/`libgcc` dynamically, which stock Alpine does not ship. Install them first: `apk add libstdc++ libgcc`.
+The install scripts check the downloaded binary's SHA-256 from the CNB release before replacing the installed one. On Windows, a running OMP in the install directory is closed only after you agree; elsewhere it keeps running the old executable until restart. Alpine and other musl systems are not supported. `--source` (PowerShell: `-Source`) installs with bun instead: without `--ref` it installs the npm package, and with `--ref <tag|commit|branch>` (`-Ref`) it builds this fork at that revision. Pin a binary release by adding `--ref <tag>` to that command (PowerShell: `-Binary -Ref <tag>`). This fork does not check for or install updates at startup; run `omp update --check` to check and `omp update` to install.
+
+This fork: Windows x64 · Linux glibc x64 · Bun ≥ 1.4.4 (source installs)
+
+> **Windows local builds (`bun run local`):** this maintainer command is separate from the install scripts above. It replaces `%LOCALAPPDATA%\omp\omp.exe` (or `%PI_INSTALL_DIR%\omp.exe`); when Windows denies replacing the running image in place, it renames the old image to `omp.exe.old.<uuid>` before publishing the new build. If it is interrupted between those steps, `omp.exe` can be missing and no error is shown. Before restoring, confirm `omp.exe` is absent and that the `.old.<uuid>` file matches that interrupted run by its timestamp, then rename it back to `omp.exe` (or rerun `bun run local` to publish a fresh build). Never rename it over an existing `omp.exe`. When the replacement cannot be rolled back, the command prints the recovery file path.
+
+**Homebrew, Bun, Nix, mise (upstream)**
+
+The entries below install upstream omp from `can1357/oh-my-pi`, not this fork.
 
 **Homebrew**
 
@@ -54,7 +68,7 @@ The install scripts fetch the prebuilt binary from `build.stencil.so` and check 
 brew install can1357/tap/omp
 ```
 
-**Bun (recommended)**
+**Bun**
 
 ```sh
 bun install -g @oh-my-pi/pi-coding-agent
@@ -85,33 +99,25 @@ Flake consumers can use `packages.<system>.omp`, `overlays.default`, `nixosModul
 }
 ```
 
-**Windows (PowerShell)**
-
-```powershell
-irm https://omp.sh/install.ps1 | iex
-```
-
 **Pinned versions (mise)**
 
 ```sh
 mise use -g github:can1357/oh-my-pi
 ```
 
-macOS · Linux · Windows · bun ≥ 1.4.4
-
 ### Uninstall
 
 ```sh
-curl -fsSL https://omp.sh/install | sh -s -- --uninstall
+curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.sh | sh -s -- --uninstall
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Uninstall
+& ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Uninstall
 ```
 
 The uninstaller removes what the install scripts installed: the standalone binary (`~/.local/bin/omp`, or `$PI_INSTALL_DIR/omp`; on Windows `%LOCALAPPDATA%\omp\omp.exe` and the user `PATH` entry the installer added) or the bun global package. It also removes an npm global install of `@oh-my-pi/pi-coding-agent`. For a Homebrew install it prints `brew uninstall omp` for you to run.
 
-omp keeps its state in `~/.omp` (`$HOME/$PI_CONFIG_DIR` when that is set, plus `$XDG_*_HOME/omp` if you ran `omp config init-xdg`): sessions, settings, credentials, caches, and the git worktrees omp created. The uninstaller keeps that state unless you confirm its prompt, which only interactive runs show (PowerShell, or `sh install.sh --uninstall`); `curl … | sh` runs never prompt, so they never delete it on their own. Pass `--purge` (PowerShell: `-Purge`) to uninstall and delete the state without a prompt. Shell completion files and `PATH` lines you added yourself stay in place.
+omp keeps its state in `~/.omp` (`$HOME/$PI_CONFIG_DIR` when that is set, plus `$XDG_*_HOME/omp` if you ran `omp config init-xdg`): sessions, settings, credentials, caches, and the git worktrees omp created. The uninstaller keeps that state unless you confirm its prompt, which only interactive runs show (PowerShell, or `sh install.sh --uninstall`); `curl … | sh` runs never prompt, so they never delete it on their own. Pass `--purge` (PowerShell: `-Purge`) to delete that state without a prompt. If `OMP_CONFIG_ROOT` is set to a valid path, the uninstaller skips state cleanup even with that option and prints the path it is keeping. Shell completion files and `PATH` lines you added yourself stay in place.
 
 ### Shell completions
 
@@ -127,6 +133,19 @@ eval "$(omp completions bash)"
 # fish
 omp completions fish > ~/.config/fish/completions/omp.fish
 ```
+
+## Configuration and shortcuts in this fork
+
+The [settings reference](docs/settings.md) and [keyboard shortcuts reference](docs/keybindings.md) describe **upstream OMP**. If you installed this fork, use the defaults below and see the [fork feature list](USER_FEATURES.md) for other differences.
+
+| Setting or shortcut | Behavior in this fork |
+| --- | --- |
+| `startup.setupWizard` | Defaults to `false`. Run `omp setup` to open the setup wizard manually. |
+| Updates | No check or installation runs at startup; `update.auto` is not supported. In ordinary mode, use `omp update --check` to check and `omp update` to install. Both commands are disabled in company intranet mode (`OMP_OFFLINE`). |
+| `display.toolActivity` | Defaults to `compact`: a clean transcript with live activity, thinking summaries and recent file diffs. `clean` hides tool activity and thinking in the transcript, `concise` shows one status row per tool call, and `detailed` shows full tool cards. Old `hidden` values are read as `clean`. |
+| `Ctrl+Shift+O` / `/display` | Use the default shortcut to cycle through all four modes or choose one with `/display`. To restore full tool cards, run `/display detailed`. In `compact`, `Ctrl+O` expands or collapses the current turn's file diff rather than expanding tool cards. |
+| `async.maxJobs` | At most **32** concurrently running background jobs per main session, shared with all descendants. You can lower this limit but not raise it. |
+| `tui.titleState` | Defaults to `true` in ordinary mode and `false` in company intranet mode. |
 
 ## Every tool, _benchmaxxed_.
 

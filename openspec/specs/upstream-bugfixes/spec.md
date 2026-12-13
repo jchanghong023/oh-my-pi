@@ -36,13 +36,23 @@ v19.4.11（`466650e50829dfbc461ec28540dc2394d9cabe0f`）复核：保留现有本
 
 v19.5.1（`1260b67459232c47a4bfacc979d95c929f6e3525`）复核：本次仅对合并冲突实际触及的上游文件做源码对照，其余条目未逐条重新实测，状态与移除条件不变。上游本版将以磁盘租约目录为载体的会话所有权改为 daemon 内存租约（`packages/coding-agent/src/session/lease-client.ts`；`packages/utils/CHANGELOG.md` 明确删除 `getSessionOwnersDir()`），原 fork-runtime 的租约目录要求已按该架构改写。`session-manager` 的 ACP 关闭只清理原始空会话仍无上游替代：上游 `dropOnCloseIfEmpty()` 不携带 stub 文件与标头身份，也没有命名工作模式的保留规则，保留本地修复。会话导航的精确末端（`exactLeaf`）与 Undo 恢复仍为 fork 行为，v19.5.1 未提供等价选项。
 
+##### 已知被拒绝的首个 Stencil Cloud 登录遮蔽后续可用账号
+
+- 基线：`72c608d70e`（`peekStencilAuth(..., "spotlight-cloud")` 只检查首个符合 issuer 的 Cloud 登录，`resolveSpotlightCloudOAuth` 只返回首个合格登录）。
+- 症状：缓存多个 stencil.so 登录时，若排在前面的 Cloud 账号已收到 403 `waitlisted`/`forbidden`，而后面还有未拒绝的 Cloud 登录，`spotlightSessionAccess` 仍返回 `unavailable`，压缩与 shaping 放弃 Spotlight；请求也会继续使用首个已拒绝账号，而不是后续可用账号。
+- 根因：预检与请求解析都只看首个符合条件的登录，命中已记录的拒绝判决即判定失败，不检查同一 endpoint 下的后续登录。
+- 本地修复：`packages/ai/src/auth/spotlight-cloud.ts` 的 `resolveSpotlightCloudOAuth` 以 `isDenied` 谓词按存储顺序返回首个未被拒绝的合格登录，仅在全部被拒绝时回退首个以保留拒绝提示；`packages/coding-agent/src/stencil/credential.ts` 的 `StencilCredential.resolve` 透传谓词，`packages/coding-agent/src/spotlight/client.ts` 用缓存判决提供它；`packages/coding-agent/src/spotlight/access.ts` 的 `spotlightSessionAccess` 经 `peekStencilAuthTokens` 遍历全部 Cloud 登录，返回首个非拒绝账号的判决，仅当全部被拒绝时返回 `unavailable`。保持存储顺序，不按 granted/unknown 重排；专用 `STENCIL_CLOUD_API_KEY` 优先级、私有 issuer 与显式自定义网关限制、请求内不重试实时 403 均不变。
+- 验证：未在本轮执行；合并后运行 `bun test packages/coding-agent/test/spotlight/credential-preflight.test.ts`，覆盖内存 SQLite 登录与本地 mock fetch 下的“首个账号被拒后使用后续账号”“后续 granted 不改变存储顺序”“首个被拒不遮蔽后续未知或 granted 账号”；并复核 `packages/coding-agent/test/idle-compaction-prefix-routing.test.ts` 的 Spotlight 可用性与拒绝路径断言。范围仅本地单元测试，不访问真实服务。
+- 上游状态：未提交。
+- 移除条件：上游预检与凭据解析均检查全部符合条件的 Cloud 登录，在有非拒绝账号时跳过已知拒绝账号并保持存储顺序，同时保留全部账号被拒时的首个账号拒绝提示。
+
 ##### CentOS 7 缺少 C.UTF-8 时 fold 多字节测试按字节计列
 
 - 基线：`466650e50829dfbc461ec28540dc2394d9cabe0f`（v19.4.11；`crates/builtins/src/fold.rs` 的 `utf8_locale()` 在 Linux 固定使用 `C.UTF-8`）。
 - 症状：CentOS 7 的 `locale -a` 只有 `C`、`en_US.utf8`、`POSIX`，`fold` 的多字节用例在无法加载的 `C.UTF-8` 下按字节计列，CJK 宽度与换行断言失败。
 - 根因：测试 helper 假设 Linux 门禁镜像总能加载 `C.UTF-8`，未探测可加载性；CentOS 7 只提供 `en_US.UTF-8`（`en_US.utf8`）名称。
 - 本地修复：`crates/builtins/src/fold.rs` 的 `utf8_locale()` 先用 `crate::locale::locale_loadable("C.UTF-8", libc::LC_CTYPE_MASK)` 探测，不可加载时回退 `en_US.UTF-8`，并在 Unix 断言该 locale 可加载；产品 `fold` 实现不变。
-- 验证：未在本轮重新运行；建议在没有 `C.UTF-8` 的 CentOS 7 上运行 `cargo test -p omp-builtins utf8_locale_counts_display_columns_and_never_splits_characters`。
+- 验证：未在本轮重新运行；建议在没有 `C.UTF-8` 的 CentOS 7 上运行 `bun run test:rs -E 'package(omp-builtins) & test(utf8_locale_counts_display_columns_and_never_splits_characters)'`。
 - 上游状态：未提交。
 - 移除条件：上游测试自行选择主机可加载的 UTF-8 locale，或在最低 glibc CI 环境覆盖该用例后删除本地回退。
 
@@ -52,7 +62,7 @@ v19.5.1（`1260b67459232c47a4bfacc979d95c929f6e3525`）复核：本次仅对合�
 - 症状：Windows 上文档根的实际磁盘大小写与补丁/配置中的拼写不同（如磁盘为 `Docs/Areq/...`、输入为 `docs/areq/...`），或固定文件名写成 `PROPOSAL.MD`（在大小写不敏感文件系统上就是同一文件），原生 `write`/`edit` 在预览后按策略拒绝整次调用；计划模式 TS 侧已按大小写不敏感比较。
 - 根因：Rust 文档策略对文档根做逐字节前缀剥离，并与固定文件名做 `OsStr` 精确比较；Windows 文件系统及 TS 守卫均大小写不敏感。
 - 本地修复：`crates/edit/src/path_policy.rs` 用 `same_physical_path` 按组件 ASCII 大小写不敏感比较文档根，`strip_physical_prefix` 解析相对路径，`fixed_name_eq` 在 Windows 上大小写不敏感匹配固定文件名；Unix 保持精确，符号链接或联接替换仍被拒绝。测试见 `crates/edit/tests/session.rs` 的 `windows_document_root_matches_its_disk_case`、`windows_document_root_strips_missing_components_case_insensitively`、`windows_solution_mode_allows_uppercase_fixed_filenames` 与 Unix 的 `unix_document_root_stays_case_sensitive_across_missing_components`。
-- 验证：未在本轮重新运行；建议 Windows 上 `cargo test -p omp-edit --test session windows_`，Unix 上运行 `unix_document_root_stays_case_sensitive_across_missing_components`。用户可见行为见 `restricted-document-planning` 规格。
+- 验证：未在本轮重新运行；建议 Windows 上运行 `bun run test:rs -E 'package(omp-edit) & binary(session) & test(windows_)'`，Unix 上运行 `bun run test:rs -E 'package(omp-edit) & binary(session) & test(unix_document_root_stays_case_sensitive_across_missing_components)'`。用户可见行为见 `restricted-document-planning` 规格。
 - 上游状态：未提交。
 - 移除条件：上游在文档策略中按宿主文件系统语义比较文档根与固定文件名，且上述 Windows 与 Unix 用例在对应平台通过。
 
@@ -525,7 +535,7 @@ Windows 下 direnv 的 PATH 等路径列表 MUST 以 `;` 分隔，添加和移�
 - 基线：`95ebe3e61d`（v19.4.3）。
 - 症状：Windows 上 Bash 在子代理运行和复活后各停滞约 10 秒；使用相对 `OMP_DAEMON_DIR` 也会遇到子进程切换 cwd 后的重解析差异。
 - 根因：客户端在当前进程计算端点，但 `spawnDaemon` 未把其绝对运行目录传给子进程。
-- 本地修复：`packages/coding-agent/src/daemon/client.ts::spawnDaemon` 向后台进程传递客户端已解析的绝对 `OMP_DAEMON_DIR`。
+- 本地修复：`packages/coding-agent/src/daemon/client.ts::spawnDaemon` 固定后台进程使用客户端已解析的绝对运行目录。只有显式覆盖才通过 `OMP_DAEMON_DIR` 传递；默认实例固定端点后仍执行常规启动维护。
 - 验证：Windows 诊断确认模型和复活正确到达 Bash，两次各等待约 10 秒；撤除全部诊断后，原 `test/task/parked-subagent-shell-release.test.ts` 1 通过，`test/daemon/client.test.ts` 和 `test/daemon/touch.test.ts` 10 通过。CentOS 7 同三文件 11 通过。以上均以 `--parallel=1 --timeout=30000` 运行。未单独对相对目录参数运行 CLI 用例。
 - 上游状态：未提交。
 - 移除条件：上游让 daemon 启动直接使用客户端解析的运行目录，原 Windows 复活和 daemon 专项均通过。
