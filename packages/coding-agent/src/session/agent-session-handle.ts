@@ -119,6 +119,7 @@ export interface AgentModelSelectionState {
 export interface AgentSessionHandle {
 	/** Cross-thread identity token: `${homeThreadId}:${snowflake}`, unique per session object. */
 	readonly instanceKey: string;
+	readonly taskConcurrencyOverride?: number;
 	/** Agent loop pause flag and live state. */
 	readonly agent: AgentSessionLoopHandle;
 	/** Session-manager reads. */

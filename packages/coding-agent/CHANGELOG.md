@@ -20,6 +20,8 @@
 
 ### Added
 
+- Use `/maxconcurrency` to check the current session's subagent limit, `/maxconcurrency 1` through `/maxconcurrency 64` to change it temporarily, or `/maxconcurrency reset` to restore your configuration.
+
 - Added terminal `/goal-queue <objective>` to line up goals one at a time behind the current `/goal`, `/goal-autopilot`, or `/task-goal`. The next goal starts in the same mode after the current one completes and the session is idle. Use `/goal-queue` to list waiting goals, `clear` to discard them, or `retry` to retry a failed start. Waiting goals are not saved when you leave the session.
 - Added `/termdraw` for full-screen character drawing in text terminals. Insert a drawing anywhere in the current draft without sending, or cancel without losing your place. An enabled `/termdraw` plugin still takes priority; the built-in works offline in supported standalone builds.
 - Added `omp --pi` to launch with only `read`, `bash`, `edit`, `write`, `task`, and `wait` and a shorter base system prompt; `task`/`wait` provide basic subagent delegation without communication tools, prompt length is not capped, and all other startup behavior matches a normal launch.

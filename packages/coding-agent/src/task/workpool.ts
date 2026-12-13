@@ -155,7 +155,8 @@ export class WorkPool {
 
 	/** Current worker ceiling from the live `task.maxConcurrency` setting. */
 	limit(): number {
-		const configured = cfgTaskMaxConcurrency.get(this.session.settings);
+		const configured =
+			this.session.getAgentSession?.()?.taskConcurrencyOverride ?? cfgTaskMaxConcurrency.get(this.session.settings);
 		return configured > 0 ? configured : Infinity;
 	}
 

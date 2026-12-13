@@ -1232,6 +1232,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
+	taskConcurrencyOverride?: number;
 	#samplingOverrides: SamplingOverrides | undefined;
 	/** Tools are exactly the explicit list (`--no-tools`, structured children): no goal or plan mode. */
 	readonly restrictToolNames: boolean;
@@ -10646,7 +10647,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.resetAnnouncedMounts();
 		this.#tools.clearEvalPreludeCalls();
 		// Extension skill hides belong to the session id: a reload of the same session keeps them.
-		if (options?.sameSession !== true) this.#tools.clearHiddenSkills();
+		if (options?.sameSession !== true) {
+			this.#tools.clearHiddenSkills();
+			this.taskConcurrencyOverride = undefined;
+		}
 		// A `/new`, session switch, or tree navigation reuses tool-call ids, so a
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
