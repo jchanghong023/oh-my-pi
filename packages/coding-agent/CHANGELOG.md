@@ -93,6 +93,7 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+- 主会话底栏的 `tok/s` 现在也计入正在输出的 `workpool` 子代理。
 - When the Windows installer's forced process termination makes no progress across several checks, it stops retrying, lists the remaining processes, and offers manual handling followed by a retry check or exit.
 - OpenWiki reads ordinary in-repository file links that are not excluded by ignore rules while still refusing ignored or escaping paths.
 - Slash-command completions for conflicting work modes now show which active mode blocks them instead of showing “off”.

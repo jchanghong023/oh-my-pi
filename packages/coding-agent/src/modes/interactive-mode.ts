@@ -4683,8 +4683,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const ref of AgentRegistry.global().list()) {
 			const worker = ref.session;
 			if (ref.kind !== "sub" || !worker?.isStreaming) continue;
-			// Task launches carry their parent tool call on the session's observer bus.
-			if (this.#observerRegistry.getSession(ref.id)?.parentToolCallId === undefined) continue;
+			// Workpool agents register on the same bus without a parent tool call.
+			if (this.#observerRegistry.getSession(ref.id)?.kind !== "subagent") continue;
 			const workerRoot = ref.history?.rootSessionId;
 			if (workerRoot !== undefined ? workerRoot !== rootId : rootFile && !isSessionTreeRef(ref, rootFile)) continue;
 			const rate = calculateTokensPerSecond(worker.messages, true);
