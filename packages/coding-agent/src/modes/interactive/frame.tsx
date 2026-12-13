@@ -133,6 +133,7 @@ export interface AppFrameOptions {
 /** What the live session adds to the bar ({@link AppFrame.setStatusLine}): its controls' routes and its own inputs. */
 interface LiveBar {
 	readonly actions: ComposerBarRoutes;
+	readonly effortLevels?: Accessor<readonly string[]>;
 	readonly rate?: Accessor<number | undefined>;
 	/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
 	readonly providerIcon?: Accessor<boolean>;
@@ -348,6 +349,7 @@ export class AppFrame {
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
 		const facts = composerFacts({ settings: view.settings, facts: view.facts });
+		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
 		// Facts change every token; the chip rebuilds only when the mark itself does.
 		const providerIcon = computed(
 			(): { provider: string; icon?: string; blob?: string } | undefined => {
@@ -389,6 +391,7 @@ export class AppFrame {
 							<effort
 								key="effort"
 								level={level}
+								levels={effortLevels()}
 								role="omp.composer.model.effort"
 								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
 								actions={{ click: "thinking.cycle" }}
@@ -427,11 +430,11 @@ export class AppFrame {
 						role="omp.composer.effort"
 						align="center"
 						gap="xs"
-						title={keyedTitle("Thinking effort", "app.thinking.cycle")}
+						title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
 						actions={{ click: "thinking.cycle" }}
 					>
-						<effort key="glyph" level={level} />
-						<text key="level" text={level} wrap="none" />
+						<effort key="glyph" level={level} levels={effortLevels()} />
+						{level !== "persistent" && <text key="level" text={level} wrap="none" />}
 					</row>
 				);
 			},

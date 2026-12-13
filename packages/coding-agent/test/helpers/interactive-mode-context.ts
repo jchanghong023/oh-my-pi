@@ -69,6 +69,7 @@ import {
 	transcriptToolActivity,
 	type DisplayMode,
 	type ToolActivityMode,
+	usageItems,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
@@ -76,6 +77,7 @@ import type {
 	StatusLineModel,
 	WorkingKind,
 } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { DEFAULT_USAGE_ITEMS, type UsageItem } from "../../src/modes/view-model/overlays/usage-row";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -294,6 +296,13 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 	shell.setHome(frame.composer.field);
 	shell.focus(frame.composer.field);
 	const display = createDisplay();
+	// InteractiveMode refreshes this signal whenever settings change; a fixture without its
+	// loop must read through the same Settings instance instead of freezing a snapshot.
+	const liveUsageItems = ((): ReadonlySet<UsageItem> => usageItems(contextSettings)) as typeof display.usageItems;
+	liveUsageItems.set = () => {};
+	liveUsageItems.update = () => {};
+	liveUsageItems.peek = liveUsageItems;
+	(display as { usageItems: typeof display.usageItems }).usageItems = liveUsageItems;
 	// Detailed keeps the upstream card projection for controller tests; a test
 	// about the mode default or an explicit setting selects it below.
 	const displayMode = signal<DisplayMode>("detailed");
@@ -580,6 +589,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				shellVisualization: signal(true),
 				mcpMarkdown: signal(false),
 				readPreview: signal(false),
+				usageItems: display.usageItems,
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),
@@ -590,6 +600,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				renderer: customType => built.viewSession.extensionRunner?.getMessageRenderer(customType),
 				onRenderError: () => {},
 				imageLinks: () => undefined,
+				audioFile: () => undefined,
 				skillPath: () => undefined,
 				actions: () => false,
 				hour12: () => undefined,
@@ -612,6 +623,7 @@ export interface ContextDisplay {
 	readonly hideThinkingBlock: Signal<boolean>;
 	readonly proseOnlyThinking: Signal<boolean>;
 	readonly expandThinkingBlocks: Signal<boolean>;
+	readonly usageItems: Signal<ReadonlySet<UsageItem>>;
 }
 
 const displays = new WeakMap<object, ContextDisplay>();
@@ -624,6 +636,7 @@ function createDisplay(): ContextDisplay {
 		hideThinkingBlock: signal(false),
 		proseOnlyThinking: signal(true),
 		expandThinkingBlocks: signal(false),
+		usageItems: signal<ReadonlySet<UsageItem>>(new Set(DEFAULT_USAGE_ITEMS)),
 	};
 }
 

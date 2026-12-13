@@ -6,6 +6,7 @@ import type {
 	CacheRetention,
 	Context,
 	OpenAIResponseInclude,
+	ReasoningSummary,
 	ServiceTier,
 	TokenTaskBudget,
 } from "../types";
@@ -78,6 +79,8 @@ export interface AuthGatewayParsedRequestOptions {
 	hideThinkingSummary?: boolean;
 	/** Probe unknown reasoning controls when the cached capability is missing. */
 	thinkingProbe?: boolean;
+	/** Explicit OpenAI Responses summary preference, even without an effort. */
+	reasoningSummary?: ReasoningSummary;
 	/** Anthropic `output_config.task_budget` advisory loop budget. */
 	taskBudget?: TokenTaskBudget;
 	/** Anthropic preserved-thinking behavior for a changed conversation prefix. */

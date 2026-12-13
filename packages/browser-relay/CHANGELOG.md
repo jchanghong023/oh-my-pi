@@ -8,6 +8,12 @@
 - Scheduled shortcuts no longer clear the page activity of another chat that took over the tab; they clear only their own run's activity.
 - Opening from the page overlay keeps the chat working in the tab; an older session that still lists the tab no longer takes over the panel.
 
+## [19.6.0] - 2026-12-12
+
+### Added
+
+- Use `/fast` and `/ultrafast` in panel-owned chats to toggle speed, or add `on` or `off` to set it explicitly.
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

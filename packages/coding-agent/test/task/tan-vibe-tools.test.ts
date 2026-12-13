@@ -114,6 +114,7 @@ it.each<[string, WorkModeId | undefined, string]>([
 				settings,
 				showError,
 				showWarning: () => {},
+				dispatchTangent: () => ({ start: () => {}, [Symbol.dispose]: () => {} }),
 				showStatus: () => {},
 			} as unknown as InteractiveModeContext;
 			const fork = vi.spyOn(SessionManager, "forkFrom");

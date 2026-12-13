@@ -6,7 +6,7 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { cfgDisplayShowTokenUsage, cfgDisplayToolActivity } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayToolActivity } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type NativeNode, nativeShell } from "./helpers/native-shell";
@@ -234,7 +234,6 @@ describe("native rewind page and session reset", () => {
 	});
 
 	it("shows the totals of the branch's first run, however that run started", async () => {
-		cfgDisplayShowTokenUsage.set(fixture.mode.settings, true);
 		// A run an extension starts (`sendCustomMessage(…, { triggerTurn: true })`) opens with no prompt.
 		const manager = fixture.session.sessionManager;
 		manager.resetLeaf();
@@ -256,7 +255,6 @@ describe("native rewind page and session reset", () => {
 	});
 
 	it("leaves out the totals of a run the tail opens partway through, until `a` loads its start", async () => {
-		cfgDisplayShowTokenUsage.set(fixture.mode.settings, true);
 		const manager = fixture.session.sessionManager;
 		manager.appendMessage(user("run the sweep"));
 		for (let index = 0; index < 330; index++) {

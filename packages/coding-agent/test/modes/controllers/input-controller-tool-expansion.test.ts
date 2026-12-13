@@ -27,7 +27,7 @@ describe("InputController tool output expansion", () => {
 		} as unknown as InteractiveModeContext;
 		new InputController(ctx).toggleToolOutputExpansion();
 		expect(ctx.toolOutputExpanded).toBe(expanded);
-		expect(showStatus).toHaveBeenCalledWith(status);
+		if (!expanded) expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("/settings"));
 	});
 
 	it("routes Ctrl+O to compact details instead of expanding transcript blocks", () => {

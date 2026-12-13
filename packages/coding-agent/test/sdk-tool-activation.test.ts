@@ -410,6 +410,25 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		).rejects.toThrow("--pi fixes the main session");
 	});
 
+	// Codex and Claude rejected or never saw the tool; listing it anyway sent the model hunting for it.
+	it("activates video_read only while the model can call it natively", async () => {
+		grantAuth("anthropic", "openai", "openai-codex");
+		const session = await open({ model: getBundledModel("anthropic", "claude-opus-5-5") });
+		const listed = () => promptText(session).includes("video_read");
+		expect(session.getActiveToolNames()).not.toContain("video_read");
+		expect(listed()).toBe(false);
+		for (const [model, active] of [
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("openai-codex", "gpt-6.3-astra"), false],
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("anthropic", "claude-opus-5-5"), false],
+		] as const) {
+			await session.setModel(model);
+			expect(session.getActiveToolNames().includes("video_read")).toBe(active);
+			expect(listed()).toBe(active);
+		}
+	});
+
 	it("forces think and sends reasoning effort off for a Responses turn", async () => {
 		const requestTexts: string[] = [];
 		const sse = (...events: unknown[]): Response =>
@@ -1109,6 +1128,29 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				await session.deactivateVibeTools(ordinaryTools);
 				expect(session.getActiveToolNames().includes("think")).toBe(enabled);
 			}
+		},
+	);
+
+	it.each(["requirements", "solution"] as const)(
+		"restores live video_read capability on /%s exit after an in-mode model switch",
+		async mode => {
+			grantAuth("openai");
+			const before = getBundledModel("openai", "gpt-5");
+			const videoModel = getBundledModel("openai", "gpt-6.3-astra");
+			const session = await open({ settings: Settings.isolated(), model: before });
+			const ordinaryTools = session.getEnabledToolNames();
+			expect(ordinaryTools.includes("video_read")).toBe(false);
+
+			await session.activateVibeTools(["read"], mode);
+			await session.setModel(videoModel);
+			expect(session.getActiveToolNames()).not.toContain("video_read");
+			await session.deactivateVibeTools(ordinaryTools);
+			expect(session.getActiveToolNames()).toContain("video_read");
+
+			await session.activateVibeTools(["read"], mode);
+			await session.setModel(before);
+			await session.deactivateVibeTools(ordinaryTools);
+			expect(session.getActiveToolNames()).not.toContain("video_read");
 		},
 	);
 

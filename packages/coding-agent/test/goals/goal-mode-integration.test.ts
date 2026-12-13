@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
@@ -11,6 +12,7 @@ import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { messageFace, type MessageFaceEnv } from "../../src/modes/interactive/messages";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -22,9 +24,11 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createSessionWorktree } from "@oh-my-pi/pi-coding-agent/session/session-worktree";
 import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { signal } from "@oh-my-pi/pi-tui";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
@@ -39,6 +43,9 @@ interface InputWaiter {
 	done: Promise<void>;
 	input: () => SubmittedUserInput | undefined;
 }
+
+/** `initMode()` mocks this to null; the fork worktree fixture needs the real discoverer. */
+const realVcsGit = vcs.git;
 
 function image(data = "aW1hZ2U="): ImageContent {
 	return { type: "image", data, mimeType: "image/png" };
@@ -493,6 +500,102 @@ describe("InteractiveMode goal mode integration", () => {
 		await shutdown;
 		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
 		await waiter.done;
+	});
+
+	/** Own a `/wt` worktree that `worktree.onExit: ask` prompts about at exit, holding that prompt open. */
+	async function holdWorktreeExitConfirm(): Promise<{ shown: Promise<void>; answer: (remove: boolean) => void }> {
+		cfgWorktreeOnExit.set(session.settings, "ask");
+		// Fork's exit planner keeps worktrees whose ownership cannot be proven, so the fixture is a
+		// real managed checkout with its `owned` marker and session sidecar.
+		vi.spyOn(vcs, "git").mockImplementation(realVcsGit);
+		const repo = path.join(tempDir.path(), "repo");
+		await fs.mkdir(repo);
+		const git = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+				cwd: repo,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+		};
+		git("init", "-q", "-b", "main");
+		git("config", "core.autocrlf", "false");
+		await Bun.write(path.join(repo, "tracked.txt"), "base\n");
+		git("add", ".");
+		git("commit", "-q", "-m", "init");
+		const worktree = await createSessionWorktree(
+			repo,
+			Settings.isolated({ "ovnfs.path": "/nonexistent/ovnfs" }),
+			"wt/goal",
+			{ session: "goal-mode-integration" },
+		);
+		vi.spyOn(CommandController.prototype, "handleWorktreeCommand").mockResolvedValue(worktree);
+		vi.spyOn(CommandController.prototype, "runWorktreeHook").mockResolvedValue();
+		await mode.handleWorktreeCommand();
+		const shown = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<boolean>();
+		vi.spyOn(mode, "showHookConfirm").mockImplementation(() => {
+			shown.resolve();
+			return answer.promise;
+		});
+		return { shown: shown.promise, answer: answer.resolve };
+	}
+
+	// The worktree-exit prompt waits before teardown cancels timers. A failed abort leaves the goal active
+	// (no pause, no cancel), so a continuation firing then would write into the worktree about to be removed.
+	it("does not submit an armed goal continuation while the worktree-exit prompt is pending", async () => {
+		await initMode();
+		await startGoal();
+		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
+		vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+		vi.spyOn(session, "abort").mockRejectedValueOnce(new Error("abort failed"));
+		const confirm = await holdWorktreeExitConfirm();
+		vi.useFakeTimers();
+		const waiter = await armInputWaiter();
+
+		const shutdown = mode.shutdown({ cancellable: false });
+		await confirm.shown;
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+
+		expect(waiter.input()).toBeUndefined();
+
+		vi.useRealTimers();
+		confirm.answer(false);
+		await shutdown;
+		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
+		await waiter.done;
+	});
+
+	// `confirmClose()` runs with the close already claimed, so a tick firing under that prompt is dropped;
+	// refusing the close returns to the idle prompt and must re-arm the continuation, or the goal stalls.
+	it("re-arms a goal continuation dropped while a refused close prompt was open", async () => {
+		await startGoal();
+		const shown = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<boolean>();
+		vi.spyOn(session, "confirmClose").mockImplementation(() => {
+			shown.resolve();
+			return answer.promise;
+		});
+		vi.useFakeTimers();
+		const waiter = await armInputWaiter();
+
+		const shutdown = mode.shutdown();
+		await shown.promise;
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+
+		expect(waiter.input()).toBeUndefined();
+
+		answer.resolve(false);
+		await shutdown;
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+
+		const input = waiter.input();
+		expect(input?.customType).toBe("goal-continuation");
+		await waiter.done;
+		if (input) mode.finishPendingSubmission(input);
 	});
 
 	it("stops repeated goal continuations when identical tool evidence adds no new signal", async () => {
@@ -992,6 +1095,7 @@ describe("InteractiveMode goal mode integration", () => {
 				renderer: () => undefined,
 				onRenderError: () => {},
 				imageLinks: () => undefined,
+				audioFile: () => undefined,
 				skillPath: () => undefined,
 				actions: signal(false),
 				hour12: signal<boolean | undefined>(undefined),
@@ -1251,10 +1355,8 @@ describe("InteractiveMode goal mode integration", () => {
 		});
 
 		selector.mockResolvedValueOnce("Resume");
-		const showStatus = vi.spyOn(mode, "showStatus");
 		await mode.handleGoalModeCommand();
 
-		expect(showStatus).toHaveBeenCalledWith("Goal mode resumed.");
 		expect(mode.goalModeEnabled).toBe(true);
 		expect(mode.goalModePaused).toBe(false);
 		expect(session.getGoalModeState()).toMatchObject({

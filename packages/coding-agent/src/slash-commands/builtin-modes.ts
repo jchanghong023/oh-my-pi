@@ -1,4 +1,5 @@
 import { clearSubmittedText, refuseImages, runWithDetachedDraft } from "./helpers/draft";
+import { feedback } from "../modes/view-model/chrome/status-notice";
 import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
@@ -11,7 +12,12 @@ import {
 	resolveCliModel,
 	splitCliModelSpeed,
 } from "../config/model-resolver";
-import { type ModelSpeed, modelSpeedError } from "../config/service-tier";
+import {
+	MODEL_SPEED_TIERS,
+	type ModelSpeed,
+	modelSpeedError,
+	realizesServiceTierSetting,
+} from "../config/service-tier";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import {
@@ -23,7 +29,7 @@ import {
 	isCleanModelPresetSwitch,
 	isValidModelPresetName,
 	type ModelPresetSession,
-	modelPresetSavedMessage,
+	modelPresetSaveOutcome,
 	saveModelPreset,
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
@@ -32,6 +38,7 @@ import { isDisplayMode, nextDisplayMode } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { modelMentionSelector } from "../session/model-mention-syntax";
 import type { TaskGoalConfig } from "../session/task-goal";
 import {
@@ -173,6 +180,7 @@ const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this m
 
 /** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
 function speedToggle(name: "fast" | "ultrafast", description: string): SlashCommandSpec {
+	const label = name === "ultrafast" ? "Ultrafast" : "Fast";
 	return {
 		name,
 		inline: true,
@@ -181,24 +189,42 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 		description,
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
-			const ultra = name === "ultrafast";
-			return `${ultra ? "Ultrafast" : "Fast"}: ${speedTierEnabled(runtime.ctx.session, ultra) ? "on" : "off"}`;
+			const session = runtime.ctx.viewSession;
+			if (session.model && !realizesServiceTierSetting(MODEL_SPEED_TIERS[name], session.model)) {
+				return `${label}: unavailable for ${session.model.id}`;
+			}
+			if (!isLocalAgentSession(session)) return description;
+			return `${label}: ${speedTierEnabled(session, name === "ultrafast") ? "on" : "off"}`;
 		},
-		...replyHandlers(`Usage: /${name} [on|off]\nCheck status with /session info.`, (args, session) => {
-			const arg = args.toLowerCase();
-			const legacyUltra = name === "fast" && arg === "ultra";
-			const ultra = name === "ultrafast" || legacyUltra;
-			const label = ultra ? "Ultrafast" : "Fast";
-			const ultrafastEnabled = session.isUltrafastModeEnabled();
-			const enabled = speedTierEnabled(session, ultra);
-			const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
-			if (enable === undefined) return undefined;
-			const applied = ultra
-				? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
-				: session.setFastMode(enable);
-			if (!applied) return `${label} mode is unavailable for the current model.`;
-			return `${label} mode ${enable ? "enabled" : "disabled"}.`;
-		}),
+		...replyHandlers(
+			`Usage: /${name} [on|off]\nCheck status with /session info.`,
+			(args, session) => {
+				const arg = args.toLowerCase();
+				const legacyUltra = name === "fast" && arg === "ultra";
+				const ultra = name === "ultrafast" || legacyUltra;
+				const tier = legacyUltra ? "Ultrafast" : label;
+				const ultrafastEnabled = session.isUltrafastModeEnabled();
+				const enabled = speedTierEnabled(session, ultra);
+				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
+				if (enable === undefined) return undefined;
+				const applied = ultra
+					? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
+					: session.setFastMode(enable);
+				const model = session.model;
+				if (!applied) {
+					let error = `${tier} is unavailable for ${model?.id ?? "the current model"}.`;
+					if (ultra && model && realizesServiceTierSetting("priority", model)) {
+						error += session.isFastModeActive() ? " Fast is already on." : " Use /fast on.";
+					}
+					return { error };
+				}
+				if (ultra && enable && model && session.effectiveServiceTier(model) === "priority") {
+					return { result: `Ultrafast is unavailable on ${model.id}; fell back to Fast.` };
+				}
+				return `${tier} mode ${enable ? "enabled" : "disabled"}.`;
+			},
+			feedback.state,
+		),
 	};
 }
 
@@ -939,8 +965,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.statusLine.refresh();
 				ctx.updateEditorBorderColor();
 			}
-			if (outcome.failed || outcome.usage) ctx.showWarning(outcome.message);
-			else ctx.showStatus(outcome.message);
+			if (outcome.failed || outcome.usage || outcome.shadowed) ctx.showWarning(outcome.message);
+			else ctx.showStatus(outcome.message, outcome.changedConfig ? feedback.state : undefined);
 		},
 	},
 	{
@@ -1035,7 +1061,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			// thinking_level_changed refreshes the status line and editor border.
 			session.setThinkingLevel(resolved.level);
-			ctx.showStatus(`Thinking set to ${resolved.level}.`);
+			ctx.showStatus(`Thinking set to ${resolved.level}.`, feedback.state);
 		},
 	},
 ];
@@ -1048,6 +1074,7 @@ const NO_PRESETS_MESSAGE = "No model presets saved. Use /modelpreset save <name>
 
 interface PresetsCommandOutcome {
 	message: string;
+	shadowed?: boolean;
 	usage?: boolean;
 	failed?: boolean;
 	switched?: boolean;
@@ -1075,7 +1102,7 @@ async function runPresetsCommand(
 			return { message: `Invalid preset name "${name}": use a letter, then letters, digits, - or _`, usage: true };
 		}
 		saveModelPreset(settings, name);
-		return { message: modelPresetSavedMessage(settings, name), changedConfig: true };
+		return { ...modelPresetSaveOutcome(settings, name), changedConfig: true };
 	}
 	if (sub === "switch") {
 		const result = await applyModelPreset(settings, session, name);

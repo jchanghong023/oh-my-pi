@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
@@ -9,6 +9,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isEnoent, logger, postmortem, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import {
+	compactAudioAtoms,
 	compactImageAtoms,
 	decodeRichTextJson,
 	encodeRichTextClipboard,
@@ -17,6 +18,7 @@ import {
 	obfuscateRichText,
 	richTextToLlmText,
 	richTextToPlainCopy,
+	shiftAudioAtoms,
 	shiftImageAtoms,
 } from "../../atoms";
 import { type DetectedSecretSpan, detectPastedSecrets, isUnsafeSecretName } from "../../secrets/detect";
@@ -66,6 +68,7 @@ import { draftAddress } from "../../ui/composer/address";
 import { CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
+import { feedback } from "../view-model/chrome/status-notice";
 import { MacOSSpellingProvider } from "../view-model/prompt/macos-spelling";
 import { actionKey, formatDoubleTap, formatKeyHint } from "../../ui/keys/hints";
 import {
@@ -89,6 +92,9 @@ import { resendProgramResume } from "../../utils/program-resume";
 import { truncateToWidth } from "../../utils/text-width";
 import { commandUsage, hintUsage } from "../../utils/usage-counter";
 import { buildVideoContactSheetPng, probeVideo, VideoError } from "../../utils/video";
+import { AudioError, prepareAudioContent } from "../../utils/audio";
+import { audioMimeForPath, isAudioPath } from "../../utils/audio-preview";
+import { persistSessionMediaFile } from "../../utils/media-file";
 import { isVideoPath } from "../../utils/video-preview";
 import { WORK_MODE_IDS } from "../../work-modes/definitions";
 import { openLocalFileInEditor } from "../local-file-editor";
@@ -193,6 +199,8 @@ interface ImagePasteSink {
 	readonly signal?: AbortSignal;
 	/** Main editor only; without it a video path lands as text. */
 	attachVideo?(path: string): Promise<void>;
+	/** Main editor only; without it an audio path lands as text. */
+	attachAudio?(path: string): Promise<void>;
 }
 
 interface PreparedPasteImage {
@@ -443,6 +451,7 @@ export class InputController {
 			releaseAfterFallback: hold?.release,
 			signal: hold?.signal,
 			attachVideo: path => this.#attachPastedVideo(path, hold),
+			attachAudio: path => this.#attachPastedAudio(path, hold),
 		};
 	}
 
@@ -683,6 +692,7 @@ export class InputController {
 		onForwarded: (forwarded: boolean) => void,
 		onError?: () => void,
 		loopNCycle?: readonly string[],
+		audios?: AudioContent[],
 	): Promise<void> {
 		const loopN = loopNCycle && this.uiHelpers.loopNPromptOptions(loopNCycle);
 		try {
@@ -692,6 +702,7 @@ export class InputController {
 					this.ctx.session.prompt(text, {
 						streamingBehavior,
 						images,
+						audios,
 						richText,
 						...loopN,
 					}),
@@ -1732,7 +1743,7 @@ export class InputController {
 	/** Capture a draft and densely index only the images kept in its document. */
 	#captureDraft(text: string, richText?: readonly RichTextPart[]) {
 		text = normalizeSubmissionText(text);
-		const { pendingImages, pendingImageLinks } = this.ctx.composer;
+		const { pendingImages, pendingImageLinks, pendingAudios, pendingAudioLinks } = this.ctx.composer;
 		const obfuscator = this.ctx.session.obfuscator;
 		if (obfuscator?.obfuscates()) {
 			richText = obfuscateRichText(richText ?? text, obfuscator);
@@ -1743,25 +1754,40 @@ export class InputController {
 			richText = compacted.richText;
 			text = normalizeSubmissionText(richTextToLlmText(richText));
 		}
+		const compactedAudios = richText ? compactAudioAtoms(richText, pendingAudios.length) : null;
+		if (compactedAudios) {
+			richText = compactedAudios.richText;
+			text = richTextToLlmText(richText).trim();
+		}
 		const images = compacted ? compacted.keep.map(i => pendingImages[i]!) : [...pendingImages];
 		const imageLinks = compacted ? compacted.keep.map(i => pendingImageLinks[i]) : [...pendingImageLinks];
+		const audios = compactedAudios ? compactedAudios.keep.map(i => pendingAudios[i]!) : [...pendingAudios];
+		const audioLinks = compactedAudios ? compactedAudios.keep.map(i => pendingAudioLinks[i]) : [...pendingAudioLinks];
 		return {
 			text,
 			richText,
 			images: images.length ? images : undefined,
 			imageLinks: imageLinks.length ? imageLinks : undefined,
+			audios: audios.length ? audios : undefined,
+			audioLinks: audioLinks.length ? audioLinks : undefined,
 		};
 	}
 
-	#dropSubmittedPending(images: ImageContent[] | undefined): void {
-		if (!images?.length) return;
+	#dropSubmittedPending(images: ImageContent[] | undefined, audios?: AudioContent[]): void {
 		const composer = this.ctx.composer;
-		if (!images.every((image, index) => composer.pendingImages[index] === image)) return;
-		composer.setRichText(
-			shiftImageAtoms(composer.richText(), -images.length),
-			composer.pendingImages.slice(images.length),
-			composer.pendingImageLinks.slice(images.length),
-		);
+		if (images?.length && images.every((image, index) => composer.pendingImages[index] === image)) {
+			composer.setRichText(
+				shiftImageAtoms(composer.richText(), -images.length),
+				composer.pendingImages.slice(images.length),
+				composer.pendingImageLinks.slice(images.length),
+			);
+		}
+		if (audios?.length && audios.every((audio, index) => composer.pendingAudios[index] === audio)) {
+			composer.pendingAudios.splice(0, audios.length);
+			composer.pendingAudioLinks.splice(0, audios.length);
+			const shifted = shiftAudioAtoms(composer.richText(), -audios.length);
+			composer.setRichText(shifted);
+		}
 	}
 
 	#submissionOrigin(): TuiSubmissionOrigin {
@@ -1862,8 +1888,10 @@ export class InputController {
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			const draft = this.#captureDraft(raw, document);
+			const submittedAudios = [...this.ctx.composer.pendingAudios];
 			let { text, richText, images: inputImages, imageLinks: inputImageLinks } = draft;
-			this.#dropSubmittedPending(submittedImages);
+			const inputAudios = draft.audios;
+			this.#dropSubmittedPending(submittedImages, submittedAudios);
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
 			const draftText = this.ctx.composer.text();
@@ -1871,7 +1899,7 @@ export class InputController {
 			this.#armedBareCommand = undefined;
 			const armedBareCommand =
 				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
-			const hasPendingImages = Boolean(inputImages?.length);
+			const hasPendingImages = Boolean(inputImages?.length || inputAudios?.length);
 			// The user is at the keyboard: peers this instance is talking to get a fresh wake budget.
 			if (text || hasPendingImages || richText?.length) agentMesh()?.noteUserInput();
 			const goalQueue = this.#runGoalQueueCommand(draft);
@@ -2053,6 +2081,7 @@ export class InputController {
 				this.ctx.composer.setText(text);
 				this.ctx.showStatus(
 					`Press Enter again to run ${bareSlashCommand.command}; add a leading space to send "${text}" as a message`,
+					feedback.hint,
 				);
 				return;
 			}
@@ -2229,7 +2258,7 @@ export class InputController {
 			if (!loopNEntry && this.#isLocalExtensionCommand(text)) {
 				this.#clearDraft(text, richText);
 				try {
-					await this.ctx.session.prompt(text, { images: inputImages, richText });
+					await this.ctx.session.prompt(text, { images: inputImages, audios: inputAudios, richText });
 				} catch (error) {
 					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
 				}
@@ -2267,6 +2296,7 @@ export class InputController {
 						if (loopNEntry) this.ctx.pauseLoop();
 					},
 					loopNCycle,
+					inputAudios,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -2296,6 +2326,7 @@ export class InputController {
 						richText,
 						images,
 						imageLinks: inputImageLinks,
+						audios: inputAudios,
 						streamingBehavior,
 						...(loopNCycle ? this.uiHelpers.loopNPromptOptions(loopNCycle) : {}),
 					},
@@ -2324,6 +2355,7 @@ export class InputController {
 					},
 					parkLoop,
 					loopNCycle,
+					inputAudios,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
@@ -2475,7 +2507,10 @@ export class InputController {
 	}
 
 	#showMainSessionRequired(): void {
-		this.ctx.showStatus(`That command runs in the main session — press ${formatDoubleTap("left")} to return first`);
+		this.ctx.showStatus(
+			`That command runs in the main session — press ${formatDoubleTap("left")} to return first`,
+			feedback.hint,
+		);
 	}
 
 	/** Invoke just the picked command, with no draft ownership or prompt fallback. */
@@ -2635,7 +2670,10 @@ export class InputController {
 				this.ctx.clearEditor();
 			} else {
 				this.#lastClearTapTime = now;
-				this.ctx.showStatus(`Press ${actionKey("app.clear", this.ctx.keybindings)} again to clear the prompt`);
+				this.ctx.showStatus(
+					`Press ${actionKey("app.clear", this.ctx.keybindings)} again to clear the prompt`,
+					feedback.hint,
+				);
 			}
 			return true;
 		}
@@ -2675,7 +2713,7 @@ export class InputController {
 				return false;
 			}
 			this.#lastExitTapTime = now;
-			this.ctx.showStatus(`Press ${actionKey("app.exit", this.ctx.keybindings)} again to exit`);
+			this.ctx.showStatus(`Press ${actionKey("app.exit", this.ctx.keybindings)} again to exit`, feedback.hint);
 			return true;
 		}
 		this.ctx.showHookConfirm("Exit omp?", "This ends the session and its running work.").then(
@@ -2781,7 +2819,7 @@ export class InputController {
 			queued: keepQueuePrefix || this.#restoresAsQueued(popped),
 			keepQueuePrefix,
 		});
-		this.ctx.showStatus("Restored last queued message to editor");
+		this.ctx.showStatus("Restored last queued message to editor", feedback.state);
 	}
 
 	/**
@@ -3003,6 +3041,7 @@ export class InputController {
 				messages.length === 1
 					? "Queued message for after compaction"
 					: `Queued ${messages.length} messages for after compaction`,
+				feedback.state,
 			);
 			return;
 		}
@@ -3083,6 +3122,7 @@ export class InputController {
 					: queuedCount === 1
 						? "Queued message for when the agent yields"
 						: `Queued ${queuedCount} messages for when the agent yields`,
+				feedback.state,
 			);
 		}
 	}
@@ -3094,7 +3134,8 @@ export class InputController {
 		const composer = this.ctx.composer;
 		const draft = this.#captureDraft(composer.expandedText(), composer.richText());
 		const { text, richText, images, imageLinks } = draft;
-		if (!text && !images && !richText?.length) return;
+		const audios = draft.audios;
+		if (!text && !images && !audios && !richText?.length) return;
 
 		const goalQueue = this.#runGoalQueueCommand(draft, true);
 		if (goalQueue) {
@@ -3136,7 +3177,15 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
-			await this.#dispatchFollowUp(draft.text, draft.richText, draft.images, draft.imageLinks, origin, admitted);
+			await this.#dispatchFollowUp(
+				draft.text,
+				draft.richText,
+				draft.images,
+				draft.imageLinks,
+				origin,
+				admitted,
+				audios,
+			);
 		} finally {
 			admitted();
 		}
@@ -3150,6 +3199,7 @@ export class InputController {
 		imageLinks: (string | undefined)[] | undefined,
 		origin: TuiSubmissionOrigin,
 		admitted: () => void,
+		audios?: AudioContent[],
 	): Promise<void> {
 		// Ctrl+Enter detached the draft before the first await, so a side command
 		// has no editor state left to release; a render failure hands it back.
@@ -3277,6 +3327,7 @@ export class InputController {
 						const pending = this.ctx.session.prompt(text, {
 							streamingBehavior: "followUp",
 							images,
+							audios,
 							richText,
 							...loopN,
 						});
@@ -3301,6 +3352,7 @@ export class InputController {
 				() => {
 					const pending = this.ctx.session.prompt(text, {
 						images,
+						audios,
 						richText,
 						...loopN,
 					});
@@ -3559,6 +3611,22 @@ export class InputController {
 		}
 	}
 
+	/** Land `imageData` in chip `load`, tagged with its `source` file, with its chip link and pixel size. */
+	async #landAttachment(load: AttachmentLoad, imageData: ImageContent, source?: ImageAttachmentSource): Promise<void> {
+		const image: ImageContent = source
+			? tagImageAttachmentSource(imageData, source.path, source.kind, {
+					keptPath: source.keptPath,
+					videoId: source.videoId,
+				})
+			: { type: "image", data: imageData.data, mimeType: imageData.mimeType };
+		// The source URL stays on the image for the model; the chip opens the file itself,
+		// or a stable blob copy of the original bytes behind an internal URL (else the payload).
+		const [imageLink] = await materializeImageChipLinks([image], this.ctx.sessionManager);
+		load.progress(0.95);
+		const dims = await this.#imageDimensions(imageData);
+		load.land(image, dims && { w: dims.width, h: dims.height }, imageLink);
+	}
+
 	/** Probe pixel dimensions for the marker label (`[Image #N, WxH]`). Returns undefined when the
 	 *  header can't be decoded, so the caller falls back to a bare `[Image #N]`. */
 	async #imageDimensions(image: ImageContent): Promise<{ width: number; height: number } | undefined> {
@@ -3717,6 +3785,12 @@ export class InputController {
 				const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
 				const probeSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 				const meta = await probeVideo(absolutePath, probeSignal);
+				if (!meta.videoCodec && meta.audioCodec) {
+					// Audio-only WebM container: drop the video chip and attach through the audio pipeline.
+					hold?.release();
+					await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath));
+					return null;
+				}
 				signal?.throwIfAborted();
 				load.progress(0.2);
 				const sheet = await buildVideoContactSheetPng(absolutePath, meta, probeSignal);
@@ -3731,6 +3805,35 @@ export class InputController {
 			},
 			pastedPath,
 		);
+	}
+
+	async #attachPastedAudio(pastedPath: string, hold?: PasteHold, mimeOverride?: string): Promise<void> {
+		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+		const load = this.ctx.composer.beginAudioAttachment();
+		hold?.release();
+		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
+		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
+		try {
+			load.progress(0.2);
+			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
+			load.progress(0.5);
+			const prepared = await prepareAudioContent(absolutePath, {
+				signal,
+				sourcePath: kept?.url ?? absolutePath,
+				mimeType: mimeOverride,
+			});
+			load.progress(0.95);
+			load.land(prepared.audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
+		} catch (error) {
+			if (error instanceof AudioError) {
+				this.ctx.composer.insertText(pastedPath);
+				load.fail();
+				this.ctx.showStatus(error.message);
+				return;
+			}
+			load.fail();
+			throw error;
+		}
 	}
 
 	/**
@@ -3889,6 +3992,15 @@ export class InputController {
 	async #pasteImagePath(path: string, sink: ImagePasteSink): Promise<void> {
 		const { signal } = sink;
 		try {
+			if (isAudioPath(path)) {
+				if (sink.attachAudio) {
+					await sink.attachAudio(path);
+					return;
+				}
+				sink.pasteText(path);
+				this.ctx.showStatus("Audio paste is not supported in this prompt");
+				return;
+			}
 			if (isVideoPath(path)) {
 				if (sink.attachVideo) {
 					await sink.attachVideo(path);
@@ -4388,7 +4500,7 @@ export class InputController {
 			await this.copyRichText(rich, this.ctx.composer.pendingImages);
 			const text = sanitizeText(this.#copiedRichText?.text ?? richTextToPlainCopy(rich));
 			const preview = text.length > 30 ? `${text.slice(0, 30)}…` : text;
-			this.ctx.showStatus(preview ? `${label}: ${preview}` : label);
+			this.ctx.showStatus(preview ? `${label}: ${preview}` : label, feedback.receipt);
 		} catch {
 			this.ctx.showWarning("Failed to copy to clipboard");
 		}
@@ -4443,7 +4555,10 @@ export class InputController {
 			return;
 		}
 		this.setToolsExpanded(!this.ctx.toolOutputExpanded);
-		this.ctx.showStatus(`Tool output expansion: ${this.ctx.toolOutputExpanded ? "enabled" : "disabled"}`);
+		this.ctx.showStatus(
+			`Tool output expansion: ${this.ctx.toolOutputExpanded ? "enabled" : "disabled"}`,
+			feedback.state,
+		);
 	}
 
 	/** `app.tools.toggleVisibility`: detailed → concise → clean → compact → detailed. */
@@ -4474,7 +4589,7 @@ export class InputController {
 		// An explicit display gesture: rebuild terminal history so the change also applies to rows
 		// already retired from the viewport (#10177).
 		this.ctx.shell.host?.replayHistory();
-		this.ctx.showStatus(`Thinking blocks: ${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`);
+		this.ctx.showStatus(`Thinking blocks: ${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`, feedback.state);
 	}
 
 	async openExternalEditor(): Promise<void> {

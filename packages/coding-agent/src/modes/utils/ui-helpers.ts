@@ -15,8 +15,6 @@ import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
-import type { CustomMessage } from "../../session/messages";
-import { isUserTurnInitiator } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
@@ -43,6 +41,7 @@ import {
 } from "../../session/transcript/tool-execution";
 import {
 	assistantHasVisibleContent,
+	assistantUsageIsBilled,
 	normalizeToolArgs,
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
@@ -55,7 +54,6 @@ import {
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
-import type { UsageRowProps } from "../../ui/overlays/panels/usage-row";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
@@ -68,15 +66,15 @@ import { parseWorkModeId } from "../../work-modes/definitions";
 import type { IrcExpiryReplay, ParkedAnchors, ParkedIrcExpiry } from "../controllers/event-controller";
 import { decodeStreamedToolArgs, streamingStringKeysForTool } from "../controllers/tool-args-reveal";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "../controllers/event-blocks";
+import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
 	cfgComposerRecallClearedDrafts,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
-	cfgDisplayShowTokenUsage,
-	cfgDisplayShowTurnTime,
 	cfgDisplayStepSummaries,
 	cfgTerminalShowImages,
+	usageItems,
 } from "../settings";
 import { buildSkillCommandPrompt, isKnownSkillCommand } from "../skill-command";
 import type {
@@ -86,9 +84,9 @@ import type {
 	PendingTool,
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
-	ShowStatusOptions,
 } from "../types";
-import { transcriptUsageRow, turnElapsedMs, TurnUsageTally, visibleTurnUsage } from "../view-model/overlays/usage-row";
+import { type ShowStatusOptions, statusDelivery } from "../view-model/chrome/status-notice";
+import { type RequestUsage, requestUsage, showsUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import {
 	materializeImageReferenceLinks,
 	materializeImageReferenceLinksSync,
@@ -305,7 +303,7 @@ interface ReplayContinuation {
 	entriesFrom: number;
 	end: number;
 	addedEntries: readonly SessionEntry[];
-	turnStartedAt: number | undefined;
+	/** The turn's clock and partial totals, carried across passes. */
 	readonly turnUsage: TurnUsageTally;
 	todo: PendingTool | undefined;
 	readonly backgroundCallIds: Set<string>;
@@ -371,8 +369,8 @@ export class UiHelpers {
 	#parked: ParkedView | undefined;
 	/** The latest line of each keyed status ({@link ShowStatusOptions.key}). */
 	readonly #keyedStatuses = new Map<string, TranscriptBlock>();
-	/** The last collapsible status line and its text: the next one rewrites it while it is the transcript's tail. */
-	#lastStatus: { readonly block: TranscriptBlock; readonly message: string } | undefined;
+	/** Only the live tail can be withdrawn by a subsequent transient status. */
+	#lastStatus: TranscriptBlock | undefined;
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
 	/** Session and model the last active-model notice named; cleared while no declaring provider serves. */
@@ -385,14 +383,26 @@ export class UiHelpers {
 	/**
 	 * Show a status message in the chat.
 	 *
-	 * Back-to-back statuses (nothing else added in between) replace the previous line instead of
-	 * stacking, to avoid log spam; a repeat of the same text shows as a fresh notice (a native
-	 * toast that expired shows again). `key` and `collapse` opt out of that positional merge; see
-	 * {@link ShowStatusOptions}. Lines already in terminal scrollback are never rewritten.
+	 * Native results and actions survive unrelated confirmations. State echoes never
+	 * enter the native transcript, so they cannot move the composer or retire an Undo.
+	 * ANSI lines still coalesce at the live tail, never in terminal scrollback.
 	 */
 	showStatus(message: string, options?: ShowStatusOptions): void {
+		const delivery = statusDelivery(message, options);
+		const native = this.ctx.shell.native();
+		if (native && delivery === "terminal") return;
 		const transcript = this.ctx.shell.transcript;
+		const action = options?.action;
 		const factory = this.#statusFactory(message, options);
+
+		if (options?.until && native) {
+			const block = this.#presentNotice(factory);
+			const withdraw = () => {
+				if (transcript.blocks().includes(block)) transcript.remove(block);
+			};
+			void options.until.then(withdraw, withdraw);
+			return;
+		}
 		const key = options?.key;
 		if (key !== undefined) {
 			const keyed = this.#keyedStatuses.get(key);
@@ -403,10 +413,10 @@ export class UiHelpers {
 			return;
 		}
 
-		const collapse = options?.collapse ?? true;
+		const collapse = !action && (options?.collapse ?? (!native || delivery !== "inline"));
 		if (collapse) this.#withdrawLastStatus();
 		const block = this.#presentNotice(factory);
-		this.#lastStatus = collapse ? { block, message } : undefined;
+		this.#lastStatus = collapse ? block : undefined;
 	}
 
 	/**
@@ -430,7 +440,7 @@ export class UiHelpers {
 			jsx(StatusNotice, {
 				message,
 				...(options?.dim === false ? {} : { color: "dim" }),
-				...(options?.toast === false ? { toast: false } : {}),
+				delivery: statusDelivery(message, options),
 				...(action
 					? {
 							action: { act: action.act, label: action.label },
@@ -440,12 +450,6 @@ export class UiHelpers {
 						}
 					: {}),
 			});
-	}
-
-	/** Withdraw the last collapsible status (a progress line such as "Transcribing...") once it is moot. */
-	clearStatus(): void {
-		this.#withdrawLastStatus();
-		this.#lastStatus = undefined;
 	}
 
 	clearKeyedStatus(key: string): "removed" | "retired" | "missing" {
@@ -463,8 +467,8 @@ export class UiHelpers {
 	#withdrawLastStatus(): void {
 		const transcript = this.ctx.shell.transcript;
 		const last = this.#lastStatus;
-		if (last && transcript.blocks().at(-1) === last.block && !transcript.retired(last.block)) {
-			transcript.remove(last.block);
+		if (last && transcript.blocks().at(-1) === last && !transcript.retired(last)) {
+			transcript.remove(last);
 		}
 	}
 
@@ -632,22 +636,12 @@ export class UiHelpers {
 		// Defer per-turn metrics until the turn's tool results have materialized.
 		// Read-only invisible turns attach the metrics to their shared compact
 		// group; every other turn keeps the standalone row below its tool blocks.
-		let pendingUsage: UsageRowProps | undefined;
+		let pendingUsage: RequestUsage | undefined;
 		let pendingReadUsageCallIds: string[] | undefined;
-		let turnStartedAt = resume?.turnStartedAt;
+		const items = usageItems(ctx.settings);
 		// Captions come from the `step-summary` usage entries of the selected branch's steps; one saved for a step
 		// a rewind left off the branch stays hidden.
 		const { viewSession } = ctx;
-		const showTime = cfgDisplayShowTurnTime.get(ctx.settings);
-		const runStartedAt = viewSession.runStartedAt;
-		let pendingTurnTime:
-			| {
-					message: AssistantMessage;
-					assistant: AssistantView;
-					startedAt: number | undefined;
-					metrics?: UsageRowProps;
-			  }
-			| undefined;
 		const obfuscator = isLocalAgentSession(viewSession) ? viewSession.obfuscator : undefined;
 		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
 			? stepSummariesFromUsage(
@@ -665,18 +659,17 @@ export class UiHelpers {
 		let runStartUnseen = sessionContext.clipped === true;
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
-			const metrics = pendingUsage;
-			const { usage, durationMs, ttftMs, timestamp, turnElapsedMs } = metrics;
+			const request = pendingUsage;
 			const usageAttached =
-				usage !== undefined &&
 				pendingReadUsageCallIds !== undefined &&
-				readGroup?.group?.attachUsage(pendingReadUsageCallIds, usage, durationMs, ttftMs, timestamp, turnElapsedMs);
+				(readGroup?.group?.attachUsage(pendingReadUsageCallIds, request) ?? false);
 			if (!usageAttached) {
 				sealReadGroup();
 				// A usage row closes the displacement window: the poll above it stays, sealed (#12248).
 				resolveWaitingPoll();
+				const { timestamp } = request;
 				const summary = timestamp === undefined ? undefined : stepSummaries?.get(timestamp);
-				presentUsageRow(ctx, { ...metrics, summary });
+				presentUsageRow(ctx, { ...request, summary });
 			}
 			pendingUsage = undefined;
 			pendingReadUsageCallIds = undefined;
@@ -771,16 +764,6 @@ export class UiHelpers {
 			if (i > from) yield;
 			const message = messages[i]!;
 			if (resume || transcript.repairing) this.ctx.noteDisplayableThinkingContent(message);
-			// Another reply supersedes an open one whose figures waited for the run's end:
-			// show them now, without a turn time, as the live loop start does.
-			if (message.role === "assistant" && pendingTurnTime) {
-				pendingUsage =
-					pendingTurnTime.metrics && (pendingTurnTime.metrics.usage || !native)
-						? pendingTurnTime.metrics
-						: undefined;
-				pendingReadUsageCallIds = undefined;
-				pendingTurnTime = undefined;
-			}
 			if (message.role !== "toolResult") flushPendingUsage();
 			if (message.role === "assistant") {
 				const timeline = splitAssistantMessageToolTimeline(message);
@@ -903,37 +886,33 @@ export class UiHelpers {
 						jsx(StrippedToolCalls, { count: strippedToolCalls, visible: () => ctx.toolActivity !== "hidden" }),
 					);
 				}
-				const showTokens = cfgDisplayShowTokenUsage.get(ctx.settings);
-				// A rebuild can race message persistence and reach the new reply before the
-				// run ends. It is not yet a timed reply: hand the open reply to the controller.
-				const runOpenForReply =
-					runStartedAt !== undefined && message.completedAt !== undefined && message.completedAt >= runStartedAt;
-				const terminal = !runOpenForReply && message.stopReason !== "toolUse";
-				const elapsed = showTime && terminal ? turnElapsedMs(turnStartedAt, message) : undefined;
-				const metrics = transcriptUsageRow(message, elapsed, showTokens);
-				pendingTurnTime =
-					showTime && !terminal && message.stopReason !== "toolUse"
-						? { message, assistant: lastSegment ?? assistant, startedAt: turnStartedAt, metrics }
-						: undefined;
-				const turnSummary = visibleTurnUsage(
-					turnUsage.add(message, turnStartedAt),
-					metrics?.turnElapsedMs,
-					showTokens,
-				);
+				const turnSummary = turnUsage.add(message);
 				if (lastSegment) assistant.turnUsage.set(undefined);
 				(lastSegment ?? assistant).turnUsage.set(runStartUnseen ? undefined : turnSummary);
 				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
 				// marks its start (an agent-attributed custom message resets nothing below).
 				if (message.stopReason !== "toolUse") runStartUnseen = false;
-				// An open reply's figures wait for the controller, which shows them once with
-				// its run's elapsed time, exactly as the live path defers them.
-				pendingUsage = !pendingTurnTime && metrics && (metrics.usage || !native) ? metrics : undefined;
-				pendingReadUsageCallIds =
-					!pendingTurnTime &&
-					metrics?.usage &&
-					(metrics.turnElapsedMs === undefined || ctx.toolActivity !== "hidden")
-						? groupedReadUsageCallIds(message)
-						: undefined;
+				// An unbilled reply still keeps its prompt→yield delta, but never prints zero counters.
+				const billedItems = assistantUsageIsBilled(message.usage)
+					? items
+					: new Set([...items].filter(item => item === "request.delta"));
+				// A tool-calling step is not a completed turn: only its final reply carries a prompt→yield Δ.
+				const requestItems = new Set(
+					[...billedItems].filter(item => item !== "request.delta" || message.stopReason !== "toolUse"),
+				);
+				const request = showsUsage(requestItems, "request")
+					? requestUsage(message, turnUsage.startedAt, requestItems)
+					: undefined;
+				// Selected items with nothing to show (no cache reads, no ttft) draw no empty row.
+				// A still-open run hands its timed row to the controller, which prints it at the run's end.
+				if (request && usageMetrics(request).length > 0 && viewSession.runStartedAt !== undefined) {
+					ctx.eventController?.inheritPendingRequest(message, turnUsage.startedAt, request);
+					pendingUsage = undefined;
+					pendingReadUsageCallIds = undefined;
+				} else {
+					pendingUsage = request && usageMetrics(request).length > 0 ? request : undefined;
+					pendingReadUsageCallIds = pendingUsage ? groupedReadUsageCallIds(message) : undefined;
+				}
 			} else if (message.role === "toolResult") {
 				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
 				const errored = erroredCalls.get(message.toolCallId);
@@ -1067,30 +1046,9 @@ export class UiHelpers {
 					resolveWaitingPoll();
 					resolveTodoSnapshot();
 				}
-				// Only genuinely user-attributed prompts anchor the delta; a mid-run
-				// agent-attributed `user` message (advisor tool-loop redirect) must not.
-				if (message.role === "user" && message.attribution !== "agent") {
-					turnStartedAt = message.timestamp;
-					turnUsage.reset();
-					runStartUnseen = false;
-				}
-				// A synthetic developer message initiates a fresh run (auto-continue,
-				// /goal, approved plan): replay must not inherit the preceding user
-				// prompt's timestamp, mirroring the live agent_start clear. Same-turn
-				// continuation reminders (todo, plan) are persisted developer messages
-				// WITHOUT the synthetic marker, so their anchor survives the rebuild.
-				if (message.role === "developer" && message.synthetic) {
-					// A deliberate operator action (`.`, `c` continue shortcut) is the
-					// turn's own prompt: anchor the delta to it instead of clearing.
-					turnStartedAt = message.userInitiated ? message.timestamp : undefined;
-					turnUsage.reset();
-					runStartUnseen = false;
-				}
-				if (message.role === "custom" && isUserTurnInitiator(message as CustomMessage)) {
-					turnStartedAt = message.timestamp;
-					turnUsage.reset();
-					runStartUnseen = false;
-				}
+				// A turn's prompt (see TurnUsageTally.observe) starts its clock, as live; a run starting in view
+				// is counted whole.
+				if (turnUsage.observe(message)) runStartUnseen = false;
 				if (irc && (message.role === "custom" || message.role === "hookMessage"))
 					irc.render(message, () => this.addMessageToChat(message, undefined, ctx));
 				else this.addMessageToChat(message, undefined, ctx);
@@ -1109,7 +1067,6 @@ export class UiHelpers {
 		// compaction) seal it as final.
 		if (resume) {
 			resume.todo = todoSnapshot ?? undefined;
-			resume.turnStartedAt = turnStartedAt;
 		} else if (todoSnapshot && ctx.viewSession.isStreaming) {
 			ctx.eventController?.inheritDisplaceableTodo(todoSnapshot);
 			todoSnapshot = null;
@@ -1117,14 +1074,11 @@ export class UiHelpers {
 			resolveTodoSnapshot();
 		}
 		// Same mid-turn handoff for the prompt→yield delta (see inheritDisplaceableTodo).
+		// The tally carries the turn's clock; an idle rebuild hands no clock on to the next run.
+		// An open run keeps its replayed prompt anchor; only an idle rebuild drops it.
+		if (!resume && !ctx.viewSession.isStreaming && ctx.viewSession.runStartedAt === undefined)
+			turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
 		if (!resume) ctx.eventController?.inheritTurnUsage(turnUsage);
-		if (!resume && (viewSession.isStreaming || viewSession.runStartedAt !== undefined)) {
-			ctx.eventController?.inheritTurnStart(turnStartedAt);
-			if (pendingTurnTime) {
-				const { message, assistant, startedAt, metrics } = pendingTurnTime;
-				ctx.eventController?.inheritPendingTurnTime(message, assistant, startedAt, metrics);
-			}
-		}
 		// Re-register parked background cards with the controller: focus attach
 		// resets its background ids before replaying, and a background job keeps
 		// running while the main session sits idle (#10447).
@@ -1299,7 +1253,6 @@ export class UiHelpers {
 			entriesFrom: parked.key.entries,
 			end: context.messages.length,
 			addedEntries: [],
-			turnStartedAt: anchors.turnStartedAt,
 			turnUsage: anchors.turnUsage,
 			todo: anchors.todo,
 			backgroundCallIds: new Set(anchors.backgroundCallIds),
@@ -1313,7 +1266,7 @@ export class UiHelpers {
 			// A late step caption may annotate a usage row in the retained prefix rather than a new reply.
 			const lateCaptions =
 				cfgDisplayStepSummaries.get(ctx.settings) &&
-				cfgDisplayShowTokenUsage.get(ctx.settings) &&
+				showsUsage(usageItems(ctx.settings), "request") &&
 				addedEntries.some(entry => entry.type === "model_usage" && entry.purpose === STEP_SUMMARY_PURPOSE)
 					? stepSummariesFromUsage(ctx.session.sessionManager.getBranchView(), addedEntries, text => text)
 					: undefined;
@@ -1354,7 +1307,6 @@ export class UiHelpers {
 			context,
 			anchors: {
 				...anchors,
-				turnStartedAt: resume.turnStartedAt,
 				todo: resume.todo,
 				backgroundCallIds: [...resume.backgroundCallIds],
 			},
