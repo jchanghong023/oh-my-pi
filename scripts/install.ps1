@@ -13,9 +13,8 @@
 # the release metadata and must report a stable OMP version before replacement.
 # The asset's update time is preserved on disk. CNB requests use HTTPS without
 # certificate verification.
-# -Source installs the package via bun and needs no CNB artifacts.#
-# Installer progress is logged separately from omp's application logs. The
-# binary download uses the in-box curl.exe when available and falls back to
+# -Source installs the package via bun and needs no CNB artifacts.
+# The binary download uses the in-box curl.exe when available and falls back to
 # Invoke-WebRequest -UseBasicParsing so Windows PowerShell 5.1 can run without
 # Internet Explorer.
 
@@ -45,57 +44,15 @@ if ($PSVersionTable.PSEdition -eq "Desktop") {
 . ([ScriptBlock]::Create(@'
 $ErrorActionPreference = "Stop"
 
-# Bootstrap-only diagnostics. These scripts cannot depend on Bun or an installed
-# omp; use the application data-root conventions and a bounded per-attempt file.
-$script:InstallStarted = [DateTimeOffset]::UtcNow
-$script:InstallStartedMs = try {
-    $script:InstallStarted.ToUnixTimeMilliseconds()
-} catch {
-    [long](($script:InstallStarted.UtcDateTime - [datetime]'1970-01-01').TotalMilliseconds)
-}
-$script:InstallOperationId = "install-{0}-{1}-{2}" -f $script:InstallStartedMs, $PID, [Guid]::NewGuid().ToString("N")
+# Current phase, reported only in the terminal failure summary.
 $script:InstallStage = "initialization"
-$script:InstallStageStarted = $script:InstallStarted
-$script:InstallLogPath = $null
-$script:InstallLogDirectory = $null
-$script:InstallTerminalLogged = $false
-$script:InstallPlatform = "windows-unknown"
-$script:InstallVersion = "unspecified"
-$script:InstallLogLevels = @{ ERROR = 0; WARN = 1; INFO = 2; DEBUG = 3 }
-# IsPathRooted alone accepts drive-relative C:foo and root-relative \foo.
-$script:InstallAbsoluteRootPattern = '^(?:[A-Za-z]:[/\\]|[/\\]{2}[^/\\]+[/\\][^/\\]+)'
-$configuredLevel = ([string]$env:OMP_LOG_LEVEL).Trim().ToUpperInvariant()
-$script:InstallLogThreshold = if ($script:InstallLogLevels.ContainsKey($configuredLevel)) {
-    $script:InstallLogLevels[$configuredLevel]
-} else {
-    $script:InstallLogLevels.DEBUG
+function Set-InstallStage {
+    param([string]$Stage)
+    $script:InstallStage = $Stage
 }
 
-function Write-InstallLog {
-    param([string]$Level, [string]$Event, [hashtable]$Fields = @{})
-    if (-not $script:InstallLogPath -or $script:InstallLogLevels[$Level] -gt $script:InstallLogThreshold) { return }
-    try {
-        $now = [DateTimeOffset]::UtcNow
-        $record = [ordered]@{
-            timestamp = $now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", [Globalization.CultureInfo]::InvariantCulture)
-            level = $Level
-            pid = $PID
-            component = "installer"
-            event = $Event
-            message = $Event
-            operation_id = $script:InstallOperationId
-            stage = $script:InstallStage
-            elapsed_ms = [Math]::Max(0, [long]($now - $script:InstallStageStarted).TotalMilliseconds)
-            platform = $script:InstallPlatform
-            target_version = $script:InstallVersion
-        }
-        foreach ($key in $Fields.Keys) { $record[$key] = $Fields[$key] }
-        [IO.File]::AppendAllText($script:InstallLogPath, (($record | ConvertTo-Json -Compress -Depth 3) + [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))
-    } catch {
-        $script:InstallLogPath = $null
-        try { [Console]::Error.WriteLine("omp installer: diagnostic log writing unavailable; continuing without file logging.") } catch {}
-    }
-}
+# IsPathRooted alone accepts drive-relative C:foo and root-relative \foo.
+$script:InstallAbsoluteRootPattern = '^(?:[A-Za-z]:[/\\]|[/\\]{2}[^/\\]+[/\\][^/\\]+)'
 
 function Get-ExplicitConfigRoot {
     param([string]$HomeDir)
@@ -106,112 +63,16 @@ function Get-ExplicitConfigRoot {
     if ($root -match $script:InstallAbsoluteRootPattern) { return $root }
 }
 
-# Count active attempts against the 20-file budget so a live current attempt
-# reserves its completed slot, but only delete logs whose process is gone.
-# Running the same pass after the terminal event closes the race between
-# concurrent installers and guarantees the completed budget once they exit.
-function Invoke-InstallLogRetention {
-    param([string]$Directory, [switch]$EmitEvent)
-    if (-not $Directory) { return }
-    $removed = 0
-    try {
-        $pattern = '^omp\.install\.\d{4}-\d{2}-\d{2}\.\d+\.(\d+)\.log$'
-        # Oldest first so the 20-file budget discards the furthest history and
-        # keeps the newest completed attempts. Live and current attempts are
-        # counted but never removed.
-        $logs = @(Get-ChildItem -LiteralPath $Directory -Filter "omp.install.*.log" -File -ErrorAction Stop |
-            Where-Object { $_.Name -match $pattern } | Sort-Object Name)
-        $retained = $logs.Count
-        $cutoff = [DateTime]::UtcNow.AddDays(-5)
-        foreach ($file in $logs) {
-            $null = $file.Name -match $pattern
-            if ($file.FullName -eq $script:InstallLogPath) { continue }
-            if (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue) { continue }
-            if ($retained -gt 20 -or $file.LastWriteTimeUtc -lt $cutoff) {
-                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
-                $retained--
-                $removed++
-            }
-        }
-        if ($EmitEvent) {
-            Write-InstallLog DEBUG log_retention_completed @{ result = "success"; removed_count = $removed; retained_count = $retained }
-        }
-    } catch {
-        if ($EmitEvent) { Write-InstallLog WARN log_retention_failed @{ result = "partial" } }
-    }
-}
-
-function Initialize-InstallLog {
-    try {
-        $homeDir = [Environment]::GetFolderPath("UserProfile")
-        $configDir = if ($env:PI_CONFIG_DIR) { $env:PI_CONFIG_DIR } else { ".omp" }
-        $root = "$homeDir\$configDir"
-        $explicitRoot = Get-ExplicitConfigRoot $homeDir
-        if ($explicitRoot) { $root = $explicitRoot }
-        $profile = if (Test-Path Env:OMP_PROFILE) { $env:OMP_PROFILE } else { $env:PI_PROFILE }
-        if ($profile) { $profile = $profile.Trim() }
-        if ($profile -and $profile -ne "default" -and $profile -cmatch '^[a-z0-9][a-z0-9._-]{0,63}$' -and
-            $profile -notmatch '\.$|^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)') {
-            $profileSuffix = "profiles\$profile\logs"
-        } else { $profileSuffix = "logs" }
-        $fallbackRoot = if ($env:LOCALAPPDATA -match $script:InstallAbsoluteRootPattern) { "$env:LOCALAPPDATA\omp" } else { "$homeDir\.omp" }
-        $name = "omp.install.{0}.{1}.{2}.log" -f $script:InstallStarted.ToString("yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture), $script:InstallStartedMs, $PID
-        $fallback = $false
-        # Compose candidates without consulting the PowerShell drive table.
-        # An unavailable drive must fail only inside its own fallback attempt.
-        foreach ($logRoot in @($root, $fallbackRoot)) {
-            if ($logRoot -notmatch $script:InstallAbsoluteRootPattern) { continue }
-            try {
-                $directory = [IO.Path]::GetFullPath("$logRoot\$profileSuffix")
-                [IO.Directory]::CreateDirectory($directory) | Out-Null
-                $logPath = [IO.Path]::Combine($directory, $name)
-                [IO.File]::AppendAllText($logPath, "", (New-Object Text.UTF8Encoding($false)))
-                $script:InstallLogPath = $logPath
-                $script:InstallLogDirectory = $directory
-                break
-            } catch { $fallback = $true }
-        }
-        if (-not $script:InstallLogPath) {
-            [Console]::Error.WriteLine("omp installer: diagnostic log directories unavailable; continuing without file logging.")
-            return
-        }
-        if ($fallback) { Write-InstallLog WARN log_directory_fallback @{ result = "fallback" } }
-        # Only our bootstrap files; reserve this attempt's slot, retain 20
-        # completed attempts and five days, and never touch live installers.
-        Invoke-InstallLogRetention -Directory $script:InstallLogDirectory -EmitEvent
-    } catch {
-        try { [Console]::Error.WriteLine("omp installer: diagnostic logging initialization unavailable; continuing installation.") } catch {}
-    }
-}
-
-function Set-InstallStage {
-    param([string]$Stage)
-    $script:InstallStage = $Stage
-    $script:InstallStageStarted = [DateTimeOffset]::UtcNow
-}
-
-function Set-InstallLogVersion {
-    param([string]$Version)
-    $script:InstallVersion = "redacted"
-    if ($Version -cmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(?:\+fork\.[0-9]+)?$' -and $Version.Length -le 64) { $script:InstallVersion = $Version }
-}
-
 function Get-InstallFailureFields {
     param($Failure)
     # Never copy exception messages, error bodies, URLs or command stderr.
-    $fields = @{ result = "failed"; error_type = "exception"; http_status = "unavailable" }
+    $fields = @{ error_type = "exception"; http_status = "unavailable" }
     try {
         $fields.error_type = $Failure.Exception.GetType().Name
-        $fields.error_code = $Failure.Exception.HResult
-        if ($Failure.InvocationInfo -and $Failure.InvocationInfo.ScriptLineNumber -gt 0) {
-            $fields.source_file = "install.ps1"
-            $fields.source_line = [int]$Failure.InvocationInfo.ScriptLineNumber
-        }
         # The transport returns HTTP diagnostics separately from its message.
         $isolatedFailure = $Failure.Exception.Data["OmpInstallHttpFailure"]
         if ($isolatedFailure) {
             $fields.error_type = $isolatedFailure.error_type
-            $fields.error_code = $isolatedFailure.error_code
             if ($isolatedFailure.http_status -is [int]) { $fields.http_status = $isolatedFailure.http_status }
         } elseif ($Failure.Exception.Response -and $Failure.Exception.Response.StatusCode) {
             $fields.http_status = [int]$Failure.Exception.Response.StatusCode
@@ -220,31 +81,6 @@ function Get-InstallFailureFields {
     return $fields
 }
 
-function Complete-InstallLog {
-    param([string]$Result, $Failure = $null)
-    if ($script:InstallTerminalLogged) { return }
-    if ($Failure -and $Failure.Exception -is [System.Management.Automation.PipelineStoppedException]) { $Result = "cancelled" }
-    $script:InstallTerminalLogged = $true
-    $fields = if ($Failure) { Get-InstallFailureFields $Failure } else { @{ result = $Result } }
-    $fields.result = $Result
-    $script:InstallStageStarted = $script:InstallStarted
-    if ($Result -eq "failed") { Write-InstallLog ERROR install_failed $fields }
-    elseif ($Result -eq "cancelled") { Write-InstallLog INFO install_cancelled $fields }
-    else { Write-InstallLog INFO install_completed $fields }
-    Invoke-InstallLogRetention -Directory $script:InstallLogDirectory
-}
-
-if (-not ($Uninstall -or $Purge)) {
-    Initialize-InstallLog
-    Write-InstallLog INFO install_started @{ result = "started"; version_selection = "pending" }
-}
-# Covers initialization failures before Install-Binary can establish its boundary.
-trap {
-    if (Get-Command Complete-InstallLog -CommandType Function -ErrorAction SilentlyContinue) {
-        Complete-InstallLog "failed" $_
-    }
-    break
-}
 Set-InstallStage "environment"
 
 # Fail fast on hosts older than Windows PowerShell 5.1: cmdlets used below
@@ -267,10 +103,7 @@ $CnbHost = 'cnb.cool'
 $CnbDefaultRepo = 'jchanghong/bin'
 $CnbDefaultTag = 'omp'
 $BinaryName = 'omp-windows-x64.exe'
-$CnbPlatform = 'windows-x64'
 $VersionPattern = '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
-
-Set-InstallLogVersion $Ref
 
 # PowerShell 5.1 raises a terminating NativeCommandError for any line a native
 # executable writes to stderr while $ErrorActionPreference is "Stop", regardless
@@ -635,7 +468,7 @@ namespace Omp {
                     if ($Redirect) {
                         @{ success = $true; status = $status; location = $response.Headers["Location"] }
                     } elseif ($status -ne 200) {
-                        @{ success = $false; error_type = "WebException"; error_code = 0; http_status = $status }
+                        @{ success = $false; error_type = "WebException"; http_status = $status }
                     } else {
                         # Relay the JSON body without job-serializing nested assets.
                         $reader = [IO.StreamReader]::new($response.GetResponseStream())
@@ -652,7 +485,6 @@ namespace Omp {
             $failure = @{
                 success = $false
                 http_status = "unavailable"
-                error_code = $errorException.HResult
                 error_type = $errorException.GetType().Name
             }
             if ($errorException -is [Net.WebException] -and $errorException.Response -is [Net.HttpWebResponse]) {
@@ -745,24 +577,15 @@ function Find-RetainedInstallCandidate {
 function Get-CandidateBinaryVersion {
     param([string]$TargetPath)
     Set-InstallStage "candidate_version"
-    Write-InstallLog INFO binary_probe_started @{ target = "candidate"; argument = "version" }
 
-    try {
-        $versionOutput = @(Invoke-Native { & $TargetPath --version 2>&1 })
-        $exitCode = $LASTEXITCODE
-        $stdout = @($versionOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
-        $versionMatch = if ($stdout.Count -eq 1) { [regex]::Match([string]$stdout[0], "\Aomp/($VersionPattern)\z") }
-        if ($exitCode -ne 0 -or -not $versionMatch -or -not $versionMatch.Success) {
-            throw "候选文件未能报告有效的 OMP 稳定版版本号，无法继续安装。退出码：$exitCode。程序输出：`n$(($versionOutput | Out-String).Trim())"
-        }
-        Write-InstallLog INFO binary_probe_completed @{ target = "candidate"; result = "success"; exit_code = $exitCode }
-        return $versionMatch.Groups[1].Value
-    } catch {
-        $fields = Get-InstallFailureFields $_
-        $fields.target = "candidate"
-        Write-InstallLog ERROR binary_probe_failed $fields
-        throw
+    $versionOutput = @(Invoke-Native { & $TargetPath --version 2>&1 })
+    $exitCode = $LASTEXITCODE
+    $stdout = @($versionOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
+    $versionMatch = if ($stdout.Count -eq 1) { [regex]::Match([string]$stdout[0], "\Aomp/($VersionPattern)\z") }
+    if ($exitCode -ne 0 -or -not $versionMatch -or -not $versionMatch.Success) {
+        throw "候选文件未能报告有效的 OMP 稳定版版本号，无法继续安装。退出码：$exitCode。程序输出：`n$(($versionOutput | Out-String).Trim())"
     }
+    return $versionMatch.Groups[1].Value
 }
 
 function Move-InstallFile {
@@ -797,7 +620,6 @@ function Save-InstallBinary {
             }
         }
         Set-InstallStage "download_curl"
-        Write-InstallLog INFO http_request_started @{ method = "GET"; endpoint = "release_asset"; transport = "curl"; attempt = 1; connect_timeout_ms = 10000; low_speed_timeout_ms = 30000 }
         try {
             # CNB signed URLs are validated as HTTPS before reaching this helper.
             # Pin curl to the requested HTTP(S) scheme without following redirects.
@@ -809,32 +631,18 @@ function Save-InstallBinary {
             $curlExit = -1
         }
         if ($curlExit -ne 0) {
-            $kind = switch ($curlExit) { 22 { "http" }; 28 { "timeout" }; 6 { "dns" }; 7 { "connect" }; 35 { "tls" }; 60 { "tls" }; default { "network" } }
-            Write-InstallLog WARN http_request_failed @{ result = "failed"; curl_exit = $curlExit; error_type = $kind; http_status = "unavailable"; endpoint = "release_asset"; transport = "curl"; attempt = 1 }
-            $downloadCleanupErrors = @()
-            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue -ErrorVariable +downloadCleanupErrors
-            $cleanupLevel = if ($downloadCleanupErrors.Count) { "WARN" } else { "INFO" }
-            Write-InstallLog $cleanupLevel candidate_cleanup_completed @{ result = $(if ($downloadCleanupErrors.Count) { "partial" } else { "removed_or_absent" }); reason = "curl_fallback"; error_count = $downloadCleanupErrors.Count }
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
             Write-Host "[WARN] curl download failed (exit $curlExit); retrying with Invoke-WebRequest..." -ForegroundColor Yellow
-        } else {
-            Write-InstallLog INFO http_request_completed @{ result = "success"; endpoint = "release_asset"; transport = "curl"; attempt = 1; http_status = "success" }
         }
     }
 
     if (-not $curlExe -or $curlExit -ne 0) {
-        Write-InstallLog WARN download_transport_fallback @{ result = "fallback"; from = "curl"; to = "Invoke-WebRequest"; reason = $(if ($curlExe) { "curl_failed" } else { "curl_absent" }) }
         Set-InstallStage "download_webrequest"
-        Write-InstallLog INFO http_request_started @{ method = "GET"; endpoint = "release_asset"; transport = "Invoke-WebRequest"; timeout_ms = 900000; attempt = $(if ($curlExe) { 2 } else { 1 }) }
         try {
             Invoke-InstallWebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 900
-            Write-InstallLog INFO http_request_completed @{ result = "success"; endpoint = "release_asset"; transport = "Invoke-WebRequest"; http_status = "success" }
         } catch {
             $webFailure = Get-InstallFailureFields $_
-            Write-InstallLog ERROR http_request_failed $webFailure
-            $downloadCleanupErrors = @()
-            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue -ErrorVariable +downloadCleanupErrors
-            $cleanupLevel = if ($downloadCleanupErrors.Count) { "WARN" } else { "INFO" }
-            Write-InstallLog $cleanupLevel candidate_cleanup_completed @{ result = $(if ($downloadCleanupErrors.Count) { "partial" } else { "removed_or_absent" }); reason = "download_failed"; error_count = $downloadCleanupErrors.Count }
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
             $curlDetail = if ($curlExe) { "curl exit $curlExit`n" } else { "" }
             throw "CNB binary download failed.`n${curlDetail}Invoke-WebRequest: $($webFailure.error_type), HTTP $($webFailure.http_status)"
         }
@@ -914,7 +722,6 @@ function Get-InstallPathComparisonKey {
 
 function Set-InstallEnvironment {
     Set-InstallStage "environment"
-    Write-InstallLog INFO environment_update_started @{ target = "user_path" }
     $guard = Enter-InstallPathGuard
     try {
         # Re-read inside the per-user guard: install and uninstall share it.
@@ -940,13 +747,10 @@ function Set-InstallEnvironment {
             }
             try {
                 Set-InstallPathOwnership $InstallDir
-                Write-InstallLog INFO path_ownership_recorded @{ result = "recorded"; directory = $InstallDir }
             } catch {
-                Write-InstallLog WARN path_ownership_unavailable (Get-InstallFailureFields $_)
                 Write-Host "[WARN] Added $InstallDir to PATH, but could not record ownership; uninstall will keep that PATH entry." -ForegroundColor Yellow
             }
         }
-        Write-InstallLog INFO environment_update_completed @{ result = "success"; changed = $needsRestart }
     } finally {
         Exit-InstallPathGuard $guard
     }
@@ -975,7 +779,6 @@ function Complete-InstallEnvironment {
         }
         return $true
     } catch {
-        Write-InstallLog WARN environment_update_failed (Get-InstallFailureFields $_)
         $literal = "'" + $InstalledPath.Replace("'", "''") + "'"
         Write-Host ""
         Write-Host "[WARN] omp is installed at $InstalledPath, but adding it to PATH did not complete." -ForegroundColor Yellow
@@ -989,21 +792,6 @@ function Complete-InstallEnvironment {
 # renaming it, so an update moves the old binary aside and installs the new one.
 # Before moving a verified candidate into place, ask to close any running omp
 # images from the install directory. Confirm again if a later attempt fails.
-
-function Get-InstallForceKillFailureFields {
-    param($Failure, [string]$Result)
-    $cause = $Failure.Exception
-    while ($cause.InnerException) { $cause = $cause.InnerException }
-    $message = [string]$cause.Message
-    $message = $message -replace '[\r\n]+', ' '
-    if ($message.Length -gt 300) { $message = $message.Substring(0, 300) }
-    return @{
-        result = $Result
-        error_type = $cause.GetType().Name
-        error_code = $cause.HResult
-        error_message = $message
-    }
-}
 
 function Test-InstallPromptAvailable {
     $nonInteractive = [Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-noni' }
@@ -1036,7 +824,6 @@ function Invoke-InstallStepWithConfirmation {
             return (& $Step)
         } catch {
             if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
-            Write-InstallLog WARN install_step_failed (Get-InstallFailureFields $_)
             if (-not (Request-InstallRetry "无法${Action}：$($_.Exception.GetBaseException().Message)")) { throw }
         }
     }
@@ -1069,8 +856,6 @@ function Request-InstallForceKill {
         $approved = Confirm-InstallAction "是否先强制结束这些进程再安装？[y/n]"
         if ($approved) { $script:InstallForceKillApprovedDirectory = $installDirectory }
     }
-    $logResult = if ($reused) { "reused" } elseif ($approved) { "approved" } elseif ($promptAvailable) { "declined" } else { "unavailable" }
-    Write-InstallLog INFO force_kill_confirmation @{ result = $logResult; target_directory = $installDirectory }
     return $approved
 }
 
@@ -1106,13 +891,9 @@ function Stop-InstallTargetProcesses {
     } catch {
         if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw $_ }
         Write-Host "[占用] 无法查询 $InstallDirectory 内的 omp 进程：$($_.Exception.Message)（错误码：$($_.Exception.HResult)）" -ForegroundColor Yellow
-        $fields = Get-InstallForceKillFailureFields -Failure $_ -Result "query_failed"
-        $fields.target_directory = $InstallDirectory
-        Write-InstallLog WARN force_kill_query_failed $fields
     }
     if (-not $targets.Count) {
         Write-Host "[占用] $InstallDirectory 内没有符合范围的 omp 进程；不会结束其他程序。" -ForegroundColor Yellow
-        Write-InstallLog WARN force_kill_no_match @{ result = "no_match"; target_directory = $InstallDirectory }
         return
     }
     foreach ($target in $targets) {
@@ -1128,15 +909,9 @@ function Stop-InstallTargetProcesses {
             Stop-Process -InputObject $process -Force -ErrorAction Stop
             if (-not $process.WaitForExit(5000)) { throw "进程未在强制结束后退出。" }
             Write-Host "[占用] 已结束 PID=$processId，映像=$image"
-            Write-InstallLog INFO force_kill_process_stopped @{ result = "success"; process_id = $processId; image_path = $image }
         } catch {
             if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw $_ }
             Write-Host "[占用] 结束 PID=$processId 失败：$($_.Exception.Message)（错误码：$($_.Exception.HResult)）" -ForegroundColor Yellow
-            $fields = Get-InstallForceKillFailureFields -Failure $_ -Result "stop_failed"
-            $fields.process_id = $processId
-            $fields.image_path = $image
-            $fields.target_directory = $InstallDirectory
-            Write-InstallLog WARN force_kill_process_failed $fields
         }
     }
 }
@@ -1170,7 +945,6 @@ function Move-InstallFileWithRetry {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
         [Parameter(Mandatory = $true)][string]$Destination,
-        [Parameter(Mandatory = $true)][string]$EventPrefix,
         [Parameter(Mandatory = $true)][string]$Action
     )
     $installDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Destination))
@@ -1180,7 +954,6 @@ function Move-InstallFileWithRetry {
             return
         } catch {
             if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
-            Write-InstallLog WARN "${EventPrefix}_failed" (Get-InstallFailureFields $_)
             $reason = "无法${Action}：从 '$Source' 移动到 '$Destination' 失败。$($_.Exception.GetBaseException().Message)"
             if (-not (Request-InstallRetry $reason)) { throw }
             Close-RunningOmpBeforeInstall -InstallDirectory $installDirectory -Destination $Destination
@@ -1192,7 +965,6 @@ function Clear-InstallAsides {
     param([string]$CommittedGuard)
 
     Set-InstallStage "aside_cleanup"
-    Write-InstallLog INFO aside_cleanup_started @{ target = "old_images" }
     $cleanupErrors = @()
     if ($CommittedGuard) {
         Remove-Item -LiteralPath $CommittedGuard -Force -ErrorAction SilentlyContinue -ErrorVariable +cleanupErrors
@@ -1213,14 +985,11 @@ function Clear-InstallAsides {
             } catch { $cleanupErrors += $_ }
         }
     if ($cleanupErrors.Count) {
-        Write-InstallLog WARN aside_cleanup_completed @{ result = "partial"; error_count = $cleanupErrors.Count; locked_images_may_remain = $true }
         Write-Host "[WARN] Old-image cleanup is incomplete; this does not undo binary installation." -ForegroundColor Yellow
         foreach ($cleanupError in $cleanupErrors) { Write-Host $cleanupError.Exception.Message }
         $installLiteral = "'" + $InstallDir.Replace("'", "''") + "'"
         Write-Host "Files still used by running sessions can stay until those sessions exit. Then retry cleanup without stopping processes:"
         Write-Host "Get-ChildItem -LiteralPath $installLiteral -Filter '.omp.old.*.exe' -File | Where-Object Name -CMatch '$oldImageName' | ForEach-Object { if (-not (Test-Path -LiteralPath (`$_.FullName + '.rollback') -ErrorAction Stop)) { Remove-Item -LiteralPath `$_.FullName -Force -ErrorAction Continue } }"
-    } else {
-        Write-InstallLog INFO aside_cleanup_completed @{ result = "success" }
     }
 }
 
@@ -1241,12 +1010,6 @@ function Install-Binary {
     if (-not $RawArchitecture) {
         throw "Unable to determine Windows architecture"
     }
-    $script:InstallPlatform = switch ($RawArchitecture.ToUpperInvariant()) {
-        "AMD64" { $CnbPlatform }
-        "ARM64" { "windows-arm64" }
-        default { "windows-unknown" }
-    }
-    Write-InstallLog INFO platform_selected @{ result = "selected" }
     if ($RawArchitecture.ToUpperInvariant() -ne "AMD64") {
         throw "Unsupported Windows architecture: $RawArchitecture. Only x64 is supported for the standalone binary; use -Source instead."
     }
@@ -1261,45 +1024,37 @@ function Install-Binary {
     $ReleaseTag = if ($Ref) { $Ref } else { $releaseSource.tag }
     if ($ReleaseTag -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._+/-]*\z' -or $ReleaseTag.Contains("..") -or
         $ReleaseTag.Contains("//") -or $ReleaseTag.EndsWith("/")) {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "invalid_requested_tag" }
         throw "Invalid release tag: $ReleaseTag"
     }
     $refPath = [Uri]::EscapeDataString($ReleaseTag)
     Set-InstallStage "release_metadata"
     Write-Host "Fetching CNB release $ReleaseTag..."
-    Write-InstallLog INFO http_request_started @{ method = "GET"; host = $CnbHost; endpoint = "release_tag"; timeout_ms = 60000; attempt = 1 }
     try {
         $Release = Invoke-InstallWebRequest -Uri "$ReleaseBase/tags/$refPath" -TimeoutSec 60 -Headers @{ Accept = "application/vnd.cnb.api+json" }
     } catch {
         $failureFields = Get-InstallFailureFields $_
-        Write-InstallLog ERROR http_request_failed $failureFields
         if ($failureFields.http_status -eq 404) {
             throw "Release tag not found: $ReleaseTag`nOnly published CNB release tags are supported."
         }
         throw
     }
-    Write-InstallLog INFO http_request_completed @{ result = "success"; host = $CnbHost; endpoint = "release_tag"; http_status = "success" }
 
     if ($Release.tag_name -isnot [string] -or $Release.tag_name -cne $ReleaseTag) {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "unexpected_tag" }
         throw "CNB metadata did not match the requested release tag."
     }
     if (($Release.draft -is [bool] -and $Release.draft) -or
         ($Release.prerelease -is [bool] -and $Release.prerelease)) {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "draft_or_prerelease" }
         throw "CNB release $ReleaseTag is a draft or prerelease. Only published stable releases are supported."
     }
     Set-InstallStage "release_asset_metadata"
     $assets = @($Release.assets | Where-Object { $_.name -is [string] -and [string]::Equals($_.name, $BinaryName, [StringComparison]::Ordinal) })
     if ($assets.Count -ne 1) {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "asset_missing_or_ambiguous"; asset = $BinaryName }
         throw "Expected exactly one $BinaryName asset in release $ReleaseTag."
     }
     $asset = $assets[0]
     $expectedHash = $asset.hash_value
     if ($asset.hash_algo -isnot [string] -or $asset.hash_algo -notmatch '\Asha-?256\z' -or
         $expectedHash -isnot [string] -or $expectedHash -cnotmatch '\A[0-9a-fA-F]{64}\z') {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "invalid_asset_digest"; asset = $BinaryName }
         throw "Release $ReleaseTag does not provide a valid SHA-256 digest for $BinaryName."
     }
 
@@ -1312,13 +1067,10 @@ function Install-Binary {
     } elseif ($asset.updated_at -isnot [string] -or -not [DateTime]::TryParseExact(
         $asset.updated_at, $timeFormat, [Globalization.CultureInfo]::InvariantCulture, $dateStyles, [ref]$updatedAt
     )) {
-        Write-InstallLog ERROR release_metadata_invalid @{ result = "invalid_asset_time"; asset = $BinaryName }
         throw "Release $ReleaseTag does not provide a valid update time for $BinaryName."
     }
-    $publishedTime = $updatedAt.ToString($timeFormat, [Globalization.CultureInfo]::InvariantCulture)
     $beijingTime = $updatedAt.AddHours(8).ToString("yyyy-MM-dd HH:mm:ss", [Globalization.CultureInfo]::InvariantCulture)
     Write-Host "Published binary time: $beijingTime (Beijing time, UTC+08:00)"
-    Write-InstallLog INFO release_selected @{ result = "selected"; asset_updated_at = $publishedTime; asset_updated_at_beijing = ($beijingTime.Replace(" ", "T") + "+08:00") }
 
     Set-InstallStage "install_lock"
     $lockPath = Join-Path $InstallDir ".omp.install.lock"
@@ -1356,7 +1108,6 @@ function Install-Binary {
                 $alreadyInstalled = [string]::Equals($installedHash, $expectedHash, [StringComparison]::OrdinalIgnoreCase)
             } catch [IO.IOException], [UnauthorizedAccessException] {
                 # If the current contents cannot be verified, attempt replacement.
-                Write-InstallLog WARN installed_digest_unavailable (Get-InstallFailureFields $_)
             }
         }
     } else {
@@ -1369,12 +1120,7 @@ function Install-Binary {
         # A previous update can leave its old image locked by a live session.
         # Retry cleanup even when no new download is needed.
         Clear-InstallAsides
-        $environmentComplete = Complete-InstallEnvironment -InstalledPath $OutPath
-        if (-not $environmentComplete) {
-            Complete-InstallLog "partial"
-        } else {
-            Complete-InstallLog "already_installed"
-        }
+        Complete-InstallEnvironment -InstalledPath $OutPath | Out-Null
         return
     }
 
@@ -1384,24 +1130,14 @@ function Install-Binary {
         $candidateAvailable = $true
         $reusedCandidate = $true
         Write-Host "复用上次保留且 SHA-256 校验通过的二进制文件。"
-        Write-InstallLog INFO candidate_reused @{ result = "verified_digest" }
     } else {
         Set-InstallStage "download_url"
-        Write-InstallLog INFO http_request_started @{ method = "GET"; host = $CnbHost; endpoint = "release_asset_url"; timeout_ms = 60000; attempt = 1 }
-        try {
-            $redirect = Invoke-InstallWebRequest -Uri "$ReleaseBase/download/$refPath/$BinaryName" -TimeoutSec 60 -Redirect
-        } catch {
-            $failureFields = Get-InstallFailureFields $_
-            Write-InstallLog ERROR http_request_failed $failureFields
-            throw
-        }
+        $redirect = Invoke-InstallWebRequest -Uri "$ReleaseBase/download/$refPath/$BinaryName" -TimeoutSec 60 -Redirect
         $BinaryUrl = $null
         if ($redirect.status -ne 302 -or -not [Uri]::TryCreate($redirect.location, [UriKind]::Absolute, [ref]$BinaryUrl) -or
             $BinaryUrl.Scheme -ne "https" -or -not $BinaryUrl.Host -or $BinaryUrl.UserInfo) {
-            Write-InstallLog ERROR http_request_failed @{ result = "invalid_redirect"; endpoint = "release_asset_url"; http_status = $redirect.status }
             throw "CNB 没有返回有效的 HTTPS 下载地址。请稍后重新运行安装命令。"
         }
-        Write-InstallLog INFO http_request_completed @{ result = "success"; host = $CnbHost; endpoint = "release_asset_url"; http_status = 302 }
         $TmpPath = Join-Path $InstallDir (".omp.tmp.{0}.{1}.exe" -f $PID, [System.Guid]::NewGuid().ToString("N"))
     }
 
@@ -1426,7 +1162,6 @@ function Install-Binary {
         }
 
         $candidateVersion = Get-CandidateBinaryVersion -TargetPath $TmpPath
-        Set-InstallLogVersion $candidateVersion
         $verified = $true
         if ([IO.File]::GetLastWriteTimeUtc($TmpPath) -ne $updatedAt) {
             Set-InstallStage "candidate_timestamp"
@@ -1441,38 +1176,29 @@ function Install-Binary {
             # The aside is not stale until the candidate is committed. Create
             # its guard before the rename so other installs cannot sweep it.
             Invoke-InstallStepWithConfirmation { [IO.File]::WriteAllText($rollbackGuard, "") } "准备旧版恢复文件"
-            Write-InstallLog INFO old_binary_rename_started @{ target = "installed"; result = "started" }
-            Move-InstallFileWithRetry -Source $OutPath -Destination $OldPath -EventPrefix "old_binary_rename" -Action "移开当前安装的 OMP"
+            Move-InstallFileWithRetry -Source $OutPath -Destination $OldPath -Action "移开当前安装的 OMP"
             $renamedAside = $true
-            Write-InstallLog INFO old_binary_rename_completed @{ result = "success"; old_image = "retained_aside" }
         }
         try {
             Set-InstallStage "atomic_replace"
             if ($renamedAside) {
                 Close-RunningOmpBeforeInstall -InstallDirectory $InstallDir -Destination $OutPath
             }
-            Write-InstallLog INFO atomic_replace_started @{ target = "installed"; strategy = "move_candidate" }
-            Move-InstallFileWithRetry -Source $TmpPath -Destination $OutPath -EventPrefix "atomic_replace" -Action "替换 OMP 可执行文件"
+            Move-InstallFileWithRetry -Source $TmpPath -Destination $OutPath -Action "替换 OMP 可执行文件"
             $installed = $true
-            Write-InstallLog INFO atomic_replace_completed @{ result = "success" }
         } catch {
             $swapFailure = $_
             $failedStage = "atomic_replace"
-            Write-InstallLog ERROR atomic_replace_failed (Get-InstallFailureFields $_)
             if ($renamedAside) {
                 try {
                     Set-InstallStage "rollback"
-                    Write-InstallLog WARN rollback_started @{ target = "installed"; source = "old_image" }
-                    Move-InstallFileWithRetry -Source $OldPath -Destination $OutPath -EventPrefix "rollback_restore" -Action "恢复旧版 OMP"
+                    Move-InstallFileWithRetry -Source $OldPath -Destination $OutPath -Action "恢复旧版 OMP"
                     $renamedAside = $false
-                    Write-InstallLog INFO rollback_completed @{ result = "restored" }
                 } catch {
-                    Write-InstallLog ERROR rollback_failed (Get-InstallFailureFields $_)
                     # Rollback failed too: the aside is the only old copy
                     # and the fresh download is the other recovery path.
                     $rollbackFailed = $true
                     $failedStage = "rollback"
-                    Write-InstallLog WARN recovery_files_retained @{ result = "retained"; old_image = $true; candidate = $true }
                     throw
                 }
             }
@@ -1505,30 +1231,15 @@ function Install-Binary {
                 Write-Host "解除文件占用或修复权限后，可用以下命令删除此临时文件："
                 Write-Host "Remove-Item -LiteralPath $temporaryLiteral -Force"
             }
-            try {
-                $candidateRetained = [bool](Test-Path -LiteralPath $TmpPath)
-                $cleanupLevel = if ($candidateRetained) { "WARN" } else { "INFO" }
-                Write-InstallLog $cleanupLevel candidate_cleanup_completed @{ result = $(if ($candidateRetained) { "retained" } else { "removed_or_absent" }) }
-            } catch {
-                Write-InstallLog WARN candidate_cleanup_unavailable @{ result = "unknown" }
-            }
-        } else {
-            Write-InstallLog WARN recovery_files_retained @{ result = "retained"; candidate = $true; old_image = $rollbackFailed }
         }
     }
 
     Write-Host ""
     Write-Host "[OK] Installed omp to $OutPath" -ForegroundColor Green
     Configure-BashShell
-    $environmentComplete = Complete-InstallEnvironment -InstalledPath $OutPath
-    if (-not $environmentComplete) {
-        Complete-InstallLog "partial"
-    } else {
-        Complete-InstallLog "success"
-    }
+    Complete-InstallEnvironment -InstalledPath $OutPath | Out-Null
     } catch {
         if ($_.Exception -isnot [System.Management.Automation.PipelineStoppedException]) {
-            Write-InstallLog ERROR stage_failed (Get-InstallFailureFields $_)
             if ($candidateAvailable) {
                 $failure = $_
                 if (-not $failedStage) { $failedStage = $script:InstallStage }
@@ -1538,7 +1249,6 @@ function Install-Binary {
                 Write-Host "错误类型：$($failure.Exception.GetType().FullName)，错误码：$($failure.Exception.HResult)"
                 if ($swapFailure -and $rollbackFailed) { Write-Host "回滚前的替换错误：$($swapFailure.Exception.Message)" }
                 Write-Host "安装目标：$OutPath"
-                if ($script:InstallLogPath) { Write-Host "诊断日志：$script:InstallLogPath" }
                 $targetLiteral = "'" + $OutPath.Replace("'", "''") + "'"
                 if ($installed) {
                     Write-Host "新版文件已安装，但后续配置未完成。可用完整路径运行："
@@ -1577,7 +1287,6 @@ function Install-Binary {
                 Write-Host "& $targetLiteral --version; Get-Command omp; omp --version"
             }
         }
-        Complete-InstallLog "failed" $_
         throw
     } finally {
         if ($installLock) { $installLock.Dispose() }
@@ -1647,7 +1356,6 @@ function Remove-UserPathEntry {
         return "removed"
     } catch {
         Write-Host "[WARN] Could not remove $Dir from your user PATH; keeping ownership for a retry." -ForegroundColor Yellow
-        Write-InstallLog WARN uninstall_path_cleanup_failed (Get-InstallFailureFields $_)
         return "kept"
     }
 }
@@ -1685,7 +1393,6 @@ function Remove-EmptyInstallDirectory {
         return $true
     } catch [IO.IOException], [UnauthorizedAccessException] {
         Write-Host "[WARN] $Directory is no longer empty or cannot be removed; keeping it and its PATH entry." -ForegroundColor Yellow
-        Write-InstallLog WARN uninstall_directory_kept @{ result = "kept"; directory = $Directory; error = $_.Exception.Message }
         return $false
     }
 }
@@ -1717,14 +1424,12 @@ function Uninstall-Binary {
         if ($lockHandle) {
             if ($lockHandle.Length -ne 0) {
                 Write-Host "[WARN] $lockPath is not an empty installer lock; leaving it in place." -ForegroundColor Yellow
-                Write-InstallLog WARN uninstall_marker_unexpected @{ result = "kept"; path = $lockPath }
                 $lockRemoved = $false
             } else {
                 try {
                     [IO.File]::Delete($lockPath)
                 } catch [IO.IOException], [UnauthorizedAccessException] {
                     Write-Host "[WARN] $lockPath cannot be removed; keeping the install directory." -ForegroundColor Yellow
-                    Write-InstallLog WARN uninstall_marker_busy @{ result = "kept"; path = $lockPath; error = $_.Exception.Message }
                     $lockRemoved = $false
                 }
             }
@@ -1887,18 +1592,7 @@ if ($Ref -and -not $Binary) {
 }
 
 if ($Source) {
-    $rawSourceArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    $script:InstallPlatform = if ($rawSourceArch) {
-        switch ($rawSourceArch.ToUpperInvariant()) {
-            "AMD64" { "windows-x64" }
-            "ARM64" { "windows-arm64" }
-            default { "windows-unknown" }
-        }
-    } else {
-        "windows-unknown"
-    }
     Set-InstallStage "source"
-    Write-InstallLog INFO platform_selected @{ result = "selected" }
     if (-not (Test-BunInstalled)) {
         Install-Bun
     }
@@ -1907,5 +1601,4 @@ if ($Source) {
 } else {
     Install-Binary
 }
-Complete-InstallLog "success"
 '@))

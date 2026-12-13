@@ -92,7 +92,7 @@ describe("Vibe worker reports", () => {
 			const registry = VibeSessionRegistry.global();
 			const result = await new VibeSpawnTool(parent, "team").execute("spawn", {
 				name: "Review",
-				cli: "minireviewer",
+				cli: "reviewer",
 				prompt: "Review the change.",
 			});
 			const spawned = result.details?.spawned;
@@ -272,7 +272,7 @@ describe("Vibe worker reports", () => {
 
 	it.each([
 		["vibe", undefined, "fast"],
-		["team", "team", "minireviewer"],
+		["team", "team", "reviewer"],
 		["requirements", "requirements", "scan"],
 	] as const)("returns long /%s worker results without prompting for progress", async (_, mode, cli) => {
 		const director = "VibeProgressDirector";
@@ -294,7 +294,7 @@ describe("Vibe worker reports", () => {
 		});
 		const summary = "Evidence checked";
 		const finish =
-			cli === "minireviewer"
+			cli === "reviewer"
 				? ({
 						content: [
 							{

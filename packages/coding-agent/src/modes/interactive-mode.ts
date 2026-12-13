@@ -635,22 +635,15 @@ const STILL_CLOSING_DELAY_MS = 3_000;
 const SCHEDULED_PROMPTS_STATUS_KEY = "omp.schedule";
 
 /** One-line `/task-goal` stage: no goal text, criteria, or diagnostics, and no more rows. */
-function taskGoalStageText(state: TaskGoalState | undefined, now: number): string | undefined {
+function taskGoalStageText(state: TaskGoalState | undefined): string | undefined {
 	if (!state) return undefined;
 	switch (state.phase) {
 		case "executing":
 			return "目标执行中";
 		case "checking":
 			return "监督验收中";
-		case "waiting": {
-			const review = state.review;
-			if (!review || review.dueAt === undefined) return "待复核";
-			const index = Math.min(review.config.reviewCount, review.passed + 1);
-			const remaining = Math.max(0, Math.ceil((review.dueAt - now) / 1000));
-			return `复核 ${index}/${review.config.reviewCount} · ${remaining}秒`;
-		}
 		case "pending":
-			return "待复核";
+			return "待验收";
 		case "paused":
 			return "目标已暂停";
 		case "complete":
@@ -1480,7 +1473,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Leaving restored the local transcript while the guest held it, so its blocks re-ask the presenters. */
 	setCollabGuest(guest: CollabGuestLink | undefined): void {
 		this.#collabGuest = guest;
-		// `/task-goal` supervision is host-only; a replica never starts checks or timers.
+		// `/task-goal` supervision is host-only; a replica never starts acceptance checks.
 		this.#syncTaskGoalAttachment();
 		if (!guest) this.#syncTranscriptPresenters();
 	}
@@ -1770,8 +1763,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#mouseCapture = false;
 	#linkBrowser: { replies: Signal<readonly LinkReply[]>; handle: OverlayHandle } | undefined;
 	#observerUiSyncTimer?: NodeJS.Timeout;
-	/** Repaints the `/task-goal` review countdown once a second while a review waits. */
-	#taskGoalStatusTimer?: NodeJS.Timeout;
 	/** Feeds the dock tray; idle unless a native host advertises `tray`. */
 	readonly #tray: TrayFeed;
 	/** The fleet's threads in the transcript: unfolded agents and job cards, mention states, receipts. */
@@ -2111,7 +2102,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.hideThinkingBlock = cfgHideThinkingBlock.get(settings);
 		this.syncDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(this.settings)));
 		this.#inputController = new InputController(this, undefined, this.#uiHelpers);
-		this.#focusController.onBeforeViewAttach = () => this.#inputController.cancelPromptEnhancement(true);
 		this.#effect(() => {
 			this.shell.native();
 			untrack(() => {
@@ -7132,7 +7122,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#cancelObserverUiSyncTimer();
 		this.cancelGoalContinuation();
 		this.#clearGoalQueue();
-		this.#stopTaskGoalStatusTimer();
 		this.session.suspendTaskGoal();
 		this.setHookStatus(TASK_GOAL_HOOK_KEY, undefined);
 		clearInterval(this.#jobsSheetTimer);
@@ -7852,10 +7841,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showStatus(message: string, options?: ShowStatusOptions): void {
 		this.#uiHelpers.showStatus(message, options);
-	}
-
-	replaceStatus(key: string, message: string, options?: ShowStatusOptions): void {
-		this.#uiHelpers.replaceStatus(key, message, options);
 	}
 
 	showError(message: string): void {
@@ -8833,14 +8818,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#extensionUiController.setHookStatus(key, text);
 	}
 
-	#stopTaskGoalStatusTimer(): void {
-		clearTimeout(this.#taskGoalStatusTimer);
-		this.#taskGoalStatusTimer = undefined;
-	}
-
-	/** Project the main session's `/task-goal` phase onto the one existing status row, with a scoped countdown. */
+	/** Project the main session's `/task-goal` phase onto the one existing status row. */
 	#refreshTaskGoalStatus(): void {
-		this.#stopTaskGoalStatusTimer();
 		const attachable = !this.collabGuest && this.viewSession === this.session && this.session.allowsTaskGoal;
 		if (!attachable) {
 			this.setHookStatus(TASK_GOAL_HOOK_KEY, undefined);
@@ -8851,24 +8830,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (state.phase === "complete") this.#goalFinished(state.version);
 			else this.#observeGoalOwner(state.version, true);
 		}
-		this.setHookStatus(TASK_GOAL_HOOK_KEY, taskGoalStageText(state, Date.now()));
-		const dueAt = state?.phase === "waiting" ? state.review?.dueAt : undefined;
-		if (dueAt === undefined) return;
-		const tick = (): void => {
-			const current = this.session.taskGoalState;
-			const currentDueAt = current?.phase === "waiting" ? current.review?.dueAt : undefined;
-			if (currentDueAt === undefined) {
-				this.#refreshTaskGoalStatus();
-				return;
-			}
-			this.setHookStatus(TASK_GOAL_HOOK_KEY, taskGoalStageText(current, Date.now()));
-			// The supervisor's own change callback ends the countdown; until then 0秒 is the last frame.
-			if (Date.now() >= currentDueAt) return;
-			this.#taskGoalStatusTimer = setTimeout(tick, 1_000);
-			this.#taskGoalStatusTimer.unref?.();
-		};
-		this.#taskGoalStatusTimer = setTimeout(tick, Math.min(1_000, Math.max(0, dueAt - Date.now())));
-		this.#taskGoalStatusTimer.unref?.();
+		this.setHookStatus(TASK_GOAL_HOOK_KEY, taskGoalStageText(state));
 	}
 
 	/** Attach or detach the goal supervisor as the view moves between the main and another session. */

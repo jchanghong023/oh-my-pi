@@ -212,8 +212,6 @@ export const openaiChatRequestSchema = type({
 	"reasoning_effort?": "'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'persistent'",
 	"parallel_tool_calls?": "boolean",
 	"service_tier?": "'auto' | 'default' | 'flex' | 'scale' | 'priority'",
-	"thinking_probe?": "boolean",
-	"thinkingProbe?": "boolean",
 	"metadata?": type({ "[string]": "unknown" }),
 
 	// ── Accept-and-ignore passthroughs ─────────────────────────────────────

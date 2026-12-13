@@ -28,15 +28,14 @@ export interface KeybindingConflict {
  * chord is dropped from it. Ctrl+Q backs up Ctrl+Enter for follow-up, which
  * Windows Terminal cannot deliver (#1903). Shift+Up backs up a chord macOS
  * Terminal.app consumes. The new temporary-model default also yields to users
- * who kept the former Ctrl+T thinking visibility binding. Thinking, Plan and
- * prompt optimization defaults also yield to explicit user bindings.
+ * who kept the former Ctrl+T thinking visibility binding. Thinking and Plan
+ * defaults also yield to explicit user bindings.
  */
 const YIELDING_DEFAULTS: Partial<Record<Keybinding, KeyId | readonly KeyId[]>> = {
 	"app.message.followUp": "ctrl+q",
 	"app.message.dequeue": "shift+up",
 	"app.thinking.cycle": ["alt+e", "f6"],
 	"app.thinking.toggle": "alt+p",
-	"app.prompt.enhance": "alt+u",
 	"app.plan.toggle": "shift+tab",
 	"app.model.selectTemporary": "ctrl+t",
 };

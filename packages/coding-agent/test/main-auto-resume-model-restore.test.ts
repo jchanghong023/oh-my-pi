@@ -270,11 +270,11 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 }
 
 describe("fork model and delegation startup", () => {
-	test("fork regression: --offline alone leaves task delegation at the ordinary preferred default", async () => {
+	test("fork regression: --offline alone leaves task delegation at the upstream default", async () => {
 		const result = await runScenario("fork-model-offline");
 		expect(result.error).toBeUndefined();
 		expect(result.session?.model).toBe("resume-fixture/fresh");
-		expect(result.forkPolicy).toMatchObject({ modelOffline: true, eager: "preferred" });
+		expect(result.forkPolicy).toMatchObject({ modelOffline: true, eager: "default" });
 		expect(result.forkPolicy?.roles.task).not.toBe("company/Qwen3.8-27B");
 	});
 
@@ -284,7 +284,7 @@ describe("fork model and delegation startup", () => {
 		expect(result.session?.model).toBe("company/GLM-5.3-public");
 		expect(result.forkPolicy).toMatchObject({
 			modelOffline: false,
-			eager: "always",
+			eager: "default",
 			context: 204_800,
 			credentialReused: true,
 			roles: {

@@ -2,7 +2,6 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -14,7 +13,7 @@ import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm, createCompactionSummaryMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -119,7 +118,6 @@ describe("AgentSession mid-run threshold compaction", () => {
 			configureAgent?: (agent: Agent) => void;
 			toolResultDetails?: unknown;
 			tool?: AgentTool;
-			toolCalls?: ToolCall[];
 			/** Derive the session's settings from the resolved parent settings (subagent chains). */
 			wrapSettings?: (parent: Settings) => Settings;
 		} = {},
@@ -158,9 +156,7 @@ describe("AgentSession mid-run threshold compaction", () => {
 				if (observedContexts.length === 2) secondProviderCall.resolve();
 				return observedContexts.length === 1
 					? {
-							content: options.toolCalls ?? [
-								{ type: "toolCall", id: "tc-0", name: tool.name, arguments: { cmd: "pwd" } },
-							],
+							content: [{ type: "toolCall", id: "tc-0", name: tool.name, arguments: { cmd: "pwd" } }],
 							usage: { input: 50_000, output: 100 },
 						}
 					: { content: ["All done."], usage: { input: 200, output: 100 } };
@@ -217,33 +213,6 @@ describe("AgentSession mid-run threshold compaction", () => {
 
 		expect(compactSpy).toHaveBeenCalledTimes(compacts ? 1 : 0);
 		if (compacts) expect(nextContext()).toContain(SUMMARY);
-	});
-
-	it("preserves a signed summary's adjacent retained reply with both request reminders on", async () => {
-		const { session, observedContexts } = createHarness({ "compaction.enabled": false });
-		const now = Date.now();
-		session.agent.replaceMessages([
-			createCompactionSummaryMessage(SUMMARY, 1_000, new Date(now).toISOString(), {
-				providerPayload: {
-					type: "anthropicCompaction",
-					provider: "anthropic",
-					content: SUMMARY,
-					signature: "SAVED-SIGNATURE",
-					exactTail: true,
-				},
-				historyRewriteAt: now - 2,
-			}),
-			{ ...createAssistantMessage("RETAINED-ADJACENT-REPLY"), timestamp: now - 1 },
-		]);
-		session.setWorkspaceModeEnabled(true);
-		await session.goalRuntime.createGoal({ objective: "Keep the replay intact" });
-		await session.prompt("Continue from the saved history");
-
-		const messages = observedContexts[0]!;
-		expect(messages[0]).toContain("SAVED-SIGNATURE");
-		expect(messages[1]).toContain("RETAINED-ADJACENT-REPLY");
-		expect(messages.slice(2).join("\n")).toContain("Keep the replay intact");
-		expect(messages.slice(2).join("\n")).toContain("Allowed write roots");
 	});
 
 	it("continues below the mid-run threshold while message_end notifications remain pending", async () => {

@@ -2,21 +2,9 @@
 
 ## Purpose
 
-规定 fork 的本地安装、CNB 发布和 SDK 打包入口，让维护者用现有构建产物完成 Windows 本地安装、CNB 资产发布以及 Windows/Linux x64 SDK 交付。
+规定 CNB 发布和 SDK 打包入口，让维护者完成 CNB 资产发布以及 Windows/Linux x64 SDK 交付。
 
 ## Requirements
-
-### Requirement: Windows 本地安装入口
-
-根 `package.json` MUST 提供 `local` 脚本，在 Windows x64 上构建原生 addon 和可执行文件，并安装到 `PI_INSTALL_DIR` 指定的目录或 `%LOCALAPPDATA%\omp`。
-
-#### Scenario: 安装与拒绝不安全目标
-- **WHEN** 用户在 Windows x64 执行 `bun run local`，或目标不是普通文件、是符号链接、或等于构建输出
-- **THEN** 前者构建并原子替换 `omp.exe`，打印耗时；后者拒绝替换并说明原因，保留现有安装。构建后和替换前重新核对目标的规范路径和文件身份。
-
-#### Scenario: 替换失败
-- **WHEN** 候选文件已生成但替换目标失败
-- **THEN** 尽量恢复旧可执行文件；无法恢复时保留备份文件并在错误中报告其路径。后续安装仅清理已确认替换成功的旧映像，保留恢复备份和正在运行的 OMP 进程。
 
 ### Requirement: CNB 发布入口
 

@@ -168,8 +168,6 @@ function harness(
 			thinkingCapabilityDbPath: dbPath,
 			...options,
 		}).result();
-	const runProbed = (reasoning: Effort | undefined, options?: SimpleStreamOptions) =>
-		run(reasoning, { thinkingProbe: true, ...options });
 	return {
 		requests,
 		probes: () => requests.filter(isCapabilityProbe),
@@ -180,9 +178,8 @@ function harness(
 			if (!body) throw new Error("Missing real request");
 			return body;
 		},
-		run: runProbed,
-		runUnprobed: run,
-		off: () => runProbed(undefined, { disableReasoning: true }),
+		run,
+		off: () => run(undefined, { disableReasoning: true }),
 	};
 }
 
@@ -210,28 +207,6 @@ describe("unknown-dialect thinking off switch", () => {
 		expect(test.probes()).toHaveLength(probes);
 		expect(offEncoding(test.sent())).toBe("chat-template-thinking-false");
 	});
-
-	it.each([
-		["without opt-in", { disableReasoning: true }],
-		["when forced off despite opt-in", { disableReasoning: true, forceReasoningOff: true, thinkingProbe: true }],
-	] satisfies [string, SimpleStreamOptions][])(
-		"does not probe a cold off switch %s, but still reuses a learned switch",
-		async (_case, options) => {
-			await using temp = await TempDir.create("@thinking-probe-");
-			const test = harness(temp, honoring("chat-template-thinking-false"), deepseekModel());
-
-			expect((await test.runUnprobed(undefined, options)).stopReason).toBe("stop");
-			expect(test.requests).toHaveLength(1);
-			expect(offEncoding(test.sent())).toBe("lowest-effort");
-			expect(test.stored()).toBeUndefined();
-
-			expect((await test.off()).stopReason).toBe("stop");
-			const requests = test.requests.length;
-			expect((await test.runUnprobed(undefined, options)).stopReason).toBe("stop");
-			expect(test.requests).toHaveLength(requests + 1);
-			expect(offEncoding(test.sent())).toBe("chat-template-thinking-false");
-		},
-	);
 
 	it("prefers a top-level none effort when the host honors it as well as template kwargs", async () => {
 		await using temp = await TempDir.create("thinking-probe-");
@@ -330,21 +305,6 @@ describe("unknown-model thinking negotiation", () => {
 		expect((await test.run(Effort.Max, options)).stopReason).toBe("stop");
 		expect(test.requests).toHaveLength(9);
 		expect(test.sent().reasoning_effort).toBe("max");
-
-		// Turning probing off must still reuse the learned ladder to clamp the request.
-		expect((await test.run(Effort.XHigh, { ...options, thinkingProbe: false })).stopReason).toBe("stop");
-		expect(test.requests).toHaveLength(10);
-		expect(test.sent().reasoning_effort).toBe("high");
-	});
-
-	it("sends only the real inference request when the probe is not opted in", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
-		const test = probe(temp, () => chatSuccess());
-		const result = await test.runUnprobed(Effort.High);
-		expect(result.stopReason).toBe("stop");
-		expect(test.requests).toHaveLength(1);
-		expect(isCapabilityProbe(test.sent())).toBe(false);
-		expect(test.saved()).toBeUndefined();
 	});
 
 	it("falls back from Anthropic adaptive effort to budget thinking and retains answer room", async () => {

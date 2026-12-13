@@ -53,8 +53,6 @@ curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.s
 
 本 fork：Windows x64 · Linux glibc x64 · Bun ≥ 1.4.4（源码安装）
 
-> **Windows 本地构建（`bun run local`）：** 这是维护者命令，与上面的安装脚本无关。Windows 拒绝直接替换正在运行的映像时，它先把旧映像改名为 `omp.exe.old.<uuid>`，再发布新构建；若在这两步之间中断，`omp.exe` 可能缺失，且没有任何错误输出。恢复前先确认 `omp.exe` 确实不存在，并核对 `.old.<uuid>` 的时间与那次中断的安装相符，再把它改回 `omp.exe`（或重新运行 `bun run local` 发布新构建）。不要覆盖已存在的 `omp.exe`。替换无法回滚时，命令会打印恢复文件路径。
-
 **Homebrew、Bun、Nix、mise（上游）**
 
 以下入口安装的是来自 `can1357/oh-my-pi` 的上游 omp，不是本 fork。

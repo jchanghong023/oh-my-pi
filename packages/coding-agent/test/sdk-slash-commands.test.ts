@@ -90,7 +90,7 @@ describe("SDK slash commands", () => {
 		const slashNames = (await commands.complete("/")).map(item => item.value.trim());
 		for (const name of excludedCommands) expect(slashNames).not.toContain(`/${name}`);
 		expect(slashNames).toEqual(
-			expect.arrayContaining(["/dt", "/generate-dt-files", "/generate-dt-dir", "/incremental-dt", "/cloud-dt-fix"]),
+			expect.arrayContaining(["/dt", "/generate-dt-files", "/generate-dt-dir", "/incremental-dt"]),
 		);
 		expect((await commands.complete("/eff")).map(item => item.value.trim())).toEqual(["/effort"]);
 		expect((await commands.complete("/models")).map(item => item.value.trim())).toContain("/models");
@@ -280,7 +280,7 @@ describe("SDK slash commands", () => {
 		expect(calls).toHaveLength(0);
 
 		const task = "Count the outgoing messages.";
-		const transformed = `/minimal ${task}`;
+		const transformed = `/jchime ${task}`;
 		expect((await commands.submit(transformed)).agentInvoked).toBe(true);
 		expect(calls).toHaveLength(1);
 		const taskMessages = userTexts(calls[0]!.context.messages).filter(text => text.includes(task));

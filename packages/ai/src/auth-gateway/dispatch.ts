@@ -66,8 +66,6 @@ export interface AuthGatewayRouteOptions {
 	excludeProviders?: ReadonlySet<string>;
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
 	fetch?: FetchImpl;
-	/** Whether the host permits pi-native thinking probes; callers can still opt out. */
-	thinkingProbe?: boolean;
 	/**
 	 * The scoped client that sent this request, set per request by the HTTP
 	 * server: it narrows `resolveModel` / `listModels`, and every credential

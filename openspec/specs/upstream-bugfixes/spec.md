@@ -4,7 +4,7 @@
 
 记录 fork 相对上游基线（`upstream/main`）修复的缺陷，使上游同步时能判断保留、移除或回馈上游，并避免同一缺陷被重复修复。
 
-基线用词统一：本文「同步远端」指随同步移动的 `upstream/main`；「测试选择基线」指 `package.json` 中固定的 `upstreamBaseline` SHA（测试范围选择用），两者不得混用。
+本文「同步远端」指随同步移动的 `upstream/main`；各条「基线」保留已确认受影响的版本。
 
 ## Requirements
 

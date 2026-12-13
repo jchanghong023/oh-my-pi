@@ -4,6 +4,11 @@
 
 ### Breaking Changes
 
+- Use `--profile` instead of `-P` and `/review` instead of `/minireview`. Removed `minireviewer`; Team now uses `reviewer` for risky changes.
+- Removed `/task-goal config` and additional review rounds. A queued goal can start after the first acceptance and cleanup.
+- Removed `/workspace`, `/minimal`, `/ultrathink`, `/orchestrate`, `/workflowz`, the `Alt+U` draft rewrite, and tool search and details in `/tree`. Branch navigation remains available.
+- Removed `/cloud-dt-fix` and `/dt cloud-fix`; local unit-test workflows remain available.
+- Standalone installers report errors in the terminal rather than writing separate installation logs. The maintainer-only `bun run local` and `bun run test:changed` scripts are no longer provided.
 - Removed `worktree.cleanSource`; `/wt` always leaves staged, unstaged, and untracked changes in the source checkout.
 - Removed startup update checks and automatic app updates. Use `omp update --check` to check manually and `omp update` to install an update.
 - Removed the SDK `skipPythonPreflight` option. Python is now discovered only when Python Eval runs.
@@ -11,7 +16,6 @@
 - Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
 - Windows 安装脚本和 `omp update` 在替换前发现安装目录内有 OMP 在运行时，先询问是否强制结束这些进程；确认后才结束并替换，拒绝或无法交互时保留原安装。
 - Replaced the bundled repository Wiki generator, viewer, and query tools with Eval-based OpenWiki; use `/skill:openwiki` and `omp openwiki visualize` instead.
-- Removed the built-in acceptance advisor, the second advisor previously added in `/vibe` and `/team`. Only the original default advisor now runs; the unattended-work authorization injection is gone, and pressing Escape while idle no longer cancels a pending acceptance reminder (it falls through to the existing double-Escape actions).
 - `/goal-autopilot` keeps the same command and parameters as `/goal`: autopilot goals relax idle auto-continuation (stalls and all-blocked todos no longer block it, with a 10-second delay before resuming), show continuation messages visibly and deliver them to the model as user-role messages while keeping their internal automatic marking, attach the fixed unattended instruction block to every goal prompt, and disable `ask` while active (restored after pause, completion, deletion, or budget restriction); automatic approvals, automatic form answers, and the completion review gate remain removed.
 
 ### Added
@@ -25,11 +29,8 @@
 - Added `session.promptSubagent()` for SDK hosts to message a subagent directly and keep chatting after its task finishes.
 - Added an opt-in `fast` OpenSpec workflow for small changes that need only a spec delta and task list. The default workflow is unchanged.
 - Added the manual `/skill:jch-run-csh-serial` skill for running intranet C Shell scripts step by step in `/team`, with normal C Shell startup, business-log verification, and retries from the affected step.
-- Added `/minireview`, with the same menu as `/review`, to flag likely actionable defects and changes that can be safely simplified.
-- Added `-P <name>` as a short alias for `--profile`.
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
-- Added `bun run local`, `bun run cnb`, and `bun run pack:sdk` for Windows local installs, CNB publishing, and SDK ZIPs.
-- Added `Alt+U` prompt optimization: rewrites the composer draft with the lightweight model, explains why an empty draft cannot be optimized, and stays on the session provider in company intranet or model-offline mode. Press again to cancel.
+- Added `bun run cnb` and `bun run pack:sdk` for CNB publishing and SDK ZIPs.
 - Compact mode keeps the latest valid thinking summary visible and updating even when `Alt+P` hides the thinking body.
 - Company intranet sessions include Linux NFS/`/dev/shm` and csh/tcsh terminal guidance in the system prompt.
 - Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search and browser tools are unavailable, and enabled HTTP tools remain available.
@@ -38,21 +39,20 @@
 - Bundled OpenSpec, Superpowers skills and scripts, and the `/dt` Developer Test Agent in standalone builds.
 - Added `/requirements` and `/team` as terminal modes with the same toggle, optional inline task, and continuation behavior as `/vibe`. The status line and slash-command autocomplete identify the active mode by name.
   - `/requirements` researches independent questions in parallel using available local materials, authorized read-only MCP, and permitted web sources. It refers to interview examples as needed and saves only to `docs/areq/<ir-id>/requirements.md` after you confirm the IR ID, draft, and path.
-  - `/team` prioritizes fast, high-quality delivery: workers take independent tasks in parallel, and you can add, revise, or cancel work in flight. Risky changes go to `minireviewer` for focused code review, followed by separate acceptance testing.
+  - `/team` prioritizes fast, high-quality delivery: workers take independent tasks in parallel, and you can add, revise, or cancel work in flight. Risky changes go to `reviewer` for focused code review, followed by separate acceptance testing.
 - Added `scan`, a built-in read-only agent for quick fact-checking. Use `agent: "scan"` with `task` without extra setup; `/requirements` uses it by default for new research tasks.
 - Added `/solution` to find the relevant IR from your request, maintain one or more automatically numbered SRs and their dependencies, and dispatch the existing reviewer only on explicit request.
-- Added `/generate-dt-files`, `/generate-dt-dir`, `/incremental-dt`, and `/cloud-dt-fix` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
-- Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases, verify downloads, and record separate installer logs.
+- Added `/generate-dt-files`, `/generate-dt-dir`, and `/incremental-dt` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
+- Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases and verify downloads before replacement.
 - Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. `compact` is the default and shows current activity, tool summaries, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
-- Search `/tree` by tool intent and open a stored tool call's input, result, and status with `Alt+Enter`.
-- Added `/workspace`, `/minimal`, `/jchime`, `/sketch`, and `/loopn` for write-scope reminders, scoped prompts, draft drawings, and ordered prompt loops.
-- Added terminal-only `/task-goal set <objective>`, `/task-goal clear`, and `/task-goal config`, which run only in the main `/team` or `/vibe` session. Exiting the mode clears the goal; viewing a worker keeps the main session's goal and does not re-enable `ask` there. An unfinished goal (including a paused one) is mutually exclusive with plan mode. The objective is shown in chat and sent verbatim as a user message, but it and the review state live only in the current session and are not saved to its log. After the agent finishes, an independent `@smol` supervisor compares the objective and all acceptance criteria with only the last visible reply of that turn. It does not independently verify the work. While the goal is in progress, `ask` is unavailable to the main agent; pausing, completing, or clearing the goal only lifts that restriction and preserves the mode's and user's original tool selection. Gap follow-ups append the fixed unattended instruction block verbatim after the gap text, while authorization follow-ups keep their fixed wording unchanged and append no block; both are saved as ordinary user messages. Manual stop pauses the goal, and the status line shows one short Chinese stage (`目标执行中`, `监督验收中`, `复核 X/Y · N秒`, `待复核`, `目标已暂停`, `目标已完成`) without the goal text. Sessions without a goal behave as before.
-- Added `/ultrathink`, `/orchestrate`, and `/workflowz` to send a task with an explicit working mode.
+- Added `/jchime`, `/sketch`, and `/loopn` for input method troubleshooting, draft drawings, and ordered prompt loops.
+- `/task-goal set <objective>` and `/task-goal clear` run in the main Team or Vibe session. Once the agent is idle, an independent supervisor checks the last visible reply against the objective. The first pass completes the goal; missing work triggers follow-up and inconclusive results stay pending.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
 - On Windows, manually select CodeAgent with the current user's registry credentials or Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 
 ### Changed
 
+- Task delegation now follows the selected model unless configured otherwise. When enabled, the default advisor can see the main agent's reasoning. Unknown models can be probed automatically for thinking support.
 - OMP now treats you as the product user and decision-maker rather than assuming you wrote the code or documentation, including with `--pi` and custom prompts.
 - In `omp --pi`, subagents that do not declare tools get `read`, `bash`, `edit`, and `write` by default and use the shorter base prompt.
 - CodeAgent now defaults to a 48K-token output limit.
@@ -69,7 +69,6 @@
 - Increased the default advisor interruption cooldown from 3 to 10 primary turns.
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
-- `task.eager` now defaults to `always` in company intranet mode and `preferred` elsewhere; an explicit setting still wins, and `default` remains selectable.
 - Todo guidance now explains exact task titles, state-preserving plan revisions, initialization resets, and valid append arguments.
 - Compact mode now shows up to six rows above the composer, with background jobs first and one summary per tool call instead of tool output. Running subagents the main agent isn't waiting for stay in the dedicated subagent list so they don't crowd out tool summaries. File summaries show paths and intent; deletes and moves use the same icons as full tool cards.
 - Core keyboard defaults now use `Alt+E` for the thinking level (plus `F6` on macOS), `Alt+P` for the thinking toggle, `Ctrl+T` for the temporary model, and `Shift+Tab` for plan mode; explicit bindings still win.
@@ -80,7 +79,7 @@
 - `/wt <branch>` reuses an existing checkout or creates one from committed state without transferring local changes. If it changes directories, queued input resumes in the destination after the move notice; reusing the current checkout does not interrupt the turn.
 - The terminal defaults to a rounded composer and a left-aligned status bar. Per-turn timings are off by default; enable them with `display.showTurnTime`. Company intranet mode favors compatible Unicode symbols and disables automatic renaming on replan and terminal state exchange by default.
 - The built-in terminal UI uses English and retains Chinese tips, new-feature headings, and font reminders in the welcome area.
-- Unknown-model thinking probes are opt-in. Session memory defaults to multilingual embeddings, with the company service available when enabled and no explicit vector settings are supplied.
+- Session memory defaults to multilingual embeddings, with the company service available when enabled and no explicit vector settings are supplied.
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
@@ -90,7 +89,6 @@
 - Queued goals are not saved before delivery. Clearing a waiting goal preserves the previous completed goal, and cancelling a history switch preserves a pending supervision request.
 - Stopping a loop or replacing an undelivered goal withdraws only its own messages, even during request preparation, without changing the next message's thinking effort. Unrelated side discussions no longer hold up the next loop step or queued goal.
 - Scheduled prompts preserve extension messages reserved for the next turn.
-- Switching the session in focus cancels draft optimization. A deleted image no longer prevents optimizing the remaining text.
 - Cancelling an unfinished image paste with Escape takes precedence over closing the compact diff, and a pending Enter sees the restored paths before it submits.
 - Work mode shortcuts preserve drafts started after submission. Pasted supervision objectives are sent as typed, and terminal drawing keeps enhanced paste inside the canvas.
 - The compact terminal shows actual file-edit targets and workers being waited on, keeps the latest finished tool rows, and refreshes todos when background Bash finishes.
@@ -107,7 +105,7 @@
 - Restricted document modes accept ordinary paths to authorized files, and compact previews show the final contents of successful writes even when a later write fails.
 - A failed standalone update with no previous binary retains the verified download and reports its path. Linux installation shows startup errors, and Windows installation recognizes existing PATH entries with a trailing slash.
 - Opening a temporary conversation in collaboration preserves extension data. Backup cleanup reports when it could not check the directory, and the default background service performs its normal startup maintenance.
-- Invalid Todo append requests show a correction example, and `/minireview` suggestions keep the requested review mode.
+- Invalid Todo append requests show a correction example.
 - Leaving a numbered Collab2 room now returns a temporary conversation to its messages and model instead of starting empty.
 - Developer Test now runs when `glob` or `todo` is unavailable, using `bash` and an in-message stage declaration instead.
 - A verification run that already reported its result in the last turn is no longer asked for another answer.
@@ -120,10 +118,8 @@
 - Re-enabling a company model during a session now restores the default model roles without a restart.
 - Pressing F5 while a CodeAgent request is running now stops the old request instead of letting it finish in the background.
 - Closing a numbered Collab2 room and immediately reusing its number no longer reports the number as in use.
-- Mini review now completes without the `yield` tool by reporting findings and the verdict in its final message.
 - An independent side discussion no longer blocks the next queued goal.
 - A custom plan-mode shortcut is no longer taken over by the default `Alt+E` thinking shortcut.
-- A late prompt-optimization result no longer replaces a new draft that happens to have the same text.
 - Restricted `--pi` sessions no longer gain a hidden `think` tool after a model switch, and combining `--pi` with `--output-schema` now reports the conflict instead of adding a seventh tool.
 - A queued goal that is never delivered no longer reappears after restarting the session.
 - Compact mode now labels a paused run as waiting for advisor review instead of showing the model stage.
@@ -139,8 +135,6 @@
 - Updates now detect a running instance started from a downloaded file with a non-standard name.
 - Spotlight compaction can use a later Cloud login when access for the first login is already known to be denied.
 - On Windows, shipped Superpowers scripts now find Git Bash installed through Scoop.
-- Developer Test cloud checks now find tools loaded by the project's direnv environment.
-- Cloud test fix instructions no longer require batch delegation when `task.batch` is off.
 - Interrupting a JavaScript Eval cell no longer drops its final output lines.
 - A JavaScript Eval cell whose output block is too large to transfer now reports failure instead of success.
 - In the sketch canvas, pressing Enter after clicking a toolbar button submits the drawing instead of repeating that button.
@@ -162,7 +156,7 @@
 - `browser.allowDownloads()` no longer fails when another agent's `main` tab is open.
 - `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.
 - Pressing Esc before the first reply now pauses `/task-goal` or a goal with waiting objectives instead of rewinding the conversation and losing the queue.
-- `/task-goal` resumes acceptance when you return from a worker to the idle main session, without losing progress or picking up settings changes mid-review.
+- `/task-goal` resumes acceptance when you return from a worker to the idle main session.
 - An unavailable SDK `/team` command now reports why it did not run instead of silently discarding the task.
 - Reads and searches in the same tool batch now wait for earlier OpenSpec changes to finish writing.
 - `omp spot` now distinguishes a disabled Spotlight setting from a gateway blocked by company intranet mode.
@@ -227,7 +221,6 @@
 - Compact mode now shows the current turn's file diff card in the live dock by default (capped to the screen and scrollable, Ctrl+O toggles it), without touching transcript history.
 - Compact mode's composer receives Up/Down again for history and cursor movement; the file-diff panel keeps PageUp/PageDown/Home/End and Esc.
 - `/fast` and `/ultrafast` show their live on/off state again in slash-command autocomplete.
-- `bun run local` rechecks the install target after the build, reports the recovery copy when rollback fails, and preserves it on later attempts.
 - CNB publishing stays exclusive per checkout and releases the lock when its process exits.
 - CodeAgent distinguishes authentication rejection without exposing the response body.
 - Linux x64 CNB release binaries ship only the glibc 2.17 baseline addon, avoiding the newer-glibc AVX2 addon on CentOS 7; Windows x64 CNB releases keep the modern addon.
@@ -242,17 +235,12 @@
 - Compact mode keeps running tools visible ahead of completed ones, preserves the dock on replay of the same branch, and recomputes it after a `/tree` jump. Compaction, retry, and interruption report their state on the OMP row.
 - Compact mode's live diff keeps its `+N more files` marker when the visible cards fill the dock.
 - Composer status rows that wrap inside the box keep the left and right border.
-- `Alt+U` no longer replaces a draft that was edited, cleared, or sent while the rewrite was running.
 - `/dt` treats a missing `--base` value as an error instead of swallowing the next option, and leaves quoted `--lang` text inside the request. Batch command descriptions in the slash-command picker are in English.
 - `/collab2` no longer reports a relay reconnect when the service repeats `host-ready` on the same connection.
 - Developer Test Agent batch commands wait for each queued file's background job to finish before starting the next file.
 - `omp superpowers` no longer fails to prepare the bundled Node launcher when two runs start at the same time.
-- `bun run local` no longer fails when another process still holds the native addon; it keeps the previous binary instead of leaving none.
-- `bun run local` replaces the installed executable and the native addon while older `omp` processes are still running; the old files are moved aside instead of blocking the build.
-- `/tree` keeps tool details reachable from an actions menu when `Alt+Enter`, `Alt+I`, and `Alt+V` are all bound to branch navigation; those bindings still win.
 - Subagent recent output keeps bracketed assistant lines such as `[Showing …]` and `[took …]` instead of treating them as runner notices.
 - Session memory no longer uses chat gateway models or API keys for embeddings.
-- Windows local installs stop retrying when replacing a running executable times out.
 - Uninstalling with `--purge` preserves state under a custom `OMP_CONFIG_ROOT`.
 - Installing an explicitly selected CNB release no longer depends on the timestamp of a different local binary.
 - Selective commits preserve unrelated staged rename content.
@@ -280,8 +268,8 @@
 - `/requirements` disables `/tan` while active and applies deferred settings when you leave the mode.
 - Team respects user-configured limits on checks.
 - Workpool refusals are reported, and shared `/wt` operations preserve safety checks.
-- Anthropic replay preserves signed content alongside workspace and goal reminders.
-- Esc cancels task-goal supervision runs; reviews use active-task evidence and retry inconclusive results.
+- Anthropic replay preserves signed content alongside goal reminders.
+- Esc pauses task-goal supervision without discarding the goal.
 - Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
 - Mnemopi respects environment flags when resolving memory and embedding configuration.
 - Cursor MCP calls now respect the active work mode's tool roster, so document modes cannot use an MCP frame to run a withheld tool. OpenSpec writes are likewise blocked in plan mode while reads and archive previews remain available.
@@ -291,7 +279,6 @@
 - A failed attempt to start a new, forked, or branched session leaves the original session connected and usable.
 - Session lock acquisition failures no longer split a session into new files with every write; writes stop with the underlying error instead.
 - Task-goal supervision reviews wait until subagents and background jobs started by the run finish instead of reviewing work still in progress.
-- Prompt optimization clears its status when you submit the original draft instead of leaving the notice behind.
 - Compact mode shortens long file paths in tool summaries so more activity fits on screen.
 - Sketch reports a failed submission accurately instead of saying the drawing was kept.
 - Eval cells keep receiving later responses after an oversized line of worker output with no newline.

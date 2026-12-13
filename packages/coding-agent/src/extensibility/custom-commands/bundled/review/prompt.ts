@@ -115,11 +115,7 @@ export function assertReviewablePatchSize(target: ResolvedReviewTarget): void {
 }
 
 /** Renders a review request from one frozen target snapshot. */
-export function buildReviewPrompt(
-	target: ResolvedReviewTarget,
-	additionalInstructions?: string,
-	reviewer = "reviewer",
-): string {
+export function buildReviewPrompt(target: ResolvedReviewTarget, additionalInstructions?: string): string {
 	assertReviewablePatchSize(target);
 	const skipDiff = exceedsInlineDiffLimit(target);
 	const linesPerFile = skipDiff ? Math.max(5, Math.floor(100 / target.snapshot.files.length)) : 0;
@@ -137,7 +133,6 @@ export function buildReviewPrompt(
 		totalRemoved: target.snapshot.totalRemoved,
 		agentCount,
 		multiAgent: agentCount > 1,
-		reviewer,
 		skipDiff,
 		linesPerFile,
 		rawDiff: target.rawDiff.trim(),

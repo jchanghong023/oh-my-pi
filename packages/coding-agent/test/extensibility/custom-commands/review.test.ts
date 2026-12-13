@@ -4,12 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ReviewCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review";
-import { loadCustomCommands } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/loader";
-import type {
-	CustomCommand,
-	CustomCommandAPI,
-	CustomCommandContext,
-} from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
+import type { CustomCommandAPI } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
+import type { HookCommandContext } from "@oh-my-pi/pi-coding-agent/extensibility/hooks/types";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { PrDiffPayload, ViewLookupResult } from "@oh-my-pi/pi-coding-agent/tools/gh";
@@ -33,7 +29,7 @@ const BASE_BRANCH = "1. Review against a base branch (PR Style)";
 const UNCOMMITTED = "2. Review uncommitted changes";
 const PICK_PR = "4. Review a specific PR/MR";
 const SEARCH_PRS = "Search open pull requests…";
-const HEADLESS = { hasUI: false } as unknown as CustomCommandContext;
+const HEADLESS = { hasUI: false } as unknown as HookCommandContext;
 
 interface SelectCall {
 	title: string;
@@ -135,7 +131,6 @@ describe("ReviewCommand", () => {
 		args: string[],
 		options: {
 			apiCwd?: string;
-			entry?: CustomCommand;
 			cwd?: string;
 			selectResults?: string[];
 			inputResults?: Array<string | undefined>;
@@ -174,8 +169,8 @@ describe("ReviewCommand", () => {
 				},
 				notify: (message: string, type?: NotifyCall["type"]) => notices.push({ message, type }),
 			},
-		} as unknown as CustomCommandContext;
-		const result = await (options.entry ?? command(options.apiCwd ?? tmpDir)).execute(args, ctx);
+		} as unknown as HookCommandContext;
+		const result = await command(options.apiCwd ?? tmpDir).execute(args, ctx);
 		const menu = selects.find(call => call.title === "Review Mode")?.options ?? [];
 		return { result, selects, notices, editors, menu };
 	}
@@ -192,53 +187,6 @@ describe("ReviewCommand", () => {
 		expect(result).toContain("Check authentication boundaries");
 		for (const editorValue of [undefined, "", "   \n\t  "]) {
 			expect((await review([], { editorValue })).result).toBeUndefined();
-		}
-	});
-
-	it("keeps the review menu and diff while routing each focused request to minireviewer", async () => {
-		const { commands } = await loadCustomCommands({ cwd: tmpDir, agentDir: tmpDir });
-		const entry = commands.find(({ command }) => command.name === "minireview")!.command;
-		const { uncommittedDiff } = mockJj();
-		const standard = await review([], { selectResults: [UNCOMMITTED] });
-		const focused = await review([], { entry, selectResults: [UNCOMMITTED] });
-		expect(focused.selects).toEqual(standard.selects);
-		expect(focused.result).toContain('agent: "minireviewer"');
-		// The focused reviewer may run without `yield`; only its delivery instruction differs from `/review`.
-		expect(focused.result).toContain("without it, report the same fields in your final message");
-		expect(standard.result).toContain("do NOT call a separate finding tool");
-		const focusedPrompt = focused.result
-			?.replace('agent: "minireviewer"', 'agent: "reviewer"')
-			.replace(
-				"4. Use incremental `yield` sections for findings and verdict fields when the run provides `yield`; without it, report the same fields in your final message",
-				"4. Use incremental `yield` sections for findings and verdict fields; do NOT call a separate finding tool",
-			);
-		expect(focusedPrompt).toBe(standard.result);
-
-		const editorValue = "Check workspace state transitions";
-		expect((await review([], { entry, editorValue })).result).toContain('agent: "minireviewer"');
-		uncommittedDiff.mockResolvedValueOnce("");
-		const custom = await review([], { entry, editorValue });
-		expect(custom.result).toContain('agent: "minireviewer"');
-		expect(custom.result).toContain(editorValue);
-
-		expect(await entry.execute([], HEADLESS)).toContain('agent: "minireviewer"');
-		mockPrDiff();
-		expect(await entry.execute(["owner/repo#123"], HEADLESS)).toContain('agent: "minireviewer"');
-	});
-
-	it.each([UNCOMMITTED, PICK_PR])("retains the review command in no-checkout guidance for %s", async choice => {
-		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-no-checkout-"));
-		try {
-			for (const name of ["review", "minireview"] as const) {
-				const entry = new ReviewCommand({ cwd } as CustomCommandAPI, name);
-				const { result, notices } = await review([], { entry, selectResults: [choice] });
-				expect(result).toBeUndefined();
-				expect(notices).toEqual([
-					{ type: "error", message: expect.stringContaining(`use /${name} <dir> or /${name} owner/repo#N`) },
-				]);
-			}
-		} finally {
-			await fs.rmdir(cwd);
 		}
 	});
 

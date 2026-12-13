@@ -19,7 +19,7 @@ import {
 	scrollWindow,
 	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
-import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { caretField } from "./common";
@@ -45,12 +45,7 @@ export type TreeLookRow = {
 	readonly parts: readonly { readonly t: string; readonly s?: string; readonly strong?: boolean }[];
 	/** A Branches-tab row: its lanes of the conversation's graph, drawn in place of the guides (a split hollow). */
 	readonly graph?: { readonly cells: readonly SessionGraphCell[]; readonly split: boolean };
-	/** An opened tool record's row, placed right after the selected entry. */
-	readonly detail?: boolean;
 };
-
-/** The hit item the terminal look uses for its clickable actions trigger. */
-export const TREE_ACTIONS_TRIGGER = "tree-actions-trigger";
 
 /** The look's term facts. */
 export type TreeLookTerm = PickerTerm & {
@@ -64,13 +59,6 @@ export type TreeLookTerm = PickerTerm & {
 	readonly filterLabel: string;
 	/** Entries before filtering. */
 	readonly total: number;
-	/** The actions menu replaces the search field and rows. */
-	readonly menu?: boolean;
-	/** Priority help for the selected tool record, independent of its row width. */
-	readonly detailHelp?: string;
-	/** Draw the actions trigger when all details/menu chords are taken. */
-	readonly actions?: boolean;
-	readonly actionsFocused?: boolean;
 };
 
 /** The graph/entry-list swap key's help, in the user's binding; none when unbound. */
@@ -80,12 +68,7 @@ function graphKey(theme: Theme): string[] {
 }
 
 /** The key help line, in the user's bindings (branch keys only when bound). */
-function help(theme: Theme, menu = false): string {
-	if (menu)
-		return [
-			`${bindingGlyph("tui.select.confirm", "enter", theme)}: open.`,
-			`${bindingGlyph("tui.select.cancel", "escape", theme)}: close.`,
-		].join(" ");
+function help(theme: Theme): string {
 	const branchKeys = (["app.tree.previousBranch", "app.tree.nextBranch"] as const)
 		.map(action => getKeybindings().keysFor(action)[0])
 		.filter(key => key !== undefined)
@@ -127,28 +110,9 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as TspPickerProps & { term: TreeLookTerm };
 	const term = props.term;
 	const inner = Math.max(1, width - 4);
-	const generalHelp = help(theme, term.menu === true);
-	const helpRows = wrap(
-		theme.style("muted", term.detailHelp ? `${term.detailHelp}. ${generalHelp}` : generalHelp),
-		inner,
-	);
-	// An open tool record's rows follow the selected entry, so the wrapped help must not take the
-	// list budget they need: a short window keeps the record visible instead of cutting it off.
-	const detailRows = term.entries.filter(row => row.detail).length;
-	const helpBudget = detailRows > 0 ? Math.max(1, term.maxRows - detailRows) : term.maxRows;
-	// Leave room for a selectable row and the tool-details trigger even at very narrow widths.
-	if (term.detailHelp && helpRows.length > helpBudget) {
-		helpRows.length = helpBudget;
-		const ellipsis = theme.symbols.ellipsis;
-		helpRows[helpBudget - 1] = truncate(
-			`${helpRows[helpBudget - 1]}${theme.style("muted", ellipsis)}`,
-			inner,
-			ellipsis,
-		);
-	}
+	const helpRows = wrap(theme.style("muted", help(theme)), inner);
 	const head = ["", ...helpRows];
-	if (term.menu) head.push(truncate(theme.style("muted", "Actions"), inner, theme.symbols.ellipsis));
-	else head.push(caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner));
+	head.push(caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner));
 	const body: string[] = [""];
 	const hits: Hit[] = [];
 	if (term.label) {
@@ -178,13 +142,9 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 			);
 	} else {
 		const selectedIndex = term.entries.findIndex(row => row.id === props.selected);
-		// Rows the wrapped help takes past its first come out of the list, keeping the panel's height;
-		// an open record keeps at least its own rows, even when the window is short.
-		const maxRows = Math.max(detailRows > 0 ? detailRows + 1 : 1, term.maxRows - (helpRows.length - 1));
-		// A short window cannot centre the entry and keep its record: anchor it so the record rows are
-		// the first ones drawn, not pushed past a clipped bottom.
-		const anchor = detailRows > 0 && maxRows <= detailRows * 2 ? selectedIndex : undefined;
-		const { start, end } = scrollWindow(term.entries.length, selectedIndex, maxRows, anchor);
+		// Rows the wrapped help takes past its first come out of the list, keeping the panel's height.
+		const maxRows = Math.max(1, term.maxRows - (helpRows.length - 1));
+		const { start, end } = scrollWindow(term.entries.length, selectedIndex, maxRows);
 		const overflow = term.entries.length > end - start;
 		const rowWidth = overflow ? inner - 1 : inner;
 		const bar = overflow ? scrollbar(theme, term.entries.length, start, end - start) : undefined;
@@ -240,19 +200,6 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	}
 	if (!term.label && term.entries.length > 0 && term.filterLabel)
 		body.push(truncate(theme.style("muted", term.filterLabel.trim()), inner, theme.symbols.ellipsis));
-	if (!term.label && !term.menu && term.actions) {
-		let trigger = theme.style("accent", "[ Tool details ]");
-		if (term.actionsFocused) trigger = theme.style("selectedBg", trigger);
-		body.push(truncate(trigger, inner, theme.symbols.ellipsis));
-		hits.push({
-			row: head.length + 2 + body.length - 1,
-			col: 2,
-			width: Math.min(visibleWidth(trigger), inner),
-			height: 1,
-			node,
-			item: TREE_ACTIONS_TRIGGER,
-		});
-	}
 	body.push("");
 	const rows = [
 		boxTop(theme, width, "Session Tree"),

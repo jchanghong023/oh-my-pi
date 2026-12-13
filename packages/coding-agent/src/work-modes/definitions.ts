@@ -26,7 +26,7 @@ export const WORK_MODES: Readonly<Record<WorkModeId, WorkModeDefinition>> = {
 	team: {
 		description: "Delegate parallel work, code reviews, and acceptance checks",
 		prompt: teamPrompt,
-		workers: ["fast", "good", "scout", "minireviewer"],
+		workers: ["fast", "good", "scout", "reviewer"],
 	},
 };
 

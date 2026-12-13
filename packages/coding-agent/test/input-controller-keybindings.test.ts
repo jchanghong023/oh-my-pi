@@ -3,12 +3,9 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import * as promptEnhancement from "@oh-my-pi/pi-coding-agent/modes/controllers/prompt-enhancement";
 import {
 	cfgDisplayToolActivity,
 	cfgConfirmInterrupt,
-	cfgMagicKeyword,
-	cfgMagicKeywordsEnabled,
 	isCleanTranscript,
 	transcriptToolActivity,
 	type DisplayMode,
@@ -159,28 +156,6 @@ describe("InputController keybinding setup", () => {
 			sendKey(editor.node, editor.field, key("\r"));
 			expect(editor.text()).toBe(after);
 		}
-	});
-
-	it("honors explicitly bound Alt+U and Shift+Tab instead of running terminal defaults", async () => {
-		const t = wired({
-			keys: { "app.history.search": "alt+u", "app.message.followUp": "shift+tab" },
-			session: { isStreaming: true },
-		});
-		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockResolvedValue("unwanted rewrite");
-		t.editor.setText("send this after the current response");
-
-		t.press("alt+u");
-		expect(t.fn.showHistorySearch).toHaveBeenCalledTimes(1);
-		expect(enhance).not.toHaveBeenCalled();
-
-		const sent = nextCall(t.session.prompt);
-		t.press("shift+tab");
-		await sent;
-		expect(t.fn.handlePlanModeCommand).not.toHaveBeenCalled();
-		expect(t.session.prompt).toHaveBeenCalledWith(
-			"send this after the current response",
-			expect.objectContaining({ streamingBehavior: "followUp" }),
-		);
 	});
 
 	it("stops LoopN before cancelling a retry, and leaves it running if the stop is declined", async () => {
@@ -629,29 +604,24 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
 	});
 
-	it.each([
-		"/display compact",
-		"/task-goal config",
-		"/loopn",
-		"/ultrathink analyze",
-		"/orchestrate analyze",
-		"/workflowz analyze",
-	])("keeps the draft typed while %s was still passing through an input extension", async command => {
-		const hook = gate();
-		const t = createContext({
-			session: { extensionRunner: inputHookRunner(hook.hold), allowsTaskGoal: false },
-			ctx: { handleLoopNCommand: () => undefined },
-		});
-		cfgMagicKeywordsEnabled.set(t.ctx.settings, false);
-		new InputController(t.ctx).setupEditorSubmitHandler();
-		const submitting = submitDraft(t.editor, command);
-		await hook.entered;
-		t.editor.setText("new draft typed meanwhile");
-		hook.release();
-		await submitting;
-		expect(t.editor.text()).toBe("new draft typed meanwhile");
-		expect(t.session.prompt).not.toHaveBeenCalled();
-	});
+	it.each(["/display compact", "/task-goal clear", "/loopn"])(
+		"keeps the draft typed while %s was still passing through an input extension",
+		async command => {
+			const hook = gate();
+			const t = createContext({
+				session: { extensionRunner: inputHookRunner(hook.hold), allowsTaskGoal: false },
+				ctx: { handleLoopNCommand: () => undefined },
+			});
+			new InputController(t.ctx).setupEditorSubmitHandler();
+			const submitting = submitDraft(t.editor, command);
+			await hook.entered;
+			t.editor.setText("new draft typed meanwhile");
+			hook.release();
+			await submitting;
+			expect(t.editor.text()).toBe("new draft typed meanwhile");
+			expect(t.session.prompt).not.toHaveBeenCalled();
+		},
+	);
 
 	it.each([
 		["enter", "steer"],
@@ -743,50 +713,6 @@ describe("InputController keybinding setup", () => {
 			images: undefined,
 			richText: ["c"],
 		});
-	});
-
-	it("fork regression: /minimal preserves the task and submits the change and verification instructions once", async () => {
-		const { ctx, editor, session } = createContext();
-		new InputController(ctx).setupEditorSubmitHandler();
-		const task = "Preserve `a/b.ts` and fix the parser's empty input.";
-
-		await submitDraft(editor, `/minimal ${task}`);
-
-		expect(session.prompt).toHaveBeenCalledTimes(1);
-		expect(session.prompt.mock.calls[0]?.[0]).toContain("验证限于本次变更");
-		expect(session.prompt.mock.calls[0]?.[0]).toEndWith(task);
-	});
-
-	it("fork regression: workflow slash commands consume disabled requests and submit an enabled task once", async () => {
-		const tools: string[] = [];
-		const { ctx, editor, fn, session } = createContext({ session: { getEnabledToolNames: () => tools } });
-		new InputController(ctx).setupEditorSubmitHandler();
-		const command = "/workflowz Review the queue";
-
-		cfgMagicKeywordsEnabled.set(ctx.settings, false);
-		await submitDraft(editor, command);
-		expect(fn.showWarning).toHaveBeenLastCalledWith(expect.stringContaining("disabled"));
-
-		cfgMagicKeywordsEnabled.set(ctx.settings, true);
-		cfgMagicKeyword.workflow.set(ctx.settings, false);
-		await submitDraft(editor, command);
-		expect(fn.showWarning).toHaveBeenCalledTimes(2);
-
-		cfgMagicKeyword.workflow.set(ctx.settings, true);
-		tools.push("task");
-		await submitDraft(editor, command);
-		expect(fn.showWarning).toHaveBeenLastCalledWith(expect.stringContaining("eval"));
-		expect(session.prompt).not.toHaveBeenCalled();
-
-		tools.push("eval");
-		for (const keyword of ["ultrathink", "orchestrate", "workflowz"]) {
-			await submitDraft(editor, `/${keyword} Review the queue`);
-		}
-		expect(session.prompt.mock.calls.map(([text]) => text)).toEqual([
-			"ultrathink Review the queue",
-			"orchestrate Review the queue",
-			"workflowz Review the queue",
-		]);
 	});
 });
 
@@ -1209,114 +1135,6 @@ describe("InputController global editor actions", () => {
 
 		expect(t.press("alt+e")).toBe("composer");
 		expect(cycle).toHaveBeenCalledTimes(1);
-	});
-});
-
-describe("InputController draft optimization", () => {
-	it("fork regression: draft optimization never sends an unfocused, blank, or attached draft for rewriting", () => {
-		const t = wired();
-		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockResolvedValue("replacement");
-		t.editor.setText("draft");
-		t.setFocused(fakeNode("input"));
-		t.press("alt+u");
-		expect(t.fn.showStatus).not.toHaveBeenCalled();
-
-		t.setFocused(t.editor.field);
-		t.editor.setText("  ");
-		t.press("alt+u");
-		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("non-empty draft"));
-
-		const image: ImageContent = { type: "image", mimeType: "image/png", data: TINY_PNG };
-		t.editor.setRichText(["annotate this ", { type: "video", n: 1 }], [image]);
-		t.press("alt+u");
-		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("attachments"));
-		expect(t.editor.pendingImages).toEqual([image]);
-		expect(enhance).not.toHaveBeenCalled();
-	});
-
-	it("can optimize again after the draft's last image chip is deleted", async () => {
-		const t = wired();
-		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockResolvedValue("clearer request");
-		const image: ImageContent = { type: "image", mimeType: "image/png", data: TINY_PNG };
-		t.editor.setRichText(["annotate this", { type: "image", n: 1 }], [image]);
-		sendKey(t.editor.node, t.editor.field, key("\x7f"));
-		expect(t.editor.text()).toBe("annotate this");
-		expect(t.editor.pendingImages).toEqual([image]);
-
-		t.press("alt+u");
-		await Promise.resolve();
-		expect(t.editor.text()).toBe("clearer request");
-		expect(enhance).toHaveBeenCalledTimes(1);
-	});
-
-	it("fork regression: a second optimization keypress cancels the request and ignores its late reply", async () => {
-		const t = wired();
-		const reply = Promise.withResolvers<string>();
-		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockReturnValue(reply.promise);
-		t.editor.setText("original draft");
-
-		t.press("alt+u");
-		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Optimizing prompt"), expect.anything());
-		const signal = enhance.mock.calls[0]?.[2];
-		expect(signal?.aborted).toBe(false);
-
-		t.press("alt+u");
-		expect(signal?.aborted).toBe(true);
-		reply.resolve("late rewrite");
-		await reply.promise;
-
-		expect(enhance).toHaveBeenCalledTimes(1);
-		expect(t.editor.text()).toBe("original draft");
-		expect(t.fn.replaceStatus).toHaveBeenCalledWith("prompt-enhancement", "Prompt optimization canceled");
-		expect(t.session.prompt).not.toHaveBeenCalled();
-	});
-
-	it("fork regression: draft optimization replaces the draft only on a changed successful reply", async () => {
-		const t = wired();
-		const draft = "Keep the configured path unchanged.";
-		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt");
-		enhance
-			.mockResolvedValueOnce(draft)
-			.mockRejectedValueOnce(new Error("Rewrite unavailable"))
-			.mockResolvedValueOnce("Keep the configured output path unchanged.");
-		t.editor.setText(draft);
-
-		for (const status of ["Prompt unchanged", "Rewrite unavailable"]) {
-			t.press("alt+u");
-			await Promise.resolve();
-			expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining(status), expect.anything());
-			expect(t.editor.text()).toBe(draft);
-		}
-		t.press("alt+u");
-		await Promise.resolve();
-		expect(t.editor.text()).toBe("Keep the configured output path unchanged.");
-		expect(t.session.prompt).not.toHaveBeenCalled();
-	});
-
-	it("L22 regression: submitting the original draft cancels the rewrite, replaces its notice, and still sends the draft", async () => {
-		const t = wired();
-		t.controller.setupEditorSubmitHandler();
-		const reply = Promise.withResolvers<string>();
-		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockReturnValue(reply.promise);
-		t.editor.setText("original draft");
-
-		t.press("alt+u");
-		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Optimizing prompt"), expect.anything());
-		const signal = enhance.mock.calls[0]?.[2];
-		expect(signal?.aborted).toBe(false);
-
-		// The composer clears the field before handing the original draft to onSubmit.
-		t.editor.setText("");
-		const submitted = submitDraft(t.editor, "original draft");
-		expect(signal?.aborted).toBe(true);
-		expect(t.fn.replaceStatus).toHaveBeenCalledWith("prompt-enhancement", "Prompt optimization canceled");
-
-		reply.resolve("late rewrite");
-		await submitted;
-		await reply.promise;
-		expect(enhance).toHaveBeenCalledTimes(1);
-		expect(t.session.prompt).toHaveBeenCalledWith("original draft", expect.anything());
-		expect(t.editor.text()).toBe("");
 	});
 });
 

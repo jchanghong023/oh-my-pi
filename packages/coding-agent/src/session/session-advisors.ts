@@ -269,8 +269,6 @@ export function planAdvisorUsageLimitWait(args: AdvisorUsageLimitWaitArgs): numb
 const ADVISOR_BOUNDARY_GUIDANCE = advisorBoundaryGuidance.trim();
 const ADVISOR_BOUNDARY_GUIDANCE_TURNS = 50;
 
-const DEFAULT_ADVISOR: AdvisorConfig = { name: "default", includeReasoning: false };
-
 /**
  * Last genuine user-turn initiator in the transcript. Agent-attributed
  * injections (steers, asides, internal notices) never count, so an advisor
@@ -1195,7 +1193,8 @@ export class SessionAdvisors {
 	}
 
 	#resolveAdvisorRuntimeDescriptors(emitWarnings: boolean): AdvisorRuntimeDescriptor[] {
-		const roster = this.#advisorConfigs?.length ? this.#advisorConfigs : [DEFAULT_ADVISOR];
+		const legacy = !this.#advisorConfigs?.length;
+		const roster: AdvisorConfig[] = legacy ? [{ name: "default" }] : this.#advisorConfigs!;
 		const descriptors: AdvisorRuntimeDescriptor[] = [];
 		const usedSlugs = new Set<string>();
 		const sessionKind = this.#host.agentKind?.() ?? "main";
@@ -1206,8 +1205,7 @@ export class SessionAdvisors {
 			) {
 				continue;
 			}
-			const isDefault = config === DEFAULT_ADVISOR;
-			let slug = isDefault ? "" : slugifyAdvisorName(config.name);
+			let slug = legacy ? "" : slugifyAdvisorName(config.name);
 			if (slug) {
 				let candidate = slug;
 				let n = 2;
@@ -1221,14 +1219,15 @@ export class SessionAdvisors {
 				this.#advisorStatuses.set(slug, { name: config.name, status: "paused" });
 				continue;
 			}
-			// Only the original default advisor follows the live cadence settings.
-			const reviewMode: AdvisorReviewMode | undefined = isDefault
+			// Roster entries default to every-turn review; the roster-less default
+			// advisor leaves both unset and follows the cadence settings live.
+			const reviewMode: AdvisorReviewMode | undefined = legacy
 				? undefined
 				: config.reviewMode === "agent-end"
 					? "agent-end"
 					: "turn";
 			const configuredReviewInterval = config.reviewInterval;
-			const reviewInterval = isDefault
+			const reviewInterval = legacy
 				? undefined
 				: typeof configuredReviewInterval === "number" &&
 					  Number.isSafeInteger(configuredReviewInterval) &&
@@ -1933,7 +1932,7 @@ export class SessionAdvisors {
 	 * emitted, so a deferred flush replays the backlog without re-filtering.
 	 */
 	#routeAdvice(advisor: ActiveAdvisor, note: string, severity?: AdvisorSeverity, turn?: number): void {
-		// The original default advisor stamps no source name, so its
+		// The implicit single ("default") advisor stamps no source name, so its
 		// agent-facing `<advisory>` bytes stay identical to the pre-multi-advisor path.
 		const source = advisor.slug ? advisor.name : undefined;
 		// Inside a terminal-boundary callback (deferred flush + catch-up wait) the
@@ -3417,7 +3416,7 @@ export class SessionAdvisors {
 	formatAdvisorStatus(): string {
 		const stats = this.getAdvisorStats();
 		const missingRole = "no model is assigned to the 'advisor' role";
-		if (!stats.active && (stats.advisors.length === 0 || !this.#advisorConfigs?.length)) {
+		if (!stats.active && stats.advisors.length === 0) {
 			return stats.configured ? `Advisor setting is enabled, but ${missingRole}.` : "Advisor is disabled.";
 		}
 		if (stats.advisors.length <= 1) {

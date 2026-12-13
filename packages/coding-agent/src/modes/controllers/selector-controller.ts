@@ -2039,8 +2039,7 @@ export class SelectorController {
 			TreeSelector({
 				roots: tree,
 				currentLeafId: realLeafId,
-				terminalHeight: () => this.ctx.shell.size().rows,
-				terminalWidth: () => this.ctx.shell.size().columns,
+				terminalHeight: untrack(this.ctx.shell.size).rows,
 				onSelect: (entryId, options) =>
 					this.#rewindTo(entryId, {
 						done,

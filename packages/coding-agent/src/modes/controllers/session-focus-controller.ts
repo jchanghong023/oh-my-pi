@@ -55,8 +55,6 @@ export class SessionFocusController {
 	#focusRequestSeq = 0;
 	/** Agent last reported through `agent_view_changed`; undefined for the main session. */
 	#shownAgentId: string | undefined;
-	/** Settle state belonging to the old transcript before parking or replacing it. */
-	onBeforeViewAttach?: () => void;
 	/**
 	 * When the focused agent's last run handed its result over, if that run was already over when
 	 * the view focused it: only a later handover ends the agent.
@@ -244,7 +242,6 @@ export class SessionFocusController {
 			// Ahead of the view's own subscription: a start records its row before the view draws it.
 			this.ctx.eventController.watchCompactionRows(target);
 			this.ctx.unsubscribe?.();
-			this.onBeforeViewAttach?.();
 			// Leaving main keeps its view to show again; the reset below would end it.
 			if (target !== this.ctx.session) this.ctx.parkView();
 			this.ctx.clearTransientSessionUi({ viewOnly: true });

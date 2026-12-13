@@ -116,7 +116,7 @@ OMP MUST 通过 omp daemon 的 profile 级会话租约协调跨进程的会话 I
 
 ### Requirement: 常用能力的运行默认值
 
-OMP MUST 默认跳过启动设置向导、关闭语言服务和 AI 辅助提交；用户仍可手动打开向导或开启相关功能。
+OMP MUST 默认跳过启动设置向导、关闭语言服务和 AI 辅助提交；用户仍可手动打开向导或开启相关功能。顾问名单和子代理委托沿用上游规则，不按内外网另设委托默认值。
 
 #### Scenario: 默认启动和显式启用
 - **WHEN** 用户用默认设置启动，或显式开启语言服务或 AI 辅助提交
@@ -137,35 +137,6 @@ OMP MUST 在所有会话、运行模式和子代理中关闭 `report_issue`，�
 #### Scenario: 显式开启 Auto-QA
 - **WHEN** 会话以 `dev.autoqa: true` 或 `PI_AUTO_QA=1` 启动、恢复或切换模式
 - **THEN** 模型收到的工具、Shell 工具命令和提示词均不提供 `report_issue`。
-
-### Requirement: 子代理委托默认值
-
-用户未显式配置 `task.eager` 时，OMP MUST 按运行模式确定委托默认值：公司内网模式（`OMP_OFFLINE`）为 `always`，其他环境为 `preferred`。只指定 `--offline` MUST NOT 改变该默认值。显式配置的 `task.eager` MUST 优先，`default` MUST 仍可手动选择。该默认值 MUST NOT 改变提示词模板、提醒注入或 task 工具逻辑。
-
-#### Scenario: 公司内网模式
-- **WHEN** 设置 `OMP_OFFLINE` 且未显式配置 `task.eager`
-- **THEN** 生效值为 `always`。
-
-#### Scenario: 普通模式
-- **WHEN** 未设置 `OMP_OFFLINE`（包括只指定 `--offline`）且未显式配置 `task.eager`
-- **THEN** 生效值为 `preferred`。
-
-#### Scenario: 显式配置优先
-- **WHEN** 任一模式下显式配置 `task.eager` 为 `default`、`preferred` 或 `always`
-- **THEN** 使用该显式值，模式默认值不覆盖它。
-
-### Requirement: profile 短参数
-
-CLI MUST 接受 `-P <名称>` 作为 `--profile <名称>` 的等价短参数，在启动前选择配置档；缺少值时 MUST 提示错误。`--` 之后的参数 MUST 原样传递。由子命令自己解析的参数 MUST NOT 被当作 profile 选择。
-
-#### Scenario: 短参数与子命令边界
-- **WHEN** 用户使用 `-P work` 启动，或在 `--` 之后、或子命令的参数位置出现 `-P`
-- **THEN** 前者选择配置档 `work`；后者按普通参数处理，不改变 profile；缺少值时报告错误。
-
-#### Scenario: 启动参数之后的子命令
-- **WHEN** 用户在 `--cwd` 等启动参数之后调用 `openspec` 等子命令，且子命令参数含 `-P` 或 `--profile`
-- **THEN** bootstrap 与最终分派使用一致的子命令边界，子命令及其后全部参数原样转发，不把子命令参数解析为 OMP profile。
-
 
 ### Requirement: 内网默认知识 MCP
 
@@ -243,29 +214,9 @@ OMP 使用 Node 或托管 Git 发起的普通 HTTPS 请求 MUST 支持清单规�
 
 OMP MUST 记录可关联的操作阶段、耗时和结果，区分失败、超时、取消、降级、部分提交与未知。常规日志不得记录凭据和请求正文。
 
-#### Scenario: 普通模式的 HTTP 请求诊断文件
-- **WHEN** 普通模式的模型请求返回 HTTP 400 或 413，并捕获了请求明细
-- **THEN** 在日志目录的 `http-400-requests/` 保存独立诊断文件，包含请求正文和提供方错误文本。URL 查询串及以常见凭据关键字命名的请求头会脱敏。公司内网模式和测试运行时跳过该文件。
-
-#### Scenario: 内网模式记录警告和错误
-- **WHEN** 公司内网模式记录警告或错误且未显式调整日志级别
-- **THEN** 警告和错误默认即时写入；用户可通过 `OMP_LOG_LEVEL` 调整级别。
-
-### Requirement: 内置顾问名单
-
-OMP MUST 保留 Advisor 的现有显式开关。Advisor 开启且未配置非空自定义 `advisors` 名单时，OMP MUST 只运行 1 个内置默认顾问，不因 `/vibe`、`/team`、`/requirements` 或 `/solution` 增加第二个内置顾问；该默认顾问不接收主代理的思考内容（`includeReasoning: false`）。非空自定义名单 MUST 原样生效。OMP MUST NOT 为此新增配置文件、字段或 TUI 控件，也不得依赖或改变 Goal 的状态、续跑或授权。
-
-#### Scenario: Advisor 关闭
-- **WHEN** Advisor 未开启或被显式关闭
-- **THEN** 不运行任何顾问。
-
-#### Scenario: 无自定义名单时只运行内置默认顾问
-- **WHEN** Advisor 已开启，且没有非空自定义名单，包括只配置共享指令的情况
-- **THEN** 只运行原有的第 1 个内置顾问，其行为、模型选择、工具和提示词保持不变；`/vibe`、`/team`、`/requirements`、`/solution` 均不额外注入验收顾问或其他内置顾问。
-
-#### Scenario: 自定义名单原样生效
-- **WHEN** Advisor 已开启，且现有配置解析得到非空自定义 `advisors` 名单
-- **THEN** 只按上游规则使用该名单，保留各顾问的现有配置，包括 `includeReasoning` 的显式设置或上游默认值。
+#### Scenario: 请求诊断与写入时机
+- **WHEN** 模型拒绝请求，或运行中出现警告和错误
+- **THEN** 普通模式的请求诊断文件沿用上游行为，内网模式不保存请求正文。内网默认只记录警告和错误，可通过 `OMP_LOG_LEVEL` 调整级别。写入时机沿用上游行为，不为内网模式增加即时写入规则。
 
 ### Requirement: Todo 操作指引
 

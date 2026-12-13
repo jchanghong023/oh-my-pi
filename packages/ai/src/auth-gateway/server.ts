@@ -255,7 +255,6 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		opts.forceReasoningOff = options.forceReasoningOff;
 	}
 	if (options.hideThinkingSummary !== undefined) opts.hideThinkingSummary = options.hideThinkingSummary;
-	if (options.thinkingProbe !== undefined) opts.thinkingProbe = options.thinkingProbe;
 	if (options.reasoningSummary !== undefined) opts.reasoningSummary = options.reasoningSummary;
 	if (options.taskBudget !== undefined) opts.taskBudget = options.taskBudget;
 	if (options.anthropicPrefixMismatchBehavior !== undefined) {
@@ -584,8 +583,6 @@ async function handleFormatEndpoint(
 	if ("status" in apiKey) return route.module.formatError(apiKey.status, apiKey.type, apiKey.message);
 
 	const streamOpts = buildStreamOptions(parsed, model, controller.signal);
-	streamOpts.thinkingProbe =
-		bootOpts.thinkingProbe === false ? false : (parsed.options.thinkingProbe ?? bootOpts.thinkingProbe);
 	// Only the upstream-bound options: `encodeStream` reads the caller's parsed
 	// request, and the Anthropic encoder answers its `anthropic-beta`.
 	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
@@ -719,8 +716,6 @@ async function handlePiNative(
 	const streamOpts: SimpleStreamOptions = {
 		...parsed.options,
 		signal: controller.signal,
-		thinkingProbe:
-			bootOpts.thinkingProbe === false ? false : (parsed.options.thinkingProbe ?? bootOpts.thinkingProbe),
 		cursorExternalToolExecutor: true,
 		providerSessionState: lease.states,
 	};

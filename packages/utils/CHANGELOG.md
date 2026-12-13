@@ -5,7 +5,7 @@
 ### Added
 
 - Added `OMP_CONFIG_ROOT` for persistent configuration and session data; Linux company intranet sessions keep caches, logs, and statistics in private shared memory.
-- Company intranet logging defaults to immediate warnings and errors; `OMP_LOG_LEVEL` changes the level.
+- Company intranet logging defaults to warnings and errors; `OMP_LOG_LEVEL` changes the level.
 
 ## [19.6.0] - 2026-12-12
 

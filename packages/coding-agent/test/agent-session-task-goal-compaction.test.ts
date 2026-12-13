@@ -209,17 +209,15 @@ describe("AgentSession task-goal compaction", () => {
 				...SETTINGS,
 				"compaction.thresholdTokens": 1_000_000,
 				"compaction.autoContinue": false,
-				"taskGoal.reviewCount": 1,
-				"taskGoal.intervalSeconds": 0,
 				modelRoles: { smol: "anthropic/claude-opus-4-5" },
 			},
 		});
 		const firstReviewSettled = Promise.withResolvers<void>();
-		const recheckSettled = Promise.withResolvers<void>();
+		const completionSettled = Promise.withResolvers<void>();
 		session.enableTaskGoal(() => {
 			const phase = session.taskGoalState?.phase;
 			if (phase === "pending") firstReviewSettled.resolve();
-			if (phase === "complete") recheckSettled.resolve();
+			if (phase === "complete") completionSettled.resolve();
 		});
 		await session.setTaskGoal(OBJECTIVE);
 		await session.waitForIdle();
@@ -245,8 +243,8 @@ describe("AgentSession task-goal compaction", () => {
 		]);
 		expect(next.messages.map(textOf).join("\n")).not.toContain(RECEIPT);
 
-		await recheckSettled.promise;
-		expect(reviews).toHaveLength(3);
+		await completionSettled.promise;
+		expect(reviews).toHaveLength(2);
 		const reviewedText = reviews.slice(1).map(({ systemPrompt, messages }) => {
 			expect(messages.map(message => message.role)).toEqual(["user"]);
 			return [systemPrompt, ...messages.map(textOf)].join("\n");

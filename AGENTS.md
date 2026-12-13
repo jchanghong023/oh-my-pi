@@ -12,7 +12,7 @@
 - `openspec/`、根目录 `AGENTS.md`、`fork-docs/quick-start-intranet.md`（内网快启与功能清单）和 `fork-docs/intranet-environment.md`（验收环境权威）是本项目的权威文档，未经用户明确授权不得修改。功能清单与规格冲突时以 `openspec/specs/` 为准。
 - 代码审查默认不涵盖仓库中任何 `vendor/` 目录下的文件（含所有子目录）；仅在用户明确要求审查这些文件时，才将其纳入审查范围。
 - 审查前按范围读取现行 OpenSpec 和适用项目规则。缺陷必须说明本次变更违反了哪项需求或既有用户可见契约，以及用户会看到什么后果；不得把有意设计、未承诺的行为或仅缺测试覆盖当成产品缺陷。
-- 分开判断缺陷置信度、触发概率和用户影响，并写明受支持的触发场景。缺少目标环境依据的，只记为条件性风险；`minireviewer` 不报告低于中等触发概率的缺陷。
+- 分开判断缺陷置信度、触发概率和用户影响，并写明受支持的触发场景。缺少目标环境依据的，只记为条件性风险。
 
 ### 测试与检查命令
 
@@ -25,7 +25,6 @@ bun run check
 
 - TypeScript：用 `bun test <测试文件>`，必要时用 `-t` 限定用例；受影响的子进程或运行时加载用例直接按文件运行。
 - Rust：用 `bun run test:rs -E 'test(用例名)'` 或 `-E 'package(crate名)'` 选出受影响范围；NEVER 默认运行无过滤的 `bun run test:rs`。
-- `bun run test:changed` 按整个 fork 相对上游基线选测试，不等于本次改动的范围；只有用户明确要求这条门禁时才运行。
 
 仅当用户明确要求跑全部测试时：
 
@@ -331,7 +330,6 @@ For the bash tool specifically:
 - NEVER commit unless asked.
 - Never use `tsc`/`npx tsc` — always `bun check`.
 - Never run `cargo test` directly. `bun run test:rs` with nextest selectors runs only the selected tests and skips the workspace doctest pass. Without selectors it runs workspace nextest and doctests; that requires explicit user authorization.
-- `bun run test:changed` uses the `upstreamBaseline` SHA from the root `package.json` and defaults to eight Bun workers (override with `--parallel=N`). It refuses a missing, invalid, or non-ancestor baseline without falling back to other refs or the network. Update the field when syncing upstream. The selector does not discover dependencies reached only through subprocesses or runtime file reads.
 - 门禁取证：保存获准运行的测试的完整日志；按「合并引入 / 平台环境 / 既有问题」分清失败原因后一次修复，只重跑受修复影响的用例。不要依据截尾日志决定下一步。
 - 修复与复现使用用户真实环境（尤其 `TEMP` 所在磁盘）；不得改环境变量让失败消失。
 - `check:rs` 的 `opusic-sys` 构建脚本需要 Ninja：Windows 将 VS 2022 BuildTools 的 `Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja` 加入 PATH；只有 `cmake` 会 exit 101。

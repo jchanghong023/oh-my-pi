@@ -18,7 +18,6 @@ import {
 	modelSpeedError,
 	realizesServiceTierSetting,
 } from "../config/service-tier";
-import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import {
 	applyModelPreset,
@@ -40,21 +39,10 @@ import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "t
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { modelMentionSelector } from "../session/model-mention-syntax";
-import type { TaskGoalConfig } from "../session/task-goal";
-import {
-	cfgTaskGoalIntervalSeconds,
-	cfgTaskGoalMaxRetries,
-	cfgTaskGoalReviewCount,
-	readTaskGoalConfig,
-	TASK_GOAL_INTERVAL_SECONDS_MAX,
-	TASK_GOAL_MAX_RETRIES_MAX,
-	TASK_GOAL_REVIEW_COUNT_MAX,
-} from "../session/task-goal-settings";
 import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { WORK_MODE_IDS, type WorkModeId, WORK_MODES } from "../work-modes/definitions";
-import { WORKSPACE_SLASH_COMMANDS } from "../workspace-mode";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
@@ -347,49 +335,6 @@ const SAMPLING_PARAMETERS = [
 	accepts: (value: number) => boolean;
 }>;
 
-const TASK_GOAL_CONFIG_FIELDS: ReadonlyArray<{
-	label: string;
-	cfg: Setting<number>;
-	max: number;
-}> = [
-	{ label: "Extra reviews", cfg: cfgTaskGoalReviewCount, max: TASK_GOAL_REVIEW_COUNT_MAX },
-	{ label: "Review interval (seconds)", cfg: cfgTaskGoalIntervalSeconds, max: TASK_GOAL_INTERVAL_SECONDS_MAX },
-	{ label: "Review retries", cfg: cfgTaskGoalMaxRetries, max: TASK_GOAL_MAX_RETRIES_MAX },
-];
-
-function formatTaskGoalConfig(config: TaskGoalConfig): string {
-	return `Task goal checks: extra reviews ${config.reviewCount}, interval ${config.intervalSeconds}s, retries ${config.maxRetries}`;
-}
-
-/** `/task-goal config`: one dialog showing exactly the three review settings. */
-async function configureTaskGoal(runtime: TuiSlashCommandRuntime): Promise<void> {
-	const { ctx } = runtime;
-	const settings = ctx.settings;
-	const rows = TASK_GOAL_CONFIG_FIELDS.map(field => ({
-		field,
-		label: `${field.label}: ${field.cfg.get(settings)}`,
-	}));
-	const choice = await ctx.showHookSelector(
-		"Task goal checks",
-		rows.map(row => ({ label: row.label, description: `0–${row.field.max}` })),
-	);
-	if (choice === undefined) return;
-	const picked = rows.find(row => row.label === choice);
-	if (!picked) return;
-	const raw = await ctx.showHookInput(
-		`${picked.field.label} (0–${picked.field.max})`,
-		String(picked.field.cfg.get(settings)),
-	);
-	if (raw === undefined || raw.trim() === "") return;
-	try {
-		picked.field.cfg.set(settings, picked.field.cfg.parse(raw));
-	} catch (error) {
-		ctx.showWarning(errorMessage(error));
-		return;
-	}
-	ctx.showStatus(formatTaskGoalConfig(readTaskGoalConfig(settings)));
-}
-
 /** Why `/task-goal` is blocked in `ctx`: plan mode wins over the session-kind check. */
 function taskGoalBlock(ctx: InteractiveModeContext): "plan" | "session" | undefined {
 	if (ctx.planModeEnabled) return "plan";
@@ -412,12 +357,11 @@ const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
 	name: "task-goal",
 	icon: "goal",
 	description: "Set an independently checked goal in the /team or /vibe main session",
-	inlineHint: "set <objective> | clear | config",
+	inlineHint: "set <objective> | clear",
 	allowArgs: true,
 	subcommands: subcommands({
 		set: ["Set or replace the session goal", "<objective>"],
-		clear: "Clear the session goal and its checks",
-		config: "Show or edit the three review settings",
+		clear: "Clear the session goal",
 	}),
 	getTuiAutocompleteDescription: ({ ctx }) => {
 		const block = taskGoalBlock(ctx);
@@ -461,15 +405,7 @@ const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
 			ctx.showStatus("Task goal cleared.");
 			return;
 		}
-		if (verb === "config") {
-			if (rest.trim()) {
-				ctx.showWarning("Usage: /task-goal config");
-				return;
-			}
-			await configureTaskGoal(runtime);
-			return;
-		}
-		ctx.showWarning("Usage: /task-goal set <objective> | clear | config");
+		ctx.showWarning("Usage: /task-goal set <objective> | clear");
 	},
 };
 
@@ -544,7 +480,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			else ctx.showWarning(`Usage: /${command.name} [providers]`);
 		}),
 	},
-	...WORKSPACE_SLASH_COMMANDS,
 	{
 		name: "plan",
 		icon: "plan",

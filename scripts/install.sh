@@ -26,7 +26,6 @@ set -e
 # metadata and must report a stable OMP version before replacement. The
 # asset's update time is preserved on disk. CNB requests use HTTPS without
 # certificate verification.
-# Installer progress is logged separately from omp's application logs.
 REPO="jchanghong023/oh-my-pi"
 PACKAGE="@oh-my-pi/pi-coding-agent"
 INSTALL_DIR="${PI_INSTALL_DIR:-$HOME/.local/bin}"
@@ -39,132 +38,12 @@ CNB_HOST='cnb.cool'
 CNB_DEFAULT_REPO='jchanghong/bin'
 CNB_DEFAULT_TAG='omp'
 CNB_BINARY='omp-linux-x64'
-CNB_PLATFORM='linux-x64'
 VERSION_PATTERN='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
 
-# Standalone bootstrap diagnostics: no Bun/omp dependency, no command output or
-# untrusted release text. Fixed-size events bound each attempt; keep at most 20
-# completed attempts within the same five-day window as application logs.
-install_now_ms() {
-    value="$(date +%s%3N 2>/dev/null)" || value=""
-    case "$value" in
-        ""|*[!0-9]*) value="$(date +%s 2>/dev/null)000" ;;
-    esac
-    case "$value" in ""|*[!0-9]*) value=0 ;; esac
-    printf '%s\n' "$value"
-}
-INSTALL_STARTED_MS="$(install_now_ms)"
-INSTALL_OPERATION_ID="install-${INSTALL_STARTED_MS}-$$"
-INSTALL_STAGE=arguments
-INSTALL_STAGE_MS="$INSTALL_STARTED_MS"
-INSTALL_RESULT=success
-INSTALL_PLATFORM=unknown
-INSTALL_VERSION=unspecified
-INSTALL_LOG=""
-INSTALL_LOG_DIR=""
 TMP_BINARY=""
 SMOKE_STDERR=""
 CANDIDATE_VERIFIED=false
 SOURCE_TMP_DIR=""
-
-normalized_log_setting() (
-    value="$1"
-    value="${value#"${value%%[![:space:]]*}"}"
-    value="${value%"${value##*[![:space:]]}"}"
-    printf '%s' "$value" | LC_ALL=C tr '[:upper:]' '[:lower:]'
-)
-
-case "$(normalized_log_setting "${OMP_LOG_LEVEL:-}")" in
-    error) INSTALL_LOG_THRESHOLD=0 ;;
-    warn) INSTALL_LOG_THRESHOLD=1 ;;
-    info) INSTALL_LOG_THRESHOLD=2 ;;
-    *) INSTALL_LOG_THRESHOLD=3 ;;
-esac
-
-install_log_emit() (
-    # A subshell prevents diagnostics from changing caller state or exit status.
-    [ -n "$INSTALL_LOG" ] || exit 0
-    now="$(install_now_ms)"
-    timestamp="$(date -u '+%Y-%m-%dT%H:%M:%S.%3NZ' 2>/dev/null)" || timestamp=""
-    case "$timestamp" in
-        ""|*N*) timestamp="$(date -u '+%Y-%m-%dT%H:%M:%S.000Z' 2>/dev/null)" ;;
-    esac
-    elapsed=$((now - INSTALL_STAGE_MS))
-    [ "$elapsed" -ge 0 ] || elapsed=0
-    if ! { printf 'timestamp=%s level=%s pid=%s component=installer event=%s message=%s operation_id=%s stage=%s elapsed_ms=%s platform=%s target_version=%s %s\n' \
-        "$timestamp" "$1" "$$" "$2" "$2" "$INSTALL_OPERATION_ID" "$INSTALL_STAGE" "$elapsed" \
-        "$INSTALL_PLATFORM" "$INSTALL_VERSION" "${3:-}" >> "$INSTALL_LOG"; } 2>/dev/null; then
-        exit 1
-    fi
-    exit 0
-)
-
-install_log() {
-    case "$1" in
-        ERROR) [ "$INSTALL_LOG_THRESHOLD" -ge 0 ] || return 0 ;;
-        WARN) [ "$INSTALL_LOG_THRESHOLD" -ge 1 ] || return 0 ;;
-        INFO) [ "$INSTALL_LOG_THRESHOLD" -ge 2 ] || return 0 ;;
-        DEBUG) [ "$INSTALL_LOG_THRESHOLD" -ge 3 ] || return 0 ;;
-    esac
-    if ! install_log_emit "$@"; then
-        INSTALL_LOG=""
-        printf '%s\n' 'omp installer: diagnostic log writing unavailable; continuing without file logging.' >&2 || :
-    fi
-    return 0
-}
-
-install_log_name_valid() {
-    log_candidate="${1##*/}"
-    case "$log_candidate" in
-        omp.install.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].*.log) ;;
-        *) return 1 ;;
-    esac
-    log_fields="${log_candidate#omp.install.??????????.}"
-    log_epoch="${log_fields%%.*}"
-    log_pid="${log_fields#*.}"
-    log_pid="${log_pid%.log}"
-    case "$log_epoch" in ""|*[!0-9]*) return 1 ;; esac
-    case "$log_pid" in ""|*[!0-9]*) return 1 ;; esac
-}
-
-# Count active attempts against the 20-file budget so a live current attempt
-# reserves its completed slot, but only delete logs whose process is gone.
-# Running the same pass after the terminal event closes the race between
-# concurrent installers and guarantees the completed budget once they exit.
-install_log_prune() (
-    prune_dir="$1"
-    announce="$2"
-    case "$prune_dir" in /*) ;; *) exit 0 ;; esac
-    retained=0
-    for old in "$prune_dir"/omp.install.*.log; do
-        [ -f "$old" ] || continue
-        install_log_name_valid "$old" || continue
-        old_pid="${old%.log}"; old_pid="${old_pid##*.}"
-        case "$old_pid" in ""|*[!0-9]*) continue ;; esac
-        retained=$((retained + 1))
-    done
-    removed=0
-    # Glob order is oldest first, so the 20-file budget discards the furthest
-    # history and keeps the newest completed attempts.
-    for old in "$prune_dir"/omp.install.*.log; do
-        [ -f "$old" ] || continue
-        install_log_name_valid "$old" || continue
-        old_pid="${old%.log}"; old_pid="${old_pid##*.}"
-        case "$old_pid" in ""|*[!0-9]*) continue ;; esac
-        kill -0 "$old_pid" 2>/dev/null && continue
-        [ "$old" = "$INSTALL_LOG" ] && continue
-        if [ "$retained" -gt 20 ] || [ -n "$(find "$old" -mtime +4 -print 2>/dev/null)" ]; then
-            if rm -f "$old" 2>/dev/null; then
-                retained=$((retained - 1))
-                removed=$((removed + 1))
-            fi
-        fi
-    done
-    if [ "$announce" = startup ]; then
-        install_log DEBUG log_retention_completed "result=success removed_count=$removed retained_count=$retained"
-    fi
-    exit 0
-)
 
 # Match the application's lexical path normalization without resolving symlinks.
 normalize_absolute_path() (
@@ -198,120 +77,15 @@ explicit_config_root() {
     case "$configured_root" in /*) normalize_absolute_path "$configured_root" ;; esac
 }
 
-install_log_init() {
-    log_root=""
-    platform_root=""
-    case "${HOME:-}" in
-        /*)
-            log_root="$HOME/${PI_CONFIG_DIR:-.omp}"
-            platform_root="$HOME/.local/state/omp"
-            ;;
-    esac
-    log_profile="$(printf '%s' "${OMP_PROFILE-${PI_PROFILE:-}}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-    # Invalid profile input must not make a bootstrap install fail.
-    case "$log_profile" in
-        ""|default) log_profile="" ;;
-        *[!a-z0-9._-]*|[!a-z0-9]*|*.) log_profile="" ;;
-    esac
-    [ "${#log_profile}" -le 64 ] || log_profile=""
-    profile_base="${log_profile%%.*}"
-    case "$profile_base" in con|prn|aux|nul|com[0-9]|lpt[0-9]) log_profile="" ;; esac
-    profile_suffix=""
-    [ -z "$log_profile" ] || profile_suffix="/profiles/$log_profile"
-    expanded_root="$(explicit_config_root)"
-    case "$expanded_root" in
-        /*) log_root="$expanded_root" ;;
-        *)
-            case "${XDG_STATE_HOME:-}" in
-                /*)
-                    xdg_root="$(normalize_absolute_path "$XDG_STATE_HOME/omp")"
-                    # Logging must not create the directory that marks a profile as migrated.
-                    if [ -d "$xdg_root$profile_suffix" ]; then log_root="$xdg_root"; fi
-                    ;;
-            esac
-            ;;
-    esac
-    log_fallback=false
-    log_name="omp.install.$(date -u +%Y-%m-%d 2>/dev/null).${INSTALL_STARTED_MS}.$$.log"
-    for root in "$log_root" "$platform_root"; do
-        case "$root" in /*) ;; *) continue ;; esac
-        log_dir="$(normalize_absolute_path "$root$profile_suffix/logs")"
-        log_path="$log_dir/$log_name"
-        if mkdir -p "$log_dir" 2>/dev/null && (
-            umask 077
-            set -C
-            [ ! -e "$log_path" ] && [ ! -L "$log_path" ] && : > "$log_path"
-        ) 2>/dev/null; then
-            INSTALL_LOG="$log_path"
-            INSTALL_LOG_DIR="$log_dir"
-            break
-        fi
-        log_fallback=true
-    done
-    if [ -z "$INSTALL_LOG" ]; then
-        printf '%s\n' 'omp installer: diagnostic log directories unavailable; continuing without file logging.' >&2
-        return 0
-    fi
-    # Only installer logs are eligible, never application logs or live attempts.
-    install_log_prune "$INSTALL_LOG_DIR" startup || :
-    if [ "$log_fallback" = true ]; then install_log WARN log_directory_fallback 'result=fallback'; fi
-}
-
 install_finish() {
-    install_exit="$1"
     if [ -n "$SOURCE_TMP_DIR" ]; then
-        if rm -rf "$SOURCE_TMP_DIR"; then
-            install_log INFO cleanup_completed 'target=source_checkout result=removed'
-        else
-            install_log WARN cleanup_failed 'target=source_checkout result=retained'
-        fi
+        rm -rf "$SOURCE_TMP_DIR" || :
         SOURCE_TMP_DIR=""
     fi
     if [ -n "$SMOKE_STDERR" ]; then rm -f -- "$SMOKE_STDERR" || :; fi
     if [ -n "$TMP_BINARY" ] && [ "$CANDIDATE_VERIFIED" != true ]; then
-        if rm -f "$TMP_BINARY"; then
-            install_log INFO cleanup_completed 'target=candidate result=removed'
-        else
-            install_log WARN cleanup_failed 'target=candidate result=retained'
-        fi
+        rm -f "$TMP_BINARY" || :
     fi
-    if [ "$install_exit" -ne 0 ] && [ "$INSTALL_RESULT" != cancelled ]; then
-        install_log ERROR stage_failed "result=failed exit_code=$install_exit"
-        INSTALL_RESULT=failed
-    fi
-    INSTALL_STAGE_MS="$INSTALL_STARTED_MS"
-    if [ "$INSTALL_RESULT" = failed ]; then
-        install_log ERROR install_failed "result=failed exit_code=$install_exit"
-    elif [ "$INSTALL_RESULT" = cancelled ]; then
-        install_log INFO install_cancelled "result=cancelled exit_code=$install_exit"
-    else
-        install_log INFO install_completed "result=$INSTALL_RESULT exit_code=$install_exit"
-    fi
-    install_log_prune "$INSTALL_LOG_DIR" || :
-}
-
-# Accept only a bounded release-version identifier in diagnostic fields.
-install_log_version() {
-    INSTALL_VERSION=redacted
-    # grep anchors apply per line; reject control characters before matching.
-    case "$1" in *[!v0-9.+fork]*) return 0 ;; esac
-    if [ "${#1}" -le 64 ] && printf '%s\n' "$1" | LC_ALL=C grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(\+fork\.[0-9]+)?$'; then
-        INSTALL_VERSION="$1"
-    fi
-    return 0
-}
-
-# curl codes classify HTTP/network failures without copying error/body text.
-install_curl_failed() {
-    case "$1" in
-        22) kind=http ;;
-        28) kind=timeout ;;
-        6) kind=dns ;;
-        7) kind=connect ;;
-        35|60) kind=tls ;;
-        *) kind=network ;;
-    esac
-    install_log ERROR http_request_failed "result=failed curl_exit=$1 error_type=$kind http_status=${3:-unavailable} endpoint=$2"
 }
 
 # Parse arguments
@@ -573,11 +347,9 @@ find_running_omp() {
         if INSTALL_OMP="$(readlink -f "${INSTALL_DIR}/omp" 2>/dev/null)"; then
             :
         elif [ -d "$INSTALL_DIR" ]; then
-            install_log WARN executable_path_fallback 'target=installed result=directory_resolution'
             INSTALL_OMP="$(CDPATH= cd -- "$INSTALL_DIR" 2>/dev/null && pwd -P)/omp"
         else
             INSTALL_OMP="${INSTALL_DIR}/omp"
-            install_log WARN executable_path_fallback 'target=installed result=literal_path'
         fi
     else
         INSTALL_OMP="${INSTALL_DIR}/omp"
@@ -624,11 +396,9 @@ warn_running_omp() {
     find_running_omp
     if [ "$OMP_PROCESS_DETECTION_AVAILABLE" != true ]; then
         printf '%s\n' 'Cannot check for running omp sessions because /proc is unavailable; continuing installation.' >&2
-        install_log WARN running_omp_detection_unavailable 'result=unavailable'
         return 0
     fi
     [ -n "$PIDS" ] || return 0
-    install_log WARN running_omp_detected "target=$INSTALL_OMP result=running"
     printf '%s\n' "Running omp sessions at ${INSTALL_OMP} (PIDs:${PIDS})." "They will keep running the previous version until restarted; restart them to use the newly installed version. Installation continues without closing them." >&2
     return 0
 }
@@ -638,7 +408,6 @@ retry_install_step() {
     shift
     while :; do
         if "$@"; then return 0; else install_step_exit="$?"; fi
-        install_log WARN install_step_failed "result=failed exit_code=$install_step_exit"
         printf '%s\n' "$install_action" >&2
         if ! confirm_install_retry; then return "$install_step_exit"; fi
     done
@@ -1064,16 +833,12 @@ print_path_hint() {
 
 # Install a binary published by the fork on CNB.
 install_binary() {
-    INSTALL_STAGE=platform
-    INSTALL_STAGE_MS="$(install_now_ms)"
-
     OS="$(uname -s)"
     case "$OS" in
         Darwin) echo "macOS has no CNB standalone binary; use --source --ref <branch> to build this fork with bun (a bare --source installs the npm package)."; exit 1 ;;
         Linux) ;;
         *) echo "Unsupported OS: $OS"; exit 1 ;;
     esac
-    INSTALL_PLATFORM="linux-$(host_arch)"
     ARCH="$(uname -m)"
     case "$ARCH" in
         x86_64|amd64) ;;
@@ -1083,38 +848,28 @@ install_binary() {
         echo "Only Linux glibc x64 is supported."
         exit 1
     fi
-    INSTALL_PLATFORM="$CNB_PLATFORM"
-    install_log INFO platform_selected 'result=selected'
-
     BINARY="$CNB_BINARY"
     resolve_release_source
-    INSTALL_STAGE=release_metadata
-    INSTALL_STAGE_MS="$(install_now_ms)"
     if [ -d "${INSTALL_DIR}/omp" ]; then
         echo "Refusing to replace a directory at ${INSTALL_DIR}/omp" >&2
         exit 1
     fi
     REF_PATH="$(printf '%s' "$RELEASE_TAG" | sed 's|/|%2F|g; s/+/%2B/g')"
     RELEASE_URL="$CNB_RELEASES/tags/$REF_PATH"
-    RELEASE_ENDPOINT=release_tag
     echo "Fetching CNB release $RELEASE_TAG..."
-    install_log INFO http_request_started "method=GET host=$CNB_HOST endpoint=$RELEASE_ENDPOINT timeout_ms=60000 attempt=1"
     # Do not follow redirects or inherit settings from .curlrc.
     if RELEASE_RESPONSE=$(curl -q -fgsS --proto '=https' --insecure --connect-timeout 10 --max-time 60 \
         --header 'Accept: application/vnd.cnb.api+json' --write-out '\n%{http_code}' "$RELEASE_URL"); then
         RELEASE_HTTP_STATUS="${RELEASE_RESPONSE##*
 }"
         if [ "$RELEASE_HTTP_STATUS" != 200 ]; then
-            install_log ERROR http_request_failed "result=failed error_type=http http_status=$RELEASE_HTTP_STATUS endpoint=$RELEASE_ENDPOINT"
             echo "Failed to fetch release metadata (expected HTTP 200, got $RELEASE_HTTP_STATUS)." >&2
             exit 1
         fi
-        install_log INFO http_request_completed "result=success host=$CNB_HOST endpoint=$RELEASE_ENDPOINT http_status=$RELEASE_HTTP_STATUS"
     else
         release_exit="$?"
         RELEASE_HTTP_STATUS="${RELEASE_RESPONSE##*
 }"
-        install_curl_failed "$release_exit" "$RELEASE_ENDPOINT" "$RELEASE_HTTP_STATUS"
         if [ "$release_exit" -eq 22 ] && [ "$RELEASE_HTTP_STATUS" = 404 ]; then
             echo "Release tag not found: $RELEASE_TAG" >&2
             echo "Only published CNB release tags are supported." >&2
@@ -1126,7 +881,6 @@ install_binary() {
     RELEASE_JSON="${RELEASE_RESPONSE%
 *}"
     if ! RELEASE_META=$(printf '%s\n' "$RELEASE_JSON" | release_asset_metadata "$BINARY"); then
-        install_log ERROR release_metadata_invalid 'result=invalid_tag_or_json'
         echo "Failed to read CNB release metadata." >&2
         exit 1
     fi
@@ -1136,28 +890,22 @@ install_binary() {
     EXPECTED_DIGEST="${TIME_AND_DIGEST#* }"
 
     if [ "$METADATA_TAG" != "$RELEASE_TAG" ]; then
-        install_log ERROR release_metadata_invalid 'result=unexpected_tag'
         echo "CNB metadata did not match the requested release tag." >&2
         exit 1
     fi
     if [ -z "$EXPECTED_DIGEST" ]; then
-        install_log ERROR release_metadata_invalid 'result=invalid_asset_digest'
         echo "Missing, invalid, or ambiguous SHA-256 digest for ${BINARY} in CNB release metadata." >&2
         exit 1
     fi
     if ! UPDATED_EPOCH=$(LC_ALL=C date -u -d "$UPDATED_AT" '+%s' 2>/dev/null) ||
         [ "$(LC_ALL=C date -u -d "@$UPDATED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ')" != "$UPDATED_AT" ]; then
-        install_log ERROR release_metadata_invalid 'result=invalid_asset_time'
         echo "Missing or invalid update time for ${BINARY} in CNB release metadata." >&2
         exit 1
     fi
     BEIJING_TIME=$(LC_ALL=C TZ=UTC-8 date -d "@$UPDATED_EPOCH" '+%Y-%m-%dT%H:%M:%S')
     echo "Published binary time: ${BEIJING_TIME%T*} ${BEIJING_TIME#*T} (Beijing time, UTC+08:00)"
-    install_log INFO release_selected "result=selected asset_updated_at=$UPDATED_AT asset_updated_at_beijing=$BEIJING_TIME+08:00"
     already_installed=false
     if [ -z "$REF" ]; then
-        INSTALL_STAGE=installed_time
-        INSTALL_STAGE_MS="$(install_now_ms)"
         if [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
             INSTALLED_EPOCH=$(stat -Lc '%Y' -- "${INSTALL_DIR}/omp")
             if [ "$UPDATED_EPOCH" -le "$INSTALLED_EPOCH" ]; then
@@ -1166,8 +914,6 @@ install_binary() {
         fi
     fi
     if [ "$already_installed" != true ]; then
-        INSTALL_STAGE=prepare_candidate
-        INSTALL_STAGE_MS="$(install_now_ms)"
         if command -v sha256sum >/dev/null 2>&1; then
             set -- sha256sum
         elif command -v shasum >/dev/null 2>&1; then
@@ -1177,24 +923,18 @@ install_binary() {
             exit 1
         fi
         if [ -n "$REF" ] && [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
-            INSTALL_STAGE=installed_sha256
-            INSTALL_STAGE_MS="$(install_now_ms)"
             if CHECKSUM="$("$@" 2>/dev/null < "${INSTALL_DIR}/omp")" && [ "${CHECKSUM%% *}" = "$EXPECTED_DIGEST" ]; then
                 already_installed=true
             fi
         fi
     fi
     if [ "$already_installed" = true ]; then
-        INSTALL_RESULT=already_installed
         echo "omp is already up to date at ${INSTALL_DIR}/omp"
         report_path_hint
         return
     fi
 
     # Resolve CNB's signed download separately to validate its HTTPS URL.
-    INSTALL_STAGE=download_url
-    INSTALL_STAGE_MS="$(install_now_ms)"
-    install_log INFO http_request_started "method=GET host=$CNB_HOST endpoint=release_asset_url timeout_ms=60000 attempt=1"
     if ASSET_RESPONSE=$(curl -q -fgsS --proto '=https' --insecure --connect-timeout 10 --max-time 60 \
         --output /dev/null --write-out '%{http_code}\n%{redirect_url}' "$CNB_RELEASES/download/$REF_PATH/$BINARY"); then
         ASSET_HTTP_STATUS="${ASSET_RESPONSE%%[!0-9]*}"
@@ -1202,7 +942,6 @@ install_binary() {
 }"
     else
         asset_exit="$?"
-        install_curl_failed "$asset_exit" release_asset_url "${ASSET_RESPONSE%%[!0-9]*}"
         echo "Failed to resolve the CNB binary download (curl exit $asset_exit, HTTP ${ASSET_RESPONSE%%[!0-9]*})." >&2
         exit "$asset_exit"
     fi
@@ -1212,12 +951,10 @@ install_binary() {
     case "$ASSET_HTTP_STATUS:$BINARY_URL" in
         302:https://?*) ;;
         *)
-            install_log ERROR http_request_failed "result=invalid_redirect endpoint=release_asset_url http_status=${ASSET_HTTP_STATUS:-unavailable}"
             echo "CNB did not return a valid HTTPS binary download redirect." >&2
             exit 1
             ;;
     esac
-    install_log INFO http_request_completed "result=success host=$CNB_HOST endpoint=release_asset_url http_status=302"
 
     # --ssl-no-revoke requires curl 7.44 or newer and only applies to Schannel.
     CURL_INFO="$(curl --version 2>/dev/null)" || CURL_INFO=""
@@ -1240,7 +977,6 @@ install_binary() {
     # the old install working. rename(2) atomically replaces the directory entry
     # while any running Linux process safely retains the old inode.
     TMP_BINARY="$(mktemp "${INSTALL_DIR}/.omp.tmp.XXXXXX")"
-    install_log INFO candidate_created 'result=created'
     # Download binary. --progress-bar shows a live bar with speed on a TTY;
     # without -s, curl also prints the concrete failure reason (HTTP status or
     # network error) itself, which we augment with URL and target below.
@@ -1254,42 +990,24 @@ install_binary() {
         CURL_FAIL_FLAG="-f"
     fi
     echo "Downloading ${BINARY}..."
-    INSTALL_STAGE=download
-    INSTALL_STAGE_MS="$(install_now_ms)"
-    install_log INFO http_request_started 'method=GET endpoint=release_asset connect_timeout_ms=10000 low_speed_timeout_ms=30000 attempt=1'
-    if curl -q -g "$CURL_FAIL_FLAG" --proto '=https' --insecure $CURL_SSL_NO_REVOKE --connect-timeout 10 --speed-limit 1024 --speed-time 30 --progress-bar "$BINARY_URL" -o "$TMP_BINARY"; then
-        install_log INFO http_request_completed 'result=success endpoint=release_asset http_status=success'
-    else
-        install_curl_failed "$?" release_asset
+    if ! curl -q -g "$CURL_FAIL_FLAG" --proto '=https' --insecure $CURL_SSL_NO_REVOKE --connect-timeout 10 --speed-limit 1024 --speed-time 30 --progress-bar "$BINARY_URL" -o "$TMP_BINARY"; then
         echo ""
         echo "✗ Download failed" >&2
         echo "  Target: ${INSTALL_DIR}/omp" >&2
         exit 1
     fi
-    INSTALL_STAGE=verify_candidate
-    INSTALL_STAGE_MS="$(install_now_ms)"
     if ! CHECKSUM="$("$@" < "$TMP_BINARY")" || [ "${CHECKSUM%% *}" != "$EXPECTED_DIGEST" ]; then
-        install_log ERROR candidate_digest_failed 'result=failed'
         echo "SHA-256 verification failed for ${BINARY}; the existing installation was not changed." >&2
         exit 1
     fi
-    install_log INFO candidate_digest_verified 'result=matches'
-    INSTALL_STAGE=prepare_executable
-    INSTALL_STAGE_MS="$(install_now_ms)"
     retry_install_step "Could not make $TMP_BINARY executable." chmod +rx "$TMP_BINARY"
-    install_log INFO executable_prepared 'result=success'
-    INSTALL_STAGE=candidate_startup
-    INSTALL_STAGE_MS="$(install_now_ms)"
-    install_log INFO binary_probe_started 'target=candidate argument=version'
 
     # Keep stdout separate for the version check, but include stderr in the
     # failure details (e.g. if the dynamic loader cannot start the binary).
     SMOKE_STDERR="$(mktemp "$TMP_BINARY.stderr.XXXXXX")"
     if SMOKE_OUTPUT="$("$TMP_BINARY" --version 2>"$SMOKE_STDERR")"; then
         cat "$SMOKE_STDERR" >&2
-        install_log INFO binary_probe_completed 'target=candidate result=started exit_code=0'
     else
-        install_log ERROR binary_probe_failed "target=candidate result=failed exit_code=$?"
         {
             printf '\n%s\n' '✗ The downloaded omp binary cannot start:'
             {
@@ -1299,21 +1017,13 @@ install_binary() {
         } >&2
         exit 1
     fi
-    INSTALL_STAGE=candidate_version
-    INSTALL_STAGE_MS="$(install_now_ms)"
     if [ "${SMOKE_OUTPUT#*'
 '}" != "$SMOKE_OUTPUT" ] || ! printf '%s\n' "$SMOKE_OUTPUT" | grep -Exq "omp/($VERSION_PATTERN)"; then
-        install_log ERROR binary_version_failed 'target=candidate result=invalid'
         echo "The downloaded binary did not report a stable OMP version." >&2
         exit 1
     fi
-    install_log_version "${SMOKE_OUTPUT#omp/}"
     CANDIDATE_VERIFIED=true
     retry_install_step "Could not set the release timestamp on $TMP_BINARY." touch -m -d "@$UPDATED_EPOCH" -- "$TMP_BINARY"
-    install_log INFO binary_version_completed 'target=candidate result=matches'
-    INSTALL_STAGE=atomic_replace
-    INSTALL_STAGE_MS="$(install_now_ms)"
-    install_log INFO atomic_replace_started 'target=installed strategy=rename result=started'
 
     # Treat omp as the exact destination, never as a directory to move into.
     # mv replaces the directory entry, so any running omp keeps the old inode;
@@ -1326,14 +1036,11 @@ install_binary() {
         else
             replace_exit="$?"
         fi
-        install_log ERROR atomic_replace_failed "result=failed exit_code=$replace_exit"
         printf '%s\n' "Failed to replace ${INSTALL_DIR}/omp." "Verified download retained: $TMP_BINARY" >&2
         if ! confirm_install_retry; then
-            install_log WARN recovery_files_retained 'result=retained candidate=true'
             exit "$replace_exit"
         fi
     done
-    install_log INFO atomic_replace_completed 'target=installed result=success'
 
     echo ""
     echo "✓ Installed omp to ${INSTALL_DIR}/omp"
@@ -1346,25 +1053,12 @@ if [ -n "$UNINSTALL" ]; then
     exit 0
 fi
 
-install_log_init || :
-trap 'install_finish "$?"' EXIT
-trap 'INSTALL_RESULT=cancelled; exit 130' INT
-trap 'INSTALL_RESULT=cancelled; exit 143' TERM
-INSTALL_STAGE=mode
-INSTALL_STAGE_MS="$(install_now_ms)"
-install_log INFO install_started "result=started mode=$MODE version_selection=pending"
-install_log_version "${REF:-}"
+trap install_finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 case "$MODE" in
     source)
-        case "$(uname -s)" in
-            Linux) INSTALL_PLATFORM="linux-$(host_arch)" ;;
-            Darwin) INSTALL_PLATFORM="macos-$(host_arch)" ;;
-            *) INSTALL_PLATFORM="unknown-$(host_arch)" ;;
-        esac
-        install_log INFO platform_selected 'result=selected'
-        INSTALL_STAGE=source
-        INSTALL_STAGE_MS="$(install_now_ms)"
         if ! has_bun; then
             install_bun
         fi

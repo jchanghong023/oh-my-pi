@@ -31,7 +31,6 @@ const OPTION_TIERS = {
 	reasoningSummary: "client",
 	thinkingProgressUpdates: "client",
 	thinkingBudgets: "client",
-	thinkingProbe: "client",
 	toolChoice: "client",
 	taskBudget: "client",
 	include: "client",

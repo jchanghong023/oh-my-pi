@@ -34,12 +34,11 @@ interface AgentFrontmatter {
 interface EmbeddedAgentDef {
 	fileName: string;
 	frontmatter?: AgentFrontmatter;
-	miniReview?: true;
 	template: string;
 }
 
 function buildAgentContent(def: EmbeddedAgentDef): string {
-	const body = prompt.render(def.template, { miniReview: def.miniReview });
+	const body = prompt.render(def.template);
 	if (!def.frontmatter) return body;
 	return prompt.render(agentFrontmatterTemplate, { ...def.frontmatter, body });
 }
@@ -48,7 +47,6 @@ const EMBEDDED_AGENT_DEFS: EmbeddedAgentDef[] = [
 	{ fileName: "scout.md", template: scoutMd },
 	{ fileName: "scan.md", template: scanMd },
 	{ fileName: "reviewer.md", template: reviewerMd },
-	{ fileName: "minireviewer.md", template: reviewerMd, miniReview: true },
 	{ fileName: "security-reviewer.md", template: securityReviewerMd },
 	{ fileName: "developer-test-agent.md", template: developerTestAgentMd },
 	{

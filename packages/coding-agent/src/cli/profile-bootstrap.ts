@@ -96,10 +96,10 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 		// downstream tools without the bootstrap stealing them.
 		if (arg === "--") break;
 
-		if (arg === "--profile" || arg === "-P") {
+		if (arg === "--profile") {
 			const value = argv[index + 1];
 			if (!value || value.startsWith("-")) {
-				throw new Error(`${arg} requires a profile name`);
+				throw new Error("--profile requires a profile name");
 			}
 			profile = value;
 			insertBoundaryBeforeNextValue = needsBoundaryAfterGlobalStrip(stripped);

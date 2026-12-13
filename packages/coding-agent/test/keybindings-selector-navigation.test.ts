@@ -5,17 +5,13 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/inventory/types";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import type { SessionMessageEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { JOB_RESULT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
-import { signal } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { formatKeyHint } from "../src/ui/keys/hints";
 import { ExtensionListModel } from "../src/ui/overlays/panels/extension-list-model";
 import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
 import { SessionSelector } from "../src/ui/overlays/pickers/session-selector";
 import { TreeSelector } from "../src/ui/overlays/pickers/tree-selector";
-import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { firstOfKind, type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 const CTRL_N = "\x0e";
 const CTRL_P = "\x10";
@@ -51,13 +47,9 @@ afterEach(async () => {
 });
 
 /** Mounts a selector whose `onSelect` records into the returned list; `press` sends each key then Enter. */
-function mount(
-	render: (onSelect: (value: string) => void) => unknown,
-	fullscreen = false,
-	size: { columns?: number; rows?: number } = {},
-) {
+function mount(render: (onSelect: (value: string) => void) => unknown, fullscreen = false) {
 	const selected: string[] = [];
-	const layer = mountLayer(() => render(value => selected.push(value)) as never, { fullscreen, ...size });
+	const layer = mountLayer(() => render(value => selected.push(value)) as never, { fullscreen });
 	mounted.push(layer);
 	const press = (...keys: string[]) => {
 		for (const key of keys) {
@@ -72,23 +64,7 @@ function mount(
 const mountTree = (roots: SessionTreeNode[], currentLeafId: string) =>
 	mount(onSelect => TreeSelector({ roots, currentLeafId, terminalHeight: 40, onSelect, onCancel: () => {} }), true);
 
-/** The same tree in a short terminal: its height drives the picker's list budget, not a fixed 40. */
-const mountTreeSized = (roots: SessionTreeNode[], currentLeafId: string, rows: number, columns = 80) =>
-	mount(
-		onSelect =>
-			TreeSelector({
-				roots,
-				currentLeafId,
-				terminalHeight: rows,
-				terminalWidth: () => columns,
-				onSelect,
-				onCancel: () => {},
-			}),
-		true,
-		{ columns, rows },
-	);
-
-const toolResult = (text: string): Extract<AgentMessage, { role: "toolResult" }> => ({
+const toolResult = (text: string): AgentMessage => ({
 	role: "toolResult",
 	toolCallId: `call-${text}`,
 	toolName: "read",
@@ -273,227 +249,6 @@ describe("selector navigation keybindings", () => {
 	])("branch navigation %s", (_name, roots, leaf, keys, expected) => {
 		setKeybindings(BRANCH_KEYBINDINGS);
 		expect(mountTree(roots, leaf).press(...keys)).toEqual(expected);
-	});
-
-	it("keeps branch navigation winning when a branch action claims Alt+Enter", () => {
-		setKeybindings(KeybindingsManager.inMemory({ "app.tree.nextBranch": "alt+enter" }));
-		const root = node("root", [node("active", [node("result", [], toolResult("file.txt"))]), node("sibling")]);
-
-		const selector = mountTree([root], "result");
-
-		// Alt+Enter is claimed by branch navigation, so details fall back to Alt+I and the action stays listed.
-		const picker = firstOfKind(selector.layer.term.surface.layer()[0]!, "picker")!;
-		const actions = (picker.props() as { actions?: readonly { id: string }[] }).actions ?? [];
-		expect(actions.map(action => action.id)).toContain("details");
-		selector.layer.press("alt+i");
-		expect(selector.layer.text()).toContain("Status: Success");
-
-		selector.layer.press("alt+enter", "enter");
-		expect(selector.selected).toEqual(["sibling"]);
-	});
-
-	it("opens the selected tool record from the actions menu when every details key is branch-bound", () => {
-		setKeybindings(
-			KeybindingsManager.inMemory({
-				"app.tree.previousBranch": ["alt+enter", "alt+v"],
-				"app.tree.nextBranch": "alt+i",
-			}),
-		);
-		const root = node("root", [node("active", [node("result", [], toolResult("file.txt"))]), node("sibling")]);
-
-		const selector = mountTree([root], "result");
-
-		// Alt+Enter, Alt+I, and Alt+V all navigate branches, so the details action has no key.
-		selector.layer.press("alt+x");
-		expect(selector.layer.text()).toContain("Tool details");
-		selector.layer.press("enter");
-		expect(selector.layer.text()).toContain("Status: Success");
-
-		// The three claimed chords still navigate, and Enter switches to the selected branch.
-		selector.layer.press("alt+enter", "enter");
-		selector.layer.press("alt+i", "enter");
-		selector.layer.press("alt+v", "enter");
-		expect(selector.selected).toEqual(["sibling", "active", "sibling"]);
-	});
-
-	it("can focus and open the tool-details action even when every menu chord is branch-bound", () => {
-		setKeybindings(
-			KeybindingsManager.inMemory({
-				"app.tree.previousBranch": ["alt+enter", "alt+v", "alt+x"],
-				"app.tree.nextBranch": ["alt+i", "f1", "tab"],
-			}),
-		);
-		const root = node("root", [node("active", [node("result", [], toolResult("file.txt"))]), node("sibling")]);
-		const selector = mountTree([root], "result");
-		expect(selector.layer.text()).toContain("[ Tool details ]");
-		expect(selector.layer.text()).toContain(`${formatKeyHint("down")}, ${formatKeyHint("enter")}: tool details menu`);
-
-		selector.layer.press("down", "enter");
-		expect(selector.layer.text()).toContain("Actions");
-		selector.layer.press("enter");
-		expect(selector.layer.text()).toContain("Status: Success");
-
-		selector.layer.press("tab", "enter");
-		expect(selector.selected).toEqual(["sibling"]);
-	});
-
-	it("shows open and close hints without offering scroll aliases when navigation claims the scroll keys", () => {
-		setKeybindings(
-			KeybindingsManager.inMemory({
-				"app.tree.nextBranch": ["alt+enter", "shift+down"],
-				"app.tree.graph": "shift+up",
-			}),
-		);
-		const record = ["first output line", ...Array(16).fill("intermediate"), "last output line"].join("\n");
-		const call: AgentMessage = {
-			...createAssistantMessage(""),
-			stopReason: "toolUse",
-			content: [
-				{
-					type: "toolCall",
-					id: "call-record",
-					name: "read",
-					arguments: {
-						i: "Find the final output of the long trace with an overly long tool intent",
-						path: "a".repeat(150),
-					},
-				},
-			],
-		};
-		const result = { ...toolResult(record), toolCallId: "call-record" };
-		const roots = [
-			node("root", [node("active", [node("call", [node("result", [], result)], call)]), node("sibling")]),
-		];
-		const { layer, selected } = mountTreeSized(roots, "result", 24, 44);
-		expect(layer.text()).toContain(`${formatKeyHint("alt+i")}: tool details`);
-
-		layer.press("alt+i");
-		const details = layer.text();
-		expect(details).toContain(`${formatKeyHint("alt+i")}: close`);
-		expect(details).not.toContain(": scroll");
-		layer.press("alt+k", "alt+j", "alt+pageUp", "alt+pageDown");
-		expect(layer.text()).toEqual(details);
-
-		layer.press("shift+up");
-		expect(layer.text()).toContain("[branches]");
-		layer.press("shift+up", "end", "alt+i", "shift+down", "enter");
-		expect(selected).toEqual(["sibling"]);
-	});
-
-	it.each([
-		["failed", "job-1", "Failed", "final tool output"],
-		["cancelled", "job-1", "Cancelled", "final tool output"],
-		["completed", "job-1", "Success", "final tool output"],
-		["completed", "other-job", "Background launch (no saved final result)", "background launch text"],
-		["running", "job-1", "Background launch (no saved final result)", "background launch text"],
-	])("uses the saved Bash frame only when the call's own job has settled (%s, %s)", (state, jobId, status, output) => {
-		const saved: SessionTreeNode = {
-			entry: {
-				type: "custom",
-				id: "saved",
-				parentId: null,
-				timestamp: "2024-01-01T00:00:01Z",
-				customType: JOB_RESULT_CUSTOM_TYPE,
-				data: {
-					toolCallId: "call-1",
-					toolName: "bash",
-					result: {
-						content: [{ type: "text", text: "final tool output" }],
-						details: { async: { state, jobId, type: "bash" } },
-					},
-				},
-			},
-			children: [],
-		};
-		const result: AgentMessage = {
-			role: "toolResult",
-			toolCallId: "call-1",
-			toolName: "bash",
-			content: [{ type: "text", text: "background launch text" }],
-			details: { async: { state: "running", jobId: "job-1", type: "bash" } },
-			isError: false,
-			timestamp: 2,
-		};
-		// A terminal frame can be recorded after navigating off the call's branch.
-		const { layer } = mountTree([node("root", [node("result", [], result), saved])], "result");
-		layer.press("alt+enter");
-		expect(layer.text()).toContain(`Status: ${status}`);
-		expect(layer.text()).toContain(output);
-		expect(layer.text()).not.toContain(
-			output === "final tool output" ? "background launch text" : "final tool output",
-		);
-	});
-
-	it("rewraps a long write input at grapheme boundaries when the tree narrows", () => {
-		const columns = signal(42);
-		const call: AgentMessage = {
-			...createAssistantMessage(""),
-			stopReason: "toolUse",
-			content: [
-				{
-					type: "toolCall",
-					id: "call-write",
-					name: "write",
-					arguments: { content: `x界👩‍💻${" ".repeat(16)}tail${"z".repeat(50 * 1024)}` },
-				},
-			],
-		};
-		const result: AgentMessage = { ...toolResult("saved"), toolCallId: "call-write", toolName: "write" };
-		const roots = [node("call", [node("result", [], result)], call)];
-		const { layer } = mount(
-			onSelect =>
-				TreeSelector({
-					roots,
-					currentLeafId: "result",
-					terminalHeight: 40,
-					terminalWidth: columns,
-					onSelect,
-					onCancel: () => {},
-				}),
-			true,
-			{ columns: columns(), rows: 40 },
-		);
-		layer.press("alt+enter");
-		expect(layer.text()).toContain('Arguments: {"content":"x');
-		expect(layer.text()).toContain("界👩‍💻");
-
-		columns.set(41);
-		const narrowed = layer.text(41);
-		expect(narrowed).toContain("x界👩‍💻                ta");
-		expect(narrowed).toContain("ilzz");
-		expect(narrowed).not.toContain('Arguments: {"content":"x');
-		layer.press("shift+down");
-		expect(layer.text()).not.toContain("Status: Success");
-	});
-
-	it.each([9, 12])("keeps an opened tool record readable and scrollable in a %i-row window", rows => {
-		setKeybindings(KeybindingsManager.inMemory());
-		const record = [
-			"first output line",
-			...Array.from({ length: 12 }, (_, index) => `detail line ${index + 1}`),
-			"END OF RECORD",
-		].join("\n");
-		const result: AgentMessage = {
-			role: "toolResult",
-			toolCallId: "call-record",
-			toolName: "read",
-			content: [{ type: "text", text: record }],
-			isError: false,
-			timestamp: 2,
-		};
-		const roots = [node("root", [node("active", [node("result", [], result)]), node("sibling")])];
-		const { layer } = mountTreeSized(roots, "result", rows);
-
-		layer.press("alt+enter");
-		// A short window still shows the record's head instead of clipping every detail row.
-		const opened = layer.text();
-		expect(opened).toContain("Status: Success");
-		expect(opened).not.toContain("END OF RECORD");
-
-		for (let index = 0; index < 40; index++) layer.press("shift+down");
-		expect(layer.text()).toContain("END OF RECORD");
-		for (let index = 0; index < 40; index++) layer.press("shift+up");
-		expect(layer.text()).toContain("Status: Success");
 	});
 
 	it("recomputes branch targets after the filter changes", () => {

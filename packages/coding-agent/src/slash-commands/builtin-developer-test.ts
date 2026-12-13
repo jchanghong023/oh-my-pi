@@ -1,11 +1,5 @@
 import { prompt } from "@oh-my-pi/pi-utils";
-import { loadDirenvEnv } from "../exec/direnv";
-import { cfgBashDirenv } from "../exec/settings";
-import {
-	BUNDLED_DEVELOPER_TEST_NAMESPACE,
-	getDeveloperTestAgentRoot,
-} from "../extensibility/plugins/developer-test-agent";
-import cloudFixTemplate from "../prompts/developer-test-agent/cloud-dt-fix.md" with { type: "text" };
+import { BUNDLED_DEVELOPER_TEST_NAMESPACE } from "../extensibility/plugins/developer-test-agent";
 import delegationTemplate from "../prompts/developer-test-agent/dt.md" with { type: "text" };
 import dirTemplate from "../prompts/developer-test-agent/generate-dt-dir.md" with { type: "text" };
 import filesTemplate from "../prompts/developer-test-agent/generate-dt-files.md" with { type: "text" };
@@ -20,24 +14,17 @@ import { parseCommandArgsWithSpans } from "../utils/command-args";
 import { usage } from "./helpers/parse";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime, SlashCommandSpec } from "./types";
 
-/** Cloud-fix entry points that require a specific external CLI. */
-export const DEVELOPER_TEST_CLOUD_TOOLS = {
-	codecov: "codecovcli",
-	codecheck: "codecheck",
-} as const;
-
 const SUBCOMMANDS = [
 	{ name: "generate", description: "Generate unit tests (full pipeline including fix/coverage/assertion review)" },
 	{ name: "fix", description: "Fix compilation or failing unit tests" },
 	{ name: "coverage", description: "Analyze coverage and raise it to the requested threshold" },
 	{ name: "review", description: "Review assertion quality and validity" },
 	{ name: "report", description: "Produce a unit-test execution and coverage report" },
-	{ name: "cloud-fix", description: "Repair Java cloud gate results (MR, CodeCov, or testcodecheck)", usage: "<url>" },
 ] as const;
 
 type Intent = (typeof SUBCOMMANDS)[number]["name"];
 
-const SKILL_BY_INTENT: Readonly<Record<Exclude<Intent, "cloud-fix">, string>> = {
+const SKILL_BY_INTENT: Readonly<Record<Intent, string>> = {
 	generate: "generate-ut",
 	fix: "fix-ut",
 	coverage: "improve-coverage",
@@ -53,7 +40,6 @@ const INTENT_ALIASES: Readonly<Record<string, Intent>> = {
 	assertions: "review",
 	"assertion-review": "review",
 	reports: "report",
-	cloudfix: "cloud-fix",
 };
 
 const LANGUAGE_ALIASES: Readonly<Record<string, string>> = {
@@ -77,11 +63,9 @@ const USAGE = [
 	"  /dt coverage <request>     Analyze coverage and raise it to the threshold",
 	"  /dt review <request>       Review assertion validity",
 	"  /dt report <request>       Produce an execution and coverage report",
-	"  /dt cloud-fix <url>        Repair Java cloud gate results",
 	"  /dt <request>              Delegate the request; the agent selects language and intent",
 	"",
 	"Options: --lang python|java|c|cpp|go   Force the target language.",
-	"Cloud gates require codecovcli (MR / CodeCov) or codecheck (testcodecheck).",
 ].join("\n");
 
 const LANGUAGE_OPTION_TOKEN = /^--(?:lang|language)(?:=(.*))?$/i;
@@ -130,56 +114,9 @@ function parseIntent(input: string): { intent?: Intent; request: string } {
 	return { intent, request: space === -1 ? "" : trimmed.slice(space + 1).trim() };
 }
 
-/** Classify a cloud link exactly as the bundled cloud-fix workflow does. */
-export function requiredCloudTool(value: string): string | { error: string } {
-	let url: URL;
-	try {
-		url = new URL(value);
-	} catch {
-		return { error: `Invalid cloud link: ${value}` };
-	}
-	if (url.protocol !== "http:" && url.protocol !== "https:") {
-		return { error: `Cloud link must use http or https: ${value}` };
-	}
-	const pathname = url.pathname.replace(/\/+$/, "");
-	if (/\/merge_requests\/\d+$/.test(pathname) || /\/code-cov-web\/dtReport\/[^/]+$/.test(pathname)) {
-		return DEVELOPER_TEST_CLOUD_TOOLS.codecov;
-	}
-	return DEVELOPER_TEST_CLOUD_TOOLS.codecheck;
-}
-
-/**
- * Locate a cloud CLI on the process PATH, then on the project environment's PATH.
- *
- * The repair workflow runs its commands through the Bash tool, which folds the
- * project's trusted direnv/devenv exports into the child environment. A CLI the
- * project loads that way never reaches OMP's own process PATH, so checking only
- * that PATH would refuse a tool the workflow can actually run.
- */
-export function cloudToolPath(tool: string, projectPath?: string): string | null {
-	return Bun.which(tool) ?? (projectPath ? Bun.which(tool, { PATH: projectPath }) : null);
-}
-
-/** A cloud CLI is usable when the process PATH or the project's direnv PATH provides it. */
-async function cloudToolAvailable(tool: string, runtime: SlashCommandRuntime): Promise<boolean> {
-	if (cloudToolPath(tool)) return true;
-	if (cfgBashDirenv.get(runtime.settings) === "off") return false;
-	const projectPath = (await loadDirenvEnv(runtime.cwd, { signal: runtime.signal }))?.set.PATH;
-	return projectPath !== undefined && cloudToolPath(tool, projectPath) !== null;
-}
-
-function cloudToolMissingMessage(tool: string): string {
-	return [
-		`developer-test-agent: missing required tool "${tool}"`,
-		"Cloud repair was not started; no cloud result is claimed.",
-		"Install and expose the tool on PATH, then retry.",
-	].join("\n");
-}
-
 const FILES_USAGE = "Usage: /generate-dt-files <file>...";
 const DIR_USAGE = "Usage: /generate-dt-dir <directory>";
 const INCREMENTAL_USAGE = "Usage: /incremental-dt [--base <branch>]";
-const CLOUD_FIX_USAGE = "Usage: /cloud-dt-fix <url>";
 const DEFAULT_BASE = "origin/当前分支名";
 const BASE_OPTION = /(?:^|\s)--base(?:\s|=|$)/;
 const BASE_VALUE = /(?:^|\s)--base(?:=|\s+)(\S+)/g;
@@ -236,35 +173,6 @@ function batchHandler(template: string, usageText: string, todoExample: string) 
 	};
 }
 
-async function renderCloudFix(
-	request: string,
-	runtime: SlashCommandRuntime,
-	usageText: string = USAGE,
-): Promise<SlashCommandResult> {
-	const tool = requiredCloudTool(request);
-	if (typeof tool !== "string") return usage(`${tool.error}\n\n${usageText}`, runtime);
-	if (!(await cloudToolAvailable(tool, runtime))) return usage(cloudToolMissingMessage(tool), runtime);
-	let pluginRoot: string;
-	try {
-		pluginRoot = (await getDeveloperTestAgentRoot(runtime.settings.getAgentDir())).replaceAll("\\", "/");
-	} catch {
-		return usage(
-			`developer-test-agent resources are unavailable; no cloud repair was started.\n\n${usageText}`,
-			runtime,
-		);
-	}
-	return { prompt: prompt.render(cloudFixTemplate, { pluginRoot, rawArguments: request }) };
-}
-
-async function dispatchCloudFix(
-	command: ParsedSlashCommand,
-	runtime: SlashCommandRuntime,
-): Promise<SlashCommandResult> {
-	const request = command.args.trim();
-	if (!request) return usage(CLOUD_FIX_USAGE, runtime);
-	return renderCloudFix(request, runtime, CLOUD_FIX_USAGE);
-}
-
 async function dispatchIncremental(
 	command: ParsedSlashCommand,
 	runtime: SlashCommandRuntime,
@@ -298,16 +206,6 @@ async function dispatch(command: ParsedSlashCommand, runtime: SlashCommandRuntim
 	if (!language.request) {
 		await runtime.output(USAGE);
 		return;
-	}
-
-	if (intent === "cloud-fix") {
-		if (language.language && language.language !== "Java") {
-			return usage(`Cloud gate repair supports Java only; --lang was ${language.language}.\n\n${USAGE}`, runtime);
-		}
-		if (!request) {
-			return usage(`Missing required <url> after /dt cloud-fix.\n\n${USAGE}`, runtime);
-		}
-		return renderCloudFix(request, runtime);
 	}
 
 	if (intent && !request) return usage(`Missing request after /dt ${intent}.\n\n${USAGE}`, runtime);
@@ -353,12 +251,5 @@ export const BUILTIN_DEVELOPER_TEST_SLASH_COMMANDS: ReadonlyArray<SlashCommandSp
 		description: "Generate unit tests for local changes or changes against a branch and report the results",
 		allowArgs: true,
 		handle: dispatchIncremental,
-	},
-	{
-		name: "cloud-dt-fix",
-		icon: "skill",
-		description: "Fix unit tests and improve coverage using cloud results (requires codecovcli or codecheck)",
-		allowArgs: true,
-		handle: dispatchCloudFix,
 	},
 ];

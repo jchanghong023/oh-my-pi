@@ -75,11 +75,10 @@ export const VIBE_CLI_AGENT: Record<VibeCli, string> = {
 	scan: "scan",
 	scout: "scout",
 	reviewer: "reviewer",
-	minireviewer: "minireviewer",
 };
 
 function reviewerOutput(record: VibeRecord) {
-	return record.cli === "reviewer" || record.cli === "minireviewer"
+	return record.cli === "reviewer"
 		? { outputSchema: record.agent.output, outputSchemaSource: "agent" as const }
 		: undefined;
 }

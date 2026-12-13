@@ -240,7 +240,7 @@ describe("inline selectors in a Tern terminal", () => {
 			<TreeSelector
 				roots={roots}
 				currentLeafId="result"
-				terminalHeight={12}
+				terminalHeight={40}
 				onSelect={() => {}}
 				onCancel={() => {}}
 			/>
@@ -255,17 +255,6 @@ describe("inline selectors in a Tern terminal", () => {
 		// The selected tool result previews as what `/copy` would take: named by its tool, output as code.
 		expect(treeSheet.selected).toBe("result");
 		expect(ui.node("text").p).toMatchObject({ role: "omp.picker.title", text: "Bash result" });
-		expect(ui.node("code").p).toMatchObject({ text: "alpha\nbeta", wrap: true });
-
-		const treeId = ui.node("picker").id;
-		const act = (act: string) => ui.send({ ev: "action", sf: ui.sf, id: treeId, act });
-		act("details");
-		expect(sheet(ui).itemsAdd?.[0]?.label).toEqual([{ t: "Status: Success", s: "muted" }]);
-		act("details-down");
-		expect(sheet(ui).itemsAdd?.[0]?.label).toEqual([{ t: "Arguments: (unavailable)", s: "muted" }]);
-		act("details-up");
-		expect(sheet(ui).itemsAdd?.[0]?.label).toEqual([{ t: "Status: Success", s: "muted" }]);
-		act("details");
 		expect(ui.node("code").p).toMatchObject({ text: "alpha\nbeta", wrap: true });
 		tree.close();
 

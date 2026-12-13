@@ -447,9 +447,10 @@ async function learnEnable<TApi extends Api>(
 	model: Model<TApi>,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
-	cached: ThinkingCapability | undefined,
 ): Promise<ThinkingCapability> {
 	const dbPath = options.thinkingCapabilityDbPath;
+	const cached = readThinkingCapability(model, dbPath);
+	if (cached?.enable) return cached;
 	return shareProbe(flightKey("enable", model, dbPath), options, async shared => {
 		const selection = await probe(model, shared, run);
 		if (!selection.persist) return { ...cached, enable: selection.dispatch };
@@ -527,8 +528,6 @@ function dispatchLearned<TApi extends Api>(
  * ladder or host dialect; an off request on an unverified chat-completions dialect learns
  * which encoding actually stops reasoning. `forceReasoningOff` (external scratchpads,
  * internal summaries) never probes: it applies only what earlier requests learned.
- * Other requests must set `thinkingProbe` to learn new controls; cached controls are reused
- * even without opt-in.
  */
 export function withProbedThinking<TApi extends Api>(
 	model: Model<TApi>,
@@ -544,7 +543,7 @@ export function withProbedThinking<TApi extends Api>(
 		if (!thinking.dialectUnverified || !model.reasoning || model.api !== "openai-completions") {
 			return run(model, context, options);
 		}
-		if (options.forceReasoningOff || options.thinkingProbe !== true) {
+		if (!options.disableReasoning) {
 			const cached = readThinkingCapability(model, dbPath);
 			return run(cached ? applyThinkingCapability(model, cached) : model, context, options);
 		}
@@ -562,13 +561,10 @@ export function withProbedThinking<TApi extends Api>(
 	) {
 		return run(model, context, options);
 	}
-	const cached = readThinkingCapability(model, dbPath);
-	if (!cached?.enable && options.thinkingProbe !== true) return run(model, context, options);
 	// Use a format this run accepted, or the first unrejected one; fall back to
 	// the primary hypothesis only if even the plain check was refused.
 	return dispatchLearned(
-		async () =>
-			applyThinkingCapability(model, cached?.enable ? cached : await learnEnable(model, options, run, cached)),
+		async () => applyThinkingCapability(model, await learnEnable(model, options, run)),
 		context,
 		options,
 		run,

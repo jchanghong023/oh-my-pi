@@ -39,7 +39,6 @@ import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { CompactionQueuedMessage, InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
-import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -70,7 +69,7 @@ import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { feedback } from "../view-model/chrome/status-notice";
 import { MacOSSpellingProvider } from "../view-model/prompt/macos-spelling";
-import { actionKey, formatDoubleTap, formatKeyHint } from "../../ui/keys/hints";
+import { actionKey, formatDoubleTap } from "../../ui/keys/hints";
 import {
 	copyToClipboard,
 	isClipboardTerminalLocal,
@@ -129,7 +128,6 @@ import {
 	splitQueuedRichText,
 	stripDraftPrefix,
 } from "../view-model/prompt/queue-input";
-import { canOptimizePrompt, enhancePrompt } from "./prompt-enhancement";
 
 /** Bare words that quit (as `/<word>`) when typed alone into a session with no messages. */
 const BARE_EXIT_WORDS: Record<string, true> = { exit: true, quit: true, q: true };
@@ -371,8 +369,6 @@ export class InputController {
 	}
 
 	#enhancedPaste?: EnhancedPasteController;
-	/** In-flight prompt rewrite; a second trigger cancels it. */
-	#promptEnhancement?: AbortController;
 	/** Apple's spelling service behind the composer's typo marks, autocorrect and suggestions. */
 	#spelling?: MacOSSpellingProvider;
 	#draftText: string | undefined;
@@ -656,9 +652,6 @@ export class InputController {
 
 	/** Clear the composer draft and its attachments, recording `historyText` (the submission) for Up. */
 	#clearDraft(historyText?: string, richText?: readonly RichTextPart[]): void {
-		// The rewrite belongs to the draft leaving the composer: stop it rather than let a
-		// late reply land on whatever draft comes next.
-		this.cancelPromptEnhancement(true);
 		if (historyText !== undefined && !shouldSkipHistory(historyText)) {
 			this.ctx.composer.addToHistory(historyText, richText);
 		}
@@ -1049,11 +1042,6 @@ export class InputController {
 		}
 		if (this.ctx.shell.overlays.open()) return false;
 		if (this.#onPlanKey(key)) return true;
-		if (km.matches(key, "app.prompt.enhance")) {
-			if (!this.#composerFocused()) return false;
-			void this.#togglePromptEnhancement();
-			return true;
-		}
 		if (km.matches(key, "app.thinking.toggle")) {
 			this.toggleThinkingBlockVisibility();
 			return true;
@@ -1475,10 +1463,10 @@ export class InputController {
 		return this.#pauseIdleTaskGoal();
 	}
 
-	/** Whether Esc may pause the goal: checking/waiting with no dialog holding Esc. Phase read first. */
+	/** Whether Esc may pause the goal: checking with no dialog holding Esc. Phase read first. */
 	#taskGoalPausable(): boolean {
 		const phase = this.ctx.session.taskGoalState?.phase;
-		if (phase !== "checking" && phase !== "waiting") return false;
+		if (phase !== "checking") return false;
 		return !this.ctx.editorAreaDialogOpen();
 	}
 
@@ -1625,66 +1613,6 @@ export class InputController {
 			return true;
 		}
 		return false;
-	}
-
-	/** Cancel a rewrite without applying a result; `notify` reports the cancellation. */
-	cancelPromptEnhancement(notify = false): void {
-		const request = this.#promptEnhancement;
-		if (!request) return;
-		this.#promptEnhancement = undefined;
-		request.abort();
-		if (notify) this.ctx.replaceStatus("prompt-enhancement", "Prompt optimization canceled");
-	}
-
-	/**
-	 * Rewrite the current draft with the session's lightweight model. One rewrite runs at a
-	 * time: triggering again cancels it. Attachments stay out because the rewritten text can
-	 * drop or renumber their markers.
-	 */
-	async #togglePromptEnhancement(): Promise<void> {
-		if (this.#promptEnhancement) {
-			this.cancelPromptEnhancement(true);
-			return;
-		}
-		const { composer, viewSession } = this.ctx;
-		const draft = composer.expandedText();
-		const revision = composer.draftRevision();
-		const gate = canOptimizePrompt(draft, composer.hasMediaAttachments() ? 1 : 0);
-		if (!gate.ok) {
-			this.ctx.showStatus(
-				gate.reason === "empty"
-					? "Prompt optimization requires a non-empty draft"
-					: "Prompt optimization only supports drafts without image or video attachments",
-			);
-			return;
-		}
-		const request = new AbortController();
-		this.#promptEnhancement = request;
-		const status = { key: "prompt-enhancement" };
-		const toggleKey = formatKeyHint(this.ctx.keybindings.keysFor("app.prompt.enhance")[0] ?? "alt+u");
-		this.ctx.showStatus(`Optimizing prompt… Press ${toggleKey} again to cancel`, status);
-		try {
-			const result = await enhancePrompt(viewSession, draft, request.signal, provider =>
-				isLocalAgentSession(viewSession) ? viewSession.agent.metadataForProvider(provider) : undefined,
-			);
-			if (this.#promptEnhancement !== request || this.ctx.viewSession !== viewSession) return;
-			if (composer.draftRevision() !== revision || composer.expandedText() !== draft) {
-				// The draft left or changed under the model (edited, sent, cleared): a rewrite
-				// belongs to text the user no longer has, so drop it and its running status.
-				// The revision also catches a cleared draft retyped to the same text.
-				this.cancelPromptEnhancement(true);
-				return;
-			}
-			if (result !== draft) composer.setText(result);
-			this.ctx.showStatus(result === draft ? "Prompt unchanged" : "Prompt optimized", status);
-		} catch (error) {
-			if (this.#promptEnhancement !== request || this.ctx.viewSession !== viewSession) return;
-			if (request.signal.aborted) return;
-			const detail = error instanceof Error ? sanitizeText(error.message).split("\n", 1)[0] : "";
-			this.ctx.showStatus(detail ? `Prompt optimization failed: ${detail}` : "Prompt optimization failed", status);
-		} finally {
-			if (this.#promptEnhancement === request) this.#promptEnhancement = undefined;
-		}
 	}
 
 	#setupEnhancedPaste(): void {
@@ -1881,10 +1809,6 @@ export class InputController {
 			admitted: () => void,
 			origin: TuiSubmissionOrigin,
 		) => {
-			// The composer cleared the draft before handing it over: a rewrite still in
-			// flight must not land on the text that replaces it. Notify on cancel so the
-			// keyed "Optimizing…" notice is replaced instead of left stuck in the transcript.
-			this.cancelPromptEnhancement(true);
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			const draft = this.#captureDraft(raw, document);

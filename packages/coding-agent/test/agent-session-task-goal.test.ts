@@ -98,7 +98,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		const { session, mock } = h.create({
 			sessionManager,
 			extensionRunner,
-			settings: { "taskGoal.reviewCount": 0, "compaction.enabled": false },
+			settings: { "compaction.enabled": false },
 		});
 		await session.setTaskGoal("Finish the release.");
 		const signal = await reviewing.promise;
@@ -338,11 +338,9 @@ describe("AgentSession task-goal lifecycle", () => {
 			await waitFor("the new round's acceptance", () => reviews === 2);
 			await Bun.sleep(10);
 
-			// A stale pass must not enter the review sequence, and a stale continuation must not start a turn.
+			// A stale pass or continuation cannot complete the goal or start a turn.
 			expect(mock.calls).toHaveLength(2);
 			expect(session.taskGoalState?.phase).not.toBe("complete");
-			expect(session.taskGoalState?.phase).not.toBe("waiting");
-			expect(session.taskGoalState?.review?.passed ?? 0).toBe(0);
 			expect(userTexts(session.messages).some(text => text.includes("STALE-CONTINUE-DELIVERY"))).toBe(false);
 			expect(requests[1]?.join("\n")).not.toContain("STALE-CONTINUE-DELIVERY");
 		},
@@ -458,7 +456,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(reviews).toBe(2);
 	});
 
-	it("rechecks the last visible text even when a later assistant message in the same round is empty", async () => {
+	it("accepts the last visible text on the first check even when a later assistant message is empty", async () => {
 		const objective = "Publish and verify the signed release.";
 		const finalReply = "\nThe signed release is published and verified.  ";
 		const review = spyReview(async () => ({ kind: "pass" }));
@@ -471,74 +469,55 @@ describe("AgentSession task-goal lifecycle", () => {
 					{ content: [{ type: "thinking", thinking: "Internal discussion only." }] },
 				],
 			},
-			settings: {
-				"compaction.enabled": false,
-				"retry.enabled": false,
-				"taskGoal.reviewCount": 1,
-				"taskGoal.intervalSeconds": 0,
-			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
 		});
 		await session.setTaskGoal(objective);
-		await waitFor("the recheck to complete the goal", () => session.taskGoalState?.phase === "complete");
+		await waitFor("the acceptance to complete the goal", () => session.taskGoalState?.phase === "complete");
 
-		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
-			[objective, finalReply],
-			[objective, finalReply],
-		]);
+		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([[objective, finalReply]]);
 	});
 
 	it.each([
-		["a prior success", "The report is published.", { kind: "pass" }],
-		["an old permission request", "Please approve release access.", undefined],
-	] as const)(
-		"leaves an invisible round pending after %s, even when a tool reports denial",
-		async (_, older, verdict) => {
-			const objective = "Publish the guarded release report.";
-			const review = spyReview(async (_options, _objective, finalReply) =>
-				finalReply === older ? verdict : undefined,
-			);
-			const denied = stubTool("denied", async () => {
-				throw new Error("Permission denied by release policy.");
-			});
-			const { session } = h.create({
-				tools: [denied],
-				mock: {
-					responses: [
-						{ content: [older] },
-						{ content: [{ type: "toolCall", name: "denied", arguments: {} }] },
-						{ content: [{ type: "thinking", thinking: "Not a visible reply." }] },
-					],
-				},
-				settings: {
-					"compaction.enabled": false,
-					"retry.enabled": false,
-					"taskGoal.reviewCount": 1,
-					"taskGoal.intervalSeconds": 60,
-				},
-			});
-			await session.setTaskGoal(objective);
-			const firstPhase = verdict ? "waiting" : "pending";
-			await waitFor("the old round's result", () => session.taskGoalState?.phase === firstPhase);
+		["a prior success", "The report is published."],
+		["an old permission request", "Please approve release access."],
+	] as const)("leaves an invisible round pending after %s, even when a tool reports denial", async (_, older) => {
+		const objective = "Publish the guarded release report.";
+		const review = spyReview(async () => undefined);
+		const denied = stubTool("denied", async () => {
+			throw new Error("Permission denied by release policy.");
+		});
+		const { session } = h.create({
+			tools: [denied],
+			mock: {
+				responses: [
+					{ content: [older] },
+					{ content: [{ type: "toolCall", name: "denied", arguments: {} }] },
+					{ content: [{ type: "thinking", thinking: "Not a visible reply." }] },
+				],
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+		});
+		await session.setTaskGoal(objective);
+		await waitFor("the old round's result", () => session.taskGoalState?.phase === "pending");
 
-			await session.prompt("Try the guarded work again.");
-			await session.waitForIdle();
-			await waitFor(
-				"the new round's result",
-				() => review.mock.calls.length === 2 && session.taskGoalState?.phase === "pending",
-			);
+		await session.prompt("Try the guarded work again.");
+		await session.waitForIdle();
+		await waitFor(
+			"the new round's result",
+			() => review.mock.calls.length === 2 && session.taskGoalState?.phase === "pending",
+		);
 
-			expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
-				[objective, older],
-				[objective, undefined],
-			]);
-			expect(
-				session.messages.some(
-					message => message.role === "toolResult" && textOf(message).includes("Permission denied"),
-				),
-			).toBe(true);
-			expect(userTexts(session.messages)).not.toContain(TASK_GOAL_AUTHORIZATION);
-		},
-	);
+		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
+			[objective, older],
+			[objective, undefined],
+		]);
+		expect(
+			session.messages.some(
+				message => message.role === "toolResult" && textOf(message).includes("Permission denied"),
+			),
+		).toBe(true);
+		expect(userTexts(session.messages)).not.toContain(TASK_GOAL_AUTHORIZATION);
+	});
 
 	it.each(["steer", "replace"] as const)("discards replies preceding a queued %s during the same run", async mode => {
 		const toolEntered = Promise.withResolvers<void>();
@@ -571,7 +550,7 @@ describe("AgentSession task-goal lifecycle", () => {
 			await run;
 		}
 		await session.waitForIdle();
-		await waitFor("a pending review", () => session.taskGoalState?.phase === "pending");
+		await waitFor("a pending verdict", () => session.taskGoalState?.phase === "pending");
 
 		expect(userTexts(session.messages)).toContain(queued);
 		expect(review.mock.calls.map(call => call.slice(1, 3))).toEqual([
@@ -618,12 +597,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		const { session } = h.create({
 			streamFn,
 			tools: [stubTool("progress")],
-			settings: {
-				"compaction.enabled": false,
-				"retry.enabled": false,
-				"taskGoal.reviewCount": 0,
-				"taskGoal.intervalSeconds": 0,
-			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
 		});
 		const run = session.setTaskGoal(initial);
 		await secondReplyStreaming.promise;
@@ -656,7 +630,7 @@ describe("AgentSession task-goal lifecycle", () => {
 					return { content: [calls === 2 ? "Ordinary answer." : "Goal finished."] };
 				},
 			},
-			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+			settings: { "compaction.enabled": false, "retry.enabled": false },
 		});
 		session.enableTaskGoal();
 		const running = session.prompt("Start the long task.");
@@ -921,7 +895,7 @@ describe("AgentSession task-goal lifecycle", () => {
 					{ content: ["Goal delivered and finished."] },
 				],
 			},
-			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+			settings: { "compaction.enabled": false, "retry.enabled": false },
 		});
 		await session.prompt("Establish a checkpoint.");
 		const target = sessionManager.getLeafId()!;
@@ -962,7 +936,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		const { session, mock } = h.create({
 			sessionManager,
 			extensionRunner,
-			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+			settings: { "compaction.enabled": false, "retry.enabled": false },
 		});
 		await session.prompt("Round before the goal.");
 		const target = sessionManager.getLeafId()!;
@@ -1000,7 +974,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		await waitFor("the held acceptance", () => signal !== undefined);
 		const liveBefore = [...session.messages];
 
-		vi.spyOn(session, "replaceMessagesFromSessionContext").mockImplementationOnce(() => {
+		vi.spyOn(session.agent, "replaceMessages").mockImplementationOnce(() => {
 			throw new Error("Failed to replace the live transcript.");
 		});
 		await expect(session.navigateTree(target, { exactLeaf: true })).rejects.toThrow(
@@ -1037,7 +1011,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		review.mockResolvedValue({ kind: "pass" });
 		const completedSession = h.create({
 			mock: { responses: [{ content: ["Done."] }] },
-			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+			settings: { "compaction.enabled": false, "retry.enabled": false },
 		}).session;
 		completedSession.enableTaskGoal();
 		await completedSession.setTaskGoal("Complete this goal.");
@@ -1059,7 +1033,7 @@ describe("AgentSession task-goal lifecycle", () => {
 					return { content: ["Done."] };
 				},
 			},
-			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+			settings: { "compaction.enabled": false, "retry.enabled": false },
 		});
 		session.enableTaskGoal();
 		const run = session.setTaskGoal("Finish while detached.");

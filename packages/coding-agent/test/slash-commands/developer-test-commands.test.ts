@@ -2,9 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	BUILTIN_DEVELOPER_TEST_SLASH_COMMANDS,
-	cloudToolPath,
 	parseIncrementalArgs,
-	requiredCloudTool,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-developer-test";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type {
@@ -82,31 +80,6 @@ describe("restored Developer Test batch commands", () => {
 		expect(prompt).not.toContain("--base release/1.0");
 	});
 
-	it("classifies cloud links and reports a missing gate tool", async () => {
-		expect(requiredCloudTool("https://codehub.example.com/group/repo/merge_requests/12")).toBe("codecovcli");
-		expect(requiredCloudTool("https://codecov.example.com/code-cov-web/dtReport/abc")).toBe("codecovcli");
-		expect(requiredCloudTool("https://clouddragon.example.com/codecheck/project/x/task/y/detail")).toBe("codecheck");
-
-		vi.spyOn(Bun, "which").mockReturnValue(null);
-		const { runtime, output } = createRuntime();
-		const result = await handler("cloud-dt-fix")(
-			command("cloud-dt-fix", "https://codehub.example.com/group/repo/merge_requests/12"),
-			runtime,
-		);
-
-		expect(result).toEqual({ consumed: true, failed: true });
-		expect(output).toHaveBeenCalledWith(expect.stringContaining('missing required tool "codecovcli"'));
-	});
-
-	it("finds a cloud CLI on the project environment PATH when the process PATH misses it", () => {
-		vi.spyOn(Bun, "which").mockImplementation((_command, options) =>
-			options?.PATH === "/project/bin" ? "/project/bin/codecovcli" : null,
-		);
-
-		expect(cloudToolPath("codecovcli")).toBeNull();
-		expect(cloudToolPath("codecovcli", "/project/bin")).toBe("/project/bin/codecovcli");
-	});
-
 	it("cuts only the --lang option so the request stays byte-for-byte", async () => {
 		const { runtime } = createRuntime();
 		const request = '请修复 "a  b"   的测试，\n保留    连续空格';
@@ -145,20 +118,8 @@ describe("restored Developer Test batch commands", () => {
 		expect(text.slice(0, text.indexOf("用户请求原文"))).not.toContain("- 目标语言：");
 	});
 
-	it("refuses /dt cloud-fix when codecheck is unavailable", async () => {
-		vi.spyOn(Bun, "which").mockReturnValue(null);
-		const { runtime, output } = createRuntime();
-		const result = await handler("dt")(
-			command("dt", "cloud-fix https://clouddragon.example.invalid/codecheck/project/x/task/y/detail"),
-			runtime,
-		);
-
-		expect(result).toEqual({ consumed: true, failed: true });
-		expect(output).toHaveBeenCalledWith(expect.stringContaining('missing required tool "codecheck"'));
-	});
-
-	it("registers the five commands in the terminal and renders the shared batch sections", async () => {
-		const expected = ["dt", "generate-dt-files", "generate-dt-dir", "incremental-dt", "cloud-dt-fix"];
+	it("registers the four commands in the terminal and renders the shared batch sections", async () => {
+		const expected = ["dt", "generate-dt-files", "generate-dt-dir", "incremental-dt"];
 		expect(BUILTIN_DEVELOPER_TEST_SLASH_COMMANDS.map(command => command.name)).toEqual(expected);
 		const terminalNames = BUILTIN_SLASH_COMMANDS_INTERNAL.map(command => command.name);
 		for (const name of expected) expect(terminalNames).toContain(name);

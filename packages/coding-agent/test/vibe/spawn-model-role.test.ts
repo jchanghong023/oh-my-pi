@@ -149,7 +149,7 @@ describe("vibe worker spawn options", () => {
 		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
 		{ mode: "requirements", workers: { scan: "scan" } },
 		{ mode: "solution", workers: { scout: "scout", reviewer: "reviewer" } },
-		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", minireviewer: "minireviewer" } },
+		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", reviewer: "reviewer" } },
 	])("advertises and dispatches only the $mode worker profiles", async ({ mode, workers }) => {
 		const jobs = new AsyncJobManager({ onJobComplete: () => {} });
 		try {
@@ -163,7 +163,7 @@ describe("vibe worker spawn options", () => {
 				return finishedVibeRun(options);
 			});
 
-			for (const cli of ["fast", "good", "scan", "scout", "reviewer", "minireviewer"] as const) {
+			for (const cli of ["fast", "good", "scan", "scout", "reviewer"] as const) {
 				const args = { cli, name: `${cli}Worker`, prompt: "Inspect this project." };
 				const profile = workers[cli];
 				if (!profile) {
@@ -305,7 +305,6 @@ describe("vibe worker spawn options", () => {
 			await fs.mkdir(artifacts, { recursive: true });
 			const base = { version: 1, ownerId: MAIN_AGENT_ID, parentSessionId: manager.getSessionId() };
 			const fixtures = [
-				{ id: "TeamMiniReviewer", cli: "minireviewer", agent: "minireviewer" },
 				{ id: "TeamReviewer", cli: "reviewer", agent: "reviewer" },
 				{ id: "LegacyFast", cli: "fast", agent: "sonic" },
 				{ id: "RequirementsScan", cli: "scan", agent: "scan" },

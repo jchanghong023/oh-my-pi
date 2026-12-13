@@ -371,14 +371,6 @@ import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { VibeModeState } from "../vibe/state";
 import { isDocumentWorkMode, WORK_MODES, type WorkModeId } from "../work-modes/definitions";
-import {
-	buildWorkspaceModeReminder,
-	isWorkspaceModeContext,
-	resolveWorkspaceModeScope,
-	restoreWorkspaceModeState,
-	WORKSPACE_MODE_STATE_TYPE,
-	type WorkspaceModeState,
-} from "../workspace-mode";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
 	type AgentModelChange,
@@ -674,7 +666,6 @@ import {
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { TaskGoalSupervisor, type TaskGoalState } from "./task-goal";
 import { reviewTaskGoal } from "./task-goal-review";
-import { readTaskGoalConfig } from "./task-goal-settings";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
@@ -1436,8 +1427,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
 	#planModeState: PlanModeState | undefined;
 	#vibeModeState: VibeModeState | undefined;
-	/** Request-local workspace reminders injected by this session; never persisted. */
-	readonly #workspaceModeReminders = new WeakSet<AgentMessage>();
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
 	/** Terminal `/task-goal` supervision; created on the first set. */
@@ -2719,8 +2708,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
-		// Workspace reminders are model-bound and never replayed from a loaded transcript.
-		this.agent.replaceMessages(this.agent.state.messages.filter(message => !isWorkspaceModeContext(message)));
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
@@ -3726,7 +3713,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => {
 				this.#drainStrandedQueuedMessages();
-				// Manual compaction can finish without a new run to re-arm a waiting review.
+				// Manual compaction can finish without a new run to resume a deferred acceptance.
 				if (this.#isTaskGoalIdle()) this.#taskGoal?.onIdle();
 				if (this.#goalQueueListeners?.size) this.#scheduleRunCheck();
 			},
@@ -3831,11 +3818,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
 			),
-		);
-		this.addDisposer(
-			this.agent.addBeforeModelCallHook((_signal, context) => {
-				context.messages = this.#applyWorkspaceModeReminder(context.messages);
-			}),
 		);
 		// Goal transitions enqueue a tool reconcile from the event handler; await that one here,
 		// in the pre-snapshot hooks, so the coming request never assembles with a stale tool set.
@@ -7746,7 +7728,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return verdict;
 			},
 			send: (text, isStillCurrent) => this.#sendTaskGoalMessage(text, isStillCurrent),
-			getConfig: () => readTaskGoalConfig(this.settings),
 			onChange: () => {
 				this.#taskGoalOnChange?.();
 				this.#refreshGoalToolAvailability();
@@ -10230,10 +10211,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #unpersistedEvalStateContexts = new WeakSet<AgentMessage>();
 
 	#withEvalStateContext(context: SessionContext): SessionContext {
-		context = {
-			...context,
-			messages: context.messages.filter(message => !this.#isWorkspaceModeReminder(message)),
-		};
 		const evalStateContext = this.#buildEvalStateContextMessage(context.messages);
 		if (!evalStateContext) return context;
 		this.#unpersistedEvalStateContexts.add(evalStateContext);
@@ -10250,9 +10227,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * instead, so browsing the tree adds no duplicates.
 	 */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
-		const retained = messages.filter(message => !this.#isWorkspaceModeReminder(message));
-		this.#persistRebuiltEvalStateContext(retained);
-		this.agent.replaceMessages(retained);
+		this.#persistRebuiltEvalStateContext(messages);
+		this.agent.replaceMessages(messages);
 	}
 
 	/** Persist the snapshot a rebuild appended to `messages`, if any; see {@link replaceMessagesFromSessionContext}. */
@@ -10472,64 +10448,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Prewalk state, if armed and active */
 	getPrewalkState(): Prewalk | undefined {
 		return this.#prewalk.state;
-	}
-
-	getWorkspaceModeState(): WorkspaceModeState {
-		return restoreWorkspaceModeState(this.sessionManager.getBranch());
-	}
-
-	isWorkspaceModeEnabled(): boolean {
-		return this.getWorkspaceModeState().enabled;
-	}
-
-	setWorkspaceModeEnabled(enabled: boolean): WorkspaceModeState {
-		const state: WorkspaceModeState = { enabled };
-		this.sessionManager.appendCustomEntry(WORKSPACE_MODE_STATE_TYPE, state);
-		this.#dropWorkspaceModeContext();
-		return state;
-	}
-
-	toggleWorkspaceMode(): WorkspaceModeState {
-		return this.setWorkspaceModeEnabled(!this.isWorkspaceModeEnabled());
-	}
-
-	/** Rebuild the one active reminder, dropping any reminder retained by a loaded transcript. */
-	#applyWorkspaceModeReminder(messages: AgentMessage[]): AgentMessage[] {
-		const retained = messages.filter(message => !this.#isWorkspaceModeReminder(message));
-		if (!this.isWorkspaceModeEnabled()) {
-			return retained.length === messages.length ? messages : retained;
-		}
-		const cwd = this.sessionManager.getCwd();
-		const reminder = buildWorkspaceModeReminder(resolveWorkspaceModeScope(cwd, this.#localProtocolOptions()));
-		this.#workspaceModeReminders.add(reminder);
-		markPerCallContextMessage(reminder);
-		// Insert outside the retained history so files metadata and the first
-		// retained assistant still meet the native block at their original boundary.
-		if (retained[0]?.role === "compactionSummary" && retained[0].providerPayload?.type === "anthropicCompaction") {
-			return [...retained, reminder];
-		}
-		return [reminder, ...retained];
-	}
-
-	#isWorkspaceModeReminder(message: AgentMessage): boolean {
-		return isWorkspaceModeContext(message) || this.#workspaceModeReminders.has(message);
-	}
-
-	/** Drop stale reminder rows from live history, queues, and the next-turn batch. */
-	#dropWorkspaceModeContext(): void {
-		const messages = this.agent.state.messages;
-		const filtered = messages.filter(message => !this.#isWorkspaceModeReminder(message));
-		if (filtered.length !== messages.length) this.agent.replaceMessages(filtered);
-		const steering = this.agent.peekSteeringQueue();
-		const followUp = this.agent.peekFollowUpQueue();
-		const filteredSteering = steering.filter(message => !this.#isWorkspaceModeReminder(message));
-		const filteredFollowUp = followUp.filter(message => !this.#isWorkspaceModeReminder(message));
-		if (filteredSteering.length !== steering.length || filteredFollowUp.length !== followUp.length) {
-			this.agent.replaceQueues(filteredSteering, filteredFollowUp);
-		}
-		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
-			message => !this.#isWorkspaceModeReminder(message),
-		);
 	}
 
 	setPlanModeState(state: PlanModeState | undefined): void {

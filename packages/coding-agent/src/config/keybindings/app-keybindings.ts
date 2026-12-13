@@ -13,7 +13,6 @@ interface AppKeybindings {
 	"app.display.reset": true;
 	"app.thinking.cycle": true;
 	"app.thinking.toggle": true;
-	"app.prompt.enhance": true;
 	"app.model.cycleForward": true;
 	"app.model.cycleBackward": true;
 	"app.model.select": true;
@@ -121,10 +120,6 @@ export const KEYBINDINGS = {
 	"app.thinking.toggle": {
 		defaultKeys: "alt+p",
 		description: "Toggle thinking mode",
-	},
-	"app.prompt.enhance": {
-		defaultKeys: "alt+u",
-		description: "Optimize the prompt draft",
 	},
 	"app.model.cycleForward": {
 		defaultKeys: "ctrl+p",

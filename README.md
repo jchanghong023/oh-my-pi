@@ -56,8 +56,6 @@ The install scripts check the downloaded binary's SHA-256 from the CNB release b
 
 This fork: Windows x64 · Linux glibc x64 · Bun ≥ 1.4.4 (source installs)
 
-> **Windows local builds (`bun run local`):** this maintainer command is separate from the install scripts above. It replaces `%LOCALAPPDATA%\omp\omp.exe` (or `%PI_INSTALL_DIR%\omp.exe`); when Windows denies replacing the running image in place, it renames the old image to `omp.exe.old.<uuid>` before publishing the new build. If it is interrupted between those steps, `omp.exe` can be missing and no error is shown. Before restoring, confirm `omp.exe` is absent and that the `.old.<uuid>` file matches that interrupted run by its timestamp, then rename it back to `omp.exe` (or rerun `bun run local` to publish a fresh build). Never rename it over an existing `omp.exe`. When the replacement cannot be rolled back, the command prints the recovery file path.
-
 **Homebrew, Bun, Nix, mise (upstream)**
 
 The entries below install upstream omp from `can1357/oh-my-pi`, not this fork.

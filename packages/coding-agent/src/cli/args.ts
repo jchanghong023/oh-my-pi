@@ -267,9 +267,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			config.set(result, optionalFlagTakes(config, next) ? args[++i] : undefined);
 		} else if (Object.hasOwn(BOOLEAN_FLAGS, arg)) {
 			result[BOOLEAN_FLAGS[arg]] = true;
-		} else if ((arg === "--profile" || arg === "-P" || arg === "--alias") && next !== undefined) {
+		} else if ((arg === "--profile" || arg === "--alias") && next !== undefined) {
 			// Normally stripped by `extractProfileFlags`; kept for direct parseArgs callers.
-			result[arg === "--alias" ? "alias" : "profile"] = args[++i];
+			result[arg === "--profile" ? "profile" : "alias"] = args[++i];
 		} else if (arg.startsWith("@")) {
 			const filePath = arg.slice(1);
 			const quote = filePath[0];

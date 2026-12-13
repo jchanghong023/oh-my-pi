@@ -9,7 +9,6 @@ import {
 	cfgDisplayToolActivity,
 	cfgTerminalProgramStatus,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { JOB_RESULT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
@@ -66,15 +65,6 @@ describe("libkitty end-to-end", () => {
 		const hits = rows.filter(row => row.includes("hi there omp"));
 		if (hits.length !== 1) dump("viewport after submit", rows);
 		expect(hits.length).toBe(1);
-	});
-
-	it("explains why a blank draft cannot be optimized", async () => {
-		const { mode, term } = fixture;
-		await mode.init({ suppressWelcomeIntro: true });
-		void mode.getUserInput();
-		await term.settle();
-		term.press("alt+u");
-		await term.waitFor(rows => rows.some(row => row.includes("requires a non-empty draft")));
 	});
 
 	it("keeps the whole buffer clean across non-overflowing width resizes", async () => {
@@ -834,72 +824,6 @@ describe("libkitty end-to-end", () => {
 			expect(mode.displayMode).toBe(display);
 		}
 		expect(changedFiles()).toEqual(newBatch);
-	});
-
-	it("opens the /tree details menu with keyboard input when inline mouse capture is off", async () => {
-		const { mode, term, session } = fixture;
-		const journal = session.sessionManager;
-		const root = journal.appendMessage({ role: "user", content: "Run the command", timestamp: 1 });
-		journal.appendMessage(assistant([{ type: "text", text: "Sibling branch" }]));
-		journal.branch(root);
-		journal.appendMessage(
-			assistant(
-				[{ type: "toolCall", id: "background-call", name: "bash", arguments: { command: "echo hi" } }],
-				"toolUse",
-			),
-		);
-		journal.appendMessage({
-			role: "toolResult",
-			toolCallId: "background-call",
-			toolName: "bash",
-			content: [{ type: "text", text: "Background start snapshot" }],
-			details: { async: { state: "running", jobId: "shell-1", type: "bash" } },
-			isError: false,
-			timestamp: 2,
-		});
-		session.replaceMessagesFromSessionContext(journal.buildSessionContext().messages);
-		await mode.init({ suppressWelcomeIntro: true });
-		void mode.getUserInput();
-		mode.keybindings.setUserBindings({
-			"app.tree.previousBranch": ["alt+enter", "alt+v", "alt+x"],
-			"app.tree.nextBranch": ["alt+i", "f1"],
-		});
-		await term.settle();
-
-		const openToolDetails = async () => {
-			term.type("/tree");
-			term.press("enter");
-			await term.waitFor(rows => rows.some(row => row.includes("Session Tree")));
-			term.press("alt+d");
-			await term.waitFor(rows => rows.some(row => row.includes("tool details menu")));
-			expect(term.engine.encodeMouse({ x: 0, y: 0 })).toBe("");
-
-			term.press("tab");
-			await term.waitFor(rows => rows.some(row => row.includes("Actions")));
-			term.press("enter");
-		};
-		await openToolDetails();
-		await term.waitFor(rows => rows.some(row => row.includes("Status: Background launch")));
-		expect(viewport().some(row => row.includes("Background start snapshot"))).toBe(true);
-
-		term.press("alt+x");
-		await term.waitFor(rows => rows.some(row => row.includes("›") && row.includes("Sibling branch")));
-		expect(viewport().some(row => row.includes("Status: Background launch"))).toBe(false);
-		term.press("escape");
-		await term.waitFor(rows => !rows.some(row => row.includes("Session Tree")));
-
-		journal.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
-			toolCallId: "background-call",
-			toolName: "bash",
-			result: {
-				content: [{ type: "text", text: "Shell's saved final output" }],
-				details: { async: { state: "failed", jobId: "shell-1", type: "bash" } },
-			},
-		});
-		await openToolDetails();
-		await term.waitFor(rows => rows.some(row => row.includes("Shell's saved final output")));
-		expect(viewport().some(row => row.includes("Status: Failed"))).toBe(true);
-		expect(viewport().some(row => row.includes("Background start snapshot"))).toBe(false);
 	});
 
 	it("keeps only the selected branch's compact diff after /tree navigation", async () => {

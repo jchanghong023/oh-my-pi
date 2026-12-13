@@ -4,8 +4,8 @@
  * One observable user contract — set a multiline objective, let the primary run finish,
  * independently review it, deliver a queued `user` continuation, clear/pause, and recover
  * after a genuine user turn — runs unchanged in Team and Vibe sessions. The
- * terminal shows the setting in live chat only, renders exactly one short Chinese
- * phase row, and exposes only the three review settings. The real `@smol`
+ * terminal shows the setting in live chat only and renders exactly one short
+ * Chinese phase row. The real `@smol`
  * side-request seam (`instrumentedCompleteSimple`) exercises review timing,
  * message roles, and which messages reach the session log end to end.
  */
@@ -15,7 +15,6 @@ import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as agentCore from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Context, ImageContent, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockCall, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import type { ExtensionUISelectItem } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -23,13 +22,7 @@ import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
-import type { TaskGoalConfig, TaskGoalPhase, TaskGoalVerdict } from "@oh-my-pi/pi-coding-agent/session/task-goal";
-import {
-	cfgTaskGoalIntervalSeconds,
-	cfgTaskGoalMaxRetries,
-	cfgTaskGoalReviewCount,
-	readTaskGoalConfig,
-} from "@oh-my-pi/pi-coding-agent/session/task-goal-settings";
+import type { TaskGoalPhase, TaskGoalVerdict } from "@oh-my-pi/pi-coding-agent/session/task-goal";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { isDocumentWorkMode } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
@@ -134,12 +127,6 @@ function installReviews(
 	}) as unknown as typeof agentCore.instrumentedCompleteSimple;
 	vi.spyOn(agentCore, "instrumentedCompleteSimple").mockImplementation(implementation);
 	return spy;
-}
-
-function configure(settings: Settings, config: Partial<TaskGoalConfig>): void {
-	if (config.reviewCount !== undefined) cfgTaskGoalReviewCount.override(settings, config.reviewCount);
-	if (config.intervalSeconds !== undefined) cfgTaskGoalIntervalSeconds.override(settings, config.intervalSeconds);
-	if (config.maxRetries !== undefined) cfgTaskGoalMaxRetries.override(settings, config.maxRetries);
 }
 
 async function waitUntil(predicate: () => boolean, description: string, timeoutMs = 5000): Promise<void> {
@@ -290,17 +277,15 @@ describe("InteractiveMode /task-goal", () => {
 		const empty = "Goal queue is empty.";
 
 		it.each([
-			{ name: "Team", variant: VARIANTS[0]!, extraReviews: 2 },
-			{ name: "Vibe", variant: VIBE_VARIANT, extraReviews: 0 },
-		])("$name: hands off only after all $extraReviews extra reviews", async ({ variant, extraReviews }) => {
+			{ name: "Team", variant: VARIANTS[0]! },
+			{ name: "Vibe", variant: VIBE_VARIANT },
+		])("$name: hands off after the first pass", async ({ variant }) => {
 			const releasePrimary = Promise.withResolvers<void>();
-			const acceptanceCount = extraReviews + 1;
-			const passes = Array.from({ length: acceptanceCount + 1 }, () => Promise.withResolvers<void>());
+			const passes = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
 			const primary = installPrimary(h, async call => {
 				if (call === 0) await releasePrimary.promise;
 				return `Finished delivery ${call + 1}.`;
 			});
-			configure(h.session.settings, { reviewCount: extraReviews, intervalSeconds: 0 });
 			await open(h, variant);
 			await h.session.sessionManager.ensureOnDisk();
 			const reviews = installReviews(async call => {
@@ -326,42 +311,34 @@ describe("InteractiveMode /task-goal", () => {
 				const before = await readSessionLog(h);
 				expect(before.jsonl).not.toContain("Document the importer");
 				expect(before.jsonl).not.toContain(last);
-				for (let i = 0; i < acceptanceCount; i++) {
-					await waitUntil(() => reviews.calls.length > i, `review ${i + 1} of the first goal`);
-					expect(reviews.calls[i]!.prompt).toContain(first);
-					expect(reviews.calls[i]!.prompt).not.toContain("Document the importer");
-					expect(reviews.calls[i]!.prompt).not.toContain(last);
-					expect(primary.calls).toHaveLength(1);
-					expect(userTexts(h.session)).toEqual([first]);
-					if (extraReviews === 0) {
-						h.term.type("x");
-						await waitUntil(() => h.mode.composer.text() === "x", "the unsubmitted draft");
-					}
-					passes[i]!.resolve();
-				}
+				await waitUntil(() => reviews.calls.length > 0, "the first goal's review");
+				expect(reviews.calls[0]!.prompt).toContain(first);
+				expect(reviews.calls[0]!.prompt).not.toContain("Document the importer");
+				expect(reviews.calls[0]!.prompt).not.toContain(last);
+				expect(primary.calls).toHaveLength(1);
+				expect(userTexts(h.session)).toEqual([first]);
+				h.term.type("x");
+				await waitUntil(() => h.mode.composer.text() === "x", "the unsubmitted draft");
+				passes[0]!.resolve();
 
-				if (extraReviews === 0) {
-					// Clearing a draft is not a new turn and must be enough to unblock the handoff.
-					await waitForStatus(h, "目标已完成");
-					expect(primary.calls).toHaveLength(1);
-					expect(h.mode.composer.text()).toBe("x");
-					h.term.press("backspace");
-				}
-				await waitUntil(() => reviews.calls.length > acceptanceCount, "the next goal's initial review");
+				// Clearing a draft is not a new turn and must be enough to unblock the handoff.
+				await waitForStatus(h, "目标已完成");
+				expect(primary.calls).toHaveLength(1);
+				expect(h.mode.composer.text()).toBe("x");
+				h.term.press("backspace");
+				await waitUntil(() => reviews.calls.length > 1, "the next goal's initial review");
 				expect(primary.calls).toHaveLength(2);
 				expect(callUserTexts(primary.calls[1]!).at(-1)).toBe(next);
 				expect(userTexts(h.session)).toEqual([first, next]);
-				const nextReview = reviews.calls[acceptanceCount]!.prompt;
+				const nextReview = reviews.calls[1]!.prompt;
 				expect(nextReview).toContain(next);
 				expect(nextReview).toContain("Finished delivery 2.");
 				expect(nextReview).not.toContain(first);
 				expect(nextReview).not.toContain(last);
 
-				passes[acceptanceCount]!.resolve();
-				await waitUntil(
-					() => reviews.calls.length === acceptanceCount * 3,
-					"the three goals to get their own complete review sequences",
-				);
+				passes[1]!.resolve();
+				await waitUntil(() => reviews.calls.length === 3, "all three goals to get one acceptance each");
+				passes[2]!.resolve();
 				await waitForStatus(h, "目标已完成");
 				expect(primary.calls.map(call => callUserTexts(call).at(-1))).toEqual([first, next, last]);
 				expect(userTexts(h.session)).toEqual([first, next, last]);
@@ -382,7 +359,6 @@ describe("InteractiveMode /task-goal", () => {
 			const passed = Promise.withResolvers<void>();
 			const preparing = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			configure(h.session.settings, { reviewCount: 0 });
 			await open(h, VIBE_VARIANT);
 			installReviews(async () => {
 				await passed.promise;
@@ -415,7 +391,6 @@ describe("InteractiveMode /task-goal", () => {
 			const interruptedPass = Promise.withResolvers<void>();
 			const finalPass = Promise.withResolvers<void>();
 			const primary = immediatePrimary(h);
-			configure(h.session.settings, { reviewCount: 0 });
 			await open(h, VIBE_VARIANT);
 			const reviews = installReviews(async call => {
 				if (call === 1) await interruptedPass.promise;
@@ -440,7 +415,7 @@ describe("InteractiveMode /task-goal", () => {
 				expect(primary.calls).toHaveLength(1);
 
 				await submit(h, "Continue the importer work.");
-				await waitForStatus(h, "待复核");
+				await waitForStatus(h, "待验收");
 				expect(primary.calls).toHaveLength(2);
 				await submit(h, "Check the remaining acceptance criteria.");
 				await waitUntil(() => reviews.calls.length === 4, "the review after missing-item work");
@@ -467,7 +442,6 @@ describe("InteractiveMode /task-goal", () => {
 				const latePass = Promise.withResolvers<void>();
 				const primary = immediatePrimary(h);
 				const replacement = "Publish the revised import guide.";
-				configure(h.session.settings, { reviewCount: 0 });
 				await open(h, VIBE_VARIANT);
 				const reviews = installReviews(async call => {
 					if (call === 1) await latePass.promise;
@@ -567,7 +541,6 @@ describe("InteractiveMode /task-goal", () => {
 				session: worker,
 			});
 			try {
-				configure(h.session.settings, { reviewCount: 0 });
 				await open(h, VARIANTS[0]!);
 				installReviews(async call => {
 					if (call === 1) await latePass.promise;
@@ -605,11 +578,10 @@ describe("InteractiveMode /task-goal", () => {
 
 	it("starts acceptance over when a scheduled main run finishes while a worker view is open", async () => {
 		const primary = installPrimary(h, call => `Completed main run ${call + 1}.`);
-		const releaseExtra = Promise.withResolvers<void>();
-		configure(h.session.settings, { reviewCount: 1, intervalSeconds: 1 });
+		const firstReview = Promise.withResolvers<void>();
 		await open(h, VARIANTS[0]!);
 		const reviews = installReviews(async call => {
-			if (call === 3) await releaseExtra.promise;
+			if (call === 1) await firstReview.promise;
 			return { kind: "pass" };
 		});
 		const worker = new AgentSession({
@@ -630,7 +602,7 @@ describe("InteractiveMode /task-goal", () => {
 		const schedule = h.session.scheduledPrompts;
 		try {
 			await h.session.setTaskGoal("Ship the importer.");
-			await waitForStatus(h, /复核 1\/1/);
+			await waitForState(h, "checking");
 			await h.mode.focusAgentSession(ref.id);
 			expect(h.mode.viewSession).toBe(worker);
 
@@ -640,98 +612,26 @@ describe("InteractiveMode /task-goal", () => {
 			await waitUntil(() => primary.calls.length === 2, "scheduled work in the main session");
 			await h.session.waitForIdle();
 			expect(userTexts(h.session)).toContain(scheduledText);
+			// The check held while detached is stale and can never complete the goal.
+			expect(reviews.calls[0]!.signal?.aborted).toBe(true);
 			expect(reviews.calls).toHaveLength(1);
 
+			firstReview.resolve();
 			await h.mode.unfocusSession();
-			await waitUntil(() => reviews.calls.length >= 2, "fresh initial acceptance");
-			await waitForStatus(h, /复核 1\/1/);
-			expect(reviews.calls[1]!.prompt).toContain("Completed main run 2.");
-			expect(h.session.taskGoalState?.phase).not.toBe("complete");
-
-			releaseExtra.resolve();
 			await waitForState(h, "complete");
-			expect(reviews.calls).toHaveLength(3);
+			expect(reviews.calls).toHaveLength(2);
+			expect(reviews.calls[1]!.prompt).toContain("Completed main run 2.");
 		} finally {
 			schedule.stop();
-			releaseExtra.resolve();
+			firstReview.resolve();
 			await h.mode.unfocusSession();
 			registry.unregister(ref.id, ref);
 			await worker.dispose();
 		}
 	});
 
-	it("shows exactly the three review settings and applies edits to the next review sequence", async () => {
-		const objective = "Keep the release train green.";
-		immediatePrimary(h);
-		// Defaults: two extra reviews, 30s apart, one retry.
-		expect(readTaskGoalConfig(h.session.settings)).toEqual({ reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
-		const second = Promise.withResolvers<void>();
-		await open(h, VIBE_VARIANT);
-		const reviews = installReviews(async call => {
-			if (call === 1) return { kind: "pass" };
-			await second.promise;
-			return { kind: "pass" };
-		});
-
-		// `/task-goal config` renders one selector whose options are exactly the three settings.
-		const selector = vi.spyOn(h.mode, "showHookSelector");
-		const opening = submit(h, "/task-goal config");
-		await h.term.waitFor(rows => rows.some(row => row.includes("Task goal checks")));
-		const options = (selector.mock.calls.at(-1)?.[1] ?? []).map((item: ExtensionUISelectItem) =>
-			typeof item === "string" ? item : item.label,
-		);
-		expect(options).toHaveLength(3);
-		expect(options[0]).toContain("Extra reviews");
-		expect(options[1]).toContain("Review interval (seconds)");
-		expect(options[2]).toContain("Review retries");
-		const rows = await waitForStatus(h, "Extra reviews: 2");
-		expect(rows.filter(row => row.includes("Extra reviews:")).length).toBe(1);
-		expect(rows.filter(row => row.includes("Review interval (seconds):")).length).toBe(1);
-		expect(rows.filter(row => row.includes("Review retries:")).length).toBe(1);
-		await pressEscape(h);
-		await opening;
-		await h.term.waitFor(rows => !rows.some(row => row.includes("Task goal checks")));
-
-		await submit(h, "/task-goal set " + objective);
-		const waiting = await waitForState(h, "waiting");
-		expect(waiting.review?.config.reviewCount).toBe(2);
-		await waitForStatus(h, /复核 1\/2 · \d+秒/);
-
-		// Edit through the real dialog while the sequence waits: choose "Extra reviews",
-		// type 0 over the empty field (the current value is only shown as a placeholder),
-		// and submit. The locked sequence keeps its snapshot.
-		const editing = submit(h, "/task-goal config");
-		await h.term.waitFor(rows => rows.some(row => row.includes("Task goal checks")));
-		h.term.press("enter");
-		await h.term.waitFor(rows => rows.some(row => row.includes("Extra reviews (0–10)")));
-		h.term.type("0");
-		h.term.press("enter");
-		await editing;
-		await h.term.waitFor(rows => !rows.some(row => row.includes("Extra reviews (0–10)")));
-		await waitUntil(
-			() => readTaskGoalConfig(h.session.settings).reviewCount === 0,
-			"the dialog to save the extra-review count",
-		);
-		await h.term.waitFor(rows =>
-			rows.some(row => row.includes("Task goal checks: extra reviews 0, interval 30s, retries 1")),
-		);
-		expect(h.session.taskGoalState?.review?.config.reviewCount).toBe(2);
-		await waitForStatus(h, /复核 1\/2 · \d+秒/);
-
-		// Pause the locked waiting sequence, then a genuine user turn starts a fresh sequence
-		// that picks up the new zero-extra-review config and completes on its first pass.
-		await pressEscape(h);
-		await waitForState(h, "paused");
-		await submit(h, "Please continue from the paused goal.");
-		await waitUntil(() => reviews.calls.length === 2, "the new sequence's first review");
-		second.resolve();
-		await waitForState(h, "complete");
-		await waitForStatus(h, "目标已完成");
-	});
-
 	it("pauses the goal when Esc cancels model retry backoff and resumes only on manual input", async () => {
 		cfgRetryEnabled.override(h.session.settings, true);
-		configure(h.session.settings, { reviewCount: 0 });
 		await open(h, VIBE_VARIANT);
 		const mock = createMockModel({
 			responses: [
@@ -794,7 +694,6 @@ describe("InteractiveMode /task-goal", () => {
 			return finalReply;
 		});
 		const reviewGate = Promise.withResolvers<void>();
-		configure(h.session.settings, { reviewCount: 0 });
 		await open(h, variant);
 		const reviews = installReviews(async call => {
 			if (call === 1) {
@@ -876,7 +775,6 @@ describe("InteractiveMode /task-goal", () => {
 				}
 				return "Release notes drafted.";
 			});
-			configure(h.session.settings, { reviewCount: 0 });
 			await open(h, variant);
 			const reviews = installReviews(() => ({ kind: "pass" }));
 
@@ -916,13 +814,12 @@ describe("InteractiveMode /task-goal", () => {
 	);
 
 	it.each(VARIANTS)(
-		"$name: Esc pauses while reviewing and a delivered user turn starts a fresh review after its run",
+		"$name: Esc pauses while checking and a delivered user turn completes on the fresh pass",
 		async variant => {
 			const startedReview = Promise.withResolvers<void>();
 			const firstReview = Promise.withResolvers<void>();
 			const nextReview = Promise.withResolvers<void>();
 			const primary = immediatePrimary(h);
-			configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
 			await open(h, variant);
 			const reviews = installReviews(async call => {
 				if (call === 1) {
@@ -954,45 +851,12 @@ describe("InteractiveMode /task-goal", () => {
 			// A genuine user turn lifts the manual pause; only its final idle starts a fresh review.
 			await submit(h, "I have more context for the goal.");
 			await waitUntil(() => reviews.calls.length === 2, "the fresh review");
-			const checking = await waitForState(h, "checking");
-			expect(checking.review?.passed ?? 0).toBe(0);
+			await waitForState(h, "checking");
 			nextReview.resolve();
-			await waitForState(h, "waiting");
-			await waitForStatus(h, /复核 1\/2 · \d+秒/);
+			await waitForState(h, "complete");
+			await waitForStatus(h, "目标已完成");
 		},
 	);
-
-	it.each(VARIANTS)("$name: Esc pauses a scheduled review deadline and the countdown stops", async variant => {
-		immediatePrimary(h);
-		// A 3s interval (not the 30s default) so the captured deadline itself can
-		// pass inside the test: only then does "no second review" prove the timer
-		// was cancelled rather than merely not due yet.
-		configure(h.session.settings, { reviewCount: 2, intervalSeconds: 3 });
-		await open(h, variant);
-		// A paused loop is armed alongside: Esc must pause the goal, not the loop.
-		h.mode.loopModeEnabled = true;
-		h.mode.pauseLoop();
-		expect(h.mode.loopModePaused).toBe(true);
-		const reviews = installReviews(call => (call === 1 ? { kind: "pass" } : undefined));
-
-		await submit(h, "/task-goal set Keep the checks green.");
-		await waitForState(h, "waiting");
-		const dueAt = h.session.taskGoalState?.review?.dueAt;
-		expect(dueAt).toBeDefined();
-		await waitForStatus(h, /复核 1\/2 · \d+秒/);
-		expect(reviews.calls).toHaveLength(1);
-
-		await pressEscape(h);
-		await waitForState(h, "paused");
-		await waitForStatus(h, "目标已暂停");
-		await waitUntil(() => !h.term.screen().some(row => row.includes("复核 1/2")), "the countdown to clear");
-		await waitUntil(() => Date.now() >= dueAt! + 250, "the captured review deadline to pass");
-		expect(h.session.taskGoalState?.phase).toBe("paused");
-		expect(reviews.calls).toHaveLength(1);
-		// The already-paused loop is untouched by the goal pause.
-		expect(h.mode.loopModeEnabled).toBe(true);
-		expect(h.mode.loopModePaused).toBe(true);
-	});
 
 	it.each(VARIANTS)(
 		"$name: Esc stops an active primary turn, keeps the goal paused, then a delivered user turn re-reviews",
@@ -1014,7 +878,6 @@ describe("InteractiveMode /task-goal", () => {
 				return { content: ["User turn answered."] };
 			};
 			h.session.agent.streamFn = primary.stream;
-			configure(h.session.settings, { reviewCount: 0 });
 			await open(h, variant);
 			const reviews = installReviews(() => ({ kind: "pass" }));
 
@@ -1046,37 +909,43 @@ describe("InteractiveMode /task-goal", () => {
 
 	it("yields its optional stage on a narrow terminal without displacing a higher-priority status", async () => {
 		immediatePrimary(h);
-		configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30 });
 		await open(h, VIBE_VARIANT);
-		installReviews(call => (call === 1 ? { kind: "pass" } : undefined));
+		const firstReview = Promise.withResolvers<void>();
+		installReviews(async () => {
+			await firstReview.promise;
+			return { kind: "pass" };
+		});
 		h.mode.setHookStatus("aa-priority", "PRIORITY KEEP");
 		await waitForStatus(h, "PRIORITY KEEP");
 
-		await submit(h, "/task-goal set " + "A long objective with many acceptance details. ".repeat(8));
-		await waitForState(h, "waiting");
-		// With room, the exact short label shows once and never repeats the objective.
-		const wideRows = await waitForStatus(h, /复核 1\/2 · \d+秒/);
-		const wideStatusRows = wideRows.filter(row => row.includes("复核 1/2"));
-		expect(wideStatusRows).toHaveLength(1);
-		expect(wideStatusRows[0]!.length).toBeLessThanOrEqual(120);
-		expect(wideStatusRows[0]).toMatch(/复核 1\/2 · \d+秒/);
-		expect(wideStatusRows[0]).not.toContain("acceptance details");
-		const widePriorityRows = wideRows.filter(row => row.includes("PRIORITY KEEP"));
-		expect(widePriorityRows).toHaveLength(1);
+		try {
+			await submit(h, "/task-goal set " + "A long objective with many acceptance details. ".repeat(8));
+			await waitForState(h, "checking");
+			// With room, the exact short label shows once and never repeats the objective.
+			const wideRows = await waitForStatus(h, "监督验收中");
+			const wideStatusRows = wideRows.filter(row => row.includes("监督验收中"));
+			expect(wideStatusRows).toHaveLength(1);
+			expect(wideStatusRows[0]!.length).toBeLessThanOrEqual(120);
+			expect(wideStatusRows[0]).not.toContain("acceptance details");
+			const widePriorityRows = wideRows.filter(row => row.includes("PRIORITY KEEP"));
+			expect(widePriorityRows).toHaveLength(1);
 
-		h.term.resize(80, 24);
-		await h.term.settle();
-		const rows = h.term.screen();
-		// At this width the lowest-priority optional stage yields entirely instead
-		// of wrapping or growing: not even a truncated fragment remains.
-		expect(rows.some(row => row.includes("复核"))).toBe(false);
-		expect(rows.every(row => row.length <= 80)).toBe(true);
-		// The existing higher-priority fact is not displaced by the yielded stage:
-		// exactly its one row remains.
-		const priorityRows = rows.filter(row => row.includes("PRIORITY KEEP"));
-		expect(priorityRows).toHaveLength(widePriorityRows.length);
-		expect(priorityRows[0]!.length).toBeLessThanOrEqual(80);
-		expect(rows.filter(row => row.includes("复核 1/2") || row.includes("PRIORITY KEEP"))).toHaveLength(1);
+			h.term.resize(80, 24);
+			await h.term.settle();
+			const rows = h.term.screen();
+			// At this width the lowest-priority optional stage yields entirely instead
+			// of wrapping or growing: not even a truncated fragment remains.
+			expect(rows.some(row => row.includes("监督验收中"))).toBe(false);
+			expect(rows.every(row => row.length <= 80)).toBe(true);
+			// The existing higher-priority fact is not displaced by the yielded stage:
+			// exactly its one row remains.
+			const priorityRows = rows.filter(row => row.includes("PRIORITY KEEP"));
+			expect(priorityRows).toHaveLength(widePriorityRows.length);
+			expect(priorityRows[0]!.length).toBeLessThanOrEqual(80);
+			expect(rows.filter(row => row.includes("监督验收中") || row.includes("PRIORITY KEEP"))).toHaveLength(1);
+		} finally {
+			firstReview.resolve();
+		}
 	});
 
 	it("does nothing without a target and clear withdraws an undelivered replacement", async () => {
@@ -1100,7 +969,7 @@ describe("InteractiveMode /task-goal", () => {
 		expect(h.session.taskGoalState).toBeUndefined();
 		expect(reviews.calls).toHaveLength(0);
 		const before = h.term.screen().join("\n");
-		for (const literal of ["目标执行中", "监督验收中", "待复核", "目标已暂停", "目标已完成"]) {
+		for (const literal of ["目标执行中", "监督验收中", "待验收", "目标已暂停", "目标已完成"]) {
 			expect(before).not.toContain(literal);
 		}
 		await submit(h, "/task-goal clear");
@@ -1139,7 +1008,6 @@ describe("InteractiveMode /task-goal", () => {
 	it("clear during an in-flight review suppresses the late verdict", async () => {
 		const gate = Promise.withResolvers<void>();
 		const primary = immediatePrimary(h);
-		configure(h.session.settings, { reviewCount: 0 });
 		await open(h, VIBE_VARIANT);
 		const reviews = installReviews(async () => {
 			await gate.promise;
@@ -1167,7 +1035,6 @@ describe("InteractiveMode /task-goal", () => {
 			const confirmationRequest = "Please confirm: should I proceed with the release?";
 			const finalReply = "The release is published.";
 			const primary = installPrimary(h, call => (call === 0 ? confirmationRequest : finalReply));
-			configure(h.session.settings, { reviewCount: 0 });
 			await open(h, variant);
 			const reviews = installReviews(call => (call === 1 ? { kind: "authorization" } : { kind: "pass" }));
 			const approvalDialog = vi.spyOn(h.mode, "showHookConfirm");
@@ -1200,7 +1067,6 @@ describe("InteractiveMode /task-goal", () => {
 
 	it("refuses /task-goal set inside plan mode without creating a goal or leaving plan mode", async () => {
 		immediatePrimary(h);
-		configure(h.session.settings, { reviewCount: 0 });
 		await open(h, ORDINARY_VARIANT);
 		installReviews(() => ({ kind: "pass" }));
 
@@ -1221,7 +1087,7 @@ describe("InteractiveMode /task-goal", () => {
 		const showWarning = vi.spyOn(h.mode, "showWarning");
 		for (const workMode of [undefined, "requirements", "solution"] as const) {
 			if (workMode) await h.mode.handleVibeModeCommand(undefined, undefined, workMode);
-			for (const command of ["/task-goal set Do not send", "/task-goal clear", "/task-goal config"]) {
+			for (const command of ["/task-goal set Do not send", "/task-goal clear"]) {
 				await submit(h, command);
 				expect(showWarning).toHaveBeenLastCalledWith("/task-goal requires the /team or /vibe main session.");
 			}
@@ -1241,7 +1107,6 @@ describe("InteractiveMode /task-goal", () => {
 			}
 			return "Implemented the objective.";
 		});
-		configure(h.session.settings, { reviewCount: 0 });
 		await open(h, VIBE_VARIANT);
 		installReviews(() => ({ kind: "pass" }));
 		const showWarning = vi.spyOn(h.mode, "showWarning");
@@ -1281,7 +1146,6 @@ describe("InteractiveMode /task-goal", () => {
 		const upstreamObjective = "Publish the release notes.";
 		const taskObjective = "Verify the importer test coverage.";
 		immediatePrimary(h);
-		configure(h.session.settings, { reviewCount: 0 });
 		await open(h, ORDINARY_VARIANT);
 		const reviews = installReviews(() => ({ kind: "pass" }));
 
@@ -1307,7 +1171,6 @@ describe("InteractiveMode /task-goal", () => {
 		const startedReview = Promise.withResolvers<void>();
 		const firstReview = Promise.withResolvers<void>();
 		immediatePrimary(h);
-		configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
 		await open(h, VIBE_VARIANT);
 		h.mode.loopModeEnabled = true;
 		h.mode.pauseLoop();
@@ -1339,39 +1202,31 @@ describe("InteractiveMode /task-goal", () => {
 	});
 
 	it.each([
-		{ phase: "checking", mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "paused" },
-		{ phase: "checking", mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "enabled idle" },
-		{ phase: "waiting", mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "paused" },
-		{ phase: "waiting", mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "enabled idle" },
-		{ phase: "checking", mode: "Python", draft: "$ print('keep-this-draft')", flag: "isPythonMode", loop: "paused" },
-		{ phase: "checking", mode: "btw", draft: "? keep this draft", flag: "isBtwMode", loop: "paused" },
+		{ mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "paused" },
+		{ mode: "Bash", draft: "!echo keep-this-draft", flag: "isBashMode", loop: "enabled idle" },
+		{ mode: "Python", draft: "$ print('keep-this-draft')", flag: "isPythonMode", loop: "paused" },
+		{ mode: "btw", draft: "? keep this draft", flag: "isBtwMode", loop: "paused" },
 	] as const)(
-		"Vibe: one Esc pauses a $phase goal over a $mode draft with a $loop loop, keeping its text and mode",
-		async ({ phase, draft, flag, loop }) => {
+		"Vibe: one Esc pauses a checking goal over a $mode draft with a $loop loop, keeping its text and mode",
+		async ({ draft, flag, loop }) => {
 			const startedReview = Promise.withResolvers<void>();
 			const firstReview = Promise.withResolvers<void>();
 			const primary = immediatePrimary(h);
-			configure(h.session.settings, { reviewCount: 2, intervalSeconds: 30, maxRetries: 1 });
 			await open(h, VIBE_VARIANT);
 			const reviews = installReviews(async call => {
 				if (call === 1) {
 					startedReview.resolve();
-					if (phase === "checking") await firstReview.promise;
+					await firstReview.promise;
 				}
 				return { kind: "pass" };
 			});
 
 			await submit(h, "/task-goal set Keep the checks green.");
-			if (phase === "checking") {
-				await startedReview.promise;
-				await waitForState(h, "checking");
-				await waitForStatus(h, "监督验收中");
-			} else {
-				await waitForState(h, "waiting");
-				await waitForStatus(h, /复核 1\/2 · \d+秒/);
-			}
+			await startedReview.promise;
+			await waitForState(h, "checking");
+			await waitForStatus(h, "监督验收中");
 			expect(reviews.calls).toHaveLength(1);
-			// Arm loop mode only once the goal is already checking/waiting, so the set
+			// Arm loop mode only once the goal is already checking, so the set
 			// command cannot capture a loop body: either a paused loop or an idle one.
 			h.mode.loopModeEnabled = true;
 			if (loop === "paused") h.mode.pauseLoop();
@@ -1384,7 +1239,7 @@ describe("InteractiveMode /task-goal", () => {
 			expect(h.mode.composer.text()).toBe(draft);
 			expect(h.mode[flag]).toBe(true);
 
-			// A single Esc pauses the goal and aborts its in-flight check or countdown; the
+			// A single Esc pauses the goal and aborts its in-flight check; the
 			// draft and its mode survive instead of being cleared as an orphaned command.
 			await pressEscape(h);
 			const paused = await waitForState(h, "paused");
@@ -1397,25 +1252,20 @@ describe("InteractiveMode /task-goal", () => {
 			expect(h.mode.loopModeEnabled).toBe(true);
 			expect(h.mode.loopModePaused).toBe(loopWasPaused);
 			expect(primary.calls).toHaveLength(1);
-			if (phase === "checking") {
-				expect(reviews.calls[0]!.signal?.aborted).toBe(true);
-				firstReview.resolve();
-			} else {
-				await waitUntil(() => !h.term.screen().some(row => row.includes("复核 1/2")), "the countdown to clear");
-			}
+			expect(reviews.calls[0]!.signal?.aborted).toBe(true);
+			firstReview.resolve();
 			await h.term.settle();
 			expect(h.session.taskGoalState?.phase).toBe("paused");
 			expect(h.mode.composer.text()).toBe(draft);
 			expect(h.mode[flag]).toBe(true);
 			expect(h.mode.loopModePaused).toBe(loopWasPaused);
-			// The late checking verdict and the cancelled countdown start no new review.
+			// The late checking verdict starts no new review.
 			expect(reviews.calls).toHaveLength(1);
 		},
 	);
 
-	it("refuses image drafts for set, config and clear without changing the goal or losing the draft", async () => {
+	it("refuses image drafts for set and clear without changing the goal or losing the draft", async () => {
 		immediatePrimary(h);
-		configure(h.session.settings, { reviewCount: 0 });
 		await open(h, VIBE_VARIANT);
 		installReviews(() => ({ kind: "pass" }));
 		await submit(h, "/task-goal set Original target.");
@@ -1437,17 +1287,9 @@ describe("InteractiveMode /task-goal", () => {
 		expect(h.session.taskGoalState?.objective).toBe("Original target.");
 		expectDraftBack("/task-goal set Replacement target.");
 
-		// Image-carrying config: no selector opens and the settings are untouched.
-		const configBefore = readTaskGoalConfig(h.session.settings);
-		await submitWithImage(h, "/task-goal config", image, link);
-		await waitUntil(() => warningCount() === 2, "the second image refusal warning");
-		expect(h.term.screen().some(row => row.includes("Task goal checks"))).toBe(false);
-		expect(readTaskGoalConfig(h.session.settings)).toEqual(configBefore);
-		expectDraftBack("/task-goal config");
-
 		// Image-carrying clear: the goal survives and no cleared status is shown.
 		await submitWithImage(h, "/task-goal clear", image, link);
-		await waitUntil(() => warningCount() === 3, "the third image refusal warning");
+		await waitUntil(() => warningCount() === 2, "the second image refusal warning");
 		expect(h.session.taskGoalState?.objective).toBe("Original target.");
 		expect(h.term.text()).not.toContain("Task goal cleared.");
 		expectDraftBack("/task-goal clear");
@@ -1455,7 +1297,6 @@ describe("InteractiveMode /task-goal", () => {
 
 	it("rejects clear with arguments and bare /task-goal, then a plain clear works", async () => {
 		immediatePrimary(h);
-		configure(h.session.settings, { reviewCount: 0 });
 		await open(h, VIBE_VARIANT);
 		installReviews(() => ({ kind: "pass" }));
 		await submit(h, "/task-goal set Original target.");
@@ -1466,7 +1307,7 @@ describe("InteractiveMode /task-goal", () => {
 		expect(h.session.taskGoalState?.objective).toBe("Original target.");
 
 		await submit(h, "/task-goal");
-		await waitForStatus(h, "Usage: /task-goal set <objective> | clear | config");
+		await waitForStatus(h, "Usage: /task-goal set <objective> | clear");
 		expect(h.session.taskGoalState?.objective).toBe("Original target.");
 
 		await submit(h, "/task-goal clear");

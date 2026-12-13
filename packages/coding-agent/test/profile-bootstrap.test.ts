@@ -72,8 +72,8 @@ describe("extractProfileFlags", () => {
 	});
 
 	it("selects a leading global profile without losing a command after a bare optional flag", () => {
-		const args = ["-P", "child", "--profile=other", "--alias=child-alias"];
-		const extracted = extractProfileFlags(["--resume", "-P", "work", "grep", ...args]);
+		const args = ["--profile", "child", "--profile=other", "--alias=child-alias"];
+		const extracted = extractProfileFlags(["--resume", "--profile", "work", "grep", ...args]);
 		expect(extracted.profile).toBe("work");
 		expect(extracted.aliasName).toBeUndefined();
 		expect(resolveCliArgv(extracted.argv)).toEqual({ argv: ["grep", ...args] });
@@ -104,26 +104,8 @@ describe("extractProfileFlags", () => {
 		expect(extractProfileFlags([flag, ...profile])).toEqual({ argv: [flag], profile: "work", aliasName: undefined });
 	});
 
-	it("accepts -P as a --profile alias", () => {
-		expect(extractProfileFlags(["-P", "work", "follow up"])).toEqual({
-			argv: ["follow up"],
-			profile: "work",
-			aliasName: undefined,
-		});
-		expect(parseArgs(["-P", "work"]).profile).toBe("work");
-		expect(() => extractProfileFlags(["-P", "--version"])).toThrow("-P requires a profile name");
-		// `--`, subcommand-owned args, and string-flag values keep their meaning.
-		expect(extractProfileFlags(["grep", "-P", "work"])).toEqual({
-			argv: ["grep", "-P", "work"],
-			profile: undefined,
-			aliasName: undefined,
-		});
-		expect(extractProfileFlags(["--", "-P", "work"]).profile).toBeUndefined();
-		expect(extractProfileFlags(["--system-prompt", "-P", "work"]).profile).toBeUndefined();
-	});
-
-	it("selects -P after an extension-owned --skill without consuming the prompt", () => {
-		const extracted = extractProfileFlags(["--skill", "-P", "work", "follow up"]);
+	it("selects a leading profile after an extension-owned --skill without consuming the prompt", () => {
+		const extracted = extractProfileFlags(["--skill", "--profile", "work", "follow up"]);
 		expect(extracted.profile).toBe("work");
 		const parsed = parseArgs(extracted.argv, new Map([["skill", { type: "boolean" }]]));
 		expect(parsed.unknownFlags.get("skill")).toBe(true);
