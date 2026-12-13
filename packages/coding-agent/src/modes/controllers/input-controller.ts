@@ -244,6 +244,7 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"plan",
 	"vibe",
 	...WORK_MODE_IDS,
+	"precise",
 	"goal",
 	"goal-autopilot",
 	"goal-queue",

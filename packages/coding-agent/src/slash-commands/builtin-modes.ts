@@ -282,6 +282,8 @@ const GOAL_MODE_SLASH_COMMAND: SlashCommandSpec = {
 	getTuiAutocompleteDescription: runtime => {
 		if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 		if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
+		if (runtime.ctx.vibeModeEnabled) return "Goal: blocked by vibe mode";
+		if (runtime.ctx.preciseModeEnabled) return "Goal: blocked by precise mode";
 		const state = runtime.ctx.session.getGoalModeState();
 		return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
 	},
@@ -302,7 +304,8 @@ function vibeModeToggle(workModeId?: WorkModeId): SlashCommandSpec {
 			const state = ctx.session.getVibeModeState();
 			if (state?.enabled && state.workModeId === workModeId) return `${label}: on`;
 			if (ctx.planModeEnabled) return `${label}: blocked by plan mode`;
-			if (ctx.goalModeEnabled) return `${label}: blocked by goal mode`;
+			if (ctx.preciseModeEnabled) return `${label}: blocked by precise mode`;
+			if (ctx.goalModeEnabled || ctx.goalModePaused) return `${label}: blocked by goal mode`;
 			return `${label}: off`;
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) =>
@@ -492,9 +495,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				const planFile = runtime.ctx.planModePlanFilePath;
 				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
-			if (runtime.ctx.goalModeEnabled) return "Plan: blocked by goal mode";
 			const taskGoal = runtime.ctx.session.taskGoalState;
 			if (taskGoal && taskGoal.phase !== "complete") return "Plan: blocked by task-goal";
+			if (runtime.ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
+			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
+			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
 			return "Plan: off";
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
@@ -510,6 +515,21 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	vibeModeToggle(),
 	...WORK_MODE_IDS.map(vibeModeToggle),
 	GOAL_MODE_SLASH_COMMAND,
+	{
+		name: "precise",
+		icon: "precise",
+		description: "Toggle precise mode (auto-continues when Jev detects cut corners)",
+		inlineHint: "[prompt]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			if (runtime.ctx.preciseModeEnabled) return "Precise: on";
+			if (runtime.ctx.planModeEnabled) return "Precise: blocked by plan mode";
+			if (runtime.ctx.vibeModeEnabled) return "Precise: blocked by vibe mode";
+			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Precise: blocked by goal mode";
+			return "Precise: off";
+		},
+		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePreciseModeCommand(prompt, input)),
+	},
 	{
 		name: "goal-queue",
 		icon: "goal",
