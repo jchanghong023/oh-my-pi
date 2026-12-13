@@ -664,8 +664,8 @@ async function writeLinesToFile(target: string, lines: readonly string[]): Promi
 /** Stage of one session delete a diagnostic record reports. */
 type SessionDeleteStage = "transcript" | "artifacts" | "backup";
 
-/** How one session delete ended; `partial` is a removed transcript whose cleanup failed. */
-type SessionDeleteResult = "success" | "failed" | "partial";
+/** How one session delete ended; `partial` is failed cleanup, `unknown` is unverified cleanup. */
+type SessionDeleteResult = "success" | "failed" | "partial" | "unknown";
 
 /**
  * Record one stage of a session delete. Every record of one delete carries the
@@ -682,6 +682,7 @@ function logSessionDeleteStage(
 	const context = { operationId, stage, result, elapsedMs: Math.round(performance.now() - startedAt) };
 	if (result === "success") logger.debug("Session delete completed", context);
 	else if (result === "partial") logger.warn("Session delete removed the transcript but not its cleanup", context);
+	else if (result === "unknown") logger.warn("Session deleted but backup cleanup could not be verified", context);
 	else logger.warn("Session delete failed before removing the transcript", context);
 }
 
@@ -1206,13 +1207,23 @@ export class FileSessionStorage implements SessionStorage {
 		// picker scan would otherwise resurrect the deleted session from the
 		// newest stale backup (#11499). Best-effort — a locked file warns
 		// instead of failing the delete the user asked for.
-		const base = path.basename(sessionPath);
+		const dir = path.dirname(sessionPath);
+		const backupPrefix = `${path.basename(sessionPath)}.`;
+		let entries: fs.Dirent[];
+		try {
+			entries = await fsp.readdir(dir, { withFileTypes: true });
+		} catch (err) {
+			logSessionDeleteStage(operationId, "backup", isEnoent(err) ? "success" : "unknown", startedAt);
+			return;
+		}
 		let backupFailed = false;
-		for (const bak of this.listFilesSync(path.dirname(sessionPath), "*.bak")) {
-			if (!path.basename(bak).startsWith(`${base}.`)) continue;
+		for (const entry of entries) {
+			if (!entry.name.startsWith(backupPrefix) || !entry.name.endsWith(".bak") || entry.isDirectory()) continue;
+			const bak = path.join(dir, entry.name);
 			try {
 				await fsp.unlink(bak);
 			} catch (err) {
+				if (isEnoent(err)) continue;
 				backupFailed = true;
 				logger.warn("Failed to remove stale session backup during delete", {
 					path: bak,

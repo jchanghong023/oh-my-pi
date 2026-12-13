@@ -72,7 +72,8 @@ export class TaskGoalSupervisor {
 	readonly #schedule: (callback: () => void, delayMs: number) => () => void;
 
 	#state: TaskGoalState | undefined;
-	/** Monotonic token for goal versions and async work invalidation. */
+	#goalVersion = 0;
+	/** Monotonic token for timers, requests, and asynchronous verdicts. */
 	#generation = 0;
 	#timerCancel: (() => void) | undefined;
 	#request: { token: number; controller: AbortController } | undefined;
@@ -134,16 +135,24 @@ export class TaskGoalSupervisor {
 		}
 	}
 
-	/** Set a new goal version and invalidate everything the previous version owned. */
-	set(objective: string): string {
+	/** Reserve a version for an objective whose first message has not been admitted. */
+	prepareGoal(objective: string): TaskGoalState {
+		return { version: String(++this.#goalVersion), objective, phase: "executing" };
+	}
+
+	/** Publish the new goal when the host takes ownership of its first message. */
+	activateGoal(state: TaskGoalState): void {
 		this.#invalidate();
 		this.#deferredAcceptance = false;
-		// An explicit user command in this session's own view re-enables work even
-		// if the view was suspended after a focus change.
 		this.#suspended = false;
-		const version = String(this.#generation);
-		this.#setState({ version, objective, phase: "executing" });
-		return version;
+		this.#setState(state);
+	}
+
+	/** Set a new goal version and invalidate everything the previous version owned. */
+	set(objective: string): string {
+		const state = this.prepareGoal(objective);
+		this.activateGoal(state);
+		return state.version;
 	}
 
 	clear(): void {
@@ -200,11 +209,6 @@ export class TaskGoalSupervisor {
 		this.#startCheck();
 	}
 
-	/** Another sender entered the queue: cancel work, but never lift a manual pause. */
-	onExternalSubmission(): void {
-		this.#invalidateGoal({ liftPause: false, enterPending: false });
-	}
-
 	/** Genuine user input was delivered: the only event that lifts a manual pause. */
 	onUserMessage(): void {
 		this.#invalidateGoal({ liftPause: true, enterPending: false });
@@ -233,8 +237,8 @@ export class TaskGoalSupervisor {
 	}
 
 	/**
-	 * The one invalidation entry behind primary-start, external-submission,
-	 * user-message and rewind-abort handling. `liftPause` is only for genuine
+	 * The one invalidation entry behind primary-start, delivered user-message and rewind-abort handling.
+	 * `liftPause` is only for genuine
 	 * user input; `enterPending` (rewind) parks an executing/checking goal at
 	 * pending and leaves other phases — including a waiting deadline —
 	 * untouched. A fresh round supersedes any deferred acceptance.

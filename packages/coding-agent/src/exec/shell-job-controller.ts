@@ -328,7 +328,8 @@ export class ShellJobController {
 						logger.warn("Failed reading terminal shell job output", { jobId, error: String(error) });
 					}
 					row.endTime = exit.endedAt;
-					if (timedOut || exit.kind !== "exited" || exit.status !== 0) throw new AsyncJobError(text);
+					if (timedOut) throw new DOMException(text, "TimeoutError");
+					if (exit.kind !== "exited" || exit.status !== 0) throw new AsyncJobError(text);
 					return text;
 				} finally {
 					signal.removeEventListener("abort", cancel);

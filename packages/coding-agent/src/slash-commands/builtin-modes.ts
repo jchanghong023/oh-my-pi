@@ -151,14 +151,13 @@ function draftModeHandler(
 		ctx: InteractiveModeContext,
 		prompt: string | undefined,
 		input: TuiSlashCommandRuntime["input"],
-		runtime: TuiSlashCommandRuntime,
 	) => Promise<boolean>,
 ): SlashCommandSpec["handleTui"] {
 	return (command, runtime) =>
 		runWithDetachedDraft(command, runtime, () => {
 			const input = runtime.input;
 			const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
-			return run(runtime.ctx, command.args || undefined, input && { ...input, richText }, runtime);
+			return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
 		});
 }
 

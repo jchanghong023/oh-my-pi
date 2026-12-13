@@ -2238,7 +2238,13 @@ export class ModelRegistry {
 			this.#includesAscend() &&
 			(!providerFilter || this.#providerFilterIncludes(providerFilter, ASCEND_PROVIDER_ID))
 		) {
-			rows.push(...getAscendRuntimeModels());
+			// The KDL endpoint is only the seed default: a models.yml provider
+			// section applies to these runtime rows exactly as it does to bundled
+			// ones, so an override-only section can redirect the built-in roster.
+			const override = this.#providerOverrides.get(ASCEND_PROVIDER_ID);
+			const ascend = getAscendRuntimeModels();
+			const now = Date.now();
+			rows.push(...(override ? ascend.map(model => this.#overriddenBuiltInModel(model, override, now)) : ascend));
 		}
 		return rows;
 	}
@@ -2707,7 +2713,7 @@ export class ModelRegistry {
 		});
 	}
 
-	/** `model`, a bundled row, rebuilt under its provider's models.yml override; memoized on the row. */
+	/** `model`, a bundled or runtime-lane row, rebuilt under its provider's models.yml override; memoized on the row. */
 	#overriddenBuiltInModel(model: Model<Api>, providerOverride: ProviderOverride, now: number): Model<Api> {
 		const ruleRevision = cascadeRulesRevision();
 		const memo = (model as TaggedModel)[kProviderOverrideBuild];
@@ -5091,8 +5097,7 @@ export class ModelRegistry {
 		return model;
 	}
 
-	#parseModels(rawConfig: ModelsConfig): CustomModelOverlay[] {
-		const config = withoutReservedProviderSections(rawConfig);
+	#parseModels(config: ModelsConfig): CustomModelOverlay[] {
 		const models: CustomModelOverlay[] = [];
 		for (const [providerName, providerConfig] of Object.entries(config.providers ?? {})) {
 			const modelDefs = providerConfig.models ?? [];

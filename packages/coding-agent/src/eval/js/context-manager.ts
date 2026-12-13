@@ -1095,13 +1095,14 @@ function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 		},
 		async terminate() {
 			await base.terminate();
-			// Bun hands the child's IPC messages to `ipc` until the channel closes, a SIGKILLed
-			// child's included; wait for that so its last output reaches the handlers. Bounded: a
-			// descendant that inherited the channel could keep it open.
+			// Output frames travel on stdout, which `disconnected` does not order: wait for the
+			// reader to drain too so the killed cell's last output reaches the handlers before
+			// `killSession` settles its run and stops listening. Bounded: a descendant that
+			// inherited either channel could keep it open.
 			const bound = Promise.withResolvers<void>();
 			const timer = setTimeout(bound.resolve, WORKER_CLOSE_TIMEOUT_MS);
 			try {
-				await Promise.race([spawned.disconnected, bound.promise]);
+				await Promise.race([Promise.all([spawned.disconnected, spawned.stdoutDrained]), bound.promise]);
 			} finally {
 				clearTimeout(timer);
 			}

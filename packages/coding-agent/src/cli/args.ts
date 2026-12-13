@@ -211,6 +211,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	// `--` ends option parsing (POSIX end-of-options); everything after it is a literal message.
 	let sawSeparator = false;
 	let trustedFlagCount = 0;
+	let sawToolsFlag = false;
 	for (let i = 0; i < args.length; i++) {
 		let arg = args[i];
 		if (sawSeparator) {
@@ -232,6 +233,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		const next = i + 1 < args.length ? args[i + 1] : undefined;
 		const hasValue = next !== undefined && next !== PROFILE_BOOTSTRAP_BOUNDARY_ARG;
 		const valueLike = hasValue && (inlineValue || !next.startsWith("-"));
+		if (arg === "--tools") sawToolsFlag = true;
 
 		// Extension-registered flags shadow same-named built-ins: a value-taking built-in branch would
 		// eat the user's message. `--preset` and `--pi` apply before extensions load.
@@ -248,9 +250,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			if (arg === "--skill" && extensionFlags === undefined) result.pendingSkillFlag = true;
 			const required = Object.hasOwn(REQUIRED_VALUE_ERRORS, arg);
 			if (arg === "--trusted-extension") trustedFlagCount++;
-			// Built-ins consume even a flag-looking value (`--system-prompt --profile` ⇒ the prompt is
-			// "--profile"); shadowable ones (`--plan`) mirror extension string-flag consumption.
-			if (required || EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg) ? valueLike : hasValue) {
+			// For --tools, leave both the end-of-options marker and a conflicting --pi to the parser.
+			const toolListBoundary = arg === "--tools" && (next === "--" || next === "--pi");
+			if (required || EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg) || toolListBoundary ? valueLike : hasValue) {
 				const end = pathValueEnd(arg, args, i + 1);
 				STRING_SETTERS[arg](result, args.slice(i + 1, end + 1).join(" "), arg, PARSE_DEPS);
 				i = end;
@@ -289,9 +291,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	// `--pi` fixes the tool surface to the six built-ins and swaps in the shorter base prompt;
 	// explicit prompt inputs keep their normal priority.
 	if (result.pi) {
-		if (result.noTools === true || result.tools !== undefined || result.planYolo === true) {
+		if (result.noTools === true || sawToolsFlag || result.planYolo === true || result.outputSchema !== undefined) {
 			throw new CliUsageError(
-				"--pi fixes the tool surface to read, bash, edit, write, task, and wait; it cannot be combined with --no-tools, --tools, or --plan-yolo.",
+				"--pi fixes the tool surface to read, bash, edit, write, task, and wait; a structured result also needs the yield tool, so --output-schema cannot be combined with --pi. Drop one of --pi, --no-tools, --tools, --plan-yolo, or --output-schema.",
 			);
 		}
 		result.noTools = true;
@@ -318,8 +320,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			throw new CliUsageError(`--trusted-extension requires an absolute path: ${trustedPath}`);
 		}
 	}
-	// A --no-tools session loads no extensions; an explicit one would be silently ignored.
-	if (result.noTools && (extensionCount > 0 || trustedFlagCount > 0)) {
+	// Unlike an explicit --no-tools launch, --pi can bind CLI extensions and hooks
+	// without exposing their tools.
+	if (result.noTools && !result.pi && (extensionCount > 0 || trustedFlagCount > 0)) {
 		throw new CliUsageError("--no-tools cannot be combined with --extension, -e, --hook, or --trusted-extension");
 	}
 	if (result.systemPrompt !== undefined && result.systemPromptTemplate !== undefined) {

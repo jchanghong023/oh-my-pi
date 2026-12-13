@@ -72,6 +72,11 @@ export interface YieldReminderLoop {
 	/** False for a run without a `yield` tool: only a budget stop sends it a (text-only) wrap-up. */
 	structured: boolean;
 	yielded(): boolean;
+	/**
+	 * The run already answered with the requested result (a schema-valid final message): asking for a
+	 * `yield` would only re-request the report it delivered.
+	 */
+	delivered?(): boolean;
 	/** The caller's own reason to stop asking, checked before every reminder. */
 	stopped(): boolean;
 	/** A request budget stop collapses the ladder to one forced wrap-up reminder. */
@@ -105,6 +110,8 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 			await loop.budgetStop?.wait();
 			if (loop.yielded() || loop.stopped()) break;
 		}
+		// The turn already answered with the requested result: a reminder would only re-request it.
+		if (loop.delivered?.()) break;
 		// A terminal model error (rate-limit cap, auth failure) would meet the same wall again.
 		if (session.getLastAssistantMessage()?.stopReason === "error") break;
 		// A run still open once its loop stopped is a scheduling pause: something can wake it. The

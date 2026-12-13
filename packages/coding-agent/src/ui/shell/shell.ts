@@ -115,6 +115,8 @@ export class Shell {
 	#unwatchMouse: (() => void) | undefined;
 	readonly #inlineMouse = signal<MouseTracking>("off");
 	readonly #interceptors: InputInterceptor[] = [];
+	/** Clipboard protocol traffic owned by an exclusive overlay, including its replies after close. */
+	onExclusiveClipboardPacket?: (raw: string) => boolean;
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
 	#host: Host | undefined;
@@ -335,6 +337,7 @@ export class Shell {
 	 * consumed it. A replacement continues through the older interceptors, then the focus path.
 	 */
 	#intercept(event: InputEvent, from: number): boolean {
+		if (event.type === "osc" && this.onExclusiveClipboardPacket?.(event.raw)) return true;
 		if ((event.type === "key" || event.type === "paste") && this.overlays.ownsKeyboard()) return false;
 		const list = [...this.#interceptors];
 		for (let i = Math.min(from, list.length - 1); i >= 0; i--) {

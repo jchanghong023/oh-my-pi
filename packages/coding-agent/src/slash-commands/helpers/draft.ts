@@ -6,7 +6,12 @@ import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
 
 /** Clear only text still owned by this submission, never a newer detached draft. */
 export function clearSubmittedText(runtime: TuiSlashCommandRuntime): void {
-	if (!runtime.inline && !runtime.draftDetached) runtime.ctx.composer.clearDraft({ recall: false });
+	if (runtime.inline || runtime.draftDetached) return;
+	const composer = runtime.ctx.composer;
+	// A dispatch with a submission snapshot already took its draft out of the editor;
+	// content there now is newer typing the command must leave alone.
+	if (runtime.input !== undefined && (composer.text() || composer.pendingImages.length > 0)) return;
+	composer.clearDraft({ recall: false });
 }
 
 /**

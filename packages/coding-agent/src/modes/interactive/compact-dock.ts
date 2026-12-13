@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Accessor, computed, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
@@ -14,7 +14,7 @@ import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session-types";
 import { isSettledJobFrame } from "../../session/transcript/tool-execution";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
-import { getEditInputTarget } from "../../tools/details/edit";
+import type { CoordinationDetails, JobSnapshot } from "../../tools/details/wait";
 import { backgroundSpec } from "../../ui/dock/status";
 import { type WorkingSpec, workingMessage } from "../../ui/dock/working";
 import { keyLabel } from "../../ui/keys/hints";
@@ -75,6 +75,8 @@ type TrackedCall = {
 	started: boolean;
 	/** The call returned but its background job still runs; keep it as current work. */
 	background?: boolean;
+	/** Jobs named by an executing wait tool, not by an earlier poll. */
+	waitingFor?: readonly JobSnapshot[];
 };
 
 type JobState = "running" | "completed" | "failed" | "cancelled";
@@ -117,9 +119,7 @@ function toolRow(
 	if (name === "edit" || name === "apply_patch") {
 		const first = Array.isArray(meta?.perFileResults) ? meta.perFileResults[0] : undefined;
 		const result = isRecord(first) ? first : meta;
-		const editArgs = isRecord(args) ? args : undefined;
-		const input = editArgs?.input ?? editArgs?._input;
-		const request = editArgs && typeof input === "string" ? getEditInputTarget(editArgs, input) : undefined;
+		const request = file?.edit;
 		const source = typeof result?.sourcePath === "string" ? result.sourcePath : undefined;
 		const resultPath = typeof result?.path === "string" ? result.path : undefined;
 		const move =
@@ -205,6 +205,11 @@ function outcomeOf(messages: readonly AgentMessage[]): string | undefined {
 	if (last.stopReason === "error") return `Failed: ${clean(last.errorMessage ?? "unknown error")}`;
 	if (last.stopReason === "aborted") return "Interrupted";
 	return undefined;
+}
+
+function waitedJobs(details: unknown): readonly JobSnapshot[] | undefined {
+	if (!isRecord(details) || details.op !== "wait" || !Array.isArray(details.jobs)) return undefined;
+	return (details as Partial<CoordinationDetails>).jobs;
 }
 
 function jobState(status: AsyncJobSnapshotItem["status"]): JobState {
@@ -293,10 +298,15 @@ export class CompactDock {
 	readonly #calls = new Map<string, TrackedCall>();
 	readonly #jobs = new Map<string, JobGroup>();
 	#frozenTools: readonly CompactToolRow[] = [];
+	readonly #toolRowsEpoch = signal(0);
+	readonly #toolRows = computed(() => {
+		this.#toolRowsEpoch();
+		return this.#recentTools(4);
+	});
 	#stage: ModelStage | null = null;
 	#started = false;
 	#summary = "";
-	#summaryCache?: { source: string; proseOnly: boolean; line: string };
+	readonly #thinkingLines = new WeakMap<ThinkingContent, { source: string; proseOnly: boolean; line: string }>();
 	#outcome?: string;
 	#nativeActivityHeight = 0;
 	#groupSeq = 0;
@@ -368,13 +378,19 @@ export class CompactDock {
 		this.invalidate();
 	}
 
-	restore(): void {
+	restore(transcriptMessages?: readonly AgentMessage[]): void {
 		if (!this.#active.peek() || this.ctx.shell.transcript.staged) return;
 		this.#syncJobs();
 		this.#seedPendingCalls();
-		const messages = this.ctx.viewSession.agent.state.messages;
-		this.#diff.restore(messages);
-		this.#seedHistory(messages);
+		const state = this.ctx.viewSession.agent.state;
+		this.#diff.restore(state.messages);
+		this.#seedHistory(transcriptMessages ?? state.messages, transcriptMessages !== undefined);
+		this.#toolRowsEpoch.set(this.#toolRowsEpoch.peek() + 1);
+		if (this.#outcome === undefined && !this.#viewRunActive()) {
+			const last = state.messages.at(-1);
+			if (last?.role === "assistant") this.#outcome = outcomeOf([last]);
+			else if (this.ctx.viewSession.hasAbortedToolCallTail) this.#outcome = "Interrupted";
+		}
 		this.invalidate();
 	}
 
@@ -383,12 +399,12 @@ export class CompactDock {
 		this.#stage = null;
 		this.#started = false;
 		this.#summary = "";
-		this.#summaryCache = undefined;
 		this.#outcome = undefined;
 		this.#nativeActivityHeight = 0;
 		this.#frozenTools = preserveBranchTools
 			? this.#frozenToolsOnBranch(new Map(this.#frozenTools.map(row => [row.id, row])))
 			: [];
+		this.#toolRowsEpoch.set(this.#toolRowsEpoch.peek() + 1);
 		this.#jobs.clear();
 		this.#groupSeq = 0;
 		this.#stopOmpTimer();
@@ -428,10 +444,13 @@ export class CompactDock {
 		this.#unsubscribeJobs = manager?.onJobsChanged(() => this.invalidate());
 	}
 
-	#seedHistory(messages: readonly AgentMessage[]): void {
+	#seedHistory(messages: readonly AgentMessage[], replayed: boolean): void {
 		if (messages.length > 0) this.#started = true;
-		if (!this.#summary) {
-			for (let index = messages.length - 1; index >= 0; index--) {
+		if (replayed || !this.#summary) {
+			const stream = this.ctx.viewSession.agent.state.streamMessage;
+			const live = stream?.role === "assistant" ? this.#thinkingLine(stream) : "";
+			if (live) this.#summary = live;
+			for (let index = messages.length - 1; !live && index >= 0; index--) {
 				const message = messages[index]!;
 				if (message.role !== "assistant") continue;
 				const line = this.#thinkingLine(message);
@@ -440,10 +459,6 @@ export class CompactDock {
 				break;
 			}
 		}
-		if (this.#outcome !== undefined || this.#viewRunActive()) return;
-		const last = messages.at(-1);
-		if (last?.role === "assistant") this.#outcome = outcomeOf([last]);
-		else if (this.ctx.viewSession.hasAbortedToolCallTail) this.#outcome = "Interrupted";
 	}
 
 	#trackThinking(event: AgentSessionEvent): void {
@@ -454,13 +469,21 @@ export class CompactDock {
 	}
 
 	#thinkingLine(message: AssistantMessage): string {
-		const source = message.content.findLast(item => item.type === "thinking")?.thinking;
-		if (!source) return "";
-		const cached = this.#summaryCache;
-		if (cached && cached.source === source && cached.proseOnly === this.ctx.proseOnlyThinking) return cached.line;
-		const line = compactThinkingLine(source, this.ctx.proseOnlyThinking);
-		this.#summaryCache = { source, proseOnly: this.ctx.proseOnlyThinking, line };
-		return line;
+		const proseOnly = this.ctx.proseOnlyThinking;
+		for (let index = message.content.length - 1; index >= 0; index--) {
+			const block = message.content[index]!;
+			if (block.type !== "thinking" || !block.thinking) continue;
+			const source = block.thinking;
+			const cached = this.#thinkingLines.get(block);
+			if (cached?.source === source && cached.proseOnly === proseOnly) {
+				if (cached.line) return cached.line;
+				continue;
+			}
+			const line = compactThinkingLine(source, proseOnly);
+			this.#thinkingLines.set(block, { source, proseOnly, line });
+			if (line) return line;
+		}
+		return "";
 	}
 
 	#trackCalls(event: AgentSessionEvent): void {
@@ -546,6 +569,9 @@ export class CompactDock {
 				if (event.args != null && (!isRecord(event.args) || Object.keys(event.args).length > 0))
 					call.args = event.args;
 				const details = isRecord(event.partialResult?.details) ? event.partialResult.details : undefined;
+				if (call.name === "wait" && details?.op === "wait") {
+					call.waitingFor = waitedJobs(details);
+				}
 				if (isSettledJobFrame(details)) {
 					if (call.background) this.#calls.delete(event.toolCallId);
 					else call.started = true;
@@ -614,6 +640,7 @@ export class CompactDock {
 				args: block ? streamedArgs(block) : update?.args,
 				intent: block?.intent,
 				started: true,
+				waitingFor: name === "wait" ? waitedJobs(update?.partialResult.details) : undefined,
 			});
 		}
 	}
@@ -788,20 +815,27 @@ export class CompactDock {
 	}
 
 	#wakeJobs(): readonly string[] {
-		const session = this.ctx.session;
-		if (this.ctx.viewSession !== session || !session.isRunActive || session.isStreaming) return [];
-		return session.wakeSources?.jobs ?? [];
+		const { session, viewSession } = this.ctx;
+		if (viewSession.isStreaming || !this.#viewRunActive()) return [];
+		const local = viewSession === session ? session : isLocalAgentSession(viewSession) ? viewSession : undefined;
+		return local?.wakeSources?.jobs ?? [];
 	}
 
-	#upsertJob(id: string, item: AsyncJobSnapshotItem | undefined, role: JobGroup["role"], active: boolean): JobGroup {
+	#upsertJob(
+		id: string,
+		item: AsyncJobSnapshotItem | JobSnapshot | undefined,
+		role: JobGroup["role"],
+		active: boolean,
+	): JobGroup {
 		const existing = this.#jobs.get(id);
 		const state = item ? jobState(item.status) : (existing?.state ?? "running");
 		const label = item ? jobDisplayLabel(item) : (existing?.label ?? id);
+		const endedAt = item && ("startTime" in item ? item.endTime : item.settledAtMs);
 		if (existing) {
-			Object.assign(existing, { label, state, role, active, endedAt: item?.endTime, seen: ++this.#groupSeq });
+			Object.assign(existing, { label, state, role, active, endedAt, seen: ++this.#groupSeq });
 			return existing;
 		}
-		const job: JobGroup = { id, label, role, state, active, endedAt: item?.endTime, seen: ++this.#groupSeq };
+		const job: JobGroup = { id, label, role, state, active, endedAt, seen: ++this.#groupSeq };
 		this.#jobs.set(id, job);
 		this.#trimJobs();
 		return job;
@@ -827,6 +861,15 @@ export class CompactDock {
 			const item = running.find(job => job.id === id) ?? recent.find(job => job.id === id);
 			current.push(this.#upsertJob(id, item, "wait", true));
 			seen.add(id);
+		}
+		for (const call of this.#calls.values()) {
+			if (!call.waitingFor) continue;
+			for (const job of call.waitingFor) {
+				if (seen.has(job.id)) continue;
+				seen.add(job.id);
+				const item = running.find(item => item.id === job.id) ?? recent.find(item => item.id === job.id);
+				current.push(this.#upsertJob(job.id, item ?? job, "wait", true));
+			}
 		}
 		for (const item of running) {
 			if (seen.has(item.id)) continue;
@@ -856,60 +899,82 @@ export class CompactDock {
 		const live: CompactToolRow[] = [];
 		const frozen: CompactToolRow[] = [];
 		const retained = new Map(this.#frozenTools.map(row => [row.id, row]));
-		const unfinished = new Set(this.ctx.viewSession.agent.state.pendingToolCalls);
-		for (const call of this.#calls.values()) {
-			if (!call.background) unfinished.add(call.id);
-		}
+		const fits = (status: TspCardStatus, at: number): boolean =>
+			isLiveTool(status) ? live.length < limit : frozen.length < limit || at > frozen.at(-1)!.at;
+		const keep = (id: string, row: DatedRow, status: TspCardStatus): void => {
+			if (isLiveTool(status)) {
+				live.push({ id, ...row });
+				return;
+			}
+			const index = frozen.findIndex(item => row.at > item.at);
+			if (index < 0) frozen.push({ id, ...row });
+			else frozen.splice(index, 0, { id, ...row });
+			if (frozen.length > limit) frozen.pop();
+		};
 		const blocks = this.ctx.shell.transcript.shownBlocks();
 		for (let index = blocks.length - 1; index >= 0; index--) {
-			if (frozen.length >= limit && (unfinished.size === 0 || live.length >= limit)) break;
 			const entry = this.ctx.transcriptEntry(blocks[index]!);
 			if (entry?.kind !== "tool") continue;
 			const { call, group } = entry.tool;
 			if (call) {
-				unfinished.delete(call.id);
 				retained.delete(call.id);
 				const status = call.status();
-				const rows = isLiveTool(status) ? live : frozen;
 				const facts = call.facts;
-				if (rows.length >= limit || call.hidesActivity() || facts.presentation() === "hidden") continue;
-				rows.push({
-					id: call.id,
-					...toolRow(
+				const settledAt = facts.settledAt();
+				if (!fits(status, settledAt ?? call.calledAt) || call.hidesActivity() || facts.presentation() === "hidden")
+					continue;
+				keep(
+					call.id,
+					toolRow(
 						call.name,
 						facts.args(),
 						call.calledAt,
 						status,
 						facts.result()?.details,
 						facts.startedAt(),
-						facts.settledAt(),
+						settledAt,
 					),
-				});
+					status,
+				);
 			} else if (group) {
 				const entries = group.entries();
 				for (let i = entries.length - 1; i >= 0; i--) {
 					const read = entries[i]!;
-					unfinished.delete(read.id);
 					retained.delete(read.id);
 					const status =
 						read.status === "pending"
 							? group.sealed()
 								? "cancelled"
-								: "pending"
+								: read.startedAt !== undefined
+									? "running"
+									: "pending"
 							: read.status === "error"
 								? "error"
 								: "done";
-					const rows = isLiveTool(status) ? live : frozen;
-					if (rows.length >= limit || group.presentation(read) === "hidden") continue;
-					rows.push({ id: read.id, ...toolRow("read", read.args, read.timestamp, status, read.result?.details) });
+					if (!fits(status, read.settledAt ?? read.timestamp) || group.presentation(read) === "hidden") continue;
+					keep(
+						read.id,
+						toolRow(
+							"read",
+							read.args,
+							read.timestamp,
+							status,
+							read.result?.details,
+							read.startedAt,
+							read.settledAt,
+						),
+						status,
+					);
 				}
 			}
 		}
-		if (retained.size > 0 && frozen.length < limit) {
+		if (retained.size > 0) {
 			// A view rebuild may collapse committed cards.
-			frozen.push(...this.#frozenToolsOnBranch(retained));
+			for (const row of this.#frozenToolsOnBranch(retained)) {
+				if (fits("done", row.at)) keep(row.id, row, "done");
+			}
 		}
-		this.#frozenTools = frozen.sort((a, b) => b.at - a.at).slice(0, limit);
+		this.#frozenTools = frozen;
 		return { live, frozen: this.#frozenTools };
 	}
 
@@ -940,7 +1005,7 @@ export class CompactDock {
 			rows[last] = { ...rows[last]!, text: `${truncateToWidth(rows[last]!.text, room)}${suffix}` };
 		}
 		if (rows.length === limit) return rows;
-		const { live, frozen: tools } = this.#recentTools(limit);
+		const { live, frozen: tools } = this.#toolRows();
 		for (const { row } of live.slice(0, limit - rows.length)) rows.push(row);
 		if (rows.length === limit) return rows;
 		const frozen: DatedRow[] = [...tools];

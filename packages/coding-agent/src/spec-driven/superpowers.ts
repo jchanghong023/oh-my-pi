@@ -11,6 +11,7 @@ import { chmod, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "
 import * as path from "node:path";
 import { getAgentDir, pathIsWithinLexical, TempDir } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { resolveWindowsShell } from "@oh-my-pi/pi-utils/procmgr";
 import { resolveExecutablePath } from "../subprocess/worker-client";
 import { SUPERPOWERS_SCRIPT_PATHS } from "./bundled-workflow-inventory";
 import { getBundledWorkflowRoot } from "./bundled-workflows";
@@ -121,25 +122,30 @@ async function resolveBundledScript(root: string, relativePath: string): Promise
 	return canonicalTarget;
 }
 
-/** Bash used for shipped shell scripts; never a shell resolved by the user. */
+/** Bash used for shipped shell scripts; never the shell configured by the user. */
 async function findBash(): Promise<string> {
 	if (process.platform !== "win32") {
 		const bash = Bun.which("bash");
 		if (bash) return bash;
 	} else {
-		// WSL's bash.exe cannot consume native paths; prefer Git for Windows Bash.
+		// WSL's bash.exe cannot consume native paths; prefer a portable Git Bash
+		// next to the `git` on PATH, then the canonical Windows shell resolver,
+		// which covers installer and scoop roots and skips the WSL launcher.
 		const git = Bun.which("git");
-		const candidates = [
-			...(git
-				? [
-						path.resolve(path.dirname(git), "../bin/bash.exe"),
-						path.resolve(path.dirname(git), "../../bin/bash.exe"),
-					]
-				: []),
-			path.join(process.env.ProgramFiles ?? "C:/Program Files", "Git/bin/bash.exe"),
-			path.join(process.env.LOCALAPPDATA ?? "", "Programs/Git/bin/bash.exe"),
-		];
-		for (const candidate of candidates) if (await Bun.file(candidate).exists()) return candidate;
+		if (git) {
+			for (const candidate of [
+				path.resolve(path.dirname(git), "../bin/bash.exe"),
+				path.resolve(path.dirname(git), "../../bin/bash.exe"),
+			]) {
+				if (await Bun.file(candidate).exists()) return candidate;
+			}
+		}
+		// The shipped scripts use bash syntax, so the resolver's `sh.exe` fallback
+		// is only usable when it is a bash binary; its basename cannot say that.
+		const shell = resolveWindowsShell(process.env);
+		if (/(?:^|[\\/])bash(?:\.exe)?$/i.test(shell)) return shell;
+		const defaultBash = "C:/Program Files/Git/bin/bash.exe";
+		if (!process.env.ProgramFiles && (await Bun.file(defaultBash).exists())) return defaultBash;
 	}
 	throw new Error("Superpowers scripts require Bash and POSIX utilities (Git for Windows Bash on Windows)");
 }

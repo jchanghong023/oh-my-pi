@@ -15,8 +15,35 @@ const SPOTLIGHT_CLOUD_ISSUER = "https://auth.stencil.so";
 /** Which credential a {@link StencilCredential} or a preflight peek resolves. */
 type StencilCredentialScope = "generic" | "spotlight-cloud" | "spotlight-gateway";
 
+/** A login access token issued by the public Stencil Cloud issuer (with or without a trailing slash). */
+function matchesCloudIssuer(accessToken: string): boolean {
+	const tokenIssuer = decodeJwtPayload(accessToken)?.iss;
+	return tokenIssuer === SPOTLIGHT_CLOUD_ISSUER || tokenIssuer === `${SPOTLIGHT_CLOUD_ISSUER}/`;
+}
+
 /** Synchronous view of whether a Stencil credential is available without performing I/O. */
 export type StencilAuthPeek = { status: "present"; token?: string } | { status: "unknown" } | { status: "missing" };
+
+/**
+ * Every credential a `spotlight-cloud` lookup may present, in the order the resolver tries them: the dedicated Cloud
+ * key first, then each cached OAuth login that claims the public issuer. Empty when the environment pins a private
+ * issuer and no key exists, or no cached login qualifies.
+ */
+export function peekStencilAuthTokens(
+	authStorage?: AuthStorage,
+	env: Record<string, string | undefined> = process.env,
+): string[] {
+	const cloudKey = env[SPOTLIGHT_CLOUD_KEY_ENV]?.trim();
+	if (cloudKey) return [cloudKey];
+	const issuer = env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
+	if (issuer && issuer !== SPOTLIGHT_CLOUD_ISSUER) return [];
+	const tokens: string[] = [];
+	for (const entry of authStorage?.credentials.list(STREAM_AUTH_PROVIDER) ?? []) {
+		const credential = entry.credential;
+		if (credential.type === "oauth" && matchesCloudIssuer(credential.access)) tokens.push(credential.access);
+	}
+	return tokens;
+}
 
 /**
  * Synchronously inspect whether a credential exists for `scope`, applying the same issuer and origin restrictions as
@@ -30,21 +57,8 @@ export function peekStencilAuth(
 	scope: StencilCredentialScope = "generic",
 ): StencilAuthPeek {
 	if (scope === "spotlight-cloud") {
-		const cloudKey = env[SPOTLIGHT_CLOUD_KEY_ENV]?.trim();
-		if (cloudKey) return { status: "present", token: cloudKey };
-		const issuer = env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
-		if (issuer && issuer !== SPOTLIGHT_CLOUD_ISSUER) return { status: "missing" };
-		const matchesCloudIssuer = (accessToken: string): boolean => {
-			const tokenIssuer = decodeJwtPayload(accessToken)?.iss;
-			return tokenIssuer === SPOTLIGHT_CLOUD_ISSUER || tokenIssuer === `${SPOTLIGHT_CLOUD_ISSUER}/`;
-		};
-		for (const entry of authStorage?.credentials.list(STREAM_AUTH_PROVIDER) ?? []) {
-			const credential = entry.credential;
-			if (credential.type === "oauth" && matchesCloudIssuer(credential.access)) {
-				return { status: "present", token: credential.access };
-			}
-		}
-		return { status: "missing" };
+		const [token] = peekStencilAuthTokens(authStorage, env);
+		return token ? { status: "present", token } : { status: "missing" };
 	}
 	if (scope === "spotlight-gateway") {
 		const fromEnv = env[STREAM_AUTH_ENV]?.trim();
@@ -110,12 +124,18 @@ export class StencilCredential {
 		}
 	}
 
-	async resolve(): Promise<string | null> {
+	/**
+	 * Resolve the credential to present. `isDenied` marks Cloud OAuth logins whose account Cloud already refused: the
+	 * first eligible login not marked denied is used in stored order, so a known-denied account does not shadow a later
+	 * usable one; when every login is denied the first comes back so the refusal surfaces. An explicit Cloud key still
+	 * wins outright.
+	 */
+	async resolve(isDenied?: (accessToken: string) => boolean): Promise<string | null> {
 		if (this.#scope === "spotlight-cloud") {
 			const key = readSpotlightCloudApiKey();
 			if (key) return key;
 			const storage = await this.#openStorage();
-			return (await resolveSpotlightCloudOAuth(storage))?.accessToken ?? null;
+			return (await resolveSpotlightCloudOAuth(storage, undefined, undefined, isDenied))?.accessToken ?? null;
 		}
 		const fromEnv = process.env[STREAM_AUTH_ENV]?.trim();
 		if (fromEnv) return fromEnv;

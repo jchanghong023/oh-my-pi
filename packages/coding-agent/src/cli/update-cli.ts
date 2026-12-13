@@ -243,7 +243,7 @@ export interface OmpProcessInfo {
  * failure can still ask for consent if no process was found before the swap.
  */
 export interface ForceTerminateSteps {
-	list: (targetDir: string) => Promise<OmpProcessInfo[]>;
+	list: (targetDir: string, targetName: string) => Promise<OmpProcessInfo[]>;
 	confirm: (targetDir: string, processes: readonly OmpProcessInfo[]) => Promise<boolean>;
 	terminate: (targetDir: string, processes: readonly OmpProcessInfo[]) => Promise<void>;
 }
@@ -1311,13 +1311,24 @@ function updateFailureDetail(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function isInstallOmpImage(executablePath: string, targetDir: string): boolean {
+/**
+ * Installs normally use the launcher name `omp.exe`, but a standalone target
+ * keeps whatever name it was downloaded under (for example
+ * `omp-windows-x64.exe`). Match instances of the target itself and the
+ * backups named after it, plus the Windows installer's aside image, so those
+ * instances are not invisible to the update's process scan.
+ */
+function isInstallOmpImage(executablePath: string, targetDir: string, targetName: string): boolean {
 	if (normalizePathForComparison(path.dirname(executablePath)) !== normalizePathForComparison(targetDir)) return false;
 	const name = path.basename(executablePath).toLowerCase();
-	return name === "omp.exe" || /^\.omp\.old\..+\.exe$|^omp\.exe(?:\.\d+)*\.bak$/.test(name);
+	const target = targetName.toLowerCase();
+	if (name === target) return true;
+	// The installer only ever moves `omp.exe` aside under this name.
+	if (target === "omp.exe" && /^\.omp\.old\..+\.exe$/.test(name)) return true;
+	return name.startsWith(`${target}.`) && /^(?:\.\d+)*\.bak$/.test(name.slice(target.length));
 }
 
-async function listInstallOmpProcesses(targetDir: string): Promise<OmpProcessInfo[]> {
+async function listInstallOmpProcesses(targetDir: string, targetName: string): Promise<OmpProcessInfo[]> {
 	const result = await runPowerShellForUpdate(LIST_INSTALL_OMP_PROCESSES_SCRIPT, { OMP_UPDATE_TARGET_DIR: targetDir });
 	if (result.exitCode !== 0) {
 		throw new Error(result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`);
@@ -1332,7 +1343,7 @@ async function listInstallOmpProcesses(targetDir: string): Promise<OmpProcessInf
 		const executablePath = entry.ExecutablePath;
 		if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) continue;
 		if (typeof executablePath !== "string" || pid === process.pid) continue;
-		if (!isInstallOmpImage(executablePath, targetDir)) continue;
+		if (!isInstallOmpImage(executablePath, targetDir, targetName)) continue;
 		found.push({ pid, executablePath });
 	}
 	return found;
@@ -1429,12 +1440,20 @@ async function replaceBinaryOnce(
 	} catch (err) {
 		let failure = err;
 		try {
-			if (candidatePlaced) await unlinkIfExists(options.targetPath);
 			if (backupReady) {
+				if (candidatePlaced) await unlinkIfExists(options.targetPath);
 				await fs.promises.rename(options.backupPath, options.targetPath);
 				if (candidatePlaced) {
 					failure = new Error(`${updateFailureDetail(err)}; restored previous ${APP_NAME} binary`, { cause: err });
 				}
+			} else if (candidatePlaced) {
+				// A vacated launcher has no previous binary to restore. Keep the
+				// digest-checked download available for recovery, but fail the update.
+				failure = new Error(
+					`${updateFailureDetail(err)}; no previous binary to restore. The download remains at ${options.targetPath}. ` +
+						`If it starts, retry with \`${APP_NAME} update --force\`; otherwise move it aside and reinstall.`,
+					{ cause: err },
+				);
 			}
 		} catch (rollbackError) {
 			failure = rollbackError;
@@ -1461,25 +1480,41 @@ const REPLACEMENT_RETRY_QUESTION = "Resolve the issue and retry the replacement?
 /** Both replacement paths share consent only within one swap and one resolved directory. */
 function replacementProcessChecks(targetPath: string, steps = defaultForceTerminateSteps) {
 	const windows = process.platform === "win32";
-	const installDir = path.dirname(path.resolve(targetPath));
+	const resolvedTarget = path.resolve(targetPath);
+	const targetName = path.basename(tryRealpath(resolvedTarget) ?? resolvedTarget);
+	const installDir = path.dirname(resolvedTarget);
 	const targetDir = windows ? (tryRealpath(installDir) ?? installDir) : installDir;
 	let forceCloseApproved = false;
-	const list = () => retryUpdateStep("Could not query running OMP processes", () => steps.list(targetDir));
-	const close = async (processes: readonly OmpProcessInfo[], onDecline: () => unknown) => {
+	const list = () => retryUpdateStep("Could not query running OMP processes", () => steps.list(targetDir, targetName));
+	const close = async (
+		processes: readonly OmpProcessInfo[],
+		onDecline: () => unknown,
+		scan: () => Promise<OmpProcessInfo[]> = list,
+	) => {
 		if (!forceCloseApproved) {
 			if (!(await steps.confirm(targetDir, processes))) throw onDecline();
 			forceCloseApproved = true;
 		}
-		await waitForInstallOmpExit(steps, targetDir, processes, list);
+		await waitForInstallOmpExit(steps, targetDir, processes, scan);
 	};
 	return {
-		async checkProcesses() {
+		async checkProcesses(ignoreVerifiedTarget = false) {
 			if (!windows) return;
-			const processes = await list();
+			// A process started from the verified image is expected after the
+			// swap; only old images remain in scope for the final scan.
+			const scan = async () =>
+				ignoreVerifiedTarget
+					? (await list()).filter(
+							proc =>
+								normalizePathForComparison(proc.executablePath) !== normalizePathForComparison(resolvedTarget),
+						)
+					: list();
+			const processes = await scan();
 			if (processes.length === 0) return;
 			await close(
 				processes,
 				() => new Error(`Update cancelled: close the running ${APP_NAME} processes in ${targetDir} and retry.`),
+				scan,
 			);
 		},
 		async confirmMoveRetry(error: unknown, filePath: string) {
@@ -1533,7 +1568,7 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 			checkProcesses,
 		);
 		if (attempt.kind === "ok") {
-			await checkProcesses();
+			await checkProcesses(true);
 			return attempt.verification;
 		}
 		if (attempt.kind === "failed") {
@@ -2509,7 +2544,7 @@ export async function updateViaShimTakeover(
 			await unlinkIfExists(exePath);
 			throw new Error(`${updateFailureDetail(error)}; restored previous ${APP_NAME} launcher`, { cause: error });
 		}
-		await checkProcesses();
+		await checkProcesses(true);
 		for (const { backup } of retired) {
 			await removeBackupBestEffort(backup);
 		}

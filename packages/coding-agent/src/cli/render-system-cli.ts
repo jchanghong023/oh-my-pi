@@ -16,6 +16,7 @@ import { createAgentSession, discoverAuthStorage } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { toolSchemaFragments } from "../session/context-usage";
 import { SessionManager } from "../session/session-manager";
+import { providerSystemPrompt } from "../system-prompt";
 import { parseArgs } from "./args";
 
 export interface RenderSystemCommandArgs {
@@ -84,7 +85,9 @@ export async function runRenderSystemCommand(cmd: RenderSystemCommandArgs): Prom
 		// A first turn waits for both before building its prompt; their tools and instructions belong in it.
 		await session.loadDeferredExtensions();
 		await session.startPendingMCPDiscovery();
-		const blocks = cmd.toolPrompts ? toolPrompts(session, cmd.toolPrompts) : session.baseSystemPrompt;
+		const blocks = cmd.toolPrompts
+			? toolPrompts(session, cmd.toolPrompts)
+			: providerSystemPrompt(session.baseSystemPrompt);
 		if (blocks) process.stdout.write(`${blocks.join("\n\n")}\n`);
 		else process.exitCode = 1;
 	} finally {

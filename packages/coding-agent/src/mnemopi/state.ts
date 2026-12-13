@@ -506,9 +506,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	}
 
 	/**
-	 * Recalls `query` from every recall bank. Once `embedDeadline` aborts, the banks still to
-	 * recall rank by keyword alone instead of waiting for the query embedding (a parent on
-	 * another thread recalls without the deadline).
+	 * Recalls `query` from every recall bank with one query-embedding request. Once
+	 * `embedDeadline` aborts, the banks rank by keyword alone instead of waiting for the
+	 * embedding (a parent on another thread recalls without the deadline).
 	 */
 	async #collectRecall(query: string, embedDeadline?: AbortSignal): Promise<RecallResult[]> {
 		const parent = this.#remoteParent();
@@ -520,15 +520,30 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const failures: Array<{ bank: string; error: Error }> = [];
 		let successfulTargets = 0;
 		const sharedFallbackQuery = deriveSharedRecallFallbackQuery(query, scoped.retain.bank, scoped.global?.bank);
+		const globalRecall = scoped.recall.some(target => target.bank === scoped.global?.bank);
+		const recallQueries = globalRecall && sharedFallbackQuery ? [query, sharedFallbackQuery] : [query];
+		// Embed the whole recall with one request: embedding bank by bank retried an
+		// overloaded provider once per bank, and once more for the shared fallback query.
+		const embedder = scoped.recall[0]?.memory;
+		let queryEmbeddings: readonly (number[] | null)[] = [];
+		let embeddingFailure: Error | undefined;
+		if (embedder) {
+			try {
+				queryEmbeddings = embedDeadline
+					? await embedQueriesUntil(embedder, recallQueries, embedDeadline)
+					: await embedder.embedQueries(recallQueries);
+			} catch (error) {
+				embeddingFailure = toError(error);
+			}
+		}
 		for (const target of scoped.recall) {
 			const queries =
 				target.bank === scoped.global?.bank && sharedFallbackQuery ? [query, sharedFallbackQuery] : [query];
 			let targetSucceeded = false;
 			try {
 				for (const recallQuery of queries) {
-					const queryEmbedding = embedDeadline
-						? await embedQueryUntil(target.memory, recallQuery, embedDeadline)
-						: undefined;
+					if (embeddingFailure) throw embeddingFailure;
+					const queryEmbedding = queryEmbeddings[recallQueries.indexOf(recallQuery)] ?? null;
 					const results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
 						includeFacts: true,
 						channelId: target.bank,
@@ -1265,17 +1280,21 @@ function uniqueBanks(banks: readonly string[]): readonly string[] {
 }
 
 /**
- * `memory`'s embedding of `query`, or null (keyword-only recall) when `deadline` aborts first.
- * An abandoned embedding keeps running and lands in mnemopi's query cache.
+ * `memory`'s embeddings of `queries` in one request, or null rows (keyword-only recall) when
+ * `deadline` aborts first. An abandoned embedding keeps running and lands in mnemopi's query cache.
  */
-async function embedQueryUntil(memory: MnemopiBank, query: string, deadline: AbortSignal): Promise<number[] | null> {
-	if (deadline.aborted) return null;
+async function embedQueriesUntil(
+	memory: MnemopiBank,
+	queries: readonly string[],
+	deadline: AbortSignal,
+): Promise<readonly (number[] | null)[]> {
+	if (deadline.aborted) return queries.map(() => null);
 	try {
-		return await untilAborted(deadline, memory.embedQuery(query));
+		return await untilAborted(deadline, memory.embedQueries(queries));
 	} catch (error) {
 		if (!deadline.aborted) throw error;
 		logger.warn("Mnemopi: automatic recall stopped waiting for the query embedding; recalling by keyword");
-		return null;
+		return queries.map(() => null);
 	}
 }
 

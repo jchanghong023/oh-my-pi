@@ -12,20 +12,19 @@ import type { UsageRowProps } from "../../../ui/overlays/panels/usage-row";
 export function turnElapsedMs(
 	turnStartedAt: number | undefined,
 	message: { completedAt?: number },
+	endedAt = message.completedAt,
 ): number | undefined {
-	if (turnStartedAt === undefined || message.completedAt === undefined) return undefined;
-	const elapsed = message.completedAt - turnStartedAt;
+	if (turnStartedAt === undefined || endedAt === undefined) return undefined;
+	const elapsed = endedAt - turnStartedAt;
 	return elapsed > 0 ? Math.round(elapsed) : undefined;
 }
 
-/** Request metrics for the transcript; only the reply that ends a turn gets its wall time. */
+/** Request metrics for the transcript; only a run-ending reply receives an elapsed duration. */
 export function transcriptUsageRow(
 	message: AssistantMessage,
-	turnStartedAt: number | undefined,
+	elapsed: number | undefined,
 	showTokens: boolean,
-	showTime: boolean,
 ): UsageRowProps | undefined {
-	const elapsed = showTime && message.stopReason !== "toolUse" ? turnElapsedMs(turnStartedAt, message) : undefined;
 	if (showTokens && assistantUsageIsBilled(message.usage)) {
 		return {
 			usage: message.usage,
@@ -56,7 +55,14 @@ interface TurnUsageTotals {
 /** A finished turn's native footer may show only elapsed time, without token counters or cost. */
 export type TurnUsageSummary =
 	| TurnUsageTotals
-	| { readonly elapsedMs: number; readonly input?: never; readonly output?: never; readonly cost?: never };
+	| { readonly elapsedMs: number; readonly input?: never; readonly output?: never; readonly cost?: never }
+	/** Counters and time are both hidden: the footer keeps only its copy control. */
+	| {
+			readonly elapsedMs?: never;
+			readonly input?: never;
+			readonly output?: never;
+			readonly cost?: never;
+	  };
 
 export function visibleTurnUsage(
 	total: TurnUsageTotals | undefined,
@@ -64,12 +70,15 @@ export function visibleTurnUsage(
 	showTokens: boolean,
 ): TurnUsageSummary | undefined {
 	if (showTokens && total) return total.elapsedMs === elapsedMs ? total : { ...total, elapsedMs };
-	return elapsedMs === undefined ? undefined : { elapsedMs };
+	if (elapsedMs !== undefined) return { elapsedMs };
+	// A turn ended even when its counters and time are hidden: the row stays as the reply's copy
+	// control instead of disappearing with the figures.
+	return total ? {} : undefined;
 }
 
 /**
  * Sums the requests of a turn. {@link add} returns the turn's summary on the
- * message that ends the run (any stop but `toolUse`) and starts over.
+ * request that yields a reply (any stop but `toolUse`) and starts over.
  */
 export class TurnUsageTally {
 	#input = 0;

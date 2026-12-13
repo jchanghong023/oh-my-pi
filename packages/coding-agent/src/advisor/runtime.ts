@@ -4,6 +4,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { extractRetryHint, logger } from "@oh-my-pi/pi-utils";
+import { CODEAGENT_PROVIDER_ID } from "../config/codeagent-provider";
 import { isEvalStateContext } from "../eval/state";
 import {
 	collectNativeReplayRegexSecretValues,
@@ -1572,9 +1573,26 @@ export class AdvisorRuntime {
 					const failedStart = reviewStart();
 					const failedMessages = this.agent.state.messages.slice(failedStart);
 					const terminalFailure = this.#terminalAssistantFailure(failedStart);
-					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
+					this.#rollbackFailedTurn(failedStart);
+					logger.debug("advisor turn failed", { err: String(err) });
+					// CodeAgent refreshes rejected credentials for future requests only.
+					// Do not replay this review via fallback, backoff, or a quota resume.
+					if (
+						terminalFailure?.provider === CODEAGENT_PROVIDER_ID &&
+						AIError.is(terminalFailureId, AIError.Flag.AuthFailed)
+					) {
+						this.#refusalModelsTried.clear();
+						this.#notifyFailureOnce(err);
+						this.#notifyTurnAbandoned();
+						this.#consecutiveFailures = 0;
+						this.#clearSeenContext();
+						this.#backlog = Math.max(0, this.#backlog - finalTurns);
+						this.#notifyWaiters();
+						continue;
+					}
+					const rawErrorId = AIError.classify(err);
 					const classifierRefusal =
 						(terminalFailure !== undefined && isClassifierRefusal(terminalFailure)) ||
 						(!AIError.is(rawErrorId, AIError.Flag.AccountPolicy) &&
@@ -1590,8 +1608,6 @@ export class AdvisorRuntime {
 						terminalFailureId === undefined ||
 						AIError.retriable(terminalFailureId) ||
 						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
-					this.#rollbackFailedTurn(failedStart);
-					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
 						// Stripping only recovers when it changes what was sent: a batch
 						// without primary reasoning would be resent byte-for-byte and

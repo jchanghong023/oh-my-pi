@@ -68,7 +68,7 @@ export function Welcome(props: WelcomeProps): JSXNode {
 					/>
 				</col>
 			</row>
-			<Show when={() => props.tip() !== undefined}>
+			<Show when={() => body() !== undefined}>
 				<row key="tip" role="omp.welcome.tip" align="start" gap="sm">
 					<icon role="omp.welcome.tip-icon" name="lightbulb" />
 					<text

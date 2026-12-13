@@ -3,7 +3,7 @@ import type { Settings } from "../config/settings";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
 import type { ConversationPosition } from "../modes/utils/conversation-position";
-import type { MCPManager } from "../mcp/manager";
+import type { MCPLoadResult, MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
@@ -72,6 +72,8 @@ export interface SlashCommandRuntime {
 	report?: (title: string, text: string) => void;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
+	/** SDK-owned MCP reload; `null` means unsupported, `undefined` keeps the host's existing dispatch. */
+	reloadMcpServers?: (() => Promise<MCPLoadResult | undefined>) | null;
 	/** Reload plugin state (caches, skills, slash commands, project registries) and re-emit available commands. */
 	reloadPlugins: () => Promise<void>;
 	/**

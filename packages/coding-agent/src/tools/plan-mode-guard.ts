@@ -107,6 +107,28 @@ function isDocumentWriteTarget(target: string, root: string, mode: DocumentMode)
 				equalWin32(path.dirname(grandparent), root);
 }
 
+/** Only collapse `..` after proving the directory it steps out of was reached without a link. */
+async function canCollapseDocumentParents(root: string, parts: string[]): Promise<boolean> {
+	const lastParent = parts.lastIndexOf("..");
+	let current = root;
+	try {
+		for (let i = 0; i <= lastParent; i++) {
+			const part = parts[i];
+			if (part !== "..") {
+				current = path.join(current, part);
+				continue;
+			}
+			if (!equalWin32(await fs.realpath(current), current) || !(await fs.lstat(current)).isDirectory()) {
+				return false;
+			}
+			current = path.dirname(current);
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /** Return the canonical target, or refuse it before any writes in the call. */
 export async function enforceDocumentWrite(
 	session: ToolSession,
@@ -125,10 +147,13 @@ export async function enforceDocumentWrite(
 			}
 			if (resolved !== undefined && path.isAbsolute(resolved)) {
 				const win = process.platform === "win32";
-				const parts = resolved.slice(path.parse(resolved).root.length).split(win ? /[/\\]/u : "/");
-				// Do not check a lexically collapsed path if the writer could traverse a link before `..`.
-				// Windows also interprets trailing dots/spaces and NTFS stream suffixes specially.
-				if (!parts.some(part => part === ".." || (win && part !== "." && /:|[. ]$/u.test(part)))) {
+				const parsedRoot = path.parse(resolved).root;
+				const parts = resolved.slice(parsedRoot.length).split(win ? /[/\\]/u : "/");
+				// Windows interprets trailing dots/spaces and NTFS stream suffixes specially.
+				if (
+					!(win && parts.some(part => part !== "." && part !== ".." && /:|[. ]$/u.test(part))) &&
+					(!parts.includes("..") || (await canCollapseDocumentParents(parsedRoot, parts)))
+				) {
 					const target = await canonicalWritePath(path.resolve(resolved));
 					if (target && isDocumentWriteTarget(target, root, mode)) return target;
 				}

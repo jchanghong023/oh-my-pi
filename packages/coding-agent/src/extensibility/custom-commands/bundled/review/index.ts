@@ -527,12 +527,16 @@ export interface ReviewSelection<Choice extends ReviewChoice = ReviewChoice> {
  * checkout (the same scan as the active-repo context), so `/review` from a
  * folder of checkouts still reaches one.
  */
-async function selectCheckout(ctx: HookCommandContext, cwd: string): Promise<string | undefined> {
+async function selectCheckout(
+	ctx: HookCommandContext,
+	cwd: string,
+	command: "review" | "minireview",
+): Promise<string | undefined> {
 	if (vcs.repo(cwd)) return cwd;
 	const repos = await listDirectChildRepos(cwd);
 	const where = pickerText(shortenPath(cwd));
 	if (repos.length === 0) {
-		ctx.ui.notify(`No repository in ${where}; use /review <dir> or /review owner/repo#N`, "error");
+		ctx.ui.notify(`No repository in ${where}; use /${command} <dir> or /${command} owner/repo#N`, "error");
 		return undefined;
 	}
 	// Numbered rows stay distinct even when names sanitize or truncate alike.
@@ -555,12 +559,12 @@ export async function selectReviewChoice(
 export async function selectReviewChoice(
 	ctx: HookCommandContext,
 	cwd: string,
-	options: { includeCustom: boolean },
+	options: { includeCustom: boolean; command?: "review" | "minireview" },
 ): Promise<ReviewSelection | undefined>;
 export async function selectReviewChoice(
 	ctx: HookCommandContext,
 	cwd: string,
-	options: { includeCustom: boolean } = { includeCustom: false },
+	options?: { includeCustom: boolean; command?: "review" | "minireview" },
 ): Promise<ReviewSelection | undefined> {
 	const choices: ReviewMenuChoice[] = [
 		...findRecentPrRefs(ctx, REVIEW_CONTEXT_PR_LIMIT).map(ref => ({
@@ -571,7 +575,7 @@ export async function selectReviewChoice(
 		...LOCAL_REVIEW_CHOICES.map(choice => ({ label: choice.label, kind: choice.kind })),
 		{ label: PICK_PR_CHOICE_LABEL, kind: "pick-pr" },
 	];
-	if (options.includeCustom) choices.push({ label: "5. Custom review instructions", kind: "custom" });
+	if (options?.includeCustom) choices.push({ label: "5. Custom review instructions", kind: "custom" });
 	const selected = await ctx.ui.select(
 		"Review Mode",
 		choices.map(choice => choice.label),
@@ -579,7 +583,7 @@ export async function selectReviewChoice(
 	const choice = choices.find(candidate => candidate.label === selected);
 	if (!choice) return undefined;
 	if (choice.kind === "pr" || choice.kind === "custom") return { choice, cwd };
-	const checkout = await selectCheckout(ctx, cwd);
+	const checkout = await selectCheckout(ctx, cwd, options?.command ?? "review");
 	if (!checkout) return undefined;
 	if (choice.kind !== "pick-pr") return { choice, cwd: checkout };
 	const ref = await selectPullRequestRef(checkout, ctx);
@@ -653,7 +657,10 @@ export class ReviewCommand implements CustomCommand {
 				reviewer,
 			});
 		}
-		const selection = await selectReviewChoice(ctx, request.cwd, { includeCustom: !extraInstructions });
+		const selection = await selectReviewChoice(ctx, request.cwd, {
+			includeCustom: !extraInstructions,
+			command: this.name,
+		});
 		if (!selection) return undefined;
 		const { choice, cwd } = selection;
 		const repository = reviewRepository(cwd, sessionCwd);

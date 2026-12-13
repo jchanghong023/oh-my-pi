@@ -1385,8 +1385,7 @@ export class SessionAdvisors {
 			});
 		}
 		this.#stopAdvisorRuntime();
-		const active = this.#buildAdvisorRuntime(true, emitWarnings, carried);
-		return active;
+		return this.#buildAdvisorRuntime(true, emitWarnings, carried);
 	}
 
 	#buildAdvisorRuntime(

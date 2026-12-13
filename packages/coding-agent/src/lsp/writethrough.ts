@@ -216,6 +216,7 @@ export async function flushLspWritethroughBatch(
 	cwd: string,
 	signal?: AbortSignal,
 	formattedWrites?: FormattedWrite[],
+	getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
 ): Promise<FileDiagnosticsResult | undefined> {
 	const state = writethroughBatches.get(id);
 	if (!state) {
@@ -223,8 +224,34 @@ export async function flushLspWritethroughBatch(
 	}
 	writethroughBatches.delete(id);
 	return (
-		await flushWritethroughBatch(Array.from(state.entries.values()), "", cwd, state.options, signal, formattedWrites)
+		await flushWritethroughBatch(
+			Array.from(state.entries.values()),
+			"",
+			cwd,
+			state.options,
+			signal,
+			formattedWrites,
+			getDeferred,
+		)
 	).diagnostics;
+}
+
+/** Finalize earlier committed writes without replacing the last tool call's original failure. */
+export async function flushLspWritethroughBatchAfterFailure(
+	id: string,
+	cwd: string,
+	signal?: AbortSignal,
+	formattedWrites?: FormattedWrite[],
+	getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
+): Promise<void> {
+	try {
+		await flushLspWritethroughBatch(id, cwd, signal, formattedWrites, getDeferred);
+	} catch (error) {
+		logger.warn("Failed to flush pending LSP batch after final write or edit failure", {
+			batchId: id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
 }
 
 function mergeDiagnostics(
@@ -786,26 +813,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 			await writethroughNoop(dst, content, signal, file);
 		} catch (error) {
 			if (batch.flush) {
-				const pending = writethroughBatches.get(batch.id);
-				if (pending) {
-					writethroughBatches.delete(batch.id);
-					try {
-						await flushWritethroughBatch(
-							Array.from(pending.entries.values()),
-							"",
-							cwd,
-							pending.options,
-							signal,
-							batch.formattedWrites,
-							getDeferred,
-						);
-					} catch (flushError) {
-						logger.warn("Failed to flush pending LSP batch after final write failure", {
-							batchId: batch.id,
-							error: flushError instanceof Error ? flushError.message : String(flushError),
-						});
-					}
-				}
+				await flushLspWritethroughBatchAfterFailure(batch.id, cwd, signal, batch.formattedWrites, getDeferred);
 			}
 			throw error;
 		}

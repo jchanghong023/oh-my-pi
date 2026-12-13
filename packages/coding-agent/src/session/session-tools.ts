@@ -1386,11 +1386,18 @@ export class SessionTools {
 
 	async #applyToolsAfterVibe(nextToolNames: string[], preserveDeferredDocumentTools = false): Promise<void> {
 		const deferred = preserveDeferredDocumentTools ? undefined : this.#documentDeferredToolSelection;
-		if (deferred) {
+		const restoringDocumentTools = !preserveDeferredDocumentTools && this.#documentToolModeState !== undefined;
+		if (deferred || restoringDocumentTools) {
 			const enabled = new Set(nextToolNames);
-			for (const [name, activate] of deferred) {
-				if (activate) enabled.add(name);
-				else enabled.delete(name);
+			if (deferred) {
+				for (const [name, activate] of deferred) {
+					if (activate) enabled.add(name);
+					else enabled.delete(name);
+				}
+			}
+			if (restoringDocumentTools) {
+				if (this.#shouldEnableThinkTool() && (await this.#ensureThinkTool())) enabled.add("think");
+				else enabled.delete("think");
 			}
 			nextToolNames = [...enabled];
 		}
@@ -3057,33 +3064,35 @@ export class SessionTools {
 	 * @returns false when enabling was requested but this session cannot build the tool.
 	 */
 	reconcileThinkTool(): Promise<boolean> {
-		return this.#setThinkToolActive(
-			cfgExternalThinking.get(this.#host.settings) && supportsExternalThinking(this.#host.model()),
-		);
-	}
-
-	#setThinkToolActive(enabled: boolean): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
 			if (this.#documentToolNames) return true;
 			const active = this.getEnabledToolNames();
-			if (!enabled) {
+			if (!this.#shouldEnableThinkTool()) {
 				if (active.includes("think")) {
 					await this.#applyActiveToolsByName(active.filter(name => name !== "think"));
 				}
 				return true;
 			}
-			if (!this.#toolRegistry.has("think")) {
-				const tool = await this.#createThinkTool?.();
-				if (tool?.name !== "think") return false;
-				const wrapped = this.#wrapRuntimeTool(tool);
-				this.#toolRegistry.set(wrapped.name, wrapped);
-				this.#builtInToolNames.add(wrapped.name);
-			}
+			if (!(await this.#ensureThinkTool())) return false;
 			if (!active.includes("think")) {
 				await this.#applyActiveToolsByName([...active, "think"]);
 			}
 			return true;
 		});
+	}
+
+	#shouldEnableThinkTool(): boolean {
+		return cfgExternalThinking.get(this.#host.settings) && supportsExternalThinking(this.#host.model());
+	}
+
+	async #ensureThinkTool(): Promise<boolean> {
+		if (this.#toolRegistry.has("think")) return true;
+		const tool = await this.#createThinkTool?.();
+		if (tool?.name !== "think") return false;
+		const wrapped = this.#wrapRuntimeTool(tool);
+		this.#toolRegistry.set(wrapped.name, wrapped);
+		this.#builtInToolNames.add(wrapped.name);
+		return true;
 	}
 
 	/**

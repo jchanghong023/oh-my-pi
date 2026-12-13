@@ -110,8 +110,12 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 	if (hook.exitCode !== 0) process.exitCode = hook.exitCode;
 }
 
+function warnWorktreeRegistration(message: string): void {
+	console.error(`warning: ${message}`);
+}
+
 export async function listWorktrees(options: ListWorktreesOptions): Promise<void> {
-	const entries = await managedWorktrees(options.cwd);
+	const entries = await managedWorktrees(options.cwd, warnWorktreeRegistration);
 	if (options.json) {
 		console.log(JSON.stringify(entries, null, 2));
 		return;
@@ -134,7 +138,7 @@ export async function listWorktrees(options: ListWorktreesOptions): Promise<void
 }
 
 export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ removed: number; failed: number }> {
-	const entries = await managedWorktrees(options.cwd);
+	const entries = await managedWorktrees(options.cwd, warnWorktreeRegistration);
 	const targets = options.all ? entries : entries.filter(entry => entry.orphanReason !== undefined);
 
 	if (targets.length === 0) {

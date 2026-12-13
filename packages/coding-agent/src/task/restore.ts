@@ -38,8 +38,8 @@ import { extractSessionInit } from "../session/session-manager";
 import { customSessionStorage } from "../session/session-storage";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
-import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
-import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
+import { runSubagentFollowUpTurn } from "./executor";
+import { persistedAgentDefinition, persistedAgentRequestBudget } from "./persisted-revive";
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
@@ -197,7 +197,6 @@ function startRevival(
 	options: RestoreOptions,
 ): void {
 	const { id, ref, sessionFile, init } = revival;
-	const agentName = persistedAgentName(ref.displayName, init);
 	const steps = readStepProgress(revival.entries);
 	const continuing = continuingOf(id, revivals);
 	manager.register(
@@ -226,7 +225,7 @@ function startRevival(
 				subagentEventBus: options.subagentEventBus,
 				artifactsDir: path.dirname(sessionFile),
 				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
-				...softRequestBudgetFor(agentName, session.settings),
+				...persistedAgentRequestBudget(ref.displayName, init, session.settings),
 			});
 			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 			const structuredOutput = result.structuredOutput;

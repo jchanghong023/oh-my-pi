@@ -314,6 +314,7 @@ export function formatTurnUsage(summary: TurnUsageSummary): {
 	title: string;
 } {
 	if (summary.input === undefined) {
+		if (summary.elapsedMs === undefined) return { text: "", title: "" };
 		const elapsed = formatDuration(summary.elapsedMs);
 		return { text: `${elapsed} this turn`, title: `This turn: ${elapsed}` };
 	}
@@ -734,29 +735,32 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				const summary = usage();
 				if (!summary) return undefined;
 				const line = formatTurnUsage(summary);
-				const message = reply()?.raw;
+				const copy = answered() && actions();
+				// Figures hidden: the row keeps only its copy control, at the same place and with the same node.
+				const showsFigures = line.text !== "";
+				if (!showsFigures && !copy) return undefined;
+				const message = showsFigures ? reply()?.raw : undefined;
 				const facts = message && requestFacts(message);
 				return (
 					<row
-						key="turn-usage"
-						role="omp.turn.usage"
+						key={showsFigures ? "turn-usage" : "turn-copy"}
+						role={showsFigures ? "omp.turn.usage" : undefined}
 						gap="xs"
 						align="center"
-						title={facts ? `${line.title} · ${facts}` : line.title}
+						title={showsFigures ? (facts ? `${line.title} · ${facts}` : line.title) : undefined}
 					>
-						{answered() &&
-							actions() && [
-								<icon
-									key="copy"
-									name="copy"
-									role="omp.turn.copy"
-									title="Copy answer"
-									aria="Copy answer"
-									actions={{ click: "copy-answer" }}
-								/>,
-								<text key="dot" text="·" />,
-							]}
-						<text key="text" text={line.text} />
+						{copy && [
+							<icon
+								key="copy"
+								name="copy"
+								role="omp.turn.copy"
+								title="Copy answer"
+								aria="Copy answer"
+								actions={{ click: "copy-answer" }}
+							/>,
+							...(showsFigures ? [<text key="dot" text="·" />] : []),
+						]}
+						{showsFigures ? <text key="text" text={line.text} /> : undefined}
 					</row>
 				);
 			}}

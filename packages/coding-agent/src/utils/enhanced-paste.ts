@@ -13,6 +13,7 @@ const HTML_MIME_TYPE = "text/html";
 const MIME_LISTING_TARGET = ".";
 
 type PasteReadKind = "image" | "text" | "html" | "richText";
+type IsolatedPasteTarget = (text: string) => void;
 
 export interface Osc5522Packet {
 	metadata: Map<string, string>;
@@ -20,6 +21,7 @@ export interface Osc5522Packet {
 }
 
 interface PasteListingState {
+	target?: IsolatedPasteTarget;
 	phase: "listing";
 	mimes: string[];
 	kittyDotPayload?: true;
@@ -28,6 +30,7 @@ interface PasteListingState {
 }
 
 interface PasteReadState {
+	target?: IsolatedPasteTarget;
 	phase: "reading";
 	kind: PasteReadKind;
 	mimeType: string;
@@ -135,20 +138,25 @@ export class EnhancedPasteController {
 		this.#state = undefined;
 	}
 
-	handleInput(data: string): boolean {
+	/** True while clipboard replies still belong to the original exclusive view. */
+	get isolatedPasteActive(): boolean {
+		return this.#state?.target !== undefined;
+	}
+
+	handleInput(data: string, target?: IsolatedPasteTarget): boolean {
 		const packet = parseOsc5522Packet(data);
 		if (!packet) return false;
-		void this.#handlePacket(packet);
+		void this.#handlePacket(packet, target);
 		return true;
 	}
 
-	async #handlePacket(packet: Osc5522Packet): Promise<void> {
+	async #handlePacket(packet: Osc5522Packet, target?: IsolatedPasteTarget): Promise<void> {
 		const type = packet.metadata.get("type");
 		if (type !== "read") return;
 
 		const status = packet.metadata.get("status");
 		if (status === "OK") {
-			this.#handleOk(packet);
+			this.#handleOk(packet, target);
 			return;
 		}
 		if (status === "DATA") {
@@ -160,16 +168,18 @@ export class EnhancedPasteController {
 			return;
 		}
 		if (status) {
+			const isolated = target !== undefined || this.isolatedPasteActive;
 			this.#abandon();
-			this.#handlers.showStatus(`Enhanced paste failed: ${status}`);
+			if (!isolated) this.#handlers.showStatus(`Enhanced paste failed: ${status}`);
 		}
 	}
 
-	#handleOk(packet: Osc5522Packet): void {
+	#handleOk(packet: Osc5522Packet, target?: IsolatedPasteTarget): void {
 		if (this.#state?.phase === "reading") return;
 		const loc = packet.metadata.get("loc");
 		this.#state = {
 			phase: "listing",
+			target,
 			mimes: [],
 			pw: packet.metadata.get("pw"),
 			loc: loc === "primary" ? loc : undefined,
@@ -224,11 +234,13 @@ export class EnhancedPasteController {
 		const bytes = Buffer.concat(state.chunks.map(chunk => Buffer.from(chunk, "base64")));
 		if (bytes.byteLength === 0) {
 			state.image?.resolve(null);
-			this.#handlers.showStatus("Clipboard paste was empty");
+			if (!state.target) this.#handlers.showStatus("Clipboard paste was empty");
 			return;
 		}
 		if (state.kind === "text") {
-			this.#handlers.pasteText(bytes.toString("utf8"));
+			const text = bytes.toString("utf8");
+			if (state.target) state.target(text);
+			else this.#handlers.pasteText(text);
 			return;
 		}
 		if (state.kind === "html") {
@@ -243,13 +255,14 @@ export class EnhancedPasteController {
 	}
 
 	#finishListing(state: PasteListingState): void {
-		const selected = choosePasteMime(
-			state.mimes,
-			this.#handlers.acceptsHtml(),
-			this.#handlers.acceptsRichText?.() ?? false,
-		);
+		const selected = state.target
+			? state.mimes.includes(TEXT_MIME_TYPE)
+				? { kind: "text" as const, mimeType: TEXT_MIME_TYPE }
+				: undefined
+			: choosePasteMime(state.mimes, this.#handlers.acceptsHtml(), this.#handlers.acceptsRichText?.() ?? false);
 		if (!selected) {
 			this.#state = undefined;
+			if (state.target) return;
 			// Native readers use the regular clipboard, not the terminal's primary selection.
 			if (state.loc === "primary" || !this.#handlers.pasteNative()) {
 				this.#handlers.showStatus("Clipboard paste has no supported text or image data");
@@ -259,6 +272,7 @@ export class EnhancedPasteController {
 
 		const reading: PasteReadState = {
 			phase: "reading",
+			target: state.target,
 			kind: selected.kind,
 			mimeType: selected.mimeType,
 			chunks: [],

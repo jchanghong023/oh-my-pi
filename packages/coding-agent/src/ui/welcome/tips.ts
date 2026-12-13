@@ -48,7 +48,7 @@ export function isNewTip(tip: string): boolean {
 
 /** How tip keys read: the key style, and how `{action:…}` placeholders resolve. */
 export interface TipKeyStyle extends KeyStyle {
-	/** The key a keybinding action is bound to, already formatted; undefined keeps the placeholder. */
+	/** The formatted key bound to an action; undefined means the tip cannot be used. */
 	readonly action?: (action: string) => string | undefined;
 }
 
@@ -61,15 +61,21 @@ function isKeyName(key: string): boolean {
 	return parts.every((part, i) => part.length > 0 && (i === parts.length - 1 || MODIFIERS.includes(part)));
 }
 
-/** `tip` with its key placeholders formatted; malformed ones stay as written. */
-function expandTipKeys(tip: string, style: TipKeyStyle): string {
-	return tip.replace(PLACEHOLDER, (placeholder, kind: string, value: string) => {
-		if (kind === "action") return style.action?.(value) ?? placeholder;
+/** `tip` with its keys formatted, or undefined when it teaches an unbound action. */
+function expandTipKeys(tip: string, style: TipKeyStyle): string | undefined {
+	let unbound = false;
+	const body = tip.replace(PLACEHOLDER, (placeholder, kind: string, value: string) => {
+		if (kind === "action") {
+			const key = style.action?.(value);
+			if (!key) unbound = true;
+			return key ?? "";
+		}
 		const keys = value.split(",");
 		if (!keys.every(isKeyName)) return placeholder;
 		if (kind === "keys") return formatKeys(keys, style);
 		return kind === "key" ? formatKey(keys[0]!, style) : formatKeyTwice(keys[0]!, style);
 	});
+	return unbound ? undefined : body;
 }
 
 const LINK = /\[([^\]]+)\]\(([^\s)]+)\)/g;
@@ -78,8 +84,9 @@ const LINK = /\[([^\]]+)\]\(([^\s)]+)\)/g;
  * The tip body (markers dropped, keys formatted) as text: plain when it has
  * no links, else spans with `link` spans carrying their `href`.
  */
-export function tipText(tip: string, style: TipKeyStyle): TspText {
+export function tipText(tip: string, style: TipKeyStyle): TspText | undefined {
 	const body = expandTipKeys(tip.replace(NEW, ""), style);
+	if (body === undefined) return undefined;
 	const spans: TspSpan[] = [];
 	let cursor = 0;
 	for (const match of body.matchAll(LINK)) {

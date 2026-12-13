@@ -32,9 +32,11 @@ uncertainty. Stop once the question is grounded.
 
 - `openwiki_search`: `{"query":"…","paths":["…"],"limit":10}`.
   Repository-relative `paths` boost related sections without filtering other matches. Empty results are valid.
-- `openwiki_read`: `{"page":"<page.md>","sections":["Heading","Sub#anchor"],"includeProvenance":true}`.
-  Split a `wiki/page.md#section` ref at `#` and request the exact headings. Sections come
-  back complete and in request order. Provenance locates sources; it does not assert freshness.
+- `openwiki_read`: for search ref `openwiki/guide.md#current-project`, use
+  `{"page":"openwiki/guide.md","sections":["current-project"],"includeProvenance":true}`.
+  Set `page` to the part before `#`; copy the exact anchor after `#` into `sections`, including any
+  duplicate-heading suffix such as `-1`. Sections come back complete and in request order.
+  Provenance locates sources; it does not assert freshness.
 
 ## Maintain a repository Wiki
 
@@ -57,9 +59,10 @@ the same page twice. You keep the durable `next_page → submit_page` loop and t
      at any offset. `truncated: true` means the selected text exceeded the 65,536 UTF-16 code-unit response cap, the
      file exceeded the 1 MiB window, or both. Lower `limit` to recover clipped lines within the window; use another
      source if needed evidence is outside it.
-   - When begin reports `changedPathsTruncated: true`, call `openwiki_changed_paths` `{"runId":"…"}` for the
-     complete filtered list; never substitute a shell diff. `claimIssuePages` names every page with a Claims issue;
-     those pages join the plan and their page jobs name the Claims needing attention.
+   - `changedPathsTruncated: true` in begin or any page update window? Call `openwiki_changed_paths` `{"runId":"…"}`.
+     Use `paths` for the complete filtered union and `pageUpdateWindows` for each page group's complete path list.
+     NEVER substitute a shell diff. `claimIssuePages` names every page with a Claims issue; those pages join the
+     plan and their page jobs name the Claims needing attention.
    - Design a repository-specific taxonomy around systems and workflows, not source directories. Use hierarchical
      paths, meaningful `relatedPages`, and no generated `index.md` pages. Init includes `/openwiki/quickstart.md`;
      update keeps it and includes it when pages are added, removed, moved, or regrouped. An update with no required
@@ -83,8 +86,10 @@ the same page twice. You keep the durable `next_page → submit_page` loop and t
    Every evidence resource starts with `repo://` and is repository-relative. A new Claim omits `id`. Correct and
    retry the same submit call if validation rejects it.
 5. `status: "complete"` from `openwiki_next_page` → call `openwiki_finish` `{"runId":"…"}`. Report success only
-   after it returns `complete`. If a lifecycle call reports source drift invalidated the plan, call `openwiki_begin`
-   again, submit a replacement plan, and resume the page loop. Never reuse an invalidated plan.
+   after finish returns `status: "complete"` without `sourceChanged: true`. A finish result with `sourceChanged: true`
+   means pages were saved but do not cover the latest source. Start a new `update` with `openwiki_begin` and
+   replan, or tell the user another update is required. If an earlier lifecycle call reports source drift
+   invalidated the plan, call `openwiki_begin` again and submit a replacement. NEVER reuse an invalidated plan.
 
 ### Page and Claims contract
 

@@ -79,6 +79,7 @@ import {
 	defaultSessionWorktreeBranch,
 	formatSessionWorktreeSummary,
 	runSessionWorktreeHook,
+	sessionWorktreeForEntry,
 	type SessionWorktreeResult,
 } from "../../session/session-worktree";
 
@@ -1451,14 +1452,18 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
+	async #runNewSessionFlow(
+		options?: NewSessionOptions,
+		label = "New session started",
+		beforeReplace?: () => Promise<void>,
+	): Promise<void> {
 		if (this.ctx.session.isCompacting) {
 			this.ctx.session.abortCompaction();
 			while (this.ctx.session.isCompacting) {
 				await Bun.sleep(10);
 			}
 		}
-		if (!(await this.ctx.session.newSession(options))) return;
+		if (!(await this.ctx.session.newSession(options, beforeReplace))) return;
 		// Unfocus any subagent before resetting the transcript so the new session starts on main.
 		await this.ctx.unfocusSession();
 		this.ctx.eventController.resetTranscriptAnchors();
@@ -1477,8 +1482,8 @@ export class CommandController {
 		this.ctx.shell.host?.replayHistory();
 	}
 
-	async handleClearCommand(): Promise<void> {
-		await this.#runNewSessionFlow();
+	async handleClearCommand(beforeReplace?: () => Promise<void>): Promise<void> {
+		await this.#runNewSessionFlow(undefined, undefined, beforeReplace);
 	}
 
 	async handleFreshCommand(): Promise<void> {
@@ -1519,12 +1524,14 @@ export class CommandController {
 		this.ctx.shell.host?.replayHistory();
 	}
 
-	async handleDeleteCommand(): Promise<void> {
+	async handleDeleteCommand(beforeReplace?: () => Promise<void>): Promise<void> {
 		if (!this.ctx.sessionManager.getSessionFile()) {
+			// Nothing to drop, but the work mode still exits first; the conversation stays.
+			await beforeReplace?.();
 			this.ctx.showError("Nothing to delete (in-memory session)");
 			return;
 		}
-		await this.#runNewSessionFlow({ drop: true }, "Session deleted");
+		await this.#runNewSessionFlow({ drop: true }, "Session deleted", beforeReplace);
 	}
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
@@ -1847,10 +1854,7 @@ export class CommandController {
 	 * An actual move interrupts a running turn and leaves a transcript notice.
 	 * Returns the worktree only when the session lives in it.
 	 */
-	async handleWorktreeCommand(
-		branch: string | undefined,
-		ownedWorktrees?: readonly SessionWorktreeResult[],
-	): Promise<SessionWorktreeResult | undefined> {
+	async handleWorktreeCommand(branch: string | undefined): Promise<SessionWorktreeResult | undefined> {
 		let selected: SessionWorktreeResult | undefined;
 		await this.#withSessionMove(async () => {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
@@ -1863,7 +1867,6 @@ export class CommandController {
 			try {
 				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, {
 					session: this.ctx.sessionManager.getSessionId(),
-					ownedWorktrees,
 				});
 			} catch (err) {
 				this.ctx.showError(`Worktree creation failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1880,7 +1883,7 @@ export class CommandController {
 			// A reused worktree can be the directory the session already lives in.
 			const staysPut = path.resolve(worktree.path) === path.resolve(cwd);
 			if (!staysPut && !(await this.#relocateWithNotice(worktree.path))) return false;
-			selected = worktree;
+			selected = sessionWorktreeForEntry(worktree);
 			return !staysPut;
 		});
 		if (selected) {
@@ -1896,7 +1899,7 @@ export class CommandController {
 	 * a turn starting or ending during the hook clears the status rows, spinner included.
 	 */
 	async runWorktreeHook(worktree: SessionWorktreeResult): Promise<void> {
-		// A reused checkout never went through `git worktree add`, so it owes no hook.
+		// Ordinary reuse does not owe a hook; first entry after a failed move is promoted above.
 		if (worktree.created === false) return;
 		// The status row is a turn's while one runs: the hook shows there only when it is free.
 		const shown = this.ctx.working === undefined;

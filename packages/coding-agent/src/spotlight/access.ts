@@ -7,7 +7,7 @@ import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
-import { peekStencilAuth, type StencilCredential } from "../stencil/credential";
+import { peekStencilAuth, peekStencilAuthTokens, type StencilCredential } from "../stencil/credential";
 import { effectiveSpotlightUrl, SPOTLIGHT_CLOUD_ORIGIN, SpotlightClient, spotlightAccess } from "./client";
 import { cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
 
@@ -70,8 +70,8 @@ export type SpotlightSessionAccess = "granted" | "unknown" | "unavailable";
 /**
  * What is known, without hitting the network, of whether Spotlight serves this session:
  * - `unavailable`: {@link spotlightAllowed} forbids it, no credential exists for the configured origin (a dedicated
- *   Cloud key or a validated Cloud login on the public endpoint, `STENCIL_API_KEY` on a gateway), or Cloud refused
- *   the account (403 `waitlisted`/`forbidden`).
+ *   Cloud key or a validated Cloud login on the public endpoint, `STENCIL_API_KEY` on a gateway), or every available
+ *   login was refused by Cloud (403 `waitlisted`/`forbidden`).
  * - `granted`: permitted, and the account's verdict ({@link spotlightAccess}, shared through agent.db) grants it.
  * - `unknown`: permitted and credentialed, but no verdict for the account stands.
  */
@@ -83,10 +83,22 @@ export function spotlightSessionAccess(
 ): SpotlightSessionAccess {
 	const url = effectiveSpotlightUrl(cfgSpotlightUrl.get(settings));
 	if (!spotlightAllowed(settings, sessionProvider, url)) return "unavailable";
-	const cloud = URL.canParse(url) && new URL(url).origin === SPOTLIGHT_CLOUD_ORIGIN;
-	const auth = peekStencilAuth(authStorage, env, cloud ? "spotlight-cloud" : "spotlight-gateway");
+	const storage = settings.getStorage();
+	if (URL.canParse(url) && new URL(url).origin === SPOTLIGHT_CLOUD_ORIGIN) {
+		const tokens = peekStencilAuthTokens(authStorage, env);
+		if (tokens.length === 0) return "unavailable";
+		// Mirror the request resolver: it presents the first login not known to be refused, in stored order. A later
+		// granted login does not reorder that choice, so it must not settle this answer either; Spotlight is
+		// unavailable only when every login is refused.
+		for (const token of tokens) {
+			const access = spotlightAccess(url, token, storage);
+			if (access !== "denied") return access;
+		}
+		return "unavailable";
+	}
+	const auth = peekStencilAuth(authStorage, env, "spotlight-gateway");
 	if (auth.status === "missing") return "unavailable";
 	if (auth.status === "unknown" || !auth.token) return "unknown";
-	const access = spotlightAccess(url, auth.token, settings.getStorage());
+	const access = spotlightAccess(url, auth.token, storage);
 	return access === "denied" ? "unavailable" : access;
 }

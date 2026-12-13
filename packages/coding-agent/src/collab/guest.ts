@@ -21,7 +21,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
@@ -31,7 +31,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
-import { mintSessionId, SessionManager } from "../session/session-manager";
+import { mintSessionId, SessionManager, type SessionManagerStateSnapshot } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
@@ -235,8 +235,18 @@ export class CollabGuestLink {
 	 * collectable by `omp gc`).
 	 */
 	#replicaLease: (() => void) | undefined;
-	/** Previous session file to restore on leave; null = previous session was unsaved. */
+	/** Previous session file to resume on leave; null when the session is not on disk. */
 	#returnSessionFile: string | null = null;
+	/**
+	 * In-memory state of a temporary conversation to put back on leave. A
+	 * session without an on-disk file cannot be resumed by path: resuming the
+	 * allocated path would start empty and writing it would make the temporary
+	 * conversation persistent.
+	 */
+	#returnSnapshot: SessionManagerStateSnapshot | null = null;
+	/** Local model/thinking the replica mirrored over, restored with the snapshot. */
+	#returnModel: Model | undefined;
+	#returnThinking: ThinkingLevel | "auto" | undefined;
 	/** Frames apply strictly in arrival order through this chain. */
 	#applyChain: Promise<void> = Promise.resolve();
 	/** True after the initial snapshot has been written to disk and resumed. */
@@ -374,6 +384,8 @@ export class CollabGuestLink {
 		let key: CryptoKey;
 		try {
 			key = await importRoomKey(parsed.key);
+			if (this.#left) throw new Error("Collab join cancelled");
+			this.#captureReturnSession();
 			if (this.#left) throw new Error("Collab join cancelled");
 		} catch (err) {
 			await this.#restoreLocalSession();
@@ -1064,6 +1076,27 @@ export class CollabGuestLink {
 		return this.#restoration;
 	}
 
+	/**
+	 * Choose what `/leave` returns to. A session file on disk resumes by path;
+	 * a temporary conversation (none allocated or not yet written) keeps its
+	 * transcript and identity in memory instead.
+	 */
+	#captureReturnSession(): void {
+		const manager = this.#ctx.sessionManager;
+		const sessionFile = manager.getSessionFile();
+		if (sessionFile && manager.isSessionOnDisk()) {
+			this.#returnSessionFile = sessionFile;
+			return;
+		}
+		// An empty conversation loses nothing when `/leave` starts a fresh one.
+		if (manager.getEntriesView().length === 0) return;
+		// The replica replaces the entry array; keep the local entry objects so
+		// extension data that cannot be structured-cloned still survives /leave.
+		this.#returnSnapshot = manager.captureState();
+		this.#returnModel = this.#ctx.session.model;
+		this.#returnThinking = this.#ctx.session.configuredThinkingLevel();
+	}
+
 	async #runRestoreLocalSession(): Promise<boolean> {
 		// An already-running switch cannot be cancelled halfway through. Drain
 		// it before rollback; no queued frame may reactivate the replica later.
@@ -1092,7 +1125,14 @@ export class CollabGuestLink {
 		this.#ctx.eventController.resetMainRun();
 		// Replica file stays on disk: it is a valid session file outside the
 		// sessions dir, so it never shows up in /resume but remains readable.
-		if (this.#returnSessionFile) {
+		if (this.#returnSnapshot) {
+			// The same transcript and identity come back in memory; no file is
+			// resumed or written.
+			await this.#ctx.session.restoreInMemorySession(this.#returnSnapshot, {
+				model: this.#returnModel,
+				thinkingLevel: this.#returnThinking,
+			});
+		} else if (this.#returnSessionFile) {
 			await this.#ctx.handleResumeSession(this.#returnSessionFile);
 			// The TUI resume wrapper returns void even when a hook or settings
 			// flush cancels it. Only the actual local file can release ownership.
@@ -1100,8 +1140,7 @@ export class CollabGuestLink {
 				throw new Error("Local session restoration was cancelled");
 			}
 			return;
-		}
-		if ((await this.#ctx.session.newSession()) === false) {
+		} else if ((await this.#ctx.session.newSession()) === false) {
 			throw new Error("Local session restoration was cancelled");
 		}
 		setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());

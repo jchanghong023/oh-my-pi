@@ -186,6 +186,7 @@ export class AppFrame {
 	readonly fullscreenMouse: Signal<boolean> = signal(true);
 	readonly #shape: Signal<string>;
 	readonly #quiet: Signal<boolean>;
+	readonly #welcomeKeysReady = signal(false);
 	/** Tip rolls, latched when the frame is built so the tip stays put for the session. */
 	readonly #rolls: { readonly nag: number; readonly tip: number };
 
@@ -519,6 +520,7 @@ export class AppFrame {
 	 * paste and keys go to the composer, then the last click on the predicted bar goes to the session's route.
 	 */
 	releaseStartupInput(options?: { replay: boolean }): void {
+		if (options?.replay) this.#welcomeKeysReady.set(true);
 		const release = this.#startupKeys;
 		const click = this.#startupClick;
 		this.#startupKeys = undefined;
@@ -563,7 +565,9 @@ export class AppFrame {
 							}}
 							keys={() => ({
 								...activeKeyStyle(),
-								action: (action: string) => actionKey(action as Keybinding) || undefined,
+								action: this.#welcomeKeysReady()
+									? (action: string) => actionKey(action as Keybinding) || undefined
+									: undefined,
 							})}
 							introStart={this.welcome.introStart}
 						/>

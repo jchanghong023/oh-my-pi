@@ -71,18 +71,17 @@ export async function initializeModelLane(
 	onWarning?: (message: string) => void,
 ): Promise<boolean> {
 	const companyError = await initializeCompanyModelLane(offline);
-	if (!offline) {
-		const restore = settings && restoreCompanyRoleDefaults.get(settings);
-		if (settings) restoreCompanyRoleDefaults.delete(settings);
-		restore?.();
-		return false;
+	if (companyError) onWarning?.(companyError);
+	if (settings) {
+		const restore = restoreCompanyRoleDefaults.get(settings);
+		if (!offline || companyError || !canUseCompanyModels(settings)) {
+			restoreCompanyRoleDefaults.delete(settings);
+			restore?.();
+		} else if (!restore) {
+			restoreCompanyRoleDefaults.set(settings, settings.installModelRoleDefaults(COMPANY_OFFLINE_ROLE_DEFAULTS));
+		}
 	}
-	if (companyError) {
-		onWarning?.(companyError);
-	} else if (settings && !restoreCompanyRoleDefaults.has(settings) && canUseCompanyModels(settings)) {
-		restoreCompanyRoleDefaults.set(settings, settings.installModelRoleDefaults(COMPANY_OFFLINE_ROLE_DEFAULTS));
-	}
-	return true;
+	return offline;
 }
 
 export function canUseCompanyModels(settings: Settings): boolean {

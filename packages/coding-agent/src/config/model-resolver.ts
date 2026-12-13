@@ -1487,7 +1487,12 @@ export function resolveConfiguredModelPatterns(
 /** A missing company snapshot stops an ordered selection at its first company target. */
 export function findUnavailableCompanySelector(
 	selectors: readonly string[],
-	options: { settings?: Settings; allowedProvider?: string | null; scopeCatalog?: () => Model<Api>[] } = {},
+	options: {
+		settings?: Settings;
+		allowedProvider?: string | null;
+		scopeCatalog?: () => Model<Api>[];
+		saved?: boolean;
+	} = {},
 ): { index: number; selector: string; error: string } | undefined {
 	const error = getCompanyConfigError();
 	if (!error || disabledProviderIds(options.settings).has(COMPANY_PROVIDER_ID)) return undefined;
@@ -1501,11 +1506,20 @@ export function findUnavailableCompanySelector(
 					options.settings,
 				).filter(model => model.provider === COMPANY_PROVIDER_ID)
 			: undefined;
-	const index = selectors.findIndex(
-		selector =>
-			parseModelString(selector)?.provider.trim().toLowerCase() === COMPANY_PROVIDER_ID &&
-			(!scopedCompanyModels || parseModelPattern(selector, scopedCompanyModels).model !== undefined),
-	);
+	const index = selectors.findIndex(selector => {
+		const parsed = parseModelString(selector);
+		if (parsed) {
+			return (
+				parsed.provider.trim().toLowerCase() === COMPANY_PROVIDER_ID &&
+				(!scopedCompanyModels || parseModelPattern(selector, scopedCompanyModels).model !== undefined)
+			);
+		}
+		// Historical sessions can contain bare IDs. New selections still follow normal provider matching.
+		if (!options.saved) return false;
+		const { base } = splitThinkingSuffix(splitSpeedSuffix(selector).base, -1, MAX_THINKING_SUFFIX_OPTIONS);
+		const id = base.toLowerCase();
+		return seedModels(COMPANY_PROVIDER_ID).some(model => model.id.toLowerCase() === id);
+	});
 	return index < 0 ? undefined : { index, selector: selectors[index]!, error };
 }
 

@@ -77,6 +77,7 @@ export type MnemopiBankProtocol = {
 	invalidate: RpcMethod<[id: string, replacementId: string | null], boolean>;
 	recallEnhanced: RpcMethod<[query: string, limit: number, options: MnemopiRecallOptions], RecallResult[]>;
 	embedQuery: RpcMethod<[query: string], number[] | null>;
+	embedQueries: RpcMethod<[queries: string[]], (number[] | null)[]>;
 	formatContext: RpcMethod<[results: readonly RecallResult[], format: "bullet" | "json"], string>;
 	getStats: RpcMethod<[], MemoryFacadeStats>;
 	retentionCursorRows: RpcMethod<[sessionId: string], MnemopiRetentionCursorRow[]>;

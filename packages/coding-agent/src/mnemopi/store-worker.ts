@@ -13,6 +13,7 @@
 import { MessagePort, parentPort } from "node:worker_threads";
 import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
+import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { type RpcFrame, RpcLink, type RpcServe } from "../thread/rpc";
@@ -58,6 +59,11 @@ const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
 	embedQuery: async (bank, query) => {
 		const vector = await bank.embedQuery(query);
 		return vector && Array.from(vector);
+	},
+	embedQueries: async (bank, queries) => {
+		const { embedQueries } = await loadMnemopi();
+		const vectors = await withMnemopiRuntimeOptions(bank.runtimeOptions, () => embedQueries(queries));
+		return vectors.map(vector => vector && Array.from(vector));
 	},
 	formatContext: (bank, results, format) => bank.beam.formatContext(results, format),
 	getStats: bank => bank.getStats(),

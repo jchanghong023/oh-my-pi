@@ -1,4 +1,6 @@
 import { prompt } from "@oh-my-pi/pi-utils";
+import { loadDirenvEnv } from "../exec/direnv";
+import { cfgBashDirenv } from "../exec/settings";
 import {
 	BUNDLED_DEVELOPER_TEST_NAMESPACE,
 	getDeveloperTestAgentRoot,
@@ -146,6 +148,26 @@ export function requiredCloudTool(value: string): string | { error: string } {
 	return DEVELOPER_TEST_CLOUD_TOOLS.codecheck;
 }
 
+/**
+ * Locate a cloud CLI on the process PATH, then on the project environment's PATH.
+ *
+ * The repair workflow runs its commands through the Bash tool, which folds the
+ * project's trusted direnv/devenv exports into the child environment. A CLI the
+ * project loads that way never reaches OMP's own process PATH, so checking only
+ * that PATH would refuse a tool the workflow can actually run.
+ */
+export function cloudToolPath(tool: string, projectPath?: string): string | null {
+	return Bun.which(tool) ?? (projectPath ? Bun.which(tool, { PATH: projectPath }) : null);
+}
+
+/** A cloud CLI is usable when the process PATH or the project's direnv PATH provides it. */
+async function cloudToolAvailable(tool: string, runtime: SlashCommandRuntime): Promise<boolean> {
+	if (cloudToolPath(tool)) return true;
+	if (cfgBashDirenv.get(runtime.settings) === "off") return false;
+	const projectPath = (await loadDirenvEnv(runtime.cwd, { signal: runtime.signal }))?.set.PATH;
+	return projectPath !== undefined && cloudToolPath(tool, projectPath) !== null;
+}
+
 function cloudToolMissingMessage(tool: string): string {
 	return [
 		`developer-test-agent: missing required tool "${tool}"`,
@@ -221,7 +243,7 @@ async function renderCloudFix(
 ): Promise<SlashCommandResult> {
 	const tool = requiredCloudTool(request);
 	if (typeof tool !== "string") return usage(`${tool.error}\n\n${usageText}`, runtime);
-	if (!Bun.which(tool)) return usage(cloudToolMissingMessage(tool), runtime);
+	if (!(await cloudToolAvailable(tool, runtime))) return usage(cloudToolMissingMessage(tool), runtime);
 	let pluginRoot: string;
 	try {
 		pluginRoot = (await getDeveloperTestAgentRoot(runtime.settings.getAgentDir())).replaceAll("\\", "/");

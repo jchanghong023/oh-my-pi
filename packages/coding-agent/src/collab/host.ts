@@ -34,7 +34,7 @@ import type { SessionEntry as StoredSessionEntry } from "../session/session-entr
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
-import type { NumberedRoomClient } from "./numbered-room";
+import { type NumberedRoomClient, noteNumberedRoomReleased } from "./numbered-room";
 import {
 	type AgentSnapshot,
 	COLLAB_PROMPT_MESSAGE_TYPE,
@@ -303,6 +303,8 @@ export class CollabHost {
 	readonly #numberedRoom: CollabHostOptions["numberedRoom"];
 	/** Aborts the in-flight number claim when the room stops mid-registration. */
 	#registration: AbortController | undefined;
+	/** True once the intranet service admitted this room's number. */
+	#numberClaimed = false;
 	#relayConnected = false;
 	#registryPublication: CollabHostPublication | null = null;
 	/** Publication still being created; teardown awaits and withdraws it. */
@@ -720,6 +722,7 @@ export class CollabHost {
 					writeToken,
 					registration.signal,
 				);
+				this.#numberClaimed = true;
 				// A late admission must not report a room that stopped, changed
 				// session, or lost its transport while the number was being claimed.
 				if (!this.#guestTrafficAllowed() || !socket.isOpen || this.#ctx.session.isSessionTransitioning) {
@@ -814,6 +817,10 @@ export class CollabHost {
 	async #runTeardown(): Promise<void> {
 		if (this.#stopped) return;
 		this.#stopped = true;
+		// The service drops a claimed number from its own close handler. Let a
+		// successor claim of this same number retry that handler, never another
+		// process's live room.
+		if (this.#numberClaimed && this.#numberedRoom) noteNumberedRoomReleased(this.#numberedRoom.roomNumber);
 		this.#registration?.abort();
 		// A room that ended on its own (fatal relay close) reaches here without
 		// `#runStop`: leave the public slot before the first await as well.

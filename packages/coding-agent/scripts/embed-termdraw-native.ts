@@ -27,7 +27,9 @@ export function embedTermDrawNative({ platform, arch }: NativeEmbedTarget): BunP
 		name: "omp-embed-termdraw-native",
 		setup(build) {
 			let replacedIn: string | undefined;
+			let sawOpenTuiCore = false;
 			build.onLoad({ filter: OPENTUI_CORE_JS }, async ({ path: sourcePath }) => {
+				sawOpenTuiCore = true;
 				const source = await Bun.file(sourcePath).text();
 				const offset = source.indexOf(NATIVE_BINDING);
 				if (offset === -1) return;
@@ -71,7 +73,9 @@ export function embedTermDrawNative({ platform, arch }: NativeEmbedTarget): BunP
 				};
 			});
 			build.onEnd(async result => {
-				if (!result.success || replacedIn) return;
+				// Programs that never import @opentui/core (SDK hosts and other
+				// drawing-free entries) have no library to embed.
+				if (!result.success || replacedIn || !sawOpenTuiCore) return;
 				// Bun writes the executable before onEnd. Do not leave a broken
 				// standalone binary at the requested output path.
 				if (build.config.compile) await rm(result.outputs[0].path, { force: true });

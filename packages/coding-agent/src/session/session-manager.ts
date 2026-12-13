@@ -608,9 +608,11 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		case "model_change":
 		case "thinking_level_change":
 		case "service_tier_change":
-		case "mode_change":
 		case "credential_pin":
 			return true;
+		case "mode_change":
+			// A named work mode can be restored even if it has not received its first task.
+			return entry.mode !== "vibe" || parseWorkModeId(entry.data?.workModeId) === undefined;
 		case "custom":
 			// A process start or session switch (`--restore` boundary), not conversation state.
 			return entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE;
@@ -1078,7 +1080,7 @@ interface OwnedSessionClaim {
 	refs: number;
 }
 
-interface SessionManagerStateSnapshot {
+export interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
 	sessionStorageDirs: readonly string[];
@@ -3846,19 +3848,13 @@ export class SessionManager {
 		const header = this.#header;
 		const discardStub = stub !== undefined && stub.file === sessionFile && stub.header === header;
 		if (!this.#draftOnlySessionCleanupArmed && !discardStub) return;
-		// A named work mode can be saved without a prompt. Ordinary Plan metadata is still disposable.
-		const isEmptyEntry = discardStub
-			? (entry: SessionEntry) =>
-					isDraftOnlyMetadataEntry(entry) &&
-					!(entry.type === "mode_change" && entry.mode === "vibe" && parseWorkModeId(entry.data?.workModeId))
-			: isDraftOnlyMetadataEntry;
 		if (!sessionFile || !this.#storage.existsSync(sessionFile)) {
 			this.#draftOnlySessionCleanupArmed = false;
 			return;
 		}
 		const draftPath = this.#draftPath();
 		if (draftPath && this.#storage.existsSync(draftPath)) return;
-		if (!this.#entries.every(isEmptyEntry)) {
+		if (!this.#entries.every(isDraftOnlyMetadataEntry)) {
 			await this.#clearDraftOnlySessionMarker();
 			this.#draftOnlySessionCleanupArmed = false;
 			return;
@@ -3880,7 +3876,7 @@ export class SessionManager {
 					onDisk.malformedRecords === 0 &&
 					diskHeader?.type === "session" &&
 					diskHeader.id === header.id &&
-					onDisk.entries.every((entry, index) => index === 0 || isEmptyEntry(entry as SessionEntry))
+					onDisk.entries.every((entry, index) => index === 0 || isDraftOnlyMetadataEntry(entry as SessionEntry))
 				);
 			});
 			if (!deleted) {

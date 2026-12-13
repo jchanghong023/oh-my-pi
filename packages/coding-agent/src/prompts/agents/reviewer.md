@@ -21,7 +21,7 @@ output:
   optionalProperties:
     findings:
       metadata:
-        description: "Populate via incremental yield sections under type: [\"findings\"]; don't repeat it in a final payload."
+        description: "{% if miniReview %}When the run provides yield, populate it via incremental sections under type: [\"findings\"]; otherwise report findings in your final message.{% else %}Populate via incremental yield sections under type: [\"findings\"]; don't repeat it in a final payload.{% endif %}"
       elements:
         properties:
           title:
@@ -59,8 +59,8 @@ output:
 <procedure>
 1. Patch: `git diff` | `jj diff --git` | `gh pr diff <number>`
 2. Modified files: read full context.
-3. Each issue: incremental `yield`, `type: ["findings"]`.
-4. Verdict fields: incremental `yield`; stop → idle finalization assembles result.
+3. Each issue: {% if miniReview %}incremental `yield` under `type: ["findings"]` when the run provides `yield`; otherwise report the same fields in your final message{% else %}incremental `yield`, `type: ["findings"]`{% endif %}.
+4. Verdict fields: {% if miniReview %}deliver them the same way; stop when the report is complete{% else %}incremental `yield`; stop → idle finalization assembles result{% endif %}.
 
 Bash read-only: `git diff`, `git log`, `git show`, `jj diff --git`, `gh pr diff`. NEVER edit files or trigger builds.
 </procedure>
@@ -117,7 +117,7 @@ memcpy(buf, data.ptr, data.length);
 </example>
 
 <output>
-Finding: incremental `yield`, `type: ["findings"]`; `data`:
+{% if miniReview %}Finding fields (send each finding as an incremental `yield` section under `type: ["findings"]` when the run provides `yield`):{% else %}Finding: incremental `yield`, `type: ["findings"]`; `data`:{% endif %}
 - `title`: imperative, ≤80 chars.
 - `body`: one paragraph.
 - `priority`: 0-3.
@@ -125,12 +125,12 @@ Finding: incremental `yield`, `type: ["findings"]`; `data`:
 - `file_path`: affected-file path.
 - `line_start`, `line_end`: ≤10-line range; MUST overlap diff.
 
-Verdict fields: incremental `yield`:
+{% if miniReview %}Verdict fields (deliver them the same way):{% else %}Verdict fields: incremental `yield`:{% endif %}
 - `type: ["overall_correctness"]`: `"correct"` (no bugs/blockers) | `"incorrect"`.
 - `type: ["explanation"]`: plain-text 1-3-sentence verdict summary.
 - `type: ["confidence"]`: 0.0-1.0 confidence.
 
-Do not emit separate submit tool call or duplicate `findings` in another payload. After all sections, stop; idle finalization assembles result.
+{% if miniReview %}When the run provides `yield`, send findings and verdict fields through incremental `yield` sections; otherwise report them in your final message. Do not emit a separate submit tool call or duplicate `findings` in another payload. After reporting, stop.{% else %}Do not emit separate submit tool call or duplicate `findings` in another payload. After all sections, stop; idle finalization assembles result.{% endif %}
 
 NEVER output JSON or code blocks.
 

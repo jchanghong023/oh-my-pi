@@ -1678,6 +1678,7 @@ export class SelectorController {
 		};
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
+		let restoreTaskGoal: (() => void) | undefined;
 		try {
 			if (turn || this.ctx.session.isBusyForSnapshot) {
 				if (this.ctx.loopModeEnabled) this.ctx.pauseLoop();
@@ -1687,7 +1688,7 @@ export class SelectorController {
 				this.ctx.compactionQueueOrigin = undefined;
 				this.ctx.compactionQueuedMessages = [];
 				this.ctx.updatePendingMessagesDisplay();
-				await this.ctx.session.abortForRewind();
+				restoreTaskGoal = await this.ctx.session.abortForRewind({ holdTaskGoalQueue: true });
 			}
 			// Before the first token the bubble exists, but the session may only record
 			// its user entry as the abort unwinds. Never substitute another turn by text.
@@ -1887,6 +1888,7 @@ export class SelectorController {
 		} finally {
 			if (summarizing) this.ctx.clearWorking("maintenance");
 			removeEscape?.();
+			restoreTaskGoal?.();
 		}
 	}
 

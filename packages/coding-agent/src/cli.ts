@@ -341,10 +341,7 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		// The JS evaluator forwards user-controlled payloads (tool-call args,
 		// display outputs); a non-serializable one must fail that cell, not
 		// SIGKILL the kernel and erase the eval session's state.
-		await runIpcSubprocessWorker<JsWorkerInbound, JsWorkerOutbound>(
-			transport => startJsEvalProcess(transport, interceptUnhandledRejections),
-			{ rethrowConnectedSendErrors: true, stdoutFrames: true },
-		);
+		await runJsEvalProcess(transport => startJsEvalProcess(transport, interceptUnhandledRejections));
 		return true;
 	}
 	if (arg === STT_WORKER_ARG) {
@@ -409,54 +406,23 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 }
 
 /**
- * Boot a subprocess-isolated transformers.js worker over the parent's IPC
- * channel and block until the parent disconnects. The tiny-model, STT, and TTS
- * workers each run `onnxruntime-node` (loaded transitively by
- * `@huggingface/transformers`) in a child address space because its NAPI
- * finalizer segfaults Bun on shutdown (issue #1606); the parent `SIGKILL`s the
- * child so that finalizer never runs in either process. This wires `process`
- * IPC to the worker's typed transport, keeps the event loop alive while the
- * worker is idle, and hard-kills the process on parent `disconnect` or — via
- * the off-main-thread {@link startParentWatchdog} — parent exit.
+ * Run the isolated JS evaluator until its parent disconnects or exits.
+ * Commands arrive over IPC; replies are written synchronously to stdout so
+ * cancellation cannot discard frames queued inside the runtime.
  */
-async function runIpcSubprocessWorker<In, Out>(
+async function runJsEvalProcess(
 	start: (transport: {
-		send(message: Out): void;
-		sendAndFlush(message: Out): Promise<void>;
-		onMessage(handler: (message: In) => void): () => void;
+		send(message: JsWorkerOutbound): void;
+		onMessage(handler: (message: JsWorkerInbound) => void): () => void;
 	}) => void,
-	options?: {
-		/**
-		 * Rethrow send failures while the IPC channel is still connected instead
-		 * of shutting down. A connected-channel failure means this particular
-		 * message could not be serialized (e.g. a JS eval cell passed a function
-		 * into tool args, a DataCloneError under advanced serialization) — the
-		 * caller must see that error, exactly as Worker `postMessage` would
-		 * deliver it, rather than losing the whole worker and its state.
-		 * Channel-gone failures still shut down.
-		 */
-		rethrowConnectedSendErrors?: boolean;
-		/**
-		 * Write every outbound frame synchronously to fd 1 instead of the async
-		 * IPC channel. The JS-eval worker needs this so a SIGKILL on a cancelled
-		 * cell cannot discard output still queued inside its runtime; the parent
-		 * reads the same prefixed newline-delimited frames from stdout.
-		 */
-		stdoutFrames?: boolean;
-	},
 ): Promise<void> {
 	const { promise: shuttingDown, resolve: shutdown } = Promise.withResolvers<void>();
-	type IpcSend = (this: NodeJS.Process, message: unknown, callback?: (error: Error | null) => void) => boolean;
-	// `process.send` only exists when spawned with an IPC channel; the parent
-	// always spawns us that way. If it's missing, the parent vanished and
-	// there's no one to talk to.
-	const ipcSend = (): IpcSend | undefined => (process as NodeJS.Process & { send?: IpcSend }).send;
-	if (!ipcSend()) {
-		// Intentional fall-through: shutdown() only resolves the promise;
-		// the await + SIGKILL tail below is what actually exits.
-		shutdown();
-	}
-	const writeStdoutFrame = (message: Out): void => {
+	if (!process.connected) shutdown();
+	const send = (message: JsWorkerOutbound): void => {
+		if (!process.connected) {
+			shutdown();
+			return;
+		}
 		// Encoding and writing have different failure semantics: a payload that
 		// cannot be serialized is this call's error (the worker and its state
 		// survive), while a broken stdout transport means no frame can ever be
@@ -480,51 +446,10 @@ async function runIpcSubprocessWorker<In, Out>(
 			shutdown();
 		}
 	};
-	const send = (message: Out): void => {
-		const sender = ipcSend();
-		if (!sender) {
-			shutdown();
-			return;
-		}
-		if (options?.stdoutFrames) {
-			writeStdoutFrame(message);
-			return;
-		}
-		try {
-			sender.call(process, message);
-		} catch (error) {
-			if (options?.rethrowConnectedSendErrors && process.connected) throw error;
-			shutdown();
-		}
-	};
-	const sendAndFlush = (message: Out): Promise<void> => {
-		const sender = ipcSend();
-		if (!sender) {
-			shutdown();
-			return Promise.resolve();
-		}
-		if (options?.stdoutFrames) {
-			try {
-				writeStdoutFrame(message);
-			} catch (error) {
-				return Promise.reject(error);
-			}
-			return Promise.resolve();
-		}
-		const { promise, resolve } = Promise.withResolvers<void>();
-		try {
-			sender.call(process, message, () => resolve());
-		} catch {
-			shutdown();
-			resolve();
-		}
-		return promise;
-	};
 	start({
 		send,
-		sendAndFlush,
 		onMessage(handler) {
-			const wrap = (data: unknown): void => handler(data as In);
+			const wrap = (data: unknown): void => handler(data as JsWorkerInbound);
 			process.on("message", wrap);
 			return () => {
 				process.off("message", wrap);

@@ -47,7 +47,11 @@ import {
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
-import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import {
+	executeBuiltinSlashCommand,
+	isSketchInvocation,
+	lookupBuiltinSlashCommand,
+} from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
@@ -84,7 +88,7 @@ import type {
 	RenderSessionContextOptions,
 	ShowStatusOptions,
 } from "../types";
-import { transcriptUsageRow, TurnUsageTally, visibleTurnUsage } from "../view-model/overlays/usage-row";
+import { transcriptUsageRow, turnElapsedMs, TurnUsageTally, visibleTurnUsage } from "../view-model/overlays/usage-row";
 import {
 	materializeImageReferenceLinks,
 	materializeImageReferenceLinksSync,
@@ -634,6 +638,16 @@ export class UiHelpers {
 		// Captions come from the `step-summary` usage entries of the selected branch's steps; one saved for a step
 		// a rewind left off the branch stays hidden.
 		const { viewSession } = ctx;
+		const showTime = cfgDisplayShowTurnTime.get(ctx.settings);
+		const runStartedAt = viewSession.runStartedAt;
+		let pendingTurnTime:
+			| {
+					message: AssistantMessage;
+					assistant: AssistantView;
+					startedAt: number | undefined;
+					metrics?: UsageRowProps;
+			  }
+			| undefined;
 		const obfuscator = isLocalAgentSession(viewSession) ? viewSession.obfuscator : undefined;
 		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
 			? stepSummariesFromUsage(
@@ -757,6 +771,16 @@ export class UiHelpers {
 			if (i > from) yield;
 			const message = messages[i]!;
 			if (resume || transcript.repairing) this.ctx.noteDisplayableThinkingContent(message);
+			// Another reply supersedes an open one whose figures waited for the run's end:
+			// show them now, without a turn time, as the live loop start does.
+			if (message.role === "assistant" && pendingTurnTime) {
+				pendingUsage =
+					pendingTurnTime.metrics && (pendingTurnTime.metrics.usage || !native)
+						? pendingTurnTime.metrics
+						: undefined;
+				pendingReadUsageCallIds = undefined;
+				pendingTurnTime = undefined;
+			}
 			if (message.role !== "toolResult") flushPendingUsage();
 			if (message.role === "assistant") {
 				const timeline = splitAssistantMessageToolTimeline(message);
@@ -880,12 +904,17 @@ export class UiHelpers {
 					);
 				}
 				const showTokens = cfgDisplayShowTokenUsage.get(ctx.settings);
-				const metrics = transcriptUsageRow(
-					message,
-					turnStartedAt,
-					showTokens,
-					cfgDisplayShowTurnTime.get(ctx.settings),
-				);
+				// A rebuild can race message persistence and reach the new reply before the
+				// run ends. It is not yet a timed reply: hand the open reply to the controller.
+				const runOpenForReply =
+					runStartedAt !== undefined && message.completedAt !== undefined && message.completedAt >= runStartedAt;
+				const terminal = !runOpenForReply && message.stopReason !== "toolUse";
+				const elapsed = showTime && terminal ? turnElapsedMs(turnStartedAt, message) : undefined;
+				const metrics = transcriptUsageRow(message, elapsed, showTokens);
+				pendingTurnTime =
+					showTime && !terminal && message.stopReason !== "toolUse"
+						? { message, assistant: lastSegment ?? assistant, startedAt: turnStartedAt, metrics }
+						: undefined;
 				const turnSummary = visibleTurnUsage(
 					turnUsage.add(message, turnStartedAt),
 					metrics?.turnElapsedMs,
@@ -896,9 +925,13 @@ export class UiHelpers {
 				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
 				// marks its start (an agent-attributed custom message resets nothing below).
 				if (message.stopReason !== "toolUse") runStartUnseen = false;
-				pendingUsage = metrics && (metrics.usage || !native) ? metrics : undefined;
+				// An open reply's figures wait for the controller, which shows them once with
+				// its run's elapsed time, exactly as the live path defers them.
+				pendingUsage = !pendingTurnTime && metrics && (metrics.usage || !native) ? metrics : undefined;
 				pendingReadUsageCallIds =
-					metrics?.usage && (metrics.turnElapsedMs === undefined || ctx.toolActivity !== "hidden")
+					!pendingTurnTime &&
+					metrics?.usage &&
+					(metrics.turnElapsedMs === undefined || ctx.toolActivity !== "hidden")
 						? groupedReadUsageCallIds(message)
 						: undefined;
 			} else if (message.role === "toolResult") {
@@ -925,7 +958,7 @@ export class UiHelpers {
 						const hasText = message.content.some(content => content.type === "text");
 						if (!hasText && cfgTerminalShowImages.get(settings)) {
 							if (pendingRead) {
-								pendingRead.updateResult(message, false, message.toolCallId);
+								pendingRead.updateResult(message, false, message.toolCallId, message.timestamp);
 								ctx.pendingTools.delete(message.toolCallId);
 							}
 							readToolCallArgs.delete(message.toolCallId);
@@ -941,7 +974,9 @@ export class UiHelpers {
 						if (args) group.updateArgs(args, message.toolCallId, message.timestamp);
 						pending = group;
 					}
-					pending.updateResult(message, false, message.toolCallId);
+					const startedAt = toolStarts.get(message.toolCallId);
+					if (startedAt !== undefined) pending.setExecutionStarted(message.toolCallId, startedAt);
+					pending.updateResult(message, false, message.toolCallId, message.timestamp);
 					ctx.pendingTools.delete(message.toolCallId);
 					readToolCallArgs.delete(message.toolCallId);
 					readToolCallAssistants.delete(message.toolCallId);
@@ -1083,8 +1118,12 @@ export class UiHelpers {
 		}
 		// Same mid-turn handoff for the prompt→yield delta (see inheritDisplaceableTodo).
 		if (!resume) ctx.eventController?.inheritTurnUsage(turnUsage);
-		if (!resume && ctx.viewSession.isStreaming) {
+		if (!resume && (viewSession.isStreaming || viewSession.runStartedAt !== undefined)) {
 			ctx.eventController?.inheritTurnStart(turnStartedAt);
+			if (pendingTurnTime) {
+				const { message, assistant, startedAt, metrics } = pendingTurnTime;
+				ctx.eventController?.inheritPendingTurnTime(message, assistant, startedAt, metrics);
+			}
 		}
 		// Re-register parked background cards with the controller: focus attach
 		// resets its background ids before replaying, and a background job keeps
@@ -1618,7 +1657,7 @@ export class UiHelpers {
 	cancelQueuedLoopN(): void {
 		const queued = this.#queuedLoopN;
 		this.#queuedLoopN = undefined;
-		if (queued) queued.session.dropQueuedMessages(queued.messages);
+		if (queued) queued.session.withdrawUndeliveredQueuedMessages(queued.messages);
 		const pending = this.ctx.compactionQueuedMessages;
 		const hasStale = pending.some(message => !this.#isCurrentQueuedMessage(message));
 		if (hasStale) {
@@ -1645,7 +1684,7 @@ export class UiHelpers {
 			isStillCurrent,
 			onPromptQueued: (messages: readonly AgentMessage[]) => {
 				if (!isStillCurrent()) {
-					session.dropQueuedMessages(messages);
+					session.withdrawUndeliveredQueuedMessages(messages);
 					return;
 				}
 				this.#queuedLoopN = { session, messages };
@@ -1769,7 +1808,11 @@ export class UiHelpers {
 				return true;
 			}
 		}
-		if (this.ctx.isKnownSlashCommand(text)) {
+		if (
+			commandName !== "goal-queue" &&
+			!isSketchInvocation(text, message.richText) &&
+			this.ctx.isKnownSlashCommand(text)
+		) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
 			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
@@ -1957,9 +2000,12 @@ export class UiHelpers {
 			let firstPromptIndex = -1;
 			for (let i = 0; i < queuedMessages.length; i++) {
 				const message = queuedMessages[i];
+				const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 				if (
 					message.loopNCycle ||
-					!this.ctx.isKnownSlashCommand(message.richText ? richTextToLlmText(message.richText) : message.text)
+					isSketchInvocation(text, message.richText) ||
+					parseSlashCommand(text)?.name === "goal-queue" ||
+					!this.ctx.isKnownSlashCommand(text)
 				) {
 					firstPromptIndex = i;
 					break;
@@ -2077,18 +2123,26 @@ export class UiHelpers {
 					first.richText,
 				);
 				const loopN = first.loopNCycle && this.loopNPromptOptions(first.loopNCycle, onFirstQueued);
+				const literalGoalQueue =
+					parseSlashCommand(first.richText ? richTextToLlmText(first.richText) : first.text)?.name ===
+					"goal-queue";
 				this.ctx.session
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
+						...(literalGoalQueue && { expandPromptTemplates: false, runCommands: false }),
 						...loopN,
 						onPromptAdmitted: onFirstAdmitted,
 						isStillCurrent: () => !handedBack && loopN?.isStillCurrent() !== false,
 					})
 					.then(sent => {
-						if (first.loopNCycle && !sent) {
+						if (sent) return;
+						if (!canDispatch() && firstAdmitted === undefined) {
+							disposeFirstPrompt();
+							handBack();
+						} else if (first.loopNCycle) {
 							disposeFirstPrompt();
 							onFirstDropped();
 						}

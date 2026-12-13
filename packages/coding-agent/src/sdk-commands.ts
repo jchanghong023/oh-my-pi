@@ -13,6 +13,7 @@ import {
 	buildModelRoleCompletions,
 } from "./slash-commands/builtin-completions";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "./slash-commands/builtin-registry";
+import { isTuiOnlyMcpSubcommand } from "./slash-commands/helpers/mcp";
 import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import type { SlashCommandSpec, SubcommandDef } from "./slash-commands/types";
 import { refreshAgentDiscovery } from "./task";
@@ -72,6 +73,14 @@ export async function createSessionCommands(
 	const completeModelRole = buildModelRoleCompletions(session.settings);
 	const skillsEnabled = () => session.skillsSettings?.enableSkillCommands === true;
 
+	function availableSubcommands(command: SlashCommandSpec): SubcommandDef[] | undefined {
+		return command.name === "mcp"
+			? command.subcommands?.filter(
+					({ name }) => !isTuiOnlyMcpSubcommand(name) && (name !== "reload" || session.canReloadMCPServers),
+				)
+			: command.subcommands;
+	}
+
 	function getAvailableCommands(): SessionCommand[] {
 		const commands: SessionCommand[] = [];
 		const teamAvailable = team.isAvailable();
@@ -83,7 +92,7 @@ export async function createSessionCommands(
 				description: command.acpDescription ?? command.description,
 				aliases: command.aliases,
 				argumentHint: command.acpInputHint ?? command.inlineHint,
-				subcommands: command.subcommands,
+				subcommands: availableSubcommands(command),
 			});
 		}
 		if (skillsEnabled()) {
@@ -121,7 +130,7 @@ export async function createSessionCommands(
 		const command = lookupBuiltinSlashCommand(body.slice(0, separator));
 		if (!command || !acceptsBuiltin(command) || (command.name === "team" && !team.isAvailable())) return [];
 		const args = body.slice(separator + 1).trimStart();
-		const { subcommands } = command;
+		const subcommands = availableSubcommands(command);
 		const matches =
 			command.name === "effort"
 				? completeEffort(args)
@@ -148,12 +157,13 @@ export async function createSessionCommands(
 			const skill = invocation && session.skills.find(candidate => candidate.name === invocation.name);
 			if (invocation && skill) {
 				const sessionId = session.sessionId;
+				const isStillCurrent = () =>
+					sessionId === session.sessionId && !session.isDisposed && promptOptions?.isStillCurrent?.() !== false;
 				const built = await session.buildUserSkillPrompt(skill, invocation);
-				if (sessionId !== session.sessionId || session.isDisposed || promptOptions?.isStillCurrent?.() === false) {
-					return false;
-				}
+				if (!isStillCurrent()) return false;
 				return await session.promptCustomMessage(createSkillPromptMessage(built, promptOptions?.images), {
 					...promptOptions,
+					isStillCurrent,
 					streamingBehavior: promptOptions?.streamingBehavior ?? "steer",
 					queueChipText: built.details.prompt,
 				});
@@ -198,6 +208,7 @@ export async function createSessionCommands(
 				cwd: getCwd(),
 				output: report,
 				refreshCommands: () => {},
+				reloadMcpServers: session.canReloadMCPServers ? () => session.reloadMCPServers() : null,
 				reloadPlugins: async () => {
 					const cwd = getCwd();
 					const projectPath = await resolveActiveProjectRegistryPath(cwd);

@@ -40,7 +40,7 @@ import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
+import type { DroppedPrompt, PromptFollowUp, PromptOptions } from "../session/agent-session-types";
 import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { DisplayMode, ToolActivityMode } from "./settings";
 import type { RewindOpen } from "./view-model/overlays/rewind-selector";
@@ -152,6 +152,10 @@ export type SubmittedUserInput = {
 	streamingBehavior?: "steer" | "followUp";
 	/** False sends the text literally: no extension command, template or skill rewrite. */
 	expandPromptTemplates?: boolean;
+	/** Check whether a loop-cycle submission may still be admitted. */
+	isStillCurrent?: PromptOptions["isStillCurrent"];
+	/** Observe the identities of any queued input so stopping a loop can withdraw them. */
+	onPromptQueued?: PromptOptions["onPromptQueued"];
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: PromptFollowUp[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
@@ -966,6 +970,9 @@ export interface InteractiveModeContext {
 			details?: Record<string, unknown>;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
+			expandPromptTemplates?: boolean;
+			isStillCurrent?: PromptOptions["isStillCurrent"];
+			onPromptQueued?: PromptOptions["onPromptQueued"];
 			followUps?: PromptFollowUp[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },

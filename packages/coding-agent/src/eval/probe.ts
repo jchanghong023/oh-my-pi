@@ -134,6 +134,8 @@ export interface ProbeCandidate {
 	env: Record<string, string | undefined>;
 	/** Human-readable identifier (typically the interpreter path). */
 	label: string;
+	/** Use at most half the remaining budget when another candidate follows. */
+	reserveFallbackTime?: boolean;
 	/** Explains a non-zero exit code in failure messages (e.g. a rejected interpreter version). */
 	describeExit?: (exitCode: number) => string | undefined;
 }
@@ -173,12 +175,15 @@ export async function probeCandidates(
 			timedOut = true;
 			break;
 		}
+		// A preferred preset can hang on startup. When there are alternatives,
+		// give it at most half the remaining budget; they still share the deadline.
+		const reserveFallbackTime = index + 1 < candidates.length && candidate.reserveFallbackTime;
 		try {
 			const probe = await runBoundedProbe(candidate.command, {
 				cwd,
 				env: candidate.env,
 				signal,
-				timeoutMs: remaining,
+				timeoutMs: reserveFallbackTime ? remaining / 2 : remaining,
 			});
 			if (probe.exitCode === 0) return { ok: true, index };
 			if (probe.aborted) return { ok: false, aborted: true, failures };

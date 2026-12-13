@@ -440,7 +440,7 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 		return phases;
 	}
 	if (!entry.items || entry.items.length === 0) {
-		errors.push(`Missing items for append operation. ${APPEND_SHAPE_HINT}`);
+		errors.push("Missing items for append operation");
 		return phases;
 	}
 	if (rejectNonTextTasks(entry.items, errors)) return phases;
@@ -529,8 +529,12 @@ function applyEntry(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string
 		}
 		case "rm":
 			return removeTasks(phases, entry, errors);
-		case "append":
-			return appendItems(phases, entry, errors);
+		case "append": {
+			const previousErrors = errors.length;
+			const next = appendItems(phases, entry, errors);
+			if (errors.length > previousErrors) errors.push(APPEND_SHAPE_HINT);
+			return next;
+		}
 		case "view":
 			return phases;
 	}

@@ -416,6 +416,7 @@ SOFTWARE.
         cancelButton.disabled = submitting || cancelling;
         setStatus('pending', submitting ? '正在添加绘图附件…' : '正在取消…');
         var xhr = new XMLHttpRequest();
+        const reopenHint = '如需保留绘图，请先截图，再回到当前 OMP 会话运行 /sketch 并粘贴截图。';
         function received() {
           if (submitting) pending = false;
           else cancelling = false;
@@ -433,7 +434,9 @@ SOFTWARE.
           finished = !!terminalError;
           sendButton.disabled = finished;
           cancelButton.disabled = finished;
-          setStatus('error', terminalError ? terminalError + ' 绘图未送达，也未保存。' : message + ' 绘图已保留，请重试。');
+          setStatus('error', terminalError
+            ? terminalError + ' ' + reopenHint
+            : message + ' ' + (code === 0 ? reopenHint : '绘图已保留，请重试。'));
         }
         xhr.open('POST', endpoint + action, true);
         xhr.setRequestHeader('Content-Type', 'text/plain;charset=UTF-8');
@@ -450,7 +453,9 @@ SOFTWARE.
             : '已取消绘图。可以关闭此标签页。');
           window.close();
         };
-        xhr.onerror = function () { failed('无法连接 OMP。'); };
+        xhr.onerror = function () {
+          failed('无法连接 OMP。画板可能已在终端取消，或因切换会话而关闭。', 0);
+        };
         xhr.onabort = function () { failed('请求已中断。'); };
         xhr.send(body);
       }
@@ -487,6 +492,12 @@ SOFTWARE.
       document.getElementById('undoButton').addEventListener('click', undo);
       sendButton.addEventListener('click', send);
       cancelButton.addEventListener('click', cancel);
+      // A mouse click leaves the control focused, so the next Enter would re-run that
+      // control (zoom, clear, undo) instead of adding the drawing. Pointer activation
+      // returns focus to the canvas; keyboard activation keeps native button behavior.
+      document.querySelector('.toolbar').addEventListener('click', function (event) {
+        if (event.detail > 0) canvas.focus({ preventScroll: true });
+      });
 
       document.addEventListener('keydown', function (event) {
         var key = (event.key || '').toLowerCase();

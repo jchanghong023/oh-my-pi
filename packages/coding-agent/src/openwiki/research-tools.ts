@@ -1,8 +1,11 @@
 import { open, realpath, lstat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { isReadableGitCommit } from "../../../../vendor/openwiki/src/agent/utils.js";
 import { OpenWikiIgnore } from "../../../../vendor/openwiki/src/agent/openwiki-ignore.js";
+import {
+	type RepositoryPageChangeWindow,
+	getRepositoryPageChanges,
+} from "../../../../vendor/openwiki/src/generation/repository-run.js";
 import { createNativeVcs } from "./native-vcs.js";
 import { compareStrings, isInside, isOpenWikiPath } from "./path-helpers.js";
 import { readRepositoryRunState } from "../../../../vendor/openwiki/src/generation/run-state.js";
@@ -11,6 +14,7 @@ import { isFileNotFoundError } from "../../../../vendor/openwiki/src/platform/fs
 
 const vcs = createNativeVcs();
 const CanonicalString = z.string().trim().min(1);
+const SourcePath = z.string().min(1).max(512);
 const SOURCE_PATH_LIMIT = 500;
 const MAX_SOURCE_BYTES = 64 * 1024;
 /** Only this prefix of a file is readable; `offset` can never select lines past it. */
@@ -19,7 +23,7 @@ const MAX_SOURCE_FILE_BYTES = 1024 * 1024;
 export const SourcePathsInput = z
 	.object({
 		root: CanonicalString.describe("Absolute Git repository root."),
-		paths: z.array(CanonicalString.max(512)).max(64).optional(),
+		paths: z.array(SourcePath).max(64).optional(),
 		limit: z.number().int().min(1).max(SOURCE_PATH_LIMIT).optional(),
 	})
 	.strict();
@@ -27,7 +31,7 @@ export const SourcePathsInput = z
 export const ReadSourceInput = z
 	.object({
 		root: CanonicalString.describe("Absolute Git repository root."),
-		path: CanonicalString.max(512).describe("Repository-relative source path."),
+		path: SourcePath.describe("Repository-relative source path."),
 		offset: z.number().int().min(1).optional(),
 		limit: z.number().int().min(1).max(2000).optional(),
 	})
@@ -57,8 +61,7 @@ export interface ReadSourceResponse {
 
 export interface ChangedPathsResponse {
 	paths: string[];
-	baseGitHead?: string;
-	fullReview: boolean;
+	pageUpdateWindows: RepositoryPageChangeWindow[];
 }
 
 /** Lists model-visible source paths under one active repository boundary. */
@@ -66,7 +69,8 @@ export async function listSourcePaths(root: string, input: SourcePathsRequest): 
 	const ignore = await OpenWikiIgnore.load(root);
 	const hints = input.paths?.map(value => normalizeRepoPath(value).replace(/\/+$/u, ""));
 	const { tracked, untracked } = await vcs.listPaths(root);
-	const candidates = new Set([...tracked, ...untracked].map(normalizeRepoPath));
+	const candidates = new Set(tracked);
+	for (const candidate of untracked) candidates.add(candidate);
 
 	const paths = [...candidates]
 		.filter(candidate => !isOpenWikiPath(candidate))
@@ -141,7 +145,7 @@ export async function readSourceFile(root: string, input: ReadSourceRequest): Pr
 	}
 }
 
-/** Returns the complete filtered change window for an active durable run. */
+/** Returns all filtered page update windows and their union for an active durable run. */
 export async function changedPathsForRun(root: string, input: ChangedPathsRequest): Promise<ChangedPathsResponse> {
 	const state = await readRepositoryRunState(root);
 	if (!state || state.runId !== input.runId) {
@@ -149,24 +153,14 @@ export async function changedPathsForRun(root: string, input: ChangedPathsReques
 	}
 
 	const ignore = await OpenWikiIgnore.load(root);
-	const baseGitHead = state.baseGitHead;
-	const readable = baseGitHead ? await isReadableGitCommit(root, baseGitHead) : false;
-	const paths = (await vcs.changedPaths(root, readable ? baseGitHead : undefined))
-		.map(normalizeRepoPath)
-		.filter(candidate => !isOpenWikiPath(candidate))
-		.filter(candidate => !ignore.ignores(candidate))
-		.sort(compareStrings);
-
-	return {
-		paths,
-		...(readable && baseGitHead ? { baseGitHead } : {}),
-		fullReview: !readable || ignore.isActive,
-	};
+	const { changedPaths, windows } = await getRepositoryPageChanges(root, ignore, state);
+	return { paths: changedPaths, pageUpdateWindows: windows };
 }
 
 function normalizeRepoPath(value: string): string {
-	const slashed = value.trim().replace(/\\/gu, "/");
-	if (slashed.split("/").includes("..") || /^[A-Za-z]:/u.test(slashed) || slashed.startsWith("//")) {
+	const windows = process.platform === "win32";
+	const slashed = windows ? value.replace(/\\/gu, "/") : value;
+	if (slashed.split("/").includes("..") || (windows && /^[A-Za-z]:/u.test(slashed)) || slashed.startsWith("//")) {
 		throw new HostIntegrationError("invalid_input", "Paths must stay inside the repository.");
 	}
 	const normalized = path.posix.normalize(`/${slashed.replace(/^\/+/u, "")}`).slice(1);

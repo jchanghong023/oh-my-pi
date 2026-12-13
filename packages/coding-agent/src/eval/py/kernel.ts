@@ -191,6 +191,7 @@ async function probePythonKernelAvailability(
 				command: [runtime.pythonPath, "-c", PYTHON_VERSION_PROBE],
 				env: runtime.env,
 				label: runtime.pythonPath,
+				reserveFallbackTime: runtime.reserveFallbackTime,
 				describeExit: describePythonProbeExit,
 			})),
 			// A removed session cwd makes posix_spawn fail with ENOENT; spawn from a

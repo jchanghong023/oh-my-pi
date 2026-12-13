@@ -1,6 +1,14 @@
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, truncate as truncateToWidth } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
+import { splitMagicSections } from "../edit/magic-sections";
+import {
+	getEditInputPaths,
+	getEditInputTarget,
+	getPatchInputMode,
+	type InspectedInputEntry,
+} from "../tools/details/edit";
 import { fieldQuestions } from "../tools/html-form/data";
 import { parseHtmlForm } from "../tools/html-form/parse";
 import { TRUNCATE_LENGTHS } from "../utils/render-utils";
@@ -10,6 +18,7 @@ export interface CompactFileSummary {
 	path: string;
 	countSuffix: string;
 	intent?: string;
+	edit?: InspectedInputEntry;
 }
 
 export interface CompactToolSummary {
@@ -163,14 +172,6 @@ function fileTargets(name: string, fields: Fields): string[] {
 		if (paths.length) return paths;
 	}
 	if (single) return [single];
-	if ((name === "edit" || name === "apply_patch") && typeof fields.input === "string") {
-		const patched: string[] = [];
-		for (const line of fields.input.split("\n")) {
-			const header = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/u.exec(line.replace(/\r$/u, ""));
-			if (header?.[1]) patched.push(header[1]);
-		}
-		if (patched.length) return patched;
-	}
 	if (Array.isArray(fields.files)) {
 		return fields.files.flatMap(item => {
 			if (typeof item === "string") return item.trim() ? [item] : [];
@@ -182,6 +183,28 @@ function fileTargets(name: string, fields: Fields): string[] {
 	return [];
 }
 
+/** Resolve a freeform edit once per args snapshot for both compact projections. */
+const editTargets = new WeakMap<Fields, { input: string; paths: string[]; first?: InspectedInputEntry }>();
+
+function freeformEdit(name: string, fields: Fields) {
+	if (name !== "edit" && name !== "apply_patch") return undefined;
+	const input = firstText(fields.input, fields._input);
+	if (!input) return undefined;
+	const cached = editTargets.get(fields);
+	if (cached?.input === input) return cached;
+	const patch = getPatchInputMode(input);
+	const magic = name === "edit" && patch === undefined && input.trimStart().startsWith("# ");
+	const first = magic ? undefined : getEditInputTarget(fields, input);
+	const paths = magic
+		? [...new Set(splitMagicSections(input).runs.map(run => run.path))]
+		: patch === undefined
+			? getEditInputPaths(input).filter(path => path !== first?.rename)
+			: [...new Set(patchInputPaths(input))].filter(path => path !== first?.rename);
+	const result = { input, paths, first };
+	editTargets.set(fields, result);
+	return result;
+}
+
 /** Project only request-side intent, commands and known operation/target fields. */
 export function summarizeCompactTool(
 	name: string,
@@ -191,7 +214,8 @@ export function summarizeCompactTool(
 ): CompactToolSummary {
 	const fields = fieldsOf(args);
 	const description = firstText(intent, fields.i, fields.intent, fields.title);
-	const paths = fileTargets(name, fields);
+	const edit = freeformEdit(name, fields);
+	const paths = edit?.paths.length ? edit.paths : fileTargets(name, fields);
 	const path = paths[0];
 	if (path) {
 		const targetIntent =
@@ -199,7 +223,13 @@ export function summarizeCompactTool(
 		const countSuffix = paths.length > 1 ? ` (${paths.length} ${name === "ast_edit" ? "paths" : "files"})` : "";
 		return {
 			detail: join(path + countSuffix, targetIntent),
-			file: { category: name === "read" ? "read" : "write", path, countSuffix, intent: targetIntent },
+			file: {
+				category: name === "read" ? "read" : "write",
+				path,
+				countSuffix,
+				intent: targetIntent,
+				edit: edit?.first,
+			},
 		};
 	}
 	const command = firstText(operation, fields.command, name === "eval" ? fields.code : undefined);

@@ -40,6 +40,7 @@ import { customSessionStorage, type SessionStorage } from "../session/session-st
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess, softRequestBudgetFor } from "../task/executor";
 import { AgentOutputManager } from "../task/output-manager";
+import { isReadOnlyAgent } from "../task/read-only-policy";
 import { spawnRootSessionId } from "../task/root-session";
 import { type AgentDefinition } from "../task/types";
 import { type AgentProgress, oneLineLabel, type SingleResult } from "../task/task-details";
@@ -106,6 +107,8 @@ export interface VibeOwnerScope {
 	ownerId: string;
 	parentSessionId: string;
 	parentSessionFile: string | null;
+	/** Instance identity for in-memory parents, whose session IDs may be reused. */
+	parentSessionKey?: string;
 }
 
 export interface VibeParentSession {
@@ -122,8 +125,9 @@ export interface VibeParentSession {
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
 	getActiveModelString?: () => string | undefined;
-	/** Runtime identity of the host when its registry is separate from the worker executor's registry. */
+	/** Runtime instance identity of the host; distinguishes in-memory parents and rebinds revived workers. */
 	parentSessionKey?: string;
+	getAgentSession?: ToolSession["getAgentSession"];
 	getModelString?: () => string | undefined;
 }
 
@@ -245,14 +249,15 @@ function firstLine(text: string, max = 100): string {
 }
 
 function scopeKey(scope: VibeOwnerScope, id: string): string {
-	return `${scope.parentSessionId}\0${scope.parentSessionFile ?? ""}\0${scope.ownerId}\0${id}`;
+	return `${scope.parentSessionId}\0${scope.parentSessionFile ?? scope.parentSessionKey ?? ""}\0${scope.ownerId}\0${id}`;
 }
 
-function matchesScope(record: VibeRecord, scope: VibeOwnerScope): boolean {
+function matchesScope(candidate: VibeOwnerScope, scope: VibeOwnerScope): boolean {
 	return (
-		record.ownerId === scope.ownerId &&
-		record.parentSessionId === scope.parentSessionId &&
-		record.parentSessionFile === scope.parentSessionFile
+		candidate.ownerId === scope.ownerId &&
+		candidate.parentSessionId === scope.parentSessionId &&
+		candidate.parentSessionFile === scope.parentSessionFile &&
+		(scope.parentSessionFile !== null || candidate.parentSessionKey === scope.parentSessionKey)
 	);
 }
 /** Merge the monitor's rolling `recentTools` window (newest first) into the per-turn trace (oldest first). */
@@ -318,6 +323,7 @@ export class VibeSessionRegistry {
 			ownerId: scope.ownerId,
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile: scope.parentSessionFile,
+			parentSessionKey: scope.parentSessionKey,
 			agent: getBundledAgent("sonic")!,
 			state: record.state ?? "running",
 			createdAt: now,
@@ -351,10 +357,14 @@ export class VibeSessionRegistry {
 			throw new ToolError("Vibe sessions require a stable parent session id.");
 		}
 		const parentSessionFile = session.getSessionFile();
+		const parentSessionKey = parentSessionFile
+			? undefined
+			: (session.parentSessionKey ?? session.getAgentSession?.()?.instanceKey);
 		return {
 			ownerId: session.getAgentId?.() ?? MAIN_AGENT_ID,
 			parentSessionId,
 			parentSessionFile: parentSessionFile ? path.resolve(parentSessionFile) : null,
+			parentSessionKey,
 		};
 	}
 
@@ -481,11 +491,7 @@ export class VibeSessionRegistry {
 			return;
 		}
 		const currentScope = this.ownerScope(session);
-		if (
-			currentScope.ownerId !== scope.ownerId ||
-			currentScope.parentSessionId !== scope.parentSessionId ||
-			currentScope.parentSessionFile !== scope.parentSessionFile
-		) {
+		if (!matchesScope(currentScope, scope)) {
 			throw new ToolError("Vibe parent session changed before mode exit could be persisted.");
 		}
 		const parentSessionFile = currentScope.parentSessionFile;
@@ -546,6 +552,21 @@ export class VibeSessionRegistry {
 		if (agentTranscriptStorage(ref) !== record.sessionStorage) return undefined;
 		if (record.childSessionFile && ref.sessionFile !== record.childSessionFile) return undefined;
 		return ref;
+	}
+
+	/** Resolve only an interactive worker recorded under this exact active parent scope. */
+	getChatWorker(scope: VibeOwnerScope, parentSessionKey: string, id: string): AgentRef | undefined {
+		const record = this.#records.get(scopeKey(scope, id));
+		if (
+			!record ||
+			!matchesScope(record, scope) ||
+			record.parentSessionKey !== parentSessionKey ||
+			record.state === "dead" ||
+			isReadOnlyAgent(record.agent)
+		) {
+			return undefined;
+		}
+		return this.#registeredAgent(record);
 	}
 
 	#listIds(scope: VibeOwnerScope): string[] {
@@ -982,7 +1003,7 @@ export class VibeSessionRegistry {
 			ownerId: scope.ownerId,
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
-			parentSessionKey: session.getAgentSession?.()?.instanceKey,
+			parentSessionKey: scope.parentSessionKey ?? session.getAgentSession?.()?.instanceKey,
 			childSessionFile,
 			sessionStorage: childSessionFile ? customSessionStorage(session.sessionManager?.getStorage?.()) : undefined,
 			agent,
@@ -1647,9 +1668,7 @@ export class VibeSessionRegistry {
 								message,
 								description: `vibe ${record.cli} session`,
 								...reviewerOutput(record),
-								...(record.cli === "scan"
-									? softRequestBudgetFor(record.agent.name, session.settings)
-									: undefined),
+								...softRequestBudgetFor(record.agent, session.settings),
 								signal,
 								onProgress,
 								eventBus: session.eventBus,

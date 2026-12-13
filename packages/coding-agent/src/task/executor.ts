@@ -242,7 +242,6 @@ const TASK_ABORT_CLEANUP_GRACE_MS = 10_000;
  * both.
  */
 export const SOFT_REQUEST_BUDGET: Record<string, number> = {
-	scan: 4,
 	scout: 100,
 	sonic: 100,
 	default: 200,
@@ -259,24 +258,26 @@ export function resolveSoftRequestBudget(
 	agentName: string,
 	configuredBudget: number,
 	agentBudgets: Readonly<Record<string, number | null>> = {},
+	bundledScan = false,
 ): number {
 	const agentBudget = agentBudgets[agentName];
 	if (typeof agentBudget === "number") return agentBudget;
 	const normalized = Math.max(0, Math.trunc(configuredBudget));
 	if (normalized === 0) return 0;
-	return Math.min(normalized, SOFT_REQUEST_BUDGET[agentName] ?? normalized);
+	return Math.min(normalized, bundledScan ? 4 : (SOFT_REQUEST_BUDGET[agentName] ?? normalized));
 }
 
-/** `agentName`'s soft request budget and notice switch from `settings`: every run, wake, revival and workpool turn. */
+/** The agent's soft request budget and notice switch from `settings`, for each new or resumed turn. */
 export function softRequestBudgetFor(
-	agentName: string,
+	agent: Pick<AgentDefinition, "name" | "source">,
 	settings: Settings,
 ): { softRequestBudget: number; softRequestBudgetNotice: boolean } {
 	return {
 		softRequestBudget: resolveSoftRequestBudget(
-			agentName,
+			agent.name,
 			Number(cfgTaskSoftRequestBudget.get(settings)) || 0,
 			cfgTaskAgentSoftRequestBudget.get(settings),
+			reportsOnlyOnBudgetStop(agent),
 		),
 		softRequestBudgetNotice: cfgTaskSoftRequestBudgetNotice.get(settings),
 	};
@@ -291,7 +292,7 @@ export const BUDGET_STOP_GRACE_REQUESTS = 5;
  * {@link driveSessionToResult}). A cold-revived agent reports no source, so
  * its persisted contract carries this answer instead.
  */
-function reportsOnlyOnBudgetStop(agent: AgentDefinition): boolean {
+function reportsOnlyOnBudgetStop(agent: Pick<AgentDefinition, "name" | "source">): boolean {
 	return agent.name === "scan" && agent.source === "bundled";
 }
 
@@ -821,24 +822,45 @@ function tryParseJsonOutput(text: string): unknown | undefined {
 	}
 }
 
-function extractCompletionData(parsed: unknown): unknown {
-	if (!parsed || typeof parsed !== "object") return parsed;
+/**
+ * The submitted value, then the `{ data }` envelope it may wrap when the whole object does not
+ * already satisfy the schema: a schema may legitimately declare a top-level `data` property, so the
+ * envelope is only unwrapped for a reply the schema rejects as submitted.
+ */
+function completionCandidates(parsed: unknown, validator: OutputValidator | undefined): readonly unknown[] {
+	if (!parsed || typeof parsed !== "object") return [parsed];
 	const record = parsed as Record<string, unknown>;
-	if ("data" in record) {
-		return record.data;
-	}
-	return parsed;
+	if (!("data" in record)) return [parsed];
+	if (!validator) return [record.data];
+	return validator.validate(parsed).success ? [parsed] : [parsed, record.data];
 }
 
-function resolveFallbackCompletion(rawOutput: string, outputSchema: unknown): { data: unknown } | null {
+function resolveFallbackCompletion(
+	rawOutput: string,
+	outputSchema: unknown,
+	reportSections?: YieldItem[],
+): { data: unknown } | null {
 	const parsed = tryParseJsonOutput(rawOutput);
 	if (parsed === undefined) return null;
 	const { validator, error } = buildOutputValidator(outputSchema);
 	if (error) return null;
-	const candidate = recoverSubmittedData(extractCompletionData(parsed), validator);
-	if (candidate === undefined) return null;
-	if (validator && !validator.validate(candidate).success) return null;
-	return { data: candidate };
+	const sections = reportSections?.length
+		? assembleYieldResult(reportSections, yieldSectionShapes(outputSchema))
+		: undefined;
+	const sectionData = sections?.data;
+	if (sections && (sections.missingData || sections.schemaOverridden || !isRecord(sectionData))) return null;
+	for (const submitted of completionCandidates(parsed, validator)) {
+		let candidate = recoverSubmittedData(submitted, validator);
+		if (candidate === undefined) continue;
+		if (isRecord(sectionData)) {
+			if (!isRecord(candidate)) continue;
+			// Already-submitted sections are authoritative, even if the report repeats them.
+			candidate = { ...candidate, ...sectionData };
+		}
+		if (validator && !validator.validate(candidate).success) continue;
+		return { data: candidate };
+	}
+	return null;
 }
 
 export interface FinalizeSubprocessOutputArgs {
@@ -848,7 +870,7 @@ export interface FinalizeSubprocessOutputArgs {
 	doneAborted: boolean;
 	signalAborted: boolean;
 	yieldItems?: YieldItem[];
-	/** The final message is the only report; a missing or invalid report is not a missing yield. */
+	/** Accept a final message as a report, validating it with any incremental yield sections. */
 	reportOnly?: boolean;
 	outputSchema: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
@@ -919,7 +941,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 	const includeStructuredOutput = source !== "none";
 	let structuredOutput: StructuredSubagentOutput | undefined;
 	let abortedViaYield = false;
-	const hasYield = Array.isArray(yieldItems) && yieldItems.length > 0;
+	const hasYield = !args.reportOnly && Array.isArray(yieldItems) && yieldItems.length > 0;
 	const hadFailureBeforeYield = exitCode !== 0 && stderr.trim().length > 0;
 
 	if (hasYield) {
@@ -1020,7 +1042,9 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 		const allowFallback = exitCode === 0 && !doneAborted && !signalAborted;
 		const { normalized: normalizedSchema, error: schemaError } = normalizeSchema(outputSchema);
 		const hasOutputSchema = normalizedSchema !== undefined && !schemaError;
-		const fallback = allowFallback ? resolveFallbackCompletion(rawOutput, outputSchema) : null;
+		const fallback = allowFallback
+			? resolveFallbackCompletion(rawOutput, outputSchema, args.reportOnly ? yieldItems : undefined)
+			: null;
 		if (fallback) {
 			const { validator } = buildOutputValidator(outputSchema);
 			const completeData = fallback.data ?? null;
@@ -3004,6 +3028,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			yieldAcceptedAt = undefined;
 			yieldInvalidatedByAsync = false;
 			awaitingToolReply = false;
+			lastReportTurnText = undefined;
+			answeringTodoReminder = false;
+			reminderClosingText = undefined;
+			outputChunks.length = 0;
+			finalOutputChunks.length = 0;
+			if (progress.extractedToolData?.yield) {
+				const { yield: _previousStep, ...current } = progress.extractedToolData;
+				progress.extractedToolData = current;
+			}
 		},
 		// A soft stop that never escalated still identifies as a budget abort so
 		// the lifecycle can park the agent as resumable instead of killing it.
@@ -3092,19 +3125,14 @@ function resultDelivered(outcome: DriveOutcome, monitor: SubagentRunMonitor, str
 	return outcome.exitCode === 0 && !outcome.aborted && monitor.lastReportTurnText() !== undefined;
 }
 
-/** Every `yield` the run recorded, in call order. */
+/** Every `yield` recorded for the current step, in call order. */
 function recordedYields(progress: AgentProgress): YieldItem[] {
 	return (progress.extractedToolData?.yield ?? []) as YieldItem[];
 }
 
-/**
- * What the child delivered for a step: its yields from `firstYield` on, folded
- * like a run's result, or without `yield` its final message. Undefined when it
- * delivered no data.
- */
-function stepReport(monitor: SubagentRunMonitor, structured: boolean, firstYield: number): string | undefined {
-	if (!structured) return monitor.lastReportTurnText();
-	const assembled = assembleYieldResult(recordedYields(monitor.progress).slice(firstYield));
+/** What the child delivered through `yield` on this step, folded like a run's result. */
+function stepYieldReport(monitor: SubagentRunMonitor, outputSchema: unknown): string | undefined {
+	const assembled = assembleYieldResult(recordedYields(monitor.progress), yieldSectionShapes(outputSchema));
 	if (!assembled || assembled.missingData) return undefined;
 	return typeof assembled.data === "string" ? assembled.data : JSON.stringify(assembled.data, null, 2);
 }
@@ -3278,8 +3306,6 @@ async function driveSessionToResult(
 		}
 	};
 
-	// Yields before this index belong to earlier steps (or an earlier turn).
-	let stepYieldStart = recordedYields(monitor.progress).length;
 	try {
 		if (steps && !restore) recordStepsSent(session.sessionManager, steps.sent, steps.prompts);
 		monitor.holdForSteps(steps !== undefined && steps.sent < steps.prompts.length);
@@ -3302,11 +3328,36 @@ async function driveSessionToResult(
 			}
 		});
 
+		const finalizeReportTurn = (text: string): FinalizeSubprocessOutputResult =>
+			finalizeSubprocessOutput({
+				rawOutput: text,
+				exitCode: 0,
+				stderr: "",
+				doneAborted: false,
+				signalAborted: false,
+				reportOnly: true,
+				yieldItems: monitor.yieldInvalidatedByAsync() ? undefined : recordedYields(monitor.progress),
+				outputSchema,
+				outputSchemaMode,
+				outputSchemaSource,
+			});
+
+		/** A valid report delivers the current step. Only the last step's report completes the run. */
+		const acceptedReportTurn = (): FinalizeSubprocessOutputResult | undefined => {
+			if (!structured || monitor.yieldCalled() || monitor.hasUnansweredToolResult()) return undefined;
+			if (session.getLastAssistantMessage()?.stopReason !== "stop") return undefined;
+			const text = monitor.lastReportTurnText();
+			if (!text?.trim()) return undefined;
+			const finalized = finalizeReportTurn(text);
+			return finalized.exitCode === 0 ? finalized : undefined;
+		};
+
 		const runYieldLadder = (): Promise<void> =>
 			remindUntilYield({
 				session,
 				structured,
 				yielded: () => monitor.yieldCalled(),
+				delivered: () => acceptedReportTurn() !== undefined,
 				stopped: () => abortSignal.aborted,
 				budgetStop: { requested: () => monitor.budgetStopRequested(), wait: () => monitor.waitForBudgetStop() },
 				reportOnly: () => options.reportOnlyOnBudgetStop === true,
@@ -3320,22 +3371,19 @@ async function driveSessionToResult(
 						await awaitAbortable(session.waitForIdle());
 						if (promptOptions.reportOnly && !costCapRefusal()) {
 							const reply = session.getLastAssistantMessage();
-							if (reply !== lastBeforeReminder && reply?.stopReason === "stop") {
+							// The wrap-up turn runs no tools, so a reply that still carries a tool call
+							// ends the same way: its text is the report, never another request.
+							if (
+								reply &&
+								reply !== lastBeforeReminder &&
+								reply.stopReason !== "error" &&
+								reply.stopReason !== "aborted"
+							) {
 								const text = reply.content
 									.filter(block => block.type === "text")
 									.map(block => block.text)
 									.join("\n");
-								report = finalizeSubprocessOutput({
-									rawOutput: text,
-									exitCode: 0,
-									stderr: "",
-									doneAborted: false,
-									signalAborted: false,
-									reportOnly: true,
-									outputSchema,
-									outputSchemaMode,
-									outputSchemaSource,
-								});
+								report = finalizeReportTurn(text);
 								exitCode = report.exitCode;
 								error = report.stderr || undefined;
 								// A plain-text report turn that answered with no text is an explicit
@@ -3498,22 +3546,21 @@ async function driveSessionToResult(
 		};
 		await settle();
 
-		// Send each remaining step once the previous one was delivered: an
-		// accepted yield, or without `yield` a clean final message. A step that
-		// failed, was cut short by a budget stop, or ended the run (a failed
-		// yield terminates it) ends the chain with its result as the run's.
+		// An accepted yield or report advances the chain. A failed or budget-stopped
+		// step ends it instead of dispatching more work.
 		for (let next = steps?.sent ?? 0; steps && next < steps.prompts.length; next++) {
+			if (monitor.hasUnansweredToolResult() || abortSignal.aborted || monitor.budgetStopRequested()) break;
+			const accepted = acceptedReportTurn();
 			const delivered = structured
-				? monitor.yieldCalled()
+				? monitor.yieldCalled() || accepted !== undefined
 				: session.getLastAssistantMessage()?.stopReason === "stop";
-			if (!delivered || monitor.hasUnansweredToolResult() || abortSignal.aborted || monitor.budgetStopRequested()) {
-				break;
-			}
+			if (!delivered) break;
 			if (stepReports) {
-				const report = stepReport(monitor, structured, stepYieldStart);
-				if (report?.trim()) await awaitAbortable(sendStepReport(stepReports, report));
+				const stepOutput = structured
+					? (accepted?.rawOutput ?? stepYieldReport(monitor, outputSchema))
+					: monitor.lastReportTurnText();
+				if (stepOutput?.trim()) await awaitAbortable(sendStepReport(stepReports, stepOutput));
 			}
-			stepYieldStart = recordedYields(monitor.progress).length;
 			monitor.holdForSteps(next + 1 < steps.prompts.length);
 			monitor.beginStep();
 			resetYieldTurnState(session.getToolByName("yield"));
@@ -3523,6 +3570,13 @@ async function driveSessionToResult(
 				dispatchPrompt(stepPrompt, { attribution: "agent", solutionSpace }, `step prompt ${next + 1}`),
 			);
 			await settle();
+		}
+
+		// A yield-bound run whose last turn already carries the requested result ends as its report:
+		// the ladder no longer asks again for what the turn delivered.
+		if (!report && exitCode === 0 && !abortSignal.aborted) {
+			const accepted = acceptedReportTurn();
+			if (accepted) report = accepted;
 		}
 
 		if (!monitor.yieldCalled()) {
@@ -5664,7 +5718,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Beyond this many idle live subagents, the longest-idle are parked at once. <= 0 disables.
 	const maxIdleAgents = Math.trunc(Number(cfgTaskMaxIdleAgents.get(settings)) || 0);
 	const pendingJobs = pendingJobsPolicy(settings, options.parentAgentId, worktree !== undefined);
-	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
+	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent, settings);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
 	const piDefaults = options.piMode === true && agent.tools === undefined;

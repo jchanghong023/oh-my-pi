@@ -428,6 +428,7 @@ export async function submitInteractiveInput(
 	if (input.cancelled) return;
 
 	try {
+		if (input.isStillCurrent?.() === false) return;
 		// Always pass a queue intent: `isStreaming` is not atomic with `agent.prompt()`, so a background
 		// turn could otherwise turn this submit into an AgentBusyError. Idle sessions ignore it.
 		const streamingBehavior = input.streamingBehavior ?? ("followUp" as const);
@@ -475,15 +476,17 @@ export async function submitInteractiveInput(
 					streamingBehavior,
 					expandPromptTemplates: input.expandPromptTemplates,
 					followUps: input.followUps,
+					isStillCurrent: input.isStillCurrent,
+					onPromptQueued: input.onPromptQueued,
 				});
 			} catch (error: unknown) {
-				mode.showError(unknownErrorMessage(error));
+				if (input.isStillCurrent?.() !== false) mode.showError(unknownErrorMessage(error));
 			}
 			// An armed loop body that failed or was consumed locally parks the loop instead of re-looping.
-			if (!forwarded && mode.loopPrompt === input.text) mode.pauseLoop?.();
+			if (!forwarded && input.isStillCurrent?.() !== false && mode.loopPrompt === input.text) mode.pauseLoop?.();
 		}
 	} catch (error: unknown) {
-		mode.showError(unknownErrorMessage(error));
+		if (input.isStillCurrent?.() !== false) mode.showError(unknownErrorMessage(error));
 	} finally {
 		mode.finishPendingSubmission(input);
 		await mode.checkShutdownRequested();
@@ -1707,12 +1710,12 @@ export async function buildSessionOptions(
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
 
 	if (parsed.noTools) {
-		// `--tools` is the whole tool surface (no MCP, extensions, custom tools, memory, auto-learn or
-		// Auto-QA; subagents inherit it), so extension factories do not run either.
+		// The list is the whole tool surface. --pi binds only explicit extension modules,
+		// but keeps ordinary discovery of skills and rules from extension packages.
 		options.toolNames = parsed.tools && parsed.tools.length > 0 ? parsed.tools : [];
 		options.restrictToolNames = true;
 		if (parsed.pi) options.piMode = true;
-		options.disableExtensionDiscovery = true;
+		else options.disableExtensionDiscovery = true;
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
 	}
@@ -2273,7 +2276,7 @@ export async function runRootCommand(
 			// Per-session factories settle pending invalid flag values, since any extension may own the flag.
 			// With no extension able to load, fail the launch now instead of every `session/new`.
 			if (
-				sessionOptions.disableExtensionDiscovery &&
+				(sessionOptions.disableExtensionDiscovery || sessionOptions.piMode) &&
 				(sessionOptions.additionalExtensionPaths?.length ?? 0) === 0 &&
 				reportInvalidFlagValues(parsedArgs)
 			) {
@@ -2427,7 +2430,13 @@ export async function runRootCommand(
 		try {
 			createdSession = await createStartupSession();
 		} catch (error) {
-			if (!isInteractive || !autoResumed || !sessionManager || !(error instanceof SessionModelRestoreError)) {
+			if (
+				!isInteractive ||
+				!autoResumed ||
+				!sessionManager ||
+				!(error instanceof SessionModelRestoreError) ||
+				error.code === "company-credentials-unavailable"
+			) {
 				if (isRpcMode(mode) && error instanceof SessionModelRestoreError) {
 					await writeRpcModelRestoreNotice(error.message);
 				}

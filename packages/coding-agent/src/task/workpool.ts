@@ -50,6 +50,8 @@ export interface WorkPoolBatch {
 	items: WorkPoolItem[];
 	/** Assigned only when the async manager accepted this batch. */
 	jobId?: string;
+	/** Admission failed before the batch started a worker turn. */
+	admissionRejected?: true;
 	startedAt: number;
 	status: "running" | "completed" | "failed" | "cancelled";
 	output?: string;
@@ -444,7 +446,7 @@ export class WorkPool {
 								artifactsDir: this.session.getSessionFile()?.slice(0, -6),
 								maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 								completionProbe: isCompletionProbeEnabled(this.session.settings, this.session.taskDepth ?? 0),
-								...softRequestBudgetFor(this.policy.agent.name, this.session.settings),
+								...softRequestBudgetFor(this.policy.agent, this.session.settings),
 							});
 						}
 					} catch (error) {
@@ -467,6 +469,7 @@ export class WorkPool {
 	/** Admission never touched a worker's lifecycle or yield contract. */
 	#rejectBatch(agent: WorkPoolAgent, batch: WorkPoolBatch, error: unknown): Error {
 		const output = error instanceof Error ? error.message : String(error);
+		batch.admissionRejected = true;
 		batch.status = "failed";
 		batch.output = output;
 		for (const item of batch.items) item.status = "failed";
@@ -568,7 +571,9 @@ export class WorkPool {
 			}
 			const output = batch.output?.trim();
 			if (output) lines.push("", output);
-			lines.push(`Transcript: history://${batch.agentId} · full output: agent://${batch.agentId}`);
+			if (!batch.admissionRejected) {
+				lines.push(`Transcript: history://${batch.agentId} · full output: agent://${batch.agentId}`);
+			}
 		}
 		lines.push("", "Pool queue drained.");
 		return lines.join("\n");
@@ -591,6 +596,7 @@ export class WorkPool {
 			items: batch.items.map(item => ({ id: item.id, status: item.status, text: oneLineLabel(item.text) })),
 			output: renderedOutput,
 			remaining,
+			hasWorkerTurn: !batch.admissionRejected,
 		});
 	}
 

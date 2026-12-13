@@ -396,27 +396,37 @@ export class GoalRuntime {
 		return { enabled: true, mode: "active", goal };
 	}
 
+	canCreateGoal(): boolean {
+		const status = this.#host.getState()?.goal.status;
+		return status === undefined || status === "dropped" || status === "complete";
+	}
+
+	/** Build the initial request's goal context without publishing or charging a waiting objective. */
+	prepareGoal(input: { objective: string; tokenBudget?: number; origin?: "goal-autopilot" }): GoalModeState {
+		const objective = input.objective.trim();
+		if (!objective) throw new Error("objective is required when op=create");
+		validateTokenBudget(input.tokenBudget);
+		if (!this.canCreateGoal()) {
+			throw new Error("cannot create a new goal because this session already has a goal");
+		}
+		return this.#createGoalState(objective, input.tokenBudget, input.origin);
+	}
+
+	/** Commit synchronously at prompt admission, before the new run can account for usage. */
+	async activatePreparedGoal(state: GoalModeState): Promise<GoalModeState> {
+		this.#budgetReportedFor = undefined;
+		state.goal.createdAt = state.goal.updatedAt = this.#now();
+		this.#markActiveAccounting(state.goal);
+		await this.#commitState(state, { persist: "goal" });
+		return state;
+	}
+
 	async createGoal(input: {
 		objective: string;
 		tokenBudget?: number;
 		origin?: "goal-autopilot";
-		isStillCurrent?: () => boolean;
 	}): Promise<GoalModeState> {
-		const objective = input.objective.trim();
-		if (!objective) throw new Error("objective is required when op=create");
-		validateTokenBudget(input.tokenBudget);
-		return await this.#withAccounting(async () => {
-			if (input.isStillCurrent?.() === false) throw new Error("Goal start cancelled.");
-			const existing = this.#host.getState();
-			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
-				throw new Error("cannot create a new goal because this session already has a goal");
-			}
-			const state = this.#createGoalState(objective, input.tokenBudget, input.origin);
-			this.#budgetReportedFor = undefined;
-			this.#markActiveAccounting(state.goal);
-			await this.#commitState(state, { persist: "goal" });
-			return state;
-		});
+		return await this.#withAccounting(() => this.activatePreparedGoal(this.prepareGoal(input)));
 	}
 
 	async replaceGoal(input: {
@@ -478,16 +488,6 @@ export class GoalRuntime {
 		});
 	}
 
-	/** Roll back only the goal whose initial prompt never made it to the agent. Not a user drop. */
-	async discardUndeliveredGoal(id: string): Promise<boolean> {
-		return this.#withAccounting(async () => {
-			if (this.#host.getState()?.goal.id !== id) return false;
-			this.clearAccounting();
-			await this.#commitState(undefined, { persist: "none", emit: false });
-			return true;
-		});
-	}
-
 	async dropGoal(): Promise<Goal | undefined> {
 		return await this.#withAccounting(async () => {
 			await this.#flushUsageLocked("suppressed");
@@ -531,8 +531,7 @@ export class GoalRuntime {
 		});
 	}
 
-	buildActivePrompt(): string | undefined {
-		const state = this.#host.getState();
+	buildActivePrompt(state: GoalModeState | undefined = this.#host.getState()): string | undefined {
 		return state?.enabled && state.goal && state.goal.status === "active"
 			? renderGoalPrompt("active", state.goal)
 			: undefined;

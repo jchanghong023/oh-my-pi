@@ -115,9 +115,10 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 		if (parent === current) break; // filesystem root
 		current = parent;
 	}
+	// Match a launch from the selected project even when the host does not chdir (skill list, SDK).
 	scans.push(
 		scanSkillsFromDir(ctx, {
-			dir: path.join(resolveClaudePaths(ctx.home).configDir, "skills"),
+			dir: path.join(resolveClaudePaths(ctx.home, undefined, ctx.cwd).configDir, "skills"),
 			providerId: PROVIDER_ID,
 			level: "user",
 		}),

@@ -1246,17 +1246,21 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const matches = this.#submittedSlashCompletions(name.toLowerCase());
 
 		if (matches.length === 0) return null;
-		const run = this.#leadingDraftActions?.get(name);
-		if (run && lines) {
+		const actions = this.#leadingDraftActions;
+		if (name && actions && lines && matches.some(item => actions.has(item.value))) {
 			const currentLine = lines[cursorLine] ?? "";
 			if (!/\S/.test(currentLine.charAt(cursorCol))) {
 				let hasBody = /\S/.test(currentLine.slice(cursorCol));
 				for (let line = cursorLine + 1; !hasBody && line < lines.length; line++) {
 					hasBody = /\S/.test(lines[line]!);
 				}
-				const match = hasBody && matches.find(item => item.value === name);
-				if (match) {
-					return { items: [{ ...match, inlineAction: { accept: "enter", run } }], prefix: commandText };
+				if (hasBody) {
+					const exact = actions.has(name) && matches.find(item => item.value === name);
+					const items = (exact ? [exact] : matches).map(item => {
+						const run = actions.get(item.value);
+						return run ? { ...item, inlineAction: { accept: "enter" as const, run } } : item;
+					});
+					return { items, prefix: commandText };
 				}
 			}
 		}

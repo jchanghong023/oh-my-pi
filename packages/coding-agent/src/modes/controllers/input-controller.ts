@@ -44,6 +44,7 @@ import { cfgHideThinkingBlock } from "../../session/settings";
 import {
 	executeBuiltinSlashCommand,
 	executeInlineBuiltinSlashCommand,
+	isSketchInvocation,
 	isStaleTerminalSlashCommand,
 	keepsQueuedSlashPrefix,
 	lookupBuiltinSlashCommand,
@@ -74,7 +75,7 @@ import {
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
 } from "../../utils/clipboard";
-import { EnhancedPasteController } from "../../utils/enhanced-paste";
+import { EnhancedPasteController, isOsc5522Packet } from "../../utils/enhanced-paste";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { htmlToPaste } from "../../utils/html-paste";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
@@ -207,6 +208,8 @@ interface PasteHold {
 	chipReady(): void;
 	/** File-path pastes land cancellation fallback before replay; batches also hold through loading chips. */
 	setPathCount(count: number): void;
+	/** Remove an abandoned chip only after a batch's plain-text fallback lands. */
+	cleanUpAbortedAttachment(cleanup: () => void): void;
 	/** Aborted when the user cancels the paste; the hold releases once the draft is ready. */
 	readonly signal: AbortSignal;
 }
@@ -246,6 +249,17 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"cleanse",
 	"collab2",
 ]);
+
+function isDocumentModeCommand(text: string): boolean {
+	const name = parseSlashCommand(text)?.name;
+	return name === "requirements" || name === "solution";
+}
+
+/** Task goals keep their submitted body, including trailing whitespace. */
+function normalizeSubmissionText(text: string): string {
+	const leadingTrimmed = text.trimStart();
+	return parseSlashCommand(leadingTrimmed)?.name === "task-goal" ? leadingTrimmed : leadingTrimmed.trimEnd();
+}
 
 function looksLikePastedShellPrompt(code: string): boolean {
 	const firstLine = code.split("\n", 1)[0]?.trimStart() ?? "";
@@ -401,10 +415,11 @@ export class InputController {
 		| undefined;
 	#invalidateSecretsAutocomplete: (() => void) | undefined;
 	/**
-	 * Keys and pastes that arrived while an image paste was not yet in the draft, or while a
-	 * submission waits for the draft's attachments, replayed in order once they are.
+	 * Keys, pastes and direct submits that arrived while a paste or its attachments were still
+	 * landing, replayed in input order.
 	 */
-	readonly #heldInput: InputEvent[] = [];
+	readonly #heldInput: (InputEvent | (() => void))[] = [];
+	#replayingHeldInput = false;
 	/**
 	 * A large paste whose menu waits for the rest of its stdin read: a submit key sent with the
 	 * paste stages it instead (nobody could answer the menu before that submit).
@@ -632,6 +647,9 @@ export class InputController {
 
 	/** Clear the composer draft and its attachments, recording `historyText` (the submission) for Up. */
 	#clearDraft(historyText?: string, richText?: readonly RichTextPart[]): void {
+		// The rewrite belongs to the draft leaving the composer: stop it rather than let a
+		// late reply land on whatever draft comes next.
+		this.cancelPromptEnhancement(true);
 		if (historyText !== undefined && !shouldSkipHistory(historyText)) {
 			this.ctx.composer.addToHistory(historyText, richText);
 		}
@@ -758,6 +776,7 @@ export class InputController {
 			this.ctx.interceptInput(event => this.#handleLinkHintInput(event)),
 			// Input arriving while an image paste lands waits for it, ahead of every other hook.
 			this.ctx.interceptInput(this.#holdInput),
+			composer.addSubmitGuard(captureSubmit => !this.#replayingHeldInput && this.#holdUntilPasted(captureSubmit)),
 			composer.addActionHandler(act => this.#onComposerAction(act)),
 			createRoot(dispose => {
 				effect(() => {
@@ -939,10 +958,17 @@ export class InputController {
 	}
 
 	#onPlanKey(key: KeyEvent): boolean {
-		if (!this.ctx.keybindings.matches(key, "app.plan.toggle")) return false;
-		// Shift+Tab belongs to a focused empty mention query before it toggles Plan.
-		if (key.id === "shift+tab" && this.#composerFocused() && this.ctx.composer.cycleMentionScopeBackward())
+		const bindings = this.ctx.keybindings;
+		const matchesPlan = bindings.matches(key, "app.plan.toggle");
+		// A focused empty mention can still use Shift+Tab when the default Plan chord yields.
+		if (
+			key.id === "shift+tab" &&
+			(matchesPlan || !bindings.hasUserBinding("app.plan.toggle")) &&
+			this.#composerFocused() &&
+			this.ctx.composer.cycleMentionScopeBackward()
+		)
 			return true;
+		if (!matchesPlan) return false;
 		void this.ctx.handlePlanModeCommand();
 		return true;
 	}
@@ -1131,14 +1157,19 @@ export class InputController {
 	 */
 	readonly #holdInput = (event: InputEvent): boolean => {
 		if (event.type !== "key" && event.type !== "paste") return false;
-		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
-			const id = event.key.id;
-			if (id === "escape" || id === "ctrl+c") {
-				// Cancels the pastes that hold input: unloaded paths land as text before held input resumes.
-				for (const abort of this.#imagePasteAborts) abort.abort();
-				return true;
-			}
-		}
+		if (event.type === "key" && this.cancelPendingImagePasteOnKey(event.key)) return true;
+		return this.#holdUntilPasted(event);
+	};
+
+	/** Give an active attachment paste the cancel key before other views consume it. */
+	cancelPendingImagePasteOnKey(key: KeyEvent): boolean {
+		if (this.#imagePasteAborts.size === 0 || key.kind !== "press" || (key.id !== "escape" && key.id !== "ctrl+c"))
+			return false;
+		for (const abort of this.#imagePasteAborts) abort.abort();
+		return true;
+	}
+
+	#holdUntilPasted(input: InputEvent | (() => () => void)): boolean {
 		const composer = this.ctx.composer;
 		if (this.#secretPastes > 0 && this.#hookDialogFocused()) return false;
 		if (
@@ -1148,12 +1179,12 @@ export class InputController {
 			this.#heldInput.length === 0
 		)
 			return false;
-		this.#heldInput.push(event);
+		this.#heldInput.push(typeof input === "function" ? input() : input);
 		if (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length === 1) {
 			void composer.whenAttached().then(() => this.#replayHeldInput());
 		}
 		return true;
-	};
+	}
 
 	/**
 	 * Track an image paste: keys and pastes arriving before it settles, or before it releases its
@@ -1165,6 +1196,7 @@ export class InputController {
 		this.#imagePastes++;
 		let holding = true;
 		let pathCount = 0;
+		let afterFallback: (() => void) | undefined;
 		const abort = new AbortController();
 		this.#imagePasteAborts.add(abort);
 		const release = () => {
@@ -1172,6 +1204,7 @@ export class InputController {
 			holding = false;
 			abort.signal.removeEventListener("abort", release);
 			this.#imagePasteAborts.delete(abort);
+			afterFallback?.();
 			// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
 			if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
 		};
@@ -1183,6 +1216,10 @@ export class InputController {
 			setPathCount: count => {
 				pathCount = count;
 				if (count > 0) abort.signal.removeEventListener("abort", release);
+			},
+			cleanUpAbortedAttachment: cleanup => {
+				if (holding && pathCount > 1) afterFallback = cleanup;
+				else cleanup();
 			},
 			signal: abort.signal,
 		};
@@ -1203,7 +1240,14 @@ export class InputController {
 				void composer.whenAttached().then(() => this.#replayHeldInput());
 				return;
 			}
-			this.ctx.shell.input(this.#heldInput.shift()!, { after: this.#holdInput });
+			const input = this.#heldInput.shift()!;
+			this.#replayingHeldInput = true;
+			try {
+				if (typeof input === "function") input();
+				else this.ctx.shell.input(input, { after: this.#holdInput });
+			} finally {
+				this.#replayingHeldInput = false;
+			}
 		}
 	}
 
@@ -1267,7 +1311,10 @@ export class InputController {
 				aborted = true;
 			}
 			if (viewSession.isRetrying) {
-				const cancelRetry = (): void => safeAbort("retry", () => viewSession.abortRetry());
+				const cancelRetry = (): void => {
+					if (this.ctx.loopNActive) this.ctx.pauseLoop();
+					safeAbort("retry", () => this.ctx.session.abortRetry({ userInitiated: true }));
+				};
 				// A retry whose request already runs is the turn: cancelling it stops the turn, so it asks first.
 				if (viewSession.isRetryRequestInFlight) this.#confirmTurnStop(confirmed, cancelRetry);
 				else cancelRetry();
@@ -1590,7 +1637,8 @@ export class InputController {
 		}
 		const { composer, viewSession } = this.ctx;
 		const draft = composer.expandedText();
-		const gate = canOptimizePrompt(draft, composer.pendingImages.length);
+		const revision = composer.draftRevision();
+		const gate = canOptimizePrompt(draft, composer.hasMediaAttachments() ? 1 : 0);
 		if (!gate.ok) {
 			this.ctx.showStatus(
 				gate.reason === "empty"
@@ -1609,9 +1657,10 @@ export class InputController {
 				isLocalAgentSession(viewSession) ? viewSession.agent.metadataForProvider(provider) : undefined,
 			);
 			if (this.#promptEnhancement !== request || this.ctx.viewSession !== viewSession) return;
-			if (composer.expandedText() !== draft) {
+			if (composer.draftRevision() !== revision || composer.expandedText() !== draft) {
 				// The draft left or changed under the model (edited, sent, cleared): a rewrite
 				// belongs to text the user no longer has, so drop it and its running status.
+				// The revision also catches a cleared draft retyped to the same text.
 				this.cancelPromptEnhancement(true);
 				return;
 			}
@@ -1652,7 +1701,19 @@ export class InputController {
 			});
 		}
 		const enhancedPaste = this.#enhancedPaste;
+		const { shell } = this.ctx;
+		shell.onExclusiveClipboardPacket = raw => {
+			if (!isOsc5522Packet(raw)) return false;
+			const target = shell.overlays.ownsKeyboard() ? shell.focused() : null;
+			if (!target) return enhancedPaste.isolatedPasteActive && enhancedPaste.handleInput(raw);
+			return enhancedPaste.handleInput(raw, text => {
+				if (shell.focused() === target && shell.overlays.ownsKeyboard()) shell.paste(text);
+			});
+		};
 		this.#keyHooks.push(
+			() => {
+				shell.onExclusiveClipboardPacket = undefined;
+			},
 			this.ctx.interceptInput(event => event.type === "osc" && enhancedPaste.handleInput(event.raw)),
 		);
 		// A terminal already started (the startup frame) takes the mode now; one started later gets it then.
@@ -1670,16 +1731,17 @@ export class InputController {
 
 	/** Capture a draft and densely index only the images kept in its document. */
 	#captureDraft(text: string, richText?: readonly RichTextPart[]) {
+		text = normalizeSubmissionText(text);
 		const { pendingImages, pendingImageLinks } = this.ctx.composer;
 		const obfuscator = this.ctx.session.obfuscator;
 		if (obfuscator?.obfuscates()) {
 			richText = obfuscateRichText(richText ?? text, obfuscator);
-			text = richTextToLlmText(richText).trim();
+			text = normalizeSubmissionText(richTextToLlmText(richText));
 		}
 		const compacted = richText ? compactImageAtoms(richText, pendingImages.length) : null;
 		if (compacted) {
 			richText = compacted.richText;
-			text = richTextToLlmText(richText).trim();
+			text = normalizeSubmissionText(richTextToLlmText(richText));
 		}
 		const images = compacted ? compacted.keep.map(i => pendingImages[i]!) : [...pendingImages];
 		const imageLinks = compacted ? compacted.keep.map(i => pendingImageLinks[i]) : [...pendingImageLinks];
@@ -1713,18 +1775,43 @@ export class InputController {
 		};
 	}
 
+	/** A document-mode command and its first task must not run in a different conversation. */
+	#returnStaleDocumentDraft(
+		origin: TuiSubmissionOrigin,
+		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		hookText?: string,
+	): boolean {
+		if (!isDocumentModeCommand(draft.text) && !(hookText && isDocumentModeCommand(hookText))) return false;
+		const { session, focusedAgentId, sessionManager, composer } = this.ctx;
+		if (
+			!origin.dialogSignal.aborted &&
+			session === origin.session &&
+			focusedAgentId === origin.focusedAgentId &&
+			!session.isSessionTransitioning &&
+			session.sessionTransitionGeneration === origin.generation &&
+			continuesConversation(sessionManager, origin.position)
+		)
+			return false;
+		restoreDetachedDraft(composer, draft.richText ?? draft.text, draft.images, draft.imageLinks);
+		this.ctx.showStatus("Conversation changed: document mode command returned to the editor");
+		return true;
+	}
+
 	/** Run deferred extension loading and input hooks on the detached draft. */
 	async #prepareSubmissionInput(
 		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
 		origin: TuiSubmissionOrigin,
 	): Promise<boolean> {
 		let { text, richText, images, imageLinks } = draft;
-		if (isStaleTerminalSlashCommand(this.ctx, origin, text, richText)) return false;
+		const isStale = () =>
+			this.#returnStaleDocumentDraft(origin, draft, text) ||
+			isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft);
+		if (isStale()) return false;
 		// A startup-deferred extension's input hook must see the first submission.
 		const { session } = this.ctx;
 		if (session.hasPendingDeferredExtensions) {
 			await session.loadDeferredExtensions();
-			if (isStaleTerminalSlashCommand(this.ctx, origin, text, richText)) return false;
+			if (isStale()) return false;
 		}
 		const runner = session.extensionRunner;
 		// A numbered-room join carries a credential; never route it through extensions.
@@ -1733,14 +1820,15 @@ export class InputController {
 		const result = await runner.emitInput(masked, images, "interactive");
 		if (result?.handled) return false;
 		if (result?.text !== undefined && result.text !== masked) {
-			text = result.text.trim();
+			text = normalizeSubmissionText(result.text);
 			// Extension input hooks still exchange provider-style media references.
 			richText = images?.length ? flattenRichText(legacyTextToRichText(text)) : undefined;
 		}
+		if (isStale()) return false;
 		if (result?.images !== undefined) {
-			if (isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft)) return false;
 			images = result.images;
 			imageLinks = await materializeImageChipLinks(images, this.ctx.sessionManager);
+			if (isStale()) return false;
 		}
 		draft.text = text;
 		draft.richText = richText;
@@ -1773,7 +1861,7 @@ export class InputController {
 			this.cancelPromptEnhancement(true);
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
-			const draft = this.#captureDraft(raw.trim(), document);
+			const draft = this.#captureDraft(raw, document);
 			let { text, richText, images: inputImages, imageLinks: inputImageLinks } = draft;
 			this.#dropSubmittedPending(submittedImages);
 			// The composer resets its text before calling onSubmit, so this is normally empty;
@@ -1794,6 +1882,7 @@ export class InputController {
 			if (
 				(!isSettingsInitialized() || cfgEmojiAutocomplete.get(settings)) &&
 				text &&
+				parseSlashCommand(text)?.name !== "task-goal" &&
 				!richText?.some(part => typeof part !== "string")
 			) {
 				text = expandEmoticons(text);
@@ -1920,10 +2009,19 @@ export class InputController {
 				await earlier;
 				if (
 					!(await this.#prepareSubmissionInput(draft, origin)) ||
+					this.#returnStaleDocumentDraft(origin, draft) ||
 					isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft)
 				) {
 					return;
 				}
+			} catch (error) {
+				if (this.#returnStaleDocumentDraft(origin, draft)) return;
+				if (!isSketchInvocation(text, richText)) throw error;
+				if (!isStaleTerminalSlashCommand(this.ctx, origin, text, richText)) {
+					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+				}
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+				return;
 			} finally {
 				hooksDone.resolve();
 			}
@@ -1931,7 +2029,9 @@ export class InputController {
 			const hasInputImages = Boolean(inputImages?.length);
 			let loopNCycle: InteractiveModeContext["loopNCycle"];
 			const submittedMode = parseSlashCommand(text)?.name;
-			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
+			const draftDetached =
+				isSketchInvocation(text, richText) ||
+				(submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode));
 
 			if (!text && !hasInputImages && !richText?.length) return;
 
@@ -2110,6 +2210,8 @@ export class InputController {
 				if (loopNEntry) this.ctx.setLoopPrompt(text);
 				this.ctx.queueCompactionMessage(text, streamingBehavior, images, {
 					richText,
+					// Enter already reset the editor; text there now is newer typing.
+					preserveDraft: true,
 					...(loopNEntry ? { loopNEntry: true } : {}),
 				});
 				// An inline `/loop` body queued here arms the loop only when it is
@@ -2195,7 +2297,7 @@ export class InputController {
 						images,
 						imageLinks: inputImageLinks,
 						streamingBehavior,
-						...(loopNEntry ? { expandPromptTemplates: false } : {}),
+						...(loopNCycle ? this.uiHelpers.loopNPromptOptions(loopNCycle) : {}),
 					},
 					{ clearEditor: false },
 				);
@@ -2700,12 +2802,6 @@ export class InputController {
 		);
 	}
 
-	#restoreFollowUpAsDraft(entry: RestoredQueuedMessage): RestoredQueuedMessage {
-		if (!keepsQueuedSlashPrefix(entry.text, entry.richText)) return entry;
-		// This command reached the follow-up queue as a message, not as a canvas request.
-		return { ...entry, richText: formatQueuedRichText([entry.richText ?? legacyTextToRichText(entry.text)]) };
-	}
-
 	/**
 	 * Pop the last restorable message from the viewed session's agent queues.
 	 * Only the main session owns the separate compaction queue; focused views
@@ -2996,7 +3092,7 @@ export class InputController {
 		// Sent with its attachments: one still loading holds the follow-up until it is in.
 		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
 		const composer = this.ctx.composer;
-		const draft = this.#captureDraft(composer.expandedText().trim(), composer.richText());
+		const draft = this.#captureDraft(composer.expandedText(), composer.richText());
 		const { text, richText, images, imageLinks } = draft;
 		if (!text && !images && !richText?.length) return;
 
@@ -3025,11 +3121,13 @@ export class InputController {
 				await earlier;
 				if (
 					!(await this.#prepareSubmissionInput(draft, origin)) ||
+					this.#returnStaleDocumentDraft(origin, draft) ||
 					isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft)
 				) {
 					return;
 				}
 			} catch (error) {
+				if (this.#returnStaleDocumentDraft(origin, draft)) return;
 				if (!isStaleTerminalSlashCommand(this.ctx, origin, text, richText)) {
 					restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 				}
@@ -3246,14 +3344,20 @@ export class InputController {
 		this.ctx.compactionQueueOrigin = undefined;
 		const yieldCompaction = this.ctx.yieldCompaction;
 		this.ctx.yieldCompaction = undefined;
+		const compactionFollowUps = compactionQueued.filter(e => e.mode === "followUp");
 		const allQueued = [
 			...steering,
 			...compactionQueued.filter(e => e.mode === "steer"),
-			...followUp.map(entry => this.#restoreFollowUpAsDraft(entry)),
+			...followUp,
 			...(yieldCompaction ? [yieldCompaction] : []),
-			...compactionQueued.filter(e => e.mode === "followUp").map(entry => this.#restoreFollowUpAsDraft(entry)),
+			...compactionFollowUps,
 		];
-		this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
+		this.#restoreEntriesToEditor(allQueued, {
+			currentText: options?.currentText,
+			keepQueuePrefix:
+				followUp.some(e => keepsQueuedSlashPrefix(e.text, e.richText)) ||
+				compactionFollowUps.some(e => keepsQueuedSlashPrefix(e.text, e.richText)),
+		});
 		return allQueued.length;
 	}
 
@@ -3267,7 +3371,11 @@ export class InputController {
 		detached?: readonly CompactionQueuedMessage[],
 	): void {
 		if (detached) {
-			if (this.#restoreEntriesToEditor(detached.map(entry => this.#restoreCompactionEntry(entry)))) {
+			if (
+				this.#restoreEntriesToEditor(detached, {
+					keepQueuePrefix: detached.some(e => e.mode === "followUp" && keepsQueuedSlashPrefix(e.text, e.richText)),
+				})
+			) {
 				this.ctx.showStatus(status);
 			}
 			return;
@@ -3278,15 +3386,10 @@ export class InputController {
 		if (!request && held.length === 0) return;
 		this.ctx.yieldCompaction = undefined;
 		this.ctx.compactionQueuedMessages = [];
-		this.#restoreEntriesToEditor([
-			...(request ? [request] : []),
-			...held.map(entry => this.#restoreCompactionEntry(entry)),
-		]);
+		this.#restoreEntriesToEditor(request ? [request, ...held] : held, {
+			keepQueuePrefix: held.some(e => e.mode === "followUp" && keepsQueuedSlashPrefix(e.text, e.richText)),
+		});
 		this.ctx.showStatus(status);
-	}
-
-	#restoreCompactionEntry(entry: CompactionQueuedMessage): RestoredQueuedMessage {
-		return entry.mode === "followUp" ? this.#restoreFollowUpAsDraft(entry) : entry;
 	}
 
 	/** A queued `/compact` whose conversation is gone (switch, tree move) goes back to the editor. */
@@ -3383,19 +3486,23 @@ export class InputController {
 		const current = options?.currentText;
 		const draft =
 			current === undefined || current === composer.text() ? composer.richText() : legacyTextToRichText(current);
-		const queuedDraft = options?.queued && parseQueueShorthand(richTextToLlmText(draft).trim()) !== undefined;
+		const draftParts = flattenRichText(draft);
+		const queuedDraft =
+			(options?.queued || options?.keepQueuePrefix) &&
+			parseQueueShorthand(richTextToLlmText(draftParts).trim()) !== undefined;
 		const combined: RichText =
-			options?.queued && (queuedDraft || !flattenRichText(draft).length)
-				? formatQueuedRichText(
-						queuedDraft
-							? [...restored, ...splitQueuedRichText(stripDraftPrefix(flattenRichText(draft), 2) ?? [])]
-							: restored,
-					)
+			options?.keepQueuePrefix || (options?.queued && (queuedDraft || !draftParts.length))
+				? [
+						formatQueuedRichText(
+							queuedDraft
+								? [...restored, ...splitQueuedRichText(stripDraftPrefix(draftParts, 2) ?? [])]
+								: restored,
+						),
+						...(!queuedDraft && draftParts.length ? ["\n\n", draftParts] : []),
+					]
 				: [
-						...(options?.keepQueuePrefix
-							? [formatQueuedRichText(restored)]
-							: restored.flatMap((rich, index) => (index ? ["\n\n", rich] : [rich]))),
-						...(flattenRichText(draft).length ? ["\n\n", draft] : []),
+						...restored.flatMap((rich, index) => (index ? ["\n\n", rich] : [rich])),
+						...(draftParts.length ? ["\n\n", draftParts] : []),
 					];
 		composer.setRichText(combined, images, links);
 		this.ctx.updatePendingMessagesDisplay();
@@ -3446,7 +3553,8 @@ export class InputController {
 				this.ctx.showStatus(error.message);
 				return false;
 			}
-			load.fail();
+			if (hold?.signal.aborted) hold.cleanUpAbortedAttachment(load.fail);
+			else load.fail();
 			throw error;
 		}
 	}

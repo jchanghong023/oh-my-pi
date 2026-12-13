@@ -263,6 +263,17 @@ node q({{ pluginRoot }}/scripts/local-gitbranch.js) q(sourceBranch) q(targetBran
 }
 ```
 
+若当前 `task` 工具关闭了批量模式（`task.batch: false`，不接受 `tasks` / `context`），改用顶层 `agent`、`task` 和 `solutionSpace` 字段，每次仍只启动一个任务：
+
+```json
+{
+  "agent": "developer-test-agent",
+  "isolated": false,
+  "task": "<当前文件完整任务内容>",
+  "solutionSpace": "按门禁问题修复测试并满足指定阈值"
+}
+```
+
 3. 等待该子代理完成；若返回缺失信息和待询问题，用 `ask` 收集答案并交回或附上任务内容重新委托，不得猜测或声称已完成。
 4. 用 `todo` 的 `op: "done"` 和同一逐字标题 `task` 标记完成，再启动下一个任务。
 
@@ -433,6 +444,17 @@ codecheck version-defect --taskUrl q(url)
     "task": "<当前测试类完整任务内容>",
     "solutionSpace": "按告警修复测试断言"
   }]
+}
+```
+
+若当前 `task` 工具关闭了批量模式（`task.batch: false`，不接受 `tasks` / `context`），改用顶层 `agent`、`task` 和 `solutionSpace` 字段，每次仍只启动一个任务：
+
+```json
+{
+  "agent": "developer-test-agent",
+  "isolated": false,
+  "task": "<当前测试类完整任务内容>",
+  "solutionSpace": "按告警修复测试断言"
 }
 ```
 

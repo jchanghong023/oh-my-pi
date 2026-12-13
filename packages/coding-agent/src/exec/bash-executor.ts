@@ -855,25 +855,25 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const sessionEnv = options?.gitGuard
 		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
 		: shellEnv;
-	const modulesInit =
-		isCompanyOffline() && (options?.useUserShell !== true || bashShell)
-			? await fs.access(OFFLINE_MODULES_INIT, fs.constants.R_OK).then(
-					() => OFFLINE_MODULES_INIT,
-					() => undefined,
-				)
-			: undefined;
-	// Key by the site initializer, not the generated file: a recovered snapshot
-	// is for new shells, not a reason to replace a live shell with user state.
-	const modulesSessionKey = modulesInit
-		? buildSessionKey(shell, prefix, modulesInit, sessionEnv, options?.sessionKey, minimizer)
-		: undefined;
-	const captureModules = bashShell && modulesSessionKey !== undefined && !shellSessions.has(modulesSessionKey);
+	const probeModules = isCompanyOffline() && (options?.useUserShell !== true || bashShell);
 	const requestedTimeoutMs = options?.timeout;
 	const deadlineTimeoutMs = requestedTimeoutMs === 0 ? undefined : Math.max(1_000, requestedTimeoutMs ?? 300_000);
-	const startupBudgetMs =
-		requestedTimeoutMs !== undefined && requestedTimeoutMs > 0 ? requestedTimeoutMs : deadlineTimeoutMs;
-	const modulesDeadline =
-		captureModules && startupBudgetMs !== undefined ? performance.now() + startupBudgetMs : undefined;
+	const explicitTimeoutMs =
+		requestedTimeoutMs !== undefined && requestedTimeoutMs > 0 ? requestedTimeoutMs : undefined;
+	const deadline = explicitTimeoutMs === undefined ? undefined : options?.deadline;
+	const userSignal = options?.signal;
+	// Only the probe and a cold initializer load wait on the shared disk; ordinary
+	// execution (no initializer, or already loaded) keeps the caller's timeout.
+	const startupBudgetMs = explicitTimeoutMs ?? deadlineTimeoutMs;
+	const startupRemainingMs =
+		probeModules && startupBudgetMs !== undefined
+			? Math.min(startupBudgetMs, deadline?.remainingMs() ?? startupBudgetMs)
+			: undefined;
+	let startupDeadline = startupRemainingMs === undefined ? undefined : performance.now() + startupRemainingMs;
+	const startupTimeout =
+		startupRemainingMs === undefined ? undefined : AbortSignal.timeout(Math.ceil(startupRemainingMs));
+	const startupSignal =
+		userSignal && startupTimeout ? AbortSignal.any([userSignal, startupTimeout]) : (userSignal ?? startupTimeout);
 
 	// Fold the repo's direnv/devenv env into the command + env so devenv tools
 	// land on PATH; the caller's explicit `env` still wins. Thread the caller's
@@ -882,34 +882,59 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
-	const prepare = (signal: AbortSignal | undefined) =>
+	const prepare = (captureSnapshot: boolean) =>
 		Promise.all([
-			bashShell && (modulesInit === undefined || captureModules)
-				? getOrCreateSnapshot(shell, shellEnv, undefined, modulesInit).then(path => path ?? modulesInit ?? null)
-				: (modulesInit ?? null),
+			captureSnapshot ? getOrCreateSnapshot(shell, shellEnv, undefined, modulesInit) : null,
 			applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
 				callerEnv: options?.env,
-				signal,
+				signal: userSignal,
 				timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
 				callerTimeoutMs: requestedTimeoutMs,
 				direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
 				commandPrefix: prefix,
 			}),
 		] as const);
-	const userSignal = options?.signal;
+	let modulesInit: string | undefined;
+	let modulesSessionKey: string | undefined;
 	let prepared: [snapshotPath: string | null, direnv: DirenvPreflightResult] | undefined;
-	if (captureModules) {
-		const startupTimeout = startupBudgetMs === undefined ? undefined : AbortSignal.timeout(startupBudgetMs);
-		const startupSignal =
-			userSignal && startupTimeout ? AbortSignal.any([userSignal, startupTimeout]) : (userSignal ?? startupTimeout);
-		try {
-			// Cancel only this wait; the snapshot creation can be shared with other calls.
-			prepared = await untilAborted(startupSignal, () => prepare(startupSignal));
-		} catch (error) {
-			if (!(error instanceof AbortError)) throw error;
+	try {
+		// Key by the site initializer, not the generated file: a recovered snapshot
+		// is for new shells, not a reason to replace a live shell with user state.
+		const modulesKey =
+			probeModules && bashShell
+				? buildSessionKey(shell, prefix, OFFLINE_MODULES_INIT, sessionEnv, options?.sessionKey, minimizer)
+				: undefined;
+		// A session that already loaded Modules keeps its key even while the shared disk
+		// stops answering, so its loaded environment never flips away. One that never
+		// loaded does not take that key: a first read failure must stay recoverable, per
+		// the spec's "a new session or restart retries the load".
+		const reuseModules = modulesKey !== undefined && shellSessions.has(modulesKey);
+		if (probeModules && !reuseModules) {
+			// Cancel the wait, not the filesystem call. Only access errors mean the
+			// initializer is unavailable; cancellation must not start the fallback.
+			modulesInit = await untilAborted(startupSignal, () =>
+				fs.access(OFFLINE_MODULES_INIT, fs.constants.R_OK).then(
+					() => OFFLINE_MODULES_INIT,
+					() => undefined,
+				),
+			);
 		}
-	} else {
-		prepared = await prepare(userSignal);
+		// Only a readable initializer (or an already loaded session) makes this a
+		// Modules session; otherwise the command's shell keeps the plain snapshot key
+		// so the next call probes again and can still load Modules.
+		modulesSessionKey = reuseModules || modulesInit !== undefined ? modulesKey : undefined;
+		// The first command of a session builds its snapshot: with the initializer when
+		// it is readable, otherwise with the user's environment only. A reused session
+		// already owns its state instead.
+		const captureSnapshot = bashShell && !reuseModules;
+		const coldModulesLoad = captureSnapshot && modulesInit !== undefined;
+		// A cold initializer load spends the command's budget; other startup does not.
+		if (!coldModulesLoad) startupDeadline = undefined;
+		prepared = coldModulesLoad
+			? await untilAborted(startupSignal, () => prepare(captureSnapshot))
+			: await prepare(captureSnapshot);
+	} catch (error) {
+		if (!probeModules || !(error instanceof AbortError) || !startupSignal?.aborted) throw error;
 	}
 
 	// Create output sink for truncation and artifact handling
@@ -959,7 +984,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		};
 	};
 
-	const remainingMs = modulesDeadline === undefined ? undefined : Math.ceil(modulesDeadline - performance.now());
+	const remainingMs = startupDeadline === undefined ? undefined : Math.ceil(startupDeadline - performance.now());
 	const cancelled = userSignal?.aborted === true;
 	if (!prepared || cancelled || (remainingMs !== undefined && remainingMs <= 0)) {
 		return {
@@ -1031,7 +1056,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						buildSessionKey(
 							shell,
 							prefix,
-							modulesInit ?? snapshotPath,
+							modulesSessionKey === undefined ? snapshotPath : OFFLINE_MODULES_INIT,
 							sessionEnv,
 							options.seedSessionKey,
 							minimizer,
@@ -1080,10 +1105,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	let timeoutTimer: NodeJS.Timeout | undefined;
 	const timeoutDeferred = Promise.withResolvers<"timeout">();
-	const nativeTimeoutMs =
-		requestedTimeoutMs !== undefined && requestedTimeoutMs > 0 ? (remainingMs ?? requestedTimeoutMs) : undefined;
+	const nativeTimeoutMs = explicitTimeoutMs === undefined ? undefined : (remainingMs ?? explicitTimeoutMs);
 	const nativeOwnsTimeout = nativeTimeoutMs !== undefined;
-	const deadline = nativeOwnsTimeout ? options?.deadline : undefined;
 	if (deadlineTimeoutMs !== undefined) {
 		const fallbackTimeoutMs =
 			(remainingMs ?? deadlineTimeoutMs) + (nativeOwnsTimeout ? NATIVE_TIMEOUT_FALLBACK_GRACE_MS : 0);

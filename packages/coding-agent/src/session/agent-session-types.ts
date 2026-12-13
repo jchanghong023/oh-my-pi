@@ -44,6 +44,7 @@ import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import type { GoalModeState } from "../goals/state";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { SessionSecrets } from "../secrets/session-secrets";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
@@ -313,6 +314,8 @@ export interface AgentSessionConfig {
 	skillsSettings?: SkillsSettings;
 	/** Tools are exactly the explicit list (`restrictToolNames` session option); goal and plan mode are unavailable. */
 	restrictToolNames?: boolean;
+	/** The six-tool `--pi` profile also disables Vibe mode. */
+	piMode?: boolean;
 	/** A restricted session admits its bound extensions' tools (`allowRestrictedExtensionTools` session option). */
 	allowRestrictedExtensionTools?: boolean;
 	/** Whether this session may start memory backends. Defaults to true. */
@@ -532,6 +535,8 @@ export interface PromptOptions {
 	isStillCurrent?: () => boolean;
 	/** Internal goal queue dispatch: idle only, never restore to the editor, notify when the turn goes live. */
 	onGoalQueueDelivered?: () => void;
+	/** Initial prompt context for an ordinary queued goal, not yet published as the session goal. */
+	queuedGoal?: GoalModeState;
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
 	/** Internal terminal report turn: no tool dispatch or model follow-up. */

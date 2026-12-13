@@ -83,24 +83,43 @@ function jobTreeParents(
 	return parents;
 }
 
-/** Whether the root's tree owns a job whose native run or cleanup has not returned. */
-export function hasUnsettledJobsInTree(manager: AsyncJobManagerApi, rootId: string | undefined): boolean {
-	const jobs = manager.getUnsettledJobs();
-	if (jobs.length === 0) return false;
-	if (!rootId) return true;
-	const parents = jobTreeParents(manager, manager.getAllJobs(), jobs);
-	return jobs.some(job => inJobTree(job, rootId, parents));
+/** Whether the root's tree owns an unsettled job, optionally ignoring entire independent branches. */
+export function hasUnsettledJobsInTree(
+	manager: AsyncJobManagerApi,
+	rootId: string | undefined,
+	excludeBranch?: (job: AsyncJob) => boolean,
+): boolean {
+	const unsettled = manager.getUnsettledJobs();
+	if (unsettled.length === 0) return false;
+	if (!rootId && !excludeBranch) return true;
+	const all = manager.getAllJobs();
+	const parents = jobTreeParents(manager, all, unsettled);
+	let excludedAgents: Set<string> | undefined;
+	if (excludeBranch) {
+		for (const jobs of [all, unsettled]) {
+			for (const job of jobs) {
+				if (job.agentId && excludeBranch(job)) (excludedAgents ??= new Set()).add(job.agentId);
+			}
+		}
+	}
+	return unsettled.some(job => !excludeBranch?.(job) && inJobTree(job, rootId, parents, excludedAgents));
 }
 
 /** Whether `job`'s owner is `rootId` or descends from it; every job when `rootId` is undefined. */
-function inJobTree(job: AsyncJob, rootId: string | undefined, parents: ReadonlyMap<string, string>): boolean {
-	if (!rootId) return true;
+function inJobTree(
+	job: AsyncJob,
+	rootId: string | undefined,
+	parents: ReadonlyMap<string, string>,
+	excludedAgents?: ReadonlySet<string>,
+): boolean {
+	if (!rootId && !excludedAgents) return true;
 	const seen = new Set<string>();
 	for (let id = job.ownerId; id !== undefined && !seen.has(id); id = parents.get(id)) {
 		if (id === rootId) return true;
+		if (excludedAgents?.has(id)) return false;
 		seen.add(id);
 	}
-	return false;
+	return rootId === undefined;
 }
 
 /**

@@ -26,14 +26,18 @@ export interface KeybindingConflict {
  * Default chords that give way to a user remap: when another action's user
  * binding claims one and the user left this action at its defaults, the
  * chord is dropped from it. Ctrl+Q backs up Ctrl+Enter for follow-up, which
- * Windows Terminal cannot deliver (#1903). Shift+Up and F6 back up chords
- * macOS Terminal.app consumes. The new temporary-model default also yields
- * to users who kept the former Ctrl+T thinking visibility binding.
+ * Windows Terminal cannot deliver (#1903). Shift+Up backs up a chord macOS
+ * Terminal.app consumes. The new temporary-model default also yields to users
+ * who kept the former Ctrl+T thinking visibility binding. Thinking, Plan and
+ * prompt optimization defaults also yield to explicit user bindings.
  */
-const YIELDING_DEFAULTS: Partial<Record<Keybinding, KeyId>> = {
+const YIELDING_DEFAULTS: Partial<Record<Keybinding, KeyId | readonly KeyId[]>> = {
 	"app.message.followUp": "ctrl+q",
 	"app.message.dequeue": "shift+up",
-	"app.thinking.cycle": "f6",
+	"app.thinking.cycle": ["alt+e", "f6"],
+	"app.thinking.toggle": "alt+p",
+	"app.prompt.enhance": "alt+u",
+	"app.plan.toggle": "shift+tab",
 	"app.model.selectTemporary": "ctrl+t",
 };
 
@@ -150,8 +154,9 @@ export class KeybindingsManager {
 			const definition: KeybindingDefinition = KEYBINDINGS[action];
 			let keys = normalizeKeys(userKeys ?? definition.defaultKeys);
 			const yielding = YIELDING_DEFAULTS[action];
-			if (userKeys === undefined && yielding !== undefined && claims.has(yielding)) {
-				keys = keys.filter(key => key !== yielding);
+			if (userKeys === undefined && yielding !== undefined) {
+				const yielded: readonly KeyId[] = typeof yielding === "string" ? [yielding] : yielding;
+				keys = keys.filter(key => !yielded.includes(key) || !claims.has(key));
 			}
 			this.#keys.set(action, keys);
 			this.#ids.set(action, new Set(keys.map(canonicalKeyId)));
@@ -177,6 +182,11 @@ export class KeybindingsManager {
 	/** Whether the key event id `id` (a press) is bound to `action`, for models handed bare key ids. */
 	matchesId(id: string, action: Keybinding): boolean {
 		return this.#ids.get(action)?.has(id) ?? false;
+	}
+
+	/** An explicit binding or unbinding for `action`, not a resolved default. */
+	hasUserBinding(action: Keybinding): boolean {
+		return this.#userBindings[action] !== undefined;
 	}
 
 	/** The chords bound to `action`, lowercased as configured, primary first; empty when unbound. */

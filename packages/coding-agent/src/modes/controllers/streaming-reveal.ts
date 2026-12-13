@@ -273,11 +273,29 @@ export class StreamingRevealController {
 		const target = this.#target;
 		const component = this.#component;
 		if (!target || !component) return;
-		this.#hideThinkingBlock = this.#options.getHideThinkingBlock();
-		this.#proseOnlyThinking = this.#options.getProseOnlyThinking();
-		// Hiding thinking blocks may reduce the total below the reveal position.
+		const hide = this.#options.getHideThinkingBlock();
+		const proseOnly = this.#options.getProseOnlyThinking();
+		if (hide === this.#hideThinkingBlock && proseOnly === this.#proseOnlyThinking) return;
+		let remaining = this.#revealed;
+		let position = 0;
+		if (this.#smoothStreaming && !this.#snap) {
+			// The numeric cursor counts a different set of characters in each mode.
+			// Translate it block by block so the answer prefix already seen stays seen.
+			for (let index = 0; index < target.content.length && remaining > 0; index++) {
+				const block = target.content[index]!;
+				const oldText = revealedText(block, this.#hideThinkingBlock, this.#proseOnlyThinking);
+				const newText = revealedText(block, hide, proseOnly);
+				const oldUnits = oldText === undefined ? 0 : this.#countOf(index, oldText);
+				const newUnits = newText === undefined ? 0 : this.#countOf(index, newText);
+				position += remaining >= oldUnits ? newUnits : Math.min(remaining, newUnits);
+				remaining -= oldUnits;
+			}
+		}
+		this.#hideThinkingBlock = hide;
+		this.#proseOnlyThinking = proseOnly;
 		const total = this.#visibleUnits(target);
-		this.#revealed = Math.min(this.#revealed, total);
+		this.#revealed = this.#smoothStreaming && !this.#snap ? position : total;
+		this.#targetDirty = false;
 		this.#show(component, target, this.#revealed);
 		this.#syncTimer(total);
 	}

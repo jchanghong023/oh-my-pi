@@ -145,11 +145,19 @@ export interface PersistedReviveSpec {
  * falls back to `displayName` too, keeping it scoped as an ordinary subagent under its
  * generated id instead of `main` or the shared `sub` bucket.
  */
-export function persistedAgentName(displayName: string, init: PersistedSessionInit): string {
+function persistedAgentName(displayName: string, init: PersistedSessionInit): string {
 	const normalized = init.agent?.trim().toLowerCase();
 	return init.agent && normalized !== MAIN_AGENT_RULE_NAME && normalized !== SUB_AGENT_RULE_NAME
 		? init.agent
 		: displayName;
+}
+
+/** Restore scan's bundled budget only when its spawn contract records that policy. */
+export function persistedAgentRequestBudget(displayName: string, init: PersistedSessionInit, settings: Settings) {
+	return softRequestBudgetFor(
+		{ name: persistedAgentName(displayName, init), source: init.reportOnlyOnBudgetStop ? "bundled" : "user" },
+		settings,
+	);
 }
 
 /**
@@ -640,7 +648,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		id: ref.id,
 		agent: persistedAgentDefinition(ref.displayName, init),
 		completionProbe: isCompletionProbeEnabled(spec.settings, taskDepth - 1),
-		...softRequestBudgetFor(persistedAgentName(ref.displayName, init), spec.settings),
+		...persistedAgentRequestBudget(ref.displayName, init, spec.settings),
 		eventBus: spec.eventBus,
 		subagentEventBus: spec.subagentEventBus,
 		sessionFile,

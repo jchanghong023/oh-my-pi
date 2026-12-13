@@ -1172,10 +1172,9 @@ export class TranscriptPresenter {
 			group,
 			updateArgs: (args, id, timestamp) => group.updateArgs(isRecord(args) ? args : {}, id, timestamp),
 			updateStreamPreview: () => {},
-			updateResult: (result, partial, id) => group.updateResult(result, partial, id),
-			// A group shows each read's state through its result.
+			updateResult: (result, partial, id, at) => group.updateResult(result, partial, id, at),
 			setArgsComplete: () => {},
-			setExecutionStarted: () => {},
+			setExecutionStarted: (id, at) => group.setExecutionStarted(id, at),
 			parkAsBackground: () => {},
 			seal: () => {
 				group.seal();

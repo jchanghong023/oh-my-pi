@@ -8,6 +8,7 @@ export function vibeParentSession(session: AgentSession): VibeParentSession {
 		getAgentId: () => session.getAgentId() ?? null,
 		getSessionId: () => session.sessionManager.getSessionId(),
 		getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+		parentSessionKey: session.instanceKey,
 		sessionManager: session.sessionManager,
 		asyncJobManager: session.asyncJobManager,
 		settings: session.settings,

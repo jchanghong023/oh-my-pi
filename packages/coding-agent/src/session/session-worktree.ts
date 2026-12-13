@@ -17,6 +17,16 @@ import { resolveAvailableWorktreePath } from "../worktree/paths";
 import { creationBackend, worktreeBackend, worktreeOrigin } from "../worktree/worktrees";
 import type { AgentSession } from "./agent-session";
 
+const pendingHook = Symbol("pending worktree hook");
+
+interface PendingWorktreeHook {
+	gitDir: string;
+	worktree: SessionWorktreeResult;
+}
+
+/** Hooks are due only for the exact registered checkout the session created. */
+const pendingWorktreeHooks = new Map<string, PendingWorktreeHook>();
+
 /** A session worktree plus whether `/wt` created its checkout and its branch. */
 export type SessionWorktreeResult = SessionWorktree & {
 	/**
@@ -30,6 +40,13 @@ export type SessionWorktreeResult = SessionWorktree & {
 	 * such a branch counts as created by `/wt`.
 	 */
 	createdBranch?: boolean;
+	/**
+	 * The session that created this checkout, as recorded in its ownership
+	 * sidecar. Removal refuses a checkout another session created at this path
+	 * after ours was deleted.
+	 */
+	session?: string;
+	[pendingHook]?: PendingWorktreeHook;
 };
 
 /** State of a session-owned worktree at exit. */
@@ -90,6 +107,14 @@ export function formatSessionWorktreeSummary(worktree: SessionWorktreeResult): s
 	return `Moved to worktree ${on} (${how}, ${from}).`;
 }
 
+/** Use the original creation on first entry, including the base SHA and source for exit cleanup. */
+export function sessionWorktreeForEntry(worktree: SessionWorktreeResult): SessionWorktreeResult {
+	const pending = worktree[pendingHook];
+	return worktree.created === false && pending && pendingWorktreeHooks.get(pending.gitDir) === pending
+		? { ...pending.worktree, [pendingHook]: pending }
+		: worktree;
+}
+
 /** Bytes at the end of a failed hook's output that are searched for its last line. */
 const HOOK_OUTPUT_TAIL_BYTES = 4096;
 
@@ -104,8 +129,15 @@ export async function runSessionWorktreeHook(
 	worktree: SessionWorktreeResult,
 	session: Pick<AgentSession, "isDisposed" | "refreshSkillsAndCommands">,
 ): Promise<string[]> {
-	// Only a checkout `/wt` created went through `git worktree add`, so only it owes the hook.
-	if (worktree.created === false) return [];
+	const pending = worktree[pendingHook];
+	if (pending) {
+		// Claim only when we actually reach the hook; relocation or notification may fail first.
+		if (pendingWorktreeHooks.get(pending.gitDir) !== pending) return [];
+		pendingWorktreeHooks.delete(pending.gitDir);
+		worktree = pending.worktree;
+	} else if (worktree.created === false) {
+		return [];
+	}
 	// Without a `git` executable no hook can run: stay silent, as `/wt` was before it ran hooks.
 	if (!$which("git")) return [];
 	const warnings: string[] = [];
@@ -176,54 +208,55 @@ async function recordSessionWorktreeOwner(gitDir: string, session: string | unde
 	await fs.writeFile(sessionWorktreeOwnerFile(gitDir), session);
 }
 
-/**
- * Whether `session` created the checkout whose admin directory is `gitDir`: its
- * `owned` marker plus a sidecar naming that session. A marker without an owner
- * (written by an older build) or owned by another session proves nothing.
- *
- * This is a deliberate compatibility limit: worktrees created before the
- * sidecar existed, and worktrees whose session id changed after a fork, are
- * never retroactively claimed, so no session can delete another's worktree.
- */
-async function sessionOwnsWorktree(gitDir: string, session: string | undefined): Promise<boolean> {
-	if (!session || (await readSessionWorktreeMarker(gitDir)) !== "owned") return false;
-	const owner = await fs.readFile(sessionWorktreeOwnerFile(gitDir), "utf8").catch(error => {
+/** Session recorded as the worktree's creator, or undefined when none was recorded. */
+async function readSessionWorktreeOwner(gitDir: string): Promise<string | undefined> {
+	return fs.readFile(sessionWorktreeOwnerFile(gitDir), "utf8").catch(error => {
 		if (!isEnoent(error)) throw error;
 		return undefined;
 	});
-	return owner?.trim() === session;
 }
 
-/**
- * Whether this session may manage `worktreePath` at exit: only this launch's
- * creations, or a worktree the same session created in an earlier `/wt`, are
- * eligible. Another session reaching the same checkout marks it shared.
- */
-async function ownsSessionWorktree(
-	worktreePath: string,
-	gitDir: string,
-	ownedWorktrees: readonly SessionWorktreeResult[] | undefined,
+/** Use the current registration's creator, not the path a session remembers creating. */
+async function reuseSessionWorktree(
+	worktree: SessionWorktreeResult,
+	gitDir: string | undefined,
 	session: string | undefined,
-): Promise<boolean> {
-	if (ownedWorktrees?.some(worktree => worktree.path === worktreePath)) return true;
-	return sessionOwnsWorktree(gitDir, session);
+): Promise<SessionWorktreeResult> {
+	if (!gitDir) return worktree;
+	if (!session || (await readSessionWorktreeOwner(gitDir))?.trim() !== session) {
+		await markSessionWorktreeShared(gitDir);
+	} else {
+		const pending = pendingWorktreeHooks.get(gitDir);
+		if (pending?.worktree.session === session && pending.worktree.branch === worktree.branch) {
+			worktree[pendingHook] = pending;
+		}
+	}
+	return worktree;
 }
 
 /**
  * Why `wt` must not be removed, or undefined when this session still solely
- * owns it. Only a Git checkout whose marker says `owned` is provably ours: a
- * `/wt` from another session on the same branch rewrites the marker to
- * `shared`, and a missing marker or checkout cannot prove ownership. An ovnfs
- * checkout is recorded per session and never reused.
+ * owns it. A Git checkout is ours only when its marker says `owned` and its
+ * owner sidecar still names the session that created it: another session
+ * reusing the checkout rewrites the marker to `shared`, and one rebuilding the
+ * checkout at this path after ours was deleted records itself as owner. A
+ * missing marker, owner, or checkout proves nothing. An ovnfs checkout is
+ * recorded per session and never reused.
  */
-async function worktreeRemovalRefusal(wt: SessionWorktree): Promise<string | undefined> {
+async function worktreeRemovalRefusal(wt: SessionWorktreeResult): Promise<string | undefined> {
 	if (wt.ovnfs) return undefined;
 	const gitEntry = await fs.stat(path.join(wt.path, ".git")).catch(() => undefined);
 	const checkout = gitEntry ? vcs.git(wt.path) : null;
 	if (!checkout) return "its checkout is already gone";
-	const marker = await readSessionWorktreeMarker(checkout.info().gitDir);
-	if (marker === "owned") return undefined;
-	return marker === "shared" ? "another session reused it" : "its ownership marker is missing";
+	const { gitDir } = checkout.info();
+	const marker = await readSessionWorktreeMarker(gitDir);
+	if (marker === "shared") return "another session reused it";
+	if (marker !== "owned") return "its ownership marker is missing";
+	if (wt.session) {
+		const owner = (await readSessionWorktreeOwner(gitDir))?.trim();
+		if (owner !== wt.session) return owner ? "another session created it" : "its session owner is unrecorded";
+	}
+	return undefined;
 }
 
 /** The checkout already on `branch` in this repository, if it is usable. */
@@ -233,30 +266,16 @@ async function findBranchCheckout(
 	branch: string,
 	branchRef: string,
 	baseCommit: string,
-	ownedWorktrees: readonly SessionWorktreeResult[] | undefined,
 	session: string | undefined,
 ): Promise<SessionWorktreeResult | undefined> {
 	if ((await repository.currentBranch()) === branch) {
-		if (repository.linkedWorktree()) {
-			const { repoRoot, gitDir } = repository.info();
-			const root = await fs.realpath(repoRoot);
-			// Already being inside a checkout does not establish ownership.
-			// Only this session's own worktrees are eligible for exit cleanup.
-			if (!(await ownsSessionWorktree(root, gitDir, ownedWorktrees, session))) {
-				await markSessionWorktreeShared(gitDir);
-			}
-		}
 		// The session already lives on the branch, possibly in a subdirectory: keep
 		// its exact cwd so `/wt` does not relocate it to the repository root.
-		return {
-			path: cwd,
-			branch,
-			sourceCwd: cwd,
-			baseCommit,
-			keptChanges: false,
-			created: false,
-			createdBranch: false,
-		};
+		return reuseSessionWorktree(
+			{ path: cwd, branch, sourceCwd: cwd, baseCommit, keptChanges: false, created: false, createdBranch: false },
+			repository.linkedWorktree() ? repository.info().gitDir : undefined,
+			session,
+		);
 	}
 	const { repoRoot, commonDir } = repository.info();
 	const worktrees = await repository.worktrees();
@@ -294,18 +313,19 @@ async function findBranchCheckout(
 			) {
 				throw new Error("Directory is not a checkout of the requested branch in this repository.");
 			}
-			if (!primary && !(await ownsSessionWorktree(reusedPath, info.gitDir, ownedWorktrees, session))) {
-				await markSessionWorktreeShared(info.gitDir);
-			}
-			return {
-				path: reusedPath,
-				branch,
-				sourceCwd: cwd,
-				baseCommit,
-				keptChanges: false,
-				created: false,
-				createdBranch: false,
-			};
+			return await reuseSessionWorktree(
+				{
+					path: reusedPath,
+					branch,
+					sourceCwd: cwd,
+					baseCommit,
+					keptChanges: false,
+					created: false,
+					createdBranch: false,
+				},
+				primary ? undefined : info.gitDir,
+				session,
+			);
 		} catch (cause) {
 			invalidRegistration ??= new Error(
 				`Cannot reuse worktree ${registeredPath} for '${branch}'. Restore the checkout or run \`git worktree repair\` if it was moved; its registration was left intact.`,
@@ -358,7 +378,7 @@ async function createLinkedSessionWorktree(
 	const { gitDir } = vcs.requireGit(canonicalPath).info();
 	await fs.writeFile(sessionWorktreeMarker(gitDir), "owned");
 	await recordSessionWorktreeOwner(gitDir, session);
-	return {
+	const worktree: SessionWorktreeResult = {
 		path: canonicalPath,
 		branch,
 		clonedWith: result.clonedWith ?? undefined,
@@ -368,7 +388,14 @@ async function createLinkedSessionWorktree(
 		keptChanges: false,
 		created: true,
 		createdBranch,
+		session,
 	};
+	if (session) {
+		const pending = { gitDir, worktree };
+		pendingWorktreeHooks.set(gitDir, pending);
+		return { ...worktree, [pendingHook]: pending };
+	}
+	return worktree;
 }
 
 /** A new branch's ovnfs checkout, created after the session-worktree lock is released. */
@@ -398,7 +425,7 @@ export async function createSessionWorktree(
 	cwd: string,
 	settings: Settings,
 	branch: string,
-	options: { session?: string; ownedWorktrees?: readonly SessionWorktreeResult[] } = {},
+	options: { session?: string } = {},
 ): Promise<SessionWorktreeResult> {
 	try {
 		await settings.flush();
@@ -423,15 +450,7 @@ export async function createSessionWorktree(
 				throw new Error(`Cannot create a worktree: ${cwd} has no commits.`);
 			}
 			if (!createdBranch) {
-				const reused = await findBranchCheckout(
-					repository,
-					cwd,
-					branch,
-					branchRef,
-					baseCommit,
-					options.ownedWorktrees,
-					options.session,
-				);
+				const reused = await findBranchCheckout(repository, cwd, branch, branchRef, baseCommit, options.session);
 				if (reused) return reused;
 			}
 			// Use the same selection as every other creation path: the shared Git backend
@@ -464,7 +483,7 @@ export async function createSessionWorktree(
 		keptChanges: false,
 		session: options.session,
 	});
-	return { ...worktree, created: true, createdBranch: true };
+	return { ...worktree, created: true, createdBranch: true, session: options.session };
 }
 
 /** State of `wt` plus a fingerprint that changes whenever any file, ref, or `HEAD` in it changes. */

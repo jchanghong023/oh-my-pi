@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { getWorktreesDir, isEnoent, resolveEquivalentPath, withFileLock } from "@oh-my-pi/pi-utils";
+import { getWorktreesDir, isEnoent, isEnotdir, resolveEquivalentPath, withFileLock } from "@oh-my-pi/pi-utils";
 import { hasLiveIsolationOwner, ISOLATION_OWNER_FILE, readRetainedMountBackend } from "../task/isolation-ownership";
 import { releaseOvnfsCheckout } from "../ovnfs/task-record";
 import type { ManagedWorktree } from "./backend";
@@ -30,13 +30,13 @@ export async function withSessionWorktreeLock<T>(commonDir: string, operation: (
 	return withFileLock(path.join(await fs.realpath(commonDir), "omp-session-worktrees"), operation);
 }
 
-/** Marker contents, or undefined when the checkout has no readable marker. */
+/** Marker contents, or undefined when the checkout has no marker. */
 async function readSessionWorktreeMarker(gitDir: string): Promise<string | undefined> {
 	try {
 		return (await fs.readFile(sessionWorktreeMarker(gitDir), "utf8")).trim();
-	} catch {
-		// No proof of ownership means the checkout is left to the user's Git.
-		return undefined;
+	} catch (err) {
+		if (isEnoent(err) || isEnotdir(err)) return undefined;
+		throw err;
 	}
 }
 
@@ -44,6 +44,8 @@ interface DiskEntry {
 	path: string;
 	/** Classification of what we found on disk. */
 	kind: WorktreeKind;
+	/** Admin directory from a linked checkout's .git file, even if its repo is gone. */
+	gitDir?: string;
 	/** Parent repo root, when this is a registered git worktree. */
 	parentRepo?: string;
 	/** Branch name extracted from the parent's tracking file, when available. */
@@ -85,21 +87,40 @@ async function stopRetainedMount(dir: string): Promise<boolean> {
 /**
  * Discover entries in the OMP worktree directory, including legacy nested
  * entries, plus the current repository's session worktrees registered beside
- * their source checkout. An adjacent worktree is managed only while its
- * marker says `owned`; unmarked, legacy, or `shared` trees belong to the
- * user's Git and are neither listed nor removed.
+ * their source checkout. Shared trees are never managed, even in the OMP
+ * base. Outside the base, only trees marked `owned` are managed.
  */
-export async function managedGitWorktrees(cwd?: string): Promise<ManagedWorktree[]> {
-	const entries = (await scanWorktrees()).map(entry => ({ ...entry, remove: () => removeEntry(entry) }));
-	const known = new Set(entries.map(entry => resolveEquivalentPath(entry.path)));
+export async function managedGitWorktrees(cwd?: string, warn?: (message: string) => void): Promise<ManagedWorktree[]> {
 	const repo = cwd === undefined ? null : vcs.git(cwd);
+	const linked = repo ? (await repo.worktrees()).slice(1) : [];
+	const incomplete = new Set<string>();
+	for (const wt of linked) {
+		if (wt.detached || wt.branch || wt.head) continue;
+		incomplete.add(resolveEquivalentPath(wt.path));
+		warn?.(`Incomplete Git worktree registration for ${JSON.stringify(wt.path)}: cannot read HEAD.`);
+	}
+	const entries: ManagedWorktree[] = [];
+	for (const entry of await scanWorktrees()) {
+		if (incomplete.size > 0 && incomplete.has(resolveEquivalentPath(entry.path))) continue;
+		const { gitDir, ...details } = entry;
+		if (gitDir) {
+			// Unlike adjacent worktrees, ordinary checkouts in the base need no marker.
+			const removable = await readSessionWorktreeMarker(gitDir).then(
+				marker => marker !== "shared",
+				() => false,
+			);
+			if (!removable) continue;
+		}
+		entries.push({ ...details, remove: () => removeEntry(entry) });
+	}
 	if (!repo) return entries;
+	const known = new Set(entries.map(entry => resolveEquivalentPath(entry.path)));
 	const primary = repo.primaryRoot();
 	const commonDir = resolveEquivalentPath(repo.info().commonDir);
 	const adminRoot = path.join(commonDir, "worktrees");
-	for (const wt of (await repo.worktrees()).slice(1)) {
+	for (const wt of linked) {
 		const root = resolveEquivalentPath(wt.path);
-		if (known.has(root)) continue;
+		if (known.has(root) || incomplete.has(root)) continue;
 		const belongsToRepo = (checkout: VcsGitRepo) => {
 			const info = checkout.info();
 			return (
@@ -112,7 +133,7 @@ export async function managedGitWorktrees(cwd?: string): Promise<ManagedWorktree
 		if (!checkout || !belongsToRepo(checkout)) continue;
 		const gitDir = checkout.info().gitDir;
 		// Only an unequivocal ownership marker makes this an OMP session worktree.
-		if ((await readSessionWorktreeMarker(gitDir)) !== "owned") continue;
+		if ((await readSessionWorktreeMarker(gitDir).catch(() => undefined)) !== "owned") continue;
 		const branch = wt.branch?.replace(/^refs\/heads\//, "");
 		known.add(root);
 		entries.push({
@@ -143,7 +164,14 @@ export async function managedGitWorktrees(cwd?: string): Promise<ManagedWorktree
 
 async function removeEntry(entry: DiskEntry): Promise<void> {
 	const parent = entry.parentRepo ? vcs.git(entry.parentRepo) : null;
+	const info = entry.gitDir ? vcs.gitInfo(entry.path) : null;
+	const checkout = info && resolveEquivalentPath(info.repoRoot) === resolveEquivalentPath(entry.path) ? info : null;
+	const gitDir = checkout?.gitDir ?? entry.gitDir;
 	const remove = async () => {
+		// Reuse can mark a checkout shared after the scan; check under the same lock as `/wt`.
+		if (gitDir && (await readSessionWorktreeMarker(gitDir)) === "shared") {
+			throw new Error(`Worktree ${entry.path} is shared; refusing to remove it`);
+		}
 		if (entry.kind === "pr-checkout" && !entry.orphanReason && (await parent?.worktreeRemove(entry.path, true)))
 			return;
 		if (entry.kind === "task-isolation") {
@@ -153,7 +181,7 @@ async function removeEntry(entry: DiskEntry): Promise<void> {
 		await fs.rm(entry.path, { recursive: true, force: true });
 		await parent?.worktreePrune().catch(() => {});
 	};
-	const commonDir = parent?.info().commonDir;
+	const commonDir = checkout?.commonDir ?? parent?.info().commonDir;
 	if (commonDir) return withSessionWorktreeLock(commonDir, remove);
 	await remove();
 }
@@ -254,19 +282,20 @@ async function classifyPrCheckout(dir: string, gitEntry: string): Promise<DiskEn
 		};
 	}
 	const match = /^gitdir:\s*(.+?)\s*$/m.exec(contents);
-	const parentGitDir = match?.[1];
-	if (!parentGitDir) {
+	if (!match?.[1]) {
 		return { path: dir, kind: "pr-checkout", orphanReason: "malformed .git file (no gitdir line)" };
 	}
-	// parentGitDir is `<parent-repo>/.git/worktrees/<name>`; back out the repo root.
-	const parentRepo = path.dirname(path.dirname(path.dirname(parentGitDir)));
-	const branch = await readWorktreeBranch(path.join(parentGitDir, "HEAD"));
+	const gitDir = path.resolve(dir, match[1]);
+	// The admin dir is usually `<parent-repo>/.git/worktrees/<name>`; back out the repo root.
+	const parentRepo = path.dirname(path.dirname(path.dirname(gitDir)));
+	const branch = await readWorktreeBranch(path.join(gitDir, "HEAD"));
 
-	const parentDirStat = await fs.stat(parentGitDir).catch(() => null);
+	const parentDirStat = await fs.stat(gitDir).catch(() => null);
 	if (!parentDirStat?.isDirectory()) {
 		return {
 			path: dir,
 			kind: "pr-checkout",
+			gitDir,
 			parentRepo,
 			branch,
 			orphanReason: "parent repo no longer tracks this worktree",
@@ -277,12 +306,13 @@ async function classifyPrCheckout(dir: string, gitEntry: string): Promise<DiskEn
 		return {
 			path: dir,
 			kind: "pr-checkout",
+			gitDir,
 			parentRepo,
 			branch,
 			orphanReason: "parent repo missing",
 		};
 	}
-	return { path: dir, kind: "pr-checkout", parentRepo, branch };
+	return { path: dir, kind: "pr-checkout", gitDir, parentRepo, branch };
 }
 
 async function readWorktreeBranch(headFile: string): Promise<string | undefined> {

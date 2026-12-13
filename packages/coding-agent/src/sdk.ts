@@ -901,7 +901,7 @@ export interface CreateAgentSessionOptions {
 	 * {@link AgentSession.loadDeferredExtensions} call (the CLI starts it once the
 	 * composer accepts input; every submission and turn awaits it). They bind
 	 * into the session runtime of {@link preloadedExtensions}, after it. Ignored
-	 * for restricted-tool sessions.
+	 * for restricted-tool sessions other than a top-level `--pi` launch with explicit paths.
 	 *
 	 * @internal
 	 */
@@ -2352,6 +2352,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Agent identity and rule/custom-tool discovery depend only on options/cwd/agentDir;
 	// kick off their filesystem scans in parallel with the other independent discoveries.
 	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix);
+	// `--pi` fixes the root tool surface at six built-ins; a structured-output run
+	// also needs `yield`, which would make a seventh. Subagents may still combine
+	// both because only the root surface is fixed.
+	if (options.piMode === true && options.requireYieldTool === true && !isSubagentSession) {
+		throw new Error(
+			"--pi fixes the main session to read, bash, edit, write, task, and wait; --output-schema also needs the yield tool, so the two cannot be combined. Drop --pi or --output-schema.",
+		);
+	}
 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
 	const tuiTranscript = options.tuiTranscript === true && !isSubagentSession;
@@ -2509,7 +2517,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		!hasExplicitModel && hasExistingSession
 			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
 			: [];
-	const companyRestoreBlock = findUnavailableCompanySelector(savedModelStrings, { settings });
+	const companyRestoreBlock = findUnavailableCompanySelector(savedModelStrings, { settings, saved: true });
 	const sessionModelStrings = companyRestoreBlock
 		? savedModelStrings.slice(0, companyRestoreBlock.index)
 		: savedModelStrings;
@@ -2794,6 +2802,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasSession = false;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
+	// --pi binds explicitly requested extensions at the root without admitting their tools.
+	// Restricted children still only rebind the prepared factories they inherit.
+	const canLoadSessionExtensions =
+		!restrictToolNames || (options.piMode === true && !isSubagentSession && extensionRoots.explicit.length > 0);
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
 	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
@@ -3471,7 +3483,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// the flag and pre-resolved the result already reflects that choice.
 		let extensionPaths: string[];
 		let extensionsResult: LoadExtensionsResult;
-		if (!restrictToolNames && options.preloadedExtensions) {
+		if (canLoadSessionExtensions && options.preloadedExtensions) {
 			extensionsResult = {
 				...options.preloadedExtensions,
 				extensions: [...options.preloadedExtensions.extensions],
@@ -3480,7 +3492,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Capture paths for downstream forwarding; filter inline-factory
 			// entries (`<inline-N>`) — those are per-session, not source paths.
 			extensionPaths = extensionsResult.extensions.map(ext => ext.resolvedPath).filter(isFilesystemSourcePath);
-		} else if (restrictToolNames || options.preloadedPreparedExtensions) {
+		} else if (!canLoadSessionExtensions || options.preloadedPreparedExtensions) {
 			// Restricted children retain parent hooks, not ambient discovery, new
 			// extension inputs, or parent-bound instances. Their tools are admitted only
 			// with `allowRestrictedExtensionTools`.
@@ -3574,7 +3586,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (extension) extensionsResult.extensions.push(extension);
 			customToolGenerations.set(scopeKey, { extension, paths: customToolPaths });
 		}
-		const deferredExtensionPaths = restrictToolNames ? [] : (options.deferredExtensionPaths ?? []);
+		const deferredExtensionPaths = canLoadSessionExtensions ? (options.deferredExtensionPaths ?? []) : [];
 		// Deferred extensions append to the forwarded lists after the session
 		// captured them, so subagents and forks still inherit them.
 		if (deferredExtensionPaths.length > 0) extensionsResult.preparedExtensions ??= [];
@@ -3589,7 +3601,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
 		// extensions are available for model selection on session resume / fallback.
-		if (!restrictToolNames) {
+		if (canLoadSessionExtensions) {
 			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
 			modelRegistry.syncExtensionSources(activeExtensionSources);
 			modelRegistry.clearSourceRegistrations(new Set(activeExtensionSources));
@@ -3678,7 +3690,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Exhaust persisted candidates (including configured and extension discovery)
 		// before permitting a settings-default or first-available substitution.
 		if (restoredSessionModelIndex < 0 && companyRestoreBlock) {
-			throw new SessionModelRestoreError(companyRestoreBlock.selector, companyRestoreBlock.error);
+			throw new SessionModelRestoreError(
+				companyRestoreBlock.selector,
+				companyRestoreBlock.error,
+				"company-credentials-unavailable",
+			);
 		}
 		if (
 			sessionModelStrings.length > 0 &&
@@ -6078,6 +6094,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				: undefined,
 			restrictToolNames,
+			piMode: options.piMode,
 			allowRestrictedExtensionTools,
 			memoryEnabled: !restrictToolNames,
 			memoryAgentDir: agentDir,
@@ -6090,7 +6107,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						);
 						return tools.filter((tool): tool is AgentTool => tool !== null);
 					},
-			createThinkTool: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
+			// Restricted sessions own their active list (see `buildBuiltinToolPlan`): a model
+			// or setting reconcile may add the scratchpad only while the caller names it.
+			createThinkTool:
+				restrictToolNames && explicitlyRequestedToolNames?.includes("think") !== true
+					? undefined
+					: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
 			createVibeTools:
 				(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix
 					? (mode?: WorkModeId): Tool[] => {
@@ -6486,8 +6508,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const added: Extension[] = [];
 				let governed: Set<string> | undefined;
 				let enabled: Set<string> | undefined;
-				// Explicit-only sessions (`--no-extensions`, trusted allowlists) ignore discovery and both settings.
-				if (roots.mode !== "explicit-only") {
+				// --pi and explicit-only sessions never import ambient modules, even after config edits.
+				if (options.piMode !== true && roots.mode !== "explicit-only") {
 					for (const configured of roots.configured) seenConfiguredExtensions.add(configured);
 					resetCapabilities();
 					const startupScopeKey = path.resolve(cwd);
@@ -6668,6 +6690,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const ownedRootSessionIds = agentKind === "main" ? new Set([sessionManager.getSessionId()]) : undefined;
 			if (ownedRootSessionIds) {
 				session.registerSessionChangeCallback(() => ownedRootSessionIds.add(sessionManager.getSessionId()));
+				session.addDisposer(
+					sessionManager.onPersistenceNotice(() => ownedRootSessionIds.add(sessionManager.getSessionId())),
+				);
 			}
 			let tinyClientReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
@@ -6681,6 +6706,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const vibeRegistry = VibeSessionRegistry.global();
 						const vibeParentSession = {
 							getAgentId: () => resolvedAgentId,
+							parentSessionKey: session.instanceKey,
 							getSessionId: () => sessionManager.getSessionId(),
 							getSessionFile: () => sessionManager.getSessionFile() ?? null,
 							sessionManager,

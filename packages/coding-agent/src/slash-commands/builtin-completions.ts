@@ -143,7 +143,12 @@ export function buildMcpArgumentCompletions(
 
 		const rawSubcommand = argumentPrefix.slice(0, spaceIndex);
 		const lowerSubcommand = rawSubcommand.toLowerCase();
-		if (!Object.hasOwn(MCP_SERVER_NAME_SUBCOMMANDS, lowerSubcommand)) return null;
+		if (
+			!Object.hasOwn(MCP_SERVER_NAME_SUBCOMMANDS, lowerSubcommand) ||
+			!subcommands.some(subcommand => subcommand.name === lowerSubcommand)
+		) {
+			return null;
+		}
 		const { disabledOnly, disabledConfig } = MCP_SERVER_NAME_SUBCOMMANDS[lowerSubcommand]!;
 		const namePrefix = argumentPrefix.slice(spaceIndex + 1).toLowerCase();
 		if (lowerSubcommand === "remove") return await buildMcpRemoveCompletions(rawSubcommand, namePrefix, getCwd());

@@ -144,12 +144,11 @@ function normalizeGrievance(rawTool: string, rawReport: string): { tool: string;
 }
 
 /**
- * Whether Auto-QA is active for this session.
+ * Whether Auto-QA settings allow historical report uploads.
  *
- * Precedence: explicit `dev.autoqa` (env `PI_AUTO_QA` or any settings layer) >
- * default-on unless the user previously denied consent. The denial veto only
- * applies to the default: explicitly configuring `dev.autoqa: true` re-enables
- * the prompt note. Without settings, only the env flag can enable it.
+ * An explicit `dev.autoqa` value (from `PI_AUTO_QA` or the settings layers)
+ * takes precedence. Otherwise denied consent disables the default-on gate.
+ * Without settings, only the env flag can enable the gate.
  */
 export function isAutoQaEnabled(settings?: Settings): boolean {
 	if (!settings) return cfgDevAutoqa.envValue() ?? false;

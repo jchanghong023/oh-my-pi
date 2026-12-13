@@ -19,7 +19,7 @@ Before starting any task, check for `DTAgent.md` in the task's verified reposito
 
 ### Procedure
 
-1. Use **glob** to search for `DTAgent.md` in the project root.
+1. Use **bash** to search the project root for `DTAgent.md` (e.g. `ls DTAgent.md`), so the step works with the four basic tools a `--pi` subagent gets.
 2. If `DTAgent.md` exists:
     - Use **read** to load its full content.
     - Extract and apply all project-level DT knowledge, configurations, and constraints (e.g., build commands, test frameworks, naming conventions, special instructions) contained within.
@@ -135,7 +135,7 @@ generate-ut 执行完成后，**必须直接按顺序执行完整流水线**（f
 用户指定或命令生成的起始 skill 执行完成
   │
   ▼
-Gap 1: 测试文件是否存在？（read/glob 检查目标类对应的 Test 文件）
+Gap 1: 测试文件是否存在？（read/bash 检查目标类对应的 Test 文件）
   ├─ 否 → 读取并执行 `skill://bundled-developer-test-agent/generate-ut/SKILL.md` → 重新评估 Gap 1
   └─ 是 ↓
 Gap 2: 测试是否实际运行并通过？（读取并执行 `skill://bundled-developer-test-agent/fix-ut/SKILL.md`）
@@ -192,7 +192,7 @@ Then proceed to STEP 3.
 
 ## STEP 3: Stage Declaration (MANDATORY — do this after Intent Detection, before any Skill execution)
 
-Before executing any Skill, the agent MUST declare the complete list of stages for this session and use `todo` to create items for ALL stages upfront. This anchors the agent to the full pipeline and prevents premature termination after the first Skill.
+Before executing any Skill, the agent MUST declare the complete list of stages for this session and, when the session provides the `todo` tool, use `todo` to create items for ALL stages upfront. Without `todo` (a `--pi` launch, or a delegated subagent whose todos the parent owns), the declaration block below is the stage list: keep it current and update a stage's status there when it completes. This anchors the agent to the full pipeline and prevents premature termination after the first Skill.
 
 ### Declaration Format
 
@@ -209,7 +209,7 @@ Output a stage declaration block:
 | 5 | test-report | pending |
 ```
 
-Then use `todo` with `op: "append"`, a new phase for this run and `items` containing the determined stages. Keep existing rows; disambiguate item text if already present. Use each verbatim item with `op: "done"` when it completes. Append conditional stages to the same phase only when triggered.
+Then, when `todo` is available, use `todo` with `op: "append"`, a new phase for this run and `items` containing the determined stages. Keep existing rows; disambiguate item text if already present. Use each verbatim item with `op: "done"` when it completes. Append conditional stages to the same phase only when triggered.
 
 ### Stage List by Path and Intent
 
@@ -231,12 +231,12 @@ Then use `todo` with `op: "append"`, a new phase for this run and `items` contai
 
 ### Rules
 
-- **禁止缩减已声明的阶段**：阶段声明后，不得以"编译已通过""覆盖率已达标""测试已通过"等理由删除或跳过已声明的阶段。每个阶段执行完成后，必须用 `todo` 的 `done` 标记对应条目，然后立即推进到下一个 `pending` 阶段。
+- **禁止缩减已声明的阶段**：阶段声明后，不得以"编译已通过""覆盖率已达标""测试已通过"等理由删除或跳过已声明的阶段。每个阶段执行完成后，必须用 `todo` 的 `done` 标记对应条目（没有 `todo` 时更新声明表中的状态），然后立即推进到下一个 `pending` 阶段。
 - **Path 1 generate-ut 特殊规则**：声明全部 5 个阶段，后续 4 个阶段不允许通过 Gap Analysis 跳过。
-- **Gap Analysis 路径**：声明时只列出已确定的阶段，Gap Analysis 可能追加的阶段标注为 `conditional`。Gap Analysis 实际触发时再追加 todo 条目并执行。
+- **Gap Analysis 路径**：声明时只列出已确定的阶段，Gap Analysis 可能追加的阶段标注为 `conditional`。Gap Analysis 实际触发时再追加阶段条目（有 `todo` 时同步追加）并执行。
 - **阶段推进**：每完成一个阶段，输出 `Stage N completed. Proceeding to Stage N+1: [skill-name]`，然后立即读取并执行下一个 Skill。
 
-After stage declaration and task creation, proceed to Skill execution.
+After stage declaration (and todo creation when the session provides `todo`), proceed to Skill execution.
 
 ## ABSOLUTE RULE: Skill-Only Execution
 

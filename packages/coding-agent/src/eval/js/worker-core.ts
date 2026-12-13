@@ -25,6 +25,8 @@ interface ActiveRun {
 	filename: string;
 	/** Rejections floated by this run's cell code, captured before its result was sent. */
 	floatingRejections: unknown[];
+	/** First output frame too large to transfer; the run cannot claim success with it dropped. */
+	frameFailure?: RunErrorPayload;
 }
 
 interface KernelToolSpec {
@@ -132,7 +134,8 @@ export class WorkerCore {
 	/**
 	 * Send a machine frame, replacing a transfer-size failure with a small one
 	 * carrying the same correlation ids. Encoding failures belong to a single
-	 * call, so the worker and its kernel survive and later frames keep flowing.
+	 * call — a run whose output frame was dropped reports that failure — so the
+	 * worker and its kernel survive and later frames keep flowing.
 	 */
 	#sendFrame(message: WorkerOutbound): void {
 		try {
@@ -140,6 +143,12 @@ export class WorkerCore {
 		} catch (error) {
 			if (!(error instanceof WorkerStdoutFrameTooLargeError)) throw error;
 			const failure: RunErrorPayload = { message: error.message, name: error.name };
+			if (message.type === "text" || message.type === "display") {
+				// The dropped frame is user-visible output of a live run; a cell cannot catch
+				// that loss, so the run reports it once its own result settles.
+				const run = this.#runs.get(message.runId);
+				if (run && !run.frameFailure) run.frameFailure = failure;
+			}
 			const record = message as Record<string, unknown>;
 			const replacement: WorkerOutbound =
 				message.type === "result"
@@ -390,6 +399,8 @@ export class WorkerCore {
 		} finally {
 			this.#runs.delete(runId);
 			this.#rememberCellFile(filename);
+			if (active.frameFailure && result.ok)
+				result = { type: "result", runId, ok: false, error: active.frameFailure };
 			this.#sendFrame(result);
 		}
 	}
@@ -441,7 +452,9 @@ export class WorkerCore {
 				}
 				envelope = { ok: true, value: cloneable };
 			}
-			this.#sendFrame({ type: "result", runId: msg.runId, ok: true, value: envelope });
+			let result: RunResult = { type: "result", runId: msg.runId, ok: true, value: envelope };
+			if (active.frameFailure) result = { type: "result", runId: msg.runId, ok: false, error: active.frameFailure };
+			this.#sendFrame(result);
 		} catch (error) {
 			this.#sendFrame({ type: "result", runId: msg.runId, ok: false, error: evalErrorPayload(error) });
 		} finally {

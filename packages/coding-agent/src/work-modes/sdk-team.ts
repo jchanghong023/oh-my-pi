@@ -41,7 +41,7 @@ interface TeamLifecycle {
 function attachTeamLifecycle(session: AgentSession): TeamLifecycle {
 	const manager = session.sessionManager;
 	const registry = VibeSessionRegistry.global();
-	const parent = { ...vibeParentSession(session), parentSessionKey: session.instanceKey };
+	const parent = vibeParentSession(session);
 	const revive = createPersistedSubagentReviverFactory(session.getSdkTeamWorkerReviveContext());
 	const savedMode = () => manager.getBranchView().findLast(entry => entry.type === "mode_change");
 	let active: ActiveTeam | undefined;
@@ -83,6 +83,7 @@ function attachTeamLifecycle(session: AgentSession): TeamLifecycle {
 		const scope = registry.ownerScope(parent);
 		let restored: ActiveTeam | undefined;
 		try {
+			// Rebind persisted workers to the SDK host, whose registry can differ from the executor's.
 			await registry.rehydrate(parent, revive);
 			if (!session.isDisposed) {
 				restored = await enter(
@@ -181,7 +182,15 @@ function attachTeamLifecycle(session: AgentSession): TeamLifecycle {
 		});
 	}
 
-	session.setSdkTeamLifecycle({ beforeSwitch, afterSwitch: restore, dispose: suspend });
+	session.setSdkTeamLifecycle({
+		beforeSwitch,
+		afterSwitch: restore,
+		dispose: suspend,
+		getChatWorker: id =>
+			active && active.scope.parentSessionId === session.sessionManager.getSessionId()
+				? registry.getChatWorker(active.scope, session.instanceKey, id)
+				: undefined,
+	});
 	return { restore, toggle };
 }
 

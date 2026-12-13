@@ -3,11 +3,11 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { getDaemonDir, hasFsCode, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
-import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";
+import { DAEMON_DEFAULT_DIR_ENV, DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";
 
-/** Runtime directory of the daemon: `OMP_DAEMON_DIR`, else the profile-independent `run/daemon`. */
+/** Runtime directory: explicit override, parent-resolved default, or this process's default. */
 export function daemonDir(): string {
-	return process.env[DAEMON_DIR_ENV] || getDaemonDir();
+	return process.env[DAEMON_DIR_ENV] || process.env[DAEMON_DEFAULT_DIR_ENV] || getDaemonDir();
 }
 
 /** Unix socket or Windows named pipe the daemon listens on. */

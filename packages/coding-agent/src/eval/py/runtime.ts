@@ -129,6 +129,8 @@ export interface PythonRuntime {
 	env: Record<string, string | undefined>;
 	/** Path to virtual environment, if detected */
 	venvPath?: string;
+	/** Leave probe time for other runtimes if this preferred runtime hangs. */
+	reserveFallbackTime?: boolean;
 }
 
 /**
@@ -354,7 +356,7 @@ export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string,
 	if (fs.existsSync(COMPANY_OFFLINE_PYTHON)) {
 		const existing = runtimes.findIndex(runtime => runtime.pythonPath === COMPANY_OFFLINE_PYTHON);
 		if (existing !== -1) runtimes.splice(existing, 1);
-		runtimes.unshift({ pythonPath: COMPANY_OFFLINE_PYTHON, env });
+		runtimes.unshift({ pythonPath: COMPANY_OFFLINE_PYTHON, env, reserveFallbackTime: true });
 	}
 	const seen = new Set(runtimes.map(runtime => runtime.pythonPath));
 	for (const command of ["python3.15", "python3.14", "python3.13", "python3.12", "python3.11", "python3", "python"]) {

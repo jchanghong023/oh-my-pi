@@ -6,8 +6,6 @@
  * `src/agent/utils.ts` at the pinned upstream baseline so the lifecycle can
  * use the same fingerprint, drift, and planner-context decisions.
  */
-import * as fs from "node:fs";
-import * as path from "node:path";
 import type { VcsCommitDetails, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { compareStrings, isOpenWikiPath } from "./path-helpers.js";
@@ -51,17 +49,11 @@ const COMMIT_CONTEXT_MAX_BODY_CHARS = 400;
 const COMMIT_CONTEXT_MAX_TOTAL_CHARS = 6000;
 
 function openGit(root: string): VcsGitRepo {
-	const repo = vcs.git(root);
+	const repo = vcs.git(root, { gitDirs: true });
 	if (!repo) {
 		if (vcs.isPureJj(root)) {
 			throw new OpenWikiVcsUnsupportedError(
 				`OpenWiki requires a Git worktree; the path is in a Jujutsu-only workspace: ${root}`,
-			);
-		}
-		const asGitDir = vcs.git(root, { gitDirs: true });
-		if (asGitDir || isBareGitDirectory(root)) {
-			throw new OpenWikiVcsUnsupportedError(
-				`OpenWiki requires a Git worktree; a bare Git repository or .git directory has no work tree: ${root}`,
 			);
 		}
 		throw new Error(`Not inside a Git worktree: ${root}`);
@@ -69,7 +61,7 @@ function openGit(root: string): VcsGitRepo {
 	const info = repo.info();
 	if (info.repoRoot === info.gitDir) {
 		throw new OpenWikiVcsUnsupportedError(
-			`OpenWiki requires a Git worktree; this Git directory has no work tree: ${root}`,
+			`OpenWiki requires a Git worktree; a bare Git repository or .git directory has no work tree: ${root}`,
 		);
 	}
 	// gitoxide cannot read reftable refs; the native binding would fall back to
@@ -82,42 +74,12 @@ function openGit(root: string): VcsGitRepo {
 	return repo;
 }
 
-/**
- * Mirrors the native `is_git_directory` probe for paths the Git discovery
- * bridge does not report as git directories: a HEAD file plus objects and
- * refs in the common dir means there is no checkout root to return.
- */
-function isBareGitDirectory(candidate: string): boolean {
-	try {
-		if (!fs.statSync(path.join(candidate, "HEAD")).isFile()) return false;
-		let commonDir = candidate;
-		try {
-			if (fs.statSync(path.join(candidate, "commondir")).isFile()) {
-				const target = fs.readFileSync(path.join(candidate, "commondir"), "utf8").trim();
-				if (target) commonDir = path.resolve(candidate, target);
-			}
-		} catch {
-			// No commondir: a bare repository is its own common directory.
-		}
-		return (
-			fs.statSync(path.join(commonDir, "objects")).isDirectory() &&
-			fs.statSync(path.join(commonDir, "refs")).isDirectory()
-		);
-	} catch {
-		return false;
-	}
-}
-
-/** Validates and normalizes one repository-relative Git path. */
+/** Validates one repository-relative Git path without rewriting the filename. */
 function assertGitPath(value: string): string {
-	if (!value || path.posix.isAbsolute(value)) {
+	if (!value || value.startsWith("/") || /(?:^|\/)\.\.(?:\/|$)/u.test(value)) {
 		throw new Error(`Git returned an invalid repository path: ${value}`);
 	}
-	const normalized = path.posix.normalize(value);
-	if (normalized === ".." || normalized.startsWith("../")) {
-		throw new Error(`Git returned an escaping repository path: ${value}`);
-	}
-	return normalized;
+	return value;
 }
 
 /** Decodes a complete NUL-terminated Git record stream without filename loss. */
@@ -177,10 +139,6 @@ function parseStatus(output: string): Array<{ code: string; path: string }> {
 	return entries;
 }
 
-function normalizeGitPath(value: string): string {
-	return value.trim().replace(/\\/gu, "/");
-}
-
 async function bestEffort<T>(operation: () => Promise<T>, fallback: T): Promise<T> {
 	try {
 		return await operation();
@@ -214,9 +172,7 @@ async function readPaths(repo: VcsGitRepo): Promise<PathListing> {
 
 /** Read-only tree-to-tree committed paths; missing history is best-effort empty. */
 async function committedPathsOf(repo: VcsGitRepo, baseGitHead: string): Promise<string[]> {
-	return (await bestEffort(() => repo.changedFiles({ base: baseGitHead, head: "HEAD" }), []))
-		.map(normalizeGitPath)
-		.filter(Boolean);
+	return bestEffort(() => repo.changedFiles({ base: baseGitHead, head: "HEAD" }), []);
 }
 
 /** Removes control characters from commit text, keeping tab and newline. */
@@ -235,15 +191,18 @@ function truncateCodePoints(value: string, limit: number): string {
 	return points.length <= limit ? value : `${points.slice(0, limit).join("")}…`;
 }
 
-/** `%s`/`%b` equivalent of a native commit's raw message, without a signature. */
+/** `%s` joins the first nonempty paragraph; `%b` starts after it. */
 function splitCommitMessage(message: string): { subject: string; body: string } {
-	const lines = message.split("\n");
-	const signature = lines.findIndex(line => /^-----BEGIN (?:PGP|SSH) SIGNATURE-----$/u.test(line));
-	const textLines = signature === -1 ? lines : lines.slice(0, signature);
-	return {
-		subject: textLines[0] ?? "",
-		body: textLines.slice(1).join("\n"),
-	};
+	const lines = message.split(/\r?\n/u);
+	let index = 0;
+	while (index < lines.length && !lines[index].trim()) index += 1;
+	let subject = "";
+	for (; index < lines.length; index += 1) {
+		const line = lines[index].trimEnd();
+		if (!line) break;
+		subject += subject ? ` ${line}` : line;
+	}
+	return { subject, body: lines.slice(index + 1).join("\n") };
 }
 
 export function createNativeVcs(): OpenWikiNativeVcs {
@@ -302,12 +261,9 @@ export function createNativeVcs(): OpenWikiNativeVcs {
 					...listed.untracked,
 				];
 			}, [] as string[])) {
-				paths.add(normalizeGitPath(candidate));
+				paths.add(candidate);
 			}
-			return [...paths]
-				.filter(Boolean)
-				.filter(candidate => !isOpenWikiPath(candidate))
-				.sort(compareStrings);
+			return [...paths].filter(candidate => !isOpenWikiPath(candidate)).sort(compareStrings);
 		},
 
 		async committedPaths(root: string, baseGitHead: string): Promise<string[]> {

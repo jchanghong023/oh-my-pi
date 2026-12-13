@@ -15,7 +15,7 @@ Use `task` with a `tasks` array. Set `agent: "{{reviewer}}"` inside the `tasks[]
 Reviewer MUST:
 1. Follow custom instructions.
 2. Read referenced files/workspace context needed to evaluate them.
-3. Use incremental `yield` sections for findings and verdict fields; do NOT call a separate finding tool.
+{% if reviewer == "minireviewer" %}3. Use incremental `yield` sections for findings and verdict fields when the run provides `yield`; without it, report the same fields in your final message.{% else %}3. Use incremental `yield` sections for findings and verdict fields; do NOT call a separate finding tool.{% endif %}
 
 ## Custom Instructions
 

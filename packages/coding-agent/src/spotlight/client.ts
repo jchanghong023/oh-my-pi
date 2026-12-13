@@ -251,7 +251,7 @@ export class SpotlightClient {
 	 */
 	async rank(request: SpotlightRequest, signal?: AbortSignal, timeoutMs = this.#timeoutMs): Promise<SpotlightReply> {
 		if (!this.#allowRequest()) throw new SpotlightError("spotlight: disabled by model policy", 0, "policy");
-		const token = await this.#credential.resolve();
+		const token = await this.#credential.resolve(candidate => this.#credentialDenied(candidate));
 		if (!token) {
 			if (!this.#credentialMissing) {
 				this.#credentialMissing = true;
@@ -264,6 +264,14 @@ export class SpotlightClient {
 		const pause = this.#activePause(token);
 		if (pause) throw new SpotlightError(pause.message, pause.status, pause.code);
 		return this.#post(token, request, signal, timeoutMs);
+	}
+
+	/**
+	 * Whether Cloud already refused this endpoint's `token` account; used only to skip a denied login when another is
+	 * usable.
+	 */
+	#credentialDenied(token: string): boolean {
+		return standingVerdict(accountKey(this.url, token), this.#storage)?.access === "denied";
 	}
 
 	/**
@@ -411,7 +419,7 @@ export class SpotlightClient {
 		if (this.#pinging) return this.#pinging;
 		if (!this.#allowRequest()) return Promise.resolve();
 		const pinging = this.#credential
-			.resolve()
+			.resolve(candidate => this.#credentialDenied(candidate))
 			.then(async token => {
 				if (!token) {
 					logger.debug(`spotlight ${kind} skipped: no credential`);

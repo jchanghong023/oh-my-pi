@@ -298,8 +298,14 @@ export function getCompanyConfigError(): string | undefined {
 	return companyLaneActive() ? ensureStartupSnapshot().error : undefined;
 }
 
-export function companyModelCredentialError(provider: string): string | undefined {
+export function companyModelCredentialError(
+	provider: string,
+	disabledProviders?: readonly string[],
+): string | undefined {
 	if (!usesCompanyModelLane(provider)) return undefined;
+	if (disabledProviders?.includes(provider)) {
+		return "The company model provider is disabled. Re-enable it in settings or use /model to select a different model.";
+	}
 	return (
 		getCompanyConfigError() ?? "Company model authentication is unavailable. Check Claude settings and restart OMP."
 	);

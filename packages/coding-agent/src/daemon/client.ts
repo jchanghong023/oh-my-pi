@@ -30,6 +30,7 @@ import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
 import {
 	compareDaemonBuilds,
+	DAEMON_DEFAULT_DIR_ENV,
 	DAEMON_DIR_ENV,
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_TCP_ENV,
@@ -225,11 +226,14 @@ function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const runtimeDir = path.resolve(daemonDir());
 	const cwd = spawn.cwd ?? runtimeDir;
-	// The child must bind the endpoint the parent is dialing, regardless of its own cwd or config root.
-	const env = {
-		...filterChildShellEnv(Bun.env, getDotenvProjectDir()),
-		[DAEMON_DIR_ENV]: runtimeDir,
-	};
+	const env = filterChildShellEnv(Bun.env, getDotenvProjectDir());
+	// Pin the endpoint regardless of the child's cwd or config root, without turning a default daemon into an isolated one.
+	if (Bun.env[DAEMON_DIR_ENV]) {
+		env[DAEMON_DIR_ENV] = runtimeDir;
+	} else {
+		delete env[DAEMON_DIR_ENV];
+		env[DAEMON_DEFAULT_DIR_ENV] = runtimeDir;
+	}
 	if (process.platform === "win32") {
 		const [application, ...args] = spawn.cmd;
 		spawnBreakaway({ application, args, env, cwd });

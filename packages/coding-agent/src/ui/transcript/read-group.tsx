@@ -82,6 +82,8 @@ export interface ReadEntry {
 	readonly expanded: boolean;
 	/** Wall-clock ms the model made the call (its concise row's clock). */
 	readonly timestamp: number;
+	readonly startedAt?: number;
+	readonly settledAt?: number;
 }
 
 /** How extension presenters draw a read (`undefined`: in full). */
@@ -392,7 +394,10 @@ interface GroupEntry extends ReadEntry {
 
 /** Authoritative inputs collected while the parked group stays untouched. */
 interface GroupRepair {
-	readonly reads: Map<string, { args: ReadArgs; timestamp?: number; result?: ReadResult }>;
+	readonly reads: Map<
+		string,
+		{ args: ReadArgs; timestamp?: number; startedAt?: number; result?: ReadResult; settledAt?: number }
+	>;
 	readonly usage: Map<string, ReadUsageRow>;
 	readonly batch: Map<string, string>;
 	unattached?: Map<string, ReadResult>;
@@ -459,9 +464,13 @@ export class ReadGroup {
 		const entries = this.#entries.peek();
 		const index = entries.findIndex(entry => entry.id === id);
 		if (index < 0) return false;
-		const next = entries.slice();
-		next[index] = change(entries[index]!);
-		this.#entries.set(next);
+		const old = entries[index]!;
+		const updated = change(old);
+		if (updated !== old) {
+			const next = entries.slice();
+			next[index] = updated;
+			this.#entries.set(next);
+		}
 		return true;
 	}
 
@@ -509,6 +518,16 @@ export class ReadGroup {
 		]);
 	}
 
+	/** Mark a read as dispatched without changing how the detailed group folds. */
+	setExecutionStarted(id: string, at = Date.now()): void {
+		if (this.#repair) {
+			const read = this.#repair.reads.get(id);
+			if (read) read.startedAt ??= at;
+		} else {
+			this.#update(id, entry => (entry.startedAt === undefined ? { ...entry, startedAt: at } : entry));
+		}
+	}
+
 	/** Re-key a read whose streamed id changed (order kept; no-op on a collision). */
 	renameEntry(oldId: string, newId: string): void {
 		if (oldId === newId || !newId) return;
@@ -526,12 +545,13 @@ export class ReadGroup {
 	}
 
 	/** A read's final result (partial results are ignored). */
-	updateResult(result: ReadResult, isPartial: boolean, id: string): void {
+	updateResult(result: ReadResult, isPartial: boolean, id: string, at?: number): void {
 		if (isPartial) return;
 		if (this.#repair) {
 			const read = this.#repair.reads.get(id);
 			if (read) {
 				read.result = result;
+				read.settledAt = at;
 				this.#repair.unattached?.delete(id);
 			} else {
 				(this.#repair.unattached ??= new Map()).set(id, providerDisplayData(result, this.#obfuscator?.()));
@@ -539,7 +559,7 @@ export class ReadGroup {
 			return;
 		}
 		const unattached = this.#unattached.peek();
-		if (!this.#update(id, entry => this.#withResult(entry, result))) {
+		if (!this.#update(id, entry => this.#withResult(entry, result, at ?? entry.settledAt ?? Date.now()))) {
 			this.#unattached.set(new Map(unattached).set(id, providerDisplayData(result, this.#obfuscator?.())));
 		} else if (unattached?.has(id)) {
 			const remaining = new Map(unattached);
@@ -548,7 +568,7 @@ export class ReadGroup {
 		}
 	}
 
-	#withResult(entry: GroupEntry, result: ReadResult): GroupEntry {
+	#withResult(entry: GroupEntry, result: ReadResult, settledAt: number): GroupEntry {
 		const obfuscator = this.#obfuscator?.();
 		const shown = providerDisplayData(result, obfuscator);
 		const details = shown.details as ReadToolDetails | undefined;
@@ -602,6 +622,7 @@ export class ReadGroup {
 			...(suffix ? { correctedFrom: suffix.from } : targets.length > 0 ? { displayPaths: targets } : {}),
 			...(conflicts ? { conflictCount: conflicts } : {}),
 			status: result.isError ? "error" : suffix ? "warning" : "success",
+			settledAt,
 			result: {
 				content: shown.content,
 				details: shown.details,
@@ -694,7 +715,7 @@ export class ReadGroup {
 		for (const entry of entries) previous.set(entry.id, entry);
 		const next: GroupEntry[] = [];
 		const obfuscator = this.#obfuscator?.();
-		for (const [id, { args, result, timestamp }] of repair.reads) {
+		for (const [id, { args, result, timestamp, startedAt, settledAt }] of repair.reads) {
 			const old = previous.get(id);
 			if (
 				old &&
@@ -705,7 +726,14 @@ export class ReadGroup {
 					(Bun.deepEquals(old.args, providerDisplayData(args, obfuscator), true) &&
 						sameToolResult(old.result, providerDisplayData(result, obfuscator))))
 			) {
-				next.push(timestamp === undefined || timestamp === old.timestamp ? old : { ...old, timestamp });
+				const called = timestamp ?? old.timestamp;
+				const started = startedAt ?? old.startedAt;
+				const settled = settledAt ?? old.settledAt;
+				next.push(
+					called === old.timestamp && started === old.startedAt && settled === old.settledAt
+						? old
+						: { ...old, timestamp: called, startedAt: started, settledAt: settled },
+				);
 				continue;
 			}
 			const entry: GroupEntry = {
@@ -713,9 +741,10 @@ export class ReadGroup {
 				status: "pending",
 				expanded: old?.expanded ?? this.#expanded.peek(),
 				timestamp: timestamp ?? old?.timestamp ?? Date.now(),
+				startedAt: startedAt ?? old?.startedAt,
 				...this.#argFields(args),
 			};
-			next.push(result ? this.#withResult(entry, result) : entry);
+			next.push(result ? this.#withResult(entry, result, settledAt ?? old?.settledAt ?? Date.now()) : entry);
 		}
 		batch(() => {
 			if (entries.length !== next.length || next.some((entry, i) => entry !== entries[i])) this.#entries.set(next);

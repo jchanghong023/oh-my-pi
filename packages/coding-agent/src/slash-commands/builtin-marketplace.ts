@@ -1,4 +1,4 @@
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, isCompanyOffline } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
 import {
 	clearPluginRootsAndCaches,
@@ -86,6 +86,9 @@ async function runMarketplaceVerb(
 		await output(text);
 		return false;
 	};
+	if ((verb === "update" || verb === "upgrade") && isCompanyOffline()) {
+		return reject("OMP cannot check for or install plugin updates in offline mode.");
+	}
 	const listMarketplaces = async (short: boolean) => {
 		const marketplaces = await mgr.listMarketplaces();
 		const lines = marketplaces.map(m => `  ${m.name}  ${m.sourceUri}`).join("\n");

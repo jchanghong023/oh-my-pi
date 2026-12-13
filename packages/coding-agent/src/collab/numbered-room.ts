@@ -20,6 +20,12 @@ const COMPANY_HOST = "10.239.93.104";
 const LOCAL_HOST = "127.0.0.1";
 const PORT = 9333;
 const REQUEST_TIMEOUT_MS = 5_000;
+/**
+ * How long a number this process closed may still read as occupied: the
+ * service releases it from its own close handler, which is asynchronous.
+ */
+const RELEASED_NUMBER_GRACE_MS = 1_500;
+const RELEASE_RECHECK_MS = 50;
 const ROOM_NUMBER_MAX_LENGTH = 64;
 const ROOM_SECRET_BASE64_LENGTH = Math.ceil(((ROOM_KEY_BYTES + WRITE_TOKEN_BYTES) * 4) / 3);
 /** `join` and `stop` are command verbs, so a room number may not shadow them. */
@@ -31,6 +37,26 @@ const HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
 
 /** A numbered-room failure whose message is safe to show to the operator. */
 export class NumberedRoomError extends Error {}
+
+/** Numbers this process closed, with the time until which the service may still hold them. */
+const recentlyReleasedNumbers = new Map<string, number>();
+
+/**
+ * Record that this process's own room close released `roomNumber`. Only a
+ * successor claim of one of these numbers may outlast the service's close
+ * handler; a number this process never held is reported occupied at once.
+ */
+export function noteNumberedRoomReleased(roomNumber: string): void {
+	const now = Date.now();
+	for (const [number, until] of recentlyReleasedNumbers) if (until <= now) recentlyReleasedNumbers.delete(number);
+	const expiresAt = now + RELEASED_NUMBER_GRACE_MS;
+	recentlyReleasedNumbers.set(roomNumber, expiresAt);
+	// Reclaim the record even when the number is never reused; a re-noted number
+	// replaces `expiresAt`, so an older timer cannot drop the newer record.
+	setTimeout(() => {
+		if (recentlyReleasedNumbers.get(roomNumber) === expiresAt) recentlyReleasedNumbers.delete(roomNumber);
+	}, RELEASED_NUMBER_GRACE_MS).unref();
+}
 
 /**
  * A room number is a short identifier, not a credential: case and leading zeros
@@ -94,11 +120,23 @@ export class NumberedRoomClient {
 			throw new NumberedRoomError("Invalid Collab2 room secret");
 		}
 		const secret = Buffer.concat([key, token]).toString("base64url");
-		const { status } = await this.#post("rooms", { roomNumber, roomId, secret }, signal);
-		if (status === 201) return;
-		if (status === 409) throw new NumberedRoomError("Collab2 room number is already in use");
-		if (status === 404) throw new NumberedRoomError("Collab2 room is unavailable");
-		throw new NumberedRoomError("Collab2 registration was rejected");
+		const releasedUntil = recentlyReleasedNumbers.get(roomNumber);
+		for (;;) {
+			const { status } = await this.#post("rooms", { roomNumber, roomId, secret }, signal);
+			if (status === 201) {
+				recentlyReleasedNumbers.delete(roomNumber);
+				return;
+			}
+			if (status === 404) throw new NumberedRoomError("Collab2 room is unavailable");
+			if (status !== 409) throw new NumberedRoomError("Collab2 registration was rejected");
+			const remaining = releasedUntil === undefined ? 0 : releasedUntil - Date.now();
+			if (remaining <= 0) {
+				recentlyReleasedNumbers.delete(roomNumber);
+				throw new NumberedRoomError("Collab2 room number is already in use");
+			}
+			await Bun.sleep(Math.min(RELEASE_RECHECK_MS, remaining));
+			if (signal.aborted) throw new NumberedRoomError("Collab2 request cancelled");
+		}
 	}
 
 	/** Resolve a room number into the host's connection details. */

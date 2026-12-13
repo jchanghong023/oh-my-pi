@@ -45,6 +45,8 @@ export type TreeLookRow = {
 	readonly parts: readonly { readonly t: string; readonly s?: string; readonly strong?: boolean }[];
 	/** A Branches-tab row: its lanes of the conversation's graph, drawn in place of the guides (a split hollow). */
 	readonly graph?: { readonly cells: readonly SessionGraphCell[]; readonly split: boolean };
+	/** An opened tool record's row, placed right after the selected entry. */
+	readonly detail?: boolean;
 };
 
 /** The hit item the terminal look uses for its clickable actions trigger. */
@@ -64,8 +66,11 @@ export type TreeLookTerm = PickerTerm & {
 	readonly total: number;
 	/** The actions menu replaces the search field and rows. */
 	readonly menu?: boolean;
-	/** Draw the clickable actions trigger while the details keys are all taken. */
+	/** Priority help for the selected tool record, independent of its row width. */
+	readonly detailHelp?: string;
+	/** Draw the actions trigger when all details/menu chords are taken. */
 	readonly actions?: boolean;
+	readonly actionsFocused?: boolean;
 };
 
 /** The graph/entry-list swap key's help, in the user's binding; none when unbound. */
@@ -122,13 +127,21 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as TspPickerProps & { term: TreeLookTerm };
 	const term = props.term;
 	const inner = Math.max(1, width - 4);
-	const helpRows = wrap(theme.style("muted", help(theme, term.menu === true)), inner);
+	const generalHelp = help(theme, term.menu === true);
+	const helpRows = wrap(
+		theme.style("muted", term.detailHelp ? `${term.detailHelp}. ${generalHelp}` : generalHelp),
+		inner,
+	);
+	// An open tool record's rows follow the selected entry, so the wrapped help must not take the
+	// list budget they need: a short window keeps the record visible instead of cutting it off.
+	const detailRows = term.entries.filter(row => row.detail).length;
+	const helpBudget = detailRows > 0 ? Math.max(1, term.maxRows - detailRows) : term.maxRows;
 	// Leave room for a selectable row and the tool-details trigger even at very narrow widths.
-	if (term.actions && helpRows.length > term.maxRows) {
-		helpRows.length = term.maxRows;
+	if (term.detailHelp && helpRows.length > helpBudget) {
+		helpRows.length = helpBudget;
 		const ellipsis = theme.symbols.ellipsis;
-		helpRows[term.maxRows - 1] = truncate(
-			`${helpRows[term.maxRows - 1]}${theme.style("muted", ellipsis)}`,
+		helpRows[helpBudget - 1] = truncate(
+			`${helpRows[helpBudget - 1]}${theme.style("muted", ellipsis)}`,
 			inner,
 			ellipsis,
 		);
@@ -165,9 +178,13 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 			);
 	} else {
 		const selectedIndex = term.entries.findIndex(row => row.id === props.selected);
-		// Rows the wrapped help takes past its first come out of the list, keeping the panel's height.
-		const maxRows = Math.max(1, term.maxRows - (helpRows.length - 1));
-		const { start, end } = scrollWindow(term.entries.length, selectedIndex, maxRows);
+		// Rows the wrapped help takes past its first come out of the list, keeping the panel's height;
+		// an open record keeps at least its own rows, even when the window is short.
+		const maxRows = Math.max(detailRows > 0 ? detailRows + 1 : 1, term.maxRows - (helpRows.length - 1));
+		// A short window cannot centre the entry and keep its record: anchor it so the record rows are
+		// the first ones drawn, not pushed past a clipped bottom.
+		const anchor = detailRows > 0 && maxRows <= detailRows * 2 ? selectedIndex : undefined;
+		const { start, end } = scrollWindow(term.entries.length, selectedIndex, maxRows, anchor);
 		const overflow = term.entries.length > end - start;
 		const rowWidth = overflow ? inner - 1 : inner;
 		const bar = overflow ? scrollbar(theme, term.entries.length, start, end - start) : undefined;
@@ -224,7 +241,8 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	if (!term.label && term.entries.length > 0 && term.filterLabel)
 		body.push(truncate(theme.style("muted", term.filterLabel.trim()), inner, theme.symbols.ellipsis));
 	if (!term.label && !term.menu && term.actions) {
-		const trigger = theme.style("accent", "[ Tool details ]");
+		let trigger = theme.style("accent", "[ Tool details ]");
+		if (term.actionsFocused) trigger = theme.style("selectedBg", trigger);
 		body.push(truncate(trigger, inner, theme.symbols.ellipsis));
 		hits.push({
 			row: head.length + 2 + body.length - 1,

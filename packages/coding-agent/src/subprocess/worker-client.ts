@@ -80,6 +80,13 @@ export interface SpawnedSubprocess<Outbound> {
 	 * caller that awaits it after a kill has seen the child's last message.
 	 */
 	disconnected: Promise<void>;
+	/**
+	 * Resolves once every stdout frame written before the child stopped has been dispatched to
+	 * `inbound` (the reader reached end of stream). Only then is the stdout channel's output
+	 * delivered: `disconnected` orders IPC messages, not this pipe. Immediate without
+	 * `stdoutFrames`.
+	 */
+	stdoutDrained: Promise<void>;
 }
 
 /**
@@ -315,6 +322,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 	const stderrTail = new StderrTail(STDERR_TAIL_LIMIT_BYTES);
 	const stderrDrained = Promise.withResolvers<void>();
 	const disconnected = Promise.withResolvers<void>();
+	const stdoutDrained = Promise.withResolvers<void>();
 	const stderrCapture = createStderrCapture(options.exitLabel);
 	let stderrDrainStarted = false;
 	// Reassigned once the worker IPC fault handler is registered (after spawn);
@@ -404,8 +412,11 @@ export function createWorkerSubprocess<Outbound>(options: {
 				}
 			} finally {
 				reader.releaseLock();
+				stdoutDrained.resolve();
 			}
 		})();
+	} else {
+		stdoutDrained.resolve();
 	}
 	// Bun raises a malformed advanced-serialization frame as a process-global
 	// uncaughtException with no channel attribution (oven-sh/bun#37287). Register
@@ -438,6 +449,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 		intentionalExit,
 		stderrDrained: stderrDrained.promise,
 		disconnected: disconnected.promise,
+		stdoutDrained: stdoutDrained.promise,
 	};
 }
 

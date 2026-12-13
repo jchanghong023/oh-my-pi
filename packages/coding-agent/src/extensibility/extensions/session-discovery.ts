@@ -13,6 +13,8 @@ import type { LoadExtensionsResult } from "./types";
 export interface ExtensionDiscoveryOptions {
 	/** Skip ambient and configured discovery, retaining explicit paths. */
 	disableExtensionDiscovery?: boolean;
+	/** Limit module loading, without suppressing package skill/rule discovery. */
+	piMode?: boolean;
 	/** Explicit extension and package paths supplied by the caller. */
 	additionalExtensionPaths?: string[];
 	/** Effective sources for this invocation, if already resolved. */
@@ -32,7 +34,7 @@ export async function discoverSessionExtensionPaths(
 ): Promise<string[]> {
 	const roots = options.extensionRoots?.();
 	const explicit = roots?.explicit ?? options.additionalExtensionPaths ?? [];
-	const explicitOnly = roots ? roots.mode === "explicit-only" : options.disableExtensionDiscovery;
+	const explicitOnly = options.piMode || (roots ? roots.mode === "explicit-only" : options.disableExtensionDiscovery);
 	const configuredPaths = explicitOnly
 		? [...explicit]
 		: [...explicit, ...(roots?.configured ?? cfgExtensions.get(settings))];

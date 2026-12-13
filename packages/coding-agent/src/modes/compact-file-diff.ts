@@ -738,7 +738,9 @@ export class CompactFileDiff {
 					term: {
 						look: "edit",
 						margin: false,
-						expanded: view === "expanded",
+						// Compact owns the row budget: a fitted preview must not stop at the
+						// transcript's folded-diff cap while the live area still has room.
+						expanded: view !== "header",
 						edit: { cards: [this.#editCard(change, cwd, view === "header")] } satisfies EditTerm,
 					},
 				});

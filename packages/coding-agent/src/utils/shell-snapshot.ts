@@ -135,7 +135,7 @@ ${
 	initFile
 		? `# Let Modules extend the user's captured PATH before restoring user definitions.
 printf 'export PATH=%s\\n' "$(__omp_sq_quote "\${PATH-}")" >> "$SNAPSHOT_FILE"
-printf '%s\\n' ${quotePosixArgument(`source ${quotePosixArgument(initFile)}`)} >> "$SNAPSHOT_FILE"`
+printf '%s\\n' ${quotePosixArgument(initializerApplyBlock(initFile))} >> "$SNAPSHOT_FILE"`
 		: `echo "export PATH='$PATH'" >> "$SNAPSHOT_FILE"`
 }
 
@@ -169,6 +169,34 @@ if [ ! -f "$SNAPSHOT_FILE" ]; then
    exit 1
 fi
 `.trim();
+}
+
+/**
+ * Snapshot lines that apply the initializer atomically: only a load that exits
+ * 0 has its changed exports and functions replayed, so a load that fails
+ * part-way leaves the command environment untouched instead of half-configured.
+ */
+function initializerApplyBlock(initFile: string): string {
+	return `__omp_init_pre=$(export -p)
+__omp_init_env=$(
+  source ${quotePosixArgument(initFile)} >/dev/null 2>&1 || exit 0
+  export -p
+  declare -f
+)
+if [ -n "$__omp_init_env" ]; then
+  eval "$(
+    while IFS= read -r __omp_init_line; do
+      case $'\\n'"$__omp_init_pre"$'\\n' in
+      *$'\\n'"$__omp_init_line"$'\\n'*) continue ;;
+      esac
+      case $__omp_init_line in
+      "declare -x SHLVL="* | "declare -x _="* | "declare -x PWD="* | "declare -x OLDPWD="*) continue ;;
+      esac
+      printf '%s\\n' "$__omp_init_line"
+    done <<< "$__omp_init_env"
+  )"
+fi
+unset __omp_init_pre __omp_init_env`;
 }
 
 function rcFileStamp(rcFile: string): string {

@@ -92,12 +92,13 @@ function hasTermDrawExtension(ctx: InteractiveModeContext): boolean {
 	return ctx.session.extensionRunner?.getCommand(TERMDRAW_COMMAND_NAME) !== undefined;
 }
 
-function isTermDrawInvocation(
+function matchesDrawingInvocation(
+	invocation: string,
 	text: string,
 	richText?: NonNullable<TuiSlashCommandRuntime["input"]>["richText"],
 ): boolean {
-	if (!text.startsWith(TERMDRAW_INVOCATION)) return false;
-	if (text.trimEnd() === TERMDRAW_INVOCATION) return true;
+	if (!text.startsWith(invocation)) return false;
+	if (text.trimEnd() === invocation) return true;
 	if (!richText) return false;
 	// The submission serializer represents draft images/videos as wire tags, not slash args.
 	let plain = "";
@@ -105,7 +106,23 @@ function isTermDrawInvocation(
 		if (typeof part === "string") plain += part;
 		else if (part.type !== "image" && part.type !== "video") return false;
 	}
-	return plain.trim() === TERMDRAW_INVOCATION;
+	return plain.trim() === invocation;
+}
+
+function isTermDrawInvocation(
+	text: string,
+	richText?: NonNullable<TuiSlashCommandRuntime["input"]>["richText"],
+): boolean {
+	return matchesDrawingInvocation(TERMDRAW_INVOCATION, text, richText);
+}
+
+export function isSketchInvocation(
+	text: string,
+	richText?: NonNullable<TuiSlashCommandRuntime["input"]>["richText"],
+): boolean {
+	if (!text.startsWith("/sketch")) return false;
+	const parsed = parseSlashCommand(text);
+	return (parsed?.name === "sketch" && !parsed.args) || matchesDrawingInvocation("/sketch", text, richText);
 }
 
 function terminalCommandAvailable(ctx: InteractiveModeContext): boolean {
@@ -120,26 +137,28 @@ export function isStaleTerminalSlashCommand(
 	richText?: NonNullable<TuiSlashCommandRuntime["input"]>["richText"],
 	otherDraft?: Pick<SubmittedUserInput, "text" | "richText">,
 ): boolean {
+	const stale =
+		origin.dialogSignal.aborted ||
+		ctx.session !== origin.session ||
+		ctx.focusedAgentId !== origin.focusedAgentId ||
+		ctx.session.isSessionTransitioning ||
+		ctx.session.sessionTransitionGeneration !== origin.generation ||
+		ctx.sessionManager.getSessionId() !== origin.position.sessionId;
 	return (
-		(text.startsWith(TERMDRAW_INVOCATION) ||
-			(otherDraft !== undefined && otherDraft.text !== text && otherDraft.text.startsWith(TERMDRAW_INVOCATION))) &&
-		(origin.dialogSignal.aborted ||
-			ctx.session !== origin.session ||
-			ctx.focusedAgentId !== origin.focusedAgentId ||
-			ctx.session.isSessionTransitioning ||
-			ctx.session.sessionTransitionGeneration !== origin.generation ||
-			ctx.sessionManager.getSessionId() !== origin.position.sessionId) &&
-		(isTermDrawInvocation(text, richText) ||
-			(otherDraft !== undefined && isTermDrawInvocation(otherDraft.text, otherDraft.richText)))
+		stale &&
+		(isSketchInvocation(text, richText) ||
+			isTermDrawInvocation(text, richText) ||
+			(otherDraft !== undefined &&
+				(isSketchInvocation(otherDraft.text, otherDraft.richText) ||
+					isTermDrawInvocation(otherDraft.text, otherDraft.richText))))
 	);
 }
 
 /** A queued canvas invocation is a message; keep the queue shorthand when restoring it. */
 export function keepsQueuedSlashPrefix(text: string, richText?: RichText): boolean {
-	return (
-		text.startsWith(TERMDRAW_INVOCATION) &&
-		isTermDrawInvocation(text, richText === undefined ? undefined : flattenRichText(richText))
-	);
+	if (!text.startsWith("/sketch") && !text.startsWith(TERMDRAW_INVOCATION)) return false;
+	const parts = richText === undefined ? undefined : flattenRichText(richText);
+	return isSketchInvocation(text, parts) || isTermDrawInvocation(text, parts);
 }
 
 const BUILTIN_SLASH_COMMAND_LOOKUP = new Map<string, SlashCommandSpec>();
@@ -311,8 +330,15 @@ export async function executeBuiltinSlashCommand(
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused" = "main",
 ): Promise<string | boolean> {
-	if (target === "main" && isTermDrawInvocation(text, runtime.input?.richText) && !runtime.ctx.shell.native()) {
-		return dispatchTerminalSlashCommand(text, runtime);
+	if (target === "main") {
+		if (isTermDrawInvocation(text, runtime.input?.richText) && !runtime.ctx.shell.native()) {
+			return dispatchTerminalSlashCommand(text, runtime);
+		}
+		if (isSketchInvocation(text, runtime.input?.richText)) {
+			// Direct sketch submissions run immediately; a queued one is literal message text.
+			if (runtime.replay) return false;
+			return dispatchBuiltinSlashCommand({ name: "sketch", args: "", text }, runtime, target);
+		}
 	}
 	const parsed = parseSlashCommand(text);
 	return parsed ? dispatchBuiltinSlashCommand(parsed, runtime, target) : false;
@@ -386,7 +412,7 @@ async function dispatchBuiltinSlashCommand(
 	if (!command) return false;
 	// Direct goal-queue submissions never enter a message queue; a replayed
 	// invocation is literal message text (for example, the body of `/queue`).
-	if (runtime.replay && command.name === "goal-queue") return parsed.text;
+	if (runtime.replay && command.name === "goal-queue") return false;
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	if (runtime.inline) {
 		if (!command.inline || command.name !== parsed.name) return false;
@@ -493,13 +519,16 @@ export function lookupTuiBuiltinSlashCommand(ctx: InteractiveModeContext, name: 
 	);
 }
 
-/** The terminal action can take its draft now, unless an extension owns the command. */
+/** Canvas actions take their draft now; the terminal fallback yields to a registered plugin. */
 export function runsTuiBuiltinBeforeQueuedFollowUp(
 	ctx: InteractiveModeContext,
 	text: string,
 	richText?: NonNullable<TuiSlashCommandRuntime["input"]>["richText"],
 ): boolean {
-	return isTermDrawInvocation(text, richText) && terminalCommandAvailable(ctx) && !hasTermDrawExtension(ctx);
+	return (
+		isSketchInvocation(text, richText) ||
+		(isTermDrawInvocation(text, richText) && terminalCommandAvailable(ctx) && !hasTermDrawExtension(ctx))
+	);
 }
 
 export type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime };

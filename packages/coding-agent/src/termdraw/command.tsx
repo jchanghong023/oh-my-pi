@@ -27,10 +27,6 @@ export async function runTermDraw(command: ParsedSlashCommand, runtime: TuiSlash
 		ctx.sessionManager.getSessionId() === sessionId &&
 		session.sessionTransitionGeneration === generation;
 	if (!stillCurrent()) return;
-	if (shell.focused() !== composer.field || ctx.approvalOwnsComposer) {
-		ctx.showWarning("Return to the main composer before opening termDRAW.");
-		return;
-	}
 
 	if (input?.images?.length) {
 		// Enter consumed the command; return its attachments as a local, undoable edit.
@@ -51,6 +47,11 @@ export async function runTermDraw(command: ParsedSlashCommand, runtime: TuiSlash
 		}
 		if (composer.text()) restored.push("\n\n");
 		composer.insertRichText(restored, images, imageLinks, { at: 0 });
+	}
+	// Refusing to open the canvas still keeps the consumed attachments in the draft.
+	if (shell.focused() !== composer.field || ctx.approvalOwnsComposer) {
+		ctx.showWarning("Return to the main composer before opening termDRAW.");
+		return;
 	}
 	const frame = signal<Extract<TermDrawOutput, { type: "frame" }> | undefined>(undefined);
 	const result = Promise.withResolvers<string | null>();

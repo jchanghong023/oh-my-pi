@@ -377,13 +377,14 @@ async function handleReauthCommand(rest: string, runtime: SlashCommandRuntime): 
 	return await run();
 }
 
-const MCP_HELP_TEXT = [
+const MCP_RELOAD_HELP = "  /mcp reload                                             Reload MCP runtime";
+const MCP_HELP_LINES = [
 	"MCP server management (ACP mode)",
 	"  /mcp list                                               List configured servers",
 	"  /mcp enable <name>                                      Enable a server",
 	"  /mcp disable <name>                                     Disable a server",
 	"  /mcp remove <name> [--scope project|user]               Remove a server",
-	"  /mcp reload                                             Reload MCP runtime",
+	MCP_RELOAD_HELP,
 	"  /mcp resources                                          List resources from all servers",
 	"  /mcp prompts                                            List prompts from all servers",
 	"  /mcp test <name>                                        Test connection to a server",
@@ -391,22 +392,31 @@ const MCP_HELP_TEXT = [
 	"  /mcp add <name> [--scope project|user] [--url <url>]    Add a server (non-interactive)",
 	"  /mcp add <name> [-- <command...>]                       Add a stdio server",
 	"  /mcp help                                               Show this help",
-].join("\n");
+];
+
+export function isTuiOnlyMcpSubcommand(verb: string): boolean {
+	return verb === "notifications" || verb === "unauth" || verb === "reconnect";
+}
 
 async function dispatchMcp(verb: string, rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	if (isTuiOnlyMcpSubcommand(verb)) {
+		return usage(
+			verb === "notifications"
+				? "MCP notifications require the TUI client (live MCPManager). Use /mcp list to see server status."
+				: `/mcp ${verb} requires OAuth or browser flows only available in the TUI client.`,
+			runtime,
+		);
+	}
 	switch (verb) {
 		case "":
-		case "help":
-			await runtime.output(MCP_HELP_TEXT);
+		case "help": {
+			const lines =
+				runtime.reloadMcpServers === null
+					? MCP_HELP_LINES.filter(line => line !== MCP_RELOAD_HELP)
+					: MCP_HELP_LINES;
+			await runtime.output(lines.join("\n"));
 			return;
-		case "notifications":
-			return usage(
-				"MCP notifications require the TUI client (live MCPManager). Use /mcp list to see server status.",
-				runtime,
-			);
-		case "unauth":
-		case "reconnect":
-			return usage(`/mcp ${verb} requires OAuth or browser flows only available in the TUI client.`, runtime);
+		}
 		case "resources":
 			return listFromServers(runtime, "resources", async (name, connection) =>
 				(await listResources(connection)).map(resource => `${name}/${resource.uri}`),
@@ -423,10 +433,25 @@ async function dispatchMcp(verb: string, rest: string, runtime: SlashCommandRunt
 			return handleReauthCommand(rest, runtime);
 		case "add":
 			return handleAddCommand(rest, runtime);
-		case "reload":
-			await runtime.refreshCommands();
-			await runtime.output("MCP runtime reload requested.");
+		case "reload": {
+			if (runtime.reloadMcpServers === undefined) {
+				await runtime.refreshCommands();
+				await runtime.output("MCP runtime reload requested.");
+				return;
+			}
+			try {
+				const result = await runtime.reloadMcpServers?.();
+				if (!result) return usage("MCP reload is unavailable in this session.", runtime);
+				if (result.errors.size > 0) {
+					const errors = Array.from(result.errors, ([name, message]) => `${name}: ${message}`);
+					return usage(`MCP runtime reloaded with connection errors:\n${errors.join("\n")}`, runtime);
+				}
+			} catch (error) {
+				return usage(`MCP reload failed: ${errorMessage(error)}`, runtime);
+			}
+			await runtime.output("MCP runtime reloaded.");
 			return;
+		}
 		case "list":
 			return handleListCommand(runtime);
 		case "enable":

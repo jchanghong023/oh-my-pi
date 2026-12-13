@@ -11,10 +11,11 @@ export interface ClaudePaths {
 export function resolveClaudePaths(
 	home: string = os.homedir(),
 	env: Readonly<Record<string, string | undefined>> = process.env,
+	cwd: string = process.cwd(),
 ): ClaudePaths {
 	const override = env.CLAUDE_CONFIG_DIR?.trim();
 	if (override) {
-		const configDir = path.resolve(override);
+		const configDir = path.resolve(cwd, override);
 		return { configDir, configFile: path.join(configDir, ".claude.json") };
 	}
 	return { configDir: path.join(home, ".claude"), configFile: path.join(home, ".claude.json") };

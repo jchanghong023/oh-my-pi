@@ -180,7 +180,13 @@ describe("OpenWiki native VCS adapter", () => {
 		await commit(root, "initial");
 		const base = git(root, "rev-parse", "HEAD");
 		await writeFile(path.join(root, "src/a.ts"), "two\n");
-		await commit(root, "source alpha\n\nalpha body");
+		const alphaBody = [
+			"Example markers used in the documentation:",
+			"-----BEGIN PGP SIGNATURE-----",
+			"-----BEGIN SSH SIGNATURE-----",
+			"The rest of the explanation follows the examples.",
+		].join("\n");
+		await commit(root, `source alpha\ncontinued subject\n\n${alphaBody}`);
 		await mkdir(path.join(root, "openwiki"), { recursive: true });
 		await writeFile(path.join(root, "openwiki/page.md"), "generated\n");
 		await commit(root, "wiki only");
@@ -193,8 +199,8 @@ describe("OpenWiki native VCS adapter", () => {
 		expect(context[0].subject).toBe(`${"S".repeat(200)}…`);
 		expect(context[0].body).toBe(`body line 1\n\n${"B".repeat(387)}…`);
 		expect(context[0].sha).toBe(git(root, "rev-parse", "HEAD"));
-		expect(context[1].subject).toBe("source alpha");
-		expect(context[1].body).toBe("alpha body");
+		expect(context[1].subject).toBe("source alpha continued subject");
+		expect(context[1].body).toBe(alphaBody);
 	});
 
 	test("rejects a Git directory without a work tree with an explicit diagnostic", async () => {

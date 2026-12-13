@@ -464,6 +464,7 @@ export class Composer {
 	#symbols: AtomSymbols | undefined;
 	readonly #cursor: Signal<number>;
 	#revision = 0;
+	#draftGeneration = 0;
 
 	readonly #history = new UndoHistory();
 	#typingAt = -1;
@@ -512,6 +513,7 @@ export class Composer {
 	readonly #afterLoads: (() => void)[] = [];
 	/** Settles once nothing waits for the draft's attachments ({@link whenAttached}). */
 	#attached: PromiseWithResolvers<void> | undefined;
+	#submitGuard: ((captureSubmit: () => () => void) => boolean) | undefined;
 	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
@@ -672,6 +674,19 @@ export class Composer {
 	/** The draft's exact structure, including attachments and inline chips. */
 	richText(): readonly RichTextPart[] {
 		return this.#document().toRichText();
+	}
+
+	/** Whether the draft contains an image or video, even inside a pasted document. */
+	hasMediaAttachments(): boolean {
+		function hasMedia(part: RichTextPart): boolean {
+			return (
+				typeof part !== "string" &&
+				(part.type === "image" ||
+					part.type === "video" ||
+					(part.type === "paste" && flattenRichText(part.content).some(hasMedia)))
+			);
+		}
+		return this.#document.peek().atoms.some(atom => hasMedia(atom.data));
 	}
 
 	sliceRichText(from = 0, to = this.#text().length): readonly RichTextPart[] {
@@ -1109,6 +1124,14 @@ export class Composer {
 	/** Transient routing/provider projection; never use for UI display or prompt history. */
 	expandedText(): string {
 		return richTextToLlmText(this.richText());
+	}
+
+	/**
+	 * Monotonic identity of the current draft content: every edit, clear, or replacement
+	 * bumps it, so an async producer can tell whether its draft is still the live one.
+	 */
+	draftRevision(): number {
+		return this.#revision;
 	}
 
 	/** Read a legacy text-only draft from a dialog or older session. */
@@ -1745,6 +1768,7 @@ export class Composer {
 		this.#vimEdits.clear();
 		this.#closeCompletion();
 		this.#revision++;
+		this.#draftGeneration++;
 		this.#recalledState = false;
 		this.pendingImages.length = 0;
 		this.pendingImageLinks.length = 0;
@@ -2579,9 +2603,21 @@ export class Composer {
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
+		if (this.#disableSubmit() || this.#submitGuard?.(this.#captureSubmit)) return;
+		this.#submitDraft();
+	}
+
+	readonly #captureSubmit = (): (() => void) => {
+		const generation = this.#draftGeneration;
+		return () => {
+			if (generation === this.#draftGeneration) this.#submitDraft();
+		};
+	};
+
+	readonly #submitDraft = (): void => {
 		if (this.#disableSubmit()) return;
 		// Sent with its attachments: one still loading holds the submission until it is in.
-		if (this.afterAttachments(() => this.submit())) return;
+		if (this.afterAttachments(this.#submitDraft)) return;
 		const raw = this.#text();
 		if (raw.trim() === "" && !this.onSubmit) return;
 		this.#atomizeTyped(true);
@@ -2609,7 +2645,7 @@ export class Composer {
 		this.pendingImages.push(...images);
 		this.pendingImageLinks.push(...links);
 		(this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
-	}
+	};
 
 	#nativeSendable(): boolean {
 		return (
@@ -2752,6 +2788,14 @@ export class Composer {
 	addDecorator(decorator: ComposerDecorator): () => void {
 		this.#decorators.set([...this.#decorators(), decorator]);
 		return () => this.#decorators.set(this.#decorators().filter(d => d !== decorator));
+	}
+
+	/** Let the input controller hold direct submits in the same queue as keyboard input. */
+	addSubmitGuard(guard: (captureSubmit: () => () => void) => boolean): () => void {
+		this.#submitGuard = guard;
+		return () => {
+			if (this.#submitGuard === guard) this.#submitGuard = undefined;
+		};
 	}
 
 	/** Rewrite (or cancel) what a submission sends. */

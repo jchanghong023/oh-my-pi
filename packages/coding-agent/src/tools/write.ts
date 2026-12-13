@@ -33,8 +33,13 @@ import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
 import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
-import { createLspWritethrough, type WritethroughCallback, writethroughNoop } from "../lsp";
-import { getLspBatchRequest } from "../lsp/batch";
+import {
+	createLspWritethrough,
+	flushLspWritethroughBatchAfterFailure,
+	type WritethroughCallback,
+	writethroughNoop,
+} from "../lsp";
+import { getLspBatchRequest, type LspBatchRequest } from "../lsp/batch";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import {
@@ -62,7 +67,13 @@ import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { outputMeta } from "./output-meta";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
 import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
-import { documentWriteError, enforcePlanModeWrite, getDocumentMode, resolvePlanPath } from "./plan-mode-guard";
+import {
+	documentWriteError,
+	enforceDocumentWrite,
+	enforcePlanModeWrite,
+	resolveDocumentWriteScope,
+	resolvePlanPath,
+} from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
 import {
@@ -623,14 +634,47 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			fileWriteOrder(this.touchedFiles({ path: rawPath }), context?.toolCall),
 		);
 		if (earlier) await earlier;
+		const batch = getLspBatchRequest(context?.toolCall);
+		const formattedWrites: FormattedWrite[] = [];
+		let result: AgentToolResult<WriteToolDetails>;
+		try {
+			result = await this.#execute(toolCallId, rawPath, content, batch, formattedWrites, signal, onUpdate, context);
+		} catch (error) {
+			if (batch?.flush) {
+				await flushLspWritethroughBatchAfterFailure(batch.id, this.session.cwd, signal, formattedWrites);
+			}
+			if (formattedWrites.length === 0 || signal?.aborted) throw error;
+			return {
+				content: [{ type: "text", text: errorMessage(error) }],
+				details: { formattedWrites },
+				isError: true,
+			};
+		}
+		if (result.isError && batch?.flush) {
+			await flushLspWritethroughBatchAfterFailure(batch.id, this.session.cwd, signal, formattedWrites);
+		}
+		if (formattedWrites.length) (result.details ??= {}).formattedWrites = formattedWrites;
+		return result;
+	}
+
+	async #execute(
+		toolCallId: string,
+		rawPath: string,
+		content: string,
+		batchRequest: LspBatchRequest | undefined,
+		formattedWrites: FormattedWrite[],
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback<WriteToolDetails>,
+		context?: AgentToolContext,
+	): Promise<AgentToolResult<WriteToolDetails>> {
 		// Downstream decisions must see one target: unwrap a pasted `[path#TAG]` header, peel a read selector,
 		// and normalize `<file>:conflict://N` to its URL.
 		const router = InternalUrlRouter.instance();
 		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
 		const path = recovered.path;
 		const target = router.writeTarget(path);
-		const documentMode = getDocumentMode(this.session);
-		if (target && documentMode) throw new ToolError(documentWriteError(documentMode));
+		const documentScope = resolveDocumentWriteScope(this.session);
+		if (target && documentScope) throw new ToolError(documentWriteError(documentScope.mode));
 		const policy = target?.spec.write;
 		// Coordination writes and replies touch no files, so neither file gate applies to them.
 		const touchesNoFiles =
@@ -700,8 +744,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				if (!policy) await router.write(path, cleanContent);
 			}
 
-			// Solution documents are ordinary files, including when an SR directory resembles a selector.
-			const archive = documentMode === "solution" ? null : await this.#resolveArchiveWritePath(path, signal);
+			// Restricted modes address only ordinary files, even when an IR or SR name resembles a selector.
+			const documentPath = documentScope ? await enforceDocumentWrite(this.session, documentScope, path) : undefined;
+			const archive = documentPath === undefined ? await this.#resolveArchiveWritePath(path, signal) : null;
 			if (archive) {
 				const op = archive.exists ? "update" : "create";
 				await enforcePlanModeWrite(this.session, archive.archivePath, { op, signal });
@@ -719,7 +764,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				return result;
 			}
 
-			const sqlite = documentMode === "solution" ? null : await this.#resolveSqliteWritePath(path, signal);
+			const sqlite = documentPath === undefined ? await this.#resolveSqliteWritePath(path, signal) : null;
 			if (sqlite) {
 				await enforcePlanModeWrite(this.session, sqlite.sqlitePath, { op: "update", signal });
 				emitWriteProgress(cleanBytes, path, sqlite.absolutePath);
@@ -728,12 +773,13 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				return result;
 			}
 
-			await assertNotReadSelectorMisfire(path, cleanContent, this.session.cwd);
-			await enforcePlanModeWrite(this.session, path, { op: "create", signal });
-			const absolutePath = await resolvePlanPath(this.session, path, signal);
+			if (documentPath === undefined) {
+				await assertNotReadSelectorMisfire(path, cleanContent, this.session.cwd);
+				await enforcePlanModeWrite(this.session, path, { op: "create", signal });
+			}
+			const absolutePath = documentPath ?? (await resolvePlanPath(this.session, path, signal));
 			// A located URL write keeps its URL identity in progress, results, and the hashline header.
 			const displayPath = target ? path : formatPathRelativeToCwd(absolutePath, this.session.cwd);
-			const batchRequest = getLspBatchRequest(context?.toolCall);
 
 			const existing = await fs.stat(absolutePath).catch(() => undefined);
 			if (target && existing?.isDirectory()) {
@@ -774,7 +820,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			emitWriteProgress(writeBytes, displayPath, absolutePath);
 
 			const before = this.session.recordFileChange ? await readSnapshot(absolutePath) : undefined;
-			const formattedWrites: FormattedWrite[] = [];
 			const filePreview = (text: string): FormattedWrite["filePreview"] => {
 				if (before?.text === text) return null;
 				const { content, truncated } = truncateHead(text);
@@ -807,7 +852,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					details: {
 						resolvedPath: absolutePath,
 						filePreview: filePreview(finalContent),
-						...(formattedWrites.length && { formattedWrites }),
 						madeExecutable: madeExecutable || undefined,
 						...(diagnostics && {
 							diagnostics,
