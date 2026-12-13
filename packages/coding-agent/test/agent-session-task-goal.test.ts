@@ -76,6 +76,47 @@ function spyReview(handler: typeof taskGoalReview.reviewTaskGoal) {
 }
 
 describe("AgentSession task-goal lifecycle", () => {
+	it("keeps a live acceptance through a locally handled extension command", async () => {
+		const accepted = Promise.withResolvers<TaskGoalVerdict>();
+		const reviewing = Promise.withResolvers<AbortSignal>();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const review = spyReview(async (_options, _objective, _reply, signal) => {
+			reviewing.resolve(signal!);
+			return accepted.promise;
+		});
+		const sessionManager = SessionManager.inMemory(h.dir.path());
+		const extensionRunner = await h.extensions(pi => {
+			pi.registerCommand("hello", {
+				description: "A local greeting",
+				handler: async () => {
+					entered.resolve();
+					await release.promise;
+				},
+			});
+		}, sessionManager);
+		const { session, mock } = h.create({
+			sessionManager,
+			extensionRunner,
+			settings: { "taskGoal.reviewCount": 0, "compaction.enabled": false },
+		});
+		await session.setTaskGoal("Finish the release.");
+		const signal = await reviewing.promise;
+		const local = session.prompt("/hello");
+		try {
+			await entered.promise;
+			accepted.resolve({ kind: "pass" });
+			expect(signal.aborted).toBe(false);
+			expect(session.taskGoalState?.phase).toBe("checking");
+		} finally {
+			release.resolve();
+			expect(await local).toBe(false);
+		}
+		await waitFor("the verdict after the local command", () => session.taskGoalState?.phase === "complete");
+		expect(mock.calls).toHaveLength(1);
+		expect(review).toHaveBeenCalledTimes(1);
+	});
+
 	it("delivers verbatim setup live without recording it, but persists identical ordinary input", async () => {
 		const review = vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
 		const firstReply = Promise.withResolvers<void>();
@@ -770,6 +811,47 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(session.taskGoalState?.phase).toBe("paused");
 	});
 
+	it("delivers a scheduled prompt without resuming a paused goal, then resumes on manual input", async () => {
+		const review = vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
+		const { session, mock } = h.create({
+			mock: {
+				responses: [
+					{ content: ["Initial reply."] },
+					{ content: ["Scheduled reply."] },
+					{ content: ["Manual reply."] },
+				],
+			},
+		});
+		session.enableTaskGoal();
+		const objective = "Finish the objective.";
+		await session.setTaskGoal(objective);
+		await waitFor(
+			"the initial acceptance to settle",
+			() => review.mock.calls.length === 1 && session.taskGoalState?.phase === "pending",
+		);
+		expect(session.pauseTaskGoal()).toBe(true);
+
+		const scheduledText = "Run the scheduled check.";
+		session.scheduledPrompts.add(scheduledText, Date.now() - 1);
+		session.scheduledPrompts.start();
+		try {
+			await waitFor("the scheduled prompt's model call", () => mock.calls.length === 2);
+			await session.waitForRunEnd();
+			expect(userTexts(mock.calls[1]!.context.messages)).toContain(scheduledText);
+			expect(session.taskGoalState).toMatchObject({ objective, phase: "paused" });
+			expect(review).toHaveBeenCalledTimes(1);
+		} finally {
+			session.scheduledPrompts.stop();
+		}
+
+		await session.prompt("Continue the objective now.");
+		await waitFor(
+			"acceptance after the manual reply",
+			() => review.mock.calls.length === 2 && session.taskGoalState?.phase === "pending",
+		);
+		expect(review.mock.calls[1]?.[2]).toBe("Manual reply.");
+	});
+
 	it("a rewind abort leaves the stopped goal pending without auto-approval, and a new normal round evaluates it", async () => {
 		let reviews = 0;
 		spyReview(async () => {
@@ -815,6 +897,55 @@ describe("AgentSession task-goal lifecycle", () => {
 		await session.prompt("A normal new round after the cancelled rewind.");
 		await session.waitForIdle();
 		await waitFor("the new round's acceptance", () => reviews === 1);
+	});
+
+	it("delivers the queued goal after cancelling the branch move that stopped its predecessor", async () => {
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const sessionManager = SessionManager.inMemory(h.dir.path());
+		const extensionRunner = await h.extensions(pi => {
+			pi.on("session_before_tree", async () => ({ cancel: true }));
+		}, sessionManager);
+		const review = spyReview(async () => ({ kind: "pass" }));
+		const { session, mock } = h.create({
+			sessionManager,
+			extensionRunner,
+			mock: {
+				responses: [
+					{ content: ["Checkpoint."] },
+					async () => {
+						parked.resolve();
+						await release.promise;
+						return { content: ["Cancelled predecessor."] };
+					},
+					{ content: ["Goal delivered and finished."] },
+				],
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false, "taskGoal.reviewCount": 0 },
+		});
+		await session.prompt("Establish a checkpoint.");
+		const target = sessionManager.getLeafId()!;
+		const running = session.prompt("Work in progress.");
+		const objective = "This pending task goal must still run.";
+		try {
+			await parked.promise;
+			await session.setTaskGoal(objective, "followUp");
+			expect(userTexts(session.messages)).not.toContain(objective);
+			release.resolve();
+			const resume = await session.abortForRewind({ holdTaskGoalQueue: true });
+			const leaf = sessionManager.getLeafId();
+			expect(await session.navigateTree(target, { exactLeaf: true })).toMatchObject({ cancelled: true });
+			expect(sessionManager.getLeafId()).toBe(leaf);
+			expect(review).not.toHaveBeenCalled();
+			expect(userTexts(session.messages)).not.toContain(objective);
+			resume?.();
+			await waitFor("the restored goal's acceptance", () => session.taskGoalState?.phase === "complete");
+			expect(userTexts(mock.calls.at(-1)!.context.messages).at(-1)).toBe(objective);
+			expect(review).toHaveBeenCalledTimes(1);
+		} finally {
+			release.resolve();
+			await running;
+		}
 	});
 
 	it("a cancelled rewind retains the goal but does not apply a late pass", async () => {

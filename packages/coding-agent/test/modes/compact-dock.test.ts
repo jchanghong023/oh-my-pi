@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import {
 	CompactDock,
 	type CompactDockContext,
@@ -61,6 +62,7 @@ function makeDock(options: {
 	awaited?: string[];
 	abortedTail?: boolean;
 	messages?: readonly unknown[];
+	waitLabel?: () => string | undefined;
 	prepare?: (context: TestContext) => void;
 }): { dock: CompactDock; context: TestContext } {
 	const context = createInteractiveModeContext({
@@ -82,7 +84,7 @@ function makeDock(options: {
 		activityState(): { running: boolean; awaiting: boolean };
 	};
 	statusLine.activityState = () => ({ running: false, awaiting: false });
-	const dock = new CompactDock(context as unknown as CompactDockContext);
+	const dock = new CompactDock(context as unknown as CompactDockContext, options.waitLabel);
 	dock.setActive(true);
 	return { dock, context };
 }
@@ -280,6 +282,33 @@ describe("CompactDock six-row content", () => {
 		expect(content().at(-1)?.text).toContain(`#${subagent.id}`);
 	});
 
+	it("gives an executing wait's named subagent priority without showing unawaited workers", () => {
+		const watched = { ...job("reader"), type: "task" as const, label: "Read implementation" };
+		const other = { ...job("unrelated"), type: "task" as const };
+		const { dock } = makeDock({ runActive: true, jobs: () => snapshot([other, watched, job("shell")]) });
+		const tool = { toolCallId: "active-wait", toolName: "wait" };
+		const args = {};
+		dock.observe({ type: "tool_execution_start", ...tool, args });
+		dock.observe({
+			type: "tool_execution_update",
+			...tool,
+			args,
+			partialResult: { content: [], details: { op: "wait", jobs: [{ ...watched, durationMs: 1 }] } },
+		});
+		const active = dock.render(120);
+		expect(active.slice(2).map(row => row.tag)).toEqual(["wait", "bg"]);
+		expect(active[2]?.text).toContain("Read implementation");
+		expect(active[2]?.iconRunning).toBe(true);
+
+		dock.observe({ type: "tool_execution_end", ...tool, isError: false, result: { content: [] } });
+		expect(
+			dock
+				.render(120)
+				.slice(2)
+				.map(row => row.tag),
+		).toEqual(["bg"]);
+	});
+
 	it("fills the remaining job slots with the current tool and its frozen predecessors", () => {
 		const { dock, context } = makeDock({
 			runActive: true,
@@ -304,15 +333,18 @@ describe("CompactDock six-row content", () => {
 		expect(tools[1]?.icon).toBe("status.success");
 	});
 
-	it("keeps the four newest ended tools, including through a display-mode round trip", () => {
+	it("keeps the most recently finished tools even when the first parallel call finishes last", () => {
 		const { dock, context } = makeDock({});
-		for (let index = 1; index <= 5; index++) {
-			finish(presentTool(context, "bash", { command: `echo ${index}` }));
+		const calls = Array.from({ length: 5 }, (_, index) =>
+			presentTool(context, "bash", { command: `echo ${index + 1}` }, index + 1),
+		);
+		for (const call of calls) call.setExecutionStarted(call.call!.id, 10);
+		for (const [index, call] of [...calls.slice(1), calls[0]!].entries()) {
+			call.updateResult({ content: [], isError: false }, false, call.call!.id, 20 + index);
 		}
 
 		const before = dock.render(120).filter(row => row.tag === "tool");
-		expect(before).toHaveLength(4);
-		expect(new Set(before.map(row => row.text))).toEqual(new Set(["echo 2", "echo 3", "echo 4", "echo 5"]));
+		expect(before.map(row => row.text)).toEqual(["echo 1", "echo 5", "echo 4", "echo 3"]);
 		expect(before.every(row => row.animated !== true && row.icon === "status.success")).toBe(true);
 
 		context.setToolActivity("detailed");
@@ -366,6 +398,46 @@ describe("CompactDock tool summaries", () => {
 		expect(row?.text).toContain("alpha.ts");
 		expect(row?.text).toContain("Trace the loader");
 		expect(row?.icon).toBe("status.success");
+	});
+
+	it("switches a grouped read from pending to a running glyph at execution start", async () => {
+		const { dock, context } = makeDock({});
+		const controller = new EventController(context, event => dock.observe(event));
+		const row = () => dock.render(120).find(candidate => candidate.tool?.name === "read");
+		const args = { path: "slow.ts" };
+		const toolCallId = "read-slow";
+		const group = context.presentReadGroup();
+		group.updateArgs(args, toolCallId);
+		context.pendingTools.set(toolCallId, group);
+		expect(row()?.icon).toBe("status.pending");
+		await controller.handleEvent({ type: "tool_execution_start", toolName: "read", toolCallId, args });
+		expect(row()?.iconRunning).toBe(true);
+		await controller.handleEvent({
+			type: "tool_execution_end",
+			toolName: "read",
+			toolCallId,
+			isError: false,
+			result: { content: [] },
+		});
+		expect(row()?.icon).toBe("status.success");
+		expect(row()?.iconRunning).toBe(false);
+	});
+
+	it("uses a Magic edit's real target for both the action and tool rows", () => {
+		const { dock, context } = makeDock({});
+		const args = {
+			input: "# actual.ts\nDescribe the change.\n```\n*** Update File: example.ts\n# example2.ts\n```",
+			i: "Update the example text",
+		};
+		const pending = presentTool(context, "edit", args);
+		dock.observe({ type: "tool_execution_start", toolCallId: pending.call!.id, toolName: "edit", args });
+		const action = dock.render(120).find(row => row.tag === "omp")?.text;
+		expect(action).toContain("actual.ts");
+		expect(action).not.toContain("example.ts");
+
+		finish(pending, { details: { path: "actual.ts" } });
+		const summary = dock.render(120).find(row => row.tool?.name === "edit")?.text;
+		expect(summary).toBe("actual.ts · Update the example text");
 	});
 
 	it("uses the delete and move glyphs for successful REM and MV calls without output", () => {
@@ -504,20 +576,32 @@ describe("CompactDock thinking summary", () => {
 		expect(summary()).toBe("The results are consistent.");
 	});
 
-	it("restores the latest valid summary on the current history path with thinking bodies hidden", () => {
-		const history = [assistant, reasoning("Newest on the original path."), reasoning("<!-- -->")];
+	it("restores the last valid thinking block from the selected transcript, even outside the model context", () => {
+		const history = [
+			assistant,
+			{
+				...reasoning("Newest on the original path."),
+				content: [
+					{ type: "thinking", thinking: "Newest on the original path." },
+					{ type: "thinking", thinking: "<!-- -->" },
+				],
+			} satisfies AssistantMessage,
+			reasoning("…"),
+		];
 		const { dock } = makeDock({
-			messages: history,
+			messages: [history[2]],
 			prepare(context) {
 				context.hideThinkingBlock = true;
 			},
 		});
 		const summary = () => dock.render(120).find(row => row.tag === "think")?.text;
+		expect(summary()).toBeUndefined();
+		dock.restore(history);
 		expect(summary()).toBe("Newest on the original path.");
 
 		history.splice(1);
 		dock.resetActivity(true);
-		dock.restore();
+		dock.restore(history);
 		expect(summary()).toBe("Inspecting the compact state.");
 	});
 });
@@ -583,6 +667,12 @@ describe("CompactDock lifecycle", () => {
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Failed: Provider unavailable");
 		dock.observe({ type: "auto_retry_end", success: true, attempt: 2 });
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Waiting for input");
+	});
+
+	it("names the paused run's advisor wait instead of the model stage", () => {
+		const { dock } = makeDock({ runActive: true, waitLabel: () => "Waiting for advisor review" });
+		const omp = dock.render(120).find(row => row.tag === "omp");
+		expect(omp?.text).toBe("Waiting for advisor review");
 	});
 
 	it("reports a failed or interrupted run and the retry hint", () => {

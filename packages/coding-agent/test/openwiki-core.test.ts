@@ -2,10 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createOpenWikiSession, type OpenWikiApprovalScope, type OpenWikiSession } from "../src/openwiki/core.js";
-import { OpenWikiLocalShellBackend } from "../src/openwiki/confined-fs-backend.js";
-import { listSourcePaths, readSourceFile } from "../src/openwiki/research-tools.js";
 import { OpenWikiIgnore } from "../../../vendor/openwiki/src/agent/openwiki-ignore.js";
+import type { HostActiveBeginView } from "../../../vendor/openwiki/src/integrations/core/begin-view.js";
+import { OpenWikiLocalShellBackend } from "../src/openwiki/confined-fs-backend.js";
+import { createOpenWikiSession, type OpenWikiApprovalScope, type OpenWikiSession } from "../src/openwiki/core.js";
+import { type ChangedPathsResponse, listSourcePaths, readSourceFile } from "../src/openwiki/research-tools.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const temporaryRoots: string[] = [];
@@ -40,6 +41,8 @@ async function wikiRepository(): Promise<string> {
 	return root;
 }
 
+const QUICKSTART_PAGE = { path: "/openwiki/quickstart.md", title: "Quickstart", purpose: "Repository quickstart." };
+
 async function pendingGeneration(session: OpenWikiSession, cwd: string): Promise<{ runId: string; jobId: string }> {
 	const begin = (await session.execute("openwiki_begin", { mode: "init" }, { cwd })) as {
 		runId?: string;
@@ -50,7 +53,7 @@ async function pendingGeneration(session: OpenWikiSession, cwd: string): Promise
 		"openwiki_submit_plan",
 		{
 			runId,
-			pages: [{ path: "/openwiki/quickstart.md", title: "Quickstart", purpose: "Repository quickstart." }],
+			pages: [QUICKSTART_PAGE],
 		},
 		{ cwd },
 	);
@@ -70,6 +73,28 @@ const README_CLAIM = {
 	statement: "The repository has a README.",
 	evidence: [{ resource: "repo://README.md" }],
 };
+
+async function submitPlannedPages(session: OpenWikiSession, cwd: string, runId: string, fresh: boolean) {
+	const paths: string[] = [];
+	while (true) {
+		const next = (await session.execute("openwiki_next_page", { runId }, { cwd })) as
+			| { status: "complete" }
+			| { status: "pending"; job: { id: string; path: string; title: string } };
+		if (next.status === "complete") return paths;
+		const { id: jobId, path: pagePath, title } = next.job;
+		await session.execute(
+			"openwiki_submit_page",
+			{
+				runId,
+				jobId,
+				markdown: `# ${title}\n\n${fresh ? "Initial" : "Updated"} repository notes.\n`,
+				...(fresh ? { claims: [README_CLAIM] } : {}),
+			},
+			{ cwd },
+		);
+		paths.push(pagePath);
+	}
+}
 
 afterEach(async () => {
 	await Promise.all(temporaryRoots.splice(0).map(root => rm(root, { recursive: true, force: true })));
@@ -120,6 +145,31 @@ describe("embedded OpenWiki core contract", () => {
 		expect(withSlash.paths).toEqual(withoutSlash.paths);
 		expect(withSlash.paths).toContain("src/a.ts");
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"source discovery keeps literal colon filenames without blocking other hints",
+		async () => {
+			const root = await wikiRepository();
+			const colonPath = "a:notes.ts";
+			await writeFile(path.join(root, colonPath), "export const notes = true;\n");
+			git(root, "add", "--", colonPath);
+			const session = createOpenWikiSession();
+
+			await expect(session.execute("openwiki_source_paths", { paths: ["src/"] }, { cwd: root })).resolves.toEqual({
+				paths: ["src/a.ts"],
+				truncated: false,
+			});
+			await expect(session.execute("openwiki_source_paths", {}, { cwd: root })).resolves.toMatchObject({
+				paths: expect.arrayContaining([colonPath]),
+			});
+			await expect(
+				session.execute("openwiki_read_source", { path: colonPath }, { cwd: root }),
+			).resolves.toMatchObject({
+				path: colonPath,
+				content: "export const notes = true;\n",
+			});
+		},
+	);
 
 	test("a source file exactly at the read limit is complete", async () => {
 		const root = await temporaryDirectory();
@@ -212,12 +262,6 @@ describe("embedded OpenWiki core contract", () => {
 
 	test("rejected Claims restore the previous page body and allow a retry", async () => {
 		const root = await wikiRepository();
-		const session = createOpenWikiSession();
-		const { runId, jobId } = await pendingGeneration(session, root);
-		const page = path.join(root, "openwiki/quickstart.md");
-		const priorBody = pageBody("PRIOR BODY");
-		await mkdir(path.dirname(page), { recursive: true });
-		await writeFile(page, priorBody, "utf8");
 		const docs = path.join(root, "docs");
 		await mkdir(docs, { recursive: true });
 		await symlink(
@@ -225,6 +269,12 @@ describe("embedded OpenWiki core contract", () => {
 			path.join(docs, "shared"),
 			process.platform === "win32" ? "junction" : "dir",
 		);
+		const session = createOpenWikiSession();
+		const { runId, jobId } = await pendingGeneration(session, root);
+		const page = path.join(root, "openwiki/quickstart.md");
+		const priorBody = pageBody("PRIOR BODY");
+		await mkdir(path.dirname(page), { recursive: true });
+		await writeFile(page, priorBody, "utf8");
 
 		await expect(
 			session.execute(
@@ -308,6 +358,126 @@ describe("embedded OpenWiki core contract", () => {
 			command: "init",
 		});
 		await expect(readFile(path.join(root, "openwiki/.run.json"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	for (const sourcePath of [
+		" openwiki/metrics.ts",
+		...(process.platform === "win32" ? [] : ["openwiki\\metrics.ts"]),
+	]) {
+		test(`update does not classify ${JSON.stringify(sourcePath)} as generated Wiki content`, async () => {
+			const root = await wikiRepository();
+			const session = createOpenWikiSession();
+			const { runId } = await pendingGeneration(session, root);
+			await submitPlannedPages(session, root, runId, true);
+			await session.execute("openwiki_finish", { runId }, { cwd: root });
+			git(root, "add", "openwiki");
+			git(root, "commit", "-qm", "generated Wiki only");
+			await expect(session.execute("openwiki_begin", { mode: "update" }, { cwd: root })).resolves.toMatchObject({
+				status: "noop",
+			});
+
+			const source = path.join(root, sourcePath);
+			await mkdir(path.dirname(source), { recursive: true });
+			await writeFile(source, "export const metrics = true;\n");
+			git(root, "add", "-A");
+			git(root, "commit", "-qm", "new source");
+			await expect(session.execute("openwiki_begin", { mode: "update" }, { cwd: root })).resolves.toMatchObject({
+				status: "active",
+				changedPaths: [sourcePath],
+			});
+		});
+	}
+
+	test("fetches truncated update paths from every page's baseline after a partial update", async () => {
+		const root = await wikiRepository();
+		const session = createOpenWikiSession();
+		const otherPage = {
+			path: "/openwiki/architecture.md",
+			title: "Architecture",
+			purpose: "Repository architecture.",
+		};
+		const { runId: initId } = (await session.execute(
+			"openwiki_begin",
+			{ mode: "init" },
+			{ cwd: root },
+		)) as HostActiveBeginView;
+		await session.execute(
+			"openwiki_submit_plan",
+			{ runId: initId, pages: [QUICKSTART_PAGE, otherPage] },
+			{ cwd: root },
+		);
+		await submitPlannedPages(session, root, initId, true);
+		await session.execute("openwiki_finish", { runId: initId }, { cwd: root });
+
+		const oldPath = "z-legacy.ts";
+		await writeFile(path.join(root, oldPath), "export const legacy = true;\n");
+		git(root, "add", "-A");
+		git(root, "commit", "-qm", "change older source");
+		const { runId: partialId } = (await session.execute(
+			"openwiki_begin",
+			{ mode: "update" },
+			{ cwd: root },
+		)) as HostActiveBeginView;
+		await session.execute("openwiki_submit_plan", { runId: partialId, pages: [QUICKSTART_PAGE] }, { cwd: root });
+		expect(await submitPlannedPages(session, root, partialId, false)).toEqual([QUICKSTART_PAGE.path]);
+		await session.execute("openwiki_finish", { runId: partialId }, { cwd: root });
+
+		const newPaths = Array.from({ length: 201 }, (_, index) => `src/page-${String(index).padStart(3, "0")}.ts`);
+		await Promise.all(newPaths.map(file => writeFile(path.join(root, file), "export {};\n")));
+		git(root, "add", "-A");
+		git(root, "commit", "-qm", "change newer source");
+		const begin = (await session.execute("openwiki_begin", { mode: "update" }, { cwd: root })) as HostActiveBeginView;
+		expect(begin.changedPathsTruncated).toBe(true);
+		expect(begin.changedPaths).not.toContain(oldPath);
+
+		const full = (await session.execute(
+			"openwiki_changed_paths",
+			{ runId: begin.runId },
+			{ cwd: root },
+		)) as ChangedPathsResponse;
+		expect(full.paths).toEqual([...newPaths, oldPath]);
+		expect(full.paths).toHaveLength(begin.changedPathCount);
+		const expectedPathsByPage = new Map([
+			[otherPage.path, [...newPaths, oldPath]],
+			[QUICKSTART_PAGE.path, newPaths],
+		]);
+		expect(begin.pageUpdateWindows).toHaveLength(expectedPathsByPage.size);
+		expect(full.pageUpdateWindows).toEqual(
+			begin.pageUpdateWindows.map(window => {
+				const changedPaths = expectedPathsByPage.get(window.pages[0]);
+				if (!changedPaths) throw new Error(`Unexpected page window: ${window.pages.join(", ")}`);
+				return {
+					baseGitHead: window.baseGitHead,
+					pages: window.pages,
+					changedPaths,
+					fullReview: false,
+				};
+			}),
+		);
+	});
+
+	test("finish after source drift preserves pages but requires a new update plan", async () => {
+		const root = await wikiRepository();
+		const session = createOpenWikiSession();
+		const { runId } = await pendingGeneration(session, root);
+		await submitPlannedPages(session, root, runId, true);
+		await writeFile(path.join(root, "src", "a.ts"), "export const a = 2;\n");
+
+		await expect(session.execute("openwiki_finish", { runId }, { cwd: root })).resolves.toEqual({
+			status: "interrupted",
+			sourceChanged: true,
+		});
+		expect(await readFile(path.join(root, QUICKSTART_PAGE.path.slice(1)), "utf8")).toContain(
+			"Initial repository notes.",
+		);
+		expect(JSON.parse(await readFile(path.join(root, "openwiki/.last-update.json"), "utf8"))).toMatchObject({
+			status: "interrupted",
+		});
+		await expect(session.execute("openwiki_begin", { mode: "update" }, { cwd: root })).resolves.toMatchObject({
+			status: "active",
+			phase: "planning",
+			changedPaths: ["src/a.ts"],
+		});
 	});
 
 	test("Markdown edits replace literal $-containing text", async () => {

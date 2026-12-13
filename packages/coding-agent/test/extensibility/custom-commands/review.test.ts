@@ -203,7 +203,16 @@ describe("ReviewCommand", () => {
 		const focused = await review([], { entry, selectResults: [UNCOMMITTED] });
 		expect(focused.selects).toEqual(standard.selects);
 		expect(focused.result).toContain('agent: "minireviewer"');
-		expect(focused.result?.replace('agent: "minireviewer"', 'agent: "reviewer"')).toBe(standard.result);
+		// The focused reviewer may run without `yield`; only its delivery instruction differs from `/review`.
+		expect(focused.result).toContain("without it, report the same fields in your final message");
+		expect(standard.result).toContain("do NOT call a separate finding tool");
+		const focusedPrompt = focused.result
+			?.replace('agent: "minireviewer"', 'agent: "reviewer"')
+			.replace(
+				"4. Use incremental `yield` sections for findings and verdict fields when the run provides `yield`; without it, report the same fields in your final message",
+				"4. Use incremental `yield` sections for findings and verdict fields; do NOT call a separate finding tool",
+			);
+		expect(focusedPrompt).toBe(standard.result);
 
 		const editorValue = "Check workspace state transitions";
 		expect((await review([], { entry, editorValue })).result).toContain('agent: "minireviewer"');
@@ -215,6 +224,22 @@ describe("ReviewCommand", () => {
 		expect(await entry.execute([], HEADLESS)).toContain('agent: "minireviewer"');
 		mockPrDiff();
 		expect(await entry.execute(["owner/repo#123"], HEADLESS)).toContain('agent: "minireviewer"');
+	});
+
+	it.each([UNCOMMITTED, PICK_PR])("retains the review command in no-checkout guidance for %s", async choice => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-no-checkout-"));
+		try {
+			for (const name of ["review", "minireview"] as const) {
+				const entry = new ReviewCommand({ cwd } as CustomCommandAPI, name);
+				const { result, notices } = await review([], { entry, selectResults: [choice] });
+				expect(result).toBeUndefined();
+				expect(notices).toEqual([
+					{ type: "error", message: expect.stringContaining(`use /${name} <dir> or /${name} owner/repo#N`) },
+				]);
+			}
+		} finally {
+			await fs.rmdir(cwd);
+		}
 	});
 
 	it("uses the JJ diff for uncommitted and custom review prompts", async () => {

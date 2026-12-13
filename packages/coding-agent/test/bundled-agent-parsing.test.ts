@@ -11,6 +11,14 @@ import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { buildOutputValidator } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
 
 describe("bundled agent parsing", () => {
+	it("leaves the minireviewer instructions usable without the yield tool", () => {
+		const mini = getBundledAgent("minireviewer");
+		const full = getBundledAgent("reviewer");
+		expect(mini?.systemPrompt).toContain("when the run provides `yield`");
+		expect(mini?.systemPrompt).toContain("otherwise report the same fields in your final message");
+		expect(full?.systemPrompt).toContain('3. Each issue: incremental `yield`, `type: ["findings"]`.');
+	});
+
 	it("accepts security-reviewer findings with optional remediation metadata", () => {
 		const securityReviewer = getBundledAgent("security-reviewer");
 		const findingValidator = buildOutputValidator(securityReviewer?.output).validator?.validateSection.get(

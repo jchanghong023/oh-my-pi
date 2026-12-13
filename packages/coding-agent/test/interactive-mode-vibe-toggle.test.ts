@@ -4,7 +4,6 @@
  * vibe tools and restores the pre-vibe active toolset exactly, including the empty set.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
@@ -12,8 +11,12 @@ import type { Message } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -29,6 +32,7 @@ import { isDocumentWorkMode, type WorkModeId } from "@oh-my-pi/pi-coding-agent/w
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal, pressKey } from "./helpers/mode-terminal";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { useModeHarness } from "./helpers/tcodingagen19";
 import { finishedVibeRun, vibeParent } from "./helpers/Ucodingagen20";
 
@@ -129,9 +133,13 @@ describe("InteractiveMode vibe mode toggle", () => {
 		tools: string[],
 		builtIns = tools,
 		restrictToolNames = false,
-		options: { ownedAsyncJobManager?: AsyncJobManager; sessionManager?: SessionManager } = {},
+		options: {
+			ownedAsyncJobManager?: AsyncJobManager;
+			sessionManager?: SessionManager;
+			extensionRunner?: ExtensionRunner;
+		} = {},
 	): Fixture {
-		const { ownedAsyncJobManager, sessionManager = SessionManager.create(h.dir, h.dir) } = options;
+		const { extensionRunner, ownedAsyncJobManager, sessionManager = SessionManager.create(h.dir, h.dir) } = options;
 		const session = new AgentSession({
 			agent: new Agent({ initialState: { model: h.model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager,
@@ -139,6 +147,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 			modelRegistry: h.modelRegistry,
 			restrictToolNames,
 			ownedAsyncJobManager,
+			extensionRunner,
 			...toolConfig(tools, builtIns),
 		});
 		const term = createModeTerminal();
@@ -502,33 +511,32 @@ describe("InteractiveMode vibe mode toggle", () => {
 		}
 	});
 
-	it.each(["/new", "/delete"] as const)(
-		"%s exits work mode without persisting a --no-session conversation",
-		async command => {
-			const sessionManager = SessionManager.inMemory(h.dir);
-			const { mode, session, term } = openMode(["read", "todo"], undefined, false, { sessionManager });
-			await mode.init({ suppressWelcomeIntro: true });
-			await mode.handleVibeModeCommand(undefined, undefined, "requirements");
-			const oldId = sessionManager.getSessionId();
-			const message = { role: "user", content: "Only in memory", timestamp: Date.now() } as const;
-			sessionManager.appendMessage(message);
+	it.each(["/new", "/delete"] as const)("%s respects work mode in a --no-session conversation", async command => {
+		const sessionManager = SessionManager.inMemory(h.dir);
+		const { mode, session, term } = openMode(["read", "todo"], undefined, false, { sessionManager });
+		await mode.init({ suppressWelcomeIntro: true });
+		await mode.handleVibeModeCommand(undefined, undefined, "requirements");
+		const oldId = sessionManager.getSessionId();
+		const message = { role: "user", content: "Only in memory", timestamp: Date.now() } as const;
+		sessionManager.appendMessage(message);
 
-			await submitCommand(command, mode);
+		await submitCommand(command, mode);
 
+		expect(session.sessionFile).toBeUndefined();
+		const messages = sessionManager.buildSessionContext().messages;
+		if (command === "/new") {
 			expect(mode.vibeModeEnabled).toBe(false);
 			expect(session.getVibeModeState()).toBeUndefined();
-			expect(session.sessionFile).toBeUndefined();
-			const messages = sessionManager.buildSessionContext().messages;
-			if (command === "/new") {
-				expect(sessionManager.getSessionId()).not.toBe(oldId);
-				expect(messages).toEqual([]);
-			} else {
-				await term.waitFor(rows => rows.some(row => row.includes("Nothing to delete")));
-				expect(sessionManager.getSessionId()).toBe(oldId);
-				expect(messages).toContainEqual(message);
-			}
-		},
-	);
+			expect(sessionManager.getSessionId()).not.toBe(oldId);
+			expect(messages).toEqual([]);
+		} else {
+			await term.waitFor(rows => rows.some(row => row.includes("Nothing to delete")));
+			expect(mode.vibeModeEnabled).toBe(false);
+			expect(session.getVibeModeState()).toBeUndefined();
+			expect(sessionManager.getSessionId()).toBe(oldId);
+			expect(messages).toContainEqual(message);
+		}
+	});
 
 	it.each([undefined, "team", "requirements"] as const)(
 		"/delete exits %s mode before removing the current session",
@@ -857,6 +865,71 @@ describe("InteractiveMode vibe mode toggle", () => {
 		);
 	});
 
+	it.each(["startup", "switch"] as const)("restores the saved pre-Solution tools on %s", async route => {
+		const target = openMode(["read", "todo"]);
+		const file = await persistVibe(target, ["read"], "solution");
+		await close(target);
+		const restored = openMode(
+			["read", "todo"],
+			undefined,
+			false,
+			route === "startup" ? { sessionManager: await SessionManager.open(file, h.dir) } : {},
+		);
+		await restored.session.setActiveToolsByName(["read", "todo"]);
+		await restored.mode.init({ suppressWelcomeIntro: true });
+		if (route === "switch") expect(await restored.session.switchSession(file)).toBe(true);
+		expect(restored.session.getVibeModeState()).toEqual({ enabled: true, workModeId: "solution" });
+
+		await submitCommand("/solution", restored.mode);
+
+		expect(restored.session.getActiveToolNames()).toEqual(["read"]);
+		expect(restored.session.getVibeModeState()).toBeUndefined();
+	});
+
+	it("keeps the six --pi tools while restoring and toggling a saved ordinary Vibe mode", async () => {
+		const target = openMode(["read", "todo"]);
+		const file = await persistVibe(target, ["read"]);
+		await close(target);
+		await using kit = new LeanSessionKit("pi-vibe-resume-");
+		const settings = Settings.isolated({ "startup.quiet": true });
+		const eventBus = new EventBus();
+		const options = await buildSessionOptions(
+			parseArgs(["--pi", "--cwd", h.dir]),
+			[],
+			undefined,
+			kit.modelRegistry,
+			settings,
+		);
+		const session = await kit.start({
+			...options,
+			bindProcessState: false,
+			eventBus,
+			settings,
+			sessionManager: await SessionManager.open(file, h.dir),
+		});
+		const term = createModeTerminal();
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
+		const fixture = { session, mode, term };
+		fixtures.push(fixture);
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			const tools = ["bash", "edit", "read", "task", "wait", "write"];
+			expect(session.getActiveToolNames().toSorted()).toEqual(tools);
+			expect(session.getVibeModeState()).toBeUndefined();
+
+			await submitCommand("/vibe", mode);
+			await term.waitFor(rows => rows.some(row => row.includes("unavailable in a --pi session")));
+			expect(session.getActiveToolNames().toSorted()).toEqual(tools);
+			expect(session.sessionManager.buildSessionContext().mode).toBe("vibe");
+		} finally {
+			await close(fixture);
+		}
+
+		await h.mode.init({ suppressWelcomeIntro: true });
+		expect(await h.session.switchSession(file)).toBe(true);
+		expect(h.session.getVibeModeState()).toEqual({ enabled: true });
+	});
+
 	it("still enters and restores plain /vibe in a restricted tool session", async () => {
 		const target = openMode([], [], true);
 		const file = await persistVibe(target);
@@ -960,9 +1033,28 @@ describe("InteractiveMode vibe mode toggle", () => {
 		]);
 	});
 
-	it("keeps running and queued Team work until the user explicitly confirms exit", async () => {
+	async function verifyTeamWorkSurvives(veto: boolean) {
 		const manager = new AsyncJobManager({});
-		const fixture = openMode(["read", "todo"], undefined, false, { ownedAsyncJobManager: manager });
+		const sessionManager = SessionManager.create(h.dir, h.dir);
+		let extensionRunner: ExtensionRunner | undefined;
+		if (veto) {
+			const runtime = new ExtensionRuntime();
+			const extension = (await loadExtensionFromFactory(
+				pi => {
+					pi.on("session_before_switch", () => ({ cancel: true }));
+				},
+				h.dir,
+				new EventBus(),
+				runtime,
+				"veto-replacement",
+			))!;
+			extensionRunner = new ExtensionRunner([extension], runtime, h.dir, sessionManager, h.modelRegistry);
+		}
+		const fixture = openMode(["read", "todo"], undefined, false, {
+			ownedAsyncJobManager: manager,
+			sessionManager,
+			extensionRunner,
+		});
 		const { mode, session, term } = fixture;
 		const release = Promise.withResolvers<void>();
 		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
@@ -980,30 +1072,44 @@ describe("InteractiveMode vibe mode toggle", () => {
 		try {
 			await mode.init({ suppressWelcomeIntro: true });
 			await session.sessionManager.ensureOnDisk();
-			await submitCommand("/team", mode);
+			await mode.handleVibeModeCommand(undefined, undefined, "team");
 			const parent = vibeParent(manager, {
 				getAgentId: () => session.getAgentId() ?? null,
 				getSessionId: () => session.sessionManager.getSessionId(),
 				getSessionFile: () => session.sessionFile ?? null,
+				getAgentSession: () => session,
 				sessionManager: session.sessionManager,
 			});
 			const registry = VibeSessionRegistry.global();
 			const { id, jobId } = await registry.spawn(parent, { cli: "fast", prompt: "Run the job" });
 			await registry.send(parent, { session: id, message: "Verify the result" });
-			const waitForConfirmation = () => term.waitFor(rows => rows.some(row => row.includes("Exit /team?")));
 
-			const accidental = submitCommand("/team", mode);
+			if (veto) {
+				const source = session.sessionFile!;
+				for (const replace of [() => mode.handleNewCommand(), () => mode.handleDeleteCommand()]) {
+					await replace();
+					expect(session.sessionFile).toBe(source);
+					expect(await Bun.file(source).exists()).toBe(true);
+					expect(mode.vibeModeEnabled).toBe(true);
+					expect(manager.getJob(jobId)?.status).toBe("running");
+					expect(registry.screens(parent)).toMatchObject([{ id, state: "running", queued: 1 }]);
+				}
+				return;
+			}
+
+			const waitForConfirmation = () => term.waitFor(rows => rows.some(row => row.includes("Exit /team?")), 1_500);
+			const accidental = mode.handleVibeModeCommand(undefined, undefined, "team");
 			await waitForConfirmation();
-			pressKey(mode.shell, "enter");
+			term.press("enter");
 			await accidental;
 			expect(mode.vibeModeEnabled).toBe(true);
 			expect(manager.getJob(jobId)?.status).toBe("running");
 			expect(registry.screens(parent)).toMatchObject([{ id, queued: 1 }]);
 
-			const intentional = submitCommand("/team", mode);
+			const intentional = mode.handleVibeModeCommand(undefined, undefined, "team");
 			await waitForConfirmation();
-			pressKey(mode.shell, "up");
-			pressKey(mode.shell, "enter");
+			term.press("up");
+			term.press("enter");
 			await intentional;
 			expect(mode.vibeModeEnabled).toBe(false);
 			expect(manager.getJob(jobId)?.status).toBe("cancelled");
@@ -1012,7 +1118,11 @@ describe("InteractiveMode vibe mode toggle", () => {
 			release.resolve();
 			await close(fixture);
 		}
-	});
+	}
+
+	it("keeps running and queued Team work on a vetoed /new or /delete", () => verifyTeamWorkSurvives(true));
+	it("keeps running and queued Team work until the user explicitly confirms exit", () =>
+		verifyTeamWorkSurvives(false));
 
 	it("asks before exiting Team while a worker runs a task sent directly by the user", async () => {
 		const manager = new AsyncJobManager({});
@@ -1022,12 +1132,14 @@ describe("InteractiveMode vibe mode toggle", () => {
 		const { hung } = scriptStream(1);
 		const agents = AgentRegistry.global();
 		let unsubscribe: (() => void) | undefined;
+		let continuation: Promise<void> | undefined;
 		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
 			agents.register({
 				id: options.id,
 				displayName: options.id,
 				kind: "sub",
 				parentId: session.getAgentId() ?? MAIN_AGENT_ID,
+				parentSessionKey: options.parentSessionKey,
 				sessionFile: path.resolve(options.artifactsDir!, `${options.id}.jsonl`),
 				session: workerSession,
 				status: "idle",
@@ -1041,32 +1153,34 @@ describe("InteractiveMode vibe mode toggle", () => {
 				getAgentId: () => session.getAgentId() ?? null,
 				getSessionId: () => session.sessionManager.getSessionId(),
 				getSessionFile: () => session.sessionFile ?? null,
+				getAgentSession: () => session,
 				sessionManager: session.sessionManager,
 			});
 			const registry = VibeSessionRegistry.global();
 			const { id } = await registry.spawn(parent, { cli: "fast", prompt: "Initial task" });
 			await registry.wait(parent, { sessions: [id], timeoutMs: 1_000 });
-			await submitCommand(`agent://${id} Continue the work`, mode);
+			continuation = submitCommand(`agent://${id} Continue the work`, mode);
 			await hung;
 
-			const waitForConfirmation = () => term.waitFor(rows => rows.some(row => row.includes("Exit /team?")));
-			const cancelled = submitCommand("/team", mode);
+			const waitForConfirmation = () => term.waitFor(rows => rows.some(row => row.includes("Exit /team?")), 1_500);
+			const cancelled = mode.handleVibeModeCommand(undefined, undefined, "team");
 			await waitForConfirmation();
-			pressKey(mode.shell, "enter");
+			term.press("enter");
 			await cancelled;
 			expect(mode.vibeModeEnabled).toBe(true);
 			expect(workerSession.isStreaming).toBe(true);
 
-			const confirmed = submitCommand("/team", mode);
+			const confirmed = mode.handleVibeModeCommand(undefined, undefined, "team");
 			await waitForConfirmation();
-			pressKey(mode.shell, "up");
-			pressKey(mode.shell, "enter");
+			term.press("up");
+			term.press("enter");
 			await confirmed;
 			expect(mode.vibeModeEnabled).toBe(false);
 			expect(workerSession.isStreaming).toBe(false);
 		} finally {
 			unsubscribe?.();
 			await workerSession.abort();
+			await continuation;
 			await close(fixture);
 		}
 	});

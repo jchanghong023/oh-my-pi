@@ -86,8 +86,10 @@ describe("/termdraw in the terminal", () => {
 				{ name: "termdraw", args: "", text: "/termdraw" },
 				{ ctx: mode, input: { richText: ["/termdraw ", { type: "image", n: 1 }], images: [image] } },
 			);
-			expect(mode.composer.text()).toBe("");
-			expect(mode.composer.pendingImages).toEqual([]);
+			// A refused canvas returns the consumed attachment as its visible chip; the
+			// `/termdraw` word the submission consumed never comes back as prompt text.
+			expect(mode.composer.text()).toBe("📷 #1");
+			expect(mode.composer.pendingImages).toEqual([image]);
 			term.paste("b\nmust not become keyboard shortcuts or composer text");
 			term.feed("\x1b[113;5:3ut"); // A Ctrl+Q release does not cancel; plain T selects text.
 			await term.waitFor(rows => rows.some(row => row.includes("Text mode")));
@@ -116,6 +118,63 @@ describe("/termdraw in the terminal", () => {
 		}
 	});
 
+	it("routes enhanced clipboard text only to the canvas and discards an unsupported bitmap without a chat notice", async () => {
+		const { mode, term } = fixture;
+		await mode.init({ suppressWelcomeIntro: true });
+		const pasted: string[] = [];
+		const start = termdraw.startTermDrawWorker;
+		const observe = spyOn(termdraw, "startTermDrawWorker").mockImplementation((...args) => {
+			const worker = start(...args);
+			return {
+				close: worker.close,
+				send(message) {
+					if (message.type === "paste") pasted.push(message.paste.text);
+					worker.send(message);
+				},
+			};
+		});
+		await open();
+		const seen: string[] = [];
+		const stop = mode.interceptInput(event => {
+			if (event.type === "osc") seen.push(event.raw);
+			return false;
+		});
+		const osc = (metadata: string, payload?: string) =>
+			term.feed(`\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`);
+		const data = (mime: string, text?: string) =>
+			osc(`type=read:status=DATA:mime=${btoa(mime)}`, text === undefined ? undefined : btoa(text));
+		const list = (...mimes: string[]) => {
+			osc("type=read:status=OK");
+			for (const mime of mimes) data(mime);
+			osc("type=read:status=DONE");
+		};
+		try {
+			list("image/png");
+			term.feed("\x1b]9911;fixture\x1b\\");
+			await term.waitFor(() => seen.some(raw => raw.includes("fixture")), 1_200);
+			expect(seen.filter(raw => raw.includes("5522"))).toEqual([]);
+
+			list("image/png", "text/plain");
+			osc("type=read:status=OK");
+			data("text/plain", "CANVAS");
+			osc("type=read:status=DONE");
+			await term.waitFor(() => pasted.length > 0, 1_200);
+			expect(pasted).toEqual(["CANVAS"]);
+
+			list("text/plain");
+			term.press("ctrl+q");
+			await term.waitFor(() => mode.shell.focused() === mode.composer.field, 1_200);
+			data("text/plain", "late canvas paste");
+			osc("type=read:status=DONE");
+			await term.settle();
+			expect(mode.composer.text()).toBe("");
+			expect(term.text()).not.toMatch(/Clipboard paste has no supported|Image paste is not supported/);
+		} finally {
+			stop();
+			observe.mockRestore();
+		}
+	});
+
 	it("cancels a drawing without altering a draft, then inserts an empty drawing at the inline command's location", async () => {
 		const { mode, term } = fixture;
 		await mode.init({ suppressWelcomeIntro: true });
@@ -127,7 +186,7 @@ describe("/termdraw in the terminal", () => {
 		const offset = mode.composer.text().lastIndexOf("\n");
 		const openInline = async () => {
 			mode.composer.setCursor(offset);
-			term.type("/termdraw");
+			term.type("/termd");
 			await term.waitFor(
 				rows => mode.composer.completing() && rows.some(row => row.includes("Draw an ASCII diagram")),
 			);

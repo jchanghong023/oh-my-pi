@@ -2,7 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { cfgDisplayToolActivity, cfgTerminalProgramStatus } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	cfgDisplayCollapseCompacted,
+	cfgDisplaySmoothStreaming,
+	cfgDisplayToolActivity,
+	cfgTerminalProgramStatus,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { JOB_RESULT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
@@ -829,6 +836,72 @@ describe("libkitty end-to-end", () => {
 		expect(changedFiles()).toEqual(newBatch);
 	});
 
+	it("opens the /tree details menu with keyboard input when inline mouse capture is off", async () => {
+		const { mode, term, session } = fixture;
+		const journal = session.sessionManager;
+		const root = journal.appendMessage({ role: "user", content: "Run the command", timestamp: 1 });
+		journal.appendMessage(assistant([{ type: "text", text: "Sibling branch" }]));
+		journal.branch(root);
+		journal.appendMessage(
+			assistant(
+				[{ type: "toolCall", id: "background-call", name: "bash", arguments: { command: "echo hi" } }],
+				"toolUse",
+			),
+		);
+		journal.appendMessage({
+			role: "toolResult",
+			toolCallId: "background-call",
+			toolName: "bash",
+			content: [{ type: "text", text: "Background start snapshot" }],
+			details: { async: { state: "running", jobId: "shell-1", type: "bash" } },
+			isError: false,
+			timestamp: 2,
+		});
+		session.replaceMessagesFromSessionContext(journal.buildSessionContext().messages);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		mode.keybindings.setUserBindings({
+			"app.tree.previousBranch": ["alt+enter", "alt+v", "alt+x"],
+			"app.tree.nextBranch": ["alt+i", "f1"],
+		});
+		await term.settle();
+
+		const openToolDetails = async () => {
+			term.type("/tree");
+			term.press("enter");
+			await term.waitFor(rows => rows.some(row => row.includes("Session Tree")));
+			term.press("alt+d");
+			await term.waitFor(rows => rows.some(row => row.includes("tool details menu")));
+			expect(term.engine.encodeMouse({ x: 0, y: 0 })).toBe("");
+
+			term.press("tab");
+			await term.waitFor(rows => rows.some(row => row.includes("Actions")));
+			term.press("enter");
+		};
+		await openToolDetails();
+		await term.waitFor(rows => rows.some(row => row.includes("Status: Background launch")));
+		expect(viewport().some(row => row.includes("Background start snapshot"))).toBe(true);
+
+		term.press("alt+x");
+		await term.waitFor(rows => rows.some(row => row.includes("›") && row.includes("Sibling branch")));
+		expect(viewport().some(row => row.includes("Status: Background launch"))).toBe(false);
+		term.press("escape");
+		await term.waitFor(rows => !rows.some(row => row.includes("Session Tree")));
+
+		journal.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
+			toolCallId: "background-call",
+			toolName: "bash",
+			result: {
+				content: [{ type: "text", text: "Shell's saved final output" }],
+				details: { async: { state: "failed", jobId: "shell-1", type: "bash" } },
+			},
+		});
+		await openToolDetails();
+		await term.waitFor(rows => rows.some(row => row.includes("Shell's saved final output")));
+		expect(viewport().some(row => row.includes("Status: Failed"))).toBe(true);
+		expect(viewport().some(row => row.includes("Background start snapshot"))).toBe(false);
+	});
+
 	it("keeps only the selected branch's compact diff after /tree navigation", async () => {
 		const { mode, term, session } = fixture;
 		const journal = session.sessionManager;
@@ -1023,6 +1096,58 @@ describe("libkitty end-to-end", () => {
 		await mode.renderInitialMessages({ clearTerminalHistory: true });
 		await term.settle();
 		expect(showsOldDiff()).toBe(false);
+	});
+
+	it("restores a pre-compaction thinking summary from the visible transcript", async () => {
+		const { mode, session, term } = fixture;
+		cfgDisplayCollapseCompacted.set(settings, false);
+		const marker = "Thinking from before the compaction.";
+		session.sessionManager.appendMessage({ role: "user", content: "Earlier request.", timestamp: 1 });
+		session.sessionManager.appendMessage(
+			assistant([
+				{ type: "thinking", thinking: marker },
+				{ type: "thinking", thinking: "<!-- -->" },
+				{ type: "text", text: "Earlier answer." },
+			]),
+		);
+		const retained = { role: "user", content: "Retained request.", timestamp: 3 } as const;
+		const kept = session.sessionManager.appendMessage(retained);
+		session.sessionManager.appendCompaction("Earlier history summarized", undefined, kept, 100);
+		// Only the retained tail goes to the model; the terminal displays the full branch.
+		session.agent.state.messages.push(retained);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await mode.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
+		await term.settle();
+		expect(buffer().some(row => row.includes("Earlier answer."))).toBe(true);
+		expect(viewport().some(row => row.includes("think") && row.includes(marker))).toBe(true);
+	});
+
+	it("reveals the answer promptly when switching to compact with thinking still queued", async () => {
+		const { mode, session, term } = fixture;
+		cfgDisplaySmoothStreaming.set(session.settings, true);
+		session.setThinkingLevel(ThinkingLevel.High);
+		await mode.init({ suppressWelcomeIntro: true });
+		mode.setToolActivity("detailed");
+		mode.hideThinkingBlock = false;
+		const controller = mode.eventController;
+		const thought = "Still processing the answer. ".repeat(2000);
+		const answer = "The answer now appears.";
+		const reply = assistant([
+			{ type: "thinking", thinking: thought },
+			{ type: "text", text: answer },
+		]);
+		await controller.handleEvent({ type: "message_start", message: assistant([]) });
+		await controller.handleEvent({
+			type: "message_update",
+			message: reply,
+			assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: answer, partial: reply },
+		});
+		const paintedAnswer = () => buffer().some(row => row.includes(answer));
+		expect(paintedAnswer()).toBe(false);
+		mode.setToolActivity("compact");
+		await term.waitFor(paintedAnswer, 450);
+		expect(paintedAnswer()).toBe(true);
 	});
 
 	it("keeps the compact summary current through Alt+P without revealing the thinking body", async () => {
@@ -1262,7 +1387,7 @@ describe("libkitty end-to-end", () => {
 			expect(found).toHaveLength(1);
 			return found[0]!;
 		};
-		const shape = /\d{2}:\d{2}:\d{2} \S+ (?:read|write|edit) /;
+		const shape = /\d{2}:\d{2}:\d{2}\s+\S+\s+(?:read|write|edit) /;
 		const readRow = line("src/inputs.ts");
 		const writeRow = line("src/outputs.ts");
 		const deleteRow = line("src/obsolete.ts");

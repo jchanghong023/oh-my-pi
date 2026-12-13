@@ -68,6 +68,18 @@ describe("subagent warning injection", () => {
 		],
 		["recovers a fallback completion without warning", '{"data":{"ok":true}}', requiredOk, '{\n  "ok": true\n}'],
 		[
+			"keeps a report whose schema declares a top-level data property",
+			'{"data":{"verdict":"ok"}}',
+			{
+				type: "object",
+				properties: {
+					data: { type: "object", required: ["verdict"], properties: { verdict: { type: "string" } } },
+				},
+				required: ["data"],
+			},
+			'{\n  "data": {\n    "verdict": "ok"\n  }\n}',
+		],
+		[
 			"keeps a final message whose JSON string fits a string schema as the string, not a decoded array",
 			'"[]"',
 			{ type: "string" },

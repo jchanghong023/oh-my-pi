@@ -482,6 +482,47 @@ describe("WorkPool dispatch", () => {
 		expect(follow).not.toHaveBeenCalled();
 		expect(unrelatedYield).toEqual(["its own item"]);
 		expect(consume).not.toHaveBeenCalledWith(expect.arrayContaining(["admission-1-b1"]));
+		const summary = manager.getJob(workpool.name)?.resultText;
+		expect(summary).toContain("Background job limit reached");
+		expect(summary).not.toContain("history://admission-1");
+		expect(summary).not.toContain("agent://admission-1");
+		expect(summary).toContain("history://admission-2");
+		expect(summary).toContain("agent://admission-2");
+	});
+
+	it("delivers the batch rejection without worker links when registration succeeds but starting fails", async () => {
+		const session = makeSession([], 1);
+		const manager = session.asyncJobManager!;
+		const register = manager.register.bind(manager);
+		const reason = "The remote job manager refused to start the batch";
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) =>
+			register(
+				type,
+				label,
+				context =>
+					run({
+						...context,
+						markRunning:
+							label === "remote-1-b1"
+								? async () => {
+										throw new Error(reason);
+									}
+								: context.markRunning,
+					}),
+				options,
+			),
+		);
+		const launch = stubFirstTurns();
+		const workpool = pool(session, "remote");
+		workpool.push(["refused"]);
+		await finishPool(session, workpool);
+
+		expect(launch).not.toHaveBeenCalled();
+		for (const text of [manager.getJob("remote-1-b1")?.errorText, manager.getJob("remote")?.resultText]) {
+			expect(text).toContain(reason);
+			expect(text).not.toContain("history://");
+			expect(text).not.toContain("agent://");
+		}
 	});
 });
 

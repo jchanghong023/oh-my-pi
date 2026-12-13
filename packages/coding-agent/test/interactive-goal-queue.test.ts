@@ -4,8 +4,9 @@ import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
@@ -53,6 +54,36 @@ async function sessionLog({ session: { sessionManager } }: ModeHarness): Promise
 	const file = sessionManager.getSessionFile();
 	if (!file) throw new Error("Expected a file-backed session");
 	return Bun.file(file).text();
+}
+
+/** Journaled goal-mode entries for `objective`: a queue objective appears only after delivery. */
+function journalGoalEntries({ session: { sessionManager } }: ModeHarness, objective: string) {
+	return sessionManager
+		.getEntries()
+		.filter(
+			entry =>
+				entry.type === "mode_change" &&
+				entry.mode === "goal" &&
+				(entry.data?.goal as { objective?: string } | undefined)?.objective === objective,
+		);
+}
+
+async function waitForGoalJournal(h: ModeHarness, objective: string): Promise<void> {
+	for (let i = 0; i < 300 && journalGoalEntries(h, objective).length === 0; i++) await Bun.sleep(10);
+}
+
+/** Reopen the session file as a restart would, without disturbing the live mode. */
+async function reopenContext(h: ModeHarness) {
+	await h.session.sessionManager.flush();
+	const file = h.session.sessionFile;
+	if (!file) throw new Error("Expected a materialized session file");
+	return (await SessionManager.open(file)).buildSessionContext();
+}
+
+/** Resolve the pending main-loop input wait so it does not outlive the test. */
+async function releaseInputWaiter(h: ModeHarness, waiter: Promise<unknown>): Promise<void> {
+	h.mode.onInputCallback?.({ text: "", cancelled: true, started: false });
+	await waiter;
 }
 
 describe("InteractiveMode /goal-queue command", () => {
@@ -259,4 +290,67 @@ describe("InteractiveMode /goal-queue command", () => {
 			expect(destinations.some(text => text.includes(objective))).toBe(false);
 		}
 	}, 10_000);
+
+	it("journals a queued goal only after delivery, so a restart restores the delivered goal", async () => {
+		const next = "Publish the queued release notes.";
+		const queuedTurn = Promise.withResolvers<void>();
+		const releaseQueuedTurn = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					queuedTurn.resolve();
+					await releaseQueuedTurn.promise;
+					return { content: ["Queued goal acknowledged."] };
+				},
+				{ content: ["Continuing the queued goal."] },
+			],
+		});
+		h.session.agent.streamFn = mock.stream;
+		await submit(h, `/goal set ${ACTIVE}`);
+		await submit(h, `/goal-queue ${next}`);
+		// The goal tool is not part of this harness's tool registry; complete through its runtime.
+		await h.session.goalRuntime.completeGoalFromTool();
+		// Returning to the main loop's input wait exits the completed goal and hands the queue the turn.
+		const waiter = h.mode.getUserInput();
+		try {
+			await queuedTurn.promise;
+			// The queued goal's turn is still blocked, so only its delivery can have journaled it.
+			await waitForGoalJournal(h, next);
+			expect(journalGoalEntries(h, next).length).toBeGreaterThan(0);
+		} finally {
+			releaseQueuedTurn.resolve();
+			await releaseInputWaiter(h, waiter);
+		}
+
+		await h.session.waitForIdle();
+		const context = await reopenContext(h);
+		expect(context.mode).toBe("goal");
+		expect(goalFromModeData(context.modeData)?.objective).toBe(next);
+	}, 15_000);
+
+	it("leaves an undelivered queued goal out of the journal, so a restart restores no goal", async () => {
+		const next = "An objective whose delivery never starts.";
+		h.session.agent.streamFn = createMockModel({
+			responses: [{ content: ["Idle after the failed handoff."] }],
+		}).stream;
+		await submit(h, `/goal set ${ACTIVE}`);
+		await submit(h, `/goal-queue ${next}`);
+		const dropped = vi.spyOn(h.session, "startQueuedGoal").mockRejectedValue(new PromptDroppedError());
+		// The goal tool is not part of this harness's tool registry; complete through its runtime.
+		await h.session.goalRuntime.completeGoalFromTool();
+		// Returning to the main loop's input wait exits the completed goal and attempts the handoff.
+		const waiter = h.mode.getUserInput();
+		try {
+			await waitForRows(h, /Goal start failed/);
+		} finally {
+			dropped.mockRestore();
+			await releaseInputWaiter(h, waiter);
+		}
+
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect(journalGoalEntries(h, next)).toHaveLength(0);
+		const context = await reopenContext(h);
+		expect(context.mode).toBe("none");
+		expect(goalFromModeData(context.modeData)).toBeUndefined();
+	}, 15_000);
 });

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as agentCore from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context } from "@oh-my-pi/pi-ai";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
@@ -58,6 +59,94 @@ function expectCompactedRequest(context: Context, summary: string): void {
 	expect(requestText).not.toContain(OBJECTIVE_MARKER);
 	expect(requestText).not.toContain("Current session goal (verbatim):");
 }
+
+describe("AgentSession task-goal delivery", () => {
+	it.each(["clear", "replace"] as const)("can %s a dequeued goal before its request starts", async action => {
+		const previous = "Already delivered goal";
+		const recalled = "Withdraw this queued goal";
+		const replacement = "Replacement goal";
+		const companion = "Context for the recalled goal";
+		const firstRequest = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const atGate = Promise.withResolvers<Context>();
+		const releaseGate = Promise.withResolvers<void>();
+		vi.spyOn(agentCore, "instrumentedCompleteSimple").mockResolvedValue(createAssistantMessage("No verdict."));
+		const sessionManager = SessionManager.inMemory(h.dir.path());
+		const extensionRunner = await h.extensions(pi => {
+			pi.on("before_agent_start", event => {
+				if (!event.prompt.includes(recalled)) return;
+				return {
+					systemPrompt: [...event.systemPrompt, recalled],
+					message: { customType: "recalled-goal-context", content: companion, display: false },
+				};
+			});
+		}, sessionManager);
+		const { session, agent, mock } = h.create({
+			sessionManager,
+			extensionRunner,
+			mock: {
+				responses: [
+					async () => {
+						firstRequest.resolve();
+						await releaseFirst.promise;
+						return { content: ["Initial goal response"] };
+					},
+					{ content: ["Replacement response"] },
+				],
+			},
+		});
+		agent.setSteeringMode("all");
+		const removeGate = agent.addBeforeModelCall(async context => {
+			if (!context.messages.some(message => textOf(message).includes(recalled))) return;
+			atGate.resolve(context);
+			await releaseGate.promise;
+		});
+		const running = session.setTaskGoal(previous);
+		try {
+			await firstRequest.promise;
+			await session.setTaskGoal(recalled, "steer");
+			const unrelated = "Keep the independent steer";
+			if (action === "clear") await session.steer(unrelated);
+			releaseFirst.resolve();
+			const staleRequest = await atGate.promise;
+			expect(staleRequest.systemPrompt).toContain(recalled);
+			expect(staleRequest.messages.map(textOf).join("\n")).toContain(companion);
+			expect(agent.peekSteeringQueue()).toEqual([]);
+			expect(agent.peekDeliveringMessages("steering").map(textOf)).toContain(recalled);
+
+			if (action === "clear") session.clearTaskGoal();
+			else await session.setTaskGoal(replacement, "steer");
+			releaseGate.resolve();
+			await running;
+			await session.waitForIdle();
+
+			expect(mock.calls).toHaveLength(2);
+			for (const call of mock.calls) {
+				const sent = call.context.messages.map(textOf);
+				expect(sent).toContain(previous);
+				expect(sent).not.toContain(recalled);
+				expect(sent).not.toContain(companion);
+				expect(call.context.systemPrompt).not.toContain(recalled);
+			}
+			const transcript = session.messages.map(textOf);
+			expect(transcript).toContain(previous);
+			expect(transcript).not.toContain(recalled);
+			expect(transcript).not.toContain(companion);
+			if (action === "replace") {
+				expect(mock.calls[1]?.context.messages.map(textOf)).toContain(replacement);
+				expect(session.taskGoalState?.objective).toBe(replacement);
+			} else {
+				expect(mock.calls[1]?.context.messages.map(textOf)).toContain(unrelated);
+				expect(session.taskGoalState).toBeUndefined();
+			}
+		} finally {
+			releaseFirst.resolve();
+			releaseGate.resolve();
+			removeGate();
+			session.clearTaskGoal();
+		}
+	});
+});
 
 describe("AgentSession task-goal compaction", () => {
 	it("continues inline automatic compaction without sending the transient setup again", async () => {

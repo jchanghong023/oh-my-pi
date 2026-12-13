@@ -44,7 +44,12 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 				getCommand: () => undefined,
 			},
 		},
-		sessionManager: { putBlob: vi.fn(async () => ({ displayPath: "file:///replacement.png" })) },
+		sessionManager: {
+			getSessionId: () => "mode-attachment-fixture",
+			getLeafId: () => null,
+			putBlob: vi.fn(async () => ({ displayPath: "file:///replacement.png" })),
+		},
+		dialogSignal: new AbortController().signal,
 		focusedAgentId: undefined,
 		collabGuest: undefined,
 		compactionQueuedMessages: [],

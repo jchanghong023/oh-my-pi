@@ -126,6 +126,24 @@ it("adds no snapshot entries when the tree revisits a node", async () => {
 	expect(snapshotEntries().map(entry => entry.id)).toContain(live.manager.getLeafId() ?? "");
 });
 
+it("restores an Eval leaf with live state without appending a hidden snapshot on Undo", async () => {
+	const live = await openProcess(await seedSession(), "exact");
+	const earlier = live.manager.getLeafId()!;
+	appendEval(live.manager, "eval-before-undo");
+	const original = live.manager.getLeafId()!;
+	await live.manager.flush();
+	const file = live.manager.getSessionFile()!;
+	const journal = await Bun.file(file).text();
+	await live.session.navigateTree(earlier);
+
+	await live.session.navigateTree(original, { exactLeaf: true });
+
+	expect(live.manager.getLeafId()).toBe(original);
+	expect(live.session.messages.at(-1)).toMatchObject({ customType: "eval-state-context", display: false });
+	await live.manager.flush();
+	expect(await Bun.file(file).text()).toBe(journal);
+});
+
 /** A switch that rolls back must leave the target session's journal as it found it. */
 it("writes no snapshot into the target of a failed session switch", async () => {
 	const targetFile = await seedSession();

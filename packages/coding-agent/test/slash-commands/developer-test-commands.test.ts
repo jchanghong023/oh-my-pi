@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	BUILTIN_DEVELOPER_TEST_SLASH_COMMANDS,
+	cloudToolPath,
 	parseIncrementalArgs,
 	requiredCloudTool,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-developer-test";
@@ -26,7 +28,8 @@ function createRuntime() {
 	const output = vi.fn();
 	const runtime = {
 		output,
-		settings: { getAgentDir: () => "/tmp/omp-agent" },
+		cwd: process.cwd(),
+		settings: Settings.isolated(),
 	} as unknown as SlashCommandRuntime;
 	return { runtime, output };
 }
@@ -93,6 +96,15 @@ describe("restored Developer Test batch commands", () => {
 
 		expect(result).toEqual({ consumed: true, failed: true });
 		expect(output).toHaveBeenCalledWith(expect.stringContaining('missing required tool "codecovcli"'));
+	});
+
+	it("finds a cloud CLI on the project environment PATH when the process PATH misses it", () => {
+		vi.spyOn(Bun, "which").mockImplementation((_command, options) =>
+			options?.PATH === "/project/bin" ? "/project/bin/codecovcli" : null,
+		);
+
+		expect(cloudToolPath("codecovcli")).toBeNull();
+		expect(cloudToolPath("codecovcli", "/project/bin")).toBe("/project/bin/codecovcli");
 	});
 
 	it("cuts only the --lang option so the request stays byte-for-byte", async () => {

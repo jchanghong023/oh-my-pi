@@ -65,7 +65,7 @@
 - Disabled automatic tool issue reporting (`report_issue`) in all sessions.
 - The intranet system prompt now uses English and explains C Shell startup for EDA projects.
 - On Linux in company intranet mode, agent Bash defaults to `en_US.UTF-8` for csh script compatibility; explicit locale settings and manually entered `!` commands keep their existing behavior.
-- `/new` and `/delete` exit `/vibe`, `/team`, or `/requirements` and stop their workers before opening a new session. Only `/delete` removes the previous session.
+- `/new` and `/delete` exit the active work mode and stop its workers. `/delete` removes the saved session, or keeps the conversation open if there is nothing on disk to delete.
 - Increased the default advisor interruption cooldown from 3 to 10 primary turns.
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
@@ -84,6 +84,78 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+- Multi-step tasks no longer stop at an intermediate JSON report, and reviewers keep findings submitted before their final result.
+- Custom `scan` agents keep their configured request budget. Team follow-up turns honor configured worker budgets, and batches that never launch no longer link to unrelated workers.
+- Refusing a session switch leaves Team and Vibe workers and pending work intact. A new main turn invalidates old goal reviews even while you are viewing a worker.
+- Queued goals are not saved before delivery. Clearing a waiting goal preserves the previous completed goal, and cancelling a history switch preserves a pending supervision request.
+- Stopping a loop or replacing an undelivered goal withdraws only its own messages, even during request preparation, without changing the next message's thinking effort. Unrelated side discussions no longer hold up the next loop step or queued goal.
+- Scheduled prompts preserve extension messages reserved for the next turn.
+- Switching the session in focus cancels draft optimization. A deleted image no longer prevents optimizing the remaining text.
+- Cancelling an unfinished image paste with Escape takes precedence over closing the compact diff, and a pending Enter sees the restored paths before it submits.
+- Work mode shortcuts preserve drafts started after submission. Pasted supervision objectives are sent as typed, and terminal drawing keeps enhanced paste inside the canvas.
+- The compact terminal shows actual file-edit targets and workers being waited on, keeps the latest finished tool rows, and refreshes todos when background Bash finishes.
+- Compact thinking summaries survive replay across compaction. Hidden thinking no longer delays the visible answer, and a paused run does not display final turn time early.
+- The conversation tree shows saved background-tool results, keeps tool details keyboard-accessible without mouse mode, and rewraps long records without repeatedly scanning the same line.
+- Worktree retries rerun first-checkout setup when needed, and revisiting a re-created checkout protects it from another session's cleanup.
+- An incomplete Git worktree registration no longer blocks listing or cleaning other checkouts.
+- Disabling a company provider no longer looks like expired credentials or leaves temporary company model defaults in place. Advisors apply fallback to their own model and do not replay a CodeAgent request after explicit rejection.
+- `--pi` keeps explicitly enabled extension commands and installed package skills without adding model tools; a missing `--tools` argument does not bypass the conflict check.
+- SDK sessions reload their own MCP servers and no longer queue skills whose submission expired while attachments were being prepared.
+- Requirements and solution mode use the session directory when there is no Git repository, and leaving those modes respects the current external thinking setting.
+- `render-system` shows the user-role instructions sent to the model. Linux deployment guidance stays on Linux, and welcome tips reflect your actual shortcuts.
+- OpenWiki refuses to use an outer working copy from a bare repository, refreshes each page from its own baseline, and reports when concurrent source changes leave an update unfinished.
+- Restricted document modes accept ordinary paths to authorized files, and compact previews show the final contents of successful writes even when a later write fails.
+- A failed standalone update with no previous binary retains the verified download and reports its path. Linux installation shows startup errors, and Windows installation recognizes existing PATH entries with a trailing slash.
+- Opening a temporary conversation in collaboration preserves extension data. Backup cleanup reports when it could not check the directory, and the default background service performs its normal startup maintenance.
+- Invalid Todo append requests show a correction example, and `/minireview` suggestions keep the requested review mode.
+- Leaving a numbered Collab2 room now returns a temporary conversation to its messages and model instead of starting empty.
+- Developer Test now runs when `glob` or `todo` is unavailable, using `bash` and an in-message stage declaration instead.
+- A verification run that already reported its result in the last turn is no longer asked for another answer.
+- A report whose schema legitimately includes a top-level `data` field is no longer rejected as malformed.
+- Hiding turn statistics no longer hides the copy-answer button.
+- The conversation tree keeps tool details visible in short windows and uses only `Shift+Up` and `Shift+Down` as scroll shortcuts.
+- Restoring a session saved with a bare company model name stops instead of switching providers when company credentials are unavailable.
+- A `models.yml` endpoint override now applies to the built-in Ascend models on Windows.
+- A rejected CodeAgent login no longer replays the same request; recovery continues only with later requests.
+- Re-enabling a company model during a session now restores the default model roles without a restart.
+- Pressing F5 while a CodeAgent request is running now stops the old request instead of letting it finish in the background.
+- Closing a numbered Collab2 room and immediately reusing its number no longer reports the number as in use.
+- Mini review now completes without the `yield` tool by reporting findings and the verdict in its final message.
+- An independent side discussion no longer blocks the next queued goal.
+- A custom plan-mode shortcut is no longer taken over by the default `Alt+E` thinking shortcut.
+- A late prompt-optimization result no longer replaces a new draft that happens to have the same text.
+- Restricted `--pi` sessions no longer gain a hidden `think` tool after a model switch, and combining `--pi` with `--output-schema` now reports the conflict instead of adding a seventh tool.
+- A queued goal that is never delivered no longer reappears after restarting the session.
+- Compact mode now labels a paused run as waiting for advisor review instead of showing the model stage.
+- Compact mode no longer truncates a file-edit preview when the available space fits it.
+- Leaving a session no longer deletes another session's checkout recreated at the same path.
+- Standalone builds for programs that do not use the terminal drawing canvas no longer fail.
+- A brief intranet Modules outage no longer drops a running Bash session's loaded environment.
+- A failed intranet Modules load no longer leaves a shell with only part of its environment applied.
+- Retrying `/wt` after a failed directory change now runs the checkout's post-checkout setup instead of skipping it.
+- Reinstalling now detects a running instance started from the retained download that the recovery instructions tell you to run.
+- Uninstall now checks for a running installer before removing any files.
+- A Windows update no longer asks to close sessions started from the newly installed binary.
+- Updates now detect a running instance started from a downloaded file with a non-standard name.
+- Spotlight compaction can use a later Cloud login when access for the first login is already known to be denied.
+- On Windows, shipped Superpowers scripts now find Git Bash installed through Scoop.
+- Developer Test cloud checks now find tools loaded by the project's direnv environment.
+- Cloud test fix instructions no longer require batch delegation when `task.batch` is off.
+- Interrupting a JavaScript Eval cell no longer drops its final output lines.
+- A JavaScript Eval cell whose output block is too large to transfer now reports failure instead of success.
+- In the sketch canvas, pressing Enter after clicking a toolbar button submits the drawing instead of repeating that button.
+- TermDRAW now returns draft attachments when an approval dialog prevents it from opening.
+- `omp worktree clear --all` leaves shared checkouts intact even under a configured worktree directory.
+- Opening `/sketch` with images in the draft keeps them local instead of sending a chat message.
+- Cancelling a Bash command or reaching its timeout stops waiting for an unresponsive intranet Modules path.
+- Automatic session restore stops on invalid company credentials instead of starting a new chat with another provider.
+- `--pi` runs explicitly requested extensions and hooks without exposing their tools.
+- Scheduled prompts no longer resume manually paused `/task-goal` supervision.
+- Clearing or replacing a queued task goal and cancelling a queued schedule also withdraw their input during request preparation.
+- `/loopn` continues in the same conversation when `/loop` is configured to reset.
+- Independent in-memory SDK Teams with the same session ID no longer stop one another's workers.
+- Linux intranet Python Eval leaves time to try other interpreters if the preferred Python hangs.
+- Company intranet mode now blocks plugin update checks, upgrades, and marketplace refreshes from both the command line and `/marketplace`.
 - Compact mode shows numbered writes alongside edits, uses the available height, and reflects batch formatting. Restored writes also recognize home-relative paths and label submitted or truncated previews.
 - `omp --pi` now keeps the six-tool surface (`read`, `bash`, `edit`, `write`, `task`, `wait`) and the shorter base prompt while loading project context, skills, rules, and `APPEND_SYSTEM.md`; `task`/`wait` add subagent delegation without communication tools, prompt and append overrides are accepted, while `--tools`, `--no-tools`, and `--plan-yolo` conflict with the fixed tool surface.
 - An `ask` request that times out without an answer now shows its result text in collaboration Web views and exports.
@@ -98,7 +170,6 @@
 - Forking an SDK session while Team mode is active now suspends and restores Team like new/branch, instead of being blocked.
 - The Linux standalone installer no longer force-closes running OMP sessions; it warns and continues, and running sessions keep the old executable until restart.
 - Closing a numbered collab room now delivers already-queued frames to guests before they return to their local session.
-- Restored browser chrome-dialog helpers (`chromeDialogs`, `answerChromeDialog`, `allowDownloads`) across the tool actions, browser preludes, relay bridge, and prompts.
 
 - Compaction no longer injects the `/task-goal` objective into model requests; the supervisor still uses the in-memory goal. Escape can pause a review without discarding a command draft.
 - On Windows, a failed session append no longer truncates a replacement session file while rolling back partial bytes.
@@ -200,7 +271,7 @@
 - Public Spotlight uses `STENCIL_CLOUD_API_KEY` or cloud OAuth; custom gateways continue to use `STENCIL_API_KEY`.
 - Ascend requests use verified HTTPS.
 - Browser Act refuses stale targets after a tab navigates or another snapshot replaces the judged snapshot.
-- Browser download waits honor Chrome's existing automatic-download settings. Browser scripts cannot control browser-wide Chrome dialogs or change download permissions.
+- Waiting for a download honors Chrome's existing settings. With Chrome relay connected, you can explicitly allow multiple downloads for a site when the extension has permission. On macOS, Accessibility access lets OMP list and answer Chrome popups over visible or relayed tabs.
 - With linked ancestors, LSP rename reports that the link moved rather than its target.
 - JS Eval completes when native code writes stdout without a trailing newline.
 - MCP reconnects established HTTP event listeners even when they have no event ID.

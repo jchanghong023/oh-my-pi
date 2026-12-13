@@ -15,6 +15,7 @@ import * as secrets from "@oh-my-pi/pi-coding-agent/secrets";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getActiveProfile, getConfigRootDir, setProfile } from "@oh-my-pi/pi-utils/dirs";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -237,7 +238,7 @@ describe("createAgentSession session storage isolation", () => {
 		expect(registry.get("revived-worker")).toBeUndefined();
 	});
 
-	it("closing one SDK session releases its adopted workers without closing another project's workers", async () => {
+	async function verifyScopedWorkerClose(transition: "an explicit new session" | "a lease-conflict continuation") {
 		const a = setup();
 		const b = setup();
 		const registry = AgentRegistry.global();
@@ -266,11 +267,37 @@ describe("createAgentSession session storage isolation", () => {
 			return worker;
 		}
 		try {
-			const aSession = await open(a, { agentId: "sdk-close-a" });
+			let contested: { id: string; file: string; journal: string } | undefined;
+			let aManager: SessionManager | undefined;
+			if (transition === "a lease-conflict continuation") {
+				const seeded = SessionManager.create(a.cwd, path.join(a.agentDir, "sessions"));
+				seeded.appendMessage({ role: "user", content: "Existing conversation", timestamp: 1 });
+				await seeded.ensureOnDisk();
+				const file = seeded.getSessionFile()!;
+				contested = { id: seeded.getSessionId(), file, journal: await Bun.file(file).text() };
+				await seeded.close();
+				const takenId = contested.id;
+				const storage = new (class extends FileSessionStorage {
+					override claimSession(id: string, sessionFile: string): (() => void) | null {
+						return id === takenId ? null : super.claimSession(id, sessionFile);
+					}
+				})();
+				aManager = await SessionManager.open(file, path.dirname(file), storage);
+			}
+			const aSession = await open(a, { agentId: "sdk-close-a", ...(aManager ? { sessionManager: aManager } : {}) });
 			const bSession = await open(b, { agentId: "sdk-close-b" });
 			const aWorker = await adopt(a, aSession, "sdk-close-a", "sdk-close-a-worker");
 			const bWorker = await adopt(b, bSession, "sdk-close-b", "sdk-close-b-worker");
-			expect(await aSession.newSession()).toBe(true);
+			if (contested) {
+				expect(aSession.sessionId).toBe(contested.id);
+				aSession.sessionManager.appendMessage({ role: "user", content: "Continue in a sibling", timestamp: 1 });
+				await aSession.sessionManager.flush();
+				expect(aSession.sessionId).not.toBe(contested.id);
+				expect(await Bun.file(contested.file).text()).toBe(contested.journal);
+				expect(await Bun.file(aSession.sessionFile!).text()).toContain("Continue in a sibling");
+			} else {
+				expect(await aSession.newSession()).toBe(true);
+			}
 			const currentAWorker = await adopt(a, aSession, "sdk-close-a", "sdk-close-a-current-worker");
 
 			await aSession.dispose();
@@ -286,7 +313,12 @@ describe("createAgentSession session storage isolation", () => {
 		} finally {
 			for (const session of sessions.reverse()) await session.dispose();
 		}
-	});
+	}
+
+	it.each(["an explicit new session", "a lease-conflict continuation"] as const)(
+		"closing one SDK session after %s releases only its adopted workers",
+		verifyScopedWorkerClose,
+	);
 
 	it("wires the discovered TTSR manager into the created session", async () => {
 		const { options } = setup();

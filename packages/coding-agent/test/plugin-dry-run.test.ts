@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type PluginCommandArgs, runPluginCommand } from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
+import Plugin from "@oh-my-pi/pi-coding-agent/commands/plugin";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -144,6 +145,22 @@ describe("plugin --dry-run beyond install, uninstall and link", () => {
 			exit.mockRestore();
 		}
 	}
+
+	test.each([
+		{ args: ["upgrade"] },
+		{ args: ["upgrade", PLUGIN_ID, "remote-pkg", "--dry-run"] },
+		{ args: ["marketplace", "update", "fixmkt"] },
+	])("rejects intranet plugin updates without changing state (%j)", async ({ args }) => {
+		spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
+		const before = await snapshotTree(root);
+
+		await refused(
+			() => new Plugin([...args], CLI_CONFIG).run(),
+			"OMP cannot check for or install plugin updates in offline mode.",
+		);
+
+		expect(await snapshotTree(root)).toEqual(before);
+	});
 
 	test.each(["named", "all", "update command"] as const)(
 		"previews upgrades without editing plugin state (%s)",

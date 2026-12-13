@@ -11,6 +11,7 @@ import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
 	filterAvailableModelsByEnabledPatterns,
+	findUnavailableCompanySelector,
 	type ModelLookupRegistry,
 	parseModelPattern,
 	pickDefaultAvailableModel,
@@ -37,6 +38,7 @@ import {
 	formatModelStringWithRouting,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { DEFAULT_MODEL_ROLE_ALIAS, LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import * as companyProvider from "@oh-my-pi/pi-coding-agent/config/company-provider";
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -714,6 +716,44 @@ describe("resolveModelOverrideWithAuthFallback", () => {
 		);
 		expect(result.model).toBe(parent);
 	});
+});
+
+describe("findUnavailableCompanySelector", () => {
+	const AUTH_ERROR = "Company provider unavailable: invalid Claude configuration.";
+	const GLM = "GLM-5.3-public";
+	const QWEN = "Qwen3.8-27B";
+	const EXPLICIT_GLM = `company/${GLM}`;
+
+	const withCompanyError = async (run: () => Promise<void> | void) => {
+		const spy = vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(AUTH_ERROR);
+		try {
+			await run();
+		} finally {
+			spy.mockRestore();
+		}
+	};
+
+	test("blocks a saved bare company ID, not an ambiguous configured pattern", () =>
+		withCompanyError(() => {
+			expect(findUnavailableCompanySelector([GLM, SONNET], { saved: true })).toEqual({
+				index: 0,
+				selector: GLM,
+				error: AUTH_ERROR,
+			});
+			expect(findUnavailableCompanySelector([`${QWEN}:xhigh`, SONNET], { saved: true })).toMatchObject({ index: 0 });
+			expect(findUnavailableCompanySelector([GLM, SONNET])).toBeUndefined();
+			expect(findUnavailableCompanySelector([SONNET, EXPLICIT_GLM])).toMatchObject({ index: 1 });
+		}));
+
+	test("keeps explicit provider disablement and enabledModels scope", () =>
+		withCompanyError(() => {
+			const disabled = Settings.isolated({ disabledProviders: ["company"] });
+			expect(findUnavailableCompanySelector([GLM], { settings: disabled, saved: true })).toBeUndefined();
+			const scoped = Settings.isolated({ enabledModels: [SONNET] });
+			expect(
+				findUnavailableCompanySelector([EXPLICIT_GLM], { settings: scoped, scopeCatalog: () => [sonnet] }),
+			).toBeUndefined();
+		}));
 });
 
 describe("resolveExactModelIdentity", () => {

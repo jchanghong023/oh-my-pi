@@ -174,6 +174,22 @@ describe("ModelRegistry", () => {
 		},
 	);
 
+	test.skipIf(process.platform !== "win32")(
+		"fork regression: an override-only Ascend provider baseUrl redirects the built-in roster",
+		async () => {
+			const restore = clearEnv(["OMP_OFFLINE", "ASCEND_API_KEY"]);
+			try {
+				const gateway = "https://ascend-gateway.example.com/v1";
+				const registry = create({ ascend: { baseUrl: gateway } }, { cacheDbPath: cacheDb });
+				const rows = registry.getAll().filter(model => model.provider === "ascend");
+				expect(rows.length).toBeGreaterThan(0);
+				expect(new Set(rows.map(model => model.baseUrl))).toEqual(new Set([gateway]));
+			} finally {
+				restore();
+			}
+		},
+	);
+
 	async function createFromYaml(providers: Providers): Promise<ModelRegistry> {
 		const modelsPath = path.join(tempDir, "models.yml");
 		await Bun.write(modelsPath, Bun.YAML.stringify({ providers }));

@@ -123,9 +123,16 @@ test("embeds a loader in a renamed OpenTUI chunk, not in a similarly named packa
 	expect(await build.outputs.find(output => output.kind === "asset")?.text()).toBe("fixture library bytes");
 });
 
-test("fails a standalone build that never triggers the OpenTUI load hook and removes the executable", async () => {
+test("keeps a standalone build that does not include OpenTUI", async () => {
+	await using dir = await TempDir.create("omp-opentui-absent-");
+	const build = await buildFixture(dir, {}, { compile: true, entry: "console.log('no drawing');" });
+	expect(build.success, build.logs.map(log => log.message).join("\n")).toBe(true);
+	expect((await fs.stat(probeExecutable(dir))).isFile()).toBe(true);
+}, 30_000);
+
+test("fails a standalone build whose OpenTUI loader binding is missing and removes the executable", async () => {
 	await using dir = await TempDir.create("omp-opentui-missing-");
-	await expect(buildFixture(dir, {}, { compile: true, entry: "console.log('no loader');" })).rejects.toThrow(
+	await expect(buildFixture(dir, { "renamed-loader.js": "export {};" }, { compile: true })).rejects.toThrow(
 		"no loader binding found in @opentui/core",
 	);
 	await expect(fs.stat(probeExecutable(dir))).rejects.toMatchObject({ code: "ENOENT" });

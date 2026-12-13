@@ -207,6 +207,69 @@ describe("Vibe worker reports", () => {
 		}
 	});
 
+	it("honors a Team scout's configured request budget on spawn and after vibe_send", async () => {
+		const cwd = workspace.join("home", "work");
+		await Bun.write(workspace.join("home", "work", "scout.txt"), "Local route evidence");
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("mock", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, workspace.join("models.yml"));
+		let requests = 0;
+		let report = "Initial findings at the configured limit";
+		const mock = createMockModel({
+			handler: (_context, options) => {
+				if (options?.toolChoice === "none") return { content: [report] };
+				if (++requests > 6) return { content: ["Scout kept exploring past the configured limit."] };
+				return { content: [{ type: "toolCall", name: "read", arguments: { path: "scout.txt" } }] };
+			},
+		});
+		using _model = vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([mock]);
+		const parent = vibeParent(workspace.manager, {
+			cwd,
+			getAgentId: () => "TeamBudgetDirector",
+			getVibeModeState: () => ({ enabled: true, workModeId: "team" }),
+			authStorage,
+			modelRegistry,
+			settings: quietWorkerSettings({
+				modelRoles: { default: "mock/mock-model", smol: "mock/mock-model" },
+				"model.toolCallLoopGuard.enabled": false,
+				"task.workerThreads": 0,
+				"task.agentSoftRequestBudget": { scout: 2 },
+				"tools.approvalMode": "yolo",
+			}),
+		});
+		const registry = VibeSessionRegistry.global();
+		let workerId: string | undefined;
+		try {
+			const spawned = await new VibeSpawnTool(parent, "team").execute("spawn", {
+				cli: "scout",
+				prompt: "Check the route.",
+			});
+			const id = spawned.details?.spawned?.id;
+			if (!id) throw new Error("Team did not spawn a scout.");
+			workerId = id;
+			const expectBudgetReport = async () => {
+				const result = await registry.wait(parent, { sessions: [id] });
+				expect(result.settled).toEqual([
+					expect.objectContaining({ id, status: "completed", resultText: expect.stringContaining(report) }),
+				]);
+				expect(requests).toBe(3);
+			};
+			await expectBudgetReport();
+
+			requests = 0;
+			report = "Follow-up findings at the configured limit";
+			await new VibeSendTool(parent).execute("follow-up", { session: id, message: "Check that evidence again." });
+			await expectBudgetReport();
+		} finally {
+			try {
+				if (workerId) await registry.kill(parent, workerId);
+			} finally {
+				VibeSessionRegistry.resetGlobalForTests();
+				authStorage.close();
+			}
+		}
+	});
+
 	it.each([
 		["vibe", undefined, "fast"],
 		["team", "team", "minireviewer"],

@@ -293,6 +293,57 @@ describe("runSubprocess soft request budget", () => {
 		}
 	});
 
+	it("lets a project-defined scan finish beyond the bundled scan limit", async () => {
+		const output = "The route and its owner are both verified.";
+		const fake = scoutSession((handle, index) => {
+			if (index !== 1) return;
+			for (let request = 1; request < 8 && handle.aborts === 0; request++) {
+				handle.say(assistantText(`exploring ${request}`));
+			}
+			if (handle.aborts === 0) handle.say(assistantText(output));
+		});
+
+		const result = await runScout("ProjectScan", fake, {
+			agent: { ...scanAgent, source: "project" },
+			settings: Settings.isolated({ "task.softRequestBudget": 10 }),
+		});
+
+		expect(fake.sentUserMessages).toEqual([]);
+		expect(fake.prompts).toHaveLength(1);
+		expect(result).toMatchObject({ exitCode: 0, requests: 8, output });
+	});
+
+	it("delivers a scan wrap-up whose reply still asks for a tool", async () => {
+		let explored = 0;
+		const fake = scoutSession((handle, index) => {
+			if (index === 1) {
+				while (handle.aborts === 0 && explored < 10) {
+					explored += 1;
+					handle.say(assistantText(`exploring ${explored}`));
+				}
+				return;
+			}
+			// The wrap-up turn runs no tools, so the report's text is the result even when the
+			// model also emitted a tool call.
+			handle.say({
+				role: "assistant",
+				content: [
+					{ type: "text", text: "The route exists; ownership is unverified." },
+					{ type: "toolCall", id: "tool-wrap-up-yield", name: "yield", arguments: { data: { report: "x" } } },
+				],
+				stopReason: "toolUse",
+			});
+		});
+		const result = await runScout("ToolCallScan", fake, { agent: scanAgent, settings: Settings.isolated() });
+
+		expect(fake.prompts).toHaveLength(2);
+		expect(result).toMatchObject({
+			exitCode: 0,
+			aborted: false,
+			output: "The route exists; ownership is unverified.",
+		});
+	});
+
 	it("does not start a scan wrap-up when a caller cancels at the budget stop", async () => {
 		const controller = new AbortController();
 		const fake = scoutSession(

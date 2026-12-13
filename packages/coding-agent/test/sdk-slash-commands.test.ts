@@ -1,5 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -18,8 +19,10 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { VibeScreenSnapshot } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { WORK_MODES } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
+import { getMCPConfigPath } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const excludedCommands = ["move", "wt", "worktree", "settings", "vibe", "requirements", "termdraw"];
@@ -111,6 +114,159 @@ describe("SDK slash commands", () => {
 		expect(calls).toHaveLength(0);
 		expect(session.agent.state.messages).toEqual([]);
 	});
+
+	it("omits terminal-only MCP operations and their server names from SDK completion", async () => {
+		await using kit = new LeanSessionKit("@pi-sdk-slash-mcp-completion-");
+		const cwd = kit.dir.join("project");
+		await Bun.write(
+			getMCPConfigPath("project", cwd),
+			JSON.stringify({ mcpServers: { sdk_completion: { command: process.execPath, args: [] } } }),
+		);
+		const commands = await createSessionCommands(await kit.start({ cwd }));
+		const subcommands = commands.getAvailableCommands().find(command => command.name === "mcp")!.subcommands!;
+		for (const verb of ["reconnect", "unauth", "notifications"]) {
+			expect(subcommands.some(command => command.name === verb)).toBe(false);
+			expect(await commands.complete(`/mcp ${verb}`)).toEqual([]);
+			expect(await commands.complete(`/mcp ${verb} sdk_`)).toEqual([]);
+		}
+		expect((await commands.complete("/mcp test sdk_")).map(item => item.label)).toEqual(["sdk_completion"]);
+	});
+
+	it("reloads the SDK session's owned MCP tools and rejects reload with MCP disabled", async () => {
+		await using kit = new LeanSessionKit("@pi-sdk-slash-mcp-", { keys: ["anthropic"] });
+		const cwd = kit.dir.join("project");
+		const config = getMCPConfigPath("project", cwd);
+		const fixture = path.join(import.meta.dir, "fixtures", "readiness-mcp.ts");
+		const writeServer = (marker: string) =>
+			Bun.write(
+				config,
+				JSON.stringify({
+					mcpServers: {
+						sdk_reload: { type: "stdio", command: process.execPath, args: [fixture], env: { SRV_NAME: marker } },
+					},
+				}),
+			);
+		const home = spyOn(os, "homedir").mockReturnValue(kit.dir.path());
+		try {
+			await writeServer("before");
+			const { session, mcpManager } = await kit.create({
+				cwd,
+				enableMCP: true,
+				settings: Settings.isolated({
+					"mcp.shared": false,
+					"mcp.allowedServers": ["sdk_reload"],
+					"mcp.startupTimeoutMs": 0,
+				}),
+			});
+			const commands = await createSessionCommands(session, { mcpManager });
+			const catalog = () => commands.getAvailableCommands().find(command => command.name === "mcp")!.subcommands!;
+			expect(catalog().map(command => command.name)).toContain("reload");
+			expect((await commands.complete("/mcp rel")).map(item => item.label)).toEqual(["reload"]);
+			const tools = () => session.getAllToolNames();
+			expect(tools()).toContain("mcp__sdk_reload_before_marker");
+			await writeServer("after");
+			expect(await commands.submit("/mcp reload")).toEqual({
+				agentInvoked: false,
+				output: ["MCP runtime reloaded."],
+			});
+			expect(tools()).toContain("mcp__sdk_reload_after_marker");
+			expect(tools()).not.toContain("mcp__sdk_reload_before_marker");
+
+			const disabled = await createSessionCommands(await kit.start());
+			expect(
+				disabled.getAvailableCommands().find(command => command.name === "mcp")?.subcommands,
+			).not.toContainEqual(expect.objectContaining({ name: "reload" }));
+			expect(await disabled.complete("/mcp rel")).toEqual([]);
+			expect(await disabled.submit("/mcp reload")).toEqual({
+				agentInvoked: false,
+				output: ["MCP reload is unavailable in this session."],
+				failed: true,
+			});
+		} finally {
+			home.mockRestore();
+		}
+	});
+
+	it.each([
+		{ streamingBehavior: "steer", alreadyStreaming: true },
+		{ streamingBehavior: "followUp", alreadyStreaming: true },
+		{ streamingBehavior: "aside", alreadyStreaming: true },
+		{ streamingBehavior: "steer", alreadyStreaming: false },
+	] as const)(
+		"does not queue a superseded skill after attachment preparation ($streamingBehavior; already streaming: $alreadyStreaming)",
+		async ({ streamingBehavior, alreadyStreaming }) => {
+			await using kit = new LeanSessionKit("@pi-sdk-slash-stale-skill-", { keys: ["anthropic"] });
+			const cwd = kit.dir.path();
+			await writeSkill(cwd, "superseded", "Use the superseded instructions.");
+			const { session } = await startSession(kit, {
+				cwd,
+				skills: undefined,
+				settings: Settings.isolated({
+					"skills.enableSkillCommands": true,
+					"skills.includeSkills": ["superseded"],
+				}),
+			});
+			const running = Promise.withResolvers<void>();
+			const finishTurn = Promise.withResolvers<void>();
+			session.agent.streamFn = createMockModel({
+				handler: async () => {
+					running.resolve();
+					await finishTurn.promise;
+					return { content: ["Done"] };
+				},
+			}).stream;
+			const preparing = Promise.withResolvers<void>();
+			const finishPreparation = Promise.withResolvers<void>();
+			const normalize = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+				if (images?.length) {
+					preparing.resolve();
+					await finishPreparation.promise;
+				}
+				return images;
+			});
+			const commands = await createSessionCommands(session);
+			let initial = alreadyStreaming ? session.prompt("Keep generating.") : undefined;
+			let current = true;
+			let admitted = false;
+			let queued = false;
+			try {
+				if (initial) await running.promise;
+				const submission = commands.submit("/skill:superseded", {
+					images: [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+					streamingBehavior,
+					isStillCurrent: () => current,
+					onPromptAdmitted: () => {
+						admitted = true;
+					},
+					onPromptQueued: () => {
+						queued = true;
+					},
+				});
+				await Promise.race([
+					preparing.promise,
+					submission.then(() => {
+						throw new Error("Skill returned before preparing the attachment");
+					}),
+				]);
+				if (!initial) {
+					initial = session.prompt("Keep generating.");
+					await running.promise;
+				}
+				current = false;
+				finishPreparation.resolve();
+				expect(await submission).toEqual({ agentInvoked: false, output: [] });
+				expect({ admitted, queued }).toEqual({ admitted: false, queued: false });
+				expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [] });
+			} finally {
+				finishPreparation.resolve();
+				finishTurn.resolve();
+				await initial;
+				normalize.mockRestore();
+			}
+			await session.waitForIdle();
+			expect(skillInvocations(session)).toEqual([]);
+		},
+	);
 
 	it("consumes local commands but submits transformed or ordinary prompts once; direct prompt stays literal", async () => {
 		await using kit = new LeanSessionKit("@pi-sdk-slash-dispatch-", { keys: ["anthropic"] });
@@ -407,12 +563,22 @@ describe("SDK slash commands", () => {
 		const projectA = kit.dir.join("project-a");
 		const projectB = kit.dir.join("project-b");
 		await Promise.all([fs.mkdir(projectA), fs.mkdir(projectB)]);
+		const sharedSessionId = crypto.randomUUID();
 		const [a1, a2, b] = await Promise.all(
 			[projectA, projectA, projectB].map(async cwd => {
-				const { session, calls } = await startSession(kit, { cwd, toolNames: ["read", "bash"] });
+				const sessionManager = SessionManager.inMemory(
+					cwd,
+					undefined,
+					cwd === projectA ? { sessionId: sharedSessionId } : undefined,
+				);
+				const { session, calls } = await startSession(kit, { cwd, sessionManager, toolNames: ["read", "bash"] });
 				return { session, calls, ordinaryTools: session.getActiveToolNames().toSorted() };
 			}),
 		);
+		for (const { session } of [a1, a2]) {
+			expect(session.sessionId).toBe(sharedSessionId);
+			expect(session.sessionManager.getSessionFile()).toBeUndefined();
+		}
 
 		type Work = { job: AsyncJob; screens: () => VibeScreenSnapshot[] };
 
@@ -424,9 +590,14 @@ describe("SDK slash commands", () => {
 				getAgentId: () => session.getAgentId() ?? null,
 				getSessionId: () => session.sessionId,
 				getSessionFile: () => session.sessionFile ?? null,
+				getAgentSession: () => session,
 				getSessionSpawns: () => null,
 			};
-			const scope = registry.ownerScope(parent);
+			const scope = registry.ownerScope({
+				...parent,
+				getAgentSession: undefined,
+				parentSessionKey: session.instanceKey,
+			});
 			const manager = session.asyncJobManager!;
 			const jobId = manager.register(
 				"task",
@@ -482,6 +653,29 @@ describe("SDK slash commands", () => {
 		const [a1Work, a2Work, bWork] = await Promise.all([a1, a2, b].map(startWork));
 		await a1Commands!.submit("/team"); // No confirmation channel.
 		expectActive(a1, a1Work!);
+		const elsewhere = SessionManager.create(
+			projectB,
+			kit.dir.join("sessions"),
+			a1.session.sessionManager.getStorage(),
+		);
+		elsewhere.appendMessage({ role: "user", content: "Conversation from project B", timestamp: 1 });
+		await elsewhere.ensureOnDisk();
+		const elsewhereFile = elsewhere.getSessionFile()!;
+		await elsewhere.close();
+		let rejectedProject = false;
+		expect(
+			await a1.session.switchSession(elsewhereFile, {
+				onCwdChange: async targetCwd => {
+					rejectedProject = targetCwd === projectB;
+					return false;
+				},
+			}),
+		).toBe(false);
+		expect(rejectedProject).toBe(true);
+		expect(a1.session.sessionId).toBe(sharedSessionId);
+		expectActive(a1, a1Work!);
+		expectActive(a2, a2Work!);
+		expectActive(b, bWork!);
 		for (const decision of [false, undefined]) {
 			let asked = false;
 			const commands = await createSessionCommands(a1.session, {
@@ -522,6 +716,8 @@ describe("SDK slash commands", () => {
 			switched = await startWork(a1);
 		});
 		expectActive(a1, switched);
+		expectActive(a2, a2Work!);
+		expectActive(b, bWork!);
 
 		await duringConfirmation(a2.session, () => a2.session.dispose());
 		expect(a2.session.isDisposed).toBe(true);

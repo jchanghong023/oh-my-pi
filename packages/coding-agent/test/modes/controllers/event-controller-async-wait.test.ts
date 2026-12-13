@@ -11,6 +11,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -21,7 +22,7 @@ import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import {
 	AGENT_START,
 	agentEnd,
@@ -124,6 +125,38 @@ describe("EventController — run paused on outside work", () => {
 		expect(controller.asyncWaitLabel).toBeUndefined();
 	});
 
+	it("labels a focused mirrored worker's wait without borrowing main's jobs", async () => {
+		let streaming = false;
+		const ctx = createInteractiveModeContext({
+			session: { isRunActive: true, wakeSources: { jobs: ["main-only"], agents: [], queued: false } },
+			viewSession: {
+				instanceKey: "worker-thread:remote",
+				runStartedAt: 1,
+				hasPendingWake: true,
+				get isStreaming() {
+					return streaming;
+				},
+			},
+		});
+		const controller = new EventController(ctx);
+		await controller.handleEvent(yieldedPause());
+		expect(controller.asyncWaitLabel).toBe("Waiting for background work");
+		streaming = true;
+		await controller.handleEvent(AGENT_START);
+		expect(controller.asyncWaitLabel).toBeUndefined();
+	});
+
+	it("names the advisor catch-up wait to the compact dock until it ends", async () => {
+		const { controller } = makeAwaitingContext([]);
+		expect(controller.asyncWaitLabel).toBeUndefined();
+
+		await controller.handleEvent({ type: "advisor_catchup_start", advisors: ["verifier"] });
+		expect(controller.asyncWaitLabel).toBe("Waiting for review by advisor verifier");
+
+		await controller.handleEvent({ type: "advisor_catchup_end" });
+		expect(controller.asyncWaitLabel).toBeUndefined();
+	});
+
 	it("drops a job cancelled without a wake from the row on the next tick", async () => {
 		const { controller, cancel, rowLabel } = makeAwaitingContext(["bg_1", "bg_2"]);
 		await controller.handleEvent(yieldedPause());
@@ -197,7 +230,12 @@ describe("EventController — ending the wait on a real session", () => {
 		const session = new AgentSession({
 			agent,
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"display.showTurnTime": true,
+				"display.showTokenUsage": false,
+			}),
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 			agentId: "Main",
 			asyncJobManager: manager,
@@ -207,7 +245,7 @@ describe("EventController — ending the wait on a real session", () => {
 		cleanups.push(() => gate.resolve("done"));
 		manager.register("bash", "sleep 150", async () => await gate.promise, { ownerId: "Main" });
 
-		const ctx = createInteractiveModeContext({ session, sessionManager });
+		const ctx = createInteractiveModeContext({ session, sessionManager, settings: session.settings });
 		const controller = new EventController(ctx);
 		const events: AgentSessionEvent[] = [];
 		session.subscribe(event => {
@@ -222,9 +260,27 @@ describe("EventController — ending the wait on a real session", () => {
 		expect(mock.calls.length).toBe(1);
 		expect(controller.isAwaitingAsyncWork()).toBe(true);
 
-		await controller.stopAwaitingAsyncWork();
-		await session.waitForRunEnd();
+		const elapsedRows = (view: typeof ctx): string[] =>
+			renderTranscript(view)
+				.join("\n")
+				.match(/Δ [^\s]+/g) ?? [];
 		await controller.runSerialized(async () => {});
+		expect(elapsedRows(ctx)).toEqual([]);
+
+		const time = Date.now() + 2_000;
+		const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+		try {
+			await controller.stopAwaitingAsyncWork();
+			await session.waitForRunEnd();
+			await controller.runSerialized(async () => {});
+		} finally {
+			clock.mockRestore();
+		}
+		const completed = elapsedRows(ctx);
+		expect(completed).toHaveLength(1);
+		const replay = createInteractiveModeContext({ session, sessionManager, settings: session.settings });
+		new UiHelpers(replay).renderSessionContext(session.buildTranscriptSessionContext());
+		expect(elapsedRows(replay)).toEqual(completed);
 		expect(session.isRunActive).toBe(false);
 		expect(ends()).toBe(1);
 		expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("1 background job"));

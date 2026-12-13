@@ -2,14 +2,22 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
+	checkPythonKernelAvailability,
+	getCachedPythonKernelAvailability,
+} from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
+import * as pyRuntime from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
+import * as piUtils from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
+
+const {
 	enumerateEvalPythonRuntimes,
 	enumeratePythonRuntimes,
 	filterEnv,
 	resolveExplicitPythonRuntime,
 	resolvePythonRuntime,
-} from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
-import * as piUtils from "@oh-my-pi/pi-utils";
+} = pyRuntime;
 
 describe("Python gateway environment filtering", () => {
 	it("keeps allowlisted and XDG/LC/PI-prefixed variables, drops secrets and unknowns", () => {
@@ -70,6 +78,7 @@ describe("enumeratePythonRuntimes", () => {
 		stubDiscovery({ python: [systemPy] }, [managedPy]);
 		const runtimes = enumeratePythonRuntimes(work, { PATH: usrBin });
 		expect(runtimes.map(r => r.pythonPath)).toEqual([managedPy, systemPy]);
+		expect(runtimes.map(r => r.reserveFallbackTime)).toEqual([undefined, undefined]);
 		const [managed, system] = runtimes;
 		expect(managed.venvPath).toBe(managedDir);
 		expect(managed.env.VIRTUAL_ENV).toBe(managedDir);
@@ -130,6 +139,7 @@ describe("enumeratePythonRuntimes", () => {
 		const explicitPy = p("custom", "python3.13");
 		const runtime = resolveExplicitPythonRuntime(explicitPy, work, { PATH: usrBin });
 		expect(runtime.pythonPath).toBe(explicitPy);
+		expect(runtime.reserveFallbackTime).toBeUndefined();
 		expect(runtime.venvPath).toBeUndefined();
 		expect(runtime.env.PATH).toBe(usrBin);
 	});
@@ -169,6 +179,54 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 
 	const companyPy = "/software/public/python/3.11.4/bin/python3.11";
 
+	it.skipIf(process.platform !== "linux")("selects a compatible Python when the company preset hangs", async () => {
+		const cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-python-probe-"));
+		const preset = path.join(cwd, "preset");
+		const fallback = path.join(cwd, "python3");
+		try {
+			await fs.promises.writeFile(preset, '#!/bin/sh\nkill -STOP "$$"\n', { mode: 0o700 });
+			await fs.promises.writeFile(fallback, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+			const settings = Settings.isolated();
+			const runtimes = (() => {
+				const offline = vi.spyOn(dirs, "isCompanyOffline").mockReturnValue(true);
+				const managed = vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(path.join(cwd, "managed"));
+				const which = vi
+					.spyOn(piUtils, "$whichAll")
+					.mockImplementation(bin => (bin === "python3" ? [fallback] : []));
+				const exists = vi.spyOn(fs, "existsSync").mockImplementation(candidate => candidate === companyPy);
+				try {
+					return enumerateEvalPythonRuntimes(cwd, { VIRTUAL_ENV: path.join(cwd, "no-venv") });
+				} finally {
+					exists.mockRestore();
+					which.mockRestore();
+					managed.mockRestore();
+					offline.mockRestore();
+				}
+			})();
+			expect(runtimes.map(runtime => runtime.pythonPath)).toEqual([companyPy, fallback]);
+			expect(runtimes.map(runtime => runtime.reserveFallbackTime)).toEqual([true, undefined]);
+			// The reservation must survive copying the preset's environment.
+			const discovery = vi
+				.spyOn(pyRuntime, "enumerateEvalPythonRuntimes")
+				.mockReturnValue([{ ...runtimes[0], pythonPath: preset, env: { ...runtimes[0].env } }, runtimes[1]]);
+			const availability = checkPythonKernelAvailability(cwd, undefined, {
+				forceProbe: true,
+				settings,
+				timeoutMs: 1_000,
+			});
+			discovery.mockRestore();
+
+			expect(await availability).toMatchObject({ ok: true, pythonPath: fallback });
+			expect(getCachedPythonKernelAvailability(cwd, undefined, settings)).toMatchObject({
+				ok: true,
+				pythonPath: fallback,
+			});
+		} finally {
+			await fs.promises.rm(cwd, { recursive: true, force: true });
+		}
+	});
+
 	it("cleans automatic fallbacks while the preset leads and venvs keep their env", () => {
 		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
 		Object.defineProperty(process, "platform", { ...platformDescriptor, value: "linux" });
@@ -201,6 +259,7 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 			const runtimes = enumerateEvalPythonRuntimes(workDir, baseEnv);
 
 			expect(runtimes.map(runtime => runtime.pythonPath)).toEqual([companyPy, venvPy, managedPy, systemPy]);
+			expect(runtimes.map(runtime => runtime.reserveFallbackTime)).toEqual([true, undefined, undefined, undefined]);
 			const [preset, venv, managed, system] = runtimes;
 			// The preset and PATH fallbacks lose the unrelated venv's dirty env.
 			for (const cleaned of [preset, system]) {

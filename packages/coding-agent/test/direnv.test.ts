@@ -123,7 +123,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		await allowedEnvrc(
 			root,
 			"export PATH='E:\\keep one;F:\\drop;G:\\keep two' MANPATH='F:\\man'\n" +
-				"PATH_add bin 'D:/tools/../tools/bin'\n" +
+				"PATH_add bin 'D:/tools/../tools/bin' '/d/msys tools' '/mnt/f/mnt tools'\n" +
 				"PATH_rm 'F:*drop'\n" +
 				"export EXTRA_PATH='D:\\old;G:\\drop;G:\\other'\n" +
 				"path_add EXTRA_PATH 'E:\\new'\n" +
@@ -134,6 +134,9 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		expect(diff?.set.PATH?.split(path.delimiter)).toEqual([
 			path.join(root, "bin"),
 			"D:\\tools\\bin",
+			// MSYS drive aliases name their own drive, not the project's.
+			"D:\\msys tools",
+			"F:\\mnt tools",
 			"E:\\keep one",
 			"G:\\keep two",
 		]);

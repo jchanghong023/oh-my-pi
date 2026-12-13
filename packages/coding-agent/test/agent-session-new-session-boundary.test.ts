@@ -240,7 +240,7 @@ describe("AgentSession.newSession boundary", () => {
 		const entryId = sessionManager.appendMessage({ role: "user", content: "branch point", timestamp: 2 });
 		agent.replaceMessages(sessionManager.buildSessionContext().messages);
 		await sessionManager.flush();
-		session.setSdkTeamLifecycle({ ...lifecycle, dispose: async () => {} });
+		session.setSdkTeamLifecycle({ ...lifecycle, getChatWorker: () => undefined, dispose: async () => {} });
 		return { agent, session, sessionManager, entryId, previousId: sessionManager.getSessionId() };
 	}
 
@@ -324,15 +324,18 @@ describe("AgentSession.newSession boundary", () => {
 		expect(sessionManager.getSessionId()).not.toBe(previousId);
 	});
 
-	it("reconnects and reconciles when abort rejects after newSession disconnects the agent", async () => {
+	it("reconnects without disrupting Team when abort rejects before a new session is committed", async () => {
 		const { agent, session, sessionManager } = await createHarness();
 		const failure = new Error("abort refused");
-		let afterSwitchCalls = 0;
+		const teamTransitions: string[] = [];
 		session.setSdkTeamLifecycle({
-			beforeSwitch: async () => {},
-			afterSwitch: async () => {
-				afterSwitchCalls++;
+			beforeSwitch: async () => {
+				teamTransitions.push("suspend");
 			},
+			afterSwitch: async () => {
+				teamTransitions.push("restore");
+			},
+			getChatWorker: () => undefined,
 			dispose: async () => {},
 		});
 		const previousId = sessionManager.getSessionId();
@@ -343,7 +346,7 @@ describe("AgentSession.newSession boundary", () => {
 			abort.mockRestore();
 		}
 
-		expect(afterSwitchCalls).toBe(1);
+		expect(teamTransitions).toEqual([]);
 		expect(sessionManager.getSessionId()).toBe(previousId);
 		expect(await forwardedEvents(agent, session, "after abort failure")).toContain("message_end");
 	});

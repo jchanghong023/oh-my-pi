@@ -6,7 +6,10 @@ import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { conversationPosition } from "@oh-my-pi/pi-coding-agent/modes/utils/conversation-position";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as sketch from "../src/sketch/server";
 import * as termdraw from "../src/termdraw/client";
+import * as clipboard from "../src/utils/clipboard";
+import * as opener from "../src/utils/open";
 import { gate } from "./helpers/tcodingagen16";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 import { IMAGE_ONE, IMAGE_TWO } from "./helpers/tcodingagen23";
@@ -61,6 +64,15 @@ function cancellingWorker() {
 	});
 }
 
+function sketchServer() {
+	vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue();
+	vi.spyOn(opener, "openPath").mockImplementation(() => {});
+	return vi.spyOn(sketch, "startSketchServer").mockImplementation(() => {
+		const result = Promise.withResolvers<Buffer | null>();
+		return { url: "http://127.0.0.1:1/sketch/", result: result.promise, close: () => result.resolve(null) };
+	});
+}
+
 describe("drawing submissions", () => {
 	it.each(["deferred extension", "input hook"] as const)(
 		"does not open a canvas or restore the old images after Enter waits for a %s across a session switch",
@@ -91,6 +103,122 @@ describe("drawing submissions", () => {
 		},
 	);
 
+	it.each(["/requirements", "/solution"])(
+		"returns a stale %s submission without entering the next session",
+		async command => {
+			const blocked = gate();
+			const h = await setup(pi => pi.on("input", blocked.hold));
+			const prompt = vi.spyOn(h.session, "prompt").mockResolvedValue(true);
+			const text = `${command} Investigate the original project's IR`;
+			h.mode.composer.setText(text);
+			const submitted = pressEnter(h);
+			try {
+				await blocked.entered;
+				expect(await h.session.newSession()).toBe(true);
+				h.mode.composer.setText("new session draft");
+			} finally {
+				blocked.release();
+				await submitted;
+			}
+
+			expect(h.session.getVibeModeState()?.enabled).not.toBe(true);
+			expect(prompt).not.toHaveBeenCalled();
+			expect(h.mode.composer.text()).toBe(`${text}\n\nnew session draft`);
+			await h.term.waitFor(rows => rows.some(row => row.includes("document mode command returned to the editor")));
+		},
+	);
+
+	it.each([
+		["enter", "pending"],
+		["ctrl+enter", "pending"],
+		["ctrl+enter", "active"],
+	] as const)("opens /sketch with an attached image via %s while compaction is %s", async (key, compaction) => {
+		const h = await setup();
+		const { mode, session, term } = h;
+		const server = sketchServer();
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		const link = "original.png";
+		if (compaction === "pending") markCompactionPending(mode);
+		else Object.defineProperty(session, "isCompacting", { configurable: true, value: true });
+		mode.composer.setRichText(["/sketch ", { type: "image", n: 1 }], [IMAGE_ONE], [link]);
+
+		if (key === "enter") {
+			await pressEnter(h);
+		} else {
+			term.press(key);
+			await term.waitFor(() => server.mock.calls.length > 0 || mode.compactionQueuedMessages.length > 0);
+		}
+
+		expect(server).toHaveBeenCalledTimes(1);
+		expect(prompt).not.toHaveBeenCalled();
+		expect(mode.compactionQueuedMessages).toBeEmpty();
+		expect(mode.composer.text()).not.toContain("/sketch");
+		expect(mode.composer.pendingImages).toEqual([IMAGE_ONE]);
+		expect(mode.composer.pendingImageLinks).toEqual([link]);
+		expect(mode.composer.chips().map(chip => chip.data)).toMatchObject([{ type: "image", n: 1 }]);
+	});
+
+	it("retries a detached /sketch draft with its image after submission preparation fails", async () => {
+		const h = await setup(pi => pi.on("input", async () => ({})));
+		const { mode, session } = h;
+		const server = sketchServer();
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		vi.spyOn(session.extensionRunner!, "emitInput").mockRejectedValueOnce(new Error("Input preparation failed"));
+		mode.composer.setRichText(["/sketch ", { type: "image", n: 1 }], [IMAGE_ONE]);
+
+		await pressEnter(h);
+		expect(server).not.toHaveBeenCalled();
+		expect(mode.composer.text()).toContain("/sketch");
+		expect(mode.composer.pendingImages).toEqual([IMAGE_ONE]);
+
+		await pressEnter(h);
+		expect(server).toHaveBeenCalledTimes(1);
+		expect(prompt).not.toHaveBeenCalled();
+		expect(mode.composer.text()).not.toContain("/sketch");
+		expect(mode.composer.pendingImages).toEqual([IMAGE_ONE]);
+	});
+
+	it("does not strip a typed media tag from /sketch's text arguments", async () => {
+		const h = await setup();
+		const server = sketchServer();
+		const prompt = vi.spyOn(h.session, "prompt").mockResolvedValue(true);
+		const literal = '/sketch <IMG id="1"/>';
+		h.mode.composer.setRichText([`${literal} `, { type: "image", n: 1 }], [IMAGE_ONE]);
+
+		h.term.press("ctrl+enter");
+		await h.term.waitFor(() => prompt.mock.calls.length > 0 || server.mock.calls.length > 0);
+		expect(server).not.toHaveBeenCalled();
+		expect(prompt).toHaveBeenCalledWith(
+			expect.stringContaining(literal),
+			expect.objectContaining({ images: [IMAGE_ONE] }),
+		);
+	});
+
+	it.each([false, true])("dequeues and replays => /sketch as a message (retry: %s)", async willRetry => {
+		const h = await setup();
+		const { mode, session } = h;
+		const server = sketchServer();
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		const followUp = vi.spyOn(session, "followUp").mockResolvedValue();
+		markCompactionPending(mode);
+		mode.composer.setText("=> /sketch");
+		await pressEnter(h);
+		mode.handleDequeue();
+		expect(mode.composer.text()).toBe("=> /sketch");
+		await pressEnter(h);
+
+		mode.yieldCompaction = undefined;
+		await mode.flushCompactionQueue({ willRetry });
+		if (willRetry) {
+			expect(followUp).toHaveBeenCalledWith("/sketch", undefined, expect.anything());
+			expect(prompt).not.toHaveBeenCalled();
+		} else {
+			expect(prompt).toHaveBeenCalledWith("/sketch", expect.objectContaining({ streamingBehavior: "followUp" }));
+			expect(followUp).not.toHaveBeenCalled();
+		}
+		expect(server).not.toHaveBeenCalled();
+	});
+
 	it.each([false, true])("dequeues and replays => /termdraw as a message (retry: %s)", async willRetry => {
 		const h = await setup();
 		const { mode, session } = h;
@@ -113,6 +241,27 @@ describe("drawing submissions", () => {
 			expect(prompt).toHaveBeenCalledWith("/termdraw", expect.objectContaining({ streamingBehavior: "followUp" }));
 			expect(followUp).not.toHaveBeenCalled();
 		}
+		expect(worker).not.toHaveBeenCalled();
+	});
+
+	it("returns several literal follow-ups in one replayable queue draft", async () => {
+		const h = await setup();
+		const { mode, session } = h;
+		const worker = cancellingWorker();
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		const messages = ["first queued message", "/termdraw", "last queued message"];
+		markCompactionPending(mode);
+		for (const text of messages) {
+			mode.composer.setText(`=> ${text}`);
+			await pressEnter(h);
+		}
+
+		mode.yieldCompaction = undefined;
+		mode.restoreCompactionQueueToEditor();
+		expect(mode.composer.text()).toBe("=>\n1. first queued message\n2. /termdraw\n3. last queued message");
+		await pressEnter(h);
+
+		expect(prompt).toHaveBeenCalledWith(messages[0], expect.objectContaining({ followUps: messages.slice(1) }));
 		expect(worker).not.toHaveBeenCalled();
 	});
 

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext, WorkingKind } from "@oh-my-pi/pi-coding-agent/modes/types";
 import * as sessionWorktree from "@oh-my-pi/pi-coding-agent/session/session-worktree";
@@ -205,6 +206,64 @@ describe("CommandController /wt", () => {
 			expect(ctx.session.abort).not.toHaveBeenCalled();
 			expect(ctx.working).toBeUndefined();
 			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("Branch already exists"));
+		});
+	});
+
+	it("runs the original checkout's hook after a failed move and a same-branch /wt in another repo", async () => {
+		await withDirs(async (sourceDir, otherDir) => {
+			const worktrees = path.join(otherDir, "checkouts");
+			const hookDir = path.join(otherDir, "hooks");
+			const savedWorktreeDir = process.env.OMP_WORKTREE_DIR;
+			process.env.OMP_WORKTREE_DIR = worktrees;
+			try {
+				const hook = path.join(hookDir, "post-checkout");
+				await Bun.write(hook, "#!/bin/sh\nprintf 'hook\\n' >> .hook-ran\n");
+				await fs.chmod(hook, 0o755);
+				for (const cwd of [sourceDir, otherDir]) {
+					const git = (...args: string[]) => {
+						const result = Bun.spawnSync(
+							["git", "-c", "user.name=Test", "-c", "user.email=t@example.com", ...args],
+							{
+								cwd,
+								stderr: "pipe",
+							},
+						);
+						if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+					};
+					git("init", "-q", "-b", "main");
+					git("config", "core.hooksPath", hookDir);
+					git("commit", "-q", "--allow-empty", "-m", "init");
+				}
+				const { ctx, state } = createMoveContext(sourceDir);
+				Object.assign(ctx, { settings: Settings.isolated({ "ovnfs.path": "/nonexistent/ovnfs" }) });
+				const rescans: string[] = [];
+				ctx.session.refreshSkillsAndCommands = async () => {
+					rescans.push(state.cwd);
+				};
+				ctx.applyCwdChange = vi.fn(async () => true).mockResolvedValueOnce(false);
+				const controller = new CommandController(ctx);
+
+				expect(await controller.handleWorktreeCommand("feature")).toBeUndefined();
+				expect(state.cwd).toBe(sourceDir);
+
+				await controller.handleMoveCommand(otherDir);
+				const other = await controller.handleWorktreeCommand("feature");
+				if (!other) throw new Error("other checkout did not open");
+				await controller.runWorktreeHook(other);
+				await controller.handleMoveCommand(sourceDir);
+				const retried = await controller.handleWorktreeCommand("feature");
+				if (!retried) throw new Error("original checkout did not open");
+				await controller.runWorktreeHook(retried);
+
+				expect(retried.path).not.toBe(other.path);
+				expect(state.cwd).toBe(retried.path);
+				expect(await Bun.file(path.join(retried.path, ".hook-ran")).text()).toBe("hook\n");
+				expect(await Bun.file(path.join(other.path, ".hook-ran")).text()).toBe("hook\n");
+				expect(rescans).toEqual([other.path, retried.path]);
+			} finally {
+				if (savedWorktreeDir === undefined) delete process.env.OMP_WORKTREE_DIR;
+				else process.env.OMP_WORKTREE_DIR = savedWorktreeDir;
+			}
 		});
 	});
 

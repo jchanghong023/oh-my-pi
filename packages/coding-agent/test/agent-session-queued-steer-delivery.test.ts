@@ -8,7 +8,9 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { Effort } from "@oh-my-pi/pi-ai";
 import type { MockHandler, MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
@@ -383,6 +385,77 @@ describe("AgentSession queued steer delivery", () => {
 		expect(observed.afterRestart.followUp).toEqual(["unrelated follow-up"]);
 		expect(observed.afterRestart.steering).toEqual(["duplicate", "restart"]);
 		expect(userContents(session)).toEqual(texts("start", "duplicate", "unrelated follow-up", "restart"));
+	});
+
+	it("withdraws only the stopped LoopN item after dequeue but before the model request", async () => {
+		const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answer to the remaining input"]);
+		session.setSteeringMode("all");
+		const tool = pauseTool(session);
+		const input = loopNInput(session);
+		const preparing = Promise.withResolvers<void>();
+		const releasePreparation = Promise.withResolvers<void>();
+		const run = session.prompt("start");
+		try {
+			await tool.started();
+			session.agent.addBeforeModelCallHook(async () => {
+				preparing.resolve();
+				await releasePreparation.promise;
+			});
+			await input.submit("/loopn canceled-loop-item");
+			await session.steer("keep this queued message");
+			tool.release();
+			await withTimeout(preparing.promise, 2_000, "the queued batch was not preparing its model request");
+			expect(session.agent.peekSteeringQueue()).toEqual([]);
+			await input.submit("/loopn");
+		} finally {
+			tool.release();
+			releasePreparation.resolve();
+			await run;
+			await session.waitForIdle();
+		}
+
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 1)).toContain("keep this queued message");
+		expect(sent(mock, 1)).not.toContain("canceled-loop-item");
+		expect(userContents(session)).toEqual(texts("start", "keep this queued message"));
+	});
+
+	it("does not relax effort for a chillax steer withdrawn after dequeue", async () => {
+		const { session, mock } = harness.create({
+			model: getBundledModel("anthropic", "claude-sonnet-5-5"),
+			mock: { responses: [{ content: [PAUSE_CALL] }, { content: ["answer"] }] },
+			agent: { getToolContext: toolCall => ({ toolCall }) as AgentToolContext },
+		});
+		session.setThinkingLevel(Effort.High);
+		const tool = pauseTool(session);
+		const queued: AgentMessage[] = [];
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let calls = 0;
+		session.agent.addBeforeModelCallHook(async () => {
+			if (++calls !== 2) return;
+			preparing.resolve();
+			await release.promise;
+		});
+		const run = session.prompt("start");
+		try {
+			await tool.started();
+			await session.prompt("chillax, just wrap it up", {
+				streamingBehavior: "steer",
+				onPromptQueued: messages => queued.push(...messages),
+			});
+			tool.release();
+			await preparing.promise;
+			session.withdrawUndeliveredQueuedMessages(queued);
+		} finally {
+			release.resolve();
+			tool.release();
+			await run;
+			await session.waitForIdle();
+		}
+
+		expect(mock.calls.map(call => call.options?.reasoning)).toEqual([Effort.High, Effort.High]);
+		expect(session.thinkingLevel).toBe(Effort.High);
 	});
 
 	it("never admits an old streaming LoopN prompt delayed across stop and restart", async () => {

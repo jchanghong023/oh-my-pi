@@ -272,6 +272,8 @@ const autoStartFailures = (state: ControllerContextState) => state.showStatus.fi
 describe("interactive collaboration startup", () => {
 	let activeSettings: Settings;
 	let testSession: TestSessionContext;
+	/** A `--no-session` conversation used by the temporary-session restore test. */
+	let transientSession: TestSessionContext | undefined;
 	let mode: InteractiveMode | undefined;
 	let originalProject: string;
 	const remoteHosts: CollabHost[] = [];
@@ -298,6 +300,8 @@ describe("interactive collaboration startup", () => {
 		await mode?.collabController.shutdown("test cleanup").catch(() => {});
 		mode?.stop();
 		stopPendingStartupComposer();
+		await transientSession?.cleanup();
+		transientSession = undefined;
 		await testSession.cleanup();
 		vi.restoreAllMocks();
 		resetSettingsForTest();
@@ -645,6 +649,73 @@ describe("interactive collaboration startup", () => {
 		expect(local.sessionManager.getSessionFile()).toBe(localFile);
 		expect(local.collabGuest).toBeUndefined();
 		expect(local.collabHost?.sessionId).toBe(local.sessionManager.getSessionId());
+	});
+
+	it("restores a temporary conversation in place after leaving a room", async () => {
+		transientSession = await createTestSession({
+			inMemory: true,
+			settingsOverrides: {
+				"collab.autoStart": "off",
+				"collab.relayUrl": RELAY_URL,
+				"collab.webUrl": WEB_URL,
+				"spelling.autocomplete": "off",
+				"startup.changelogMode": "hidden",
+				"marketplace.autoUpdate": "off",
+			},
+		});
+		transientSession.sessionManager.appendMessage({
+			role: "user",
+			content: "temporary local transcript",
+			timestamp: 0,
+		});
+		const extensionData = { toJSON: () => ({ marker: "temporary extension state" }) };
+		const extensionEntryId = transientSession.sessionManager.appendCustomEntry("test-extension", extensionData);
+		const sessionId = transientSession.sessionManager.getSessionId();
+		expect(transientSession.sessionManager.getSessionFile()).toBeUndefined();
+		const frame = new AppFrame({
+			version: "test",
+			shape: "box",
+			quiet: true,
+			terminal: { driver: memoryTerminal({ columns: 80, rows: 24 }).options, native: false },
+		});
+		mode = new InteractiveMode(transientSession.session, "test", undefined, undefined, undefined, undefined, frame);
+		spyOn(transientSession.session, "prewarmModelConnection").mockImplementation(() => {});
+		await mode.init({ suppressWelcomeIntro: true });
+		const remote = await startRemote();
+		const guest = new CollabGuestLink(mode);
+		await guest.join(remote.link);
+		expect(mode.sessionManager.getSessionId()).not.toBe(sessionId);
+		await guest.leave("left");
+		// The same temporary conversation comes back, in memory and under its own id.
+		expect(mode.sessionManager.getSessionId()).toBe(sessionId);
+		expect(mode.sessionManager.getSessionFile()).toBeUndefined();
+		// Restoring the local thinking selector must not journal a change entry.
+		expect(mode.sessionManager.getEntries().map(entry => entry.type)).toEqual(["message", "custom"]);
+		const extensionEntry = mode.sessionManager.getEntry(extensionEntryId);
+		expect(extensionEntry?.type === "custom" && extensionEntry.data).toBe(extensionData);
+		expect(mode.session.messages).toMatchObject([{ role: "user", content: "temporary local transcript" }]);
+		expect(mode.collabGuest).toBeUndefined();
+	});
+
+	it("restores an unsaved persisted conversation without writing it", async () => {
+		testSession.sessionManager.appendMessage({
+			role: "user",
+			content: "unsaved local transcript",
+			timestamp: 0,
+		});
+		expect(testSession.sessionManager.isSessionOnDisk()).toBe(false);
+		spyOn(testSession.session, "prewarmModelConnection").mockImplementation(() => {});
+		const local = await initMode();
+		await local.collabController.idle();
+		await executeBuiltinSlashCommand("/collab stop", { ctx: local });
+		const remote = await startRemote();
+		const guest = new CollabGuestLink(local);
+		await guest.join(remote.link);
+		await guest.leave("left");
+		expect(local.sessionManager.getEntries().map(entry => entry.type)).toEqual(["message"]);
+		expect(local.session.messages).toMatchObject([{ role: "user", content: "unsaved local transcript" }]);
+		// Restoring the temporary conversation must not materialize its file.
+		expect(testSession.sessionManager.isSessionOnDisk()).toBe(false);
 	});
 
 	it("holds guest ownership through resync and a host-goodbye restoration", async () => {

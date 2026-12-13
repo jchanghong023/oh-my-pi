@@ -367,6 +367,34 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(rec({ fallbackChains: CHAIN, ...options }, current).isHardErrorFallbackEligible(message)).toBe(expected);
 	});
 
+	it("does not replay a CodeAgent authentication rejection through a fallback chain", () => {
+		const message = msg([], {
+			api: "openai-completions",
+			provider: "codeagent",
+			model: "deepseek-v4.1-flash-1017",
+			errorStatus: 401,
+			errorMessage: "CodeAgent authentication was rejected",
+		});
+		expect(AIError.is(AIError.classifyMessage(message), AIError.Flag.AuthFailed)).toBe(true);
+		expect(rec({ fallbackChains: CHAIN }).isHardErrorFallbackEligible(message)).toBe(false);
+	});
+
+	it("does not retry a CodeAgent authentication rejection that also carries a retriable flag", () => {
+		const auth = AIError.create(AIError.Flag.AuthFailed, AIError.Flag.UsageLimit);
+		expect(
+			rec().isRetryableError(
+				msg([], {
+					api: "openai-completions",
+					provider: "codeagent",
+					model: "deepseek-v4.1-flash-1017",
+					errorId: auth,
+				}),
+			),
+		).toBe(false);
+		// The lane scoping keeps credential rotation for other providers intact.
+		expect(rec().isRetryableError(msg([], { errorId: auth }))).toBe(true);
+	});
+
 	it("does not replay a long OpenCode Go usage limit after committed text", () => {
 		const go = bundled("opencode-go", "deepseek-v4-flash");
 		const message = msg(

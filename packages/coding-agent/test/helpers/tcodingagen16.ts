@@ -170,6 +170,8 @@ export function createInputContext<C extends object = object, S extends object =
 			flushSync: vi.fn(),
 			putBlob: async () => ({ hash: "h", path: "/tmp/h.png", displayPath: "/tmp/h.png" }),
 		} as Record<string, unknown>,
+		// The mode's dialog lifetime signal stays live for the whole fixture, as in a running mode.
+		dialogSignal: new AbortController().signal,
 		keybindings,
 		settings: Settings.isolated(),
 		locallySubmittedUserSignatures: new Set<string>(),

@@ -28,9 +28,11 @@ function createStreamingFixture() {
 		},
 	});
 	ctx.streaming = ctx.presentAssistant();
-	new EventController(ctx).subscribeToAgent();
+	const controller = new EventController(ctx);
+	controller.subscribeToAgent();
 	return {
 		ctx,
+		controller,
 		// One streaming rebuild per handled update.
 		draws: vi.spyOn(ctx, "noteDisplayableThinkingContent"),
 		emit: (...events: AgentSessionEvent[]) => {
@@ -77,6 +79,41 @@ describe("EventController message_update coalescing", () => {
 		);
 
 		expect(shownText()).toEqual([{ type: "text", text: "tok1 tok2" }]);
+	});
+
+	it("does not let a queued thinking boundary overwrite newer answer text in compact mode", async () => {
+		const { ctx, controller, emit, shownText } = createStreamingFixture();
+		ctx.syncDisplayMode("compact");
+		const gate = Promise.withResolvers<void>();
+		const busy = controller.runSerialized(() => gate.promise);
+		const thinking = { type: "thinking", thinking: "The reasoning is over." } as const;
+		const ended = { ...assistant(""), content: [thinking] };
+		const firstText = { ...ended, content: [thinking, { type: "text" as const, text: "Answer has arrived." }] };
+		emit(
+			sessionEvent("message_update", {
+				message: ended,
+				assistantMessageEvent: {
+					type: "thinking_end",
+					contentIndex: 0,
+					content: thinking.thinking,
+					partial: ended,
+				},
+			}),
+			sessionEvent("message_update", {
+				message: firstText,
+				assistantMessageEvent: {
+					type: "text_delta",
+					contentIndex: 1,
+					delta: "Answer has arrived.",
+					partial: firstText,
+				},
+			}),
+		);
+		vi.advanceTimersByTime(33);
+		gate.resolve();
+		await busy;
+		await controller.runSerialized(async () => {});
+		expect(shownText()).toEqual(firstText.content);
 	});
 
 	it("speaks every delta exactly once even when intermediate snapshots are coalesced away", async () => {

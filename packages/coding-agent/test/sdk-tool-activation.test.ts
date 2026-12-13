@@ -360,6 +360,56 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		}
 	});
 
+	it("activates an explicitly requested Think tool when external thinking is enabled later", async () => {
+		grantAuth("openai");
+		const settings = Settings.isolated();
+		const session = await open({
+			settings,
+			model: getBundledModel("openai", "gpt-5"),
+			toolNames: ["read", "Think"],
+			restrictToolNames: true,
+		});
+		expect(session.getActiveToolNames()).not.toContain("think");
+		cfgExternalThinking.set(settings, true);
+		await Promise.resolve();
+		await session.refreshBaseSystemPrompt();
+		expect(session.getActiveToolNames()).toEqual(["read", "think"]);
+	});
+
+	it("never adds the think scratchpad to a restricted tool list at runtime", async () => {
+		grantAuth("openai");
+		const settings = Settings.isolated({ externalThinking: true });
+		const session = await open({
+			settings,
+			model: getBundledModel("openai", "gpt-5"),
+			toolNames: ["read", "bash"],
+			restrictToolNames: true,
+		});
+		expect(session.getActiveToolNames()).not.toContain("think");
+
+		// The setting watch reconciles on the next microtask; a prompt refresh serializes behind it.
+		const toggle = async (enabled: boolean) => {
+			cfgExternalThinking.set(settings, enabled);
+			await Promise.resolve();
+			await session.refreshBaseSystemPrompt();
+		};
+		await toggle(false);
+		await toggle(true);
+		expect(session.getActiveToolNames()).not.toContain("think");
+	});
+
+	it("rejects a --pi root session whose structured result would add a seventh tool", async () => {
+		await expect(
+			open({
+				piMode: true,
+				restrictToolNames: true,
+				toolNames: ["read", "bash", "edit", "write", "task", "wait"],
+				requireYieldTool: true,
+				outputSchema: { type: "object" },
+			}),
+		).rejects.toThrow("--pi fixes the main session");
+	});
+
 	it("forces think and sends reasoning effort off for a Responses turn", async () => {
 		const requestTexts: string[] = [];
 		const sse = (...events: unknown[]): Response =>
@@ -1039,6 +1089,26 @@ describe("createAgentSession defaultInactive tool activation", () => {
 
 			await session.deactivateVibeTools(ordinaryTools);
 			expect(session.getEnabledToolNames()).toContain("tts");
+		},
+	);
+
+	it.each(["requirements", "solution"] as const)(
+		"restores live external thinking settings on /%s exit",
+		async mode => {
+			grantAuth("openai");
+			const settings = Settings.isolated();
+			const session = await open({ settings, model: getBundledModel("openai", "gpt-5") });
+			for (const enabled of [true, false]) {
+				const ordinaryTools = session.getEnabledToolNames();
+				expect(ordinaryTools.includes("think")).toBe(!enabled);
+				await session.activateVibeTools(["read"], mode);
+				cfgExternalThinking.set(settings, enabled);
+				await Promise.resolve();
+				await session.refreshBaseSystemPrompt();
+				expect(session.getActiveToolNames()).not.toContain("think");
+				await session.deactivateVibeTools(ordinaryTools);
+				expect(session.getActiveToolNames().includes("think")).toBe(enabled);
+			}
 		},
 	);
 

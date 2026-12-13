@@ -1,29 +1,32 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import * as ai from "@oh-my-pi/pi-ai";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { CompactFileDiff, type CompactDiffContext } from "@oh-my-pi/pi-coding-agent/modes/compact-file-diff";
+import type { ToolExecutionUpdateEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { JOB_RESULT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { UiNode } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { EditTool } from "../../src/edit";
 import * as lspConfig from "../../src/lsp/config";
 import { WriteTool } from "../../src/tools/write";
-import { toolSession } from "../helpers/Ucodingagen27";
+import { resultText, toolSession } from "../helpers/Ucodingagen27";
 import type { BashToolDetails } from "../../src/tools/details/bash";
 import type { EvalToolDetails } from "../../src/tools/details/eval";
 import { FileChanges } from "../../src/tools/file-changes";
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 
-type ToolUpdate = ReturnType<CompactDiffContext["viewSession"]["activeToolExecutionUpdates"]>[number];
-
 function makeDiff(
 	availableRows: () => number,
 	messages: readonly AgentMessage[] = [],
-	updates: readonly ToolUpdate[] = [],
+	updates: readonly ToolExecutionUpdateEvent[] = [],
 	sessionManager = SessionManager.inMemory(process.cwd()),
 ): CompactFileDiff {
 	const field = new UiNode("editor", {});
@@ -99,27 +102,67 @@ async function fileChangeDispatch(file: string, before: string | null, after: st
 describe("CompactFileDiff live rendering", () => {
 	afterEach(() => vi.restoreAllMocks());
 
-	it.each(["write", "edit"])(
+	it.each(["write", "edit", "magic", "failed write", "solution refusal"] as const)(
 		"shows earlier writes after a final %s formats the batch, live and on replay",
 		async last => {
 			initTheme();
 			using tmp = TempDir.createSync("compact-format-");
-			const session = toolSession(tmp.path(), {
-				enableLsp: true,
-				settings: Settings.isolated({
-					"lsp.enabled": true,
-					"lsp.formatOnWrite": true,
-					"lsp.diagnosticsOnWrite": false,
-					"lsp.diagnosticsOnEdit": false,
-				}),
+			const settings = Settings.isolated({
+				"lsp.enabled": true,
+				"lsp.formatOnWrite": true,
+				"lsp.diagnosticsOnWrite": false,
+				"lsp.diagnosticsOnEdit": false,
+				...(last === "magic" && { "edit.mode": "magic" }),
 			});
+			const session = toolSession(tmp.path(), { enableLsp: true, settings });
+			const firstPath = last === "solution refusal" ? "docs/areq/IR-1/SR-001/proposal.md" : "first.ts";
+			if (last === "solution refusal") {
+				session.getVibeModeState = () => ({ enabled: true, workModeId: "solution" });
+			}
+			if (last === "magic") {
+				const model = buildModel({
+					id: "test-apply",
+					name: "Test Apply",
+					api: "openai-responses",
+					provider: "llama.cpp",
+					baseUrl: "http://127.0.0.1:1/v1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 4096,
+					maxTokens: 1024,
+				});
+				settings.setModelRole("smol", "llama.cpp/test-apply");
+				session.modelRegistry = {
+					getAvailable: () => [model],
+					getApiKey: async () => "test-key",
+					resolver: () => async () => "test-key",
+				} as unknown as ModelRegistry;
+				vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, { messages }) =>
+					messages.length > 1
+						? createAssistantMessage("DONE")
+						: {
+								...createAssistantMessage(""),
+								stopReason: "toolUse",
+								content: [
+									{
+										type: "toolCall",
+										id: "replace",
+										name: "replace",
+										arguments: { old_string: "= 2", new_string: "= 3" },
+									},
+								],
+							},
+				);
+				for (const file of ["left.ts", "right.ts"]) await Bun.write(tmp.join(file), "export const other = 2;\n");
+			}
 			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
 			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
 				[
 					"formatter",
 					{
 						command: "test-formatter",
-						fileTypes: ["ts"],
+						fileTypes: ["ts", "md"],
 						rootMarkers: [],
 						createClient: () => ({
 							format: async (_path, content) => content.replace("value=1", "value = 1;"),
@@ -128,9 +171,10 @@ describe("CompactFileDiff live rendering", () => {
 					},
 				],
 			]);
+			const lastTool = last === "write" || last === "failed write" ? "write" : "edit";
 			const toolCalls = [
 				{ id: "first", name: "write" },
-				{ id: "last", name: last },
+				{ id: "last", name: lastTool },
 			];
 			const context = (index: number) =>
 				({ toolCall: { batchId: tmp.path(), index, total: 2, toolCalls } }) as AgentToolContext;
@@ -139,31 +183,53 @@ describe("CompactFileDiff live rendering", () => {
 			const messages: AgentMessage[] = [{ role: "user", content: "Write files", timestamp: 1 }];
 			let available = 30;
 			const live = makeDiff(() => available, messages);
-			const first = await tool.execute("first", { path: "first.ts", content }, undefined, undefined, context(0));
+			const first = await tool.execute("first", { path: firstPath, content }, undefined, undefined, context(0));
 			const start = { type: "tool_execution_end", toolCallId: "first", toolName: "write", result: first } as const;
 			deliver(live, start);
 			messages.push(resultMessage(start, 2));
 			expect(text(live)).toMatch(/12\s+const value=1/);
+			const lastPath = "last.ts";
+			if (last === "failed write") await fs.mkdir(tmp.join(lastPath));
 			const result =
-				last === "write"
+				lastTool === "write"
 					? await tool.execute(
 							"last",
-							{ path: "last.ts", content: "const other = 2;" },
+							{ path: lastPath, content: "const other = 2;" },
 							undefined,
 							undefined,
 							context(1),
 						)
-					: await new EditTool(session, "patch").execute(
-							"last",
-							{ path: "last.ts", edits: [{ op: "create", diff: "+const other = 2;" }] },
-							undefined,
-							undefined,
-							context(1),
-						);
-			expect(result.isError).not.toBe(true);
-			const end = { type: "tool_execution_end", toolCallId: "last", toolName: last, result } as const;
+					: last === "magic"
+						? await new EditTool(session).execute(
+								"last",
+								{ input: "# left.ts\n- Replace 2 with 3.\n# right.ts\n- Replace 2 with 3." },
+								undefined,
+								undefined,
+								context(1),
+							)
+						: await new EditTool(session, "patch").execute(
+								"last",
+								{ path: lastPath, edits: [{ op: "create", diff: "+const other = 2;" }] },
+								undefined,
+								undefined,
+								context(1),
+							);
+			const isError = last === "failed write" || last === "solution refusal";
+			expect(result.isError === true).toBe(isError);
+			if (last === "failed write") {
+				expect(resultText(result)).toContain(lastPath);
+				expect((await fs.stat(tmp.join(lastPath))).isDirectory()).toBe(true);
+			} else if (last === "solution refusal") {
+				expect(resultText(result)).toContain("Solution mode:");
+				expect(await Bun.file(tmp.join(lastPath)).exists()).toBe(false);
+			} else if (last === "magic") {
+				for (const file of ["left.ts", "right.ts"]) {
+					expect(await Bun.file(tmp.join(file)).text()).toBe("export const other = 3;\n");
+				}
+			}
+			const end = { type: "tool_execution_end", toolCallId: "last", toolName: lastTool, result, isError } as const;
 			deliver(live, end);
-			expect(await Bun.file(tmp.join("first.ts")).text()).toContain("const value = 1;");
+			expect(await Bun.file(tmp.join(firstPath)).text()).toBe(content.replace("value=1", "value = 1;"));
 			expect(text(live)).toMatch(/12\s+const value = 1;/);
 			live.restore(messages);
 			expect(text(live)).toMatch(/12\s+const value = 1;/);
@@ -220,6 +286,18 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(tall)).toMatch(/\+2 more files\n.*Edit:.*d\.ts/);
 		available = 1;
 		expect(text(tall)).toMatch(/^[^\n]*Edit:.*d\.ts[^\n]*$/);
+	});
+
+	it("uses the live area's spare rows instead of folding a long edit preview", () => {
+		initTheme();
+		const additions = Array.from({ length: 45 }, (_, i) => `+SPARE_PREVIEW_ROW_${i}`);
+		const long = `@@ -1,45 +1,45 @@\n${additions.join("\n")}\n`;
+		const diff = makeDiff(() => 60);
+		deliver(diff, editEvent("spare-preview", path.resolve("spare-preview.ts"), long));
+
+		const shown = text(diff);
+		expect(shown).toContain("SPARE_PREVIEW_ROW_44");
+		expect(shown).not.toContain("more line");
 	});
 
 	it("keeps edits together through thinking and ineffective edits, but starts a new batch after a search", () => {
@@ -455,7 +533,7 @@ describe("CompactFileDiff live rendering", () => {
 		async toolName => {
 			initTheme();
 			const messages: AgentMessage[] = [{ role: "user", content: "Start a job", timestamp: 1 }];
-			const updates: ToolUpdate[] = [];
+			const updates: ToolExecutionUpdateEvent[] = [];
 			const live = makeDiff(() => 30, messages, updates);
 			const { start, running, end, settled, progress } = await backgroundJob(toolName);
 
@@ -527,7 +605,7 @@ describe("CompactFileDiff live rendering", () => {
 	it.each(["early", "late"] as const)("slots a %s settled frame into its launch batch", async timing => {
 		initTheme();
 		const messages: AgentMessage[] = [{ role: "user", content: "Start a job and edit", timestamp: 1 }];
-		const updates: ToolUpdate[] = [];
+		const updates: ToolExecutionUpdateEvent[] = [];
 		const live = makeDiff(() => 30, messages, updates);
 		const { start, running, end, settled } = await backgroundJob("bash");
 		const grep = toolCall({ toolCallId: "search", toolName: "grep" });
@@ -566,7 +644,7 @@ describe("CompactFileDiff live rendering", () => {
 		initTheme();
 		const messages: AgentMessage[] = [{ role: "user", content: "Start a job", timestamp: 1 }];
 		const { start, running, end, settled } = await backgroundJob(toolName);
-		const updates: ToolUpdate[] = [];
+		const updates: ToolExecutionUpdateEvent[] = [];
 		const live = makeDiff(() => 30, messages, updates);
 		live.noteResultArrival(start);
 		messages.push(running);
@@ -590,7 +668,7 @@ describe("CompactFileDiff live rendering", () => {
 		const prompt = { role: "user", content: "Start a job", timestamp: 1 } as const;
 		const root = session.appendMessage(prompt);
 		const messages: AgentMessage[] = [prompt];
-		const updates: ToolUpdate[] = [];
+		const updates: ToolExecutionUpdateEvent[] = [];
 		const live = makeDiff(() => 30, messages, updates, session);
 		const { start, running, end, settled } = await backgroundJob("bash");
 		deliver(live, start);
@@ -630,14 +708,14 @@ async function backgroundJob(toolName: "bash" | "eval") {
 		},
 	};
 	const end = { type: "tool_execution_end", toolCallId, toolName, result: running, isError: false } as const;
-	const progress: ToolUpdate = {
+	const progress: ToolExecutionUpdateEvent = {
 		type: "tool_execution_update",
 		toolCallId,
 		toolName,
 		args: {},
 		partialResult: running,
 	};
-	const settled: ToolUpdate = {
+	const settled: ToolExecutionUpdateEvent = {
 		...progress,
 		partialResult: {
 			content: [],

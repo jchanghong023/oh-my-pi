@@ -26,6 +26,7 @@ import {
 	type WorktreeExitAction,
 	type WorktreeExitPolicy,
 } from "../../src/session/session-worktree";
+import { managedGitWorktrees } from "../../src/worktree/git-managed";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 const clean: SessionWorktreeState = { dirty: false, moved: false, offBranch: false };
@@ -256,23 +257,13 @@ describe("session worktree helpers (real git)", () => {
 		}
 	});
 
-	it("keeps a worktree when a different session reuses it from inside the checkout", async () => {
+	it("keeps a worktree with an unrecorded creator when a session reuses it from a subdirectory", async () => {
 		const wt = await create();
 		const cwd = path.join(wt.path, "nested");
 		await fs.mkdir(cwd);
 		const settings = Settings.isolated(NO_OVNFS);
-		const owned = await createSessionWorktree(cwd, settings, branch, { ownedWorktrees: [wt] });
-		expect(owned.path).toBe(cwd);
-		expect(
-			await planWorktreeExit(
-				[wt],
-				"force",
-				async () => false,
-				() => {},
-			),
-		).toHaveLength(1);
 
-		const other = await createSessionWorktree(cwd, settings, branch);
+		const other = await createSessionWorktree(cwd, settings, branch, { session: "session-a" });
 		expect(other.path).toBe(cwd);
 		await expect(removeSessionWorktree(wt, false)).rejects.toThrow("another session reused it");
 		expect(await exists(wt.path)).toBe(true);
@@ -299,6 +290,138 @@ describe("session worktree helpers (real git)", () => {
 		await expect(removeSessionWorktree(wt, false)).rejects.toThrow("another session reused it");
 		expect(await exists(wt.path)).toBe(true);
 	});
+
+	it("keeps a clean worktree another session rebuilt at the same path", async () => {
+		const settings = Settings.isolated(NO_OVNFS);
+		const first = await createSessionWorktree(repo, settings, branch, { session: "session-a" });
+		// Free the path while the old session still holds its exit entry, then let
+		// another session rebuild the same branch checkout there from the same commit.
+		git(repo, "worktree", "remove", "--force", first.path);
+		const rebuilt = await createSessionWorktree(repo, settings, branch, { session: "session-b" });
+		expect(rebuilt).toMatchObject({ path: first.path, created: true });
+		// Same commit and a clean status give the same fingerprint, so the exit
+		// fingerprint guard cannot tell the rebuilt checkout apart.
+		expect(rebuilt.baseCommit).toBe(first.baseCommit);
+		expect(await inspectSessionWorktree(rebuilt)).toEqual(clean);
+
+		const warnings: string[] = [];
+		expect(
+			await planWorktreeExit(
+				[first],
+				"force",
+				async () => true,
+				message => warnings.push(message),
+			),
+		).toEqual([]);
+		expect(warnings).toEqual([`Kept worktree ${shortenPath(first.path)}: another session created it.`]);
+		await expect(removeSessionWorktree(first, false)).rejects.toThrow("another session created it");
+		expect(await exists(rebuilt.path)).toBe(true);
+		expect(branchSha(repo, branch)).toBe(rebuilt.baseCommit);
+
+		const reused = await createSessionWorktree(repo, settings, branch, { session: "session-a" });
+		expect(reused).toMatchObject({ path: rebuilt.path, created: false });
+		await Bun.write(path.join(rebuilt.path, "unsaved.txt"), "Keep my changes\n");
+		const cleanupWarnings: string[] = [];
+		const plan = await planWorktreeExit(
+			[rebuilt],
+			"force",
+			async () => true,
+			message => cleanupWarnings.push(message),
+		);
+		expect(plan).toEqual([]);
+		expect(cleanupWarnings).toEqual([`Kept worktree ${shortenPath(rebuilt.path)}: another session reused it.`]);
+		await expect(removeSessionWorktree(rebuilt, false)).rejects.toThrow("another session reused it");
+		expect(await Bun.file(path.join(rebuilt.path, "unsaved.txt")).text()).toBe("Keep my changes\n");
+	});
+
+	it("lists and clears valid worktrees despite an incomplete Git registration", async () => {
+		const healthy = await create();
+		const broken = await createSessionWorktree(
+			repo,
+			Settings.isolated({ ...NO_OVNFS, "worktree.base": path.join(root, "wt") }),
+			"wt/broken",
+		);
+		await Bun.write(path.join(broken.path, "unsaved.txt"), "Keep\n");
+		await fs.rm(path.join(vcs.requireGit(broken.path).info().gitDir, "HEAD"));
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		const warnings = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await listWorktrees({ cwd: repo, json: true });
+		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual([expect.objectContaining({ path: healthy.path })]);
+		expect(warnings).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify(broken.path)));
+
+		await clearWorktrees({ cwd: repo, all: true, json: true, dryRun: true });
+		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual({ wouldRemove: [healthy.path] });
+		expect(await exists(healthy.path)).toBe(true);
+		expect(await clearWorktrees({ cwd: repo, all: true, json: true, dryRun: false })).toEqual({
+			removed: 1,
+			failed: 0,
+		});
+		expect(await exists(healthy.path)).toBe(false);
+		expect(await Bun.file(path.join(broken.path, "unsaved.txt")).text()).toBe("Keep\n");
+	});
+
+	it("lists an adjacent owned checkout whose Git back-pointer is relative to its registration", async () => {
+		const wt = await create();
+		const dotgit = path.join(wt.path, ".git");
+		const { gitDir } = vcs.requireGit(wt.path).info();
+		await Bun.write(path.join(gitDir, "gitdir"), `${path.relative(gitDir, dotgit).replaceAll("\\", "/")}\n`);
+		await Bun.write(dotgit, `gitdir: ${path.relative(wt.path, gitDir).replaceAll("\\", "/")}\n`);
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await listWorktrees({ cwd: repo, json: true });
+		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual([expect.objectContaining({ path: wt.path })]);
+
+		await clearWorktrees({ cwd: repo, all: true, json: true, dryRun: true });
+		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual({ wouldRemove: [wt.path] });
+		expect(await exists(wt.path)).toBe(true);
+	});
+
+	it.each(["OMP_WORKTREE_DIR", "worktree.base"] as const)(
+		"clear --all keeps a shared checkout under %s",
+		async placement => {
+			const base = path.join(root, "wt");
+			if (placement === "OMP_WORKTREE_DIR") process.env.OMP_WORKTREE_DIR = base;
+			const settings = Settings.isolated(
+				placement === "worktree.base" ? { ...NO_OVNFS, "worktree.base": base } : NO_OVNFS,
+			);
+			const wt = await createSessionWorktree(repo, settings, branch, { session: "session-a" });
+			expect(path.dirname(wt.path)).toBe(base);
+
+			await Bun.write(path.join(wt.path, "tracked.txt"), "staged edit\n");
+			git(wt.path, "add", "tracked.txt");
+			await Bun.write(path.join(wt.path, "tracked.txt"), "unstaged edit\n");
+			await Bun.write(path.join(wt.path, "scratch.txt"), "untracked work\n");
+
+			const listed = (await managedGitWorktrees(repo)).find(entry => entry.path === wt.path);
+			if (!listed) throw new Error("owned checkout missing from managed worktrees");
+			const reused = await createSessionWorktree(repo, settings, branch, { session: "session-b" });
+			expect(reused).toMatchObject({ path: wt.path, created: false });
+			await expect(listed.remove()).rejects.toThrow("is shared");
+
+			const ordinary = path.join(base, "ordinary");
+			git(
+				repo,
+				"-c",
+				`core.hooksPath=${path.join(root, "no-hooks")}`,
+				"worktree",
+				"add",
+				"-q",
+				"--detach",
+				ordinary,
+			);
+			vi.spyOn(console, "log").mockImplementation(() => {});
+			expect(await clearWorktrees({ all: true, json: true, dryRun: false, cwd: repo })).toEqual({
+				removed: 1,
+				failed: 0,
+			});
+			expect(await exists(ordinary)).toBe(false);
+			expect(worktreePaths(repo)).toContain(wt.path);
+			expect(git(wt.path, "show", ":tracked.txt")).toBe("staged edit");
+			expect(await Bun.file(path.join(wt.path, "tracked.txt")).text()).toBe("unstaged edit\n");
+			expect(await Bun.file(path.join(wt.path, "scratch.txt")).text()).toBe("untracked work\n");
+		},
+	);
 
 	it("summarizes a branch-tip worktree differently from a clean-HEAD one", async () => {
 		git(repo, "branch", "wt/existing");

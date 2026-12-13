@@ -384,11 +384,25 @@ describe("TodoTool lenient argument shapes", () => {
 		[{ task: "Something" }, ["Invalid todo arguments", "op"]],
 		[{ items: ["Second"] }, []], // ambiguous with existing todos: replace or append
 		[{ op: "append", phase: "Work", items: [] }, ["Missing items for append operation"]],
+		[{ op: "append", phase: "", items: ["Second"] }, ["Missing phase name for append operation"]],
+		[{ op: "append", items: ["Second", '["Third"]'] }, ["Task entries must be plain strings"]],
+		[{ op: "append", items: ["Second", "First"] }, ['Task "First" already exists']],
+		[{ op: "append", tasks: ["Second"] }, ['unknown field "tasks"']],
+		[{ op: "append", items: '["Second"]' }, ["Invalid todo arguments"]],
 	] as const)("errors on %j without changing state", async (args, messages) => {
 		const { session, run } = setup(work);
 		const result = await run(args);
 		expect(result.isError).toBe(true);
-		for (const message of messages) expect(text(result)).toContain(message);
+		const feedback = text(result);
+		for (const message of messages) expect(feedback).toContain(message);
+		if ("op" in args && args.op === "append") {
+			expect(feedback).toContain('non-empty array of strings in "items"');
+			expect(feedback).toContain('Add "phase"');
+			const example = feedback.match(/\{"op":"append",[^}]+\}/)?.[0];
+			if (!example) throw new Error("No append example in validation feedback");
+			const retry = await setup(work).run(JSON.parse(example));
+			expect(retry.isError).toBeUndefined();
+		}
 		expect(session.getTodoPhases?.()).toEqual(work);
 	});
 

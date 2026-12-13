@@ -227,6 +227,28 @@ describe("goal runtime", () => {
 		expect(h.hiddenMessages.map(message => message.customType)).toEqual(["goal-budget-limit"]);
 	});
 
+	it("only makes a waiting goal pausable and journalable once its objective is delivered", async () => {
+		const h = createHarness();
+		const state = h.runtime.prepareGoal({ objective: "Queued release" });
+
+		expect(h.runtime.buildActivePrompt(state)).toContain("Queued release");
+		expect(await h.runtime.pauseGoal()).toBeUndefined();
+		expect(h.persists).toEqual([]);
+
+		await h.runtime.activatePreparedGoal(state);
+		expect(h.persists.at(-1)).toMatchObject({
+			mode: "goal",
+			state: { goal: { id: state.goal.id, objective: "Queued release" } },
+		});
+		expect(await h.runtime.pauseGoal()).toMatchObject({ goal: { status: "paused", objective: "Queued release" } });
+	});
+
+	it("journals an ordinary created goal immediately", async () => {
+		const h = createHarness();
+		await h.runtime.createGoal({ objective: "Immediate" });
+		expect(h.persists).toMatchObject([{ mode: "goal", state: { goal: { objective: "Immediate" } } }]);
+	});
+
 	it("dropGoal emits goal_updated with the dropped goal and clears persisted state", async () => {
 		const h = createHarness(goalState({ id: "g-99" }));
 		const dropped = await h.runtime.dropGoal();

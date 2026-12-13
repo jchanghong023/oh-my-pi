@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import * as companyProvider from "@oh-my-pi/pi-coding-agent/config/company-provider";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -1463,6 +1464,69 @@ describe("AgentSession retry fallback", () => {
 		// is the only answer — but it is still reported as fallback-routed.
 		expect(servingAtSwap).toEqual([servedBy(GPT4O, true)]);
 		expect(session.servingModel).toEqual(servedBy(GPT4O, true));
+	});
+
+	it.each([
+		["a public advisor under a company primary", false],
+		["a company advisor under a public primary", true],
+	] as const)("applies the company fallback restriction to %s", async (_label, companyAdvisor) => {
+		vi.spyOn(companyProvider, "usesCompanyModelLane").mockImplementation(provider => provider === "company");
+		const company = { ...bundled(SONNET), provider: "company", id: "test-company-primary" };
+		const companyBackup = { ...company, id: "test-company-backup" };
+		const primary = companyAdvisor ? bundled(MINI) : company;
+		const reviewer = companyAdvisor ? company : bundled(SONNET);
+		const backup = companyAdvisor ? companyBackup : bundled(FLASH);
+		vi.spyOn(h.registry, "getAvailable").mockReturnValue([
+			company,
+			companyBackup,
+			bundled(MINI),
+			bundled(SONNET),
+			bundled(FLASH),
+		]);
+		vi.spyOn(h.registry, "getApiKey").mockResolvedValue("test-key");
+
+		const { session, advisor } = advisorRun(h, {
+			model: primary,
+			chains: { advisor: companyAdvisor ? [FLASH, sel(backup)] : [sel(backup)] },
+			roles: { default: sel(primary), advisor: sel(reviewer) },
+			session: { advisorConfigs: [{ name: "Reviewer", model: sel(reviewer) }] },
+			respond: { [sel(reviewer)]: [{ throw: OVERLOADED_503 }] },
+		});
+
+		await turn(session, "Complete a primary turn");
+		expect(await session.waitForAdvisorCatchup(2_000, { waitThroughRecovery: true })).toBe(true);
+		expect(advisor.requested).toEqual([sel(reviewer), sel(backup)]);
+	});
+
+	it("does not replay a CodeAgent advisor's rejected review, but runs the next review", async () => {
+		const codeAgent = { ...bundled(MINI), provider: "codeagent", id: "deepseek-v4.1-flash-1017" };
+		const rejection = "CodeAgent authentication was rejected";
+		vi.spyOn(h.registry, "getAvailable").mockReturnValue([bundled(MINI), bundled(FLASH), codeAgent]);
+		vi.spyOn(h.registry, "getApiKey").mockResolvedValue("test-key");
+		const { session, advisor, events } = advisorRun(h, {
+			chains: { advisor: [FLASH] },
+			roles: { default: MINI, advisor: sel(codeAgent) },
+			session: { advisorConfigs: [{ name: "Reviewer", model: sel(codeAgent) }] },
+			respond: (model, { attempt }) =>
+				model.provider === "codeagent" && attempt === 0
+					? errorStream(model, {
+							errorStatus: 401,
+							errorId: AIError.create(AIError.Flag.AuthFailed, AIError.Flag.Transient),
+							errorMessage: rejection,
+						})
+					: { content: ["Reviewed"] },
+		});
+
+		await turn(session, "Finish the first primary turn");
+		await session.waitForAdvisorCatchup(2_000, { waitThroughRecovery: true });
+		expect(advisor.requested).toEqual([sel(codeAgent)]);
+		expect(events("notice").filter(isAdvisorUnavailable)).toMatchObject([
+			{ message: expect.stringContaining(rejection) },
+		]);
+
+		await turn(session, "Finish a different primary turn");
+		expect(await session.waitForAdvisorCatchup(2_000, { waitThroughRecovery: true })).toBe(true);
+		expect(advisor.requested).toEqual([sel(codeAgent), sel(codeAgent)]);
 	});
 
 	it("keeps advisor fallback recovery on its role chain when another role shares its model", async () => {

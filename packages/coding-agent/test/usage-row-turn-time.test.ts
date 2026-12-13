@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -45,7 +46,7 @@ function assistantMessage(overrides: Partial<AssistantFixture> = {}): AssistantF
 	};
 }
 
-const userMessage = (): AgentMessage => ({ role: "user", content: "build it", timestamp: PROMPT_AT });
+const userMessage = (): UserMessage => ({ role: "user", content: "build it", timestamp: PROMPT_AT });
 const developer = (synthetic: boolean, userInitiated?: boolean): AgentMessage => ({
 	role: "developer",
 	content: "continue",
@@ -170,6 +171,12 @@ describe("transcript replay turn elapsed", () => {
 		},
 	);
 
+	it("replays a reply's persisted completion time without inventing an outside wait", () => {
+		const first = assistantMessage({ timestamp: PROMPT_AT + 5_000, completedAt: PROMPT_AT + 10_000 });
+		const settings = { "display.showTurnTime": true };
+		expect(elapsedRows(replay([user, first], settings, "compact"))).toEqual(["Δ 10.0s"]);
+	});
+
 	it("keeps the elapsed time but does not print zero counters for an unbilled reply", () => {
 		const rendered = replay([user, assistantMessage({ usage: createAssistantMessage("done").usage })], {
 			"display.showTokenUsage": true,
@@ -199,11 +206,14 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 	});
 
 	function createFixture() {
-		const streamState = { isStreaming: false };
+		const streamState: { isStreaming: boolean; runStartedAt?: number } = { isStreaming: false };
 		const ctx = createInteractiveModeContext({
 			session: {
 				get isStreaming() {
 					return streamState.isStreaming;
+				},
+				get runStartedAt() {
+					return streamState.runStartedAt;
 				},
 			},
 		});
@@ -214,11 +224,16 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		return { ctx, controller, helpers, streamState };
 	}
 
-	async function driveAssistantTurn(controller: EventController, input?: AgentMessage): Promise<void> {
+	async function driveAssistantTurn(
+		controller: EventController,
+		input?: AgentMessage,
+		message = assistantMessage(),
+		finish = true,
+	): Promise<void> {
 		if (input) await controller.handleEvent({ type: "message_start", message: input });
-		const message = assistantMessage();
 		await controller.handleEvent({ type: "message_start", message });
 		await controller.handleEvent({ type: "message_end", message });
+		if (finish) await controller.handleEvent({ type: "agent_end", messages: [message] });
 	}
 
 	it("hands the replayed user timestamp to the controller during a streaming attach", async () => {
@@ -231,15 +246,22 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(transcriptText(ctx)).toContain(USAGE_LABEL);
 	});
 
+	it("does not time a replayed reply whose run is still open, even before its run ends", async () => {
+		const { ctx, controller, helpers, streamState } = createFixture();
+		streamState.runStartedAt = PROMPT_AT;
+		const reply = assistantMessage();
+		helpers.renderSessionContext({ messages: [userMessage(), reply] } as SessionContext);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		await controller.handleEvent({ type: "agent_end", messages: [{ ...reply, completedAt: undefined }] });
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
 	it.each(["next run", "same run"])("clears a stale live prompt anchor in the %s", async when => {
 		const { ctx, controller } = createFixture();
 		controller.resetTranscriptAnchors();
 		await driveAssistantTurn(controller, userMessage());
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
-		if (when === "next run") {
-			await controller.handleEvent({ type: "agent_end", messages: [] });
-			await controller.handleEvent({ type: "agent_start" });
-		}
+		if (when === "next run") await controller.handleEvent({ type: "agent_start" });
 		await driveAssistantTurn(controller, when === "same run" ? developer(true) : undefined);
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
@@ -248,6 +270,33 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		const { ctx, controller } = createFixture();
 		controller.resetTranscriptAnchors();
 		await driveAssistantTurn(controller, userPrompt("skill-prompt"));
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
+	it("shows one usage row when a paused reply is the run's end", async () => {
+		const { ctx, controller } = createFixture();
+		const first = assistantMessage({ timestamp: PROMPT_AT + 5_000, completedAt: PROMPT_AT + 10_000 });
+		await driveAssistantTurn(controller, userMessage(), first, false);
+		await controller.handleEvent({ type: "agent_pause", messages: [first], yielded: true, awaiting: true });
+		await controller.handleEvent({ type: "agent_end", messages: [first] });
+		const rows = transcriptText(ctx)
+			.split("\n")
+			.filter(line => line.includes(USAGE_LABEL) || line.includes("Δ "));
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toContain(USAGE_LABEL);
+		expect(rows[0]).toContain("Δ ");
+	});
+
+	it("shows no elapsed row while a parked run waits and one when its woken reply actually finishes", async () => {
+		cfgDisplayShowTokenUsage.set(settings, false);
+		const { ctx, controller } = createFixture();
+		const first = assistantMessage({ timestamp: PROMPT_AT + 5_000, completedAt: PROMPT_AT + 10_000 });
+		await driveAssistantTurn(controller, userMessage(), first, false);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		await controller.handleEvent({ type: "agent_pause", messages: [first], yielded: true, awaiting: true });
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		await controller.handleEvent({ type: "agent_start" });
+		await driveAssistantTurn(controller);
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 

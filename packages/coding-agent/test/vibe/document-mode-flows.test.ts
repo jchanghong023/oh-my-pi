@@ -84,6 +84,7 @@ it("reads local business notes and saves requirements without host confirmation"
 	const modelContext = JSON.stringify(model.calls[0]?.context.messages);
 	expect(modelContext).toContain("**Q2**");
 	expect(modelContext).toContain("<建议答案>");
+	expect(modelContext).toMatch(/无 Git 仓库[^。]*主工作目录/);
 
 	const target = "docs/areq/IR-123/requirements.md";
 	const canonicalTarget = path.join(await fs.realpath(cwd), target);
@@ -106,6 +107,44 @@ it("reads local business notes and saves requirements without host confirmation"
 	await expect(fs.access(path.join(cwd, "openspec"))).rejects.toHaveProperty("code", "ENOENT");
 }, 15_000);
 
+it("places fresh requirements guidance before both a direct and a queued interview response", async () => {
+	await using kit = new LeanSessionKit("@pi-document-flows-", { keys: ["openai"] });
+	await using cleanup = new AsyncDisposableStack();
+	const { mode, session } = await openDocumentMode(kit, cleanup);
+	await mode.handleVibeModeCommand(undefined, undefined, "requirements");
+	const opening = "Explore which rows a CSV export should include.";
+	const followUp = "The export should include only visible rows.";
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const model = createMockModel({
+		responses: [
+			async () => {
+				started.resolve();
+				await release.promise;
+				return { content: ["Which subset should the export include?"] };
+			},
+			{ content: ["Confirmed."] },
+		],
+	});
+	session.agent.streamFn = model.stream;
+	const first = session.prompt(opening);
+	try {
+		await started.promise;
+		expect(await session.followUp(followUp, undefined, { reportAdmission: true })).toBe(true);
+	} finally {
+		release.resolve();
+		await first;
+	}
+	await session.waitForIdle();
+
+	expect(model.calls).toHaveLength(2);
+	const initial = JSON.stringify(model.calls[0]!.context.messages);
+	expect(initial).toMatch(/\*\*Q2\*\*[\s\S]*Explore which rows/);
+	const queued = JSON.stringify(model.calls[1]!.context.messages);
+	expect(queued).toMatch(/Which subset should the export include\?[\s\S]*\*\*Q2\*\*[\s\S]*The export should include/);
+	expect(queued.split(followUp)).toHaveLength(2);
+}, 10_000);
+
 // The provider script supplies the split, numbering, approval decisions and review request.
 // This verifies the mode's real tools and dispatch, not whether a model follows the prompt.
 it("saves and maintains solution SRs, then returns an explicitly requested review without rewriting them", async () => {
@@ -124,12 +163,16 @@ it("saves and maintains solution SRs, then returns an explicitly requested revie
 		...finishedVibeRun(options),
 		output: finding,
 	}));
-	session.agent.streamFn = createMockModel({
+	const model = createMockModel({
 		responses: [{ content: [read("solution-ir", `../${ir}/requirements.md`)] }],
 		handler: { content: ["Ready to discuss the split."] },
-	}).stream;
+	});
+	session.agent.streamFn = model.stream;
 	await mode.handleVibeModeCommand("Plan the visible-row export.", undefined, "solution");
 	await session.waitForIdle();
+	expect(JSON.stringify(model.calls[0]?.context.messages)).toMatch(
+		/primary working directory itself if no Git repository/,
+	);
 	const source = result(session, "solution-ir");
 	expect(source.isError, text(source)).toBe(false);
 	expect(text(source)).toContain("Operators export only visible rows.");

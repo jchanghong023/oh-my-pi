@@ -62,6 +62,9 @@ describe("worktree clear task-isolation ownership", () => {
 		await writeIsolationOwner(live, "live0001"); // marker names this test process
 		const dead = await deadOwnedSandbox("tdead0002");
 		const orphan = await makeSandbox("tnone0003"); // no marker at all (crashed pre-marker run)
+		const orphanCheckout = path.join(base, "pr-orphan");
+		await fs.mkdir(orphanCheckout);
+		await Bun.write(path.join(orphanCheckout, ".git"), "gitdir: ../missing-repo/.git/worktrees/pr-orphan\n");
 		const corrupt = await makeSandbox("tbad00004");
 		await Bun.write(path.join(corrupt, ISOLATION_OWNER_FILE), "{ not json");
 		// Setup race: the live-owner marker is written before the backend materialises `m`.
@@ -79,6 +82,7 @@ describe("worktree clear task-isolation ownership", () => {
 
 		expect(await Bun.file(path.join(live, "m", "work.txt")).exists()).toBe(true);
 		expect(await Promise.all([dead, orphan, corrupt, pending].map(exists))).toEqual([false, false, false, true]);
+		expect(await exists(orphanCheckout)).toBe(false);
 		// Windows has neither /proc start times nor `ps`, so the recycled pid is conservatively kept.
 		expect(await exists(recycled)).toBe(process.platform === "win32");
 	});

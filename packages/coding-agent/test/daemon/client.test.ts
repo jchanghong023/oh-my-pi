@@ -1,10 +1,10 @@
 // Integration tests on isolated daemon endpoints (see test/fixtures/daemon-harness.ts).
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
-import { procmgr, withTimeout } from "@oh-my-pi/pi-utils";
+import { procmgr, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { SESSION_LEASES_CAPABILITY } from "../../src/session/move-control";
 import { sessionDirForCwd } from "../../src/session/session-paths";
@@ -18,6 +18,7 @@ import {
 	daemonTokenPath,
 } from "../../src/daemon/paths";
 import {
+	DAEMON_DEFAULT_DIR_ENV,
 	DAEMON_DIR_ENV,
 	DAEMON_PROTOCOL_VERSION,
 	type DaemonCompletionEvent,
@@ -25,6 +26,8 @@ import {
 	GLOBAL_SCOPE,
 	type ProcSpec,
 } from "../../src/daemon/protocol";
+import type { PerfWindow } from "../../src/perf/protocol";
+import { walPath } from "../../src/perf/wal";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 setDefaultTimeout(60_000);
@@ -52,6 +55,76 @@ function parentEnv(): Record<string, string> {
 		if (value !== undefined) env[name] = value;
 	}
 	return env;
+}
+
+/** Seed pending maintenance in a private stand-in for the default user's directories. */
+async function seedDefaultMaintenance() {
+	const agentDir = path.join(harness.dir, "agent");
+	const judgmentDb = path.join(harness.dir, "judgment.db");
+	const env: Record<string, string> = {
+		...parentEnv(),
+		OMP_CONFIG_ROOT: harness.dir,
+		OMP_JUDGMENT_CACHE_DB: judgmentDb,
+		PI_CODING_AGENT_DIR: agentDir,
+		PI_PROFILE: "",
+		OMP_PROFILE: "",
+	};
+	delete env[DAEMON_DEFAULT_DIR_ENV];
+	const at = Date.now();
+	const perfWal = walPath(path.join(agentDir, "perf"), process.pid, at);
+	const sample: PerfWindow = {
+		v: 1,
+		pid: process.pid,
+		thread: "main",
+		build: "test",
+		at,
+		wallMs: 100,
+		busyMs: 1,
+		stacks: { startup: 1 },
+		stalls: [],
+	};
+	await Bun.write(perfWal, `${JSON.stringify(sample)}\n`);
+	using db = new Database(judgmentDb);
+	db.run("CREATE TABLE judgment_vacuum_pending (id INTEGER PRIMARY KEY)");
+	return { env, perfWal, judgmentDb };
+}
+
+function judgmentMaintenancePending(path: string): boolean {
+	using db = new Database(path, { readonly: true });
+	db.run("PRAGMA busy_timeout = 200");
+	using pending = db.query("SELECT 1 FROM sqlite_schema WHERE name='judgment_vacuum_pending'");
+	return pending.get() !== null;
+}
+
+async function launchFromProject(project: string, runtimeDir: string, env: Record<string, string>) {
+	const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-launch.ts")], {
+		cwd: project,
+		stdout: "pipe",
+		stderr: "ignore",
+		env,
+	});
+	const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
+		pid?: number;
+		probe?: string | null;
+		error?: string;
+	};
+	await child.exited;
+	if (answer.pid !== undefined) harness.track(answer.pid);
+	expect(answer.error).toBeUndefined();
+	expect(answer.pid).toEqual(expect.any(Number));
+	const probe = await probeDaemon();
+	try {
+		expect(probe?.welcome.daemon.pid).toBe(answer.pid!);
+	} finally {
+		probe?.close();
+	}
+	const launch = (await Bun.file(path.join(runtimeDir, "daemon-launch.json")).json()) as {
+		cwd: string;
+		probe: string | null;
+	};
+	expect(await fs.realpath(launch.cwd)).toBe(await fs.realpath(runtimeDir));
+	expect(launch.probe).toBeNull();
+	return answer.probe;
 }
 
 function shProc(script: string): ProcSpec {
@@ -392,80 +465,43 @@ describe("daemon client", () => {
 		}
 	});
 
-	it.each(["absolute", "relative"])(
-		"starts outside the client cwd with an %s runtime directory",
-		async runtimePath => {
-			// The shared daemon outlives its spawner and serves every project: holding a project dir as cwd
-			// blocks removing it on Windows, and that project's dotenv values would reach every service (#22264).
-			const relative = runtimePath === "relative";
-			// A relative basename resolved from the daemon's cwd instead would stay inside the fixture.
-			const project = relative ? path.dirname(harness.dir) : await fs.mkdtemp(path.join(os.tmpdir(), "omp-proj-"));
-			try {
-				const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-launch.ts")], {
-					cwd: project,
-					stdout: "pipe",
-					stderr: "ignore",
-					env: {
-						...parentEnv(),
-						[DAEMON_DIR_ENV]: relative ? path.basename(harness.dir) : harness.dir,
-					},
-				});
-				const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
-					pid?: number;
-					error?: string;
-				};
-				await child.exited;
-				if (answer.pid !== undefined) harness.track(answer.pid);
-				expect(answer.error).toBeUndefined();
-				expect(answer.pid).toEqual(expect.any(Number));
-				const probe = await probeDaemon();
-				try {
-					expect(probe?.welcome.daemon.pid).toBe(answer.pid!);
-				} finally {
-					probe?.close();
-				}
-				const launch = (await Bun.file(path.join(harness.dir, "daemon-launch.json")).json()) as {
-					cwd: string;
-					probe: string | null;
-				};
-				expect(await fs.realpath(launch.cwd)).toBe(await fs.realpath(harness.dir));
-				expect(launch.probe).toBeNull();
-			} finally {
-				if (!relative) await fs.rm(project, { recursive: true, force: true });
-			}
-		},
-	);
+	it("starts the daemon with a relative override without maintaining default directories", async () => {
+		const { env, perfWal, judgmentDb } = await seedDefaultMaintenance();
+		// Re-resolving the basename from the daemon's cwd would point at a nested directory.
+		env[DAEMON_DIR_ENV] = path.basename(harness.dir);
+		await launchFromProject(path.dirname(harness.dir), harness.dir, env);
+		expect(await Bun.file(perfWal).exists()).toBe(true);
+		expect(judgmentMaintenancePending(judgmentDb)).toBe(true);
+	});
 
-	it("starts the daemon outside the spawning process's cwd and project dotenv", async () => {
-		// The shared daemon outlives its spawner and serves every project: holding a project dir as cwd
-		// blocks removing it on Windows, and that project's dotenv values would reach every service (#22264).
-		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-proj-"));
+	it("starts the daemon outside the project and maintains default directories", async () => {
+		// Holding a project cwd blocks removing it on Windows; its dotenv values would
+		// leak to every daemon service (#22264).
+		await using project = await TempDir.create("omp-proj-");
+		const { env, perfWal, judgmentDb } = await seedDefaultMaintenance();
+		delete env[DAEMON_DIR_ENV];
+		const defaultRunDir = path.join(harness.dir, "run", "daemon");
+		await Bun.write(project.join(".env"), "OMP_DAEMON_LAUNCH_PROBE=from-project-dotenv\n");
+		// Probe that same endpoint from the test process, whose own user root is unrelated.
+		process.env[DAEMON_DIR_ENV] = defaultRunDir;
 		try {
-			await Bun.write(path.join(project, ".env"), "OMP_DAEMON_LAUNCH_PROBE=from-project-dotenv\n");
-			const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-launch.ts")], {
-				cwd: project,
-				stdout: "pipe",
-				stderr: "ignore",
-				env: parentEnv(),
-			});
-			const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
-				pid?: number;
-				probe?: string | null;
-				error?: string;
-			};
-			await child.exited;
-			if (answer.pid !== undefined) harness.track(answer.pid);
-			expect(answer.error).toBeUndefined();
-			// The spawner itself loaded the project's dotenv file.
-			expect(answer.probe).toBe("from-project-dotenv");
-			const launch = (await Bun.file(path.join(harness.dir, "daemon-launch.json")).json()) as {
-				cwd: string;
-				probe: string | null;
-			};
-			expect(await fs.realpath(launch.cwd)).toBe(await fs.realpath(harness.dir));
-			expect(launch.probe).toBeNull();
+			expect(await launchFromProject(project.path(), defaultRunDir, env)).toBe("from-project-dotenv");
+			await waitFor(async () => !(await Bun.file(perfWal).exists()), "startup sampling aggregation", 3_000);
+			await waitFor(() => !judgmentMaintenancePending(judgmentDb), "startup judgment maintenance", 3_000);
 		} finally {
-			await fs.rm(project, { recursive: true, force: true });
+			try {
+				const probe = await probeDaemon();
+				if (probe) {
+					try {
+						await probe.request({ op: "shutdown" });
+					} finally {
+						probe.close();
+					}
+				}
+				await waitFor(() => !daemonLockHeld(), "default daemon shutdown", 3_000);
+			} finally {
+				process.env[DAEMON_DIR_ENV] = harness.dir;
+			}
 		}
 	});
 

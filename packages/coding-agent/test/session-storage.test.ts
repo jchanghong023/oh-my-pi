@@ -15,6 +15,7 @@ import {
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 
 /** A backend whose every operation is a no-op unless overridden. */
 function stubBackend(overrides: Partial<SessionStorageBackend> = {}): SessionStorageBackend {
@@ -226,13 +227,42 @@ describe("deleteSessionWithArtifacts", () => {
 	it.each([false, true])(
 		"removes the transcript and its artifacts dir (artifacts present: %p)",
 		async withArtifacts => {
+			const backup = `${sessionPath}.0000000000000001.bak`;
 			await Bun.write(sessionPath, header("session-id", tempDir));
-			if (withArtifacts) await Bun.write(path.join(artifactsDir(), "subagent.jsonl"), "{}\n");
-			await expect(storage.deleteSessionWithArtifacts(sessionPath)).resolves.toBeUndefined();
+			if (withArtifacts) {
+				await Bun.write(path.join(artifactsDir(), "subagent.jsonl"), "{}\n");
+				await Bun.write(backup, header("session-id", tempDir));
+			}
+			const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+			await storage.deleteSessionWithArtifacts(sessionPath);
 			expect(fs.existsSync(sessionPath)).toBe(false);
 			expect(fs.existsSync(artifactsDir())).toBe(false);
+			expect(fs.existsSync(backup)).toBe(false);
+			expect(debug).toHaveBeenCalledWith(
+				"Session delete completed",
+				expect.objectContaining({ stage: "backup", result: "success" }),
+			);
 		},
 	);
+
+	it("reports unknown backup cleanup when the session directory cannot be scanned", async () => {
+		const backup = `${sessionPath}.0000000000000001.bak`;
+		await Bun.write(sessionPath, header("session-id", tempDir));
+		await Bun.write(backup, header("session-id", tempDir));
+		vi.spyOn(fsp, "readdir").mockRejectedValueOnce(lockedError("EACCES", "cannot list session directory"));
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+
+		await storage.deleteSessionWithArtifacts(sessionPath);
+
+		expect(fs.existsSync(sessionPath)).toBe(false);
+		expect(fs.existsSync(backup)).toBe(true);
+		expect(warn).toHaveBeenCalledWith(
+			"Session deleted but backup cleanup could not be verified",
+			expect.objectContaining({ stage: "backup", result: "unknown" }),
+		);
+		expect(debug).not.toHaveBeenCalledWith("Session delete completed", expect.objectContaining({ stage: "backup" }));
+	});
 
 	it("throws when artifact cleanup fails after the session file is deleted", async () => {
 		await Bun.write(sessionPath, header("session-id", tempDir));

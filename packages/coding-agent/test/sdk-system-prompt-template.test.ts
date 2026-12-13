@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { cfgSystemPromptTemplates } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { providerSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { CONFIG_DIR_NAME, getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 const MALFORMED = "{% if eagerTasks %}";
 const CONFLICT = "systemPromptTemplate cannot be combined with a literal custom system prompt";
@@ -30,6 +33,98 @@ async function start(options: Partial<CreateAgentSessionOptions>, nativeTemplate
 		await Bun.write(kit.dir.join("project", CONFIG_DIR_NAME, "SYSTEM_TEMPLATE.md"), nativeTemplate);
 	return kit.start({ cwd, agentDir: kit.dir.join("agent"), settings: Settings.isolated(), ...options });
 }
+
+describe("provider-facing system prompt", () => {
+	it.each([
+		{ platform: "linux", linux: true },
+		{ platform: "win32", linux: false },
+	])("only sends Linux deployment assumptions on Linux ($platform)", async ({ platform, linux }) => {
+		await withEnv({ OMP_OFFLINE: "1", SHELL: "/bin/tcsh" }, () => {
+			const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+			Object.defineProperty(process, "platform", { ...descriptor, value: platform });
+			try {
+				const prompt = providerSystemPrompt(["Local instructions"])?.join("\n") ?? "";
+				expect(prompt).toContain('<system-notice id="offline">');
+				expect(prompt).toContain('<system-notice id="offline-csh">');
+				for (const reference of ["CentOS 7", "NFS", "/dev/shm"]) {
+					expect(prompt.includes(reference)).toBe(linux);
+				}
+			} finally {
+				Object.defineProperty(process, "platform", descriptor);
+			}
+		});
+	});
+
+	it.each([false, true])(
+		"render-system matches the first model request (print: %s)",
+		async print => {
+			await withEnv({ OMP_OFFLINE: undefined }, async () => {
+				const template = kit.dir.join("template.md");
+				const text = "Local release-review instructions.";
+				const preload = kit.dir.join("reject-network.ts");
+				await Bun.write(template, text);
+				await Bun.write(preload, `globalThis.fetch = () => { throw new Error("Unexpected network request") };\n`);
+				const command = new URL("../src/cli/render-system-cli.ts", import.meta.url).href;
+				const args = {
+					print,
+					model: "openai/gpt-4o-mini",
+					noProject: true,
+					noSkills: true,
+					noRules: true,
+					systemPromptTemplate: template,
+				};
+				const proc = Bun.spawn(
+					[
+						process.execPath,
+						"--preload",
+						preload,
+						"--eval",
+						`import { runRenderSystemCommand } from ${JSON.stringify(command)}; await runRenderSystemCommand(${JSON.stringify(args)});`,
+					],
+					{
+						cwd: kit.dir.path(),
+						env: {
+							PATH: Bun.env.PATH,
+							SystemRoot: Bun.env.SystemRoot,
+							HOME: kit.dir.join("home"),
+							USERPROFILE: kit.dir.join("home"),
+							OMP_CONFIG_ROOT: kit.dir.join("cli-config"),
+							OMP_DAEMON_DIR: kit.dir.join("daemon"),
+							OPENAI_API_KEY: "test-key",
+							PI_TEST_RUNTIME: "1",
+						},
+						stdin: "ignore",
+						stdout: "pipe",
+						stderr: "pipe",
+					},
+				);
+				const [exit, stdout, stderr] = await Promise.all([
+					proc.exited,
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+				]);
+				expect(exit, stderr).toBe(0);
+
+				const session = await start({
+					cwd: kit.dir.path(),
+					systemPromptTemplate: text,
+					hasUI: !print,
+					printMode: print,
+					tuiTranscript: !print,
+					cacheWarming: "off",
+				});
+				const model = createMockModel({ responses: [{ content: ["ok"] }] });
+				session.agent.streamFn = model.stream;
+				await session.prompt("Hello");
+				const sent = model.calls[0]?.context.systemPrompt;
+				if (!sent) throw new Error("The first model request did not include a system prompt");
+				expect(sent.some(block => block.includes(text))).toBe(true);
+				expect(stdout.trimEnd()).toBe(sent.join("\n\n"));
+			});
+		},
+		15_000,
+	);
+});
 
 describe("SDK systemPrompt replacements", () => {
 	it.each<{ lane: string; native: string; systemPrompt: string | string[] }>([

@@ -433,6 +433,21 @@ describe("runSubprocess", () => {
 		expect(result.output.includes("SYSTEM WARNING")).toBe(expected.startsWith("SYSTEM WARNING"));
 	});
 
+	it("accepts a structured report the last turn delivered instead of reminding for a yield", async () => {
+		let prompts = 0;
+		const report = { summary: "Found the route." };
+		const session = createMockSession(ctx => {
+			prompts++;
+			stop(ctx, JSON.stringify(report));
+		});
+		const { result } = await run(session, {
+			outputSchema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
+		});
+		expect(prompts).toBe(1);
+		expect(result).toMatchObject({ exitCode: 0, aborted: false });
+		expect(JSON.parse(result.output)).toEqual(report);
+	});
+
 	it.each([
 		["fails instead of waiting forever when yield submit errors repeat", undefined, false],
 		["ignores malformed yield siblings after a valid yield", yieldOk(), true],

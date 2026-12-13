@@ -105,6 +105,33 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		expect(fs.existsSync(file)).toBe(kept);
 	});
 
+	it.each(["requirements", "solution"] as const)(
+		"keeps a resumed draft-only session after entering /%s",
+		async workModeId => {
+			using tempDir = TempDir.createSync("pi-session-close-named-mode-");
+			const dir = tempDir.path();
+			const { session, file } = await materialized(dir, { keepDraft: "resume me" });
+			await session.close();
+
+			const resumed = await SessionManager.open(file, dir);
+			expect(await resumed.consumeDraft()).toBe("resume me");
+			await resumed.saveDraft("");
+			resumed.appendModeChange("vibe", { workModeId, previousTools: ["read"] });
+			await resumed.close();
+
+			const reopened = await SessionManager.open(file, dir);
+			try {
+				expect(reopened.buildSessionContext()).toMatchObject({
+					mode: "vibe",
+					modeData: { workModeId, previousTools: ["read"] },
+					messages: [],
+				});
+			} finally {
+				await reopened.close();
+			}
+		},
+	);
+
 	it("keeps an explicitly ensured empty session; never materializes one that was not", async () => {
 		using tempDir = TempDir.createSync("pi-session-close-explicit-");
 		const ensured = SessionManager.create(tempDir.path(), tempDir.path());

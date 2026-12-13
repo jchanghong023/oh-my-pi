@@ -13,7 +13,7 @@ import { tryParseOpenWikiCell } from "../src/eval/openwiki-bridge";
 import { EvalTool } from "../src/tools/eval";
 import { loadProvider } from "./helpers/tcodingagen30-discovery-builtin";
 import { evalToolSandbox } from "./helpers/codingagen-11";
-import { commitFiles, initRepo } from "./helpers/tcodingagen38";
+import { commitFiles, git, initRepo } from "./helpers/tcodingagen38";
 
 const sandbox = evalToolSandbox("openwiki-bridge");
 
@@ -32,6 +32,23 @@ describe("structured OpenWiki eval cells", () => {
 		]) {
 			expect(tryParseOpenWikiCell(code)).toBeUndefined();
 		}
+	});
+
+	it("refuses generation from a bare Git repository inside a worktree", async () => {
+		const outer = path.join(sandbox.dir(), "outer");
+		const bare = path.join(outer, "nested.git");
+		await fs.mkdir(bare, { recursive: true });
+		await initRepo(outer);
+		await git(bare, ["init", "-q", "--bare", "-b", "main"]);
+
+		const tool = new EvalTool(sandbox.session({ "eval.js": true }, { cwd: path.join(bare, "refs") }));
+		await expect(
+			tool.execute("begin", {
+				language: "js",
+				code: 'openwiki({"op":"openwiki_begin","input":{"mode":"init"}})',
+			}),
+		).rejects.toThrow("has no work tree");
+		await expect(fs.stat(path.join(outer, "openwiki"))).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
 	it("searches only the current project from plain Eval even when another wiki is linked", async () => {
@@ -64,6 +81,8 @@ describe("structured OpenWiki eval cells", () => {
 			if (output?.type !== "text") throw new Error("Expected OpenWiki search text");
 			const { results } = JSON.parse(output.text);
 			expect(results.map((entry: { ref: string[] }) => entry.ref)).toEqual([["openwiki/guide.md#current-project"]]);
+			const reference: string = results[0].ref[0];
+			const [file, anchor] = reference.split("#");
 			await expect(
 				tool.execute("other-root", {
 					language: "js",
@@ -85,7 +104,7 @@ describe("structured OpenWiki eval cells", () => {
 			expect(search.content).toEqual(result.content);
 			const page = await tool.execute("read-invalid-registry", {
 				language: "js",
-				code: 'openwiki({"op":"openwiki_read","input":{"page":"openwiki/guide.md","sections":["current-project"]}})',
+				code: `openwiki(${JSON.stringify({ op: "openwiki_read", input: { page: file, sections: [anchor], includeProvenance: true } })})`,
 			});
 			expect(page.content).toEqual([
 				expect.objectContaining({ text: expect.stringContaining("Shared keyword marker") }),

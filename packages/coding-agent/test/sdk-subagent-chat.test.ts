@@ -7,6 +7,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import { createSessionCommands } from "@oh-my-pi/pi-coding-agent/sdk-commands";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -218,6 +219,85 @@ describe("SDK subagent chat", () => {
 		} finally {
 			releaseFirstStep.resolve();
 			await spawn.catch(() => {});
+			stopReading();
+		}
+	});
+
+	it("continues a real Team worker in the owning SDK's private registry context", async () => {
+		const id = "TeamChatWorker";
+		const assignment = "Remember the project code cobalt-41.";
+		const question = "Which project code did I give you?";
+		const initialReply = "I recorded the project code.";
+		const answer = "You gave me cobalt-41.";
+		const childModel = createMockModel({
+			id: "sdk-team-child",
+			handler(context) {
+				const users = context.messages.filter(message => message.role === "user").map(textOf);
+				if (users.at(-1)?.includes(question)) {
+					return { content: [users.some(text => text.includes(assignment)) ? answer : "I forgot the code."] };
+				}
+				return { content: [initialReply] };
+			},
+		});
+		const parentModel = createMockModel({
+			id: "sdk-team-parent",
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", name: "vibe_spawn", arguments: { cli: "good", name: id, prompt: assignment } },
+					],
+				},
+				{ content: ["Delegated."] },
+			],
+			handler: { content: ["Noted."] },
+		});
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([parentModel, childModel]);
+		const settings = quietOptions({ "task.agentModelOverrides": { task: `mock/${childModel.id}` } });
+		const { session, subagentEventBus } = await kit.create({
+			...settings,
+			model: parentModel,
+			agentRegistry: new AgentRegistry(),
+			// Provider identity can differ from the session ledger's id; worker ownership follows the ledger.
+			providerSessionId: "sdk-team-provider-session",
+			sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("sessions")),
+		});
+		expect(session.sessionId).not.toBe(session.sessionManager.getSessionId());
+		const other = await kit.start({ ...settings, model: parentModel, agentRegistry: new AgentRegistry() });
+		await (await createSessionCommands(other)).submit("/team");
+		const commands = await createSessionCommands(session);
+		const replies: string[] = [];
+		const stopReading = subagentEventBus!.on(TASK_SUBAGENT_EVENT_CHANNEL, data => {
+			const payload = data as SubagentEventPayload;
+			if (payload.id === id && payload.event.type === "message_end" && payload.event.message.role === "assistant") {
+				const text = textOf(payload.event.message);
+				if (text) replies.push(text);
+			}
+		});
+		try {
+			expect((await commands.submit("/team Assign the project code.")).agentInvoked).toBe(true);
+			const firstTurn = session.asyncJobManager?.getJob(`${id}-t1`);
+			if (!firstTurn) throw new Error("The Team worker's first turn was not started");
+			await firstTurn.promise;
+			expect(firstTurn.status).toBe("completed");
+			expect(replies).toEqual([initialReply]);
+			await expect(other.promptSubagent(id, REJECTED_PROMPT)).rejects.toThrow(/not available/);
+			await AgentLifecycleManager.global().park(id);
+			expect(AgentRegistry.global().get(id)).toMatchObject({ status: "parked", session: null });
+
+			expect(await session.promptSubagent(id, question)).toBe(true);
+
+			expect(replies).toEqual([initialReply, answer]);
+			const resumed = AgentRegistry.global().get(id)?.session;
+			if (!resumed || !isLocalAgentSession(resumed)) throw new Error("Expected the revived Team worker");
+			expect(userTurns(resumed, true)).toEqual([question]);
+			expect(userTurns(session)).toEqual(["Assign the project code."]);
+
+			const teamFile = session.sessionFile!;
+			expect(await session.newSession()).toBe(true);
+			expect(await session.switchSession(teamFile, { keepModel: true })).toBe(true);
+			expect(await session.promptSubagent(id, question)).toBe(true);
+			expect(replies).toEqual([initialReply, answer, answer]);
+		} finally {
 			stopReading();
 		}
 	});

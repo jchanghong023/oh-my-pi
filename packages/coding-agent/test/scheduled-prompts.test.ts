@@ -9,7 +9,7 @@ import type { UsageLimit } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	BUSY_RETRY_MS,
 	PromptScheduler,
@@ -22,7 +22,7 @@ import {
 	resolveScheduleWhen,
 } from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
+import { createExtensionSession, createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
 
@@ -238,6 +238,57 @@ async function queueDueSchedule(
 }
 
 describe("AgentSession scheduled prompts", () => {
+	it("keeps old and newly queued next-turn extension messages after cancelling a preparing schedule", async () => {
+		const time = manualClock();
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const first = "Context queued before the timer";
+		const second = "Context queued while the timer was preparing";
+		const { session, mock } = await createExtensionSession(
+			pi => {
+				pi.on("before_agent_start", async event => {
+					if (event.prompt !== "cancel this schedule") return;
+					preparing.resolve();
+					await release.promise;
+				});
+			},
+			{
+				config: { scheduledPromptClock: time.clock },
+				agent: { convertToLlm },
+				responses: [{ content: ["manual answer"] }],
+			},
+		);
+		const enqueue = (text: string) =>
+			session.sendCustomMessage(
+				{
+					content: text,
+					customType: "next-turn-test",
+					display: false,
+				},
+				{ deliverAs: "nextTurn" },
+			);
+		await enqueue(first);
+		const scheduled = session.scheduledPrompts.add("cancel this schedule", time.clock.now());
+		session.scheduledPrompts.start();
+		const ticking = time.advance(0);
+		try {
+			await preparing.promise;
+			await enqueue(second);
+			expect(session.scheduledPrompts.cancel(scheduled.id)).toBe(true);
+		} finally {
+			release.resolve();
+			await ticking;
+		}
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(0);
+		await session.prompt("manual follow-up");
+		const sent = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(sent).not.toContain(scheduled.text);
+		expect(sent).toContain(first);
+		expect(sent).toContain(second);
+		expect(sent.indexOf(first)).toBeLessThan(sent.indexOf(second));
+	});
+
 	it("retires only acknowledged hard-cap handbacks without repeatedly refusing an unclaimed schedule", async () => {
 		const time = manualClock();
 		const { session, mock } = createTestSession({
@@ -323,6 +374,134 @@ describe("AgentSession scheduled prompts", () => {
 					: content.map(part => ("text" in part ? part.text : "")).join("");
 			});
 		expect(turns).toEqual(["first", "first answer", "scheduled hello", "second answer"]);
+	});
+
+	it.each([false, true])(
+		"recalls a dequeued schedule during provider setup (unrelated input: %s)",
+		async keepOther => {
+			const time = manualClock();
+			const parked = parkResponse("first answer");
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const companion = "context prepared for the cancelled schedule";
+			const retainedContext = "context prepared for the remaining follow-up";
+			const { session, sessionManager, mock } = createTestSession({
+				sessionManager: "persisted",
+				config: { scheduledPromptClock: time.clock },
+				responses: [parked.respond, { content: ["second answer"] }],
+			});
+			session.agent.setFollowUpMode("all");
+			const prepare = session.agent.prepareQueuedMessages!;
+			session.agent.prepareQueuedMessages = async (...args) => {
+				const preparation = await prepare(...args);
+				return {
+					commit: () => {
+						const additional = preparation?.commit();
+						if (preparation && additional === undefined) return undefined;
+						const containsSchedule = args[0].some(message =>
+							JSON.stringify(message).includes("cancel this after dequeue"),
+						);
+						return [
+							...(additional ?? []),
+							{
+								role: "developer",
+								content: containsSchedule ? companion : retainedContext,
+								timestamp: Date.now(),
+							},
+						];
+					},
+				};
+			};
+			const getApiKey = session.agent.getApiKey;
+			let lookups = 0;
+			session.agent.getApiKey = async model => {
+				if (++lookups === 2) {
+					preparing.resolve();
+					await release.promise;
+				}
+				return getApiKey?.(model);
+			};
+
+			const running = session.prompt("previous task");
+			try {
+				await parked.entered;
+				const scheduled = await queueDueSchedule(session, time, "cancel this after dequeue");
+				const cancelled = session.agent.peekFollowUpQueue().at(-1)!;
+				const unrelated = { role: "user", content: "keep this follow-up", timestamp: Date.now() } as const;
+				if (keepOther) session.agent.followUp(unrelated);
+				parked.release();
+				await preparing.promise;
+				expect(session.agent.peekFollowUpQueue()).toEqual([]);
+				expect(session.agent.peekDeliveringMessages("followUp")).toContain(cancelled);
+
+				expect(session.scheduledPrompts.cancel(scheduled.id)).toBe(true);
+				release.resolve();
+				await running;
+				await session.waitForRunEnd();
+				await time.advance(BUSY_RETRY_MS);
+
+				expect(mock.calls).toHaveLength(keepOther ? 2 : 1);
+				const sent = JSON.stringify(mock.calls.map(call => call.context.messages));
+				expect(sent).not.toContain(scheduled.text);
+				expect(sent).not.toContain(companion);
+				if (keepOther) {
+					expect(sent).toContain(unrelated.content);
+					expect(sent).toContain(retainedContext);
+					expect(session.messages).toContain(unrelated);
+				}
+				expect(session.messages).not.toContain(cancelled);
+				expect(sessionManager.getEntriesView()).not.toContainEqual(
+					expect.objectContaining({ type: "message", scheduledPromptId: scheduled.id }),
+				);
+				await sessionManager.flush();
+				const reopened = createTestSession({
+					sessionManager: await SessionManager.open(sessionManager.getSessionFile()!),
+				});
+				expect(reopened.session.scheduledPrompts.prompts).toEqual([]);
+			} finally {
+				parked.release();
+				release.resolve();
+				session.scheduledPrompts.stop();
+			}
+		},
+	);
+
+	it("keeps a schedule's history if cancellation arrives as the provider call opens", async () => {
+		const time = manualClock();
+		const parked = parkResponse("first answer");
+		const { session, sessionManager, mock } = createTestSession({
+			config: { scheduledPromptClock: time.clock },
+			responses: [parked.respond, { content: ["scheduled answer"] }],
+		});
+		let scheduled: ScheduledPrompt | undefined;
+		const atDispatch: boolean[] = [];
+		const stream = session.agent.streamFn;
+		session.agent.streamFn = (model, context, options) => {
+			if (scheduled) {
+				atDispatch.push(session.agent.peekDeliveringMessages("followUp").length === 1);
+				atDispatch.push(session.scheduledPrompts.cancel(scheduled.id));
+			}
+			return stream(model, context, options);
+		};
+		const running = session.prompt("previous task");
+		try {
+			await parked.entered;
+			scheduled = await queueDueSchedule(session, time, "already on the wire");
+			parked.release();
+			await running;
+			await session.waitForRunEnd();
+
+			expect(atDispatch).toEqual([true, true]);
+			expect(mock.calls).toHaveLength(2);
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain(scheduled.text);
+			expect(sessionManager.getEntriesView()).toContainEqual(
+				expect.objectContaining({ type: "message", scheduledPromptId: scheduled.id }),
+			);
+			expect(session.scheduledPrompts.prompts).toEqual([]);
+		} finally {
+			parked.release();
+			session.scheduledPrompts.stop();
+		}
 	});
 
 	it("does not redispatch a scheduled prompt promoted to steering before it reaches the transcript", async () => {

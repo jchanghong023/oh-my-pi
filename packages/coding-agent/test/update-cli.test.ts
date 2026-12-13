@@ -1035,6 +1035,13 @@ describe("update-cli binary replacement", () => {
 		["keeps the replacement once it reports the expected version", "old", true, /^true$/, "new binary"],
 		// Repairing a launcher a failed manager reinstall deleted must land, not abort on ENOENT.
 		["installs at a vacated launcher path", undefined, true, /^true$/, "new binary"],
+		[
+			"reports failed verification without deleting the only binary at a vacated launcher path",
+			undefined,
+			false,
+			/could not verify updated version.*no previous binary to restore.*download remains at.*omp update --force/,
+			"new binary",
+		],
 	])("%s", async (_, old, ok, outcome, finalContent) => {
 		const targetPath = path.join(await makeTempDir(), "omp");
 		const { tempPath, backupPath, result } = await swap(targetPath, old, ok);
@@ -1152,39 +1159,34 @@ describe("update-cli binary replacement", () => {
 		},
 	);
 
-	it("does not finish a confirmed Windows replacement while OMP is still running", async () => {
+	it("keeps a session that starts from the verified Windows binary while closing a late renamed old image", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp.exe");
-		const initial = { pid: 4242, executablePath: targetPath };
-		const restarted = { pid: 4243, executablePath: targetPath };
-		let initialAttempts = 0;
-		let restartedClosed = false;
+		const started = { pid: 4243, executablePath: targetPath };
+		const renamedOld = { pid: 4242, executablePath: `${targetPath}.1700000000000.4242.0.bak` };
+		let closedRenamedOld = false;
 		const confirm = vi.fn(async (_directory: string, _processes: readonly updateCli.OmpProcessInfo[]) => true);
-		const terminate = async (_directory: string, processes?: readonly updateCli.OmpProcessInfo[]) => {
-			if (processes?.[0]?.pid === initial.pid) {
-				expect(await Bun.file(targetPath).text()).toBe("old");
-				initialAttempts++;
-			} else {
-				expect(await Bun.file(targetPath).text()).toBe("new binary");
-				restartedClosed = true;
-			}
-		};
+		const terminate = vi.fn(async (_directory: string, _processes: readonly updateCli.OmpProcessInfo[]) => {
+			closedRenamedOld = true;
+		});
 		await withPlatform("win32", async () => {
 			const { result } = await swap(targetPath, "old", true, "", {
 				list: async () => {
-					if (initialAttempts < 2) return [initial];
 					const target = Bun.file(targetPath);
-					if (!restartedClosed && (await target.exists()) && (await target.text()) === "new binary")
-						return [restarted];
-					return [];
+					const replaced = (await target.exists()) && (await target.text()) === "new binary";
+					if (!replaced) return [];
+					return closedRenamedOld ? [started] : [started, renamedOld];
 				},
 				confirm,
 				terminate,
 			});
 			expect((await result).ok).toBe(true);
 		});
-		expect(confirm.mock.calls).toEqual([[path.dirname(targetPath), [initial]]]);
-		expect(initialAttempts).toBe(2);
-		expect(restartedClosed).toBe(true);
+		// The verified image is excluded from the final scan, but the renamed old image is still closed.
+		expect(confirm).toHaveBeenCalledWith(path.dirname(targetPath), [renamedOld]);
+		expect(terminate).toHaveBeenCalledWith(path.dirname(targetPath), [renamedOld]);
+		expect(confirm.mock.calls.flatMap(([, processes]) => processes)).not.toContainEqual(started);
+		expect(terminate.mock.calls.flatMap(([, processes]) => processes)).not.toContainEqual(started);
+		expect(await Bun.file(targetPath).text()).toBe("new binary");
 	});
 
 	it("reuses one Windows force-close confirmation for different occupants on successive move failures", async () => {
@@ -1414,6 +1416,29 @@ describe("update-cli binary replacement", () => {
 
 	it("keeps the old binary and leaves Windows OMP running when stdin is not interactive", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp.exe");
+		spyOn(windowsProgram, "windowsSystemProgram").mockReturnValue("powershell.exe");
+		const powershell = spyOn(Bun, "spawn").mockImplementation(
+			() =>
+				({
+					stdout: new Blob([JSON.stringify([{ ProcessId: 4242, ExecutablePath: targetPath }])]).stream(),
+					stderr: new Blob().stream(),
+					exited: Promise.resolve(0),
+				}) as never,
+		);
+
+		await withPlatform("win32", () =>
+			withStdinTty(false, async () => {
+				const { result } = await swap(targetPath, "old", true, "", null);
+				await expect(result).rejects.toThrow("Update cancelled");
+			}),
+		);
+
+		expect(powershell).toHaveBeenCalledTimes(1);
+		expect(await Bun.file(targetPath).text()).toBe("old");
+	});
+
+	it("detects a running instance of a standalone target that kept its download name", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp-windows-x64.exe");
 		spyOn(windowsProgram, "windowsSystemProgram").mockReturnValue("powershell.exe");
 		const powershell = spyOn(Bun, "spawn").mockImplementation(
 			() =>

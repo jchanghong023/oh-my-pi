@@ -2,13 +2,16 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, te
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getAgentDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getProjectDir, removeWithRetries, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { type Skill as CapabilitySkill, skillCapability } from "../../src/capability/skill";
+import { parseArgs } from "../../src/cli/args";
 import { handleSkillList, runSkillsCommand } from "../../src/cli/skill-list";
+import { applyStartupCwd } from "../../src/cli/startup-cwd";
 import { resetSettingsForTest } from "../../src/config/settings";
 import { getCapability } from "../../src/discovery";
 import { AgentStorage } from "../../src/session/agent-storage";
+import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 // The capability loader walks `os.homedir()` and `getAgentDir()`; isolate both so the developer's
 // or CI runner's agent config never leaks into a listing. `directory` is the inspected project.
@@ -101,7 +104,7 @@ describe("handleSkillList", () => {
 	});
 
 	/** Runs `handleSkillList` for `cwd`, returning its exit code and captured stdout/stderr. */
-	async function list(cwd: string, json: boolean) {
+	async function list(cwd: string, json: boolean, args: string[] = []) {
 		const output = { stdout: "", stderr: "" };
 		for (const stream of ["stdout", "stderr"] as const) {
 			spyOn(process[stream], "write").mockImplementation(((chunk: string | Uint8Array) => {
@@ -110,7 +113,7 @@ describe("handleSkillList", () => {
 			}) as typeof process.stdout.write);
 		}
 		try {
-			return { code: await handleSkillList([], cwd, json), ...output };
+			return { code: await handleSkillList(args, cwd, json), ...output };
 		} finally {
 			spyOn(process.stdout, "write").mockRestore();
 			spyOn(process.stderr, "write").mockRestore();
@@ -160,6 +163,33 @@ describe("handleSkillList", () => {
 			["alpha", false],
 			["beta", false],
 		]);
+	});
+
+	test("resolves relative Claude skills from the selected project in both list and launch", async () => {
+		await using kit = new LeanSessionKit("cli-list-claude-root-");
+		const oldCwd = getProjectDir();
+		const override = process.env.CLAUDE_CONFIG_DIR;
+		const skillName = "relative-claude-skill";
+		const root = "claude-config";
+		const expected = await writeSkill(path.join(directory, root, "skills"), skillName);
+		await writeSkill(path.join(tempHome, root, "skills"), skillName, "Wrong directory.");
+		try {
+			process.env.CLAUDE_CONFIG_DIR = root;
+			setProjectDir(tempHome);
+			const listed = await list(tempHome, true, ["project"]);
+			expect(listed.code).toBe(0);
+			const result: Awaited<ReturnType<typeof runSkillsCommand>> = JSON.parse(listed.stdout);
+
+			const args = parseArgs(["--cwd", "project"]);
+			await applyStartupCwd(args);
+			const session = await kit.start({ cwd: args.cwd, skills: undefined, bindProcessState: false });
+			expect(result.skills.find(skill => skill.name === skillName)?.filePath).toBe(expected);
+			expect(session.skills.find(skill => skill.name === skillName)?.filePath).toBe(expected);
+		} finally {
+			setProjectDir(oldCwd);
+			if (override === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+			else process.env.CLAUDE_CONFIG_DIR = override;
+		}
 	});
 
 	test.each(["missing", "file.txt", "file.txt/sub"])("rejects target %s that is not a directory", async target => {

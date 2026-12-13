@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { initTheme } from "../src/ui/theme/service";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -72,12 +73,10 @@ describe("EventController todo reminder", () => {
 });
 
 describe("EventController bash todo HUD", () => {
-	it("updates the HUD from a bash todo dispatch outside clean transcript mode", async () => {
-		const ctx = createInteractiveModeContext();
+	it("updates the HUD from a final foreground bash todo dispatch", async () => {
+		const phases: TodoPhase[] = [{ name: "Implementation", tasks: [{ content: "ship", status: "completed" }] }];
+		const ctx = createInteractiveModeContext({ session: { getTodoPhases: () => phases } });
 		const controller = new EventController(ctx);
-		// The fixture defaults to `detailed`, where `cleanTranscript` is false.
-		expect(ctx.cleanTranscript).toBe(false);
-		const phases = [{ name: "Implementation", tasks: [{ content: "ship", status: "completed" as const }] }];
 
 		await controller.handleEvent({
 			type: "tool_execution_end",
@@ -93,5 +92,35 @@ describe("EventController bash todo HUD", () => {
 		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
 
 		expect(ctx.setTodos).toHaveBeenCalledWith(phases);
+	});
+
+	it("refreshes the current checklist on background completion without restoring an older Bash snapshot", async () => {
+		const older: TodoPhase[] = [{ name: "Implementation", tasks: [{ content: "ship", status: "pending" }] }];
+		const latest: TodoPhase[] = [{ name: "Implementation", tasks: [{ content: "ship", status: "completed" }] }];
+		const ctx = createInteractiveModeContext({ displayMode: "compact", session: { getTodoPhases: () => latest } });
+		const controller = new EventController(ctx);
+		const call = { toolCallId: "bash-bg-todo", toolName: "bash" };
+		const args = { command: "todo set" };
+		await controller.handleEvent({ type: "tool_execution_start", ...call, args });
+		await controller.handleEvent({
+			type: "tool_execution_end",
+			...call,
+			isError: false,
+			result: { content: [], details: { async: { jobId: "job-1", state: "running" } } },
+		});
+		expect(ctx.setTodos).not.toHaveBeenCalled();
+		await controller.handleEvent({
+			type: "tool_execution_update",
+			...call,
+			args,
+			partialResult: {
+				content: [],
+				details: {
+					async: { jobId: "job-1", state: "completed" },
+					toolCommands: [{ tool: "todo", mode: "execute", exitCode: 0, inner: { op: "set", phases: older } }],
+				},
+			},
+		});
+		expect(ctx.setTodos).toHaveBeenCalledWith(latest);
 	});
 });

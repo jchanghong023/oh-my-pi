@@ -1,5 +1,6 @@
-import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -12,7 +13,11 @@ import { submitDraft } from "./helpers/tcodingagen16";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode loop auto-submit", () => {
-	const harness = useModeHarness({}, "all");
+	const jobs = new AsyncJobManager({});
+	const harness = useModeHarness({ session: () => ({ agentId: "Main", asyncJobManager: jobs }) }, "all");
+	afterAll(async () => {
+		await jobs.dispose();
+	});
 	let mode: InteractiveMode;
 	let session: AgentSession;
 	let pendingInput: Promise<SubmittedUserInput> | undefined;
@@ -331,7 +336,9 @@ describe("InteractiveMode loop auto-submit", () => {
 		expect(mode.addMessageToChat).toHaveBeenCalledTimes(rows);
 	});
 
-	it("fork regression: /loopn submits quoted prompts in order, waits for background work, and wraps without duplicating", async () => {
+	it("fork regression: /loopn waits and cycles through quoted prompts in the same session even in reset mode", async () => {
+		cfgLoopMode.set(settings, "reset");
+		const sessionId = session.sessionManager.getSessionId();
 		new InputController(mode).setupEditorSubmitHandler();
 		const inlineSkill = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(true);
 		const background = vi.spyOn(session, "hasUnsettledAsyncJobTree").mockReturnValue(true);
@@ -358,9 +365,16 @@ describe("InteractiveMode loop auto-submit", () => {
 		expect(inputs.map(input => input.text)).toEqual([first]);
 		expect(status).toHaveBeenLastCalledWith("loopn", expect.stringContaining("1/2"));
 
+		mode.composer.setDraft("half-typed follow-up");
 		background.mockReturnValue(false);
 		await tick();
+		expect(inputs.map(input => input.text)).toEqual([first]);
+		expect(mode.composer.text()).toBe("half-typed follow-up");
+
+		mode.composer.setDraft("");
+		await tick();
 		expect(inputs.map(input => input.text)).toEqual([first, second]);
+		expect(session.sessionManager.getSessionId()).toBe(sessionId);
 		expect(status).toHaveBeenLastCalledWith("loopn", expect.stringContaining("2/2"));
 		mode.finishPendingSubmission(inputs[1]!);
 
@@ -376,6 +390,59 @@ describe("InteractiveMode loop auto-submit", () => {
 		await tick();
 		expect(inputs.map(input => input.text)).toEqual([first, second, first]);
 		expect(status).toHaveBeenLastCalledWith("loopn", undefined);
+	});
+
+	it("advances /loopn past an unrelated /tan but waits for its own cancelled job to finish cleanup", async () => {
+		new InputController(mode).setupEditorSubmitHandler();
+		const tangent = Promise.withResolvers<string>();
+		const cleanup = Promise.withResolvers<string>();
+		const started = Promise.withResolvers<void>();
+		jobs.register("task", "side conversation", () => tangent.promise, {
+			id: "loopn-tangent",
+			ownerId: "Main",
+			agentId: "loopn-tangent",
+			request: "Independent side question",
+		});
+
+		try {
+			pendingInput = mode.getUserInput();
+			await submitDraft(mode.composer, '/loopn "first item" "second item"');
+			const first = await pendingInput;
+			expect(first.text).toBe("first item");
+
+			const jobId = jobs.register(
+				"bash",
+				"this turn's work",
+				() => {
+					started.resolve();
+					return cleanup.promise;
+				},
+				{ ownerId: "Main" },
+			);
+			await started.promise;
+			mode.finishPendingSubmission(first);
+			pendingInput = mode.getUserInput();
+			let next: SubmittedUserInput | undefined;
+			void pendingInput.then(input => {
+				next = input;
+			});
+			await tick();
+			expect(next).toBeUndefined();
+
+			expect(jobs.cancel(jobId)).toBe(true);
+			await tick();
+			expect(next).toBeUndefined();
+
+			cleanup.resolve("cleaned up");
+			await tick();
+			await tick();
+			expect(jobs.getJob("loopn-tangent")?.status).toBe("running");
+			expect(next?.text).toBe("second item");
+			if (next) mode.finishPendingSubmission(next);
+		} finally {
+			cleanup.resolve("");
+			tangent.resolve("");
+		}
 	});
 
 	it("fork regression: interrupting /loopn while it waits for a job prevents the next submission", async () => {

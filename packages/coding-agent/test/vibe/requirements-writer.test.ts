@@ -49,7 +49,9 @@ it("uses the Git root for native requirements writes and rejects other roots", a
 	const draftFromCwd = `../${relativeTarget}`;
 	await write.execute("create", { path: draftFromCwd, content: before });
 	expect(await fs.readFile(draft, "utf8")).toBe(before);
-	await write.execute("replace-absolute", { path: draft, content: after });
+	const realCwd = await fs.realpath(cwd);
+	const draftViaParent = `${realCwd}${path.sep}..${path.sep}${relativeTarget}`;
+	await write.execute("replace-absolute-parent", { path: draftViaParent, content: after });
 	expect(await fs.readFile(draft, "utf8")).toBe(after);
 
 	const openspec = path.join(repo, "openspec");
@@ -59,7 +61,21 @@ it("uses the Git root for native requirements writes and rejects other roots", a
 	const outside = path.join(openspec, "requirements.md");
 	await fs.writeFile(outside, before);
 	const link = path.join(repo, "docs", "areq", "alias");
-	await fs.symlink(openspec, link, process.platform === "win32" ? "junction" : "dir");
+	const parentLink = path.join(realCwd, "linked");
+	const linkType = process.platform === "win32" ? "junction" : "dir";
+	await fs.symlink(openspec, link, linkType);
+	await fs.symlink(shared, parentLink, linkType);
+	for (const requested of [
+		`${parentLink}/../../${relativeTarget}`,
+		`${realCwd}/missing/../../${relativeTarget}`,
+		`${realCwd}/../openspec/IR-1/requirements.md`,
+	]) {
+		await expect(write.execute("deny-absolute-parent", { path: requested, content: before })).rejects.toThrow(
+			requirementsRefusal,
+		);
+	}
+	expect(await fs.readFile(draft, "utf8")).toBe(after);
+	await expect(fs.access(path.join(openspec, "IR-1"))).rejects.toHaveProperty("code", "ENOENT");
 	const unreachable = [
 		path.join(cwd, relativeTarget),
 		path.join(openspec, "new", "proposal.md"),
@@ -150,6 +166,23 @@ it("uses the Git root for native requirements writes and rejects other roots", a
 	expect(await fs.readFile(draft, "utf8")).toBe(before);
 	expect(await fs.readFile(outside, "utf8")).toBe(after);
 });
+
+it.skipIf(process.platform === "win32")(
+	"creates and updates a requirements file whose IR resembles an archive selector",
+	async () => {
+		await using kit = new LeanSessionKit("@omp-requirements-archive-name-");
+		const session = await kit.start({ hasUI: false, settings: Settings.isolated({ "tools.approvalMode": "yolo" }) });
+		session.setVibeModeState({ enabled: true, workModeId: "requirements" });
+		await session.activateVibeTools(["read"], "requirements");
+		const write = session.getToolByName("write")!;
+		const draft = "docs/areq/draft.zip:review/requirements.md";
+		await write.execute("create-archive-looking-draft", { path: draft, content: before });
+		expect(await fs.readFile(kit.dir.join(draft), "utf8")).toBe(before);
+		await write.execute("update-archive-looking-draft", { path: draft, content: after });
+		expect(await fs.readFile(kit.dir.join(draft), "utf8")).toBe(after);
+		await expect(fs.access(kit.dir.join("docs/areq/draft.zip"))).rejects.toHaveProperty("code", "ENOENT");
+	},
+);
 
 it("rejects requirements creation through redirected docs even when areq does not exist", async () => {
 	await using kit = new LeanSessionKit("@omp-linked-requirements-");

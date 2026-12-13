@@ -94,9 +94,13 @@ describe("--no-tools", () => {
 		for (const absent of ["manage_skill", "long-term memory", "report_issue"]) expect(prompt).not.toContain(absent);
 	});
 
-	it("rejects explicit extensions, which a --no-tools session would not load", () => {
-		expect(() => parseArgs(["--no-tools", "-e", "./ext.ts"])).toThrow(CliUsageError);
-		expect(() => parseArgs(["--no-tools", "--hook", "./hook.ts"])).toThrow(CliUsageError);
+	it.each(["--extension", "-e", "--hook"])("keeps the explicit --no-tools conflict with %s", flag => {
+		for (const args of [
+			["--no-tools", flag, "./ext.ts"],
+			[flag, "./ext.ts", "--no-tools"],
+		]) {
+			expect(() => parseArgs(args)).toThrow(CliUsageError);
+		}
 	});
 
 	it("--pi keeps context files, rules, skills and APPEND_SYSTEM.md like a normal launch", async () => {

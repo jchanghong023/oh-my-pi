@@ -251,8 +251,14 @@ describe("--pi", () => {
 		}
 	});
 
-	it("rejects tool-surface and plan-yolo overrides but accepts prompt and append overrides", () => {
-		for (const override of [["--no-tools"], ["--tools", "read"], ["--plan-yolo"]]) {
+	it("rejects tool-surface, plan-yolo, and structured-output overrides but accepts prompt and append overrides", () => {
+		for (const override of [
+			["--no-tools"],
+			["--tools"],
+			["--tools", "read"],
+			["--plan-yolo"],
+			["--output-schema", "{}"],
+		]) {
 			for (const combined of [
 				[...override, "--pi"],
 				["--pi", ...override],
@@ -271,6 +277,12 @@ describe("--pi", () => {
 				expect(() => parseArgs(combined)).not.toThrow();
 			}
 		}
+	});
+
+	it("keeps --pi and --tools conflicts on the option side of the separator", () => {
+		expect(() => parseArgs(["--pi", "-p", "inspect logs", "--tools"])).toThrow(CliUsageError);
+		expect(parseArgs(["--pi", "--", "--tools"]).messages).toEqual(["--tools"]);
+		expect(parseArgs(["--tools", "--", "--pi"]).messages).toEqual(["--pi"]);
 	});
 
 	it("treats --pi after -- as literal text", () => {

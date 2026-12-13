@@ -204,7 +204,6 @@ describe("TaskGoalSupervisor review sequence", () => {
 		expect(stateOf(harness)).toEqual(completed);
 
 		harness.supervisor.onPrimaryEnd();
-		harness.supervisor.onExternalSubmission();
 		harness.supervisor.onUserMessage();
 		harness.supervisor.onPrimaryStart();
 		harness.supervisor.onPrimaryEnd();
@@ -325,23 +324,6 @@ describe("TaskGoalSupervisor review sequence", () => {
 		expect(stateOf(harness).phase).toBe("pending");
 		expect(harness.sends).toHaveLength(0);
 		expect(harness.clock.size()).toBe(0);
-	});
-
-	it("a new external submission cancels a scheduled review", async () => {
-		const harness = createHarness({ config: { reviewCount: 1, intervalSeconds: 30, maxRetries: 1 } });
-		harness.supervisor.set("外部提交");
-		await startRun(harness);
-		await resolveCheck(harness, 0, { kind: "pass" });
-		expect(stateOf(harness).phase).toBe("waiting");
-		expect(harness.clock.pending()).toEqual([30_000]);
-
-		harness.supervisor.onExternalSubmission();
-		expect(stateOf(harness).phase).toBe("executing");
-		expect(stateOf(harness).review).toBeUndefined();
-		expect(harness.clock.size()).toBe(0);
-		harness.clock.advance(60_000);
-		await flush();
-		expect(harness.checks).toHaveLength(1);
 	});
 
 	it("a new primary run cancels a waiting review and re-accepts after it ends", async () => {
@@ -736,8 +718,6 @@ describe("TaskGoalSupervisor invalidation", () => {
 		harness.supervisor.attach();
 		expect(stateOf(harness).phase).toBe("paused");
 
-		harness.supervisor.onExternalSubmission();
-		expect(stateOf(harness).phase).toBe("paused");
 		harness.supervisor.onPrimaryStart();
 		harness.supervisor.onPrimaryEnd();
 		await flush();
@@ -885,7 +865,6 @@ describe("TaskGoalSupervisor invalidation", () => {
 		const harness = createHarness();
 		harness.supervisor.onPrimaryStart();
 		harness.supervisor.onPrimaryEnd();
-		harness.supervisor.onExternalSubmission();
 		harness.supervisor.onUserMessage();
 		expect(harness.supervisor.pause()).toBe(false);
 		expect(harness.supervisor.state).toBeUndefined();

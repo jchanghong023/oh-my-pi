@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/tools";
@@ -123,9 +123,18 @@ it("keeps the absolute finite deadline after the root spent part of it in the fo
 	expect(job.holdsRun).toBe(true);
 	// A fresh 2s budget at publication instead of launch would exceed the child's start by ~300ms.
 	expect(child.deadlineAt - job.startTime).toBeLessThan(2_100);
-	await job.promise;
-	expect(job.status).toBe("failed");
-	expect(job.errorText).toContain("timed out");
+	const warn = spyOn(logger, "warn");
+	try {
+		await job.promise;
+		expect(job.status).toBe("failed");
+		expect(job.errorText).toContain("timed out");
+		expect(warn).toHaveBeenCalledWith(
+			"Async job settled",
+			expect.objectContaining({ jobId: child.id, outcome: "timeout" }),
+		);
+	} finally {
+		warn.mockRestore();
+	}
 });
 
 it("in an external host, a finite-timeout `&` child holds the run only when the host waits (#22422)", async () => {

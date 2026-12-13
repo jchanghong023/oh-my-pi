@@ -3,7 +3,7 @@
  * terminal first presents a frame saying the history is loading, in the composer hint's place,
  * and the next frame shows the picker.
  */
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useModeHarness } from "./helpers/ucodingagen28";
@@ -13,6 +13,7 @@ const LOADER = "Loading the session history";
 const PICKER = "pick the point to continue from";
 
 const h = useModeHarness("pi-history-loader-", 32);
+afterEach(() => vi.restoreAllMocks());
 
 /** Append `count` prompt/answer exchanges to the session's branch. */
 function appendExchanges(count: number): void {
@@ -30,6 +31,7 @@ const LONG = 200;
 
 async function start(exchanges: number): Promise<void> {
 	appendExchanges(exchanges);
+	vi.spyOn(h.session, "prewarmModelConnection").mockImplementation(() => {});
 	// The deferred startup background repaints the status line after its reads;
 	// wait for it so the `steady` frame the loading-frame test diffs against is final.
 	await initWithStartupBackground(h.mode, { suppressWelcomeIntro: true });

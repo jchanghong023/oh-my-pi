@@ -4,6 +4,7 @@ import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
@@ -94,6 +95,7 @@ describe("InteractiveMode goal mode integration", () => {
 			modelRegistry,
 			toolRegistry,
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
+			ownedAsyncJobManager: new AsyncJobManager({}),
 		});
 		const frame = createModeTerminal().frame;
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, frame);
@@ -715,14 +717,16 @@ describe("InteractiveMode goal mode integration", () => {
 			await command(`/goal-queue ${second}`);
 			await session.prompt(finish);
 			await until(() => !session.getGoalModeState(), "first goal exit");
-			const jobs = vi.spyOn(session, "hasUnsettledAsyncJobTree").mockReturnValue(true);
+			const worker = Promise.withResolvers<string>();
+			session.asyncJobManager!.register("task", "current goal dependency", () => worker.promise);
 			const waiter = await armInputWaiter();
 			const cleanup = Promise.withResolvers<void>();
 			try {
-				await until(() => jobs.mock.calls.length > 0, "background dependency check");
+				await waitForMicrotasks();
+				expect(session.isGoalQueueIdle()).toBe(false);
 				expect(session.getGoalModeState()).toBeUndefined();
 				session.trackPostPromptTaskForTests(cleanup.promise);
-				jobs.mockReturnValue(false);
+				worker.resolve("Completed");
 				mode.syncIdleMaintenanceView();
 				await waitForMicrotasks();
 				expect(session.getGoalModeState()).toBeUndefined();
@@ -731,6 +735,7 @@ describe("InteractiveMode goal mode integration", () => {
 				await session.waitForIdle();
 				expect(requests.filter(request => request.text === second)).toHaveLength(1);
 			} finally {
+				worker.resolve("Completed");
 				cleanup.resolve();
 				submitInput("cleanup");
 				await waiter.done;
@@ -830,6 +835,39 @@ describe("InteractiveMode goal mode integration", () => {
 			}
 		});
 
+		it("does not restore a queue head paused and cleared before its first prompt is accepted", async () => {
+			const requests = recordRequests();
+			await start();
+			await command(`/goal-queue ${second}`);
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let waiter: Promise<unknown> | undefined;
+			try {
+				await session.prompt(finish);
+				await until(() => !session.getGoalModeState(), "first goal exit");
+				vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+					preparing.resolve();
+					await release.promise;
+					return "test-key";
+				});
+				waiter = mode.getUserInput();
+				await preparing.promise;
+				await command("/goal pause");
+				await command("/goal-queue clear");
+				expect(session.getGoalModeState()).toBeUndefined();
+				release.resolve();
+				await session.waitForIdle();
+				expect(requests.some(request => request.text === second)).toBe(false);
+				await session.sessionManager.flush();
+				const file = session.sessionManager.getSessionFile()!;
+				expect(await Bun.file(file).text()).not.toContain("Audit the export");
+			} finally {
+				release.resolve();
+				submitInput("cleanup");
+				await waiter;
+			}
+		});
+
 		it("rolls back failed queue starts and lets overlapping retries deliver only the original head", async () => {
 			cfgRetryEnabled.set(session.settings, false);
 			const requests = recordRequests(undefined, second);
@@ -840,8 +878,9 @@ describe("InteractiveMode goal mode integration", () => {
 			try {
 				await command(`/goal-queue ${second}`);
 				await command(`/goal-queue ${third}`);
-				const create = session.goalRuntime.createGoal.bind(session.goalRuntime);
-				vi.spyOn(session.goalRuntime, "createGoal").mockRejectedValueOnce(new Error("Goal creation refused"));
+				vi.spyOn(session.goalRuntime, "prepareGoal").mockImplementationOnce(() => {
+					throw new Error("Goal creation refused");
+				});
 				await session.prompt(finish);
 				await until(
 					() => warning.mock.calls.some(([message]) => message.includes("Goal creation refused")),
@@ -865,10 +904,10 @@ describe("InteractiveMode goal mode integration", () => {
 				expect(requests.some(request => request.text === second || request.text === third)).toBe(false);
 
 				let retryStarted = false;
-				vi.spyOn(session.goalRuntime, "createGoal").mockImplementationOnce(async input => {
+				vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(async () => {
 					retryStarted = true;
 					await releaseRetry.promise;
-					return create(input);
+					return "test-key";
 				});
 				await command("/goal-queue retry");
 				await until(() => retryStarted, "overlapping retry window");

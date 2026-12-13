@@ -31,6 +31,26 @@ describe("AgentSession tree navigation", () => {
 		expect(sessionManager.getLeafId()).toBe(savedLeaf);
 		expect(session.messages.at(-1)).toMatchObject(interrupted);
 	});
+
+	it("keeps the complete saved assistant reply when restoring with old partial-rewind options", async () => {
+		const sessionManager = SessionManager.create(harness.cwd, path.join(harness.cwd, "sessions"));
+		const { session } = harness.create({ sessionManager });
+		sessionManager.appendMessage(userMessage("First prompt"));
+		const fullReply = assistantMessage([
+			{ type: "text", text: "First part." },
+			{ type: "text", text: "Second part." },
+		]);
+		const savedLeaf = sessionManager.appendMessage(fullReply);
+		await session.navigateTree(savedLeaf, { keepPart: 0 });
+		expect(session.messages.at(-1)).toMatchObject({ role: "assistant", content: fullReply.content.slice(0, 1) });
+		const entriesBeforeUndo = sessionManager.getEntries();
+
+		await session.navigateTree(savedLeaf, { exactLeaf: true, keepPart: 0 });
+
+		expect(sessionManager.getLeafId()).toBe(savedLeaf);
+		expect(session.messages.at(-1)).toEqual(fullReply);
+		expect(sessionManager.getEntries()).toEqual(entriesBeforeUndo);
+	});
 });
 
 describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e2e", () => {

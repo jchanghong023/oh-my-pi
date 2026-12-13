@@ -31,6 +31,7 @@ function fixtureEnv(home: string, extra: Record<string, string | undefined> = {}
 
 type Scenario =
 	| "auto"
+	| "auto-company"
 	| "continue"
 	| "resume"
 	| "rpc-resume"
@@ -44,6 +45,7 @@ type Scenario =
 	| "fork-company-explicit";
 interface Observation {
 	error?: { name: string; message: string };
+	startupAttempts: number;
 	providerRequests?: number;
 	agentError?: unknown;
 	session?: { id: string; model?: string; messages: unknown[]; cacheKey?: string };
@@ -63,6 +65,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 	using temp = TempDir.createSync("omp-auto-resume-model-");
 	const extension = temp.join("provider.ts");
 	const claudeDir = temp.join("claude");
+	const companyRestore = scenario === "auto-company";
 	await Bun.write(
 		extension,
 		`export default pi => pi.registerProvider("resume-fixture", {
@@ -72,6 +75,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 	);
 	const script = `
 		const scenario = ${JSON.stringify(scenario)};
+		const companyRestore = ${companyRestore};
 		import { parseArgs } from ${JSON.stringify(path.join(sourceDir, "cli/args.ts"))};
 		import { runRootCommand } from ${JSON.stringify(path.join(sourceDir, "main.ts"))};
 		import { createAgentSession, SessionModelRestoreError } from ${JSON.stringify(path.join(sourceDir, "sdk.ts"))};
@@ -101,7 +105,8 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		});
 		process.env.OMP_TEST_BASE_URL = providerServer.url.origin + "/v1";
 		const readClock = Date.now;
-		const savedModel = scenario === "restorable" ? "resume-fixture/fresh" : "lost/missing";
+		const savedModel = companyRestore ? "company/Qwen3.8-27B"
+			: scenario === "restorable" ? "resume-fixture/fresh" : "lost/missing";
 		const stamp = "2026-10-22T09:00:00+09:00";
 		const file = SessionManager.getDefaultSessionDir(cwd) + "/saved.jsonl";
 		const rows = [
@@ -116,7 +121,8 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 			{ type: "message", id: "assistant", parentId: "user", timestamp: stamp,
 				message: { role: "assistant", content: [{ type: "text", text: "OLD_PRIVATE_REPLY" }],
 					provider: savedModel.split("/")[0], model: savedModel.split("/")[1],
-					api: "openai-completions", stopReason: "stop", timestamp: Date.parse(stamp),
+					api: companyRestore ? "anthropic-messages" : "openai-completions",
+					stopReason: "stop", timestamp: Date.parse(stamp),
 					usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } }
 		];
@@ -139,7 +145,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 				ANTHROPIC_AUTH_TOKEN: token,
 			},
 		}));
-		if (fork) await writeClaudeSettings("fixture-token");
+		if (fork || companyRestore) await writeClaudeSettings(companyRestore ? "" : "fixture-token");
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
 		const settings = Settings.isolated({
 			autoResume: !fork,
@@ -152,12 +158,13 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		});
 		const authStorage = await AuthStorage.create(":memory:");
 		const stop = new Error("fixture captured session before the mode runner");
-		let observation = {};
+		const observation = { startupAttempts: 0 };
 		let manager;
 		try {
 			await runRootCommand(parseArgs(args), args, {
 				settings, discoverAuthStorage: async () => authStorage,
 				createAgentSession: async options => {
+					observation.startupAttempts++;
 					manager = options.sessionManager;
 					if (scenario === "unrelated-error") throw new Error("UNRELATED_STARTUP_FAILURE");
 					let result;
@@ -232,8 +239,8 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 			TEMP: process.env.TEMP,
 			SystemRoot: process.env.SystemRoot,
 			WINDIR: process.env.WINDIR,
-			CLAUDE_CONFIG_DIR: scenario.startsWith("fork-") ? claudeDir : undefined,
-			OMP_OFFLINE: scenario.startsWith("fork-company") ? "1" : undefined,
+			CLAUDE_CONFIG_DIR: scenario.startsWith("fork-") || companyRestore ? claudeDir : undefined,
+			OMP_OFFLINE: scenario.startsWith("fork-company") || companyRestore ? "1" : undefined,
 			NO_COLOR: "1",
 		}),
 		stdin: "ignore",
@@ -321,6 +328,18 @@ describe("implicit auto-resume model restoration", () => {
 		expect(JSON.stringify(result.session?.messages)).not.toContain("OLD_PRIVATE_HISTORY");
 		expect(JSON.stringify(result.session?.messages)).not.toContain("OLD_PRIVATE_REPLY");
 		expect(result.session?.cacheKey).not.toBe("OLD_CACHE_KEY");
+	});
+
+	test("fails implicit company resume without trying a new session when Claude credentials are unavailable", async () => {
+		const result = await runScenario("auto-company");
+		expect(result.error).toEqual({
+			name: "SessionModelRestoreError",
+			message:
+				"Could not restore model company/Qwen3.8-27B: Company provider unavailable: " +
+				"env.ANTHROPIC_AUTH_TOKEN is missing or invalid in Claude settings. Restart OMP after fixing Claude settings.",
+		});
+		expect(result.startupAttempts).toBe(1);
+		expect(result.session).toBeUndefined();
 	});
 
 	test.each(["continue", "resume", "headless"] as const)("keeps %s restoration fail-closed", async scenario => {

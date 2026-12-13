@@ -23,6 +23,54 @@ test("numbered rooms route live sessions and revoke closed numbers over the loop
 	expect(exitCode, `${output}\n${errors}`).toBe(0);
 }, 45_000);
 
+test("an immediate restart survives a close handler slower than the stop settle window", async () => {
+	// The successor's claim can reach the service while its close handler for
+	// the previous host is still pending; the claim must retry instead of
+	// reporting the number occupied.
+	const service = startNumberedRoomService({ hostCloseDelayMs: 450 });
+	const client = new NumberedRoomClient("127.0.0.1");
+	const roomNumber = "slow-close-room";
+	const { ctx } = hostFixture();
+	try {
+		const first = new CollabHost(ctx, { numberedRoom: { client, roomNumber } });
+		await first.start("");
+		await first.stop("restart");
+
+		const second = new CollabHost(ctx, { numberedRoom: { client, roomNumber } });
+		try {
+			await second.start("");
+		} finally {
+			await second.stop("test done");
+		}
+	} finally {
+		service.stop();
+	}
+}, 15_000);
+
+test("a number another room holds is refused without waiting", async () => {
+	// Only a number this process just closed may wait for the service's close
+	// handler; a claim of a live room's number must not retry.
+	const service = startNumberedRoomService();
+	const client = new NumberedRoomClient("127.0.0.1");
+	const roomNumber = "held-room";
+	const { ctx } = hostFixture();
+	const first = new CollabHost(ctx, { numberedRoom: { client, roomNumber } });
+	try {
+		await first.start("");
+		const startedAt = Date.now();
+		const second = new CollabHost(ctx, { numberedRoom: { client, roomNumber } });
+		try {
+			await expect(second.start("")).rejects.toThrow("already in use");
+			expect(Date.now() - startedAt).toBeLessThan(1_000);
+		} finally {
+			await second.stop("test done").catch(() => {});
+		}
+	} finally {
+		await first.stop("test done").catch(() => {});
+		service.stop();
+	}
+}, 15_000);
+
 test("a numbered stop releases the room number before returning", async () => {
 	// The service drops the claim only after its delayed close handler runs: an
 	// immediate restart inside that window would be refused as occupied.

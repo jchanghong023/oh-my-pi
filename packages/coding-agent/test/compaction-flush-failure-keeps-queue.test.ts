@@ -24,6 +24,7 @@ import type {
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { conversationPosition } from "@oh-my-pi/pi-coding-agent/modes/utils/conversation-position";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { initTheme } from "../src/ui/theme/service";
@@ -174,6 +175,39 @@ describe("flushCompactionQueue failure", () => {
 		// The failed batch is held for retry; the flush takes back only what it queued itself.
 		expect(ctx.compactionQueuedMessages).toEqual(queue);
 		expectQueues(live, [], ["from the extension"]);
+	});
+
+	it("returns the literal /goal-queue body to the editor if its replay loses the session", async () => {
+		const live = await startStreamingSession();
+		const literal = "/goal-queue keep this ordinary follow-up";
+		const queue = typed(literal);
+		const ctx = flushContext(live, queue);
+		ctx.sessionManager = live.sessionManager;
+		ctx.compactionQueueOrigin = conversationPosition(live.sessionManager);
+		ctx.isKnownSlashCommand = text => text.startsWith("/goal-queue");
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		beforeSteer(live, async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		const prompt = live.prompt.bind(live);
+		vi.spyOn(live, "prompt").mockImplementation(async (text, options) => {
+			entered.resolve();
+			await release.promise;
+			return prompt(text, options);
+		});
+		const flushing = new UiHelpers(ctx).flushCompactionQueue({ willRetry: true });
+		await entered.promise;
+		try {
+			expect(await live.newSession()).toBe(true);
+		} finally {
+			release.resolve();
+			await flushing;
+		}
+
+		expect(ctx.restoreCompactionQueueToEditor).toHaveBeenCalledWith(undefined, queue);
+		expectQueues(live, [], []);
 	});
 
 	it("keeps messages queued after the flush returned when its first prompt fails later", async () => {

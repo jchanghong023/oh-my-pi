@@ -13,8 +13,8 @@ import { daemonDir } from "../../src/daemon/paths";
 import { DAEMON_WORKER_ARG } from "../../src/daemon/protocol";
 import { startDaemonFromEnvironment } from "../../src/daemon/server";
 
-declareWorkerHostEntry();
 if (process.argv.includes(DAEMON_WORKER_ARG)) {
+	// The fixture serves the daemon but does not dispatch its worker threads.
 	await Bun.write(
 		path.join(daemonDir(), "daemon-launch.json"),
 		JSON.stringify({ cwd: process.cwd(), probe: process.env.OMP_DAEMON_LAUNCH_PROBE ?? null }),
@@ -22,6 +22,7 @@ if (process.argv.includes(DAEMON_WORKER_ARG)) {
 	await startDaemonFromEnvironment();
 	process.exit(0);
 }
+declareWorkerHostEntry();
 try {
 	const client = await daemonClient();
 	process.stdout.write(

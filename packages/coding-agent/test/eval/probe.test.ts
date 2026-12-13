@@ -119,6 +119,36 @@ describe("probeCandidates", () => {
 		expect(elapsed).toBeLessThan(900);
 	});
 
+	test.each([0, 1])("runs the fallback after a hung preferred probe (fallback exit %d)", async code => {
+		const preferred = { ...candidate(HANG, "preferred"), reserveFallbackTime: true };
+		const result = await probeCandidates([preferred, candidate([bun, "-e", `process.exit(${code})`], "fallback")], {
+			cwd: process.cwd(),
+			timeoutMs: 1_000,
+		});
+		expect(result).toEqual(
+			code === 0
+				? { ok: true, index: 1 }
+				: {
+						ok: false,
+						aborted: false,
+						timedOut: true,
+						failures: ["preferred (probe timed out)", "fallback (exit code 1)"],
+					},
+		);
+	});
+
+	test("does not reserve time for an unmarked candidate sharing the marked candidate's environment", async () => {
+		const ordinary = candidate(HANG, "ordinary");
+		const marked = {
+			command: [bun, "-e", "process.exit(0)"],
+			env: ordinary.env,
+			label: "marked",
+			reserveFallbackTime: true,
+		};
+		const result = await probeCandidates([ordinary, marked], { cwd: process.cwd(), timeoutMs: 1_000 });
+		expect(result).toMatchObject({ ok: false, aborted: false, timedOut: true });
+	});
+
 	test("returns the first candidate that exits 0 and skips the rest", async () => {
 		const result = await probeCandidates(
 			[

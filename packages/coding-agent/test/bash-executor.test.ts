@@ -30,6 +30,7 @@ import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
@@ -89,11 +90,11 @@ function mockShellConfig(shell: string, env: Record<string, string>, args = ["-l
 	});
 }
 
-function mockReadableModulesInit(): void {
+function mockModulesInit(probe: () => Promise<void> = () => Promise.resolve()): void {
 	vi.spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
 	const access = fsPromises.access;
 	vi.spyOn(fsPromises, "access").mockImplementation((target, mode) =>
-		target === "/software/hicad/modules/1.0/lnx/3.2.6/init/bash" ? Promise.resolve() : access(target, mode),
+		target === "/software/hicad/modules/1.0/lnx/3.2.6/init/bash" ? probe() : access(target, mode),
 	);
 }
 
@@ -909,7 +910,7 @@ describe("executeBash", () => {
 	);
 
 	itUnix("keeps a live Modules shell when a later session can use the recovered Bash snapshot", async () => {
-		mockReadableModulesInit();
+		mockModulesInit();
 		mockShellConfig(snapshotBash, { HOME: tempDir });
 		const snapshotPath = path.join(tempDir, "recovered.sh");
 		fs.writeFileSync(snapshotPath, "export OMP_RECOVERED_SNAPSHOT=loaded\n");
@@ -932,10 +933,106 @@ describe("executeBash", () => {
 		}
 	});
 
+	itUnix("keeps one Modules session while the shared initializer briefly stops answering", async () => {
+		let probes = 0;
+		mockModulesInit(async () => {
+			if (probes++ > 0) throw new Error("shared disk unavailable");
+		});
+		mockShellConfig(snapshotBash, { HOME: tempDir });
+		const snapshotPath = path.join(tempDir, "modules-flapping.sh");
+		fs.writeFileSync(snapshotPath, "export OMP_FLAP_SNAPSHOT=loaded\n");
+		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(snapshotPath);
+		const sessionKey = `modules-flap-${crypto.randomUUID()}`;
+		try {
+			expect(await run("export OMP_LIVE_STATE=kept", { sessionKey })).toMatchObject({ exitCode: 0 });
+			// The probe now fails; the conversation must stay in its loaded shell.
+			expect(await run('printf "%s\\n" "$OMP_LIVE_STATE"', { sessionKey })).toMatchObject({
+				exitCode: 0,
+				output: "kept\n",
+			});
+			// A live Modules session is not probed again.
+			expect(probes).toBe(1);
+		} finally {
+			releaseShellSessions(sessionKey);
+		}
+	});
+
+	itUnix("loads Modules on a later command when the first probe could not read the initializer", async () => {
+		let probes = 0;
+		mockModulesInit(async () => {
+			if (probes++ === 0) throw new Error("shared disk unavailable");
+		});
+		mockShellConfig(snapshotBash, { HOME: tempDir });
+		const plainPath = path.join(tempDir, "modules-plain.sh");
+		const modulesPath = path.join(tempDir, "modules-loaded.sh");
+		fs.writeFileSync(plainPath, "export OMP_PLAIN_SNAPSHOT=plain\n");
+		fs.writeFileSync(modulesPath, "export OMP_MODULES_SNAPSHOT=modules\n");
+		const built = Promise.withResolvers<void>();
+		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockImplementation(async (_shell, _env, _timeoutMs, initFile) => {
+			if (initFile === undefined) await built.promise;
+			return initFile === undefined ? plainPath : modulesPath;
+		});
+		const sessionKey = `modules-recover-${crypto.randomUUID()}`;
+		try {
+			// A slow plain snapshot after a failed probe must not spend the command's timeout.
+			const first = run('printf "%s|%s\\n" "$OMP_PLAIN_SNAPSHOT" "$OMP_MODULES_SNAPSHOT"', {
+				sessionKey,
+				timeout: 500,
+			});
+			await Bun.sleep(700);
+			built.resolve();
+			expect(await first).toMatchObject({ exitCode: 0, output: "plain|\n" });
+			// The shared disk answers again: the same conversation still loads Modules.
+			expect(await run('printf "%s\\n" "$OMP_MODULES_SNAPSHOT"', { sessionKey })).toMatchObject({
+				exitCode: 0,
+				output: "modules\n",
+			});
+			expect(probes).toBe(2);
+		} finally {
+			releaseShellSessions(sessionKey);
+		}
+	});
+
+	it.each(["abort", "timeout"] as const)(
+		"stops waiting for a stalled Modules access probe on %s without starting the command",
+		async reason => {
+			const probeStarted = Promise.withResolvers<void>();
+			const probe = Promise.withResolvers<void>();
+			mockModulesInit(() => {
+				probeStarted.resolve();
+				return probe.promise;
+			});
+			mockShellConfig(snapshotBash, { HOME: tempDir });
+			vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(null);
+			const controller = new AbortController();
+			const watchdog = AbortSignal.timeout(1_000);
+			const sessionKey = `modules-probe-${reason}-${crypto.randomUUID()}`;
+			const onStart = vi.fn();
+			const running = run("printf unexpected", {
+				signal: controller.signal,
+				timeout: reason === "timeout" ? 25 : 0,
+				sessionKey,
+				onStart,
+			});
+			try {
+				await untilAborted(watchdog, probeStarted.promise);
+				if (reason === "abort") controller.abort();
+				const result = await untilAborted(watchdog, running);
+				expect(result).toMatchObject({ cancelled: true, exitCode: undefined });
+				expect(result.timedOut === true).toBe(reason === "timeout");
+				expect(result.output).toContain(reason === "timeout" ? "timed out" : "[cancelled]");
+				expect(onStart).not.toHaveBeenCalled();
+			} finally {
+				probe.resolve();
+				await running.finally(() => releaseShellSessions(sessionKey));
+			}
+		},
+	);
+
 	it.skipIf(!unix).each(["abort", "timeout"] as const)(
 		"stops waiting for a cold Modules snapshot on %s without starting the command",
 		async reason => {
-			mockReadableModulesInit();
+			mockModulesInit();
 			mockShellConfig(snapshotBash, { HOME: tempDir });
 			const captureStarted = Promise.withResolvers<void>();
 			const capture = Promise.withResolvers<string | null>();

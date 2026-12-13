@@ -2,8 +2,11 @@
  * `composer/welcome` corpus: the welcome card across tip rolls, version
  * changes, and the intro animation (terminal clock).
  */
+import type { Keybinding } from "@oh-my-pi/pi-coding-agent/config/keybindings/app-keybindings";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
+import { formatKey, type KeyStyle } from "@oh-my-pi/pi-tui/theme/keys";
 import "../../../src/ui/styles/welcome";
 import { welcomeTip } from "../../../src/ui/welcome/tips";
 import { Welcome, WelcomeModel } from "../../../src/ui/welcome/welcome";
@@ -20,6 +23,8 @@ stagedSuite("composer/welcome", (corpusCase, env) => {
 	const rolls = typeof inputs.random === "number" ? { nagRoll: inputs.random, tipRoll: inputs.random } : inputs.random;
 	// Captured on macOS (modifier keycaps) under the unicode symbol preset, classic renderer.
 	const tip = welcomeTip({ ...rolls, preset: "unicode", tern: false });
+	const keyStyle: KeyStyle = { preset: "unicode", platform: "darwin" };
+	const keybindings = KeybindingsManager.inMemory();
 	const model = new WelcomeModel(inputs.version);
 	const steps = new Map<string, () => void>([
 		["prerelease version", () => model.version.set("14.2.0-beta.1")],
@@ -30,7 +35,13 @@ stagedSuite("composer/welcome", (corpusCase, env) => {
 		tree: jsx(Welcome, {
 			version: model.version,
 			tip: () => tip,
-			keys: () => ({ preset: "unicode", platform: "darwin" }),
+			keys: () => ({
+				...keyStyle,
+				action: (action: string) => {
+					const key = keybindings.keysFor(action as Keybinding)[0];
+					return key && formatKey(key, keyStyle);
+				},
+			}),
 			introStart: model.introStart,
 		}),
 		step(label) {

@@ -21,6 +21,7 @@ import * as imageLoading from "../src/utils/image-loading";
 import * as video from "../src/utils/video";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { gate } from "./helpers/tcodingagen16";
+import { nativeShell } from "./helpers/native-shell";
 
 const PNG_1X1 = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
@@ -216,6 +217,42 @@ describe("Enter while a file attachment is loading", () => {
 			expect(ctx.composer.text()).toBe("next");
 		} finally {
 			term.dispose();
+		}
+	});
+
+	it("sends the original draft and all canceled paths from the native Send control", async () => {
+		using dir = TempDir.createSync("omp-native-paste-cancel-");
+		const clip = join(dir.path(), "clip.mp4").replaceAll("\\", "/");
+		const shot = join(dir.path(), "shot.png").replaceAll("\\", "/");
+		await Bun.write(clip, "");
+		const ctx = createInteractiveModeContext({
+			settings: Settings.isolated(),
+			session: { prewarmModelConnection: () => {} },
+		});
+		const probing = gate();
+		ctx.interceptInput = handler => ctx.shell.interceptInput(handler);
+		vi.spyOn(video, "probeVideo").mockImplementationOnce(async () => {
+			await probing.hold();
+			throw new video.VideoError("Video operation aborted.");
+		});
+		new InputController(ctx).setupKeyHandlers();
+		const submitted: string[] = [];
+		ctx.composer.onSubmit = text => void submitted.push(text);
+		await using ui = await nativeShell(ctx.shell);
+		ctx.shell.focus(ctx.composer.field);
+		ctx.composer.setText("Before: ");
+		try {
+			ctx.shell.input({ type: "paste", paste: { text: `"${clip}"\n"${shot}"` } });
+			await probing.entered;
+			ui.click("kbd", "send");
+			expect(submitted).toEqual([]);
+			ctx.shell.input({ type: "paste", paste: { text: "next" } });
+			ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } });
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(submitted).toEqual([`Before: ${clip} ${shot}`]);
+			expect(ctx.composer.text()).toBe("next");
+		} finally {
+			probing.release();
 		}
 	});
 

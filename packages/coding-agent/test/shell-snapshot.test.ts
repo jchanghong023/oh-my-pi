@@ -217,6 +217,33 @@ describe("getOrCreateSnapshot", () => {
 		});
 	});
 
+	it.skipIf(posixBash)("keeps the shell environment when the initializer fails part-way", async () => {
+		await snapshotOf([`export PATH="/omp-user-bin:$PATH"`, `export OMP_USER_VALUE=from-bashrc`]);
+		const initFile = path.join(testRoot, "broken-modules.sh");
+		await fs.writeFile(
+			initFile,
+			[
+				`export PATH="/omp-half-bin:$PATH"`,
+				"export OMP_HALF_VALUE=from-half-load",
+				`module () { printf '%s\\n' half-loaded; }`,
+				// The initializer changes the environment, then fails before finishing.
+				"return 1",
+			].join("\n"),
+		);
+		const snapshotPath = await getOrCreateSnapshot(path.join(testRoot, "bash-omp"), env(), undefined, initFile);
+		if (!snapshotPath) throw new Error("Expected a snapshot");
+		expect(
+			await replay(
+				snapshotPath,
+				`printf '%s\\n' "$PATH" "$OMP_HALF_VALUE" "$(command -v module || printf no-module)"`,
+			),
+		).toEqual({
+			stdout: `/omp-user-bin:${env().PATH}\n\nno-module\n`,
+			stderr: "",
+			exitCode: 0,
+		});
+	});
+
 	it.skipIf(posixBash)(
 		"keeps private helpers referenced by snapshotted functions (mise/zoxide cd wrappers)",
 		async () => {

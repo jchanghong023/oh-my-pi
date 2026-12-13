@@ -1699,6 +1699,29 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	it("retains the reset time from a quota-limited terminal report without sending a second request", async () => {
+		const resetDelay = 1_800_000;
+		const { session, requested } = retrySession({
+			replies: [
+				{ content: [], stopReason: "error", errorMessage: `${RATE_LIMIT_ERROR} retry-after-ms=${resetDelay}` },
+			],
+			clock: false,
+			session: { agentKind: "sub" },
+		});
+		using mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+		using _usage = vi.spyOn(session, "fetchUsageReports").mockResolvedValue(null);
+		const started = Date.now();
+
+		await session.prompt("Return the final report", { reportOnly: true });
+		await session.waitForIdle();
+
+		expect(requested).toHaveLength(1);
+		expect(mark).toHaveBeenCalledTimes(1);
+		const resetAt = await session.resolveRateLimitResetAt();
+		expect(resetAt).toBeGreaterThanOrEqual(started + resetDelay);
+		expect(resetAt).toBeLessThanOrEqual(Date.now() + resetDelay);
+	});
+
 	it("settles an empty terminal report without retrying and leaves later prompts usable", async () => {
 		const { session, requested } = retrySession({
 			replies: [{ content: [], stopReason: "stop" }, { content: ["Later independent report"] }],

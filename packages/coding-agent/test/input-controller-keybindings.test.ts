@@ -6,6 +6,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import * as promptEnhancement from "@oh-my-pi/pi-coding-agent/modes/controllers/prompt-enhancement";
 import {
 	cfgDisplayToolActivity,
+	cfgConfirmInterrupt,
 	cfgMagicKeyword,
 	cfgMagicKeywordsEnabled,
 	isCleanTranscript,
@@ -158,6 +159,53 @@ describe("InputController keybinding setup", () => {
 			sendKey(editor.node, editor.field, key("\r"));
 			expect(editor.text()).toBe(after);
 		}
+	});
+
+	it("honors explicitly bound Alt+U and Shift+Tab instead of running terminal defaults", async () => {
+		const t = wired({
+			keys: { "app.history.search": "alt+u", "app.message.followUp": "shift+tab" },
+			session: { isStreaming: true },
+		});
+		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockResolvedValue("unwanted rewrite");
+		t.editor.setText("send this after the current response");
+
+		t.press("alt+u");
+		expect(t.fn.showHistorySearch).toHaveBeenCalledTimes(1);
+		expect(enhance).not.toHaveBeenCalled();
+
+		const sent = nextCall(t.session.prompt);
+		t.press("shift+tab");
+		await sent;
+		expect(t.fn.handlePlanModeCommand).not.toHaveBeenCalled();
+		expect(t.session.prompt).toHaveBeenCalledWith(
+			"send this after the current response",
+			expect.objectContaining({ streamingBehavior: "followUp" }),
+		);
+	});
+
+	it("stops LoopN before cancelling a retry, and leaves it running if the stop is declined", async () => {
+		const confirm = Promise.withResolvers<boolean>();
+		const pauseLoop = vi.fn();
+		const t = wired({
+			ctx: { loopNActive: true, pauseLoop, showHookConfirm: () => confirm.promise },
+			session: { isRetrying: true, isRetryRequestInFlight: true },
+		});
+		cfgConfirmInterrupt.set(t.ctx.settings, true);
+		t.press("escape");
+		expect(pauseLoop).not.toHaveBeenCalled();
+		expect(t.session.abortRetry).not.toHaveBeenCalled();
+		confirm.resolve(false);
+		await confirm.promise;
+		expect(pauseLoop).not.toHaveBeenCalled();
+		expect(t.session.abortRetry).not.toHaveBeenCalled();
+
+		const stop = Promise.withResolvers<boolean>();
+		Object.assign(t.ctx, { showHookConfirm: () => stop.promise });
+		t.session.abortRetry.mockImplementation(() => expect(pauseLoop).toHaveBeenCalledTimes(1));
+		t.press("escape");
+		stop.resolve(true);
+		await stop.promise;
+		expect(t.session.abortRetry).toHaveBeenCalledWith({ userInitiated: true });
 	});
 
 	it("routes model selector and display reset keys to separate actions", () => {
@@ -442,7 +490,7 @@ describe("InputController keybinding setup", () => {
 		await Promise.all([old, stop, current]);
 
 		expect(queueCompactionMessage.mock.calls).toEqual([
-			["new prompt", "steer", undefined, { loopNEntry: true, richText: ["new prompt"] }],
+			["new prompt", "steer", undefined, { loopNEntry: true, preserveDraft: true, richText: ["new prompt"] }],
 		]);
 		expect(ctx.compactionQueuedMessages).toEqual([
 			{ text: "new prompt", mode: "steer", images: undefined, loopNCycle: ["new prompt"], richText: ["new prompt"] },
@@ -579,6 +627,48 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.yieldCompaction).toBeUndefined();
 		expect(editor.text()).toBe("/compact");
 		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		"/display compact",
+		"/task-goal config",
+		"/loopn",
+		"/ultrathink analyze",
+		"/orchestrate analyze",
+		"/workflowz analyze",
+	])("keeps the draft typed while %s was still passing through an input extension", async command => {
+		const hook = gate();
+		const t = createContext({
+			session: { extensionRunner: inputHookRunner(hook.hold), allowsTaskGoal: false },
+			ctx: { handleLoopNCommand: () => undefined },
+		});
+		cfgMagicKeywordsEnabled.set(t.ctx.settings, false);
+		new InputController(t.ctx).setupEditorSubmitHandler();
+		const submitting = submitDraft(t.editor, command);
+		await hook.entered;
+		t.editor.setText("new draft typed meanwhile");
+		hook.release();
+		await submitting;
+		expect(t.editor.text()).toBe("new draft typed meanwhile");
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["enter", "steer"],
+		["ctrl+enter", "followUp"],
+	] as const)("preserves pasted literal objective content and trailing whitespace with %s", async (key, delivery) => {
+		const setTaskGoal = vi.fn(async () => {});
+		const t = wired({ session: { allowsTaskGoal: true, setTaskGoal } });
+		t.controller.setupEditorSubmitHandler();
+		const objective = "    Verify the literal footer :)\n- preserve its whitespace  \n\n";
+		t.paste(`/task-goal set\n${objective}`);
+
+		const set = nextCall(setTaskGoal);
+		t.press(key);
+		await set;
+
+		expect(setTaskGoal).toHaveBeenCalledWith(objective, delivery);
+		expect(t.session.prompt).not.toHaveBeenCalled();
 	});
 
 	it("hands input queued during a compaction back to the editor on a session reset", () => {
@@ -1137,13 +1227,26 @@ describe("InputController draft optimization", () => {
 		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("non-empty draft"));
 
 		const image: ImageContent = { type: "image", mimeType: "image/png", data: TINY_PNG };
-		t.editor.pendingImages.push(image);
-		t.editor.setText("annotate this");
+		t.editor.setRichText(["annotate this ", { type: "video", n: 1 }], [image]);
 		t.press("alt+u");
 		expect(t.fn.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("attachments"));
-		expect(t.editor.text()).toBe("annotate this");
 		expect(t.editor.pendingImages).toEqual([image]);
 		expect(enhance).not.toHaveBeenCalled();
+	});
+
+	it("can optimize again after the draft's last image chip is deleted", async () => {
+		const t = wired();
+		const enhance = vi.spyOn(promptEnhancement, "enhancePrompt").mockResolvedValue("clearer request");
+		const image: ImageContent = { type: "image", mimeType: "image/png", data: TINY_PNG };
+		t.editor.setRichText(["annotate this", { type: "image", n: 1 }], [image]);
+		sendKey(t.editor.node, t.editor.field, key("\x7f"));
+		expect(t.editor.text()).toBe("annotate this");
+		expect(t.editor.pendingImages).toEqual([image]);
+
+		t.press("alt+u");
+		await Promise.resolve();
+		expect(t.editor.text()).toBe("clearer request");
+		expect(enhance).toHaveBeenCalledTimes(1);
 	});
 
 	it("fork regression: a second optimization keypress cancels the request and ignores its late reply", async () => {

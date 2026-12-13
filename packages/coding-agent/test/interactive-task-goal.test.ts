@@ -10,6 +10,7 @@
  * message roles, and which messages reach the session log end to end.
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
+import { setTimeout as abortableDelay } from "node:timers/promises";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as agentCore from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Context, ImageContent, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
@@ -21,6 +22,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { TaskGoalConfig, TaskGoalPhase, TaskGoalVerdict } from "@oh-my-pi/pi-coding-agent/session/task-goal";
 import {
 	cfgTaskGoalIntervalSeconds,
@@ -36,6 +38,7 @@ import { type } from "@oh-my-pi/omptype";
 import unattendedBlock from "../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { pressKey } from "./helpers/mode-terminal";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { type ModeHarness, useModeHarness } from "./helpers/tcodingagen19";
 
 // These tests drive a real terminal, so one case routinely outlives bun's 5s default.
@@ -270,6 +273,7 @@ describe("InteractiveMode /task-goal", () => {
 
 	beforeEach(() => {
 		VibeSessionRegistry.resetGlobalForTests();
+		h.authStorage.keys.setRuntime("anthropic", "test-key");
 		vi.spyOn(h.modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		vi.spyOn(vcs, "git").mockReturnValue(null);
 		vi.spyOn(vcs, "repo").mockReturnValue(null);
@@ -371,6 +375,39 @@ describe("InteractiveMode /task-goal", () => {
 				releasePrimary.resolve();
 				for (const pass of passes) pass.resolve();
 			}
+		});
+
+		it("keeps the completed goal visible when clearing an undelivered supervised queue head", async () => {
+			const primary = immediatePrimary(h);
+			const passed = Promise.withResolvers<void>();
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			configure(h.session.settings, { reviewCount: 0 });
+			await open(h, VIBE_VARIANT);
+			installReviews(async () => {
+				await passed.promise;
+				return { kind: "pass" };
+			});
+			await submit(h, "/task-goal set " + first);
+			await waitForStatus(h, "监督验收中");
+			await submit(h, "/goal-queue " + next);
+			vi.spyOn(h.modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+				preparing.resolve();
+				await release.promise;
+				return "test-key";
+			});
+			try {
+				passed.resolve();
+				await preparing.promise;
+				await submit(h, "/goal-queue clear");
+				expect(h.session.taskGoalState).toMatchObject({ phase: "complete", objective: first });
+			} finally {
+				release.resolve();
+				await h.session.waitForIdle();
+			}
+			await waitForStatus(h, "目标已完成");
+			expect(h.session.taskGoalState).toMatchObject({ phase: "complete", objective: first });
+			expect(primary.calls.map(call => callUserTexts(call).at(-1))).toEqual([first]);
 		});
 
 		it("keeps the queue through pause, pending and missing-item work on the first goal", async () => {
@@ -566,6 +603,63 @@ describe("InteractiveMode /task-goal", () => {
 		});
 	});
 
+	it("starts acceptance over when a scheduled main run finishes while a worker view is open", async () => {
+		const primary = installPrimary(h, call => `Completed main run ${call + 1}.`);
+		const releaseExtra = Promise.withResolvers<void>();
+		configure(h.session.settings, { reviewCount: 1, intervalSeconds: 1 });
+		await open(h, VARIANTS[0]!);
+		const reviews = installReviews(async call => {
+			if (call === 3) await releaseExtra.promise;
+			return { kind: "pass" };
+		});
+		const worker = new AgentSession({
+			agent: new Agent({ initialState: { model: h.model, systemPrompt: [], tools: [], messages: [] } }),
+			agentKind: "sub",
+			sessionManager: SessionManager.inMemory(h.dir),
+			settings: Settings.isolated(),
+			modelRegistry: h.modelRegistry,
+		});
+		const registry = AgentRegistry.global();
+		const ref = registry.register({
+			id: "scheduled-review-worker",
+			displayName: "scheduled-review-worker",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: worker,
+		});
+		const schedule = h.session.scheduledPrompts;
+		try {
+			await h.session.setTaskGoal("Ship the importer.");
+			await waitForStatus(h, /复核 1\/1/);
+			await h.mode.focusAgentSession(ref.id);
+			expect(h.mode.viewSession).toBe(worker);
+
+			const scheduledText = "Check the revised importer results.";
+			schedule.add(scheduledText, Date.now() - 1);
+			schedule.start();
+			await waitUntil(() => primary.calls.length === 2, "scheduled work in the main session");
+			await h.session.waitForIdle();
+			expect(userTexts(h.session)).toContain(scheduledText);
+			expect(reviews.calls).toHaveLength(1);
+
+			await h.mode.unfocusSession();
+			await waitUntil(() => reviews.calls.length >= 2, "fresh initial acceptance");
+			await waitForStatus(h, /复核 1\/1/);
+			expect(reviews.calls[1]!.prompt).toContain("Completed main run 2.");
+			expect(h.session.taskGoalState?.phase).not.toBe("complete");
+
+			releaseExtra.resolve();
+			await waitForState(h, "complete");
+			expect(reviews.calls).toHaveLength(3);
+		} finally {
+			schedule.stop();
+			releaseExtra.resolve();
+			await h.mode.unfocusSession();
+			registry.unregister(ref.id, ref);
+			await worker.dispose();
+		}
+	});
+
 	it("shows exactly the three review settings and applies edits to the next review sequence", async () => {
 		const objective = "Keep the release train green.";
 		immediatePrimary(h);
@@ -635,9 +729,54 @@ describe("InteractiveMode /task-goal", () => {
 		await waitForStatus(h, "目标已完成");
 	});
 
+	it("pauses the goal when Esc cancels model retry backoff and resumes only on manual input", async () => {
+		cfgRetryEnabled.override(h.session.settings, true);
+		configure(h.session.settings, { reviewCount: 0 });
+		await open(h, VIBE_VARIANT);
+		const mock = createMockModel({
+			responses: [
+				{ throw: "503 service unavailable: overloaded_error" },
+				{ content: ["Completed after manual restart."] },
+			],
+		});
+		h.session.agent.streamFn = mock.stream;
+		const reviews = installReviews(() => ({ kind: "pass" }));
+		const waiting = Promise.withResolvers<void>();
+		const release = new AbortController();
+		const clock = mockSchedulerWaitWithClock();
+		const originalWait = clock.getMockImplementation()!;
+		clock.mockImplementation(async (delay, options) => {
+			if (delay <= 1) return originalWait(delay, options);
+			waiting.resolve();
+			const signal = options?.signal ? AbortSignal.any([options.signal, release.signal]) : release.signal;
+			await abortableDelay(60_000, undefined, { signal });
+		});
+
+		try {
+			await submit(h, "/task-goal set Finish the release.");
+			await waiting.promise;
+			expect(h.session.isRetryRequestInFlight).toBe(false);
+			await pressEscape(h);
+			await h.session.waitForIdle();
+			await waitForStatus(h, "目标已暂停");
+			expect(mock.calls).toHaveLength(1);
+			expect(reviews.calls).toHaveLength(0);
+
+			await submit(h, "Continue the release now.");
+			await waitForState(h, "complete");
+			expect(mock.calls.map(call => callUserTexts(call).at(-1))).toEqual([
+				"Finish the release.",
+				"Continue the release now.",
+			]);
+			expect(reviews.calls).toHaveLength(1);
+		} finally {
+			release.abort();
+		}
+	});
+
 	it.each(VARIANTS)("$name: shows the exact setting live, but logs only the user continuation", async variant => {
 		const objective =
-			"    Ship the importer.\nAcceptance:\n- tests cover nested headers\n- the changelog names the fix";
+			"    Ship the importer.\nAcceptance:\n- tests cover nested headers\n- the changelog names the fix :)  \n\n";
 		const continuation = "Add the missing nested-header test and name the fix in the changelog.";
 		const incompleteReply =
 			"The importer is implemented, but the nested-header test and changelog entry are missing.";

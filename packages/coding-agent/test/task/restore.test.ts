@@ -64,7 +64,7 @@ async function writeSubagent(
 }
 
 describe("restoreSession (omp --restore)", () => {
-	const ids = ["Cut", "Done", "Killed", "Fresh", "Kid", "Later", "Scan"];
+	const ids = ["Cut", "Done", "Killed", "Fresh", "Kid", "Later", "Scan", "CustomScan"];
 	let root: AgentSession | undefined;
 	let authStorage: AuthStorage | undefined;
 	let tempDir: TempDir | undefined;
@@ -181,7 +181,7 @@ describe("restoreSession (omp --restore)", () => {
 		await active.close();
 	});
 
-	it("carries a restored bundled scan's tool-less budget wrap-up from its persisted contract", async () => {
+	it("restores the bundled scan budget and tool-less wrap-up only from the persisted spawn contract", async () => {
 		setSystemTime(new Date("2026-10-09T00:00:00Z"));
 		tempDir = TempDir.createSync("pi-restore-scan-budget-");
 		const cwd = tempDir.path();
@@ -192,6 +192,7 @@ describe("restoreSession (omp --restore)", () => {
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
 		await writeSubagent(mainFile, cwd, "Scan", cutOff, "scan", undefined, true);
+		await writeSubagent(mainFile, cwd, "CustomScan", cutOff, "scan");
 		await main.ensureOnDisk();
 		await main.close();
 		const active = await SessionManager.open(mainFile);
@@ -207,12 +208,15 @@ describe("restoreSession (omp --restore)", () => {
 			restoreInterruptedTurn: async () => false,
 		} as unknown as AgentSession;
 
-		expect((await restoreSession(session)).subagents).toEqual(["Scan"]);
-		// The revived definition reports `source: "user"`; the spawn-time answer keeps the tool-less stop.
+		expect((await restoreSession(session)).subagents.sort()).toEqual(["CustomScan", "Scan"]);
+		// Both definitions report `source: "user"` after cold revival; only the bundled one carries the scan policy.
 		expect(followUp).toHaveBeenCalledWith(
 			expect.objectContaining({ id: "Scan", restore: true, softRequestBudget: 4, reportOnlyOnBudgetStop: true }),
 		);
-		await manager.getJob("Scan")!.promise;
+		expect(followUp).toHaveBeenCalledWith(
+			expect.objectContaining({ id: "CustomScan", restore: true, softRequestBudget: 200 }),
+		);
+		await Promise.all([manager.getJob("Scan")!.promise, manager.getJob("CustomScan")!.promise]);
 		await active.close();
 	});
 

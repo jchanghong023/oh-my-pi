@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { OpenAICompletionsOptions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { AssistantMessageEvent, Context, Model, RawSseEvent } from "@oh-my-pi/pi-ai/types";
 import {
@@ -211,6 +212,43 @@ describe("CodeAgent credentials", () => {
 		expect(next.stopReason).toBe("stop");
 		expect(nextTokens).toEqual([TOKEN_B]);
 		expect(reads).toBe(2);
+	});
+
+	test("abort-and-retry stalls the transport and settles with a retryable stall error", async () => {
+		const cache = new CodeAgentTokenCache(() => TOKEN_A);
+		const stall = new AbortController();
+		const dispatched = Promise.withResolvers<void>();
+		let requestSignal: AbortSignal | null | undefined;
+		let requests = 0;
+		const stream = streamCodeAgent(
+			codeAgentModel(),
+			context,
+			{
+				stallSignal: stall.signal,
+				fetch: async (_input, init) => {
+					requests++;
+					requestSignal = init?.signal;
+					return await new Promise<Response>((_resolve, reject) => {
+						init?.signal?.addEventListener(
+							"abort",
+							() => reject(new DOMException("The operation was aborted.", "AbortError")),
+							{ once: true },
+						);
+						dispatched.resolve();
+					});
+				},
+			},
+			cache,
+		);
+		await dispatched.promise;
+		stall.abort();
+		const result = await stream.result();
+
+		expect(requests).toBe(1);
+		expect(requestSignal?.aborted).toBe(true);
+		expect(result.stopReason).toBe("error");
+		expect(AIError.retriable(result.errorId ?? 0)).toBe(true);
+		expect(result.errorMessage).toBe("Provider stream stalled while waiting for the next event");
 	});
 
 	test("non-auth errors keep the generic safe message without refreshing", async () => {

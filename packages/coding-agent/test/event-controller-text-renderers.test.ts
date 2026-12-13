@@ -67,6 +67,38 @@ describe("EventController smooth streaming", () => {
 		expect(seen.every(text => text === FULL)).toBe(true);
 	});
 
+	it("does not make the answer wait for invisible thinking after switching to compact", async () => {
+		const { ctx, controller } = await startReply(() => []);
+		ctx.hideThinkingBlock = false;
+		const raw = {
+			...assistant("Reply"),
+			content: [
+				{ type: "thinking" as const, thinking: "A long reasoning paragraph. ".repeat(400) },
+				{ type: "text" as const, text: "Reply" },
+			],
+		};
+		await emit(controller, "message_update", { message: raw });
+		const currentText = () => {
+			const block = ctx.streaming?.message.peek()?.content[1];
+			return block?.type === "text" ? block.text : undefined;
+		};
+		try {
+			vi.advanceTimersByTime(100);
+			expect(currentText()).toBe("");
+			ctx.syncDisplayMode("compact");
+			controller.resyncThinkingVisibility();
+			vi.advanceTimersByTime(100);
+			expect(currentText()).toBe("Reply");
+			expect(ctx.streamingMessage?.content[0]).toEqual(raw.content[0]);
+
+			ctx.syncDisplayMode("detailed");
+			controller.resyncThinkingVisibility();
+			expect(currentText()).toBe("Reply");
+		} finally {
+			controller.dispose();
+		}
+	});
+
 	it.each([
 		// A text terminal: omp types the reply out, so the delta waits for reveal ticks.
 		[false, false],

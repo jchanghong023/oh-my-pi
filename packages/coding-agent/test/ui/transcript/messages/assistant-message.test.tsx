@@ -9,7 +9,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "../../../../src/session/messages";
-import type { TurnUsageSummary } from "../../../../src/modes/view-model/overlays/usage-row";
+import { type TurnUsageSummary, visibleTurnUsage } from "../../../../src/modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../../src/session/transcript/cache-invalidation-marker";
 import type { ServedModelMismatch } from "../../../../src/session/transcript/served-model-marker";
 import { Transcript } from "../../../../src/ui/shell/transcript";
@@ -246,6 +246,42 @@ test("an aborted reply tells the host it was interrupted, an Esc interrupt drawi
 	expect(interrupted({ stopReason: "aborted" })).toBe(true);
 	expect(interrupted({ stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER })).toBeUndefined();
 	expect(interrupted({})).toBeUndefined();
+});
+
+test("a reply whose turn figures are hidden still draws and runs its copy control", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const message = assistant([{ type: "text", text: "Figures hidden reply" }], 10);
+	const copied: string[] = [];
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock
+			model={{
+				message,
+				finalized: true,
+				// What the transcript controller hands the block with `display.showTokenUsage` and
+				// `display.showTurnTime` both off: the finished turn keeps no figures.
+				turnUsage: visibleTurnUsage({ elapsedMs: 12_400, input: 19_000, output: 500, cost: 0 }, undefined, false),
+				actions: true,
+				onAction: (act, text) => {
+					if (act === "copy-answer" && text) copied.push(text);
+				},
+			}}
+		/>
+	));
+
+	const reply = ui.surface("inline")!.main.find(node => node.p.role === "omp.assistant")!;
+	expect(ui.children(reply).map(node => node.p.role)).not.toContain("omp.turn.usage");
+	const drawn = JSON.stringify(ui.tree(reply.id));
+	expect(drawn).not.toContain("tok");
+	expect(drawn).not.toContain("this turn");
+
+	// The hold menu still offers the reply's copy too.
+	const hold = (reply.p.actions as { hold?: readonly { id: string }[] } | undefined)?.hold;
+	expect(hold?.map(entry => entry.id)).toContain("copy-answer");
+
+	// The copy icon Tern can see is the one the reply's own handler answers.
+	ui.click("icon", "copy");
+	expect(copied).toEqual(["Figures hidden reply"]);
 });
 
 let transcript: Transcript | undefined;

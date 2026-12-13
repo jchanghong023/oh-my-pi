@@ -474,6 +474,69 @@ describe("oversized worker protocol frames", () => {
 		}
 	});
 
+	it("fails a run whose output frame is too large, then serves a later run", async () => {
+		let failedOnce = false;
+		const harness = createWorkerHarness({
+			onSend(message) {
+				if (!failedOnce && message.type === "text" && message.chunk.includes("huge-output")) {
+					failedOnce = true;
+					throw tooLarge("text", undefined, message.runId);
+				}
+			},
+		});
+		try {
+			expect((await harness.init(snap("oversized-text-init"))).type).toBe("ready");
+			const failure = await harness.run(
+				"big-text",
+				'globalThis.survive = 42; console.log("huge-output");',
+				snap("oversized-text-init"),
+			);
+			expect(failure).toMatchObject({ type: "result", runId: "big-text", ok: false });
+			if (failure.type !== "result" || failure.ok) throw new Error("expected a failure result");
+			expect(failure.error.message).toContain("exceeds the");
+			const next = await harness.run(
+				"next-text",
+				"if (globalThis.survive !== 42) throw new Error(`survive=${globalThis.survive}`);",
+				snap("oversized-text-init"),
+			);
+			expect(next).toMatchObject({ ok: true });
+		} finally {
+			harness.close();
+		}
+	});
+
+	it("fails a kernel tool call whose output frame is too large, then serves a later call", async () => {
+		let failedOnce = false;
+		const harness = createWorkerHarness({
+			onSend(message) {
+				if (!failedOnce && message.type === "text" && message.chunk.includes("huge-output")) {
+					failedOnce = true;
+					throw tooLarge("text", undefined, message.runId);
+				}
+			},
+		});
+		try {
+			expect((await harness.init(snap("oversized-tool-output-init"))).type).toBe("ready");
+			const define = await harness.run(
+				"define-noisy",
+				'tool(() => { console.log("huge-output"); return 7; }, { name: "noisy" });',
+				snap("oversized-tool-output-init"),
+			);
+			expect(define).toMatchObject({ ok: true });
+			const reply = harness.waitFor(message => message.type === "result" && message.runId === "noisy-call");
+			harness.send({ type: "tool", runId: "noisy-call", op: "call", name: "noisy", args: {} });
+			const failure = await reply;
+			expect(failure).toMatchObject({ type: "result", runId: "noisy-call", ok: false });
+			if (failure.type !== "result" || failure.ok) throw new Error("expected a failure result");
+			expect(failure.error.message).toContain("exceeds the");
+			const later = harness.waitFor(message => message.type === "result" && message.runId === "noisy-call-2");
+			harness.send({ type: "tool", runId: "noisy-call-2", op: "call", name: "noisy", args: {} });
+			expect(await later).toMatchObject({ ok: true });
+		} finally {
+			harness.close();
+		}
+	});
+
 	it("lets a cell catch an oversized tool call, continue, and keep its variables", async () => {
 		let failedOnce = false;
 		const harness = createWorkerHarness({

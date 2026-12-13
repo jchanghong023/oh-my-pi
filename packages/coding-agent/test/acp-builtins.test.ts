@@ -1059,6 +1059,44 @@ describe("/wt", () => {
 		}),
 	);
 
+	it.each(["workspace rollback", "client notification failure"] as const)(
+		"runs the checkout hook and rescans exactly once after %s",
+		failure =>
+			withRepo(async ({ root, repoDir, git }) => {
+				const hook = path.join(root, "hooks", "post-checkout");
+				await git("commit", "-q", "--allow-empty", "-m", "init");
+				await Bun.write(hook, "#!/bin/sh\nprintf 'hook\\n' >> .hook-ran\n");
+				await fs.chmod(hook, 0o755);
+				const { runtime, fakeSessionManager, session } = wtRuntime(repoDir);
+				const command = "/wt feature/retry";
+				const hookedRescans: string[] = [];
+				session.refreshSkillsAndCommands = async () => {
+					const cwd = fakeSessionManager.getCwd();
+					if (await Bun.file(path.join(cwd, ".hook-ran")).exists()) hookedRescans.push(cwd);
+				};
+
+				if (failure === "workspace rollback") {
+					spyOn(runtime.settings, "reloadForCwd").mockRejectedValueOnce(new Error("workspace reload failed"));
+					expect(await run(command, runtime)).toEqual(FAILED);
+					expect(fakeSessionManager.getCwd()).toBe(repoDir);
+				} else {
+					runtime.refreshCommands = () => {
+						throw new Error("client disconnected");
+					};
+					await expect(run(command, runtime)).rejects.toThrow("client disconnected");
+					expect(fakeSessionManager.getCwd()).not.toBe(repoDir);
+					runtime.refreshCommands = () => {};
+				}
+				expect(hookedRescans).toEqual([]);
+
+				expect(await run(command, runtime)).toEqual(CONSUMED);
+				const checkout = fakeSessionManager.getCwd();
+				expect(await run(command, runtime)).toEqual(CONSUMED);
+				expect(await Bun.file(path.join(checkout, ".hook-ran")).text()).toBe("hook\n");
+				expect(hookedRescans).toEqual([checkout]);
+			}),
+	);
+
 	it("aborts before creating a branch or worktree and leaves the source untouched when settings flush fails", () =>
 		withRepo(async ({ root, repoDir, git }) => {
 			await Bun.write(path.join(repoDir, "tracked.txt"), "committed\n");

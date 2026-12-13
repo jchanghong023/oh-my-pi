@@ -1,6 +1,6 @@
 /**
  * Stepped spawns: the executor sends each step prompt only after the previous
- * one was delivered (a terminal `yield`, or without `yield` the final message),
+ * one was delivered (a terminal `yield` or an accepted final message),
  * returns the last step's result, reports each earlier step to the spawner, and
  * records progress `omp --restore` reads.
  */
@@ -26,7 +26,7 @@ const agent: AgentDefinition = { name: "task", description: "test", systemPrompt
 const PROMPTS = ["STEP-ONE", "STEP-TWO", "STEP-THREE"];
 
 interface Child {
-	yield(details: { status: "success"; data: unknown } | { status: "aborted"; error: string }): void;
+	yield(details: { status: "success"; data: unknown; type?: string[] } | { status: "aborted"; error: string }): void;
 	say(text: string): void;
 }
 
@@ -114,6 +114,41 @@ describe("runSubprocess stepped spawns", () => {
 		expect(reports[1].body).not.toContain("done STEP-ONE");
 		// Restore reads every prompt as sent: nothing is left to resend.
 		expect(readStepProgress(harness.entries)).toEqual({ prompts: PROMPTS, sent: PROMPTS.length });
+	});
+
+	it("advances after each valid JSON report and retains only that step's submitted findings", async () => {
+		const finding = { [PROMPTS[1]]: "second-step defect", [PROMPTS[2]]: "last-step defect" };
+		const harness = stepSession(
+			(prompt, child) => {
+				const item = finding[prompt];
+				if (item) child.yield({ status: "success", type: ["findings"], data: item });
+				child.say(JSON.stringify({ report: prompt }));
+			},
+			["read", "yield"],
+		);
+		const received = spawnerInbox();
+
+		const result = await runSteps("steps-json", {
+			outputSchema: {
+				type: "object",
+				properties: { report: { type: "string" }, findings: { type: "array", items: { type: "string" } } },
+				required: ["report"],
+				additionalProperties: false,
+			},
+			outputSchemaMode: "strict",
+			parentAgentId: "Main",
+		});
+
+		expect(harness.prompts).toEqual(PROMPTS);
+		expect(received().map(report => report.body)).toEqual([
+			expect.stringContaining(PROMPTS[0]),
+			expect.stringContaining(finding[PROMPTS[1]]),
+		]);
+		expect(result).toMatchObject({
+			exitCode: 0,
+			structuredOutput: { status: "valid", data: { report: PROMPTS[2], findings: [finding[PROMPTS[2]]] } },
+		});
+		expect(JSON.parse(result.output)).toEqual({ report: PROMPTS[2], findings: [finding[PROMPTS[2]]] });
 	});
 
 	it("ends the chain on a failed step yield", async () => {

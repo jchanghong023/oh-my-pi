@@ -224,6 +224,25 @@ describe("worker stdout frame dispatch", () => {
 		expect(received).toEqual(["one", "two"]);
 	});
 
+	it("resolves stdoutDrained only after the last queued frame reaches the handlers", async () => {
+		const { stdout, controller } = pipedStdout();
+		fakeWorkerSpawn(stdout);
+		const sub = createWorkerSubprocess<FakeWorkerOutbound>({
+			spawnCommand,
+			env: {},
+			exitLabel: "stdout subprocess",
+			stdoutFrames: true,
+		});
+		const received: string[] = [];
+		sub.inbound.add(message => received.push(message.id));
+		const atDrain = sub.stdoutDrained.then(() => [...received]);
+		const encoder = new TextEncoder();
+		controller.enqueue(encoder.encode(encodeWorkerStdoutFrame({ type: "pong", id: "first" })));
+		controller.enqueue(encoder.encode(encodeWorkerStdoutFrame({ type: "result", id: "last" })));
+		controller.close();
+		expect(await atDrain).toEqual(["first", "last"]);
+	});
+
 	it("surfaces an unrecoverable stdout read error to the error handlers", async () => {
 		const { stdout, controller } = pipedStdout();
 		fakeWorkerSpawn(stdout);
