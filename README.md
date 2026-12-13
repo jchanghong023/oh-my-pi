@@ -142,6 +142,7 @@ The [settings reference](docs/settings.md) and [keyboard shortcuts reference](do
 | `Ctrl+Shift+O` / `/display` | Use the default shortcut to cycle through all four modes or choose one with `/display`. To restore full tool cards, run `/display detailed`. In `compact`, `Ctrl+O` expands or collapses the current turn's file diff rather than expanding tool cards. |
 | `async.maxJobs` | At most **32** concurrently running background jobs per main session, shared with all descendants. You can lower this limit but not raise it. |
 | `tui.titleState` | Defaults to `true` in ordinary mode and `false` in company intranet mode. |
+| `advisor.immuneTurns` | Defaults to **10** primary steps, not upstream's 3. During this cooldown, further concerns do not interrupt the main agent; blockers can still interrupt. |
 
 ## Every tool, _benchmaxxed_.
 

@@ -79,7 +79,7 @@
 - The startup wizard, LSP, and AI-assisted commits are off by default; Python is checked only when Python Eval starts.
 - A root session runs at most 32 background jobs, including its subagents' jobs; `async.maxJobs` can lower the limit.
 - `/wt <branch>` reuses an existing checkout or creates one from committed state without transferring local changes. If it changes directories, queued input resumes in the destination after the move notice; reusing the current checkout does not interrupt the turn.
-- The terminal defaults to a rounded composer and a left-aligned status bar. Per-turn timings are off by default; enable them with `display.showTurnTime`. Company intranet mode favors compatible Unicode symbols and disables automatic renaming on replan and terminal state exchange by default.
+- The terminal defaults to a rounded composer and a left-aligned status bar. Usage Lines includes Turn time by default; select Request delta (`request.delta`) in Usage Items for Δ. Company intranet mode favors compatible Unicode symbols and disables automatic renaming on replan and terminal state exchange by default.
 - The built-in terminal UI uses English and retains Chinese tips, new-feature headings, and font reminders in the welcome area.
 - Session memory defaults to multilingual embeddings, with the company service available when enabled and no explicit vector settings are supplied.
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
@@ -87,6 +87,16 @@
 ### Fixed
 - Compact mode shows the first file read immediately instead of waiting for another tool call.
 - Multi-step tasks no longer stop at an intermediate JSON report, and reviewers keep findings submitted before their final result.
+- In company intranet mode, `omp commit` honors company model defaults and `omp compress --model` recognizes company models.
+- Closing one SDK session no longer prevents other sessions from waking parked agents.
+- If the first memory bank cannot embed a query, other banks can still recall by keyword.
+- Switching sessions during a queued drawing command restores the draft, and `/display` refuses images without discarding them.
+- Step summaries survive the end of a turn, and compact Tern shows the completed turn's tool count and elapsed time.
+- Narrow compact status bars stay on one line, and settings show legacy `hidden` as `Clean`.
+- Non-Bash intranet commands no longer wait for the Bash Modules initialization script.
+- `/vibe` now directs its independent verifier to use applicable project checks unless the user restricts them.
+- Superpowers scripts other than the server launcher no longer require a writable Node launcher cache.
+- Terminal update progress ends on its own line before subsequent messages or errors.
 - Custom `scan` agents keep their configured request budget. Team follow-up turns honor configured worker budgets, and batches that never launch no longer link to unrelated workers.
 - Refusing a session switch leaves Team and Vibe workers and pending work intact. A new main turn invalidates old goal reviews even while you are viewing a worker.
 - Queued goals are not saved before delivery. Clearing a waiting goal preserves the previous completed goal, and cancelling a history switch preserves a pending supervision request.
@@ -147,7 +157,7 @@
 - Cancelling a Bash command or reaching its timeout stops waiting for an unresponsive intranet Modules path.
 - Automatic session restore stops on invalid company credentials instead of starting a new chat with another provider.
 - `--pi` runs explicitly requested extensions and hooks without exposing their tools.
-- Scheduled prompts no longer resume manually paused `/task-goal` supervision.
+- Scheduled prompts and skills queued before a manual pause no longer resume `/task-goal` supervision.
 - Clearing or replacing a queued task goal and cancelling a queued schedule also withdraw their input during request preparation.
 - `/loopn` continues in the same conversation when `/loop` is configured to reset.
 - Independent in-memory SDK Teams with the same session ID no longer stop one another's workers.

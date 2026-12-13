@@ -761,7 +761,7 @@ index 21df4d6..e3a116c 100644
 +/** Compatibility re-export: OMP's confined filesystem backend lives in reviewed source. */
 +export * from "../../../../packages/coding-agent/src/openwiki/confined-fs-backend.js";
 diff --git a/src/agent/utils.ts b/src/agent/utils.ts
-index 118c254..4438322 100644
+index 118c254..e5dee7a 100644
 --- a/src/agent/utils.ts
 +++ b/src/agent/utils.ts
 @@ -1,4 +1,3 @@
@@ -829,7 +829,7 @@ index 118c254..4438322 100644
  /**
   * Decides whether an update can skip its model invocation.
   *
-@@ -146,18 +131,11 @@ export async function getUpdateNoopStatus(
+@@ -146,27 +131,20 @@ export async function getUpdateNoopStatus(
      return { shouldSkip: false, reason: "missing current git head" };
    }
  
@@ -842,15 +842,31 @@ index 118c254..4438322 100644
 -    .split("\n")
 -    .map((line) => line.trimEnd())
 -    .filter(Boolean)
-+  const { status: statusEntries } = await vcs.listPaths(cwd);
-+  const meaningfulStatus = statusEntries
-+    .map(({ code, path }) => `${code} ${path}`)
-     .filter((line) => !isUpdateMetadataStatusLine(line))
-     .filter((line) => !lineReferencesIgnoredPath(line, openWikiIgnore));
+-    .filter((line) => !isUpdateMetadataStatusLine(line))
+-    .filter((line) => !lineReferencesIgnoredPath(line, openWikiIgnore));
 -
-   if (meaningfulStatus.length > 0) {
+-  if (meaningfulStatus.length > 0) {
++  const { status: statusEntries } = await vcs.listPaths(cwd);
++  if (
++    statusEntries.some(
++      ({ path }) =>
++        path !== PAGE_MANIFEST_PATH &&
++        path !== UPDATE_METADATA_PATH &&
++        !openWikiIgnore.ignores(path),
++    )
++  ) {
      return { shouldSkip: false, reason: "worktree has changes" };
    }
+ 
+   if (head !== lastUpdate.gitHead) {
+-    const committedPaths = await getChangedPathsSinceLastUpdate(
+-      cwd,
+-      lastUpdate.gitHead,
+-    );
++    const committedPaths = await vcs.committedPaths(cwd, lastUpdate.gitHead);
+ 
+     if (
+       committedPaths.length === 0 ||
 @@ -187,10 +165,6 @@ export async function getUpdateNoopStatus(
    };
  }
@@ -1038,7 +1054,7 @@ index 118c254..4438322 100644
  /**
   * Selects model-visible source paths while always retaining `.openwikiignore`.
   */
-@@ -846,53 +687,13 @@ const GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+@@ -846,66 +687,9 @@ const GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
   * (for example a repository with no commits yet) or Git cannot be read.
   */
  async function getGitHead(cwd: string): Promise<string | undefined> {
@@ -1084,18 +1100,29 @@ index 118c254..4438322 100644
 -    throw error;
 -  }
 -}
- 
- /**
+-
+-/**
 - * Matches the two-character status field `git status --short` puts in front of
 - * each path. The field is only one character wide on the first line of a
 - * trimmed run, because `runGit` strips the leading space of an unstaged-only
 - * status such as " M openwiki/.last-update.json".
-+ * Matches the two-character status code emitted by the native VCS seam and
-+ * joined with one space before the repository-relative path.
-  */
- const GIT_STATUS_LINE_PATTERN = /^[ !?ACDMRTU]{1,2} (.+)$/u;
+- */
+-const GIT_STATUS_LINE_PATTERN = /^[ !?ACDMRTU]{1,2} (.+)$/u;
+-
+-function isUpdateMetadataStatusLine(line: string): boolean {
+-  const statusPath = (GIT_STATUS_LINE_PATTERN.exec(line)?.[1] ?? line).trim();
+-  const normalizedPath = statusPath.replace(/\\/gu, "/");
+-
+-  return [PAGE_MANIFEST_PATH, UPDATE_METADATA_PATH].some(
+-    (metadataPath) =>
+-      normalizedPath === metadataPath ||
+-      normalizedPath.endsWith(` -> ${metadataPath}`),
+-  );
+-}
  
-@@ -923,18 +724,8 @@ export async function isReadableGitCommit(
+ /**
+  * Returns whether a recorded baseline names a commit this clone can read.
+@@ -923,18 +707,8 @@ export async function isReadableGitCommit(
    cwd: string,
    gitHead: string,
  ): Promise<boolean> {
@@ -1116,13 +1143,12 @@ index 118c254..4438322 100644
  }
  
  /**
-@@ -948,37 +739,10 @@ export async function getRepositoryChangedPaths(
+@@ -948,41 +722,10 @@ export async function getRepositoryChangedPaths(
    openWikiIgnore: OpenWikiIgnore,
    baseGitHead?: string,
  ): Promise<string[]> {
 -  const paths = new Set<string>();
-+  const paths = await vcs.changedPaths(cwd, baseGitHead);
- 
+-
 -  if (baseGitHead) {
 -    for (const candidate of await runGitLines(cwd, [
 -      "diff",
@@ -1152,12 +1178,18 @@ index 118c254..4438322 100644
 -  }
 -
 -  return [...paths]
-+  return paths
-+    .map(normalizeGitPath)
-     .filter(Boolean)
-     .filter((candidate) => !isOpenWikiPath(candidate))
-     .filter((candidate) => !openWikiIgnore.ignores(candidate))
-@@ -1005,10 +769,6 @@ export interface RepositoryCommitContext {
+-    .filter(Boolean)
+-    .filter((candidate) => !isOpenWikiPath(candidate))
+-    .filter((candidate) => !openWikiIgnore.ignores(candidate))
+-    .sort(compareFingerprintStrings);
++  const paths = await vcs.changedPaths(cwd, baseGitHead);
++  return openWikiIgnore.isActive
++    ? paths.filter((candidate) => !openWikiIgnore.ignores(candidate))
++    : paths;
+ }
+ 
+ /**
+@@ -1005,10 +748,6 @@ export interface RepositoryCommitContext {
    body: string;
  }
  
@@ -1168,7 +1200,7 @@ index 118c254..4438322 100644
  
  /**
   * Returns the newest commit messages after a baseline for planner context.
-@@ -1027,114 +787,16 @@ export async function getRepositoryCommitContext(
+@@ -1027,114 +766,7 @@ export async function getRepositoryCommitContext(
    baseGitHead?: string,
  ): Promise<RepositoryCommitContext[]> {
    if (!baseGitHead || openWikiIgnore.isActive) return [];
@@ -1221,9 +1253,8 @@ index 118c254..4438322 100644
 -    commits.push({ sha: sha.trim(), subject: cleanSubject, body });
 -  }
 -  return commits;
-+  return vcs.commitContext(cwd, baseGitHead);
- }
- 
+-}
+-
 -/**
 - * Removes control characters from commit text, keeping tab and newline.
 - *
@@ -1270,26 +1301,80 @@ index 118c254..4438322 100644
 -    return [];
 -  }
 -}
- 
- async function getChangedPathsSinceLastUpdate(
-   cwd: string,
-   gitHead: string,
- ): Promise<string[]> {
+-
+-async function getChangedPathsSinceLastUpdate(
+-  cwd: string,
+-  gitHead: string,
+-): Promise<string[]> {
 -  const diff = await runGit(cwd, ["diff", "--name-only", `${gitHead}..HEAD`]);
 -
 -  return diff
 -    .split("\n")
 -    .map((line) => normalizeGitPath(line))
 -    .filter(Boolean);
-+  const paths = await vcs.committedPaths(cwd, gitHead);
-+  return paths.map(normalizeGitPath).filter(Boolean);
++  return vcs.commitContext(cwd, baseGitHead);
  }
  
  function isOpenWikiPath(changedPath: string): boolean {
-@@ -1198,8 +860,3 @@ function splitGitPaths(pathsText: string): string[] {
-   return [pathsText];
+@@ -1143,63 +775,3 @@ function isOpenWikiPath(changedPath: string): boolean {
+   );
  }
  
+-function normalizeGitPath(value: string): string {
+-  return value.trim().replace(/\\/gu, "/");
+-}
+-
+-/**
+- * Whether a single line of git output names at least one ignored path.
+- */
+-function lineReferencesIgnoredPath(
+-  line: string,
+-  openWikiIgnore: OpenWikiIgnore,
+-): boolean {
+-  return extractGitPaths(line).some((changedPath) =>
+-    openWikiIgnore.ignores(changedPath),
+-  );
+-}
+-
+-/**
+- * Pulls the file path(s) out of one line of `git status --short` or
+- * `--name-status` output.
+- *
+- * Handles both the two-column short-status format and the letter-prefixed
+- * name-status format, and returns an empty array for lines that carry no path
+- * (such as `--oneline` commit headers). Rename lines yield both the old and new
+- * paths so that either side matching a rule excludes the line.
+- */
+-function extractGitPaths(line: string): string[] {
+-  const shortStatusMatch = /^(?:[ MARCUD?!]{2})\s+(.+)$/u.exec(line);
+-  const nameStatusMatch = /^(?:[ACDMRTUXB]\d*)\s+(.+)$/u.exec(line.trim());
+-  const pathsText = shortStatusMatch?.[1] ?? nameStatusMatch?.[1];
+-
+-  if (!pathsText) {
+-    return [];
+-  }
+-
+-  return splitGitPaths(pathsText).map(normalizeGitPath).filter(Boolean);
+-}
+-
+-/**
+- * Splits the path portion of a git line into individual paths.
+- *
+- * `--name-status` separates a rename's source and target with a tab, while
+- * `git status --short` uses ` -> `; a plain single path is returned as-is.
+- */
+-function splitGitPaths(pathsText: string): string[] {
+-  if (pathsText.includes("\t")) {
+-    return pathsText.split("\t");
+-  }
+-
+-  if (pathsText.includes(" -> ")) {
+-    return pathsText.split(" -> ");
+-  }
+-
+-  return [pathsText];
+-}
+-
 -function isExecError(
 -  error: unknown,
 -): error is Error & { stdout?: string; stderr?: string } {
@@ -2999,7 +3084,7 @@ index be21ac9..ac49d2b 100644
 -  );
 -}
 diff --git a/src/generation/repository-run.ts b/src/generation/repository-run.ts
-index 011a736..63eeba9 100644
+index 011a736..eeeef1f 100644
 --- a/src/generation/repository-run.ts
 +++ b/src/generation/repository-run.ts
 @@ -1,7 +1,11 @@
@@ -3057,7 +3142,7 @@ index 011a736..63eeba9 100644
  }
  
  /**
-@@ -145,6 +153,8 @@ export interface ActiveRepositoryRun {
+@@ -145,16 +153,18 @@ export interface ActiveRepositoryRun {
     * Strict process-local Claims runtime rebuilt from durable state.
     */
    claimsRuntime: ClaimsRuntime;
@@ -3066,10 +3151,44 @@ index 011a736..63eeba9 100644
  }
  
  /**
-@@ -182,16 +192,6 @@ export interface RepositoryPageUpdateWindow {
-   fullReview: boolean;
- }
+  * Pages sharing one committed source baseline and changed-path window.
+  */
+-export interface RepositoryPageUpdateWindow {
++export interface RepositoryPageChangeWindow {
+   /**
+-   * Last committed Git HEAD through which these pages are known correct.
++   * Recorded page coverage checkpoint. Its commit may be unavailable locally.
+    *
+-   * @default undefined when no trustworthy baseline exists.
++   * @default undefined when there is no recorded baseline.
+    */
+   baseGitHead?: string;
  
+@@ -168,6 +178,13 @@ export interface RepositoryPageUpdateWindow {
+    */
+   changedPaths: string[];
+ 
++  /**
++   * Whether the planner must review without a bounded historical baseline.
++   */
++  fullReview: boolean;
++}
++
++export interface RepositoryPageUpdateWindow extends RepositoryPageChangeWindow {
+   /**
+    * Newest commit messages after the baseline, as hints for the planner.
+    *
+@@ -175,21 +192,6 @@ export interface RepositoryPageUpdateWindow {
+    * the history lookup fails.
+    */
+   commits: RepositoryCommitContext[];
+-
+-  /**
+-   * Whether the planner must review without a bounded historical baseline.
+-   */
+-  fullReview: boolean;
+-}
+-
 -/**
 - * Page-local durable state captured before a bounded worker starts.
 - */
@@ -3078,12 +3197,19 @@ index 011a736..63eeba9 100644
 -  path: string;
 -  markdown: string | null;
 -  claims: PageClaims | null;
--}
--
+ }
+ 
  /**
-  * Host/model-facing view of an active planning or generation run.
-  */
-@@ -308,43 +308,82 @@ export interface NoopBeginView {
+@@ -247,7 +249,7 @@ export interface ActiveBeginView {
+   wikiGoal?: string;
+ 
+   /**
+-   * Repository paths changed since the previous successful Git HEAD.
++   * Union of the source paths changed across all page update windows.
+    */
+   changedPaths: string[];
+ 
+@@ -308,43 +310,82 @@ export interface NoopBeginView {
  export type BeginRepositoryRunResult =
    { view: ActiveBeginView; run: ActiveRepositoryRun } | { view: NoopBeginView };
  
@@ -3193,7 +3319,7 @@ index 011a736..63eeba9 100644
  }
  
  /**
-@@ -400,8 +439,17 @@ export function getRepositoryRunSourceCheckpoint(
+@@ -400,8 +441,17 @@ export function getRepositoryRunSourceCheckpoint(
   */
  export async function beginRepositoryRun(
    input: BeginRepositoryRunInput,
@@ -3211,7 +3337,7 @@ index 011a736..63eeba9 100644
    // Reject an unrecognized language before touching the repository. Falling
    // back to English here would persist the wrong language in run state, and
    // resume refuses to change a started run's language, so the caller could not
-@@ -413,9 +461,6 @@ export async function beginRepositoryRun(
+@@ -413,9 +463,6 @@ export async function beginRepositoryRun(
    const requestedLanguage =
      resolvedRequest.kind === "resolved" ? resolvedRequest.language : undefined;
  
@@ -3221,7 +3347,7 @@ index 011a736..63eeba9 100644
  
    const persisted = await readRepositoryRunState(input.root);
    if (persisted) {
-@@ -463,6 +508,7 @@ export async function beginRepositoryRun(
+@@ -463,6 +510,7 @@ export async function beginRepositoryRun(
        context.lastUpdate?.gitHead &&
        context.lastUpdate.status === "complete"
      ) {
@@ -3229,7 +3355,7 @@ index 011a736..63eeba9 100644
        await seedRepositoryPageManifest(
          input.root,
          initialPages,
-@@ -470,6 +516,7 @@ export async function beginRepositoryRun(
+@@ -470,6 +518,7 @@ export async function beginRepositoryRun(
        );
      }
      if (input.mode === "update") {
@@ -3237,7 +3363,7 @@ index 011a736..63eeba9 100644
        await fastForwardUnchangedRepositoryPageCoverage(
          input.root,
          ignore,
-@@ -501,13 +548,16 @@ export async function beginRepositoryRun(
+@@ -501,13 +550,16 @@ export async function beginRepositoryRun(
          claimsRuntime.issueCount === 0 &&
          hasCompleteBaselineCoverage
        ) {
@@ -3254,7 +3380,7 @@ index 011a736..63eeba9 100644
            await replaceRepositoryPageManifest(input.root, initialPages, {
              sourceFingerprint: source.fingerprint,
              ...(source.gitHead ? { gitHead: source.gitHead } : {}),
-@@ -517,6 +567,7 @@ export async function beginRepositoryRun(
+@@ -517,6 +569,7 @@ export async function beginRepositoryRun(
              ignore,
            );
            if (publishedSource.fingerprint === source.fingerprint) {
@@ -3262,7 +3388,7 @@ index 011a736..63eeba9 100644
              await writeLastUpdateMetadata(
                "update",
                input.root,
-@@ -543,6 +594,7 @@ export async function beginRepositoryRun(
+@@ -543,6 +596,7 @@ export async function beginRepositoryRun(
        input.root,
        "repository",
      );
@@ -3270,7 +3396,7 @@ index 011a736..63eeba9 100644
      const preparedWiki = await prepareWikiForAuthoring({
        backend,
        outputMode: "repository",
-@@ -578,6 +630,7 @@ export async function beginRepositoryRun(
+@@ -578,6 +632,7 @@ export async function beginRepositoryRun(
  
      // This is the durability point. For init, the existing replacement backup
      // remains recoverable until both state and interrupted metadata are durable.
@@ -3278,7 +3404,7 @@ index 011a736..63eeba9 100644
      await writeRepositoryRunState(input.root, state);
      runStateWritten = true;
      await writeLastUpdateMetadata(
-@@ -712,7 +765,8 @@ async function resumeRepositoryRun(
+@@ -712,7 +767,8 @@ async function resumeRepositoryRun(
    if (!nextState.plan && input.planningContext) {
      nextState.planningContext = input.planningContext;
    }
@@ -3288,7 +3414,7 @@ index 011a736..63eeba9 100644
      await writeRepositoryRunState(input.root, nextState);
      activeState = nextState;
    }
-@@ -826,13 +880,8 @@ function createRepositoryBackend(
+@@ -826,13 +882,8 @@ function createRepositoryBackend(
    ignore: OpenWikiIgnore,
  ): OpenWikiLocalShellBackend {
    return new OpenWikiLocalShellBackend({
@@ -3302,7 +3428,117 @@ index 011a736..63eeba9 100644
    });
  }
  
-@@ -977,6 +1026,19 @@ async function fastForwardUnchangedRepositoryPageCoverage(
+@@ -848,17 +899,24 @@ async function toActiveBeginView(
+   resumed: boolean,
+ ): Promise<ActiveBeginView> {
+   const pages = run.state.plan?.pages ?? [];
+-  const pageUpdateWindows =
+-    run.state.mode === "update"
+-      ? await getRepositoryPageUpdateWindows(
+-          run.root,
+-          run.ignore,
+-          run.state.initialPages,
+-        )
+-      : [];
+-  const changedPaths = [
+-    ...new Set(pageUpdateWindows.flatMap((window) => window.changedPaths)),
+-  ].sort(compareCodeUnits);
++  const { changedPaths, windows } = await getRepositoryPageChanges(
++    run.root,
++    run.ignore,
++    run.state,
++  );
++  const pageUpdateWindows: RepositoryPageUpdateWindow[] = [];
++  for (const window of windows) {
++    pageUpdateWindows.push({
++      ...window,
++      commits: window.fullReview
++        ? []
++        : await getRepositoryCommitContext(
++            run.root,
++            run.ignore,
++            window.baseGitHead,
++          ),
++    });
++  }
+   return {
+     status: "active",
+     runId: run.state.runId,
+@@ -879,47 +937,45 @@ async function toActiveBeginView(
+ }
+ 
+ /**
+- * Groups existing pages by their committed Git baseline for update planning.
+- *
+- * @param root - Absolute repository root.
+- * @param ignore - Active repository read boundary.
+- * @param pages - Factual pages present when the run began.
+- * @returns Stable baseline cohorts with their visible changed paths.
++ * Computes planning paths and their page coverage for the run's update baselines.
+  */
+-async function getRepositoryPageUpdateWindows(
++export async function getRepositoryPageChanges(
+   root: string,
+   ignore: OpenWikiIgnore,
+-  pages: readonly string[],
+-): Promise<RepositoryPageUpdateWindow[]> {
++  state: Pick<RepositoryRunState, "mode" | "initialPages">,
++): Promise<{ changedPaths: string[]; windows: RepositoryPageChangeWindow[] }> {
++  if (state.mode !== "update" || state.initialPages.length === 0) {
++    return { changedPaths: [], windows: [] };
++  }
+   const manifest = await readRepositoryPageManifest(root);
+   const pagesByBaseline = new Map<string, string[]>();
+-  for (const page of pages) {
++  for (const page of state.initialPages) {
+     const baseline = manifest.pages[page]?.gitHead ?? "";
+-    const group = pagesByBaseline.get(baseline) ?? [];
+-    group.push(page);
+-    pagesByBaseline.set(baseline, group);
++    const group = pagesByBaseline.get(baseline);
++    if (group) group.push(page);
++    else pagesByBaseline.set(baseline, [page]);
+   }
+ 
+-  const windows: RepositoryPageUpdateWindow[] = [];
+-  const baselines = [...pagesByBaseline.keys()].sort(compareCodeUnits);
+-  for (const baseline of baselines) {
+-    const fullReview =
+-      baseline.length === 0 || !(await isReadableGitCommit(root, baseline));
++  const windows: RepositoryPageChangeWindow[] = [];
++  const union = new Set<string>();
++  for (const [baseline, pages] of [...pagesByBaseline].sort(([left], [right]) =>
++    compareCodeUnits(left, right),
++  )) {
++    const fullReview = !baseline || !(await isReadableGitCommit(root, baseline));
++    const changedPaths = await getRepositoryChangedPaths(
++      root,
++      ignore,
++      fullReview ? undefined : baseline,
++    );
+     windows.push({
+       ...(baseline ? { baseGitHead: baseline } : {}),
+-      pages: [...(pagesByBaseline.get(baseline) ?? [])].sort(compareCodeUnits),
+-      changedPaths: await getRepositoryChangedPaths(
+-        root,
+-        ignore,
+-        baseline || undefined,
+-      ),
+-      commits: fullReview
+-        ? []
+-        : await getRepositoryCommitContext(root, ignore, baseline),
++      pages: pages.sort(compareCodeUnits),
++      changedPaths,
+       fullReview,
+     });
++    for (const changedPath of changedPaths) union.add(changedPath);
+   }
+-  return windows;
++  return { changedPaths: [...union].sort(compareCodeUnits), windows };
+ }
+ 
+ /**
+@@ -977,6 +1033,19 @@ async function fastForwardUnchangedRepositoryPageCoverage(
  export async function submitRepositoryPlan(
    run: ActiveRepositoryRun,
    input: ProposedRepositoryPlan,
@@ -3322,7 +3558,7 @@ index 011a736..63eeba9 100644
  ): Promise<{ status: "accepted"; totalPages: number }> {
    if (run.state.plan) {
      // Do not silently replace a persisted plan. A duplicated host tool call is
-@@ -1014,6 +1076,7 @@ export async function submitRepositoryPlan(
+@@ -1014,6 +1083,7 @@ export async function submitRepositoryPlan(
      phase: "generating",
      plan,
    };
@@ -3330,7 +3566,7 @@ index 011a736..63eeba9 100644
    await writeRepositoryRunState(run.root, nextState);
    run.state = nextState;
    return { status: "accepted", totalPages: plan.pages.length };
-@@ -1063,32 +1126,16 @@ export type NextRepositoryPageResult =
+@@ -1063,32 +1133,16 @@ export type NextRepositoryPageResult =
    | { status: "complete" };
  
  /**
@@ -3366,7 +3602,7 @@ index 011a736..63eeba9 100644
    const plan = run.state.plan;
    if (!plan || run.state.phase !== "generating") {
      throw new RepositoryRunError(
-@@ -1097,10 +1144,7 @@ export async function nextRepositoryPage(
+@@ -1097,10 +1151,7 @@ export async function nextRepositoryPage(
      );
    }
  
@@ -3378,7 +3614,7 @@ index 011a736..63eeba9 100644
    if (!job) return { status: "complete" };
  
    let existing = false;
-@@ -1138,7 +1182,9 @@ export async function nextRepositoryPage(
+@@ -1138,7 +1189,9 @@ export async function nextRepositoryPage(
  export function inspectRepositoryPageClaims(
    run: ActiveRepositoryRun,
    jobId: string,
@@ -3388,7 +3624,7 @@ index 011a736..63eeba9 100644
    const current = requirePendingJob(run, jobId, "inspected");
    return {
      page: current.path,
-@@ -1146,169 +1192,52 @@ export function inspectRepositoryPageClaims(
+@@ -1146,169 +1199,52 @@ export function inspectRepositoryPageClaims(
    };
  }
  
@@ -3586,7 +3822,7 @@ index 011a736..63eeba9 100644
  ): Promise<{ status: "complete"; page: string; remaining: number }> {
    const plan = run.state.plan;
    if (!plan || run.state.phase !== "generating") {
-@@ -1333,28 +1262,41 @@ export async function submitRepositoryPage(
+@@ -1333,28 +1269,41 @@ export async function submitRepositoryPage(
  
    const current = requirePendingJob(run, requested.id, "submitted");
  
@@ -3644,7 +3880,7 @@ index 011a736..63eeba9 100644
      const details = frontmatter.validation.issues
        .map(
          ({ code, line, message }) =>
-@@ -1367,89 +1309,97 @@ export async function submitRepositoryPage(
+@@ -1367,89 +1316,97 @@ export async function submitRepositoryPage(
      );
    }
  
@@ -3821,7 +4057,12 @@ index 011a736..63eeba9 100644
  }
  
  /**
-@@ -1639,12 +1589,17 @@ function sameResourceSet(
+@@ -1635,16 +1592,25 @@ function sameResourceSet(
+  * `.run.json` is removed last; every earlier failure leaves the run resumable.
+  *
+  * @param run - Active run whose ordered page queue is complete.
+- * @returns Successful completion result after all durable gates pass.
++ * @returns Durable completion, or interruption if the published Wiki needs a new update.
   */
  export async function finishRepositoryRun(
    run: ActiveRepositoryRun,
@@ -3829,21 +4070,26 @@ index 011a736..63eeba9 100644
 -    skippedPageSnapshots?: readonly RepositoryPageSnapshot[];
 -    onEvent?: (event: OpenWikiRunEvent) => void;
 -  } = {},
+-): Promise<{ status: "complete"; sourceChanged?: true }> {
 +  signal?: AbortSignal,
-+): Promise<{ status: "complete"; sourceChanged?: true }> {
++): Promise<RepositoryRunFinishResult> {
 +  return withRunMutation(run, () => finishRepositoryRunUnlocked(run, signal), signal);
 +}
++
++type RepositoryRunFinishResult =
++  | { status: "complete" }
++  | { status: "interrupted"; sourceChanged: true };
 +
 +async function finishRepositoryRunUnlocked(
 +  run: ActiveRepositoryRun,
 +  signal?: AbortSignal,
- ): Promise<{ status: "complete"; sourceChanged?: true }> {
++): Promise<RepositoryRunFinishResult> {
    const plan = run.state.plan;
 +  assertNotAborted(signal);
    if (!plan) {
      throw new RepositoryRunError(
        "invalid_state",
-@@ -1660,19 +1615,6 @@ export async function finishRepositoryRun(
+@@ -1660,19 +1626,6 @@ export async function finishRepositoryRun(
    }
  
    const skippedJobs = plan.pages.filter(({ status }) => status === "skipped");
@@ -3863,7 +4109,7 @@ index 011a736..63eeba9 100644
    const skippedPages = new Set([
      ...skippedJobs.map(({ path }) => path),
      ...(plan.deferredClaimPages ?? []),
-@@ -1687,28 +1629,12 @@ export async function finishRepositoryRun(
+@@ -1687,28 +1640,12 @@ export async function finishRepositoryRun(
      }
    }
  
@@ -3894,7 +4140,7 @@ index 011a736..63eeba9 100644
    await finalizeWikiArtifacts({
      backend: run.backend,
      outputMode: "repository",
-@@ -1723,13 +1649,8 @@ export async function finishRepositoryRun(
+@@ -1723,13 +1660,8 @@ export async function finishRepositoryRun(
          ([page]) => !skippedPages.has(page),
        ),
      ),
@@ -3908,7 +4154,7 @@ index 011a736..63eeba9 100644
    await run.claimsRuntime.finalize(run.state.startedAt, skippedPages);
    await assertRepositoryClaimsDurable(run, skippedPages);
    const store = new ClaimsStore(run.root);
-@@ -1747,6 +1668,7 @@ export async function finishRepositoryRun(
+@@ -1747,6 +1679,7 @@ export async function finishRepositoryRun(
        .map((page) => normalizeWikiPagePath(page))
        .filter((page) => !regeneratedPages.has(page) && !skippedPages.has(page)),
    );
@@ -3916,7 +4162,7 @@ index 011a736..63eeba9 100644
    await replaceRepositoryPageManifest(
      run.root,
      currentPages,
-@@ -1779,44 +1701,13 @@ export async function finishRepositoryRun(
+@@ -1779,44 +1712,13 @@ export async function finishRepositoryRun(
    }
  
    // Delete this LAST. If anything above fails, begin() can reconstruct and retry.
@@ -3926,7 +4172,8 @@ index 011a736..63eeba9 100644
 -  emitFrontmatterReportEvent(frontmatterReport, options.onEvent);
 -
    return sourceChanged
-     ? { status: "complete", sourceChanged: true }
+-    ? { status: "complete", sourceChanged: true }
++    ? { status: "interrupted", sourceChanged: true }
      : { status: "complete" };
  }
  
@@ -3962,6 +4209,30 @@ index 011a736..63eeba9 100644
  /**
   * Checks whether model-visible repository source changed after planning.
   *
+diff --git a/src/integrations/core/begin-view.ts b/src/integrations/core/begin-view.ts
+index 35fcdcb..d6c1da5 100644
+--- a/src/integrations/core/begin-view.ts
++++ b/src/integrations/core/begin-view.ts
+@@ -41,7 +41,7 @@ export interface HostActiveBeginView extends Omit<
+   changedPaths: string[];
+ 
+   /**
+-   * Exact number of repository paths changed since the previous run.
++   * Exact number of distinct paths changed across the page update windows.
+    */
+   changedPathCount: number;
+ 
+@@ -75,8 +75,8 @@ export interface HostActiveBeginView extends Omit<
+  * Bounds the lists of an active begin view for host transports.
+  *
+  * Totals stay exact. Planning and page jobs read the run's own state, so a host
+- * loses no required work: omitted paths come from its own Git, and each page's
+- * Claims come back from `openwiki_next_page`.
++ * loses no required work: the complete change windows and union can be fetched
++ * by the host, and each page's Claims come back from `openwiki_next_page`.
+  *
+  * @param view - Full view the in-process planner consumes.
+  * @returns Copy whose lists hold at most the host limits.
 diff --git a/src/integrations/core/protocol.ts b/src/integrations/core/protocol.ts
 index 0b515c9..dd81be0 100644
 --- a/src/integrations/core/protocol.ts
@@ -4323,7 +4594,7 @@ index ffb7731..f23a179 100644
        },
      },
 diff --git a/src/integrations/core/session-manager.ts b/src/integrations/core/session-manager.ts
-index f99b14f..f175937 100644
+index f99b14f..3796cba 100644
 --- a/src/integrations/core/session-manager.ts
 +++ b/src/integrations/core/session-manager.ts
 @@ -22,6 +22,7 @@ import {
@@ -4444,9 +4715,12 @@ index f99b14f..f175937 100644
      });
    }
  
-@@ -208,10 +225,10 @@ export class HostSessionManager {
+@@ -206,12 +223,12 @@ export class HostSessionManager {
+    * Strictly finalizes the active run and clears process-local state.
+    *
     * @param input - Exact active run identity.
-    * @returns Successful durable completion result.
+-   * @returns Successful durable completion result.
++   * @returns Durable completion or an interruption requiring a new update.
     */
 -  async finish(input: RunRequest): Promise<unknown> {
 +  async finish(input: RunRequest, signal?: AbortSignal, expectedRoot?: string): Promise<unknown> {

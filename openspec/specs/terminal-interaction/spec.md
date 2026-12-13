@@ -277,15 +277,15 @@ OMP 行 MUST 显示实际动作：执行工具、压缩上下文、重试、等�
 
 ### Requirement: 轮次用时和内置界面语言
 
-终端 MUST 默认隐藏对话中的轮次用时，且允许通过 `display.showTurnTime` 显式开启。内置界面 MUST 使用英文，欢迎区保留中文使用提示、新功能标题和字体提醒；`/task-goal` 在状态区使用 `session-task-goal` 规定的中文阶段文案。
+终端 MUST 默认启用 Usage Lines（`display.usage.enabled`），且 Usage Items（`display.usage.items`）MUST 默认包含轮末汇总的 Turn time（`turn.time`），不包含额外的 Request delta（`request.delta`，用 `Δ` 标记）。用户可分别选择这两项；关闭 Usage Lines 时两者均不显示。内置界面 MUST 使用英文，欢迎区保留中文使用提示、新功能标题和字体提醒；`/task-goal` 在状态区使用 `session-task-goal` 规定的中文阶段文案。
 
 #### Scenario: 使用默认界面
-- **WHEN** 用户启动默认配置的终端并完成一轮对话
-- **THEN** 内置界面和欢迎区按上述语言显示，对话中不显示该轮用时。
+- **WHEN** 用户启动默认配置的终端并完成一轮有用时数据的对话
+- **THEN** 内置界面和欢迎区按上述语言显示，最终回复的轮末汇总显示用时，但不另显示 `Δ`。
 
-#### Scenario: 显式开启轮次用时
-- **WHEN** 用户将 `display.showTurnTime` 设为 `true` 并完成一轮对话
-- **THEN** 对话中显示该轮用时。
+#### Scenario: 显式开启 Δ 用时
+- **WHEN** 用户启用 Usage Lines，在 Usage Items 中选中 Request delta，并完成一轮有用时数据的对话
+- **THEN** 最终回复的用量行以 `Δ` 显示本轮用时；单独设置旧键 `display.showTurnTime` 不会开启此项。
 
 ### Requirement: 公司内网终端兼容行为
 

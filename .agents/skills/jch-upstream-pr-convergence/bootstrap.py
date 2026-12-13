@@ -12,8 +12,10 @@ Usage:
 
 Stay within the Python 3.6 subset: no `from __future__ import annotations` or
 `capture_output` (3.7+), no `removeprefix` (3.9+). Signature annotations use
-unevaluated string literals; local annotations are unevaluated. Requirements:
-openspec/specs/python-launcher/spec.md.
+unevaluated string literals; local annotations are unevaluated.
+
+This is the shared JCH launcher imported with the upstream PR workflow
+skills. Keep the extractor and convergence copies in sync.
 """
 
 # ruff: noqa: S606
@@ -43,7 +45,7 @@ _WINDOWS_WAIT_INTERVAL_SECONDS = 0.1
 # runtimes by default, also for all launches when none exist. Probing may only
 # discover existing interpreters; explicitly disable installation (others unaffected).
 PYMANAGER_AUTOMATIC_INSTALL_DISABLED = "false"
-# File copied into each deployed skill root by install; see python-launcher 3a.
+# Shared launcher filename in each skill root.
 BOOTSTRAP_NAME = "bootstrap.py"
 VERBOSE_FLAG = "--verbose"
 MODULE_FLAG = "-m"
@@ -51,9 +53,8 @@ MODULE_FLAG = "-m"
 MINIMUM_TOKEN_COUNT = 2
 VERSION_PROBE_FIELD_COUNT = 3
 VERSION_PROBE_CODE = "import sys; print(*sys.version_info[:3])"
-# Anchor search hard limits (python-launcher 4): search only bounded surroundings,
-# never recurse across disks/unrelated directories; network/huge directories can stall
-# startup.
+# Bound anchor search to the interpreter's surroundings; unrelated directories
+# or network paths can stall startup.
 ANCHOR_MAX_PARENT_DEPTH = 3
 ANCHOR_MAX_DIRECTORY_ENTRIES = 256
 ANCHOR_MAX_CANDIDATES = 128
@@ -208,7 +209,7 @@ def _sorted_children(base, limit=None):
 
 def _conda_env_dir_candidates():
     # type: () -> list
-    """Scan Conda installation roots for envs/*/python (python-launcher 4)."""
+    """Scan Conda installation roots for envs/*/python."""
     candidates: list[str] = []
     for root in _conda_root_paths():
         candidates.extend(
@@ -504,7 +505,7 @@ def _deduped(candidates):
 
 def _best_in_pool(pool, verbose, seen):
     # type: (list, bool, set) -> tuple | None
-    """Probe a pool and return the lowest qualifying version (python-launcher 4).
+    """Probe a pool and return the lowest qualifying version.
 
     Share seen interpreter keys across layers to avoid repeated probes in pools.
     """
@@ -536,7 +537,7 @@ def _best_in_pool(pool, verbose, seen):
 
 def _discover(root, verbose):
     # type: (str, bool) -> tuple | None
-    """Discover by python-launcher 4 priority; return (executable, prefix) or None."""
+    """Honor a valid PYTHON_RUNTIME override, else find the lowest qualifying version."""
     seen = set()
     explicit = os.environ.get("PYTHON_RUNTIME", "")
     if explicit:
@@ -657,7 +658,7 @@ def _exit_code(code):
         return 128 - code
     # Windows Python <=3.11 truncates values above signed 32-bit maximum to
     # 0xFFFFFFFF; pass signed equivalents to preserve DWORDs on old/new Python,
-    # including crash codes such as 0xC0000005 (python-launcher 3 exit-code forwarding).
+    # including crash codes such as 0xC0000005.
     if code > _SIGNED32_MAX:
         return code - _UNSIGNED32_BASE
     return code
@@ -734,8 +735,7 @@ def main(argv):
         executable, prefix = selected
     head = [executable, *prefix, "-B"]
     if module_mode:
-        # -m uses the repository root as cwd (python-launcher 3 exception) to
-        # find installer packages.
+        # Run -m from the repository root so Python can find installer packages.
         command = [*head, MODULE_FLAG, module_name, *rest]
         if os.name == "posix":
             os.chdir(str(root))

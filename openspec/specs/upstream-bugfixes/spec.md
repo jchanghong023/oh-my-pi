@@ -36,6 +36,8 @@ v19.4.11（`466650e50829dfbc461ec28540dc2394d9cabe0f`）复核：保留现有本
 
 v19.5.1（`1260b67459232c47a4bfacc979d95c929f6e3525`）复核：本次仅对合并冲突实际触及的上游文件做源码对照，其余条目未逐条重新实测，状态与移除条件不变。上游本版将以磁盘租约目录为载体的会话所有权改为 daemon 内存租约（`packages/coding-agent/src/session/lease-client.ts`；`packages/utils/CHANGELOG.md` 明确删除 `getSessionOwnersDir()`），原 fork-runtime 的租约目录要求已按该架构改写。`session-manager` 的 ACP 关闭只清理原始空会话仍无上游替代：上游 `dropOnCloseIfEmpty()` 不携带 stub 文件与标头身份，也没有命名工作模式的保留规则，保留本地修复。会话导航的精确末端（`exactLeaf`）与 Undo 恢复仍为 fork 行为，v19.5.1 未提供等价选项。
 
+v19.6.0（`f8e5b80af1229795be26731e0904864a0090f3de`）复核：仅对批量粘贴取消与 ACP 显式关闭两条记录做源码对照，未重跑测试。相较上次同步点 `09b153697ccc1e51916f3ac3caddbd1ca632ece9`，上游 `input-controller.ts` 仅新增 `/precise` 的草稿分派，取消粘贴仍立即释放暂存输入，不替代 fork 在路径回退后才重放输入的修复。上游 ACP 关闭仍调用无参 `dropOnCloseIfEmpty()`，未替代 fork 对原始空占位会话文件与标头的校验。两条修复继续保留；其余条目未逐条复核。
+
 ##### 已知被拒绝的首个 Stencil Cloud 登录遮蔽后续可用账号
 
 - 基线：`72c608d70e`（`peekStencilAuth(..., "spotlight-cloud")` 只检查首个符合 issuer 的 Cloud 登录，`resolveSpotlightCloudOAuth` 只返回首个合格登录）。

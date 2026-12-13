@@ -1,6 +1,7 @@
 """Verify local ledger budgets and corruption guards, not live GitHub operations."""
 
 import csv
+import json
 import locale
 import os
 import queue
@@ -8,15 +9,30 @@ import shutil
 import signal
 import subprocess
 import sys
-import json
-import time
 import threading
+import time
+from pathlib import Path
 
 import pytest
 
-from tests.test_workflow_support import command, environment, invoke
+LAUNCHER = Path(__file__).resolve().parents[1] / "scripts" / "workflow.py"
 
-SKILL = "jch-upstream-pr-extractor"
+
+def launcher_environment():
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def invoke(tmp_path, request):
+    result = subprocess.run(
+        [sys.executable, "-B", str(LAUNCHER)],
+        cwd=tmp_path, env=launcher_environment(), input=json.dumps(request),
+        capture_output=True, encoding="utf-8", timeout=20,
+    )
+    return result.returncode, json.loads(result.stdout)
 
 
 @pytest.fixture
@@ -38,8 +54,8 @@ def test_launcher_reports_missing_interpreter_in_chinese(tmp_path):
         "runpy.run_path(launcher, run_name='__main__')\n"
     )
     result = subprocess.run(
-        [sys.executable, "-B", "-c", harness, command(SKILL)[-1]],
-        cwd=tmp_path, env=environment(tmp_path), capture_output=True,
+        [sys.executable, "-B", "-c", harness, str(LAUNCHER)],
+        cwd=tmp_path, env=launcher_environment(), capture_output=True,
         text=True, encoding="utf-8", timeout=20,
     )
     assert result.returncode == 2
@@ -55,19 +71,19 @@ def test_attempt_cap_survives_process_restart(tmp_path, ledger_path):
                "checks": ["linux", "windows"], "error_fingerprint": "network"}
     for index in range(3):
         request["attempt_id"] = str(index)
-        code, value = invoke(SKILL, tmp_path, request)
+        code, value = invoke(tmp_path, request)
         assert code == 0 and value["attempts"] == index + 1
     before = path.read_bytes()
     request.update(attempt_id="fourth", checks=["windows", "linux"])
-    assert invoke(SKILL, tmp_path, request)[0] == 2
+    assert invoke(tmp_path, request)[0] == 2
     assert path.read_bytes() == before
     request["tree_sha"] = "new-tree"
-    assert invoke(SKILL, tmp_path, request)[1]["attempts"] == 1
+    assert invoke(tmp_path, request)[1]["attempts"] == 1
     request["tree_sha"] = "another-tree"
-    code, value = invoke(SKILL, tmp_path, request)
+    code, value = invoke(tmp_path, request)
     assert code == 2 and value["status"] == "BLOCKED"
     path.write_text("invalid json", encoding="utf-8")
-    assert invoke(SKILL, tmp_path, request)[0] == 2
+    assert invoke(tmp_path, request)[0] == 2
     assert path.read_text() == "invalid json"
 
 
@@ -76,14 +92,14 @@ def test_poll_budget_and_interval(tmp_path, ledger_path):
     path = ledger_path
     request = {"action": "observe", "ledger": str(path), "head_sha": "head",
                "checks": {"linux": "pending"}}
-    assert invoke(SKILL, tmp_path, request)[0] == 0
+    assert invoke(tmp_path, request)[0] == 0
     assert json.loads(path.read_text())["attempts"] == {}
-    assert invoke(SKILL, tmp_path, request)[0] == 2
+    assert invoke(tmp_path, request)[0] == 2
     state = json.loads(path.read_text())
     state["polls"]["head"]["last"] = time.time() - 61
     state["polls"]["head"]["start"] = time.time() - 3601
     path.write_text(json.dumps(state), encoding="utf-8")
-    assert invoke(SKILL, tmp_path, request)[1]["status"] == "BLOCKED"
+    assert invoke(tmp_path, request)[1]["status"] == "BLOCKED"
 
 
 @pytest.mark.centos
@@ -117,7 +133,7 @@ def test_corrupt_unrelated_history_blocks_both_actions(tmp_path, ledger_path, st
                "head_sha": "new-head", "error_fingerprint": "network",
                "attempt_id": "fresh",
                "checks": ["linux"] if action == "reserve" else {"linux": "pending"}}
-    code, value = invoke(SKILL, tmp_path, request)
+    code, value = invoke(tmp_path, request)
     assert code == 2 and value["status"] == "BLOCKED"
     assert path.read_bytes() == before
 
@@ -128,9 +144,9 @@ def test_invalid_observation_is_not_saved(tmp_path, ledger_path, checks):
     path = ledger_path
     request = {"action": "reserve", "ledger": str(path), "tree_sha": "tree",
                "checks": ["linux"], "error_fingerprint": "network", "attempt_id": "1"}
-    assert invoke(SKILL, tmp_path, request)[0] == 0
+    assert invoke(tmp_path, request)[0] == 0
     before = path.read_bytes()
-    code, value = invoke(SKILL, tmp_path, {"action": "observe", "ledger": str(path),
+    code, value = invoke(tmp_path, {"action": "observe", "ledger": str(path),
                                          "head_sha": "head", "checks": checks})
     assert code == 2 and value["status"] == "BLOCKED"
     assert path.read_bytes() == before
@@ -139,7 +155,7 @@ def test_invalid_observation_is_not_saved(tmp_path, ledger_path, checks):
 @pytest.mark.parametrize("checks", [[], [""]])
 def test_invalid_failure_checks_are_not_reserved(tmp_path, ledger_path, checks):
     path = ledger_path
-    code, value = invoke(SKILL, tmp_path, {
+    code, value = invoke(tmp_path, {
         "action": "reserve", "ledger": str(path), "tree_sha": "tree",
         "checks": checks, "error_fingerprint": "network", "attempt_id": "1"})
     assert code == 2 and value["status"] == "BLOCKED"
@@ -151,7 +167,7 @@ def test_unchanged_budget_and_head_isolation(tmp_path, ledger_path):
     path = ledger_path
     request = {"action": "observe", "ledger": str(path), "head_sha": "head",
                "checks": {"linux": "pending", "windows": "pending"}}
-    code, value = invoke(SKILL, tmp_path, request)
+    code, value = invoke(tmp_path, request)
     assert code == 0 and value["unchanged"] == 0
     state = json.loads(path.read_text())
     state["polls"]["head"]["start"] -= 11 * 61
@@ -161,11 +177,11 @@ def test_unchanged_budget_and_head_isolation(tmp_path, ledger_path):
         state["polls"]["head"]["last"] = time.time() - 61
         path.write_text(json.dumps(state), encoding="utf-8")
         request["checks"] = {"windows": "pending", "linux": "pending"}
-        code, value = invoke(SKILL, tmp_path, request)
+        code, value = invoke(tmp_path, request)
         assert code == 0 and value["unchanged"] == count
         assert value["status"] == ("BLOCKED" if count == 10 else "OBSERVED")
     request["head_sha"] = "new-head"
-    code, value = invoke(SKILL, tmp_path, request)
+    code, value = invoke(tmp_path, request)
     assert code == 0 and value["status"] == "OBSERVED"
     assert value["unchanged"] == 0
 
@@ -189,7 +205,7 @@ def test_duplicate_ledger_fields_block_both_actions(tmp_path, ledger_path, ledge
                "head_sha": "new-head", "error_fingerprint": "network",
                "attempt_id": "fresh",
                "checks": ["linux"] if action == "reserve" else {"linux": "pending"}}
-    code, value = invoke(SKILL, tmp_path, request)
+    code, value = invoke(tmp_path, request)
     assert code == 2 and value["status"] == "BLOCKED"
     assert path.read_bytes() == before
 
@@ -232,9 +248,9 @@ def test_windows_launcher_interrupt_terminates_ignoring_child(tmp_path):
         "runpy.run_path(sys.argv[0], run_name='__main__')\n"
     )
     process = subprocess.Popen(
-        [sys.executable, "-B", "-c", harness, command(SKILL)[-1],
+        [sys.executable, "-B", "-c", harness, str(LAUNCHER),
          str(child), str(pid_file)],
-        cwd=tmp_path, env=environment(tmp_path),
+        cwd=tmp_path, env=launcher_environment(),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         encoding="utf-8", creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
     )

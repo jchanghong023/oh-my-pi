@@ -63,6 +63,7 @@ This repo contains multiple packages, but **`packages/coding-agent/`** is the pr
 | `packages/omptype`      | ArkType-compatible schema validation with a lazy JIT runtime                                      |
 | `packages/utils`        | Shared utilities (logger, streams, temp files)                                                    |
 | `crates/natives`        | Rust crate for performance-critical text/grep ops                                                 |
+| `site`                  | omp.sh landing page and docs (React/Vite; separate install, not a workspace member); `bun run site:deploy` deploys to Cloudflare Pages. |
 
 **Catalog import convention**: code in this repo imports catalog _values_ (bundled models, model-thinking helpers, identity, descriptors, model manager/cache) from `@oh-my-pi/pi-catalog/<module>` — never via `@oh-my-pi/pi-ai`. The pi-ai barrel re-exports only the model/effort _types_ its own signatures use (`Model`, `Api`, `ThinkingConfig`, `Effort`, …); type-only imports of those from `@oh-my-pi/pi-ai` are fine.
 
@@ -329,6 +330,9 @@ For the bash tool specifically:
 
 - NEVER commit unless asked.
 - Never use `tsc`/`npx tsc` — always `bun check`.
+- **Sync dependencies before attributing check failures to `main`.** Run `bun install --frozen-lockfile` in fresh worktrees, after pulls or rebases that change `package.json` or `bun.lock`, and before dismissing `oxfmt`, `oxlint`, or type-check failures on untouched files. Use plain `bun install` only when changing dependencies. Copy-on-write worktrees can carry stale dependencies; plain Git worktrees lack them.
+  - Keep install scripts enabled (including in `.npmrc`), or run `bun run prepare` afterward to generate the export viewer and browser relay assets.
+  - Never symlink another checkout's `node_modules`; workspace packages would resolve back into that checkout.
 - Never run `cargo test` directly. `bun run test:rs` with nextest selectors runs only the selected tests and skips the workspace doctest pass. Without selectors it runs workspace nextest and doctests; that requires explicit user authorization.
 - 门禁取证：保存获准运行的测试的完整日志；按「合并引入 / 平台环境 / 既有问题」分清失败原因后一次修复，只重跑受修复影响的用例。不要依据截尾日志决定下一步。
 - 修复与复现使用用户真实环境（尤其 `TEMP` 所在磁盘）；不得改环境变量让失败消失。
