@@ -20,7 +20,7 @@
 
 ### Added
 
-- Use `/maxconcurrency` to check the current session's subagent limit, `/maxconcurrency 1` through `/maxconcurrency 64` to change it temporarily, or `/maxconcurrency reset` to restore your configuration.
+- Use `/maxconcurrency` to check the current session's subagent limit, `/maxconcurrency 1` through `/maxconcurrency 100` to change it temporarily, or `/maxconcurrency reset` to restore your configuration.
 
 - Added terminal `/goal-queue <objective>` to line up goals one at a time behind the current `/goal`, `/goal-autopilot`, or `/task-goal`. The next goal starts in the same mode after the current one completes and the session is idle. Use `/goal-queue` to list waiting goals, `clear` to discard them, or `retry` to retry a failed start. Waiting goals are not saved when you leave the session.
 - Added `/termdraw` for full-screen character drawing in text terminals. Insert a drawing anywhere in the current draft without sending, or cancel without losing your place. An enabled `/termdraw` plugin still takes priority; the built-in works offline in supported standalone builds.
@@ -88,6 +88,7 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+- Raising `/maxconcurrency` above 32 now increases the current session's shared background job limit instead of rejecting the 33rd task.
 - Subagent conversations show shared instructions and submitted answers without expanding tools, and no longer report normal completion as an interruption.
 - After a failed history switch, `/task-goal` resumes checking new replies when you send another message.
 - Sending `/task-goal set` with Ctrl+Enter after removing audio preserves trailing whitespace.

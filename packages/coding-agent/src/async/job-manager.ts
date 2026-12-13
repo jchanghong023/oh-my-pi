@@ -68,7 +68,7 @@ const RETAINED_ARTIFACTS_CLEANUP_GRACE_MS = 60_000;
  */
 const RETAINED_ARTIFACTS_CLEANUP_MAX_WAIT_MS = DEFAULT_RETENTION_MS;
 /**
- * Hard ceiling on concurrently running background jobs per main session. One
+ * Configured ceiling on concurrently running background jobs per main session. One
  * manager serves one root session and every subagent it spawns, so this covers
  * the root's own task/workpool/bash/eval jobs and all derived work at any
  * depth. `async.maxJobs` may lower the limit; a higher value is clamped here.
@@ -303,7 +303,7 @@ export interface AsyncJobManagerOptions {
 	onJobComplete?: AsyncJobDeliverySink;
 	/**
 	 * Running-job cap; a function is re-read on every capacity check so a live
-	 * setting resizes the cap. It may only lower the per-root hard ceiling
+	 * setting resizes the cap. It may only lower the configured ceiling
 	 * ({@link MAX_RUNNING_JOBS}): higher values are clamped.
 	 */
 	maxRunningJobs?: number | (() => number);
@@ -765,14 +765,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		);
 	}
 
-	/**
-	 * Effective running-job cap (at least 1), resolved at check time. The
-	 * configured limit may lower {@link MAX_RUNNING_JOBS} but never raise it.
-	 */
+	/** Only the owning session's temporary /maxconcurrency can raise the shared job budget. */
+	getTaskConcurrencyOverride?: () => number | undefined;
+
 	get #maxRunningJobs(): number {
 		const option = this.#maxRunningJobsOption;
 		const value = typeof option === "function" ? option() : option;
-		return Math.min(MAX_RUNNING_JOBS, Math.max(1, Math.floor(value ?? MAX_RUNNING_JOBS)));
+		const configured = Math.min(MAX_RUNNING_JOBS, Math.max(1, Math.floor(value ?? MAX_RUNNING_JOBS)));
+		return Math.max(configured, this.getTaskConcurrencyOverride?.() ?? 0);
 	}
 
 	/** True when the running-job count has reached the configured cap. */

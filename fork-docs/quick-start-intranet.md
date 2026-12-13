@@ -166,8 +166,9 @@ Windows 的输出文件名以 `.exe` 结尾。
 - **[Goal Autopilot](../openspec/specs/spec-driven-orchestration/spec.md)**：`/goal-autopilot` 沿用 `/goal` 的参数，自动续跑前等待 10 秒，续跑消息在会话中可见。目标进行期间关闭 `ask`。
 - **[Task Goal](../openspec/specs/session-task-goal/spec.md)**：`/task-goal` 仅限 Team/Vibe 主会话，与计划模式互斥。进行期间关闭 `ask`，暂停或完成后恢复原工具选择。独立验收首次通过即完成，不再安排额外复核。
 - **[目标队列](../openspec/specs/goal-queue/spec.md)**：在终端主会话用 `/goal-queue <目标>` 为上述目标或 `/goal` 追加后续目标。当前目标完成收尾且主代理空闲后按顺序启动。无参数查看队列，`clear` 清空等待项，`retry` 重试启动失败的队首。队列不随会话保存。
-- **后台任务**：每个主会话最多同时运行 32 个任务（含派生任务），可调低上限。未设置 `task.eager` 时，是否主动委派遵循模型策略，不区分内外网。展开任务卡可查看实际用时和退出码。
+- **后台任务**：每个主会话默认最多同时运行 32 个任务（含派生任务），可调低上限。未设置 `task.eager` 时，是否主动委派遵循模型策略，不区分内外网。展开任务卡可查看实际用时和退出码。
 - **待办清单**：按现有任务的完整标题更新，找不到时先查看清单。追加或移除任务可保留其他任务的完成状态，重新初始化会重置清单。
+- **子代理并发**：`/maxconcurrency` 查看上限（默认 32），`/maxconcurrency 100` 临时调到 100，支持 1～100 的整数。后台任务共用名额，其他任务也会占用；调高时会按需扩大当前会话的后台额度。`/maxconcurrency reset`、新建或切换会话后恢复原配置。
 - **同目录实例通信**：默认允许同目录的其他 OMP 实例读取子代理输出并向其发消息；不需要时运行 `omp config set task.crossInstance false`。
 
 ### 个人内置技能与命令

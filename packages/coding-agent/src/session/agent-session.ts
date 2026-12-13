@@ -2938,6 +2938,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			inheritedAgents: config.inheritedSessionAgents,
 		});
 		this.#ownedAsyncJobManager = config.ownedAsyncJobManager;
+		if (this.#ownedAsyncJobManager) {
+			this.#ownedAsyncJobManager.getTaskConcurrencyOverride = () => this.taskConcurrencyOverride;
+		}
 		this.#asyncJobManager = config.asyncJobManager ?? config.ownedAsyncJobManager;
 		const modelControlsHost: ModelControlsHost = {
 			agent: this.agent,

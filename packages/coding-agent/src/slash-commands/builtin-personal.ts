@@ -4,20 +4,23 @@ import { cfgTaskMaxConcurrency } from "../task/settings";
 import { thenClear } from "./helpers/spec-handlers";
 import type { SlashCommandSpec } from "./types";
 
+const maxConcurrency = 100;
+const concurrencyHint = `[1-${maxConcurrency}|reset]`;
+
 export const personalCommands: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "maxconcurrency",
 		description: "Show or temporarily set this session's subagent concurrency limit",
 		allowArgs: true,
-		inlineHint: "[1-64|reset]",
+		inlineHint: concurrencyHint,
 		handleTui: thenClear((ctx, { args }) => {
 			const { session } = ctx;
 			const arg = args.trim();
 			if (arg === "reset") session.taskConcurrencyOverride = undefined;
 			else if (arg) {
 				const limit = Number(arg);
-				if (!/^\d+$/.test(arg) || limit < 1 || limit > 64) {
-					return ctx.showWarning("Usage: /maxconcurrency [1-64|reset]");
+				if (!/^\d+$/.test(arg) || limit < 1 || limit > maxConcurrency) {
+					return ctx.showWarning(`Usage: /maxconcurrency ${concurrencyHint}`);
 				}
 				session.taskConcurrencyOverride = limit;
 			}
