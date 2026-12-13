@@ -16,7 +16,7 @@
 | 网络 | 内网 DNS 和 HTTP(S)，无公网访问 |
 | 显示 | 无本地桌面，X11 转发到 Windows 侧 X Server，固定 1706×865，软件渲染 |
 
-- glibc 2.17：Linux 产物须保持该基线（与 `docs-zh-CN/quick-start-intranet.md` 的安装包约定一致）。
+- glibc 2.17：Linux 产物须保持该基线（与 `fork-docs/quick-start-intranet.md` 的安装包约定一致）。
 - 无 GPU：浏览器/WebKit 相关路径只能走软件渲染，不能假设 GL/Vulkan 可用。
 - 中文字体仅有文泉驿系列（无 Noto CJK / 思源 / 宋体），TUI 与 GUI 的中文宽度和字体回退按此验证。
 - 输入法为 IBus + libpinyin，`DBUS_SESSION_BUS_ADDRESS` 为空属正常，IBus 通过 `~/.config/ibus/bus/` 自发现地址；不要把该变量缺失当作输入法故障。
