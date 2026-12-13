@@ -276,9 +276,7 @@ describe("AgentSession.newSession boundary", () => {
 
 			expect(afterSwitchCalls).toBe(1);
 			expect(sessionManager.getSessionId()).toBe(previousId);
-			if (transition === "new") {
-				expect(await forwardedEvents(agent, session, "after beforeSwitch failure")).toContain("message_end");
-			}
+			expect(await forwardedEvents(agent, session, "after beforeSwitch failure")).toContain("message_end");
 		},
 	);
 

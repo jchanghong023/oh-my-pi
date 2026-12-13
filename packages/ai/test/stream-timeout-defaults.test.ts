@@ -98,7 +98,7 @@ describe("stream timeout precedence", () => {
 		expect(getOpenAIStreamFirstEventTimeoutMs(400_000, undefined, 0)).toBe(400_000);
 	});
 
-	it("uses the tiered budget on a completions retry's second round", () => {
+	it("uses the tiered budget on a later retry attempt for escalating callers", () => {
 		expect(getOpenAIStreamFirstEventTimeoutMs(900_000, undefined, 1)).toBe(60_000);
 	});
 });

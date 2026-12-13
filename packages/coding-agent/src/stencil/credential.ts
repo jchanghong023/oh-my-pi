@@ -1,25 +1,17 @@
 import {
+	isSpotlightCloudIssuer,
 	readSpotlightCloudApiKey,
 	resolveSpotlightCloudOAuth,
+	SPOTLIGHT_CLOUD_ISSUER,
 	SPOTLIGHT_CLOUD_KEY_ENV,
 } from "@oh-my-pi/pi-ai/auth/spotlight-cloud";
-import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { STREAM_AUTH_ENV, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import type { AuthStorage } from "../session/auth-storage";
 import { ternStencilToken, ternStencilTokenState } from "./tern";
 
-/** The only issuer accepted for a Stencil Cloud Spotlight login, matching the Cloud credential resolver. */
-const SPOTLIGHT_CLOUD_ISSUER = "https://auth.stencil.so";
-
 /** Which credential a {@link StencilCredential} or a preflight peek resolves. */
 type StencilCredentialScope = "generic" | "spotlight-cloud" | "spotlight-gateway";
-
-/** A login access token issued by the public Stencil Cloud issuer (with or without a trailing slash). */
-function matchesCloudIssuer(accessToken: string): boolean {
-	const tokenIssuer = decodeJwtPayload(accessToken)?.iss;
-	return tokenIssuer === SPOTLIGHT_CLOUD_ISSUER || tokenIssuer === `${SPOTLIGHT_CLOUD_ISSUER}/`;
-}
 
 /** Synchronous view of whether a Stencil credential is available without performing I/O. */
 export type StencilAuthPeek = { status: "present"; token?: string } | { status: "unknown" } | { status: "missing" };
@@ -40,7 +32,7 @@ export function peekStencilAuthTokens(
 	const tokens: string[] = [];
 	for (const entry of authStorage?.credentials.list(STREAM_AUTH_PROVIDER) ?? []) {
 		const credential = entry.credential;
-		if (credential.type === "oauth" && matchesCloudIssuer(credential.access)) tokens.push(credential.access);
+		if (credential.type === "oauth" && isSpotlightCloudIssuer(credential.access)) tokens.push(credential.access);
 	}
 	return tokens;
 }

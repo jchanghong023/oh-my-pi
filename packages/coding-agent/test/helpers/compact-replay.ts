@@ -7,13 +7,21 @@
  * frame barrier; callers inspect frames through `onFrame`.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, Message, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { EVAL_STATE_CONTEXT_TYPE } from "../../src/eval/state";
 import type { InteractiveMode } from "../../src/modes/interactive-mode";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "../../src/session/async-job-delivery";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "../../src/session/exit-diagnostics";
 import type { AgentSessionEvent } from "../../src/session/agent-session-events";
 import type { AgentSession } from "../../src/session/agent-session";
 import { loadSessionFile } from "../../src/session/session-loader";
+import {
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	PREWALK_PLAN_MESSAGE_TYPE,
+	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+} from "../../src/session/transcript/messages";
+import { customMessageEntryMessage } from "../../src/session/transcript/transcript-entry";
 import { jobResultOf, JOB_RESULT_CUSTOM_TYPE } from "../../src/session/transcript/tool-execution";
 import { sessionMessagePersistenceKey } from "../../src/session/turn-persistence";
 import { committedTodoPhases } from "../../src/tools/todo";
@@ -21,6 +29,16 @@ import type { ModeTerminal } from "./mode-terminal";
 
 const fixtureDir = `${import.meta.dir}/../fixtures/tui-replay/tool-coverage`;
 const toolUpdateType = "tool_execution_update";
+/**
+ * Context snapshots the loader appends to the model context; none of them are
+ * emitted as session messages, so they stay out of the replay's event stream.
+ */
+const contextSnapshotTypes = new Set([
+	EVAL_STATE_CONTEXT_TYPE,
+	PREWALK_PLAN_MESSAGE_TYPE,
+	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+]);
 /** Fixed-size, Unicode-safe chunks: no timers or provider pacing in the replay. */
 const chunkSize = 48;
 
@@ -31,8 +49,9 @@ export interface ReplayFixture {
 }
 
 export interface ReplayFrame {
-	phase: "start" | "result" | "thinking" | "text" | "end" | "user" | "idle" | "job" | "retry";
-	/** Tool name for tool frames, otherwise the phase's subject (`thinking`, `text`, `assistant`, `user`, `idle`). */
+	phase: "start" | "result" | "thinking" | "text" | "end" | "user" | "idle" | "job" | "retry" | "custom";
+	/** Tool name for tool frames, otherwise the phase's subject (`thinking`, `text`,
+	 * `assistant`, `user`, `idle` or a custom type). */
 	name: string;
 	/** Tool-call id for tool frames, assistant `responseId` (or an ordinal) for assistant frames. */
 	id: string;
@@ -41,7 +60,7 @@ export interface ReplayFrame {
 	/** Milliseconds since epoch. */
 	time: number;
 	/** Recorded message behind the frame; absent on `idle`. */
-	message?: Message;
+	message?: AgentMessage;
 }
 
 interface CallState {
@@ -71,8 +90,13 @@ function entryTime(entry: { timestamp?: unknown }, data?: Record<string, unknown
 	return timestampOf(data?.startedAt) || timestampOf(entry.timestamp);
 }
 
-function messageId(message: Message, ordinal: number): string {
-	if (message.role === "assistant" && typeof message.responseId === "string" && message.responseId) {
+function messageId(message: AgentMessage, ordinal: number): string {
+	if (
+		message.role === "assistant" &&
+		"responseId" in message &&
+		typeof message.responseId === "string" &&
+		message.responseId
+	) {
 		return message.responseId;
 	}
 	return `${message.role}-${message.timestamp}-${ordinal}`;
@@ -181,8 +205,10 @@ export async function replayCompact(
 					await frame({ phase: "job", id: toolCallId, name: toolName, completed, time: entryTime(entry) });
 					continue;
 				}
-				const data = entry.data;
+				// `custom` entries are transcript metadata as a class: no visible message
+				// for the replay to deliver, so extension metadata needs no per-type list.
 				if (customType !== TOOL_EXECUTION_START_CUSTOM_TYPE && customType !== toolUpdateType) continue;
+				const data = entry.data;
 				if (!isRecord(data) || typeof data.toolCallId !== "string") fail(`invalid ${customType} record`);
 				const id = data.toolCallId;
 				const state = callState(id, customType);
@@ -219,6 +245,26 @@ export async function replayCompact(
 					partialResult: data.partialResult ?? data.result,
 				});
 				await mode.shell.nextFrame();
+				continue;
+			}
+			if (entry.type === "custom_message") {
+				// Only the delivered custom message kinds are replayed as session events;
+				// context snapshots are loader-owned and never emitted. Anything else is
+				// an unrecognized message kind and must fail instead of being dropped.
+				if (contextSnapshotTypes.has(entry.customType)) continue;
+				if (entry.customType !== ASYNC_RESULT_MESSAGE_TYPE) fail(`unrecognized custom_message ${entry.customType}`);
+				const message = customMessageEntryMessage(entry);
+				if (!message) fail(`invalid custom_message ${entry.customType}`);
+				const time = entryTime(entry);
+				lastTime = time;
+				const id = messageId(message, messageOrdinal++);
+				await dispatch({ type: "message_start", message });
+				session.agent.appendMessage(message);
+				session.sessionManager.appendMessage(message);
+				await dispatch({ type: "message_end", message });
+				// A recorded context/notice message is not part of the model run's
+				// outcome: `agent_end.messages` must still end on the last assistant turn.
+				await frame({ phase: "custom", name: entry.customType, id, completed, time, message });
 				continue;
 			}
 			if (entry.type !== "message") continue;
@@ -325,7 +371,10 @@ export async function replayCompact(
 				const entryId = session.sessionManager.appendMessage(message);
 				await dispatch({ type: "message_end", message });
 				runMessages.push(message);
-				await frame({ phase: "end", name: "assistant", id, completed, time, message });
+				// The live session decides retry transitions while handling message_end,
+				// before the next render. Emit them in the same pair so the `end` frame
+				// never observes a stale retry row that the real UI has already cleared.
+				let retryPhase: string | undefined;
 				if (message.retryRecovery?.status === "recovered") {
 					// Attempts are persisted, but the actual backoff policy isn't. Exercise
 					// the live recovery transition without inventing a provider delay.
@@ -338,7 +387,7 @@ export async function replayCompact(
 						delayMs: 0,
 						errorMessage: message.errorMessage ?? "",
 					});
-					await frame({ phase: "retry", name: "simulated backoff", id, completed, time, message });
+					retryPhase = "simulated backoff";
 				} else if (recovered?.message.retryRecovery) {
 					const { retryRecovery } = recovered.message;
 					await dispatch({
@@ -355,8 +404,10 @@ export async function replayCompact(
 						],
 					});
 					recovered = undefined;
-					await frame({ phase: "retry", name: "recovered", id, completed, time, message });
+					retryPhase = "recovered";
 				}
+				await frame({ phase: "end", name: "assistant", id, completed, time, message });
+				if (retryPhase) await frame({ phase: "retry", name: retryPhase, id, completed, time, message });
 				continue;
 			}
 

@@ -7,6 +7,7 @@
 
 ### Changed
 
+- Ollama, Azure OpenAI Responses, and OpenAI Completions/Responses now default first-event recovery to 900 seconds; explicit first-event timeouts are unchanged.
 - For retry chains that pass an explicit attempt number, the default first-response budget is one minute for attempts 1–3, two minutes for 4–5, five minutes for 6–9, and fifteen minutes for attempt 10 when the provider retries that far; requests that pass no attempt keep the previous default. Explicit first-event timeouts take precedence.
 - Unknown models can again trigger automatic thinking-capability probes without an opt-in setting.
 - Company intranet mode continues to use valid saved credentials without refreshing them over the public network.

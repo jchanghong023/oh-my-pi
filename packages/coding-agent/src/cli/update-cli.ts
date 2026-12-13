@@ -1132,6 +1132,15 @@ async function unlinkIfExists(filePath: string): Promise<void> {
 	}
 }
 
+async function existsAtPath(filePath: string): Promise<boolean> {
+	try {
+		await fs.promises.lstat(filePath);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /** Best-effort image-use probe on macOS. Errors and warnings always retain the file. */
 async function executableAppearsUnused(filePath: string): Promise<boolean> {
 	try {
@@ -1311,6 +1320,14 @@ async function runPowerShellForUpdate(script: string, env: Record<string, string
 
 function updateFailureDetail(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/** Literal-path cleanup command for a previous image left aside by a verified swap. */
+function asideCleanupCommand(filePath: string): string {
+	if (process.platform === "win32") {
+		return `Remove-Item -LiteralPath '${filePath.replace(/'/g, "''")}' -Force`;
+	}
+	return `rm -- '${filePath.replace(/'/g, "'\\''")}'`;
 }
 
 /**
@@ -1551,9 +1568,11 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 	const { checkProcesses, confirmMoveRetry } = replacementProcessChecks(options.targetPath, options.forceTerminate);
 
 	let currentTempPath = options.tempPath;
+	let lastBackupPath = options.backupPath;
 	for (let round = 0; ; round++) {
 		await checkProcesses();
 		const paths = nextRetryPaths(options, round);
+		lastBackupPath = paths.backupPath;
 		if (round > 0) {
 			try {
 				// Keep the verified candidate and avoid reusing a backup that
@@ -1570,7 +1589,24 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 			checkProcesses,
 		);
 		if (attempt.kind === "ok") {
-			await checkProcesses(true);
+			try {
+				await checkProcesses(true);
+			} catch (err) {
+				// The swap is already verified; this is a partial completion, not
+				// a failed update. Reruns only report "Already up to date" and
+				// never sweep the aside, so an actually retained aside must be
+				// named with its cleanup command instead of a generic error. A
+				// fresh install has no aside, so never invent a path to remove.
+				const aside = (await existsAtPath(lastBackupPath))
+					? ` The previous binary may remain at ${lastBackupPath} while a process still runs it; once unused, remove it with: ${asideCleanupCommand(lastBackupPath)} ` +
+						`(a later successful update reclaims it automatically).`
+					: "";
+				throw new Error(
+					`${updateFailureDetail(err)}; ${APP_NAME} ${options.expectedVersion} was verified and installed at ${options.targetPath}, ` +
+						`but the final process check did not pass. Close the remaining ${APP_NAME} processes in ${path.dirname(options.targetPath)} and restart.${aside}`,
+					{ cause: err },
+				);
+			}
 			return attempt.verification;
 		}
 		if (attempt.kind === "failed") {

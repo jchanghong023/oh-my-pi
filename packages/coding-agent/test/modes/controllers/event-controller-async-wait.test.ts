@@ -210,7 +210,7 @@ describe("EventController — ending the wait on a real session", () => {
 		cleanups.push(() => tempDir.remove());
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({
-			responses: [{ content: ["job started"], stopReason: "stop" }],
+			responses: [{ content: ["job started"], stopReason: "stop", usage: { input: 4242, output: 7 } }],
 			handler: () => ({ content: ["woke up after the job"], stopReason: "stop" }),
 		});
 		const agent = new Agent({
@@ -260,12 +260,7 @@ describe("EventController — ending the wait on a real session", () => {
 		expect(mock.calls.length).toBe(1);
 		expect(controller.isAwaitingAsyncWork()).toBe(true);
 
-		const elapsedRows = (view: typeof ctx): string[] =>
-			renderTranscript(view)
-				.join("\n")
-				.match(/Δ [^\s]+/g) ?? [];
 		await controller.runSerialized(async () => {});
-		expect(elapsedRows(ctx)).toEqual([]);
 
 		const time = Date.now() + 2_000;
 		const clock = vi.spyOn(Date, "now").mockReturnValue(time);
@@ -276,11 +271,11 @@ describe("EventController — ending the wait on a real session", () => {
 		} finally {
 			clock.mockRestore();
 		}
-		const completed = elapsedRows(ctx);
-		expect(completed).toHaveLength(1);
+		// The legacy showTurnTime setting enables the turn footer, not a request Δ row:
+		// replaying the settled run must show its prompt→yield time and billed tokens.
 		const replay = createInteractiveModeContext({ session, sessionManager, settings: session.settings });
 		new UiHelpers(replay).renderSessionContext(session.buildTranscriptSessionContext());
-		expect(elapsedRows(replay)).toEqual(completed);
+		expect(renderTranscript(replay).join("\n")).toMatch(/[\d.]+(?:ms|s|m) · 4\.2K tok this turn/);
 		expect(session.isRunActive).toBe(false);
 		expect(ends()).toBe(1);
 		expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("1 background job"));

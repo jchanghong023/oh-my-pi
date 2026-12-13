@@ -4192,6 +4192,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		if (prompt.acceptScheduledHandback) {
 			if (this.focusedAgentId || this.composer.address()) return;
+			// Same reason line an ordinary dropped prompt shows: a deterministic
+			// refusal ended this schedule, it did not just go quiet.
+			if (prompt.reason) this.showError(prompt.reason);
 			this.#inputController.restoreScheduledPromptToEditor(prompt.text);
 			prompt.acceptScheduledHandback();
 			return;

@@ -327,6 +327,78 @@ describe("AgentSession scheduled prompts", () => {
 		}
 	});
 
+	it.each([
+		["editor takes the handback", true],
+		["handback left unclaimed", false],
+	] as const)("hands a no-credential failure back once and never resends it (%s)", async (_, accept) => {
+		const time = manualClock();
+		const { session, mock } = createTestSession({
+			config: { scheduledPromptClock: time.clock },
+			settings: { "retry.modelFallback": false },
+			responses: [{ content: ["should never be sent"] }],
+		});
+		session.modelRegistry.getApiKey = async () => undefined;
+		const dropped: { text: string; reason?: string }[] = [];
+		session.setPromptDropped(prompt => {
+			dropped.push({ text: prompt.text, reason: prompt.reason });
+			if (accept) prompt.acceptScheduledHandback?.();
+		});
+		const scheduled = session.scheduledPrompts.add("needs a key", time.clock.now());
+		session.scheduledPrompts.start();
+		try {
+			await time.advance(0);
+			await session.waitForAdmittedSubmissions();
+			expect(dropped).toHaveLength(1);
+			expect(dropped[0]).toMatchObject({ text: scheduled.text });
+			expect(dropped[0]?.reason).toContain("No API key");
+			expect(session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual(accept ? [] : [scheduled.id]);
+			expect(mock.calls).toHaveLength(0);
+
+			// Credentials arrive later: a stale prompt must not fire on a busy retry.
+			session.modelRegistry.getApiKey = async () => "test-key";
+			await time.advance(BUSY_RETRY_MS);
+			await session.waitForAdmittedSubmissions();
+			expect(dropped).toHaveLength(1);
+			expect(mock.calls).toHaveLength(0);
+		} finally {
+			session.scheduledPrompts.stop();
+		}
+	});
+
+	it("keeps a transient setup failure on the busy path and delivers on the next retry", async () => {
+		const time = manualClock();
+		const { session, mock } = createTestSession({
+			config: { scheduledPromptClock: time.clock },
+			responses: [{ content: ["delivered eventually"] }],
+		});
+		const getApiKey = session.modelRegistry.getApiKey.bind(session.modelRegistry);
+		let lookups = 0;
+		session.modelRegistry.getApiKey = async (...args) => {
+			if (++lookups === 1) throw new Error("transient setup failure");
+			return getApiKey(...args);
+		};
+		const dropped: string[] = [];
+		session.setPromptDropped(prompt => dropped.push(prompt.text));
+		const scheduled = session.scheduledPrompts.add("retry me", time.clock.now());
+		session.scheduledPrompts.start();
+		try {
+			await time.advance(0);
+			await session.waitForAdmittedSubmissions();
+			expect(dropped).toEqual([]);
+			expect(session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual([scheduled.id]);
+			expect(mock.calls).toHaveLength(0);
+
+			await time.advance(BUSY_RETRY_MS);
+			await session.waitForAdmittedSubmissions();
+			await session.waitForRunEnd();
+			expect(mock.calls).toHaveLength(1);
+			expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(scheduled.text);
+			expect(session.scheduledPrompts.prompts).toEqual([]);
+		} finally {
+			session.scheduledPrompts.stop();
+		}
+	});
+
 	it("survive reopening the session file, and ids keep counting", async () => {
 		const first = createTestSession({ sessionManager: "persisted" });
 		const dueAt = Date.now() + HOUR;

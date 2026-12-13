@@ -1491,7 +1491,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #scheduledPromptMessages = new WeakMap<AgentMessage, ScheduledPrompt>();
 	readonly #scheduledPromptAttempts = new WeakMap<
 		ScheduledPrompt,
-		{ inFlight: boolean; queued?: readonly AgentMessage[]; persisted?: true; costRefused?: true }
+		{
+			inFlight: boolean;
+			queued?: readonly AgentMessage[];
+			persisted?: true;
+			costRefused?: true;
+			/** A deterministic setup refusal was handed back; keep the schedule but never resubmit it. */
+			preflightRefused?: true;
+		}
 	>();
 	#scheduledPromptRestorationWrite: Promise<void> | undefined;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
@@ -5134,6 +5141,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (previous?.inFlight) return "busy";
 		// An unclaimed handback stays scheduled, but don't submit it again through the same hard cap.
 		if (previous?.costRefused && this.#costGate.check()) return "busy";
+		// A deterministic setup refusal (no model/key, disabled provider) is handed back like a
+		// cost-cap refusal: keep it until the editor takes it, but never resend it later.
+		if (previous?.preflightRefused) return "busy";
 		const queuedUser = previous?.queued?.at(-1);
 		if (
 			queuedUser &&
@@ -5144,9 +5154,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return "busy";
 		}
-		const attempt = { inFlight: true };
+		const attempt: { inFlight: boolean; preflightRefused?: true } = { inFlight: true };
 		this.#scheduledPromptAttempts.set(scheduled, attempt);
 		const admitted = Promise.withResolvers<void>();
+		let dispatched = false;
 		const run = this.#admitSubmission(() =>
 			this.#prompt(
 				scheduled.text,
@@ -5155,15 +5166,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					userInitiated: true,
 					runCommands: false,
 					isStillCurrent: () => !this.#isDisposed && this.#scheduledPrompts.isPending(scheduled),
-					onPromptAdmitted: admitted.resolve,
+					onPromptAdmitted: () => {
+						dispatched = true;
+						admitted.resolve();
+					},
 				},
 				scheduled,
 			),
 		)
 			.catch((error: unknown) => {
-				if (!(error instanceof AgentBusyError)) {
-					logger.debug("Scheduled prompt could not be sent", { id: scheduled.id, error: String(error) });
+				if (error instanceof AgentBusyError) return;
+				// Only deterministic setup refusals are handed back. Anything else (including
+				// failures after dispatch) stays on the ordinary busy retry path.
+				if (
+					!dispatched &&
+					(error instanceof PromptPreflightError || error instanceof AgentStartPolicyChangedError)
+				) {
+					attempt.preflightRefused = true;
+					this.#handBackCappedSchedule(scheduled, toError(error).message);
+					return;
 				}
+				logger.debug("Scheduled prompt could not be sent", { id: scheduled.id, error: String(error) });
 			})
 			.finally(() => {
 				attempt.inFlight = false;

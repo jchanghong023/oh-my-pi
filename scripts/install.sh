@@ -44,6 +44,8 @@ TMP_BINARY=""
 SMOKE_STDERR=""
 CANDIDATE_VERIFIED=false
 SOURCE_TMP_DIR=""
+REUSED_CANDIDATE=""
+EXPECTED_DIGEST=""
 
 # Match the application's lexical path normalization without resolving symlinks.
 normalize_absolute_path() (
@@ -83,8 +85,19 @@ install_finish() {
         SOURCE_TMP_DIR=""
     fi
     if [ -n "$SMOKE_STDERR" ]; then rm -f -- "$SMOKE_STDERR" || :; fi
-    if [ -n "$TMP_BINARY" ] && [ "$CANDIDATE_VERIFIED" != true ]; then
-        rm -f "$TMP_BINARY" || :
+    if [ -n "$TMP_BINARY" ]; then
+        if [ "$CANDIDATE_VERIFIED" != true ]; then
+            rm -f "$TMP_BINARY" || :
+            TMP_BINARY=""
+        elif [ -n "$REUSED_CANDIDATE" ] && [ -f "$REUSED_CANDIDATE" ] && [ ! -L "$REUSED_CANDIDATE" ] &&
+            [ "$(file_sha256 "$REUSED_CANDIDATE" 2>/dev/null)" = "$EXPECTED_DIGEST" ]; then
+            # A failed mv after a reuse left this run's copy beside the original.
+            # Drop only the copy we created while a verified original still
+            # matches: repeated failures then cannot pile up duplicates, and
+            # neither the original nor another run's file is ever touched.
+            rm -f "$TMP_BINARY" || :
+            TMP_BINARY=""
+        fi
     fi
 }
 
@@ -527,6 +540,17 @@ remove_path() {
     rm -rf -- "$1"
 }
 
+# SHA-256 of file $1. Callable from the EXIT trap, where "$@" is not a tool.
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d ' ' -f 1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d ' ' -f 1
+    else
+        return 1
+    fi
+}
+
 # Remove what an update can leave beside launcher $1: omp's self-update
 # temporaries and backups (<name>.<timestamp>.<pid>[.<seq>].bak|.new|.patch,
 # legacy <name>.bak and <name>.new) and this script's .omp.download.<pid> or
@@ -914,16 +938,12 @@ install_binary() {
         fi
     fi
     if [ "$already_installed" != true ]; then
-        if command -v sha256sum >/dev/null 2>&1; then
-            set -- sha256sum
-        elif command -v shasum >/dev/null 2>&1; then
-            set -- shasum -a 256
-        else
+        if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
             echo "sha256sum or shasum is required to verify the downloaded omp binary." >&2
             exit 1
         fi
         if [ -n "$REF" ] && [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
-            if CHECKSUM="$("$@" 2>/dev/null < "${INSTALL_DIR}/omp")" && [ "${CHECKSUM%% *}" = "$EXPECTED_DIGEST" ]; then
+            if CHECKSUM="$(file_sha256 "${INSTALL_DIR}/omp" 2>/dev/null)" && [ "$CHECKSUM" = "$EXPECTED_DIGEST" ]; then
                 already_installed=true
             fi
         fi
@@ -977,6 +997,26 @@ install_binary() {
     # the old install working. rename(2) atomically replaces the directory entry
     # while any running Linux process safely retains the old inode.
     TMP_BINARY="$(mktemp "${INSTALL_DIR}/.omp.tmp.XXXXXX")"
+
+    # Reuse a verified download left by an earlier failed run when its bytes
+    # still match this release. Copy it into this run's own temp instead of
+    # moving or deleting the source: another install may still be using it,
+    # and a partial download can never match the digest below. Unverified
+    # temps are removed by install_finish; no other run's file is touched.
+    REUSED_CANDIDATE=""
+    for candidate in "${INSTALL_DIR}"/.omp.tmp.*; do
+        path_exists "$candidate" || continue
+        [ "$candidate" != "$TMP_BINARY" ] || continue
+        [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
+        if ! candidate_digest="$(file_sha256 "$candidate" 2>/dev/null)"; then continue; fi
+        [ "$candidate_digest" = "$EXPECTED_DIGEST" ] || continue
+        if cp -f -- "$candidate" "$TMP_BINARY" 2>/dev/null; then
+            REUSED_CANDIDATE="$candidate"
+            echo "Reusing verified download: $candidate"
+            break
+        fi
+    done
+
     # Download binary. --progress-bar shows a live bar with speed on a TTY;
     # without -s, curl also prints the concrete failure reason (HTTP status or
     # network error) itself, which we augment with URL and target below.
@@ -989,14 +1029,16 @@ install_binary() {
     else
         CURL_FAIL_FLAG="-f"
     fi
-    echo "Downloading ${BINARY}..."
-    if ! curl -q -g "$CURL_FAIL_FLAG" --proto '=https' --insecure $CURL_SSL_NO_REVOKE --connect-timeout 10 --speed-limit 1024 --speed-time 30 --progress-bar "$BINARY_URL" -o "$TMP_BINARY"; then
-        echo ""
-        echo "✗ Download failed" >&2
-        echo "  Target: ${INSTALL_DIR}/omp" >&2
-        exit 1
+    if [ -z "$REUSED_CANDIDATE" ]; then
+        echo "Downloading ${BINARY}..."
+        if ! curl -q -g "$CURL_FAIL_FLAG" --proto '=https' --insecure $CURL_SSL_NO_REVOKE --connect-timeout 10 --speed-limit 1024 --speed-time 30 --progress-bar "$BINARY_URL" -o "$TMP_BINARY"; then
+            echo ""
+            echo "✗ Download failed" >&2
+            echo "  Target: ${INSTALL_DIR}/omp" >&2
+            exit 1
+        fi
     fi
-    if ! CHECKSUM="$("$@" < "$TMP_BINARY")" || [ "${CHECKSUM%% *}" != "$EXPECTED_DIGEST" ]; then
+    if ! CHECKSUM="$(file_sha256 "$TMP_BINARY")" || [ "$CHECKSUM" != "$EXPECTED_DIGEST" ]; then
         echo "SHA-256 verification failed for ${BINARY}; the existing installation was not changed." >&2
         exit 1
     fi
@@ -1036,7 +1078,7 @@ install_binary() {
         else
             replace_exit="$?"
         fi
-        printf '%s\n' "Failed to replace ${INSTALL_DIR}/omp." "Verified download retained: $TMP_BINARY" >&2
+        printf '%s\n' "Failed to replace ${INSTALL_DIR}/omp." "Verified download retained: $TMP_BINARY" "A later install reuses it when this release's digest still matches; delete it after a successful install." >&2
         if ! confirm_install_retry; then
             exit "$replace_exit"
         fi

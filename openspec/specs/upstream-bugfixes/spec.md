@@ -366,10 +366,10 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 基线：`49dc75e819`
 - 症状：`tools/browser-webkit-host`（7）、`tools/browser-webkit-kind`（7）、`tools/browser-webkit-open`（9）、`tools/browser-webkit-observation`（5）、`tools/browser-tern-tab`（1）、`tools/browser-stealth-native`（1）、`tools/browser-queries`（1）、`tools/browser-implicit-roles`（1）失败；WebKitHost 报 `Executable not found in $PATH` 或等待进程握手超时。
 - 根因：测试用的假宿主是无扩展名、依赖 shebang 的脚本，Windows 的 `Bun.which`/进程启动不会按 POSIX 方式解析执行；其余用例需要本机 Chromium/Puppeteer 与 Tern 页面套件，测试环境未提供。上游流水线假定 POSIX 可执行文件与本机浏览器。
-- 本地修复：未修复（无仓库改动）。
-- 验证：基线全量日志与当前 new 工作树隔离复跑均失败，失败集合一致。
+- 本地修复：假宿主部分已修复（历史记录为未修复）：`test/tools/webkit-fake-host.ts` 在 Windows 生成 `ABHost.cmd` 垫片，Unix 仍用 `#!/bin/sh`，详见「Windows 全量 TS 验收的测试平台假设」条目。Chromium/Puppeteer 与 Tern 页面套件依赖本机浏览器，本环境未提供，仍未修复。
+- 验证：基线全量日志中本条各用例失败（历史背景）；假宿主启动用例随后随 `.cmd` 垫片在「Windows 全量 TS 验收的测试平台假设」条目下分范围重跑通过（WebKit 21）。真实浏览器套件用例未在本环境验证，不据此宣称这些用例通过。
 - 上游状态：未提交
-- 本轮复核：上游与本地 `webkit-fake-host.ts` 仍用 `#!/bin/sh` 启动，Windows 假宿主问题尚无等价修复证据。引擎定位夹具的独立本地适配见 Windows 平台适配条目，真实浏览器套件的环境缺口待复验。
+- 本轮复核：上游 `webkit-fake-host.ts` 仍用 `#!/bin/sh` 启动（基线 `f8e5b80` 同样如此），Windows 假宿主问题上游仍无等价修复；但本地已改为 Windows 写 `ABHost.cmd` 垫片、Unix 保留 `#!/bin/sh`，故本条原先「本地仍用 shebang、无仓库改动」的历史陈述对当前工作树已不成立（可由 `git diff f8e5b80 -- packages/coding-agent/test/tools/webkit-fake-host.ts` 核对）。引擎定位夹具的独立本地适配见 Windows 平台适配条目；Chromium/Puppeteer 与 Tern 真实浏览器套件的环境缺口仍未验证。
 - 移除条件：上游为假宿主提供 Windows 可执行包装，或在 CI 中声明浏览器依赖并按能力跳过。
 
 ##### 测试假设 `$HOME` 下没有 `.claude`/`.agents` 技能

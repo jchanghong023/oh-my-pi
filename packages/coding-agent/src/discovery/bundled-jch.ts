@@ -31,7 +31,7 @@ import { createSourceMeta } from "./helpers";
 export const BUNDLED_JCH_SKILL_PROVIDER = "bundled-jch";
 
 const DISPLAY_NAME = "JCH Skills";
-const DESCRIPTION = "Bundled JCH design interview, deep-module design, and serial C Shell execution skills";
+const DESCRIPTION = "Bundled JCH design interview, deep-module design, serial C Shell execution, and OpenWiki skills";
 // Lowest priority: any authored user/project skill with the same name wins.
 const PRIORITY = 1;
 

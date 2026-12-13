@@ -15,7 +15,7 @@ Run deployed `scripts/workflow.py` with one JSON object on stdin. It writes only
 
 Before `observe` or `reserve`, set `ledger` to `<clone>/.git/jch-upstream-pr-extractor/<full-branch-name>/infra-retrigger.json`. Keep one ledger per PR branch, including when the shared checkout switches branches.
 
-Retain the workspace and ledger across calls (Section 21). Schema: `version:1`, `attempts` object, optional `polls`. Before either action, the helper validates every entry: duplicate JSON fields (including stored check signatures), missing/unknown fields, malformed histories, invalid polling timestamps, and attempt IDs duplicated anywhere in the ledger block rather than reset history. Exit 2 authorizes no action; inspect the JSON error.
+Retain the workspace and ledger across calls (Section 21). Schema: `version:1`, `attempts` object, optional `polls`. Before either action, the helper validates every entry: duplicate JSON fields (including stored check signatures), missing/unknown fields, malformed histories, invalid polling timestamps, and attempt IDs duplicated anywhere in the ledger block rather than reset history. A ledger-validation exit 2 authorizes no action; inspect the JSON error on stdout. A launcher exit 2 is separate: with no Python >= 3.11 it writes a Chinese diagnostic to stderr, leaves stdout empty, and emits no JSON.
 
 After a current-head CI observation, send:
 

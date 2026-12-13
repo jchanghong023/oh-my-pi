@@ -350,6 +350,54 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		// The first turn's row stays in the transcript; only the new row has no Δ.
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
+
+	it("keeps every reply's Δ when one run holds several timed replies", async () => {
+		const { ctx, controller } = createFixture();
+		controller.resetTranscriptAnchors();
+		await controller.handleEvent({ type: "agent_start" });
+		const first = assistantMessage({ content: [{ type: "text", text: "first" }] });
+		const second = assistantMessage({
+			content: [{ type: "text", text: "second" }],
+			timestamp: RESPONSE_CREATED_AT + 5_000,
+			completedAt: PROMPT_AT + 65_000,
+		});
+		await driveAssistantTurn(controller, userMessage(), first, false);
+		await driveAssistantTurn(controller, undefined, second, false);
+		await controller.handleEvent({ type: "agent_end", messages: [first, second] });
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL, "Δ 1m5s"]);
+	});
+
+	it("rebuild of an open run keeps every reply's Δ", async () => {
+		const { ctx, controller, helpers, streamState } = createFixture();
+		streamState.isStreaming = true;
+		streamState.runStartedAt = PROMPT_AT;
+		controller.resetTranscriptAnchors();
+		const first = assistantMessage({ content: [{ type: "text", text: "first" }] });
+		const second = assistantMessage({
+			content: [{ type: "text", text: "second" }],
+			completedAt: PROMPT_AT + 65_000,
+		});
+		helpers.renderSessionContext({
+			messages: [userMessage(), first, second],
+			models: {},
+			injectedTtsrRules: [],
+			mode: "none",
+		});
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		await controller.handleEvent({ type: "agent_end", messages: [first, second] });
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL, "Δ 1m5s"]);
+	});
+
+	it("switching the view drops a pending row that never finished", async () => {
+		const { ctx, controller, helpers } = createFixture();
+		controller.resetTranscriptAnchors();
+		await driveAssistantTurn(controller, userMessage(), assistantMessage(), false);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		controller.resetTranscriptAnchors();
+		helpers.renderSessionContext({ messages: [], models: {}, injectedTtsrRules: [], mode: "none" });
+		await controller.handleEvent({ type: "agent_end", messages: [] });
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+	});
 });
 
 describe("AgentSession synthetic follow-up marking", () => {

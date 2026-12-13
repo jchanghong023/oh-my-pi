@@ -138,6 +138,29 @@ function target(): { repo: string; tag: string; assets: CnbAssetName[] } {
 	return { repo, tag, assets: assets.size ? [...assets] : [...CNB_ASSET_NAMES] };
 }
 
+// Decode one CLI response. Kept pure so an explicit API status failure is never
+// rewritten as a malformed response, and so failures can be tested offline.
+export function cnbResponse(command: string, code: number, out: string): unknown {
+	if (code !== 0)
+		throw new Error(
+			`CNB ${command} failed (${code}); check login, permissions, repository and release. Response withheld to protect credentials.`,
+		);
+	if (!out.trim()) return null;
+	let response: unknown;
+	try {
+		response = JSON.parse(out);
+	} catch {
+		throw new Error(`CNB ${command} returned an unrecognized response (withheld).`);
+	}
+	if (response && typeof response === "object" && "status" in response && "data" in response) {
+		const wrapped = response as { status: unknown; data: unknown };
+		if (typeof wrapped.status === "number" && (wrapped.status < 200 || wrapped.status >= 300))
+			throw new Error("CNB API returned an error status.");
+		return wrapped.data;
+	}
+	return response;
+}
+
 // Invoke the official npm CLI through Node, supplying arguments over stdin. This
 // keeps the upload confirmation token out of the OS command line and logs.
 async function cnb(args: string[]): Promise<unknown> {
@@ -161,23 +184,7 @@ async function cnb(args: string[]): Promise<unknown> {
 		new Response(proc.stderr).text(),
 		proc.exited,
 	]);
-	if (code !== 0)
-		throw new Error(
-			`CNB ${args[1] ?? "command"} failed (${code}); check login, permissions, repository and release. Response withheld to protect credentials.`,
-		);
-	if (!out.trim()) return null;
-	try {
-		const response: unknown = JSON.parse(out);
-		if (response && typeof response === "object" && "data" in response && "status" in response) {
-			const wrapped = response as { status: unknown; data: unknown };
-			if (typeof wrapped.status === "number" && (wrapped.status < 200 || wrapped.status >= 300))
-				throw new Error("CNB API returned an error status.");
-			return wrapped.data;
-		}
-		return response;
-	} catch {
-		throw new Error(`CNB ${args[1] ?? "command"} returned an unrecognized response (withheld).`);
-	}
+	return cnbResponse(args[1] ?? "command", code, out);
 }
 
 type Release = { id: string; tag_name?: unknown; assets?: unknown };
@@ -419,7 +426,9 @@ async function main(): Promise<void> {
 	}
 }
 
-main().catch(error => {
-	console.error(error instanceof Error ? error.message : "CNB distribution failed.");
-	process.exitCode = 1;
-});
+if (import.meta.main) {
+	main().catch(error => {
+		console.error(error instanceof Error ? error.message : "CNB distribution failed.");
+		process.exitCode = 1;
+	});
+}

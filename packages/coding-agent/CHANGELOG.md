@@ -54,6 +54,11 @@
 
 ### Changed
 
+- Bundled JCH skills are described as also including OpenWiki, so the skill list reflects what ships.
+- A Linux install that fails can be rerun to reuse the matching verified download by its SHA-256 digest instead of downloading again.
+- When an update has already installed the new binary but the final process check fails, the error says the new version is installed and gives the command to remove the old backup once it is no longer in use.
+- Scheduled prompts, queued goals, and slash commands rejected by an expired preflight now return to the editor with the reason instead of being replayed later.
+- `bun run test:rs` run locally without Rust case selectors now writes full nextest and doctest output to `.tmp/test-rs.log` in the repository root and shows only that log path in the terminal (plus a `Running test:rs` line); open the log to see results and failures. A failing nextest run no longer skips the doctest pass. CI runs and explicit Rust case selectors keep their previous terminal output.
 - The ordinary terminal session's `tok/s` status now includes its active `task` subagents; Team and Vibe readouts are unchanged.
 - Compact terminal mode keeps filenames readable in narrow windows, makes room for replies on short screens, and folds changes and completed tasks during final answers.
 - Compact mode groups repeated successes, shows up to two activity lines after a successful reply, and lets you browse individual calls with F4. Short terminals keep cancel and retry keys visible, support paging expanded todos, and show file change counts and navigation.
@@ -88,6 +93,13 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+- When the Windows installer's forced process termination makes no progress across several checks, it stops retrying, lists the remaining processes, and offers manual handling followed by a retry check or exit.
+- OpenWiki reads ordinary in-repository file links that are not excluded by ignore rules while still refusing ignored or escaping paths.
+- Slash-command completions for conflicting work modes now show which active mode blocks them instead of showing “off”.
+- The license notices list `zod` in the correct dependency group.
+- Usage lines survive transcript rebuilds and view switches without losing or mixing turns' data.
+- A corrupt or incomplete Git worktree registration now says the checkout was left in place rather than removed and gives guidance for checking and recovering it.
+- A file read no longer sends the same editor bridge request twice.
 - Raising `/maxconcurrency` above 32 now increases the current session's shared background job limit instead of rejecting the 33rd task.
 - Subagent conversations show shared instructions and submitted answers without expanding tools, and no longer report normal completion as an interruption.
 - After a failed history switch, `/task-goal` resumes checking new replies when you send another message.
@@ -128,7 +140,7 @@
 - Restricted document modes accept ordinary paths to authorized files, and compact previews show the final contents of successful writes even when a later write fails.
 - A failed standalone update with no previous binary retains the verified download and reports its path. Linux installation shows startup errors, and Windows installation recognizes existing PATH entries with a trailing slash.
 - Opening a temporary conversation in collaboration preserves extension data. Backup cleanup reports when it could not check the directory, and the default background service performs its normal startup maintenance.
-- Invalid Todo append requests show a correction example.
+- Todo `append` shows a correction example only for malformed arguments, at most once per batch.
 - Leaving a numbered Collab2 room now returns a temporary conversation to its messages and model instead of starting empty.
 - Developer Test now runs when `glob` or `todo` is unavailable, using `bash` and an in-message stage declaration instead.
 - A verification run that already reported its result in the last turn is no longer asked for another answer.

@@ -3,7 +3,7 @@
  * the turn instead of leaving an empty reply: the prompt goes back into the composer and the
  * branch no longer carries it, so resending cannot duplicate it.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -60,6 +60,28 @@ describe("Esc before the model answers", () => {
 			h.session.agent.state.messages.push(assistant);
 
 			expect(h.mode.restoreUnstartedTurn()).toBe(false);
+		} finally {
+			await h.dispose();
+		}
+	});
+});
+
+describe("Scheduled prompt handback", () => {
+	it("shows the deterministic refusal reason beside the restored text", async () => {
+		const h = await createModeHarness({});
+		try {
+			const shown = vi.spyOn(h.mode, "showError").mockImplementation(() => {});
+			let accepted = false;
+			h.mode.restoreDroppedPrompt({
+				text: "send this later",
+				reason: "No API key found for anthropic.",
+				acceptScheduledHandback: () => {
+					accepted = true;
+				},
+			});
+			expect(shown).toHaveBeenCalledWith("No API key found for anthropic.");
+			expect(accepted).toBe(true);
+			expect(h.mode.composer.text()).toBe("send this later");
 		} finally {
 			await h.dispose();
 		}

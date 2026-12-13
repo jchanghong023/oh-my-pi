@@ -123,6 +123,7 @@ const projectToolTestCommand: TestCommand = {
 		...onlyFailuresArgs,
 		"./.omp/tests/tui.test.ts",
 		"./scripts/ci-release-build-binaries.test.ts",
+		"./scripts/cnb.test.ts",
 	],
 	parallel: 1,
 };

@@ -6,6 +6,7 @@ import { validateToolArguments } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import {
+	applyOpsToPhases,
 	markdownToPhases,
 	nextActionableTask,
 	resolveTodoMarkdownPath,
@@ -369,8 +370,8 @@ describe("TodoTool lenient argument shapes", () => {
 	});
 
 	it.each([
-		[{ op: "init" }, ["Missing list for init operation"]],
-		[{ op: "init", tasks: ["a", "b"] }, ['unknown field "tasks"', 'list: [{"phase"']],
+		[{ op: "init" }, ["Missing list for init operation"], undefined],
+		[{ op: "init", tasks: ["a", "b"] }, ['unknown field "tasks"', 'list: [{"phase"'], undefined],
 		[
 			{
 				op: "init",
@@ -380,23 +381,25 @@ describe("TodoTool lenient argument shapes", () => {
 				],
 			},
 			['Duplicate phase "Tasks"'],
+			undefined,
 		],
-		[{ task: "Something" }, ["Invalid todo arguments", "op"]],
-		[{ items: ["Second"] }, []], // ambiguous with existing todos: replace or append
-		[{ op: "append", phase: "Work", items: [] }, ["Missing items for append operation"]],
-		[{ op: "append", phase: "", items: ["Second"] }, ["Missing phase name for append operation"]],
-		[{ op: "append", items: ["Second", '["Third"]'] }, ["Task entries must be plain strings"]],
-		[{ op: "append", items: ["Second", "First"] }, ['Task "First" already exists']],
-		[{ op: "append", tasks: ["Second"] }, ['unknown field "tasks"']],
-		[{ op: "append", items: '["Second"]' }, ["Invalid todo arguments"]],
-	] as const)("errors on %j without changing state", async (args, messages) => {
+		[{ task: "Something" }, ["Invalid todo arguments", "op"], undefined],
+		[{ items: ["Second"] }, [], undefined], // ambiguous with existing todos: replace or append
+		[{ op: "append", phase: "Work", items: [] }, ["Missing items for append operation"], true],
+		[{ op: "append", phase: "", items: ["Second"] }, ["Missing phase name for append operation"], true],
+		[{ op: "append", items: ["Second", '["Third"]'] }, ["Task entries must be plain strings"], true],
+		[{ op: "append", items: ["Second", "First"] }, ['Task "First" already exists'], false],
+		[{ op: "append", tasks: ["Second"] }, ['unknown field "tasks"'], true],
+		[{ op: "append", items: '["Second"]' }, ["Invalid todo arguments"], true],
+	] as const)("errors on %j without changing state", async (args, messages, expectsShapeHint) => {
 		const { session, run } = setup(structuredClone(work));
 		const result = await run(args);
 		expect(result.isError).toBe(true);
 		expect(session.getTodoPhases?.()).toEqual(work);
 		const feedback = text(result);
 		for (const message of messages) expect(feedback).toContain(message);
-		if ("op" in args && args.op === "append") {
+		if (expectsShapeHint === undefined) return;
+		if (expectsShapeHint) {
 			expect(feedback).toContain('non-empty array of strings in "items"');
 			expect(feedback).toContain('Add "phase"');
 			const example = feedback.match(/\{"op":"append",[^}]+\}/)?.[0];
@@ -404,7 +407,37 @@ describe("TodoTool lenient argument shapes", () => {
 			const retry = await run(JSON.parse(example));
 			expect(retry.isError).toBeUndefined();
 			expect(session.getTodoPhases?.()).not.toEqual(work);
+		} else {
+			expect(feedback).not.toContain('non-empty array of strings in "items"');
 		}
+	});
+
+	it("adds one shape hint for a batch of invalid appends, never for business conflicts", () => {
+		const current: TodoPhase[] = [{ name: "Work", tasks: [{ content: "First", status: "in_progress" }] }];
+		const shapeBatch = applyOpsToPhases(current, [
+			{ op: "append", phase: "Work", items: [] },
+			{ op: "append", phase: "", items: ["Second"] },
+		]);
+		expect(
+			shapeBatch.errors.filter(message => message.includes('non-empty array of strings in "items"')),
+		).toHaveLength(1);
+		expect(shapeBatch.errors).toContain("Missing items for append operation");
+		expect(shapeBatch.errors).toContain("Missing phase name for append operation");
+		expect(shapeBatch.phases).toEqual(current);
+
+		const conflictBatch = applyOpsToPhases(current, [
+			{ op: "append", items: ["First"] },
+			{ op: "append", phase: "Work", items: ["First"] },
+		]);
+		expect(conflictBatch.errors.filter(message => message.includes("already exists"))).toHaveLength(2);
+		expect(conflictBatch.errors.some(message => message.includes('non-empty array of strings in "items"'))).toBe(
+			false,
+		);
+		expect(conflictBatch.phases).toEqual(current);
+
+		const valid = applyOpsToPhases(current, [{ op: "append", phase: "Work", items: ["Second"] }]);
+		expect(valid.errors).toEqual([]);
+		expect(valid.phases[0]?.tasks.map(task => task.content)).toEqual(["First", "Second"]);
 	});
 
 	it("keeps op required and tolerates stray empty items at the schema boundary, deferring to execute", () => {

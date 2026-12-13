@@ -15,6 +15,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import * as audio from "../src/utils/audio";
 import * as uiHelpers from "../src/modes/utils/ui-helpers";
 import { initTheme } from "../src/ui/theme/service";
 import * as imageLoading from "../src/utils/image-loading";
@@ -356,6 +357,65 @@ describe("Enter while a file attachment is loading", () => {
 			expect(ctx.composer.text()).toBe("next");
 		} finally {
 			g.release();
+			term.dispose();
+		}
+	});
+});
+
+describe("Enter during an audio-only WebM paste", () => {
+	const AUDIO_READY: audio.PreparedAudioResult = {
+		audio: { type: "audio", data: "YXVkaW8=", mimeType: "audio/webm" },
+		meta: { durationSec: 3, audioCodec: "opus", sampleRate: 48000, channels: 1, bitrate: 64000, formatName: "webm" },
+		transcoded: false,
+		waveform: [0.2, 0.8, 0.5],
+	};
+	const audioOnlyMeta: video.VideoMetadata = {
+		durationSec: 3,
+		videoCodec: undefined,
+		audioCodec: "opus",
+		width: undefined,
+		height: undefined,
+		fps: undefined,
+		formatName: "webm",
+	};
+
+	it("submits with the audio attached, not a premature text-only draft, and keeps later typing for the next draft", async () => {
+		using dir = TempDir.createSync("omp-paste-webm-");
+		const path = join(dir.path(), "clip.webm");
+		await Bun.write(path, "");
+		const { ctx, term, submitted, enter } = setup();
+		const probing = gate();
+		vi.spyOn(video, "probeVideo").mockImplementationOnce(async () => {
+			await probing.hold();
+			return audioOnlyMeta;
+		});
+		const preparing = gate();
+		vi.spyOn(audio, "prepareAudioContent").mockImplementationOnce(async () => {
+			await preparing.hold();
+			return AUDIO_READY;
+		});
+		try {
+			term.paste(pathToFileURL(path).href);
+			await probing.entered;
+			// The video chip is in the draft and the paste hold has released, but its load is
+			// still pending: Enter must wait for the audio to land, not submit the bare draft.
+			enter(false);
+			term.type("next");
+			expect(submitted).toEqual([]);
+
+			probing.release();
+			await preparing.entered;
+			const attached = ctx.composer.whenAttached();
+			preparing.release();
+			await attached;
+
+			expect(submitted).toHaveLength(1);
+			expect(submitted[0]).toMatch(/^<AUD id="1"[^>]*\/>/);
+			expect(ctx.composer.pendingAudios).toHaveLength(1);
+			expect(ctx.composer.text()).toBe("next");
+		} finally {
+			probing.release();
+			preparing.release();
 			term.dispose();
 		}
 	});

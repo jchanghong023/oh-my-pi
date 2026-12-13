@@ -73,7 +73,7 @@ export function sessionIdFromContent(content: string): string | undefined {
  * undefined for missing, unreadable, or invalid journals. Kept here so lease
  * lookup and synchronous deletion do not need the session loader.
  */
-export function readSessionHeaderSync(filePath: string): SessionHeader | undefined {
+function readSessionHeaderSync(filePath: string): SessionHeader | undefined {
 	try {
 		return peekFileSync(filePath, SESSION_HEADER_READ_LIMIT, prefix => sessionHeaderFromPrefix(prefix)?.header);
 	} catch {

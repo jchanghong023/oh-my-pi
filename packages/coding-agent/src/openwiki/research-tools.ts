@@ -119,12 +119,13 @@ export async function readSourceFile(root: string, input: ReadSourceRequest): Pr
 		throw new HostIntegrationError("invalid_input", `Path is excluded by .openwikiignore: ${input.path}`);
 	}
 
-	const stats = await lstat(host);
+	// Inspect the resolved target: lstat(host) would see an in-repo symlink instead of the file it points to.
+	const stats = await lstat(realHost);
 	if (!stats.isFile()) {
 		throw new HostIntegrationError("invalid_input", "The source path must name a regular file.");
 	}
 
-	const handle = await open(host, "r");
+	const handle = await open(realHost, "r");
 	try {
 		const buffer = Buffer.alloc(Math.min(MAX_SOURCE_FILE_BYTES, stats.size));
 		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);

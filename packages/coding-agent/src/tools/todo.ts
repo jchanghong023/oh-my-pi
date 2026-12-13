@@ -434,16 +434,21 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	return phases;
 }
 
-function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
+/** Returns `shapeError` only for malformed arguments, never for a business conflict such as a duplicate task. */
+function appendItems(
+	phases: TodoPhase[],
+	entry: TodoOpEntryValue,
+	errors: string[],
+): { phases: TodoPhase[]; shapeError: boolean } {
 	if (entry.phase === "") {
 		errors.push("Missing phase name for append operation");
-		return phases;
+		return { phases, shapeError: true };
 	}
 	if (!entry.items || entry.items.length === 0) {
 		errors.push("Missing items for append operation");
-		return phases;
+		return { phases, shapeError: true };
 	}
-	if (rejectNonTextTasks(entry.items, errors)) return phases;
+	if (rejectNonTextTasks(entry.items, errors)) return { phases, shapeError: true };
 
 	// Validate the whole batch before mutating so a failing op reports every
 	// duplicate and leaves nothing half-applied.
@@ -456,7 +461,7 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 		}
 		seen.add(content);
 	}
-	if (hasDuplicate) return phases;
+	if (hasDuplicate) return { phases, shapeError: false };
 
 	const active = entry.phase === undefined ? nextActionableTask(phases) : undefined;
 	const name =
@@ -472,7 +477,7 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 	for (const content of entry.items) {
 		phase.tasks.push({ content, status: "pending" });
 	}
-	return phases;
+	return { phases, shapeError: false };
 }
 
 function removeTasks(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
@@ -530,9 +535,10 @@ function applyEntry(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string
 		case "rm":
 			return removeTasks(phases, entry, errors);
 		case "append": {
-			const previousErrors = errors.length;
-			const next = appendItems(phases, entry, errors);
-			if (errors.length > previousErrors) errors.push(APPEND_SHAPE_HINT);
+			const { phases: next, shapeError } = appendItems(phases, entry, errors);
+			// The hint describes argument shape only: a business conflict keeps its
+			// own reason. A batch shares `errors`, so add the hint at most once.
+			if (shapeError && !errors.includes(APPEND_SHAPE_HINT)) errors.push(APPEND_SHAPE_HINT);
 			return next;
 		}
 		case "view":

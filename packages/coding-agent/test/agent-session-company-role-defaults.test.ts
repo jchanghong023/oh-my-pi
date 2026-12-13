@@ -2,9 +2,9 @@ import { afterAll, beforeAll, expect, it, vi } from "bun:test";
 import { getCompanyChatModels, initializeModelLane } from "@oh-my-pi/pi-coding-agent/config/company-models";
 import * as companyProvider from "@oh-my-pi/pi-coding-agent/config/company-provider";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgDisabledProviders, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
@@ -15,6 +15,25 @@ const previousCompanyLane = companyProvider.isCompanyLaneActive();
 const companyConfig = { baseUrl: "http://company.test", token: "token" };
 const h = useSessionHarness();
 let claudeDir: TempDir;
+
+/**
+ * Wait for the session's asynchronous provider reconcile through the role-change
+ * notification it emits, instead of polling wall-clock time. The effective roles
+ * are read here because the change also touches the process-default role layer,
+ * which the registry value alone does not include.
+ */
+async function whenCompanyRoleDefault(settings: Settings, expected: string | undefined): Promise<void> {
+	if (settings.getModelRoles().default === expected) return;
+	const changed = Promise.withResolvers<void>();
+	const stop = settings.onEffectiveChange(cfgModelRoles.sources, () => {
+		if (settings.getModelRoles().default !== expected) return;
+		stop();
+		changed.resolve();
+	});
+	await withTimeout(changed.promise, 5000, `Timed out waiting for company default role ${String(expected)}`).finally(
+		stop,
+	);
+}
 
 beforeAll(async () => {
 	claudeDir = TempDir.createSync("pi-company-session-");
@@ -46,7 +65,7 @@ it("installs the company lane's default roles when the provider is re-enabled mi
 	expect(settings.getModelRoles().default).toBeUndefined();
 
 	cfgDisabledProviders.set(settings, []);
-	for (let tick = 0; tick < 500 && settings.getModelRoles().default !== COMPANY_DEFAULT; tick++) await Bun.sleep(1);
+	await whenCompanyRoleDefault(settings, COMPANY_DEFAULT);
 
 	expect(settings.getModelRoles().default).toBe(COMPANY_DEFAULT);
 	expect(session.isDisposed).toBe(false);
@@ -61,7 +80,7 @@ it("withdraws company defaults when the provider is disabled without changing ex
 	expect(settings.getModelRoles()).toMatchObject({ default: COMPANY_DEFAULT, smol: explicitSmol });
 
 	cfgDisabledProviders.set(settings, ["company"]);
-	for (let tick = 0; tick < 500 && settings.getModelRoles().default !== undefined; tick++) await Bun.sleep(1);
+	await whenCompanyRoleDefault(settings, undefined);
 
 	expect(settings.getModelRoles().default).toBeUndefined();
 	expect(settings.getModelRoles().advisor).toBeUndefined();
@@ -80,8 +99,16 @@ it("reports a disabled company provider without abandoning the selected model", 
 	const { session } = h.create({ settings, model, modelRegistry });
 
 	cfgDisabledProviders.set(settings, ["company"]);
-	await expect(session.prompt("Continue")).rejects.toThrow(
-		"The company model provider is disabled. Re-enable it in settings or use /model to select a different model.",
+	const rejection = await session.prompt("Continue").then(
+		() => {
+			throw new Error("Expected the disabled company provider to reject the prompt");
+		},
+		error => error as Error,
 	);
+	// The error must tell the user the lane is disabled and point to both recovery
+	// paths, without pinning the sentence's exact wording or punctuation.
+	expect(rejection.message).toMatch(/company model provider is disabled/i);
+	expect(rejection.message).toMatch(/re-enable/i);
+	expect(rejection.message).toMatch(/\/model/);
 	expect(session.model).toMatchObject({ provider: "company", id: model.id });
 });

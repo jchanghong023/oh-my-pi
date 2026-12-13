@@ -977,7 +977,8 @@ describe("InteractiveMode vibe mode toggle", () => {
 				);
 			}
 			expect((await suggestion(command, prefix))?.description).toBe(`${label}: on`);
-			expect((await suggestion(other, `/${other}`))?.description).toBe(`/${other}: off`);
+			const activeLabel = state.workModeId ? `/${state.workModeId}` : "/vibe";
+			expect((await suggestion(other, `/${other}`))?.description).toBe(`/${other}: blocked by ${activeLabel}`);
 			await term.waitFor(rows => showsMode(rows, command));
 			if (command !== "vibe") expect(showsMode(term.screen(), "vibe")).toBe(false);
 			expect(session.getActiveToolNames().toSorted()).toEqual(

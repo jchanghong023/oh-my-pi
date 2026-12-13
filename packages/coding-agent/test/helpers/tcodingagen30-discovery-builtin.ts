@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, vi } from "bun:test";
+import { afterEach, beforeEach, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getCapability } from "@oh-my-pi/pi-coding-agent/capability";
+import { type Skill as CapabilitySkill, skillCapability } from "@oh-my-pi/pi-coding-agent/capability/skill";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import type { LoadContext } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -26,6 +27,30 @@ export async function loadProvider<T>(capabilityId: string, providerId: string, 
 	if (!provider) throw new Error(`${providerId} provider missing for ${capabilityId}`);
 	const result = await (provider.load as (ctx: LoadContext) => Promise<{ items: T[] }>)(ctx);
 	return result.items;
+}
+
+/**
+ * Hide product-bundled skills from source-list assertions. Each real loader
+ * still runs, so a failing bundled provider surfaces instead of being masked
+ * by a fabricated empty result; only items whose origin marks them as bundled
+ * are removed, keeping the test's source isolation.
+ */
+export function stubBundledSkills(): () => void {
+	const capability = getCapability<CapabilitySkill>(skillCapability.id);
+	if (!capability) throw new Error("skills capability is not registered; cannot isolate bundled skills");
+	const loaders = capability.providers.map(provider => {
+		const load = provider.load.bind(provider);
+		return spyOn(provider, "load").mockImplementation(async ctx => {
+			const result = await load(ctx);
+			return {
+				...result,
+				items: result.items.filter(item => !item._source?.origin?.startsWith("bundled-")),
+			};
+		});
+	});
+	return () => {
+		for (const loader of loaders) loader.mockRestore();
+	};
 }
 
 export interface DiscoveryDirs {

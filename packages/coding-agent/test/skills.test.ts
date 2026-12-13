@@ -3,8 +3,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
-import { type Skill as CapabilitySkill, skillCapability } from "@oh-my-pi/pi-coding-agent/capability/skill";
-import { getCapability } from "@oh-my-pi/pi-coding-agent/discovery";
 import { getWslWindowsHomeCandidate, runHostProbe } from "@oh-my-pi/pi-coding-agent/discovery/agents";
 import {
 	type LoadSkillsOptions,
@@ -17,6 +15,7 @@ import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse"
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
 import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { stubBundledSkills } from "./helpers/tcodingagen30-discovery-builtin";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const fixturesDir = path.resolve(import.meta.dirname, "fixtures/skills");
@@ -85,14 +84,7 @@ const isolateHomedir = () => spyOn(os, "homedir").mockReturnValue(isolatedHome);
 beforeAll(async () => {
 	isolatedHome = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "pi-skills-home-")));
 	// Bundled skills do not live under HOME or obey foreign CLI source toggles.
-	const bundled = getCapability<CapabilitySkill>(skillCapability.id)?.providers.filter(
-		provider =>
-			provider.id === "bundled-workflows" || provider.id === "bundled-jch" || provider.id === "developer-test-agent",
-	);
-	const loaders = bundled?.map(provider => spyOn(provider, "load").mockResolvedValue({ items: [] })) ?? [];
-	restoreBundledSkills = () => {
-		for (const loader of loaders) loader.mockRestore();
-	};
+	restoreBundledSkills = stubBundledSkills();
 	isolateHomedir();
 	for (const key of ["HOME", "USERPROFILE"] as const) {
 		process.env[key] = isolatedHome;

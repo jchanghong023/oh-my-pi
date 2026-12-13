@@ -1185,7 +1185,11 @@ describe("libkitty end-to-end", () => {
 		const paintedAnswer = () => buffer().some(row => row.includes(answer));
 		expect(paintedAnswer()).toBe(false);
 		mode.setToolActivity("compact");
-		await term.waitFor(paintedAnswer, 450);
+		// The switch re-budgets the running smooth reveal; no new model output arrives,
+		// so the answer appearing proves the display change alone unblocked it. Wait on
+		// the painted screen rather than a wall-clock deadline sitting one tick from the
+		// reveal cadence (the answer needs several ~33 ms reveal frames to land).
+		await term.waitFor(paintedAnswer);
 		expect(paintedAnswer()).toBe(true);
 	});
 

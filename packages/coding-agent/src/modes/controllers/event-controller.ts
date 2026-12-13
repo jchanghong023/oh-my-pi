@@ -375,14 +375,14 @@ export class EventController {
 	#previewPending = new Map<string, PromiseWithResolvers<void>>();
 	/** The running turn's clock and token and cost totals: the footer under its last answer, each request's Δ. */
 	#turnUsage = new TurnUsageTally();
-	/** A reply's request row waits for its run's end so its Δ spans the whole turn. */
-	#pendingRequest?: {
+	/** Each reply's request row waits for its run's end so its Δ spans the whole turn, in message order. */
+	#pendingRequests: Array<{
 		message: AssistantMessage;
 		startedAt: number | undefined;
 		request: RequestUsage;
 		block?: UsageBlock;
 		summary?: Signal<string | undefined>;
-	};
+	}> = [];
 	/** When the last completed run ended; stale turn clocks are dropped against it. */
 	#lastAgentEndAt: number | undefined = undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
@@ -1802,6 +1802,7 @@ export class EventController {
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
 		this.#turnUsage.reset();
+		this.#pendingRequests.length = 0;
 		this.#lastAgentEndAt = undefined;
 		this.#stepCaption = undefined;
 		this.#pinnedErrorComponent = undefined;
@@ -1943,8 +1944,8 @@ export class EventController {
 	}
 
 	async #handleAgentStart(_event: Extract<AgentSessionEvent, { type: "agent_start" }>): Promise<void> {
-		// A run that never settled leaves its row without a Δ; the next run starts fresh.
-		this.#pendingRequest = undefined;
+		// A run that never settled leaves its rows without a Δ; the next run starts fresh.
+		this.#pendingRequests.length = 0;
 		// A loop started before the interrupt landed; that abort ends this loop
 		// as a plain user interrupt. Only main's run waits on outside work.
 		if (this.ctx.viewSession === this.ctx.session) this.#stoppedWaiting = false;
@@ -2447,7 +2448,7 @@ export class EventController {
 		request: RequestUsage,
 		block?: UsageBlock,
 	): void {
-		this.#pendingRequest = { message, startedAt, request, block };
+		this.#pendingRequests.push({ message, startedAt, request, block });
 	}
 
 	/**
@@ -2935,13 +2936,13 @@ export class EventController {
 					const summary = signal<string | undefined>(undefined);
 					// Show the row now (its caption starts here); only its Δ waits for the run's end.
 					const block = presentUsageRow(this.ctx, { ...request, turnElapsedMs: undefined, summary });
-					this.#pendingRequest = {
+					this.#pendingRequests.push({
 						message: event.message,
 						startedAt: this.#turnUsage.startedAt,
 						request,
 						block,
 						summary,
-					};
+					});
 					this.#stepCaption = { timestamp: event.message.timestamp, summary };
 				}
 			}
@@ -3551,22 +3552,24 @@ export class EventController {
 		return { state: "done" };
 	}
 
-	/** Present the held request row once the run ends, so its Δ spans the whole turn. */
+	/** Present the held request rows once the run ends, so each Δ spans the whole turn, in message order. */
 	#flushDeferredRequest(): void {
-		const pending = this.#pendingRequest;
-		if (!pending) return;
-		this.#pendingRequest = undefined;
-		if (pending.block && this.ctx.shell.transcript.blocks().includes(pending.block))
-			this.ctx.shell.transcript.remove(pending.block);
-		const request = { ...pending.request, turnElapsedMs: turnElapsedMs(pending.startedAt, pending.message) };
-		const readCallIds = groupedReadUsageCallIds(pending.message);
-		const usageAttached =
-			readCallIds !== undefined && (this.#lastReadGroup?.group?.attachUsage(readCallIds, request) ?? false);
-		if (!usageAttached) {
-			this.#resetReadGroup();
-			// A usage row below a waiting poll closes its displacement window: the poll stays as history.
-			this.#resolveDisplaceablePoll();
-			presentUsageRow(this.ctx, { ...request, summary: pending.summary });
+		const pending = this.#pendingRequests;
+		if (pending.length === 0) return;
+		this.#pendingRequests = [];
+		for (const entry of pending) {
+			if (entry.block && this.ctx.shell.transcript.blocks().includes(entry.block))
+				this.ctx.shell.transcript.remove(entry.block);
+			const request = { ...entry.request, turnElapsedMs: turnElapsedMs(entry.startedAt, entry.message) };
+			const readCallIds = groupedReadUsageCallIds(entry.message);
+			const usageAttached =
+				readCallIds !== undefined && (this.#lastReadGroup?.group?.attachUsage(readCallIds, request) ?? false);
+			if (!usageAttached) {
+				this.#resetReadGroup();
+				// A usage row below a waiting poll closes its displacement window: the poll stays as history.
+				this.#resolveDisplaceablePoll();
+				presentUsageRow(this.ctx, { ...request, summary: entry.summary });
+			}
 		}
 	}
 

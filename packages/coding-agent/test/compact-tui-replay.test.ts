@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
@@ -222,4 +223,109 @@ describe("recorded compact terminal", () => {
 		expect(screen).toContain("Submitted text");
 		expect(screen).toContain("truncated");
 	});
+
+	it("replays the delivered custom message but not the rebuilt context snapshot", async () => {
+		const { mode } = fixture;
+		const pairs: string[] = [];
+		const customFrames: string[] = [];
+		const dispatch = mode.eventController.dispatchSessionEvent.bind(mode.eventController);
+		const spy = spyOn(mode.eventController, "dispatchSessionEvent").mockImplementation(async (...args) => {
+			const event = args[0];
+			if (event.type === "message_start" || event.type === "message_end") {
+				const customType = (event.message as { customType?: string }).customType;
+				if (customType) pairs.push(`${event.type}:${customType}`);
+			}
+			await dispatch(...args);
+		});
+		try {
+			await replayCompact(fixture, "session.jsonl", async frame => {
+				if (frame.phase === "custom") customFrames.push(frame.name);
+			});
+		} finally {
+			spy.mockRestore();
+		}
+		expect(customFrames).toEqual(["async-result"]);
+		for (const customType of customFrames) {
+			expect(pairs.filter(pair => pair === `message_start:${customType}`)).toHaveLength(1);
+			expect(pairs.filter(pair => pair === `message_end:${customType}`)).toHaveLength(1);
+		}
+		expect(pairs.filter(pair => pair.endsWith(":eval-state-context"))).toHaveLength(0);
+	}, 30_000);
+
+	it("settles the synthesized retry end before the recovered message's end frame", async () => {
+		const { mode } = fixture;
+		const dispatched: string[] = [];
+		const dispatch = mode.eventController.dispatchSessionEvent.bind(mode.eventController);
+		const spy = spyOn(mode.eventController, "dispatchSessionEvent").mockImplementation(async (...args) => {
+			dispatched.push(args[0].type);
+			await dispatch(...args);
+		});
+		let backoffSeen = false;
+		let recoveredEnds = 0;
+		let endedBeforeSettled = 0;
+		try {
+			await replayCompact(fixture, "session.jsonl", async frame => {
+				if (frame.phase === "retry" && frame.name === "simulated backoff") backoffSeen = true;
+				if (backoffSeen && frame.phase === "end" && frame.name === "assistant") {
+					recoveredEnds++;
+					if (dispatched.filter(type => type === "auto_retry_end").length !== 1) endedBeforeSettled++;
+				}
+			});
+		} finally {
+			spy.mockRestore();
+		}
+		expect(backoffSeen).toBe(true);
+		expect(recoveredEnds).toBeGreaterThan(0);
+		expect(endedBeforeSettled).toBe(0);
+	}, 30_000);
+
+	it("ignores extension custom metadata as a class", async () => {
+		const name = "session-unknown-custom.jsonl";
+		const file = path.join(import.meta.dir, "fixtures/tui-replay/tool-coverage", name);
+		const stamp = "2026-01-01T00:00:00.000Z";
+		await Bun.write(
+			file,
+			[
+				{ type: "session", version: 3, id: name, timestamp: stamp, cwd: "/" },
+				{ type: "custom", customType: "unseen-metadata", data: {}, id: "x", parentId: null, timestamp: stamp },
+			]
+				.map(entry => JSON.stringify(entry))
+				.join("\n") + "\n",
+		);
+		try {
+			await replayCompact(fixture, name, async () => {});
+		} finally {
+			await fs.rm(file, { force: true });
+		}
+	}, 30_000);
+
+	it("fails loudly on an unrecognized custom message", async () => {
+		const name = "session-unknown-custom-message.jsonl";
+		const file = path.join(import.meta.dir, "fixtures/tui-replay/tool-coverage", name);
+		const stamp = "2026-01-01T00:00:00.000Z";
+		await Bun.write(
+			file,
+			[
+				{ type: "session", version: 3, id: name, timestamp: stamp, cwd: "/" },
+				{
+					type: "custom_message",
+					customType: "unseen-message",
+					content: "test",
+					display: true,
+					id: "x",
+					parentId: null,
+					timestamp: stamp,
+				},
+			]
+				.map(entry => JSON.stringify(entry))
+				.join("\n") + "\n",
+		);
+		try {
+			await expect(replayCompact(fixture, name, async () => {})).rejects.toThrow(
+				"unrecognized custom_message unseen-message",
+			);
+		} finally {
+			await fs.rm(file, { force: true });
+		}
+	}, 30_000);
 });

@@ -86,7 +86,6 @@ const streamAzureOpenAIResponsesOnce = (
 	model: Model<"azure-openai-responses">,
 	context: Context,
 	options?: AzureOpenAIResponsesOptions,
-	attempt = 0,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
 
@@ -120,9 +119,10 @@ const streamAzureOpenAIResponsesOnce = (
 				params = replacementPayload as typeof params;
 			}
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
-			let streamAttempt = attempt;
-			let firstEventTimeoutMs: number | undefined;
-			let requestTimeoutMs: number | undefined;
+			const firstEventTimeoutMs =
+				options?.streamFirstEventTimeoutMs ?? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs);
+			const requestTimeoutMs =
+				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,
@@ -139,17 +139,6 @@ const streamAzureOpenAIResponsesOnce = (
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let openaiStream: AsyncIterable<ResponseStreamEvent>;
 			while (true) {
-				firstEventTimeoutMs =
-					options?.streamFirstEventTimeoutMs ??
-					getOpenAIStreamFirstEventTimeoutMs(
-						idleTimeoutMs,
-						undefined,
-						streamAttempt,
-						options?.streamIdleTimeoutMs !== undefined,
-					);
-				requestTimeoutMs =
-					firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
-				streamAttempt++;
 				let requestTimeout: NodeJS.Timeout | undefined;
 				if (requestTimeoutMs !== undefined) {
 					requestTimeout = setTimeout(
@@ -250,18 +239,10 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 			`OpenAI explicit prompt caching is unsupported for ${model.provider}/${model.id}; Azure Responses does not emit explicit cache controls.`,
 		);
 	}
-	let replayAttempt = 0;
-	return withReplaySafeStreamRetry(
-		model,
-		context,
-		options,
-		(attemptModel, attemptContext, attemptOptions) =>
-			streamAzureOpenAIResponsesOnce(attemptModel, attemptContext, attemptOptions, replayAttempt++),
-		{
-			retryProviderErrors: true,
-			maxProviderErrorRetries: 1,
-		},
-	);
+	return withReplaySafeStreamRetry(model, context, options, streamAzureOpenAIResponsesOnce, {
+		retryProviderErrors: true,
+		maxProviderErrorRetries: 1,
+	});
 };
 
 function resolveAzureConfig(

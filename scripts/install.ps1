@@ -928,13 +928,40 @@ function Close-RunningOmpBeforeInstall {
 
 function Wait-InstallTargetProcessesExit {
     param([string]$InstallDirectory, [object[]]$Targets)
+    # Only a drop in the number of in-scope processes counts as progress: a
+    # watchdog that restarts omp under a new PID leaves the count unchanged.
+    $stallLimit = 3
+    $stalled = 0
+    $lowestCount = @($Targets).Count
     while ($true) {
         if ($Targets.Count) {
             Stop-InstallTargetProcesses -InstallDirectory $InstallDirectory -Targets $Targets
         }
         $Targets = @(Invoke-InstallStepWithConfirmation { Get-InstallTargetProcesses -InstallDirectory $InstallDirectory } "复查正在运行的 OMP 进程")
         if (-not $Targets.Count) { return }
+        if ($Targets.Count -lt $lowestCount) {
+            $lowestCount = $Targets.Count
+            $stalled = 0
+        } else {
+            $stalled++
+        }
         $reason = "[占用] 安装目录内仍有 OMP 进程：$($Targets.ProcessId -join ', ')。"
+        if ($stalled -ge $stallLimit) {
+            # Stop the automatic loop: force-kill is not making progress. The
+            # failure summary names the directory and every remaining image;
+            # the retry prompt is a generic one, never a new force-kill ask.
+            Write-Host "[占用] 连续 $stalled 次强制结束后符合范围的进程数量没有减少，可能正在被守护进程重启或无法结束。" -ForegroundColor Yellow
+            Write-Host "[占用] 目标目录：$InstallDirectory" -ForegroundColor Yellow
+            foreach ($target in $Targets) {
+                Write-Host "[占用] 仍在运行 PID=$($target.ProcessId)，映像=$($target.ExecutablePath)" -ForegroundColor Yellow
+            }
+            if (Confirm-InstallAction "手动处理占用后重试检查？[y/n]") {
+                $stalled = 0
+                $lowestCount = $Targets.Count
+                continue
+            }
+            throw "安装未完成：强制结束没有进展；请按上方占用信息手动处理后重试。"
+        }
         if (-not (Request-InstallForceKill -Destination (Join-Path $InstallDirectory "omp.exe") -Targets $Targets)) {
             throw "安装未完成：$reason"
         }

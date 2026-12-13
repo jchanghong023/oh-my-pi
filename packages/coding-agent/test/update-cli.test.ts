@@ -1213,6 +1213,63 @@ describe("update-cli binary replacement", () => {
 		},
 	);
 
+	it("reports a partial completion with aside cleanup guidance when the final Windows check declines", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp.exe");
+		const backupPath = `${targetPath}.1700000000000.4242.bak`;
+		// Windows cannot unlink the image the updater is still running from.
+		const realUnlink = nodeFs.promises.unlink.bind(nodeFs.promises);
+		spyOn(nodeFs.promises, "unlink").mockImplementation(async (p: nodeFs.PathLike) => {
+			if (String(p) === backupPath) throw Object.assign(new Error(`EPERM: unlink '${p}'`), { code: "EPERM" });
+			return realUnlink(p);
+		});
+		const stale = { pid: 4242, executablePath: backupPath };
+		const confirm = vi.fn(async () => false);
+		const terminate = vi.fn(async () => {});
+
+		await withPlatform("win32", async () => {
+			const { result } = await swap(targetPath, "old", true, ".1700000000000.4242", {
+				list: async () => {
+					const target = Bun.file(targetPath);
+					return (await target.exists()) && (await target.text()) === "new binary" ? [stale] : [];
+				},
+				confirm,
+				terminate,
+			});
+			await expect(result).rejects.toThrow(/verified and installed.*final process check did not pass/);
+			await expect(result).rejects.toThrow(backupPath);
+			await expect(result).rejects.toThrow(/Remove-Item -LiteralPath/);
+		});
+
+		// The new binary is in place and verified; the previous image is still
+		// mapped, so the summary must tell the user how to remove it later.
+		expect(await Bun.file(targetPath).text()).toBe("new binary");
+		expect(await Bun.file(backupPath).text()).toBe("old");
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(confirm).toHaveBeenCalledWith(path.dirname(targetPath), [stale]);
+		expect(terminate).not.toHaveBeenCalled();
+	});
+
+	it("does not invent a cleanup path when a fresh install fails its final Windows check", async () => {
+		const targetPath = path.join(await makeTempDir(), "omp.exe");
+		const stale = { pid: 4242, executablePath: `${targetPath}.1700000000000.4242.bak` };
+
+		await withPlatform("win32", async () => {
+			const { result } = await swap(targetPath, undefined, true, ".1700000000000.4242", {
+				list: async () => {
+					const target = Bun.file(targetPath);
+					return (await target.exists()) && (await target.text()) === "new binary" ? [stale] : [];
+				},
+				confirm: async () => false,
+				terminate: async () => {},
+			});
+			await expect(result).rejects.toThrow(/verified and installed.*final process check did not pass/);
+			await expect(result).rejects.not.toThrow(/\.bak|Remove-Item/);
+		});
+
+		expect(await Bun.file(targetPath).text()).toBe("new binary");
+		expect(await Bun.file(`${targetPath}.1700000000000.4242.bak`).exists()).toBe(false);
+	});
+
 	it("keeps a session that starts from the verified Windows binary while closing a late renamed old image", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp.exe");
 		const started = { pid: 4243, executablePath: targetPath };

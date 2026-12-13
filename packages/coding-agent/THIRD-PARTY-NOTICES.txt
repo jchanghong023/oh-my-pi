@@ -160,6 +160,7 @@ Bundled into dist/cli.js and the omp executable:
 - @opentelemetry/semantic-conventions 1.43.0 — Apache-2.0
 - axe-core 4.14.1 — MPL-2.0
 - yaml 2.9.1 — ISC
+- zod 4.6.7 — MIT
 
 Bundled into the omp executable only:
 
@@ -175,7 +176,6 @@ dist/cli.js resolves these from the installed dependencies instead.
 - chromium-bidi 157.0.8090-0 — Apache-2.0
 - mitt 3.0.1 — MIT
 - puppeteer-core 25.18.1 — Apache-2.0
-- zod 4.6.7 — MIT
 
 Bundled into the stats dashboard (dist/client in @oh-my-pi/omp-stats, embedded in the CLI):
 

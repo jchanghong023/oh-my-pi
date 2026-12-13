@@ -470,7 +470,6 @@ const streamOllamaOnce = (
 	model: Model<"ollama-chat">,
 	context: Context,
 	options: OllamaChatOptions = {},
-	attempt = 0,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
 	void (async () => {
@@ -596,13 +595,7 @@ const streamOllamaOnce = (
 			// POST and never streams headers would hang forever (issue #2422).
 			const idleTimeoutMs = options.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
 			const firstEventTimeoutMs =
-				options.streamFirstEventTimeoutMs ??
-				getOpenAIStreamFirstEventTimeoutMs(
-					idleTimeoutMs,
-					undefined,
-					attempt,
-					options.streamIdleTimeoutMs !== undefined,
-				);
+				options.streamFirstEventTimeoutMs ?? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs);
 			// Cleared the instant headers arrive (below) so the pre-response timer
 			// never aborts the actively streaming body — an absolute
 			// `AbortSignal.timeout` would (issue #2422).
@@ -783,16 +776,7 @@ const streamOllamaOnce = (
 };
 
 /** Retry EOS-only Ollama completions before the agent loop sees an empty stop. */
-export const streamOllama: StreamFunction<"ollama-chat"> = (model, context, options) => {
-	let replayAttempt = 0;
-	return withReplaySafeStreamRetry(
-		model,
-		context,
-		options,
-		(attemptModel, attemptContext, attemptOptions) =>
-			streamOllamaOnce(attemptModel, attemptContext, attemptOptions, replayAttempt++),
-		{
-			retryEmptyCompletion: true,
-		},
-	);
-};
+export const streamOllama: StreamFunction<"ollama-chat"> = (model, context, options) =>
+	withReplaySafeStreamRetry(model, context, options, streamOllamaOnce, {
+		retryEmptyCompletion: true,
+	});

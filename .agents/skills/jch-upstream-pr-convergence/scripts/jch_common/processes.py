@@ -7,7 +7,6 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
 from pathlib import Path
 
 from jch_common.filesystem import lexical_absolute
@@ -71,8 +70,6 @@ def run(
     argv: list[str],
     cwd: Path,
     timeout: float | None,
-    *,
-    decoder: Callable[[bytes], str] | None = None,
 ) -> dict[str, object]:
     """Retain command output and timing; None preserves an unbounded caller."""
     if not argv:
@@ -129,7 +126,7 @@ def run(
     return {
         "status": status,
         "exit_code": process.returncode,
-        "stdout": decoder(stdout) if decoder else stdout.decode("utf-8", "replace"),
+        "stdout": stdout.decode("utf-8", "replace"),
         "stderr": stderr.decode("utf-8", "replace"),
         "seconds": time.monotonic() - started,
     }

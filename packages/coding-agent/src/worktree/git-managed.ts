@@ -92,12 +92,18 @@ async function stopRetainedMount(dir: string): Promise<boolean> {
  */
 export async function managedGitWorktrees(cwd?: string, warn?: (message: string) => void): Promise<ManagedWorktree[]> {
 	const repo = cwd === undefined ? null : vcs.git(cwd);
+	const primaryRoot = repo?.primaryRoot();
 	const linked = repo ? (await repo.worktrees()).slice(1) : [];
 	const incomplete = new Set<string>();
 	for (const wt of linked) {
 		if (wt.detached || wt.branch || wt.head) continue;
 		incomplete.add(resolveEquivalentPath(wt.path));
-		warn?.(`Incomplete Git worktree registration for ${JSON.stringify(wt.path)}: cannot read HEAD.`);
+		const repair = primaryRoot
+			? ` Inspect with 'git -C ${JSON.stringify(primaryRoot)} worktree list'; recover any changes you need first, then clear stale metadata with 'git -C ${JSON.stringify(primaryRoot)} worktree prune'.`
+			: " Inspect the registration and clear it manually once you are sure it holds no changes you need.";
+		warn?.(
+			`Incomplete Git worktree registration for ${JSON.stringify(wt.path)}: cannot read HEAD; left in place, not removed (ownership cannot be verified).${repair}`,
+		);
 	}
 	const entries: ManagedWorktree[] = [];
 	for (const entry of await scanWorktrees()) {

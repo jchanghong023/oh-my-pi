@@ -132,4 +132,35 @@ describe("worktree clear task-isolation ownership", () => {
 		expect(await Bun.file(path.join(retained, "m", "work.txt")).exists()).toBe(kept);
 		expect(await exists(retained)).toBe(kept);
 	});
+
+	// A linked worktree whose admin HEAD is unreadable cannot have its ownership
+	// verified. `clear --all` must name the checkout left in place and give
+	// non-destructive repair guidance, never delete a checkout with user changes.
+	it("clear --all warns about a damaged registration and leaves it in place", async () => {
+		const repo = path.join(base, "repo");
+		await fs.mkdir(repo, { recursive: true });
+		await Bun.$`git init -q -b main`.cwd(repo).quiet();
+		await Bun.$`git config core.autocrlf false`.cwd(repo).quiet();
+		await Bun.$`git -c user.email=t@e -c user.name=T commit -q --allow-empty -m init`.cwd(repo).quiet();
+
+		const admin = path.join(repo, ".git", "worktrees", "broken");
+		const checkout = path.join(repo, "broken-checkout");
+		await fs.mkdir(admin, { recursive: true });
+		await fs.mkdir(checkout, { recursive: true });
+		await Bun.write(path.join(admin, "gitdir"), path.join(checkout, ".git") + "\n");
+		await Bun.write(path.join(checkout, ".git"), `gitdir: ${path.relative(checkout, admin)}\n`);
+		await Bun.write(path.join(checkout, "keep.txt"), "do not lose this\n");
+
+		const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const result = await clearWorktrees({ all: true, dryRun: false, json: true, cwd: repo });
+
+		expect(result).toEqual({ removed: 0, failed: 0 });
+		const warnings = errSpy.mock.calls.map(call => String(call[0])).join("\n");
+		expect(warnings).toContain("broken-checkout");
+		expect(warnings).toContain("left in place, not removed");
+		expect(warnings).toContain("worktree list");
+		expect(warnings).toContain("worktree prune");
+		expect(warnings).not.toContain("--force");
+		await expect(Bun.file(path.join(checkout, "keep.txt")).text()).resolves.toBe("do not lose this\n");
+	});
 });

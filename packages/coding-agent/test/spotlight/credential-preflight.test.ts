@@ -62,6 +62,16 @@ describe("Spotlight Cloud credential preflight", () => {
 		}
 	});
 
+	test("accepts a Cloud login whose issuer carries a trailing slash, as the Cloud resolver does", async () => {
+		const token = jwt(`${CLOUD_ISSUER}/`, "cloud-account");
+		const storage = await storageWith([token]);
+		try {
+			expect(peekStencilAuth(storage, {}, "spotlight-cloud")).toEqual({ status: "present", token });
+		} finally {
+			storage.close();
+		}
+	});
+
 	test("the request skips a refused first Cloud login and uses the later account", async () => {
 		const refused = jwt(CLOUD_ISSUER, "refused-account");
 		const usable = jwt(CLOUD_ISSUER, "usable-account");

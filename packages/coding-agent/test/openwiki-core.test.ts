@@ -135,6 +135,45 @@ describe("embedded OpenWiki core contract", () => {
 		expect(visible.truncated).toBe(false);
 	});
 
+	test("reads an in-repo symlink to a regular file that source discovery lists", async () => {
+		const root = await wikiRepository();
+		const linkPath = "src/a-link.ts";
+		await symlink(path.join(root, "src", "a.ts"), path.join(root, linkPath), "file");
+		git(root, "add", "--", linkPath);
+		git(root, "commit", "-q", "-m", "add source link");
+
+		const listed = await listSourcePaths(root, { root, paths: ["src"] });
+		expect(listed.paths).toContain(linkPath);
+
+		const read = await readSourceFile(root, { root, path: linkPath });
+		expect(read.content).toContain("export const a = 1;");
+		expect(read.truncated).toBe(false);
+	});
+
+	test("source reads keep rejecting links that cross ignore, directory, or repository boundaries", async () => {
+		const root = await wikiRepository();
+		const outside = await temporaryDirectory();
+		await writeFile(path.join(outside, "outside.ts"), "outside\n", "utf8");
+		await writeFile(path.join(root, ".openwikiignore"), "secret.txt\n", "utf8");
+		await writeFile(path.join(root, "secret.txt"), "token\n", "utf8");
+
+		await symlink(path.join(outside, "outside.ts"), path.join(root, "outside-link.ts"), "file");
+		await symlink(path.join(root, "secret.txt"), path.join(root, "secret-link.ts"), "file");
+		await symlink(
+			path.join(root, "src"),
+			path.join(root, "dir-link"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
+		await symlink(outside, path.join(root, "escape"), process.platform === "win32" ? "junction" : "dir");
+
+		await expect(readSourceFile(root, { root, path: "outside-link.ts" })).rejects.toThrow(
+			/symbolic link|repository/u,
+		);
+		await expect(readSourceFile(root, { root, path: "secret-link.ts" })).rejects.toThrow(/\.openwikiignore/u);
+		await expect(readSourceFile(root, { root, path: "dir-link" })).rejects.toThrow(/regular file/u);
+		await expect(readSourceFile(root, { root, path: "escape/a.ts" })).rejects.toThrow(/symbolic link/u);
+	});
+
 	test("source path hints ignore a trailing slash", async () => {
 		const root = await wikiRepository();
 

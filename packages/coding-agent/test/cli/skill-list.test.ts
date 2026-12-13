@@ -4,13 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir, getProjectDir, removeWithRetries, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
-import { type Skill as CapabilitySkill, skillCapability } from "../../src/capability/skill";
 import { parseArgs } from "../../src/cli/args";
 import { handleSkillList, runSkillsCommand } from "../../src/cli/skill-list";
 import { applyStartupCwd } from "../../src/cli/startup-cwd";
 import { resetSettingsForTest } from "../../src/config/settings";
-import { getCapability } from "../../src/discovery";
 import { AgentStorage } from "../../src/session/agent-storage";
+import { stubBundledSkills } from "../helpers/tcodingagen30-discovery-builtin";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 // The capability loader walks `os.homedir()` and `getAgentDir()`; isolate both so the developer's
@@ -22,15 +21,8 @@ let restoreBundledSkills: (() => void) | undefined;
 
 beforeAll(() => {
 	// Bundled skills ship with the product but are not part of the custom-dir
-	// listing asserted below; stub their loaders like test/skills.test.ts.
-	const bundled = getCapability<CapabilitySkill>(skillCapability.id)?.providers.filter(
-		provider =>
-			provider.id === "bundled-workflows" || provider.id === "bundled-jch" || provider.id === "developer-test-agent",
-	);
-	const loaders = bundled?.map(provider => spyOn(provider, "load").mockResolvedValue({ items: [] })) ?? [];
-	restoreBundledSkills = () => {
-		for (const loader of loaders) loader.mockRestore();
-	};
+	// listing asserted below; isolate them through the real loader contract.
+	restoreBundledSkills = stubBundledSkills();
 });
 
 afterAll(() => {

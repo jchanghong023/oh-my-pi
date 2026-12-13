@@ -907,7 +907,8 @@ temporary or merged-PR resource. Keep uncertain or unfinished work and report it
 The snapshot lease (Section 15) protects the remote push. Local lock scopes:
 
 ```text
-Resolve $GIT_COMMON_DIR from the canonical root with git rev-parse --git-common-dir.
+Resolve $GIT_COMMON_DIR with git rev-parse --git-common-dir: the canonical
+source root in legacy (worktree) mode, or the fixed sibling clone in clone mode.
 
 Fixed clone checkout lock:
   <source-parent>/<source-name>-pr-clone.lock
@@ -918,6 +919,7 @@ Fixed clone checkout lock:
 
 PR session lock:
   $GIT_COMMON_DIR/jch-pr-convergence.pr-<number>.write.lock
+  In clone mode this is the clone's $GIT_COMMON_DIR, not the source's.
   Exclusive, nonblocking, held from session startup through the last command
   and all abort/rebase/process-tree recovery in that repository.
   Duplicate PR holder → AUTO_BLOCKED (concurrent invocation) for that PR only;

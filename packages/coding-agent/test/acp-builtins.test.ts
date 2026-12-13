@@ -873,6 +873,9 @@ describe("/move", () => {
 		const targetDir = target.path();
 		const originalProjectDir = getProjectDir();
 		const { runtime, fakeSessionManager, session } = createRuntime();
+		// Anchor the move with a message: an empty session records no notice (its system prompt
+		// already names the new cwd), which would make this notice assertion vacuous.
+		session.messages.push({ role: "user", content: "hi" });
 		runtime.refreshCommands = () => {
 			throw new Error("client disconnected");
 		};
@@ -1014,7 +1017,8 @@ describe("/wt", () => {
 			expect(await run("/wt feature/x", runtime)).toEqual(CONSUMED);
 			expect(fakeSessionManager._movedTo).toBe(movedTo);
 			expect(abort).not.toHaveBeenCalled();
-			expect(session._sentMessages).toHaveLength(1);
+			// Same-directory reuse leaves the session where it already was, so no move notice is recorded.
+			expect(session._sentMessages).toHaveLength(0);
 			expect(output.at(-1)).toContain(`Reused worktree ${movedTo} on branch feature/x`);
 			// The same session's second `/wt` keeps the worktree owned, so exit cleanup still manages it.
 			const gitDir = await git("-C", movedTo, "rev-parse", "--absolute-git-dir");

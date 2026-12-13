@@ -302,7 +302,12 @@ function vibeModeToggle(workModeId?: WorkModeId): SlashCommandSpec {
 		allowArgs: true,
 		getTuiAutocompleteDescription: ({ ctx }) => {
 			const state = ctx.session.getVibeModeState();
-			if (state?.enabled && state.workModeId === workModeId) return `${label}: on`;
+			if (state?.enabled) {
+				if (state.workModeId === workModeId) return `${label}: on`;
+				// A different Vibe/work mode is active: the handler rejects with "Exit /<current> first.",
+				// so "off" would wrongly imply this command is available to turn on.
+				return `${label}: blocked by /${state.workModeId ?? "vibe"}`;
+			}
 			if (ctx.planModeEnabled) return `${label}: blocked by plan mode`;
 			if (ctx.preciseModeEnabled) return `${label}: blocked by precise mode`;
 			if (ctx.goalModeEnabled || ctx.goalModePaused) return `${label}: blocked by goal mode`;
