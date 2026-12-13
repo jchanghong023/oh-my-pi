@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	available,
 	embed,
+	embedQueries,
 	embedQuery,
 	getEmbeddingApiCallCountForTests,
 	type LocalModelInitializer,
@@ -226,6 +227,20 @@ describe("optional embeddings", () => {
 		);
 		expect(override?.map(row => row?.[0])).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
 		expect(sizes).toEqual([3, 3, 2]);
+	});
+
+	it("keeps completed local query batches but rejects incomplete document batches", async () => {
+		using _settings = environment(LOCAL_EMBEDDING_ENV);
+		setLocalModelInitializerForTests(async () => ({
+			async *embed(texts) {
+				if (texts.includes("unavailable")) throw new Error("embedding worker request failed");
+				yield texts.map(() => [1, 2]);
+			},
+		}));
+		await withMnemopiRuntimeOptions({ embeddings: { batchSize: 1, queryPrefix: "" } }, async () => {
+			expect(await embed(["available", "unavailable"])).toBeNull();
+			expect(await embedQueries(["available", "unavailable"])).toEqual([new Float32Array([1, 2]), null]);
+		});
 	});
 
 	it("retries local model initialization after a transient failure", async () => {

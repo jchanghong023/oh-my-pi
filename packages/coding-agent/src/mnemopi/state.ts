@@ -524,14 +524,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const recallQueries = globalRecall && sharedFallbackQuery ? [query, sharedFallbackQuery] : [query];
 		// Embed the whole recall with one request: embedding bank by bank retried an
 		// overloaded provider once per bank, and once more for the shared fallback query.
-		const embedder = scoped.recall[0]?.memory;
+		const embeddingTarget = scoped.recall[0];
 		let queryEmbeddings: readonly (number[] | null)[] = [];
 		let embeddingFailure: Error | undefined;
-		if (embedder) {
+		if (embeddingTarget) {
 			try {
 				queryEmbeddings = embedDeadline
-					? await embedQueriesUntil(embedder, recallQueries, embedDeadline)
-					: await embedder.embedQueries(recallQueries);
+					? await embedQueriesUntil(embeddingTarget.memory, recallQueries, embedDeadline)
+					: await embeddingTarget.memory.embedQueries(recallQueries);
 			} catch (error) {
 				embeddingFailure = toError(error);
 			}
@@ -541,8 +541,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				target.bank === scoped.global?.bank && sharedFallbackQuery ? [query, sharedFallbackQuery] : [query];
 			let targetSucceeded = false;
 			try {
+				if (embeddingFailure && target === embeddingTarget) throw embeddingFailure;
 				for (const recallQuery of queries) {
-					if (embeddingFailure) throw embeddingFailure;
 					const queryEmbedding = queryEmbeddings[recallQueries.indexOf(recallQuery)] ?? null;
 					const results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
 						includeFacts: true,

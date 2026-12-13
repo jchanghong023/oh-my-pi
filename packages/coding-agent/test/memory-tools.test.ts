@@ -1099,6 +1099,26 @@ describe("Mnemopi backend lifecycle", () => {
 });
 
 describe("Mnemopi recall, reflect, and edit", () => {
+	it("recalls shared memories by keyword when the project bank closes", async () => {
+		const state = registerMnemopiState(taggedConfig());
+		const session = mnemopiSession();
+		const shared = "shared espresso checklist";
+		await retain(session, [{ content: shared, scope: "global" }]);
+		await state.memory.close();
+
+		expect(await recallText(session, "project alpha espresso checklist")).toContain(shared);
+	});
+
+	it("keeps shared memories in the first prompt when project query embedding fails", async () => {
+		const state = registerMnemopiState(taggedConfig());
+		const shared = "shared espresso checklist";
+		await retain(mnemopiSession(), [{ content: shared, scope: "global" }]);
+		vi.spyOn(state.memory, "embedQueries").mockRejectedValue(new Error("store connection lost"));
+
+		const prompt = await state.beforeAgentStartPrompt("project alpha espresso checklist");
+		expect(prompt?.context).toContain(shared);
+	});
+
 	it("tolerates a failing scoped recall target but surfaces the failure when every target fails", async () => {
 		const [project, shared] = registerMnemopiState(taggedConfig()).getScopedRecallTargets();
 		const failure = new TypeError("mmrRerankIndices is not a function");

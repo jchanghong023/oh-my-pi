@@ -31,9 +31,8 @@ export type Vector = Float32Array;
 export type EmbeddingMatrix = Vector[];
 
 /**
- * One {@link embed} row per input, in order. A `null` row is an input a hosted provider refused on
- * its own (a content filter, or over its size limit even at the shortest window) while the rest of
- * its request embedded; callers keep such a memory unembedded instead of failing its batch-mates.
+ * One {@link embed} row per input, in order. A `null` row marks an individually refused input
+ * or a query left unembedded when batching stops after a failure.
  */
 export type EmbeddingResult = (Vector | null)[];
 
@@ -519,6 +518,17 @@ interface EmbeddingAttemptBudget {
 /** Sentinel: the shared query budget is spent; not a provider failure. */
 const EMBEDDING_BUDGET_EXHAUSTED = new Error("embedding attempt budget exhausted");
 
+/** Keep completed query batches usable without spending more requests on a failing provider. */
+function partialQueryEmbeddings(
+	role: EmbeddingRole,
+	rows: EmbeddingResult | undefined,
+	count: number,
+): EmbeddingResult | null {
+	if (role !== "query" || !rows?.length) return null;
+	while (rows.length < count) rows.push(null);
+	return rows;
+}
+
 async function embedApi(texts: readonly string[], role: EmbeddingRole): Promise<EmbeddingResult | null> {
 	const size = embeddingBatchSize();
 	const limit = activeEmbeddingOptions()?.requestMaxAttempts;
@@ -526,9 +536,7 @@ async function embedApi(texts: readonly string[], role: EmbeddingRole): Promise<
 	const rows: EmbeddingResult = [];
 	for (let offset = 0; offset < texts.length; offset += size) {
 		const part = await embedApiFitted(texts.slice(offset, offset + size), role, false, budget);
-		if (part === null) {
-			return null;
-		}
+		if (part === null) return partialQueryEmbeddings(role, rows, texts.length);
 		rows.push(...part);
 	}
 	return rows;
@@ -836,8 +844,8 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 }
 
 /**
- * Embed `texts` as `role`, one row per input. `null` when nothing could be embedded (embeddings off,
- * no provider, a failed request); a `null` row is one input a hosted provider refused on its own.
+ * Embed `texts` as `role`, one row per input. Returns `null` if embeddings are unavailable
+ * or a batch fails, except that queries keep any rows from already completed batches.
  */
 export async function embed(
 	texts: readonly string[],
@@ -881,9 +889,10 @@ export async function embed(
 	if (model === null || activeEmbeddingOptions()?.allowLocal?.() === false) {
 		return null;
 	}
+	let vectors: EmbeddingMatrix | undefined;
 	try {
 		const size = embeddingBatchSize(DEFAULT_LOCAL_EMBEDDING_BATCH_SIZE);
-		const vectors = await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed(texts.slice(0, size))));
+		vectors = await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed(texts.slice(0, size))));
 		for (let offset = size; offset < texts.length; offset += size) {
 			const part = texts.slice(offset, offset + size);
 			vectors.push(...(await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed(part)))));
@@ -900,7 +909,7 @@ export async function embed(
 			textCount: texts.length,
 			error: String(error),
 		});
-		return null;
+		return partialQueryEmbeddings(role, vectors, texts.length);
 	}
 }
 
