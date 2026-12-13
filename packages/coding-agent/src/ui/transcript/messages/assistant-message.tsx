@@ -465,17 +465,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				lastVisible = i;
 			}
 		}
-		const visibleAfter = (from: number): boolean =>
-			displayed.content
-				.slice(from + 1)
-				.some(
-					c =>
-						hasVisibleText(c) ||
-						(c.type === "image" && !!c.data && !!c.mimeType) ||
-						(!hideActivity &&
-							c.type === "thinking" &&
-							hasDisplayableThinking(c.thinking, formatThinkingForDisplay(c.thinking, proseOnly))),
-				);
 		const liveThought = live && tail !== undefined ? tailIndex : -1;
 		const toggles = toggled();
 		const tokens = answer.usage.reasoningTokens ?? answer.usage.output;

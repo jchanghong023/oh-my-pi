@@ -65,6 +65,40 @@ describe("status segment gallery", () => {
 	});
 });
 
+test("a narrow compact bottom bar drops overflowing segments only for the default preset", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	const branch = "feature/long-branch-name-for-a-terminal-with-a-narrow-status-bar";
+	const facts = { ...corpusStatusFacts(), git: { branch, status: null, pr: null } };
+	createRoot(dispose => {
+		try {
+			const settings = signal<StatusLineSettings>({});
+			const columns = signal(80);
+			const { panel, preview } = createStatusLine({
+				settings,
+				facts: () => facts,
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+				compactColumns: columns,
+			});
+			for (const bar of [panel as ReturnType<typeof preview>, preview(undefined)]) {
+				const rows = () => paintNode(env, bar, columns()).rows.map(row => Bun.stripANSI(row));
+				const narrow = rows();
+				expect(narrow).toHaveLength(1);
+				expect(narrow[0]).toContain("Opus");
+				columns.set(120);
+				expect(rows().join("\n")).toContain(branch);
+				columns.set(80);
+				settings.set({ preset: "custom", leftSegments: ["path", "model", "git"], rightSegments: [] });
+				const custom = rows();
+				expect(custom.length).toBeGreaterThan(1);
+				expect(custom.join("\n")).toContain(branch);
+				settings.set({});
+			}
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("compact automatic thinking distinguishes pending, low and high in the model prefix", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
 	const { symbols } = env.theme();

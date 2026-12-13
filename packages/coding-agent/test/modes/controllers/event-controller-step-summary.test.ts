@@ -221,6 +221,30 @@ describe("EventController step captions", () => {
 		expect(saved).toMatchObject({ purpose: "step-summary", role: "tiny", parentId: lastEntryId });
 		expect(saved?.completion).toEqual({ reply: "Ran the parser tests" });
 	});
+
+	it.each(["before", "after"] as const)("keeps the final tool step caption arriving %s the run ends", async timing => {
+		const reply = Promise.withResolvers<never>();
+		complete.mockReturnValueOnce(reply.promise);
+		const ctx = createContext();
+		const controller = new EventController(ctx);
+		await controller.handleEvent(AGENT_START);
+
+		const { message, toolResults } = await runStep(ctx, controller, "a");
+		if (timing === "before") {
+			reply.resolve(modelReply("Ran the parser tests"));
+			await nextTurn();
+		}
+		await controller.handleEvent({ type: "agent_end", messages: [message, ...toolResults] });
+		if (timing === "after") {
+			reply.resolve(modelReply("Ran the parser tests"));
+			await nextTurn();
+		}
+
+		const rows = usageBlocks(ctx);
+		expect(rows).toHaveLength(1);
+		expect(blockText(rows[0]!)).toContain(`${STEP_SUMMARY_MARKER} Ran the parser tests`);
+	});
+
 	it("captions when the session opts in but the process setting is off", async () => {
 		// Emulate a process-global opt-out without mutating the shared settings singleton.
 		const get = cfgDisplayStepSummaries.get.bind(cfgDisplayStepSummaries);

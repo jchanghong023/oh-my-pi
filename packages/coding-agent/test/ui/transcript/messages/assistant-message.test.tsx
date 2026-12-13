@@ -9,7 +9,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "../../../../src/session/messages";
-import { type TurnUsageSummary, visibleTurnUsage } from "../../../../src/modes/view-model/overlays/usage-row";
+import type { TurnUsageSummary } from "../../../../src/modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../../src/session/transcript/cache-invalidation-marker";
 import type { ServedModelMismatch } from "../../../../src/session/transcript/served-model-marker";
 import { Transcript } from "../../../../src/ui/shell/transcript";
@@ -258,9 +258,8 @@ test("a reply whose turn figures are hidden still draws and runs its copy contro
 			model={{
 				message,
 				finalized: true,
-				// What the transcript controller hands the block with `display.showTokenUsage` and
-				// `display.showTurnTime` both off: the finished turn keeps no figures.
-				turnUsage: visibleTurnUsage({ elapsedMs: 12_400, input: 19_000, output: 500, cost: 0 }, undefined, false),
+				// The finished turn has no visible figures.
+				turnUsage: {},
 				actions: true,
 				onAction: (act, text) => {
 					if (act === "copy-answer" && text) copied.push(text);

@@ -458,6 +458,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			},
 		],
 		handleTui: (command, runtime) => {
+			if (refuseImages(command, runtime)) return;
 			const mode = command.args.trim() || nextDisplayMode(runtime.ctx.displayMode);
 			if (!isDisplayMode(mode)) {
 				runtime.ctx.showWarning("Usage: /display [detailed|concise|clean|compact]");

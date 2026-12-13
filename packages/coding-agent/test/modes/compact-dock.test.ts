@@ -15,6 +15,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
+import { nativeShell } from "../helpers/native-shell";
 import "../../src/ui/styles/dock/compact";
 import type { CompactRowTerm } from "../../src/ui/styles/dock/compact";
 import { initTheme } from "../../src/ui/theme/service";
@@ -607,6 +608,29 @@ describe("CompactDock thinking summary", () => {
 });
 
 describe("CompactDock lifecycle", () => {
+	it("sends the successful turn's completion, call count and time to the Tern dock", async () => {
+		const { dock, context } = makeDock({});
+		await using ui = await nativeShell(context.shell);
+		dock.observe({
+			type: "agent_end",
+			messages: [
+				{ role: "user", content: "Check the parser", timestamp: 1000 },
+				{
+					role: "toolResult",
+					toolCallId: "parser-test",
+					toolName: "bash",
+					content: [],
+					isError: false,
+					timestamp: 2000,
+				},
+				{ ...assistant, content: [{ type: "text", text: "Tests passed." }], timestamp: 3000 },
+			],
+		});
+
+		const action = ui.children(ui.node("row", "0-omp")).find(node => node.id.endsWith("/detail"));
+		expect(action?.p.spans).toContainEqual(expect.objectContaining({ t: "Completed · 1 call · 2.0s" }));
+	});
+
 	it("clears the summary, content rows, and retained tools", () => {
 		const { dock, context } = makeDock({});
 		finish(presentTool(context, "bash", { command: "echo kept" }));

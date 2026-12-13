@@ -226,7 +226,7 @@ function paintBar(node: UiNode, cx: PaintContext): Block {
 	const fitted = groups === "left" ? segs.filter(seg => (seg.props() as { side?: string }).side !== "right") : segs;
 	const fit = fitStatus(cx, fitted, { separatorWidth: Math.max(visibleWidth(sep.left), visibleWidth(sep.right)) });
 	const { row, hits } = statusRow(cx, fitted, { separator, fit });
-	const overflow = statusOverflow(cx, fitted, fit, sep);
+	const overflow = props.term?.compact ? [] : statusOverflow(cx, fitted, fit, sep);
 	if (!row && overflow.length === 0) return EMPTY_BLOCK;
 	return { rows: row ? [row, ...overflow] : overflow, ...(hits.length > 0 ? { hits } : {}) };
 }

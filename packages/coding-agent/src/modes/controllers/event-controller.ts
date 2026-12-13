@@ -381,6 +381,7 @@ export class EventController {
 		startedAt: number | undefined;
 		request: RequestUsage;
 		block?: UsageBlock;
+		summary?: Signal<string | undefined>;
 	};
 	/** When the last completed run ended; stale turn clocks are dropped against it. */
 	#lastAgentEndAt: number | undefined = undefined;
@@ -2939,6 +2940,7 @@ export class EventController {
 						startedAt: this.#turnUsage.startedAt,
 						request,
 						block,
+						summary,
 					};
 					this.#stepCaption = { timestamp: event.message.timestamp, summary };
 				}
@@ -3564,9 +3566,7 @@ export class EventController {
 			this.#resetReadGroup();
 			// A usage row below a waiting poll closes its displacement window: the poll stays as history.
 			this.#resolveDisplaceablePoll();
-			const summary = signal<string | undefined>(undefined);
-			presentUsageRow(this.ctx, { ...request, summary });
-			this.#stepCaption = { timestamp: pending.message.timestamp, summary };
+			presentUsageRow(this.ctx, { ...request, summary: pending.summary });
 		}
 	}
 

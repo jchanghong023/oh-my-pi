@@ -11,7 +11,14 @@ import {
 } from "../session/settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgComposerPredictions, cfgDisplayUsageEnabled, cfgTuiVimMode, usageItems } from "../modes/settings";
+import {
+	cfgComposerPredictions,
+	cfgDisplayToolActivity,
+	cfgDisplayUsageEnabled,
+	cfgTuiVimMode,
+	resolveDisplayMode,
+	usageItems,
+} from "../modes/settings";
 import { showsUsage } from "../modes/view-model/overlays/usage-row";
 import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgContextFilesExtra } from "../session/context-settings";
@@ -91,7 +98,10 @@ export function createSettingsHost(): SettingsHost {
 	};
 	return {
 		entries,
-		get: path => lookup(path)?.layered(settings),
+		get: path => {
+			const value = lookup(path)?.layered(settings);
+			return path === cfgDisplayToolActivity.id ? resolveDisplayMode(value) : value;
+		},
 		set: (path, value) => resolve(path).set(settings, value),
 		unset: path => resolve(path).unset(settings),
 		normalizeProviderLimits: normalizeProviderMaxInFlightRequests,

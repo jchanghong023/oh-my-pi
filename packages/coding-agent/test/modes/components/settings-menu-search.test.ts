@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgThemeDark } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayToolActivity, cfgThemeDark } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { settingsScreen, setupSettingsWindow } from "../../helpers/settings-window";
@@ -71,6 +71,19 @@ describe("settings menu search", () => {
 		term.press("backspace");
 		expect(settingsScreen(term)).toContain("alpine");
 		expect(highlighted(term)).toBe("aurora");
+	});
+
+	it("opens legacy Tool Activity settings on Clean without rewriting them", () => {
+		cfgDisplayToolActivity.set(settings, "hidden");
+		const term = mountSettingsWindow();
+		term.type("tool activity");
+		term.press("enter");
+		const menu = settingsScreen(term);
+		for (const mode of ["Detailed", "Concise", "Clean", "Compact"]) expect(menu).toContain(mode);
+		expect(menu).not.toContain("hidden");
+		expect(highlighted(term)).toContain("Clean");
+		term.press("escape");
+		expect(cfgDisplayToolActivity.get(settings)).toBe("hidden");
 	});
 
 	it("picks nothing while no option matches", () => {

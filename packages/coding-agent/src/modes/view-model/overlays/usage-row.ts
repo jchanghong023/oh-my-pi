@@ -71,10 +71,9 @@ export interface RequestUsage {
 export function turnElapsedMs(
 	turnStartedAt: number | undefined,
 	message: { completedAt?: number },
-	endedAt = message.completedAt,
 ): number | undefined {
-	if (turnStartedAt === undefined || endedAt === undefined) return undefined;
-	const elapsed = endedAt - turnStartedAt;
+	if (turnStartedAt === undefined || message.completedAt === undefined) return undefined;
+	const elapsed = message.completedAt - turnStartedAt;
 	return elapsed > 0 ? Math.round(elapsed) : undefined;
 }
 
@@ -122,18 +121,6 @@ export type TurnUsageSummary =
 			readonly output?: never;
 			readonly cost?: never;
 	  };
-
-export function visibleTurnUsage(
-	total: TurnUsageTotals | undefined,
-	elapsedMs: number | undefined,
-	showTokens: boolean,
-): TurnUsageSummary | undefined {
-	if (showTokens && total) return total.elapsedMs === elapsedMs ? total : { ...total, elapsedMs };
-	if (elapsedMs !== undefined) return { elapsedMs };
-	// A turn ended even when its counters and time are hidden: the row stays as the reply's copy
-	// control instead of disappearing with the figures.
-	return total ? {} : undefined;
-}
 
 /**
  * A turn's clock and totals. {@link observe} starts a turn at its prompt; {@link add} sums its

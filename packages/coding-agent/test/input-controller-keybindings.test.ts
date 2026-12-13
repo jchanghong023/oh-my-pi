@@ -604,6 +604,22 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
 	});
 
+	it("refuses /display with a pasted image without changing the mode or discarding the draft", async () => {
+		const { ctx, editor } = createContext();
+		new InputController(ctx).setupEditorSubmitHandler();
+		const image: ImageContent = { type: "image", mimeType: "image/png", data: TINY_PNG };
+		editor.pendingImages.push(image);
+		editor.pendingImageLinks.push("local://draft.png");
+
+		await submitDraft(editor, "/display clean [Image #1]");
+
+		expect(ctx.displayMode).toBe("detailed");
+		expect(ctx.showWarning).toHaveBeenCalledWith("/display takes text only; remove the images to run it");
+		expect(editor.text()).toStartWith("/display clean");
+		expect(editor.pendingImages).toEqual([image]);
+		expect(editor.pendingImageLinks).toEqual(["local://draft.png"]);
+	});
+
 	it.each(["/display compact", "/task-goal clear", "/loopn"])(
 		"keeps the draft typed while %s was still passing through an input extension",
 		async command => {

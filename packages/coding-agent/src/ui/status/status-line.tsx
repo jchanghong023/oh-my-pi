@@ -170,6 +170,7 @@ export type StatusTopLook = {
 /** Terminal look facts of a bar (`omp.status`). */
 export type StatusBarLook = {
 	readonly groups: "both" | "left";
+	readonly compact: boolean;
 	/** The configured separator style, drawn as the plain glyph for it (`plainSeparator`). */
 	readonly separator: StatusLineSeparatorStyle;
 	/** Segments of another bar to draw (the chrome's bars borrow the panel's). */
@@ -212,6 +213,7 @@ export function createStatusLine(props: StatusLineProps): {
 		const width = props.compactColumns?.();
 		return width && width < 120 && (props.settings().preset ?? "default") === "default" ? width : undefined;
 	});
+	const isCompact = () => compact() !== undefined;
 	const segs = computed(() => {
 		const width = compact();
 		const settings = props.settings();
@@ -254,7 +256,7 @@ export function createStatusLine(props: StatusLineProps): {
 			const facts = props.facts();
 			return {
 				attachment,
-				compact: compact() !== undefined,
+				compact: isCompact(),
 				segs: barSegs(),
 				separator: separator(),
 				transparent: settings.transparent === true,
@@ -275,7 +277,10 @@ export function createStatusLine(props: StatusLineProps): {
 	};
 	const bottom = (groups: StatusBarLook["groups"]): UiNode =>
 		(
-			<status role="omp.status" term={(): StatusBarLook => ({ groups, separator: separator(), segs: barSegs() })} />
+			<status
+				role="omp.status"
+				term={(): StatusBarLook => ({ groups, compact: isCompact(), separator: separator(), segs: barSegs() })}
+			/>
 		) as UiNode;
 	const bottoms = { full: bottom("both"), left: bottom("left") };
 	const chrome: StatusChrome = {
@@ -299,6 +304,7 @@ export function createStatusLine(props: StatusLineProps): {
 				transparent={() => props.settings().transparent === true}
 				term={(): StatusBarLook => ({
 					groups: props.placement().bar === "left" ? "left" : "both",
+					compact: isCompact(),
 					separator: separator(),
 				})}
 			>

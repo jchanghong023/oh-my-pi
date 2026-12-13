@@ -1752,15 +1752,24 @@ export class InputController {
 		return true;
 	}
 
+	#restoreStaleFollowUp(draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">): void {
+		restoreDetachedDraft(this.ctx.composer, draft.richText ?? draft.text, draft.images, draft.imageLinks);
+		this.ctx.showStatus("Conversation changed: queued input returned to the editor");
+	}
+
 	/** Run deferred extension loading and input hooks on the detached draft. */
 	async #prepareSubmissionInput(
 		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
 		origin: TuiSubmissionOrigin,
+		mode: "steer" | "followUp" = "steer",
 	): Promise<boolean> {
 		let { text, richText, images, imageLinks } = draft;
-		const isStale = () =>
-			this.#returnStaleDocumentDraft(origin, draft, text) ||
-			isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft);
+		const isStale = () => {
+			if (this.#returnStaleDocumentDraft(origin, draft, text)) return true;
+			if (!isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft)) return false;
+			if (mode === "followUp") this.#restoreStaleFollowUp(draft);
+			return true;
+		};
 		if (isStale()) return false;
 		// A startup-deferred extension's input hook must see the first submission.
 		const { session } = this.ctx;
@@ -3086,17 +3095,18 @@ export class InputController {
 			try {
 				await earlier;
 				if (
-					!(await this.#prepareSubmissionInput(draft, origin)) ||
-					this.#returnStaleDocumentDraft(origin, draft) ||
-					isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft)
+					!(await this.#prepareSubmissionInput(draft, origin, "followUp")) ||
+					this.#returnStaleDocumentDraft(origin, draft)
 				) {
+					return;
+				}
+				if (isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft)) {
+					this.#restoreStaleFollowUp(draft);
 					return;
 				}
 			} catch (error) {
 				if (this.#returnStaleDocumentDraft(origin, draft)) return;
-				if (!isStaleTerminalSlashCommand(this.ctx, origin, text, richText)) {
-					restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
-				}
+				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 				this.ctx.showError(error instanceof Error ? error.message : String(error));
 				return;
 			} finally {
@@ -3146,14 +3156,11 @@ export class InputController {
 			await this.ctx.session.waitForSessionTransition();
 		}
 		this.releaseStaleYieldCompaction();
-		const restoreStaleSubmission = () => {
-			restoreSideDraft.restore();
-			this.ctx.showStatus("Conversation changed: queued input returned to the editor");
-		};
+		const restoreStaleSubmission = () => this.#restoreStaleFollowUp({ text, richText, images, imageLinks });
 		const sameConversation = continuesConversation(this.ctx.sessionManager, origin.position);
 		// A stale /compact goes to its own handler, which returns the draft and warns.
 		if (!sameConversation && queuedCommand !== "compact") {
-			if (!keepsQueuedSlashPrefix(text, richText)) restoreStaleSubmission();
+			restoreStaleSubmission();
 			return;
 		}
 		// `/collab2` must not wait for (or queue behind) compaction, where a room

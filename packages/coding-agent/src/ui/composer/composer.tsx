@@ -690,19 +690,6 @@ export class Composer {
 		return this.#document().toRichText();
 	}
 
-	/** Whether the draft contains an image or video, even inside a pasted document. */
-	hasMediaAttachments(): boolean {
-		function hasMedia(part: RichTextPart): boolean {
-			return (
-				typeof part !== "string" &&
-				(part.type === "image" ||
-					part.type === "video" ||
-					(part.type === "paste" && flattenRichText(part.content).some(hasMedia)))
-			);
-		}
-		return this.#document.peek().atoms.some(atom => hasMedia(atom.data));
-	}
-
 	sliceRichText(from = 0, to = this.#text().length): readonly RichTextPart[] {
 		return this.#document().sliceRichText(from, to);
 	}
@@ -1272,14 +1259,6 @@ export class Composer {
 	/** Transient routing/provider projection; never use for UI display or prompt history. */
 	expandedText(): string {
 		return richTextToLlmText(this.richText());
-	}
-
-	/**
-	 * Monotonic identity of the current draft content: every edit, clear, or replacement
-	 * bumps it, so an async producer can tell whether its draft is still the live one.
-	 */
-	draftRevision(): number {
-		return this.#revision;
 	}
 
 	/** Read a legacy text-only draft from a dialog or older session. */

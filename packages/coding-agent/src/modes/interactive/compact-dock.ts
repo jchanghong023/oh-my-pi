@@ -850,7 +850,6 @@ export class CompactDock {
 		}
 		const maintenance = this.#maintenance();
 		const completed =
-			frame !== 0 &&
 			this.#completed &&
 			!maintenance &&
 			!this.#outcome &&

@@ -10,6 +10,7 @@ import * as sketch from "../src/sketch/server";
 import * as termdraw from "../src/termdraw/client";
 import * as clipboard from "../src/utils/clipboard";
 import * as opener from "../src/utils/open";
+import { pressKey } from "./helpers/mode-terminal";
 import { gate } from "./helpers/tcodingagen16";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 import { IMAGE_ONE, IMAGE_TWO } from "./helpers/tcodingagen23";
@@ -100,6 +101,36 @@ describe("drawing submissions", () => {
 			expect(mode.composer.pendingImages).toEqual([IMAGE_TWO]);
 			expect(worker).not.toHaveBeenCalled();
 			expect(prompt).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(["/sketch", "/termdraw"])(
+		"returns a stale %s Ctrl+Enter draft without opening a canvas in the next session",
+		async command => {
+			const blocked = gate();
+			const { mode, session, term } = await setup(pi => pi.on("input", blocked.hold));
+			const worker = cancellingWorker();
+			const server = sketchServer();
+			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+			mode.composer.setRichText([`${command} `, { type: "image", n: 1 }], [IMAGE_ONE], ["original.png"]);
+			pressKey(mode.shell, "ctrl+enter");
+			try {
+				await blocked.entered;
+				expect(await session.newSession()).toBe(true);
+				mode.composer.setText("new session draft");
+			} finally {
+				blocked.release();
+				await mode.waitForSubmissionDispatches();
+			}
+
+			expect(worker).not.toHaveBeenCalled();
+			expect(server).not.toHaveBeenCalled();
+			expect(prompt).not.toHaveBeenCalled();
+			expect(mode.composer.text()).toStartWith(command);
+			expect(mode.composer.text()).toEndWith("\n\nnew session draft");
+			expect(mode.composer.pendingImages).toEqual([IMAGE_ONE]);
+			expect(mode.composer.pendingImageLinks).toEqual(["original.png"]);
+			await term.waitFor(rows => rows.some(row => row.includes("queued input returned to the editor")));
 		},
 	);
 
