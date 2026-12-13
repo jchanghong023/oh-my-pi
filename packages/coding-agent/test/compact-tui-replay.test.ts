@@ -90,14 +90,14 @@ describe("recorded compact terminal", () => {
 								expect(status.length).toBeGreaterThanOrEqual(3);
 								height = status.length;
 								expect(status.filter(row => /\bomp\s/.test(row))).toHaveLength(1);
-								if (status.some(row => /\bthink\b/.test(row))) summarySeen = true;
+								if (status.some(row => /\s思考\s/.test(row))) summarySeen = true;
 								if (summarySeen && phase !== "idle")
-									expect(status.filter(row => /\bthink\b/.test(row))).toHaveLength(1);
+									expect(status.filter(row => /\s思考\s/.test(row))).toHaveLength(1);
 								for (const row of status) expect(Bun.stringWidth(row)).toBe(Bun.stringWidth(status[0]!));
 								if (phase === "idle") {
-									expect(status.join("\n")).toContain("Completed");
+									expect(status.join("\n")).toContain("已完成");
 									expect(status).toHaveLength(4);
-									expect(status.join("\n")).not.toMatch(/\bthink\b/);
+									expect(status.join("\n")).not.toMatch(/\s思考\s/);
 								}
 							}
 							expect(bottom).toBeGreaterThan(0);
@@ -155,9 +155,9 @@ describe("recorded compact terminal", () => {
 								);
 								expect(headers).toEqual(editedFiles.slice(0, batch > 10 ? batch - 10 : Math.min(5, batch)));
 								if (batch >= 5 && batch <= 10) {
-									expect(current).toMatch(/Write:.*e\.txt.*3 lines/);
+									expect(current).toMatch(/Write:.*e\.txt.*3 行/);
 									expect(current).toMatch(/\b1\s+echo sample E/);
-									expect(current).toContain("Submitted text");
+									expect(current).toContain("提交原文");
 								}
 								expect(current.includes("alpha edited2")).toBe(batch > 10);
 								expect(term.scrollback().join("\n")).not.toMatch(/(?:Edit|Create|Write):.*?[a-e]\.txt/);
@@ -218,10 +218,10 @@ describe("recorded compact terminal", () => {
 		await mode.renderInitialMessages({ clearTerminalHistory: true });
 		await mode.shell.nextFrame();
 		const screen = term.screen().join("\n");
-		expect(screen).toMatch(/Write:.*legacy-write\.txt.*1 line/);
+		expect(screen).toMatch(/Write:.*legacy-write\.txt.*1 行/);
 		expect(screen).toMatch(/\b1\s+first submitted line/);
-		expect(screen).toContain("Submitted text");
-		expect(screen).toContain("truncated");
+		expect(screen).toContain("提交原文");
+		expect(screen).toContain("已截断");
 	});
 
 	it("replays the delivered custom message but not the rebuilt context snapshot", async () => {

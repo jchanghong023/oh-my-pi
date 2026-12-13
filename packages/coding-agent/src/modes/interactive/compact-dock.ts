@@ -5,7 +5,7 @@ import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Accessor, computed, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { replaceTabs, truncateMiddle, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, truncateMiddle, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus } from "@oh-my-pi/pi-wire";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
@@ -18,15 +18,17 @@ import { isSettledJobFrame } from "../../session/transcript/tool-execution";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
 import type { CoordinationDetails, JobSnapshot } from "../../tools/details/wait";
 import { backgroundSpec } from "../../ui/dock/status";
-import { type WorkingSpec, workingMessage } from "../../ui/dock/working";
+import { type WorkingSpec, workingLabel } from "../../ui/dock/working";
 import { expandKeyLabel, keyLabel } from "../../ui/keys/hints";
 import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-hub-model";
+import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { truncateToWidth } from "../../utils/text-width";
 import { compactDisplayPath, CompactFileDiff } from "../compact-file-diff";
 import { type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
 import { toolCallSummary } from "../view-model/overlays/agent-activity";
+import { turnElapsedMs } from "../view-model/overlays/usage-row";
 import { type CompactRow, compactIconWidth, mountCompactDock } from "./compact-dock-view";
 import type { SessionStatusLine } from "./status-line";
 
@@ -35,20 +37,20 @@ export { compactIconWidth };
 type ModelStage = "waiting" | "thinking" | "replying" | "tool-arguments";
 
 const MODEL_WORDS: Record<ModelStage, string> = {
-	waiting: "Waiting for model",
-	thinking: "Thinking",
-	replying: "Responding",
-	"tool-arguments": "Preparing call",
+	waiting: "等待模型响应",
+	thinking: "思考中",
+	replying: "正在回复",
+	"tool-arguments": "准备调用",
 };
 
 type ToolCategory = "read" | "exec" | "write" | "call" | "prepare";
 
 const ACTION_WORDS: Record<ToolCategory, string> = {
-	read: "Reading",
-	exec: "Running",
-	write: "Writing",
-	call: "Calling",
-	prepare: "Preparing call",
+	read: "正在读取",
+	exec: "正在执行",
+	write: "正在写入",
+	call: "正在调用",
+	prepare: "准备调用",
 };
 
 /** Job and status tags align; tool rows have their own concise layout. */
@@ -92,7 +94,7 @@ type JobGroup = {
 	seen: number;
 };
 
-type DatedRow = { row: CompactRow; at: number };
+type DatedRow = { row: CompactRow; at: number; startedAt?: number };
 type CompactToolRow = DatedRow & { id: string; count?: number; operation?: string };
 
 const isLiveTool = (status: TspCardStatus): boolean => status === "running" || status === "pending";
@@ -106,6 +108,7 @@ function toolRow(
 	details?: unknown,
 	startedAt?: number,
 	settledAt?: number,
+	fullPath = false,
 ): DatedRow {
 	const meta = isRecord(details) ? details : undefined;
 	const asyncState = isRecord(meta?.async) ? meta.async.state : undefined;
@@ -129,7 +132,7 @@ function toolRow(
 			request?.rename ?? (typeof result?.move === "string" ? result.move : source ? resultPath : undefined);
 		target ??= request?.path ?? source ?? resultPath;
 		if (target && move) {
-			destination = compactDisplayPath(cwd, move);
+			destination = compactDisplayPath(cwd, move, fullPath);
 			operation = "tool.move";
 		} else if ((result?.op ?? request?.op) === "delete") {
 			operation = "tool.delete";
@@ -137,7 +140,7 @@ function toolRow(
 	} else if (name === "write" && !target && typeof meta?.resolvedPath === "string") {
 		target = meta.resolvedPath;
 	}
-	const source = target && compactDisplayPath(cwd, target);
+	const source = target && compactDisplayPath(cwd, target, fullPath);
 	const intent = summary.summaryIsToolIntent ? gist : file?.intent;
 	const suffix = (file?.countSuffix ?? "") + (intent && intent !== target ? ` · ${intent}` : "");
 	const text = source ? source + (destination ? ` → ${destination}` : "") + suffix : gist;
@@ -156,6 +159,7 @@ function toolRow(
 			: undefined;
 	return {
 		at: settledAt ?? calledAt,
+		startedAt: startedAt !== undefined && settledAt !== undefined && startedAt <= settledAt ? startedAt : undefined,
 		row: {
 			tag: "tool",
 			text: clean(text),
@@ -179,6 +183,7 @@ function toolRow(
 /** Only display facts; the session remains the owner of the full tool state. */
 export interface CompactDockContext {
 	readonly displayMode: string;
+	readonly focusedAgentId?: string;
 	readonly viewSession: InteractiveModeContext["viewSession"];
 	readonly shell: InteractiveModeContext["shell"];
 	readonly composer: InteractiveModeContext["composer"];
@@ -202,8 +207,17 @@ function fitThinkingLine(text: string, width: number): string {
 	if (!text || width <= 0) return "";
 	if (visibleWidth(text) <= width) return text;
 	const sentence = text.match(/(?:[。！？]|[.!?]\s+)\s*([^。！？.!?]+[。！？.!?])$/u)?.[1];
-	if (sentence && visibleWidth(sentence) <= width && visibleWidth(sentence) >= width / 3) return sentence;
-	return truncateMiddle(text, width);
+	if (sentence && visibleWidth(sentence) <= width) return sentence;
+	// Prefer whole words around the cut; scripts without spaces keep the cell-based fallback.
+	const gap = " … ";
+	const cells = width - visibleWidth(gap);
+	if (!text.includes(" ") || cells < 2) return truncateMiddle(text, width);
+	const half = Math.floor(cells / 2);
+	const head = truncate(text, half, "");
+	const tail = truncateStart(text, cells - half, "");
+	const left = /\w/.test(text.charAt(head.length)) ? head.replace(/\w+$/, "") : head;
+	const right = /\w/.test(text.charAt(text.length - tail.length - 1)) ? tail.replace(/^\w+/, "") : tail;
+	return left.trim() && right.trim() ? left.trimEnd() + gap + right.trimStart() : truncateMiddle(text, width);
 }
 
 function withKey(text: string, key: string, width: number): string {
@@ -227,8 +241,8 @@ function pageFor(key: string, current: number, last: number): number | undefined
 function outcomeOf(messages: readonly AgentMessage[]): string | undefined {
 	const last = messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 	if (!last) return undefined;
-	if (last.stopReason === "error") return `Failed: ${clean(last.errorMessage ?? "unknown error")}`;
-	if (last.stopReason === "aborted") return "Interrupted";
+	if (last.stopReason === "error") return `失败：${clean(last.errorMessage ?? "未知错误")}`;
+	if (last.stopReason === "aborted") return "已中断";
 	return undefined;
 }
 
@@ -305,15 +319,27 @@ function categoryOf(name: string, summary: CompactToolSummary, started: boolean)
 	return name === "bash" ? "exec" : "call";
 }
 
-/** Newest displayable line of the thinking block, unfitted; empty for placeholder-only content. */
+/** Newest displayable thought of the thinking block, unfitted; empty for placeholder-only content. */
 function compactThinkingLine(source: string, proseOnly: boolean): string {
 	const formatted = formatThinkingForDisplay(source, proseOnly);
 	if (!hasDisplayableThinking(source, formatted)) return "";
-	const line = formatted.split("\n").findLast(row => {
-		const value = clean(row).trim();
-		return !!value && !/^[.…\s]+$/.test(value);
-	});
-	return line ? clean(line).trim() : "";
+	const lines = formatted.split("\n");
+	const parts: string[] = [];
+	for (let index = lines.length - 1; index >= 0; index--) {
+		const line = clean(lines[index]!).trim();
+		if (!line || /^[.…\s]+$/.test(line)) {
+			if (parts.length) break;
+			continue;
+		}
+		// A newline inside an unfinished sentence is a soft break, not a new summary.
+		if (parts.length && /[。！？.!?]["'”’）)]*$/u.test(line)) break;
+		parts.push(line);
+	}
+	return parts
+		.reverse()
+		.join("\n")
+		.replace(/(?<=\p{Script=Han})\n(?=[\p{Script=Han}，。！？])/gu, "")
+		.replaceAll("\n", " ");
 }
 
 function replyRows(rows: number): number {
@@ -337,8 +363,9 @@ function completedTurn(messages: readonly AgentMessage[]): CompletedTurn | undef
 	for (let i = messages.length - 2; i >= 0; i--) {
 		const message = messages[i]!;
 		if (isUserAuthoredMessage(message)) {
-			if (message.role === "user" && message.timestamp > 0 && last.timestamp > message.timestamp) {
-				duration = ` · ${formatDuration(last.timestamp - message.timestamp)}`;
+			if (message.role === "user" && message.timestamp > 0) {
+				const elapsed = turnElapsedMs(message.timestamp, last);
+				if (elapsed !== undefined) duration = ` · ${formatDuration(elapsed)}`;
 			}
 			break;
 		}
@@ -440,14 +467,16 @@ export class CompactDock {
 			width => this.#diff.render(width),
 			() => ctx.interruptFromPointer(),
 			() => {
+				const agent = ctx.focusedAgentId;
+				const marker = agent ? ` · 子代理 ${truncateToWidth(clean(agent), TRUNCATE_LENGTHS.SHORT)}` : "";
 				if (this.#historyPage() !== undefined)
-					return `Tools ${Math.min(this.#historyPage()!, this.#lastPage) + 1}/${this.#lastPage + 1} · PgUp/PgDn · Esc`;
+					return `工具 ${Math.min(this.#historyPage()!, this.#lastPage) + 1}/${this.#lastPage + 1} · PgUp/PgDn · Esc${marker}`;
 				const trailer = this.trailer();
-				if (ctx.shell.native() || trailer) return trailer;
+				if (ctx.shell.native()) return trailer;
+				if (trailer) return trailer + marker;
 				const key = ctx.keybindings.keysFor("app.tools.activity")[0];
-				return key && this.#toolRows().frozen.length
-					? `Compact · ${keyLabel(currentTheme(), key)} tools`
-					: undefined;
+				const tools = key && this.#toolRows().frozen.length ? ` · ${keyLabel(currentTheme(), key)} 工具记录` : "";
+				return `紧凑${marker}${tools}`;
 			},
 		);
 		// Wake-state refreshes arrive only as repaints; this is where a countdown
@@ -518,7 +547,7 @@ export class CompactDock {
 		if (this.#outcome === undefined && !this.#viewRunActive()) {
 			const last = state.messages.at(-1);
 			if (last?.role === "assistant") this.#outcome = outcomeOf([last]);
-			else if (this.ctx.viewSession.hasAbortedToolCallTail) this.#outcome = "Interrupted";
+			else if (this.ctx.viewSession.hasAbortedToolCallTail) this.#outcome = "已中断";
 		}
 		this.invalidate();
 	}
@@ -677,8 +706,7 @@ export class CompactDock {
 				// A superseded end owns no teardown; the viewed live run keeps its rows.
 				if (this.#viewRunActive()) return;
 				this.#outcome =
-					outcomeOf(event.messages) ??
-					(this.ctx.viewSession.hasAbortedToolCallTail ? "Interrupted" : this.#outcome);
+					outcomeOf(event.messages) ?? (this.ctx.viewSession.hasAbortedToolCallTail ? "已中断" : this.#outcome);
 				this.#calls.clear();
 				this.#stage = null;
 				return;
@@ -694,9 +722,9 @@ export class CompactDock {
 					event.type === "auto_compaction_end" &&
 					(event.action === "handoff" || event.action === "shake" || event.action === "spotlight");
 				this.#outcome = undefined;
-				if (event.aborted) this.#outcome = "Compaction cancelled";
+				if (event.aborted) this.#outcome = "已取消压缩";
 				else if (!event.skipped && !event.result && (event.errorMessage || !canSucceedWithoutResult)) {
-					this.#outcome = `Failed: ${clean(event.errorMessage ?? "compaction")}`;
+					this.#outcome = `失败：${clean(event.errorMessage ?? "上下文压缩")}`;
 				}
 				return;
 			}
@@ -704,8 +732,8 @@ export class CompactDock {
 				this.#outcome = event.success
 					? undefined
 					: event.finalError === "Retry cancelled"
-						? event.finalError
-						: `Failed: ${clean(event.finalError ?? "retry")}`;
+						? "已取消重试"
+						: `失败：${clean(event.finalError ?? "重试")}`;
 				return;
 			case "tool_execution_start": {
 				const call = this.#calls.get(event.toolCallId);
@@ -842,7 +870,7 @@ export class CompactDock {
 			const size = Math.min(limit, 4);
 			this.#lastPage = Math.max(0, Math.ceil(count / size) - 1);
 			const start = Math.min(history, this.#lastPage) * size;
-			if (!count) return [{ tag: "omp", text: "No tools · Esc", tone: "muted", detailTone: "text" }];
+			if (!count) return [{ tag: "omp", text: "暂无工具记录 · Esc", tone: "muted", detailTone: "text" }];
 			for (let index = start; index < Math.min(start + size, count); index++) {
 				rows.push((live[index] ?? frozen[index - live.length]!).row);
 			}
@@ -869,24 +897,25 @@ export class CompactDock {
 				animated: activity.running && !activity.awaiting,
 			});
 		}
+		if (!completed && !this.#started && !maintenance) {
+			this.#nativeActivityHeight = frame === 0 ? rows.length : 0;
+			return rows;
+		}
+		const slots = Math.min(completed ? Math.min(1, completed.calls) : 4, limit - rows.length - 1);
+		const content = slots > 0 ? this.#contentRows(textWidth, slots) : [];
 		if (completed) {
 			const { calls, duration } = completed;
-			const label = calls ? `Completed · ${calls} call${calls === 1 ? "" : "s"}` : "Completed";
-			const short = calls ? `Completed ×${calls}` : "Completed";
+			const label = calls ? `已完成 · ${calls} 次调用` : "已完成";
+			const short = calls ? `已完成 ×${calls}` : "已完成";
 			const text =
 				visibleWidth(label + duration) <= textWidth
 					? label + duration
 					: visibleWidth(short + duration) <= textWidth
 						? short + duration
 						: label;
-			rows.push({ tag: "omp", text, tone: "success", detailTone: "muted" });
-		} else if (this.#started || maintenance) rows.push(this.#ompRow(activity, maintenance, textWidth));
-		if (rows.length === 0) {
-			this.#nativeActivityHeight = 0;
-			return [];
-		}
-		const slots = Math.min(completed ? Math.min(1, completed.calls) : 4, limit - rows.length);
-		if (slots > 0) rows.push(...this.#contentRows(textWidth, slots));
+			rows.push({ tag: "omp", text, tone: "success", detailTone: "dim" });
+		} else rows.push(this.#ompRow(activity, maintenance, textWidth, content));
+		rows.push(...content);
 		this.#nativeActivityHeight = frame === 0 ? rows.length : 0;
 		return rows.map(row => fitRow(row, textWidth));
 	}
@@ -895,11 +924,12 @@ export class CompactDock {
 		activity: { running: boolean; awaiting: boolean },
 		maintenance: WorkingSpec | undefined,
 		width: number,
+		content: readonly CompactRow[],
 	): CompactRow {
 		if (activity.awaiting) {
 			return {
 				tag: "omp",
-				text: "Waiting for your answer",
+				text: "等待你回答",
 				tone: "warning",
 				detailTone: "text",
 				animated: false,
@@ -907,17 +937,19 @@ export class CompactDock {
 		}
 		if (maintenance) {
 			const now = Date.now();
-			let text = clean(workingMessage(maintenance, now, key => keyLabel(currentTheme(), key)));
-			if (maintenance.interruptKey && visibleWidth(text) > width) {
-				const variant = maintenance.variant;
-				const key = keyLabel(currentTheme(), maintenance.interruptKey);
-				const short =
-					variant?.kind === "retry"
-						? `Retry ${formatDuration(Math.max(0, variant.delayMs - (now - maintenance.startedAt)))} (${variant.attempt}/${variant.max})`
-						: variant?.kind === "compaction"
-							? "Compacting"
-							: text;
-				text = withKey(short, key, width);
+			const { variant, interruptKey } = maintenance;
+			let text: string;
+			if (variant?.kind === "retry") {
+				const remaining = formatDuration(Math.max(0, variant.delayMs - (now - maintenance.startedAt)));
+				text = `${remaining} 后重试 (${variant.attempt}/${variant.max})`;
+				if (variant.reason) text += ` · ${clean(variant.reason)}`;
+			} else {
+				text = variant?.kind === "compaction" ? "正在压缩上下文…" : clean(workingLabel(maintenance));
+			}
+			if (interruptKey) {
+				const key = keyLabel(currentTheme(), interruptKey);
+				const hint = `${key} 取消`;
+				text = withKey(text, visibleWidth(text + " " + hint) <= width ? hint : key, width);
 			}
 			return {
 				tag: "omp",
@@ -943,7 +975,20 @@ export class CompactDock {
 			const { call, running } = current;
 			const summary = summarizeCompactTool(call.name, call.args, call.intent);
 			const category = categoryOf(call.name, summary, call.started);
-			const extra = running > 1 ? ` +${running - 1}` : "";
+			// A higher-priority job may have displaced this exact call. Never hide its only description.
+			if (this.#toolRows().live.some(item => item.id === call.id && content.includes(item.row))) {
+				const stage =
+					ACTION_WORDS[category] +
+					(category === "call" || category === "prepare" ? "工具" : category === "exec" ? "命令" : "文件");
+				return {
+					tag: "omp",
+					text: running > 1 ? stage + " · " + running + " 个工具并行" : stage,
+					tone: "muted",
+					detailTone: "text",
+					animated: activity.running,
+				};
+			}
+			const extra = running > 1 ? " +" + (running - 1) : "";
 			const lead = `${ACTION_WORDS[category]} · ${call.name}`;
 			const target =
 				summary.command ??
@@ -975,7 +1020,7 @@ export class CompactDock {
 			return {
 				tag: "omp",
 				text: this.#outcomeText(width),
-				tone: this.#outcome.startsWith("Failed") ? "error" : "warning",
+				tone: this.#outcome.startsWith("失败：") ? "error" : "warning",
 				detailTone: "text",
 				animated: false,
 			};
@@ -991,7 +1036,7 @@ export class CompactDock {
 		}
 		return {
 			tag: "omp",
-			text: "Waiting for input",
+			text: "等待输入",
 			tone: "muted",
 			detailTone: "dim",
 			animated: false,
@@ -1004,7 +1049,7 @@ export class CompactDock {
 		if (!this.ctx.viewSession.isStreaming && this.ctx.viewSession.hasAbortedToolCallTail) {
 			const key = this.ctx.keybindings.keysFor("app.retry")[0] ?? "f5";
 			const hint = keyLabel(currentTheme(), key);
-			const full = `${text} · ${hint} to retry`;
+			const full = `${text} · ${hint} 重试`;
 			return visibleWidth(full) <= width ? full : withKey(text, hint, width);
 		}
 		return text;
@@ -1129,7 +1174,8 @@ export class CompactDock {
 		const live: CompactToolRow[] = [];
 		const frozen: CompactToolRow[] = [];
 		const retained = new Map(this.#frozenTools.map(row => [row.id, row]));
-		const groupSuccesses = Number.isFinite(limit) && !this.ctx.shell.native();
+		const browsing = !Number.isFinite(limit);
+		const groupSuccesses = !browsing && !this.ctx.shell.native();
 		let previous: CompactToolRow | undefined;
 		const fits = (status: TspCardStatus, at: number): boolean => {
 			if (isLiveTool(status)) return live.length < limit;
@@ -1143,7 +1189,7 @@ export class CompactDock {
 				return;
 			}
 			const current: CompactToolRow = { id, ...item, operation };
-			if (!Number.isFinite(limit)) {
+			if (browsing) {
 				frozen.push(current);
 				return;
 			}
@@ -1157,10 +1203,16 @@ export class CompactDock {
 			) {
 				previous = last;
 				last.count = (last.count ?? 1) + 1;
+				// A group spans wall time, not the sum of overlapping calls.
+				const start =
+					last.startedAt !== undefined && item.startedAt !== undefined
+						? Math.min(last.startedAt, item.startedAt)
+						: undefined;
 				if (item.at > last.at) {
 					Object.assign(last, item, { id });
 					frozen.sort((a, b) => b.at - a.at);
 				}
+				last.startedAt = start;
 				return;
 			}
 			const index = frozen.findIndex(other => item.at > other.at);
@@ -1197,7 +1249,17 @@ export class CompactDock {
 					isRecord(details) && Array.isArray(details.perFileResults) ? details.perFileResults[0] : details;
 				keep(
 					call.id,
-					toolRow(cwd, call.name, facts.args(), call.calledAt, status, details, facts.startedAt(), settledAt),
+					toolRow(
+						cwd,
+						call.name,
+						facts.args(),
+						call.calledAt,
+						status,
+						details,
+						facts.startedAt(),
+						settledAt,
+						browsing,
+					),
 					status,
 					isRecord(result) && typeof result.op === "string" ? result.op : undefined,
 				);
@@ -1231,6 +1293,7 @@ export class CompactDock {
 							read.result?.details,
 							read.startedAt,
 							read.settledAt,
+							browsing,
 						),
 						status,
 					);
@@ -1244,7 +1307,7 @@ export class CompactDock {
 				if (fits("done", row.at)) keep(row.id, row, "done");
 			}
 		}
-		if (!Number.isFinite(limit)) return { live, frozen: frozen.sort((a, b) => b.at - a.at) };
+		if (browsing) return { live, frozen: frozen.sort((a, b) => b.at - a.at) };
 		this.#frozenTools = frozen;
 		return { live, frozen };
 	}
@@ -1284,7 +1347,15 @@ export class CompactDock {
 			if (!tool || !item.count) return item;
 			return {
 				at: item.at,
-				row: { ...item.row, tool: { ...tool, name: `${tool.name} ×${item.count}`, took: undefined } },
+				row: {
+					...item.row,
+					tool: {
+						...tool,
+						name: `${tool.name} ×${item.count}`,
+						grouped: true,
+						took: item.startedAt === undefined ? "—" : formatDuration(item.at - item.startedAt),
+					},
+				},
 			};
 		});
 		const jobs = [...this.#jobs.values()].filter(job => !job.active).sort((a, b) => b.seen - a.seen);

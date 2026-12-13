@@ -52,6 +52,10 @@
 
 ### Changed
 
+- Compact mode avoids repeating visible tool calls, aligns durations on the right, shows elapsed time across grouped calls, and highlights failed tool names.
+
+- Compact mode identifies the focused subagent in the activity header, highlights current work and filenames, shortens long paths, fits more diff lines, and shows Chinese status messages and per-file progress. F4 and expanded changes retain the full path when space permits.
+
 - A Linux install that fails can be rerun to reuse the matching verified download by its SHA-256 digest instead of downloading again.
 - If the final process check fails after a Windows binary or launcher update, OMP reports the new version as installed, not cancelled, and shows how to remove any backup once it is no longer in use.
 - Scheduled prompts, queued goals, and slash commands rejected by an expired preflight now return to the editor with the reason instead of being replayed later.
@@ -90,6 +94,8 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+
+- Compact mode now reports elapsed time through response completion, keeps wrapped Chinese thoughts readable, and prioritizes filenames and intent over long directories.
 - When the Windows installer's forced process termination makes no progress across several checks, it stops retrying, lists the remaining processes, and offers manual handling followed by a retry check or exit.
 - OpenWiki reads ordinary in-repository file links that are not excluded by ignore rules while still refusing ignored or escaping paths.
 - Slash-command completions for conflicting work modes now show which active mode blocks them instead of showing “off”.

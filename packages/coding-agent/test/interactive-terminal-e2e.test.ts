@@ -373,7 +373,7 @@ describe("libkitty end-to-end", () => {
 		const expectOrdered = () => {
 			const rows = viewport();
 			let previous = -1;
-			for (const marker of [prompt, change, todo, "Waiting for input", draft]) {
+			for (const marker of [prompt, change, todo, "等待输入", draft]) {
 				const next = rows.findIndex(row => row.includes(marker));
 				expect(next).toBeGreaterThan(previous);
 				previous = next;
@@ -641,7 +641,7 @@ describe("libkitty end-to-end", () => {
 		const diffRows = (screen: readonly string[]) => screen.filter(row => row.includes("BUDGET_CHANGE_")).length;
 		const expectProtected = (screen: readonly string[], firstDraftLine: string = draft[0]) => {
 			const text = screen.join("\n");
-			for (const marker of [summary, "Waiting for input", "read ×4", activityPaths[3]!, firstDraftLine, draft[1]]) {
+			for (const marker of [summary, "等待输入", "read ×4", activityPaths[3]!, firstDraftLine, draft[1]]) {
 				expect(text).toContain(marker);
 			}
 		};
@@ -682,7 +682,7 @@ describe("libkitty end-to-end", () => {
 		await term.settle();
 		const folded = viewport();
 		expect(folded.join("\n")).not.toContain(wrapEnd);
-		for (const marker of [summary, "Waiting for input", activityPaths[3]!, ...draft])
+		for (const marker of [summary, "等待输入", activityPaths[3]!, ...draft])
 			expect(folded.join("\n")).toContain(marker);
 		expect(folded.join("\n")).not.toContain(activityPaths[0]!);
 
@@ -695,8 +695,7 @@ describe("libkitty end-to-end", () => {
 		expect(shortest.some(isSummary)).toBe(true);
 		expect(shortest.join("\n")).not.toContain("Edit:");
 		expect(diffRows(shortest)).toBe(0);
-		for (const marker of ["Waiting for input", activityPaths[3]!, ...draft])
-			expect(shortest.join("\n")).toContain(marker);
+		for (const marker of ["等待输入", activityPaths[3]!, ...draft]) expect(shortest.join("\n")).toContain(marker);
 
 		// The hidden diff must let PageUp move the caret into the first draft line.
 		term.press("pageup");
@@ -771,25 +770,25 @@ describe("libkitty end-to-end", () => {
 			if (minimum) expect(text).toContain("ANSWER-29");
 			if (height >= 20) {
 				expect(text).toContain("Check config");
-				expect(text).toContain("4 changes");
+				expect(text).toContain("4 项变更");
 				expect(text).not.toContain("configured");
 			}
-			expect(text).toContain("Completed");
+			expect(text).toContain("已完成");
 			if (width < 60) {
 				expect(text).toContain("Sonnet");
 				expect(text).not.toContain("git main");
 				expect(mode.shell.rowsBelow("compact")).toBeLessThanOrEqual(3);
 			}
 			if (height >= 24) {
-				expect(text).toContain("Edit 3 · Move 1");
+				expect(text).toContain("修改 3 · 移动 1");
 				term.feed("\x1bOS");
-				await term.waitFor(rows => rows.some(row => row.includes("Tools 1/")));
+				await term.waitFor(rows => rows.some(row => row.includes("工具 1/")));
 				const history = viewport().join("\n");
 				expect(history).toMatch(/left[\\/]config\.ts/);
 				expect(history).toMatch(/right[\\/]config\.ts/);
 				expect(history).toMatch(/old\.ts → .*new\.ts/);
 				term.press("escape");
-				await term.waitFor(rows => rows.some(row => row.includes("Completed")));
+				await term.waitFor(rows => rows.some(row => row.includes("已完成")));
 			}
 		}
 		mode.setTodos([{ content: "Check config", status: "completed" }]);
@@ -797,9 +796,9 @@ describe("libkitty end-to-end", () => {
 		expect(viewport().join("\n")).not.toContain("TODO");
 		term.press("ctrl+o");
 		await term.waitFor(rows => rows.some(row => row.includes("configured")));
-		expect(viewport().join("\n")).toMatch(/config\.ts · 1\/4 · 1–\d+\/\d+ · PgUp\/PgDn · Esc/);
+		expect(viewport().join("\n")).toMatch(/config\.ts · 1\/4 · 1–\d+\/\d+ · 整批 1–\d+\/\d+ · PgUp\/PgDn · Esc/);
 		term.press("escape");
-		await term.waitFor(rows => rows.some(row => row.includes("4 changes")));
+		await term.waitFor(rows => rows.some(row => row.includes("4 项变更")));
 	});
 
 	it("pages a manually expanded plan in a short window and returns to the draft on Escape", async () => {
@@ -1004,12 +1003,12 @@ describe("libkitty end-to-end", () => {
 		await jump("Sibling tree destination", siblingLeaf, "sibling.ts");
 		expect(showsCard(viewport(), "abandoned-branch.ts")).toBe(false);
 		expect(showsCard(viewport(), "stale-edit.ts")).toBe(false);
-		expect(viewport().join("\n")).not.toContain("more file");
+		expect(viewport().join("\n")).not.toContain("个文件");
 
 		await liveEdit("abandoned-turn.ts");
 		await jump("Historical tree destination", olderLeaf, "older-turn.ts", { entryTab: true });
 		expect(showsCard(viewport(), "abandoned-turn.ts")).toBe(false);
-		expect(viewport().join("\n")).not.toContain("more file");
+		expect(viewport().join("\n")).not.toContain("个文件");
 	});
 
 	it("shows Bash-dispatched diffs live and once after a same-turn restore", async () => {
@@ -1066,7 +1065,7 @@ describe("libkitty end-to-end", () => {
 			await term.waitFor(rows => editRows(rows, "nested-success.ts").length > 0);
 			expect(editRows(viewport(), "nested-success.ts")).toHaveLength(1);
 			expect(editRows(viewport(), "nested-failure.ts")).toHaveLength(0);
-			expect(viewport().join("\n")).not.toContain("more file");
+			expect(viewport().join("\n")).not.toContain("个文件");
 		};
 		await expectOneEdit();
 
@@ -1155,7 +1154,7 @@ describe("libkitty end-to-end", () => {
 		await mode.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
 		await term.settle();
 		expect(buffer().some(row => row.includes("Earlier answer."))).toBe(true);
-		expect(viewport().some(row => row.includes("think") && row.includes(marker))).toBe(true);
+		expect(viewport().some(row => row.includes("思考") && row.includes(marker))).toBe(true);
 	});
 
 	it("reveals the answer promptly when switching to compact with thinking still queued", async () => {
@@ -1201,7 +1200,7 @@ describe("libkitty end-to-end", () => {
 		const first = "First focused summary.";
 		const latest = "Second focused summary.";
 		const reply = "The reply is complete.";
-		const hasSummary = (text: string) => viewport().some(row => row.includes("think") && row.includes(text));
+		const hasSummary = (text: string) => viewport().some(row => row.includes("思考") && row.includes(text));
 		const seesBody = () => buffer().some(row => row.includes(body));
 		const toggleThinking = async (hidden: boolean) => {
 			term.press("alt+p");
@@ -1221,7 +1220,7 @@ describe("libkitty end-to-end", () => {
 		};
 
 		await toggleThinking(true);
-		expect(viewport().some(row => row.includes("Compact"))).toBe(false);
+		expect(viewport().some(row => row.includes("紧凑"))).toBe(false);
 		await dispatch({ type: "agent_start" });
 		await dispatch({ type: "message_start", message: assistant([]) });
 		await streamThinking(`${body}\n${first}`);
@@ -1284,7 +1283,7 @@ describe("libkitty end-to-end", () => {
 		session.sessionManager.appendMessage(restored);
 		session.agent.state.messages.push(prompt, restored);
 		await mode.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
-		await term.waitFor(rows => rows.some(row => row.includes("think") && row.includes(summary)));
+		await term.waitFor(rows => rows.some(row => row.includes("思考") && row.includes(summary)));
 		expect(compactRows(mode)).toBe(4);
 
 		mode.setToolActivity("clean");
@@ -1295,8 +1294,8 @@ describe("libkitty end-to-end", () => {
 		mode.setToolActivity("compact");
 		await term.waitFor(
 			rows =>
-				rows.some(row => row.includes("think") && row.includes(summary)) &&
-				rows.some(row => row.includes("omp") && row.includes("Waiting for input")),
+				rows.some(row => row.includes("思考") && row.includes(summary)) &&
+				rows.some(row => row.includes("omp") && row.includes("等待输入")),
 		);
 		expect(mode.hud.status.compact()).toBe(true);
 		expect(compactRows(mode)).toBe(4);
@@ -1304,7 +1303,7 @@ describe("libkitty end-to-end", () => {
 
 		// The block is drawn in the upstream frame: a head naming it and closed box borders.
 		const box = currentTheme().symbols.box;
-		expect(rows.some(row => row.includes("Compact"))).toBe(true);
+		expect(rows.some(row => row.includes("紧凑"))).toBe(true);
 		expect(rows.some(row => row.includes(box.topLeft) && row.includes(box.topRight))).toBe(true);
 		expect(rows.some(row => row.includes(box.bottomLeft) && row.includes(box.bottomRight))).toBe(true);
 
@@ -1314,7 +1313,7 @@ describe("libkitty end-to-end", () => {
 		await term.settle();
 		const short = viewport();
 		const shortOk =
-			short.some(row => row.includes("Compact")) &&
+			short.some(row => row.includes("紧凑")) &&
 			short.some(row => row.includes("CLIP_DRAFT")) &&
 			short.some(row => row.includes(box.bottomLeft) && row.includes(box.bottomRight));
 		if (!shortOk) dump("short compact", short);
@@ -1431,8 +1430,8 @@ describe("libkitty end-to-end", () => {
 		expect(deleteRow).toContain(" · Remove obsolete fixture");
 		expect(moveRow).toContain("src/fixture.ts → src/fixtures/core.ts · Move fixture beside peers");
 		expect(rows.filter(row => /\d{2}:\d{2}:\d{2}/.test(row))).toHaveLength(4);
-		expect(rows.some(row => row.includes("think") && row.includes(summary))).toBe(true);
-		expect(rows.some(row => row.includes("omp") && row.includes("Waiting for input"))).toBe(true);
+		expect(rows.some(row => row.includes("思考") && row.includes(summary))).toBe(true);
+		expect(rows.some(row => row.includes("omp") && row.includes("等待输入"))).toBe(true);
 
 		// Upstream theme glyphs: success, failure, delete and move.
 		const glyph = (key: string): string => currentTheme().symbols.symbol(key);

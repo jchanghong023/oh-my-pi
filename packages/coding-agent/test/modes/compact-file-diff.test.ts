@@ -259,16 +259,18 @@ describe("CompactFileDiff live rendering", () => {
 			toolName: "write",
 			result: { content: [], details: { resolvedPath: "second.ts", filePreview: { content: "line\n".repeat(20) } } },
 		});
-		expect(text(diff)).toContain("Edit 1 · Write 1 +1/-1 (partial)");
+		expect(text(diff)).toContain("修改 1 · 写入 1 +1/-1（部分统计）");
 		available = 4;
 		diff.toggle();
 		expect(text(diff)).toContain("first.ts · 1/2");
 		diff.handleKey("end");
-		expect(text(diff)).toMatch(/second\.ts · 2\/2 · \d+–\d+\/\d+ · PgUp\/PgDn · Esc/);
+		expect(text(diff)).toContain("second.ts · 2/2 · 21–23/23 · 整批 28–30/30 · PgUp/PgDn · Esc");
+		expect(Bun.stripANSI(diff.render(40).at(-1)!)).toContain("second.ts · 2/2 · 21–23/23 · Esc");
 	});
 	it("draws the upstream card by default and caps it to the rows", () => {
 		initTheme();
-		const file = path.resolve("a.ts");
+		const relative = "packages/long-project-name/src/components/parser/a.ts";
+		const file = path.resolve(relative);
 		const diff = makeDiff(() => 8);
 
 		// The empty turn renders first and must not consume the default card.
@@ -279,7 +281,9 @@ describe("CompactFileDiff live rendering", () => {
 		expect(folded).toContain("Edit:");
 		expect(folded).toContain("+1/-1");
 		expect(folded).toContain("new");
+		expect(folded).toContain("…/parser/a.ts");
 		expect(diff.toggle()).toBe(true);
+		expect(text(diff)).toContain(relative);
 
 		const long = `@@ -1,60 +1,60 @@\n${Array.from({ length: 60 }, (_, i) => `+line ${i}`).join("\n")}\n`;
 		const clipped = makeDiff(() => 2);
@@ -306,9 +310,9 @@ describe("CompactFileDiff live rendering", () => {
 
 		deliver(tall, editEvent("4", path.resolve("d.ts"), long));
 		available = 2;
-		expect(text(tall)).toMatch(/\+2 more files\n.*Edit:.*d\.ts/);
+		expect(text(tall)).toMatch(/另有 2 个文件\n.*Edit:.*d\.ts/);
 		available = 1;
-		expect(text(tall)).toBe("3 changes · Edit 3 +180/-0 · Ctrl+O");
+		expect(text(tall)).toBe("3 项变更 · 修改 3 +180/-0 · Ctrl+O");
 	});
 
 	it("uses the live area's spare rows instead of folding a long edit preview", () => {
@@ -457,7 +461,7 @@ describe("CompactFileDiff live rendering", () => {
 		});
 		const shown = text(live);
 		expect(shown).toContain("large-file.ts");
-		expect(shown).toContain("Diff preview omitted");
+		expect(shown).toContain("已省略差异预览");
 		const rebuilt = makeDiff(() => 10, [prompt, result]);
 		rebuilt.restore([prompt, result]);
 		expect(text(rebuilt)).toBe(shown);

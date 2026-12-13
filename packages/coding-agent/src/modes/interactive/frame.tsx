@@ -630,7 +630,12 @@ export class AppFrame {
 			.slot("attachments")
 			.set(() => (this.shell.native() ? undefined : <ComposerChips composer={this.composer} />));
 		dock.slot("editorGap").set(() => (
-			<Show when={() => !hud.status.compact() || this.shell.size().rows >= 18}>
+			<Show
+				when={() =>
+					!hud.status.compact() ||
+					(this.shell.size().rows >= 18 && (!hud.todo.window() || hud.widgets.above().length > 0))
+				}
+			>
 				<EditorGap
 					widgets={hud.widgets}
 					statusOccupied={() => hud.status.occupied() || (!hud.status.compact() && hud.jobs.visible().length > 0)}

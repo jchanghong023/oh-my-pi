@@ -139,6 +139,31 @@ function paintCompactRows(theme: Theme, terms: readonly CompactRowTerm[]): strin
 }
 
 describe("CompactDock row layout", () => {
+	it("keeps the duration at the right edge for a long command and a short file target", () => {
+		const base = {
+			tag: "tool",
+			text: "echo " + "x".repeat(200),
+			tagWidth: 6,
+			pad: true,
+			tone: "muted",
+			detailTone: "dim",
+			animated: false,
+			icon: "status.success",
+		} as const;
+		const clock = "08:50:00";
+		const rows = paintCompactRows(loadThemeSync("dark"), [
+			{ ...base, tool: { clock, name: "bash", took: "123ms" } },
+			{
+				...base,
+				text: "main.ts",
+				tool: { clock, name: "edit", file: { path: "main.ts", suffix: "" }, took: "1.2s" },
+			},
+		]);
+		expect(rows.map(row => visibleWidth(row))).toEqual([80, 80]);
+		expect(rows[0]).toMatch(/… +123ms$/);
+		expect(rows[1]).toMatch(/main\.ts +1\.2s$/);
+	});
+
 	it.each([
 		["unicode", loadThemeSync("dark"), 2],
 		["ascii", loadThemeSync("dark", { symbolPreset: "ascii" }), 3],
@@ -192,7 +217,10 @@ describe("CompactDock row layout", () => {
 
 		const rows = paintCompactRows(theme, terms);
 		const columnOf = (row: string, value: string) => visibleWidth(row.slice(0, row.indexOf(value)));
-		const tagStarts = rows.map((row, index) => columnOf(row, terms[index]!.tag));
+		const tagStarts = rows.map((row, index) =>
+			columnOf(row, terms[index]!.tag === "think" ? "思考" : terms[index]!.tag),
+		);
+		expect(new Set(rows.map((row, index) => columnOf(row, terms[index]!.text))).size).toBe(1);
 		expect(new Set(tagStarts).size).toBe(1);
 		expect(tagStarts[0]).toBeGreaterThan(0);
 
@@ -327,6 +355,14 @@ describe("CompactDock six-row content", () => {
 		expect(tools[1]?.icon).toBe("status.success");
 	});
 
+	it("does not invent an elapsed span for a group with a missing start", () => {
+		const { dock, context } = makeDock({});
+		const pending = presentTool(context, "bash", { command: "echo first" });
+		pending.updateResult({ content: [], isError: false }, false, pending.call!.id, 20);
+		finish(presentTool(context, "bash", { command: "echo next" }));
+		expect(dock.render(120).find(row => row.tool?.name === "bash ×2")?.tool?.took).toBe("—");
+	});
+
 	it("keeps the most recently finished tools even when the first parallel call finishes last", () => {
 		const { dock, context } = makeDock({});
 		const calls = Array.from({ length: 5 }, (_, index) =>
@@ -340,6 +376,7 @@ describe("CompactDock six-row content", () => {
 		const before = dock.render(120).filter(row => row.tag === "tool");
 		expect(before.map(row => row.text)).toEqual(["echo 1"]);
 		expect(before[0]?.tool?.name).toBe("bash ×5");
+		expect(before[0]?.tool?.took).toBe("14ms");
 		expect(before.every(row => row.animated !== true && row.icon === "status.success")).toBe(true);
 
 		context.setToolActivity("detailed");
@@ -418,18 +455,27 @@ describe("CompactDock tool summaries", () => {
 		expect(row()?.iconRunning).toBe(false);
 	});
 
-	it("uses a Magic edit's real target for both the action and tool rows", () => {
-		const { dock, context } = makeDock({});
+	it("shows a Magic edit target once and restores the action detail if jobs displace the tool", () => {
+		let jobs = snapshot([]);
+		const { dock, context } = makeDock({ jobs: () => jobs });
 		const args = {
 			input: "# actual.ts\nDescribe the change.\n```\n*** Update File: example.ts\n# example2.ts\n```",
 			i: "Update the example text",
 		};
 		const pending = presentTool(context, "edit", args);
 		dock.observe({ type: "tool_execution_start", toolCallId: pending.call!.id, toolName: "edit", args });
+		const visible = dock.render(120);
+		expect(visible.find(row => row.tag === "tool")?.text).toContain("actual.ts");
+		expect(visible.find(row => row.tag === "omp")?.text).not.toContain("actual.ts");
+		jobs = snapshot(["1", "2", "3", "4"].map(id => job(id)));
 		const action = dock.render(120).find(row => row.tag === "omp")?.text;
 		expect(action).toContain("actual.ts");
 		expect(action).not.toContain("example.ts");
 
+		jobs = snapshot(
+			[],
+			jobs.running.map(item => ({ ...item, status: "completed", endTime: 2 })),
+		);
 		finish(pending, { details: { path: "actual.ts" } });
 		const summary = dock.render(120).find(row => row.tool?.name === "edit")?.text;
 		expect(summary).toBe("actual.ts · Update the example text");
@@ -539,9 +585,11 @@ describe("CompactDock thinking summary", () => {
 
 	it("keeps a complete recent sentence or both ends rather than a lone wrapped word", () => {
 		const { dock } = makeDock({ messages: [reasoning(`${"Long explanation ".repeat(8)}blocking.`)] });
-		expect(dock.render(60)[0]?.text).toMatch(/^Long explanation.*….*blocking\.$/);
+		expect(dock.render(60)[0]?.text).toMatch(/^Long explanation.* … .*blocking\.$/);
 		dock.restore([reasoning(`${"Existing context ".repeat(6)}done. Checking the final change.`)]);
 		expect(dock.render(60)[0]?.text).toBe("Checking the final change.");
+		dock.restore([reasoning("上一步已完成。\n正在检查配置文\n件。")]);
+		expect(dock.render(60)[0]?.text).toBe("正在检查配置文件。");
 	});
 	it("keeps only valid streamed summaries while thinking bodies are hidden", () => {
 		const { dock } = makeDock({
@@ -623,12 +671,12 @@ describe("CompactDock lifecycle", () => {
 					isError: false,
 					timestamp: 2000,
 				},
-				{ ...assistant, content: [{ type: "text", text: "Tests passed." }], timestamp: 3000 },
+				{ ...assistant, content: [{ type: "text", text: "Tests passed." }], timestamp: 2000, completedAt: 3000 },
 			],
 		});
 
 		const action = ui.children(ui.node("row", "0-omp")).find(node => node.id.endsWith("/detail"));
-		expect(action?.p.spans).toContainEqual(expect.objectContaining({ t: "Completed · 1 call · 2.0s" }));
+		expect(action?.p.spans).toContainEqual(expect.objectContaining({ t: "已完成 · 1 次调用 · 2.0s" }));
 	});
 
 	it("clears the summary, content rows, and retained tools", () => {
@@ -660,22 +708,22 @@ describe("CompactDock lifecycle", () => {
 		context.showWorking("compaction", spec);
 		context.hud.status.row.set({ kind: "working", spec });
 		const omp = dock.render(120).find(row => row.tag === "omp");
-		expect(omp?.text).toContain("Compacting context");
+		expect(omp?.text).toContain("正在压缩上下文");
 		expect(omp?.action).toBe("interrupt");
 
 		context.clearWorking("compaction");
 		context.hud.status.row.set(undefined);
 		dock.observe({ type: "manual_compaction_end", aborted: true });
-		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Compaction cancelled");
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("已取消压缩");
 
 		// Spotlight ends with no CompactionResult, like shake: success and skip are not failures.
 		dock.observe({ type: "auto_compaction_start", action: "spotlight" } as never);
 		dock.observe({ type: "auto_compaction_end", action: "spotlight", skipped: false, result: undefined } as never);
-		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Waiting for input");
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("等待输入");
 
 		dock.observe({ type: "auto_compaction_start", action: "spotlight" } as never);
 		dock.observe({ type: "auto_compaction_end", action: "spotlight", skipped: true, result: undefined } as never);
-		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Waiting for input");
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("等待输入");
 
 		dock.observe({ type: "auto_compaction_start", action: "spotlight" } as never);
 		dock.observe({
@@ -685,12 +733,12 @@ describe("CompactDock lifecycle", () => {
 			result: undefined,
 			errorMessage: "boom",
 		} as never);
-		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Failed: boom");
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("失败：boom");
 
 		dock.observe({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Provider unavailable" });
-		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Failed: Provider unavailable");
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("失败：Provider unavailable");
 		dock.observe({ type: "auto_retry_end", success: true, attempt: 2 });
-		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Waiting for input");
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("等待输入");
 	});
 
 	it("names the paused run's advisor wait instead of the model stage", () => {
@@ -709,14 +757,14 @@ describe("CompactDock lifecycle", () => {
 		};
 		dock.observe({ type: "agent_end", messages: [failed] } as never);
 		const omp = dock.render(120).find(row => row.tag === "omp");
-		expect(omp?.text).toContain("Failed: boom");
-		expect(omp?.text).toContain("to retry");
+		expect(omp?.text).toContain("失败：boom");
+		expect(omp?.text).toContain("重试");
 
 		dock.observe({
 			type: "agent_end",
 			messages: [{ ...failed, stopReason: "aborted", errorMessage: undefined }],
 		} as never);
-		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("Interrupted");
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("已中断");
 	});
 
 	it("sanitizes job labels before rendering", () => {

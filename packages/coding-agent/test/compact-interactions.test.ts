@@ -22,7 +22,7 @@ describe("compact replay with live user interaction", () => {
 		const hasFirst = (rows: string[]) => rows.some(row => /Edit:.*a\.txt/.test(row));
 		const hasLast = (rows: string[]) => rows.some(row => /Write:.*e\.txt/.test(row));
 		const hasSummary = (rows: string[]) =>
-			rows.some(row => row.includes("think") && row.includes("Initializing tasks"));
+			rows.some(row => row.includes("思考") && row.includes("Initializing tasks"));
 		let switched = false;
 		let paged = false;
 		let typed = false;
@@ -85,18 +85,18 @@ describe("compact replay with live user interaction", () => {
 			expect(finalScreen()).not.toMatch(/(?:Edit|Write):/);
 			expect(finalScreen()).toContain("sample.txt · Ctrl+O");
 			expect(finalScreen()).not.toContain("TODO");
-			expect(finalScreen()).toContain("Completed");
+			expect(finalScreen()).toContain("已完成");
 			expect(compactRows()).toBe(4);
 			term.feed("\x1bOS");
-			await term.waitFor(rows => rows.some(row => row.includes("Tools 1/")));
+			await term.waitFor(rows => rows.some(row => row.includes("工具 1/")));
 			capture.frame("individual calls");
 			term.press("pagedown");
-			await term.waitFor(rows => rows.some(row => row.includes("Tools 2/")));
+			await term.waitFor(rows => rows.some(row => row.includes("工具 2/")));
 			capture.frame("older calls");
 			term.press("pageup");
-			await term.waitFor(rows => rows.some(row => row.includes("Tools 1/")));
+			await term.waitFor(rows => rows.some(row => row.includes("工具 1/")));
 			term.feed("\x1bOS");
-			await term.waitFor(rows => rows.some(row => row.includes("Completed")));
+			await term.waitFor(rows => rows.some(row => row.includes("已完成")));
 			expect(finalScreen()).toContain(draft);
 			term.press("ctrl+o");
 			await term.waitFor(rows => rows.some(row => /Edit:|Write:/.test(row)));

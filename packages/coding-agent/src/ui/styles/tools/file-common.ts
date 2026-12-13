@@ -97,12 +97,16 @@ export function webLink(cx: Pick<PaintContext, "hyperlinks">, text: string, url:
 }
 
 /** `dir/` dim, `name` in the file-name color. */
-export function styledPath(theme: Theme, filePath: string): string {
+export function styledPath(theme: Theme, filePath: string, emphasize = false): string {
 	let end = filePath.length;
 	while (end > 0 && (filePath[end - 1] === "/" || filePath[end - 1] === "\\")) end--;
 	const cut = Math.max(filePath.lastIndexOf("/", end - 1), filePath.lastIndexOf("\\", end - 1)) + 1;
-	const name = theme.fg(FILE_NAME_COLOR, filePath.slice(cut));
-	return cut > 0 ? `${theme.fg("dim", filePath.slice(0, cut))}${name}` : name;
+	const name = emphasize
+		? theme.style("strong", theme.fg("text", filePath.slice(cut)))
+		: theme.fg(FILE_NAME_COLOR, filePath.slice(cut));
+	if (!cut) return name;
+	const directory = theme.fg("dim", filePath.slice(0, cut));
+	return (emphasize ? theme.style("faint", directory) : directory) + name;
 }
 
 /**

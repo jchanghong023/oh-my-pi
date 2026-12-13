@@ -133,6 +133,7 @@ export interface EditCard {
 
 /** `term.edit`: the cards, files still pending, and whether spinners turn. */
 export interface EditTerm {
+	readonly compact?: boolean;
 	readonly cards: readonly EditCard[];
 	readonly pending?: number;
 }

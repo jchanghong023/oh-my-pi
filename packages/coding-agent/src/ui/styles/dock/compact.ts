@@ -14,6 +14,7 @@ import { truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/wid
 import type { CompactRow } from "../../../modes/interactive/compact-dock-view";
 import { termOf } from "../messages/fill";
 import { recentActivityRow } from "../pickers/agent-hub";
+import { styledPath } from "../tools/file-common";
 import { frameInner, frameRows } from "../tools/frame";
 
 /** What the compact row's terminal look reads (`term` of `omp.compact.row`). */
@@ -47,23 +48,28 @@ function fileLine(
 ): string {
 	const { file, name, clock } = tool;
 	const { path, move, suffix } = file!;
-	const lead = `${cx.theme.fg(tone, icon)} ${cx.theme.fg("muted", name)} `;
+	const active = tone === "accent";
+	const title = cx.theme.fg(active ? "text" : tone, name);
+	const lead = `${cx.theme.fg(tone, icon)} ${active ? cx.theme.style("strong", title) : title} `;
 	let room = cx.width - visibleWidth(lead);
 	const arrow = move ? " → " : "";
 	const basename = (value: string) => value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1);
 	const first = visibleWidth(basename(path));
 	const last = move ? visibleWidth(basename(move)) : 0;
 	const names = first + last + visibleWidth(arrow);
-	const parent = /[^\\/]+[\\/][^\\/]+$/.exec(path)?.[0];
-	const minPath = !move && parent && visibleWidth(parent) + 1 <= room ? visibleWidth(parent) + 1 : names;
-	const needed = minPath + visibleWidth(suffix);
-	if (room < needed + visibleWidth(tail)) tail = "";
+	const parent = !move && /[^\\/]+[\\/][^\\/]+$/.exec(path)?.[0];
+	const parentWidth = parent ? visibleWidth(parent) + Number(parent !== path) : names;
+	const suffixWidth = visibleWidth(suffix);
+	const needed = (parentWidth + suffixWidth <= room ? parentWidth : names) + suffixWidth;
+	if (room < names + suffixWidth + visibleWidth(tail)) tail = "";
 	room -= visibleWidth(tail);
 	const time = room >= needed + visibleWidth(clock) + 1 ? `${cx.theme.fg("dim", clock)} ` : "";
 	room -= visibleWidth(time);
-	const budget = Math.min(room, Math.max(minPath, room - visibleWidth(suffix)));
-	const fit = (value: string, cells: number) =>
-		truncateStart(value, cells, cells === visibleWidth(basename(value)) ? "" : "…");
+	const budget = Math.min(room, Math.max(names, room - suffixWidth));
+	const fit = (value: string, cells: number) => {
+		const shown = truncateStart(value, cells, cells === visibleWidth(basename(value)) ? "" : "…");
+		return active || tool.grouped ? styledPath(cx.theme, shown, true) : cx.theme.fg("muted", shown);
+	};
 	let target: string;
 	if (move) {
 		const cells = Math.max(0, budget - visibleWidth(arrow));
@@ -81,7 +87,9 @@ function fileLine(
 	} else {
 		target = fit(path, budget);
 	}
-	return truncate(time + lead + target + truncate(suffix, Math.max(0, room - visibleWidth(target))) + tail, cx.width);
+	const detail = truncate(suffix, Math.max(0, room - visibleWidth(target)));
+	const intent = active ? cx.theme.fg("text", detail) : cx.theme.fg("muted", detail);
+	return truncate(time + lead + target + intent, cx.width - visibleWidth(tail), "…", true) + tail;
 }
 
 function paintCompactRow(node: UiNode, cx: PaintContext): Block {
@@ -90,7 +98,7 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const tagWidth = term.tagWidth ?? 0;
 	const iconWidth = Math.max(1, term.iconWidth ?? 0);
-	const tagText = term.tag ?? "";
+	const tagText = term.tag === "think" ? "思考" : (term.tag ?? "");
 	const textValue = term.text ?? "";
 	const tone = term.tone ?? "muted";
 	const detailTone = term.detailTone ?? "text";
@@ -107,10 +115,12 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 	if (term.tool) {
 		const { clock, name, took, startedAt } = term.tool;
 		const elapsed = startedAt === undefined ? took : `${Math.max(0, Math.floor((cx.now(true) - startedAt) / 1000))}s`;
-		const tail = elapsed ? theme.fg("dim", ` ${elapsed}`) : "";
-		if (term.tool.file && visibleWidth(`${clock} ${iconPad}${icon} ${name} ${textValue}${tail}`) > cx.width) {
+		// A duration up to 59m59s keeps the same right edge on every tick.
+		const tail = elapsed ? theme.fg("muted", ` ${elapsed.padStart(6)}`) : "";
+		if (term.tool.file) {
 			return { rows: [fileLine(cx, tone, term.tool, iconPad + icon, tail)] };
 		}
+		const bodyWidth = Math.max(1, cx.width - visibleWidth(tail));
 		const row = recentActivityRow(
 			theme,
 			{
@@ -119,9 +129,12 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 				summary: textValue,
 				glyph: { text: `${iconPad}${icon}`, color: tone },
 			},
-			Math.max(1, cx.width - visibleWidth(tail)),
+			bodyWidth,
+			tone === "error" ? "error" : "muted",
+			tone === "muted" ? "muted" : undefined,
 		);
-		return { rows: [truncate(row + tail, cx.width)] };
+		const body = iconRunning ? theme.style("strong", row) : row;
+		return { rows: [truncate(body, bodyWidth, "…", true) + tail] };
 	}
 	const iconSlot = `${iconPad}${icon ? theme.fg(tone, icon) : ""} `;
 	const pad = term.pad === true ? " " : "";
@@ -134,7 +147,16 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 			? shimmerText(textValue, cx.now(true), "classic", shimmerTiers(theme))
 			: theme.fg(detailTone, textValue)
 		: "";
-	return { rows: [truncate(theme.fg(tone, lead) + text, cx.width)] };
+	const line = theme.fg(tone, lead) + text;
+	const current = term.tag === "omp" && detailTone !== "dim";
+	return {
+		rows: [
+			truncate(
+				current ? theme.style("strong", line) : term.tag === "think" ? theme.style("faint", line) : line,
+				cx.width,
+			),
+		],
+	};
 }
 
 function paintCompactBlock(node: UiNode, cx: PaintContext): Block {
@@ -145,14 +167,20 @@ function paintCompactBlock(node: UiNode, cx: PaintContext): Block {
 		const term = termOf<CompactRowTerm>(child);
 		return term.animated === true || term.iconRunning === true;
 	});
-	const head = termOf<CompactRowTerm>(children[0] ?? node).head ?? "Compact";
-	return {
-		rows: frameRows(cx.theme, cx.width, {
-			head,
-			sections: [{ lines: rows }],
-			border: live ? "accent" : "borderMuted",
-		}),
-	};
+	const first = termOf<CompactRowTerm>(children[0] ?? node);
+	const action = first.tag === "think" && children[1] ? termOf<CompactRowTerm>(children[1]) : first;
+	const idle = !live && action.tag === "omp" && action.detailTone === "dim";
+	const head = first.head ?? "紧凑";
+	const framed = frameRows(cx.theme, cx.width, {
+		head: idle ? cx.theme.fg("dim", head) : head,
+		sections: [{ lines: rows }],
+		border: live ? "accent" : "dim",
+	});
+	if (idle) {
+		framed[0] = cx.theme.style("faint", framed[0]!);
+		framed[framed.length - 1] = cx.theme.style("faint", framed.at(-1)!);
+	}
+	return { rows: framed };
 }
 
 defineRolePainter("row", "omp.compact.row", paintCompactRow);

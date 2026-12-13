@@ -7969,9 +7969,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		cfgDisplayToolActivity.set(this.settings, mode);
 		if (changed) this.shell.host?.replayHistory();
 		this.showStatus(
-			isCleanTranscript(mode)
-				? `Display mode: ${mode}${mode === "compact" ? "; tool details: /display detailed" : ""}`
-				: `Tool activity: ${mode}`,
+			mode === "compact"
+				? "已切换到紧凑模式 · 查看工具详情：/display detailed"
+				: isCleanTranscript(mode)
+					? `Display mode: ${mode}`
+					: `Tool activity: ${mode}`,
 		);
 	}
 

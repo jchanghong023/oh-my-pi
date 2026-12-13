@@ -20,7 +20,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { nodePlain, nodeStyle } from "./agent-common";
-import { diagnosticsRows, fileLink, sectionDiagnostics, wrapGutterRow } from "./file-common";
+import { diagnosticsRows, fileLink, styledPath, sectionDiagnostics, wrapGutterRow } from "./file-common";
 import { bracketed, expandHint, frameInner, frameRows, isActive, spinnerGlyph, statusIcon } from "./frame";
 import { defineToolLook, type ToolProps, toolProps } from "./look";
 
@@ -112,13 +112,14 @@ function fileHead(cx: PaintContext, props: ToolProps, term: WriteTerm): string {
 		term.compactPath === undefined
 			? rawPath
 			: truncateStart(term.compactPath, cx.width - 7 - visibleWidth(`${glyph} Write: ${icon} `));
-	let description = `${icon} ${path ? fileLink(cx, theme.fg("accent", path), term.link) : theme.fg("toolOutput", "…")}`;
+	let description = `${icon} ${path ? fileLink(cx, term.compactPath === undefined ? theme.fg("accent", path) : styledPath(theme, path, true), term.link) : theme.fg("toolOutput", "…")}`;
 	if (!term.call && !failed) {
 		const lines = props.meta?.[0];
 		if (lines !== undefined) description += theme.fg("dim", ` · ${typeof lines === "string" ? lines : ""}`);
-		if (term.executable) description += `${theme.fg("dim", " · ")}${theme.fg("success", "made executable!")}`;
+		if (term.executable)
+			description += `${theme.fg("dim", " · ")}${theme.fg("success", term.compactPath === undefined ? "made executable!" : "已设为可执行")}`;
 	}
-	const title = `${theme.fg("accent", "Write")}: ${theme.fg("muted", description)}`;
+	const title = `${theme.fg(term.compactPath === undefined ? "accent" : "text", "Write")}: ${theme.fg("muted", description)}`;
 	return glyph ? `${glyph} ${title}` : title;
 }
 

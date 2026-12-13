@@ -301,11 +301,12 @@ function workingIntentLabel(intent: unknown): string | undefined {
 /** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
 const ASYNC_WAIT_LISTED_IDS = 3;
 
-function describeWaitedIds(ids: readonly string[], noun: string): string | undefined {
+function describeWaitedIds(ids: readonly string[], noun: string, compactNoun?: string): string | undefined {
 	if (ids.length === 0) return undefined;
-	if (ids.length === 1) return `${noun} ${ids[0]}`;
+	if (ids.length === 1) return `${compactNoun ?? noun} ${ids[0]}`;
 	const listed = ids.slice(0, ASYNC_WAIT_LISTED_IDS).join(", ");
 	const more = ids.length > ASYNC_WAIT_LISTED_IDS ? ` +${ids.length - ASYNC_WAIT_LISTED_IDS}` : "";
+	if (compactNoun) return `${compactNoun} ${listed}${more}`;
 	return `${ids.length} ${noun}s: ${listed}${more}`;
 }
 
@@ -314,17 +315,19 @@ function describeWaitedIds(ids: readonly string[], noun: string): string | undef
  * jobs, child agents, queued results or peer messages); short enough for a
  * narrow terminal.
  */
-function formatAsyncWaitLabel(sources: WakeSources | undefined): string {
+function formatAsyncWaitLabel(sources: WakeSources | undefined, compact = false): string {
 	const parts = [
-		describeWaitedIds(sources?.jobs ?? [], "background job"),
-		describeWaitedIds(sources?.agents ?? [], "agent"),
+		describeWaitedIds(sources?.jobs ?? [], "background job", compact ? "后台任务" : undefined),
+		describeWaitedIds(sources?.agents ?? [], "agent", compact ? "子代理" : undefined),
 	].filter(part => part !== undefined);
+	if (compact) return parts.length ? `等待${parts.join("；")}` : sources?.queued ? "正在接收排队结果" : "等待后台任务";
 	if (parts.length > 0) return `Waiting for ${parts.join("; ")}`;
 	return sources?.queued ? "Delivering queued results" : "Waiting for background work";
 }
 
 /** Working-row text while the primary loop is parked until its advisors catch up on review. */
-function formatAdvisorWaitLabel(advisors: readonly string[]): string {
+function formatAdvisorWaitLabel(advisors: readonly string[], compact = false): string {
+	if (compact) return describeWaitedIds(advisors, "advisor", "等待顾问审查 ·") ?? "等待顾问审查";
 	const named = describeWaitedIds(advisors, "advisor");
 	return named ? `Waiting for review by ${named}` : "Waiting for advisor review";
 }
@@ -549,8 +552,8 @@ export class EventController {
 	 * (`advisor`, until `advisor_catchup_end`).
 	 */
 	#waitPhase: "async" | "advisor" | undefined;
-	/** The `advisor` wait's row text. */
-	#advisorWaitLabel = "";
+	/** Keep names so switching display mode can reformat the wait label. */
+	#waitingAdvisors: readonly string[] = [];
 	/**
 	 * The user ended a wait on outside work ({@link stopAwaitingAsyncWork}): the
 	 * run's next `agent_end` is a user interrupt, though its messages are the
@@ -3454,7 +3457,7 @@ export class EventController {
 
 	#showAdvisorWaitLabel(): void {
 		this.ctx.ensureWorkingRow();
-		this.ctx.setWorkingMessage(this.#advisorWaitLabel);
+		this.ctx.setWorkingMessage(formatAdvisorWaitLabel(this.#waitingAdvisors));
 	}
 
 	/** The loop is parked until its advisors catch up: the row names that wait, not the last work. */
@@ -3465,7 +3468,7 @@ export class EventController {
 	#showAdvisorWait(advisors: readonly string[]): void {
 		if (this.ctx.session.isAborting) return;
 		this.#waitPhase = "advisor";
-		this.#advisorWaitLabel = formatAdvisorWaitLabel(advisors);
+		this.#waitingAdvisors = advisors;
 		this.#showAdvisorWaitLabel();
 	}
 
@@ -3516,11 +3519,12 @@ export class EventController {
 	/** What a paused run awaits — outside work or advisor review — for the compact dock's waiting row. */
 	get asyncWaitLabel(): string | undefined {
 		const { session, viewSession } = this.ctx;
-		if (this.#waitPhase === "advisor") return this.#advisorWaitLabel || undefined;
+		const compact = this.ctx.displayMode === "compact";
+		if (this.#waitPhase === "advisor") return formatAdvisorWaitLabel(this.#waitingAdvisors, compact);
 		if (!this.#viewAwaitingAsyncWork()) return undefined;
 		if (viewSession === session)
-			return this.#waitPhase === "async" ? formatAsyncWaitLabel(session.wakeSources) : undefined;
-		return formatAsyncWaitLabel(isLocalAgentSession(viewSession) ? viewSession.wakeSources : undefined);
+			return this.#waitPhase === "async" ? formatAsyncWaitLabel(session.wakeSources, compact) : undefined;
+		return formatAsyncWaitLabel(isLocalAgentSession(viewSession) ? viewSession.wakeSources : undefined, compact);
 	}
 
 	/**

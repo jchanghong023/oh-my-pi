@@ -85,12 +85,13 @@ describe("compact terminal states", () => {
 		const failed = tool("out.ts");
 		expect(failed).toContain(glyph("status.error"));
 		expect(failed).not.toContain("disk full");
+		expect(color(failed, "write")).toEqual(color(failed, glyph("status.error")));
 		await dispatch({
 			type: "agent_end",
 			messages: [{ ...createAssistantMessage(""), stopReason: "error", errorMessage: "boom" }],
 		});
 		await mark("turn failure");
-		expect(omp()).toContain("Failed: boom");
+		expect(omp()).toContain("失败：boom");
 		expect(color(omp(), "omp")).toEqual(color(tool("out.ts"), glyph("status.error")));
 	});
 	scenario("cancellation stops the tool and offers a retry on an interrupted tail", async mark => {
@@ -102,15 +103,15 @@ describe("compact terminal states", () => {
 		Object.defineProperty(session, "hasAbortedToolCallTail", { configurable: true, value: true });
 		await dispatch({ type: "agent_end", messages: [{ ...createAssistantMessage(""), stopReason: "aborted" }] });
 		await mark("interrupted");
-		expect(omp()).toContain("Interrupted");
-		expect(omp()).toContain(`${keyLabel(currentTheme(), mode.keybindings.keysFor("app.retry")[0] ?? "f5")} to retry`);
+		expect(omp()).toContain("已中断");
+		expect(omp()).toContain(`${keyLabel(currentTheme(), mode.keybindings.keysFor("app.retry")[0] ?? "f5")} 重试`);
 		fixture.term.resize(40, 12);
 		await fixture.term.settle();
 		expect(omp()).toContain(keyLabel(currentTheme(), mode.keybindings.keysFor("app.retry")[0] ?? "f5"));
 		Reflect.deleteProperty(session, "hasAbortedToolCallTail");
 		await dispatch({ type: "agent_start" });
 		await mark("new run");
-		expect(omp()).not.toContain("to retry");
+		expect(omp()).not.toContain("重试");
 	});
 	scenario("retry countdown advances and disappears after recovery", async mark => {
 		const now = Date.now();
@@ -126,8 +127,8 @@ describe("compact terminal states", () => {
 			setSystemTime(now + elapsed);
 			await refresh();
 			await mark(`retry +${elapsed}ms`);
-			expect(omp()).toContain(`Retrying (1/3) in ${formatDuration(3000 - elapsed)}`);
-			expect(omp()).toContain("to cancel");
+			expect(omp()).toContain(`${formatDuration(3000 - elapsed)} 后重试 (1/3)`);
+			expect(omp()).toContain("取消");
 		}
 		fixture.term.resize(40, 12);
 		await fixture.term.settle();
@@ -135,13 +136,13 @@ describe("compact terminal states", () => {
 		expect(omp()).toContain(formatDuration(0));
 		await dispatch({ type: "auto_retry_end", success: true, attempt: 2 });
 		await mark("recovered");
-		expect(omp()).not.toContain("Retrying");
+		expect(omp()).not.toContain("重试");
 	});
 	scenario("animation follows a running tool, pauses the action on questions and freezes on success", async mark => {
 		const { mode, term } = fixture;
 		const finish = await begin("read", { path: "await.ts", i: "Inspect parser" });
 		await mark("reading");
-		expect(omp()).toContain("Reading");
+		expect(omp()).toContain("正在读取");
 		const spinner = () => currentTheme().symbols.spinnerFrames.find(frame => tool("await.ts").includes(frame));
 		const first = spinner();
 		expect(first).toBeDefined();
@@ -150,17 +151,17 @@ describe("compact terminal states", () => {
 		mode.statusLine.setAwaitingAnswer(true);
 		await refresh();
 		await mark("question");
-		expect(omp()).toContain("Waiting for your answer");
+		expect(omp()).toContain("等待你回答");
 		const waiting = omp();
-		const tone = color(waiting, "Waiting");
+		const tone = color(waiting, "等待");
 		const paused = spinner();
 		await term.waitFor(() => spinner() !== paused);
 		expect(omp()).toBe(waiting);
-		expect(color(omp(), "Waiting")).toEqual(tone);
+		expect(color(omp(), "等待")).toEqual(tone);
 		mode.statusLine.setAwaitingAnswer(false);
 		await refresh();
 		await mark("answered");
-		expect(omp()).toContain("Reading");
+		expect(omp()).toContain("正在读取");
 		await finish({});
 		await mark("success");
 		const settled = tool("await.ts");
@@ -180,6 +181,12 @@ describe("compact terminal states", () => {
 		const moved = tool("old.ts");
 		expect(moved).toContain("old.ts → new.ts");
 		expect(color(tool("obsolete.ts"), glyph("tool.delete"))).toEqual(color(moved, glyph("tool.move")));
+		const path = "长目录/非常长的配置目录/配置0.ts";
+		const update = await begin("edit", { path, i: "检查文件" });
+		await update({ op: "update", path });
+		term.resize(40, 12);
+		await term.settle();
+		expect(compact().join("\n")).toContain("配置0.ts · 检查文件");
 		term.resize(5, 60);
 		await term.waitFor(() => compact().length === 0);
 		await mark("too narrow");
@@ -191,8 +198,8 @@ describe("compact terminal states", () => {
 	scenario("compaction names the stop key and reports cancellation", async mark => {
 		await dispatch({ type: "auto_compaction_start", action: "context-full", reason: "threshold" });
 		await mark("compacting");
-		expect(omp()).toContain("Compacting");
-		expect(omp()).toContain("to cancel");
+		expect(omp()).toContain("正在压缩上下文");
+		expect(omp()).toContain("取消");
 		fixture.term.resize(40, 12);
 		await fixture.term.settle();
 		expect(omp()).toContain(keyLabel(currentTheme(), "escape"));
@@ -206,6 +213,6 @@ describe("compact terminal states", () => {
 			result: undefined,
 		});
 		await mark("cancelled");
-		expect(omp()).toContain("Compaction cancelled");
+		expect(omp()).toContain("已取消压缩");
 	});
 });

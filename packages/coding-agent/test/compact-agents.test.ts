@@ -141,6 +141,7 @@ describe("recorded compact agents", () => {
 					await mode.focusAgentSession(id);
 					await mode.shell.nextFrame();
 					capture.frame(id, frame.time);
+					expect(status().split("\n")[0]).toContain(`子代理 ${id}`);
 					const view = transcriptText(mode.shell, 160);
 					expect(view).toContain(id.endsWith("A") ? "agent-a" : "agent-b");
 					expect(view).not.toContain("实际执行完毕。三个代理");
@@ -149,6 +150,7 @@ describe("recorded compact agents", () => {
 				await mode.focusAgentSession(MAIN_AGENT_ID);
 				await mode.shell.nextFrame();
 				capture.frame("main", frame.time);
+				expect(status().split("\n")[0]).not.toContain("子代理");
 				expect(transcriptText(mode.shell, 160)).toContain("实际执行完毕。三个代理");
 			});
 			expect(concurrent).toBe(true);

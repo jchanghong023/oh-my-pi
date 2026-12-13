@@ -19,7 +19,7 @@ import {
 	jobResults,
 	type ToolResultFrame,
 } from "../session/transcript/tool-execution";
-import { DIFF_OMITTED_NOTICE, diffStats, type Operation } from "../tools/details/edit";
+import { diffStats, type Operation } from "../tools/details/edit";
 import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { resolveToCwd } from "../tools/path-utils";
 import { truncateHead } from "../tools/streaming-output";
@@ -29,11 +29,12 @@ import {
 	toolCommandDispatches,
 } from "../tools/tool-commands";
 import type { EditBodyPart, EditCard, EditTerm } from "../ui/tools/edit";
+import { countLines } from "../ui/tools/file-common";
 import { type WriteDetails, writePresenter } from "../ui/tools/write";
 import "../ui/styles/tools/block";
 import "../ui/styles/tools/edit";
 import "../ui/styles/tools/write";
-import { shortenPath } from "../utils/render-utils";
+import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { InteractiveModeContext } from "./types";
 
 /** A file change reported by a successful tool call in the current turn. */
@@ -93,11 +94,17 @@ export interface CompactDiffContext {
 	readonly hyperlinks: () => boolean;
 }
 
-export function compactDisplayPath(cwd: string, file: string): string {
+export function compactDisplayPath(cwd: string, file: string, full = false): string {
 	const relative = path.isAbsolute(file) ? path.relative(cwd, file) : file;
-	return replaceTabs(
+	const shown = replaceTabs(
 		sanitizeText(relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? shortenPath(file) : relative),
-	).replace(/[\r\n]+/g, " ");
+	)
+		.replace(/[\r\n]+/g, " ")
+		.replaceAll(path.sep, "/");
+	// Keep a parent for context. Expanded cards and F4 retain the full target.
+	if (full || visibleWidth(shown) <= TRUNCATE_LENGTHS.SHORT) return shown;
+	const tail = /[\\/][^\\/]+[\\/][^\\/]+[\\/]?$/.exec(shown);
+	return tail && tail.index > 0 ? "…" + tail[0] : shown;
 }
 
 function operationTitle(op: Operation | undefined): string {
@@ -515,9 +522,7 @@ export class CompactFileDiff {
 			return;
 		}
 		const { content, truncated } = truncateHead(args.content);
-		const note = truncated
-			? "Submitted text (truncated; final file was not recorded)"
-			: "Submitted text (final file was not recorded)";
+		const note = truncated ? "提交原文（已截断，未记录最终文件内容）" : "提交原文（未记录最终文件内容）";
 		this.#appendWrite(changes, target, content, details, note);
 	}
 
@@ -549,7 +554,7 @@ export class CompactFileDiff {
 						file,
 						preview.content,
 						details,
-						preview.truncated === true ? "Write preview truncated" : undefined,
+						preview.truncated === true ? "写入预览已截断" : undefined,
 					);
 				}
 				return;
@@ -698,19 +703,19 @@ export class CompactFileDiff {
 	}
 
 	/** Reuse the upstream card and its inline header style. */
-	#editCard(change: TurnToolDiff, cwd: string, headerOnly: boolean): EditCard {
+	#editCard(change: TurnToolDiff, cwd: string, view: CardView): EditCard {
 		const origin = change.sourcePath ?? change.path;
-		const inline = headerOnly || (!change.diffOmitted && (!change.diff || change.op === "delete"));
+		const inline = view === "header" || (!change.diffOmitted && (!change.diff || change.op === "delete"));
 		const body: EditBodyPart[] = inline
 			? []
 			: change.diffOmitted
-				? [{ k: "note", text: DIFF_OMITTED_NOTICE }]
+				? [{ k: "note", text: "变更过大，已省略差异预览" }]
 				: [{ k: "diff", diff: change.diff, path: origin }];
 		return {
 			kind: inline ? "inline" : "card",
 			title: change.move && !change.diff && change.op !== "delete" ? "Move" : operationTitle(change.op),
-			path: compactDisplayPath(cwd, origin),
-			rename: change.move ? compactDisplayPath(cwd, change.move) : undefined,
+			path: compactDisplayPath(cwd, origin, view === "expanded"),
+			rename: change.move ? compactDisplayPath(cwd, change.move, view === "expanded") : undefined,
 			link: {
 				path: path.resolve(cwd, origin),
 				rename: change.move ? path.resolve(cwd, change.move) : undefined,
@@ -749,7 +754,7 @@ export class CompactFileDiff {
 						// Compact owns the row budget: a fitted preview must not stop at the
 						// transcript's folded-diff cap while the live area still has room.
 						expanded: view !== "header",
-						edit: { cards: [this.#editCard(change, cwd, view === "header")] } satisfies EditTerm,
+						edit: { compact: true, cards: [this.#editCard(change, cwd, view)] } satisfies EditTerm,
 					},
 				});
 		const rows = node ? renderBlock(node, width, { env: staticEnvironment(theme, { hyperlinks }) }).rows : [];
@@ -770,10 +775,10 @@ export class CompactFileDiff {
 			role: "omp.tool.write",
 			name: "write",
 			status: "done",
-			meta: card.head?.meta,
+			meta: card.head?.meta?.length ? [`${countLines(write.content)} 行`] : undefined,
 			term: {
 				...card.term,
-				compactPath: compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), file),
+				compactPath: compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), file, view === "expanded"),
 				margin: false,
 				expanded,
 				previewNote: write.note,
@@ -804,9 +809,11 @@ export class CompactFileDiff {
 		}
 		const rows: string[] = [];
 		const navigation = !this.ctx.shell.native() && availableRows > 1;
+		const starts: number[] = [];
 		const ends: number[] = [];
 		for (const change of this.#batch) {
 			if (rows.length > 0 && availableRows > 2) rows.push("");
+			starts.push(rows.length);
 			rows.push(...this.#cardRows(change, bodyWidth, "expanded"));
 			ends.push(rows.length);
 		}
@@ -818,10 +825,22 @@ export class CompactFileDiff {
 		if (navigation && page.length) {
 			const index = ends.findIndex(last => last > this.#offset);
 			const change = this.#batch[index]!;
-			const file = compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), change.move ?? change.path);
-			const position = `${index + 1}/${ends.length} · ${this.#offset + 1}–${end}/${rows.length}`;
+			const file = compactDisplayPath(
+				this.ctx.viewSession.sessionManager.getCwd(),
+				change.move ?? change.path,
+				true,
+			);
+			const start = starts[index]!;
+			const stop = ends[index]!;
+			const local = `${Math.max(0, this.#offset - start) + 1}–${Math.min(end, stop) - start}/${stop - start}`;
+			const batch = ` · 整批 ${this.#offset + 1}–${end}/${rows.length}`;
+			const position = `${index + 1}/${ends.length} · ${local}`;
 			const hint = width >= 60 ? "PgUp/PgDn · Esc" : "Esc";
-			const tail = ` · ${position} · ${hint}`;
+			const fileTail = ` · ${position} · ${hint}`;
+			const tail =
+				ends.length > 1 && visibleWidth(path.basename(file) + fileTail + batch) <= width
+					? ` · ${position}${batch} · ${hint}`
+					: fileTail;
 			const label = truncateStart(file, width - visibleWidth(tail));
 			page.push(currentTheme().fg("muted", truncateStart(label + tail, width)));
 		}
@@ -833,13 +852,13 @@ export class CompactFileDiff {
 			let added = 0;
 			let removed = 0;
 			let known = 0;
-			const kinds = { Create: 0, Edit: 0, Delete: 0, Move: 0, Write: 0 };
+			const kinds = { 新增: 0, 修改: 0, 删除: 0, 移动: 0, 写入: 0 };
 			for (const change of this.#batch) {
-				if (change.write) kinds.Write++;
-				else if (change.move || (change.sourcePath && change.sourcePath !== change.path)) kinds.Move++;
-				else if (change.op === "create") kinds.Create++;
-				else if (change.op === "delete") kinds.Delete++;
-				else kinds.Edit++;
+				if (change.write) kinds.写入++;
+				else if (change.move || (change.sourcePath && change.sourcePath !== change.path)) kinds.移动++;
+				else if (change.op === "create") kinds.新增++;
+				else if (change.op === "delete") kinds.删除++;
+				else kinds.修改++;
 				if (!change.diff || change.diffOmitted) continue;
 				const stats = diffStats(change.diff);
 				added += stats.added;
@@ -849,7 +868,7 @@ export class CompactFileDiff {
 			const types = Object.entries(kinds)
 				.flatMap(([name, total]) => (total ? [this.#batch.length === 1 ? name : `${name} ${total}`] : []))
 				.join(" · ");
-			const lines = known ? ` +${added}/-${removed}${known < this.#batch.length ? " (partial)" : ""}` : "";
+			const lines = known ? ` +${added}/-${removed}${known < this.#batch.length ? "（部分统计）" : ""}` : "";
 			this.#stats = { types, lines };
 		}
 		const count = this.#batch.length;
@@ -864,7 +883,7 @@ export class CompactFileDiff {
 			const stats = visibleWidth(prefix + lines) + 8 <= room ? lines : "";
 			label = prefix + truncateStart(file, room - visibleWidth(prefix + stats)) + stats;
 		} else {
-			label = `${count} changes`;
+			label = `${count} 项变更`;
 			if (visibleWidth(`${label} · ${types}`) <= room) label += ` · ${types}`;
 			if (visibleWidth(label + lines) <= room) label += lines;
 		}
@@ -883,13 +902,11 @@ export class CompactFileDiff {
 		for (let index = count - 1; index >= hidden; index--) {
 			const room = remaining - (index - hidden);
 			const card = this.#cardRows(this.#batch[index]!, width, room === 1 ? "header" : "preview");
-			const gap = rows.length > 0 && card.length < room;
-			if (gap) rows.push("");
 			const shownRows = Math.min(room, card.length);
 			for (let row = shownRows - 1; row >= 0; row--) rows.push(card[row]!);
-			remaining -= shownRows + Number(gap);
+			remaining -= shownRows;
 		}
-		if (showOverflow) rows.push(theme.fg("muted", `+${hidden} more file${hidden === 1 ? "" : "s"}`));
+		if (showOverflow) rows.push(theme.fg("muted", `另有 ${hidden} 个文件`));
 		return rows.reverse();
 	}
 }

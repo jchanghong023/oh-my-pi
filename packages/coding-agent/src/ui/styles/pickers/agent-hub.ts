@@ -211,9 +211,16 @@ function glyphText(theme: Theme, glyph: HubGlyph | undefined): string {
  * One recent-activity row, `21:59:20 ✓ bash Checking repo states`, cut to `width`: the hub
  * inspector's rows, and the transcript's tool calls under `display.toolActivity: concise`.
  */
-export function recentActivityRow(theme: Theme, line: HubRecentLine, width: number): string {
-	const prefix = `${theme.fg("dim", line.clock)} ${glyphText(theme, line.glyph)} ${theme.fg("muted", oneLine(line.title, width))} `;
-	return `${prefix}${oneLine(line.summary, Math.max(1, width - visibleWidth(prefix)))}`;
+export function recentActivityRow(
+	theme: Theme,
+	line: HubRecentLine,
+	width: number,
+	titleTone = "muted",
+	summaryTone?: string,
+): string {
+	const prefix = `${theme.fg("dim", line.clock)} ${glyphText(theme, line.glyph)} ${theme.fg(titleTone, oneLine(line.title, width))} `;
+	const summary = oneLine(line.summary, Math.max(1, width - visibleWidth(prefix)));
+	return prefix + (summaryTone ? theme.fg(summaryTone, summary) : summary);
 }
 
 /** `claude-haiku ◒ high`, a fallback led by `fallback →`. */

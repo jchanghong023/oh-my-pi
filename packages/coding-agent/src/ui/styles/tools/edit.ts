@@ -20,7 +20,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { EditBodyPart, EditCard, EditTerm } from "../../tools/edit";
 import { displayPath } from "../../tools/file-common";
-import { diagnosticsRows, fileLink } from "./file-common";
+import { diagnosticsRows, fileLink, styledPath } from "./file-common";
 import { edgeRow, expandHint, PREVIEW_WINDOW_ROWS, spinnerGlyph } from "./frame";
 import { defineToolLook, toolProps } from "./look";
 
@@ -263,6 +263,7 @@ function headPath(path: string, max?: number): string {
 }
 
 interface PaintState {
+	readonly compact: boolean;
 	readonly cx: PaintContext;
 	readonly expanded: boolean;
 	readonly spinning: boolean;
@@ -302,19 +303,20 @@ function headRow(state: PaintState, card: EditCard, width: number): string {
 		suffix += ` ${theme.fg("dim", theme.symbols.symbol("format.bracketLeft"))}${parts.join(theme.fg("dim", "/"))}${theme.fg("dim", theme.symbols.symbol("format.bracketRight"))}`;
 	}
 	if (card.more) suffix += theme.fg("dim", ` (+${card.more} more)`);
+	const paintPath = (value: string) => (state.compact ? styledPath(theme, value, true) : theme.fg("accent", value));
 	const build = (max?: number): { text: string; pathWidth: number } => {
 		const icon = theme.fg("muted", theme.symbols.langIcon(languageFromPath(card.path) ?? "text"));
 		const primary = card.path ? headPath(card.path, max) : "…";
 		let paths = card.path
-			? fileLink(state.cx, theme.fg("accent", primary), card.link?.path, card.link?.line)
+			? fileLink(state.cx, paintPath(primary), card.link?.path, card.link?.line)
 			: theme.fg("toolOutput", primary);
 		let pathWidth = visibleWidth(primary);
 		if (card.rename !== undefined) {
 			const rename = headPath(card.rename, max);
-			paths += ` ${theme.fg("dim", "→")} ${fileLink(state.cx, theme.fg("accent", rename), card.link?.rename)}`;
+			paths += ` ${theme.fg("dim", "→")} ${fileLink(state.cx, paintPath(rename), card.link?.rename)}`;
 			pathWidth += visibleWidth(rename);
 		}
-		const title = `${theme.fg("accent", card.title)}: ${theme.fg("muted", `${icon} ${paths}`)}`;
+		const title = `${theme.fg(state.compact ? "text" : "accent", card.title)}: ${theme.fg("muted", `${icon} ${paths}`)}`;
 		return { text: `${glyph ? `${glyph} ` : ""}${title}${suffix}`, pathWidth };
 	};
 	const head = build();
@@ -384,7 +386,12 @@ const PHASE_BG: Record<EditCard["phase"], string> = {
 function cardRows(state: PaintState, card: EditCard, width: number): string[] {
 	const theme = state.cx.theme;
 	const head = headRow(state, card, width);
-	if (card.kind === "inline") return [truncate(head, width)];
+	if (card.kind === "inline")
+		return [
+			state.compact
+				? edgeRow(theme, width, theme.symbols.box.horizontal, theme.symbols.box.horizontal, head, "borderMuted")
+				: truncate(head, width),
+		];
 	const inner = Math.max(1, width - 2);
 	const lines: string[] = [];
 	for (const part of card.body) lines.push(...partRows(state, part, inner, width));
@@ -416,6 +423,7 @@ function paintEdit(node: UiNode, cx: PaintContext): Block {
 	const edit = term.edit as EditTerm | undefined;
 	if (!edit) return { rows: [] };
 	const state: PaintState = {
+		compact: edit.compact === true,
 		cx,
 		expanded: term.expanded === true,
 		spinning: term.spinning === true && props.status !== "cancelled",
