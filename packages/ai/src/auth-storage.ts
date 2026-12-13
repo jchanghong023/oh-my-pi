@@ -60,6 +60,7 @@ import type { UsageLogger } from "./usage";
 import { defaultRankingStrategy, defaultUsageProvider } from "./usage/registry";
 
 export { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "./auth/blocks";
+export { isProfileLocalCredential } from "./auth/profile-store";
 export {
 	CredentialRekeyError,
 	isSameOAuthAccount,

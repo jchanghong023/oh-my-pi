@@ -537,6 +537,7 @@ class DirResolver {
 	readonly rootDirs: Readonly<Record<XdgCategory, string>>;
 	readonly #agentDirs: Record<XdgCategory, string>;
 	readonly baseRootDirs: Readonly<Record<XdgCategory, string>>;
+	readonly defaultAgentDataDir: string;
 
 	// Memoized subdirectory paths, keyed by category first: one subdir string resolves to a different base per category.
 	readonly #rootCache: Record<XdgCategory | "config", Map<string, string>> = {
@@ -628,8 +629,10 @@ class DirResolver {
 			cache: xdgCache ?? this.agentDir,
 		};
 		const baseRoot = getBaseConfigRoot();
+		const baseData = resolveBase("XDG_DATA_HOME");
+		this.defaultAgentDataDir = baseData ?? path.join(baseRoot, "agent");
 		this.baseRootDirs = {
-			data: resolveBase("XDG_DATA_HOME") ?? baseRoot,
+			data: baseData ?? baseRoot,
 			state: resolveBase("XDG_STATE_HOME") ?? baseRoot,
 			cache: resolveBase("XDG_CACHE_HOME") ?? baseRoot,
 		};
@@ -1315,6 +1318,12 @@ export function getSecurityProjectDir(projectKey: string): string {
 /** Get the path to agent.db (SQLite database for settings and auth storage). */
 export function getAgentDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "agent.db", "data");
+}
+
+/** Named profiles share model logins, but not their agent database or explicit SDK stores. */
+export function getProfileCredentialDbPath(agentDir = getAgentDir()): string {
+	if (!activeProfile || agentDir !== dirs.agentDir) return getAgentDbPath(agentDir);
+	return path.join(dirs.defaultAgentDataDir, "agent.db");
 }
 
 /** Get the last-seen-changelog-version marker file (~/.omp/agent/last-changelog-version). */

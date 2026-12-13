@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Profiles now share the default profile’s local model logins. `/login` and `/logout` affect all profiles using them. Older profile-only logins are kept but ignored; sign in again once to share them.
 - Use `--profile` instead of `-P` and `/review` instead of `/minireview`. Removed `minireviewer`; Team now uses `reviewer` for risky changes.
 - Removed `/task-goal config` and additional review rounds. A queued goal can start after the first acceptance and cleanup.
 - Removed `/workspace`, `/minimal`, `/ultrathink`, `/orchestrate`, `/workflowz`, the `Alt+U` draft rewrite, and tool search and details in `/tree`. Branch navigation remains available.

@@ -106,7 +106,7 @@ import {
 	$env,
 	escapeXmlText,
 	formatDuration,
-	getAgentDbPath,
+	getProfileCredentialDbPath,
 	isBunTestRuntime,
 	isInteractiveHost,
 	isRecord,
@@ -12365,7 +12365,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!model) {
 				throw new PromptPreflightError(
 					"No model selected.\n\n" +
-						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}\n\n` +
+						`Use /login, set an API key environment variable, or create ${getProfileCredentialDbPath()}\n\n` +
 						"Then use /model to select a model.",
 				);
 			}
@@ -12376,7 +12376,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
 					companyModelCredentialError(model.provider, cfgDisabledProviders.get(this.settings)) ??
-						`No API key found for ${model.provider}.\n\nUse /login, set an API key environment variable, or create ${getAgentDbPath()}`,
+						`No API key found for ${model.provider}.\n\nUse /login, set an API key environment variable, or create ${getProfileCredentialDbPath()}`,
 				);
 			}
 

@@ -924,16 +924,16 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return { ...row, data: "" };
 	}
 
-	#activeRows(provider?: string): AuthRow[] {
+	#activeRows(provider?: string, include?: (provider: string) => boolean): AuthRow[] {
 		const rows = (provider ? this.#listActiveByProviderStmt.all(provider) : this.#listActiveStmt.all()) as AuthRow[];
-		return rows.map(row => this.#reveal(row));
+		return (include ? rows.filter(row => include(row.provider)) : rows).map(row => this.#reveal(row));
 	}
 
-	#disabledRows(provider?: string): DisabledAuthRow[] {
+	#disabledRows(provider?: string, include?: (provider: string) => boolean): DisabledAuthRow[] {
 		const rows = (
 			provider ? this.#listDisabledByProviderStmt.all(provider) : this.#listDisabledStmt.all()
 		) as DisabledAuthRow[];
-		return rows.map(row => this.#reveal(row));
+		return (include ? rows.filter(row => include(row.provider)) : rows).map(row => this.#reveal(row));
 	}
 
 	#credentialState(id: number): CredentialStateRow | null {
@@ -1801,9 +1801,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	// ─── AuthCredentialStore interface ──────────────────────────────────────
 
-	listAuthCredentials(provider?: string): StoredAuthCredential[] {
+	listAuthCredentials(provider?: string, include?: (provider: string) => boolean): StoredAuthCredential[] {
 		const results: StoredAuthCredential[] = [];
-		for (const row of this.#activeRows(provider)) {
+		for (const row of this.#activeRows(provider, include)) {
 			const credential = deserializeCredential(row);
 			if (!credential) continue;
 			results.push(toStoredAuthCredential(row, credential));
@@ -1823,9 +1823,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return results;
 	}
 
-	async listDisabledCredentials(provider?: string): Promise<DisabledCredentialSummary[]> {
+	async listDisabledCredentials(
+		provider?: string,
+		_signal?: AbortSignal,
+		include?: (provider: string) => boolean,
+	): Promise<DisabledCredentialSummary[]> {
 		const results: DisabledCredentialSummary[] = [];
-		for (const row of this.#disabledRows(provider)) {
+		for (const row of this.#disabledRows(provider, include)) {
 			const credential = deserializeCredential(row);
 			const summary: DisabledCredentialSummary = {
 				id: row.id,

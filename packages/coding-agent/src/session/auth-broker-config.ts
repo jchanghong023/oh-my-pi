@@ -39,7 +39,7 @@ import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
-import { getAgentDbPath, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getAgentDir, getProfileCredentialDbPath, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { combine, effectsSettings, type ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -174,7 +174,8 @@ export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null
  */
 export async function credentialStoreLabel(provider: string): Promise<string> {
 	const broker = await resolveAuthBrokerConfig();
-	if (!broker || providerDeviceBound(provider)) return getAgentDbPath();
+	if (!broker) return getProfileCredentialDbPath();
+	if (providerDeviceBound(provider)) return getAgentDbPath();
 	const local = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	try {
 		return local.listBrokerLocalProviders().includes(provider) ? getAgentDbPath() : `auth broker ${broker.url}`;
@@ -379,7 +380,7 @@ export async function discoverAuthStorage(
 /**
  * Create an AuthStorage instance.
  *
- * Default: local SQLite store at `<agentDir>/agent.db`.
+ * Default: local SQLite, with model logins shared across profiles.
  *
  * Broker mode: when `OMP_AUTH_BROKER_URL` is set, credentials are pulled from
  * a remote auth-broker over the wire. Refresh tokens never leave the broker;

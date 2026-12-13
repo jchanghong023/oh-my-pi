@@ -53,7 +53,9 @@ export const launchHelp = {
 			description: 'Agent name matched by rule `agents` scoping (default "main"); changes nothing else',
 		}),
 		"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a temp dir" }),
-		profile: Flags.string({ description: "Use an isolated profile for auth, sessions, settings, and caches" }),
+		profile: Flags.string({
+			description: "Isolate sessions, settings, and caches; share local model logins with default",
+		}),
 		alias: Flags.string({ description: "Create a shell shortcut for the selected profile and exit" }),
 		cwd: Flags.string({ description: "Directory to start in (overrides the launch cwd)" }),
 		mode: Flags.string({

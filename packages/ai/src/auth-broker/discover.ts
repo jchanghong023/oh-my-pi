@@ -14,6 +14,8 @@ import {
 	getAgentDir,
 	getAuthBrokerSnapshotCachePath,
 	getConfigRootDir,
+	getProfileCredentialDbPath,
+	getProfileRootDir,
 	isEnoent,
 	isRetryableStatus,
 	logger,
@@ -29,6 +31,7 @@ import {
 	DEFAULT_USAGE_RESERVE_PCT,
 	SqliteAuthCredentialStore,
 } from "../auth-storage";
+import { profileCredentialStore } from "../auth/profile-store";
 import type { CredentialEncryption } from "../auth/sqlite-credential-store";
 import * as AIError from "../error";
 import { AuthBrokerClient, type FetchSnapshotResult } from "./client";
@@ -639,8 +642,18 @@ async function openCredentialStore(
 		};
 	}
 
-	const store = await openLocalStore(agentDir, readConfig);
-	return { store, sourceLabel: options.sourceLabel ?? `local ${getAgentDbPath(agentDir)}` };
+	const dbPath = getProfileCredentialDbPath(agentDir);
+	const sourceLabel = options.sourceLabel ?? `local ${dbPath}`;
+	const local = await openLocalStore(agentDir, readConfig);
+	if (dbPath === getAgentDbPath(agentDir)) return { store: local, sourceLabel };
+	try {
+		const defaultDir = path.join(getProfileRootDir(undefined), "agent");
+		const shared = await openLocalStore(defaultDir, authSettingsReader({ agentDir: defaultDir }), dbPath);
+		return { store: profileCredentialStore(local, shared), sourceLabel };
+	} catch (error) {
+		local.close();
+		throw error;
+	}
 }
 
 /** Names the broker actually contacted, without resolving its configuration again on failure. */
@@ -665,10 +678,14 @@ export function openLocalAuthCredentialStore(agentDir: string = getAgentDir()): 
 	return openLocalStore(agentDir, authSettingsReader({ agentDir }));
 }
 
-async function openLocalStore(agentDir: string, readConfig: ReadAuthSettings): Promise<SqliteAuthCredentialStore> {
+async function openLocalStore(
+	agentDir: string,
+	readConfig: ReadAuthSettings,
+	dbPath = getAgentDbPath(agentDir),
+): Promise<SqliteAuthCredentialStore> {
 	const env = $env.OMP_AUTH_ENCRYPT;
 	const encrypt: CredentialEncryption = env ? parseFlag(env) : ((await readConfig()).encrypt ?? "auto");
-	return SqliteAuthCredentialStore.open(getAgentDbPath(agentDir), { encrypt });
+	return SqliteAuthCredentialStore.open(dbPath, { encrypt });
 }
 
 /**

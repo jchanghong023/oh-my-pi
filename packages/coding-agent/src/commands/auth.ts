@@ -20,7 +20,7 @@ import {
 	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
-import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
+import { openAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
@@ -270,7 +270,7 @@ export default class Auth extends Command {
 		}
 
 		if (action === "export") {
-			const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
+			const { store } = await openAuthCredentialStore({ brokerConfig: null });
 			let data: AuthExport;
 			try {
 				data = exportAuthCredentials(store);
@@ -306,7 +306,7 @@ export default class Auth extends Command {
 			process.exitCode = 1;
 			return;
 		}
-		const store = await openLocalAuthCredentialStore();
+		const { store } = await openAuthCredentialStore({ brokerConfig: null });
 		try {
 			const summary = await importAuthCredentials(store, data);
 			process.stderr.write(
