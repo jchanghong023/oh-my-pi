@@ -855,7 +855,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const sessionEnv = options?.gitGuard
 		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
 		: shellEnv;
-	const probeModules = isCompanyOffline() && (options?.useUserShell !== true || bashShell);
+	const probeModules = bashShell && isCompanyOffline();
 	const requestedTimeoutMs = options?.timeout;
 	const deadlineTimeoutMs = requestedTimeoutMs === 0 ? undefined : Math.max(1_000, requestedTimeoutMs ?? 300_000);
 	const explicitTimeoutMs =
@@ -900,10 +900,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	try {
 		// Key by the site initializer, not the generated file: a recovered snapshot
 		// is for new shells, not a reason to replace a live shell with user state.
-		const modulesKey =
-			probeModules && bashShell
-				? buildSessionKey(shell, prefix, OFFLINE_MODULES_INIT, sessionEnv, options?.sessionKey, minimizer)
-				: undefined;
+		const modulesKey = probeModules
+			? buildSessionKey(shell, prefix, OFFLINE_MODULES_INIT, sessionEnv, options?.sessionKey, minimizer)
+			: undefined;
 		// A session that already loaded Modules keeps its key even while the shared disk
 		// stops answering, so its loaded environment never flips away. One that never
 		// loaded does not take that key: a first read failure must stay recoverable, per

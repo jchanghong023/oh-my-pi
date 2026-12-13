@@ -2,8 +2,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import type { OpenAICompletionsOptions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { stream } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEvent, Context, Model, RawSseEvent } from "@oh-my-pi/pi-ai/types";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	CodeAgentTokenCache,
 	getCodeAgentModels,
@@ -109,6 +112,56 @@ test("CodeAgent forwards raw thinking frames to request diagnostics", async () =
 	);
 	expect(events[0]).toMatchObject({ event: "chat.completion.chunk", data: thinking });
 });
+
+test.each([
+	[200, "stop", successSse(), "text/event-stream"],
+	[401, "error", PRIVATE_BODY, "text/plain"],
+] as const)(
+	"CodeAgent request debug captures the HTTP %i response through the provider adapter",
+	async (status, reason, body, contentType) => {
+		const model = { ...codeAgentModel(), baseUrl: "https://codeagent.test/v1" };
+		const previousHooks = getProviderHooks(model.provider);
+		const previousDebug = Bun.env.PI_REQ_DEBUG;
+		const previousCwd = process.cwd();
+		const dir = await TempDir.create("codeagent-request-debug-");
+		try {
+			process.chdir(dir.path());
+			restoreEnvValue("PI_REQ_DEBUG", "1");
+			// Use the public dispatcher to supply the shared transport to the actual
+			// adapter, while substituting the registry-backed credential cache.
+			const cache = new CodeAgentTokenCache(() => TOKEN_A);
+			setProviderHooks(model.provider, {
+				stream: (_model, ctx, options) => streamCodeAgent(model, ctx, options, cache),
+			});
+			const result = await stream(model, context, {
+				fetch: async () => new Response(body, { status, headers: { "content-type": contentType } }),
+			}).result();
+			expect(result.stopReason).toBe(reason);
+			if (status === 401) expect(result.errorMessage).toBe(AUTH_ERROR);
+
+			const files = await fs.promises.readdir(dir.path());
+			const dumps = files.filter(name => /^rr-session-\d+\.json$/.test(name));
+			expect(dumps).toHaveLength(1);
+			const requestName = dumps[0]!;
+			const request = await Bun.file(dir.join(requestName)).json();
+			expect(request).toMatchObject({
+				url: `${model.baseUrl}/chat/completions`,
+				method: "POST",
+				headers: { "x-auth-token": "[redacted]" },
+				body: { model: model.id, messages: [{ role: "user", content: "hello" }] },
+			});
+			const response = await Bun.file(dir.join(requestName.replace(/\.json$/, ".res.log"))).text();
+			const separator = response.indexOf("\r\n\r\n");
+			expect(response.slice(0, separator)).toMatch(new RegExp(`^HTTP ${status}\\b`));
+			expect(response.slice(separator + 4)).toBe(body);
+		} finally {
+			process.chdir(previousCwd);
+			restoreEnvValue("PI_REQ_DEBUG", previousDebug);
+			setProviderHooks(model.provider, previousHooks);
+			await dir.remove();
+		}
+	},
+);
 
 describe("CodeAgent credentials", () => {
 	test.skipIf(process.platform !== "win32")(

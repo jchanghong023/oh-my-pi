@@ -98,26 +98,6 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 		expect(await fs.readdir(tempDir)).toEqual([]);
 	});
 
-	it("records CodeAgent HTTP requests and error responses when request debug is enabled", async () => {
-		const model = testModel("openai-completions", "codeagent", "codeagent-debug-test", {
-			baseUrl: "https://codeagent.test",
-		});
-		const url = `${model.baseUrl}/v1/chat/completions`;
-		const responseBody = "provider error";
-		const fetchImpl = transportFetch(model, async () => new Response(responseBody, { status: 401 }));
-		const response = await fetchImpl(url, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(HI),
-		});
-		expect(await response.text()).toBe(responseBody);
-
-		const dump = await latestDump();
-		expect(dump.request).toMatchObject({ url, method: "POST", body: HI });
-		expect(dump.headers).toContain("HTTP 401");
-		expect(new TextDecoder().decode(dump.body)).toBe(responseBody);
-	});
-
 	it("records every fetch while the env flag is enabled", async () => {
 		let calls = 0;
 		const fetchImpl: FetchImpl = async () => {

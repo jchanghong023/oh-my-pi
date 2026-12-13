@@ -172,10 +172,21 @@ function activeProfile() {
 /** A path on the Linux shared-memory mount, which may be mounted `noexec`. */
 function isSharedMemoryPath(directory) {
 	if (process.platform !== "linux") return false;
-	let resolved = path.resolve(directory);
-	try {
-		resolved = fs.realpathSync(resolved);
-	} catch {}
+	const absolute = path.resolve(directory);
+	let resolved = absolute;
+	// The cache leaf need not exist on first use, but an ancestor can already
+	// redirect it through a symlink onto /dev/shm.
+	for (let ancestor = absolute; ; ) {
+		try {
+			const real = fs.realpathSync(ancestor);
+			resolved = ancestor === absolute ? real : path.join(real, path.relative(ancestor, absolute));
+			break;
+		} catch (error) {
+			const parent = path.dirname(ancestor);
+			if (error?.code !== "ENOENT" || parent === ancestor) break;
+			ancestor = parent;
+		}
+	}
 	const root = path.resolve(LINUX_SHARED_MEMORY_ROOT);
 	return resolved === root || resolved.startsWith(root + path.sep);
 }

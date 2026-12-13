@@ -204,6 +204,37 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		});
 	});
 
+	it("keeps the addon off shared memory when the symlinked XDG cache has no natives directory yet", () => {
+		delete process.env.OMP_CONFIG_ROOT;
+		const xdgCache = path.join(configRoot, "xdg-symlink");
+		const migratedRoot = path.join(xdgCache, "omp");
+		const nativesDir = path.join(migratedRoot, "natives");
+		shm.entries.set(path.normalize(migratedRoot), { mode: DIRECTORY_MODE | 0o700, uid: UID });
+		process.env.XDG_CACHE_HOME = xdgCache;
+		const realpath = fs.realpathSync;
+		const paths: { realpathSync(target: fs.PathLike): string } = fs;
+		const resolveSymlink = spyOn(paths, "realpathSync").mockImplementation(target => {
+			if (target === migratedRoot) return path.resolve(SHM_ROOT, "xdg-cache", "omp");
+			if (target === nativesDir || target === path.join(nativesDir, "custom")) {
+				throw Object.assign(new Error(`ENOENT: ${target}`), { code: "ENOENT" });
+			}
+			return realpath(target);
+		});
+
+		try {
+			const addonCacheDir = path.join(home, ".omp", "natives");
+			expect(offlineRoot.resolveNativeDirs()).toEqual({ nativesDir, addonCacheDir });
+			expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(addonCacheDir);
+
+			const override = path.join(nativesDir, "custom");
+			process.env.PI_NATIVES_DIR = override;
+			expect(offlineRoot.resolveNativeDirs()).toEqual({ nativesDir: override, addonCacheDir });
+			expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(addonCacheDir);
+		} finally {
+			resolveSymlink.mockRestore();
+		}
+	});
+
 	it("keeps an executable XDG cache root for the addon", () => {
 		delete process.env.OMP_CONFIG_ROOT;
 		process.env.OMP_OFFLINE = "1";

@@ -997,6 +997,23 @@ describe("executeBash", () => {
 		}
 	});
 
+	it("runs an offline non-Bash Agent command even when the Modules initializer is unresponsive", async () => {
+		const probe = Promise.withResolvers<void>();
+		mockModulesInit(() => probe.promise);
+		mockShellConfig(unix ? "/bin/sh" : "cmd.exe", { HOME: tempDir });
+		const sessionKey = `non-bash-modules-${crypto.randomUUID()}`;
+		try {
+			expect(await run("printf 'non-bash-ok\\n'", { sessionKey, timeout: 1_000 })).toMatchObject({
+				cancelled: false,
+				exitCode: 0,
+				output: "non-bash-ok\n",
+			});
+		} finally {
+			probe.resolve();
+			releaseShellSessions(sessionKey);
+		}
+	});
+
 	it.each(["abort", "timeout"] as const)(
 		"stops waiting for a stalled Modules access probe on %s without starting the command",
 		async reason => {
