@@ -499,6 +499,57 @@ describe("live Cursor focus recovery without another delta", () => {
 		...extra,
 	});
 
+	it.each([true, false])(
+		"shows submitted work in compact mode and preserves real interruptions (complete: %s)",
+		async complete => {
+			const data = { conclusion: "RESULT_START", evidence: `${"detail ".repeat(12)}RESULT_END` };
+			const call = toolCallMessage("submit", "yield", { key: 1, data });
+			const submitted: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: "submit",
+				toolName: "yield",
+				content: [text("Item 1 submitted.")],
+				details: { status: "success", type: ["item1"], data, complete },
+				isError: false,
+				timestamp: 3,
+			};
+			const stop = reply("", 4, {
+				content: [],
+				stopReason: "aborted",
+				errorMessage: "Request was aborted",
+				usage: { ...usage, input: 0, output: 0, totalTokens: 0 },
+			});
+			const messages: AgentMessage[] = [];
+			const { ctx, focus, worker } = createFixture(undefined, makeSession(messages, false));
+			ctx.syncDisplayMode("compact");
+			await focus.focusAgent("Worker");
+			await worker.emit({ type: "message_start", message: call });
+			await worker.emit({ type: "message_end", message: call });
+			await worker.emit({
+				type: "tool_execution_start",
+				toolCallId: submitted.toolCallId,
+				toolName: submitted.toolName,
+				args: { key: 1, data },
+				intent: undefined,
+			});
+			await worker.emit({
+				type: "tool_execution_end",
+				toolCallId: submitted.toolCallId,
+				toolName: submitted.toolName,
+				result: { content: submitted.content, details: submitted.details },
+				isError: false,
+			});
+			expect(rendered(ctx)).toContain("RESULT_END");
+			expect(count(ctx, "RESULT_START")).toBe(1);
+			await focus.unfocus();
+			messages.push(call, submitted, stop);
+			await focus.focusAgent("Worker");
+			expect(rendered(ctx)).toContain("RESULT_END");
+			expect(count(ctx, "RESULT_START")).toBe(1);
+			expect(rendered(ctx).includes("Operation aborted")).toBe(!complete);
+		},
+	);
+
 	it("repairs an early tool completion without remounting earlier answers, tools, or grouped reads on Tern", async () => {
 		const finished = (id: string, name: string, value: string): ToolResultMessage => ({
 			role: "toolResult",
@@ -1256,10 +1307,7 @@ describe("a focused subagent's shared context", () => {
 		const view = rendered(ctx);
 		expect(view.indexOf("shared context")).toBeGreaterThan(-1);
 		expect(view.indexOf("shared context")).toBeLessThan(view.indexOf("AUDIT_THE_PARSER"));
-		// Collapsed like the other summaries until the transcript is expanded.
-		expect(view).not.toContain("HARDEN_THE_TOKENIZER");
-		ctx.toolOutputExpanded = true;
-		expect(rendered(ctx)).toContain("HARDEN_THE_TOKENIZER");
+		expect(view).toContain("HARDEN_THE_TOKENIZER");
 
 		await focus.unfocus();
 		expect(rendered(ctx)).not.toContain("shared context");

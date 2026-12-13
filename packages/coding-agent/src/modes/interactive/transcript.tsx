@@ -149,6 +149,7 @@ export interface PresenterHost {
 	 */
 	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size">;
 	readonly viewSession: AgentViewSession;
+	readonly focusedSubagent?: boolean;
 	/** Current view's local obfuscator, when available. Not needed to mask unknown placeholders. */
 	readonly obfuscator?: () => SecretObfuscator | undefined;
 	readonly display: DisplayFlags;
@@ -888,6 +889,20 @@ export class TranscriptPresenter {
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
 		// (its result dated by history) does not hold (a rebuild would pin the transcript behind it).
 		const striking = spec.name === "todo" ? signal(false) : undefined;
+		// A submitted subagent answer occupies its own tool slot, even when activity is hidden.
+		const subagentYield = builtIn && spec.name === "yield" && this.#host.focusedSubagent;
+		const submitted = () => {
+			if (!subagentYield) return false;
+			const result = call.facts.result();
+			const details = result?.details;
+			return (
+				!call.facts.partial() &&
+				!result?.isError &&
+				isRecord(details) &&
+				details.status === "success" &&
+				details.data !== undefined
+			);
+		};
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
 			// The call is made outside the block's scope: it goes when the block does.
@@ -898,11 +913,11 @@ export class TranscriptPresenter {
 				onCleanup(() => clearTimeout(strikeEnd));
 			}
 			effect(() => {
-				const value = display.toolOutputExpanded();
+				const value = submitted() || display.toolOutputExpanded();
 				untrack(() => call.setExpanded(value));
 			});
 			effect(() => {
-				const value = display.toolActivity() !== "hidden";
+				const value = submitted() || display.toolActivity() !== "hidden";
 				untrack(() => call.setActivityVisible(value));
 			});
 			effect(() => {
@@ -924,7 +939,7 @@ export class TranscriptPresenter {
 				});
 			});
 			effect(() => {
-				const presentation = toolPresentation(answer(), display.toolActivity());
+				const presentation = toolPresentation(answer(), submitted() ? "detailed" : display.toolActivity());
 				untrack(() => call.setPresentation(presentation));
 			});
 			this.#watchPresentation(() => block, answer);

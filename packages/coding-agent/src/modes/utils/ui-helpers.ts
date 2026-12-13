@@ -25,6 +25,7 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
+import { GENERIC_ABORT_SENTINEL } from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { replyDisplayMessage, resultReplyKey, toolResultReplies } from "../../session/transcript/reply-write";
@@ -54,6 +55,7 @@ import {
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
+import { yieldItem } from "../../task/yield-sections";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
@@ -599,7 +601,7 @@ export class UiHelpers {
 		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
 		if (sharedContext) {
 			presentKeyedRow(ctx, `shared:${sharedContext}`, () =>
-				jsx(SharedContextBlock, { context: sharedContext, expanded: () => this.ctx.toolOutputExpanded }),
+				jsx(SharedContextBlock, { context: sharedContext, expanded: true }),
 			);
 		}
 		const toolStarts = toolExecutionStartTimes(entries);
@@ -751,6 +753,20 @@ export class UiHelpers {
 			if (resume || transcript.repairing) this.ctx.noteDisplayableThinkingContent(message);
 			if (message.role !== "toolResult") flushPendingUsage();
 			if (message.role === "assistant") {
+				// Older workers recorded an empty abort immediately after completing a workpool batch.
+				if (
+					message.stopReason === "aborted" &&
+					message.errorMessage === GENERIC_ABORT_SENTINEL &&
+					!message.content.length &&
+					!message.usage.totalTokens &&
+					ctx.viewSession !== this.ctx.session
+				) {
+					const previous = messages[i - 1];
+					if (previous?.role === "toolResult" && previous.toolName === "yield" && !previous.isError) {
+						const item = yieldItem(previous.details);
+						if (item?.status === "success" && item.complete) continue;
+					}
+				}
 				const timeline = splitAssistantMessageToolTimeline(message);
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {
 					linkTargets: assistantMessageLinkTargets(message, linkTargets),

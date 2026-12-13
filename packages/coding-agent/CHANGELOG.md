@@ -88,6 +88,7 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+- Subagent conversations show shared instructions and submitted answers without expanding tools, and no longer report normal completion as an interruption.
 - After a failed history switch, `/task-goal` resumes checking new replies when you send another message.
 - Sending `/task-goal set` with Ctrl+Enter after removing audio preserves trailing whitespace.
 - OpenWiki now explains when approval needs an interactive session instead of reporting that you declined.

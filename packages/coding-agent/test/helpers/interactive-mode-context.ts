@@ -570,6 +570,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		const built = ctx as unknown as InteractiveModeContext;
 		transcriptPresenter ??= new TranscriptPresenter({
 			shell,
+			get focusedSubagent() {
+				return built.viewSession !== built.session;
+			},
 			get viewSession() {
 				return built.viewSession;
 			},

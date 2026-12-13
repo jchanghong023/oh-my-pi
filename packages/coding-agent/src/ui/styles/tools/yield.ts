@@ -6,7 +6,7 @@ import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { displayLines } from "@oh-my-pi/pi-tui/text/sanitize";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { boxTint, liveMark, nodePlain, nodeStyle, styledLines, tintBox } from "./agent-common";
-import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, expandHint, moreLinesHint } from "./frame";
+import { bracketed, COLLAPSED_JSON, expandHint, moreLinesHint } from "./frame";
 import { defineToolLook, isExpanded, type ToolProps, toolProps } from "./look";
 
 /** Markdown source lines a collapsed box shows. */
@@ -32,7 +32,7 @@ export function statusBodyLines(node: UiNode, cx: PaintContext, expanded: boolea
 		const props = child.props() as { value?: unknown; text?: string };
 		switch (child.kind) {
 			case "json": {
-				const tree = jsonRows(theme, props.value, expanded ? EXPANDED_JSON : COLLAPSED_JSON);
+				const tree = jsonRows(theme, props.value, expanded ? { open: Infinity } : COLLAPSED_JSON);
 				lines.push(...tree.rows);
 				if (tree.cut) lines.push(expanded ? theme.fg("dim", "…") : expandHint(theme));
 				break;

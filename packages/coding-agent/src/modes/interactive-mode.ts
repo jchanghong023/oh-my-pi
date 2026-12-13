@@ -1955,6 +1955,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		};
 		this.#presenter = new TranscriptPresenter({
 			shell: this.shell,
+			get focusedSubagent() {
+				return host.viewSession !== host.session;
+			},
 			get viewSession() {
 				return host.viewSession;
 			},
