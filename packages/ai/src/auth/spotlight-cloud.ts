@@ -11,11 +11,16 @@ export function readSpotlightCloudApiKey(): string | undefined {
 	return Bun.env[SPOTLIGHT_CLOUD_KEY_ENV]?.trim() || undefined;
 }
 
-/** Do not use provider API-key overrides or a login from a private Stencil issuer. */
+/**
+ * Do not use provider API-key overrides or a login from a private Stencil issuer. `isDenied` marks logins whose
+ * account Cloud already refused: the first eligible login that is not denied is returned in stored order, and only
+ * when every eligible login is denied does the first one come back so the caller can surface its refusal.
+ */
 export async function resolveSpotlightCloudOAuth(
 	storage: AuthStorage,
 	sessionId?: string,
 	signal?: AbortSignal,
+	isDenied?: (accessToken: string) => boolean,
 ): Promise<OAuthAccess | undefined> {
 	const issuer = Bun.env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
 	if (issuer && issuer !== STENCIL_ISSUER) return undefined;
@@ -31,6 +36,7 @@ export async function resolveSpotlightCloudOAuth(
 		.map(entry => entry.id);
 	if (credentialIds.length === 0) return undefined;
 	const candidates = await storage.oauth.accessAll(STREAM_AUTH_PROVIDER, { signal }, sessionId, credentialIds);
+	let fallback: OAuthAccess | undefined;
 	for (const candidate of candidates) {
 		if (!candidate.ok || !matchesCloudIssuer(candidate.accessToken)) continue;
 		if (
@@ -40,7 +46,10 @@ export async function resolveSpotlightCloudOAuth(
 		) {
 			continue;
 		}
-		return candidate;
+		if (!isDenied) return candidate;
+		if (!isDenied(candidate.accessToken)) return candidate;
+		fallback ??= candidate;
 	}
-	return undefined;
+	// Every eligible login is denied: return the first so the caller can surface its refusal.
+	return fallback;
 }

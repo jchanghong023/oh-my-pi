@@ -2123,11 +2123,19 @@ const streamAnthropicOnce = (
 			let slowWaitAttempts = 0;
 			let sentSlow = false;
 			while (true) {
+				// A compaction transport projects another spec (and drops its compat)
+				// onto this stream: it streams only after summarizing the whole
+				// history, so the source model's idle allowance floors the tiered
+				// first-event budget. `idleTimeoutMs` already resolved a caller option
+				// or idle env var over it; a zero allowance adds no floor.
+				const transportIdleTimeoutMs = transport?.sourceModel.compat.streamIdleTimeoutMs;
 				const firstEventTimeoutMs =
 					options?.streamFirstEventTimeoutMs ??
 					getStreamFirstEventTimeoutMs(
 						idleTimeoutMs,
-						undefined,
+						transportIdleTimeoutMs !== undefined && transportIdleTimeoutMs > 0
+							? transportIdleTimeoutMs
+							: undefined,
 						providerRetryAttempt,
 						options?.streamIdleTimeoutMs !== undefined,
 					);
@@ -4429,10 +4437,6 @@ export function streamBedrockAnthropicCompaction(
 			? (options.anthropicPrefixMismatchBehavior ?? "drop_block")
 			: undefined;
 	const compactionOptions = { ...options };
-	// The projected Anthropic spec drops the Bedrock compat; carry its idle
-	// window into the stream so the first-event budget floors at the model's
-	// allowance instead of the retry-tier default.
-	compactionOptions.streamIdleTimeoutMs ??= sourceModel.compat.streamIdleTimeoutMs;
 	delete compactionOptions.toolChoice;
 	delete compactionOptions.fallbacks;
 	return streamAnthropicOnce(anthropicModel, context, compactionOptions, {

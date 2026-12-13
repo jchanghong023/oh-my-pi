@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Queued input withdrawn during request preparation no longer reaches the model or transcript, and other messages in the batch are prepared again with only the input still being delivered.
 - Fixed `scan` budget wrap-up failing with HTTP 400 on OpenCode Go after tool calls.
 
 ## [19.5.1] - 2026-12-11

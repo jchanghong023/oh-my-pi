@@ -13,6 +13,7 @@ import {
 	applyForkNetworkDefaults,
 	connectProxiedSocket,
 	getForkRuntimeTlsRejectUnauthorized,
+	getInstalledWindowsProxyForUrl,
 	getProxyForProvider,
 	getProxyForUrl,
 	installGlobalProxyFetch,
@@ -294,6 +295,59 @@ describe("installGlobalProxyFetch", () => {
 		expect(globalThis.fetch).toBe(before);
 		await fetch("https://api.anthropic.com/v1/oauth/token");
 		expect(calls[0].proxy).toBeUndefined();
+	});
+
+	it("serves the deferred retry's trigger request direct, then routes through the recovered proxy", async () => {
+		let reads = 0;
+		__setWindowsSystemProxyReader(() => {
+			reads++;
+			if (reads === 1) throw new Error("reg.exe unavailable");
+			return { http: PROXY, https: PROXY };
+		});
+		installGlobalProxyFetch();
+		const wrapped = globalThis.fetch;
+		const url = "https://api.anthropic.com/v1/oauth/token";
+		// The retry is not awaited: this request stays direct even though the
+		// registry read has recovered by the time the assertion runs.
+		await fetch(url);
+		expect(calls[0].proxy).toBeUndefined();
+		await fetch(url);
+		expect(calls[1].proxy).toBe(PROXY);
+		// Recovery updates the shared route for the non-fetch transports too,
+		// without replacing `globalThis.fetch` from inside a request.
+		expect(getInstalledWindowsProxyForUrl(new URL(url))).toBe(PROXY);
+		expect(globalThis.fetch).toBe(wrapped);
+	});
+
+	it("retries a failed startup read once in the background", async () => {
+		let reads = 0;
+		__setWindowsSystemProxyReader(() => {
+			reads++;
+			throw new Error("reg.exe unavailable");
+		});
+		installGlobalProxyFetch();
+		const url = "https://api.anthropic.com/v1/oauth/token";
+		// Concurrent requests during the retry share the one in-flight read.
+		await Promise.all([fetch(url), fetch(url), fetch(url)]);
+		// Startup read + one shared background retry, never one per request.
+		expect(reads).toBe(2);
+		expect(calls.map(call => call.proxy)).toEqual([undefined, undefined, undefined]);
+		expect(getInstalledWindowsProxyForUrl(new URL(url))).toBeUndefined();
+	});
+
+	it("stops reading once the background retry resolves no system proxy", async () => {
+		let reads = 0;
+		__setWindowsSystemProxyReader(() => {
+			reads++;
+			if (reads === 1) throw new Error("reg.exe unavailable");
+			return undefined;
+		});
+		installGlobalProxyFetch();
+		const url = "https://api.anthropic.com/v1/oauth/token";
+		await fetch(url);
+		await fetch(url);
+		expect(reads).toBe(2);
+		expect(calls.map(call => call.proxy)).toEqual([undefined, undefined]);
 	});
 
 	it("keeps a caller-supplied proxy so PI_PROXY_<PROVIDER> still wins", async () => {

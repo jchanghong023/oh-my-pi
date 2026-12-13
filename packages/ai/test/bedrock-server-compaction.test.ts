@@ -608,6 +608,25 @@ describe("Bedrock native compaction transport", () => {
 			});
 		}));
 
+	it("does not let the model idle window shadow an idle env setting", () =>
+		withFakeTimers(async () => {
+			const model = bedrockTestModel({ compat: { supportsServerCompaction: true, streamIdleTimeoutMs: 600_000 } });
+			await withEnv({ PI_STREAM_IDLE_TIMEOUT_MS: "1200000" }, async () => {
+				const { fetch, requestSignal } = gatedFetch([], { respond: false });
+				const pending = streamBedrock(model, BEDROCK_TEST_CONTEXT, {
+					bearerToken: "bedrock-test-token",
+					anthropicCompaction: {},
+					fetch,
+				});
+				const signal = await requestSignal;
+				// The user asked to wait 1200s; the model's 600s allowance must not cut it short.
+				vi.advanceTimersByTime(600_000);
+				expect(signal.aborted).toBe(false);
+				expectAbortsAfter(signal, 600_000);
+				expect((await pending.result()).stopReason).toBe("error");
+			});
+		}));
+
 	it.each([
 		["first-event", [], { streamFirstEventTimeoutMs: 20, streamIdleTimeoutMs: 0 }],
 		[

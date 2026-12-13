@@ -5,6 +5,7 @@
 ### Fixed
 
 - Embedding requests no longer inherit chat endpoints or keys. Only the official OpenRouter HTTPS origin is eligible for its managed credential when no explicit embedding key is set.
+- Recalling across several memory banks now sends one embedding request, so an overloaded provider is no longer retried once per bank.
 
 ## [19.5.1] - 2026-12-11
 

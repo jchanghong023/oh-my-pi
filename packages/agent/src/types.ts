@@ -39,6 +39,10 @@ export type StreamFn = (
 export interface QueuedMessagePreparation {
 	/** Append context after the originals; undefined stops this attempt, retaining originals unless explicitly removed. */
 	commit(): readonly AgentMessage[] | undefined;
+	/** Optional context immediately before an original input, evaluated after a successful commit. */
+	before?(message: AgentMessage): AgentMessage | undefined;
+	/** @internal Runs when some of this batch's originals actually reach a request or an accepted live send. */
+	onDelivered?(messages: readonly AgentMessage[]): void;
 }
 
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
@@ -397,6 +401,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 
 	/** Whether input is still owned by a queue and must be restored if a model call is aborted before it starts. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
+	/** @internal Whether a queued input was recalled; the loop drops it before the request opens. */
+	isWithdrawnQueuedMessage?: (message: AgentMessage) => boolean;
 
 	/**
 	 * Peeks whether steering messages are queued, without consuming them.
@@ -444,6 +450,18 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * unrecorded for the host to requeue.
 	 */
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
+	/** @internal Live steering the provider acknowledged; the host marks it delivered. */
+	onLiveSteeringAccepted?: (messages: readonly AgentMessage[]) => void;
+	/** @internal Live steering the provider declined; it belongs to the next request. */
+	onLiveSteeringDeferred?: (messages: readonly AgentMessage[]) => void;
+	/** @internal Input actually committed to a request; the host marks it delivered. */
+	onQueuedMessagesCommitted?: (messages: readonly AgentMessage[]) => void;
+	/** @internal Re-preparation after a partial recall, with helpers to re-anchor the rebuilt context. */
+	prepareRecalledQueuedMessages?: (
+		inputs: readonly AgentMessage[],
+		signal: AbortSignal | undefined,
+		insert: (anchor: AgentMessage, additional: readonly AgentMessage[], before?: boolean) => void,
+	) => Promise<void>;
 
 	/**
 	 * Peeks whether a queued IRC message should interrupt the running batch.

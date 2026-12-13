@@ -597,6 +597,51 @@ describe("queued message preparation", () => {
 		expect(sent(mock)).toEqual([["previous request"]]);
 	});
 
+	it("rebuilds a partially recalled batch in place, including its system prompt and sibling order", async () => {
+		const { agent, mock } = setup({ followUpMode: "all" });
+		const previous = user("first survivor");
+		const removed = user("withdrawn schedule");
+		const next = user("second survivor");
+		agent.setOnBeforeYield(() => {
+			agent.setOnBeforeYield(undefined);
+			agent.followUp(previous);
+			agent.followUp(removed);
+			agent.followUp(next);
+		});
+		agent.prepareQueuedMessages = messages => {
+			const text = userTexts(messages).join(", ");
+			return {
+				commit: () => {
+					agent.setSystemPrompt([text]);
+					return [user(`policy for ${text}`)];
+				},
+			};
+		};
+		const preparing = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		let calls = 0;
+		agent.addBeforeModelCallHook(async () => {
+			if (++calls !== 2) return;
+			preparing.resolve();
+			await resume.promise;
+		});
+		const running = agent.prompt("initial");
+		await preparing.promise;
+		try {
+			agent.dropPendingQueuedMessages(new Set([removed]));
+		} finally {
+			resume.resolve();
+			await running;
+		}
+
+		expect(sent(mock)).toEqual([
+			["initial"],
+			["initial", "first survivor", "second survivor", "policy for first survivor, second survivor"],
+		]);
+		expect(mock.calls[1]?.context.systemPrompt).toEqual(["first survivor, second survivor"]);
+		expect(agent.state.messages).not.toContain(removed);
+	});
+
 	it("a cancelled commit retains originals and unwinds instead of immediately preparing them again", async () => {
 		const { mock, agent } = setup();
 		let preparations = 0;

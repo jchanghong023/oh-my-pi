@@ -25,7 +25,7 @@ import { type Attached, Header, hostTitle, type PastSessions } from "./header";
 import { imageSize } from "./images";
 import { useModelList } from "./model-picker";
 import type { PanelSession, PanelSnapshot } from "./session";
-import { openCollabSession, openRpcSession } from "./sessions/index";
+import { openCollabSession, openRpcSession, overlayOpenKeepsCurrent } from "./sessions/index";
 import { SettingsSheet } from "./sheets/settings";
 import { type ShortcutDraft, ShortcutSheet } from "./sheets/shortcut";
 import { TeachSheet, teachPromptText, teachShots } from "./sheets/teach";
@@ -374,13 +374,19 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		[worker, show, updateConversation],
 	);
 
-	const openOverlayOwner = useCallback(async (): Promise<boolean> => {
-		const owner = await worker.request("takeOverlayOpen", { windowId }).catch(() => null);
-		if (owner === null) return false;
-		const current = sessionRef.current;
-		if (current?.kind !== "rpc" || current.id !== owner.sessionKey) openRpc(owner);
-		return true;
-	}, [openRpc, windowId, worker]);
+	const openOverlayOwner = useCallback(
+		async (tabId?: number): Promise<boolean> => {
+			const owner = await worker.request("takeOverlayOpen", { windowId }).catch(() => null);
+			if (owner === null) return false;
+			const current = sessionRef.current;
+			const tabIds = current === null ? undefined : conversationsRef.current[current.id]?.tabIds;
+			// Open means the chat working in the tab. The worker names its RPC owner; only a collaboration chat keeps
+			// a tab from the panel's own list, so a stale RPC conversation cannot outrank the worker.
+			if (!overlayOpenKeepsCurrent(current, tabIds, owner.sessionKey, tabId)) openRpc(owner);
+			return true;
+		},
+		[openRpc, windowId, worker],
+	);
 
 	/** Starts a panel session that takes `tabIds` over; with `resume`, it continues that session file. */
 	const startRpc = useCallback(
@@ -520,7 +526,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					break;
 				case "overlay": {
 					if (event.action === "open") {
-						if (event.windowId === windowId) void openOverlayOwner();
+						if (event.windowId === windowId) void openOverlayOwner(event.tabId);
 					} else {
 						const current = sessionRef.current;
 						if (current?.kind !== event.owner.kind || current.id !== event.owner.sessionKey) break;

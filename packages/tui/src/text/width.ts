@@ -294,9 +294,36 @@ export function wrap(text: string, width: number): string[] {
  * An empty line stays one empty row.
  */
 export function wrapChars(text: string, width: number): string[] {
+	width = Math.floor(width);
 	if (width <= 0) return [];
 	const rows: string[] = [];
 	for (const line of text.split("\n")) {
+		if (PRINTABLE_ASCII.test(line)) {
+			if (line.length <= width) rows.push(line);
+			else for (let start = 0; start < line.length; start += width) rows.push(line.slice(start, start + width));
+			continue;
+		}
+		// Unstyled records need no ANSI replay. Measure each cluster once and
+		// slice by its string index, never by rescanning the line for each row.
+		if (!line.includes("\x1b")) {
+			if (line.length * 3 <= width) {
+				rows.push(line);
+				continue;
+			}
+			let start = 0;
+			let cells = 0;
+			for (const { index, segment } of segmentGraphemes(line)) {
+				const next = visibleWidth(segment);
+				if (cells > 0 && cells + next > width) {
+					rows.push(line.slice(start, index));
+					start = index;
+					cells = 0;
+				}
+				cells += next;
+			}
+			rows.push(start === 0 ? line : line.slice(start));
+			continue;
+		}
 		const lineWidth = visibleWidth(line);
 		if (lineWidth === 0) {
 			rows.push(line);

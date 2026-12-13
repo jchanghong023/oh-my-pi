@@ -25,6 +25,8 @@
 - Windows system proxy routing now honors `ProxyOverride`, including `<local>`, without changing explicit proxy routes.
 - The Spotlight gateway uses a Stencil Cloud login or `STENCIL_CLOUD_API_KEY`. Generic Stencil and inbound gateway keys are not sent to Stencil Cloud.
 - Cross-origin redirects under the Windows system proxy no longer pass session-identifying headers, and redirects now replay supported request bodies from `Request` inputs instead of failing; bodies that cannot be replayed are still refused.
+- Anthropic compaction now honors the configured stream idle timeout before the first event instead of cutting the wait short.
+- Windows now retries a failed system-proxy registry read once in the background instead of delaying the triggering request.
 
 ## [19.5.1] - 2026-12-11
 

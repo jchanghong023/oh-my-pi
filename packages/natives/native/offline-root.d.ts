@@ -10,7 +10,10 @@ export function resolveXdgRoot(value: string | undefined, profile?: string): str
 export interface NativeDirs {
 	/** Grammar cache root; follows the intranet `/dev/shm` cache when active. */
 	nativesDir: string;
-	/** Addon cache root; never on `/dev/shm`, which may be mounted `noexec`. */
+	/**
+	 * Addon cache root; never on `/dev/shm`, which may be mounted `noexec`.
+	 * An XDG or `PI_NATIVES_DIR` root there serves grammars only.
+	 */
 	addonCacheDir: string;
 }
 export function resolveNativeDirs(): NativeDirs;

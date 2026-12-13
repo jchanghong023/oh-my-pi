@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Compaction ranking in company intranet mode no longer calls the public Spotlight service.
+
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes

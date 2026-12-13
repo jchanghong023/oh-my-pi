@@ -169,7 +169,23 @@ function activeProfile() {
 	return safeProfile(process.env.OMP_PROFILE ?? process.env.PI_PROFILE);
 }
 
-function resolvePersistentNativeAddonCacheDir(profile) {
+/** A path on the Linux shared-memory mount, which may be mounted `noexec`. */
+function isSharedMemoryPath(directory) {
+	if (process.platform !== "linux") return false;
+	let resolved = path.resolve(directory);
+	try {
+		resolved = fs.realpathSync(resolved);
+	} catch {}
+	const root = path.resolve(LINUX_SHARED_MEMORY_ROOT);
+	return resolved === root || resolved.startsWith(root + path.sep);
+}
+
+/**
+ * Persistent natives roots: `nativesDir` additionally serves the WASM grammar
+ * directory and may sit on an XDG cache root; `addonCacheDir` keeps the
+ * executable addon off the shared-memory mount.
+ */
+function resolvePersistentNativeDirs(profile) {
 	const baseRoot = resolvePersistentRoot();
 	const configRoot = profile ? path.join(baseRoot, "profiles", profile) : baseRoot;
 	const defaultAgentDir = path.join(configRoot, "agent");
@@ -189,24 +205,41 @@ function resolvePersistentNativeAddonCacheDir(profile) {
 			? resolveXdgRoot(process.env.XDG_CACHE_HOME, profile)
 			: undefined;
 
-	return path.join(xdgCache ?? configRoot, "natives");
+	const nativesDir = path.join(xdgCache ?? configRoot, "natives");
+	// `dlopen` reads the addon from this directory, so an XDG cache root on the
+	// shared-memory mount (which may be `noexec`) cannot hold it.
+	const addonCacheDir =
+		xdgCache && !isSharedMemoryPath(nativesDir) ? nativesDir : path.join(configRoot, "natives");
+	return { nativesDir, addonCacheDir };
 }
 
-/** Platform addon cache, without resolving the separate WASM grammar cache. */
+/**
+ * Platform addon cache, without resolving the separate WASM grammar cache.
+ * A `PI_NATIVES_DIR` on the shared-memory mount applies to grammars only.
+ */
 export function resolveNativeAddonCacheDir() {
-	return resolveNativesDirOverride() ?? resolvePersistentNativeAddonCacheDir(activeProfile());
+	const override = resolveNativesDirOverride();
+	if (override && !isSharedMemoryPath(override)) return override;
+	return resolvePersistentNativeDirs(activeProfile()).addonCacheDir;
 }
 
 /**
  * The platform addon stays on the persistent cache root, since `/dev/shm`
- * may be mounted `noexec`. The WASM grammar cache can use shared memory.
+ * may be mounted `noexec`; the WASM grammar cache can use shared memory. An
+ * XDG or `PI_NATIVES_DIR` root on that mount therefore serves grammars only.
  */
 export function resolveNativeDirs() {
 	const override = resolveNativesDirOverride();
-	if (override) return { nativesDir: override, addonCacheDir: override };
-
 	const profile = activeProfile();
-	const addonCacheDir = resolvePersistentNativeAddonCacheDir(profile);
+	const persistent = resolvePersistentNativeDirs(profile);
+	if (override) {
+		const addonCacheDir = isSharedMemoryPath(override) ? persistent.addonCacheDir : override;
+		return { nativesDir: override, addonCacheDir };
+	}
+
 	const cacheRoot = resolveCacheRoot(profile);
-	return { nativesDir: cacheRoot ? path.join(cacheRoot, "natives") : addonCacheDir, addonCacheDir };
+	return {
+		nativesDir: cacheRoot ? path.join(cacheRoot, "natives") : persistent.nativesDir,
+		addonCacheDir: persistent.addonCacheDir,
+	};
 }

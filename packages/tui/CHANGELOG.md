@@ -6,6 +6,10 @@
 
 - Company intranet mode uses command and status symbols that are easier to display on older terminals, while honoring explicit theme overrides.
 
+### Fixed
+
+- Wrapping long unbroken tool-detail lines no longer repeatedly scans the same text when a dialog opens or resizes.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

@@ -15,6 +15,9 @@
 - Standalone binaries can embed only the requested x64 addon variant; Linux release packages use the glibc 2.17 baseline, Windows the modern addon.
 - The published native core now includes `native/offline-root.js` and its type declarations, so `@oh-my-pi/pi-natives` imports after installation.
 - Local native addon builds keep recovery copies through failed rebuilds and clean them up only after successfully reinstalling the same addon variant.
+- Linux intranet cache directories under `/dev/shm` no longer hold executable native addons, so single-file builds start when that mount is `noexec`.
+- On Windows, direnv now maps `/d/...` and `/mnt/d/...` paths to their actual drive instead of the current one.
+- Git status now returns the complete change list for very large working trees, so knowledge-base generation completes when changes exceed the status capture limit.
 
 ## [19.5.1] - 2026-12-11
 

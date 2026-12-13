@@ -17,6 +17,10 @@ export interface LiveSteeringQueue {
 	wait(signal: AbortSignal): Promise<void>;
 	/** Dequeues the next steering batch. */
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
+	/** If any inputs were recalled, their original provider projection is no longer valid. */
+	isWithdrawn(messages: readonly AgentMessage[]): boolean;
+	/** Preserve a send the provider acknowledged before the transcript can record it. */
+	accept(messages: readonly AgentMessage[]): void;
 	/**
 	 * Provider view of `messages` appended to the in-flight call's context, or
 	 * `undefined` when that view is not purely user messages.
@@ -67,17 +71,22 @@ export class LiveSteeringChannel implements LiveSteering {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-		if (!providerMessages) {
+		const queue = this.#queue;
+		if (!providerMessages || queue.isWithdrawn(messages)) {
 			this.deferred.push(...messages);
 			return undefined;
 		}
+		const projected = providerMessages;
 		let settled = false;
 		return {
-			messages: providerMessages,
+			get messages() {
+				return queue.isWithdrawn(messages) ? [] : projected;
+			},
 			accept: () => {
 				if (settled) return;
 				settled = true;
 				this.accepted.push(...messages);
+				queue.accept(messages);
 			},
 			reject: () => {
 				if (settled) return;

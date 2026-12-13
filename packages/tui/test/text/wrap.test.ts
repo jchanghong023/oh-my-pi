@@ -58,6 +58,17 @@ describe("wrapChars", () => {
 		expect(wrapChars("日x", 1)).toEqual(["日", "x"]);
 	});
 
+	it("preserves every cell of long plain and mixed-width lines", () => {
+		const ascii = "with spaces ".repeat(1024);
+		const wide = "界a👩‍💻  ".repeat(512);
+		const rows = wrapChars(`${ascii}\n\n${wide}`, 7);
+		expect(rows.slice(0, Math.ceil(ascii.length / 7)).join("")).toBe(ascii);
+		expect(rows.slice(Math.ceil(ascii.length / 7))).toContain("");
+		expect(rows.slice(Math.ceil(ascii.length / 7) + 1).join("")).toBe(wide);
+		expect(rows.every(row => visibleWidth(row) <= 7)).toBe(true);
+		expect(rows.filter(row => row.includes("👩‍💻")).length).toBe(512);
+	});
+
 	it("keeps styles open across rows", () => {
 		const rows = wrapChars("\x1b[31mabcdef", 3);
 		expect(rows).toHaveLength(2);

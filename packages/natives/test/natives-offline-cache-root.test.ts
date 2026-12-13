@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const SHM_ROOT = path.join("/dev/shm");
 const UID = 1234;
 const ENV_KEYS = [
+	"HOME",
+	"USERPROFILE",
 	"OMP_OFFLINE",
 	"OMP_CONFIG_ROOT",
 	"PI_CONFIG_DIR",
@@ -44,6 +47,7 @@ interface NativeDirs {
 
 const offlineRoot = (await import(pathToFileURL(path.resolve(import.meta.dir, "../native/offline-root.js")).href)) as {
 	resolveNativeDirs(): NativeDirs;
+	resolveNativeAddonCacheDir(): string;
 };
 
 interface VirtualEntry {
@@ -89,7 +93,12 @@ function createVirtualSharedMemory(rootUid = 0, rootMode = DIRECTORY_MODE | 0o41
 		entries.set(key, { mode: DIRECTORY_MODE | (mode & 0o777), uid: UID });
 	}) as typeof fs.mkdirSync);
 
-	return { entries, lstat, mkdir };
+	// XDG roots are accepted only when they already exist; the virtual mount
+	// decides that without touching a real shared-memory directory.
+	const exists = spyOn(fs, "existsSync").mockImplementation(((target: fs.PathLike) =>
+		entries.has(entryKey(target))) as typeof fs.existsSync);
+
+	return { entries, lstat, mkdir, exists };
 }
 
 function stubUid(value: number): () => void {
@@ -107,8 +116,10 @@ function stubUid(value: number): () => void {
 
 describe("native loader intranet cache root (/dev/shm)", () => {
 	let configRoot = "";
+	let home = "";
 	let restoreEnv: () => void;
 	let restoreUid: () => void;
+	let restoreHome: () => void;
 	let platform: ReturnType<typeof stubPlatform>;
 	let shm: ReturnType<typeof createVirtualSharedMemory>;
 	let privateRoot = "";
@@ -124,6 +135,11 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		for (const key of ENV_KEYS) delete process.env[key];
 		configRoot = path.join(import.meta.dir, "omp-shm-config");
 		process.env.OMP_CONFIG_ROOT = configRoot;
+		home = path.join(configRoot, "home");
+		const homedir = spyOn(os, "homedir").mockReturnValue(home);
+		restoreHome = () => homedir.mockRestore();
+		process.env.HOME = home;
+		process.env.USERPROFILE = home;
 		privateRoot = path.join(SHM_ROOT, `omp-${UID}`);
 		shm = createVirtualSharedMemory();
 		restoreUid = stubUid(UID);
@@ -134,6 +150,8 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		platform.restore();
 		shm.lstat.mockRestore();
 		shm.mkdir.mockRestore();
+		shm.exists.mockRestore();
+		restoreHome();
 		restoreUid();
 		restoreEnv();
 	});
@@ -156,6 +174,60 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 			nativesDir: path.join(privateRoot, "profiles", "team", "natives"),
 			addonCacheDir: path.join(configRoot, "profiles", "team", "natives"),
 		});
+	});
+
+	it("keeps the executable addon off an XDG cache root on the shared-memory mount", () => {
+		delete process.env.OMP_CONFIG_ROOT;
+		process.env.OMP_OFFLINE = "1";
+		const xdgCache = path.join(SHM_ROOT, "xdg-cache");
+		shm.entries.set(path.normalize(path.join(xdgCache, "omp")), { mode: DIRECTORY_MODE | 0o700, uid: UID });
+		process.env.XDG_CACHE_HOME = xdgCache;
+
+		expect(offlineRoot.resolveNativeDirs()).toEqual({
+			nativesDir: path.join(privateRoot, "natives"),
+			addonCacheDir: path.join(home, ".omp", "natives"),
+		});
+		expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(path.join(home, ".omp", "natives"));
+	});
+
+	it("keeps grammars on a shared-memory XDG root while the addon falls back", () => {
+		delete process.env.OMP_CONFIG_ROOT;
+		shm.entries.delete(path.normalize(SHM_ROOT));
+		process.env.OMP_OFFLINE = "1";
+		const xdgCache = path.join(SHM_ROOT, "xdg-cache");
+		shm.entries.set(path.normalize(path.join(xdgCache, "omp")), { mode: DIRECTORY_MODE | 0o700, uid: UID });
+		process.env.XDG_CACHE_HOME = xdgCache;
+
+		expect(offlineRoot.resolveNativeDirs()).toEqual({
+			nativesDir: path.join(xdgCache, "omp", "natives"),
+			addonCacheDir: path.join(home, ".omp", "natives"),
+		});
+	});
+
+	it("keeps an executable XDG cache root for the addon", () => {
+		delete process.env.OMP_CONFIG_ROOT;
+		process.env.OMP_OFFLINE = "1";
+		const xdgCache = path.join(configRoot, "xdg-cache");
+		shm.entries.set(path.normalize(path.join(xdgCache, "omp")), { mode: DIRECTORY_MODE | 0o700, uid: UID });
+		process.env.XDG_CACHE_HOME = xdgCache;
+
+		expect(offlineRoot.resolveNativeDirs()).toEqual({
+			nativesDir: path.join(privateRoot, "natives"),
+			addonCacheDir: path.join(xdgCache, "omp", "natives"),
+		});
+		expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(path.join(xdgCache, "omp", "natives"));
+	});
+
+	it("uses a shared-memory PI_NATIVES_DIR for grammars but not for the addon", () => {
+		process.env.OMP_OFFLINE = "1";
+		const sharedNatives = path.join(SHM_ROOT, "shared-natives");
+		process.env.PI_NATIVES_DIR = sharedNatives;
+
+		expect(offlineRoot.resolveNativeDirs()).toEqual({
+			nativesDir: sharedNatives,
+			addonCacheDir: path.join(configRoot, "natives"),
+		});
+		expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(path.join(configRoot, "natives"));
 	});
 
 	it("falls back to the persistent root when /dev/shm is unavailable", () => {

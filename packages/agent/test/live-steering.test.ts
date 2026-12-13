@@ -216,6 +216,65 @@ describe("agent loop live steering", () => {
 		expect(liveSteeredTexts(transcript)).toEqual(["use tabs"]);
 	});
 
+	it.each(["not sent", "rejected", "accepted"] as const)(
+		"recalls exact live input without losing its neighbor when the submission is %s",
+		async outcome => {
+			const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
+			const replaced = createUserMessage("old objective");
+			const retained = createUserMessage("unrelated steering");
+			const claimed = Promise.withResolvers<void>();
+			const settle = Promise.withResolvers<void>();
+			const sentLive: string[] = [];
+			const agent = new Agent({
+				steeringMode: "all",
+				initialState: { model: mock.model },
+				streamFn: async (model, context, options) => {
+					if (mock.calls.length === 0) {
+						const live = options?.liveSteering;
+						const signal = options?.signal;
+						if (!live || !signal) throw new Error("live steering was not offered");
+						await live.wait(signal);
+						const claim = await live.claim(signal);
+						if (!claim) throw new Error("no steering claim");
+						if (outcome !== "not sent") sentLive.push(...claim.messages.map(textOf));
+						claimed.resolve();
+						await settle.promise;
+						if (outcome === "not sent") sentLive.push(...claim.messages.map(textOf));
+						if (outcome === "accepted") claim.accept();
+						else claim.reject();
+					}
+					return mock.stream(model, context, options);
+				},
+			});
+			agent.prepareQueuedMessages = messages => ({
+				commit: () => [createUserMessage(`context for ${messages.map(m => textOf(m as Message)).join(" + ")}`)],
+			});
+			const running = agent.prompt("initial");
+			agent.steer(replaced);
+			agent.steer(retained);
+			await claimed.promise;
+			try {
+				expect(agent.dropPendingQueuedMessages(new Set([replaced]))).toEqual([replaced]);
+			} finally {
+				settle.resolve();
+				await running;
+			}
+
+			const expectedLive = ["old objective", "unrelated steering", "context for old objective + unrelated steering"];
+			expect(sentLive).toEqual(outcome === "not sent" ? [] : expectedLive);
+			expect(mock.calls.map(call => call.context.messages.map(textOf))).toEqual([
+				["initial"],
+				[
+					"initial",
+					"first",
+					...(outcome === "accepted" ? expectedLive : ["unrelated steering", "context for unrelated steering"]),
+				],
+			]);
+			expect(agent.state.messages.includes(replaced)).toBe(outcome === "accepted");
+			expect(agent.state.messages).toContain(retained);
+		},
+	);
+
 	it("requeues live steering when its run aborts, even after the queue was replaced", async () => {
 		// The steer left the queue for the response (before any ack); queue edits
 		// (Alt+Up, Esc's clear) must not lose it, and the empty-submit interrupt redelivers it.

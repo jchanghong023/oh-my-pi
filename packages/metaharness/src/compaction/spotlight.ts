@@ -7,7 +7,12 @@
  * comparable only within one request, so the rebuild keeps turns by rank within its budget
  * rather than by an absolute threshold. Credential: `STENCIL_API_KEY` or the stencil.so login.
  */
-import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import {
+	effectiveSpotlightUrl,
+	SPOTLIGHT_CLOUD_ORIGIN,
+	SpotlightClient,
+} from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { BRIEF_CHARS, type KeepScorer } from "./fresh";
 import probes from "./prompts/spotlight-keep.json" with { type: "json" };
 
@@ -20,8 +25,14 @@ const TIMEOUT_MS = 120_000;
  * fails, since without scores there is no selection to make.
  */
 export function spotlightKeepScorer(opts: { log: (line: string) => void }): KeepScorer {
+	// The bench host can run in company intranet mode, where the public endpoint is forbidden; an explicitly configured
+	// gateway stays usable, matching `spotlightDenialReason` in the agent.
+	const url = effectiveSpotlightUrl(process.env.STENCIL_SPOTLIGHT_URL);
+	if (isCompanyOffline() && URL.canParse(url) && new URL(url).origin === SPOTLIGHT_CLOUD_ORIGIN) {
+		throw new Error("spotlight ranking is disabled in company offline mode (OMP_OFFLINE)");
+	}
 	return async (candidates, context) => {
-		const client = new SpotlightClient({ timeoutMs: TIMEOUT_MS });
+		const client = new SpotlightClient({ url, timeoutMs: TIMEOUT_MS });
 		try {
 			const perItem = Math.min(BRIEF_CHARS, Math.floor(ITEMS_CHAR_BUDGET / Math.max(1, candidates.length)));
 			const reply = await client.rank({

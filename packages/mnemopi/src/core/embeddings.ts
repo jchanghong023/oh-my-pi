@@ -506,11 +506,26 @@ interface InputRejection {
 	oversize: boolean;
 }
 
+/**
+ * Requests left for one query-embedding call, shared by the parts the configured batch size
+ * splits it into. The company lane caps an operation (`requestMaxAttempts`), so a recall that
+ * also embeds a fallback query cannot spend the cap once per part. Document batches keep the
+ * per-request cap: they legitimately need one request per part.
+ */
+interface EmbeddingAttemptBudget {
+	remaining: number;
+}
+
+/** Sentinel: the shared query budget is spent; not a provider failure. */
+const EMBEDDING_BUDGET_EXHAUSTED = new Error("embedding attempt budget exhausted");
+
 async function embedApi(texts: readonly string[], role: EmbeddingRole): Promise<EmbeddingResult | null> {
 	const size = embeddingBatchSize();
+	const limit = activeEmbeddingOptions()?.requestMaxAttempts;
+	const budget = role === "query" && limit !== undefined ? { remaining: limit } : undefined;
 	const rows: EmbeddingResult = [];
 	for (let offset = 0; offset < texts.length; offset += size) {
-		const part = await embedApiFitted(texts.slice(offset, offset + size), role);
+		const part = await embedApiFitted(texts.slice(offset, offset + size), role, false, budget);
 		if (part === null) {
 			return null;
 		}
@@ -534,11 +549,12 @@ async function embedApiFitted(
 	texts: readonly string[],
 	role: EmbeddingRole,
 	endpointAnswers = false,
+	budget?: EmbeddingAttemptBudget,
 ): Promise<EmbeddingResult | null> {
-	const result = await embedApiBatch(texts, role);
+	const result = await embedApiBatch(texts, role, budget);
 	if (result === null || Array.isArray(result)) return result;
 	if (!result.oversize && !endpointAnswers) {
-		const probe = await embedApiBatch([EMBEDDING_PROBE_TEXT], role);
+		const probe = await embedApiBatch([EMBEDDING_PROBE_TEXT], role, budget);
 		if (!Array.isArray(probe)) {
 			// A failed probe request (`null`) was reported where it failed; a refused one comes back unreported.
 			if (probe !== null) reportRequestFailure(embeddingBaseUrl(), result.status, result.detail);
@@ -548,9 +564,9 @@ async function embedApiFitted(
 	}
 	if (texts.length > 1) {
 		const mid = texts.length >>> 1;
-		const head = await embedApiFitted(texts.slice(0, mid), role, endpointAnswers);
+		const head = await embedApiFitted(texts.slice(0, mid), role, endpointAnswers, budget);
 		if (head === null) return null;
-		const tail = await embedApiFitted(texts.slice(mid), role, endpointAnswers);
+		const tail = await embedApiFitted(texts.slice(mid), role, endpointAnswers, budget);
 		return tail === null ? null : [...head, ...tail];
 	}
 	const text = texts[0] ?? "";
@@ -560,7 +576,7 @@ async function embedApiFitted(
 			length: text.length,
 			maxInputChars: max,
 		});
-		return embedApiFitted([clipToWindow(text, max)], role, endpointAnswers);
+		return embedApiFitted([clipToWindow(text, max)], role, endpointAnswers, budget);
 	}
 	// The rest of the request embedded, so this is no failed request: the host's "embeddings failed, recall
 	// falls back to keyword search" report would be wrong for every other memory.
@@ -578,6 +594,7 @@ async function embedApiFitted(
 async function embedApiBatch(
 	texts: readonly string[],
 	role: EmbeddingRole,
+	budget?: EmbeddingAttemptBudget,
 ): Promise<EmbeddingMatrix | InputRejection | null> {
 	let chars = 0;
 	for (const text of texts) chars += text.length;
@@ -591,6 +608,9 @@ async function embedApiBatch(
 	if (!isCustom && !embeddingKeyConfigured(apiKey)) {
 		return null;
 	}
+	if (budget !== undefined && budget.remaining <= 0) return null;
+	const configuredMaxAttempts = active?.requestMaxAttempts ?? 3;
+	let attempts = 0;
 
 	const body = JSON.stringify({
 		model: defaultModel(),
@@ -603,6 +623,10 @@ async function embedApiBatch(
 		// the attempt via fetchWithRetry. An empty static key attempts without
 		// an Authorization header (local/proxy setups).
 		const response = await withAuth(apiKey, async key => {
+			const left = budget === undefined ? Number.POSITIVE_INFINITY : budget.remaining - attempts;
+			if (left <= 0) throw EMBEDDING_BUDGET_EXHAUSTED;
+			const attemptCap = budget === undefined ? configuredMaxAttempts : Math.min(configuredMaxAttempts, left);
+			attempts += 1;
 			const headers: Record<string, string> = {
 				"Content-Type": "application/json",
 				...getOpenRouterHeaders(),
@@ -615,7 +639,10 @@ async function embedApiBatch(
 				headers,
 				body,
 				signal: AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR),
-				maxAttempts: active?.requestMaxAttempts ?? 3,
+				maxAttempts: attemptCap,
+				onRetry: () => {
+					attempts += 1;
+				},
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
 				shouldRetryResponse: (_response, detail) => !OVERSIZE_INPUT_PATTERN.test(detail),
 				fetch: (input, init) => {
@@ -659,6 +686,7 @@ async function embedApiBatch(
 			return rows.map(row => new Float32Array(row.embedding));
 		});
 	} catch (error) {
+		if (error === EMBEDDING_BUDGET_EXHAUSTED) return null;
 		const status = extractHttpStatusFromError(error);
 		const message = error instanceof Error ? error.message : String(error);
 		if (status === undefined) {
@@ -669,6 +697,8 @@ async function embedApiBatch(
 		// Offline mode can revoke remote access mid-request; that abort is not a provider failure.
 		if (allowRemote?.(baseUrl) !== false) reportRequestFailure(baseUrl, status, message);
 		return null;
+	} finally {
+		if (budget !== undefined) budget.remaining = Math.max(0, budget.remaining - attempts);
 	}
 }
 
@@ -755,27 +785,54 @@ export function availableApi(): boolean {
 	return embeddingKeyConfigured();
 }
 
+function prefixedQuery(text: string): string {
+	return (activeEmbeddingOptions()?.queryPrefix ?? $env.MNEMOPI_EMBEDDING_QUERY_PREFIX ?? "") + text;
+}
+
+/**
+ * Embed recall queries, sending the uncached ones in one request. The runtime scope's
+ * `embeddings.queryPrefix` (else `MNEMOPI_EMBEDDING_QUERY_PREFIX`) is prepended, and with
+ * `input_type` the inputs are sent as `query`. Cached vectors are reused per prefixed text
+ * and embedding source; `null` rows are queries that could not be embedded. Batching keeps
+ * a caller that recalls several banks on one provider retry budget instead of one per bank.
+ */
+export async function embedQueries(texts: readonly string[]): Promise<EmbeddingResult> {
+	const vectors: EmbeddingResult = texts.map(() => null);
+	if (embeddingsDisabled()) return vectors;
+	const inputs: string[] = [];
+	const slots: number[] = [];
+	for (let index = 0; index < texts.length; index++) {
+		const text = texts[index] ?? "";
+		if (text === "") continue;
+		const input = prefixedQuery(text);
+		const cached = queryCache.get(queryCacheKey(input));
+		if (cached !== undefined) {
+			vectors[index] = cached;
+			continue;
+		}
+		inputs.push(input);
+		slots.push(index);
+	}
+	if (inputs.length === 0) return vectors;
+	const embedded = await embed(inputs, "query");
+	if (embedded === null) return vectors;
+	for (let position = 0; position < slots.length; position++) {
+		const vector = embedded[position] ?? null;
+		const slot = slots[position];
+		if (vector === null || slot === undefined) continue;
+		vectors[slot] = vector;
+		queryCache.set(queryCacheKey(inputs[position] ?? ""), vector);
+	}
+	return vectors;
+}
+
 /**
  * Embed a recall query. The runtime scope's `embeddings.queryPrefix` (else
  * `MNEMOPI_EMBEDDING_QUERY_PREFIX`) is prepended, and with `input_type` on the query is sent
  * as a `query`. Results are cached per prefixed text and embedding source.
  */
 export async function embedQuery(text: string): Promise<Vector | null> {
-	if (text === "" || embeddingsDisabled()) {
-		return null;
-	}
-	const input = (activeEmbeddingOptions()?.queryPrefix ?? $env.MNEMOPI_EMBEDDING_QUERY_PREFIX ?? "") + text;
-	const key = queryCacheKey(input);
-	const cached = queryCache.get(key);
-	if (cached !== undefined) {
-		return cached;
-	}
-	const vectors = await embed([input], "query");
-	const vector = vectors?.[0] ?? null;
-	if (vector !== null) {
-		queryCache.set(key, vector);
-	}
-	return vector;
+	return (await embedQueries([text]))[0] ?? null;
 }
 
 /**

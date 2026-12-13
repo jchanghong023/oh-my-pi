@@ -668,6 +668,23 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 	};
 }
 
+const REQUEST_INPUT_WITHDRAWN = Symbol("request input withdrawn");
+
+/**
+ * Remove recalled input before it can be reprojected or appear in the transcript.
+ */
+function removeWithdrawnInput(config: AgentLoopConfig, inputs: AgentMessage[], ...contexts: AgentMessage[][]): void {
+	const isWithdrawn = config.isWithdrawnQueuedMessage;
+	if (!isWithdrawn) return;
+	const removed = new Set(inputs.filter(isWithdrawn));
+	if (removed.size === 0) return;
+	for (const messages of [inputs, ...contexts]) {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			if (removed.has(messages[i])) messages.splice(i, 1);
+		}
+	}
+}
+
 /**
  * Start an agent loop with a new prompt message.
  * The prompt is added to the context and events are emitted for it.
@@ -1341,8 +1358,11 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
+	const removeRecalled = (messages: AgentMessage[]) =>
+		removeWithdrawnInput(config, messages, currentContext.messages, newMessages);
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
+		removeRecalled(messages);
 		preparation?.end("aborted", messages.length);
 		const undelivered = new Set(messages.filter(message => config.isUndeliveredQueuedMessage?.(message)));
 		for (const list of [currentContext.messages, newMessages]) {
@@ -1363,6 +1383,8 @@ async function runLoopBody(
 	};
 	try {
 		let messagesToEmit = [...initialMessages];
+		let needsResponse = initialMessages.length === 0;
+		removeRecalled(messagesToEmit);
 		if (isDeadlineExceeded(config.deadline)) {
 			emitInputMessages(stream, messagesToEmit);
 			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
@@ -1449,8 +1471,9 @@ async function runLoopBody(
 			let hasMoreToolCalls = true;
 
 			// Inner loop: process tool calls and steering messages
-			while (hasMoreToolCalls || pendingMessages.length > 0) {
+			while (hasMoreToolCalls || needsResponse || pendingMessages.length > 0 || messagesToEmit.length > 0) {
 				if (isDeadlineExceeded(config.deadline)) {
+					removeRecalled(messagesToEmit);
 					emitInputMessages(stream, messagesToEmit);
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 					return;
@@ -1481,15 +1504,32 @@ async function runLoopBody(
 					pendingMessages = [];
 				}
 
+				if (!needsResponse && turnMessages.length === 0) break;
+				const hasRecalledInput = () => turnMessages.some(message => config.isWithdrawnQueuedMessage?.(message));
+				const restartAfterRecall = () => {
+					messagesToEmit = turnMessages;
+					prep.end("stopped", turnMessages.length);
+				};
+				while (hasRecalledInput()) {
+					removeRecalled(turnMessages);
+					await config.prepareRecalledQueuedMessages?.(turnMessages, signal, (anchor, additional, before) => {
+						for (const messages of [turnMessages, currentContext.messages, newMessages]) {
+							const index = messages.lastIndexOf(anchor);
+							if (index >= 0) messages.splice(index + (before ? 0 : 1), 0, ...additional);
+						}
+					});
+				}
+				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+				if (!needsResponse && turnMessages.length === 0) break;
+
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
 				const emitTurnInputs = () => {
-					emitInputMessages(
-						stream,
-						signal?.aborted
-							? turnMessages.filter(message => !config.isUndeliveredQueuedMessage?.(message))
-							: turnMessages,
-					);
+					const inputs = signal?.aborted
+						? turnMessages.filter(message => !config.isUndeliveredQueuedMessage?.(message))
+						: turnMessages;
+					config.onQueuedMessagesCommitted?.(inputs);
+					emitInputMessages(stream, inputs);
 				};
 				try {
 					if (config.syncContextBeforeModelCall) {
@@ -1497,6 +1537,10 @@ async function runLoopBody(
 					}
 					prep.laps.lap("syncContextMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					if (hasRecalledInput()) {
+						restartAfterRecall();
+						continue;
+					}
 
 					if (!reportOnly && !directiveResolvedForTurn) {
 						const directive = signal?.aborted ? undefined : config.getToolChoice?.();
@@ -1527,12 +1571,20 @@ async function runLoopBody(
 
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					if (hasRecalledInput()) {
+						restartAfterRecall();
+						continue;
+					}
 					if (!reportOnly)
 						preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 					prep.laps.lap("beforeModelCallMs");
 				} catch (error) {
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					if (hasRecalledInput()) {
+						restartAfterRecall();
+						continue;
+					}
 					prep.end("failed", turnMessages.length);
 					if (!turnOpen) {
 						stream.push({ type: "turn_start" });
@@ -1542,6 +1594,10 @@ async function runLoopBody(
 					throw error;
 				}
 				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+				if (hasRecalledInput()) {
+					restartAfterRecall();
+					continue;
+				}
 				if (config.beforeModelCall && signal?.aborted) {
 					gateResult = { stop: true };
 				}
@@ -1555,12 +1611,14 @@ async function runLoopBody(
 							config.onToolChoiceRejected?.();
 						} catch (error) {
 							stream.push({ type: "turn_start" });
-							emitInputMessages(stream, turnMessages);
+							removeRecalled(turnMessages);
+							emitTurnInputs();
 							turnOpen = true;
 							throw error;
 						}
 					}
-					emitInputMessages(stream, turnMessages);
+					removeRecalled(turnMessages);
+					emitTurnInputs();
 					if (turnOpen) {
 						const stopMessage = createGateStopMessage(preparedProviderCall.model, gateResult.reason);
 						currentContext.messages.push(stopMessage);
@@ -1582,11 +1640,6 @@ async function runLoopBody(
 					preserveSoftRequirementState = !signal?.aborted;
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 					return;
-				}
-
-				if (!turnOpen) {
-					stream.push({ type: "turn_start" });
-					turnOpen = true;
 				}
 
 				// Stream assistant response
@@ -1612,10 +1665,18 @@ async function runLoopBody(
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
-							prep.laps.lap("requestSetupMs");
-							prep.end("sent", turnMessages.length);
+							if (hasRecalledInput()) throw REQUEST_INPUT_WITHDRAWN;
+						},
+						() => {
+							needsResponse = true;
+							if (!turnOpen) {
+								stream.push({ type: "turn_start" });
+								turnOpen = true;
+							}
 							emitTurnInputs();
 							inputsEmitted = true;
+							prep.laps.lap("requestSetupMs");
+							prep.end("sent", turnMessages.length);
 						},
 						message => {
 							const finalToolCalls = message.content.filter(
@@ -1645,6 +1706,14 @@ async function runLoopBody(
 				} catch (err) {
 					if (!inputsEmitted) {
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+						if (err === REQUEST_INPUT_WITHDRAWN || hasRecalledInput()) {
+							restartAfterRecall();
+							continue;
+						}
+						if (!turnOpen) {
+							stream.push({ type: "turn_start" });
+							turnOpen = true;
+						}
 						prep.end("failed", turnMessages.length);
 						emitTurnInputs();
 					}
@@ -1865,7 +1934,7 @@ async function runLoopBody(
 						config,
 						telemetry,
 						invokeAgentSpan,
-						[...liveAccepted, ...liveDeferred],
+						[...liveAccepted, ...liveDeferred.filter(message => !config.isWithdrawnQueuedMessage?.(message))],
 					);
 					toolResults.push(...executionResult.toolResults);
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
@@ -1980,8 +2049,10 @@ async function runLoopBody(
 				// still owns every message until this dequeue.
 				// Aborted: live-taken steering stays unrecorded, so the agent returns
 				// it to the queue for the continuation run.
+				if (!signal?.aborted && liveDeferred.length > 0) config.onLiveSteeringDeferred?.(liveDeferred);
 				const live = signal?.aborted ? [] : [...liveAccepted, ...liveDeferred];
 				const liveReachedModel = !signal?.aborted && liveAccepted.length > 0;
+				needsResponse = hasMoreToolCalls || liveReachedModel;
 				if (liveReachedModel) {
 					for (const message of liveAccepted) {
 						if (message.role === "user") message.liveSteered = true;
@@ -2169,6 +2240,8 @@ function openLiveSteering(
 			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
 			return messages;
 		},
+		isWithdrawn: messages => messages.some(message => config.isWithdrawnQueuedMessage?.(message)),
+		accept: messages => config.onLiveSteeringAccepted?.(messages),
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext
 				? await config.transformContext(messages, bound(signal))
@@ -2300,6 +2373,7 @@ async function streamAssistantResponse(
 	hostToolChoice?: ToolChoice,
 	forcedToolChoice?: ToolChoice,
 	prepared?: PreparedProviderCall,
+	assertInputsCurrent?: () => void,
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 ): Promise<AssistantMessage> {
@@ -2309,8 +2383,6 @@ async function streamAssistantResponse(
 
 	const streamFunction = streamFn || streamSimple;
 
-	const dynamicReasoning = config.getReasoning?.();
-	const dynamicDisableReasoning = config.getDisableReasoning?.();
 	// `getServiceTier` is authoritative when present (replaces the static tier
 	// for both the wire request and telemetry), so callers can scope priority
 	// per model without touching the shared session `serviceTier`.
@@ -2352,6 +2424,13 @@ async function streamAssistantResponse(
 		? seedApiKeyResolver(resolvedCredential ?? resolvedApiKey, requestApiKey)
 		: requestApiKey;
 
+	if (!reportOnly && model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
+		config.cursorExecHandlers = await config.loadCursorExecHandlers();
+	}
+	// Conversion may have cloned or merged the original messages. Never open
+	// a request using this projection if an input was recalled during setup.
+	assertInputsCurrent?.();
+
 	// Re-resolve metadata after credential selection so the per-request value
 	// reflects the credential actually used, not the snapshot from AgentLoopConfig construction.
 	const resolvedMetadata = config.metadataResolver ? config.metadataResolver(model.provider) : config.metadata;
@@ -2363,8 +2442,6 @@ async function streamAssistantResponse(
 		: ownedDialect
 			? undefined
 			: (hostToolChoice ?? forcedToolChoice ?? config.toolChoice);
-	const effectiveReasoning = dynamicReasoning ?? config.reasoning;
-	const effectiveDisableReasoning = dynamicDisableReasoning ?? config.disableReasoning;
 	// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches
 	// workspace-scoped provider discovery; falls back to the static `cwd` when unset.
 	const effectiveCwd = config.getCwd?.() ?? config.cwd;
@@ -2381,7 +2458,7 @@ async function streamAssistantResponse(
 			topK: config.topK,
 			presencePenalty: config.presencePenalty,
 			serviceTier: effectiveServiceTier,
-			reasoningEffort: typeof effectiveReasoning === "string" ? effectiveReasoning : undefined,
+			reasoningEffort: typeof config.reasoning === "string" ? config.reasoning : undefined,
 			toolChoice: effectiveToolChoice,
 			tools: llmContext.tools,
 			systemPrompt: llmContext.systemPrompt,
@@ -2460,15 +2537,11 @@ async function streamAssistantResponse(
 
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
-			if (
-				!reportOnly &&
-				model.api === "cursor-agent" &&
-				!config.cursorExecHandlers &&
-				config.loadCursorExecHandlers
-			) {
-				config.cursorExecHandlers = await config.loadCursorExecHandlers();
-			}
+			assertInputsCurrent?.();
 			onProviderStart?.();
+			// Read after the delivery checkpoint so per-delivery work (a `chillax` steer) reaches this request.
+			const effectiveReasoning = config.getReasoning?.() ?? config.reasoning;
+			const effectiveDisableReasoning = config.getDisableReasoning?.() ?? config.disableReasoning;
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,

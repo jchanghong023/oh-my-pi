@@ -326,32 +326,71 @@ export function __resetWindowsSystemProxy(): void {
 	__setWindowsSystemProxyReader(undefined);
 }
 
+/** `reg.exe` next to the running Windows install; honors a non-C: `SystemRoot`. */
+function windowsSystemProxyRegExe(): string {
+	return path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+}
+
+/** Record a resolved read; only failures (which never get here) leave the cache `null`. */
+function cacheWindowsSystemProxy(proxy: WindowsSystemProxy | undefined): WindowsSystemProxy | undefined {
+	windowsSystemProxyCache = proxy;
+	return proxy;
+}
+
 /**
  * Resolve the per-user Windows system proxy once per process. Non-Windows
- * processes and any registry read failure resolve to `undefined`, leaving
- * every request on its default route. A failed read (spawn error, timeout)
- * is not cached, so the next call retries; only a successfully read result
- * (including a resolved "no system proxy") is cached.
+ * processes resolve to `undefined`, leaving every request on its default
+ * route. A registry read failure also resolves to `undefined` but is not
+ * cached, so the deferred startup path can retry it in the background; only a
+ * successfully read result (including a resolved "no system proxy") is cached.
  */
 function readWindowsSystemProxy(): WindowsSystemProxy | undefined {
-	if (windowsSystemProxyReaderOverride) return windowsSystemProxyReaderOverride();
-	if (process.platform !== "win32") return undefined;
-	if (windowsSystemProxyCache !== null) return windowsSystemProxyCache;
 	try {
-		const regExe = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
-		const result = Bun.spawnSync([regExe, "query", INTERNET_SETTINGS_KEY], {
+		if (windowsSystemProxyCache !== null) return windowsSystemProxyCache;
+		if (windowsSystemProxyReaderOverride) return cacheWindowsSystemProxy(windowsSystemProxyReaderOverride());
+		if (process.platform !== "win32") return cacheWindowsSystemProxy(undefined);
+		const result = Bun.spawnSync([windowsSystemProxyRegExe(), "query", INTERNET_SETTINGS_KEY], {
 			stdout: "pipe",
 			stderr: "ignore",
 			timeout: 2000,
 		});
 		// A timeout surfaces as a null exit code, not a throw, so it lands here too.
 		if (result.exitCode !== 0) return undefined;
-		const proxy = parseInternetSettingsProxy(result.stdout.toString());
-		windowsSystemProxyCache = proxy;
-		return proxy;
+		return cacheWindowsSystemProxy(parseInternetSettingsProxy(result.stdout.toString()));
 	} catch (error) {
 		logger.debug("windows system proxy read failed", { error: String(error) });
 		return undefined;
+	}
+}
+
+/**
+ * Background variant used after a failed startup read: it never runs on a
+ * request's path and caches every successful result (including a resolved "no
+ * system proxy"), so a recovered proxy or a confirmed absence ends the reads.
+ * Only a failed read leaves the cache unset for a retry.
+ */
+async function readWindowsSystemProxyAsync(): Promise<{
+	failed: boolean;
+	proxy?: WindowsSystemProxy;
+}> {
+	if (windowsSystemProxyCache !== null) return { failed: false, proxy: windowsSystemProxyCache };
+	if (windowsSystemProxyReaderOverride || process.platform !== "win32") {
+		const proxy = readWindowsSystemProxy();
+		// A successful sync read caches (even "no proxy"); a failure leaves `null`.
+		return { failed: windowsSystemProxyCache === null, proxy };
+	}
+	try {
+		const proc = Bun.spawn([windowsSystemProxyRegExe(), "query", INTERNET_SETTINGS_KEY], {
+			stdout: "pipe",
+			stderr: "ignore",
+			timeout: 2000,
+		});
+		if ((await proc.exited) !== 0) return { failed: true };
+		const proxy = parseInternetSettingsProxy(await new Response(proc.stdout).text());
+		return { failed: false, proxy: cacheWindowsSystemProxy(proxy) };
+	} catch (error) {
+		logger.debug("windows system proxy read failed", { error: String(error) });
+		return { failed: true };
 	}
 }
 
@@ -723,10 +762,57 @@ export function applyForkNetworkDefaults(): void {
 
 let globalProxyFetchInstalled = false;
 
+/**
+ * The one background retry for a startup registry read that failed. The first
+ * request starts it and stays direct; once it lands, `installedWindowsSystemProxy`
+ * makes every later request route through the recovered proxy. Never awaiting
+ * it keeps a slow `reg.exe` off the request path, and running it once keeps a
+ * permanently unreadable registry from spawning it again per request.
+ */
+let deferredSystemProxyRead: Promise<void> | undefined;
+
 /** Test seam: re-arms {@link installGlobalProxyFetch}. */
 export function __resetGlobalProxyFetch(): void {
 	globalProxyFetchInstalled = false;
 	installedWindowsSystemProxy = undefined;
+	deferredSystemProxyRead = undefined;
+}
+
+function retryWindowsSystemProxyRead(): void {
+	if (deferredSystemProxyRead !== undefined) return;
+	deferredSystemProxyRead = readWindowsSystemProxyAsync().then(({ failed, proxy }) => {
+		if (failed || !proxy || (!proxy.http && !proxy.https)) return;
+		installedWindowsSystemProxy = proxy;
+		logger.debug("global system proxy fetch recovered after deferred read", {
+			http: proxy.http ? proxyLogTarget(proxy.http) : undefined,
+			https: proxy.https ? proxyLogTarget(proxy.https) : undefined,
+		});
+	});
+}
+
+/**
+ * Used only when the startup registry read failed: {@link retryWindowsSystemProxyRead}
+ * retries it in the background while this request stays direct. Once a proxy is
+ * recovered, requests use the normal system-proxy wrapper — one shared
+ * implementation for bypass lists and redirects, and no replacement of
+ * `globalThis.fetch` from a request.
+ */
+function wrapFetchWithDeferredSystemProxy(fetchImpl: FetchImpl): FetchImpl {
+	let routed: FetchImpl | undefined;
+	const wrapped = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		if (hasExplicitRequestRoute(init)) return fetchImpl(input, init);
+		// `null` also stays after the one retry failed: later requests reuse the
+		// settled promise instead of starting another read.
+		if (windowsSystemProxyCache === null) {
+			retryWindowsSystemProxyRead();
+			return fetchImpl(input, init);
+		}
+		const systemProxy = installedWindowsSystemProxy;
+		if (!systemProxy) return fetchImpl(input, init);
+		return (routed ??= wrapFetchWithSystemProxy(fetchImpl, systemProxy))(input, init);
+	};
+	if (fetchImpl.preconnect) wrapped.preconnect = fetchImpl.preconnect;
+	return wrapped;
 }
 
 /**
@@ -754,7 +840,9 @@ export function __resetGlobalProxyFetch(): void {
  * value injected by {@link wrapFetchForProxy}) still wins. The static tier
  * honors loopback, private-range, `NO_PROXY`, WinInet `ProxyOverride`, and the fork intranet bypass list
  * ({@link matchesForkSystemProxyBypass}). Idempotent; a no-op when `PI_PROXY`
- * is unset and no usable system proxy is enabled.
+ * is unset and no usable system proxy is enabled. A failed system-proxy read
+ * installs {@link wrapFetchWithDeferredSystemProxy}, which retries the read in
+ * the background instead of leaving the system proxy disabled outright.
  */
 export function installGlobalProxyFetch(): void {
 	if (globalProxyFetchInstalled) return;
@@ -778,6 +866,18 @@ export function installGlobalProxyFetch(): void {
 			logger.debug("global system proxy fetch installed", {
 				http: systemProxy.http ? proxyLogTarget(systemProxy.http) : undefined,
 				https: systemProxy.https ? proxyLogTarget(systemProxy.https) : undefined,
+				env,
+			});
+			return;
+		}
+		if (windowsSystemProxyCache === null) {
+			// The read failed rather than resolving "no proxy": the first request
+			// retries it in the background so a cold boot or a scanner briefly
+			// blocking `reg.exe` cannot disable the system proxy for the session.
+			globalProxyFetchInstalled = true;
+			globalThis.fetch = wrapFetchWithDeferredSystemProxy(globalThis.fetch) as typeof globalThis.fetch;
+			logger.debug("global system proxy fetch deferred", {
+				reason: "windows system proxy read failed",
 				env,
 			});
 			return;
