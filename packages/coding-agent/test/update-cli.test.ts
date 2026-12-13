@@ -150,7 +150,7 @@ describe("update command plugin dispatch", () => {
 
 		pluginSpy.mockClear();
 		await new Update(["--check", "--force"], config).run();
-		expect(updateSpy).toHaveBeenCalledWith({ force: true, check: true, channel: undefined });
+		expect(updateSpy).toHaveBeenCalledWith(expect.objectContaining({ force: true, check: true, channel: undefined }));
 		expect(pluginSpy).not.toHaveBeenCalled();
 	});
 
@@ -898,6 +898,60 @@ describe("update-cli binary download and patches", () => {
 			return Buffer.byteLength(output);
 		});
 	}
+
+	it.each([
+		{ tty: true, complete: true },
+		{ tty: true, complete: false },
+		{ tty: false, complete: true },
+	])("separates download progress from fallback and result logs (%j)", async ({ tty, complete }) => {
+		const targetPath = path.join(await makeTempDir(), "omp");
+		await Bun.write(targetPath, installed);
+		const build = patchedBuild();
+		const config: CliConfig = { bin: "omp", version: "0.0.0-test", commands: new Map() };
+		spyOn(piUtils, "isCompanyOffline").mockReturnValue(false);
+		spyOn(updateCli, "runUpdateCommand").mockImplementation(async ({ onProgress }) => {
+			const version = await updateCli.updateViaBinaryAt(targetPath, build, {
+				fetchImpl: async input =>
+					new Response(String(input) === patchUrl ? patchBytes.slice(1) : complete ? next : next.slice(1)),
+				verifyInstalledVersion: async version => ({ ok: true, actual: version, path: targetPath }),
+				onProgress,
+			});
+			return { kind: "installed", version };
+		});
+		let output = "";
+		logSpy.mockImplementation(line => {
+			output += `${line}\n`;
+		});
+		spyOn(console, "error").mockImplementation(line => {
+			output += `${line}\n`;
+		});
+		spyOn(process.stdout, "write").mockImplementation(chunk => {
+			output += chunk;
+			return true;
+		});
+		const descriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+		const previousExitCode = process.exitCode;
+		Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: tty });
+		try {
+			await new Update([], config).run();
+			expect(process.exitCode).toBe(complete ? previousExitCode : 1);
+		} finally {
+			if (descriptor) Object.defineProperty(process.stdout, "isTTY", descriptor);
+			else Reflect.deleteProperty(process.stdout, "isTTY");
+			process.exitCode = previousExitCode ?? 0;
+		}
+		const lines = output.replaceAll(/\u001b\[[0-9;]*m/g, "").split("\n");
+		const fallback = lines.findIndex(line => line.startsWith("Patch unusable"));
+		const result = lines.findIndex(line => line.startsWith(complete ? "Verified sha256" : "Download size mismatch"));
+		expect(fallback).toBeGreaterThan(0);
+		expect(result).toBeGreaterThan(fallback);
+		if (tty) {
+			expect(lines[fallback - 1]).toMatch(/^\r  .+ \/ .+ {4}$/);
+			expect(lines[result - 1]).toMatch(/^\r  .+ \/ .+ {4}$/);
+		} else {
+			expect(output).not.toContain("\r");
+		}
+	});
 
 	it("rejects an altered whole-file download and leaves the installed binary in place", async () => {
 		const dir = await makeTempDir();

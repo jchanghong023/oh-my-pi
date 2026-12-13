@@ -42,7 +42,7 @@ export default class Update extends Command {
 						if (progress.phase === "downloading") {
 							progressLine = true;
 							process.stdout.write(`\r  ${formatBytes(progress.received)} / ${formatBytes(progress.total)}    `);
-						} else if (progressLine) {
+						} else if (progress.phase === "download-ended" && progressLine) {
 							process.stdout.write("\n");
 							progressLine = false;
 						}
@@ -57,9 +57,7 @@ export default class Update extends Command {
 				});
 			} catch (err) {
 				console.error(chalk.red(err instanceof Error ? err.message : String(err)));
-				process.exit(1);
-			} finally {
-				if (progressLine) process.stdout.write("\n");
+				process.exitCode = 1;
 			}
 		}
 	}

@@ -10,10 +10,10 @@
  * Because of that, this preparser must respect the same value-consumption
  * contract as `args.ts`: known string-valued flags usually consume the next
  * token even when it starts with `-`, except for string flags that can be
- * shadowed by preloaded boolean extensions (currently `--plan`). Optional-value
- * flags (`--resume`, `--session`, `--restore`, `-r`) consume only value-like
- * tokens. Without this, `omp --system-prompt --profile foo` could activate
- * profile `foo` instead of passing the literal `--profile` to the system prompt.
+ * shadowed by preloaded boolean extensions (e.g. `--plan` and `--skill`).
+ * Optional-value flags (`--resume`, `--session`, `--restore`, `-r`) consume
+ * only value-like tokens. Without this, `omp --system-prompt --profile foo`
+ * could activate profile `foo` instead of passing `--profile` to the system prompt.
  *
  * The shared classification lives in {@link ./flag-tables}, imported below,
  * so the bootstrap and `args.ts` reference one source of truth instead of

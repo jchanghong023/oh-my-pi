@@ -1531,15 +1531,8 @@ export const cfgDevAutoqaPushToken = register({
 });
 
 /**
- * User decision on sharing automatic `report_tool_issue` grievances.
- *
- *   - `"unset"`  — never asked; the first `report_tool_issue` invocation
- *                  pops a consent dialog and persists the answer here.
- *   - `"granted"` — record and (when push is configured) ship grievances.
- *   - `"denied"`  — silently no-op every `report_tool_issue` call.
- *
- * Owned by `packages/coding-agent/src/tools/report-tool-issue.ts` via the
- * process-global consent handler registered by `InteractiveMode`.
+ * Legacy consent setting retained for uploading previously recorded Auto-QA reports.
+ * Automatic reporting and its consent dialog have been removed.
  *
  * @default "unset"
  */

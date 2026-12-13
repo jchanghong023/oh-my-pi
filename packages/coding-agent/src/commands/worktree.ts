@@ -33,7 +33,7 @@ export default class Worktree extends Command {
 	static flags = {
 		cwd: Flags.string({
 			char: "C",
-			description: "Repository/base directory (add)",
+			description: "Repository/base directory",
 		}),
 		branch: Flags.string({
 			char: "b",

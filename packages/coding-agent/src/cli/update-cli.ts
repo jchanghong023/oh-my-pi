@@ -104,11 +104,13 @@ function currentNativeTag(): string {
 }
 
 /**
- * Live progress of an install for hosts that display it. `installing` covers
- * the binary swap and package-manager runs, which report no byte count.
+ * Live progress of an install for hosts that display it. `download-ended`
+ * closes each transfer, successful or not, before verification or retry logs.
+ * `installing` covers the binary swap and package-manager runs.
  */
 export type UpdateProgress =
 	| { phase: "downloading"; version: string; received: number; total: number }
+	| { phase: "download-ended"; version: string }
 	| { phase: "installing"; version: string };
 
 /** Receives {@link UpdateProgress} while an update installs. */
@@ -2255,6 +2257,28 @@ async function fileDigest(filePath: string): Promise<{ size: number; sha256: str
 	return { size, sha256: hash.digest("hex") };
 }
 
+async function downloadUpdateFile(
+	url: string,
+	targetPath: string,
+	{ size, sha256 }: { size: number; sha256: string },
+	version: string,
+	{ fetchImpl, onProgress }: BuildDownloadOptions,
+): Promise<void> {
+	try {
+		await downloadBuildFile({
+			url,
+			targetPath,
+			size,
+			sha256,
+			fetchImpl,
+			skipCertificateCheck: true,
+			onProgress: onProgress && (received => onProgress({ phase: "downloading", version, received, total: size })),
+		});
+	} finally {
+		onProgress?.({ phase: "download-ended", version });
+	}
+}
+
 /**
  * Build `tempPath` from the answer's patch applied to `basePath`. Returns
  * false, with `tempPath` absent, when the patch cannot be used: `basePath` is
@@ -2277,16 +2301,7 @@ async function installFromPatch(
 	const from = patch.fromVersion ? ` from ${patch.fromVersion}` : "";
 	console.log(chalk.dim(`Downloading patch${from} (${formatBytes(patch.size)})…`));
 	try {
-		await downloadBuildFile({
-			url: patch.url,
-			targetPath: paths.patchPath,
-			size: patch.size,
-			sha256: patch.sha256,
-			fetchImpl: options.fetchImpl,
-			skipCertificateCheck: true,
-			onProgress: received =>
-				options.onProgress?.({ phase: "downloading", version: build.version, received, total: patch.size }),
-		});
+		await downloadUpdateFile(patch.url, paths.patchPath, patch, build.version, options);
 		await (options.applyPatch ?? applyBinaryPatch)(paths.basePath, paths.patchPath, paths.tempPath, build.file.size);
 		const result = await fileDigest(paths.tempPath);
 		if (result.size !== build.file.size || result.sha256 !== build.file.sha256) {
@@ -2324,16 +2339,7 @@ async function downloadBuild(
 	const patched = build.patch && (await installFromPatch(build, build.patch, paths, options));
 	if (!patched) {
 		console.log(chalk.dim(`Downloading ${build.file.name} (${formatBytes(build.file.size)})…`));
-		await downloadBuildFile({
-			url: build.download,
-			targetPath: paths.tempPath,
-			size: build.file.size,
-			sha256: build.file.sha256,
-			fetchImpl: options.fetchImpl,
-			skipCertificateCheck: true,
-			onProgress: received =>
-				options.onProgress?.({ phase: "downloading", version: build.version, received, total: build.file.size }),
-		});
+		await downloadUpdateFile(build.download, paths.tempPath, build.file, build.version, options);
 		console.log(chalk.dim(`Verified sha256:${build.file.sha256}`));
 	}
 	await retryUpdateStep(`Could not make ${paths.tempPath} executable`, () => fs.promises.chmod(paths.tempPath, 0o755));

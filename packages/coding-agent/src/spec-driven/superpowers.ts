@@ -200,26 +200,27 @@ export async function runSuperpowersScript(
 	const root = await getBundledWorkflowRoot("superpowers");
 	const script = await resolveBundledScript(root, relativePath);
 	const executable = resolveExecutablePath();
-	const shimDirectory = await ensureNodeShim().catch(error => {
-		throw new Error(
-			`Could not prepare the bundled node launcher under ${getAgentDir()}/cache/superpowers-bin: ${
-				error instanceof Error ? error.message : String(error)
-			}`,
-			{ cause: error },
-		);
-	});
-	const env: Record<string, string> = {
-		OMP_BUN_EXECUTABLE: executable,
-		BRAINSTORM_DIR: path.join(cwd, ".superpowers", "brainstorm"),
-		PATH: `${shimDirectory}${path.delimiter}${process.env.PATH ?? ""}`,
-	};
+	const startsBrainstormServer = relativePath === BRAINSTORM_START_SCRIPT;
+	const env: Record<string, string> = { BRAINSTORM_DIR: path.join(cwd, ".superpowers", "brainstorm") };
+	let shimDirectory: string | undefined;
+	if (startsBrainstormServer) {
+		shimDirectory = await ensureNodeShim().catch(error => {
+			throw new Error(
+				`Could not prepare the bundled node launcher under ${getAgentDir()}/cache/superpowers-bin: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+				{ cause: error },
+			);
+		});
+		env.OMP_BUN_EXECUTABLE = executable;
+	}
 	// Windows only: the launcher records its session dir, PID and instance id in
 	// a private per-launch file. Cancellation then has an exact session to hand
 	// to the shipped stop-server.sh, whose own instance-id check decides whether
 	// the PID is safe to signal. Other platforms, scripts and launches are
 	// untouched.
 	const handshake =
-		process.platform === "win32" && relativePath === BRAINSTORM_START_SCRIPT
+		process.platform === "win32" && startsBrainstormServer
 			? await TempDir.create("@omp-superpowers-").catch(() => undefined)
 			: undefined;
 	const handshakePath = handshake?.join("handshake");
@@ -247,13 +248,12 @@ export async function runSuperpowersScript(
 		}
 		const bash = await findBash();
 		if (process.platform === "win32") {
-			env.PATH = [
-				shimDirectory,
-				path.dirname(bash),
-				path.resolve(path.dirname(bash), "../usr/bin"),
-				process.env.PATH ?? "",
-			].join(path.delimiter);
+			const bashDirectory = path.dirname(bash);
+			env.PATH = [bashDirectory, path.resolve(bashDirectory, "../usr/bin"), process.env.PATH ?? ""].join(
+				path.delimiter,
+			);
 		}
+		if (shimDirectory) env.PATH = `${shimDirectory}${path.delimiter}${env.PATH ?? process.env.PATH ?? ""}`;
 		return await runSupervisedProcess({
 			command: [bash, script.replaceAll("\\", "/"), ...args],
 			cwd,
