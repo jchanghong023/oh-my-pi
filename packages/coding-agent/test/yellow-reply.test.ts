@@ -1,0 +1,86 @@
+import { afterEach, expect, it, vi } from "bun:test";
+import * as logger from "@oh-my-pi/pi-utils/logger";
+import { sendReply } from "../src/welink/yellow-reply";
+
+afterEach(() => vi.restoreAllMocks());
+
+it("stops on a WeLink rejection despite exit zero and never logs echoed arguments or message IDs", async () => {
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+	const script = `
+		const success = process.argv.at(-1).includes("first");
+		console.log(JSON.stringify({resultCode:success ? "0" : "403", respData:{msgIds:[123456789]}, resultContext:success ? "Operate Success" : "permission denied "+process.argv.join(" ")}));
+	`;
+	const result = await sendReply(
+		[process.execPath, "-e", script],
+		{},
+		"987654321",
+		"first" + "private".repeat(800),
+		() => true,
+	);
+	expect(result).toBe("rejected");
+	expect(warn).toHaveBeenCalledTimes(1);
+	expect(warn.mock.calls[0]?.[1]).toMatchObject({
+		segment: 2,
+		exitCode: 0,
+		resultCode: "403",
+		stdout: { category: "permission" },
+	});
+	expect(JSON.stringify([warn.mock.calls, debug.mock.calls])).not.toMatch(/private|987654321|123456789/);
+});
+
+it("reports CLI startup, nonzero exit and timeout separately without exposing stderr", async () => {
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	const run = (command: string[], timeout?: number) =>
+		sendReply(command, {}, "987654321", "secret", () => true, timeout);
+	expect(await run(["missing-welink-cli-for-test"])).toBe("spawn");
+	expect(await run([process.execPath, "-e", 'console.error("ECONNRESET secret"); process.exit(7)'])).toBe("exit");
+	expect(warn.mock.calls[1]?.[1]).toMatchObject({ exitCode: 7, stderr: { category: "network" } });
+	expect(await run([process.execPath, "-e", "await Bun.sleep(10000)"], 100)).toBe("timeout");
+	expect(JSON.stringify(warn.mock.calls)).not.toContain("secret");
+});
+
+it("passes long group IDs intact and reports group not found even on a nonzero exit", async () => {
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	const script = `
+		if (process.argv[process.argv.indexOf("--group-id")+1] !== "912345678912345678") process.exit(2);
+		console.log(JSON.stringify({respData:null,resultCode:"2130000472",resultContext:"group not exists",sno:null}));
+		process.exit(1);
+	`;
+	expect(await sendReply([process.execPath, "-e", script], {}, "912345678912345678", "hello", () => true)).toBe(
+		"groupMissing",
+	);
+	expect(warn.mock.calls[0]?.[1]).toMatchObject({ resultCode: "2130000472", exitCode: 1, groupIdLength: 18 });
+	expect(JSON.stringify(warn.mock.calls)).not.toContain("912345678912345678");
+});
+
+it("drains large unrecognized output and records missing confirmation without exposing or retrying the reply", async () => {
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	const script = 'await Bun.write(Bun.stdout, "private".repeat(100000));';
+	await sendReply([process.execPath, "-e", script], {}, "987654321", "hello", () => true);
+	expect(warn).toHaveBeenCalledTimes(1);
+	expect(warn.mock.calls[0]?.[1]).toMatchObject({ exitCode: 0, stdout: { truncated: true } });
+	expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
+});
+
+it("isolates welink-cli from proxy overrides without changing the caller's environment", async () => {
+	const env = {
+		Http_Proxy: "http://proxy.invalid",
+		HTTPS_PROXY: "http://proxy.invalid",
+		all_proxy: "socks5://proxy.invalid",
+		No_Proxy: "*",
+		PI_PROXY: "http://proxy.invalid",
+		PI_PROXY_CODEAGENT: "http://proxy.invalid",
+		npm_config_https_proxy: "http://proxy.invalid",
+		NODE_USE_ENV_PROXY: "1",
+		WELINK_TEST_MARKER: "keep",
+	};
+	const original = { ...env };
+	const script = `
+		if (process.env.WELINK_TEST_MARKER !== "keep") process.exit(2);
+		if (Object.keys(process.env).some(key => /proxy/i.test(key))) process.exit(3);
+		console.log(JSON.stringify({ resultCode: "0" }));
+	`;
+	expect(await sendReply([process.execPath, "-e", script], env, "123", "hello", () => true)).toBeUndefined();
+	expect(env).toEqual(original);
+});

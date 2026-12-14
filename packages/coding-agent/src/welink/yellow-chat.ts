@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { $which, WhichCachePolicy } from "@oh-my-pi/pi-utils/which";
@@ -14,9 +15,8 @@ import { windowsSystemDirectory } from "../utils/windows-system-program";
 import { imageMime } from "./inbox";
 import { mainChatSender } from "./index";
 import { clientPid, openHistory, TransferError, weLinkToolEnv } from "./yellow-history";
+import { replyFailures, replyPrefix, sendReply } from "./yellow-reply";
 import { type Message, resolveAttachment } from "./yellow-transfer";
-
-const prefix = "【OMP】";
 
 export class ChatBatch {
 	readonly messages: Message[] = [];
@@ -25,7 +25,7 @@ export class ChatBatch {
 
 	append(records: Message[], now: number) {
 		for (const record of records) {
-			if (record.text.trimStart().startsWith(prefix) || (!record.text.trim() && !record.files)) continue;
+			if (record.text.trimStart().startsWith(replyPrefix) || (!record.text.trim() && !record.files)) continue;
 			this.messages.push(record);
 			this.#last = now;
 		}
@@ -152,24 +152,6 @@ export function watchFinalAnswers(
 	};
 }
 
-function* segments(text: string) {
-	// Conservative UTF-8 byte budget including the marker. Never split a code point.
-	const header = prefix + "\n";
-	let part = header;
-	let size = Buffer.byteLength(header);
-	for (const ch of text) {
-		const bytes = Buffer.byteLength(ch);
-		if (size + bytes > 2000) {
-			yield part;
-			part = header;
-			size = Buffer.byteLength(header);
-		}
-		part += ch;
-		size += bytes;
-	}
-	if (part !== header) yield part;
-}
-
 export async function startYellowChat(mode: InteractiveMode) {
 	const { dialogSignal: signal, session } = mode;
 	if (signal.aborted || mode.isShuttingDown) return;
@@ -212,6 +194,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 				if (args === "on") {
 					const cli = $which("welink-cli", { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass });
 					if (!cli) {
+						logger.warn("WeLink welink-cli not found");
 						mode.showWarning("找不到 welink-cli，无法开启 WeLink 接管");
 						return;
 					}
@@ -257,21 +240,13 @@ export async function startYellowChat(mode: InteractiveMode) {
 								pause();
 								return;
 							}
-							for (const part of segments(text)) {
-								if (!current()) return;
-								const child = Bun.spawn([cli, "im", "send-to-group", "--group-id", group, "--text", part], {
-									env,
-									windowsHide: true,
-									stdin: "ignore",
-									stdout: "ignore",
-									stderr: "ignore",
-									timeout: 30000,
-								});
-								if ((await child.exited) !== 0) throw new TransferError("发送失败");
-							}
+							const reason = await sendReply([cli], env, group, text, current);
+							if (!reason || !current()) return;
+							mode.showWarning("WeLink " + replyFailures[reason] + "，未自动重发");
 						})
 						.catch(() => {
-							if (current()) mode.showWarning("WeLink 回复失败或超时，未自动重发");
+							logger.warn("WeLink reply preparation failed");
+							if (current()) mode.showWarning("WeLink 回复准备失败，未自动重发");
 						});
 				},
 			),

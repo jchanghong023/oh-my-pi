@@ -58,6 +58,9 @@
 
 ### Changed
 
+- WeLink replies now leave proxy selection to `welink-cli` without passing OMP’s proxy environment variables.
+- WeLink now reports rejected replies even when the CLI exits successfully and distinguishes missing groups, startup failures, abnormal exits and timeouts. Logs include per-segment diagnostics without recording message text or group IDs.
+
 - Compact terminal mode highlights current work, dims completed tasks and timings, labels clipped change previews with the expand shortcut, and keeps cancellation instructions visible during retries.
 
 - Compact mode avoids repeating visible tool calls, aligns durations on the right, shows elapsed time across grouped calls, and highlights failed tool names.
