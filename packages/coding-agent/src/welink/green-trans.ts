@@ -35,13 +35,13 @@ async function* replies(socket: tls.TLSSocket) {
 		while ((end = pending.indexOf("\r\n")) >= 0) {
 			const line = pending.slice(0, end);
 			pending = pending.slice(end + 2);
-			if (multiline && !line.startsWith(multiline + " ")) continue;
+			if (multiline && line !== multiline && !line.startsWith(multiline + " ")) continue;
 			if (/^\d{3}-/.test(line)) {
 				multiline = line.slice(0, 3);
 				continue;
 			}
 			multiline = undefined;
-			if (/^\d{3} /.test(line)) yield line;
+			if (/^\d{3}(?: |$)/.test(line)) yield line;
 		}
 		if (pending.length > 65536) throw new Error("Invalid GreenTrans reply");
 	}
@@ -58,7 +58,7 @@ async function receive(socket: tls.TLSSocket) {
 	return Buffer.concat(chunks);
 }
 
-export async function collect(signal: AbortSignal, save: (bytes: Buffer) => void) {
+export async function collect(signal: AbortSignal, save: (bytes: Buffer) => void | Promise<void>) {
 	const { host, user, password } = parseConfig(await Bun.file(path.join(os.homedir(), ".getsconfig")).text());
 	const control = connect(host, 8001, signal);
 	const lines = replies(control);
@@ -87,7 +87,9 @@ export async function collect(signal: AbortSignal, save: (bytes: Buffer) => void
 		const [bytes] = await Promise.all([payload, command("", 226)]);
 		if ("error" in bytes) throw bytes.error;
 		signal.throwIfAborted();
-		save(bytes);
+		if (!bytes.length) throw new Error("GreenTrans returned an empty file");
+		// Only acknowledge the remote file after durable local acceptance.
+		await save(bytes);
 		await command("DELE " + FILE, 250);
 		control.end("QUIT\r\n");
 	} finally {

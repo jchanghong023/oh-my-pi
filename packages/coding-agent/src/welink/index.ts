@@ -21,10 +21,23 @@ export function startWeLink(mode: InteractiveMode): void {
 			mode.showWarning("WeLink 已在其他进程运行");
 			return;
 		}
+		const active = () =>
+			!signal.aborted && !mode.isShuttingDown && !mode.hasPendingSubmission() && !session.isSessionTransitioning;
 		inbox = new WeLinkInbox(filename, {
 			pdf: new PdfConverter(),
-			session,
-			ready: () => !mode.isShuttingDown && !mode.hasPendingSubmission() && !session.isSessionTransitioning,
+			ready: () => active() && session.isGoalQueueIdle(),
+			send: async ({ text, images }, delivered) => {
+				// Only acknowledge a live turn. Admission alone precedes preflight.
+				await session.prompt(text, {
+					images,
+					runCommands: false,
+					expandPromptTemplates: false,
+					userInitiated: true,
+					throwOnDrop: true,
+					isStillCurrent: active,
+					onGoalQueueDelivered: delivered,
+				});
+			},
 			received: () => mode.showStatus("WeLink 收到新消息"),
 			warn: message => mode.showWarning(message),
 		});

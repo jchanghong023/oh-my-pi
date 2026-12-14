@@ -4,7 +4,6 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { ArchiveError, openArchive } from "@oh-my-pi/pi-utils/ar";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import type { PdfConverter } from "../markit/converters/pdf";
-import type { AgentSession } from "../session/agent-session";
 import { collect } from "./green-trans";
 
 const mime = new Map([
@@ -15,7 +14,7 @@ const mime = new Map([
 	[".webp", "image/webp"],
 ]);
 
-async function unpack(bytes: Uint8Array, dir: string, pdf: Pick<PdfConverter, "convert">) {
+async function unpack(bytes: Uint8Array, dir: string, host: WeLinkHost) {
 	const archive = await openArchive(
 		{ bytes, format: "zip" },
 		{ limits: { maxEntries: 10000, maxMemberSize: 128 * 1024 * 1024 } },
@@ -31,20 +30,25 @@ async function unpack(bytes: Uint8Array, dir: string, pdf: Pick<PdfConverter, "c
 		if (!mimeType && ![".txt", ".md", ".markdown", ".pdf"].includes(ext)) continue;
 		total += entry.size;
 		if (total > 256 * 1024 * 1024) throw new ArchiveError("WeLink expanded size exceeds 256 MiB");
-		const file = Bun.file(path.join(dir, String(index++) + ext));
-		await Bun.write(file, (await archive.readFile(entry.path)).bytes);
-		if (mimeType) images.push({ type: "image", mimeType, data: Buffer.from(await file.bytes()).toString("base64") });
+		const content = Buffer.from((await archive.readFile(entry.path)).bytes);
+		await Bun.write(path.join(dir, String(index++) + ext), content);
+		if (mimeType) images.push({ type: "image", mimeType, data: content.toString("base64") });
 		else if (ext === ".pdf") {
-			const result = await pdf.convert(Buffer.from(await file.bytes()), { filename: entry.path });
-			texts.push(result.markdown);
-		} else texts.push(await file.text());
+			try {
+				const result = await host.pdf.convert(content, { filename: entry.path });
+				texts.push(result.markdown);
+			} catch (error) {
+				if (!(error instanceof Error && error.message.startsWith("PDF conversion failed:"))) throw error;
+				host.warn("WeLink 已跳过无法解析的 PDF");
+			}
+		} else texts.push(new TextDecoder().decode(content));
 	}
 	return { text: texts.join("\n\n"), images };
 }
 
-type Host = {
+export type WeLinkHost = {
 	pdf: Pick<PdfConverter, "convert">;
-	session: Pick<AgentSession, "isGoalQueueIdle" | "prompt">;
+	send: (message: { text: string; images: ImageContent[] }, delivered: () => void) => Promise<void>;
 	ready: () => boolean;
 	received: () => void;
 	warn: (message: string) => void;
@@ -52,14 +56,14 @@ type Host = {
 
 export class WeLinkInbox {
 	readonly #db: Database;
-	readonly #host: Host;
+	readonly #host: WeLinkHost;
 	readonly #abort = new AbortController();
 	#sending = false;
 	#receiving = false;
 	#timer?: NodeJS.Timeout;
 	#errors = new Set<string>();
 
-	constructor(filename: string, host: Host) {
+	constructor(filename: string, host: WeLinkHost) {
 		this.#host = host;
 		this.#db = new Database(filename, { create: true });
 		this.#db.exec(`
@@ -77,7 +81,7 @@ export class WeLinkInbox {
 			.run(hash, bytes, hash);
 		if (result.changes) {
 			this.#host.received();
-			if (this.#timer) queueMicrotask(() => void this.deliver());
+			if (this.#timer) void this.deliver();
 		}
 	}
 
@@ -101,43 +105,34 @@ export class WeLinkInbox {
 	}
 
 	async deliver() {
-		const { session, ready } = this.#host;
-		const active = () => !this.#abort.signal.aborted && ready();
-		if (this.#sending || !active() || !session.isGoalQueueIdle()) return;
+		if (this.#sending) return;
+		const ready = () => !this.#abort.signal.aborted && this.#host.ready();
 		this.#sending = true;
 		try {
-			while (active() && session.isGoalQueueIdle()) {
+			while (ready()) {
 				const row = this.#db
 					.query<{ id: number; zip: Uint8Array }, []>("SELECT id,zip FROM inbox ORDER BY id LIMIT 1")
 					.get();
 				if (!row) return;
 				await using temp = await TempDir.create("omp-welink-");
-				const message = await unpack(row.zip, temp.path(), this.#host.pdf).catch(error => {
-					if (error instanceof ArchiveError) return undefined;
-					throw error;
+				const message = await unpack(row.zip, temp.path(), this.#host).catch(error => {
+					if (!(error instanceof ArchiveError)) throw error;
+					this.#host.warn("WeLink 已丢弃损坏或超限的 ZIP（最多 10000 项，单项 128 MiB，合计 256 MiB）");
+					return undefined;
 				});
-				if (!active()) return;
+				if (this.#abort.signal.aborted) return;
 				if (!message || (!message.text.trim() && !message.images.length)) {
 					this.#db.query("DELETE FROM inbox WHERE id=?").run(row.id);
 					continue;
 				}
-				if (!session.isGoalQueueIdle()) return;
-				// Use the session's idle-only dispatch gate. Admission alone precedes preflight.
-				await session.prompt(message.text, {
-					images: message.images,
-					runCommands: false,
-					expandPromptTemplates: false,
-					userInitiated: true,
-					throwOnDrop: true,
-					isStillCurrent: active,
-					onGoalQueueDelivered: () => {
-						this.#db.transaction(() => {
-							this.#db.query("INSERT OR REPLACE INTO last_sent SELECT 1,md5 FROM inbox WHERE id=?").run(row.id);
-							this.#db.query("DELETE FROM inbox WHERE id=?").run(row.id);
-						})();
-						this.#errors.delete("delivery");
-						void temp.remove().catch(error => this.#warnOnce("cleanup", error));
-					},
+				if (!ready()) return;
+				await this.#host.send(message, () => {
+					this.#db.transaction(() => {
+						this.#db.query("INSERT OR REPLACE INTO last_sent SELECT 1,md5 FROM inbox WHERE id=?").run(row.id);
+						this.#db.query("DELETE FROM inbox WHERE id=?").run(row.id);
+					})();
+					this.#errors.delete("delivery");
+					void temp.remove().catch(error => this.#warnOnce("cleanup", error));
 				});
 				return;
 			}

@@ -3,16 +3,15 @@ import * as path from "node:path";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { parseConfig } from "../src/welink/green-trans";
-import { WeLinkInbox } from "../src/welink/inbox";
-import type { PromptOptions } from "../src/session/agent-session-types";
+import { WeLinkInbox, type WeLinkHost } from "../src/welink/inbox";
 
 async function zip(text: string) {
 	return Buffer.from(await encodeArchive("zip", [["nested/task.md", text]]));
 }
 
-function host(prompt: (text: string, options?: PromptOptions) => Promise<boolean>) {
+function host(send: WeLinkHost["send"]): WeLinkHost {
 	return {
-		session: { isGoalQueueIdle: () => true, prompt },
+		send,
 		ready: () => true,
 		received: () => {},
 		warn: (_message: string) => {},
@@ -53,16 +52,15 @@ it("continues receiving during a blocked turn, retries a failed head and dedupli
 	await pending;
 	failed.stop();
 	const sent: string[] = [];
-	const ui = host(async (text, options) => {
+	const ui = host(async ({ text }, delivered) => {
 		sent.push(text);
-		options?.onGoalQueueDelivered?.();
-		return true;
+		delivered();
 	});
 	const inbox = new WeLinkInbox(db, ui);
-	ui.session.isGoalQueueIdle = () => false;
+	ui.ready = () => false;
 	await inbox.deliver();
 	expect(sent).toEqual([]);
-	ui.session.isGoalQueueIdle = () => true;
+	ui.ready = () => true;
 	for (let i = 0; i < 4; i++) await inbox.deliver();
 	inbox.stop();
 	const restarted = new WeLinkInbox(db, ui);
@@ -73,13 +71,12 @@ it("continues receiving during a blocked turn, retries a failed head and dedupli
 });
 
 it("discards broken and unsupported ZIPs and sends nested supported files in one main prompt", async () => {
-	const sent: Array<[string, PromptOptions | undefined]> = [];
+	const sent: Parameters<WeLinkHost["send"]>[0][] = [];
 	const inbox = new WeLinkInbox(
 		":memory:",
-		host(async (text, options) => {
-			sent.push([text, options]);
-			options?.onGoalQueueDelivered?.();
-			return true;
+		host(async (message, delivered) => {
+			sent.push(message);
+			delivered();
 		}),
 	);
 	inbox.enqueue(Buffer.from("broken"));
@@ -99,22 +96,49 @@ it("discards broken and unsupported ZIPs and sends nested supported files in one
 	await inbox.deliver();
 	inbox.stop();
 	expect(sent).toHaveLength(1);
-	expect(sent[0][0].split("\n\n").sort()).toEqual(["context", "converted", "question"]);
-	expect(sent[0][1]).toMatchObject({
-		runCommands: false,
-		expandPromptTemplates: false,
+	expect(sent[0].text.split("\n\n").sort()).toEqual(["context", "converted", "question"]);
+	expect(sent[0]).toMatchObject({
 		images: [{ type: "image", mimeType: "image/png", data: "cG5n" }],
 	});
+});
+
+it("skips unreadable PDFs without losing adjacent files or blocking later tasks", async () => {
+	const sent: string[] = [];
+	const warnings: string[] = [];
+	const ui = host(async ({ text }, delivered) => {
+		sent.push(text);
+		delivered();
+	});
+	ui.warn = message => warnings.push(message);
+	ui.pdf.convert = async () => {
+		throw new Error("PDF conversion failed: invalid document");
+	};
+	const inbox = new WeLinkInbox(":memory:", ui);
+	inbox.enqueue(Buffer.from(await encodeArchive("zip", [["bad.pdf", "bad"]])));
+	inbox.enqueue(
+		Buffer.from(
+			await encodeArchive("zip", [
+				["bad.pdf", "bad"],
+				["task.md", "A"],
+			]),
+		),
+	);
+	inbox.enqueue(await zip("B"));
+	await inbox.deliver();
+	await inbox.deliver();
+	inbox.stop();
+	expect(sent).toEqual(["A", "B"]);
+	expect(warnings).toHaveLength(2);
 });
 
 it("keeps an image-only prompt until dispatch and never retries a dispatched turn after model failure", async () => {
 	const attempts: string[] = [];
 	const inbox = new WeLinkInbox(
 		":memory:",
-		host(async (text, options) => {
-			attempts.push(text + options?.images?.[0].data);
-			if (attempts.length === 1) return false;
-			options?.onGoalQueueDelivered?.();
+		host(async ({ text, images }, delivered) => {
+			attempts.push(text + images[0].data);
+			if (attempts.length === 1) return;
+			delivered();
 			throw new Error("model failed after dispatch");
 		}),
 	);
@@ -132,7 +156,7 @@ it("does not overlap downloads and cancels polling on stop", async () => {
 	let calls = 0;
 	const inbox = new WeLinkInbox(
 		":memory:",
-		host(async () => true),
+		host(async () => {}),
 	);
 	const download = async (signal: AbortSignal) => {
 		calls++;

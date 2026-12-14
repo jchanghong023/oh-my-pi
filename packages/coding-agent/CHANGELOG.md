@@ -100,6 +100,8 @@
 
 ### Fixed
 
+- WeLink now warns when it discards damaged or oversized archives and skips unreadable PDFs so the remaining attachments and later messages can be delivered.
+
 - Compact mode now reports elapsed time through response completion, keeps wrapped Chinese thoughts readable, and prioritizes filenames and intent over long directories.
 - When the Windows installer's forced process termination makes no progress across several checks, it stops retrying, lists the remaining processes, and offers manual handling followed by a retry check or exit.
 - OpenWiki reads ordinary in-repository file links that are not excluded by ignore rules while still refusing ignored or escaping paths.
