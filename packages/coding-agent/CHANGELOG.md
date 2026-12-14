@@ -21,7 +21,7 @@
 
 ### Added
 
-- Use `OMP_OFFLINE=1 omp --welink` to send GreenTrans messages to the main chat. New messages steer the active turn or start a turn when idle. Enable only for trusted senders.
+- Use `OMP_OFFLINE=1 omp --welink` to send GreenTrans messages to the main chat. WeLink reuses the FTPS login across three-second polls and reconnects automatically after a disconnect. New messages steer the active turn or start a turn when idle. Enable only for trusted senders.
 
 - Use `/maxconcurrency` to check the current session's subagent limit, `/maxconcurrency 1` through `/maxconcurrency 100` to change it temporarily, or `/maxconcurrency reset` to restore your configuration.
 
@@ -99,6 +99,8 @@
 - Windows system-proxy detection ignores a `ProxyServer` registry value that is only padding.
 
 ### Fixed
+
+- WeLink no longer resends accepted messages when SQLite confirmation fails in the running process. It rejects `--welink=false` and other inline values and extracts Linux intranet attachments in private shared memory.
 
 - WeLink now warns when it discards damaged or oversized archives and skips unreadable PDFs so the remaining attachments and later messages can be delivered.
 

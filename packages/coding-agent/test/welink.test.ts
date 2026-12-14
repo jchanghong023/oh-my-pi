@@ -1,8 +1,14 @@
-import { expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
+import { Duplex } from "node:stream";
+import * as tls from "node:tls";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+import { isCompanyOffline, resolveLinuxPrivateCacheRoot } from "@oh-my-pi/pi-utils/dirs";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { parseConfig } from "../src/welink/green-trans";
+import { createCollector, parseConfig } from "../src/welink/green-trans";
 import { WeLinkInbox, type WeLinkHost } from "../src/welink/inbox";
 
 async function zip(text: string) {
@@ -69,6 +75,60 @@ it("continues receiving during a blocked turn, retries a failed head and dedupli
 	restarted.stop();
 	expect(sent).toEqual(["A", "B", "C"]);
 });
+
+it("retries only the acknowledgement when a SQLite write lock outlasts main acceptance", async () => {
+	await using tmp = await TempDir.create();
+	const file = path.join(tmp.path(), "queue.db");
+	const sent: string[] = [];
+	const warnings: string[] = [];
+	const ui = host(async ({ text }, delivered) => {
+		sent.push(text);
+		delivered();
+	});
+	ui.warn = message => warnings.push(message);
+	const inbox = new WeLinkInbox(file, ui);
+	const other = new Database(file);
+	try {
+		const a = await zip("A");
+		inbox.enqueue(a);
+		other.exec("BEGIN IMMEDIATE");
+		await inbox.deliver();
+		await inbox.deliver();
+		expect(sent).toEqual(["A"]);
+		expect(warnings).toHaveLength(1);
+		other.exec("ROLLBACK");
+		inbox.enqueue(await zip("B"));
+		await inbox.deliver();
+		await inbox.deliver();
+		expect(sent).toEqual(["A", "B"]);
+		expect(other.query("SELECT COUNT(*) AS n FROM inbox").get()).toEqual({ n: 0 });
+	} finally {
+		other.close();
+		inbox.stop();
+	}
+});
+
+it.skipIf(process.platform !== "linux" || !isCompanyOffline())(
+	"extracts only under the private shared-memory root and cleans up on acceptance",
+	async () => {
+		const create = vi.spyOn(TempDir, "create");
+		const inbox = new WeLinkInbox(
+			":memory:",
+			host(async (_, delivered) => delivered()),
+		);
+		try {
+			inbox.enqueue(await zip("task"));
+			await inbox.deliver();
+			const temp = await create.mock.results[0].value;
+			if (!(temp instanceof TempDir)) throw new Error("Expected a WeLink extraction directory");
+			expect(temp.path().startsWith(resolveLinuxPrivateCacheRoot() + path.sep)).toBe(true);
+			await expect(fs.stat(temp.path())).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			create.mockRestore();
+			inbox.stop();
+		}
+	},
+);
 
 it("can deliver B while the accepted turn A is still running", async () => {
 	const finish = Promise.withResolvers<void>();
@@ -197,4 +257,72 @@ it("does not overlap downloads and cancels polling on stop", async () => {
 		calls++;
 	});
 	expect(calls).toBe(1);
+});
+
+it("reuses one login across empty and successful polls, then reconnects after a protocol failure", async () => {
+	await using home = await TempDir.create();
+	await Bun.write(path.join(home.path(), ".getsconfig"), "user: dXNlcg==\npwd: secret\nignored\nhost: test.invalid");
+	const abort = new AbortController();
+	const commands: string[] = [];
+	const controls: Duplex[] = [];
+	const replies = ["550", "150\r\n226", "421", "550"];
+	const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(home.path());
+	const dial = vi.spyOn(tls, "connect").mockImplementation(options => {
+		const control = typeof options === "object" && options.port === 8001;
+		const socket = new Duplex({
+			read() {},
+			write(chunk, _encoding, done) {
+				const verb = chunk.toString().split(/[ \r]/)[0];
+				commands.push(verb);
+				const response: Record<string, string> = {
+					USER: "331",
+					PASS: "230",
+					PASV: "227 (10,0,0,1,4,1)",
+					DELE: "250",
+				};
+				this.push((verb === "RETR" ? replies.shift() : (response[verb] ?? "200")) + "\r\n");
+				done();
+			},
+		});
+		if (control) {
+			controls.push(socket);
+			socket.push("220\r\n");
+		} else {
+			socket.push("zip");
+			socket.push(null);
+		}
+		return Object.assign(socket, { setTimeout: () => socket }) as unknown as tls.TLSSocket;
+	});
+	try {
+		const collect = createCollector();
+		const saved: string[] = [];
+		const poll = () =>
+			collect(abort.signal, bytes => {
+				saved.push(bytes.toString());
+			});
+		await poll();
+		await poll();
+		expect(controls).toHaveLength(1);
+		await expect(poll()).rejects.toThrow("421");
+		expect(controls[0].destroyed).toBe(true);
+		await poll();
+		expect(saved).toEqual(["zip"]);
+		const login = ["USER", "PASS", "PBSZ", "PROT", "TYPE"];
+		const pollCommands = ["PASV", "RETR"];
+		expect(commands).toEqual([
+			...login,
+			...pollCommands,
+			...pollCommands,
+			"DELE",
+			...pollCommands,
+			...login,
+			...pollCommands,
+		]);
+		abort.abort();
+		expect(controls[1].destroyed).toBe(true);
+	} finally {
+		abort.abort();
+		dial.mockRestore();
+		homeSpy.mockRestore();
+	}
 });

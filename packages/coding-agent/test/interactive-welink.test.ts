@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+import { parseArgs } from "../src/cli/args";
 import * as transfer from "../src/welink/green-trans";
 import { startWeLink } from "../src/welink";
 import { useModeHarness } from "./helpers/tcodingagen19";
@@ -19,7 +20,7 @@ describe("WeLink main chat", () => {
 		h.mode.composer.setText("unfinished local draft");
 		vi.spyOn(h.session.settings, "getAgentDir").mockReturnValue(h.dir);
 		const zip = Buffer.from(await encodeArchive("zip", [["task.md", "WeLink test request"]]));
-		vi.spyOn(transfer, "collect").mockImplementation(async (_, save) => save(zip));
+		vi.spyOn(transfer, "createCollector").mockReturnValue(async (_, save) => save(zip));
 		startWeLink(h.mode);
 		await h.term.waitFor(rows => rows.join("\n").includes("WeLink test completed"));
 		expect(mock.calls).toHaveLength(1);
@@ -43,7 +44,7 @@ describe("WeLink main chat", () => {
 		await h.mode.init({ suppressWelcomeIntro: true });
 		vi.spyOn(h.session.settings, "getAgentDir").mockReturnValue(h.dir);
 		const zip = Buffer.from(await encodeArchive("zip", [["task.md", "Change direction"]]));
-		vi.spyOn(transfer, "collect").mockImplementation(async (_, save) => save(zip));
+		vi.spyOn(transfer, "createCollector").mockReturnValue(async (_, save) => save(zip));
 		const run = h.session.prompt("Initial task");
 		try {
 			await started.promise;
@@ -69,4 +70,14 @@ it("rejects --welink without the company environment, even alongside --offline",
 	const diagnostic = await new Response(proc.stderr).text();
 	expect(await proc.exited).not.toBe(0);
 	expect(diagnostic).toContain("OMP_OFFLINE=1");
+});
+
+it("rejects inline WeLink values without consuming normal prompts", () => {
+	for (const flag of ["--welink=false", "--welink=0", "--welink=", "--welink=true"]) {
+		const parsed = parseArgs([flag]);
+		expect(parsed.welink).toBeUndefined();
+		expect(parsed.invalidFlagValues[0]).toContain("--welink");
+	}
+	expect(parseArgs(["--welink", "task"])).toMatchObject({ welink: true, messages: ["task"] });
+	expect(parseArgs(["--", "--welink=false"]).messages).toEqual(["--welink=false"]);
 });

@@ -1,10 +1,12 @@
 import { Database } from "bun:sqlite";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { ArchiveError, openArchive } from "@oh-my-pi/pi-utils/ar";
+import { getAgentCacheDir, isCompanyOffline, resolveLinuxPrivateCacheRoot } from "@oh-my-pi/pi-utils/dirs";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import type { PdfConverter } from "../markit/converters/pdf";
-import { collect } from "./green-trans";
+import { createCollector } from "./green-trans";
 
 const mime = new Map([
 	[".png", "image/png"],
@@ -13,6 +15,17 @@ const mime = new Map([
 	[".gif", "image/gif"],
 	[".webp", "image/webp"],
 ]);
+
+async function createExtractionDir(): Promise<TempDir> {
+	const prefix = "omp-welink-";
+	if (process.platform !== "linux" || !isCompanyOffline()) return TempDir.create(prefix);
+	const root = resolveLinuxPrivateCacheRoot();
+	const cache = getAgentCacheDir();
+	// The shared resolver falls back to persistent storage for unsafe or inaccessible roots.
+	if (!root || !cache.startsWith(root + path.sep)) throw new Error("WeLink 个人共享内存目录不可用");
+	await fs.mkdir(cache, { recursive: true, mode: 0o700 });
+	return TempDir.create(path.join(cache, prefix));
+}
 
 async function unpack(bytes: Uint8Array, dir: string, host: WeLinkHost) {
 	const archive = await openArchive(
@@ -58,7 +71,9 @@ export class WeLinkInbox {
 	readonly #db: Database;
 	readonly #host: WeLinkHost;
 	readonly #abort = new AbortController();
+	readonly #collect = createCollector();
 	#sending = false;
+	#pendingAck?: number;
 	#receiving = false;
 	#timer?: NodeJS.Timeout;
 	#errors = new Set<string>();
@@ -91,7 +106,7 @@ export class WeLinkInbox {
 		this.#host.warn(`WeLink ${kind}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 
-	async poll(download = collect) {
+	async poll(download = this.#collect) {
 		if (this.#receiving || this.#abort.signal.aborted) return;
 		this.#receiving = true;
 		try {
@@ -104,17 +119,29 @@ export class WeLinkInbox {
 		}
 	}
 
+	#flushAck() {
+		const id = this.#pendingAck;
+		if (id === undefined || this.#abort.signal.aborted) return;
+		this.#db.transaction(() => {
+			this.#db.query("INSERT OR REPLACE INTO last_sent SELECT 1,md5 FROM inbox WHERE id=?").run(id);
+			this.#db.query("DELETE FROM inbox WHERE id=?").run(id);
+		})();
+		this.#pendingAck = undefined;
+		this.#errors.delete("delivery");
+	}
+
 	async deliver() {
-		if (this.#sending) return;
+		if (this.#sending || this.#abort.signal.aborted) return;
 		const ready = () => !this.#abort.signal.aborted && this.#host.ready();
 		this.#sending = true;
 		try {
+			this.#flushAck();
 			while (ready()) {
 				const row = this.#db
 					.query<{ id: number; zip: Uint8Array }, []>("SELECT id,zip FROM inbox ORDER BY id LIMIT 1")
 					.get();
 				if (!row) return;
-				await using temp = await TempDir.create("omp-welink-");
+				await using temp = await createExtractionDir();
 				const message = await unpack(row.zip, temp.path(), this.#host).catch(error => {
 					if (!(error instanceof ArchiveError)) throw error;
 					this.#host.warn("WeLink 已丢弃损坏或超限的 ZIP（最多 10000 项，单项 128 MiB，合计 256 MiB）");
@@ -130,18 +157,19 @@ export class WeLinkInbox {
 				// as soon as main accepts it so the next ZIP can steer that same turn.
 				const accepted = Promise.withResolvers<void>();
 				const run = this.#host.send(message, () => {
-					this.#db.transaction(() => {
-						this.#db.query("INSERT OR REPLACE INTO last_sent SELECT 1,md5 FROM inbox WHERE id=?").run(row.id);
-						this.#db.query("DELETE FROM inbox WHERE id=?").run(row.id);
-					})();
-					this.#errors.delete("delivery");
+					// Never throw a storage error into a live main turn or resubmit it on retry.
+					this.#pendingAck = row.id;
 					accepted.resolve();
 				});
 				await Promise.race([accepted.promise, run]);
+				this.#flushAck();
 				return;
 			}
 		} catch (error) {
-			this.#warnOnce("delivery", error);
+			this.#warnOnce(
+				"delivery",
+				this.#pendingAck === undefined ? error : "消息已接收，数据库写入失败，将仅重试确认",
+			);
 		} finally {
 			this.#sending = false;
 		}
@@ -152,7 +180,7 @@ export class WeLinkInbox {
 			void this.poll();
 			void this.deliver();
 		};
-		this.#timer = setInterval(tick, 5000);
+		this.#timer = setInterval(tick, 3000);
 		tick();
 	}
 

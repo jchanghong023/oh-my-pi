@@ -7,8 +7,12 @@ OMP MUST 仅在 OMP_OFFLINE=1 且显式传入 --welink 的交互会话启用收�
 - **WHEN** 仅使用 --offline 和 --welink
 - **THEN** 启动报错提示需要 OMP_OFFLINE=1，不连接服务器
 
+#### Scenario: 禁止带值误启用
+- **WHEN** 启动参数为 `--welink=false`、`--welink=0` 或其他 `--welink=值` 形式
+- **THEN** 提示该开关不接受附值，不启动收件器；裸参数后的正常消息仍可使用
+
 ### Requirement: 独立下载与持久化
-客户端 MUST 每五秒轮询 GreenTrans 的 omp_welink.zip，只有本地保存或确认重复后才删除该远端文件。无文件时静默，网络异常下次再试。
+客户端 MUST 每三秒轮询 GreenTrans 的 omp_welink.zip，只有本地保存或确认重复后才删除该远端文件。无文件时静默，网络异常下次再试。
 
 #### Scenario: 队首失败
 - **WHEN** A 尚未成功投递时先后收到 B、C
@@ -17,6 +21,21 @@ OMP MUST 仅在 OMP_OFFLINE=1 且显式传入 --welink 的交互会话启用收�
 #### Scenario: 重复上传
 - **WHEN** ZIP 的 MD5 与队列中、投递中或上一次成功投递的文件相同
 - **THEN** 不重复投递，重启仍记住上一次成功摘要
+
+### Requirement: FTPS 长连接与自动重试
+收件器 MUST 复用健康的 FTPS 控制连接，每三秒轮询一次，不并发领取。每次传输使用独立的加密数据连接。
+
+#### Scenario: 连续收件
+- **WHEN** 多轮轮询中 RETR 返回 550 或成功领取文件
+- **THEN** 保持同一登录会话，每轮重新 PASV，不重复认证或协商传输模式
+
+#### Scenario: 异常恢复
+- **WHEN** 服务器断开、登录失败、请求超时或传输失败
+- **THEN** 丢弃失效连接，下一轮自动重新连接并登录，不删除未持久化的文件，不阻塞本地消息投递
+
+#### Scenario: 停止收件
+- **WHEN** OMP 退出时正在传输或等待下次轮询
+- **THEN** 关闭控制连接及数据连接，不再发起重试
 
 ### Requirement: 主会话自动执行
 客户端 MUST 将 ZIP 中递归收集的 Markdown、TXT、图片和 PDF 合并为一条用户消息自动执行，忽略其他文件，清理临时目录。
@@ -40,6 +59,14 @@ OMP MUST 仅在 OMP_OFFLINE=1 且显式传入 --welink 的交互会话启用收�
 #### Scenario: 提交失败
 - **WHEN** main 未接受消息
 - **THEN** 保留 ZIP 自动重试，接受后才记录摘要并清理 ZIP
+
+#### Scenario: 已接收后确认写入失败
+- **WHEN** main 已接受消息，但 SQLite 确认事务失败
+- **THEN** 同一进程内只重试记录摘要及删除队首，不再投递该消息；继续下载新文件，确认成功后按序投递后续消息
+
+#### Scenario: Linux 内网临时文件
+- **WHEN** 处理已持久化的 ZIP
+- **THEN** 在用户专属的 `/dev/shm/omp-<UID>/` 下创建独立解压目录；目录不可用时告警并保留 ZIP 等待重试，不回退到 `/tmp`；持久数据库位置不变
 
 ### Requirement: 功能隔离
 未启用 --welink 时，OMP MUST 保持普通启动和会话行为不变。

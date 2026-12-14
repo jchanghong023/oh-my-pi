@@ -58,43 +58,71 @@ async function receive(socket: tls.TLSSocket) {
 	return Buffer.concat(chunks);
 }
 
-export async function collect(signal: AbortSignal, save: (bytes: Buffer) => void | Promise<void>) {
+interface Session {
+	host: string;
+	control: tls.TLSSocket;
+	command(request: string, ...allowed: number[]): Promise<string>;
+}
+
+async function login(signal: AbortSignal): Promise<Session> {
 	const { host, user, password } = parseConfig(await Bun.file(path.join(os.homedir(), ".getsconfig")).text());
 	const control = connect(host, 8001, signal);
 	const lines = replies(control);
-	let data: tls.TLSSocket | undefined;
 	async function command(request: string, ...allowed: number[]) {
 		if (request) control.write(request + "\r\n");
 		const { value } = await lines.next();
 		if (!value) throw new Error("GreenTrans disconnected");
 		const code = Number(value.slice(0, 3));
-		if (!allowed.includes(code)) throw new Error(`GreenTrans ${request.split(" ")[0]} failed (${code})`);
+		if (!allowed.includes(code)) throw new Error(`GreenTrans ${request.split(" ")[0] || "reply"} failed (${code})`);
 		return value;
 	}
 	try {
 		await command("", 220);
-		const login = await command("USER " + user, 331, 230);
-		if (login.startsWith("331")) await command("PASS " + password, 230);
+		const userReply = await command("USER " + user, 331, 230);
+		if (userReply.startsWith("331")) await command("PASS " + password, 230);
 		for (const cmd of ["PBSZ 0", "PROT P", "TYPE I"]) await command(cmd, 200);
-		const pasv = await command("PASV", 227);
-		const match = pasv.match(/(?:\d+,){4}(\d+),(\d+)/);
-		if (!match || +match[1] > 255 || +match[2] > 255) throw new Error("Invalid PASV reply");
-		// Ignore the advertised IP. Only the port is reachable through the intranet gateway.
-		data = connect(host, +match[1] * 256 + +match[2], signal);
-		const payload = receive(data).catch((error: unknown) => ({ error }));
-		const start = await command("RETR " + FILE, 125, 150, 550);
-		if (start.startsWith("550")) return;
-		const [bytes] = await Promise.all([payload, command("", 226)]);
-		if ("error" in bytes) throw bytes.error;
-		signal.throwIfAborted();
-		if (!bytes.length) throw new Error("GreenTrans returned an empty file");
-		// Only acknowledge the remote file after durable local acceptance.
-		await save(bytes);
-		await command("DELE " + FILE, 250);
-		control.end("QUIT\r\n");
-	} finally {
-		data?.destroy();
+		return { host, control, command };
+	} catch (error) {
 		control.destroy();
-		await lines.return(undefined);
+		throw error;
 	}
+}
+
+/** One collector per inbox. Its abort signal owns both the idle control socket and any active transfer. */
+export function createCollector() {
+	let session: Session | undefined;
+	return async (signal: AbortSignal, save: (bytes: Buffer) => void | Promise<void>) => {
+		signal.throwIfAborted();
+		if (!session?.control.readable || !session.control.writable) {
+			session?.control.destroy();
+			session = await login(signal);
+		}
+		const { host, command } = session;
+		let data: tls.TLSSocket | undefined;
+		try {
+			const pasv = await command("PASV", 227);
+			const match = pasv.match(/(?:\d+,){4}(\d+),(\d+)/);
+			if (!match || +match[1] > 255 || +match[2] > 255) throw new Error("Invalid PASV reply");
+			// Ignore the advertised IP. Only the port is reachable through the intranet gateway.
+			data = connect(host, +match[1] * 256 + +match[2], signal);
+			const payload = receive(data).catch((error: unknown) => ({ error }));
+			const start = await command("RETR " + FILE, 125, 150, 550);
+			if (start.startsWith("550")) return;
+			const [bytes] = await Promise.all([payload, command("", 226)]);
+			if ("error" in bytes) throw bytes.error;
+			signal.throwIfAborted();
+			if (!bytes.length) throw new Error("GreenTrans returned an empty file");
+			// Only acknowledge the remote file after durable local acceptance.
+			await save(bytes);
+			signal.throwIfAborted();
+			await command("DELE " + FILE, 250);
+		} catch (error) {
+			// A failed transfer can leave unread replies. Start clean on the next tick.
+			session.control.destroy();
+			session = undefined;
+			throw error;
+		} finally {
+			data?.destroy();
+		}
+	};
 }
