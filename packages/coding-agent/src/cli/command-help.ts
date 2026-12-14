@@ -244,6 +244,11 @@ export const ttsrHelp = {
 
 export const updateHelp = { description: "Check for and install updates" } satisfies CommandMetadata;
 
+export const updateocgHelp = {
+	description:
+		"Update the global OpenCode Go chat list: all free models plus the top 5 others by estimated requests per 5 hours (standard Go)",
+} satisfies CommandMetadata;
+
 export const usageHelp = {
 	description: "Show provider usage limits for every authenticated account",
 } satisfies CommandMetadata;

@@ -337,6 +337,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.updateHelp,
 	},
 	{
+		name: "updateocg",
+		load: () => import("./commands/updateocg").then(m => m.default),
+		help: commandHelp.updateocgHelp,
+	},
+	{
 		name: "usage",
 		load: () => import("./commands/usage").then(m => m.default),
 		help: commandHelp.usageHelp,
