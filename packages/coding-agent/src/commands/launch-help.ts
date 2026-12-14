@@ -98,6 +98,9 @@ export const launchHelp = {
 		}),
 		"no-judge": Flags.boolean({ description: "Restrict judge calls to the active model's provider" }),
 		"no-spotlight": Flags.boolean({ description: "Restrict Spotlight calls to the active model's provider" }),
+		welink: Flags.boolean({
+			description: "Automatically run GreenTrans WeLink messages in the main chat (OMP_OFFLINE=1 only)",
+		}),
 		offline: Flags.boolean({
 			description: "Restrict auxiliary services to the active model's provider (not a network firewall)",
 		}),

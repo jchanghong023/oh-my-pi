@@ -1,0 +1,42 @@
+import { describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+import * as transfer from "../src/welink/green-trans";
+import { startWeLink } from "../src/welink";
+import { useModeHarness } from "./helpers/tcodingagen19";
+
+describe("WeLink main chat", () => {
+	const h = useModeHarness({
+		setup: ({ authStorage }) => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+		},
+	});
+	it("submits the received task to the main model while preserving the local draft", async () => {
+		const mock = createMockModel({ responses: [{ content: ["WeLink test completed"] }] });
+		h.session.agent.streamFn = mock.stream;
+		await h.mode.init({ suppressWelcomeIntro: true });
+		h.mode.composer.setText("unfinished local draft");
+		vi.spyOn(h.session.settings, "getAgentDir").mockReturnValue(h.dir);
+		const zip = Buffer.from(await encodeArchive("zip", [["task.md", "WeLink test request"]]));
+		vi.spyOn(transfer, "collect").mockImplementation(async (_, save) => save(zip));
+		startWeLink(h.mode);
+		await h.term.waitFor(rows => rows.join("\n").includes("WeLink test completed"));
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0].context.messages)).toContain("WeLink test request");
+		expect(h.mode.composer.text()).toBe("unfinished local draft");
+	});
+});
+
+it("rejects --welink without the company environment, even alongside --offline", async () => {
+	const cli = path.resolve(import.meta.dir, "../src/cli.ts");
+	const proc = Bun.spawn([process.execPath, cli, "--offline", "--welink"], {
+		env: { ...process.env, OMP_OFFLINE: "0" },
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "pipe",
+	});
+	const diagnostic = await new Response(proc.stderr).text();
+	expect(await proc.exited).not.toBe(0);
+	expect(diagnostic).toContain("OMP_OFFLINE=1");
+});

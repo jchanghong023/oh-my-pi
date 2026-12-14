@@ -160,6 +160,7 @@ import {
 } from "./cli/output-schema";
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
+import type * as WeLink from "./welink";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
@@ -1853,6 +1854,9 @@ export async function runRootCommand(
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
 		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
+		if (parsedArgs.welink && process.env.OMP_OFFLINE !== "1")
+			throw new CliUsageError("--welink requires OMP_OFFLINE=1");
+		if (parsedArgs.welink && !isInteractive) throw new CliUsageError("--welink requires interactive mode");
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
@@ -2550,6 +2554,10 @@ export async function runRootCommand(
 		// Interactive-only warmup runs after the live composer has had time to handle input; first-turn
 		// dependencies (deferred extensions and MCP) also start on demand.
 		const startDeferredStartupWork = (interactive: InteractiveMode): void => {
+			if (parsedArgs.welink) {
+				const { startWeLink }: typeof WeLink = require("./welink");
+				startWeLink(interactive);
+			}
 			startDeferredInteractiveWork?.();
 			if (showsStartupChangelog) {
 				void resolveStartupChangelogForDisplay({
