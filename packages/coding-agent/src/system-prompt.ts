@@ -69,13 +69,7 @@ import {
 } from "./session/settings";
 import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager } from "./task/settings";
 import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
-import {
-	cfgOutEnabled,
-	cfgToolsIntentTracing,
-	cfgToolsCommandDocs,
-	cfgToolsCommandInline,
-	cfgVaultEnabled,
-} from "./tools/settings";
+import { cfgToolsCommandDocs, cfgToolsCommandInline, cfgToolsIntentTracing, cfgVaultEnabled } from "./tools/settings";
 
 /**
  * Settings the system prompt renders from. A session rebuilds its prompt once per coalesced change, so a bulk
@@ -93,7 +87,6 @@ export const cfgSystemPromptInputs = combine({
 	toolCommandDocs: cfgToolsCommandDocs,
 	toolCommandInline: cfgToolsCommandInline,
 	vaultEnabled: cfgVaultEnabled,
-	outEnabled: cfgOutEnabled,
 	crossInstanceAgents: cfgTaskCrossInstance,
 	renderMermaid: cfgTuiRenderMermaid,
 	renderSvg: cfgTuiRenderSvg,
@@ -606,8 +599,6 @@ export interface BuildSystemPromptOptions {
 	securityEnabled?: boolean;
 	/** Whether the user approves `cfg://` writes for this session; gates advertising `cfg://`. */
 	settingsApproval?: boolean;
-	/** Whether `out://` writes reach the user as transcript replies; gates advertising `out://`. */
-	outReplies?: boolean;
 	/** Advertise cross-instance agent addressing. */
 	crossInstanceAgents?: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
@@ -641,6 +632,8 @@ export interface BuildSystemPromptOptions {
 	renderEmbeds?: boolean;
 	/** Whether the reader's UI charts numeric Markdown tables, so the prompt routes data to tables and forbids duplicate charts. Default: false */
 	autoGraph?: boolean;
+	/** Whether the reader's UI draws `:::` directive blocks (callouts, folds, tabs, columns), so the prompt offers them. Default: false */
+	renderBlocks?: boolean;
 	/** Whether the TUI lifts an opening emoji into a reaction badge on the user's message. Default: false */
 	reactions?: boolean;
 	/** Pre-resolved nested active repo context. Undefined resolves from cwd. */
@@ -808,7 +801,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		memoryBackend,
 		securityEnabled = false,
 		settingsApproval = false,
-		outReplies = false,
 		crossInstanceAgents = false,
 		agentMessaging = true,
 		mcpUriAccess = true,
@@ -822,6 +814,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderSvg = false,
 		renderEmbeds = false,
 		autoGraph = false,
+		renderBlocks = false,
 		reactions = false,
 		mountedCommands = [],
 		toolCommandDocs = "",
@@ -1127,7 +1120,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		memoryBackend,
 		securityEnabled,
 		settingsApproval,
-		outReplies,
 		crossInstanceAgents,
 		subagent,
 		agentMessaging,
@@ -1218,6 +1210,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderSvg,
 		renderEmbeds,
 		autoGraph,
+		renderBlocks,
 		reactions,
 		mountedCommands,
 		hasDynamicToolCommands: mountedCommands.some(mounted => mounted.dynamic === true),

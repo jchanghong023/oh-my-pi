@@ -11,6 +11,13 @@
 - Windows CodeAgent applies the gateway's 49152-token output limit and enables streamed tool arguments.
 - The built-in Windows Ascend endpoint requires HTTPS with certificate verification; it no longer sends a bearer over plain HTTP.
 
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed `omp stats` and other model views showing Gemini 4 Argon, Carbon, Hydrogen, and Neon as a single unclassified family instead of labeling each family by name.
+- Fixed the `ollama-cloud` model picker listing retired models that returned HTTP 410 errors. It now shows only models Ollama currently lists ([#22825](https://github.com/can1357/oh-my-pi/issues/22825)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

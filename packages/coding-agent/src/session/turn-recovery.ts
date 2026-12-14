@@ -404,7 +404,8 @@ export interface TurnRecoveryHost {
 		},
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
-	withBashBranchTransition<T>(operation: () => T): T;
+	/** Run a persisted leaf move, carrying the bash state and the live model preset to where the branch continues. */
+	withBranchTransition<T>(operation: () => T): T;
 	preciseModeEnabled?(): boolean;
 	agentKind?(): "main" | "sub";
 	hasQueuedMessages?(): boolean;
@@ -1820,7 +1821,7 @@ export class TurnRecovery {
 				(entry): entry is CustomMessageEntry =>
 					entry.type === "custom_message" && entry.excludeFromContext === true,
 			);
-		this.#host.withBashBranchTransition(() => {
+		this.#host.withBranchTransition(() => {
 			if (parentId === null) {
 				this.#host.sessionManager.resetLeaf();
 			} else {
@@ -4073,7 +4074,13 @@ export class TurnRecovery {
 		// A restored session omits the failed turn (and its synthetic results)
 		// from provider context, so — mirroring retry() — the persisted display
 		// transcript decides whether a retryable tool-call tail exists.
-		return abortedToolCallTail(this.#host.sessionManager.buildSessionContext({ transcript: true }).messages);
+		return abortedToolCallTail(this.#retryTranscript());
+	}
+
+	/** A failed turn may be absent from provider context, but one before /clear is not retryable. */
+	#retryTranscript(): AgentMessage[] {
+		return this.#host.sessionManager.buildSessionContext({ transcript: true, collapseCompactedHistory: true })
+			.messages;
 	}
 	/**
 	 * Manually retry the last failed assistant turn.
@@ -4129,8 +4136,7 @@ export class TurnRecovery {
 			// A restored session already dropped the failed assistant turn (and its
 			// paired synthetic tool results) from provider context, so the persisted
 			// display transcript is the source of truth for a retryable failed tail.
-			const transcriptMessages = this.#host.sessionManager.buildSessionContext({ transcript: true }).messages;
-			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
+			if (retryableAssistantTurnEnd(this.#retryTranscript()) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
@@ -4188,7 +4194,7 @@ export class TurnRecovery {
 		const branch = this.#host.sessionManager.getBranchView();
 		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
 		if (anchorEntry) {
-			this.#host.withBashBranchTransition(() => {
+			this.#host.withBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);
 			});
 		}

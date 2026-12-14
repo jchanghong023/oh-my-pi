@@ -352,6 +352,8 @@ interface HeadFacts {
 	readonly line?: number;
 	readonly href?: string;
 	readonly rename?: string;
+	/** A plain move (the terminal's inline `Move` row): titled `Move`. */
+	readonly moved?: boolean;
 	readonly added: number;
 	readonly removed: number;
 	readonly diagnostics?: readonly (FileDiagnostics | undefined)[];
@@ -367,7 +369,7 @@ function editHead(facts: HeadFacts): ToolHead {
 	].filter((part): part is string => part !== undefined);
 	const badge = facts.diagnostics && diagnosticsBadge(facts.diagnostics);
 	return {
-		title: multi ? "Edit" : operationTitle(facts.op),
+		title: multi ? "Edit" : facts.moved ? "Move" : operationTitle(facts.op),
 		target: files
 			? fileNames(files.map(shownPath))
 			: facts.path
@@ -603,6 +605,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			files: facts.paths,
 			line,
 			rename: facts.rename,
+			moved: card.kind === "inline" && facts.op !== "delete",
 			...stats,
 		});
 	}
@@ -740,6 +743,7 @@ function fileParts(
 			path: sanitizeText(rawPath),
 			line,
 			rename: rename === undefined ? undefined : sanitizeText(rename),
+			moved: inline && op !== "delete",
 			href: fileHref(detailPath),
 			...stats,
 		},

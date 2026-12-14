@@ -269,7 +269,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				toolCallId,
 				params,
 				signal,
-				onUpdate && (update => onUpdate(secrets.transformResult(update, this.tool.name) as typeof update)),
+				onUpdate &&
+					(update => secrets.deliverUpdate(update, this.tool.name, safe => onUpdate(safe as typeof update))),
 				context,
 			);
 			return secrets.transformResult(result, this.tool.name) as typeof result;
