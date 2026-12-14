@@ -1814,6 +1814,23 @@ export class InputController {
 		return executeBuiltinSlashCommand(text, { ctx: this.ctx, input: draft, draftDetached: true });
 	}
 
+	#handleWeLink(text: string, document?: readonly RichTextPart[]): boolean {
+		const { yellowChat, composer, approvalOwnsComposer } = this.ctx;
+		if (!yellowChat || approvalOwnsComposer) return false;
+		const attached = composer.pendingImages.length > 0 || composer.pendingAudios.length > 0;
+		const command = parseSlashCommand(text);
+		if (!attached && command?.name === "welink") {
+			if (!document) this.#clearDraft();
+			yellowChat.command(command.args);
+			return true;
+		}
+		if (!yellowChat.on || (!attached && command && lookupTuiBuiltinSlashCommand(this.ctx, command.name)))
+			return false;
+		if (document) composer.setRichText(document);
+		this.ctx.showWarning("WeLink 接管中，输入 /welink off 恢复本地输入");
+		return true;
+	}
+
 	setupEditorSubmitHandler(): void {
 		const submit = async (
 			raw: string,
@@ -3071,6 +3088,7 @@ export class InputController {
 		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
 		const composer = this.ctx.composer;
 		const draft = this.#captureDraft(composer.expandedText(), composer.richText());
+		if (this.#handleWeLink(draft.text)) return;
 		const { text, richText, images, imageLinks } = draft;
 		const audios = draft.audios;
 		if (!text && !images && !audios && !richText?.length) return;
@@ -3321,6 +3339,7 @@ export class InputController {
 	 */
 	#withdrawQueuedMessages(options?: { forInterrupt?: boolean; currentText?: string }): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
+		this.ctx.yellowChat?.clear();
 		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.forInterrupt });
 		// Messages typed while compacting live in `compactionQueuedMessages`, not the
 		// agent queue `clearQueue()` drains — but the pending bar shows the same
@@ -3421,6 +3440,7 @@ export class InputController {
 			origin: TuiSubmissionOrigin,
 		) => Promise<void>,
 	): Promise<void> {
+		if (this.ctx.yellowChat && this.#handleWeLink(normalizeSubmissionText(text), richText)) return;
 		const origin = this.#submissionOrigin();
 		if (this.ctx.goalModeEnabled && (text || richText.length > 0)) {
 			this.ctx.cancelGoalContinuation({ autopilotOnly: true });

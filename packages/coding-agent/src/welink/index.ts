@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
-import { WeLinkInbox } from "./inbox";
+import { type WeLinkHost, WeLinkInbox } from "./inbox";
 
 /** One receiver per agent directory. Viewing another room never changes the target. */
 export function startWeLink(mode: InteractiveMode): void {
@@ -25,22 +25,7 @@ export function startWeLink(mode: InteractiveMode): void {
 		inbox = new WeLinkInbox(filename, {
 			pdf: new PdfConverter(),
 			ready: () => active() && (session.isStreaming || !mode.hasPendingSubmission()),
-			send: async ({ text, images }, delivered) => {
-				// The idle callback enforces an idle-only dispatch. Never pass it for a steer.
-				const steering = session.isStreaming;
-				await session.prompt(text, {
-					images,
-					runCommands: false,
-					expandPromptTemplates: false,
-					userInitiated: true,
-					throwOnDrop: true,
-					// If the turn ends during preparation, retry via the idle path.
-					isStillCurrent: () => active() && (!steering || session.isStreaming),
-					...(steering
-						? { streamingBehavior: "steer", onPromptQueued: delivered }
-						: { onGoalQueueDelivered: delivered }),
-				});
-			},
+			send: mainChatSender(mode, active),
 			received: () => mode.showStatus("WeLink 收到新消息"),
 			warn: message => mode.showWarning(message),
 		});
@@ -51,4 +36,24 @@ export function startWeLink(mode: InteractiveMode): void {
 		stop();
 		mode.showWarning("WeLink 启动失败 " + String(error));
 	}
+}
+
+export function mainChatSender(mode: InteractiveMode, active: () => boolean): WeLinkHost["send"] {
+	const { session } = mode;
+	return async ({ text, images }, delivered) => {
+		// The idle callback enforces an idle-only dispatch. Never pass it for a steer.
+		const steering = session.isStreaming;
+		await session.prompt(text, {
+			images,
+			runCommands: false,
+			expandPromptTemplates: false,
+			userInitiated: true,
+			throwOnDrop: true,
+			// If the turn ends during preparation, retry via the idle path.
+			isStillCurrent: () => active() && (!steering || session.isStreaming),
+			...(steering
+				? { streamingBehavior: "steer", onPromptQueued: delivered }
+				: { onGoalQueueDelivered: delivered }),
+		});
+	};
 }

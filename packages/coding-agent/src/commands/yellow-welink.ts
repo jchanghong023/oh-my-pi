@@ -9,8 +9,8 @@ import { yellowWeLinkHelp } from "../cli/command-help";
 import { spawnDetached } from "../subprocess/detached";
 import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { windowsSystemDirectory, windowsSystemProgram } from "../utils/windows-system-program";
-import { openHistory, TransferError } from "../welink/yellow-history";
+import { windowsSystemDirectory } from "../utils/windows-system-program";
+import { clientPid, weLinkToolEnv, openHistory, TransferError } from "../welink/yellow-history";
 import { messageZip, upload } from "../welink/yellow-transfer";
 
 const usage = "omp yellow-welink start（启动）| stop（停止）| status（状态）";
@@ -47,28 +47,17 @@ function detail(e: unknown) {
 	return e instanceof TransferError ? e.message : "本地操作失败，请检查目录权限及磁盘空间";
 }
 
-async function clientRunning(env: Record<string, string>) {
-	const proc = Bun.spawn(
-		[windowsSystemProgram("tasklist.exe"), "/FI", "IMAGENAME eq WeLinkPC.exe", "/FO", "CSV", "/NH"],
-		{ env, windowsHide: true, stdout: "pipe", stderr: "ignore", timeout: 5000 },
-	);
-	const result = await proc.stdout.text();
-	return (await proc.exited) === 0 && /"WeLinkPC\.exe"/i.test(result);
-}
-
 async function serve(token: string, ready: string) {
 	const key = $env.WELINK_DB_KEY?.trim();
 	if (!key) throw new TransferError("请配置 WELINK_DB_KEY 后重新打开终端");
-	const env = workerEnvFromParent();
-	for (const name of Object.keys(env))
-		if (name.toUpperCase() === "WELINK_DB_KEY" || name === "OMP_YELLOW_INSTANCE") delete env[name];
+	const env = weLinkToolEnv();
 	const tool = path.join(
 		$env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
 		"GreeneTransClient",
 		"GreeneTransClientTool.exe",
 	);
 	if (!(await Bun.file(tool).exists())) throw new TransferError("未找到 GreeneTrans 客户端");
-	if (!(await clientRunning(env))) throw new TransferError("请先启动并登录 WeLink");
+	if (!(await clientPid(env))) throw new TransferError("请先启动并登录 WeLink");
 	const log = path.join($env.APPDATA, "GreeneTrans", "log.txt");
 	const history = await openHistory(key).catch(e => {
 		if (e instanceof TransferError) throw e;
@@ -101,7 +90,7 @@ async function serve(token: string, ready: string) {
 		while (!(await Bun.file(stop).exists())) {
 			try {
 				if (Date.now() >= checkAt) {
-					if (!(await clientRunning(env))) throw new TransferError("等待 WeLink 恢复");
+					if (!(await clientPid(env))) throw new TransferError("等待 WeLink 恢复");
 					checkAt = Date.now() + 15000;
 				}
 				state.error = undefined;

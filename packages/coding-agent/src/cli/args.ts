@@ -265,9 +265,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		} else if (Object.hasOwn(OPTIONAL_FLAGS, arg)) {
 			const config = OPTIONAL_FLAGS[arg];
 			config.set(result, optionalFlagTakes(config, next) ? args[++i] : undefined);
-		} else if (arg === "--welink" && inlineValue) {
+		} else if ((arg === "--welink" || arg === "--yellow-welink") && inlineValue) {
 			result.invalidFlagValues.push(
-				"--welink does not accept a value. Use --welink to enable it or omit it to disable it.",
+				`${arg} does not accept a value. Use ${arg} to enable it or omit it to disable it.`,
 			);
 		} else if (Object.hasOwn(BOOLEAN_FLAGS, arg)) {
 			result[BOOLEAN_FLAGS[arg]] = true;

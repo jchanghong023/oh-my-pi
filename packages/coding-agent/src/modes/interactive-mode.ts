@@ -3034,6 +3034,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		// Commands and aliases resolve before template expansion: skip templates any command token shadows.
 		const commands = [...this.#pendingSlashCommands, ...fileSlashCommands];
+		if (this.yellowChat)
+			commands.push({ name: "welink", description: "查看或切换 WeLink 接管", argumentHint: "[on|off]" });
 		addTuiTerminalSlashCommand(
 			this,
 			commands,
@@ -7580,6 +7582,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Run the settled-boundary check now rather than at the next keystroke.
 		void this.checkShutdownRequested().catch(error => this.showError(`Shutdown failed: ${errorMessage(error)}`));
 	}
+
+	yellowChat?: InteractiveModeContext["yellowChat"];
 
 	/** True while a foreground submission is accepted but not yet handed to the session. */
 	hasPendingSubmission(): boolean {

@@ -5,7 +5,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { format } from "@oh-my-pi/pi-utils/dates";
 import { TransferError } from "./yellow-history";
 
-interface Message {
+export interface Message {
 	id: number;
 	time: number;
 	text: string;
@@ -60,27 +60,33 @@ async function cachedFile(account: string, info: Record<string, unknown>, name: 
 	)[0];
 }
 
+export async function resolveAttachment(account: string, { text, files }: Pick<Message, "text" | "files">) {
+	const info = attachment(files);
+	if (!info) return;
+	const descriptor = text.match(/\/:um_begin\{(.*?)\}\/:um_end/s)?.[1];
+	const md5 = descriptor?.match(/md5:\s*([a-f0-9]{32})/i)?.[1];
+	const name = path.win32
+		.basename(String(info.file_name || info.file_real_save_name || descriptor?.split("|")[3] || ""))
+		.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+		.replace(/[ .]+$/, "");
+	const image =
+		/^(img|image|picture)$/i.test(String(info.file_type)) || /\.(jpe?g|png|gif|bmp|webp|heic|heif)$/i.test(name);
+	return { image, name, found: await cachedFile(account, info, name, md5) };
+}
+
 export async function messageZip(account: string, messages: Message[]) {
 	const entries = new Map<string, string | Uint8Array>();
 	const lines: string[] = [];
 	let size = 0;
 	for (const { id, time, text, files } of messages) {
 		const stamp = "[" + format(time, "yyyy-MM-dd HH:mm:ss") + "]";
-		const info = attachment(files);
-		if (!info) {
+		const file = await resolveAttachment(account, { text, files });
+		if (!file) {
 			lines.push(text ? stamp + " " + text : stamp);
 			continue;
 		}
-		const descriptor = text.match(/\/:um_begin\{(.*?)\}\/:um_end/s)?.[1];
-		const md5 = descriptor?.match(/md5:\s*([a-f0-9]{32})/i)?.[1];
-		const name = path.win32
-			.basename(String(info.file_name || info.file_real_save_name || descriptor?.split("|")[3] || ""))
-			.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
-			.replace(/[ .]+$/, "");
-		const image =
-			/^(img|image|picture)$/i.test(String(info.file_type)) || /\.(jpe?g|png|gif|bmp|webp|heic|heif)$/i.test(name);
+		const { image, name, found } = file;
 		const label = stamp + (image ? " [图片] " : " [文件] ");
-		const found = await cachedFile(account, info, name, md5);
 		if (!found) {
 			lines.push(label + "未取到本地文件" + (name ? "（" + name + "）" : ""));
 			continue;

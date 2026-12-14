@@ -161,6 +161,7 @@ import {
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import type * as WeLink from "./welink";
+import type * as YellowChat from "./welink/yellow-chat";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
@@ -1854,6 +1855,12 @@ export async function runRootCommand(
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
 		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
+		if (parsedArgs.yellowWeLink) {
+			if (parsedArgs.welink) throw new CliUsageError("--yellow-welink 与 --welink 不能同时使用");
+			if (!isInteractive) throw new CliUsageError("--yellow-welink 仅支持交互模式");
+			if (process.platform !== "win32" || process.arch !== "x64" || Number(os.release().split(".")[2]) < 22000)
+				throw new CliUsageError("--yellow-welink 仅支持 Windows 11 x64");
+		}
 		if (parsedArgs.welink && process.env.OMP_OFFLINE !== "1")
 			throw new CliUsageError("--welink requires OMP_OFFLINE=1");
 		if (parsedArgs.welink && !isInteractive) throw new CliUsageError("--welink requires interactive mode");
@@ -2557,6 +2564,9 @@ export async function runRootCommand(
 			if (parsedArgs.welink) {
 				const { startWeLink }: typeof WeLink = require("./welink");
 				startWeLink(interactive);
+			} else if (parsedArgs.yellowWeLink) {
+				const { startYellowChat }: typeof YellowChat = require("./welink/yellow-chat");
+				void startYellowChat(interactive);
 			}
 			startDeferredInteractiveWork?.();
 			if (showsStartupChangelog) {

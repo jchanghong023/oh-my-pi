@@ -8,7 +8,7 @@ import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import type { PdfConverter } from "../markit/converters/pdf";
 import { createCollector } from "./green-trans";
 
-const mime = new Map([
+export const imageMime = new Map([
 	[".png", "image/png"],
 	[".jpg", "image/jpeg"],
 	[".jpeg", "image/jpeg"],
@@ -39,7 +39,7 @@ async function unpack(bytes: Uint8Array, dir: string, host: WeLinkHost) {
 	for (const entry of archive.indexEntries()) {
 		if (entry.isDirectory || entry.storage?.type === "link") continue;
 		const ext = path.extname(entry.path).toLowerCase();
-		const mimeType = mime.get(ext);
+		const mimeType = imageMime.get(ext);
 		if (!mimeType && ![".txt", ".md", ".markdown", ".pdf"].includes(ext)) continue;
 		total += entry.size;
 		if (total > 256 * 1024 * 1024) throw new ArchiveError("WeLink expanded size exceeds 256 MiB");

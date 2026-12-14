@@ -101,6 +101,7 @@ const BOOLEAN_FIELDS = {
 	"--no-spotlight": "noSpotlight",
 	"--offline": "offline",
 	"--welink": "welink",
+	"--yellow-welink": "yellowWeLink",
 	"--hide-thinking": "hideThinking",
 	"--advisor": "advisor",
 	/** Print mode: wake the session with background-job results before exiting, even when `async.printWake` is off. */

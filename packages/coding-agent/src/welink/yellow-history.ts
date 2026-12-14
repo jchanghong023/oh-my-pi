@@ -2,6 +2,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { CString, dlopen, JSCallback, type Pointer, ptr, read } from "bun:ffi";
+import { workerEnvFromParent } from "../subprocess/worker-client";
+import { windowsSystemProgram } from "../utils/windows-system-program";
 
 export class TransferError extends Error {}
 
@@ -39,7 +41,7 @@ async function driverPath() {
 }
 
 // WeLink ships its own encrypted SQLite build. Never open history.db with bun:sqlite.
-export async function openHistory(key: string) {
+export async function openHistory(key: string, target: "redomp" | "yellowomp" = "redomp") {
 	const root = path.join($env.APPDATA, "WeLink_Desktop", "appdata", "IM");
 	const files = await children(root, "history.db");
 	const file =
@@ -93,16 +95,27 @@ export async function openHistory(key: string) {
 		bytes.fill(0);
 		if (result) throw new TransferError("WELINK_DB_KEY 验证失败");
 		api.sqlite3_busy_timeout(db, 1000);
-		const group = query(
-			"SELECT GROUPID,GROUPNAME FROM RecordTab GROUP BY GROUPID,GROUPNAME ORDER BY max(RECORD_ID) DESC",
-		).find(([id, name]) => /^\d+$/.test(id) && name.replace(/[\s_-]/g, "").toLowerCase() === "redomp")?.[0];
-		if (!group) throw new TransferError("当前账号找不到 redomp 群聊记录");
+		// In chat mode match only the latest name per group. Keep the redomp lookup unchanged.
+		const groups = query(
+			target === "redomp"
+				? "SELECT GROUPID,GROUPNAME FROM RecordTab GROUP BY GROUPID,GROUPNAME ORDER BY max(RECORD_ID) DESC"
+				: "SELECT GROUPID,GROUPNAME,max(RECORD_ID) FROM RecordTab GROUP BY GROUPID",
+		);
+		const matches = groups.filter(
+			([id, name]) => /^\d+$/.test(id) && name.replace(/[\s_-]/g, "").toLowerCase() === target,
+		);
+		if (target === "yellowomp" && matches.length > 1)
+			throw new TransferError("找到多个 yellowomp 群，无法确定回复目标");
+		const group = matches[0]?.[0];
+		if (!group) throw new TransferError(`当前账号找不到 ${target} 群聊记录`);
 		const from = " FROM RecordTab WHERE GROUPID='" + group + "'";
 		return {
 			close,
 			account: path.dirname(file),
 			group,
-			tail: Number(query("SELECT max(RECORD_ID)" + from)[0][0]),
+			get tail() {
+				return Number(query("SELECT max(RECORD_ID)" + from)[0][0]);
+			},
 			after(cursor: number) {
 				return query("SELECT RECORD_ID" + from + " AND RECORD_ID > " + cursor + " ORDER BY RECORD_ID").map(([id]) =>
 					Number(id),
@@ -130,4 +143,20 @@ export async function openHistory(key: string) {
 		close();
 		throw error;
 	}
+}
+
+export async function clientPid(env: Record<string, string>) {
+	const proc = Bun.spawn(
+		[windowsSystemProgram("tasklist.exe"), "/FI", "IMAGENAME eq WeLinkPC.exe", "/FO", "CSV", "/NH"],
+		{ env, windowsHide: true, stdout: "pipe", stderr: "ignore", timeout: 5000 },
+	);
+	const result = await proc.stdout.text();
+	if ((await proc.exited) === 0) return result.match(/"WeLinkPC\.exe","(\d+)"/i)?.[1];
+}
+
+export function weLinkToolEnv() {
+	const env = workerEnvFromParent();
+	for (const name of Object.keys(env))
+		if (name.toUpperCase() === "WELINK_DB_KEY" || name === "OMP_YELLOW_INSTANCE") delete env[name];
+	return env;
 }

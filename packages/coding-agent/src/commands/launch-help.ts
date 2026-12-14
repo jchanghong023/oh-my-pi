@@ -98,6 +98,7 @@ export const launchHelp = {
 		}),
 		"no-judge": Flags.boolean({ description: "Restrict judge calls to the active model's provider" }),
 		"no-spotlight": Flags.boolean({ description: "Restrict Spotlight calls to the active model's provider" }),
+		"yellow-welink": Flags.boolean({ description: "Connect yellowomp on Windows 11 x64 (use /welink on to reply)" }),
 		welink: Flags.boolean({
 			description: "Automatically run GreenTrans WeLink messages in the main chat (OMP_OFFLINE=1 only)",
 		}),
