@@ -103,6 +103,9 @@
 
 ### Fixed
 
+- Windows 黄区 WeLink 接管期间，`/queue` 等本地任务命令不再绕过输入限制；设置、选模型和退出等控制仍可用。
+- Windows 黄区 WeLink 不再把目录列表的完成回执误当成上传成功并清理待发包。
+- Windows 黄区 WeLink 转发优先发送本地缓存原图，找不到原图时仍可发送缩略图。
 - WeLink no longer resends accepted messages when SQLite confirmation fails in the running process. It rejects `--welink=false` and other inline values and extracts Linux intranet attachments in private shared memory.
 
 - WeLink now warns when it discards damaged or oversized archives and skips unreadable PDFs so the remaining attachments and later messages can be delivered.

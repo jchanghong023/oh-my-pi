@@ -259,6 +259,28 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"collab2",
 ]);
 
+// During takeover, only reviewed controls may consume a local submission. A
+// builtin is not necessarily a control: /queue, /btw, and others submit work.
+const WELINK_LOCAL_CONTROLS = new Set([
+	"changelog",
+	"context",
+	"display",
+	"effort",
+	"exit",
+	"forget-approvals",
+	"hotkeys",
+	"jobs",
+	"model",
+	"pause",
+	"quit",
+	"resume",
+	"session",
+	"settings",
+	"stats",
+	"tree",
+	"usage",
+]);
+
 function isDocumentModeCommand(text: string): boolean {
 	const name = parseSlashCommand(text)?.name;
 	return name === "requirements" || name === "solution";
@@ -1814,19 +1836,39 @@ export class InputController {
 		return executeBuiltinSlashCommand(text, { ctx: this.ctx, input: draft, draftDetached: true });
 	}
 
-	#handleWeLink(text: string, document?: readonly RichTextPart[]): boolean {
+	async #handleWeLink(text: string, document?: readonly RichTextPart[]): Promise<boolean> {
 		const { yellowChat, composer, approvalOwnsComposer } = this.ctx;
 		if (!yellowChat || approvalOwnsComposer) return false;
 		const attached = composer.pendingImages.length > 0 || composer.pendingAudios.length > 0;
-		const command = parseSlashCommand(text);
-		if (!attached && command?.name === "welink") {
+		const command = attached ? undefined : parseSlashCommand(text);
+		if (command?.name === "welink") {
 			if (!document) this.#clearDraft();
 			yellowChat.command(command.args);
 			return true;
 		}
-		if (!yellowChat.on || (!attached && command && lookupTuiBuiltinSlashCommand(this.ctx, command.name)))
-			return false;
-		if (document) composer.setRichText(document);
+		if (!yellowChat.on) return false;
+		const builtin = command && lookupTuiBuiltinSlashCommand(this.ctx, command.name);
+		if (command && builtin && WELINK_LOCAL_CONTROLS.has(builtin.name) && (!command.args || builtin.allowArgs)) {
+			if (!document) this.#clearDraft();
+			try {
+				// Run this as a control only; do not fall back to a prompt if it declines the input.
+				const result = await executeBuiltinSlashCommand(text, {
+					ctx: this.ctx,
+					input: { richText: document },
+				});
+				if (result === true) {
+					this.#settleSlashCommand(text, result, document);
+					return true;
+				}
+			} catch (error) {
+				restoreDetachedDraft(composer, document ?? text);
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+				return true;
+			}
+			restoreDetachedDraft(composer, document ?? text);
+		} else if (document) {
+			composer.setRichText(document);
+		}
 		this.ctx.showWarning("WeLink 接管中，输入 /welink off 恢复本地输入");
 		return true;
 	}
@@ -3088,7 +3130,7 @@ export class InputController {
 		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
 		const composer = this.ctx.composer;
 		const draft = this.#captureDraft(composer.expandedText(), composer.richText());
-		if (this.#handleWeLink(draft.text)) return;
+		if (this.ctx.yellowChat && (await this.#handleWeLink(draft.text))) return;
 		const { text, richText, images, imageLinks } = draft;
 		const audios = draft.audios;
 		if (!text && !images && !audios && !richText?.length) return;
@@ -3440,7 +3482,7 @@ export class InputController {
 			origin: TuiSubmissionOrigin,
 		) => Promise<void>,
 	): Promise<void> {
-		if (this.ctx.yellowChat && this.#handleWeLink(normalizeSubmissionText(text), richText)) return;
+		if (this.ctx.yellowChat && (await this.#handleWeLink(normalizeSubmissionText(text), richText))) return;
 		const origin = this.#submissionOrigin();
 		if (this.ctx.goalModeEnabled && (text || richText.length > 0)) {
 			this.ctx.cancelGoalContinuation({ autopilotOnly: true });

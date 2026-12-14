@@ -26,38 +26,49 @@ function attachment(files: string) {
 }
 
 const cachePath = /(^|[\\/])(ReceiveFiles|originalImgfiles)([\\/]|$)/i;
+const originalPath = /(^|[\\/])originalImgfiles([\\/]|$)/i;
 
-async function cachedFile(account: string, info: Record<string, unknown>, name: string, md5?: string) {
+interface CachedFile {
+	file: string;
+	size: number;
+	original: boolean;
+}
+
+async function cachedFile(account: string, info: Record<string, unknown>, name: string, image: boolean, md5?: string) {
 	// Only the current user's WeLink receive cache is trusted, never arbitrary paths from a chat.
 	const root = await fs.realpath(account);
-	async function local(file: string) {
+	async function local(file: string): Promise<CachedFile | undefined> {
 		const rel = path.relative(root, file);
 		if (!cachePath.test(rel) || rel.startsWith("..") || path.isAbsolute(rel) || rel.includes(":")) return;
 		const real = await fs.realpath(file).catch(() => undefined);
 		if (!real || path.relative(root, real) !== rel) return;
 		const stat = await fs.stat(real).catch(() => undefined);
-		if (stat?.isFile()) return { file: real, size: stat.size };
+		if (stat?.isFile()) return { file: real, size: stat.size, original: originalPath.test(rel) };
 	}
+	let direct: CachedFile | undefined;
 	for (const file of [info.file_path, info.file_real_save_path]) {
-		if (typeof file === "string" && path.isAbsolute(file)) {
-			const match = await local(file);
-			if (match) return match;
-		}
+		if (typeof file !== "string" || !path.isAbsolute(file)) continue;
+		const match = await local(file);
+		if (!match) continue;
+		if (!image || match.original) return match;
+		direct ??= match;
 	}
+	if (!name && direct) name = path.basename(direct.file);
 	if (!name && !md5) return;
 	const names = new Set([name.toLowerCase()]);
 	if (md5)
 		for (const ext of path.extname(name) ? [path.extname(name)] : [".jpg", ".png", ".gif", ".webp"])
 			names.add((md5 + ext).toLowerCase());
-	const matches = [];
+	let best: CachedFile | undefined;
 	for await (const entry of new Bun.Glob("**/*").scan({ cwd: root, onlyFiles: true, followSymlinks: false })) {
 		if (!cachePath.test(entry) || !names.has(path.basename(entry).toLowerCase())) continue;
+		if (direct && !originalPath.test(entry)) continue;
 		const found = await local(path.join(root, entry));
-		if (found) matches.push(found);
+		if (found && (!best || (found.original !== best.original ? found.original : found.size > best.size))) {
+			best = found;
+		}
 	}
-	return matches.sort(
-		(a, b) => Number(/originalImgfiles/i.test(b.file)) - Number(/originalImgfiles/i.test(a.file)) || b.size - a.size,
-	)[0];
+	return best ?? direct;
 }
 
 export async function resolveAttachment(account: string, { text, files }: Pick<Message, "text" | "files">) {
@@ -71,7 +82,7 @@ export async function resolveAttachment(account: string, { text, files }: Pick<M
 		.replace(/[ .]+$/, "");
 	const image =
 		/^(img|image|picture)$/i.test(String(info.file_type)) || /\.(jpe?g|png|gif|bmp|webp|heic|heif)$/i.test(name);
-	return { image, name, found: await cachedFile(account, info, name, md5) };
+	return { image, name, found: await cachedFile(account, info, name, image, md5) };
 }
 
 export async function messageZip(account: string, messages: Message[]) {
@@ -110,8 +121,10 @@ export async function messageZip(account: string, messages: Message[]) {
 export function transferComplete(log: string) {
 	let target = false;
 	for (const line of log.split(/\r?\n/)) {
-		if (/\bSTOR\s/.test(line)) target = /\bSTOR\s+omp_welink\.zip(?:\s|$)/.test(line);
-		if (/\b(?:RETR|LIST|APPE)\s|\b[45]\d\d[ -]/.test(line)) target = false;
+		// A new data command or an abort can take over the next 226 reply.
+		const command = /\b(STOR|STOU|RETR|LIST|NLST|MLSD|APPE|ABOR)(?=\s|$)(?:[ \t]+(\S+))?/.exec(line);
+		if (command) target = command[1] === "STOR" && command[2] === "omp_welink.zip";
+		if (/\b[45]\d\d[ -]/.test(line)) target = false;
 		if (target && line.includes("226 Transfer complete.")) return true;
 	}
 	return false;

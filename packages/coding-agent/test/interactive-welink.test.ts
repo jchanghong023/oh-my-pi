@@ -13,6 +13,67 @@ describe("WeLink main chat", () => {
 			authStorage.keys.setRuntime("anthropic", "test-key");
 		},
 	});
+	it("keeps local queue requests in the editor during takeover without blocking controls", async () => {
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					started.resolve();
+					await finish.promise;
+					return { content: ["First answer"] };
+				},
+				{ content: ["Follow-up answer"] },
+			],
+		});
+		h.session.agent.streamFn = mock.stream;
+		let takeover = true;
+		h.mode.yellowChat = {
+			get on() {
+				return takeover;
+			},
+			command(args) {
+				if (args === "off") takeover = false;
+			},
+			clear() {},
+		};
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const run = h.session.prompt("Already running");
+		try {
+			await started.promise;
+			const request = "/queue Local follow-up";
+			for (const key of ["enter", "ctrl+q"]) {
+				h.mode.composer.setText(request);
+				h.term.press(key);
+				await h.term.settle();
+				expect(h.mode.composer.text()).toBe(request);
+				expect(h.session.agent.peekFollowUpQueue()).toHaveLength(0);
+			}
+			expect(h.term.text()).toContain("/welink off");
+
+			h.mode.composer.setText("/display clean");
+			h.term.press("enter");
+			await h.term.waitFor(() => h.mode.displayMode === "clean");
+
+			h.mode.composer.setText("/settings unexpected");
+			h.term.press("enter");
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe("/settings unexpected");
+			expect(h.session.agent.peekSteeringQueue()).toHaveLength(0);
+
+			h.mode.composer.setText("/welink off");
+			h.term.press("enter");
+			await h.term.waitFor(() => !takeover);
+			h.mode.composer.setText(request);
+			h.term.press("enter");
+			await h.term.waitFor(() => h.session.agent.peekFollowUpQueue().length > 0);
+			expect(JSON.stringify(h.session.agent.peekFollowUpQueue())).toContain("Local follow-up");
+		} finally {
+			finish.resolve();
+			await run;
+		}
+	});
+
 	it("submits the received task to the main model while preserving the local draft", async () => {
 		const mock = createMockModel({ responses: [{ content: ["WeLink test completed"] }] });
 		h.session.agent.streamFn = mock.stream;
