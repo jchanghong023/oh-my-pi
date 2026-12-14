@@ -21,7 +21,7 @@
 
 ### Added
 
-- Use `OMP_OFFLINE=1 omp --welink` to automatically run queued GreenTrans messages in the main chat. Enable only for trusted senders.
+- Use `OMP_OFFLINE=1 omp --welink` to send GreenTrans messages to the main chat. New messages steer the active turn or start a turn when idle. Enable only for trusted senders.
 
 - Use `/maxconcurrency` to check the current session's subagent limit, `/maxconcurrency 1` through `/maxconcurrency 100` to change it temporarily, or `/maxconcurrency reset` to restore your configuration.
 

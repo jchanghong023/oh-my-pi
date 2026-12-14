@@ -70,6 +70,29 @@ it("continues receiving during a blocked turn, retries a failed head and dedupli
 	expect(sent).toEqual(["A", "B", "C"]);
 });
 
+it("can deliver B while the accepted turn A is still running", async () => {
+	const finish = Promise.withResolvers<void>();
+	const sent: string[] = [];
+	const inbox = new WeLinkInbox(
+		":memory:",
+		host(async ({ text }, delivered) => {
+			sent.push(text);
+			delivered();
+			if (text === "A") await finish.promise;
+		}),
+	);
+	try {
+		inbox.enqueue(await zip("A"));
+		await inbox.deliver();
+		inbox.enqueue(await zip("B"));
+		await inbox.deliver();
+		expect(sent).toEqual(["A", "B"]);
+	} finally {
+		finish.resolve();
+		inbox.stop();
+	}
+});
+
 it("discards broken and unsupported ZIPs and sends nested supported files in one main prompt", async () => {
 	const sent: Parameters<WeLinkHost["send"]>[0][] = [];
 	const inbox = new WeLinkInbox(

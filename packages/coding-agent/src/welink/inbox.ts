@@ -126,14 +126,18 @@ export class WeLinkInbox {
 					continue;
 				}
 				if (!ready()) return;
-				await this.#host.send(message, () => {
+				// An idle prompt can stay pending for the whole turn. Release the sender
+				// as soon as main accepts it so the next ZIP can steer that same turn.
+				const accepted = Promise.withResolvers<void>();
+				const run = this.#host.send(message, () => {
 					this.#db.transaction(() => {
 						this.#db.query("INSERT OR REPLACE INTO last_sent SELECT 1,md5 FROM inbox WHERE id=?").run(row.id);
 						this.#db.query("DELETE FROM inbox WHERE id=?").run(row.id);
 					})();
 					this.#errors.delete("delivery");
-					void temp.remove().catch(error => this.#warnOnce("cleanup", error));
+					accepted.resolve();
 				});
+				await Promise.race([accepted.promise, run]);
 				return;
 			}
 		} catch (error) {

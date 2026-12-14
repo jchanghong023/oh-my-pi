@@ -26,6 +26,36 @@ describe("WeLink main chat", () => {
 		expect(JSON.stringify(mock.calls[0].context.messages)).toContain("WeLink test request");
 		expect(h.mode.composer.text()).toBe("unfinished local draft");
 	});
+	it("steers a running main turn without waiting for its response", async () => {
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					started.resolve();
+					await finish.promise;
+					return { content: ["First answer"] };
+				},
+				{ content: ["Steer accepted"] },
+			],
+		});
+		h.session.agent.streamFn = mock.stream;
+		await h.mode.init({ suppressWelcomeIntro: true });
+		vi.spyOn(h.session.settings, "getAgentDir").mockReturnValue(h.dir);
+		const zip = Buffer.from(await encodeArchive("zip", [["task.md", "Change direction"]]));
+		vi.spyOn(transfer, "collect").mockImplementation(async (_, save) => save(zip));
+		const run = h.session.prompt("Initial task");
+		try {
+			await started.promise;
+			startWeLink(h.mode);
+			await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length > 0);
+			expect(JSON.stringify(h.session.agent.peekSteeringQueue())).toContain("Change direction");
+			expect(h.session.agent.peekFollowUpQueue()).toHaveLength(0);
+		} finally {
+			finish.resolve();
+			await run;
+		}
+	});
 });
 
 it("rejects --welink without the company environment, even alongside --offline", async () => {
