@@ -1,0 +1,139 @@
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { format } from "@oh-my-pi/pi-utils/dates";
+import { TransferError } from "./yellow-history";
+
+interface Message {
+	id: number;
+	time: number;
+	text: string;
+	files: string;
+}
+
+function attachment(files: string) {
+	if (!files) return;
+	try {
+		const raw = Buffer.from(files, "base64");
+		const decoded = raw[0] === 31 && raw[1] === 139 ? Bun.gunzipSync(raw) : raw;
+		const parsed = JSON.parse(new TextDecoder().decode(decoded));
+		const info = Array.isArray(parsed) ? parsed[0] : parsed;
+		if (info && typeof info === "object") return info as Record<string, unknown>;
+	} catch {
+		/* Ordinary text records may carry an empty FILELIST. */
+	}
+}
+
+const cachePath = /(^|[\\/])(ReceiveFiles|originalImgfiles)([\\/]|$)/i;
+
+async function cachedFile(account: string, info: Record<string, unknown>, name: string, md5?: string) {
+	// Only the current user's WeLink receive cache is trusted, never arbitrary paths from a chat.
+	const root = await fs.realpath(account);
+	async function local(file: string) {
+		const rel = path.relative(root, file);
+		if (!cachePath.test(rel) || rel.startsWith("..") || path.isAbsolute(rel) || rel.includes(":")) return;
+		const real = await fs.realpath(file).catch(() => undefined);
+		if (!real || path.relative(root, real) !== rel) return;
+		const stat = await fs.stat(real).catch(() => undefined);
+		if (stat?.isFile()) return { file: real, size: stat.size };
+	}
+	for (const file of [info.file_path, info.file_real_save_path]) {
+		if (typeof file === "string" && path.isAbsolute(file)) {
+			const match = await local(file);
+			if (match) return match;
+		}
+	}
+	if (!name && !md5) return;
+	const names = new Set([name.toLowerCase()]);
+	if (md5)
+		for (const ext of path.extname(name) ? [path.extname(name)] : [".jpg", ".png", ".gif", ".webp"])
+			names.add((md5 + ext).toLowerCase());
+	const matches = [];
+	for await (const entry of new Bun.Glob("**/*").scan({ cwd: root, onlyFiles: true, followSymlinks: false })) {
+		if (!cachePath.test(entry) || !names.has(path.basename(entry).toLowerCase())) continue;
+		const found = await local(path.join(root, entry));
+		if (found) matches.push(found);
+	}
+	return matches.sort(
+		(a, b) => Number(/originalImgfiles/i.test(b.file)) - Number(/originalImgfiles/i.test(a.file)) || b.size - a.size,
+	)[0];
+}
+
+export async function messageZip(account: string, messages: Message[]) {
+	const entries = new Map<string, string | Uint8Array>();
+	const lines: string[] = [];
+	let size = 0;
+	for (const { id, time, text, files } of messages) {
+		const stamp = "[" + format(time, "yyyy-MM-dd HH:mm:ss") + "]";
+		const info = attachment(files);
+		if (!info) {
+			lines.push(text ? stamp + " " + text : stamp);
+			continue;
+		}
+		const descriptor = text.match(/\/:um_begin\{(.*?)\}\/:um_end/s)?.[1];
+		const md5 = descriptor?.match(/md5:\s*([a-f0-9]{32})/i)?.[1];
+		const name = path.win32
+			.basename(String(info.file_name || info.file_real_save_name || descriptor?.split("|")[3] || ""))
+			.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+			.replace(/[ .]+$/, "");
+		const image =
+			/^(img|image|picture)$/i.test(String(info.file_type)) || /\.(jpe?g|png|gif|bmp|webp|heic|heif)$/i.test(name);
+		const label = stamp + (image ? " [图片] " : " [文件] ");
+		const found = await cachedFile(account, info, name, md5);
+		if (!found) {
+			lines.push(label + "未取到本地文件" + (name ? "（" + name + "）" : ""));
+			continue;
+		}
+		size += found.size;
+		if (found.size > 128 * 1024 * 1024 || size > 256 * 1024 * 1024)
+			throw new TransferError("附件超出内网收件大小限制");
+		const member = "files/" + id + "_" + (name || path.basename(found.file));
+		entries.set(member, await Bun.file(found.file).bytes());
+		lines.push(label + member);
+	}
+	const first = messages[0];
+	const suffix = messages.length === 1 ? "" : "-" + messages[messages.length - 1].id;
+	entries.set(
+		"messages/" + format(first.time, "yyyy-MM-dd_HHmmss") + "_" + first.id + suffix + ".md",
+		lines.join("\n") + "\n",
+	);
+	return encodeArchive("zip", entries);
+}
+
+export function transferComplete(log: string) {
+	let target = false;
+	for (const line of log.split(/\r?\n/)) {
+		if (/\bSTOR\s/.test(line)) target = /\bSTOR\s+omp_welink\.zip(?:\s|$)/.test(line);
+		if (/\b(?:RETR|LIST|APPE)\s|\b[45]\d\d[ -]/.test(line)) target = false;
+		if (target && line.includes("226 Transfer complete.")) return true;
+	}
+	return false;
+}
+
+export async function upload(tool: string, zip: string, log: string, env: Record<string, string>) {
+	const offset = await fs.stat(log).then(
+		s => s.size,
+		e => {
+			if (!isEnoent(e)) throw new TransferError("无法读取 GreeneTrans 日志");
+			return 0;
+		},
+	);
+	const proc = Bun.spawn([tool, "-r", zip, "-h"], {
+		env,
+		windowsHide: true,
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "ignore",
+		timeout: 30000,
+	});
+	if ((await proc.exited) !== 0) throw new TransferError("GreeneTrans 上传工具失败或超时");
+	const end = Date.now() + 180000;
+	while (Date.now() < end) {
+		// The two protocol markers are ASCII in both UTF-8 and GBK logs.
+		const file = Bun.file(log);
+		if (file.size > offset && transferComplete(await file.slice(offset, offset + 2 * 1024 * 1024).text())) return;
+		await Bun.sleep(250);
+	}
+	throw new TransferError("GreeneTrans 上传确认超时");
+}

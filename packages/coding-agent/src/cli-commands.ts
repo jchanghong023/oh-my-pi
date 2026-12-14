@@ -22,6 +22,7 @@ import {
 } from "./cli/flag-tables";
 import type * as LaunchHelp from "./commands/launch-help";
 import type * as SuperpowersCommand from "./commands/superpowers";
+import type * as YellowWeLink from "./commands/yellow-welink";
 
 function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
 	const module: typeof LaunchHelp = require("./commands/launch-help");
@@ -261,6 +262,14 @@ export const commands: CommandEntry[] = [
 		name: "shell",
 		load: () => import("./commands/shell").then(m => m.default),
 		help: commandHelp.shellHelp,
+	},
+	{
+		name: "yellow-welink",
+		help: commandHelp.yellowWeLinkHelp,
+		load: () => {
+			const module: typeof YellowWeLink = require("./commands/yellow-welink");
+			return Promise.resolve(module.default);
+		},
 	},
 	// `cli.ts` runs these before the command framework (raw argv passthrough);
 	// the entries list them in `omp --help` and the completions.

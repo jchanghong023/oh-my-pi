@@ -256,3 +256,7 @@ export const usageHelp = {
 export const worktreeHelp = {
 	description: "List or clear managed Git and ovnfs worktrees, or add a linked Git worktree at a path",
 } satisfies CommandMetadata;
+
+export const yellowWeLinkHelp = {
+	description: "管理 Windows 黄区 WeLink 消息转发（start、stop、status）",
+} satisfies CommandMetadata;
