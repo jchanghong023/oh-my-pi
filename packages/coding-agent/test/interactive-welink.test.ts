@@ -6,6 +6,11 @@ import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
 import { buildSampleImage } from "../src/modes/view-model/apps/debug/protocol-probe";
+import * as listing from "../src/session/session-listing";
+import * as windows from "../src/utils/windows-system-program";
+import { YellowCommands } from "../src/welink/yellow-commands";
+import * as history from "../src/welink/yellow-history";
+import * as replies from "../src/welink/yellow-reply";
 import * as transfer from "../src/welink/green-trans";
 import { mainChatSender, startWeLink } from "../src/welink";
 import { installReplyFormat, startYellowChat, watchFinalAnswers } from "../src/welink/yellow-chat";
@@ -18,6 +23,112 @@ describe("WeLink main chat", () => {
 			authStorage.keys.setRuntime("anthropic", "test-key");
 		},
 	});
+	it("handles phone commands only during takeover and never submits them to the model", async () => {
+		const mock = createMockModel({ responses: [{ content: ["ordinary input"] }] });
+		h.session.agent.streamFn = mock.stream;
+		const texts: string[] = [];
+		vi.spyOn(windows, "windowsSystemDirectory").mockReturnValue(h.dir);
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		vi.spyOn(history, "openHistory").mockResolvedValue({
+			account: h.dir,
+			group: "1234",
+			groupName: "yellowomp",
+			close() {},
+			get tail() {
+				return texts.length;
+			},
+			after: cursor => texts.map((_, i) => i + 1).filter(id => id > cursor),
+			messages: ids => ids.map(id => ({ id, time: 0, text: texts[id - 1], files: "W10=" })),
+		});
+		vi.spyOn(replies, "findReplyCli").mockReturnValue(["test"]);
+		const send = vi.spyOn(replies, "sendReply").mockResolvedValue(undefined);
+		await h.mode.init({ suppressWelcomeIntro: true });
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+		const id = h.session.sessionId;
+		texts.push("【OMP】\n/new", "/help", "/pwd", "/status", "/stop", "/new extra", "/move 1");
+		await h.term.waitFor(() => send.mock.calls.length >= 6, 3000);
+		const results = send.mock.calls.map(call => call[3]);
+		expect(results[0]).toContain("/move");
+		expect(results[1]).toBe(h.dir);
+		expect(results[2]).toContain(h.model.id);
+		expect(results[3]).toContain("没有运行");
+		expect(results[4]).toContain("不接受参数");
+		expect(results[5]).toContain("/list");
+		expect(h.session.sessionId).toBe(id);
+		texts.push("/new");
+		await h.term.waitFor(() => send.mock.calls.length >= 7, 3000);
+		expect(h.session.sessionId).not.toBe(id);
+		expect(h.mode.yellowChat?.on).toBe(true);
+		expect(mock.calls).toHaveLength(0);
+		h.mode.yellowChat!.command("off");
+		texts.push("/new");
+		await h.term.waitFor(() => mock.calls.length === 1, 5000);
+		expect(JSON.stringify(mock.calls[0].context.messages)).toContain("/new");
+		expect(send.mock.calls).toHaveLength(7);
+	}, 15000);
+
+	it("rejects /new while running and interrupts the active answer with /stop", async () => {
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		h.session.agent.streamFn = createMockModel({
+			responses: [
+				async () => {
+					started.resolve();
+					await finish.promise;
+					return { content: ["cancelled"] };
+				},
+			],
+		}).stream;
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const commands = new YellowCommands(["test"]);
+		const run = (text: string) => commands.run(h.mode, { id: 1, time: 0, text, files: "" }, false, () => true);
+		const task = h.session.prompt("working");
+		try {
+			await started.promise;
+			expect(await run("/status")).toContain("忙碌");
+			expect(await run("/new")).toContain("忙碌");
+			const stopping = run("/stop");
+			finish.resolve();
+			expect(await stopping).toContain("已中断");
+		} finally {
+			finish.resolve();
+			await task;
+		}
+		expect(h.session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+	});
+
+	it("moves only to a valid number from this takeover's directory list while idle", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const dir = path.join(h.dir, "project");
+		await Bun.write(path.join(dir, "file"), "");
+		const sessionsRoot = path.join(h.dir, "history");
+		await Bun.write(
+			path.join(sessionsRoot, "bucket", "history.jsonl"),
+			[
+				JSON.stringify({ type: "session", id: "test", timestamp: new Date().toISOString(), cwd: dir }),
+				JSON.stringify({ type: "message", id: "1", message: { role: "user", content: "test", timestamp: 1 } }),
+			].join("\n"),
+		);
+		const projects = await listing.listRecentProjects(Infinity, { sessionsRoot });
+		vi.spyOn(listing, "listRecentProjects").mockResolvedValueOnce(projects).mockResolvedValue([]);
+		const move = vi.spyOn(h.mode, "handleMoveCommand").mockResolvedValue(undefined);
+		const commands = new YellowCommands(["test"]);
+		const run = (text: string, pending = false, files = "") =>
+			commands.run(h.mode, { id: 1, time: 0, text, files }, pending, () => true);
+		expect(await run("/list")).toContain(dir);
+		for (const arg of ["", "0", "-1", "1.5", "1 2", dir, "2"]) await run("/move " + arg);
+		await run("/move 1", true);
+		expect(await run("/move 1", false, Buffer.from('[{"file_name":"a.png"}]').toString("base64"))).toBeUndefined();
+		expect(await run("/welink off")).toBeUndefined();
+		expect(move).not.toHaveBeenCalled();
+		await run("/move 1");
+		expect(move).toHaveBeenCalledWith(dir);
+		await run("/list");
+		await run("/move 1");
+		expect(move).toHaveBeenCalledTimes(1);
+	});
+
 	it("adds a single request-only developer message while WeLink takeover is on", async () => {
 		const mock = createMockModel({ responses: Array.from({ length: 4 }, () => ({ content: ["Done"] })) });
 		h.session.agent.streamFn = mock.stream;

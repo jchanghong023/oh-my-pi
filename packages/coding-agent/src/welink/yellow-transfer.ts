@@ -12,7 +12,7 @@ export interface Message {
 	files: string;
 }
 
-function attachment(files: string) {
+export function attachment(files: string) {
 	if (!files) return;
 	try {
 		const raw = Buffer.from(files, "base64");

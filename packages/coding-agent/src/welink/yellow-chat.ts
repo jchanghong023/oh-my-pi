@@ -15,6 +15,7 @@ import { loadHeifImageInput, loadTranscodedImageInput } from "../utils/image-loa
 import { windowsSystemDirectory } from "../utils/windows-system-program";
 import { imageMime } from "./inbox";
 import { mainChatSender } from "./index";
+import { YellowCommands } from "./yellow-commands";
 import { clientPid, openHistory, TransferError, tryAcquireWeLinkLock, weLinkToolEnv } from "./yellow-history";
 import { findReplyCli, replyFailures, replyPrefix, sendReply } from "./yellow-reply";
 import { type Message, resolveAttachment } from "./yellow-transfer";
@@ -209,11 +210,11 @@ export async function startYellowChat(mode: InteractiveMode) {
 		let generation = session.sessionTransitionGeneration;
 		let batch = new ChatBatch();
 		let connected = true;
-		let tool: string[] | null = null;
-		cleanup.defer(installReplyFormat(session.agent, () => !!tool));
+		let takeover: YellowCommands | null = null;
+		cleanup.defer(installReplyFormat(session.agent, () => !!takeover));
 		let outgoing = Promise.resolve();
 		let epoch = 0;
-		const status = () => (tool ? "WeLink 接管中" : "WeLink 仅接收");
+		const status = () => (takeover ? "WeLink 接管中" : "WeLink 仅接收");
 		const refresh = () => mode.setHookStatus("welink", status());
 		const active = (origin: number) =>
 			!signal.aborted &&
@@ -222,7 +223,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 			origin === session.sessionTransitionGeneration;
 		mode.yellowChat = {
 			get on() {
-				return !!tool;
+				return !!takeover;
 			},
 			clear() {
 				batch = new ChatBatch();
@@ -236,16 +237,16 @@ export async function startYellowChat(mode: InteractiveMode) {
 						mode.showWarning("找不到可直接启动的 welink-cli，请检查 Node.js 或 welink-cli.exe");
 						return;
 					}
-					tool = cli;
+					takeover ??= new YellowCommands(cli);
 				} else if (args === "off") {
-					tool = null;
+					takeover = null;
 					epoch++;
 				} else if (args) {
 					mode.showWarning("用法 /welink [on|off]");
 					return;
 				}
 				refresh();
-				mode.showStatus(status() + (tool ? "，当前任务完成后也会回复 " + history.groupName : ""));
+				mode.showStatus(status() + (takeover ? "，当前任务完成后也会回复 " + history.groupName : ""));
 			},
 		};
 		cleanup.defer(() => {
@@ -259,32 +260,33 @@ export async function startYellowChat(mode: InteractiveMode) {
 			epoch++;
 			mode.showWarning("WeLink 已暂停收发，等待原账号和群恢复，可用 /welink off 关闭接管");
 		}
+		function reply(text: string) {
+			const cli = takeover?.cli;
+			const origin = session.sessionTransitionGeneration;
+			if (!cli || !active(origin) || !connected) return;
+			const version = epoch;
+			const current = () => active(origin) && connected && version === epoch;
+			outgoing = outgoing
+				.then(async () => {
+					if (!current()) return;
+					if ((await clientPid(env)) !== client) {
+						pause();
+						return;
+					}
+					const reason = await sendReply(cli, env, group, text, current);
+					if (!reason || !current()) return;
+					mode.showWarning("WeLink " + replyFailures[reason] + "，未自动重发");
+				})
+				.catch(() => {
+					logger.warn("WeLink reply preparation failed");
+					if (current()) mode.showWarning("WeLink 回复准备失败，未自动重发");
+				});
+		}
 		const answers = cleanup.use(
 			watchFinalAnswers(
 				session,
 				() => session.getAsyncJobSnapshot()?.running.some(job => job.agentId === undefined) ?? false,
-				text => {
-					const cli = tool;
-					const origin = session.sessionTransitionGeneration;
-					if (!cli || !active(origin) || !connected) return;
-					const version = epoch;
-					const current = () => active(origin) && connected && version === epoch;
-					outgoing = outgoing
-						.then(async () => {
-							if (!current()) return;
-							if ((await clientPid(env)) !== client) {
-								pause();
-								return;
-							}
-							const reason = await sendReply(cli, env, group, text, current);
-							if (!reason || !current()) return;
-							mode.showWarning("WeLink " + replyFailures[reason] + "，未自动重发");
-						})
-						.catch(() => {
-							logger.warn("WeLink reply preparation failed");
-							if (current()) mode.showWarning("WeLink 回复准备失败，未自动重发");
-						});
-				},
+				reply,
 			),
 		);
 		function resetInput() {
@@ -337,8 +339,23 @@ export async function startYellowChat(mode: InteractiveMode) {
 					if (generation !== session.sessionTransitionGeneration) resetInput();
 					const ids = history.after(cursor);
 					if (ids.length) {
-						batch.append(history.messages(ids), Date.now());
-						cursor = ids[ids.length - 1];
+						const origin = generation;
+						for (const record of history.messages(ids)) {
+							if (!active(origin) || !connected) break;
+							cursor = record.id;
+							if (takeover && record.text.trimStart().startsWith("/")) {
+								const control = takeover;
+								const current = () => active(origin) && control === takeover && connected;
+								const result = await control
+									.run(mode, record, batch.messages.length > 0, current)
+									.catch(() => "命令执行失败，请检查本机状态");
+								if (result !== undefined) {
+									if (control === takeover) reply(result);
+									continue;
+								}
+							}
+							batch.append([record], Date.now());
+						}
 					}
 					warned = false;
 					if (!batch.ready(Date.now()) || (!session.isStreaming && mode.hasPendingSubmission())) continue;
