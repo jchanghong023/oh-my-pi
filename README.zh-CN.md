@@ -129,7 +129,7 @@ omp completions fish > ~/.config/fish/completions/omp.fish
 
 ## 本 fork 的配置与快捷键
 
-[设置参考](docs/settings.md)和[快捷键参考](docs/keybindings.md)描述的是**上游 OMP**。如果安装的是本 fork，请以下面的默认行为为准；其他差异见 [fork 功能清单](fork-docs/quick-start-intranet.md#6-本-fork-的主要功能)。
+[设置参考](docs/settings.md)和[快捷键参考](docs/keybindings.md)描述的是**上游 OMP**。如果安装的是本 fork，请以下面的默认行为为准；其他差异见 [OMP 新手使用指南中的功能清单](fork-docs/OMP新手使用指南.md#6-本-fork-的主要功能)。
 
 | 设置或快捷键 | 本 fork 的行为 |
 | --- | --- |

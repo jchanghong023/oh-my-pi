@@ -8,8 +8,9 @@
 - 上游基线本身的缺陷（上游代码自身的问题）及其修复必须记录在 `upstream-bugfixes` 规格中：归档前为 `openspec/changes/<变更>/specs/upstream-bugfixes/spec.md`，归档后为 `openspec/specs/upstream-bugfixes/spec.md`。每条记录含基线、症状、根因、本地修复、验证、上游状态和移除条件；fork 自有功能实现的缺陷不记入，用户可见修复仍须写入对应包的 changelog。
 - 上游基线测试失败时，只修复用户能感知到的真实业务缺陷；测试断言、测试夹具或基线测试自身的平台假设不算业务缺陷，不得修改上游基线测试代码来让失败消失。为适配 fork 自有行为（默认值、能力开关、bundled 资源、平台运行通道等）而调整测试不属于此禁止范围。
 - 在满足 Fork 需求的前提下，必须选择与上游差异最小的实现。禁止过度设计或扩大改动范围；能改一个文件完成，就不要改两个。仅在确有必要时新增测试。
-- 不得修改上游的 `docs/`。Fork 自身的需求文档只记录在 `openspec/`，内网快速指南只记录在 `fork-docs/quick-start-intranet.md`；修改代码前，必须阅读 `openspec/` 中与当前需求相关的目录和文档。
-- `openspec/`、根目录 `AGENTS.md`、`fork-docs/quick-start-intranet.md`（内网快启与功能清单）和 `fork-docs/intranet-environment.md`（验收环境权威）是本项目的权威文档，未经用户明确授权不得修改。功能清单与规格冲突时以 `openspec/specs/` 为准。
+- 不得修改上游的 `docs/`。Fork 自身的需求文档只记录在 `openspec/`，新手使用指南只记录在 `fork-docs/OMP新手使用指南.md`。修改代码前，必须阅读 `openspec/` 中与当前需求相关的目录和文档。
+- `openspec/`、根目录 `AGENTS.md`、`fork-docs/OMP新手使用指南.md`（新手使用指南与功能清单）和 `fork-docs/intranet-environment.md`（验收环境权威）是本项目的权威文档，未经用户明确授权不得修改。功能清单与规格冲突时以 `openspec/specs/` 为准。
+- 新手使用指南面向第一次使用 OMP 的普通用户。优先写可直接照做的步骤和预期结果，少用术语。面向开发者和 AI 的环境约束写在 `fork-docs/intranet-environment.md`，需求和验收标准写在 `openspec/`。
 - 代码审查默认不涵盖仓库中任何 `vendor/` 目录下的文件（含所有子目录）；仅在用户明确要求审查这些文件时，才将其纳入审查范围。
 - 审查前按范围读取现行 OpenSpec 和适用项目规则。缺陷必须说明本次变更违反了哪项需求或既有用户可见契约，以及用户会看到什么后果；不得把有意设计、未承诺的行为或仅缺测试覆盖当成产品缺陷。
 - 分开判断缺陷置信度、触发概率和用户影响，并写明受支持的触发场景。缺少目标环境依据的，只记为条件性风险。
