@@ -22,9 +22,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isMainThread } from "node:worker_threads";
+import { resolveCacheRoot } from "@oh-my-pi/pi-natives/offline-root";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { engines, version } from "../package.json" with { type: "json" };
-import { isEexist, isEnoent, isEnotdir } from "./fs-error";
+import { isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
@@ -184,64 +185,41 @@ export function resolveLinuxPrivateCacheRoot(): string | undefined {
 	return path.join(LINUX_SHARED_MEMORY_ROOT, `omp-${process.getuid()}`);
 }
 
-/** lstat without following symlinks; an inaccessible path is treated as unusable. */
-function lstatPrivateCacheEntry(directory: string): fs.Stats | undefined {
-	try {
-		return fs.lstatSync(directory);
-	} catch {
-		return undefined;
-	}
-}
-
-/**
- * Verify the per-user shared-memory root is a real directory owned by the
- * effective uid with exactly 0700 permissions, creating it with mode 0700 when
- * absent. An existing path is never chmodded or followed, so another account
- * (or a pre-planted symlink) cannot smuggle state into the cache root.
- */
-function isPrivateCacheRoot(directory: string, uid: number): boolean {
-	let stat = lstatPrivateCacheEntry(directory);
-	if (!stat) {
-		try {
-			fs.mkdirSync(directory, { mode: 0o700 });
-		} catch (error) {
-			if (!isEexist(error)) return false;
-		}
-		stat = lstatPrivateCacheEntry(directory);
-	}
-	return stat?.isDirectory() === true && stat.uid === uid && (stat.mode & 0o777) === 0o700;
-}
-
-/**
- * The shared-memory mount must itself be trustworthy before a per-user root
- * inside it is accepted: a real (never symlinked) directory owned by root, and
- * sticky whenever group or other users can write to it, so they cannot rename
- * or replace the per-user entry. Checked once when the resolver is built; a
- * stat on every cache write would tax the hot path without removing the parent
- * threat already ruled out here.
- */
-function isTrustedSharedMemoryRoot(): boolean {
-	const stat = lstatPrivateCacheEntry(LINUX_SHARED_MEMORY_ROOT);
-	if (!stat?.isDirectory() || stat.uid !== 0) return false;
-	return (stat.mode & 0o022) === 0 || (stat.mode & 0o1000) !== 0;
-}
-
-/**
- * Intranet cache root; named profiles keep their usual layout below it. The
- * shared-memory mount, per-user root and its `profiles/<name>` container are
- * validated/created here (real directory, current euid, 0700); when any level
- * is unsafe or cannot be created, caches fall back to the persistent root
- * rather than using it.
- */
-function resolveCacheRoot(profile: string | undefined): string | undefined {
+/** Map only this profile's intranet runtime files, never a sibling profile or an arbitrary path. */
+export function intranetFallbackPath(file: string): string | undefined {
+	if (!isCompanyOffline() || !path.isAbsolute(file)) return undefined;
 	const root = resolveLinuxPrivateCacheRoot();
-	const uid = typeof process.geteuid === "function" ? process.geteuid() : undefined;
-	if (!root || !isTrustedSharedMemoryRoot() || uid === undefined || !isPrivateCacheRoot(root, uid)) return undefined;
-	if (!profile) return root;
-	const profilesDir = path.join(root, "profiles");
-	if (!isPrivateCacheRoot(profilesDir, uid)) return undefined;
-	const profileRoot = path.join(profilesDir, profile);
-	return isPrivateCacheRoot(profileRoot, uid) ? profileRoot : undefined;
+	if (!root) return undefined;
+	const override = resolveAbsoluteDir(process.env.PI_NATIVES_DIR);
+	if (override?.startsWith(LINUX_SHARED_MEMORY_ROOT + path.sep) && file === path.join(override, "grammars")) {
+		const persistent = path.join(dirs.configRoot, "natives", "grammars");
+		return persistent === file ? undefined : persistent;
+	}
+	const shared = activeProfile ? path.join(root, "profiles", activeProfile) : root;
+	const relative = path.relative(shared, file);
+	if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) return undefined;
+	if (!activeProfile && (relative === "profiles" || relative.startsWith("profiles" + path.sep))) return undefined;
+	const fallback = path.join(dirs.configRoot, relative);
+	return fallback === path.normalize(file) ? undefined : fallback;
+}
+
+/** Retry only unavailable storage, never a lock conflict, malformed data or a failed constraint. */
+export function isIntranetStorageError(error: unknown): boolean {
+	// Native locks surface an OS errno in the message rather than a Node filesystem code.
+	if (
+		error instanceof Error &&
+		/^Failed to acquire native file lock for .*\(os error (?:1|2|5|13|19|20|21|27|28|30|40|116|122)\)$/.test(
+			error.message,
+		)
+	)
+		return true;
+	if (!error || typeof error !== "object" || !("code" in error) || typeof error.code !== "string") return false;
+	if (error.code === "EEXIST") return "syscall" in error && error.syscall === "mkdir";
+	return (
+		/^(?:EACCES|EPERM|ENOENT|ENOTDIR|EISDIR|ENOSPC|EDQUOT|EFBIG|EROFS|EIO|ENODEV|ESTALE|ELOOP|SQLITE_(?:FULL|CANTOPEN|READONLY|IOERR)(?:_[A-Z0-9_]+)?)$/.test(
+			error.code,
+		) && error.code !== "SQLITE_IOERR_CORRUPTFS"
+	);
 }
 
 /** Profile-independent config root (~/.omp), shared by every omp profile. */
@@ -648,7 +626,29 @@ class DirResolver {
 		}
 		if (!offline) return undefined;
 		if (this.#intranetCacheRoot === undefined) this.#intranetCacheRoot = resolveCacheRoot(this.#profile) ?? null;
-		return this.#intranetCacheRoot ?? undefined;
+		// Intranet runtime files keep the same relative layout even when XDG has been migrated.
+		return this.#intranetCacheRoot ?? (process.platform === "linux" ? this.configRoot : undefined);
+	}
+
+	/** Check existing runtime components once on selection. Writers still handle later storage failures. */
+	#runtimePath(root: string, relative: string): string {
+		const target = path.join(root, relative);
+		if (root === this.configRoot) return target;
+		const fallback = path.join(this.configRoot, relative);
+		let entry = root;
+		try {
+			for (const part of relative.split(path.sep)) {
+				entry = path.join(entry, part);
+				const stat = fs.lstatSync(entry);
+				const file = entry === target && (part.endsWith(".db") || part.endsWith(".json"));
+				if (stat.uid !== process.geteuid?.() || (file ? !stat.isFile() : !stat.isDirectory())) return fallback;
+				const required = file ? 0o600 : 0o700;
+				if ((stat.mode & required) !== required) return fallback;
+			}
+		} catch (error) {
+			if (!isEnoent(error)) return fallback;
+		}
+		return target;
 	}
 
 	/** Profile-independent config-root subdirectory, with optional XDG override. Shared across profiles. */
@@ -663,7 +663,7 @@ class DirResolver {
 		const cached = cache.get(subdir);
 		if (cached) return cached;
 		const base = xdg ? this.rootDirs[xdg] : this.configRoot;
-		const result = path.join(shared ?? base, subdir);
+		const result = shared ? this.#runtimePath(shared, subdir) : path.join(base, subdir);
 		cache.set(subdir, result);
 		return result;
 	}
@@ -676,7 +676,7 @@ class DirResolver {
 			const cached = cache.get(subdir);
 			if (cached) return cached;
 			const base = xdg ? this.#agentDirs[xdg] : this.agentDir;
-			const result = shared ? path.join(shared, "agent", subdir) : path.join(base, subdir);
+			const result = shared ? this.#runtimePath(shared, path.join("agent", subdir)) : path.join(base, subdir);
 			cache.set(subdir, result);
 			return result;
 		}
@@ -986,7 +986,7 @@ export function getLogsDir(): string {
 		return getTestTempDir("omp-test-logs");
 	}
 	// Intranet run logs live on shared memory; config and sessions stay persistent.
-	if (dirs.cacheRoot) return path.join(dirs.cacheRoot, "logs");
+	if (dirs.cacheRoot) return dirs.rootSubdir("logs", "cache");
 	return dirs.rootSubdir("logs", "state");
 }
 
@@ -1278,7 +1278,7 @@ export function getNativesDir(): string {
 
 /** Get the stats database path (~/.omp/stats.db; intranet: /dev/shm/omp-<uid>/stats.db). */
 export function getStatsDbPath(): string {
-	return dirs.cacheRoot ? path.join(dirs.cacheRoot, "stats.db") : dirs.rootSubdir("stats.db", "data");
+	return dirs.rootSubdir("stats.db", dirs.cacheRoot ? "cache" : "data");
 }
 
 /** Get the autoresearch state directory (~/.omp/autoresearch). */

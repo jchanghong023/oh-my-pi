@@ -3,7 +3,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { ArchiveError, openArchive } from "@oh-my-pi/pi-utils/ar";
-import { getAgentCacheDir, isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { getAgentCacheDir, isCompanyOffline, isIntranetStorageError } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import type { PdfConverter } from "../markit/converters/pdf";
@@ -25,15 +26,10 @@ export const imageMime = new Map([
 	[".webp", "image/webp"],
 ]);
 
-async function createExtractionDir(): Promise<TempDir> {
-	const prefix = "omp-welink-";
-	if (process.platform !== "linux" || !isCompanyOffline()) return TempDir.create(prefix);
-	const cache = getAgentCacheDir();
-	await fs.mkdir(cache, { recursive: true, mode: 0o700 });
-	return TempDir.create(path.join(cache, prefix));
-}
-
-async function unpack(bytes: Uint8Array, dir: string, host: WeLinkHost) {
+async function unpack(bytes: Uint8Array, host: WeLinkHost) {
+	await using cleanup = new AsyncDisposableStack();
+	const cache = process.platform === "linux" && isCompanyOffline() ? getAgentCacheDir() : undefined;
+	let temp: TempDir | undefined;
 	const archive = await openArchive(
 		{ bytes, format: "zip" },
 		{ limits: { maxEntries: 10000, maxMemberSize: 128 * 1024 * 1024 } },
@@ -50,7 +46,18 @@ async function unpack(bytes: Uint8Array, dir: string, host: WeLinkHost) {
 		total += entry.size;
 		if (total > 256 * 1024 * 1024) throw new ArchiveError("WeLink expanded size exceeds 256 MiB");
 		const content = Buffer.from((await archive.readFile(entry.path)).bytes);
-		await Bun.write(path.join(dir, String(index++) + ext), content);
+		const name = String(index++) + ext;
+		// Retry only this member on disk. Already converted members stay in memory.
+		const writeEntry = async (root: string) => {
+			if (!temp || (root && path.dirname(temp.path()) !== root)) {
+				if (root) await fs.mkdir(root, { recursive: true, mode: 0o700 });
+				temp = cleanup.use(await TempDir.create(path.join(root, "omp-welink-")));
+			}
+			if ((await Bun.write(temp.join(name), content)) !== content.length)
+				throw Object.assign(new Error("Incomplete WeLink extraction"), { code: "EIO" });
+		};
+		if (cache) await withCacheFallback(cache, writeEntry);
+		else await writeEntry("");
 		if (mimeType) images.push({ type: "image", mimeType, data: content.toString("base64") });
 		else if (ext === ".pdf") {
 			try {
@@ -172,10 +179,10 @@ export class WeLinkInbox {
 					.query<{ id: number; zip: Uint8Array }, []>("SELECT id,zip FROM inbox ORDER BY id LIMIT 1")
 					.get();
 				if (!row) return;
-				stage = "temp-dir";
-				await using temp = await createExtractionDir();
 				stage = "unpack";
-				const message = await unpack(row.zip, temp.path(), this.#host).catch(error => {
+				const message = await unpack(row.zip, this.#host).catch(error => {
+					if (isIntranetStorageError(error))
+						throw new WeLinkInboxError(weLinkErrorCode(error), "WeLink 解压失败，已保留消息等待重试");
 					if (!(error instanceof ArchiveError)) throw error;
 					logger.warn("WeLink inbox rejected ZIP", { stage, bytes: row.zip.length });
 					this.#host.warn("WeLink 已丢弃损坏或超限的 ZIP（最多 10000 项，单项 128 MiB，合计 256 MiB）");

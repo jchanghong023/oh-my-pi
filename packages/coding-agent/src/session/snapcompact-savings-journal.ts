@@ -17,6 +17,7 @@
  * for a given (session, toolCallId) are stable, so any-per-key is correct.
  */
 
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -56,7 +57,7 @@ export function createSnapcompactSavingsRecorder(
 	journalPath: string = snapcompactSavingsJournalPath(),
 ): SnapcompactSavingsRecorder {
 	const seen = new Set<string>();
-	let dirEnsured = false;
+	let ensuredPath: string | undefined;
 	return async (savings, model) => {
 		const session = getSession();
 		if (!session) return;
@@ -78,11 +79,13 @@ export function createSnapcompactSavingsRecorder(
 		}
 		if (lines.length === 0) return;
 		try {
-			if (!dirEnsured) {
-				await fs.mkdir(path.dirname(journalPath), { recursive: true });
-				dirEnsured = true;
-			}
-			await fs.appendFile(journalPath, `${lines.join("\n")}\n`);
+			await withCacheFallback(journalPath, async file => {
+				if (ensuredPath !== file) {
+					await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+					ensuredPath = file;
+				}
+				await fs.appendFile(file, `${lines.join("\n")}\n`, { mode: 0o600 });
+			});
 		} catch (err) {
 			logger.debug("snapcompact savings journal append failed", { err: String(err) });
 		}

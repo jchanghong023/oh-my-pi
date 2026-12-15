@@ -34,7 +34,7 @@ import { dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as tty from "node:tty";
-import { getLogPath } from "./dirs";
+import { getLogPath, intranetFallbackPath, isIntranetStorageError } from "./dirs";
 
 const STDOUT_FILENO = 1;
 const STDERR_FILENO = 2;
@@ -146,6 +146,13 @@ export interface GuardTerminalOutputOptions {
 	force?: boolean;
 }
 
+function openRedirectLog(target: string): number {
+	fs.mkdirSync(path.dirname(target), { recursive: true });
+	const fd = fs.openSync(target, "a");
+	redirectTarget = target;
+	return fd;
+}
+
 /**
  * Redirect fd 2 (and fd 1 with `stdout`) away from the terminal while the TUI
  * owns the viewport. Returns true when any descriptor is (already)
@@ -177,13 +184,15 @@ export function guardTerminalOutput(options: GuardTerminalOutputOptions = {}): b
 
 	let redirectFd: number;
 	try {
-		const redirectPath = options.redirectPath ?? redirectTarget ?? getLogPath();
-		// getLogsDir() only computes the path; the logger creates it lazily, so
-		// on a fresh profile ~/.omp/logs may not exist yet. Create it here so
-		// diagnostics land in the log instead of falling through to /dev/null.
-		fs.mkdirSync(path.dirname(redirectPath), { recursive: true });
-		redirectFd = fs.openSync(redirectPath, "a");
-		redirectTarget = redirectPath;
+		// The guard may open the process log before the logger's first batch.
+		const target = options.redirectPath ?? redirectTarget ?? getLogPath();
+		try {
+			redirectFd = openRedirectLog(target);
+		} catch (error) {
+			const fallback = !options.redirectPath && isIntranetStorageError(error) && intranetFallbackPath(target);
+			if (!fallback) throw error;
+			redirectFd = openRedirectLog(fallback);
+		}
 	} catch {
 		try {
 			redirectFd = fs.openSync("/dev/null", "w");

@@ -2,7 +2,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { localDay } from "../dirs";
+import { isIntranetStorageError, localDay } from "../dirs";
 
 /** Write batching for {@link RotatingFileSink}. */
 export interface RotatingFileBatchOptions {
@@ -15,6 +15,11 @@ export interface RotatingFileBatchOptions {
 /** Configuration for a process-local rotating file sink. */
 export interface RotatingFileOptions {
 	readonly directory: string;
+	/** Optional persistent target for the intranet log. Switch once, including on a late rotation. */
+	readonly fallbackDirectory?: string;
+	/** Directory preparation and terminal-failure reporting for managed intranet logs. */
+	readonly prepareDirectory?: (directory: string) => void;
+	readonly onStorageFailure?: () => void;
 	readonly filenamePrefix: string;
 	readonly filenameSuffix: string;
 	readonly maxBytes: number;
@@ -50,7 +55,10 @@ export interface RotatingFileOptions {
  * selection matches an unbatched sink record for record.
  */
 export class RotatingFileSink {
-	readonly #directory: string;
+	#directory: string;
+	readonly #fallbackDirectory: string | undefined;
+	readonly #prepareDirectory: RotatingFileOptions["prepareDirectory"];
+	readonly #onStorageFailure: RotatingFileOptions["onStorageFailure"];
 	readonly #filenamePrefix: string;
 	readonly #filenameSuffix: string;
 	readonly #maxBytes: number;
@@ -76,6 +84,9 @@ export class RotatingFileSink {
 
 	constructor(options: RotatingFileOptions) {
 		this.#directory = options.directory;
+		this.#fallbackDirectory = options.fallbackDirectory;
+		this.#prepareDirectory = options.prepareDirectory;
+		this.#onStorageFailure = options.onStorageFailure;
 		this.#filenamePrefix = options.filenamePrefix;
 		this.#filenameSuffix = options.filenameSuffix;
 		this.#maxBytes = options.maxBytes;
@@ -91,6 +102,7 @@ export class RotatingFileSink {
 
 	#openFd(filePath: string): void {
 		this.#closeFd();
+		this.#prepareDirectory?.(this.#directory);
 		this.#fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND);
 		try {
 			this.#onRotate?.(filePath);
@@ -147,15 +159,30 @@ export class RotatingFileSink {
 		// make the buffer grow without bound.
 		this.#pending = "";
 		this.#pendingBytes = 0;
-		if (this.#fd === undefined) {
-			this.#registerFile(activePath);
-			this.#openFd(activePath);
-		}
 		let off = 0;
 		while (off < buf.length) {
-			const written = fs.writeSync(this.#fd!, buf, off);
-			if (written <= 0) break;
-			off += written;
+			try {
+				if (this.#fd === undefined) {
+					this.#openFd(this.#activePath!);
+					this.#registerFile(this.#activePath!);
+				}
+				const written = fs.writeSync(this.#fd!, buf, off);
+				if (written <= 0) throw Object.assign(new Error("Log write made no progress"), { code: "EIO" });
+				off += written;
+			} catch (error) {
+				if (!isIntranetStorageError(error)) throw error;
+				this.#closeFd();
+				if (!this.#fallbackDirectory || this.#directory === this.#fallbackDirectory) {
+					this.#onStorageFailure?.();
+					throw error;
+				}
+				// A short append may stop inside a JSON record. Replay just that record
+				// and those after it, never records already terminated by a newline.
+				if (off) off = buf.lastIndexOf(10, off - 1) + 1;
+				this.#directory = this.#fallbackDirectory;
+				this.#setActivePath(this.#activeDay!, this.#activeIndex);
+				this.#activeBytes += buf.length - off;
+			}
 		}
 	}
 

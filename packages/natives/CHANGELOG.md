@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Linux 内网语法缓存与 OMP 使用相同的共享内存目录校验和持久目录回退规则。
 - On Windows, direnv preserves separate PATH entries and drive letters when adding or removing directories.
 - PTY launch failures identify the executable that could not be started.
 - Built-in `rsync` keeps a completed transfer's result if cancellation arrives after that result is decided.

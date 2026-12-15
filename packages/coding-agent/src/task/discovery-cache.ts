@@ -1,3 +1,4 @@
+import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { deserialize, serialize } from "bun:jsc";
 import { type BigIntStats, constants } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -5,7 +6,7 @@ import * as path from "node:path";
 import { FrontmatterError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import packageJson from "../../package.json" with { type: "json" };
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
-import { replaceFileAtomically } from "../utils/atomic-file";
+import { writeFileAtomically } from "../utils/atomic-file";
 import { parseAgent } from "./agents";
 import type { AgentSource } from "./task-details";
 import type { AgentDefinition } from "./types";
@@ -84,7 +85,7 @@ function isCachedAgent(entry: unknown, filePath: string): entry is CachedAgent {
 
 /** One cache per scan. Its entries accelerate parsing, never directory or roster discovery. */
 export function createAgentFileCache(cachePath: string | undefined): AgentFileCache {
-	const previous = cachePath ? readCache(cachePath) : undefined;
+	const previous = cachePath ? readCache(selectedCachePath(cachePath)) : undefined;
 	const entries = new Map<string, CachedAgent>();
 	let changed = false;
 	return {
@@ -129,15 +130,14 @@ export function createAgentFileCache(cachePath: string | undefined): AgentFileCa
 			if (!cachePath || !previous) return;
 			const prior = await previous;
 			if (!changed && prior.size === entries.size) return;
-			const temporary = `${cachePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 			try {
 				const payload = serialize({ version: CACHE_VERSION, entries }, { binaryType: "nodebuffer" });
-				await fs.mkdir(path.dirname(cachePath), { recursive: true });
-				await fs.writeFile(temporary, payload, { flag: "wx", mode: 0o600 });
-				await replaceFileAtomically(temporary, cachePath);
+				await withCacheFallback(cachePath, async file => {
+					await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+					await writeFileAtomically(file, payload);
+				});
 			} catch (error) {
 				logger.debug("Failed to persist parsed task agents", { error: String(error) });
-				await fs.rm(temporary, { force: true }).catch(() => {});
 			}
 		},
 	};

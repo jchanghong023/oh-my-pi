@@ -1,13 +1,14 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
+import { ptree, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import { disposeAllVmContexts } from "../../src/eval/js/context-manager";
 import { executeJs } from "../../src/eval/js/executor";
 import type { JsExecutorOptions } from "../../src/eval/js/executor";
-import { resolveJsPackageEnvironment } from "../../src/eval/js/package-installer";
+import { installJsPackages, resolveJsPackageEnvironment } from "../../src/eval/js/package-installer";
 import type { ToolSession } from "../../src/tools";
 import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
 
@@ -74,6 +75,29 @@ describe("persistent JavaScript package environments", () => {
 					fs.rm(`${root}.install.lock`, { force: true }),
 				]),
 		);
+	});
+
+	it("moves managed setup to persistent storage without replaying a package command", async () => {
+		using workspace = TempDir.createSync("omp-js-package-fallback-");
+		const blocked = workspace.join("blocked");
+		const persistent = workspace.join("persistent");
+		await Bun.write(blocked, "not a directory");
+		const cache = spyOn(dirs, "getAgentCacheDir").mockReturnValue(blocked);
+		const fallback = spyOn(dirs, "intranetFallbackPath").mockReturnValue(persistent);
+		const failure = Object.assign(new Error("installation failed"), { code: "ENOSPC" });
+		const install = spyOn(ptree, "exec").mockRejectedValue(failure);
+		try {
+			await expect(
+				installJsPackages({ cwd: workspace.path(), packages: ["sample"], autoProvision: true }),
+			).rejects.toBe(failure);
+			expect(install).toHaveBeenCalledTimes(1);
+			expect(await Bun.file(path.join(persistent, "package.json")).exists()).toBe(true);
+			expect(resolveJsPackageEnvironment(workspace.path()).root).toBe(persistent);
+		} finally {
+			install.mockRestore();
+			fallback.mockRestore();
+			cache.mockRestore();
+		}
 	});
 
 	it("refuses an implicit managed environment bootstrap when auto-provisioning is disabled", async () => {

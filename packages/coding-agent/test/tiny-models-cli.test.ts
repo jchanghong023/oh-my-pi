@@ -1,5 +1,8 @@
 import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import { resolveModels, runTinyModelsCommand } from "@oh-my-pi/pi-coding-agent/cli/tiny-models-cli";
+import { installPinnedHubFiles, pinnedHubFilesReady } from "@oh-my-pi/pi-coding-agent/downloads/pinned-hub-files";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { TINY_LOCAL_MODELS } from "@oh-my-pi/pi-coding-agent/tiny/models";
 import { tinyTitleClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 
@@ -63,4 +66,27 @@ it.each([
 			expect(output).toContain(text);
 		}
 	}
+});
+
+it("installs a complete checkpoint at the fallback when the shared model directory is blocked", async () => {
+	await using root = await TempDir.create();
+	const primary = root.join("blocked", "model");
+	const fallback = root.join("persistent", "model");
+	spyOn(dirs, "intranetFallbackPath").mockImplementation(file => (file === primary ? fallback : undefined));
+	await Bun.write(root.join("blocked"), "not a directory");
+	await Bun.write(root.join("persistent", "model", "model.bin"), "ok");
+	const files = [
+		{
+			repo: "test",
+			revision: "test",
+			source: "model.bin",
+			target: "model.bin",
+			size: 2,
+			sha256: Bun.SHA256.hash("ok", "hex"),
+		},
+	];
+	const fetch = spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected download"));
+	expect(await installPinnedHubFiles(primary, files)).toBe(fallback);
+	expect(await pinnedHubFilesReady(fallback, files)).toBe(true);
+	expect(fetch).not.toHaveBeenCalled();
 });

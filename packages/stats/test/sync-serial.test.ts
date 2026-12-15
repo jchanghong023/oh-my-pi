@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { smokeTestSyncWorker, syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
+import { refreshRollups, smokeTestSyncWorker, syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
+import { currentDb, initDb, readDailyActivity } from "@oh-my-pi/omp-stats/db";
 import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("pi-stats-sync-serial-");
+const sandbox = installStatsTestIsolation("pi-stats-sync-serial-");
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -14,7 +15,7 @@ afterEach(() => {
 
 /** Writes one assistant turn to `<sessions>/--tmp--sync-serial/session.jsonl` and returns its folder. */
 async function writeSessionFile(includeCost = true): Promise<string> {
-	const folder = path.join(getSessionsDir(), "--tmp--sync-serial");
+	const folder = path.join(dirs.getSessionsDir(), "--tmp--sync-serial");
 	const usage = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3 };
 	const message = {
 		role: "assistant",
@@ -109,5 +110,62 @@ describe("stats sync serial mode", () => {
 
 		await expect(syncAllSessions({ workers: 2 })).rejects.toBe(workerProbe);
 		expect(workerSpy).toHaveBeenCalled();
+	});
+});
+
+describe("stats storage fallback", () => {
+	function mockFallback() {
+		const primary = sandbox.current()!.join("shared", "stats.db");
+		vi.spyOn(dirs, "getStatsDbPath").mockReturnValue(primary);
+		const fallback = sandbox.current()!.join("persistent", "stats.db");
+		vi.spyOn(dirs, "intranetFallbackPath").mockImplementation(file => (file === primary ? fallback : undefined));
+		return { primary, fallback };
+	}
+
+	it("uses the persistent DB and its sync lock when opening the preferred file fails", async () => {
+		const { primary, fallback } = mockFallback();
+		await fs.mkdir(primary, { recursive: true });
+		await writeSessionFile();
+		await syncAllSessions({ workers: 1 });
+		expect(currentDb()?.filename).toBe(fallback);
+		expect(readDailyActivity()?.reduce((sum, point) => sum + point.requests, 0)).toBe(1);
+	});
+
+	it.skipIf(process.platform !== "linux")("falls back when the SHM sync lock itself cannot be opened", async () => {
+		const { primary, fallback } = mockFallback();
+		await fs.mkdir(primary + ".sync.lock", { recursive: true });
+		await writeSessionFile();
+		await syncAllSessions({ workers: 1 });
+		expect(currentDb()?.filename).toBe(fallback);
+		expect(getOverallStats().totalRequests).toBe(1);
+	});
+
+	it.each(["sync", "rollup"])("rebuilds from transcripts exactly once on a read-only %s", async stage => {
+		const { fallback } = mockFallback();
+		await writeSessionFile();
+		const initial = await initDb();
+		if (stage === "rollup") await syncAllSessions({ workers: 1 });
+		initial.run("PRAGMA query_only = ON");
+		if (stage === "rollup") await refreshRollups();
+		else await syncAllSessions({ workers: 1 });
+		expect(currentDb()?.filename).toBe(fallback);
+		expect(getOverallStats().totalRequests).toBe(1);
+		expect((await syncAllSessions({ workers: 1 })).processed).toBe(0);
+	});
+
+	it("reports failure if neither destination can be opened", async () => {
+		const { primary, fallback } = mockFallback();
+		await fs.mkdir(primary, { recursive: true });
+		await fs.mkdir(fallback, { recursive: true });
+		await expect(initDb()).rejects.toThrow();
+		expect(currentDb()).toBeNull();
+	});
+
+	it("does not replace a malformed database with a fresh fallback", async () => {
+		const { primary, fallback } = mockFallback();
+		await Bun.write(primary, "not a SQLite database");
+		await expect(initDb()).rejects.toThrow();
+		expect(currentDb()).toBeNull();
+		expect(await Bun.file(fallback).exists()).toBe(false);
 	});
 });

@@ -38,6 +38,8 @@ import {
 	getDbBusyTimeoutMs,
 	getJudgmentCacheDbPath,
 	isBunTestRuntime,
+	isCompanyOffline,
+	isIntranetStorageError,
 	isSqliteBusyError,
 	logger,
 	openSqliteDatabaseSync,
@@ -46,10 +48,11 @@ import {
 } from "@oh-my-pi/pi-utils";
 
 import { pingJudgmentDaemon } from "../daemon/modules/judgment";
+import { DerivedCache } from "../utils/derived-cache";
 import { initializeJudgmentCache } from "./cache-schema";
 
 const NO_LOCK_WAIT = "PRAGMA busy_timeout = 0";
-let maintenancePinged = false;
+let maintenancePath: string | undefined;
 
 /** Cached answers for one request, plus the state identity {@link JudgmentCache.record} reuses. */
 export interface CachedAnswers {
@@ -159,8 +162,7 @@ export function sharedJudgmentCache(): JudgmentCache | undefined {
 	return shared ?? undefined;
 }
 
-/** SQLite store of native judgment answers and the billed requests that produced them. */
-export class JudgmentCache {
+class JudgmentConnection {
 	readonly #db: Database;
 	readonly #writeBusyTimeout = `PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`;
 	readonly #models: InternedIds<[string]>;
@@ -219,14 +221,14 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	 * Open (creating if needed) the cache at `dbPath`, quarantining a corrupt store once.
 	 * @throws when the directory or database cannot be created.
 	 */
-	static open(dbPath: string = getJudgmentCacheDbPath()): JudgmentCache {
+	static open(dbPath: string): JudgmentConnection {
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 		return openSqliteDatabaseSync(
 			dbPath,
 			db => {
-				const cache = new JudgmentCache(db);
-				if (!maintenancePinged && !isBunTestRuntime()) {
-					maintenancePinged = true;
+				const cache = new JudgmentConnection(db);
+				if (maintenancePath !== dbPath && !isBunTestRuntime()) {
+					maintenancePath = dbPath;
 					pingJudgmentDaemon(path.resolve(dbPath)).catch(error =>
 						logger.debug("judgment cache: maintenance ping failed", { error: String(error) }),
 					);
@@ -237,30 +239,19 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 		);
 	}
 
-	/**
-	 * Answers already recorded for `request`'s questions under `model`. Best-effort:
-	 * a database failure is logged and reported as no cached answers. Invalid image
-	 * input is rejected before the best-effort database lookup.
-	 */
-	lookup(model: string, request: JudgmentRequest): CachedAnswers {
-		const { state, stateId } = stateKey(request);
+	lookup(stateId: string, model: string, questions: Questions): Record<string, Answer> {
 		const answers: Record<string, Answer> = idMap();
-		try {
-			this.#readAnswers(stateId, model, request.questions, answers);
-		} catch (error) {
-			if (isSqliteBusyError(error)) logger.debug("judgment cache busy; treating lookup as a miss");
-			else logger.warn("judgment cache lookup failed", { error: String(error) });
-			return { stateId, state, answers: idMap() };
-		}
-		return { stateId, state, answers };
+		this.#readAnswers(stateId, model, questions, answers);
+		return answers;
 	}
 
-	/**
-	 * Record one billed request: its state, one answer row per question it
-	 * answered, and a usage row linking them to the price paid. Best-effort:
-	 * failures are logged and never surface to the judgment.
-	 */
-	record(model: string, cached: CachedAnswers, questions: Questions, result: JudgmentResult): void {
+	record(
+		model: string,
+		cached: CachedAnswers,
+		questions: Questions,
+		result: JudgmentResult,
+		beforeCommit: () => void,
+	): void {
 		const now = unixSeconds();
 		try {
 			this.#db.run(this.#writeBusyTimeout);
@@ -291,10 +282,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 						result.usage.cost.total,
 						now,
 					);
+					beforeCommit();
 				})
 				.immediate();
-		} catch (error) {
-			logger.warn("judgment cache write failed", { error: String(error) });
 		} finally {
 			this.#db.run(NO_LOCK_WAIT);
 		}
@@ -302,7 +292,64 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 
 	/** Checkpoint and close the database; the cache must not be used afterwards. */
 	close(): void {
-		checkpointWal(this.#db);
-		this.#db.close();
+		try {
+			checkpointWal(this.#db);
+		} catch (error) {
+			// A full shared mount can also reject the optional checkpoint during failover.
+			if (!isCompanyOffline() || !isIntranetStorageError(error)) throw error;
+		} finally {
+			this.#db.close();
+		}
+	}
+}
+
+/** SQLite store of native judgment answers and the billed requests that produced them. */
+export class JudgmentCache {
+	private constructor(private readonly store: DerivedCache<JudgmentConnection>) {}
+
+	static open(dbPath: string = getJudgmentCacheDbPath()): JudgmentCache {
+		return new JudgmentCache(new DerivedCache(dbPath, JudgmentConnection.open));
+	}
+
+	/**
+	 * Answers already recorded for `request`'s questions under `model`. Best-effort:
+	 * a database failure is logged and reported as no cached answers. Invalid image
+	 * input is rejected before the best-effort database lookup.
+	 */
+	lookup(model: string, request: JudgmentRequest): CachedAnswers {
+		const { state, stateId } = stateKey(request);
+		try {
+			const answers = this.store.run(cache => cache.lookup(stateId, model, request.questions));
+			return { stateId, state, answers };
+		} catch (error) {
+			if (isSqliteBusyError(error)) logger.debug("judgment cache busy; treating lookup as a miss");
+			else logger.warn("judgment cache lookup failed", { error: String(error) });
+			return { stateId, state, answers: idMap() };
+		}
+	}
+
+	/**
+	 * Record one billed request: its state, one answer row per question it
+	 * answered, and a usage row linking them to the price paid. Best-effort:
+	 * failures are logged and never surface to the judgment.
+	 */
+	record(model: string, cached: CachedAnswers, questions: Questions, result: JudgmentResult): void {
+		// An uncertain COMMIT must not duplicate the billed usage in the alternate store.
+		let committing = false;
+		try {
+			this.store.run(
+				cache =>
+					cache.record(model, cached, questions, result, () => {
+						committing = true;
+					}),
+				() => !committing,
+			);
+		} catch (error) {
+			logger.warn("judgment cache write failed", { error: String(error) });
+		}
+	}
+
+	close(): void {
+		this.store.close();
 	}
 }

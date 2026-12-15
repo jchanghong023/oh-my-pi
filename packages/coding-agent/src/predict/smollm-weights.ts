@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getTinyModelsCacheDir, logger } from "@oh-my-pi/pi-utils";
+import { selectedCachePath } from "@oh-my-pi/pi-utils/cache-fallback";
 import { withDownload } from "../downloads/activity";
 import { installPinnedHubFiles, type PinnedHubFile, pinnedHubFilesReady } from "../downloads/pinned-hub-files";
 
@@ -72,7 +73,7 @@ export const SMOLLM_TOTAL_BYTES = SMOLLM_FILES.reduce((sum, file) => sum + file.
 
 /** Directory `ensureSmolLmWeights` fills. */
 export function getSmolLmModelDir(): string {
-	return path.join(getTinyModelsCacheDir(), "predict", SMOLLM_REPO.replace("/", "--"));
+	return selectedCachePath(path.join(getTinyModelsCacheDir(), "predict", SMOLLM_REPO.replace("/", "--")));
 }
 
 /** Whether the pinned weights in `dir` are fully downloaded and verified (one small file read). */
@@ -97,9 +98,9 @@ export interface EnsureSmolLmWeightsOptions {
  */
 export async function ensureSmolLmWeights(options: EnsureSmolLmWeightsOptions = {}): Promise<string> {
 	const { signal, onProgress } = options;
-	const dir = getSmolLmModelDir();
-	if (await pinnedHubFilesReady(dir, SMOLLM_FILES)) return dir;
-	await installPinnedHubFiles(dir, SMOLLM_FILES, {
+	const target = getSmolLmModelDir();
+	if (await pinnedHubFilesReady(target, SMOLLM_FILES)) return target;
+	const dir = await installPinnedHubFiles(target, SMOLLM_FILES, {
 		signal,
 		onProgress: progress => onProgress?.(progress.totalLoaded, progress.target),
 	});

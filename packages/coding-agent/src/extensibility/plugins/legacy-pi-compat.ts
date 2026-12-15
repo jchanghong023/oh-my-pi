@@ -1,7 +1,7 @@
 // oxlint-disable-next-line typescript/triple-slash-reference -- legacy virtual module declarations.
 /// <reference path="./legacy-pi-virtual-modules.d.ts" />
 
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import type { OnLoadCallback } from "bun";
 import * as fs from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
@@ -18,7 +18,9 @@ import {
 	relativePathWithinNormalizedRoot,
 	stripWindowsExtendedLengthPathPrefix,
 } from "@oh-my-pi/pi-utils";
+import { openSqliteDatabaseSync } from "@oh-my-pi/pi-utils/sqlite";
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
+import { DerivedCache } from "../../utils/derived-cache";
 import { assertBunCanImport } from "../module-path";
 
 const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUNDLED);
@@ -596,7 +598,7 @@ interface ExtensionParseCacheRow {
 	commonjs_syntax: number;
 }
 
-let extensionParseCacheDb: Database | null | undefined;
+let extensionParseCacheDb: DerivedCache<Database> | null | undefined;
 const extensionSourceAnalysisCache = new Map<string, ExtensionSourceAnalysis>();
 
 function extensionParseCacheKey(source: string, importerPath: string): string {
@@ -612,28 +614,25 @@ export function closeExtensionParseCacheForTests(): void {
 	extensionParseCacheDb = undefined;
 }
 
-function getExtensionParseCacheDb(): Database | null {
-	if (extensionParseCacheDb !== undefined) return extensionParseCacheDb;
+function openParseCache(cachePath: string): Database {
 	try {
-		const cachePath = getLegacyPiExtensionCacheDbPath();
-		try {
-			if (fs.statSync(cachePath).size > EXTENSION_PARSE_CACHE_MAX_BYTES) {
-				// Remove the full WAL set, not just the main db. A leftover
-				// `-wal`/`-shm` pair still owned by a concurrent omp process is
-				// adopted by this fresh connection; when that `-wal` has
-				// uncheckpointed frames (the normal case while another omp is
-				// writing its own cache entries), `journal_mode=WAL` fails with
-				// SQLITE_IOERR — disabling the parse cache for the whole process
-				// and forcing a reparse of every extension on startup. See #9549.
-				for (const suffix of ["", "-wal", "-shm"]) {
-					fs.rmSync(`${cachePath}${suffix}`, { force: true });
-				}
+		if (fs.statSync(cachePath).size > EXTENSION_PARSE_CACHE_MAX_BYTES) {
+			// Remove the full WAL set, not just the main db. A leftover
+			// `-wal`/`-shm` pair still owned by a concurrent omp process is
+			// adopted by this fresh connection; when that `-wal` has
+			// uncheckpointed frames (the normal case while another omp is
+			// writing its own cache entries), `journal_mode=WAL` fails with
+			// SQLITE_IOERR — disabling the parse cache for the whole process
+			// and forcing a reparse of every extension on startup. See #9549.
+			for (const suffix of ["", "-wal", "-shm"]) {
+				fs.rmSync(`${cachePath}${suffix}`, { force: true });
 			}
-		} catch {
-			// A missing or unreadable cache is a cold cache.
 		}
-		fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-		const db = new Database(cachePath, { create: true });
+	} catch {
+		// A missing or unreadable cache is a cold cache.
+	}
+	fs.mkdirSync(path.dirname(cachePath), { recursive: true, mode: 0o700 });
+	return openSqliteDatabaseSync(cachePath, db => {
 		// Install the busy handler BEFORE any lock-taking statement (incl.
 		// `PRAGMA journal_mode=WAL`, which takes an exclusive lock during WAL
 		// recovery). See #2421. WAL + synchronous=NORMAL avoids the per-entry
@@ -652,8 +651,15 @@ function getExtensionParseCacheDb(): Database | null {
 				db.run(`PRAGMA user_version = ${EXTENSION_PARSE_CACHE_SCHEMA_VERSION}`);
 			})();
 		}
-		extensionParseCacheDb = db;
 		return db;
+	});
+}
+
+function getExtensionParseCacheDb(): DerivedCache<Database> | null {
+	if (extensionParseCacheDb !== undefined) return extensionParseCacheDb;
+	try {
+		extensionParseCacheDb = new DerivedCache(getLegacyPiExtensionCacheDbPath(), openParseCache);
+		return extensionParseCacheDb;
 	} catch (error) {
 		logger.debug("legacy Pi extension parse cache unavailable", {
 			error: error instanceof Error ? error.message : String(error),
@@ -720,25 +726,25 @@ function isSourceSpan(value: unknown): value is JsxImportSourcePragma & Record<s
 
 function writeExtensionSourceAnalysis(cacheKey: string, analysis: ExtensionSourceAnalysis): void {
 	void Promise.resolve()
-		.then(() => {
-			const db = getExtensionParseCacheDb();
-			if (!db) return;
-			db.run(
-				"INSERT OR REPLACE INTO extension_parse_cache (cache_key, source_type, [references], jsx_import_sources, commonjs_syntax) VALUES (?, ?, ?, ?, ?)",
-				[
-					cacheKey,
-					analysis.sourceType,
-					JSON.stringify(analysis.references),
-					JSON.stringify(analysis.jsxImportSources),
-					analysis.hasCommonJsSyntax ? 1 : 0,
-				],
-			);
-			const count =
-				db.query<{ count: number }, []>("SELECT count(*) AS count FROM extension_parse_cache").get()?.count ?? 0;
-			if (count > EXTENSION_PARSE_CACHE_MAX_ENTRIES) {
-				db.run("DELETE FROM extension_parse_cache");
-			}
-		})
+		.then(() =>
+			getExtensionParseCacheDb()?.run(db => {
+				db.run(
+					"INSERT OR REPLACE INTO extension_parse_cache (cache_key, source_type, [references], jsx_import_sources, commonjs_syntax) VALUES (?, ?, ?, ?, ?)",
+					[
+						cacheKey,
+						analysis.sourceType,
+						JSON.stringify(analysis.references),
+						JSON.stringify(analysis.jsxImportSources),
+						analysis.hasCommonJsSyntax ? 1 : 0,
+					],
+				);
+				const count =
+					db.query<{ count: number }, []>("SELECT count(*) AS count FROM extension_parse_cache").get()?.count ?? 0;
+				if (count > EXTENSION_PARSE_CACHE_MAX_ENTRIES) {
+					db.run("DELETE FROM extension_parse_cache");
+				}
+			}),
+		)
 		.catch(error => {
 			logger.debug("legacy Pi extension parse cache write failed", {
 				error: error instanceof Error ? error.message : String(error),
@@ -751,13 +757,14 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 	const memoryCached = extensionSourceAnalysisCache.get(cacheKey);
 	if (memoryCached) return memoryCached;
 
-	const db = getExtensionParseCacheDb();
 	try {
-		const row = db
-			?.query<ExtensionParseCacheRow, [string]>(
-				"SELECT source_type, [references], jsx_import_sources, commonjs_syntax FROM extension_parse_cache WHERE cache_key = ?",
-			)
-			.get(cacheKey);
+		const row = getExtensionParseCacheDb()?.run(db =>
+			db
+				.query<ExtensionParseCacheRow, [string]>(
+					"SELECT source_type, [references], jsx_import_sources, commonjs_syntax FROM extension_parse_cache WHERE cache_key = ?",
+				)
+				.get(cacheKey),
+		);
 		if (row) {
 			const cached = parseCachedAnalysis(row);
 			if (cached) {

@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { WasmGrammarInfo } from "@oh-my-pi/pi-natives";
+import * as natives from "@oh-my-pi/pi-natives";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { installGrammar } from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -20,7 +21,7 @@ const WASM = new Uint8Array([
 ]);
 const WASM_SHA256 = new Bun.CryptoHasher("sha256").update(WASM).digest("hex");
 
-function grammarInfo(file: string, sha256: string): WasmGrammarInfo {
+function grammarInfo(file: string, sha256: string): natives.WasmGrammarInfo {
 	return { language: "testlang", release: RELEASE, file, sha256, size: WASM.byteLength, installed: false };
 }
 
@@ -47,6 +48,31 @@ describe("wasm grammar install", () => {
 		if (previousUrl === undefined) delete process.env.PI_GRAMMARS_URL;
 		else process.env.PI_GRAMMARS_URL = previousUrl;
 		server.stop(true);
+	});
+
+	it("redirects both grammar installation and native lookup when the shared directory fails", async () => {
+		using temp = TempDir.createSync("omp-grammar-fallback-");
+		const primary = path.join(temp.path(), "blocked");
+		const fallback = path.join(temp.path(), "fallback");
+		await Bun.write(primary, "not a directory");
+		const redirect = spyOn(dirs, "intranetFallbackPath").mockImplementation(dir =>
+			dir === primary ? fallback : undefined,
+		);
+		const lookup = spyOn(natives, "__ompSetGrammarDir").mockImplementation(() => {});
+		try {
+			const first = grammarInfo("first.wasm", WASM_SHA256);
+			expect(await installGrammar(first, primary)).toBe(true);
+			expect(await Bun.file(path.join(fallback, first.file)).bytes()).toEqual(WASM);
+			expect(lookup).toHaveBeenCalledWith(fallback);
+			fs.unlinkSync(primary);
+			const next = grammarInfo("next.wasm", WASM_SHA256);
+			expect(await installGrammar(next, primary)).toBe(true);
+			expect(await Bun.file(path.join(fallback, next.file)).bytes()).toEqual(WASM);
+			expect(fs.existsSync(primary)).toBe(false);
+		} finally {
+			lookup.mockRestore();
+			redirect.mockRestore();
+		}
 	});
 
 	it.each([

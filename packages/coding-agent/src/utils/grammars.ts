@@ -1,7 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type WasmGrammarInfo, type WasmGrammarQuery, wasmGrammarFor } from "@oh-my-pi/pi-natives";
+import { __ompSetGrammarDir, type WasmGrammarInfo, type WasmGrammarQuery, wasmGrammarFor } from "@oh-my-pi/pi-natives";
 import { getNativeGrammarsDir, logger, withFileLock } from "@oh-my-pi/pi-utils";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { intranetFallbackPath, isCompanyOffline, isIntranetStorageError } from "@oh-my-pi/pi-utils/dirs";
 import { withDownload } from "../downloads/activity";
 import { downloadFile } from "../downloads/file";
 
@@ -59,28 +61,36 @@ async function fetchGrammar(
 
 async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): Promise<boolean> {
 	try {
-		await fs.mkdir(dir, { recursive: true });
-		return await withFileLock(
-			`${dest}.install`,
-			async () => {
-				// Another process may have finished the install while we waited.
-				if (await Bun.file(dest).exists()) return true;
-				await withDownload(
-					`${info.language} grammar`,
-					tracker => fetchGrammar(info, dest, (loaded, total) => tracker.update({ loaded, total })),
-					{ detail: info.file },
-				);
-				logger.debug("grammar: installed", { language: info.language, file: info.file });
-				return true;
-			},
-			LOCK_OPTIONS,
-		);
+		return await withCacheFallback(dir, async target => {
+			const file = path.join(target, info.file);
+			await fs.mkdir(target, { recursive: true });
+			await withFileLock(
+				`${file}.install`,
+				async () => {
+					// Another process may have finished the install while we waited.
+					if (await Bun.file(file).exists()) return;
+					await withDownload(
+						`${info.language} grammar`,
+						tracker => fetchGrammar(info, file, (loaded, total) => tracker.update({ loaded, total })),
+						{ detail: info.file },
+					);
+					logger.debug("grammar: installed", { language: info.language, file: info.file });
+				},
+				LOCK_OPTIONS,
+			);
+			// Grammar lookup uses one native directory, shared by all languages.
+			if (target !== dir) __ompSetGrammarDir(target);
+			return true;
+		});
 	} catch (error) {
 		failedAt.set(dest, Date.now());
+		const storageFailure = isCompanyOffline() && isIntranetStorageError(error);
+		// Both locations failed: the shared fallback helper already warned without paths.
+		if (storageFailure && intranetFallbackPath(dir)) return false;
 		logger.warn("grammar: install failed; files in this language are skipped", {
 			language: info.language,
 			file: info.file,
-			error: String(error),
+			error: storageFailure ? "Grammar cache unavailable" : String(error),
 		});
 		return false;
 	}

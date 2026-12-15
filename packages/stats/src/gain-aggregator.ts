@@ -10,7 +10,7 @@
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getStatsDbPath, isEnoent, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
+import { getStatsDbPath, intranetFallbackPath, isEnoent, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
 import { format } from "@oh-my-pi/pi-utils/dates";
 import { getTimeRangeConfig } from "./aggregator";
 import { initDb } from "./db";
@@ -157,38 +157,45 @@ interface SnapcompactCache {
 	records: SnapcompactRecord[];
 }
 
-let snapcompactCache: SnapcompactCache | undefined;
+const snapcompactCache = new Map<string, SnapcompactCache>();
 
-async function readSnapcompactRecords(cutoff: number | null, project: string | null): Promise<SnapcompactSets> {
-	const filePath = path.join(path.dirname(getStatsDbPath()), "snapcompact-savings.jsonl");
-
+async function readSnapcompactJournal(filePath: string): Promise<SnapcompactRecord[]> {
 	let stat: Stats;
 	try {
 		stat = await fs.stat(filePath);
 	} catch (err) {
-		if (isEnoent(err)) return { records: [], projects: new Set() };
+		if (isEnoent(err)) return [];
 		logger.debug("gain-aggregator: failed to stat snapcompact-savings.jsonl", { err: String(err) });
-		return { records: [], projects: new Set() };
+		return [];
 	}
 
 	const cacheKey = `${filePath}:${stat.mtimeMs}:${stat.size}`;
 	let parsed: SnapcompactRecord[];
-	if (snapcompactCache?.key === cacheKey) {
-		parsed = snapcompactCache.records;
+	const cached = snapcompactCache.get(filePath);
+	if (cached?.key === cacheKey) {
+		parsed = cached.records;
 	} else {
 		let text: string;
 		try {
 			text = await Bun.file(filePath).text();
 		} catch (readErr) {
-			if (isEnoent(readErr)) return { records: [], projects: new Set() };
+			if (isEnoent(readErr)) return [];
 			logger.debug("gain-aggregator: failed to read snapcompact-savings.jsonl", { err: String(readErr) });
-			return { records: [], projects: new Set() };
+			return [];
 		}
 
 		parsed = parseJsonlLenient<SnapcompactRecord>(text);
-		snapcompactCache = { key: cacheKey, records: parsed };
+		snapcompactCache.set(filePath, { key: cacheKey, records: parsed });
 	}
 
+	return parsed;
+}
+
+async function readSnapcompactRecords(cutoff: number | null, project: string | null): Promise<SnapcompactSets> {
+	const filePath = path.join(path.dirname(getStatsDbPath()), "snapcompact-savings.jsonl");
+	const fallback = intranetFallbackPath(filePath);
+	const primary = await readSnapcompactJournal(filePath);
+	const parsed = fallback ? primary.concat(await readSnapcompactJournal(fallback)) : primary;
 	const filtered = cutoff === null ? parsed : parsed.filter(rec => rec.ts >= cutoff);
 	const seen = new Set<string>();
 	const deduped: SnapcompactRecord[] = [];

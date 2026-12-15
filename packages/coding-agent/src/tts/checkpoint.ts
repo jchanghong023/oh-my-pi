@@ -38,8 +38,7 @@ export async function ensureTtsCheckpoint(
 	spec: TtsLocalModelSpec,
 	onProgress?: (progress: PinnedHubFileProgress) => void,
 ): Promise<string> {
-	const dir = getTtsModelDir(spec);
-	await installPinnedHubFiles(dir, spec.files, { onProgress });
+	const dir = await installPinnedHubFiles(getTtsModelDir(spec), spec.files, { onProgress });
 	for (const obsolete of obsoleteTtsCaches()) {
 		await fs.rm(obsolete, { recursive: true, force: true }).catch((error: unknown) => {
 			logger.debug("tts: could not remove obsolete cache", { path: obsolete, error: String(error) });

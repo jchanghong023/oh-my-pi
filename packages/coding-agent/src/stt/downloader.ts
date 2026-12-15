@@ -1,8 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
 import { sttClient } from "./asr-client";
 import type { SttProgressStatus } from "./asr-protocol";
-import { resolveSttModelSpec, sttModelCacheDir } from "./models";
+import { resolveSttModelSpec, sttModelCacheDir, type SttModelSpec } from "./models";
 
 export interface DownloadProgress {
 	stage: string;
@@ -48,6 +49,12 @@ export interface SttDownloadProgress {
 export async function isSttModelCached(key: string): Promise<boolean> {
 	const spec = resolveSttModelSpec(key);
 	const repoDir = sttModelCacheDir(spec);
+	if (await completeModel(spec, repoDir)) return true;
+	const fallback = intranetFallbackPath(repoDir);
+	return fallback ? completeModel(spec, fallback) : false;
+}
+
+async function completeModel(spec: SttModelSpec, repoDir: string): Promise<boolean> {
 	if (spec.engine === "sherpa") {
 		try {
 			const root = new Set(await fs.readdir(repoDir));

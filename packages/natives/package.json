@@ -72,6 +72,11 @@
       "default": "./native/index.js"
     },
     "./THIRD-PARTY-NOTICES.txt": "./THIRD-PARTY-NOTICES.txt",
+    "./offline-root": {
+      "types": "./native/offline-root.d.ts",
+      "import": "./native/offline-root.js",
+      "default": "./native/offline-root.js"
+    },
     "./path": {
       "types": "./native/path.d.ts",
       "import": "./native/path.js",

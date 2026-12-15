@@ -1,3 +1,4 @@
+import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
 import { pinnedHubFilesReady } from "../downloads/pinned-hub-files";
 import { getTtsModelDir } from "./checkpoint";
 import { getTtsLocalModelSpec } from "./models";
@@ -13,7 +14,10 @@ export interface TtsDownloadProgress {
 export async function isTtsModelCached(modelKey: string): Promise<boolean> {
 	const spec = getTtsLocalModelSpec(modelKey);
 	if (!spec) return false;
-	return pinnedHubFilesReady(getTtsModelDir(spec), spec.files);
+	const dir = getTtsModelDir(spec);
+	if (await pinnedHubFilesReady(dir, spec.files)) return true;
+	const fallback = intranetFallbackPath(dir);
+	return fallback ? pinnedHubFilesReady(fallback, spec.files) : false;
 }
 
 /**

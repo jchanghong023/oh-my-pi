@@ -12,6 +12,7 @@ import {
 	getManagedFileChangeRoots,
 	getNativesDir,
 	getSessionsDir,
+	intranetFallbackPath,
 } from "@oh-my-pi/pi-utils/dirs";
 import { resolveClaudePaths } from "../config/claude-paths";
 import { daemonDir } from "../daemon/paths";
@@ -31,7 +32,9 @@ export function getFileChangePrivacy({
 
 	add(getSessionsDir());
 	add(getBlobsDir());
-	add(getLogsDir());
+	const logsDir = getLogsDir();
+	add(logsDir);
+	add(intranetFallbackPath(logsDir));
 	add(getDaemonDir());
 	add(daemonDir());
 	add(getNativesDir());

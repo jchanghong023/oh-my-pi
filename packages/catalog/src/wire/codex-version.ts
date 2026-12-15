@@ -18,6 +18,7 @@
  * `PI_AI_CODEX_CLIENT_VERSION` pins the version explicitly and disables both
  * the disk record and the network refresh; so does running under `bun test`.
  */
+import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import * as fs from "node:fs";
 import { compareVersions, getCodexClientVersionPath, logger } from "@oh-my-pi/pi-utils";
 import { CODEX_CLIENT_VERSION } from "./codex";
@@ -47,7 +48,7 @@ function isDynamicResolutionDisabled(): boolean {
 
 function readRecord(): VersionRecord | null {
 	try {
-		const parsed: unknown = JSON.parse(fs.readFileSync(getCodexClientVersionPath(), "utf-8"));
+		const parsed: unknown = JSON.parse(fs.readFileSync(selectedCachePath(getCodexClientVersionPath()), "utf-8"));
 		if (typeof parsed !== "object" || parsed === null) return null;
 		const version = Reflect.get(parsed, "version");
 		const checkedAt = Reflect.get(parsed, "checkedAt");
@@ -69,10 +70,16 @@ async function refreshRecord(): Promise<void> {
 		const version = typeof data === "object" && data !== null ? Reflect.get(data, "version") : undefined;
 		if (typeof version !== "string" || !SEMVER_PATTERN.test(version)) return;
 		const record: VersionRecord = { version, checkedAt: Date.now() };
-		const target = getCodexClientVersionPath();
-		const temp = `${target}.${process.pid}.tmp`;
-		await Bun.write(temp, JSON.stringify(record));
-		fs.renameSync(temp, target);
+		await withCacheFallback(getCodexClientVersionPath(), async target => {
+			const temp = `${target}.${process.pid}.tmp`;
+			try {
+				await Bun.write(temp, JSON.stringify(record));
+				fs.renameSync(temp, target);
+			} catch (error) {
+				await fs.promises.rm(temp, { force: true }).catch(() => {});
+				throw error;
+			}
+		});
 	} catch (error) {
 		logger.debug("codex client version refresh failed", { error: String(error) });
 	}

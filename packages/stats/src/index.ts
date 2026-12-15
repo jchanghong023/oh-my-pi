@@ -4,9 +4,8 @@ import { parseArgs } from "node:util";
 import { formatDuration, formatNumber, formatPercent, normalizePremiumRequests } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { formatErrorRate } from "./client/data/formatters";
-import { getDashboardStats, getTotalMessageCount, syncAllSessions } from "./aggregator";
+import { getDashboardStats, getTotalMessageCount, refreshRollups, syncAllSessions } from "./aggregator";
 import { closeDb } from "./db";
-import { refreshRollups } from "./rollup";
 import { formatStatsDashboardUrl, startServer } from "./server";
 
 export {
@@ -15,11 +14,11 @@ export {
 	getTotalMessageCount,
 	type SyncOptions,
 	type SyncProgress,
+	refreshRollups,
 	smokeTestSyncWorker,
 	syncAllSessions,
 } from "./aggregator";
 export { closeDb } from "./db";
-export { refreshRollups } from "./rollup";
 export type { StatsJudge, StatsJudgeProvider } from "./frustration";
 export { getGainDashboardStats } from "./gain-aggregator";
 export { formatStatsDashboardUrl, type StartServerOptions, setStatsCloseHandler, startServer } from "./server";

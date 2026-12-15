@@ -7,6 +7,9 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentStorageApi, ModelPerfSample } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as logger from "@oh-my-pi/pi-utils/logger";
+import { createModelBrowserSource } from "../src/modes/model-browser-source";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 const MODEL_PERF_FLUSH_DELAY_MS = 60_000;
@@ -114,6 +117,91 @@ describe("AgentStorage model perf aggregates", () => {
 			tps: expect.closeTo(tps, 5),
 			ttftMs: ttftMs && expect.closeTo(ttftMs, 5),
 		});
+	});
+
+	it("skips performance sampling only for intranet turns and keeps message usage", async () => {
+		vi.useRealTimers();
+		const storage = await openStorage();
+		const sample = vi.spyOn(storage, "recordModelPerf");
+		const settings = Settings.isolated({ "models.offline": true }, { storage });
+		const { session } = createTestSession({
+			mock: {
+				responses: [
+					{ content: ["local"], usage: { input: 100, output: 200 } },
+					{ content: ["intranet"], usage: { input: 100, output: 300 } },
+				],
+			},
+			settings,
+		});
+		const previous = Bun.env.OMP_OFFLINE;
+		try {
+			restoreEnvValue("OMP_OFFLINE", undefined);
+			await session.prompt("model offline only");
+			expect(sample).toHaveBeenCalledTimes(1);
+			const browser = createModelBrowserSource(settings);
+			expect(browser.modelPerf.size).toBe(1);
+			restoreEnvValue("OMP_OFFLINE", "1");
+			await session.prompt("company intranet");
+			expect(session.messages.at(-1)).toMatchObject({ role: "assistant", usage: { output: 300 } });
+			expect(sample).toHaveBeenCalledTimes(1);
+			expect(browser.modelPerf.size).toBe(0);
+		} finally {
+			restoreEnvValue("OMP_OFFLINE", previous);
+			sample.mockRestore();
+		}
+	});
+
+	it("keeps existing aggregates and backfill markers untouched across intranet access and exit", async () => {
+		vi.useRealTimers();
+		const { env, agentDb } = isolatedProfile();
+		await AgentStorage.open(agentDb);
+		AgentStorage.close();
+		{
+			using db = new Database(agentDb);
+			db.run("INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms) VALUES ('saved', 3, 300, 3000)");
+			// A normal read would immediately advance this v1 import marker to v2.
+			db.run("INSERT INTO meta (key, value) VALUES ('model_perf_backfill', 'complete')");
+		}
+		await runProbe(
+			`
+			const storage = await AgentStorage.open();
+			storage.recordModelUsage("recent");
+			if (storage.getModelPerf().size) throw Error("Leaked historical performance");
+			if (await storage.backfillModelPerfFromStats("missing.db")) throw Error("Imported performance");
+			void storage.recordModelPerf("recent", {outputTokens: 10, durationMs: 1000});
+			process.exit(0);
+		`,
+			{ ...env, OMP_OFFLINE: "1" },
+		);
+		expect(readRow(agentDb, MARKER_V2)).toBeNull();
+		expect(readRow(agentDb, "SELECT count(*) AS n, model_key, samples FROM model_perf")).toEqual({
+			n: 1,
+			model_key: "saved",
+			samples: 3,
+		});
+		const reopened = await AgentStorage.open(agentDb);
+		expect(reopened.getModelUsageOrder()).toContain("recent");
+		expect(reopened.getModelPerf().get("saved")?.samples).toBe(3);
+	});
+
+	it("serves the model browser and subagents without touching an unreadable performance table", async () => {
+		const storage = await openStorage();
+		const settings = Settings.isolated({}, { storage });
+		// Invalidate both prepared statements without corrupting any real SQLite pages.
+		using db = new Database(dbPath());
+		db.run("DROP TABLE model_perf");
+		const previous = Bun.env.OMP_OFFLINE;
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			restoreEnvValue("OMP_OFFLINE", "1");
+			await record(createSubagentSettings(settings).getStorage()!, ["sample", { outputTokens: 10, durationMs: 20 }]);
+			expect(createModelBrowserSource(settings).modelPerf.size).toBe(0);
+			AgentStorage.close();
+			expect(warn.mock.calls.filter(([msg]) => msg.includes("model perf"))).toEqual([]);
+		} finally {
+			warn.mockRestore();
+			restoreEnvValue("OMP_OFFLINE", previous);
+		}
 	});
 
 	it("records a session turn under the tier the provider reported serving, sharing the bare row with `default`", async () => {

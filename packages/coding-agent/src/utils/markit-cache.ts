@@ -1,7 +1,9 @@
+import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { errorMessage, getDocumentConversionCacheDir, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { writeFileAtomically } from "./atomic-file";
 import packageJson from "../../package.json" with { type: "json" };
 
 /**
@@ -48,7 +50,7 @@ function parseCacheEntry(raw: string): MarkitConversionCacheEntry | null {
 }
 
 export async function readMarkitConversionCache(key: string): Promise<MarkitConversionCacheReadResult> {
-	const target = cacheEntryPath(key);
+	const target = selectedCachePath(cacheEntryPath(key));
 	let raw: string;
 	try {
 		raw = await Bun.file(target).text();
@@ -137,18 +139,16 @@ export async function pruneMarkitConversionCache(cacheDir: string): Promise<void
 }
 
 export async function writeMarkitConversionCache(key: string, content: string): Promise<void> {
-	const cacheDir = getDocumentConversionCacheDir();
-	const target = path.join(cacheDir, `${key}.json`);
-	// The random suffix keeps concurrent writers (same pid + same ms) from
-	// colliding on one temp path before the atomic rename.
-	const tempPath = path.join(cacheDir, `${key}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`);
 	const payload = JSON.stringify({ version: MARKIT_CONVERSION_CACHE_VERSION, content });
+	let cacheDir: string;
 	try {
-		await fs.mkdir(cacheDir, { recursive: true });
-		await Bun.write(tempPath, payload);
-		await fs.rename(tempPath, target);
+		cacheDir = await withCacheFallback(cacheEntryPath(key), async target => {
+			const dir = path.dirname(target);
+			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+			await writeFileAtomically(target, payload);
+			return dir;
+		});
 	} catch (error) {
-		await fs.rm(tempPath, { force: true }).catch(() => undefined);
 		logger.debug("document conversion cache write failed", { error: errorMessage(error) });
 		return;
 	}

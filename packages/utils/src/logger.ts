@@ -22,7 +22,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isPromise } from "node:util/types";
-import { getLogsDir, isCompanyOffline, localDay } from "./dirs";
+import { getLogsDir, intranetFallbackPath, isCompanyOffline, localDay } from "./dirs";
 import { RotatingFileSink } from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
 import { sanitizeText } from "./sanitize-text";
@@ -440,10 +440,34 @@ function flushOnExit(): void {
 	flush();
 }
 
+/** Also available to diagnostics when neither disk destination can record the failure. */
+let storageWarning: string | undefined;
+
+export function logStorageWarning(): string | undefined {
+	return storageWarning;
+}
+
+function reportStorageFailure(): void {
+	if (storageWarning) return;
+	storageWarning = "OMP 日志目录不可写，部分日志未保存";
+	// Never call warn() here: it would write to the failed sink again.
+	dispatchToSinks({ level: "warn", message: storageWarning, context: undefined, timestamp: new Date() });
+}
+
 /** Build a rotating file sink with process-local rotation and shared retention. */
 function makeFileTransport(dir?: string): RotatingFileSink {
-	const logsDir = ensureDir(dir ?? getLogsDir());
-	schedulePruneStaleProcessLogs(logsDir);
+	const logsDir = dir ?? getLogsDir();
+	const managed = !dir && process.platform === "linux" && isCompanyOffline();
+	let prepared: string | undefined;
+	const prepareDirectory = (directory: string) => {
+		if (prepared === directory) return;
+		ensureDir(directory);
+		schedulePruneStaleProcessLogs(directory);
+		prepared = directory;
+	};
+	// Intranet directory creation is part of opening each destination, so a
+	// failure before the first file is created can switch the same batch too.
+	if (!managed) prepareDirectory(logsDir);
 	if (!exitFlushInstalled) {
 		exitFlushInstalled = true;
 		// Natural exit and process.exit(); signal and fatal exits that bypass the
@@ -453,6 +477,9 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 	// The sink opens (and creates) its file on the first batch written.
 	return new RotatingFileSink({
 		directory: logsDir,
+		fallbackDirectory: managed ? intranetFallbackPath(logsDir) : undefined,
+		prepareDirectory: managed ? prepareDirectory : undefined,
+		onStorageFailure: managed ? reportStorageFailure : undefined,
 		filenamePrefix: "omp",
 		filenameSuffix: String(process.pid),
 		maxBytes: 10 * 1024 * 1024,
@@ -571,6 +598,7 @@ function emitLocally(
  * each reconfiguration.
  */
 export function setTransports(opts: { console?: boolean; file?: boolean | string }): void {
+	storageWarning = undefined;
 	transportOpts = opts;
 	if (!activeTransports) return; // applied lazily when local logging is first initialized
 	const previousTransports = activeTransports;

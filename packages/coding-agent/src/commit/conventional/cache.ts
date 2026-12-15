@@ -1,7 +1,10 @@
-import { Database } from "bun:sqlite";
-import * as fs from "node:fs/promises";
+import type { Database } from "bun:sqlite";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
+import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
+import { openSqliteDatabaseSync } from "@oh-my-pi/pi-utils/sqlite";
+import { DerivedCache } from "../../utils/derived-cache";
 
 const SCHEMA_VERSION = 3;
 const PRUNE_DIVISOR = 64;
@@ -32,24 +35,12 @@ interface CachedRow {
 	cost_usd: number | null;
 }
 
-/** SQLite-backed best-effort cache for conventional commit inference. */
-export class CommitInferenceCache {
-	readonly #db: Database;
-	readonly #ttlSeconds: number;
-
-	constructor(db: Database, ttlDays: number) {
-		this.#db = db;
-		this.#ttlSeconds = Math.max(0, Math.trunc(ttlDays * 24 * 60 * 60));
-	}
-
-	/** Open the cache, returning `null` when its directory or database is unavailable. */
-	static async open(dbPath: string, ttlDays: number): Promise<CommitInferenceCache | null> {
-		try {
-			await fs.mkdir(path.dirname(dbPath), { recursive: true });
-			const db = new Database(dbPath, { create: true });
-			db.run("PRAGMA journal_mode=WAL");
-			db.run("PRAGMA synchronous=NORMAL");
-			db.exec(`
+function openCommitCache(file: string): Database {
+	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+	return openSqliteDatabaseSync(file, db => {
+		db.run("PRAGMA journal_mode=WAL");
+		db.run("PRAGMA synchronous=NORMAL");
+		db.exec(`
 				CREATE TABLE IF NOT EXISTS responses (
 					key TEXT PRIMARY KEY,
 					schema_version INTEGER NOT NULL,
@@ -88,7 +79,46 @@ export class CommitInferenceCache {
 				);
 				CREATE INDEX IF NOT EXISTS idx_commit_usage_created_at ON usage(created_at);
 			`);
-			return new CommitInferenceCache(db, ttlDays);
+		return db;
+	});
+}
+
+/** SQLite-backed best-effort cache for conventional commit inference. */
+export class CommitInferenceCache {
+	readonly #db: Database | DerivedCache<Database>;
+	readonly #ttlSeconds: number;
+
+	constructor(db: Database | DerivedCache<Database>, ttlDays: number) {
+		this.#db = db;
+		this.#ttlSeconds = Math.max(0, Math.trunc(ttlDays * 24 * 60 * 60));
+	}
+
+	/** Open the cache, returning `null` when its directory or database is unavailable. */
+	static async open(dbPath: string, ttlDays: number): Promise<CommitInferenceCache | null> {
+		try {
+			return new CommitInferenceCache(new DerivedCache(dbPath, openCommitCache), ttlDays);
+		} catch {
+			return null;
+		}
+	}
+
+	#withDb<T>(action: (db: Database) => T, append = false): T | null {
+		try {
+			if (!(this.#db instanceof DerivedCache)) return action(this.#db);
+			if (!append) return this.#db.run(action);
+			// Replay append-only records only if the first transaction never reached COMMIT.
+			let committing = false;
+			return this.#db.run(
+				db => {
+					if (!intranetFallbackPath(db.filename)) return action(db);
+					return db.transaction(() => {
+						const result = action(db);
+						committing = true;
+						return result;
+					})();
+				},
+				() => !committing,
+			);
 		} catch {
 			return null;
 		}
@@ -96,8 +126,8 @@ export class CommitInferenceCache {
 
 	/** Read a non-expired response and update its access timestamp. */
 	get(key: string): CachedCommitResponse | null {
-		try {
-			const row = this.#db
+		return this.#withDb(db => {
+			const row = db
 				.query<CachedRow, [string, number]>(
 					"SELECT response, stop_reason, created_at, cost_usd FROM responses WHERE key = ? AND schema_version = ?",
 				)
@@ -105,18 +135,16 @@ export class CommitInferenceCache {
 			if (!row) return null;
 			const now = Math.floor(Date.now() / 1000);
 			if (this.#ttlSeconds > 0 && row.created_at < now - this.#ttlSeconds) {
-				this.#db.run("DELETE FROM responses WHERE key = ?", [key]);
+				db.run("DELETE FROM responses WHERE key = ?", [key]);
 				return null;
 			}
-			this.#db.run("UPDATE responses SET accessed_at = ? WHERE key = ?", [now, key]);
+			db.run("UPDATE responses SET accessed_at = ? WHERE key = ?", [now, key]);
 			return {
 				text: row.response,
 				stopReason: row.stop_reason,
 				costUsd: row.cost_usd ?? undefined,
 			};
-		} catch {
-			return null;
-		}
+		});
 	}
 
 	/** Insert or replace one successfully parsed response. */
@@ -127,9 +155,9 @@ export class CommitInferenceCache {
 		request: string;
 		response: CachedCommitResponse;
 	}): void {
-		try {
+		this.#withDb(db => {
 			const now = Math.floor(Date.now() / 1000);
-			this.#db.run(
+			db.run(
 				`INSERT OR REPLACE INTO responses
 				 (key, schema_version, model, operation, request, response, stop_reason, cost_usd, created_at, accessed_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -147,9 +175,9 @@ export class CommitInferenceCache {
 				],
 			);
 			if (this.#ttlSeconds > 0 && now % PRUNE_DIVISOR === 0) {
-				this.#db.run("DELETE FROM responses WHERE created_at < ?", [now - this.#ttlSeconds]);
+				db.run("DELETE FROM responses WHERE created_at < ?", [now - this.#ttlSeconds]);
 			}
-		} catch {}
+		});
 	}
 
 	/** Retain a failed response for diagnosis without serving it as a cache hit. */
@@ -161,25 +189,25 @@ export class CommitInferenceCache {
 		response: string;
 		error: string;
 	}): void {
-		try {
+		this.#withDb(db => {
 			const now = Math.floor(Date.now() / 1000);
-			this.#db.run(
+			db.run(
 				`INSERT INTO failures
 				 (schema_version, key, model, operation, request, response, error, created_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 				[SCHEMA_VERSION, input.key, input.model, input.operation, input.request, input.response, input.error, now],
 			);
-			if (this.#ttlSeconds > 0) this.#db.run("DELETE FROM failures WHERE created_at < ?", [now - this.#ttlSeconds]);
-			this.#db.run("DELETE FROM failures WHERE id NOT IN (SELECT id FROM failures ORDER BY id DESC LIMIT ?)", [
+			if (this.#ttlSeconds > 0) db.run("DELETE FROM failures WHERE created_at < ?", [now - this.#ttlSeconds]);
+			db.run("DELETE FROM failures WHERE id NOT IN (SELECT id FROM failures ORDER BY id DESC LIMIT ?)", [
 				MAX_FAILURES,
 			]);
-		} catch {}
+		}, true);
 	}
 
 	/** Append token and cost accounting for a real provider response. */
 	recordUsage(model: string, operation: string, usage: Usage): void {
-		try {
-			this.#db.run(
+		this.#withDb(db => {
+			db.run(
 				`INSERT INTO usage
 				 (model, operation, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, created_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -194,7 +222,7 @@ export class CommitInferenceCache {
 					Math.floor(Date.now() / 1000),
 				],
 			);
-		} catch {}
+		}, true);
 	}
 
 	/** Close the SQLite handle. */

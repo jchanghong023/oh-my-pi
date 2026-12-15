@@ -14,7 +14,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import { type PredictedWord, TextPredictor } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger, openSqliteReader } from "@oh-my-pi/pi-utils";
+import { intranetFallbackPath, isEnoent, isRecord, logger, openSqliteReader } from "@oh-my-pi/pi-utils";
 import { blendPredictions } from "../../predict/blend";
 import { readForeignPrompts } from "../../predict/foreign-history";
 import {
@@ -417,8 +417,12 @@ class PredictUnit implements ModuleUnit {
 	async #open(method: TextPredictMethod): Promise<Engine> {
 		let modelDir: string | undefined;
 		if (method === "smollm") {
-			if (!(await smolLmWeightsReady(this.#params.modelDir))) throw new SmolLmWeightsMissingError();
+			// The composer can finish downloading to persistent storage after this unit opens.
 			modelDir = this.#params.modelDir;
+			if (!(await smolLmWeightsReady(modelDir))) {
+				modelDir = intranetFallbackPath(modelDir);
+				if (!modelDir || !(await smolLmWeightsReady(modelDir))) throw new SmolLmWeightsMissingError();
+			}
 		}
 		const stateDir = this.#params.stateDirs[method];
 		await fs.mkdir(stateDir, { recursive: true });

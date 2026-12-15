@@ -3,7 +3,7 @@
  *
  * The loader runs before `@oh-my-pi/pi-utils` is available (and must not import
  * it), so the rules for `OMP_CONFIG_ROOT`, profiles, XDG and the Linux intranet
- * cache live here. `packages/utils/src/dirs.ts` implements the same rules for
+ * cache live here. `packages/utils/src/dirs.ts` shares the cache resolver for
  * the rest of the process; `test/natives-dir-config-root.test.ts` pins the two
  * resolutions together.
  */
@@ -128,7 +128,32 @@ function ensurePrivateCacheRoot(directory, uid) {
 		}
 		stat = lstat(directory);
 	}
-	return stat?.isDirectory() === true && stat.uid === uid && (stat.mode & 0o777) === 0o700;
+	if (!stat?.isDirectory() || stat.uid !== uid) return false;
+	const mode = stat.mode & 0o7777;
+	if (mode === 0o700) return true;
+	if (mode !== 0o750 && mode !== 0o755) return false;
+
+	// Older installs used 0750 or 0755. Only tighten the same owned directory
+	// we inspected, never a link or a path substituted during the operation.
+	const matches = entry =>
+		entry?.isDirectory() && entry.uid === uid && entry.dev === stat.dev && entry.ino === stat.ino;
+	try {
+		const fd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+		try {
+			const opened = fs.fstatSync(fd);
+			if (!matches(opened)) return false;
+			// A concurrent OMP process may already have secured this directory.
+			const openedMode = opened.mode & 0o7777;
+			if (openedMode === mode) fs.fchmodSync(fd, 0o700);
+			else if (openedMode !== 0o700) return false;
+			const current = fs.lstatSync(directory);
+			return matches(current) && (current.mode & 0o7777) === 0o700;
+		} finally {
+			fs.closeSync(fd);
+		}
+	} catch {
+		return false;
+	}
 }
 
 /** `/dev/shm` must be a real root-owned directory, sticky when others may write. */
@@ -142,12 +167,13 @@ function isTrustedSharedMemoryRoot() {
  * Intranet cache root in `/dev/shm`; named profiles keep the usual layout.
  * Any unsafe or uncreatable level falls back to the persistent root.
  */
-function resolveCacheRoot(profile) {
+export function resolveCacheRoot(profile) {
 	if (!offlineFromEnv()) return undefined;
 	const root = resolveLinuxPrivateCacheRoot();
 	const uid = typeof process.geteuid === "function" ? process.geteuid() : undefined;
 	if (!root || uid === undefined || !isTrustedSharedMemoryRoot() || !ensurePrivateCacheRoot(root, uid)) return undefined;
 	if (!profile) return root;
+	if (safeProfile(profile) !== profile) return undefined;
 	const profilesDir = path.join(root, "profiles");
 	if (!ensurePrivateCacheRoot(profilesDir, uid)) return undefined;
 	const profileRoot = path.join(profilesDir, profile);
@@ -221,7 +247,10 @@ function resolvePersistentNativeDirs(profile) {
 	// shared-memory mount (which may be `noexec`) cannot hold it.
 	const addonCacheDir =
 		xdgCache && !isSharedMemoryPath(nativesDir) ? nativesDir : path.join(configRoot, "natives");
-	return { nativesDir, addonCacheDir };
+	return {
+		nativesDir: process.platform === "linux" && offlineFromEnv() ? path.join(configRoot, "natives") : nativesDir,
+		addonCacheDir,
+	};
 }
 
 /**

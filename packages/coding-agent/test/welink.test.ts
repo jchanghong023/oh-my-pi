@@ -188,20 +188,71 @@ it.skipIf(process.platform !== "linux")(
 		const warn = vi.spyOn(receiver, "warn");
 		const inbox = new WeLinkInbox(":memory:", receiver);
 		const offline = vi.spyOn(dirs, "isCompanyOffline").mockReturnValue(true);
-		const location = vi.spyOn(dirs, "getAgentCacheDir").mockReturnValueOnce(blocked).mockReturnValue(cache);
+		const location = vi.spyOn(dirs, "getAgentCacheDir").mockReturnValue(path.join(blocked, "shared"));
+		const fallback = vi.spyOn(dirs, "intranetFallbackPath").mockReturnValue(path.join(blocked, "persistent"));
 		try {
 			inbox.enqueue(await zip("task"));
 			await inbox.deliver();
+			await inbox.deliver();
 			expect(warn).toHaveBeenCalledTimes(1);
+			expect(warn.mock.calls[0][0]).not.toContain(home.path());
 			expect(sent).toEqual([]);
+			fallback.mockReturnValue(cache);
 			await inbox.deliver();
 			await inbox.deliver();
 			expect(sent).toEqual(["task"]);
 			expect(await fs.readdir(cache)).toEqual([]);
 		} finally {
+			fallback.mockRestore();
 			location.mockRestore();
 			offline.mockRestore();
 			warn.mockRestore();
+			inbox.stop();
+		}
+	},
+);
+
+it.skipIf(process.platform !== "linux")(
+	"continues a partially extracted ZIP on disk without repeating conversion or submission",
+	async () => {
+		await using home = await TempDir.create();
+		const shared = home.join("shared");
+		const persistent = home.join("persistent");
+		const sent: string[] = [];
+		const receiver = host(async ({ text }, delivered) => {
+			sent.push(text);
+			delivered();
+		});
+		const inbox = new WeLinkInbox(":memory:", receiver);
+		inbox.enqueue(
+			Buffer.from(
+				await encodeArchive("zip", [
+					["a.pdf", "first"],
+					["b.txt", "second"],
+				]),
+			),
+		);
+		const offline = vi.spyOn(dirs, "isCompanyOffline").mockReturnValue(true);
+		const location = vi.spyOn(dirs, "getAgentCacheDir").mockReturnValue(shared);
+		const fallback = vi.spyOn(dirs, "intranetFallbackPath").mockReturnValue(persistent);
+		const write = vi.spyOn(Bun, "write");
+		const convert = vi.spyOn(receiver.pdf, "convert").mockImplementation(async () => {
+			write.mockRejectedValueOnce(Object.assign(new Error("disk full"), { code: "ENOSPC" }));
+			return { markdown: "first" };
+		});
+		try {
+			await inbox.deliver();
+			await inbox.deliver();
+			expect(sent).toEqual(["first\n\nsecond"]);
+			expect(convert).toHaveBeenCalledTimes(1);
+			expect(await fs.readdir(shared)).toEqual([]);
+			expect(await fs.readdir(persistent)).toEqual([]);
+		} finally {
+			convert.mockRestore();
+			write.mockRestore();
+			fallback.mockRestore();
+			location.mockRestore();
+			offline.mockRestore();
 			inbox.stop();
 		}
 	},

@@ -1,10 +1,21 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentDbPath, getStatsDbPath, isRecord, logger, workerHostEntry } from "@oh-my-pi/pi-utils";
+import {
+	getAgentDbPath,
+	getStatsDbPath,
+	intranetFallbackPath,
+	isIntranetStorageError,
+	isRecord,
+	logger,
+	workerHostEntry,
+} from "@oh-my-pi/pi-utils";
+import { selectedCachePath } from "@oh-my-pi/pi-utils/cache-fallback";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import {
 	applySessionParseResults,
 	completeSessionSync,
+	currentDb,
+	fallbackStatsDb,
 	getRecentErrors as dbGetRecentErrors,
 	getRecentRequests as dbGetRecentRequests,
 	type FileOffset,
@@ -42,6 +53,8 @@ import {
 	getToolTimeSeries,
 	getUsageAttribution,
 	type RangeWindow,
+	type RefreshOptions,
+	refreshRollups as refreshActiveRollups,
 } from "./rollup";
 import { spotlightRowCount } from "./spotlight-ingest";
 import type { SyncWorkerRequest, SyncWorkerResponse } from "./sync-worker";
@@ -251,16 +264,62 @@ export async function smokeTestSyncWorker({ timeoutMs = 5_000 }: { timeoutMs?: n
  * bar walks at a steady rate).
  */
 export async function syncAllSessions(opts?: SyncOptions): Promise<{ processed: number; files: number }> {
-	return withStatsSyncLock(getStatsDbPath(), async () => {
-		let processed = 0;
-		let files = 0;
-		while (true) {
-			const result = await syncAllSessionsLocked(opts);
-			processed += result.processed;
-			files += result.files;
-			if (!result.reconcile) return { processed, files };
-		}
-	});
+	const preferred = currentDb()?.filename ?? selectedCachePath(getStatsDbPath());
+	let locked = false;
+	const sync = async (filename: string, options?: SyncOptions) =>
+		withStatsSyncLock(filename, async () => {
+			locked = true;
+			// A concurrent opener or sync may already have switched while we waited for this lock.
+			if ((await initDb()).filename !== filename) return;
+			let processed = 0;
+			let files = 0;
+			while (true) {
+				const result = await syncAllSessionsLocked(options);
+				processed += result.processed;
+				files += result.files;
+				if (!result.reconcile) return { processed, files };
+			}
+		});
+	try {
+		const result = await sync(preferred, opts);
+		if (result) return result;
+	} catch (error) {
+		// After lock acquisition only SQLite errors qualify, never a failed transcript read.
+		if (locked && (!currentDb() || !(error instanceof Error) || error.name !== "SQLiteError")) throw error;
+		fallbackStatsDb(preferred, error);
+	}
+	// Rebuild from the destination's own committed cursors under its own lock.
+	const target = currentDb();
+	if (!target || target.filename === preferred) throw new Error("Stats database changed during synchronization");
+	const result = await sync(target.filename, { ...opts, files: undefined });
+	if (!result) throw new Error("Stats database changed during fallback");
+	return result;
+}
+
+/** Retry only idempotent derived writes, never the request which produced the data. */
+export async function writeDerivedStats(write: () => void | Promise<void>): Promise<void> {
+	const database = currentDb();
+	try {
+		await write();
+	} catch (error) {
+		if (
+			!database ||
+			!(error instanceof Error) ||
+			error.name !== "SQLiteError" ||
+			!isIntranetStorageError(error) ||
+			!intranetFallbackPath(database.filename)
+		)
+			throw error;
+		await withStatsSyncLock(database.filename, async () => {
+			if (currentDb() === database) fallbackStatsDb(database.filename, error);
+		});
+		await syncAllSessions();
+		await write();
+	}
+}
+
+export function refreshRollups(options?: RefreshOptions): Promise<void> {
+	return writeDerivedStats(() => refreshActiveRollups(options));
 }
 
 /** Recency tiers for {@link orderForIngest}, newest first. */
@@ -302,7 +361,6 @@ async function orderForIngest(files: string[]): Promise<string[]> {
 async function syncAllSessionsLocked(
 	opts?: SyncOptions,
 ): Promise<{ processed: number; files: number; reconcile: boolean }> {
-	await initDb();
 	await replayInheritedPrefixes();
 	const replay = prepareSessionSync();
 

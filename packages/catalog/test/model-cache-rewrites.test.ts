@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,6 +18,7 @@ import { fingerprintStaticModels, resolveProviderModels } from "@oh-my-pi/pi-cat
 import { type GeneratedProvider, getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import { modelsDevCatalogFallback } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { VERSION } from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "../../utils/src/temp";
 import rules from "../src/compat/rules.json" with { type: "json" };
@@ -521,4 +522,20 @@ describe("model cache corruption self-heal", () => {
 		expect((await quarantined()).length).toBeGreaterThan(0);
 		expect(readIds(Date.now(), ext)).toEqual(["discovered"]);
 	});
+});
+
+it("opens the persistent model cache when the shared-memory database cannot be created", async () => {
+	const blocked = path.join(tempDir, "blocked");
+	await fs.writeFile(blocked, "not a directory");
+	const logical = path.join(blocked, "models.db");
+	const map = spyOn(dirs, "intranetFallbackPath").mockImplementation(file => (file === logical ? dbPath : undefined));
+	try {
+		using _pin = retainModelCacheConnection(logical);
+		expect(write(1000, ["fallback"], true, P, logical)).not.toBe("failed");
+		expect(payloadRow(dbPath, P)?.updated_at).toBe(1000);
+		expect(readModelCache(P, TTL_MS, () => 1500, logical)?.models[0]?.id).toBe("fallback");
+		expect(await fs.readFile(blocked, "utf8")).toBe("not a directory");
+	} finally {
+		map.mockRestore();
+	}
 });

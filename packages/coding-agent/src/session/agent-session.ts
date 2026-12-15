@@ -111,6 +111,7 @@ import {
 	formatDuration,
 	getProfileCredentialDbPath,
 	isBunTestRuntime,
+	isCompanyOffline,
 	isInteractiveHost,
 	isRecord,
 	Laps,
@@ -6347,7 +6348,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Fold this turn's timing into per-model perf aggregates (drives the
 				// /models TPS/TTFT display). Errored turns measure nothing; aborted
 				// turns with reported usage are still valid throughput samples.
-				if (assistantMsg.stopReason !== "error" && assistantMsg.duration !== undefined) {
+				if (!isCompanyOffline() && assistantMsg.stopReason !== "error" && assistantMsg.duration !== undefined) {
 					// Attribute the sample to the tier the provider reported serving, so a
 					// fast serving path's throughput does not blend into the standard
 					// average. Providers that report no tier record against the standard row.

@@ -7,11 +7,16 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { snapshotAgents } from "@oh-my-pi/pi-coding-agent/debug/agents";
 import { collectMemoryStats } from "@oh-my-pi/pi-coding-agent/debug/profiler";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffer";
-import { createReportBundle, type ReportBundleOptions } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+import {
+	createDebugLogSource,
+	createReportBundle,
+	type ReportBundleOptions,
+} from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { getConfigRootDir, getLogsDir, localDay, logger, setAgentDir } from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
 
 const ENV_NAMES = ["PI_CODING_AGENT_DIR", "XDG_STATE_HOME", "HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"] as const;
@@ -90,6 +95,24 @@ describe("report bundle logs", () => {
 		}
 		expect(logsText.indexOf(crashedName)).toBeLessThan(logsText.indexOf(logs[2][0]));
 		if (staleUtcName) expect(logsText).not.toContain(staleUtcName);
+	});
+
+	it("finds both halves of the same PID log after a shared-memory write failure", async () => {
+		const root = await isolatedRoot();
+		const fallback = path.join(root, "persistent", "logs");
+		const name = path.basename(dirs.getLogPath());
+		await writeLog(name, "before fallback\n");
+		const current = path.join(fallback, name);
+		await Bun.write(current, "after fallback\n");
+		vi.spyOn(dirs, "intranetFallbackPath").mockReturnValue(fallback);
+		vi.spyOn(logger, "currentLogFile").mockReturnValue(current);
+		const source = await createDebugLogSource();
+		expect(await source.getInitialText()).toContain("after fallback");
+		expect(await source.loadOlderLogs()).toContain("before fallback");
+		const { text } = await bundle({ sessionFile: undefined });
+		const logs = await text("logs.txt");
+		expect(logs).toContain("before fallback");
+		expect(logs).toContain("after fallback");
 	});
 
 	it("includes this process's records still buffered by the batching file transport", async () => {

@@ -9,6 +9,7 @@
  */
 import * as path from "node:path";
 import { errorMessage, getTinyModelsCacheDir, logger, setProcessName } from "@oh-my-pi/pi-utils";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { claimWorkerStdout } from "../daemon/modules/speech-frames";
 import { startParentWatchdog } from "../subprocess/parent-watchdog";
 import { lineReader } from "../utils/line-reader";
@@ -59,6 +60,7 @@ export interface TransformersRuntime extends TransformersRuntimeMetadata {
 		task: "text-generation",
 		model: string,
 		options: {
+			cache_dir: string;
 			device: TinyOnnxDevice;
 			dtype: TinyModelDtype;
 			progress_callback: (info: ProgressInfo) => void;
@@ -160,11 +162,14 @@ class OnnxModel {
 		for (let i = 0; i < devices.length; i += 1) {
 			const device = devices[i]!;
 			try {
-				const generator = await transformers.pipeline("text-generation", this.#spec.repo, {
-					device,
-					dtype: this.#dtypeOverride ?? this.#spec.dtype,
-					progress_callback: info => sendProgress(reply, requestId, this.#modelKey, info),
-				});
+				const generator = await withCacheFallback(getTinyModelsCacheDir(), cache_dir =>
+					transformers.pipeline("text-generation", this.#spec.repo, {
+						cache_dir,
+						device,
+						dtype: this.#dtypeOverride ?? this.#spec.dtype,
+						progress_callback: info => sendProgress(reply, requestId, this.#modelKey, info),
+					}),
+				);
 				return { generator, device };
 			} catch (error) {
 				const deviceDiagnostics = await formatOnnxRuntimeCudaDiagnostics(transformers, device, error);

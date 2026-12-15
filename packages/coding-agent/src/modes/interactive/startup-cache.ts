@@ -28,6 +28,7 @@ import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { openSqliteDatabaseSync } from "@oh-my-pi/pi-utils/sqlite";
+import { DerivedCache } from "../../utils/derived-cache";
 import type { ComposerThemePreferences } from "../view-model/prompt/composer-cache";
 import { parseStatusPrediction, type StatusPrediction } from "./status-prediction";
 
@@ -164,8 +165,7 @@ export function sharedStartupCache(): StartupCache | undefined {
 	return shared ?? undefined;
 }
 
-/** SQLite store of what the next launch paints before its settings load. */
-export class StartupCache {
+class StartupConnection {
 	readonly #db: Database;
 	readonly #select: Statement<{ project: string; kind: string; value: string }, [string, string]>;
 	readonly #upsert: Statement<unknown, [string, EntryKind, string]>;
@@ -191,29 +191,59 @@ export class StartupCache {
 	 * Open (creating if needed) the store at `dbPath`, quarantining a corrupt one once.
 	 * @throws when the directory or database cannot be created.
 	 */
-	static open(dbPath: string = getComposerCacheDbPath()): StartupCache {
+	static open(dbPath: string): StartupConnection {
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-		return openSqliteDatabaseSync(dbPath, db => new StartupCache(db), { recoverCorruption: true });
+		return openSqliteDatabaseSync(dbPath, db => new StartupConnection(db), { recoverCorruption: true });
 	}
 
-	/** What is cached for `cwd`, each kind falling back to its any-project row. Never throws. */
 	read(cwd: string): StartupCacheEntry {
 		const project = path.resolve(cwd);
 		const own = new Map<string, string>();
 		const anyProject = new Map<string, string>();
-		try {
-			for (const row of this.#select.all(project, ANY_PROJECT)) {
-				(row.project === project ? own : anyProject).set(row.kind, row.value);
-				this.#known.set(knownKey(row.kind, row.project), row.value);
-			}
-		} catch (error) {
-			logger.debug("startup cache read failed", { error: String(error) });
+		for (const row of this.#select.all(project, ANY_PROJECT)) {
+			(row.project === project ? own : anyProject).set(row.kind, row.value);
+			this.#known.set(knownKey(row.kind, row.project), row.value);
 		}
 		const parsed = <T>(kind: EntryKind, parse: (value: unknown) => T | undefined): T | undefined =>
 			parse(parseJson(own.get(kind))) ?? parse(parseJson(anyProject.get(kind)));
 		const appearance = parsed("terminal", parseAppearance);
 		const status = parsed("status", parseStatusPrediction);
 		return { ...parsed("ui", parseUi), ...(appearance ? { appearance } : {}), ...(status ? { status } : {}) };
+	}
+
+	put(kind: EntryKind, cwd: string, json: string, options?: { readonly local?: boolean }): void {
+		const projects = options?.local ? [path.resolve(cwd)] : [path.resolve(cwd), ANY_PROJECT];
+		if (projects.every(project => this.#known.get(knownKey(kind, project)) === json)) return;
+		this.#db.transaction(() => {
+			for (const project of projects) this.#upsert.run(project, kind, json);
+		})();
+		for (const project of projects) this.#known.set(knownKey(kind, project), json);
+	}
+
+	close(): void {
+		// Unfinalized statements keep the file handle open on Windows.
+		this.#select.finalize();
+		this.#upsert.finalize();
+		this.#db.close();
+	}
+}
+
+/** SQLite store of what the next launch paints before its settings load. */
+export class StartupCache {
+	private constructor(private readonly store: DerivedCache<StartupConnection>) {}
+
+	static open(dbPath: string = getComposerCacheDbPath()): StartupCache {
+		return new StartupCache(new DerivedCache(dbPath, StartupConnection.open));
+	}
+
+	/** What is cached for `cwd`, each kind falling back to its any-project row. Never throws. */
+	read(cwd: string): StartupCacheEntry {
+		try {
+			return this.store.run(cache => cache.read(cwd));
+		} catch (error) {
+			logger.debug("startup cache read failed", { error: String(error) });
+			return {};
+		}
 	}
 
 	/** The resolved preferences and theme for the next prepaint; a failed write only costs that speculation. */
@@ -235,22 +265,14 @@ export class StartupCache {
 	}
 
 	#put(kind: EntryKind, cwd: string, json: string, options?: { readonly local?: boolean }): void {
-		const projects = options?.local ? [path.resolve(cwd)] : [path.resolve(cwd), ANY_PROJECT];
-		if (projects.every(project => this.#known.get(knownKey(kind, project)) === json)) return;
 		try {
-			this.#db.transaction(() => {
-				for (const project of projects) this.#upsert.run(project, kind, json);
-			})();
-			for (const project of projects) this.#known.set(knownKey(kind, project), json);
+			this.store.run(cache => cache.put(kind, cwd, json, options));
 		} catch (error) {
 			logger.debug("startup cache write failed", { error: String(error) });
 		}
 	}
 
 	close(): void {
-		// Unfinalized statements keep the file handle open on Windows.
-		this.#select.finalize();
-		this.#upsert.finalize();
-		this.#db.close();
+		this.store.close();
 	}
 }

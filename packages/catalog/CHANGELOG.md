@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Linux 内网模型缓存数据库无法在共享内存中创建或写入时，改用个人持久缓存。
 - Windows CodeAgent applies the gateway's 49152-token output limit and enables streamed tool arguments.
 - The built-in Windows Ascend endpoint requires HTTPS with certificate verification; it no longer sends a bearer over plain HTTP.
 

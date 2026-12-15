@@ -17,6 +17,7 @@ import {
 	getStatsDbPath,
 	initializeSqliteConnection,
 	initializeSqliteSchema,
+	isCompanyOffline,
 	isRecord,
 	logger,
 	openSqliteDatabase,
@@ -843,12 +844,14 @@ FROM model_usage_legacy
 	 * their own row (see {@link modelPerfKey})
 	 */
 	recordModelPerf(modelKey: string, sample: ModelPerfSample, serviceTier?: ServiceTier | null): Promise<void> {
+		if (isCompanyOffline()) return Promise.resolve();
 		const row = normalizeModelPerfSample(modelPerfKey(modelKey, serviceTier), sample);
 		if (!row) return Promise.resolve();
 		return this.#perfDrain.push(row, rows => this.#flushModelPerf(rows));
 	}
 
 	#flushModelPerf(rows: ModelPerfInsert[]): void {
+		if (isCompanyOffline()) return;
 		// A close-triggered flush must persist only the queued live batch. Starting
 		// the async stats import here could commit aggregates without its marker.
 		if (!this.#closing) this.#kickModelPerfBackfill();
@@ -873,6 +876,7 @@ FROM model_usage_legacy
 	 * batch first so reads reflect every sample this process has recorded.
 	 */
 	getModelPerf(): Map<string, ModelPerfStats> {
+		if (isCompanyOffline()) return new Map();
 		// The drain handler runs synchronously, so the batch is committed before the read.
 		void this.#perfDrain.flush();
 		this.#kickModelPerfBackfill();
@@ -950,6 +954,7 @@ FROM model_usage_legacy
 	 * @throws When the stats db cannot be opened or queried
 	 */
 	async backfillModelPerfFromStats(statsDbPath: string): Promise<number> {
+		if (isCompanyOffline()) return 0;
 		const statsDb = new Database(statsDbPath, { readonly: true });
 		try {
 			statsDb.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, type Mock, spyOn, test, vi } f
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as dirs from "../src/dirs";
 import * as logger from "../src/logger";
 import { RotatingFileSink } from "../src/logger/rotating-file";
 
@@ -133,4 +134,81 @@ test("RotatingFileSink batching rotates at maxBytes exactly as an unbatched sink
 	expect(batched.files).toHaveLength(3);
 	expect(unbatched.writes).toBe(records.length);
 	expect(batched.writes).toBe(batched.files.length);
+});
+
+describe.skipIf(process.platform !== "linux")("intranet log fallback", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	function selectLogs() {
+		const primary = path.join(dir, "shm", "logs");
+		const fallback = path.join(dir, "persistent", "logs");
+		spyOn(dirs, "isCompanyOffline").mockReturnValue(true);
+		spyOn(dirs, "getLogsDir").mockReturnValue(primary);
+		spyOn(dirs, "intranetFallbackPath").mockReturnValue(fallback);
+		logger.setTransports({ file: true });
+		return { primary, fallback };
+	}
+
+	test("switches on mkdir failure and starts with shared memory again on reinitialization", () => {
+		const { primary, fallback } = selectLogs();
+		fs.writeFileSync(path.dirname(primary), "blocked");
+		logger.warn("first");
+		expect(messages(fallback)).toEqual(["first"]);
+		expect(path.dirname(logger.currentLogFile()!)).toBe(fallback);
+		fs.unlinkSync(path.dirname(primary));
+		logger.setTransports({ file: true });
+		logger.warn("next");
+		expect(messages(primary)).toEqual(["next"]);
+	});
+
+	test("retries an interrupted batch from the incomplete record and stays on the fallback", () => {
+		const fallback = path.join(dir, "persistent");
+		fs.mkdirSync(fallback);
+		const sink = new RotatingFileSink({
+			directory: dir,
+			fallbackDirectory: fallback,
+			filenamePrefix: "omp",
+			filenameSuffix: "1234",
+			maxBytes: 1000,
+			maxFiles: 5,
+			batch: { intervalMs: 60000, maxBytes: 1024 },
+		});
+		sink.write("first");
+		writeSpy.mockReturnValueOnce(8).mockImplementationOnce(() => {
+			throw Object.assign(new Error(), { code: "ENOSPC" });
+		});
+		sink.write("second", true);
+		sink.write("third", true);
+		sink.close();
+		expect(fs.readFileSync(path.join(fallback, fs.readdirSync(fallback)[0]), "utf8")).toBe("second\nthird\n");
+	});
+
+	test("retries rotation under the corresponding persistent filename", () => {
+		const { primary, fallback } = selectLogs();
+		logger.warn("first");
+		const current = logger.currentLogFile()!;
+		logger.setTransports({ file: false });
+		fs.truncateSync(current, 10 * 1024 * 1024 + 1);
+		fs.mkdirSync(current + ".1");
+		logger.setTransports({ file: true });
+		logger.warn("rotated");
+		expect(logger.currentLogFile()).toBe(path.join(fallback, path.basename(current) + ".1"));
+		expect(messages(fallback)).toEqual(["rotated"]);
+		expect(fs.readdirSync(primary)).toHaveLength(2);
+	});
+
+	test("reports a sanitized failure once without emitting into the broken file transport", () => {
+		const { primary, fallback } = selectLogs();
+		for (const file of [primary, fallback]) fs.writeFileSync(path.dirname(file), "blocked");
+		const warnings: string[] = [];
+		const dispose = logger.registerLogSink(event => warnings.push(event.message));
+		try {
+			logger.warn("first");
+			logger.warn("second");
+			expect(warnings).toEqual(["OMP 日志目录不可写，部分日志未保存", "first", "second"]);
+			expect(logger.currentLogFile()).toBeUndefined();
+		} finally {
+			dispose();
+		}
+	});
 });

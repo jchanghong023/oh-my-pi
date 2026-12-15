@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentCacheDir, isEnoent, ptree, withFileLock, writeRuntimeManifest } from "@oh-my-pi/pi-utils";
+import { acquireFileLock, getAgentCacheDir, isEnoent, ptree, writeRuntimeManifest } from "@oh-my-pi/pi-utils";
+import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { ToolError } from "../../tools/tool-errors";
 import { trackDownload } from "../../downloads/activity";
 import { resolveExecutablePath } from "../../subprocess/worker-client";
@@ -61,8 +62,11 @@ export function resolveJsPackageEnvironment(
 		return { mode, root: project, packageRoot: project, description: `project environment at ${project}` };
 	}
 	const key = Bun.hash(project).toString(16).padStart(16, "0");
-	const root = path.join(getAgentCacheDir(), "eval-js", "environments", key);
-	return { mode, root, packageRoot: root, description: `OMP-managed environment at ${root}` };
+	return managedEnvironment(selectedCachePath(path.join(getAgentCacheDir(), "eval-js", "environments", key)));
+}
+
+function managedEnvironment(root: string): JsPackageEnvironment {
+	return { mode: "managed", root, packageRoot: root, description: `OMP-managed environment at ${root}` };
 }
 
 async function ensureManagedManifest(
@@ -132,50 +136,64 @@ function installFailure(
  */
 export async function installJsPackages(options: InstallJsPackagesOptions): Promise<JsPackageInstallResult> {
 	const mode = options.environment ?? "managed";
-	const environment = resolveJsPackageEnvironment(options.cwd, mode);
+	const requested = resolveJsPackageEnvironment(options.cwd, mode);
 	const packages = normalizePackageRequirements(options.packages);
-	if (packages.length === 0) return { environment };
+	if (packages.length === 0) return { environment: requested };
 
-	const lockPath = mode === "managed" ? `${environment.root}.install` : projectLockPath(environment.root);
-	options.signal?.throwIfAborted();
-	await fs.promises.mkdir(path.dirname(lockPath), { recursive: true });
-	return await withFileLock(
-		lockPath,
-		async () => {
+	// Only setup may retry. Never replay Bun or redirect a shared project's lock.
+	const prepare = async (environment: JsPackageEnvironment) => {
+		const lockPath = mode === "managed" ? `${environment.root}.install` : projectLockPath(environment.root);
+		options.signal?.throwIfAborted();
+		await fs.promises.mkdir(path.dirname(lockPath), { recursive: true });
+		const lock = await acquireFileLock(lockPath, {
+			signal: options.signal,
+			retries: LOCK_ATTEMPTS,
+			retryDelayMs: LOCK_RETRY_MS,
+		});
+		try {
 			options.signal?.throwIfAborted();
 			if (mode === "managed") await ensureManagedManifest(environment, options.autoProvision, options.signal);
-			const tracker = trackDownload("npm packages", { detail: packages.join(" ") });
-			const result = await ptree
-				.exec([resolveExecutablePath(), "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
-					// In a compiled distribution the resolved executable is omp.
-					// BUN_BE_BUN re-enters Bun's real package-manager
-					// CLI instead of recursively dispatching omp's command parser.
-					env: { ...Bun.env, BUN_BE_BUN: "1" },
-					signal: options.signal,
-					allowNonZero: true,
-					stderr: "full",
-				})
-				.catch((error: unknown) => {
-					tracker.fail(error);
-					throw error;
-				});
-			if (!result.ok) {
-				// Bun's own `error: …` line names the failing package; the thrown error carries the full log.
-				const bunError = result.stderr.split("\n").findLast(line => line.startsWith("error:"));
-				tracker.fail(
-					bunError?.slice("error:".length).trim() || `bun add exited ${result.exitCode ?? "abnormally"}`,
-				);
-				throw installFailure(environment, result.stdout, result.stderr, result.exitCode);
-			}
-			tracker.done();
-			options.signal?.throwIfAborted();
-			const dependencies = await currentDependencies(environment.root);
-			options.signal?.throwIfAborted();
-			return {
-				environment,
-				summary: `[installed into ${environment.description}; deps: ${dependencies}; lifecycle scripts skipped]`,
-			};
-		},
-		{ signal: options.signal, retries: LOCK_ATTEMPTS, retryDelayMs: LOCK_RETRY_MS },
-	);
+			return { lock, environment };
+		} catch (error) {
+			lock.release();
+			throw error;
+		}
+	};
+	const { lock, environment } =
+		mode === "managed"
+			? await withCacheFallback(requested.root, root => prepare(managedEnvironment(root)))
+			: await prepare(requested);
+	try {
+		const tracker = trackDownload("npm packages", { detail: packages.join(" ") });
+		const result = await ptree
+			.exec([resolveExecutablePath(), "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
+				// In a compiled distribution the resolved executable is omp.
+				// BUN_BE_BUN re-enters Bun's real package-manager
+				// CLI instead of recursively dispatching omp's command parser.
+				env: { ...Bun.env, BUN_BE_BUN: "1" },
+				signal: options.signal,
+				allowNonZero: true,
+				stderr: "full",
+			})
+			.catch((error: unknown) => {
+				tracker.fail(error);
+				throw error;
+			});
+		if (!result.ok) {
+			// Bun's own `error: …` line names the failing package; the thrown error carries the full log.
+			const bunError = result.stderr.split("\n").findLast(line => line.startsWith("error:"));
+			tracker.fail(bunError?.slice("error:".length).trim() || `bun add exited ${result.exitCode ?? "abnormally"}`);
+			throw installFailure(environment, result.stdout, result.stderr, result.exitCode);
+		}
+		tracker.done();
+		options.signal?.throwIfAborted();
+		const dependencies = await currentDependencies(environment.root);
+		options.signal?.throwIfAborted();
+		return {
+			environment,
+			summary: `[installed into ${environment.description}; deps: ${dependencies}; lifecycle scripts skipped]`,
+		};
+	} finally {
+		lock.release();
+	}
 }

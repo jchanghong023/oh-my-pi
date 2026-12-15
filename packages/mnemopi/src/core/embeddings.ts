@@ -12,6 +12,7 @@ import {
 	logger,
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
+import { withCacheFallback, withCacheFallbackSync } from "@oh-my-pi/pi-utils/cache-fallback";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel, FlagEmbedding } from "fastembed";
 import { DEFAULT_EMBEDDING_API_URL, isOfficialOpenRouterEmbeddingUrl, usesEmbeddingApi } from "../config";
@@ -120,21 +121,22 @@ export async function quarantineCorruptModelFile(message: string, cacheDir?: str
  * so a consumer sharing the same onnxruntime copy keeps its own defaults.
  */
 export async function defaultLocalModelInitializer(options: LocalModelInitOptions): Promise<LocalEmbeddingModel> {
-	const cacheDir = options.cacheDir ?? getFastembedCacheDir();
-	const initOptions = options.cacheDir === undefined ? { ...options, cacheDir } : options;
 	const { FlagEmbedding } = await loadFastembed();
-	const encoder = await withEmbedSessionBudget(cacheDir, async () => {
-		try {
-			return await FlagEmbedding.init(initOptions);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "";
-			if (/Protobuf parsing failed/i.test(message) && (await quarantineCorruptModelFile(message, cacheDir))) {
-				return FlagEmbedding.init(initOptions);
+	return withCacheFallback(options.cacheDir ?? getFastembedCacheDir(), async cacheDir => {
+		const initOptions = { ...options, cacheDir };
+		const encoder = await withEmbedSessionBudget(cacheDir, async () => {
+			try {
+				return await FlagEmbedding.init(initOptions);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "";
+				if (/Protobuf parsing failed/i.test(message) && (await quarantineCorruptModelFile(message, cacheDir))) {
+					return FlagEmbedding.init(initOptions);
+				}
+				throw error;
 			}
-			throw error;
-		}
+		});
+		return unpadded(encoder);
 	});
-	return unpadded(encoder);
 }
 
 /**
@@ -406,8 +408,10 @@ async function getLocalModel(): Promise<LocalEmbeddingModel | null> {
 		return cached;
 	}
 
-	const cacheDir = getFastembedCacheDir();
-	mkdirSync(cacheDir, { recursive: true });
+	const cacheDir = withCacheFallbackSync(getFastembedCacheDir(), dir => {
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		return dir;
+	});
 	const loading = localModelInitializer({
 		model: modelName,
 		cacheDir,

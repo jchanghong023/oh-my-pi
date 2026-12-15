@@ -9,6 +9,7 @@
  * to a deterministic half-block identicon supplied by the view.
  */
 
+import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -97,14 +98,14 @@ export class AvatarLoader {
 		const pngPath = path.join(this.#dir, `${key}.png`);
 		const missPath = path.join(this.#dir, `${key}.miss`);
 		try {
-			const bytes = await Bun.file(pngPath).bytes();
+			const bytes = await Bun.file(selectedCachePath(pngPath)).bytes();
 			this.#memory.set(key, Buffer.from(bytes).toBase64());
 			return;
 		} catch {
 			// Not cached on disk; fall through to the network.
 		}
 		try {
-			const stat = await fs.stat(missPath);
+			const stat = await fs.stat(selectedCachePath(missPath));
 			if (Date.now() - stat.mtimeMs < NEGATIVE_TTL_MS) {
 				this.#memory.set(key, null);
 				return;
@@ -125,12 +126,12 @@ export class AvatarLoader {
 		}
 		if (!bytes) {
 			this.#memory.set(key, null);
-			await Bun.write(missPath, "").catch(() => {});
+			await withCacheFallback(missPath, file => Bun.write(file, "")).catch(() => {});
 			return;
 		}
 		try {
 			const png = await new Bun.Image(bytes).resize(AVATAR_PX, AVATAR_PX).png().toBuffer();
-			await Bun.write(pngPath, png);
+			await withCacheFallback(pngPath, file => Bun.write(file, png));
 			this.#memory.set(key, png.toBase64());
 		} catch (err) {
 			logger.debug("avatar normalize failed", { error: err instanceof Error ? err.message : String(err) });

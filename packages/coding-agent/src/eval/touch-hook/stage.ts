@@ -17,6 +17,7 @@
  * The files live under the agent's cache directory, not the OS temp directory: a long-lived program
  * keeps the preload path in its environment, and a temp sweeper must not delete it underneath.
  */
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentCacheDir, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
@@ -43,7 +44,10 @@ const HOOK_HASH = Bun.hash(JSON.stringify(HOOK_FILES)).toString(36);
 
 /** The staged hook directory, for `touchHookEnv` and the JS eval worker; re-stages any file gone missing. */
 export async function touchHookDir(): Promise<string> {
-	const dir = path.join(getAgentCacheDir(), "touch-hook", HOOK_HASH);
+	return withCacheFallback(path.join(getAgentCacheDir(), "touch-hook", HOOK_HASH), stageHooks);
+}
+
+async function stageHooks(dir: string): Promise<string> {
 	// `BUN_OPTIONS=--preload=<path>` cannot quote a path with whitespace.
 	if (/\s/.test(dir)) return stageRunnerFiles("omp-touch-hook", HOOK_FILES);
 	for (const name in HOOK_FILES) {
@@ -52,8 +56,8 @@ export async function touchHookDir(): Promise<string> {
 		await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
 		// Write aside and rename: a concurrent call or starting program never sees a partial file.
 		const staging = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
-		await Bun.write(staging, HOOK_FILES[name]);
 		try {
+			await Bun.write(staging, HOOK_FILES[name]);
 			await fs.promises.rename(staging, target);
 		} catch (error) {
 			await fs.promises.rm(staging, { force: true });

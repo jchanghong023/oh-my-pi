@@ -21,7 +21,7 @@ import { compareRevision, parseRevision } from "@oh-my-pi/pi-catalog/compat/revi
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
-import { getTimeRangeConfig } from "./aggregator";
+import { getTimeRangeConfig, writeDerivedStats } from "./aggregator";
 import {
 	type FrustrationModelRow,
 	type FrustrationVerdict,
@@ -339,12 +339,16 @@ async function runJob(
 	// Verdicts are written in batches: one transaction per flush instead of one per text.
 	let buffered: FrustrationVerdict[] = [];
 	let flushTimer: NodeJS.Timeout | undefined;
+	let writes = Promise.resolve();
 	const flush = () => {
 		clearTimeout(flushTimer);
 		flushTimer = undefined;
 		const batch = buffered;
 		buffered = [];
-		upsertFrustrationVerdicts(batch);
+		if (batch.length) {
+			// Persist already-paid verdicts without retrying a judge request on database failure.
+			writes = writes.then(() => writeDerivedStats(() => upsertFrustrationVerdicts(batch))).catch(crash);
+		}
 	};
 	const crash = (error: unknown) => {
 		if (tripped) return;
@@ -359,13 +363,7 @@ async function runJob(
 		if (buffered.length >= VERDICT_BATCH) {
 			flush();
 		} else {
-			flushTimer ??= setTimeout(() => {
-				try {
-					flush();
-				} catch (error) {
-					crash(error);
-				}
-			}, VERDICT_FLUSH_MS);
+			flushTimer ??= setTimeout(flush, VERDICT_FLUSH_MS);
 		}
 	};
 
@@ -431,11 +429,8 @@ async function runJob(
 	await drained;
 
 	// Verdicts already paid for are kept, even when the run was cancelled.
-	try {
-		flush();
-	} catch (error) {
-		crash(error);
-	}
+	flush();
+	await writes;
 	if (tripped) {
 		job.state = "failed";
 		job.error = lastError;

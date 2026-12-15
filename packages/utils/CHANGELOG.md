@@ -7,6 +7,10 @@
 - Added `OMP_CONFIG_ROOT` for persistent configuration and session data; Linux company intranet sessions keep caches, logs, and statistics in private shared memory.
 - Company intranet logging defaults to warnings and errors; `OMP_LOG_LEVEL` changes the level.
 
+### Fixed
+
+- Linux 内网运行日志优先写入个人共享内存，创建、追加或轮转失败时切换至 `OMP_CONFIG_ROOT`。自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
+
 ## [19.6.0] - 2026-12-12
 
 ### Fixed

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
 import { startSttWorker } from "../src/stt/asr-worker";
@@ -319,6 +320,17 @@ describe("native online STT worker", () => {
 		h.stop("cancel-live");
 		expect(await h.eventsAfter(() => h.cancel("cancel-live"))).toBe(0);
 		expect(OnlineRecognizer.instances[0]!.streams[0]!.finishCalls).toBe(0);
+	});
+
+	it("retries the complete model in persistent storage when the shared directory is full", async () => {
+		const mkdir = spyOn(fs, "mkdir").mockRejectedValueOnce(Object.assign(new Error("full"), { code: "ENOSPC" }));
+		spyOn(dirs, "intranetFallbackPath").mockReturnValue("/mock-persistent");
+		const h = harness();
+		h.start("storage-fallback");
+		h.audio("storage-fallback", 1);
+		await h.waitFor("partial", "storage-fallback");
+		expect(mkdir.mock.calls.some(([dir]) => dir === "/mock-persistent")).toBe(true);
+		h.cancel("storage-fallback");
 	});
 
 	it("reports startup failure without waiting for audio and suppresses cancelled failure", async () => {

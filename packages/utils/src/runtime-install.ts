@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as Module from "node:module";
 import * as path from "node:path";
+import { withCacheFallback } from "./cache-fallback";
 import { withFileLock } from "./file-lock";
 import { isEexist, isEnoent } from "./fs-error";
 import * as postmortem from "./postmortem";
@@ -513,6 +514,10 @@ async function runRuntimeInstall(
  * new install so older processes cannot cross the migration boundary.
  */
 export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOptions): Promise<string> {
+	return withCacheFallback(options.runtimeDir, runtimeDir => installInDirectory({ ...options, runtimeDir }));
+}
+
+async function installInDirectory(options: EnsureRuntimeInstalledOptions): Promise<string> {
 	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250, timeoutMs } = options;
 	// A `bun install` that failed partway can leave the first dependency extracted while a later one never
 	// landed, so every probe package's manifest must exist for the install to count as complete (#21731).

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
-import * as fs from "node:fs/promises";
+import { mkdirSync } from "node:fs";
+import * as path from "node:path";
 import type { ServiceTier, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import {
@@ -10,7 +11,8 @@ import {
 	hasRecurringTariff,
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
-import { $envpos, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { $envpos, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { fallbackCacheSync, selectedCachePath, withCacheFallbackSync } from "@oh-my-pi/pi-utils/cache-fallback";
 import { ChunkedInsert } from "./chunked-insert";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
@@ -193,26 +195,27 @@ function busyTimeoutPragma(): string {
 	return `PRAGMA busy_timeout = ${$envpos(STATS_BUSY_TIMEOUT_MS_ENV, BUSY_TIMEOUT_MS)}`;
 }
 
-/**
- * Initialize the database and create tables.
- */
-export async function initDb(): Promise<Database> {
-	if (db) return db;
-
-	// Ensure directory exists
-	await fs.mkdir(getConfigRootDir(), { recursive: true });
-	// Re-check after awaiting mkdir so a concurrent initDb() caller does not open and leak a second handle.
-	if (db) return db;
-
-	const database = new Database(getStatsDbPath());
+function openStatsDb(filename: string): Database {
+	mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+	const database = new Database(filename);
 	try {
 		initializeStatsDatabase(database);
-		db = database;
 		return database;
 	} catch (error) {
 		database.close();
 		throw error;
 	}
+}
+
+/** Only called outside a transaction. Stats are re-derived from transcripts, never by copying a live WAL. */
+export function fallbackStatsDb(filename: string, error: unknown): void {
+	if (db?.inTransaction || (db && db.filename !== filename)) throw error;
+	db = fallbackCacheSync(filename, error, openStatsDb, closeDb);
+}
+
+/** Publish only a fully initialized connection. Opening and switching are synchronous. */
+export async function initDb(): Promise<Database> {
+	return (db ??= withCacheFallbackSync(getStatsDbPath(), openStatsDb));
 }
 
 function initializeStatsDatabase(database: Database): void {
@@ -1534,7 +1537,7 @@ export async function getDailyActivity(days = 371): Promise<DailyActivityPoint[]
 export function readDailyActivity(days = 371): DailyActivityPoint[] | null {
 	let reader: Database;
 	try {
-		reader = new Database(getStatsDbPath(), { readwrite: true, create: false });
+		reader = new Database(db?.filename ?? selectedCachePath(getStatsDbPath()), { readwrite: true, create: false });
 	} catch {
 		// `create: false` refuses to open a database that does not exist yet.
 		return null;

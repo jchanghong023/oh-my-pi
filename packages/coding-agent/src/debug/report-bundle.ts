@@ -13,6 +13,7 @@ import {
 	getLogPath,
 	getLogsDir,
 	getReportsDir,
+	intranetFallbackPath,
 	isEnoent,
 	localDay,
 	logger,
@@ -249,6 +250,22 @@ async function collectSessionIds(sessionFile: string | undefined): Promise<Set<s
 	return ids;
 }
 
+/** The same PID can leave a log in both locations if storage fails between writes. */
+async function listProcessLogs() {
+	const primary = getLogsDir();
+	const fallback = intranetFallbackPath(primary);
+	const files: { name: string; date: string; filePath: string }[] = [];
+	for (const dir of fallback ? [primary, fallback] : [primary]) {
+		const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+		for (const entry of entries) {
+			if (!entry.isFile()) continue;
+			const match = LOG_FILE_PATTERN.exec(entry.name);
+			if (match) files.push({ name: entry.name, date: match[1], filePath: path.join(dir, entry.name) });
+		}
+	}
+	return files;
+}
+
 /**
  * Concatenate the tail of every same-day process log so a report generated
  * after a crash still captures the fatal PID's `omp.<date>.<pid>.log`. Files
@@ -261,34 +278,24 @@ async function collectSameDayLogs(
 	sessionIds: ReadonlySet<string>,
 ): Promise<{ tails: string; sessionLines: string }> {
 	logger.flush();
-	const logsDir = getLogsDir();
-	// Log files are named with the local day (see localDay / RotatingFileSink),
-	// so match them with the local day too — the UTC key misses the live log
-	// between local midnight and UTC midnight.
 	const today = localDay(new Date());
-	const sameDay: Array<{ name: string; mtimeMs: number }> = [];
-	try {
-		const entries = await fs.readdir(logsDir, { withFileTypes: true });
-		for (const entry of entries) {
-			if (!entry.isFile()) continue;
-			const match = LOG_FILE_PATTERN.exec(entry.name);
-			if (!match || match[1] !== today) continue;
-			try {
-				const stat = await fs.stat(path.join(logsDir, entry.name));
-				sameDay.push({ name: entry.name, mtimeMs: stat.mtimeMs });
-			} catch {
-				// File may have rotated away between readdir and stat.
-			}
+	const sameDay: Array<{ name: string; filePath: string; mtimeMs: number }> = [];
+	for (const file of await listProcessLogs()) {
+		if (file.date !== today) continue;
+		try {
+			const { mtimeMs } = await fs.stat(file.filePath);
+			sameDay.push({ ...file, mtimeMs });
+		} catch {
+			// File may have rotated away between readdir and stat.
 		}
-	} catch {
-		return { tails: "", sessionLines: "" };
 	}
 	sameDay.sort((a, b) => a.mtimeMs - b.mtimeMs);
 
 	const chunks: string[] = [];
 	const sessionLines: string[] = [];
-	for (const { name } of sameDay) {
-		const filePath = path.join(logsDir, name);
+	const warning = logger.logStorageWarning();
+	if (warning) chunks.push(warning);
+	for (const { name, filePath } of sameDay) {
 		if (sessionIds.size === 0) {
 			const text = await readLastLines(filePath, linesPerFile);
 			if (text) chunks.push(`===== ${name} =====\n${text}`);
@@ -326,31 +333,19 @@ async function collectSameDayLogs(
 const LOG_FILE_PATTERN = new RegExp(`^${APP_NAME}\\.(\\d{4}-\\d{2}-\\d{2})\\.\\d+\\.log(?:\\.\\d+)?$`);
 
 export async function createDebugLogSource(): Promise<DebugLogSource> {
-	const logsDir = getLogsDir();
-	const todayPath = getLogPath();
-	const todayName = path.basename(todayPath);
-	let olderFiles: string[] = [];
-	try {
-		const entries = await fs.readdir(logsDir, { withFileTypes: true });
-		const datedFiles = entries
-			.filter(entry => entry.isFile())
-			.map(entry => {
-				const match = LOG_FILE_PATTERN.exec(entry.name);
-				return match ? { name: entry.name, date: match[1] } : undefined;
-			})
-			.filter((entry): entry is { name: string; date: string } => entry !== undefined)
-			.filter(entry => entry.name !== todayName)
-			.sort((a, b) => b.date.localeCompare(a.date));
-		olderFiles = datedFiles.map(entry => entry.name);
-	} catch {
-		olderFiles = [];
-	}
+	logger.flush();
+	const todayPath = logger.currentLogFile() ?? getLogPath();
+	const olderFiles = (await listProcessLogs())
+		.filter(file => file.filePath !== todayPath)
+		.sort((a, b) => b.date.localeCompare(a.date));
 
 	let cursor = 0;
 
 	const getInitialText = async (): Promise<string> => {
 		logger.flush();
-		return readLastLines(todayPath, MAX_LOG_LINES);
+		const warning = logger.logStorageWarning();
+		const text = await readLastLines(logger.currentLogFile() ?? todayPath, MAX_LOG_LINES);
+		return warning ? [warning, text].join("\n") : text;
 	};
 
 	const hasOlderLogs = (): boolean => cursor < olderFiles.length;
@@ -363,8 +358,7 @@ export async function createDebugLogSource(): Promise<DebugLogSource> {
 		const slice = olderFiles.slice(cursor, cursor + count);
 		cursor += slice.length;
 		const chunks: string[] = [];
-		for (const filename of slice.reverse()) {
-			const filePath = path.join(logsDir, filename);
+		for (const { filePath } of slice.reverse()) {
 			try {
 				const content = await readLastLines(filePath, MAX_LOG_LINES);
 				if (content.length > 0) {

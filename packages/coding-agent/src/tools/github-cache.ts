@@ -9,12 +9,14 @@
  * are insert-only and expire by the hard TTL counted from when they were retained.
  */
 
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getGithubCacheDbPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { openSqliteDatabaseSync } from "@oh-my-pi/pi-utils/sqlite";
 import type { Settings } from "../config/settings";
+import { DerivedCache } from "../utils/derived-cache";
 import { defaultGhHost, parseRepoRef } from "./gh-common";
 import { cfgGithubCacheEnabled, cfgGithubCacheHardTtlSec, cfgGithubCacheSoftTtlSec } from "./settings";
 import { ToolAbortError } from "./tool-errors";
@@ -67,7 +69,7 @@ const TABLE_RETENTION = [
 const KEY_WHERE = "auth_key = ? AND repo = ? AND kind = ? AND number = ? AND include_comments = ?";
 const GENERATION_WHERE = `${KEY_WHERE} AND fetched_at = ?`;
 
-let cachedDb: Database | null = null;
+let cachedDb: DerivedCache<Database> | null = null;
 let openAttempted = false;
 
 /**
@@ -76,7 +78,7 @@ let openAttempted = false;
  */
 let invalidationEpoch = 0;
 
-function protectDbFiles(dbPath = getGithubCacheDbPath()): void {
+function protectDbFiles(dbPath: string): void {
 	for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
 		try {
 			fs.chmodSync(file, 0o600);
@@ -86,18 +88,9 @@ function protectDbFiles(dbPath = getGithubCacheDbPath()): void {
 	}
 }
 
-export function openDb(): Database | null {
-	if (cachedDb) return cachedDb;
-	if (openAttempted) return null;
-	openAttempted = true;
-	try {
-		const dbPath = getGithubCacheDbPath();
-		try {
-			fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
-		} catch (err) {
-			logger.debug("github cache: failed to create private parent dir", { err: String(err) });
-		}
-		const db = new Database(dbPath);
+function openCache(dbPath: string): Database {
+	fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+	return openSqliteDatabaseSync(dbPath, db => {
 		// Install the busy handler BEFORE any lock-taking statement. See #2421.
 		db.run("PRAGMA busy_timeout = 5000");
 		db.run("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
@@ -158,22 +151,30 @@ export function openDb(): Database | null {
 		}).immediate();
 		db.run("PRAGMA user_version = 6");
 		protectDbFiles(dbPath);
-		cachedDb = db;
 		// No eviction on open: settings are not loaded yet, so only the default hard TTL
 		// is known. `sweepIfDue()` enforces the configured `github.cache.hardTtlSec`.
 		return db;
-	} catch (err) {
-		logger.warn("github cache: failed to open DB; cache disabled", { err: String(err) });
-		return null;
-	}
+	});
+}
+
+export function openDb(): Database | null {
+	return withDb("open", null, db => db);
 }
 
 /** Run `fn` against the cache DB; `fallback` when it is unavailable or `fn` throws. */
 function withDb<R>(action: string, fallback: R, fn: (db: Database) => R): R {
-	const db = openDb();
-	if (!db) return fallback;
+	if (!cachedDb) {
+		if (openAttempted) return fallback;
+		openAttempted = true;
+		try {
+			cachedDb = new DerivedCache(getGithubCacheDbPath(), openCache);
+		} catch {
+			logger.warn("github cache: failed to open DB; cache disabled");
+			return fallback;
+		}
+	}
 	try {
-		return fn(db);
+		return cachedDb.run(fn);
 	} catch (err) {
 		logger.debug(`github cache: ${action} failed`, { err: String(err) });
 		return fallback;
@@ -385,7 +386,7 @@ export function retainCachedGeneration<T = unknown>(input: PutCachedInput<T>): n
 				db.query(
 					"INSERT INTO github_view_cache_generation (auth_key, repo, kind, number, include_comments, fetched_at, retained_at, payload, rendered, source_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 				).run(...key, fetchedAt, retainedAt, payloadJson, input.rendered, input.sourceUrl ?? null);
-				protectDbFiles();
+				protectDbFiles(db.filename);
 				return fetchedAt;
 			} catch (err) {
 				if (!isSqliteConstraint(err)) throw err;
@@ -536,7 +537,7 @@ export function upsertForgeIndex(repo: string, entries: readonly ForgeIndexSumma
 	if (authKey === null || entries.length === 0) return;
 	withDb("forge index write", undefined, db => {
 		upsertForgeIndexRows(db, authKey ?? DEFAULT_CACHE_AUTH_KEY, normalizeRepo(repo), entries, Date.now());
-		protectDbFiles();
+		protectDbFiles(db.filename);
 	});
 }
 
@@ -556,7 +557,7 @@ export function putCached<T = unknown>(input: PutCachedInput<T>): void {
 		);
 		const summary = extractForgeIndexSummary(input.kind, input.number, input.payload);
 		if (summary) upsertForgeIndexRows(db, key[0], key[1], [summary], fetchedAt);
-		protectDbFiles();
+		protectDbFiles(db.filename);
 	});
 }
 

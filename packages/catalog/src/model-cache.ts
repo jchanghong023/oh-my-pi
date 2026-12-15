@@ -16,6 +16,8 @@ import {
 	openSqliteDatabaseSync,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
+import { withCacheFallbackSync } from "@oh-my-pi/pi-utils/cache-fallback";
+import { isIntranetStorageError, intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import rules from "./compat/rules.json" with { type: "json" };
 import type { Api, Model } from "./types";
@@ -461,6 +463,32 @@ function runModelCacheDb<T>(
 	useDb: (db: Database) => T,
 	recoverCorruption = true,
 ): T {
+	// Keep queue keys and pins tied to the logical database. Only the physical
+	// path changes; model cache replacements are idempotent, never copy a WAL.
+	return withCacheFallbackSync(
+		resolvedPath,
+		file => useModelCacheFile(file, resolvedPath, shared, useDb, recoverCorruption),
+		() => {
+			if (shared) closeSharedDb();
+			else {
+				const pin = pinnedDbs.get(resolvedPath);
+				if (pin?.db) {
+					pin.db.close();
+					pin.db = null;
+				}
+			}
+			invalidateReadPath(resolvedPath);
+		},
+	);
+}
+
+function useModelCacheFile<T>(
+	file: string,
+	resolvedPath: string,
+	shared: boolean,
+	useDb: (db: Database) => T,
+	recoverCorruption: boolean,
+): T {
 	if (shared && sharedDb && sharedDbPath !== resolvedPath) closeSharedDb();
 	const pin = shared ? undefined : pinnedDbs.get(resolvedPath);
 	const heldDb = shared ? sharedDb : pin?.db;
@@ -478,16 +506,16 @@ function runModelCacheDb<T>(
 				closeSharedDb();
 			}
 			invalidateReadPath(resolvedPath);
-			return runModelCacheDb(resolvedPath, shared, useDb);
+			return useModelCacheFile(file, resolvedPath, shared, useDb, true);
 		}
 	}
 
 	// SQLite never creates the database's parent directory. Intranet mode opens
 	// models.db below a lazily created shared-memory cache root, so ensure the
 	// path exists as the other SQLite stores already do before the first open.
-	fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+	fs.mkdirSync(path.dirname(file), { recursive: true });
 	return openSqliteDatabaseSync(
-		resolvedPath,
+		file,
 		db => {
 			initializeDb(db);
 			const result = useDb(db);
@@ -1764,7 +1792,8 @@ function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 		}
 		// `runModelCacheDb` replaces a corrupt handle and reruns this over the
 		// rows that are still queued.
-		if (isSqliteCorruptionError(error)) throw error;
+		if (isSqliteCorruptionError(error) || (isIntranetStorageError(error) && intranetFallbackPath(resolvedPath)))
+			throw error;
 		// Only the row that threw fails (every row, when COMMIT did); the rest
 		// stay queued for the next transaction.
 		if (failing) {

@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { errorMessage, getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import type {
 	AutomaticSpeechRecognitionOutput,
 	AutomaticSpeechRecognitionPipeline,
@@ -107,6 +108,7 @@ interface TransformersRuntime {
 		task: typeof ASR_TASK,
 		model: string,
 		options: {
+			cache_dir: string;
 			device: TinyModelDevice;
 			dtype: TinyModelDtype;
 			progress_callback: (info: ProgressInfo) => void;
@@ -160,11 +162,14 @@ async function loadPipelineOnDevice(
 	requestId: string,
 	device: TinyModelDevice,
 ): Promise<WhisperPipeline> {
-	return transformers.pipeline(ASR_TASK, spec.repo, {
-		device,
-		dtype: sttModelDtypeOverride ?? spec.dtype,
-		progress_callback: info => sendProgress(transport, requestId, modelKey, info),
-	});
+	return withCacheFallback(getTinyModelsCacheDir(), cache_dir =>
+		transformers.pipeline(ASR_TASK, spec.repo, {
+			cache_dir,
+			device,
+			dtype: sttModelDtypeOverride ?? spec.dtype,
+			progress_callback: info => sendProgress(transport, requestId, modelKey, info),
+		}),
+	);
 }
 
 async function loadPipelineWithDeviceFallback(
@@ -282,7 +287,12 @@ async function downloadSherpaFile(
 			const { done, value } = await reader.read();
 			if (done) break;
 			if (!value) continue;
-			await handle.write(value);
+			let offset = 0;
+			while (offset < value.length) {
+				const { bytesWritten } = await handle.write(value, offset, value.length - offset);
+				if (!bytesWritten) throw Object.assign(new Error("Speech model write made no progress"), { code: "EIO" });
+				offset += bytesWritten;
+			}
 			loaded += value.byteLength;
 			if (loaded - lastEmitted >= PROGRESS_EMIT_BYTES || (total > 0 && loaded >= total)) {
 				lastEmitted = loaded;
@@ -316,18 +326,19 @@ async function ensureSherpaModelFiles(
 	transport: SttTransport,
 	requestId: string,
 ): Promise<{ encoder: string; decoder: string; joiner: string; tokens: string }> {
-	const dir = sttModelCacheDir(spec);
-	const revision = spec.revision ?? "main";
-	await fs.mkdir(dir, { recursive: true });
-	const resolved = {} as { encoder: string; decoder: string; joiner: string; tokens: string };
-	for (const role in spec.files) {
-		const key = role as keyof typeof spec.files;
-		resolved[key] = await ensureHubFile(spec.repo, revision, dir, spec.files[key], modelKey, transport, requestId);
-	}
-	for (const filename of spec.externalData) {
-		await ensureHubFile(spec.repo, revision, dir, filename, modelKey, transport, requestId);
-	}
-	return resolved;
+	return withCacheFallback(sttModelCacheDir(spec), async dir => {
+		const revision = spec.revision ?? "main";
+		await fs.mkdir(dir, { recursive: true });
+		const resolved = {} as { encoder: string; decoder: string; joiner: string; tokens: string };
+		for (const role in spec.files) {
+			const key = role as keyof typeof spec.files;
+			resolved[key] = await ensureHubFile(spec.repo, revision, dir, spec.files[key], modelKey, transport, requestId);
+		}
+		for (const filename of spec.externalData) {
+			await ensureHubFile(spec.repo, revision, dir, filename, modelKey, transport, requestId);
+		}
+		return resolved;
+	});
 }
 
 /** Cache path of one Hub file in `dir`, downloading it first when missing or empty. */
@@ -345,7 +356,14 @@ async function ensureHubFile(
 		.stat(dest)
 		.then(stats => stats.size > 0)
 		.catch(() => false);
-	if (!present) await downloadSherpaFile(repo, revision, filename, dest, modelKey, transport, requestId);
+	if (!present) {
+		try {
+			await downloadSherpaFile(repo, revision, filename, dest, modelKey, transport, requestId);
+		} catch (error) {
+			await fs.rm(`${dest}.part`, { force: true }).catch(() => {});
+			throw error;
+		}
+	}
 	return dest;
 }
 
@@ -355,9 +373,10 @@ let vadModel: Promise<string> | undefined;
 function ensureVadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<string> {
 	if (!vadModel) {
 		const dir = path.join(getTinyModelsCacheDir(), SILERO_VAD_REPO);
-		const pending = fs
-			.mkdir(dir, { recursive: true })
-			.then(() => ensureHubFile(SILERO_VAD_REPO, "main", dir, SILERO_VAD_FILE, modelKey, transport, requestId));
+		const pending = withCacheFallback(dir, async target => {
+			await fs.mkdir(target, { recursive: true });
+			return ensureHubFile(SILERO_VAD_REPO, "main", target, SILERO_VAD_FILE, modelKey, transport, requestId);
+		});
 		pending.catch(() => {
 			if (vadModel === pending) vadModel = undefined;
 		});

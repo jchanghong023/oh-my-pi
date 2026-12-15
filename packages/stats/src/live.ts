@@ -13,10 +13,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSessionsDir, hasFsCode, isEacces, logger } from "@oh-my-pi/pi-utils";
-import { syncAllSessions } from "./aggregator";
+import { refreshRollups, syncAllSessions } from "./aggregator";
 import { getDataVersion, initDb } from "./db";
 import { isExcludedTranscriptPath } from "./parser";
-import { getRollupStatus, refreshRollups } from "./rollup";
+import { getRollupStatus } from "./rollup";
 import type { LiveStatus, LiveSyncStatus } from "./shared-types";
 
 /** Wait this long after the last transcript write before syncing it. */

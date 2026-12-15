@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
@@ -7,6 +7,7 @@ import { dedupeProjects, getGainDashboardStats, normalizeProjectPath } from "@oh
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { format } from "@oh-my-pi/pi-utils/dates";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("pi-stats-gain-");
@@ -88,6 +89,31 @@ describe("gain project normalization", () => {
 });
 
 describe("getGainDashboardStats", () => {
+	it("combines journal entries across a cache fallback without counting duplicates", async () => {
+		const record = {
+			ts: Date.now(),
+			session: "session",
+			toolCallId: "a",
+			provider: "openai",
+			model: "gpt",
+			savedTokens: 100,
+		};
+		await writeSnapcompactJournal([record]);
+		const secondary = path.join(path.dirname(getStatsDbPath()), "persistent", "snapcompact-savings.jsonl");
+		await Bun.write(
+			secondary,
+			[record, { ...record, toolCallId: "b" }].map(row => JSON.stringify(row)).join("\n") + "\n",
+		);
+		const fallback = vi
+			.spyOn(dirs, "intranetFallbackPath")
+			.mockImplementation(file => (file.endsWith(".jsonl") ? secondary : undefined));
+		try {
+			expect((await getGainDashboardStats("all")).overall).toMatchObject({ hits: 2, savedTokens: 200 });
+		} finally {
+			fallback.mockRestore();
+		}
+	});
+
 	it("scopes snapcompact records by selected project and keeps path prefixes separator-aware", async () => {
 		await initDb();
 		const now = Date.now();

@@ -51,6 +51,29 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		expect(shm.entries.get(privateRoot)).toEqual({ mode: DIRECTORY_MODE | 0o700, uid: UID });
 	});
 
+	it.each(["beforeOpen", "afterChmod"] as const)("rejects a private root replaced %s", step => {
+		process.env.OMP_OFFLINE = "1";
+		const original = { mode: DIRECTORY_MODE | 0o750, uid: UID };
+		const replacement = { mode: DIRECTORY_MODE | (step === "beforeOpen" ? 0o750 : 0o700), uid: UID };
+		shm.entries.set(privateRoot, original);
+		shm[step] = key => shm.entries.set(key, replacement);
+		expect(offlineRoot.resolveNativeDirs().nativesDir).toBe(path.join(configRoot, "natives"));
+		expect(shm.entries.get(privateRoot)).toBe(replacement);
+		expect(original.mode).toBe(DIRECTORY_MODE | (step === "beforeOpen" ? 0o750 : 0o700));
+		expect(replacement.mode).toBe(DIRECTORY_MODE | (step === "beforeOpen" ? 0o750 : 0o700));
+	});
+
+	it("accepts the same directory already tightened by a concurrent loader", () => {
+		process.env.OMP_OFFLINE = "1";
+		const entry = { mode: DIRECTORY_MODE | 0o755, uid: UID };
+		shm.entries.set(privateRoot, entry);
+		shm.beforeOpen = () => {
+			entry.mode = DIRECTORY_MODE | 0o700;
+		};
+		shm.failChmod = true;
+		expect(offlineRoot.resolveNativeDirs().nativesDir).toBe(path.join(privateRoot, "natives"));
+	});
+
 	it("keeps the profiles layout under the private /dev/shm root", () => {
 		process.env.OMP_OFFLINE = "1";
 		process.env.OMP_PROFILE = "team";
@@ -75,7 +98,7 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(path.join(home, ".omp", "natives"));
 	});
 
-	it("keeps grammars on a shared-memory XDG root while the addon falls back", () => {
+	it("keeps grammars off an XDG cache when the private root is unavailable", () => {
 		delete process.env.OMP_CONFIG_ROOT;
 		shm.entries.delete(path.normalize(SHM_ROOT));
 		process.env.OMP_OFFLINE = "1";
@@ -84,7 +107,7 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		process.env.XDG_CACHE_HOME = xdgCache;
 
 		expect(offlineRoot.resolveNativeDirs()).toEqual({
-			nativesDir: path.join(xdgCache, "omp", "natives"),
+			nativesDir: path.join(home, ".omp", "natives"),
 			addonCacheDir: path.join(home, ".omp", "natives"),
 		});
 	});

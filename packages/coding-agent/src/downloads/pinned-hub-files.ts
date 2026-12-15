@@ -8,7 +8,8 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
+import { intranetFallbackPath, isEnoent, isIntranetStorageError, logger, withFileLock } from "@oh-my-pi/pi-utils";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { sha256File } from "../utils/file-hash";
 import { downloadFile } from "./file";
 
@@ -100,7 +101,14 @@ async function fetchVerified(
 
 /** Whether every file of `files` is installed and verified in `dir` (one small file read). */
 export async function pinnedHubFilesReady(dir: string, files: readonly PinnedHubFile[]): Promise<boolean> {
-	return (await readReadyMarker(dir)) === readyStamp(files);
+	try {
+		return (await readReadyMarker(dir)) === readyStamp(files);
+	} catch (error) {
+		// A producer may have used its fallback, so the consumer has to probe
+		// the actual alternate directory before opening its own engine there.
+		if (isIntranetStorageError(error) && intranetFallbackPath(dir)) return false;
+		throw error;
+	}
 }
 
 /**
@@ -114,6 +122,18 @@ export async function installPinnedHubFiles(
 	dir: string,
 	files: readonly PinnedHubFile[],
 	options: InstallPinnedHubFilesOptions = {},
+): Promise<string> {
+	// A marker and its verified files must always move as one checkpoint.
+	return withCacheFallback(dir, async target => {
+		await installInDirectory(target, files, options);
+		return target;
+	});
+}
+
+async function installInDirectory(
+	dir: string,
+	files: readonly PinnedHubFile[],
+	options: InstallPinnedHubFilesOptions,
 ): Promise<void> {
 	const { signal, onProgress } = options;
 	const stamp = readyStamp(files);

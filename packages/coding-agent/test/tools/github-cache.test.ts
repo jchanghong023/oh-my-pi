@@ -26,6 +26,7 @@ import {
 import { ToolAbortError, throwIfAborted } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 
 const TEST_REPO = "owner/example";
 const TEST_AUTH_KEY = "test-auth";
@@ -110,6 +111,20 @@ describe("github-cache db layer", () => {
 		put(issueKey(12), { authKey: "identity-b", rendered: "from-b" });
 		expect(getCached(TEST_REPO, "issue", 12, true, "identity-a")?.rendered).toBe("from-a");
 		expect(getCached(TEST_REPO, "issue", 12, true, "identity-b")?.rendered).toBe("from-b");
+	});
+
+	it("keeps caching when a live SQLite cache becomes read-only without copying the original", () => {
+		const persistent = path.join(tempDir, "persistent", "github-cache.db");
+		vi.spyOn(dirs, "intranetFallbackPath").mockReturnValue(persistent);
+		put(issueKey(1));
+		const shared = openDb();
+		if (!shared) throw new Error("Expected an open cache");
+		shared.run("PRAGMA query_only=ON");
+		put(issueKey(2));
+		expect(openDb()?.filename).toBe(persistent);
+		expect(getCached(TEST_REPO, "issue", 2, true)?.rendered).toBe("cached");
+		expect(getCached(TEST_REPO, "issue", 1, true)).toBeNull();
+		expect(() => shared.run("SELECT 1")).toThrow();
 	});
 
 	// Windows has no POSIX directory mode bits to preserve (stat reports 0o666 regardless).
