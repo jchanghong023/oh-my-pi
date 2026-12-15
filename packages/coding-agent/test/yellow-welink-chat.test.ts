@@ -7,16 +7,16 @@ it("filters reply fragments before timing the quiet window", () => {
 	const batch = new ChatBatch();
 	const record = { time: 0, files: "" };
 	batch.append([{ ...record, id: 1, text: "/welink on" }], 0);
-	batch.append([{ ...record, id: 2, text: "补充" }], 3000);
+	batch.append([{ ...record, id: 2, text: "补充" }], 1000);
 	batch.append(
 		[
 			{ ...record, id: 3, text: "【OMP】\n第一段" },
 			{ ...record, id: 4, text: "【OMP】第二段" },
 		],
-		4000,
+		2000,
 	);
-	expect(batch.ready(7999)).toBe(false);
-	expect(batch.ready(8000)).toBe(true);
+	expect(batch.ready(2999)).toBe(false);
+	expect(batch.ready(3000)).toBe(true);
 	expect(batch.messages.map(m => m.text)).toEqual(["/welink on", "补充"]);
 });
 

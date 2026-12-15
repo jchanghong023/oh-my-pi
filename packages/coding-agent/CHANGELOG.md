@@ -21,7 +21,7 @@
 
 ### Added
 
-- Windows 11 x64 支持 `omp --yellow-welink` 接收 yellowomp 群消息，使用本机 `/welink on` 开启最终回答回传，`/welink off` 恢复仅接收。
+- Windows 11 x64 支持 `omp --yellow-welink` 接收 yellowomp 群消息，最后一条有效消息到达 2 秒后合并提交，使用本机 `/welink on` 开启最终回答回传，`/welink off` 恢复仅接收。
 - Windows 11 x64 可通过 `omp yellow-welink start|stop|status` 管理 redomp 群消息的后台转发。
 - Run `omp updateocg` to keep all free OpenCode Go chat models and the five other models with the highest estimated five-hour request allowances on standard Go.
 - Use `OMP_OFFLINE=1 omp --welink` to send GreenTrans messages to the main chat. WeLink reuses the FTPS login across three-second polls and reconnects automatically after a disconnect. New messages steer the active turn or start a turn when idle. Enable only for trusted senders.

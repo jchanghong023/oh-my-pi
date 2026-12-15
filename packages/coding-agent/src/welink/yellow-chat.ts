@@ -31,7 +31,7 @@ export class ChatBatch {
 		}
 	}
 	ready(now: number) {
-		return !this.#submitting && this.messages.length > 0 && now - this.#last >= 5000;
+		return !this.#submitting && this.messages.length > 0 && now - this.#last >= 2000;
 	}
 	async submit(mode: InteractiveMode, account: string, valid: () => boolean) {
 		this.#submitting = true;
