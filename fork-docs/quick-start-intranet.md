@@ -6,24 +6,90 @@
 
 ## 2. 项目哲学
 
-做一个个人开箱即用的 Agent：从红区 CentOS 7 到黄区 Windows 和自己的 Linux 机器，都用同一个 OMP。**默认零配置**：无需手写 OMP 配置文件，红区特殊环境优化。
+黄区 Windows 和红区内网 Linux 共用同一套 OMP，无需手写配置文件。
 
 ## 3. 下载
 
-[CNB Releases](https://cnb.cool/jchanghong/bin/-/releases) 的 `omp` 发布提供 Windows x64 和 Linux glibc x64 独立版。红区从能访问 CNB 的机器下载后手工传入；黄区能访问 CNB 时，直接运行下文的黄区安装命令。
+从 [CNB Releases](https://cnb.cool/jchanghong/bin/-/releases) 的 `omp` 发布下载独立版。
 
-## 4. 红区快速使用
+- **黄区 Windows x64**（PowerShell）下载 `omp-windows-x64.exe`，也可按第 5 节一键安装。
+- **红区内网 Linux x64**（CentOS 7，C Shell / tcsh）下载 `omp-linux-x64`，传入红区后按第 4 节配置别名。
 
-**安装（CentOS 7 / tcsh）**。进入存放 `omp-linux-x64` 的目录，执行：
+## WeLink 使用指南
+
+| 想做什么 | 发到哪个群 | 在哪里启动 | 到哪里看结果 |
+|---|---|---|---|
+| 用手机继续黄区电脑上的对话 | `yellowomp` | 黄区运行 `omp --yellow-welink` | 黄区终端，开启接管后也回群 |
+| 把消息和附件发到红区项目 | `redomp` | 黄区运行 `omp yellow-welink start`，红区运行 `omp --welink` | 只在红区终端查看 |
+
+**黄区准备**。在 Windows 11 x64 上登录 WeLink 桌面客户端，保持在线。按需准备对应的个人专用群，确保群名唯一。**群内所有成员发的消息都可能触发 OMP 执行任务**，请勿使用多人工作群。将本机 WeLink 历史库密钥设置为 Windows 用户环境变量 `WELINK_DB_KEY`，重新打开 PowerShell，运行 `[bool]$env:WELINK_DB_KEY`。显示 `True` 表示变量已设置，启动时 OMP 会验证密钥。不要把密钥发到群里。
+
+### 1. 黄区双向聊天（yellowomp）
+
+1. 在黄区项目目录打开 PowerShell，运行 `omp --yellow-welink`。看到「WeLink 已连接 yellowomp」后核对群 ID。默认「WeLink 仅接收」，手机和电脑都能提交任务，回答只显示在电脑上。
+2. 想在手机上看回答，先确保电脑能运行 `welink-cli`，再在 **电脑 OMP 输入框**输入 `/welink on`。看到「WeLink 接管中」后，在群里单独发一条 `/status`，确认返回的模型和目录正确。
+3. 在群里发文字、图片或 PDF，例如先发一张截图，再发「解释这条报错」。最后一条普通消息到达约 2 秒后，OMP 会合并提交。任务进行中发来的消息会补充到当前任务。最终回答带 `【OMP】` 前缀，长回答会分段。自己发指令时请勿加此前缀，否则会被忽略。
+
+**接管期间的群命令**。每条命令单独发一条纯文字消息，不带附件。OMP 直接处理，不调用模型。只有 `/move` 接受参数。
+
+| 群里发送 | 用途 |
+|---|---|
+| `/help` | 查看这七个命令 |
+| `/pwd` | 查看当前工作目录 |
+| `/list` | 按最近使用时间列出聊过的项目目录和编号 |
+| `/move 3` | 切换到最近一次列表中的第 3 个目录，保留当前对话。只接受正整数编号，不能直接发路径 |
+| `/status` | 查看模型、目录和任务状态 |
+| `/stop` | 中断当前主任务。若正在等待后台任务，只停止等待，后台任务继续运行 |
+| `/new` | 在当前目录新建会话，保持接管 |
+
+切换项目时，先发 `/list`，等收到列表再发 `/move 3`，把 3 换成目标编号。想从空白对话开始，再发 `/new`。任务忙碌或消息待提交时，请等空闲后再切换目录或新建会话。重新接管后需要重新获取列表。
+
+**回到电脑操作**。接管时电脑暂停提交文字和图片，仍可中断任务、确认权限。只在电脑 OMP 输入框用 `/welink` 查看状态，用 `/welink off` 恢复本地输入并停止回群。是否回群取决于任务完成时的开关，开启接管前在电脑上发起的任务也可能回群。
+
+**关闭接管后仍会执行群消息**。要停止监听，请退出这个 OMP 会话。下次启动默认仅接收。WeLink 断线时收发暂停，原账号和群恢复后继续监听，断线期间的回答不会补发。
+
+### 2. 黄区后台转发（redomp）
+
+要把任务发往红区，先确认黄区电脑上的 GreeneTrans 客户端可以正常上传。在 PowerShell 运行以下命令，确认服务已启动、群名为 `redomp`。
+
+```powershell
+omp yellow-welink start
+omp yellow-welink status
+```
+
+服务在后台运行，关闭终端后仍会转发。启动后发到 `redomp` 的新消息会在最后一条到达约 5 秒后合成 `omp_welink.zip` 上传。发附件时请确认黄区 WeLink 已下载文件，否则可能显示「未取到本地文件」。
+
+用 `omp yellow-welink status` 查看待发数量、最近上传时间和结果。上传失败会自动重试。**上传成功只表示黄区已上传**，请按下一步在红区确认执行结果。
+
+用 `omp yellow-welink stop` 停止转发。重启后会继续处理停机前的待发消息，停机期间发到群里的消息不会补传。转发和黄区双向聊天可以同时运行，每台电脑各限一个实例。
+
+### 3. 红区收件与执行（--welink）
+
+先按第 4 节配置红区环境并启动 IDE 代理，确认当前账号已有可用的 GreenTrans 配置 `~/.getsconfig`。在红区项目目录用以下 C Shell 命令代替普通的 `omp` 启动命令。仅加 `--offline` 无法启用收件。
 
 ```tcsh
-mkdir -p "$HOME/.local/bin"
-install -m 755 ./omp-linux-x64 "$HOME/.local/bin/omp"
-setenv PATH "$HOME/.local/bin:$PATH"
+setenv OMP_OFFLINE 1
+omp --welink
+```
+
+终端底部出现「WeLink」后，在 `redomp` 群发「只回复 RED_OK」。等黄区上传完成，红区约每 3 秒检查一次新包。看到红区主会话回复 `RED_OK` 即可确认整条链路正常。**红区不会回群**，也不支持上面的七个群命令。
+
+红区会把包内的 Markdown、TXT、图片和 PDF 合成一条消息自动执行，忽略其他格式。主会话忙时，消息会补充到当前任务。网络中断会自动重试，已保存但尚未投递的消息会在下次启用收件时继续处理。退出红区 OMP 即停止收件，黄区后台转发需要单独停止。
+
+## 4. 红区内网 Linux（C Shell / tcsh）
+
+**安装**。进入 `omp-linux-x64` 所在的个人目录。已有 `~/.tcshrc` 时，用它替换下文的 `~/.cshrc`。
+
+请勿在共享目录使用 `777`，其他用户也能改写程序。
+
+```tcsh
+chmod 777 ./omp-linux-x64
+echo "alias omp '$cwd/omp-linux-x64'" >> ~/.cshrc
+source ~/.cshrc
 omp --version
 ```
 
-**启动**。先把 `/tmpdata/your-account/omp-data` 换成 home 之外可写、仅授权用户可访问的个人 NFS 绝对路径。执行到 `ide agent`，等代理就绪，再把 `/path/to/project` 换成你的项目目录，执行最后两行：
+**启动**。替换个人 NFS 路径和项目目录，等 `ide agent` 就绪后执行最后两行。
 
 ```tcsh
 setenv OMP_OFFLINE 1
@@ -34,7 +100,7 @@ cd /path/to/project
 omp
 ```
 
-三行 `setenv` 可追加到现有的 `~/.cshrc`，保留其中的 Environment Modules 初始化。不要为了这几行新建 `~/.tcshrc`：该文件存在时，tcsh 不会自动读取 `~/.cshrc`。红区更新时重新传入二进制并执行安装命令。
+两行 `setenv` 可写入 `~/.cshrc`。更新时只需替换文件并重新执行 `chmod 777 ./omp-linux-x64`。
 
 ### 环境变量与数据
 
@@ -46,9 +112,9 @@ omp
 
 红区默认关闭终端程序状态通知（OSC 7501），防止不兼容的终端把 `7501…state=working…` 显示成输入。旧版或曾手动开启时，可运行 `omp config set terminal.programStatus false`，然后重启 OMP。
 
-## 5. 黄区快速使用
+## 5. 黄区 Windows（PowerShell）
 
-Windows 打开普通终端，用你平时运行 OMP 的账号。Windows 和 Linux 都只需复制对应的一段。
+按 PowerShell 版本选择一段执行。
 
 **PowerShell 7**
 
@@ -70,13 +136,24 @@ Windows 打开普通终端，用你平时运行 OMP 的账号。Windows 和 Linu
 }
 ```
 
-**CMD**
+**启动**。重开终端，进入项目目录。
 
-```bat
-powershell.exe -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; & ([ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop 'https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1').Content)) -Binary"
+```powershell
+omp --version
+omp
 ```
 
-**Linux Bash（glibc x64，需 curl）**
+**更新**。用 `omp update --check` 检查版本，用 `omp update` 安装更新。
+
+- Windows 更新前先退出 OMP，避免安装器提示强制结束进程。
+- `OMP_CONFIG_ROOT`：可选，指定持久数据目录。
+- `ASCEND_API_KEY`：仅使用 Ascend 时设置。
+
+已下载源码时，可在源码目录运行 `.\scripts\install.ps1 -Binary`，指定发布标签加 `-Ref <tag>`。
+
+## 外部 Linux / WSL（Bash）
+
+适用于能访问 CNB 的 x64 Linux 或 WSL 发行版，需 glibc 和 curl。
 
 ```bash
 (
@@ -89,35 +166,11 @@ powershell.exe -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol 
 )
 ```
 
-安装后重新打开终端，进入项目目录：
+安装后重开终端，运行 `omp --version` 验证。若找不到 `omp`，按安装器提示设置 PATH。
 
-```text
-omp --version
-omp
-```
+## 嵌入 OMP（Windows / Linux）
 
-检查有没有新版，或直接更新：
-
-```text
-omp update --check
-omp update
-```
-
-- Linux 找不到 `omp` 时，执行安装器输出的 PATH 设置命令。
-- Windows 升级时若安装目录内有 OMP 在运行，安装器会先询问；只有你同意后才结束该目录内的 OMP 进程再替换，拒绝或无法交互时保留原安装并提示正常退出后重试。
-- `OMP_CONFIG_ROOT`：可选，指定持久数据目录。
-- `ASCEND_API_KEY`：仅使用 Ascend 时设置。
-
-### 其他安装入口
-
-已下载源码且能访问 CNB 时，在源码目录运行：
-
-- Linux：`sh scripts/install.sh --binary`
-- Windows：`.\scripts\install.ps1 -Binary`
-
-固定版本时分别加 `--ref <tag>` 或 `-Ref <tag>`。
-
-**把 OMP 嵌入自己的程序**。从 CNB 下载 `omp-sdk-win32-x64.zip`（需要 AVX2）或 `omp-sdk-linux-x64.zip`（glibc 2.17）。解包后，用 `omp-sdk.json` 指定的 Bun 版本运行：
+下载并解压 `omp-sdk-win32-x64.zip`（AVX2）或 `omp-sdk-linux-x64.zip`（glibc 2.17），使用 `omp-sdk.json` 指定的 Bun 版本。
 
 ```text
 bun scripts/compile-sdk-host.ts <entry.ts> <output>
