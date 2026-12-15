@@ -25,6 +25,7 @@ import {
 	type TanResultDetails,
 } from "../../session/messages";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../../session/compaction/labels";
+import { queueChipRichText } from "../../session/queued-messages";
 import type { LateDiagnosticsFile } from "../../session/transcript/late-diagnostics-message";
 import {
 	ASYNC_NOTIFY_MESSAGE_TYPE,
@@ -335,7 +336,7 @@ function promptFace(
 	}
 	const images = imageContent(message.content);
 	let skillPaths: Map<string, string | undefined> | undefined;
-	const richText =
+	let richText =
 		message.richText ??
 		legacyTextToRichText(textContent(message.content), {
 			skillPath(name) {
@@ -344,7 +345,11 @@ function promptFace(
 				return path;
 			},
 		});
-	if (richText.length === 0 && images.length === 0) return undefined;
+	if (richText.length === 0) {
+		if (images.length === 0) return undefined;
+		// Image-only inputs such as WeLink bypass the composer. An empty bubble skips its images too.
+		richText = queueChipRichText(message);
+	}
 	const imageLinks = options?.imageLinks ?? env.imageLinks(message, images);
 	const audioFiles =
 		typeof message.content === "string"

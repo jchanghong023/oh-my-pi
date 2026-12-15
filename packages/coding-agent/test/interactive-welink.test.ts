@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
+import { buildSampleImage } from "../src/modes/view-model/apps/debug/protocol-probe";
 import * as transfer from "../src/welink/green-trans";
 import { mainChatSender, startWeLink } from "../src/welink";
 import { startYellowChat, watchFinalAnswers } from "../src/welink/yellow-chat";
@@ -110,6 +112,22 @@ describe("WeLink main chat", () => {
 		expect(JSON.stringify(mock.calls[0].context.messages)).toContain("WeLink test request");
 		expect(h.mode.composer.text()).toBe("unfinished local draft");
 	});
+	it("renders an image-only WeLink message with a numbered chip and a decodable SIXEL preview", async () => {
+		Object.assign(h.term.memory.options.env!, { PI_FORCE_IMAGE_PROTOCOL: "sixel" });
+		h.session.agent.streamFn = createMockModel({ responses: [{ content: ["Done"] }] }).stream;
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const { base64, mimeType } = buildSampleImage();
+		await mainChatSender(h.mode, () => true)({ text: "", images: [{ type: "image", data: base64, mimeType }] }, () =>
+			h.mode.showStatus("WeLink 收到新消息"),
+		);
+		const preview = () => /\x1bP[^\x1b]*?q[^\x1b]*\x1b\\/.exec(h.term.memory.output.join(""))?.[0];
+		await h.term.waitFor(() => !!preview());
+		expect(h.term.text()).toContain("#1");
+		const png = decodeSixelToPng(Buffer.from(preview()!));
+		const { width, height } = await new Bun.Image(png).metadata();
+		expect(width / height).toBeCloseTo(192 / 128, 1);
+	});
+
 	it("steers a running main turn without waiting for its response", async () => {
 		const started = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
