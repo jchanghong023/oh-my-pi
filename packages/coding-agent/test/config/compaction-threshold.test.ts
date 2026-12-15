@@ -123,9 +123,9 @@ describe("compaction.modelThresholds", () => {
 
 	it("scales the configured policy from a token entry instead of triggering at it", () => {
 		const cases: [Record<string, number>, number | string, number][] = [
-			[{}, 400_000, 340_000], // reserve policy: the base minus max(15%, 16384)
-			[{ "compaction.thresholdPercent": 80 }, 400_000, 320_000],
-			[{ "compaction.thresholdTokens": 40_000 }, 400_000, 340_000], // a global fixed trigger is not a scale
+			[{}, 400_000, 320_000],
+			[{ "compaction.thresholdPercent": -1 }, 400_000, 340_000], // reserve policy
+			[{ "compaction.thresholdTokens": 40_000 }, 400_000, 320_000], // a global fixed trigger is not a scale
 			[{}, "50%", 525_000], // a percentage entry scales the real window
 			[{ "compaction.thresholdPercent": 80 }, "f400000", 400_000], // an `f` entry is the exact trigger
 		];
@@ -158,14 +158,14 @@ describe("compaction.modelThresholds", () => {
 		// The warning says when input reaches the premium tier.
 		expect(set("400k")).toMatchObject({ kind: "confirm", extendedWindow: 1_050_000, premiumFrom: 272_000 });
 		expect(resolve(settings, model).baseWindowTokens).toBeUndefined();
-		// A 300k base compacts at 255k, inside the standard tier: no premium note.
+		// A 300k base compacts at 240k, inside the standard tier: no premium note.
 		const insideTier = set("300k");
 		expect(insideTier).toMatchObject({ kind: "confirm", extendedWindow: 1_050_000 });
 		expect(insideTier).not.toHaveProperty("premiumFrom");
 		expect(set("400k", true)).toMatchObject({
 			kind: "saved",
 			entry: 400_000,
-			trigger: { kind: "scaled", tokens: 340_000, share: 85, scaledFrom: 400_000, fromBase: true },
+			trigger: { kind: "scaled", tokens: 320_000, share: 80, scaledFrom: 400_000, fromBase: true },
 		});
 		expect(resolve(settings, model).baseWindowTokens).toBe(400_000);
 		expect(() => set("1100k", true)).toThrow();

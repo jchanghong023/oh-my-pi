@@ -63,6 +63,7 @@
 
 ### Changed
 
+- Automatic context compaction now defaults to 80% of the context window. Set `compaction.thresholdPercent` to `-1` to keep the reserve-based policy.
 - 开启 `/welink on` 后，主模型会收到简短的手机纯文本排版要求，关闭接管后恢复原有格式。
 - WeLink replies now leave proxy selection to `welink-cli` without passing OMP’s proxy environment variables.
 - WeLink now reports rejected replies even when the CLI exits successfully and distinguishes missing groups, startup failures, abnormal exits and timeouts. Logs include per-segment diagnostics without recording message text or group IDs.

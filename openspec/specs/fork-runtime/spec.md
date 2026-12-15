@@ -142,6 +142,8 @@ OMP MUST 通过 omp daemon 的 profile 级会话租约协调跨进程的会话 I
 
 OMP MUST 默认跳过启动设置向导、关闭语言服务和 AI 辅助提交；用户仍可手动打开向导或开启相关功能。顾问名单和子代理委托沿用上游规则，不按内外网另设委托默认值。
 
+OMP 的全局自动压缩阈值 `compaction.thresholdPercent` MUST 默认为 `80`（上下文窗口的 80%）。
+
 #### Scenario: 默认启动和显式启用
 - **WHEN** 用户用默认设置启动，或显式开启语言服务或 AI 辅助提交
 - **THEN** 默认不自动进入向导或启用上述能力；AI 辅助提交的开关同时约束 `/commit` 和 Eval 的提交入口。
