@@ -1,11 +1,13 @@
 import * as path from "node:path";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { DeveloperMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { logger, parseHeifImageMimeType } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
 import { assistantText } from "../modes/view-model/overlays/copy-targets";
 import { getRunningSubagentBadgeAgentIds } from "../modes/view-model/overlays/running-subagent-badge";
+import replyFormat from "../prompts/session/yellow-welink-reply.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import { isTerminalTextAssistantAnswer } from "../session/queued-messages";
@@ -176,6 +178,16 @@ export function watchFinalAnswers(
 	};
 }
 
+/** Keep the mobile format instruction out of the session and the reusable request prefix. */
+export function installReplyFormat(agent: AgentSession["agent"], isOn: () => boolean) {
+	return agent.addBeforeModelCall(context => {
+		if (!isOn()) return;
+		const reminder: DeveloperMessage = { role: "developer", content: replyFormat.trim(), timestamp: Date.now() };
+		markPerCallContextMessage(reminder);
+		context.messages = [...context.messages, reminder];
+	});
+}
+
 export async function startYellowChat(mode: InteractiveMode) {
 	const { dialogSignal: signal, session } = mode;
 	if (signal.aborted || mode.isShuttingDown) return;
@@ -198,6 +210,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 		let batch = new ChatBatch();
 		let connected = true;
 		let tool: string[] | null = null;
+		cleanup.defer(installReplyFormat(session.agent, () => !!tool));
 		let outgoing = Promise.resolve();
 		let epoch = 0;
 		const status = () => (tool ? "WeLink 接管中" : "WeLink 仅接收");

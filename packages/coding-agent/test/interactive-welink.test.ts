@@ -8,7 +8,7 @@ import { parseArgs } from "../src/cli/args";
 import { buildSampleImage } from "../src/modes/view-model/apps/debug/protocol-probe";
 import * as transfer from "../src/welink/green-trans";
 import { mainChatSender, startWeLink } from "../src/welink";
-import { startYellowChat, watchFinalAnswers } from "../src/welink/yellow-chat";
+import { installReplyFormat, startYellowChat, watchFinalAnswers } from "../src/welink/yellow-chat";
 import { useModeHarness } from "./helpers/tcodingagen19";
 import { withEnv } from "./helpers/Ucodingagen4";
 
@@ -18,6 +18,27 @@ describe("WeLink main chat", () => {
 			authStorage.keys.setRuntime("anthropic", "test-key");
 		},
 	});
+	it("adds a single request-only developer message while WeLink takeover is on", async () => {
+		const mock = createMockModel({ responses: Array.from({ length: 4 }, () => ({ content: ["Done"] })) });
+		h.session.agent.streamFn = mock.stream;
+		let on = false;
+		const remove = installReplyFormat(h.session.agent, () => on);
+		try {
+			for (const enabled of [false, true, true, false]) {
+				on = enabled;
+				await h.session.prompt("hello");
+			}
+			const reminder = mock.calls[1].context.messages.at(-1)!;
+			expect(reminder.role).toBe("developer");
+			const matches = (m: { role: string; content?: unknown }) =>
+				m.role === "developer" && m.content === reminder.content;
+			expect(mock.calls.map(call => call.context.messages.filter(matches).length)).toEqual([0, 1, 1, 0]);
+			expect(h.session.messages.some(matches)).toBe(false);
+		} finally {
+			remove();
+		}
+	});
+
 	it("keeps /welink local from the first submission even when connection setup fails", async () => {
 		const mock = createMockModel({ responses: [{ content: ["unexpected model reply"] }] });
 		h.session.agent.streamFn = mock.stream;
