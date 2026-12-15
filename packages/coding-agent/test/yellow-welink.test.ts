@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -5,8 +6,9 @@ import { openArchive } from "@oh-my-pi/pi-utils/ar";
 import * as locks from "@oh-my-pi/pi-utils/file-lock";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { readServiceStatus } from "../src/commands/yellow-welink";
-import { tryAcquireWeLinkLock } from "../src/welink/yellow-history";
-import { messageZip, resolveAttachment, UploadConfirmation } from "../src/welink/yellow-transfer";
+import { historyReader, tryAcquireWeLinkLock } from "../src/welink/yellow-history";
+import { attachment, messageZip, resolveAttachment, UploadConfirmation } from "../src/welink/yellow-transfer";
+import samples from "./fixtures/welink-filelists.json";
 
 it("keeps ordered text and cached images in one receiver-compatible batch without attaching arbitrary paths", async () => {
 	await using tmp = await TempDir.create();
@@ -175,5 +177,68 @@ it("acknowledges after more than 2 MiB of new logs and across read and poll boun
 
 	expect(await confirmation.read(file)).toBe(false);
 	await fs.appendFile(file, "plete.\r\n");
+	expect(await confirmation.read(file)).toBe(true);
+});
+
+// RecordTab projection and three re-encoded, sanitized Windows FILELIST samples.
+// IDs, timestamps, paths and message bodies are synthetic. No client database is opened.
+it("reads Windows text, captioned images and image-only rows through the history queries", () => {
+	using db = new Database(":memory:");
+	db.run(`CREATE TABLE RecordTab (
+		RECORD_ID INTEGER PRIMARY KEY, CONTENT VARCHAR(2500), FILELIST VARCHAR(2048),
+		GROUPID VARCHAR(32), GROUPNAME VARCHAR(64), SHOWTEXT VARCHAR(700), UTCSTAMP VARCHAR(32)
+	)`);
+	const insert = db.prepare("INSERT INTO RecordTab VALUES (?, ?, ?, ?, ?, ?, ?)");
+	insert.run(1, "<msg/>", null, "100", "yellowomp", "hello", "1700000000001");
+	insert.run(2, "<msg/>", samples.original, "100", "yellowomp", "photo", "1700000000002");
+	insert.run(3, "<msg/>", samples.received, "100", "yellowomp", "preview", "1700000000003");
+	insert.run(4, "<msg/>", samples.imageOnly, "100", "yellowomp", null, "1700000000004");
+	insert.run(5, "plain", null, "100", "yellowomp", "shown", "1700000000005");
+	insert.run(6, "other", null, "200", "redomp", "other group", "1700000000006");
+	const history = historyReader(
+		sql =>
+			db
+				.query(sql)
+				.values()
+				.map(row => row.map(value => String(value ?? ""))),
+		"yellowomp",
+		"C:\\Mock",
+		() => db.close(),
+	);
+	expect(history.tail).toBe(5);
+	const ids = history.after(0);
+	expect(ids).toEqual([1, 2, 3, 4, 5]);
+	const messages = history.messages(ids);
+	expect(messages.map(m => m.text)).toEqual(["hello", "photo", "preview", "", "shown"]);
+	expect(messages[0]).toEqual({ id: 1, time: 1700000000001, text: "hello", files: "" });
+	const received = "C:\\Mock\\ReceiveFiles\\sample.png";
+	for (const [i, message] of messages.slice(1, 4).entries()) {
+		const info = attachment(message.files);
+		expect(info).toMatchObject({
+			file_type: "Img",
+			file_name: "sample.png",
+			file_size: "123",
+			file_path: i === 0 ? "C:\\Mock\\originalImgfiles\\sample.png" : received,
+			file_real_save_path: received,
+		});
+		expect(info?.file_md5).toBeUndefined();
+		expect(Object.keys(info ?? {})).toHaveLength(i === 2 ? 18 : 16);
+	}
+});
+
+it("distinguishes the masked GreeneTrans upload receipt from a data connection close", async () => {
+	await using tmp = await TempDir.create();
+	const file = path.join(tmp.path(), "log.txt");
+	const prefix = "<MASK> <MASK> <MASK> <MASK> <MASK> ";
+	const start =
+		prefix +
+		"STOR omp_welink.zip\r\n" +
+		prefix +
+		"150 <MASK> <MASK> <MASK> <MASK> <MASK> <MASK> data connection.\r\n";
+	const done = prefix + "226 Transfer complete.\r\n";
+	const confirmation = new UploadConfirmation(0);
+	await Bun.write(file, start + prefix + "226 <MASK> data connection.\r\n");
+	expect(await confirmation.read(file)).toBe(false);
+	await fs.appendFile(file, start + done);
 	expect(await confirmation.read(file)).toBe(true);
 });

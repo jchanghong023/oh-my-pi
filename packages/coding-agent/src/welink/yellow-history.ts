@@ -106,55 +106,64 @@ export async function openHistory(key: string, target: "redomp" | "yellowomp" = 
 		bytes.fill(0);
 		if (result) throw new TransferError("WELINK_DB_KEY 验证失败");
 		api.sqlite3_busy_timeout(db, 1000);
-		// In chat mode match only the latest name per group. Keep the redomp lookup unchanged.
-		const groups = query(
-			target === "redomp"
-				? "SELECT GROUPID,GROUPNAME FROM RecordTab GROUP BY GROUPID,GROUPNAME ORDER BY max(RECORD_ID) DESC"
-				: "SELECT GROUPID,GROUPNAME,max(RECORD_ID) FROM RecordTab GROUP BY GROUPID",
-		);
-		const matches = groups.filter(
-			([id, name]) => /^\d+$/.test(id) && name.replace(/[\s_-]/g, "").toLowerCase() === target,
-		);
-		if (target === "yellowomp" && matches.length > 1)
-			throw new TransferError("找到多个 yellowomp 群，无法确定回复目标");
-		const group = matches[0]?.[0];
-		if (!group) throw new TransferError(`当前账号找不到 ${target} 群聊记录`);
-		const from = " FROM RecordTab WHERE GROUPID='" + group + "'";
-		return {
-			close,
-			account: path.dirname(file),
-			group,
-			groupName: matches[0][1],
-			get tail() {
-				return Number(query("SELECT max(RECORD_ID)" + from)[0][0]);
-			},
-			after(cursor: number) {
-				return query("SELECT RECORD_ID" + from + " AND RECORD_ID > " + cursor + " ORDER BY RECORD_ID").map(([id]) =>
-					Number(id),
-				);
-			},
-			messages(ids: number[]) {
-				if (!ids.length || !ids.every(Number.isSafeInteger)) throw new TransferError("待发记录号无效");
-				const rows = query(
-					"SELECT RECORD_ID,UTCSTAMP,SHOWTEXT,CONTENT,FILELIST" +
-						from +
-						" AND RECORD_ID IN (" +
-						ids.join(",") +
-						") ORDER BY RECORD_ID",
-				);
-				if (rows.length !== ids.length) throw new TransferError("待发记录缺失，已保留待发编号");
-				return rows.map(([id, time, text, content, files]) => ({
-					id: Number(id),
-					time: Number(time),
-					text: text || content.match(/<!\[CDATA\[([\s\S]*?)\]\]>/)?.[1] || "",
-					files,
-				}));
-			},
-		};
+		return historyReader(query, target, path.dirname(file), close);
 	} catch (error) {
 		close();
 		throw error;
 	}
+}
+
+/** Consume SQLite rows using the same string representation as sqlite3_exec. */
+export function historyReader(
+	query: (sql: string) => string[][],
+	target: "redomp" | "yellowomp",
+	account: string,
+	close: () => void,
+) {
+	// In chat mode match only the latest name per group. Keep the redomp lookup unchanged.
+	const groups = query(
+		target === "redomp"
+			? "SELECT GROUPID,GROUPNAME FROM RecordTab GROUP BY GROUPID,GROUPNAME ORDER BY max(RECORD_ID) DESC"
+			: "SELECT GROUPID,GROUPNAME,max(RECORD_ID) FROM RecordTab GROUP BY GROUPID",
+	);
+	const matches = groups.filter(
+		([id, name]) => /^\d+$/.test(id) && name.replace(/[\s_-]/g, "").toLowerCase() === target,
+	);
+	if (target === "yellowomp" && matches.length > 1) throw new TransferError("找到多个 yellowomp 群，无法确定回复目标");
+	const group = matches[0]?.[0];
+	if (!group) throw new TransferError(`当前账号找不到 ${target} 群聊记录`);
+	const from = " FROM RecordTab WHERE GROUPID='" + group + "'";
+	return {
+		close,
+		account,
+		group,
+		groupName: matches[0][1],
+		get tail() {
+			return Number(query("SELECT max(RECORD_ID)" + from)[0][0]);
+		},
+		after(cursor: number) {
+			return query("SELECT RECORD_ID" + from + " AND RECORD_ID > " + cursor + " ORDER BY RECORD_ID").map(([id]) =>
+				Number(id),
+			);
+		},
+		messages(ids: number[]) {
+			if (!ids.length || !ids.every(Number.isSafeInteger)) throw new TransferError("待发记录号无效");
+			const rows = query(
+				"SELECT RECORD_ID,UTCSTAMP,SHOWTEXT,CONTENT,FILELIST" +
+					from +
+					" AND RECORD_ID IN (" +
+					ids.join(",") +
+					") ORDER BY RECORD_ID",
+			);
+			if (rows.length !== ids.length) throw new TransferError("待发记录缺失，已保留待发编号");
+			return rows.map(([id, time, text, content, files]) => ({
+				id: Number(id),
+				time: Number(time),
+				text: text || content.match(/<!\[CDATA\[([\s\S]*?)\]\]>/)?.[1] || "",
+				files,
+			}));
+		},
+	};
 }
 
 export async function clientPid(env: Record<string, string>) {
