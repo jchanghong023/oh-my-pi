@@ -7,6 +7,7 @@ import { Duplex } from "node:stream";
 import * as tls from "node:tls";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { isCompanyOffline, resolveLinuxPrivateCacheRoot } from "@oh-my-pi/pi-utils/dirs";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { createCollector, parseConfig } from "../src/welink/green-trans";
 import { WeLinkInbox, type WeLinkHost } from "../src/welink/inbox";
@@ -32,6 +33,43 @@ it("keeps password colons and decodes only the login name", () => {
 		host: "gateway",
 	});
 	expect(() => parseConfig("user: dXNlcg==")).toThrow();
+});
+
+it("logs offline failures once per stage and code until recovery without recording private data", async () => {
+	await using tmp = await TempDir.create();
+	const inbox = new WeLinkInbox(
+		":memory:",
+		host(async () => {
+			throw new Error("private prompt");
+		}),
+	);
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	const info = vi.spyOn(logger, "info").mockImplementation(() => {});
+	const home = vi.spyOn(os, "homedir").mockReturnValue(tmp.path());
+	try {
+		await inbox.poll();
+		await inbox.poll();
+		expect(warn.mock.calls).toEqual([
+			["WeLink inbox failed", expect.objectContaining({ stage: "config", code: "ENOENT" })],
+		]);
+		await Bun.write(path.join(tmp.path(), ".getsconfig"), "invalid private credentials");
+		await inbox.poll();
+		expect(warn.mock.calls[1]?.[1]).toMatchObject({ stage: "config", code: "invalid-config" });
+		await inbox.poll(async () => {});
+		expect(info).toHaveBeenCalledWith("WeLink inbox recovered", { kind: "download" });
+		await inbox.poll();
+		expect(warn).toHaveBeenCalledTimes(3);
+		await inbox.poll(async (_, save) => save(await zip("private message")));
+		await inbox.deliver();
+		expect(warn.mock.calls.at(-1)?.[1]).toMatchObject({ stage: "submit", ackOnly: false });
+		expect(JSON.stringify([warn.mock.calls, info.mock.calls])).not.toContain("private");
+		expect(JSON.stringify(warn.mock.calls)).not.toContain(tmp.path());
+	} finally {
+		home.mockRestore();
+		info.mockRestore();
+		warn.mockRestore();
+		inbox.stop();
+	}
 });
 
 it("continues receiving during a blocked turn, retries a failed head and deduplicates across restart", async () => {
@@ -88,6 +126,7 @@ it("retries only the acknowledgement when a SQLite write lock outlasts main acce
 	ui.warn = message => warnings.push(message);
 	const inbox = new WeLinkInbox(file, ui);
 	const other = new Database(file);
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 	try {
 		const a = await zip("A");
 		inbox.enqueue(a);
@@ -96,6 +135,9 @@ it("retries only the acknowledgement when a SQLite write lock outlasts main acce
 		await inbox.deliver();
 		expect(sent).toEqual(["A"]);
 		expect(warnings).toHaveLength(1);
+		expect(warn.mock.calls).toEqual([
+			["WeLink inbox failed", expect.objectContaining({ stage: "ack", code: "SQLITE_BUSY", ackOnly: true })],
+		]);
 		other.exec("ROLLBACK");
 		inbox.enqueue(await zip("B"));
 		await inbox.deliver();
@@ -103,6 +145,7 @@ it("retries only the acknowledgement when a SQLite write lock outlasts main acce
 		expect(sent).toEqual(["A", "B"]);
 		expect(other.query("SELECT COUNT(*) AS n FROM inbox").get()).toEqual({ n: 0 });
 	} finally {
+		warn.mockRestore();
 		other.close();
 		inbox.stop();
 	}
@@ -297,7 +340,8 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 		return Object.assign(socket, { setTimeout: () => socket }) as unknown as tls.TLSSocket;
 	});
 	try {
-		const collect = createCollector();
+		const stages: string[] = [];
+		const collect = createCollector(stage => stages.push(stage));
 		const saved: string[] = [];
 		const poll = () =>
 			collect(abort.signal, bytes => {
@@ -306,7 +350,9 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 		await poll();
 		await poll();
 		expect(controls).toHaveLength(1);
-		await expect(poll()).rejects.toThrow("421");
+		await expect(poll()).rejects.toMatchObject({ diagnostic: "FTP_421" });
+		expect(stages.at(-1)).toBe("RETR");
+		expect(stages.join(" ")).not.toMatch(/user|secret|test\.invalid/);
 		expect(controls[0].destroyed).toBe(true);
 		await poll();
 		expect(saved).toEqual(["zip"]);
@@ -326,6 +372,7 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 				throw new Error("disk full");
 			}),
 		).rejects.toThrow("disk full");
+		expect(stages.at(-1)).toBe("persist");
 		expect(commands.filter(verb => verb === "DELE")).toHaveLength(1);
 		expect(controls[1].destroyed).toBe(true);
 		const active = poll();

@@ -2,7 +2,6 @@ import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { logger, parseHeifImageMimeType } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
-import { $which, WhichCachePolicy } from "@oh-my-pi/pi-utils/which";
 import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
 import { assistantText } from "../modes/view-model/overlays/copy-targets";
@@ -15,7 +14,7 @@ import { windowsSystemDirectory } from "../utils/windows-system-program";
 import { imageMime } from "./inbox";
 import { mainChatSender } from "./index";
 import { clientPid, openHistory, TransferError, tryAcquireWeLinkLock, weLinkToolEnv } from "./yellow-history";
-import { replyFailures, replyPrefix, sendReply } from "./yellow-reply";
+import { findReplyCli, replyFailures, replyPrefix, sendReply } from "./yellow-reply";
 import { type Message, resolveAttachment } from "./yellow-transfer";
 
 export class ChatBatch {
@@ -198,7 +197,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 		let generation = session.sessionTransitionGeneration;
 		let batch = new ChatBatch();
 		let connected = true;
-		let tool: string | null = null;
+		let tool: string[] | null = null;
 		let outgoing = Promise.resolve();
 		let epoch = 0;
 		const status = () => (tool ? "WeLink 接管中" : "WeLink 仅接收");
@@ -218,10 +217,10 @@ export async function startYellowChat(mode: InteractiveMode) {
 			cancelAnswer: () => answers.cancel(),
 			command(args) {
 				if (args === "on") {
-					const cli = $which("welink-cli", { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass });
+					const cli = findReplyCli();
 					if (!cli) {
 						logger.warn("WeLink welink-cli not found");
-						mode.showWarning("找不到 welink-cli，无法开启 WeLink 接管");
+						mode.showWarning("找不到可直接启动的 welink-cli，请检查 Node.js 或 welink-cli.exe");
 						return;
 					}
 					tool = cli;
@@ -264,7 +263,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 								pause();
 								return;
 							}
-							const reason = await sendReply([cli], env, group, text, current);
+							const reason = await sendReply(cli, env, group, text, current);
 							if (!reason || !current()) return;
 							mode.showWarning("WeLink " + replyFailures[reason] + "，未自动重发");
 						})

@@ -1,8 +1,43 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import * as logger from "@oh-my-pi/pi-utils/logger";
-import { sendReply } from "../src/welink/yellow-reply";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { findReplyCli, sendReply } from "../src/welink/yellow-reply";
 
 afterEach(() => vi.restoreAllMocks());
+
+it("bypasses npm batch launchers and preserves multiline WeLink replies as one literal argument", async () => {
+	await using tmp = await TempDir.create();
+	const npm = tmp.path();
+	const bin = path.join(npm, "node_modules", "@welink", "welink-cli");
+	const searchPath = [npm, bin].join(path.delimiter);
+	for (const name of ["welink-cli", "welink-cli.cmd"]) {
+		const launcher = path.join(npm, name);
+		await Bun.write(launcher, "echo launcher");
+		await fs.chmod(launcher, 0o755);
+	}
+	const exe = path.join(bin, "welink-cli.exe");
+	await Bun.write(exe, "native");
+	await fs.chmod(exe, 0o755);
+	expect(findReplyCli(searchPath)).toEqual([exe]);
+	const wrapper = path.join(bin, "scripts", "welink-cli-wrapper.js");
+	await Bun.write(
+		wrapper,
+		`
+		const args = process.argv.slice(2);
+		if (JSON.stringify(args) !== JSON.stringify(["im", "send-to-group", "--group-id", "123", "--text", "【OMP】\\nhi & 100%"])) process.exit(1);
+		console.log('{"resultCode":"0"}');
+	`,
+	);
+	const node = path.join(npm, "node.exe");
+	await Bun.write(node, "node");
+	await fs.chmod(node, 0o755);
+	const command = findReplyCli(searchPath);
+	expect(command).toEqual([node, wrapper]);
+	if (!command) throw new Error("missing wrapper");
+	expect(await sendReply([process.execPath, ...command.slice(1)], {}, "123", "hi & 100%", () => true)).toBeUndefined();
+});
 
 it("accepts long WeLink successes but stops on a long rejection despite exit zero, without logging receipt data", async () => {
 	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});

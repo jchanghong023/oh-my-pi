@@ -4,13 +4,23 @@ import * as tls from "node:tls";
 
 const FILE = "omp_welink.zip";
 
+export class WeLinkInboxError extends Error {
+	constructor(
+		readonly diagnostic: string,
+		message: string,
+	) {
+		super(message);
+	}
+}
+
 export function parseConfig(source: string) {
 	const lines = source.split(/\r?\n/);
 	const field = (index: number) => lines[index]?.match(/^[^:]*: ?(.*)$/)?.[1] ?? "";
 	const user = Buffer.from(field(0), "base64").toString().trim();
 	const password = field(1);
 	const host = field(3).trim();
-	if (!user || !password || !host || /[\r\n\0]/.test(user + password + host)) throw new Error("Invalid ~/.getsconfig");
+	if (!user || !password || !host || /[\r\n\0]/.test(user + password + host))
+		throw new WeLinkInboxError("invalid-config", "Invalid ~/.getsconfig");
 	return { user, password, host };
 }
 
@@ -21,7 +31,7 @@ function connect(host: string, port: number, signal: AbortSignal) {
 	const abort = () => socket.destroy();
 	signal.addEventListener("abort", abort, { once: true });
 	socket.once("close", () => signal.removeEventListener("abort", abort));
-	socket.setTimeout(30000, () => socket.destroy(new Error("GreenTrans timeout")));
+	socket.setTimeout(30000, () => socket.destroy(new WeLinkInboxError("timeout", "GreenTrans timeout")));
 	return socket;
 }
 
@@ -43,7 +53,7 @@ async function* replies(socket: tls.TLSSocket) {
 			multiline = undefined;
 			if (/^\d{3}(?: |$)/.test(line)) yield line;
 		}
-		if (pending.length > 65536) throw new Error("Invalid GreenTrans reply");
+		if (pending.length > 65536) throw new WeLinkInboxError("invalid-reply", "Invalid GreenTrans reply");
 	}
 }
 
@@ -52,7 +62,7 @@ async function receive(socket: tls.TLSSocket) {
 	let size = 0;
 	for await (const chunk of socket) {
 		size += chunk.length;
-		if (size > 256 * 1024 * 1024) throw new Error("WeLink ZIP exceeds 256 MiB");
+		if (size > 256 * 1024 * 1024) throw new WeLinkInboxError("too-large", "WeLink ZIP exceeds 256 MiB");
 		chunks.push(chunk);
 	}
 	return Buffer.concat(chunks);
@@ -64,16 +74,25 @@ interface Session {
 	command(request: string, ...allowed: number[]): Promise<string>;
 }
 
-async function login(signal: AbortSignal): Promise<Session> {
+type ReportStage = (stage: string) => void;
+
+async function login(signal: AbortSignal, report: ReportStage): Promise<Session> {
+	report("config");
 	const { host, user, password } = parseConfig(await Bun.file(path.join(os.homedir(), ".getsconfig")).text());
+	report("connect");
 	const control = connect(host, 8001, signal);
 	const lines = replies(control);
 	async function command(request: string, ...allowed: number[]) {
-		if (request) control.write(request + "\r\n");
+		const verb = request.split(" ", 1)[0];
+		if (verb) {
+			report(verb);
+			control.write(request + "\r\n");
+		}
 		const { value } = await lines.next();
-		if (!value) throw new Error("GreenTrans disconnected");
+		if (!value) throw new WeLinkInboxError("disconnected", "GreenTrans disconnected");
 		const code = Number(value.slice(0, 3));
-		if (!allowed.includes(code)) throw new Error(`GreenTrans ${request.split(" ")[0] || "reply"} failed (${code})`);
+		if (!allowed.includes(code))
+			throw new WeLinkInboxError(`FTP_${code}`, `GreenTrans ${verb || "reply"} failed (${code})`);
 		return value;
 	}
 	try {
@@ -89,30 +108,34 @@ async function login(signal: AbortSignal): Promise<Session> {
 }
 
 /** One collector per inbox. Its abort signal owns both the idle control socket and any active transfer. */
-export function createCollector() {
+export function createCollector(report: ReportStage = () => {}) {
 	let session: Session | undefined;
 	return async (signal: AbortSignal, save: (bytes: Buffer) => void | Promise<void>) => {
 		signal.throwIfAborted();
 		if (!session?.control.readable || !session.control.writable) {
 			session?.control.destroy();
-			session = await login(signal);
+			session = await login(signal, report);
 		}
 		const { host, command } = session;
 		let data: tls.TLSSocket | undefined;
 		try {
 			const pasv = await command("PASV", 227);
 			const match = pasv.match(/(?:\d+,){4}(\d+),(\d+)/);
-			if (!match || +match[1] > 255 || +match[2] > 255) throw new Error("Invalid PASV reply");
+			if (!match || +match[1] > 255 || +match[2] > 255)
+				throw new WeLinkInboxError("invalid-reply", "Invalid PASV reply");
 			// Ignore the advertised IP. Only the port is reachable through the intranet gateway.
+			report("data-connect");
 			data = connect(host, +match[1] * 256 + +match[2], signal);
 			const payload = receive(data).catch((error: unknown) => ({ error }));
 			const start = await command("RETR " + FILE, 125, 150, 550);
 			if (start.startsWith("550")) return;
+			report("transfer");
 			const [bytes] = await Promise.all([payload, command("", 226)]);
 			if ("error" in bytes) throw bytes.error;
 			signal.throwIfAborted();
-			if (!bytes.length) throw new Error("GreenTrans returned an empty file");
+			if (!bytes.length) throw new WeLinkInboxError("empty-file", "GreenTrans returned an empty file");
 			// Only acknowledge the remote file after durable local acceptance.
+			report("persist");
 			await save(bytes);
 			signal.throwIfAborted();
 			await command("DELE " + FILE, 250);

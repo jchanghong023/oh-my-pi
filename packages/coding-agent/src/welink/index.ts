@@ -1,8 +1,9 @@
 import * as path from "node:path";
 import { type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
-import { type WeLinkHost, WeLinkInbox } from "./inbox";
+import { weLinkErrorCode, type WeLinkHost, WeLinkInbox } from "./inbox";
 
 /** One receiver per agent directory. Viewing another room never changes the target. */
 export function startWeLink(mode: InteractiveMode): void {
@@ -10,6 +11,7 @@ export function startWeLink(mode: InteractiveMode): void {
 	if (signal.aborted || mode.isShuttingDown) return;
 	let lock: FileLockHandle | null = null;
 	let inbox: WeLinkInbox | undefined;
+	let stage = "lock";
 	const stop = () => {
 		inbox?.stop();
 		lock?.release();
@@ -18,10 +20,12 @@ export function startWeLink(mode: InteractiveMode): void {
 		const filename = path.join(session.settings.getAgentDir(), "welink.sqlite");
 		lock = tryAcquireFileLock(filename);
 		if (!lock) {
+			logger.warn("WeLink inbox startup failed", { stage, code: "locked" });
 			mode.showWarning("WeLink 已在其他进程运行");
 			return;
 		}
 		const active = () => !signal.aborted && !mode.isShuttingDown && !session.isSessionTransitioning;
+		stage = "queue-open";
 		inbox = new WeLinkInbox(filename, {
 			pdf: new PdfConverter(),
 			ready: () => active() && (session.isStreaming || !mode.hasPendingSubmission()),
@@ -29,10 +33,12 @@ export function startWeLink(mode: InteractiveMode): void {
 			received: () => mode.showStatus("WeLink 收到新消息"),
 			warn: message => mode.showWarning(message),
 		});
+		stage = "start";
 		mode.setHookStatus("welink", "WeLink");
 		inbox.start();
 		signal.addEventListener("abort", stop, { once: true });
 	} catch (error) {
+		logger.warn("WeLink inbox startup failed", { stage, code: weLinkErrorCode(error) });
 		stop();
 		mode.showWarning("WeLink 启动失败 " + String(error));
 	}

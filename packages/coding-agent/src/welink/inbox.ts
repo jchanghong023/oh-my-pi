@@ -4,9 +4,18 @@ import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { ArchiveError, openArchive } from "@oh-my-pi/pi-utils/ar";
 import { getAgentCacheDir, isCompanyOffline, resolveLinuxPrivateCacheRoot } from "@oh-my-pi/pi-utils/dirs";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import type { PdfConverter } from "../markit/converters/pdf";
-import { createCollector } from "./green-trans";
+import { createCollector, WeLinkInboxError } from "./green-trans";
+
+// Never log raw errors: they can contain server replies, filenames or user content.
+export function weLinkErrorCode(error: unknown): string {
+	if (!(error instanceof Error)) return "unknown";
+	if ("code" in error && typeof error.code === "string" && /^(?:E[A-Z0-9_]{1,40}|SQLITE_[A-Z_]+)$/.test(error.code))
+		return error.code;
+	return error instanceof WeLinkInboxError ? error.diagnostic : "unknown";
+}
 
 export const imageMime = new Map([
 	[".png", "image/png"],
@@ -22,7 +31,8 @@ async function createExtractionDir(): Promise<TempDir> {
 	const root = resolveLinuxPrivateCacheRoot();
 	const cache = getAgentCacheDir();
 	// The shared resolver falls back to persistent storage for unsafe or inaccessible roots.
-	if (!root || !cache.startsWith(root + path.sep)) throw new Error("WeLink 个人共享内存目录不可用");
+	if (!root || !cache.startsWith(root + path.sep))
+		throw new WeLinkInboxError("private-cache-unavailable", "WeLink 个人共享内存目录不可用");
 	await fs.mkdir(cache, { recursive: true, mode: 0o700 });
 	return TempDir.create(path.join(cache, prefix));
 }
@@ -52,6 +62,7 @@ async function unpack(bytes: Uint8Array, dir: string, host: WeLinkHost) {
 				texts.push(result.markdown);
 			} catch (error) {
 				if (!(error instanceof Error && error.message.startsWith("PDF conversion failed:"))) throw error;
+				logger.warn("WeLink inbox skipped PDF", { stage: "pdf", code: weLinkErrorCode(error) });
 				host.warn("WeLink 已跳过无法解析的 PDF");
 			}
 		} else texts.push(new TextDecoder().decode(content));
@@ -71,12 +82,15 @@ export class WeLinkInbox {
 	readonly #db: Database;
 	readonly #host: WeLinkHost;
 	readonly #abort = new AbortController();
-	readonly #collect = createCollector();
+	#downloadStage = "download";
+	readonly #collect = createCollector(stage => {
+		this.#downloadStage = stage;
+	});
 	#sending = false;
 	#pendingAck?: number;
 	#receiving = false;
 	#timer?: NodeJS.Timeout;
-	#errors = new Set<string>();
+	#errors = new Map<string, string>();
 
 	constructor(filename: string, host: WeLinkHost) {
 		this.#host = host;
@@ -100,10 +114,29 @@ export class WeLinkInbox {
 		}
 	}
 
-	#warnOnce(kind: string, error: unknown) {
-		if (this.#abort.signal.aborted || this.#errors.has(kind)) return;
-		this.#errors.add(kind);
-		this.#host.warn(`WeLink ${kind}: ${error instanceof Error ? error.message : String(error)}`);
+	#warnOnce(kind: string, stage: string, error: unknown) {
+		if (this.#abort.signal.aborted) return;
+		const code = weLinkErrorCode(error);
+		const key = stage + "/" + code;
+		if (this.#errors.get(kind) === key) return;
+		this.#errors.set(kind, key);
+		logger.warn("WeLink inbox failed", {
+			kind,
+			stage,
+			code,
+			ackOnly: kind === "delivery" && this.#pendingAck !== undefined,
+		});
+		const message =
+			kind === "delivery" && this.#pendingAck !== undefined
+				? "消息已接收，数据库写入失败，将仅重试确认"
+				: error instanceof Error
+					? error.message
+					: String(error);
+		this.#host.warn(`WeLink ${kind}: ${message}`);
+	}
+
+	#recovered(kind: string) {
+		if (this.#errors.delete(kind)) logger.info("WeLink inbox recovered", { kind });
 	}
 
 	async poll(download = this.#collect) {
@@ -111,9 +144,9 @@ export class WeLinkInbox {
 		this.#receiving = true;
 		try {
 			await download(this.#abort.signal, bytes => this.enqueue(bytes));
-			this.#errors.delete("download");
+			this.#recovered("download");
 		} catch (error) {
-			this.#warnOnce("download", error);
+			this.#warnOnce("download", this.#downloadStage, error);
 		} finally {
 			this.#receiving = false;
 		}
@@ -127,34 +160,44 @@ export class WeLinkInbox {
 			this.#db.query("DELETE FROM inbox WHERE id=?").run(id);
 		})();
 		this.#pendingAck = undefined;
-		this.#errors.delete("delivery");
+		this.#recovered("delivery");
 	}
 
 	async deliver() {
 		if (this.#sending || this.#abort.signal.aborted) return;
 		const ready = () => !this.#abort.signal.aborted && this.#host.ready();
 		this.#sending = true;
+		let stage = "ack";
 		try {
 			this.#flushAck();
 			while (ready()) {
+				stage = "queue-read";
 				const row = this.#db
 					.query<{ id: number; zip: Uint8Array }, []>("SELECT id,zip FROM inbox ORDER BY id LIMIT 1")
 					.get();
 				if (!row) return;
+				stage = "temp-dir";
 				await using temp = await createExtractionDir();
+				stage = "unpack";
 				const message = await unpack(row.zip, temp.path(), this.#host).catch(error => {
 					if (!(error instanceof ArchiveError)) throw error;
+					logger.warn("WeLink inbox rejected ZIP", { stage, bytes: row.zip.length });
 					this.#host.warn("WeLink 已丢弃损坏或超限的 ZIP（最多 10000 项，单项 128 MiB，合计 256 MiB）");
 					return undefined;
 				});
 				if (this.#abort.signal.aborted) return;
 				if (!message || (!message.text.trim() && !message.images.length)) {
+					if (message)
+						logger.warn("WeLink inbox discarded empty or unsupported ZIP", { stage, bytes: row.zip.length });
+					stage = "discard";
 					this.#db.query("DELETE FROM inbox WHERE id=?").run(row.id);
+					this.#recovered("delivery");
 					continue;
 				}
 				if (!ready()) return;
 				// An idle prompt can stay pending for the whole turn. Release the sender
 				// as soon as main accepts it so the next ZIP can steer that same turn.
+				stage = "submit";
 				const accepted = Promise.withResolvers<void>();
 				const run = this.#host.send(message, () => {
 					// Never throw a storage error into a live main turn or resubmit it on retry.
@@ -162,14 +205,16 @@ export class WeLinkInbox {
 					accepted.resolve();
 				});
 				await Promise.race([accepted.promise, run]);
+				if (this.#pendingAck === undefined) {
+					this.#warnOnce("delivery", stage, new WeLinkInboxError("not-accepted", "主会话未接收消息，将重试"));
+					return;
+				}
+				stage = "ack";
 				this.#flushAck();
 				return;
 			}
 		} catch (error) {
-			this.#warnOnce(
-				"delivery",
-				this.#pendingAck === undefined ? error : "消息已接收，数据库写入失败，将仅重试确认",
-			);
+			this.#warnOnce("delivery", stage, error);
 		} finally {
 			this.#sending = false;
 		}

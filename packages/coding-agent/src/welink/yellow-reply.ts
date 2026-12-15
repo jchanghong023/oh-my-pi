@@ -1,7 +1,34 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
+import { $which, WhichCachePolicy } from "@oh-my-pi/pi-utils/which";
+
+// Every reply includes a newline, which Bun rejects for Windows batch launchers.
+// Resolve once when takeover starts. Never pass group messages through cmd.exe.
+export function findReplyCli(searchPath = process.env.PATH): string[] | null {
+	const options = { PATH: searchPath, requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass };
+	const cli = $which("welink-cli", options);
+	if (cli && /\.exe$/i.test(cli)) return [cli];
+	if (cli) {
+		const wrapper = path.join(
+			path.dirname(cli),
+			"node_modules",
+			"@welink",
+			"welink-cli",
+			"scripts",
+			"welink-cli-wrapper.js",
+		);
+		if (fs.existsSync(wrapper)) {
+			const node = $which("node.exe", options);
+			if (node) return [node, wrapper];
+		}
+	}
+	const exe = $which("welink-cli.exe", options);
+	return exe ? [exe] : null;
+}
 
 export const replyPrefix = "【OMP】";
 
@@ -183,6 +210,8 @@ export async function sendReply(
 				...context,
 				elapsedMs: Math.round(performance.now() - start),
 				reason,
+				nodeWrapper: command[1]?.endsWith("welink-cli-wrapper.js"),
+				textHasNul: part.includes("\0"),
 				code: typeof code === "string" && /^E[A-Z0-9_]{1,30}$/.test(code) ? code : undefined,
 			});
 			return reason;
