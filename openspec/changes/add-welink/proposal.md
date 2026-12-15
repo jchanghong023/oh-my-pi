@@ -1,10 +1,10 @@
 ## Why
 
-内网用户希望通过 GreenTrans 把 WeLink 中的指令和资料交给正在运行的 OMP。服务器上只有一个固定文件名，等待模型完成会增加覆盖风险。
+内网用户希望通过 GreenTrans 把 WeLink 中的指令和资料交给正在运行的 OMP。多个批次共用固定文件名时，后续上传可能覆盖尚未领取的任务。
 
 ## What Changes
 
-- 增加公司内网交互模式专用的 `--welink`，每三秒独立领取 ZIP。复用已登录的 FTPS 控制连接，断线或请求失败时在下一轮自动重试。
+- 增加公司内网交互模式专用的 `--welink`，每三秒用 MLSD 列出根目录，按记录号顺序串行领取 `omp_welink_{timestampMs}_{firstRecordId}_{lastRecordId}.zip`。复用已登录的 FTPS 控制连接，断线或请求失败时在下一轮自动重试。
 - 本地持久排队、去重，自动向 main 会话投递文本、图片和 PDF，显示状态与收件提示。
 
 ## Capabilities

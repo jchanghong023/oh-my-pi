@@ -10,6 +10,7 @@ import { spawnDetached } from "../subprocess/detached";
 import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { windowsSystemDirectory } from "../utils/windows-system-program";
+import { parseBatchName } from "../welink/batch-name";
 import { clientPid, openHistory, TransferError, tryAcquireWeLinkLock, weLinkToolEnv } from "../welink/yellow-history";
 import { messageZip, upload } from "../welink/yellow-transfer";
 
@@ -17,7 +18,6 @@ const usage = "omp yellow-welink start（启动）| stop（停止）| status（�
 const busy = "本机已有黄区转发服务正在启动或运行";
 const dir = path.join(os.homedir(), "AppData", "Local", "omp", "yellow-welink");
 const statusFile = path.join(dir, "status.json");
-const zip = path.join(dir, "omp_welink.zip");
 const pendingFile = path.join(dir, "pending.json");
 const stopFile = (token: string, stateDir = dir) => path.join(stateDir, token + ".stop");
 
@@ -35,6 +35,23 @@ interface Pending {
 	account: string;
 	group: string;
 	ids: number[];
+	filename?: string;
+}
+
+export async function prepareWeLinkZip(file: string, batch: Pending, pack: () => Promise<Uint8Array>) {
+	const { ids } = batch;
+
+	if (!batch.filename) {
+		const filename = `omp_welink_${Date.now()}_${ids[0]}_${ids[ids.length - 1]}.zip`;
+		await writeFileAtomically(file, JSON.stringify({ ...batch, filename }));
+		batch.filename = filename;
+	}
+	const parsed = parseBatchName(batch.filename);
+	if (!parsed || parsed.first !== ids[0] || parsed.last !== ids[ids.length - 1])
+		throw new TransferError("待发文件名与记录号不匹配");
+	const zip = path.join(path.dirname(file), batch.filename);
+	if (!(await Bun.file(zip).exists())) await writeFileAtomically(zip, await pack());
+	return zip;
 }
 
 async function load<T>(file: string): Promise<T | undefined> {
@@ -75,12 +92,11 @@ async function serve(token: string, ready: string) {
 	let history: typeof initialHistory | undefined = initialHistory;
 	try {
 		const { account, group } = initialHistory;
-		const batch = (await load<Pending>(pendingFile)) ?? { account, group, ids: [] };
+		const batch: Pending = (await load<Pending>(pendingFile)) ?? { account, group, ids: [] };
 		if (batch.account !== account || batch.group !== group)
 			throw new TransferError("待发消息属于其他账号或群，请恢复原账号");
 		let cursor = initialHistory.tail;
 		let sealed = batch.ids.length > 0;
-		if (!sealed) await fs.rm(zip, { force: true });
 		const state: Status = {
 			token,
 			pid: process.pid,
@@ -101,7 +117,7 @@ async function serve(token: string, ready: string) {
 		await writeFileAtomically(ready, "");
 		let quietAt = 0;
 		let checkAt = performance.now() + 15000;
-		let uploaded = false;
+		let uploaded: string | undefined;
 		const stop = stopFile(token);
 		while (!(await Bun.file(stop).exists())) {
 			try {
@@ -143,8 +159,10 @@ async function serve(token: string, ready: string) {
 					sealed = batch.ids.length > 0 && performance.now() >= quietAt;
 				}
 				if (sealed && !uploaded) {
-					if (!(await Bun.file(zip).exists()))
-						await writeFileAtomically(zip, await messageZip(account, history.messages(batch.ids)));
+					const source = history;
+					const zip = await prepareWeLinkZip(pendingFile, batch, () =>
+						messageZip(account, source.messages(batch.ids)),
+					);
 					if (await Bun.file(stop).exists()) break;
 					state.phase = "上传中";
 					await publish();
@@ -155,14 +173,15 @@ async function serve(token: string, ready: string) {
 						state.lastUpload = new Date().toLocaleString() + " 上传失败";
 						throw e;
 					}
-					uploaded = true;
+					uploaded = zip;
 				}
 				// A local cleanup failure must not send an acknowledged batch a second time.
 				if (uploaded) {
 					await fs.rm(pendingFile, { force: true });
-					await fs.rm(zip, { force: true });
-					uploaded = false;
+					await fs.rm(uploaded, { force: true });
+					uploaded = undefined;
 					batch.ids = [];
+					batch.filename = undefined;
 					sealed = false;
 					state.phase = "运行中";
 				}

@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { openArchive } from "@oh-my-pi/pi-utils/ar";
 import * as locks from "@oh-my-pi/pi-utils/file-lock";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { readServiceStatus } from "../src/commands/yellow-welink";
+import { prepareWeLinkZip, readServiceStatus } from "../src/commands/yellow-welink";
 import { historyReader, tryAcquireWeLinkLock } from "../src/welink/yellow-history";
 import { attachment, messageZip, resolveAttachment, UploadConfirmation } from "../src/welink/yellow-transfer";
 import samples from "./fixtures/welink-filelists.json";
@@ -151,15 +151,34 @@ it("does not recognize the previous status as owned while the next service initi
 	}
 });
 
+const batchName = "omp_welink_1797327076176_101_103.zip";
+
+it("reuses the original batch name and ZIP after restart even when attachment contents change", async () => {
+	await using tmp = await TempDir.create();
+	const file = path.join(tmp.path(), "pending.json");
+	const batch = { account: "a", group: "1", ids: [101, 103] };
+	const clock = vi.spyOn(Date, "now").mockReturnValue(1797327076176);
+	try {
+		const first = await prepareWeLinkZip(file, batch, async () => Buffer.from("original"));
+		expect(path.basename(first)).toBe(batchName);
+		clock.mockReturnValue(1797327076177);
+		const restored = await prepareWeLinkZip(file, await Bun.file(file).json(), async () => Buffer.from("changed"));
+		expect(restored).toBe(first);
+		expect(await Bun.file(restored).text()).toBe("original");
+	} finally {
+		clock.mockRestore();
+	}
+});
+
 it("does not acknowledge an old STOR, a different upload, or a directory listing", async () => {
 	await using tmp = await TempDir.create();
 	const file = path.join(tmp.path(), "log.txt");
-	const target = "STOR omp_welink.zip\r\n";
+	const target = "STOR omp_welink_1797327076176_101_103.zip\r\n";
 	const done = "226 Transfer complete.\r\n";
 	const offset = await Bun.write(file, target);
-	const confirmation = new UploadConfirmation(offset);
+	const confirmation = new UploadConfirmation(offset, batchName);
 
-	await fs.appendFile(file, done + target + "STOR other.zip\r\n" + done + target + "ML");
+	await fs.appendFile(file, done + target + "STOR omp_welink_1797327076177_104_104.zip\r\n" + done + target + "ML");
 	expect(await confirmation.read(file)).toBe(false);
 	await fs.appendFile(file, "SD\r\n150 Opening data connection.\r\n" + done);
 	expect(await confirmation.read(file)).toBe(false);
@@ -172,8 +191,13 @@ it("acknowledges after more than 2 MiB of new logs and across read and poll boun
 	const file = path.join(tmp.path(), "log.txt");
 	const noise = ("x".repeat(254) + "\r\n").repeat(8_200);
 	const boundary = 33 * 64 * 1024;
-	await Bun.write(file, noise + "x".repeat(boundary - noise.length - 5) + "\nSTOR omp_welink.zip\r\n226 Transfer com");
-	const confirmation = new UploadConfirmation(0);
+	await Bun.write(
+		file,
+		noise +
+			"x".repeat(boundary - noise.length - 5) +
+			"\nSTOR omp_welink_1797327076176_101_103.zip\r\n226 Transfer com",
+	);
+	const confirmation = new UploadConfirmation(0, batchName);
 
 	expect(await confirmation.read(file)).toBe(false);
 	await fs.appendFile(file, "plete.\r\n");
@@ -232,11 +256,11 @@ it("distinguishes the masked GreeneTrans upload receipt from a data connection c
 	const prefix = "<MASK> <MASK> <MASK> <MASK> <MASK> ";
 	const start =
 		prefix +
-		"STOR omp_welink.zip\r\n" +
+		"STOR omp_welink_1797327076176_101_103.zip\r\n" +
 		prefix +
 		"150 <MASK> <MASK> <MASK> <MASK> <MASK> <MASK> data connection.\r\n";
 	const done = prefix + "226 Transfer complete.\r\n";
-	const confirmation = new UploadConfirmation(0);
+	const confirmation = new UploadConfirmation(0, batchName);
 	await Bun.write(file, start + prefix + "226 <MASK> data connection.\r\n");
 	expect(await confirmation.read(file)).toBe(false);
 	await fs.appendFile(file, start + done);

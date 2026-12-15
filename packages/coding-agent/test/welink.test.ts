@@ -394,7 +394,13 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 	const abort = new AbortController();
 	const commands: string[] = [];
 	const controls: Duplex[] = [];
-	const replies = ["550", "150\r\n226", "150\r\n226", "150\r\n226", "421", "550", "150\r\n226", "150"];
+	const a = "omp_welink_1797327076177_99_99.zip";
+	const b = "omp_welink_1797327076176_501_503.zip";
+	const list = (name: string, size: number) => `Size=${size};Modify=20261215173100;Type=file; ${name}\r\n`;
+	let listing = "";
+	let payload = "";
+	let reply = "150\r\n226";
+	let data: Duplex;
 	const receiving = Promise.withResolvers<Duplex>();
 	const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(home.path());
 	const dial = vi.spyOn(tls, "connect").mockImplementation(options => {
@@ -403,25 +409,33 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 			read() {},
 			write(chunk, _encoding, done) {
 				const verb = chunk.toString().split(/[ \r]/)[0];
-				commands.push(verb);
+				commands.push(verb === "RETR" || verb === "DELE" ? chunk.toString().trim() : verb);
+				if (verb === "MLSD" || verb === "RETR") {
+					const result = verb === "MLSD" ? "150\r\n226" : reply;
+					if (result === "150") receiving.resolve(data);
+					else {
+						data.push(verb === "MLSD" ? listing : chunk.toString().includes(b) ? "second" : payload);
+						data.push(null);
+					}
+					this.push(result + "\r\n");
+					done();
+					return;
+				}
 				const response: Record<string, string> = {
 					USER: "331",
 					PASS: "230",
 					PASV: "227 (10,0,0,1,4,1)",
 					DELE: "250",
 				};
-				this.push((verb === "RETR" ? replies.shift() : (response[verb] ?? "200")) + "\r\n");
+				this.push((response[verb] ?? "200") + "\r\n");
 				done();
 			},
 		});
 		if (control) {
 			controls.push(socket);
 			socket.push("220\r\n");
-		} else if (replies.length === 1) {
-			receiving.resolve(socket);
 		} else {
-			if (replies.length !== 7 && replies.length !== 6) socket.push("zip");
-			socket.push(null);
+			data = socket;
 		}
 		return Object.assign(socket, { setTimeout: () => socket }) as unknown as tls.TLSSocket;
 	});
@@ -434,48 +448,62 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 				saved.push(bytes.toString());
 			});
 		await poll();
-		await poll(); // Don't delete a potentially incomplete upload on the first empty transfer.
+		listing = list(a, 0);
+		await poll();
 		expect(saved).toEqual([]);
-		expect(commands).not.toContain("DELE");
+		expect(commands.some(c => c.startsWith("DELE"))).toBe(false);
 		await poll();
 		expect(saved).toEqual([""]);
+		// A gap in record IDs and an unrelated missing Size must not hold up either batch.
+		listing =
+			list(b, 6) +
+			"Type=file; omp_welink_1797327076178_120_120.zip\r\n" +
+			list("omp_welink.zip", 0) +
+			list(a + ".part", 0) +
+			list(a, 3);
+		payload = "zip";
+		await poll();
+		expect(saved).toEqual(["", "zip", "second"]);
+		expect(commands.filter(c => /^(RETR|DELE) /.test(c))).toEqual([
+			`RETR ${a}`,
+			`RETR ${a}`,
+			`DELE ${a}`,
+			`RETR ${a}`,
+			`DELE ${a}`,
+			`RETR ${b}`,
+			`DELE ${b}`,
+		]);
+		reply = "550";
 		await poll();
 		expect(controls).toHaveLength(1);
+		reply = "421";
 		await expect(poll()).rejects.toMatchObject({ diagnostic: "FTP_421" });
 		expect(stages.at(-1)).toBe("RETR");
 		expect(stages.join(" ")).not.toMatch(/user|secret|test\.invalid/);
 		expect(controls[0].destroyed).toBe(true);
-		await poll();
-		expect(saved).toEqual(["", "zip"]);
-		const login = ["USER", "PASS", "PBSZ", "PROT", "TYPE"];
-		const pollCommands = ["PASV", "RETR"];
-		expect(commands).toEqual([
-			...login,
-			...pollCommands,
-			...pollCommands,
-			...pollCommands,
-			"DELE",
-			...pollCommands,
-			"DELE",
-			...pollCommands,
-			...login,
-			...pollCommands,
-		]);
+		reply = "150\r\n226";
+		listing = list(a, 4);
+		await expect(poll()).rejects.toMatchObject({ diagnostic: "size-mismatch" });
+		expect(saved).toEqual(["", "zip", "second"]);
+		listing = list(a, 3);
 		await expect(
 			collect(abort.signal, () => {
 				throw new Error("disk full");
 			}),
 		).rejects.toThrow("disk full");
 		expect(stages.at(-1)).toBe("persist");
-		expect(commands.filter(verb => verb === "DELE")).toHaveLength(2);
-		expect(controls[1].destroyed).toBe(true);
+		expect(commands.filter(verb => verb.startsWith("DELE "))).toHaveLength(3);
+		expect(controls[2].destroyed).toBe(true);
+		await poll();
+		expect(commands.at(-1)).toBe(`DELE ${a}`);
+		reply = "150";
 		const active = poll();
-		const data = await receiving.promise;
+		await receiving.promise;
 		abort.abort();
 		await expect(active).rejects.toThrow();
-		expect(data.destroyed).toBe(true);
-		expect(controls[2].destroyed).toBe(true);
-		expect(saved).toEqual(["", "zip"]);
+		expect((await receiving.promise).destroyed).toBe(true);
+		expect(controls[3].destroyed).toBe(true);
+		expect(saved).toEqual(["", "zip", "second", "zip"]);
 	} finally {
 		abort.abort();
 		dial.mockRestore();

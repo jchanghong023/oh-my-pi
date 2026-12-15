@@ -1,8 +1,24 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import * as tls from "node:tls";
+import { parseBatchName } from "./batch-name";
 
-const FILE = "omp_welink.zip";
+function batches(listing: Buffer) {
+	const files: { name: string; first: number; size: number }[] = [];
+	for (const line of listing.toString("latin1").split(/\r?\n/)) {
+		const split = line.indexOf(" ");
+		if (split < 0) continue;
+		const name = line.slice(split + 1);
+		const batch = parseBatchName(name);
+		if (!batch) continue;
+		const facts = line.slice(0, split);
+		if (!/(?:^|;)type=file;/i.test(facts)) continue;
+		const size = Number(/(?:^|;)size=([0-9]+);/i.exec(facts)?.[1]);
+		if (!Number.isSafeInteger(size)) continue;
+		files.push({ name, first: batch.first, size });
+	}
+	return files.sort((a, b) => a.first - b.first);
+}
 
 export class WeLinkInboxError extends Error {
 	constructor(
@@ -110,52 +126,59 @@ async function login(signal: AbortSignal, report: ReportStage): Promise<Session>
 /** One collector per inbox. Its abort signal owns both the idle control socket and any active transfer. */
 export function createCollector(report: ReportStage = () => {}) {
 	let session: Session | undefined;
-	let previousEmpty = false;
+	let previousEmpty: string | undefined;
 	return async (signal: AbortSignal, save: (bytes: Buffer) => void | Promise<void>) => {
 		signal.throwIfAborted();
+		const empty = previousEmpty;
+		previousEmpty = undefined;
 		if (!session?.control.readable || !session.control.writable) {
 			session?.control.destroy();
 			session = await login(signal, report);
 		}
 		const { host, command } = session;
-		let data: tls.TLSSocket | undefined;
-		try {
+		async function transfer(request: string) {
+			signal.throwIfAborted();
 			const pasv = await command("PASV", 227);
 			const match = pasv.match(/(?:\d+,){4}(\d+),(\d+)/);
 			if (!match || +match[1] > 255 || +match[2] > 255)
 				throw new WeLinkInboxError("invalid-reply", "Invalid PASV reply");
 			// Ignore the advertised IP. Only the port is reachable through the intranet gateway.
 			report("data-connect");
-			data = connect(host, +match[1] * 256 + +match[2], signal);
-			const payload = receive(data).catch((error: unknown) => ({ error }));
-			const start = await command("RETR " + FILE, 125, 150, 550);
-			if (start.startsWith("550")) {
-				previousEmpty = false;
-				return;
+			const data = connect(host, +match[1] * 256 + +match[2], signal);
+			try {
+				const payload = receive(data).catch((error: unknown) => ({ error }));
+				const start = await command(request, 125, 150, ...(request === "MLSD" ? [] : [550]));
+				if (start.startsWith("550")) return;
+				report("transfer");
+				const [bytes] = await Promise.all([payload, command("", 226)]);
+				if ("error" in bytes) throw bytes.error;
+				signal.throwIfAborted();
+				return bytes;
+			} finally {
+				data.destroy();
 			}
-			report("transfer");
-			const [bytes] = await Promise.all([payload, command("", 226)]);
-			if ("error" in bytes) throw bytes.error;
-			signal.throwIfAborted();
-			// A producer may still be filling the file. Confirm on the next complete transfer.
-			if (!bytes.length && !previousEmpty) {
-				previousEmpty = true;
-				return;
+		}
+		try {
+			const listing = await transfer("MLSD");
+			if (!listing) return;
+			for (const { name, size } of batches(listing)) {
+				const bytes = await transfer("RETR " + name);
+				if (!bytes) return;
+				if (bytes.length !== size) throw new WeLinkInboxError("size-mismatch", "GreenTrans file size changed");
+				if (!bytes.length && empty !== name) {
+					previousEmpty = name;
+					return;
+				}
+				report("persist");
+				await save(bytes);
+				signal.throwIfAborted();
+				await command("DELE " + name, 250);
 			}
-			previousEmpty = false;
-			// Only acknowledge the remote file after durable local acceptance.
-			report("persist");
-			await save(bytes);
-			signal.throwIfAborted();
-			await command("DELE " + FILE, 250);
 		} catch (error) {
-			// A failed transfer can leave unread replies. Start clean on the next tick.
-			previousEmpty = false;
+			// Failed transfers can leave unread replies on the control connection.
 			session.control.destroy();
 			session = undefined;
 			throw error;
-		} finally {
-			data?.destroy();
 		}
 	};
 }

@@ -43,8 +43,19 @@ OMP MUST 仅为 Windows 11 x64 提供黄区转发，命令只支持 start、stop
 - **WHEN** 记录 101、102 已待发，停机期间新增 103，重启后新增 104
 - **THEN** 恢复同账号同群的 101、102，跳过 103，再处理 104，不跨账号或群发送
 
+### Requirement: 批次文件名与重试
+黄区 MUST 使用 `omp_welink_{timestampMs}_{firstRecordId}_{lastRecordId}.zip`。timestampMs 取首次封包时的 13 位 Unix 毫秒，首尾字段取按升序排列的第一条和最后一条 RECORD_ID，均为无前导零的十进制正整数。首次上传前将文件名写入现有待发记录并保存原包。内部归档格式保持不变。
+
+#### Scenario: 同一毫秒封包
+- **WHEN** 两批记录分别为 101 至 103 和单条 104，封包时间均为 1797213600123
+- **THEN** 分别上传 `omp_welink_1797213600123_101_103.zip` 和 `omp_welink_1797213600123_104_104.zip`
+
+#### Scenario: 上传确认超时后重启
+- **WHEN** 已封包批次没有确认
+- **THEN** 复用已保存的文件名和原始字节，其他文件的 STOR 成功不能确认本批
+
 ### Requirement: 单向上传
-服务 MUST 按原脚本格式生成 omp_welink.zip 并串行上传，以本地 GreeneTrans 结果为终点，无内网状态或回执。
+服务 MUST 按上述命名规则生成 ZIP 并串行上传，以本地 GreeneTrans 结果为终点，无内网状态或回执。
 
 #### Scenario: 文本和附件混发
 - **WHEN** 一批含文本、可用图片和缺失文件

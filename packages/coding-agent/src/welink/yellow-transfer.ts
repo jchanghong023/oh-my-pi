@@ -127,10 +127,10 @@ export async function messageZip(account: string, messages: Message[]) {
 	return encodeArchive("zip", entries);
 }
 
-function scanLine(line: string, target: boolean) {
+function scanLine(line: string, target: boolean, filename: string) {
 	// A new data command or an abort can take over the next 226 reply.
 	const command = /\b(STOR|STOU|RETR|LIST|NLST|MLSD|APPE|ABOR)(?=\s|$)(?:[ \t]+(\S+))?/.exec(line);
-	if (command) target = command[1] === "STOR" && command[2] === "omp_welink.zip";
+	if (command) target = command[1] === "STOR" && command[2] === filename;
 	if (/\b[45]\d\d[ -]/.test(line)) target = false;
 	return target ? (line.includes("226 Transfer complete.") ? "complete" : "target") : undefined;
 }
@@ -138,7 +138,10 @@ function scanLine(line: string, target: boolean) {
 export class UploadConfirmation {
 	#target = false;
 	#partial = "";
-	constructor(private offset: number) {}
+	constructor(
+		private offset: number,
+		private readonly filename: string,
+	) {}
 
 	async read(log: string) {
 		const file = Bun.file(log);
@@ -150,7 +153,7 @@ export class UploadConfirmation {
 			this.offset = end;
 			let start = 0;
 			for (let newline = chunk.indexOf("\n"); newline >= 0; newline = chunk.indexOf("\n", start)) {
-				const result = scanLine(chunk.slice(start, newline), this.#target);
+				const result = scanLine(chunk.slice(start, newline), this.#target, this.filename);
 				if (result === "complete") return true;
 				this.#target = result === "target";
 				start = newline + 1;
@@ -158,7 +161,7 @@ export class UploadConfirmation {
 			this.#partial = chunk.slice(start);
 		}
 		// A writer can leave the latest line unterminated. Keep it for the next poll.
-		return scanLine(this.#partial, this.#target) === "complete";
+		return scanLine(this.#partial, this.#target, this.filename) === "complete";
 	}
 }
 
@@ -179,7 +182,7 @@ export async function upload(tool: string, zip: string, log: string, env: Record
 		timeout: 30000,
 	});
 	if ((await proc.exited) !== 0) throw new TransferError("GreeneTrans 上传工具失败或超时");
-	const confirmation = new UploadConfirmation(offset);
+	const confirmation = new UploadConfirmation(offset, path.basename(zip));
 	const end = performance.now() + 180000;
 	while (performance.now() < end) {
 		if (await confirmation.read(log)) return;
