@@ -147,6 +147,7 @@ omp
 }
 ```
 
+如果要使用 Ascend 模型，请先设置 Windows 用户环境变量 `ASCEND_API_KEY`。
 **启动**。重开终端，进入项目目录。
 
 ```powershell
