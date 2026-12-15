@@ -12,17 +12,20 @@ export interface Message {
 	files: string;
 }
 
+/** Only absent or explicitly empty lists are safe for plain-text commands. */
 export function attachment(files: string) {
 	if (!files) return;
 	try {
 		const raw = Buffer.from(files, "base64");
 		const decoded = raw[0] === 31 && raw[1] === 139 ? Bun.gunzipSync(raw) : raw;
 		const parsed = JSON.parse(new TextDecoder().decode(decoded));
+		if (Array.isArray(parsed) && !parsed.length) return;
 		const info = Array.isArray(parsed) ? parsed[0] : parsed;
 		if (info && typeof info === "object") return info as Record<string, unknown>;
 	} catch {
-		/* Ordinary text records may carry an empty FILELIST. */
+		// Unknown metadata must not turn a caption into a command.
 	}
+	return null;
 }
 
 const cachePath = /(^|[\\/])(ReceiveFiles|originalImgfiles)([\\/]|$)/i;
@@ -54,28 +57,30 @@ async function cachedFile(account: string, info: Record<string, unknown>, name: 
 		direct ??= match;
 	}
 	if (!name && direct) name = path.basename(direct.file);
-	if (!name && !md5) return;
+	// Filenames are not unique across chats. Never guess a file from another cache.
+	if (!md5) return direct;
 	const names = new Set([name.toLowerCase()]);
-	if (md5)
-		for (const ext of path.extname(name) ? [path.extname(name)] : [".jpg", ".png", ".gif", ".webp"])
-			names.add((md5 + ext).toLowerCase());
-	let best: CachedFile | undefined;
+	for (const ext of path.extname(name) ? [path.extname(name)] : [".jpg", ".png", ".gif", ".webp"])
+		names.add((md5 + ext).toLowerCase());
+
 	for await (const entry of new Bun.Glob("**/*").scan({ cwd: root, onlyFiles: true, followSymlinks: false })) {
 		if (!cachePath.test(entry) || !names.has(path.basename(entry).toLowerCase())) continue;
 		if (direct && !originalPath.test(entry)) continue;
 		const found = await local(path.join(root, entry));
-		if (found && (!best || (found.original !== best.original ? found.original : found.size > best.size))) {
-			best = found;
-		}
+		if (!found || found.size > 128 * 1024 * 1024) continue;
+		const hash = new Bun.CryptoHasher("md5");
+		for await (const chunk of Bun.file(found.file).stream()) hash.update(chunk);
+		if (hash.digest("hex") === md5.toLowerCase()) return found;
 	}
-	return best ?? direct;
+	return direct;
 }
 
 export async function resolveAttachment(account: string, { text, files }: Pick<Message, "text" | "files">) {
 	const info = attachment(files);
 	if (!info) return;
 	const descriptor = text.match(/\/:um_begin\{(.*?)\}\/:um_end/s)?.[1];
-	const md5 = descriptor?.match(/md5:\s*([a-f0-9]{32})/i)?.[1];
+	const md5 =
+		String(info.file_md5 ?? "").match(/^[a-f0-9]{32}$/i)?.[0] ?? descriptor?.match(/md5:\s*([a-f0-9]{32})\b/i)?.[1];
 	const name = path.win32
 		.basename(String(info.file_name || info.file_real_save_name || descriptor?.split("|")[3] || ""))
 		.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
@@ -88,7 +93,8 @@ export async function resolveAttachment(account: string, { text, files }: Pick<M
 export async function messageZip(account: string, messages: Message[]) {
 	const entries = new Map<string, string | Uint8Array>();
 	const lines: string[] = [];
-	let size = 0;
+	// Leave room for the transcript and ZIP headers even with incompressible files.
+	let size = messages.reduce((bytes, m) => bytes + Buffer.byteLength(m.text) + 128, 256);
 	for (const { id, time, text, files } of messages) {
 		const stamp = "[" + format(time, "yyyy-MM-dd HH:mm:ss") + "]";
 		const file = await resolveAttachment(account, { text, files });
@@ -102,10 +108,13 @@ export async function messageZip(account: string, messages: Message[]) {
 			lines.push(label + "未取到本地文件" + (name ? "（" + name + "）" : ""));
 			continue;
 		}
-		size += found.size;
-		if (found.size > 128 * 1024 * 1024 || size > 256 * 1024 * 1024)
-			throw new TransferError("附件超出内网收件大小限制");
 		const member = "files/" + id + "_" + (name || path.basename(found.file));
+		const cost = found.size + 3 * Buffer.byteLength(member) + 76;
+		if (found.size > 128 * 1024 * 1024 || size + cost > 256 * 1024 * 1024 || entries.size >= 9999) {
+			lines.push(label + "附件超出内网收件大小限制，已跳过（" + name + "）");
+			continue;
+		}
+		size += cost;
 		entries.set(member, await Bun.file(found.file).bytes());
 		lines.push(label + member);
 	}

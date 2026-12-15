@@ -29,8 +29,8 @@ export class YellowCommands {
 	): Promise<string | undefined> {
 		const text = record.text.trim();
 		const command = /^\/(help|pwd|list|move|status|stop|new)(?=\s|$)/.exec(text)?.[0];
-		if (!command || attachment(record.files)) return;
-		if (command !== "/move" && text !== command) return command + " 不接受参数";
+		if (!command || attachment(record.files) !== undefined) return;
+		if (command !== "/move" && text !== command) return command + " 不接受参数，用法：" + command;
 		const { session, sessionManager } = mode;
 		const cwd = sessionManager.getCwd();
 		const busy = () => pending || mode.hasPendingSubmission() || !session.isGoalQueueIdle();
@@ -54,7 +54,9 @@ export class YellowCommands {
 					"任务：" + (busy() ? "忙碌" : "空闲"),
 				].join("\n");
 			case "/stop":
-				if (!session.isRunActive && !session.isStreaming) return "当前没有运行中的主任务";
+				if (pending) mode.yellowChat?.clear?.();
+				if (!session.isRunActive && !session.isStreaming)
+					return pending ? "已取消待提交的群消息" : "当前没有运行中的主任务";
 				mode.yellowChat?.cancelAnswer?.();
 				if (mode.eventController.isAwaitingAsyncWork()) {
 					await mode.eventController.stopAwaitingAsyncWork();
@@ -73,8 +75,8 @@ export class YellowCommands {
 				if (!number) return "用法：/move 正整数编号";
 				const dir = this.#directories[Number(number) - 1];
 				if (!dir || !path.isAbsolute(dir)) return "编号无效，请先发送 /list";
-				if (dir === cwd) return "已在当前目录\n" + cwd;
 				if (busy()) return "当前忙碌，请先停止任务或等待完成";
+				if (dir === cwd) return "已在当前目录\n" + cwd;
 				if (!(await directoryExists(dir))) return "目录不存在或不可访问";
 				if (!current() || busy()) return "未切换目录";
 				await mode.handleMoveCommand(dir);

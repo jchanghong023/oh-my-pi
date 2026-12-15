@@ -110,6 +110,7 @@ async function login(signal: AbortSignal, report: ReportStage): Promise<Session>
 /** One collector per inbox. Its abort signal owns both the idle control socket and any active transfer. */
 export function createCollector(report: ReportStage = () => {}) {
 	let session: Session | undefined;
+	let previousEmpty = false;
 	return async (signal: AbortSignal, save: (bytes: Buffer) => void | Promise<void>) => {
 		signal.throwIfAborted();
 		if (!session?.control.readable || !session.control.writable) {
@@ -128,12 +129,20 @@ export function createCollector(report: ReportStage = () => {}) {
 			data = connect(host, +match[1] * 256 + +match[2], signal);
 			const payload = receive(data).catch((error: unknown) => ({ error }));
 			const start = await command("RETR " + FILE, 125, 150, 550);
-			if (start.startsWith("550")) return;
+			if (start.startsWith("550")) {
+				previousEmpty = false;
+				return;
+			}
 			report("transfer");
 			const [bytes] = await Promise.all([payload, command("", 226)]);
 			if ("error" in bytes) throw bytes.error;
 			signal.throwIfAborted();
-			if (!bytes.length) throw new WeLinkInboxError("empty-file", "GreenTrans returned an empty file");
+			// A producer may still be filling the file. Confirm on the next complete transfer.
+			if (!bytes.length && !previousEmpty) {
+				previousEmpty = true;
+				return;
+			}
+			previousEmpty = false;
 			// Only acknowledge the remote file after durable local acceptance.
 			report("persist");
 			await save(bytes);
@@ -141,6 +150,7 @@ export function createCollector(report: ReportStage = () => {}) {
 			await command("DELE " + FILE, 250);
 		} catch (error) {
 			// A failed transfer can leave unread replies. Start clean on the next tick.
+			previousEmpty = false;
 			session.control.destroy();
 			session = undefined;
 			throw error;

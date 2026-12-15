@@ -205,6 +205,7 @@ it("discards broken and unsupported ZIPs and sends nested supported files in one
 			delivered();
 		}),
 	);
+	inbox.enqueue(Buffer.alloc(0));
 	inbox.enqueue(Buffer.from("broken"));
 	inbox.enqueue(Buffer.from(await encodeArchive("zip", [["no.bin", "ignore"]])));
 	inbox.enqueue(
@@ -308,7 +309,7 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 	const abort = new AbortController();
 	const commands: string[] = [];
 	const controls: Duplex[] = [];
-	const replies = ["550", "150\r\n226", "421", "550", "150\r\n226", "150"];
+	const replies = ["550", "150\r\n226", "150\r\n226", "150\r\n226", "421", "550", "150\r\n226", "150"];
 	const receiving = Promise.withResolvers<Duplex>();
 	const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(home.path());
 	const dial = vi.spyOn(tls, "connect").mockImplementation(options => {
@@ -334,7 +335,7 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 		} else if (replies.length === 1) {
 			receiving.resolve(socket);
 		} else {
-			socket.push("zip");
+			if (replies.length !== 7 && replies.length !== 6) socket.push("zip");
 			socket.push(null);
 		}
 		return Object.assign(socket, { setTimeout: () => socket }) as unknown as tls.TLSSocket;
@@ -348,6 +349,11 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 				saved.push(bytes.toString());
 			});
 		await poll();
+		await poll(); // Don't delete a potentially incomplete upload on the first empty transfer.
+		expect(saved).toEqual([]);
+		expect(commands).not.toContain("DELE");
+		await poll();
+		expect(saved).toEqual([""]);
 		await poll();
 		expect(controls).toHaveLength(1);
 		await expect(poll()).rejects.toMatchObject({ diagnostic: "FTP_421" });
@@ -355,12 +361,15 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 		expect(stages.join(" ")).not.toMatch(/user|secret|test\.invalid/);
 		expect(controls[0].destroyed).toBe(true);
 		await poll();
-		expect(saved).toEqual(["zip"]);
+		expect(saved).toEqual(["", "zip"]);
 		const login = ["USER", "PASS", "PBSZ", "PROT", "TYPE"];
 		const pollCommands = ["PASV", "RETR"];
 		expect(commands).toEqual([
 			...login,
 			...pollCommands,
+			...pollCommands,
+			...pollCommands,
+			"DELE",
 			...pollCommands,
 			"DELE",
 			...pollCommands,
@@ -373,7 +382,7 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 			}),
 		).rejects.toThrow("disk full");
 		expect(stages.at(-1)).toBe("persist");
-		expect(commands.filter(verb => verb === "DELE")).toHaveLength(1);
+		expect(commands.filter(verb => verb === "DELE")).toHaveLength(2);
 		expect(controls[1].destroyed).toBe(true);
 		const active = poll();
 		const data = await receiving.promise;
@@ -381,7 +390,7 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 		await expect(active).rejects.toThrow();
 		expect(data.destroyed).toBe(true);
 		expect(controls[2].destroyed).toBe(true);
-		expect(saved).toEqual(["zip"]);
+		expect(saved).toEqual(["", "zip"]);
 	} finally {
 		abort.abort();
 		dial.mockRestore();

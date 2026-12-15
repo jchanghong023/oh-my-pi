@@ -24,6 +24,7 @@ export class ChatBatch {
 	readonly messages: Message[] = [];
 	#submitting = false;
 	#last = 0;
+	#retryAt = 0;
 
 	append(records: Message[], now: number) {
 		for (const record of records) {
@@ -33,7 +34,7 @@ export class ChatBatch {
 		}
 	}
 	ready(now: number) {
-		return !this.#submitting && this.messages.length > 0 && now - this.#last >= 2000;
+		return !this.#submitting && this.messages.length > 0 && now >= this.#retryAt && now - this.#last >= 2000;
 	}
 	async submit(mode: InteractiveMode, account: string, valid: () => boolean) {
 		this.#submitting = true;
@@ -43,6 +44,7 @@ export class ChatBatch {
 		// later batches can steer it, and never release a newer batch on settlement.
 		const delivered = () => {
 			admitted = true;
+			this.#retryAt = 0;
 			this.messages.splice(0, records.length);
 			this.#submitting = false;
 		};
@@ -58,7 +60,10 @@ export class ChatBatch {
 				mode.showStatus("WeLink 收到新消息");
 			});
 		} catch {
-			if (!admitted && valid()) mode.showWarning("WeLink 输入暂未接纳，稍后重试");
+			if (!admitted && valid()) {
+				if (!this.#retryAt) mode.showWarning("WeLink 输入暂未接纳，稍后重试");
+				this.#retryAt = Date.now() + 10000;
+			}
 		} finally {
 			if (!admitted) this.#submitting = false;
 		}

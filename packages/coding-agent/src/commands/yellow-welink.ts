@@ -25,6 +25,7 @@ interface Status {
 	token: string;
 	pid: number;
 	phase: string;
+	groupName?: string;
 	pending: number;
 	lastMessage?: string;
 	lastUpload?: string;
@@ -80,7 +81,13 @@ async function serve(token: string, ready: string) {
 		let cursor = initialHistory.tail;
 		let sealed = batch.ids.length > 0;
 		if (!sealed) await fs.rm(zip, { force: true });
-		const state: Status = { token, pid: process.pid, phase: "运行中", pending: batch.ids.length };
+		const state: Status = {
+			token,
+			pid: process.pid,
+			phase: "运行中",
+			groupName: initialHistory.groupName,
+			pending: batch.ids.length,
+		};
 		let previous = "";
 		async function publish() {
 			state.pending = batch.ids.length;
@@ -113,6 +120,7 @@ async function serve(token: string, ready: string) {
 							throw new TransferError("WeLink 账号或群已变更，等待原账号和群恢复");
 						}
 						history = reopened;
+						state.groupName = reopened.groupName;
 						client = pid;
 					}
 				}
@@ -259,7 +267,7 @@ async function manage(action: string | undefined) {
 	}
 	const count = owned ? state?.pending : (await load<Pending>(pendingFile))?.ids.length;
 	console.log(owned ? `${state?.phase} PID ${state?.pid}` : "未运行，使用 omp yellow-welink start 启动");
-	console.log("群聊 redomp    待发 " + (count ?? 0) + " 条");
+	console.log(`群聊 ${state?.groupName ?? "redomp"}    待发 ${count ?? 0} 条`);
 	if (action === "status") {
 		console.log(
 			`最近消息 ${state?.lastMessage ?? "无"}\n最近上传 ${state?.lastUpload ?? "无"}\n当前错误 ${state?.error ?? "无"}`,

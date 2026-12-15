@@ -13,7 +13,7 @@ import * as history from "../src/welink/yellow-history";
 import * as replies from "../src/welink/yellow-reply";
 import * as transfer from "../src/welink/green-trans";
 import { mainChatSender, startWeLink } from "../src/welink";
-import { installReplyFormat, startYellowChat, watchFinalAnswers } from "../src/welink/yellow-chat";
+import { ChatBatch, installReplyFormat, startYellowChat, watchFinalAnswers } from "../src/welink/yellow-chat";
 import { useModeHarness } from "./helpers/tcodingagen19";
 import { withEnv } from "./helpers/Ucodingagen4";
 
@@ -54,10 +54,14 @@ describe("WeLink main chat", () => {
 		expect(results[2]).toContain(h.model.id);
 		expect(results[3]).toContain("没有运行");
 		expect(results[4]).toContain("不接受参数");
+		expect(results[4]).toContain("用法：/new");
 		expect(results[5]).toContain("/list");
 		expect(h.session.sessionId).toBe(id);
-		texts.push("/new");
+		texts.push("待取消", "/stop");
 		await h.term.waitFor(() => send.mock.calls.length >= 7, 3000);
+		expect(send.mock.calls[6][3]).toContain("已取消待提交");
+		texts.push("/new");
+		await h.term.waitFor(() => send.mock.calls.length >= 8, 3000);
 		expect(h.session.sessionId).not.toBe(id);
 		expect(h.mode.yellowChat?.on).toBe(true);
 		expect(mock.calls).toHaveLength(0);
@@ -65,7 +69,8 @@ describe("WeLink main chat", () => {
 		texts.push("/new");
 		await h.term.waitFor(() => mock.calls.length === 1, 5000);
 		expect(JSON.stringify(mock.calls[0].context.messages)).toContain("/new");
-		expect(send.mock.calls).toHaveLength(7);
+		expect(send.mock.calls).toHaveLength(8);
+		expect(JSON.stringify(mock.calls[0].context.messages)).not.toContain("待取消");
 	}, 15000);
 
 	it("rejects /new while running and interrupts the active answer with /stop", async () => {
@@ -82,15 +87,20 @@ describe("WeLink main chat", () => {
 		}).stream;
 		await h.mode.init({ suppressWelcomeIntro: true });
 		const commands = new YellowCommands(["test"]);
-		const run = (text: string) => commands.run(h.mode, { id: 1, time: 0, text, files: "" }, false, () => true);
+		const clear = vi.fn();
+		h.mode.yellowChat = { on: true, command() {}, clear };
+		const run = (text: string, files = "") => commands.run(h.mode, { id: 1, time: 0, text, files }, true, () => true);
 		const task = h.session.prompt("working");
 		try {
 			await started.promise;
 			expect(await run("/status")).toContain("忙碌");
 			expect(await run("/new")).toContain("忙碌");
+			expect(await run("/stop", Buffer.from("[{").toString("base64"))).toBeUndefined();
+			expect(clear).not.toHaveBeenCalled();
 			const stopping = run("/stop");
 			finish.resolve();
 			expect(await stopping).toContain("已中断");
+			expect(clear).toHaveBeenCalledTimes(1);
 		} finally {
 			finish.resolve();
 			await task;
@@ -111,7 +121,10 @@ describe("WeLink main chat", () => {
 			].join("\n"),
 		);
 		const projects = await listing.listRecentProjects(Infinity, { sessionsRoot });
-		vi.spyOn(listing, "listRecentProjects").mockResolvedValueOnce(projects).mockResolvedValue([]);
+		vi.spyOn(listing, "listRecentProjects")
+			.mockResolvedValueOnce(projects)
+			.mockResolvedValueOnce([{ ...projects[0], cwd: h.dir }])
+			.mockResolvedValue([]);
 		const move = vi.spyOn(h.mode, "handleMoveCommand").mockResolvedValue(undefined);
 		const commands = new YellowCommands(["test"]);
 		const run = (text: string, pending = false, files = "") =>
@@ -125,8 +138,37 @@ describe("WeLink main chat", () => {
 		await run("/move 1");
 		expect(move).toHaveBeenCalledWith(dir);
 		await run("/list");
+		expect(await run("/move 1", true)).toContain("忙碌");
+		expect(await run("/move 1")).toContain("已在当前目录");
+		await run("/list");
 		await run("/move 1");
 		expect(move).toHaveBeenCalledTimes(1);
+	});
+
+	it("backs off rejected chat inputs, warns once and resumes after admission", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const warn = vi.spyOn(h.mode, "showWarning");
+		const prompt = vi
+			.spyOn(h.session, "prompt")
+			.mockRejectedValueOnce(new Error("offline"))
+			.mockRejectedValueOnce(new Error("offline"))
+			.mockImplementationOnce(async (_, options) => {
+				options?.onGoalQueueDelivered?.();
+				return true;
+			});
+		const batch = new ChatBatch();
+		batch.append([{ id: 1, time: 0, files: "", text: "retry" }], 0);
+		const submit = () => batch.submit(h.mode, h.dir, () => true);
+		await submit();
+		expect(batch.ready(Date.now() + 1000)).toBe(false);
+		expect(batch.ready(Date.now() + 10000)).toBe(true);
+		await submit();
+		expect(warn).toHaveBeenCalledTimes(1);
+		await submit();
+		expect(prompt).toHaveBeenCalledTimes(3);
+		expect(batch.messages).toHaveLength(0);
+		batch.append([{ id: 2, time: 0, files: "", text: "new" }], 0);
+		expect(batch.ready(2000)).toBe(true);
 	});
 
 	it("adds a single request-only developer message while WeLink takeover is on", async () => {

@@ -6,7 +6,7 @@ import * as locks from "@oh-my-pi/pi-utils/file-lock";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { readServiceStatus } from "../src/commands/yellow-welink";
 import { tryAcquireWeLinkLock } from "../src/welink/yellow-history";
-import { messageZip, UploadConfirmation } from "../src/welink/yellow-transfer";
+import { messageZip, resolveAttachment, UploadConfirmation } from "../src/welink/yellow-transfer";
 
 it("keeps ordered text and cached images in one receiver-compatible batch without attaching arbitrary paths", async () => {
 	await using tmp = await TempDir.create();
@@ -20,7 +20,7 @@ it("keeps ordered text and cached images in one receiver-compatible batch withou
 	}
 	const bytes = await messageZip(root, [
 		{ id: 101, time, text: "请分析", files: "" },
-		{ id: 102, time, text: "", files: files("截图.png") },
+		{ id: 102, time, text: "", files: files("截图.png", path.join(root, "ReceiveFiles", "截图.png")) },
 		{ id: 103, time, text: "", files: files("private.txt", outside) },
 	]);
 	const archive = await openArchive({ bytes, format: "zip" });
@@ -52,13 +52,62 @@ it("packs the cached original and falls back to the referenced thumbnail when no
 			id: 101 + index,
 			time,
 			text: "",
-			files: Buffer.from(JSON.stringify([{ file_name: path.basename(file_path), file_path }])).toString("base64"),
+			files: Buffer.from(
+				JSON.stringify([
+					{ file_name: path.basename(file_path), file_path, file_md5: Bun.MD5.hash("original", "hex") },
+				]),
+			).toString("base64"),
 		})),
 	);
 	const archive = await openArchive({ bytes, format: "zip" });
 	const decoder = new TextDecoder();
 	expect(decoder.decode((await archive.readFile("files/101_photo.png")).bytes)).toBe("original");
 	expect(decoder.decode((await archive.readFile("files/102_preview.png")).bytes)).toBe("preview");
+});
+
+it("does not guess a file from another chat by name or size", async () => {
+	await using tmp = await TempDir.create();
+	const root = tmp.path();
+	const first = path.join(root, "A", "ReceiveFiles", "photo.png");
+	const second = path.join(root, "B", "ReceiveFiles", "photo.png");
+	const files = Buffer.from(JSON.stringify([{ file_name: "photo.png" }])).toString("base64");
+	const find = (text = "") => resolveAttachment(root, { text, files });
+	await Bun.write(second, "unrelated larger file");
+	expect((await find())?.found).toBeUndefined();
+	await Bun.write(first, "right");
+	expect((await find())?.found).toBeUndefined();
+	const text = "/:um_begin{md5:" + Bun.MD5.hash("right", "hex") + "}/:um_end";
+	expect((await find(text))?.found?.file).toBe(await fs.realpath(first));
+	await fs.rm(first);
+	expect((await find(text))?.found).toBeUndefined();
+});
+
+it("skips oversized attachments and still forwards later text and files", async () => {
+	await using tmp = await TempDir.create();
+	const root = tmp.path();
+	const file = async (id: number, name: string) => {
+		const file_path = path.join(root, "ReceiveFiles", name);
+		await Bun.write(file_path, "ok");
+		if (id === 1) await fs.truncate(file_path, 128 * 1024 * 1024 + 1);
+		return {
+			id,
+			time: 1,
+			text: "",
+			files: Buffer.from(JSON.stringify([{ file_name: name, file_path }])).toString("base64"),
+		};
+	};
+	const bytes = await messageZip(root, [
+		await file(1, "big.pdf"),
+		{ id: 2, time: 1, text: "later", files: "" },
+		await file(3, "small.txt"),
+	]);
+	const archive = await openArchive({ bytes, format: "zip" });
+	const paths = [...archive.indexEntries()].map(e => e.path);
+	expect(paths).toContain("files/3_small.txt");
+	expect(paths).not.toContain("files/1_big.pdf");
+	const text = new TextDecoder().decode((await archive.readFile(paths.find(p => p.endsWith(".md"))!)).bytes);
+	expect(text).toContain("已跳过（big.pdf）");
+	expect(text).toContain("later");
 });
 
 it("reports access denial as contention only if a machine lease actually exists", async () => {
@@ -87,8 +136,14 @@ it("does not recognize the previous status as owned while the next service initi
 	if (!lock) throw new Error("Could not acquire a new service lease");
 	try {
 		expect((await readServiceStatus(file)).owned).toBe(false);
-		await Bun.write(file, JSON.stringify({ token: "next", pid: 12, phase: "正在启动", pending: 0 }));
-		expect(await readServiceStatus(file)).toMatchObject({ owned: true, state: { token: "next", pid: 12 } });
+		await Bun.write(
+			file,
+			JSON.stringify({ token: "next", pid: 12, groupName: "Red_OMP", phase: "正在启动", pending: 0 }),
+		);
+		expect(await readServiceStatus(file)).toMatchObject({
+			owned: true,
+			state: { token: "next", pid: 12, groupName: "Red_OMP" },
+		});
 	} finally {
 		lock.release();
 	}
