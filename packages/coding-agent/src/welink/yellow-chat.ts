@@ -173,8 +173,10 @@ export function watchFinalAnswers(
 	return {
 		cancel() {
 			// Esc ends a paused run with its last normal answer, not an aborted message.
+			const waiting = pending !== undefined;
 			generation = undefined;
 			pending = undefined;
+			return waiting;
 		},
 		[Symbol.dispose]() {
 			unsubscribe();
@@ -211,8 +213,9 @@ export async function startYellowChat(mode: InteractiveMode) {
 		cleanup.defer(() => history.close());
 		if (signal.aborted) return;
 		const { account, group } = history;
-		let cursor = history.tail;
-		let generation = session.sessionTransitionGeneration;
+		let cursor: number | undefined = history.tail;
+		let sessionId = mode.sessionManager.getSessionId();
+		let cwd = mode.sessionManager.getCwd();
 		let batch = new ChatBatch();
 		let connected = true;
 		let takeover: YellowCommands | null = null;
@@ -295,21 +298,21 @@ export async function startYellowChat(mode: InteractiveMode) {
 			),
 		);
 		function resetInput() {
-			cursor = history.tail;
-			generation = session.sessionTransitionGeneration;
+			sessionId = mode.sessionManager.getSessionId();
+			cwd = mode.sessionManager.getCwd();
 			batch = new ChatBatch();
+			cursor = undefined;
+			if (connected) cursor = history.tail;
 			refresh();
 		}
 		// Capture the new baseline at the switch, before the next polling tick.
 		cleanup.defer(
 			session.onBeforeSessionSwitchHooks(() => ({
 				commit() {
-					if (connected) {
-						try {
-							resetInput();
-						} catch {
-							pause();
-						}
+					try {
+						resetInput();
+					} catch {
+						pause();
 					}
 				},
 				rollback() {},
@@ -340,11 +343,19 @@ export async function startYellowChat(mode: InteractiveMode) {
 							mode.showStatus(`WeLink 已恢复 ${history.groupName} 群 ${group}`);
 						}
 					}
-					if (!connected || signal.aborted || session.isSessionTransitioning) continue;
-					if (generation !== session.sessionTransitionGeneration) resetInput();
+					if (signal.aborted || session.isSessionTransitioning) continue;
+					// A rejected switch also increments the transition counter. Only a committed
+					// switch (above), fork or project move can invalidate the input baseline.
+					if (sessionId !== mode.sessionManager.getSessionId() || cwd !== mode.sessionManager.getCwd())
+						resetInput();
+					if (!connected) continue;
+					if (cursor === undefined) {
+						cursor = history.tail;
+						mode.showWarning("WeLink 切换会话时无法确定收件位置，可能跳过了群消息，请重新发送");
+					}
+					const origin = session.sessionTransitionGeneration;
 					const ids = history.after(cursor);
 					if (ids.length) {
-						const origin = generation;
 						for (const record of history.messages(ids)) {
 							if (!active(origin) || !connected) break;
 							cursor = record.id;
@@ -365,7 +376,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 					warned = false;
 					if (!batch.ready(Date.now()) || (!session.isStreaming && mode.hasPendingSubmission())) continue;
 					const pending = batch;
-					const valid = () => active(generation) && connected && pending === batch;
+					const valid = () => active(origin) && connected && pending === batch;
 					void pending.submit(mode, account, valid);
 				} catch (error) {
 					if (!warned)

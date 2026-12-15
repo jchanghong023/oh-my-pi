@@ -53,22 +53,25 @@ export class YellowCommands {
 					"目录：" + cwd,
 					"任务：" + (busy() ? "忙碌" : "空闲"),
 				].join("\n");
-			case "/stop":
+			case "/stop": {
 				if (pending) mode.yellowChat?.clear?.();
-				if (!session.isRunActive && !session.isStreaming)
+				const waiting = mode.yellowChat?.cancelAnswer?.();
+				if (!session.isRunActive && !session.isStreaming) {
+					if (waiting) return "已停止等待，后台任务继续运行";
 					return pending ? "已取消待提交的群消息" : "当前没有运行中的主任务";
-				mode.yellowChat?.cancelAnswer?.();
+				}
 				if (mode.eventController.isAwaitingAsyncWork()) {
 					await mode.eventController.stopAwaitingAsyncWork();
 					return "已停止等待，后台任务继续运行";
 				}
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
 				return "已中断当前任务";
+			}
 			case "/new": {
 				if (busy()) return "当前忙碌，请先停止任务或等待完成";
-				const id = session.sessionId;
+				const id = sessionManager.getSessionId();
 				await mode.handleNewCommand();
-				return session.sessionId === id ? "未新建会话" : "已新建会话\n" + sessionManager.getCwd();
+				return sessionManager.getSessionId() === id ? "未新建会话" : "已新建会话\n" + sessionManager.getCwd();
 			}
 			case "/move": {
 				const number = /^\/move[ \t]+([1-9]\d*)$/.exec(text)?.[1];

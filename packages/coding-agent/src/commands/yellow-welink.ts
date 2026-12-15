@@ -12,7 +12,7 @@ import { writeFileAtomically } from "../utils/atomic-file";
 import { windowsSystemDirectory } from "../utils/windows-system-program";
 import { parseBatchName } from "../welink/batch-name";
 import { clientPid, openHistory, TransferError, tryAcquireWeLinkLock, weLinkToolEnv } from "../welink/yellow-history";
-import { messageZip, upload } from "../welink/yellow-transfer";
+import { type Message, messageZip, upload } from "../welink/yellow-transfer";
 
 const usage = "omp yellow-welink start（启动）| stop（停止）| status（状态）";
 const busy = "本机已有黄区转发服务正在启动或运行";
@@ -36,13 +36,22 @@ interface Pending {
 	group: string;
 	ids: number[];
 	filename?: string;
+	nextIds?: number[];
+}
+
+function pendingCount(batch: Pending | undefined) {
+	return (batch?.ids.length ?? 0) + (batch?.nextIds?.length ?? 0);
+}
+
+function batchFilename(ids: number[]) {
+	return `omp_welink_${Date.now()}_${ids[0]}_${ids[ids.length - 1]}.zip`;
 }
 
 export async function prepareWeLinkZip(file: string, batch: Pending, pack: () => Promise<Uint8Array>) {
 	const { ids } = batch;
 
 	if (!batch.filename) {
-		const filename = `omp_welink_${Date.now()}_${ids[0]}_${ids[ids.length - 1]}.zip`;
+		const filename = batchFilename(ids);
 		await writeFileAtomically(file, JSON.stringify({ ...batch, filename }));
 		batch.filename = filename;
 	}
@@ -72,6 +81,147 @@ export async function readServiceStatus(file = statusFile) {
 	return { state, owned };
 }
 
+interface ForwardHistory {
+	account: string;
+	group: string;
+	groupName: string;
+	tail: number;
+	after(cursor: number): number[];
+	messages(ids: number[]): Message[];
+}
+
+export async function runWeLinkForwarder({
+	stateDir,
+	token,
+	ready,
+	initialHistory,
+	refreshHistory,
+	send,
+	now = () => performance.now(),
+	wait = () => Bun.sleep(1000),
+}: {
+	stateDir: string;
+	token: string;
+	ready: string;
+	initialHistory: ForwardHistory;
+	refreshHistory: () => Promise<ForwardHistory>;
+	send: (zip: string) => Promise<void>;
+	now?: () => number;
+	wait?: () => Promise<void>;
+}) {
+	const pending = path.join(stateDir, "pending.json");
+	const status = path.join(stateDir, "status.json");
+	const stop = stopFile(token, stateDir);
+	const { account, group } = initialHistory;
+	let batch: Pending = (await load<Pending>(pending)) ?? { account, group, ids: [] };
+	if (batch.account !== account || batch.group !== group)
+		throw new TransferError("待发消息属于其他账号或群，请恢复原账号");
+	let cursor = initialHistory.tail;
+	let quietAt = 0;
+	const state: Status = {
+		token,
+		pid: process.pid,
+		phase: "运行中",
+		groupName: initialHistory.groupName,
+		pending: pendingCount(batch),
+	};
+	let previous = "";
+	let localError: string | undefined;
+	let uploadError: string | undefined;
+	async function publish() {
+		state.pending = pendingCount(batch);
+		state.error = localError ?? uploadError;
+		const json = JSON.stringify(state);
+		if (json !== previous) {
+			await writeFileAtomically(status, json);
+			previous = json;
+		}
+	}
+	async function save(next: Pending) {
+		if (pendingCount(next)) await writeFileAtomically(pending, JSON.stringify(next));
+		else await fs.rm(pending, { force: true });
+		batch = next;
+	}
+
+	let inFlight: Promise<void> | undefined;
+	let result: { zip: string } | { error: string } | undefined;
+	// The polling loop is the only writer of pending.json, including upload acknowledgement.
+	async function finishUpload() {
+		if (!result) return false;
+		if (inFlight) state.lastUpload = new Date().toLocaleString() + ("error" in result ? " 上传失败" : " 上传成功");
+		inFlight = undefined;
+		if ("error" in result) {
+			uploadError = result.error;
+			result = undefined;
+			return true;
+		}
+		const { zip } = result;
+		await save({ ...batch, ids: [], filename: undefined });
+		result = undefined;
+		uploadError = undefined;
+		// After the acknowledgement is saved, a failed unlink must not cause a resend.
+		await fs.rm(zip, { force: true });
+		return false;
+	}
+
+	await publish();
+	await writeFileAtomically(ready, "");
+	try {
+		while (!(await Bun.file(stop).exists())) {
+			localError = undefined;
+			try {
+				const failed = await finishUpload();
+				const source = await refreshHistory();
+				state.groupName = source.groupName;
+				const ids = source.after(cursor);
+				if (ids.length) {
+					await save({ ...batch, nextIds: batch.nextIds ? batch.nextIds.concat(ids) : ids });
+					cursor = ids[ids.length - 1];
+					quietAt = now() + 5000;
+					state.lastMessage = new Date().toLocaleString();
+				}
+				if (!inFlight && !failed) {
+					if (!batch.ids.length && batch.nextIds?.length && now() >= quietAt) {
+						const ids = batch.nextIds;
+						await save({ account, group, ids, filename: batchFilename(ids) });
+					}
+					if (batch.ids.length) {
+						const zip = await prepareWeLinkZip(pending, batch, () =>
+							messageZip(account, source.messages(batch.ids)),
+						);
+						if (await Bun.file(stop).exists()) break;
+						inFlight = send(zip).then(
+							() => {
+								result = { zip };
+							},
+							e => {
+								result = { error: detail(e) };
+							},
+						);
+					}
+				}
+			} catch (e) {
+				localError = detail(e);
+			}
+			if (inFlight) state.phase = "上传中";
+			else if (localError || uploadError) state.phase = "等待重试";
+			else state.phase = pendingCount(batch) ? "合并中" : "运行中";
+			await publish();
+			await wait();
+		}
+	} finally {
+		await inFlight;
+		try {
+			await finishUpload();
+		} catch (e) {
+			localError = detail(e);
+		}
+	}
+	state.phase = "已停止";
+	await publish();
+	await fs.rm(stop, { force: true });
+}
+
 async function serve(token: string, ready: string) {
 	const key = $env.WELINK_DB_KEY?.trim();
 	if (!key) throw new TransferError("请配置 WELINK_DB_KEY 后重新打开终端");
@@ -90,37 +240,14 @@ async function serve(token: string, ready: string) {
 		throw new TransferError("请检查 WeLink x64 版 wxsqlite.dll 及依赖");
 	});
 	let history: typeof initialHistory | undefined = initialHistory;
+	let checkAt = performance.now() + 15000;
 	try {
-		const { account, group } = initialHistory;
-		const batch: Pending = (await load<Pending>(pendingFile)) ?? { account, group, ids: [] };
-		if (batch.account !== account || batch.group !== group)
-			throw new TransferError("待发消息属于其他账号或群，请恢复原账号");
-		let cursor = initialHistory.tail;
-		let sealed = batch.ids.length > 0;
-		const state: Status = {
+		await runWeLinkForwarder({
+			stateDir: dir,
 			token,
-			pid: process.pid,
-			phase: "运行中",
-			groupName: initialHistory.groupName,
-			pending: batch.ids.length,
-		};
-		let previous = "";
-		async function publish() {
-			state.pending = batch.ids.length;
-			const json = JSON.stringify(state);
-			if (json !== previous) {
-				await writeFileAtomically(statusFile, json);
-				previous = json;
-			}
-		}
-		await publish();
-		await writeFileAtomically(ready, "");
-		let quietAt = 0;
-		let checkAt = performance.now() + 15000;
-		let uploaded: string | undefined;
-		const stop = stopFile(token);
-		while (!(await Bun.file(stop).exists())) {
-			try {
+			ready,
+			initialHistory,
+			async refreshHistory() {
 				if (performance.now() >= checkAt) {
 					checkAt = performance.now() + 15000;
 					const pid = await clientPid(env);
@@ -128,73 +255,21 @@ async function serve(token: string, ready: string) {
 						history?.close();
 						history = undefined;
 					}
-					if (!pid) throw new TransferError("等待 WeLink 恢复");
-					if (!history) {
+					if (pid && !history) {
 						const reopened = await openHistory(key);
-						if (reopened.account !== account || reopened.group !== group) {
+						if (reopened.account !== initialHistory.account || reopened.group !== initialHistory.group) {
 							reopened.close();
 							throw new TransferError("WeLink 账号或群已变更，等待原账号和群恢复");
 						}
 						history = reopened;
-						state.groupName = reopened.groupName;
 						client = pid;
 					}
 				}
-				if (!history) {
-					await Bun.sleep(1000);
-					continue;
-				}
-				state.error = undefined;
-				if (!sealed) {
-					const ids = history.after(cursor);
-					if (ids.length) {
-						const next = batch.ids.concat(ids);
-						await writeFileAtomically(pendingFile, JSON.stringify({ account, group, ids: next }));
-						batch.ids = next;
-						cursor = ids[ids.length - 1];
-						quietAt = performance.now() + 5000;
-						state.lastMessage = new Date().toLocaleString();
-					}
-					state.phase = batch.ids.length ? "合并中" : "运行中";
-					sealed = batch.ids.length > 0 && performance.now() >= quietAt;
-				}
-				if (sealed && !uploaded) {
-					const source = history;
-					const zip = await prepareWeLinkZip(pendingFile, batch, () =>
-						messageZip(account, source.messages(batch.ids)),
-					);
-					if (await Bun.file(stop).exists()) break;
-					state.phase = "上传中";
-					await publish();
-					try {
-						await upload(tool, zip, log, env);
-						state.lastUpload = new Date().toLocaleString() + " 上传成功";
-					} catch (e) {
-						state.lastUpload = new Date().toLocaleString() + " 上传失败";
-						throw e;
-					}
-					uploaded = zip;
-				}
-				// A local cleanup failure must not send an acknowledged batch a second time.
-				if (uploaded) {
-					await fs.rm(pendingFile, { force: true });
-					await fs.rm(uploaded, { force: true });
-					uploaded = undefined;
-					batch.ids = [];
-					batch.filename = undefined;
-					sealed = false;
-					state.phase = "运行中";
-				}
-			} catch (e) {
-				state.phase = "等待重试";
-				state.error = detail(e);
-			}
-			await publish();
-			await Bun.sleep(1000);
-		}
-		state.phase = "已停止";
-		await publish();
-		await fs.rm(stop, { force: true });
+				if (!history) throw new TransferError("等待 WeLink 恢复");
+				return history;
+			},
+			send: zip => upload(tool, zip, log, env),
+		});
 	} finally {
 		history?.close();
 	}
@@ -277,14 +352,14 @@ async function manage(action: string | undefined) {
 		for (let i = 0; i < 1100; i++) {
 			if (!isFileLockHeld(stop)) {
 				const pending = await load<Pending>(pendingFile);
-				console.log("已停止，保留 " + (pending?.ids.length ?? 0) + " 条待发消息");
+				console.log("已停止，保留 " + pendingCount(pending) + " 条待发消息");
 				return;
 			}
 			await Bun.sleep(200);
 		}
 		throw new TransferError("服务未响应停止请求");
 	}
-	const count = owned ? state?.pending : (await load<Pending>(pendingFile))?.ids.length;
+	const count = owned ? state?.pending : pendingCount(await load<Pending>(pendingFile));
 	console.log(owned ? `${state?.phase} PID ${state?.pid}` : "未运行，使用 omp yellow-welink start 启动");
 	console.log(`群聊 ${state?.groupName ?? "redomp"}    待发 ${count ?? 0} 条`);
 	if (action === "status") {

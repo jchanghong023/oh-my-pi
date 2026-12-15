@@ -1582,6 +1582,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #extensionUiController: ExtensionUiController;
 	/** Settles pending `cfg://` approvals when the mode stops; stays aborted so queued ones deny. Refreshed by `init`. */
 	#dialogLifetime = new AbortController();
+	/** Created on demand; null latches a committed exit even without a subscriber. */
+	#exitLifetime: AbortController | null | undefined;
 	#cancelStartupBackground: (() => void) | undefined;
 	readonly #inputController: InputController;
 	readonly #selectorController: SelectorController;
@@ -2321,6 +2323,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#dialogLifetime.signal;
 	}
 
+	/** Aborts at a committed exit or stop, not while a close can still be refused. */
+	get exitSignal(): AbortSignal {
+		if (this.#exitLifetime === null) return AbortSignal.abort();
+		return (this.#exitLifetime ??= new AbortController()).signal;
+	}
+
 	async #startShell(clearHistory: boolean): Promise<void> {
 		await this.#frame.start({ clearHistory, resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
 	}
@@ -2615,6 +2623,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A previous stop left the old lifetime aborted; queued approvals must prompt on a live signal.
 		this.#dialogLifetime.abort();
 		this.#dialogLifetime = new AbortController();
+		if (this.#exitLifetime === null) this.#exitLifetime = undefined;
 
 		this.keybindings = logger.time("InteractiveMode.init:keybindings", () => KeybindingsManager.create());
 		// Before first paint, so hints the user already learned never flash on.
@@ -2640,7 +2649,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		// Forward the postmortem reason so `session_exit` records the real trigger (this runs before the
 		// session's own recorder: postmortem callbacks run in reverse registration order).
-		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => this.#signalTeardown!(reason));
+		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => {
+			this.#commitExit();
+			return this.#signalTeardown!(reason);
+		});
 
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
 		setCfgApprovalHost({
@@ -7258,6 +7270,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	stop(): void {
+		this.#commitExit();
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
@@ -7368,6 +7381,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// A signal teardown or stop() took over while extensions were asked.
 		if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return;
+		this.#commitExit();
 		const worktreePlan = await this.#planOwnedWorktreeExit(signal);
 		try {
 			await this.#teardown({ clearResume: true });
@@ -7451,6 +7465,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (this.#isShuttingDown) return;
 		this.#beginClose();
+		this.#commitExit();
 		try {
 			await this.#teardown({ reason: postmortem.Reason.EXIT });
 		} catch (error) {
@@ -7515,6 +7530,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#isShuttingDown = true;
 		this.#closeAttempt = new AbortController();
 		return this.#closeAttempt.signal;
+	}
+
+	#commitExit(): void {
+		const lifetime = this.#exitLifetime;
+		this.#exitLifetime = null;
+		lifetime?.abort();
 	}
 
 	/** Return to a usable session after a close attempt was refused or failed. */

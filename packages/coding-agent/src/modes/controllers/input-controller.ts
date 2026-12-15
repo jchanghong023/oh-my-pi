@@ -1837,12 +1837,16 @@ export class InputController {
 		return executeBuiltinSlashCommand(text, { ctx: this.ctx, input: draft, draftDetached: true });
 	}
 
-	async #handleWeLink(text: string, document?: readonly RichTextPart[]): Promise<boolean> {
+	async #handleWeLink(raw: string, document?: readonly RichTextPart[]): Promise<boolean> {
 		const { yellowChat, composer, approvalOwnsComposer } = this.ctx;
 		if (!yellowChat || approvalOwnsComposer) return false;
 		const attached = composer.pendingImages.length > 0 || composer.pendingAudios.length > 0;
+		let text = normalizeSubmissionText(raw);
+		const armed = yellowChat.on && document ? this.#takeArmedBareCommand() : undefined;
+		const bare = yellowChat.on && document ? this.#resolveBareSlashCommand(text, raw, attached, armed) : undefined;
+		if (bare) text = bare.command;
 		const command = attached ? undefined : parseSlashCommand(text);
-		if (command?.name === "welink") {
+		if (!bare && command?.name === "welink") {
 			if (!document) this.#clearDraft();
 			yellowChat.command(command.args);
 			return true;
@@ -1850,6 +1854,10 @@ export class InputController {
 		if (!yellowChat.on) return false;
 		const builtin = command && lookupTuiBuiltinSlashCommand(this.ctx, command.name);
 		if (command && builtin && WELINK_LOCAL_CONTROLS.has(builtin.name) && (!command.args || builtin.allowArgs)) {
+			if (bare?.confirm) {
+				this.#confirmBareCommand(raw, text);
+				return true;
+			}
 			if (!document) this.#clearDraft();
 			try {
 				// Run this as a control only; do not fall back to a prompt if it declines the input.
@@ -1891,10 +1899,7 @@ export class InputController {
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
 			const draftText = this.ctx.composer.text();
-			const armed = this.#armedBareCommand;
-			this.#armedBareCommand = undefined;
-			const armedBareCommand =
-				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
+			const armedBareCommand = this.#takeArmedBareCommand();
 			const hasPendingImages = Boolean(inputImages?.length || inputAudios?.length);
 			// The user is at the keyboard: peers this instance is talking to get a fresh wake budget.
 			if (text || hasPendingImages || richText?.length) agentMesh()?.noteUserInput();
@@ -2073,12 +2078,7 @@ export class InputController {
 
 			const bareSlashCommand = this.#resolveBareSlashCommand(text, submittedText, hasInputImages, armedBareCommand);
 			if (bareSlashCommand?.confirm) {
-				this.#armedBareCommand = { text, sessionId: this.ctx.sessionManager.getSessionId() };
-				this.ctx.composer.setText(text);
-				this.ctx.showStatus(
-					`Press Enter again to run ${bareSlashCommand.command}; add a leading space to send "${text}" as a message`,
-					feedback.hint,
-				);
+				this.#confirmBareCommand(text, bareSlashCommand.command);
 				return;
 			}
 			if (bareSlashCommand) {
@@ -2413,6 +2413,22 @@ export class InputController {
 			}
 		}
 		return undefined;
+	}
+
+	#takeArmedBareCommand(): string | undefined {
+		const armed = this.#armedBareCommand;
+		this.#armedBareCommand = undefined;
+		return armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
+	}
+
+	#confirmBareCommand(text: string, command: string): void {
+		this.#armedBareCommand = { text, sessionId: this.ctx.sessionManager.getSessionId() };
+		this.ctx.composer.setText(text);
+		this.ctx.showStatus(
+			`Press Enter again to run ${command}` +
+				(this.ctx.yellowChat?.on ? "" : `; add a leading space to send "${text}" as a message`),
+			feedback.hint,
+		);
 	}
 
 	/** Whether `token` names a skill, file, extension, custom, or prompt-template command. */
@@ -3483,7 +3499,7 @@ export class InputController {
 			origin: TuiSubmissionOrigin,
 		) => Promise<void>,
 	): Promise<void> {
-		if (this.ctx.yellowChat && (await this.#handleWeLink(normalizeSubmissionText(text), richText))) return;
+		if (this.ctx.yellowChat && (await this.#handleWeLink(text, richText))) return;
 		const origin = this.#submissionOrigin();
 		if (this.ctx.goalModeEnabled && (text || richText.length > 0)) {
 			this.ctx.cancelGoalContinuation({ autopilotOnly: true });

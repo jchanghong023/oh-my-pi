@@ -7,8 +7,8 @@ import { weLinkErrorCode, type WeLinkHost, WeLinkInbox } from "./inbox";
 
 /** One receiver per agent directory. Viewing another room never changes the target. */
 export function startWeLink(mode: InteractiveMode): void {
-	const { dialogSignal: signal, session } = mode;
-	if (signal.aborted || mode.isShuttingDown) return;
+	const { exitSignal: signal, session } = mode;
+	if (signal.aborted) return;
 	let lock: FileLockHandle | null = null;
 	let inbox: WeLinkInbox | undefined;
 	let stage = "lock";

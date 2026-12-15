@@ -3,6 +3,8 @@ import * as path from "node:path";
 import * as tls from "node:tls";
 import { parseBatchName } from "./batch-name";
 
+const IDLE_TIMEOUT_MS = 30_000;
+
 function batches(listing: Buffer) {
 	const files: { name: string; first: number; size: number }[] = [];
 	for (const line of listing.toString("latin1").split(/\r?\n/)) {
@@ -47,7 +49,8 @@ function connect(host: string, port: number, signal: AbortSignal) {
 	const abort = () => socket.destroy();
 	signal.addEventListener("abort", abort, { once: true });
 	socket.once("close", () => signal.removeEventListener("abort", abort));
-	socket.setTimeout(30000, () => socket.destroy(new WeLinkInboxError("timeout", "GreenTrans timeout")));
+	socket.once("timeout", () => socket.destroy(new WeLinkInboxError("timeout", "GreenTrans timeout")));
+	socket.setTimeout(IDLE_TIMEOUT_MS);
 	return socket;
 }
 
@@ -135,7 +138,7 @@ export function createCollector(report: ReportStage = () => {}) {
 			session?.control.destroy();
 			session = await login(signal, report);
 		}
-		const { host, command } = session;
+		const { host, control, command } = session;
 		async function transfer(request: string) {
 			signal.throwIfAborted();
 			const pasv = await command("PASV", 227);
@@ -149,9 +152,17 @@ export function createCollector(report: ReportStage = () => {}) {
 				const payload = receive(data).catch((error: unknown) => ({ error }));
 				const start = await command(request, 125, 150, ...(request === "MLSD" ? [] : [550]));
 				if (start.startsWith("550")) return;
+				// Once the server starts the transfer, only the data socket should time out for inactivity.
+				control.setTimeout(0);
 				report("transfer");
-				const [bytes] = await Promise.all([payload, command("", 226)]);
-				if ("error" in bytes) throw bytes.error;
+				const [bytes] = await Promise.all([
+					payload.then(result => {
+						if ("error" in result) throw result.error;
+						if (!control.destroyed) control.setTimeout(IDLE_TIMEOUT_MS);
+						return result;
+					}),
+					command("", 226),
+				]);
 				signal.throwIfAborted();
 				return bytes;
 			} finally {

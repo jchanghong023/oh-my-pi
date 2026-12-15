@@ -2,9 +2,12 @@ import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
+import { postmortem } from "@oh-my-pi/pi-utils";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
+import { Settings } from "../src/config/settings";
+import { cfgBareSlashCommands } from "../src/modes/settings";
 import { buildSampleImage } from "../src/modes/view-model/apps/debug/protocol-probe";
 import * as listing from "../src/session/session-listing";
 import * as windows from "../src/utils/windows-system-program";
@@ -17,6 +20,58 @@ import { ChatBatch, installReplyFormat, startYellowChat, watchFinalAnswers } fro
 import { useModeHarness } from "./helpers/tcodingagen19";
 import { withEnv } from "./helpers/Ucodingagen4";
 
+function mockChatHistory(dir: string, texts: string[]) {
+	vi.spyOn(windows, "windowsSystemDirectory").mockReturnValue(dir);
+	vi.spyOn(history, "openHistory").mockResolvedValue({
+		account: dir,
+		group: "1234",
+		groupName: "yellowomp",
+		close() {},
+		get tail() {
+			return texts.length;
+		},
+		after: cursor => texts.map((_, i) => i + 1).filter(id => id > cursor),
+		messages: ids => ids.map(id => ({ id, time: 0, text: texts[id - 1], files: "W10=" })),
+	});
+	vi.spyOn(replies, "findReplyCli").mockReturnValue(["test"]);
+	return vi.spyOn(replies, "sendReply").mockResolvedValue(undefined);
+}
+
+describe("WeLink session boundaries", () => {
+	const h = useModeHarness({ session: () => ({ providerSessionId: "fixed-provider-id" }) });
+
+	it("keeps pending input after a rejected fork and skips ambiguous messages after an offline switch", async () => {
+		const texts: string[] = [];
+		let online = true;
+		vi.spyOn(history, "clientPid").mockImplementation(async () => (online ? "123" : undefined));
+		const sent = mockChatHistory(h.dir, texts).mock.calls;
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const warnings = vi.spyOn(h.mode, "showWarning");
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+		texts.push("pending", "/status");
+		await h.term.waitFor(() => sent.length === 1, 3000);
+		expect(sent[0][3]).toContain("忙碌");
+		await expect(h.session.fork("missing-entry")).rejects.toThrow("Invalid entry");
+		texts.push("/stop");
+		await h.term.waitFor(() => sent.length === 2, 3000);
+		expect(sent[1][3]).toContain("已取消待提交");
+		texts.push("/new");
+		await h.term.waitFor(() => sent.length === 3, 3000);
+		expect(sent[2][3]).toContain("已新建会话");
+		online = false;
+		texts.push("/pwd");
+		await h.term.waitFor(() => warnings.mock.calls.some(([text]) => text.includes("暂停收发")), 4000);
+		await h.mode.handleNewCommand();
+		texts.push("/help");
+		online = true;
+		await h.term.waitFor(() => warnings.mock.calls.some(([text]) => text.includes("请重新发送")), 7000);
+		texts.push("/pwd");
+		await h.term.waitFor(() => sent.length > 3, 3000);
+		expect(sent.slice(3).map(call => call[3])).toEqual([h.dir]);
+	}, 20000);
+});
+
 describe("WeLink main chat", () => {
 	const h = useModeHarness({
 		setup: ({ authStorage }) => {
@@ -27,21 +82,8 @@ describe("WeLink main chat", () => {
 		const mock = createMockModel({ responses: [{ content: ["ordinary input"] }] });
 		h.session.agent.streamFn = mock.stream;
 		const texts: string[] = [];
-		vi.spyOn(windows, "windowsSystemDirectory").mockReturnValue(h.dir);
 		vi.spyOn(history, "clientPid").mockResolvedValue("123");
-		vi.spyOn(history, "openHistory").mockResolvedValue({
-			account: h.dir,
-			group: "1234",
-			groupName: "yellowomp",
-			close() {},
-			get tail() {
-				return texts.length;
-			},
-			after: cursor => texts.map((_, i) => i + 1).filter(id => id > cursor),
-			messages: ids => ids.map(id => ({ id, time: 0, text: texts[id - 1], files: "W10=" })),
-		});
-		vi.spyOn(replies, "findReplyCli").mockReturnValue(["test"]);
-		const send = vi.spyOn(replies, "sendReply").mockResolvedValue(undefined);
+		const send = mockChatHistory(h.dir, texts);
 		await h.mode.init({ suppressWelcomeIntro: true });
 		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
 		h.mode.yellowChat!.command("on");
@@ -72,6 +114,31 @@ describe("WeLink main chat", () => {
 		expect(send.mock.calls).toHaveLength(8);
 		expect(JSON.stringify(mock.calls[0].context.messages)).not.toContain("待取消");
 	}, 15000);
+
+	it("cancels a completed answer still waiting for background work when the group sends /stop", async () => {
+		h.session.agent.streamFn = createMockModel({ responses: [{ content: ["do not send"] }] }).stream;
+		await h.mode.init({ suppressWelcomeIntro: true });
+		let busy = true;
+		const sent: string[] = [];
+		using answers = watchFinalAnswers(
+			h.session,
+			() => busy,
+			text => sent.push(text),
+		);
+		h.mode.yellowChat = { on: true, command() {}, cancelAnswer: answers.cancel };
+		await h.session.prompt("start");
+		await h.session.waitForRunEnd();
+		const result = await new YellowCommands(["test"]).run(
+			h.mode,
+			{ id: 1, time: 0, text: "/stop", files: "" },
+			false,
+			() => true,
+		);
+		expect(result).toContain("已停止等待");
+		busy = false;
+		h.session.holdIrcWakes()();
+		expect(sent).toEqual([]);
+	});
 
 	it("rejects /new while running and interrupts the active answer with /stop", async () => {
 		const started = Promise.withResolvers<void>();
@@ -205,6 +272,36 @@ describe("WeLink main chat", () => {
 		expect(mock.calls).toHaveLength(0);
 	});
 
+	it("preserves bare exit and confirmation without letting local tasks through takeover", async () => {
+		const mock = createMockModel({ responses: [{ content: ["ready"] }] });
+		h.session.agent.streamFn = mock.stream;
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const quit = vi.spyOn(h.mode, "shutdown").mockResolvedValue(undefined);
+		const enter = async (text: string) => {
+			h.mode.composer.setText(text);
+			h.term.press("enter");
+			await h.term.settle();
+		};
+		await enter("exit");
+		expect(quit).toHaveBeenCalledTimes(1);
+		h.mode.yellowChat = { on: true, command() {} };
+		await enter(" exit");
+		expect(quit).toHaveBeenCalledTimes(1);
+		await enter("q");
+		expect(quit).toHaveBeenCalledTimes(2);
+		await h.session.prompt("first turn");
+		cfgBareSlashCommands.set(Settings.instance, true);
+		await enter("queue");
+		await enter("queue");
+		expect(h.mode.composer.text()).toBe("queue");
+		await enter("quit");
+		expect(quit).toHaveBeenCalledTimes(2);
+		expect(h.term.text()).toContain("Enter again to run /quit");
+		await enter("quit");
+		expect(quit).toHaveBeenCalledTimes(3);
+		expect(mock.calls).toHaveLength(1);
+	});
+
 	it("keeps local queue requests in the editor during takeover without blocking controls", async () => {
 		const started = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
@@ -269,6 +366,37 @@ describe("WeLink main chat", () => {
 		} finally {
 			finish.resolve();
 			await run;
+		}
+	});
+
+	it("keeps the receiver through a refused close but stops it before shutdown waits for cleanup", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const started = Promise.withResolvers<AbortSignal>();
+		vi.spyOn(transfer, "createCollector").mockReturnValue(async signal => {
+			started.resolve(signal);
+			const stopped = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => stopped.resolve(), { once: true });
+			await stopped.promise;
+		});
+		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
+		vi.spyOn(h.session, "confirmClose").mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+		startWeLink(h.mode);
+		const signal = await started.promise;
+		await h.mode.shutdown();
+		expect(signal.aborted).toBe(false);
+		const closing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(h.mode.collabController, "shutdown").mockImplementation(async () => {
+			closing.resolve();
+			await release.promise;
+		});
+		const quit = h.mode.shutdown();
+		try {
+			await closing.promise;
+			expect(signal.aborted).toBe(true);
+		} finally {
+			release.resolve();
+			await quit;
 		}
 	});
 

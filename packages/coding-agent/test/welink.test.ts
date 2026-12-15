@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Duplex } from "node:stream";
+import { scheduler } from "node:timers/promises";
 import * as tls from "node:tls";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
@@ -388,7 +389,7 @@ it("does not overlap downloads and cancels polling on stop", async () => {
 	expect(calls).toBe(1);
 });
 
-it("reuses one login across empty and successful polls, then reconnects after a protocol failure", async () => {
+it("reuses healthy FTPS sessions and protects slow transfers, timeouts and shutdown", async () => {
 	await using home = await TempDir.create();
 	await Bun.write(path.join(home.path(), ".getsconfig"), "user: dXNlcg==\npwd: secret\nignored\nhost: test.invalid");
 	const abort = new AbortController();
@@ -401,19 +402,27 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 	let payload = "";
 	let reply = "150\r\n226";
 	let data: Duplex;
-	const receiving = Promise.withResolvers<Duplex>();
+	let receiving = Promise.withResolvers<Duplex>();
+	let now = 0;
+	const timeouts = new Set<() => void>();
+	const advance = (ms: number) => {
+		now += ms;
+		for (const timeout of timeouts) timeout();
+	};
 	const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(home.path());
 	const dial = vi.spyOn(tls, "connect").mockImplementation(options => {
 		const control = typeof options === "object" && options.port === 8001;
+		let idleMs = 0;
+		let activity = now;
 		const socket = new Duplex({
 			read() {},
 			write(chunk, _encoding, done) {
+				activity = now;
 				const verb = chunk.toString().split(/[ \r]/)[0];
 				commands.push(verb === "RETR" || verb === "DELE" ? chunk.toString().trim() : verb);
 				if (verb === "MLSD" || verb === "RETR") {
 					const result = verb === "MLSD" ? "150\r\n226" : reply;
-					if (result === "150") receiving.resolve(data);
-					else {
+					if (result !== "150") {
 						data.push(verb === "MLSD" ? listing : chunk.toString().includes(b) ? "second" : payload);
 						data.push(null);
 					}
@@ -431,17 +440,37 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 				done();
 			},
 		});
+		const timeout = () => {
+			if (idleMs && !socket.destroyed && now - activity >= idleMs) socket.emit("timeout");
+		};
+		timeouts.add(timeout);
+		socket.once("close", () => timeouts.delete(timeout));
+		const push = socket.push.bind(socket);
+		socket.push = (chunk, encoding) => {
+			activity = now;
+			return push(chunk, encoding);
+		};
 		if (control) {
 			controls.push(socket);
 			socket.push("220\r\n");
 		} else {
 			data = socket;
 		}
-		return Object.assign(socket, { setTimeout: () => socket }) as unknown as tls.TLSSocket;
+		return Object.assign(socket, {
+			setTimeout(ms: number, callback?: () => void) {
+				idleMs = ms;
+				activity = now;
+				if (callback) socket.once("timeout", callback);
+				return socket;
+			},
+		}) as unknown as tls.TLSSocket;
 	});
 	try {
 		const stages: string[] = [];
-		const collect = createCollector(stage => stages.push(stage));
+		const collect = createCollector(stage => {
+			stages.push(stage);
+			if (stage === "transfer" && reply === "150" && commands.at(-1)?.startsWith("RETR ")) receiving.resolve(data);
+		});
 		const saved: string[] = [];
 		const poll = () =>
 			collect(abort.signal, bytes => {
@@ -496,14 +525,54 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 		expect(controls[2].destroyed).toBe(true);
 		await poll();
 		expect(commands.at(-1)).toBe(`DELE ${a}`);
-		reply = "150";
-		const active = poll();
-		await receiving.promise;
+		const deletes = () => commands.filter(verb => verb.startsWith("DELE ")).length;
+		const previousDeletes = deletes();
+		const beginTransfer = async () => {
+			reply = "150";
+			receiving = Promise.withResolvers<Duplex>();
+			const outcome = poll().then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			const socket = await receiving.promise;
+			return { socket, control: controls.at(-1)!, outcome };
+		};
+
+		const slow = await beginTransfer();
+		slow.socket.push("z");
+		advance(20_000);
+		slow.socket.push("i");
+		advance(20_000);
+		expect(slow.control.destroyed).toBe(false);
+		expect(slow.socket.destroyed).toBe(false);
+		slow.socket.push("p");
+		slow.socket.push(null);
+		slow.control.push("226\r\n");
+		expect(await slow.outcome).toBeUndefined();
+		expect(deletes()).toBe(previousDeletes + 1);
+
+		const stalled = await beginTransfer();
+		stalled.socket.push("z");
+		advance(30_000);
+		expect(stalled.socket.destroyed).toBe(true);
+		expect(await stalled.outcome).toMatchObject({ diagnostic: "timeout" });
+		expect(stalled.control.destroyed).toBe(true);
+
+		const noFinalReply = await beginTransfer();
+		noFinalReply.socket.push("zip");
+		noFinalReply.socket.push(null);
+		await scheduler.yield();
+		advance(30_000);
+		expect(noFinalReply.control.destroyed).toBe(true);
+		expect(await noFinalReply.outcome).toMatchObject({ diagnostic: "timeout" });
+
+		const quitting = await beginTransfer();
 		abort.abort();
-		await expect(active).rejects.toThrow();
-		expect((await receiving.promise).destroyed).toBe(true);
-		expect(controls[3].destroyed).toBe(true);
-		expect(saved).toEqual(["", "zip", "second", "zip"]);
+		expect(quitting.socket.destroyed).toBe(true);
+		expect(quitting.control.destroyed).toBe(true);
+		expect(await quitting.outcome).toBeInstanceOf(Error);
+		expect(saved).toEqual(["", "zip", "second", "zip", "zip"]);
+		expect(deletes()).toBe(previousDeletes + 1);
 	} finally {
 		abort.abort();
 		dial.mockRestore();

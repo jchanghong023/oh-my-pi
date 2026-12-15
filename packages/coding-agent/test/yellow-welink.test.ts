@@ -5,8 +5,8 @@ import * as path from "node:path";
 import { openArchive } from "@oh-my-pi/pi-utils/ar";
 import * as locks from "@oh-my-pi/pi-utils/file-lock";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { prepareWeLinkZip, readServiceStatus } from "../src/commands/yellow-welink";
-import { historyReader, tryAcquireWeLinkLock } from "../src/welink/yellow-history";
+import { prepareWeLinkZip, readServiceStatus, runWeLinkForwarder } from "../src/commands/yellow-welink";
+import { historyReader, TransferError, tryAcquireWeLinkLock } from "../src/welink/yellow-history";
 import { attachment, messageZip, resolveAttachment, UploadConfirmation } from "../src/welink/yellow-transfer";
 import samples from "./fixtures/welink-filelists.json";
 
@@ -168,6 +168,128 @@ it("reuses the original batch name and ZIP after restart even when attachment co
 	} finally {
 		clock.mockRestore();
 	}
+});
+
+it("persists later messages during upload and retries, then confirms restored batches in order", async () => {
+	await using tmp = await TempDir.create();
+	const stateDir = tmp.path();
+	const pending = path.join(stateDir, "pending.json");
+	const status = path.join(stateDir, "status.json");
+	const token = "test";
+	const stop = path.join(stateDir, `${token}.stop`);
+	let visible = 101;
+	function run(tail: number, uploads: Array<PromiseWithResolvers<boolean>>, step: (now: number) => Promise<void>) {
+		let now = 0;
+		const history = {
+			account: stateDir,
+			group: "1",
+			groupName: "redomp",
+			tail,
+			after: (cursor: number) => Array.from({ length: Math.max(0, visible - cursor) }, (_, i) => cursor + i + 1),
+			messages: (ids: number[]) => ids.map(id => ({ id, time: 1797327076176, text: `message ${id}`, files: "" })),
+		};
+		const sent: string[] = [];
+		const done = runWeLinkForwarder({
+			stateDir,
+			token,
+			ready: path.join(stateDir, "ready"),
+			initialHistory: history,
+			refreshHistory: async () => history,
+			async send(zip) {
+				const upload = uploads[sent.length];
+				sent.push(zip);
+				if (!(await upload?.promise)) throw new TransferError("测试上传失败");
+			},
+			now: () => now,
+			async wait() {
+				try {
+					await step(now);
+					now += 1000;
+				} catch (e) {
+					for (const upload of uploads) upload.resolve(false);
+					throw e;
+				}
+			},
+		});
+		return { sent, done };
+	}
+
+	const first = Promise.withResolvers<boolean>();
+	const retry = Promise.withResolvers<boolean>();
+	const live = run(100, [first, retry], async now => {
+		switch (now) {
+			case 5000:
+				expect(live.sent).toHaveLength(1);
+				visible = 102;
+				break;
+			case 6000:
+				expect(live.sent).toHaveLength(1);
+				expect(await Bun.file(pending).json()).toMatchObject({ ids: [101], nextIds: [102] });
+				expect(await Bun.file(status).json()).toMatchObject({ pending: 2, phase: "上传中" });
+				visible = 103;
+				first.resolve(false);
+				break;
+			case 7000:
+				expect(await Bun.file(pending).json()).toMatchObject({ ids: [101], nextIds: [102, 103] });
+				expect(await Bun.file(status).json()).toMatchObject({
+					pending: 3,
+					phase: "等待重试",
+					error: "测试上传失败",
+				});
+				break;
+			case 8000:
+				expect(live.sent).toEqual([live.sent[0], live.sent[0]]);
+				visible = 104;
+				break;
+			case 9000:
+				expect(await Bun.file(pending).json()).toMatchObject({ ids: [101], nextIds: [102, 103, 104] });
+				await Bun.write(stop, "");
+				retry.resolve(false);
+				break;
+			default:
+				expect(now).toBeLessThan(5000);
+		}
+	});
+	await live.done;
+	expect(await Bun.file(status).json()).toMatchObject({ pending: 4, phase: "已停止", error: "测试上传失败" });
+	const original = live.sent[0];
+	expect(await Bun.file(original).exists()).toBe(true);
+
+	visible = 105; // Arrived while stopped; not part of either persisted batch.
+	const restored = Promise.withResolvers<boolean>();
+	const later = Promise.withResolvers<boolean>();
+	const resumed = run(105, [restored, later], async now => {
+		switch (now) {
+			case 0:
+				expect(resumed.sent).toEqual([original]);
+				expect(await Bun.file(status).json()).toMatchObject({ pending: 4, phase: "上传中" });
+				restored.resolve(true);
+				break;
+			case 1000:
+				expect(resumed.sent).toHaveLength(2);
+				expect(await Bun.file(original).exists()).toBe(false);
+				expect(await Bun.file(pending).json()).toMatchObject({ ids: [102, 103, 104] });
+				expect(path.basename(resumed.sent[1])).toMatch(/_102_104\.zip$/);
+				visible = 106;
+				break;
+			case 2000:
+				expect(resumed.sent).toHaveLength(2);
+				expect(await Bun.file(status).json()).toMatchObject({ pending: 4, phase: "上传中" });
+				await Bun.write(stop, "");
+				later.resolve(true);
+				break;
+			default:
+				throw new Error(`Service did not stop at tick ${now}`);
+		}
+	});
+	await resumed.done;
+	expect(await Bun.file(pending).json()).toMatchObject({ ids: [], nextIds: [106] });
+	expect(await Bun.file(resumed.sent[1]).exists()).toBe(false);
+	expect(await Bun.file(status).json()).toMatchObject({
+		pending: 1,
+		phase: "已停止",
+		lastUpload: expect.stringContaining("上传成功"),
+	});
 });
 
 it("does not acknowledge an old STOR, a different upload, or a directory listing", async () => {
