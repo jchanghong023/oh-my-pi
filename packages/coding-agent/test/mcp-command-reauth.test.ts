@@ -342,8 +342,9 @@ describe("/mcp auth commands", () => {
 		expect(escape.press()).toBe(true);
 		await reauthPromise;
 
+		// A dismissed login is silent: no error and no "cancelled" echo.
 		expect(showError).not.toHaveBeenCalled();
-		expect(showStatus).toHaveBeenCalledWith(expect.stringMatching(/cancel/i));
+		expect(showStatus).not.toHaveBeenCalled();
 		// The claim is released so later Esc presses keep their interrupt semantics.
 		expect(escape.active()).toBe(0);
 		expect(escape.press()).toBe(false);
@@ -379,7 +380,7 @@ describe("/mcp auth commands", () => {
 
 		expect(loginAttempt).toBe(2);
 		expect(showError).not.toHaveBeenCalled();
-		expect(showStatus).toHaveBeenCalledWith(expect.stringMatching(/cancel/i));
+		expect(showStatus).not.toHaveBeenCalled();
 		expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ access: "replacement-access" });
 		expect(escape.active()).toBe(0);
 	});

@@ -259,6 +259,17 @@ describe("TodoTool operations", () => {
 		]);
 	});
 
+	it("treats an empty phase on append like an omitted one", async () => {
+		const { run } = await init({ A: ["a1"], B: ["b1"] });
+		await run({ op: "start", task: "b1" });
+		const result = await run({ op: "append", phase: "", items: ["b2"] });
+		expect(result.isError).toBeUndefined();
+		expect(layout(result.details?.phases)).toEqual([
+			["A", ["a1"]],
+			["B", ["b1", "b2"]],
+		]);
+	});
+
 	it("uses the first pending phase when no task is active, skipping closed phases", async () => {
 		const { run } = setup([
 			{ name: "Done", tasks: [{ content: "wait", status: "completed" }] },
@@ -386,7 +397,6 @@ describe("TodoTool lenient argument shapes", () => {
 		[{ task: "Something" }, ["Invalid todo arguments", "op"], undefined],
 		[{ items: ["Second"] }, [], undefined], // ambiguous with existing todos: replace or append
 		[{ op: "append", phase: "Work", items: [] }, ["Missing items for append operation"], true],
-		[{ op: "append", phase: "", items: ["Second"] }, ["Missing phase name for append operation"], true],
 		[{ op: "append", items: ["Second", '["Third"]'] }, ["Task entries must be plain strings"], true],
 		[{ op: "append", items: ["Second", "First"] }, ['Task "First" already exists'], false],
 		[{ op: "append", tasks: ["Second"] }, ['unknown field "tasks"'], true],
@@ -416,13 +426,13 @@ describe("TodoTool lenient argument shapes", () => {
 		const current: TodoPhase[] = [{ name: "Work", tasks: [{ content: "First", status: "in_progress" }] }];
 		const shapeBatch = applyOpsToPhases(current, [
 			{ op: "append", phase: "Work", items: [] },
-			{ op: "append", phase: "", items: ["Second"] },
+			{ op: "append", items: ['["Second"]'] },
 		]);
 		expect(
 			shapeBatch.errors.filter(message => message.includes('non-empty array of strings in "items"')),
 		).toHaveLength(1);
 		expect(shapeBatch.errors).toContain("Missing items for append operation");
-		expect(shapeBatch.errors).toContain("Missing phase name for append operation");
+		expect(shapeBatch.errors.some(message => message.includes("Task entries must be plain strings"))).toBe(true);
 		expect(shapeBatch.phases).toEqual(current);
 
 		const conflictBatch = applyOpsToPhases(current, [

@@ -950,7 +950,7 @@ export class CompactDock {
 					text += ` · ${timeout ? "响应超时" : clean(variant.reason)}`;
 				}
 			} else {
-				text = variant?.kind === "compaction" ? "正在压缩上下文…" : clean(workingLabel(maintenance));
+				text = variant?.kind === "compaction" ? "正在压缩上下文…" : clean(workingLabel(maintenance, now));
 			}
 			if (interruptKey) {
 				const key = interruptKey === "escape" ? "Esc" : keyLabel(currentTheme(), interruptKey);

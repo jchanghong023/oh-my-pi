@@ -11,6 +11,13 @@
 
 - Linux 内网运行日志优先写入个人共享内存，创建、追加或轮转失败时切换至 `OMP_CONFIG_ROOT`。自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
 
+## [19.7.0] - 2026-12-15
+
+### Fixed
+
+- Fixed `patchInputPaths` to recognize affected files in `apply_patch` input wrapped in an `EOF` heredoc or starting with an indented file header, without mistaking patch context lines for file headers ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
+- Fixed an issue that prevented esbuild from bundling `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Fixed

@@ -3,7 +3,7 @@ import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
@@ -84,7 +84,7 @@ import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
-import { connectedProviderName } from "../view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
 import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
@@ -102,6 +102,7 @@ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ToolSession } from "../../tools";
 import { AskTool } from "../../tools/ask";
 import { cfgTodoBackend, NATIVE_TODO_BACKEND } from "../../tools/settings";
+import { liveDeviceSettingOptions } from "../../live/devices";
 import { type AskToolDetails } from "../../tools/details/ask";
 import { sanitizeDisplayWarnings, shortenPath } from "../../utils/render-utils";
 import { ToolAbortError } from "../../tools/tool-errors";
@@ -446,10 +447,21 @@ export class SelectorController {
 	/**
 	 * Show a picker in the composer's place until it calls `done`; the composer
 	 * and its focus come back then. Keys go to the screen's first picker.
+	 *
+	 * A picker is a menu the user opened, not a question waiting on an answer: once the composer takes
+	 * the keys back (in Tern, a click on its row folded under the picker) the picker closes, as a menu
+	 * does on a click outside it, instead of staying open where Esc no longer reaches it.
 	 */
 	#showInEditorArea(build: (done: () => void) => JSXNode, focus: OverlayOptions["focus"] = pickerFocus): void {
 		const done = (): void => handle.close();
-		const handle = this.ctx.showEditorAreaDialog(() => build(done), { focus });
+		const handle = this.ctx.showEditorAreaDialog(() => build(done), { focus, onClose: () => stopDismiss() });
+		const { shell, composer } = this.ctx;
+		const stopDismiss = createRoot(dispose => {
+			effect(() => {
+				if (shell.focused() === composer.field) done();
+			});
+			return dispose;
+		});
 	}
 
 	/**
@@ -510,7 +522,10 @@ export class SelectorController {
 							context: {
 								availableThinkingLevels: [...this.ctx.session.getAvailableThinkingLevels()],
 								availableThemes,
-								runtimeOptions: new Map([[cfgTodoBackend.id, this.#todoBackendOptions()]]),
+								runtimeOptions: new Map([
+									[cfgTodoBackend.id, this.#todoBackendOptions()],
+									...liveDeviceSettingOptions(),
+								]),
 								providers: [
 									...new Set(this.ctx.session.getAvailableModels().map(model => model.provider)),
 								].sort((a, b) => a.localeCompare(b)),
@@ -1458,7 +1473,7 @@ export class SelectorController {
 				choosePicture: () => this.#choosePicture(),
 				onSave: choice => {
 					handle.close();
-					const name = connectedProviderName(providerId);
+					const name = providerDisplayName(providerId);
 					saveProviderIcon(configPath, providerId, choice).then(
 						() =>
 							this.ctx.showStatus(
@@ -1817,10 +1832,7 @@ export class SelectorController {
 			if (result.reopenAsk) {
 				done();
 				const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
-				if (!reanswer) {
-					this.ctx.showStatus("Re-answer cancelled", feedback.state);
-					return;
-				}
+				if (!reanswer) return;
 				result = await this.ctx.session.navigateTree(entryId, {
 					summarize,
 					customInstructions,
@@ -1831,7 +1843,6 @@ export class SelectorController {
 			}
 			if (result.aborted) {
 				done();
-				this.ctx.showStatus("Branch summarization cancelled", feedback.state);
 				reopen?.();
 				return;
 			}
@@ -1881,16 +1892,12 @@ export class SelectorController {
 			}
 			done();
 			if (result.askReanswerCommitted) {
-				this.ctx.showStatus("Navigated to selected point", feedback.state);
 				// Unlike a live `ask`, a re-answer leaves the agent idle: resume it only now, after the
 				// rebuild, so the resumed turn never renders against the stale transcript (issue #6483).
 				this.ctx.session.resumeAfterAskReanswer();
 				return;
 			}
-			if (turn === "retry") {
-				this.ctx.showStatus("Retrying the turn", feedback.state);
-				return;
-			}
+			if (turn === "retry") return;
 			const moved =
 				fromTree || at < 0
 					? "Navigated to selected point"
@@ -2467,14 +2474,12 @@ export class SelectorController {
 		// Clear and re-render the chat
 		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
-		this.ctx.showStatus(
-			target.movedFrom
-				? `Resumed session, moved here from missing ${shortenPath(target.movedFrom)}`
-				: movedProject
-					? `Resumed session in ${shortenPath(newCwd)}`
-					: "Resumed session",
-			target.movedFrom || movedProject ? feedback.hint : feedback.state,
-		);
+		if (target.movedFrom)
+			this.ctx.showStatus(
+				`Resumed session, moved here from missing ${shortenPath(target.movedFrom)}`,
+				feedback.hint,
+			);
+		else if (movedProject) this.ctx.showStatus(`Resumed session in ${shortenPath(newCwd)}`, feedback.hint);
 		if (directoryUnavailable) {
 			this.ctx.showWarning(
 				`Session directory ${shortenPath(recordedCwd)} is missing or cannot be entered; continuing in ${shortenPath(newCwd)}`,
@@ -2534,12 +2539,11 @@ export class SelectorController {
 		const confirmed = await this.ctx.showHookConfirm(
 			"Delete Session",
 			"This will permanently delete the current session.\nYou will be returned to the session selector.",
+			undefined,
+			{ kind: "user" },
 		);
 
-		if (!confirmed) {
-			this.ctx.showStatus("Delete cancelled", feedback.state);
-			return;
-		}
+		if (!confirmed) return;
 
 		if (!(await this.#detachActiveSessionBeforeDeletion(sessionFile))) {
 			this.ctx.showStatus("Delete cancelled", feedback.state);
@@ -2617,9 +2621,7 @@ export class SelectorController {
 				outcomeLinesView([
 					[
 						"success",
-						successText(
-							`Successfully logged in to ${connectedProviderName(providerId)}${who ? ` as ${who}` : ""}`,
-						),
+						successText(`Successfully logged in to ${providerDisplayName(providerId)}${who ? ` as ${who}` : ""}`),
 					],
 					...(identity
 						? loginFollowUps(providerId, identity, `/login ${providerId}`).map(
@@ -2653,7 +2655,7 @@ export class SelectorController {
 		account: LogoutAccount,
 		action: LogoutAccountAction,
 	): Promise<void> {
-		const providerName = connectedProviderName(providerId);
+		const providerName = providerDisplayName(providerId);
 		try {
 			// Before the logout: removing a broker-unserved provider's last local login hands it back to the broker.
 			const source = await credentialStoreLabel(providerId);
@@ -2711,7 +2713,7 @@ export class SelectorController {
 		}
 		const { getOAuthProviders } = await loadProviderAuthUi();
 		const provider = getOAuthProviders().find(candidate => candidate.id === providerId);
-		const providerName = connectedProviderName(providerId, provider?.name ?? providerId);
+		const providerName = providerDisplayName(providerId);
 		if (accounts.length === 0) {
 			const source = authStorage.keys.describe(
 				provider?.storeCredentialsAs ?? providerId,
@@ -2822,9 +2824,7 @@ export class SelectorController {
 			this.ctx.showStatus("Select a model before pinning a provider account.");
 			return;
 		}
-		const { getOAuthProviders } = await loadProviderAuthUi();
-		const provider = getOAuthProviders().find(candidate => candidate.id === accountList.provider);
-		const providerName = connectedProviderName(accountList.provider, provider?.name ?? accountList.provider);
+		const providerName = providerDisplayName(accountList.provider);
 		const accounts = toSessionPinAccounts(accountList.accounts);
 		if (accounts.length === 0) {
 			const source = session.modelRegistry.authStorage.keys.describe(accountList.provider, session.sessionId);
@@ -2930,7 +2930,7 @@ export class SelectorController {
 		const { DebugSelector } = await import("../../debug");
 		this.#showInEditorArea(
 			done => DebugSelector({ host: this.ctx, onDone: done }),
-			// A card's `list` in Tern, the sheet's `picker` on terminal rows.
+			// The hook card's `list` in Tern, the sheet's `picker` on terminal rows.
 			root => firstOfKind(root, "list", "picker"),
 		);
 	}

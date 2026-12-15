@@ -223,13 +223,14 @@ export function recentActivityRow(
 	return prefix + (summaryTone ? theme.fg(summaryTone, summary) : summary);
 }
 
-/** `claude-haiku ◒ high`, a fallback led by `fallback →`. */
+/** `claude-haiku ◒ high`, a fallback led by `fallback →`, a pick yet to answer trailed by `(was <served>)`. */
 function modelBadge(pen: Pen, model: HubModel | undefined): string | undefined {
 	if (!model) return undefined;
 	const { theme } = pen;
 	let text = theme.fg("muted", model.text);
 	if (model.level)
 		text += ` ${theme.fg(model.levelColor ?? "thinkingOff", pen.glyph(`thinking.${model.level}`) || model.level)}`;
+	if (model.was !== undefined) text += ` ${theme.fg("dim", `(was ${model.was})`)}`;
 	return model.fallback ? `${theme.fg("warning", "fallback →")} ${text}` : text;
 }
 

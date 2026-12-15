@@ -1721,7 +1721,15 @@ describe("libkitty end-to-end", () => {
 			});
 
 		mode.hud.jobs.lines.set([
-			{ id: "bg_e2e", name: "JOB_MARKER", tail: "", start: Date.now(), queued: false, holds: false },
+			{
+				id: "bg_e2e",
+				name: "JOB_MARKER",
+				label: "JOB_MARKER",
+				tail: "",
+				start: Date.now(),
+				queued: false,
+				holds: false,
+			},
 		]);
 		await term.settle();
 		expect(viewport().some(row => row.includes("JOB_MARKER"))).toBe(false);

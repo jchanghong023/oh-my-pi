@@ -440,10 +440,6 @@ function appendItems(
 	entry: TodoOpEntryValue,
 	errors: string[],
 ): { phases: TodoPhase[]; shapeError: boolean } {
-	if (entry.phase === "") {
-		errors.push("Missing phase name for append operation");
-		return { phases, shapeError: true };
-	}
 	if (!entry.items || entry.items.length === 0) {
 		errors.push("Missing items for append operation");
 		return { phases, shapeError: true };
@@ -463,9 +459,11 @@ function appendItems(
 	}
 	if (hasDuplicate) return { phases, shapeError: false };
 
-	const active = entry.phase === undefined ? nextActionableTask(phases) : undefined;
+	// A blank `phase` is how schema-filling models spell "omitted"; both pick the default phase.
+	const requested = entry.phase?.trim() ? entry.phase : undefined;
+	const active = requested === undefined ? nextActionableTask(phases) : undefined;
 	const name =
-		entry.phase ??
+		requested ??
 		(active ? phases.find(phase => phase.tasks.includes(active))?.name : phases.at(-1)?.name) ??
 		DEFAULT_INIT_PHASE;
 	let phase = findPhaseByName(phases, name);
