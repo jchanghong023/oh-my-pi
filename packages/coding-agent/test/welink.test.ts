@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { Duplex } from "node:stream";
 import * as tls from "node:tls";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
-import { isCompanyOffline, resolveLinuxPrivateCacheRoot } from "@oh-my-pi/pi-utils/dirs";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { createCollector, parseConfig } from "../src/welink/green-trans";
@@ -151,8 +151,8 @@ it("retries only the acknowledgement when a SQLite write lock outlasts main acce
 	}
 });
 
-it.skipIf(process.platform !== "linux" || !isCompanyOffline())(
-	"extracts only under the private shared-memory root and cleans up on acceptance",
+it.skipIf(process.platform !== "linux" || !dirs.isCompanyOffline())(
+	"extracts under the selected OMP cache and cleans up on acceptance",
 	async () => {
 		const create = vi.spyOn(TempDir, "create");
 		const inbox = new WeLinkInbox(
@@ -164,10 +164,44 @@ it.skipIf(process.platform !== "linux" || !isCompanyOffline())(
 			await inbox.deliver();
 			const temp = await create.mock.results[0].value;
 			if (!(temp instanceof TempDir)) throw new Error("Expected a WeLink extraction directory");
-			expect(temp.path().startsWith(resolveLinuxPrivateCacheRoot() + path.sep)).toBe(true);
+			expect(path.dirname(temp.path())).toBe(dirs.getAgentCacheDir());
 			await expect(fs.stat(temp.path())).rejects.toMatchObject({ code: "ENOENT" });
 		} finally {
 			create.mockRestore();
+			inbox.stop();
+		}
+	},
+);
+
+it.skipIf(process.platform !== "linux")(
+	"retries a queued ZIP in the persistent cache after a directory failure",
+	async () => {
+		await using home = await TempDir.create();
+		const cache = path.join(home.path(), "agent", "cache");
+		const blocked = path.join(home.path(), "blocked");
+		await Bun.write(blocked, "not a directory");
+		const sent: string[] = [];
+		const receiver = host(async ({ text }, delivered) => {
+			sent.push(text);
+			delivered();
+		});
+		const warn = vi.spyOn(receiver, "warn");
+		const inbox = new WeLinkInbox(":memory:", receiver);
+		const offline = vi.spyOn(dirs, "isCompanyOffline").mockReturnValue(true);
+		const location = vi.spyOn(dirs, "getAgentCacheDir").mockReturnValueOnce(blocked).mockReturnValue(cache);
+		try {
+			inbox.enqueue(await zip("task"));
+			await inbox.deliver();
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(sent).toEqual([]);
+			await inbox.deliver();
+			await inbox.deliver();
+			expect(sent).toEqual(["task"]);
+			expect(await fs.readdir(cache)).toEqual([]);
+		} finally {
+			location.mockRestore();
+			offline.mockRestore();
+			warn.mockRestore();
 			inbox.stop();
 		}
 	},

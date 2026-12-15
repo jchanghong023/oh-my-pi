@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { ArchiveError, openArchive } from "@oh-my-pi/pi-utils/ar";
-import { getAgentCacheDir, isCompanyOffline, resolveLinuxPrivateCacheRoot } from "@oh-my-pi/pi-utils/dirs";
+import { getAgentCacheDir, isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import type { PdfConverter } from "../markit/converters/pdf";
@@ -28,11 +28,7 @@ export const imageMime = new Map([
 async function createExtractionDir(): Promise<TempDir> {
 	const prefix = "omp-welink-";
 	if (process.platform !== "linux" || !isCompanyOffline()) return TempDir.create(prefix);
-	const root = resolveLinuxPrivateCacheRoot();
 	const cache = getAgentCacheDir();
-	// The shared resolver falls back to persistent storage for unsafe or inaccessible roots.
-	if (!root || !cache.startsWith(root + path.sep))
-		throw new WeLinkInboxError("private-cache-unavailable", "WeLink 个人共享内存目录不可用");
 	await fs.mkdir(cache, { recursive: true, mode: 0o700 });
 	return TempDir.create(path.join(cache, prefix));
 }
