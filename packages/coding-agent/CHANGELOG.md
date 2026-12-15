@@ -21,6 +21,8 @@
 
 ### Added
 
+- Linux 内网版每 5 分钟检查一次共享程序，替换后提醒重启，文件暂不可用时提醒暂勿退出。
+
 - 接管 yellowomp 后，可在群里发送 `/help`、`/pwd`、`/list`、`/move 3`、`/status`、`/stop`、`/new`，由 OMP 直接处理。
 
 - Windows 11 x64 支持 `omp --yellow-welink` 接收 yellowomp 群消息，最后一条有效消息到达 2 秒后合并提交，使用本机 `/welink on` 开启最终回答回传，`/welink off` 恢复仅接收。

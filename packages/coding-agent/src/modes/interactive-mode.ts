@@ -540,6 +540,7 @@ import { resolveComposerHint } from "./view-model/prompt/composer-hints";
 import { WordCompletionProvider } from "./view-model/prompt/word-completion";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
+import { watchBinaryUpdate } from "./interactive/binary-update-notice";
 import { composerBorderColor } from "./interactive/border-color";
 import { sharedStartupCache } from "./interactive/startup-cache";
 import { statusLineHost } from "./status-line-host";
@@ -2913,6 +2914,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncTaskGoalAttachment();
 		this.syncComposerState();
 		this.#scheduleStartupBackground(options.startupBackgroundWork);
+		watchBinaryUpdate(this.#dialogLifetime.signal, message => this.showWarning(message));
 	}
 
 	#scheduleStartupBackground(work: (() => void) | undefined): void {
