@@ -906,7 +906,13 @@ export class UiHelpers {
 				// Selected items with nothing to show (no cache reads, no ttft) draw no empty row.
 				// A still-open run hands its timed row to the controller, which prints it at the run's end.
 				if (request && usageMetrics(request).length > 0 && viewSession.runStartedAt !== undefined) {
-					ctx.eventController?.inheritPendingRequest(message, turnUsage.startedAt, request);
+					ctx.eventController?.inheritPendingRequest(
+						message,
+						turnUsage.startedAt,
+						request,
+						undefined,
+						stepSummaries?.get(message.timestamp),
+					);
 					pendingUsage = undefined;
 					pendingReadUsageCallIds = undefined;
 				} else {
@@ -1905,9 +1911,10 @@ export class UiHelpers {
 		// of sending it again on the next flush — unless the prompt itself fails.
 		let firstPrompt: CompactionQueuedMessage | undefined;
 		let firstDispatched = false;
-		/** Set once the first prompt is admitted: the messages it queued, or none if its turn started. */
+		/** Set once the first prompt is admitted: the messages it queued, or none if it took the idle turn path. */
 		let firstAdmitted: readonly AgentMessage[] | undefined;
 		let firstQueued: readonly AgentMessage[] = [];
+		let firstDelivered = false;
 		let firstFailed = false;
 		let firstLeftOut = false;
 
@@ -1920,10 +1927,21 @@ export class UiHelpers {
 			if (
 				firstPrompt &&
 				firstDispatched &&
-				firstAdmitted === undefined &&
-				this.#isCurrentQueuedMessage(firstPrompt)
+				this.#isCurrentQueuedMessage(firstPrompt) &&
+				!ownedEntries?.has(firstPrompt)
 			) {
-				remaining.unshift(firstPrompt);
+				const admitted = firstAdmitted ?? firstQueued;
+				let restoreFirst = true;
+				if (admitted.length > 0) {
+					// Queued first prompt: restore only if withdrawing it from the lost session
+					// actually removed undelivered input; a delivered one must not be duplicated.
+					restoreFirst = session.withdrawUndeliveredQueuedMessages?.(admitted) !== false;
+				} else if (firstAdmitted !== undefined) {
+					// Direct idle-path admission happens before preflight: restore it when it
+					// has not started a turn or finished in the lost session.
+					restoreFirst = !firstDelivered && !session.agent?.state?.isStreaming;
+				}
+				if (restoreFirst) remaining.unshift(firstPrompt);
 			}
 			if (remaining.length) this.ctx.restoreCompactionQueueToEditor(undefined, remaining);
 		};
@@ -2106,11 +2124,13 @@ export class UiHelpers {
 					this.ctx.session
 						.promptCustomMessage(built.message, {
 							...built.options,
+							isStillCurrent: () => !handedBack && canDispatch(),
 							onPromptQueued: onFirstQueued,
 							onPromptAdmitted: onFirstAdmitted,
 						})
 						.then(sent => {
-							if (sent === false) onFirstDropped();
+							if (sent === true) firstDelivered = true;
+							else if (sent === false) onFirstDropped();
 						}, onFirstFailed);
 				}
 			} else if (this.#isCurrentQueuedMessage(first)) {
@@ -2136,7 +2156,10 @@ export class UiHelpers {
 						isStillCurrent: () => !handedBack && loopN?.isStillCurrent() !== false,
 					})
 					.then(sent => {
-						if (sent) return;
+						if (sent) {
+							firstDelivered = true;
+							return;
+						}
 						if (!canDispatch() && firstAdmitted === undefined) {
 							disposeFirstPrompt();
 							handBack();

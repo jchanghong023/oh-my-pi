@@ -22,8 +22,23 @@ import type { VibeScreenSnapshot } from "@oh-my-pi/pi-coding-agent/tools/details
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { WORK_MODES } from "@oh-my-pi/pi-coding-agent/work-modes/definitions";
-import { getMCPConfigPath } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getMCPConfigPath, setAgentDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+
+/** Redirect both process-global user MCP config sources (agent dir and home) into the kit. */
+async function isolateMcpConfig(kit: LeanSessionKit): Promise<() => void> {
+	const originalAgentDir = getAgentDir();
+	const home = spyOn(os, "homedir");
+	const isolatedHome = kit.dir.join("home");
+	const isolatedAgentDir = path.join(isolatedHome, ".omp", "agent");
+	await fs.mkdir(isolatedAgentDir, { recursive: true });
+	home.mockReturnValue(isolatedHome);
+	setAgentDir(isolatedAgentDir);
+	return () => {
+		setAgentDir(originalAgentDir);
+		home.mockRestore();
+	};
+}
 
 const excludedCommands = ["move", "wt", "worktree", "settings", "vibe", "requirements", "termdraw"];
 const directoryCommands = ["move", "wt", "worktree"];
@@ -117,19 +132,24 @@ describe("SDK slash commands", () => {
 
 	it("omits terminal-only MCP operations and their server names from SDK completion", async () => {
 		await using kit = new LeanSessionKit("@pi-sdk-slash-mcp-completion-");
-		const cwd = kit.dir.join("project");
-		await Bun.write(
-			getMCPConfigPath("project", cwd),
-			JSON.stringify({ mcpServers: { sdk_completion: { command: process.execPath, args: [] } } }),
-		);
-		const commands = await createSessionCommands(await kit.start({ cwd }));
-		const subcommands = commands.getAvailableCommands().find(command => command.name === "mcp")!.subcommands!;
-		for (const verb of ["reconnect", "unauth", "notifications"]) {
-			expect(subcommands.some(command => command.name === verb)).toBe(false);
-			expect(await commands.complete(`/mcp ${verb}`)).toEqual([]);
-			expect(await commands.complete(`/mcp ${verb} sdk_`)).toEqual([]);
+		const restoreMcpConfig = await isolateMcpConfig(kit);
+		try {
+			const cwd = kit.dir.join("project");
+			await Bun.write(
+				getMCPConfigPath("project", cwd),
+				JSON.stringify({ mcpServers: { sdk_completion: { command: process.execPath, args: [] } } }),
+			);
+			const commands = await createSessionCommands(await kit.start({ cwd }));
+			const subcommands = commands.getAvailableCommands().find(command => command.name === "mcp")!.subcommands!;
+			for (const verb of ["reconnect", "unauth", "notifications"]) {
+				expect(subcommands.some(command => command.name === verb)).toBe(false);
+				expect(await commands.complete(`/mcp ${verb}`)).toEqual([]);
+				expect(await commands.complete(`/mcp ${verb} sdk_`)).toEqual([]);
+			}
+			expect((await commands.complete("/mcp test sdk_")).map(item => item.label)).toEqual(["sdk_completion"]);
+		} finally {
+			restoreMcpConfig();
 		}
-		expect((await commands.complete("/mcp test sdk_")).map(item => item.label)).toEqual(["sdk_completion"]);
 	});
 
 	it("reloads the SDK session's owned MCP tools and rejects reload with MCP disabled", async () => {
@@ -146,7 +166,7 @@ describe("SDK slash commands", () => {
 					},
 				}),
 			);
-		const home = spyOn(os, "homedir").mockReturnValue(kit.dir.path());
+		const restoreMcpConfig = await isolateMcpConfig(kit);
 		try {
 			await writeServer("before");
 			const { session, mcpManager } = await kit.create({
@@ -183,7 +203,7 @@ describe("SDK slash commands", () => {
 				failed: true,
 			});
 		} finally {
-			home.mockRestore();
+			restoreMcpConfig();
 		}
 	});
 

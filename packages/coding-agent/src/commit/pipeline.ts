@@ -1,5 +1,6 @@
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
+import chalk from "@oh-my-pi/pi-utils/chalk";
 import { initializeModelLane } from "../config/company-models";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
@@ -70,7 +71,7 @@ async function runLegacyCommitCommand(args: CommitCommandArgs): Promise<void> {
 
 async function updateChangelog(cwd: string, args: CommitCommandArgs): Promise<void> {
 	const settings = await Settings.init({ cwd });
-	await initializeModelLane(settings);
+	await initializeModelLane(settings, undefined, warning => process.stderr.write(`${chalk.yellow(warning)}\n`));
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const registry = new ModelRegistry(authStorage);

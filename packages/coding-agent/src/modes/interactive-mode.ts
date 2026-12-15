@@ -4218,6 +4218,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A pending handback belongs to the session it was refused in: never pour it into a
 		// replacement session's editor, whose scheduler never owned that schedule.
 		const sessionId = this.sessionManager.getSessionId();
+		const restorations: { text: string; accept: (() => void) | undefined }[] = [];
 		for (const pending of this.#pendingScheduledHandbacks.splice(0)) {
 			if (pending.sessionId !== sessionId) continue;
 			const prompt = pending.prompt;
@@ -4230,9 +4231,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				continue;
 			}
 			if (prompt.reason) this.showError(prompt.reason);
-			this.#inputController.restoreScheduledPromptToEditor(prompt.text);
-			prompt.acceptScheduledHandback?.();
+			restorations.push({ text: prompt.text, accept: prompt.acceptScheduledHandback });
 		}
+		if (restorations.length === 0) return;
+		// Restore oldest→newest in one merge so consecutive refusals keep their arrival order.
+		this.#inputController.restoreScheduledPromptsToEditor(restorations.map(restoration => restoration.text));
+		for (const restoration of restorations) restoration.accept?.();
 	}
 
 	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
@@ -8885,7 +8889,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				return;
 			}
 			await this.#disposeSideRequests();
-			await this.renderInitialMessages({ clearTerminalHistory: true });
+			await this.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "branch" });
 			this.updateEditorBorderColor();
 			this.showStatus(
 				result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",

@@ -254,6 +254,26 @@ describe("InputController escape behavior", () => {
 		}
 	});
 
+	it("pauses a checking task goal when Esc stops a pending non-streaming loop iteration", () => {
+		const pauseTaskGoal = vi.fn(() => true);
+		const t = setup({
+			ctx: {
+				loopModeEnabled: true,
+				loopPrompt: "pending loop body",
+				pauseLoop: vi.fn(),
+				editorAreaDialogOpen: () => false,
+			},
+			session: {
+				taskGoalState: { phase: "checking", objective: "Keep the checks green.", version: "1" },
+				pauseTaskGoal,
+			},
+		});
+		t.esc();
+		expect(t.ctx.pauseLoop).toHaveBeenCalledTimes(1);
+		expect(pauseTaskGoal).toHaveBeenCalledTimes(1);
+		expect(t.session.abort).not.toHaveBeenCalled();
+	});
+
 	it("hands a queued compaction back when Esc cancels a loop iteration still in setup", () => {
 		// Prompt setup: the session counts as streaming, but no agent turn (and so no agent_end) exists yet.
 		const t = setup({ ctx: { loopModeEnabled: true, pauseLoop: vi.fn() }, session: { isStreaming: true } });

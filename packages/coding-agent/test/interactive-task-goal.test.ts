@@ -264,6 +264,7 @@ describe("InteractiveMode /task-goal", () => {
 		vi.spyOn(h.modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		vi.spyOn(vcs, "git").mockReturnValue(null);
 		vi.spyOn(vcs, "repo").mockReturnValue(null);
+		vi.spyOn(vcs, "repoForDisplay").mockReturnValue(null);
 	});
 
 	afterEach(() => {
@@ -1199,6 +1200,43 @@ describe("InteractiveMode /task-goal", () => {
 		expect(h.session.taskGoalState?.phase).toBe("paused");
 		expect(h.mode.loopModeEnabled).toBe(true);
 		expect(h.mode.loopModePaused).toBe(true);
+	});
+
+	it("Vibe: Esc stops a pending loop iteration and pauses a checking goal before a late verdict", async () => {
+		const startedReview = Promise.withResolvers<void>();
+		const firstReview = Promise.withResolvers<void>();
+		const primary = immediatePrimary(h);
+		await open(h, VIBE_VARIANT);
+		const reviews = installReviews(async call => {
+			if (call === 1) {
+				startedReview.resolve();
+				await firstReview.promise;
+				return { kind: "continue", message: "Keep the loop going." };
+			}
+			return { kind: "pass" };
+		});
+
+		await submit(h, "/task-goal set Keep the checks green.");
+		await startedReview.promise;
+		await waitForState(h, "checking");
+		// A captured loop prompt awaiting its next iteration owns Esc, so the loop
+		// branch stops it; the checking goal must be paused too, not left to continue.
+		h.mode.loopModeEnabled = true;
+		h.mode.setLoopPrompt("pending loop body");
+		expect(h.mode.loopModePaused).toBe(false);
+
+		await pressEscape(h);
+		expect(h.session.taskGoalState?.phase).toBe("paused");
+		await waitForStatus(h, "目标已暂停");
+		expect(h.mode.loopModePaused).toBe(true);
+		expect(h.mode.loopPrompt).toBeUndefined();
+		expect(reviews.calls[0]!.signal?.aborted).toBe(true);
+		firstReview.resolve();
+		await h.term.settle();
+		await h.session.waitForIdle();
+		expect(reviews.calls).toHaveLength(1);
+		expect(primary.calls).toHaveLength(1);
+		expect(h.session.taskGoalState?.phase).toBe("paused");
 	});
 
 	it.each([

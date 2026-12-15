@@ -224,10 +224,18 @@ def test_clone_guards_lock_blocks_second_session(tmp_path):
         send_request(process, {"action": "run", "cwd": str(clone_path(source)),
                                "timeout": 25, "argv": argv})
         wait_for_file(entered, timeout=15)
+        # A different PR proves the sibling clone guard blocks the session;
+        # reusing pr=1 would also contend on the PR session lock.
         _, blocked = run_clone(
-            tmp_path, source, upstream, [{"action": "close"}], budget=30
+            tmp_path, source, upstream, [{"action": "close"}], pr=2, budget=30
         )
         assert blocked[0]["status"] == "AUTO_BLOCKED"
+        assert blocked[0]["error"]
+        assert not (
+            clone_path(source)
+            / ".git"
+            / "jch-pr-convergence.pr-2.write.lock"
+        ).exists()
         release.touch()
         assert receive_response(responses)["status"] == "COMPLETED"
 
@@ -242,7 +250,7 @@ def test_clone_guards_lock_blocks_second_session(tmp_path):
 @requires_worktrees
 @pytest.mark.parametrize("payload", [
     {"action": "run", "cwd": "SRC", "timeout": 20, "argv": ["git", "status"]},
-    {"action": "owned", "cwd": "CLONE", "pr": "1"},
+    {"action": "owned", "cwd": "CLONE", "path": "CLONE", "timeout": 30, "pr": "1"},
 ])
 def test_clone_rejects_non_clone_cwd_and_legacy_ownership(tmp_path, payload):
     upstream = repository(tmp_path / "up")
@@ -253,6 +261,13 @@ def test_clone_rejects_non_clone_cwd_and_legacy_ownership(tmp_path, payload):
         payload["cwd"] = str(source)
     else:
         payload["cwd"] = str(clone)
+        payload["path"] = str(clone)
 
     _, values = run_clone(tmp_path, source, upstream, [payload])
     assert [value["status"] for value in values] == ["LOCKED", "AUTO_BLOCKED"]
+    expected_error = (
+        "Shared checkout requests must use the fixed sibling clone as cwd."
+        if payload["action"] == "run"
+        else "Shared checkout sessions do not support legacy worktree ownership checks."
+    )
+    assert values[-1]["error"] == expected_error, values[-1]

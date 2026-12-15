@@ -3,6 +3,7 @@ import { createInterface } from "node:readline/promises";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $env, getProjectDir, isEnoent, prompt } from "@oh-my-pi/pi-utils";
+import chalk from "@oh-my-pi/pi-utils/chalk";
 import { applyChangelogProposals } from "../../commit/changelog";
 import { detectChangelogBoundaries } from "../../commit/changelog/detect";
 import { parseUnreleasedSection } from "../../commit/changelog/parse";
@@ -33,7 +34,7 @@ export async function runAgenticCommit(args: CommitCommandArgs): Promise<{ usedF
 	const cwd = getProjectDir();
 	const repo = vcs.requireGit(cwd);
 	const settings = await Settings.init({ cwd });
-	await initializeModelLane(settings);
+	await initializeModelLane(settings, undefined, warning => process.stderr.write(`${chalk.yellow(warning)}\n`));
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	// Release the credential store once the command settles: the local store holds
 	// `agent.db` open and a broker-backed one runs a sync loop that pins the event loop.

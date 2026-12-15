@@ -32,11 +32,12 @@ def workflow_command(root, pr=1, budget=120):
 
 
 @contextlib.contextmanager
-def workflow_session(tmp_path, root, pr, budget=120):
+def workflow_session(tmp_path, root, pr, budget=120, env=None):
     """Keep a public session alive and bound reads even on protocol failures."""
+    session_env = environment(tmp_path) if env is None else env
     process = subprocess.Popen(
         workflow_command(root, pr=pr, budget=budget),
-        cwd=tmp_path, env=environment(tmp_path), stdin=subprocess.PIPE,
+        cwd=tmp_path, env=session_env, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         encoding="utf-8", start_new_session=os.name != "nt",
     )
@@ -328,6 +329,101 @@ def test_malformed_input_blocks_promptly_and_releases_lock(tmp_path, payload):
                            env=environment(tmp_path), capture_output=True,
                            timeout=10)
     assert again.returncode == 0, again.stdout + again.stderr
+
+
+@requires_worktrees
+def test_missing_command_reports_result_and_keeps_session_alive(tmp_path):
+    root = repository(tmp_path / "repo")
+    missing = "jch-missing-tool-7f3a"
+    with workflow_session(tmp_path, root, 1) as (process, responses):
+        send_request(process, {
+            "action": "run", "cwd": str(root), "timeout": 30,
+            "argv": [missing],
+        })
+        result = receive_response(responses)
+        assert result["status"] == "COMPLETED", result
+        assert result["exit_code"] == 127
+        assert missing in result["stderr"]
+        assert result["stdout"] == ""
+        send_request(process, {
+            "action": "run", "cwd": str(root), "timeout": 30,
+            "argv": [sys.executable, "-B", "-c", "print('still-alive')"],
+        })
+        result = receive_response(responses)
+        assert result["status"] == "COMPLETED", result
+        assert result["exit_code"] == 0
+        assert result["stdout"].strip() == "still-alive"
+
+
+@requires_worktrees
+def test_popen_missing_command_returns_result_and_keeps_session_alive(tmp_path):
+    root = repository(tmp_path / "repo")
+    marker = "jch-popen-missing-boundary"
+    override = tmp_path / "popen-override"
+    override.mkdir()
+    (override / "sitecustomize.py").write_text(
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        "if Path(sys.argv[0]).name == 'workflow_impl.py':\n"
+        "    original_init = subprocess.Popen.__init__\n"
+        "    def launch(process, command, *args, **kwargs):\n"
+        f"        if {marker!r} in command:\n"
+        f"            raise FileNotFoundError(2, {marker!r}, str(command[0]))\n"
+        "        return original_init(process, command, *args, **kwargs)\n"
+        "    subprocess.Popen.__init__ = launch\n",
+        encoding="utf-8",
+    )
+    env = environment(tmp_path)
+    env["PYTHONPATH"] = str(override)
+    with workflow_session(tmp_path, root, 1, env=env) as (process, responses):
+        send_request(process, {
+            "action": "run", "cwd": str(root), "timeout": 30,
+            "argv": [sys.executable, "-B", "-c", "pass", marker],
+        })
+        result = receive_response(responses)
+        assert result["status"] == "COMPLETED", result
+        assert result["exit_code"] == 127
+        assert marker in result["stderr"]
+        assert result["stdout"] == ""
+        send_request(process, {
+            "action": "run", "cwd": str(root), "timeout": 30,
+            "argv": [sys.executable, "-B", "-c", "print('after-popen-failure')"],
+        })
+        result = receive_response(responses)
+        assert result["status"] == "COMPLETED", result
+        assert result["exit_code"] == 0
+        assert result["stdout"].strip() == "after-popen-failure"
+
+
+def test_missing_command_boundary_does_not_swallow_missing_cwd(tmp_path):
+    scripts = Path(command(SKILL)[-1]).parent
+    missing_cwd = tmp_path / "missing-cwd"
+    harness = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(scripts)!r})\n"
+        "from jch_common import processes\n"
+        "cwd_error = NotADirectoryError if os.name == 'nt' else FileNotFoundError\n"
+        "for argv, error_type in (\n"
+        "    ([sys.executable, '-c', 'pass'], cwd_error),\n"
+        "    (['jch-missing-command-with-missing-cwd'], FileNotFoundError),\n"
+        "):\n"
+        "    try:\n"
+        f"        processes.run(argv, Path({str(missing_cwd)!r}), 5, missing_command_result=True)\n"
+        "    except error_type:\n"
+        "        continue\n"
+        "    except BaseException as error:\n"
+        "        raise SystemExit(f'WRONG-ERROR {type(error).__name__}: {error}')\n"
+        "    raise SystemExit('SWALLOWED')\n"
+        "print('RAISED')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", harness],
+        cwd=tmp_path, env=environment(tmp_path), capture_output=True,
+        text=True, encoding="utf-8", timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "RAISED"
 
 
 @pytest.mark.centos
@@ -828,7 +924,14 @@ def test_different_pr_workers_repair_rebase_and_push_concurrently(tmp_path):
     git(upstream_fixture, "add", "upstream.txt")
     git(upstream_fixture, "commit", "-m", "Upstream addition")
     upstream = git(upstream_fixture, "rev-parse", "HEAD")
-    git(root, "worktree", "remove", str(upstream_fixture))
+    # Git 2.5-2.16 has worktree add but not worktree remove (2.17): clean up
+    # the fixture worktree and its administrative record directly.
+    upstream_admin = (
+        upstream_fixture
+        / git(upstream_fixture, "rev-parse", "--git-dir")
+    ).resolve()
+    shutil.rmtree(upstream_fixture)
+    shutil.rmtree(upstream_admin)
     remote = tmp_path / "remote.git"
     remote.mkdir()
     git(remote, "init", "--bare")

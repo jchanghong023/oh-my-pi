@@ -137,7 +137,8 @@ omp completions fish > ~/.config/fish/completions/omp.fish
 | 更新 | 启动时不检查也不安装更新，不支持 `update.auto`。普通模式下可用 `omp update --check` 检查、用 `omp update` 安装；公司内网模式（`OMP_OFFLINE`）不提供这两个命令。 |
 | `display.toolActivity` | 默认 `compact`：聊天正文保持简洁，另显示实时活动、思考摘要和最近的文件差异。`clean` 隐藏正文中的工具活动和思考，`concise` 每次工具调用只显示一行状态，`detailed` 显示完整工具卡片。旧值 `hidden` 按 `clean` 处理。 |
 | `Ctrl+Shift+O` / `/display` | 默认快捷键在四种模式间循环，也可用 `/display` 直接选择。要恢复完整工具卡片，运行 `/display detailed`。在 `compact` 模式下，`Ctrl+O` 展开或收起当前轮次的文件差异，而不是展开工具卡片。 |
-| `async.maxJobs` | 每个主会话最多同时运行 **32** 个后台任务，与其所有派生任务共享额度。可以调低，不能调高。 |
+| `async.maxJobs` | 每个主会话最多同时运行 **32** 个后台任务，与其所有派生任务共享额度。可以调低该设置，不能调高。 |
+| `/maxconcurrency` | 查看或临时设置当前会话的子代理并发上限（1～100），`/maxconcurrency reset` 恢复配置值。调到 32 以上时，当前会话共享的后台任务额度同步提高。 |
 | `tui.titleState` | 普通模式默认 `true`，公司内网模式默认 `false`。 |
 | `advisor.immuneTurns` | 顾问冷却默认 **10** 步（主智能体步数），不是上游的 3 步。冷却期间，一般问题不会打断主智能体，阻断级问题仍可打断。 |
 

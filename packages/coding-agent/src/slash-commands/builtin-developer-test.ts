@@ -197,16 +197,18 @@ async function dispatch(command: ParsedSlashCommand, runtime: SlashCommandRuntim
 	const language = extractLanguage(command.args);
 	if ("error" in language) return usage(`${language.error}\n\n${USAGE}`, runtime);
 
-	const { intent, request } = parseIntent(language.request);
-	const loweredRequest = language.request.toLowerCase();
+	const trimmedRequest = language.request.trim();
+	const loweredRequest = trimmedRequest.toLowerCase();
 	if (loweredRequest === "help" || loweredRequest === "--help") {
 		await runtime.output(USAGE);
 		return;
 	}
-	if (!language.request) {
+	if (!trimmedRequest) {
 		await runtime.output(USAGE);
 		return;
 	}
+
+	const { intent, request } = parseIntent(trimmedRequest);
 
 	if (intent && !request) return usage(`Missing request after /dt ${intent}.\n\n${USAGE}`, runtime);
 

@@ -8,6 +8,7 @@
  * automatic retry.
  */
 
+import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import unattendedBlock from "../prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 
 export type TaskGoalPhase = "executing" | "checking" | "pending" | "paused" | "complete";
@@ -283,6 +284,7 @@ export class TaskGoalSupervisor {
 		}
 		const text =
 			verdict.kind === "authorization" ? TASK_GOAL_AUTHORIZATION : verdict.message + "\n\n" + unattendedBlock;
+		let busyRejected = false;
 		try {
 			await this.#send(text, () => {
 				const current = this.#state;
@@ -295,12 +297,15 @@ export class TaskGoalSupervisor {
 					!this.#primaryActive
 				);
 			});
-		} catch {
-			// A failed send leaves the goal pending; it must never mark completion.
+		} catch (error) {
+			// Only a typed busy rejection means the host refused to start the
+			// continuation; other failures leave the goal pending without retries.
+			busyRejected = error instanceof AgentBusyError;
 		}
 		if (!this.#isCurrent(token)) return;
 		const current = this.#state;
 		if (!current || current.phase === "paused" || current.phase === "complete") return;
 		this.#setState({ ...current, phase: "pending" });
+		if (busyRejected) this.#onIdleEpoch();
 	}
 }

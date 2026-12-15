@@ -197,8 +197,9 @@ export function installReplyFormat(agent: AgentSession["agent"], isOn: () => boo
 }
 
 export async function startYellowChat(mode: InteractiveMode) {
-	const { dialogSignal: signal, session } = mode;
-	if (signal.aborted || mode.isShuttingDown) return;
+	// Stop only on a committed exit: a refused or cancelled close leaves the session running.
+	const { exitSignal: signal, session } = mode;
+	if (signal.aborted) return;
 	using cleanup = new DisposableStack();
 	try {
 		const key = $env.WELINK_DB_KEY?.trim();
@@ -321,9 +322,11 @@ export async function startYellowChat(mode: InteractiveMode) {
 		const poll = async () => {
 			let nextCheck = performance.now() + 5000;
 			let warned = false;
-			while (!signal.aborted && !mode.isShuttingDown) {
+			while (!signal.aborted) {
 				await Bun.sleep(1000);
 				if (signal.aborted) break;
+				// A close awaiting confirmation may still be refused: pause without consuming the cursor.
+				if (mode.isShuttingDown) continue;
 				try {
 					if (performance.now() >= nextCheck) {
 						nextCheck = performance.now() + 5000;
@@ -343,7 +346,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 							mode.showStatus(`WeLink 已恢复 ${history.groupName} 群 ${group}`);
 						}
 					}
-					if (signal.aborted || session.isSessionTransitioning) continue;
+					if (signal.aborted || mode.isShuttingDown || session.isSessionTransitioning) continue;
 					// A rejected switch also increments the transition counter. Only a committed
 					// switch (above), fork or project move can invalidate the input baseline.
 					if (sessionId !== mode.sessionManager.getSessionId() || cwd !== mode.sessionManager.getCwd())

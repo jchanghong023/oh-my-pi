@@ -7908,16 +7908,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (tracked) this.#dropPendingInputGroup(tracked);
 	}
 
-	/** Withdraw this exact input group if the agent has not delivered it yet. */
-	withdrawUndeliveredQueuedMessages(messages: readonly AgentMessage[]): void {
-		this.#dropPendingInputGroup(messages);
+	/** Withdraw this exact input group if the agent has not delivered it yet; true when anything was still undelivered. */
+	withdrawUndeliveredQueuedMessages(messages: readonly AgentMessage[]): boolean {
+		return this.#dropPendingInputGroup(messages);
 	}
 
-	#dropPendingInputGroup(group: readonly AgentMessage[]): void {
+	#dropPendingInputGroup(group: readonly AgentMessage[]): boolean {
+		const target = new Set(group);
+		let removed = false;
 		for (const message of group) {
-			if (this.#heldQueuedMessages.delete(message)) this.#withdrawnHeldMessages.add(message);
+			if (this.#heldQueuedMessages.delete(message)) {
+				this.#withdrawnHeldMessages.add(message);
+				removed = true;
+			}
 		}
-		const recalled = this.agent.dropPendingQueuedMessages(new Set(group));
+		const hasUndelivered = (): boolean => {
+			if (target.size === 0) return false;
+			const undelivered = [
+				...this.agent.peekSteeringQueue(),
+				...this.agent.peekFollowUpQueue(),
+				...this.agent.peekUndeliveredQueuedMessages(),
+			];
+			return undelivered.some(message => target.has(message));
+		};
+		const wasUndelivered = hasUndelivered();
+		const recalled = this.agent.dropPendingQueuedMessages(target);
+		if ((wasUndelivered && !hasUndelivered()) || recalled.length > 0) removed = true;
 		const override = this.#queuedPromptOverride;
 		if (override && recalled.some(message => override.inputs.has(message))) {
 			this.#queuedPromptOverride = undefined;
@@ -7927,6 +7943,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.#reconcileQueuedMessageDrain();
+		return removed;
 	}
 
 	/** Take a still-queued set message back out of the transcript's future; delivered history stays. */
@@ -11367,8 +11384,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, scheduled);
 			try {
-				// A queued goal must not claim the interrupted turn's reserved maintenance resume.
-				if (options?.onGoalQueueDelivered) throw new AgentBusyError();
+				// A controlled idle goal send must not claim the interrupted turn's reserved maintenance resume.
+				if (options?.onGoalQueueDelivered || options?.taskGoalDelivery === true) throw new AgentBusyError();
 				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, scheduled);
 			} finally {
 				release(outcome.sessionClaimed);
@@ -11507,6 +11524,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		followUps: PromptFollowUps | undefined,
 		scheduled?: ScheduledPrompt,
 	): Promise<boolean> {
+		this.#throwIfControlledIdleMaintenanceBusy(options);
 		if (options?.isStillCurrent?.() === false) return false;
 		const goalQueue = options?.onGoalQueueDelivered !== undefined;
 		if (goalQueue && !this.#isGoalQueueIdle(1, 0)) throw new AgentBusyError();
@@ -11687,6 +11705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// would dispatch a brand-new turn as if the abort never happened. Drop the
 		// prompt here instead — same contract as #promptWithMessage's own
 		// generation-race checks further down.
+		this.#throwIfControlledIdleMaintenanceBusy(options);
 		if (options?.isStillCurrent?.() === false) return false;
 		if (this.#promptGeneration !== preflightGeneration) {
 			outcome.sessionClaimed = false;
@@ -12122,13 +12141,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		const preparation = await pending;
+		let modePreludeEmitted = false;
 		return {
 			before: message => {
+				if (modePreludeEmitted || !isUserAuthoredQueuedMessage(message)) return undefined;
 				const mode = this.#vibeModeState?.workModeId;
-				if (isDocumentWorkMode(mode) && isUserAuthoredQueuedMessage(message)) {
-					return this.#buildVibeModeMessage() ?? undefined;
-				}
-				return undefined;
+				if (!isDocumentWorkMode(mode)) return undefined;
+				modePreludeEmitted = true;
+				return this.#buildVibeModeMessage() ?? undefined;
 			},
 			commit: () => {
 				const additional = preparation.commit();
@@ -12354,6 +12374,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| "onGoalQueueDelivered"
 			| "queuedGoal"
 			| "isStillCurrent"
+			| "taskGoalDelivery"
 		> & {
 			prependMessages?: AgentMessage[];
 			onScheduledPromptDispatched?: () => void;
@@ -12374,6 +12395,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		const cancelled = (): false => {
+			this.#throwIfControlledIdleMaintenanceBusy(options);
+			return false;
+		};
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
@@ -12402,7 +12427,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Flush any pending bash messages before the new prompt
 			await this.#bash.flushPending();
 			if (options?.onGoalQueueDelivered) {
-				if (this.#promptGeneration !== generation || options.isStillCurrent?.() === false) return false;
+				if (this.#promptGeneration !== generation || options.isStillCurrent?.() === false) return cancelled();
 				if (!this.#isGoalQueueIdle(1, 1)) throw new AgentBusyError();
 			}
 			this.#eval.flushPending();
@@ -12485,7 +12510,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Early bail-out: if a newer abort/prompt cycle started during setup,
 			// return before mutating shared state (nextTurn messages, system prompt).
 			if (this.#promptGeneration !== generation) {
-				return false;
+				return cancelled();
 			}
 
 			messages.push(message);
@@ -12518,7 +12543,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
 			);
 			const preparedMessages = preparation.commit();
-			if (!preparedMessages) return false;
+			if (!preparedMessages) return cancelled();
 			messages.push(...preparedMessages);
 			const { catalog: baseCatalogDelivered, routes: baseRoutesDelivered } = preparation.toolCommandDelivery;
 
@@ -12535,7 +12560,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.isAutoThinking && isUserTurn && !relaxed) {
 				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
 				if (this.#promptGeneration !== generation) {
-					return false;
+					return cancelled();
 				}
 			}
 
@@ -12559,12 +12584,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}),
 			);
 			if (this.#promptGeneration !== generation) {
-				return false;
+				return cancelled();
 			}
 			if (autoParallel) {
 				const plan = await autoParallel;
 				if (this.#promptGeneration !== generation) {
-					return false;
+					return cancelled();
 				}
 				const hint = this.#autoParallel.apply(plan);
 				if (hint) messages.push(hint);
@@ -12572,7 +12597,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (autoPrewalk) {
 				const decision = await autoPrewalk.decision;
 				if (this.#promptGeneration !== generation) {
-					return false;
+					return cancelled();
 				}
 				// Synchronous from here to dispatch, so the arm travels with this task.
 				if (this.#prewalk.applyAuto(decision)) {
@@ -12585,7 +12610,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (eager >= 0) messages.splice(eager, 1);
 				}
 			}
-			if (options?.isStillCurrent?.() === false) return false;
+			if (options?.isStillCurrent?.() === false) return cancelled();
 
 			// Consume the mount notice only when its previewed revision still holds.
 			// A mount delta or catalog rebuild during the await invalidates it: any
@@ -13863,7 +13888,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean; commit?: () => boolean },
+		options?: { acceptTerminalEmptyStop?: boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
@@ -13880,7 +13905,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
-			if (options?.commit && (setupAbort.signal.aborted || !options.commit())) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
 			// watching it: observe it so a consumed parent steer reaches the parent (#21768).
 			// A pooled turn owns the worker's yield contract.
@@ -14319,8 +14343,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const queueMode = options?.deliverAs;
 		// Controlled sends (task-goal acceptance) commit onto an idle session only: a
-		// race with a new run drops instead of degrading into a steer.
-		if (options?.idleOnly && this.isStreaming) throw new PromptDroppedError();
+		// race with a new run or maintenance is a typed busy rejection so the caller
+		// can retry at idle instead of treating it as a permanent drop.
+		if (options?.idleOnly && (this.isStreaming || this.#isMaintenanceBusy())) throw new AgentBusyError();
 		if (queueMode === "followUp" || queueMode === "steer" || (queueMode === "aside" && this.isStreaming)) {
 			if (
 				!(await this.#queueUserMessage(text, images, queueMode, {
@@ -14345,7 +14370,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `streamingBehavior` when it does. Passing "aside" through (instead of hard-coding
 		// "steer") keeps that race from degrading a non-interrupting aside into a
 		// tool-batch-aborting steer.
-		await this.prompt(text, {
+		const accepted = await this.prompt(text, {
 			attribution: options?.attribution,
 			expandPromptTemplates: false,
 			images,
@@ -14356,6 +14381,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			taskGoalSet: options?.taskGoalSet,
 			taskGoalDelivery: options?.taskGoalDelivery,
 		});
+		if (options?.idleOnly && accepted !== true) throw new PromptDroppedError();
+	}
+
+	#isMaintenanceBusy(): boolean {
+		return (
+			this.isCompacting || this.isBackgroundCompacting || this.#maintenance.waitForContextReplacement() !== undefined
+		);
+	}
+
+	#throwIfControlledIdleMaintenanceBusy(options?: {
+		taskGoalDelivery?: boolean;
+		onGoalQueueDelivered?: unknown;
+	}): void {
+		if (
+			(options?.taskGoalDelivery === true || options?.onGoalQueueDelivered !== undefined) &&
+			this.#isMaintenanceBusy()
+		) {
+			throw new AgentBusyError();
+		}
 	}
 
 	/** Clear queued messages and return the user-restorable ones (text plus any attached images).
@@ -14570,11 +14614,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (dropped.size === 0) return;
 		const steering = this.agent.peekSteeringQueue();
 		const followUp = this.agent.peekFollowUpQueue();
+		const undelivered = this.agent.peekUndeliveredQueuedMessages();
 		for (const message of dropped) {
-			if (steering.includes(message) || followUp.includes(message)) this.#withdrawTaskGoalSetMessage(message);
+			if (steering.includes(message) || followUp.includes(message) || undelivered.includes(message)) {
+				this.#withdrawTaskGoalSetMessage(message);
+			}
 		}
-		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
-		this.agent.replaceQueues(kept(steering), kept(followUp));
+		this.agent.dropPendingQueuedMessages(dropped);
 		this.#reconcileQueuedMessageDrain();
 	}
 
@@ -15766,6 +15812,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeAllProviderSessions("session restore");
 		this.#freshProviderSessionId = undefined;
 		this.sessionManager.restoreState(snapshot);
+		// Rebuild checkpoint/rewind runtime state from the restored branch, exactly as
+		// switchSession does; the mirrored conversation's state must not survive.
+		this.#rehydrateCheckpointRewindState();
+		this.#pendingNextTurnMessages = [];
+		this.#pendingExcludedRows = [];
+		this.#scheduledHiddenNextTurnGeneration = undefined;
+		this.#irc.clearPending();
 		// The restored transcript is a new context for asides and held messages:
 		// one prepared for the mirrored session drops instead of landing here.
 		this.#sessionGeneration++;
@@ -18783,7 +18836,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pendingExcludedRows = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#releaseQueuedTtsrReservations();
-		this.agent.replaceQueues([], []);
+		this.agent.clearAllQueues();
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 		await this.#bash.flushPending();

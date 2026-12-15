@@ -145,6 +145,48 @@ it("places fresh requirements guidance before both a direct and a queued intervi
 	expect(queued.split(followUp)).toHaveLength(2);
 }, 10_000);
 
+it("injects document mode guidance once for a queued batch", async () => {
+	await using kit = new LeanSessionKit("@pi-document-flows-", { keys: ["openai"] });
+	await using cleanup = new AsyncDisposableStack();
+	const { mode, session } = await openDocumentMode(kit, cleanup);
+	await mode.handleVibeModeCommand(undefined, undefined, "requirements");
+	session.setFollowUpMode("all", false);
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const model = createMockModel({
+		responses: [
+			async () => {
+				started.resolve();
+				await release.promise;
+				return { content: ["Next round."] };
+			},
+			{ content: ["Confirmed."] },
+		],
+	});
+	session.agent.streamFn = model.stream;
+	const first = session.prompt("The export should include only visible rows.");
+	try {
+		await started.promise;
+		expect(await session.followUp("It should also show archived rows.", undefined, { reportAdmission: true })).toBe(
+			true,
+		);
+		expect(await session.followUp("Sort by updated time.", undefined, { reportAdmission: true })).toBe(true);
+	} finally {
+		release.resolve();
+		await first;
+	}
+	await session.waitForIdle();
+
+	expect(model.calls).toHaveLength(2);
+	const marker = "把每个问题写成";
+	const occurrences = (index: number) => JSON.stringify(model.calls[index]!.context.messages).split(marker).length - 1;
+	expect(occurrences(0)).toBeGreaterThan(0);
+	expect(occurrences(1)).toBe(occurrences(0) + 1);
+	const queued = JSON.stringify(model.calls[1]!.context.messages);
+	expect(queued).toContain("It should also show archived rows.");
+	expect(queued).toContain("Sort by updated time.");
+}, 10_000);
+
 // The provider script supplies the split, numbering, approval decisions and review request.
 // This verifies the mode's real tools and dispatch, not whether a model follows the prompt.
 it("saves and maintains solution SRs, then returns an explicitly requested review without rewriting them", async () => {

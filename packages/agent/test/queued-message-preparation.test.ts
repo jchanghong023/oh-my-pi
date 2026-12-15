@@ -308,17 +308,20 @@ describe("queued message preparation", () => {
 
 			const replaced = failure === "replace";
 			expect(userTexts(agent.state.messages)).toEqual(["ordinary"]);
-			expect(agent.peekSteeringQueue()).toEqual(replaced ? [laterSteering] : [steering, steering, laterSteering]);
+			// Preview replacement cancels only the uncommitted follow-up claim; the
+			// already-dequeued steering delivery stays tracked and is restored on abort.
+			expect(agent.peekSteeringQueue()).toEqual([steering, steering, laterSteering]);
 			expect(agent.peekFollowUpQueue()).toEqual(replaced ? [laterFollowUp] : [followUp, laterFollowUp]);
 			expect(tracked.latest()).toEqual(queueView(agent));
 			expect(await deliverUnprepared(agent, mock)).toEqual([
 				"ordinary",
-				...(replaced ? [] : ["late steering", "late steering"]),
+				"late steering",
+				"late steering",
 				"newer steering",
 				...(replaced ? [] : ["following batch"]),
 				"newer follow-up",
 			]);
-			expect(occurrences(agent, steering)).toBe(replaced ? 0 : 2);
+			expect(occurrences(agent, steering)).toBe(2);
 			expect(occurrences(agent, followUp)).toBe(replaced ? 0 : 1);
 			expect(occurrences(agent, laterSteering)).toBe(1);
 			expect(occurrences(agent, laterFollowUp)).toBe(1);
@@ -640,6 +643,51 @@ describe("queued message preparation", () => {
 		]);
 		expect(mock.calls[1]?.context.systemPrompt).toEqual(["first survivor, second survivor"]);
 		expect(agent.state.messages).not.toContain(removed);
+	});
+
+	it("keeps an in-flight batch withdrawable after a preview queue replacement", async () => {
+		const { agent, mock } = setup({ followUpMode: "all" });
+		const survivor = user("first survivor");
+		const withdrawn = user("withdrawn schedule");
+		const next = user("second survivor");
+		const later = user("unrelated later");
+		agent.setOnBeforeYield(() => {
+			agent.setOnBeforeYield(undefined);
+			agent.followUp(survivor);
+			agent.followUp(withdrawn);
+			agent.followUp(next);
+		});
+		agent.prepareQueuedMessages = messages => {
+			const text = userTexts(messages).join(", ");
+			return { commit: () => [user(`policy for ${text}`)] };
+		};
+		const preparing = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		let calls = 0;
+		agent.addBeforeModelCallHook(async () => {
+			if (++calls !== 2) return;
+			preparing.resolve();
+			await resume.promise;
+		});
+		const running = agent.prompt("initial");
+		await preparing.promise;
+		try {
+			agent.followUp(later);
+			agent.replaceQueue(
+				"followUp",
+				agent.peekFollowUpQueue().filter(message => message !== later),
+			);
+			expect(agent.dropPendingQueuedMessages(new Set([withdrawn]))).toEqual([withdrawn]);
+		} finally {
+			resume.resolve();
+			await running;
+		}
+
+		expect(sent(mock)).toEqual([
+			["initial"],
+			["initial", "first survivor", "second survivor", "policy for first survivor, second survivor"],
+		]);
+		expect(agent.state.messages).not.toContain(withdrawn);
 	});
 
 	it("a cancelled commit retains originals and unwinds instead of immediately preparing them again", async () => {

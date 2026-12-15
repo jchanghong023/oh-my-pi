@@ -257,10 +257,11 @@ describe("compaction skill re-invocation", () => {
 		expect(text.text).toContain("arg1 arg2");
 		expect(attached).toEqual(image);
 		expect(message.details).toMatchObject({ name: "test-skill", args: "arg1 arg2", lineCount: 1 });
-		// The flush passes its own admission callbacks; the skill prompt is sent, not queue-only.
+		// The flush keeps the re-invoked skill tied to the live session and its admission callbacks.
 		expect(options).toEqual({
 			streamingBehavior: "followUp",
 			queueChipText: SKILL_INPUT,
+			isStillCurrent: expect.any(Function),
 			onPromptQueued: expect.any(Function),
 			onPromptAdmitted: expect.any(Function),
 		});

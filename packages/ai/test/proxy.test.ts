@@ -350,6 +350,52 @@ describe("installGlobalProxyFetch", () => {
 		expect(calls.map(call => call.proxy)).toEqual([undefined, undefined]);
 	});
 
+	it("lets a non-fetch transport trigger the deferred retry", async () => {
+		let reads = 0;
+		__setWindowsSystemProxyReader(() => {
+			reads++;
+			if (reads === 1) throw new Error("reg.exe unavailable");
+			return { http: PROXY, https: PROXY };
+		});
+		installGlobalProxyFetch();
+		const url = new URL("https://api.anthropic.com/v1/oauth/token");
+		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
+		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
+		await Promise.resolve();
+		expect(reads).toBe(2);
+		expect(getInstalledWindowsProxyForUrl(url)).toBe(PROXY);
+	});
+
+	it("does not read again for non-fetch lookups after the deferred read fails", async () => {
+		let reads = 0;
+		__setWindowsSystemProxyReader(() => {
+			reads++;
+			throw new Error("reg.exe unavailable");
+		});
+		installGlobalProxyFetch();
+		const url = new URL("https://api.anthropic.com/v1/oauth/token");
+		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
+		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
+		await Promise.resolve();
+		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
+		expect(reads).toBe(2);
+	});
+
+	it("does not start a system-proxy read for non-fetch lookups when PI_PROXY is set", async () => {
+		let reads = 0;
+		__setWindowsSystemProxyReader(() => {
+			reads++;
+			return { http: PROXY, https: PROXY };
+		});
+		Bun.env.PI_PROXY = PROXY;
+		installGlobalProxyFetch();
+		const url = new URL("https://api.anthropic.com/v1/oauth/token");
+		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
+		await Promise.resolve();
+		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
+		expect(reads).toBe(0);
+	});
+
 	it("keeps a caller-supplied proxy so PI_PROXY_<PROVIDER> still wins", async () => {
 		Bun.env.PI_PROXY = PROXY;
 		Bun.env.PI_PROXY_GLOBAL_PREC = "http://127.0.0.1:24561";

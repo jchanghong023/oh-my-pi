@@ -140,7 +140,8 @@ The [settings reference](docs/settings.md) and [keyboard shortcuts reference](do
 | Updates | No check or installation runs at startup; `update.auto` is not supported. In ordinary mode, use `omp update --check` to check and `omp update` to install. Both commands are disabled in company intranet mode (`OMP_OFFLINE`). |
 | `display.toolActivity` | Defaults to `compact`: a clean transcript with live activity, thinking summaries and recent file diffs. `clean` hides tool activity and thinking in the transcript, `concise` shows one status row per tool call, and `detailed` shows full tool cards. Old `hidden` values are read as `clean`. |
 | `Ctrl+Shift+O` / `/display` | Use the default shortcut to cycle through all four modes or choose one with `/display`. To restore full tool cards, run `/display detailed`. In `compact`, `Ctrl+O` expands or collapses the current turn's file diff rather than expanding tool cards. |
-| `async.maxJobs` | At most **32** concurrently running background jobs per main session, shared with all descendants. You can lower this limit but not raise it. |
+| `async.maxJobs` | At most **32** concurrently running background jobs per main session, shared with all descendants. You can lower this setting but not raise it. |
+| `/maxconcurrency` | Show or temporarily set this session's subagent concurrency limit (1–100); `/maxconcurrency reset` restores the configured value. Raising it above 32 also raises this session's shared background-job budget to match. |
 | `tui.titleState` | Defaults to `true` in ordinary mode and `false` in company intranet mode. |
 | `advisor.immuneTurns` | Defaults to **10** primary steps, not upstream's 3. During this cooldown, further concerns do not interrupt the main agent; blockers can still interrupt. |
 

@@ -288,8 +288,6 @@ export async function runSuperpowersCommand(argv: readonly string[], cwd: string
 	process.once("SIGTERM", abort);
 	try {
 		const result = await runSuperpowersScript(script, argv.slice(1), cwd, controller.signal, "stream");
-		if (result.stdout) process.stdout.write(result.stdout);
-		if (result.stderr) process.stderr.write(result.stderr);
 		return result.exitCode;
 	} catch (error) {
 		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);

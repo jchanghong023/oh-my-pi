@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import {
@@ -652,6 +653,68 @@ describe("CompactDock thinking summary", () => {
 		dock.resetActivity(true);
 		dock.restore(history);
 		expect(summary()).toBe("Inspecting the compact state.");
+	});
+});
+
+describe("CompactDock branch replay", () => {
+	it("recomputes the result outcome and thinking summary after a branch activity reset", () => {
+		const { dock, context } = makeDock({ messages: [assistant] });
+		const failed: AssistantMessage = {
+			...assistant,
+			content: [{ type: "text", text: "failed" }],
+			stopReason: "error",
+			errorMessage: "boom",
+		};
+		dock.observe({ type: "agent_end", messages: [failed] } as never);
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("失败：boom");
+		expect(dock.render(120).find(row => row.tag === "think")?.text).toBe("Inspecting the compact state.");
+
+		const freshAssistant: AssistantMessage = {
+			...assistant,
+			content: [{ type: "text", text: "Fresh branch answer." }],
+			stopReason: "stop",
+			timestamp: 20,
+			completedAt: 30,
+		};
+		const fresh: AgentMessage[] = [{ role: "user", content: "Fresh request", timestamp: 10 }, freshAssistant];
+		(context.viewSession.agent.state as { messages: readonly AgentMessage[] }).messages = fresh;
+		dock.resetActivity(true);
+		dock.restore(fresh);
+
+		const rows = dock.render(120);
+		expect(rows.find(row => row.tag === "omp")?.text).toContain("已完成");
+		expect(rows.find(row => row.tag === "omp")?.text).not.toContain("失败");
+		expect(rows.find(row => row.tag === "think")).toBeUndefined();
+	});
+
+	it("keeps a live-only failure outcome across an empty same-branch replay", () => {
+		const { dock } = makeDock({ messages: [] });
+		dock.observe({ type: "message_start", message: { role: "user", content: "go", timestamp: 1 } } as never);
+		dock.observe({
+			type: "auto_compaction_end",
+			action: "handoff",
+			aborted: false,
+			skipped: false,
+			result: undefined,
+			errorMessage: "boom",
+		} as never);
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("失败：boom");
+
+		dock.restore([]);
+		const rows = dock.render(120);
+		expect(rows.find(row => row.tag === "omp")?.text).toContain("失败：boom");
+		expect(rows.length).toBeGreaterThan(0);
+	});
+
+	it("keeps the running row across an empty same-branch replay", () => {
+		const { dock } = makeDock({ messages: [], runActive: true });
+		dock.observe({ type: "agent_start" });
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("等待模型响应");
+
+		dock.restore([]);
+		const rows = dock.render(120);
+		expect(rows.find(row => row.tag === "omp")?.text).toBe("等待模型响应");
+		expect(rows.length).toBeGreaterThan(0);
 	});
 });
 

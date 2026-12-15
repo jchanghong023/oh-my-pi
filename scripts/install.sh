@@ -530,6 +530,35 @@ release_asset_metadata() {
     '
 }
 
+# True when this x86-64 Linux host provides glibc. Alpine/musl is rejected even
+# if ldd exists; minimal glibc images can omit ldd (libc-bin), so fall back to
+# glibc's runtime loader/libc instead of accepting every unknown host.
+is_glibc_x64_host() {
+    if [ -f /etc/alpine-release ]; then
+        return 1
+    fi
+    if command -v ldd >/dev/null 2>&1; then
+        if ldd --version 2>&1 | grep -Eqi 'glibc|GNU libc|GNU C Library'; then
+            return 0
+        fi
+        return 1
+    fi
+    for glibc_file in \
+        /lib64/ld-linux-x86-64.so.2 \
+        /usr/lib64/ld-linux-x86-64.so.2 \
+        /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
+        /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
+        /lib64/libc.so.6 \
+        /usr/lib64/libc.so.6 \
+        /lib/x86_64-linux-gnu/libc.so.6 \
+        /usr/lib/x86_64-linux-gnu/libc.so.6; do
+        if [ -e "$glibc_file" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Install a binary published by the fork on CNB.
 install_binary() {
     OS="$(uname -s)"
@@ -543,7 +572,7 @@ install_binary() {
         x86_64|amd64) ;;
         *) echo "Unsupported architecture: $ARCH. Only Linux glibc x64 is supported."; exit 1 ;;
     esac
-    if [ -f /etc/alpine-release ] || ! ldd --version 2>&1 | grep -Eqi 'glibc|GNU libc|GNU C Library'; then
+    if ! is_glibc_x64_host; then
         echo "Only Linux glibc x64 is supported."
         exit 1
     fi
@@ -744,7 +773,7 @@ install_binary() {
         else
             replace_exit="$?"
         fi
-        printf '%s\n' "Failed to replace ${INSTALL_DIR}/omp." "Verified download retained: $TMP_BINARY" "A later install reuses it when this release's digest still matches; delete it after a successful install." >&2
+        printf '%s\n' "Failed to replace ${INSTALL_DIR}/omp." "Verified download retained: ${REUSED_CANDIDATE:-$TMP_BINARY}" "A later install reuses it when this release's digest still matches; delete it after a successful install." >&2
         if ! confirm_install_retry; then
             exit "$replace_exit"
         fi

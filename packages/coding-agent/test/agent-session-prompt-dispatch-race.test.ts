@@ -4,6 +4,7 @@
  * re-check queues the loser as a steer. Prompts dropped by a transition or abort during setup report it.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { RpcPromptResults, reportPromptResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
@@ -205,6 +206,32 @@ describe("AgentSession concurrent prompt dispatch", () => {
 		release.resolve();
 		expect(await outcome).toBeInstanceOf(PromptDroppedError);
 		expect(sessionManager.getEntries().filter(entry => entry.type === "message")).toEqual([]);
+	});
+
+	it("rejects idle-only sends as busy at the send layer while keeping real drops non-retryable", async () => {
+		const { session } = create();
+		session.agent.state.isStreaming = true;
+		await expect(
+			session.sendUserMessage("streaming continuation", { idleOnly: true, attribution: "agent" }),
+		).rejects.toBeInstanceOf(AgentBusyError);
+		session.agent.state.isStreaming = false;
+
+		Object.defineProperty(session, "isCompacting", { configurable: true, get: () => true });
+		try {
+			await expect(
+				session.sendUserMessage("maintenance continuation", { idleOnly: true, attribution: "agent" }),
+			).rejects.toBeInstanceOf(AgentBusyError);
+		} finally {
+			delete (session as { isCompacting?: unknown }).isCompacting;
+		}
+
+		await expect(
+			session.sendUserMessage("cancelled continuation", {
+				idleOnly: true,
+				attribution: "agent",
+				isStillCurrent: () => false,
+			}),
+		).rejects.toBeInstanceOf(PromptDroppedError);
 	});
 
 	it("sends a slash-prefixed prompt to the agent without running its command when commands are disabled", async () => {

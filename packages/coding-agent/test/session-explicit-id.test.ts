@@ -13,7 +13,7 @@ import { createSessionManager, SessionResolutionError } from "@oh-my-pi/pi-codin
 import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { resolveExplicitSessionId, SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -162,6 +162,49 @@ describe("--session-id", () => {
 		});
 		try {
 			await expect(manager.assertSessionIdAvailable(ID)).rejects.toThrow(taken);
+		} finally {
+			scan.mockRestore();
+			release();
+		}
+	});
+
+	it("resumes an allowed session written and closed while its directory is scanned", async () => {
+		const id = "019ea530-5e55-7000-8000-00000000b001";
+		await fsp.mkdir(sessionDir, { recursive: true });
+		const storage = new FileSessionStorage();
+		const file = path.join(sessionDir, `draft_${id}.jsonl`);
+		const release = storage.claimSession(id, file);
+		if (!release) throw new Error("expected to claim the draft");
+		const listFilesSync = storage.listFilesSync.bind(storage);
+		const scan = spyOn(storage, "listFilesSync").mockImplementationOnce((dir, pattern) => {
+			const files = listFilesSync(dir, pattern);
+			storage.writeTextSync(file, `${JSON.stringify({ type: "session", id, cwd })}\n`);
+			release();
+			return files;
+		});
+		try {
+			await expect(resolveExplicitSessionId(id, { sessionDir, resume: "local" }, storage)).resolves.toBe("resume");
+		} finally {
+			scan.mockRestore();
+			release();
+		}
+	});
+
+	it("creates under an id whose draft claim is released without saving", async () => {
+		const id = "019ea530-5e55-7000-8000-00000000b002";
+		await fsp.mkdir(sessionDir, { recursive: true });
+		const storage = new FileSessionStorage();
+		const file = path.join(sessionDir, `draft_${id}.jsonl`);
+		const release = storage.claimSession(id, file);
+		if (!release) throw new Error("expected to claim the draft");
+		const listFilesSync = storage.listFilesSync.bind(storage);
+		const scan = spyOn(storage, "listFilesSync").mockImplementationOnce((dir, pattern) => {
+			const files = listFilesSync(dir, pattern);
+			release();
+			return files;
+		});
+		try {
+			await expect(resolveExplicitSessionId(id, { sessionDir, resume: "local" }, storage)).resolves.toBe("create");
 		} finally {
 			scan.mockRestore();
 			release();

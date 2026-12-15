@@ -1,7 +1,6 @@
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, truncate as truncateToWidth } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import { splitMagicSections } from "../edit/magic-sections";
 import {
 	getEditInputSourcePaths,
@@ -189,9 +188,7 @@ function freeformEdit(name: string, fields: Fields) {
 	const first = magic ? undefined : getEditInputTarget(fields, input);
 	const paths = magic
 		? [...new Set(splitMagicSections(input).runs.map(run => run.path))]
-		: patch === undefined
-			? getEditInputSourcePaths(input)
-			: [...new Set(patchInputPaths(input))].filter(path => path !== first?.rename);
+		: getEditInputSourcePaths(input);
 	const result = { input, paths, first };
 	editTargets.set(fields, result);
 	return result;

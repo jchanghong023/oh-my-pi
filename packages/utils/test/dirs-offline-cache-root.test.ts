@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -168,6 +168,14 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 		refreshDirsFromEnv();
 		expect(getAgentCacheDir()).toBe(path.join(configRoot, "agent", "cache"));
 		expect(getStatsDbPath()).toBe(path.join(privateRoot, "stats.db"));
+		expect(intranetFallbackPath(path.join(SHM_ROOT, "unrelated"))).toBeUndefined();
+		expect(intranetFallbackPath(path.join(os.tmpdir(), "unrelated-grammar"))).toBeUndefined();
+	});
+
+	test.skipIf(path.sep !== "/")("maps a shared-memory grammar override to persistent storage", () => {
+		process.env.OMP_OFFLINE = "1";
+		process.env.OMP_CONFIG_ROOT = configRoot;
+		refreshDirsFromEnv();
 		process.env.PI_NATIVES_DIR = path.join(SHM_ROOT, "grammars-override");
 		expect(intranetFallbackPath(getNativeGrammarsDir())).toBe(path.join(configRoot, "natives", "grammars"));
 		expect(intranetFallbackPath(path.join(SHM_ROOT, "unrelated"))).toBeUndefined();

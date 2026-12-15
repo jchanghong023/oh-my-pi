@@ -49,6 +49,21 @@ function stubFetch(respond: (url: string, init?: FetchInit) => Response | Promis
 
 const urlsOf = (requests: RecordedRequest[]) => requests.map(request => request.url);
 
+/** A shell script standing in for a release binary that reports `version`. */
+const exeFor = (version: string) => `#!/bin/sh\necho omp/${version}\n`;
+
+/** Run `fn` with `process.arch` reporting `arch` until its promise settles. */
+async function withArch<T>(arch: string, fn: () => T | Promise<T>): Promise<T> {
+	const descriptor = Object.getOwnPropertyDescriptor(process, "arch");
+	if (!descriptor) throw new Error("process.arch descriptor missing");
+	Object.defineProperty(process, "arch", { ...descriptor, value: arch });
+	try {
+		return await fn();
+	} finally {
+		Object.defineProperty(process, "arch", descriptor);
+	}
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -298,6 +313,50 @@ describe("runUpdateCommand version source", () => {
 		const run = await updateStandalone("999.0.0", false);
 
 		expectBuildServiceInstall(run, "999.0.0");
+	});
+
+	it("warns when PATH resolves omp elsewhere on build-service platforms too", async () => {
+		const windowsHost = os.platform() === "win32";
+		const dir = await isolatePath();
+		const stalePath = path.join(dir, windowsHost ? "omp.cmd" : "omp");
+		await Bun.write(stalePath, exeFor("1.0.0"));
+		if (!windowsHost) await fs.chmod(stalePath, 0o755);
+		const host = await currentBuildHost();
+		const version = "999.0.0";
+		const next = exeFor(version);
+		const check = `https://build.test/api/products/omp/latest/${host.target}?channel=stable&from_version=${VERSION}`;
+		const file = {
+			name: OMP_BUILD.fileName(host, version),
+			size: Buffer.byteLength(next),
+			sha256: Bun.SHA256.hash(next, "hex"),
+		};
+		const signed = signedManifestRoutes("https://build.test", {
+			product: "omp",
+			version,
+			channel: "stable",
+			source: `can1357/oh-my-pi@${"b".repeat(40)}`,
+			files: [{ ...file, target: host.target }],
+		});
+		const logs = quiet();
+		stubFetch(url => {
+			if (url === check) return Response.json({ build: { version }, file, download: "https://r2.test/omp" });
+			const manifestFile = signed.get(url);
+			if (manifestFile) return new Response(manifestFile);
+			return NOT_FOUND();
+		});
+		const trustedKeys = OMP_BUILD.trustedKeys;
+		OMP_BUILD.trustedKeys = [TEST_RELEASE_KEY];
+		try {
+			// An arm64 host has no CNB asset, so the candidate comes from the
+			// build service while the real platform/host stay untouched.
+			await withArch("arm64", () =>
+				withEnv({ PI_COMPILED: "1" }, () => runUpdateCommand({ force: false, check: true })),
+			);
+		} finally {
+			OMP_BUILD.trustedKeys = trustedKeys;
+		}
+
+		expect(logs.some(line => line.includes("Warning:") && line.includes(stalePath))).toBe(true);
 	});
 
 	it.skipIf(cnbHostBinary === undefined)(

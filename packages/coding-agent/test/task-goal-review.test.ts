@@ -184,6 +184,73 @@ describe("reviewTaskGoal", () => {
 		expect(complete).not.toHaveBeenCalled();
 	});
 
+	it("returns no verdict without trying an incompatible local reviewer or going online", async () => {
+		configure({
+			modelRoles: { smol: "local/lfm2.5-230m" },
+			retry: { fallbackChains: { smol: ["anthropic/claude-haiku-4-5"] } },
+		});
+		const local = getBundledModel("local", "lfm2.5-230m")!;
+		const remote = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		spyOn(modelRegistry, "getAvailable").mockReturnValue([local, remote]);
+		const keys = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const complete = capture(createAssistantMessage('{"kind":"pass"}'));
+
+		expect(await review(FINAL_REPLY)).toBeUndefined();
+		expect(keys).not.toHaveBeenCalled();
+		expect(complete).not.toHaveBeenCalled();
+	});
+
+	it("recognizes a custom provider's local-inference primary as a local reviewer", async () => {
+		const customLocal = {
+			...getBundledModel("local", "lfm2.5-230m")!,
+			provider: "custom-local",
+			id: "tiny-reviewer",
+		};
+		const remote = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		configure({
+			modelRoles: { smol: "custom-local/tiny-reviewer" },
+			retry: { fallbackChains: { smol: ["anthropic/claude-haiku-4-5"] } },
+		});
+		spyOn(modelRegistry, "getAvailable").mockReturnValue([customLocal, remote]);
+		const keys = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const complete = capture(createAssistantMessage('{"kind":"pass"}'));
+
+		expect(await review(FINAL_REPLY)).toBeUndefined();
+		expect(keys).not.toHaveBeenCalled();
+		expect(complete).not.toHaveBeenCalled();
+	});
+
+	it("keeps an online primary ahead of a later local fallback", async () => {
+		const local = getBundledModel("local", "lfm2.5-230m")!;
+		const remote = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		configure({
+			modelRoles: { smol: "anthropic/claude-haiku-4-5" },
+			retry: { fallbackChains: { smol: ["local/lfm2.5-230m"] } },
+		});
+		spyOn(modelRegistry, "getAvailable").mockReturnValue([remote, local]);
+		spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const complete = capture(createAssistantMessage('{"kind":"pass"}'));
+
+		expect(await review(FINAL_REPLY)).toEqual({ kind: "pass" });
+		expect(complete).toHaveBeenCalledTimes(1);
+		expect(complete.mock.calls[0]?.[0].provider).toBe("anthropic");
+	});
+
+	it("does not route the report online when the selected local reviewer is not available yet", async () => {
+		configure({
+			modelRoles: { smol: "local/lfm2.5-230m" },
+			retry: { fallbackChains: { smol: ["anthropic/claude-haiku-4-5"] } },
+		});
+		const remote = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		spyOn(modelRegistry, "getAvailable").mockReturnValue([remote]);
+		const keys = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const complete = capture(createAssistantMessage('{"kind":"pass"}'));
+
+		expect(await review(FINAL_REPLY)).toBeUndefined();
+		expect(keys).not.toHaveBeenCalled();
+		expect(complete).not.toHaveBeenCalled();
+	});
+
 	it("returns no verdict when the caller aborts before dispatch", async () => {
 		const complete = capture(createAssistantMessage('{"kind":"pass"}'));
 

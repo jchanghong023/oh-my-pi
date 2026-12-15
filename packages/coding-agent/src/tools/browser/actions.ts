@@ -1,7 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
-import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import type { EvalPreludeCallInfo, EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
 import { AgentRegistry } from "../../registry/agent-registry";
@@ -291,7 +290,6 @@ export async function invokeBrowser(
 	parameters: unknown,
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
-	if (isCompanyOffline()) throw new ToolError("Browser is unavailable in company intranet mode.");
 	const parsed = browserSchema(withStringApp(parameters));
 	if (parsed instanceof type.errors) {
 		throw new ToolError(`browser received invalid arguments: ${parsed.summary}`);

@@ -1362,15 +1362,18 @@ export class InputController {
 			// Esc suspends the loop even mid-iteration: abort the live turn,
 			// then drop the captured prompt so the 800ms auto-resubmit never
 			// fires. Loop stays enabled (paused) — the next manual prompt
-			// resumes with a new body.
+			// resumes with a new body. A non-streaming stop has no abort to pause
+			// a checking task goal, so stop it alongside the loop.
 			const pause = (): void => {
-				if (this.ctx.session.isStreaming) {
+				const streaming = this.ctx.session.isStreaming;
+				if (streaming) {
 					this.#abortStreamingTurn();
 				}
 				this.ctx.pauseLoop();
 				this.ctx.cancelPendingSubmission();
 				// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
 				this.#restoreYieldCompactionOnStop();
+				if (!streaming) this.#pauseIdleTaskGoal();
 			};
 			if (this.ctx.session.isStreaming) this.#confirmTurnStop(confirmed, pause);
 			else pause();
@@ -1501,8 +1504,9 @@ export class InputController {
 	 * has no live or pending iteration for Esc to cancel (streaming, a captured prompt awaiting or
 	 * deferring its next iteration, or a LoopN cycle). A merely enabled or already-paused loop would
 	 * only pause again, so the press falls through to {@link #pauseIdleTaskGoal} in its existing
-	 * precedence position; a live iteration keeps the loop branch, whose abort label also pauses the
-	 * goal. The goal-preempting press changes only the goal.
+	 * precedence position; a live or pending iteration keeps the loop branch, whose streaming abort
+	 * already pauses the goal and whose non-streaming stop pauses a checking goal there. The
+	 * goal-preempting press changes only the goal.
 	 */
 	#taskGoalOwnsEscapeOverLoop(): boolean {
 		if (this.ctx.session.isStreaming || this.ctx.loopNActive) return false;
@@ -2469,7 +2473,12 @@ export class InputController {
 		this.ctx.composer.addToHistory(text);
 		draft.detach?.();
 		const args = invocation.args.trim();
-		await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
+		try {
+			await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
+		} catch (error) {
+			draft.restore();
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		}
 		return true;
 	}
 
@@ -2563,7 +2572,13 @@ export class InputController {
 		}
 		if (text?.startsWith("/")) {
 			const input = { richText, images, imageLinks };
-			const result = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input }, "focused");
+			let result: string | boolean;
+			try {
+				result = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input }, "focused");
+			} catch (error) {
+				this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+				return;
+			}
 			if (result !== false) {
 				this.#recordSlashCommandUsage(text);
 				if (result === true) {
@@ -2579,15 +2594,20 @@ export class InputController {
 		}
 		// Builtins keep precedence over side file commands, matching the main
 		// dispatch; non-viewer builtins fall through to the "return first" gate.
-		if (
-			text &&
-			!this.#matchesBuiltinSlashCommand(text) &&
-			(await this.#runSideFileCommand(text, {
-				detach: () => this.#detachSideSubmission(draftText, images),
-				restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
-			}))
-		) {
-			return;
+		if (text && !this.#matchesBuiltinSlashCommand(text)) {
+			try {
+				if (
+					await this.#runSideFileCommand(text, {
+						detach: () => this.#detachSideSubmission(draftText, images),
+						restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
+					})
+				) {
+					return;
+				}
+			} catch (error) {
+				this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+				return;
+			}
 		}
 		if (text && (text.startsWith("/") || text.startsWith("!") || parsePythonCommandInput(text))) {
 			this.#showMainSessionRequired();
@@ -3160,6 +3180,9 @@ export class InputController {
 
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
+			// Detach before dispatch, as the main path does: a handled slash command
+			// clears only its detached submission and leaves newer typing alone.
+			this.#clearDraft();
 			await this.#submitToFocusedSession(text, "followUp", richText, images, imageLinks);
 			return;
 		}
@@ -3292,8 +3315,7 @@ export class InputController {
 					text = remaining;
 				}
 			} catch (error) {
-				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
-				this.ctx.showError(error instanceof Error ? error.message : String(error));
+				this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 				return;
 			}
 		}
@@ -3326,8 +3348,7 @@ export class InputController {
 		// or text+image draft can be retried, mirroring the main submit error path.
 		const restoreOnError = (error: unknown) => {
 			if (loopN?.isStillCurrent() === false) return;
-			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 			if (loopN && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 		};
 
@@ -3518,9 +3539,16 @@ export class InputController {
 	}
 
 	restoreScheduledPromptToEditor(text: string): void {
-		this.#restoreEntriesToEditor([{ text }], {
-			queued: parseQueueShorthand(this.ctx.composer.text()) !== undefined,
-		});
+		this.restoreScheduledPromptsToEditor([text]);
+	}
+
+	restoreScheduledPromptsToEditor(texts: readonly string[]): void {
+		this.#restoreEntriesToEditor(
+			texts.map(text => ({ text })),
+			{
+				queued: parseQueueShorthand(this.ctx.composer.text().trim()) !== undefined,
+			},
+		);
 	}
 
 	/**

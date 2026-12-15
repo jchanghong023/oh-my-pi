@@ -66,10 +66,22 @@ def stop_tree(process: subprocess.Popen[bytes]) -> None:
     _ = process.wait(timeout=10)
 
 
+def _missing_command_result(error: OSError, started: float) -> dict[str, object]:
+    return {
+        "status": "COMPLETED",
+        "exit_code": 127,
+        "stdout": "",
+        "stderr": f"{error}\n",
+        "seconds": time.monotonic() - started,
+    }
+
+
 def run(
     argv: list[str],
     cwd: Path,
     timeout: float | None,
+    *,
+    missing_command_result: bool = False,
 ) -> dict[str, object]:
     """Retain command output and timing; None preserves an unbounded caller."""
     if not argv:
@@ -78,7 +90,16 @@ def run(
     started = time.monotonic()
     deadline = None if timeout is None else started + timeout
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    command = [executable(argv[0], cwd=cwd), *argv[1:]]
+    try:
+        program = executable(argv[0], cwd=cwd)
+    except FileNotFoundError as error:
+        if not missing_command_result or not cwd.is_dir():
+            raise
+        # A missing executable is an ordinary command failure, not malformed
+        # session input: report the conventional 127 result and let the
+        # supervisor keep serving requests.
+        return _missing_command_result(error, started)
+    command = [program, *argv[1:]]
     windows = os.name == "nt"
     if windows:
         command = [
@@ -87,15 +108,20 @@ def run(
             str(Path(__file__).with_name("process_child.py")),
             *command,
         ]
-    process = subprocess.Popen(  # noqa: S603 - explicit argv, no implicit shell
-        command,
-        cwd=cwd,
-        env=environment,
-        stdin=subprocess.PIPE if windows else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=os.name != "nt",
-    )
+    try:
+        process = subprocess.Popen(  # noqa: S603 - explicit argv, no implicit shell
+            command,
+            cwd=cwd,
+            env=environment,
+            stdin=subprocess.PIPE if windows else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=os.name != "nt",
+        )
+    except FileNotFoundError as error:
+        if not missing_command_result or not cwd.is_dir():
+            raise
+        return _missing_command_result(error, started)
     job = None
     status = "COMPLETED"
     try:

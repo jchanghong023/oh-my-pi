@@ -27,7 +27,7 @@
 - 内网 DNS 只解析内部地址。软件依赖从现有模块、NFS 软件目录或离线包获取。
 - 二进制由人工从外网传入内网，在目标机上直接运行；内网不执行在线安装或自更新。
 - 内网有内部局域网和浏览器，浏览器只能访问内网 HTTP(S) 服务。
-- Fork 不提供自动更新；普通模式可手动 `omp update`，内网模式停用全部更新入口。`OMP_OFFLINE=1` 关闭的是 OMP 的 Web Search/Browser 工具，不影响机器浏览器访问内网系统。
+- Fork 不提供自动更新；普通模式可手动 `omp update`，内网模式停用全部更新入口。`OMP_OFFLINE=1` 停用的是 OMP 的 Web Search，Browser 工具与普通模式一样按配置用于内网服务，不影响机器浏览器访问内网系统。
 
 ## 存储约束（硬性）
 
@@ -63,7 +63,7 @@
 
 多用户机器，home 配额小，必须把持久数据移出 home：
 
-- `OMP_OFFLINE=1`：红区离线模式，关闭 Web Search / Browser 与全部更新入口（Fork 不提供自动更新；普通模式可手动 `omp update`）。
+- `OMP_OFFLINE=1`：红区离线模式，关闭 Web Search 与全部更新入口（Fork 不提供自动更新；普通模式可手动 `omp update`）；浏览器工具与普通模式一样按配置使用。
 - `OMP_CONFIG_ROOT`：指向个人 NFS 目录，存放配置、凭据、会话。
 - 性能数据使用 `/dev/shm/omp-<UID>`（模型目录缓存、统计、日志）。
 

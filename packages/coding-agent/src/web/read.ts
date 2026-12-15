@@ -1,5 +1,4 @@
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
-import { isCompanyOffline } from "@oh-my-pi/pi-utils";
 import {
 	Reader,
 	type ReaderHeader,
@@ -54,9 +53,7 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 	callerHeaders.delete("user-agent");
 	const reader = new Reader({
 		...readerOptions,
-		// Intranet mode reads only over HTTP: a browser fallback would start (or download)
-		// Chromium, so disable it here for every URL reader caller, not just raw fetches.
-		browser: !isCompanyOffline() && !fetchOverride && readerOptions.browser,
+		browser: !fetchOverride && readerOptions.browser,
 		userAgents: userAgent === null ? readerOptions.userAgents : [userAgent],
 	});
 	let step = reader.open(url);

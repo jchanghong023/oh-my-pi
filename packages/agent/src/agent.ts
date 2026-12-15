@@ -1205,6 +1205,7 @@ export class Agent {
 		return before;
 	}
 
+	/** Wholesale queue abandonment: drop the queue's deliveries as well as its claim. */
 	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
 		if (!restore) {
 			for (const delivery of this.#queuedMessageDeliveries) {
@@ -1651,8 +1652,12 @@ export class Agent {
 	replaceQueues(steering: AgentMessage[], followUp: AgentMessage[]) {
 		this.#steeringQueue = steering.slice();
 		this.#followUpQueue = followUp.slice();
-		this.#cancelQueuedMessagePreparation("steering");
-		this.#cancelQueuedMessagePreparation("followUp");
+		// A preview-snapshot replacement edits the pending queues only: cancel
+		// uncommitted claims, but keep already-dequeued in-flight deliveries
+		// tracked for withdrawal and delivery callbacks. Wholesale abandonment
+		// (clear*Queues/reset) still drops them.
+		this.#cancelQueuedMessageClaim("steering");
+		this.#cancelQueuedMessageClaim("followUp");
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
@@ -1663,17 +1668,18 @@ export class Agent {
 	 * The caller's snapshot comes from {@link peekSteeringQueue} /
 	 * {@link peekFollowUpQueue}, which prepend the live claimed batch. Installing
 	 * it while that claim is still live would commit a removed message anyway and
-	 * deliver the surviving claimed prefix twice, so the claim and its pending
-	 * delivery are dropped here exactly as {@link replaceQueues} does.
+	 * deliver the surviving claimed prefix twice, so the claim is cancelled here
+	 * exactly as {@link replaceQueues} does. Already-dequeued deliveries are not
+	 * part of that snapshot and stay tracked for withdrawal and delivery callbacks.
 	 */
 	replaceQueue(queue: "steering" | "followUp", messages: readonly AgentMessage[]): void {
 		if (queue === "steering") {
 			this.#steeringQueue = messages.slice();
-			this.#cancelQueuedMessagePreparation("steering");
+			this.#cancelQueuedMessageClaim("steering");
 			this.#notifySteeringWaiters();
 		} else {
 			this.#followUpQueue = messages.slice();
-			this.#cancelQueuedMessagePreparation("followUp");
+			this.#cancelQueuedMessageClaim("followUp");
 		}
 		this.#emitQueueChanged();
 	}
@@ -1686,7 +1692,7 @@ export class Agent {
 	 */
 	moveFollowUpsToSteering(followUp: readonly AgentMessage[], promoted: readonly AgentMessage[]): void {
 		this.#followUpQueue = followUp.slice();
-		this.#cancelQueuedMessagePreparation("followUp");
+		this.#cancelQueuedMessageClaim("followUp");
 		this.#steeringQueue.push(...promoted);
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();

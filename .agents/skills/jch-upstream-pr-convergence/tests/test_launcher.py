@@ -76,7 +76,7 @@ def test_windows_interrupt_terminates_target_ignoring_console_signal(tmp_path, d
         cleanup_pid = None
         if process.poll() is None:
             cleanup_pid = str(process.pid)
-        elif process.returncode != 130 and child_pid.is_file():
+        elif child_pid.is_file():
             cleanup_pid = child_pid.read_text(encoding="utf-8")
         if cleanup_pid is not None:
             subprocess.run(
@@ -84,6 +84,34 @@ def test_windows_interrupt_terminates_target_ignoring_console_signal(tmp_path, d
                 capture_output=True, timeout=10, check=False,
             )
         process.communicate(timeout=10)
+
+
+def test_bootstrap_interrupt_during_discovery_exits_130_in_chinese(tmp_path):
+    skill = get_deployed_skill("jch-upstream-pr-convergence")
+    bootstrap = skill / "bootstrap.py"
+    target = tmp_path / "target.py"
+    target.write_text("", encoding="utf-8")
+    harness = (
+        "import os, runpy, sys\n"
+        "sys.version_info = (3, 6, 0)\n"
+        "def interrupt(*args, **kwargs):\n"
+        "    raise KeyboardInterrupt\n"
+        "os.scandir = interrupt\n"
+        "sys.argv = [sys.argv[1], sys.argv[2]]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    env = skill_environment()
+    env.pop("PYTHON_RUNTIME", None)
+    env["PATH"] = ""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", harness, str(bootstrap), str(target)],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=10,
+    )
+    assert result.returncode == 130, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert any("\u4e00" <= character <= "\u9fff" for character in result.stderr)
+    assert "Traceback" not in result.stderr
 
 
 def test_missing_interpreter_reports_chinese_startup_error(tmp_path):

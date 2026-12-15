@@ -168,6 +168,8 @@ interface ReopeningAgent {
 interface ReleaseFence {
 	kills: number;
 	removals: number;
+	/** Resolvers waiting for the last in-flight release of this ref to settle. */
+	waiters: Array<() => void>;
 }
 
 /** How {@link AgentLifecycleApi.release} ends an agent. */
@@ -273,7 +275,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	/** In-flight reopens of killed refs, bound to the killed ref, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #reopens = new Map<string, ReopeningAgent>();
 	/** Releases can overlap; keep the exact ref fenced until the last one finishes. */
-	readonly #releasing = new WeakMap<AgentRef, ReleaseFence>();
+	readonly #releasing = new Map<AgentRef, ReleaseFence>();
 	#unsubscribe: (() => void) | undefined;
 	#persistedReviverFactory: PersistedSubagentReviverFactory | undefined;
 	/** Refs the persisted factory permanently refused; later wakes fail fast with the recorded reason. */
@@ -758,7 +760,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const kind = options?.tombstone ? "kills" : "removals";
 		let fence = this.#releasing.get(ref);
 		if (!fence) {
-			fence = { kills: 0, removals: 0 };
+			fence = { kills: 0, removals: 0, waiters: [] };
 			this.#releasing.set(ref, fence);
 		}
 		fence[kind]++;
@@ -767,7 +769,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			return true;
 		} finally {
 			fence[kind]--;
-			if (fence.kills + fence.removals === 0) this.#releasing.delete(ref);
+			if (fence.kills + fence.removals === 0) {
+				this.#releasing.delete(ref);
+				for (const resolve of fence.waiters.splice(0)) resolve();
+			}
 		}
 	}
 
@@ -853,13 +858,22 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 	async #releaseForShutdown(deadlineAt: number, rootSessionIds?: ReadonlySet<string>): Promise<void> {
 		const refs = new Set<AgentRef>();
+		const matchesRoot = (ref: AgentRef): boolean => {
+			const rootId = ref.history?.rootSessionId;
+			return rootSessionIds === undefined || (rootId !== undefined && rootSessionIds.has(rootId));
+		};
 		const sources =
 			rootSessionIds === undefined ? [this.#adopted, this.#parks] : [this.#adopted, this.#parks, this.#revivals];
 		for (const source of sources) {
 			for (const { ref } of source.values()) {
-				const rootId = ref.history?.rootSessionId;
-				if (rootSessionIds === undefined || (rootId !== undefined && rootSessionIds.has(rootId))) refs.add(ref);
+				if (matchesRoot(ref)) refs.add(ref);
 			}
+		}
+		// A release already in flight deleted its adoption before awaiting dispose/onRelease;
+		// include its ref so a close waits for the worker to finish stopping.
+		for (const [ref, fence] of this.#releasing) {
+			if (fence.kills + fence.removals === 0 || !matchesRoot(ref)) continue;
+			refs.add(ref);
 		}
 		// A turn still running (a revived or woken agent) is cut off by this
 		// teardown, not stopped: its session records a process exit, so
@@ -882,9 +896,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		await Promise.all(
 			Array.from(refs, async ref => {
-				if (this.#releasing.get(ref)?.removals) return;
 				const id = ref.id;
-				const release = this.#release(id, ref, ref.status === "running" ? cutOff : undefined, wait).then(() => {});
+				const fence = this.#releasing.get(ref);
+				const release = fence
+					? new Promise<void>(resolve => fence.waiters.push(resolve))
+					: this.#release(id, ref, ref.status === "running" ? cutOff : undefined, wait).then(() => {});
 				try {
 					await untilAborted(deadline, () => release);
 				} catch (error) {

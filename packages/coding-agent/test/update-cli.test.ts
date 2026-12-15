@@ -5,7 +5,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import type { BuildAnswer, BuildPatch, Fetch } from "@oh-my-pi/pi-coding-agent/cli/build-service";
+import * as buildService from "@oh-my-pi/pi-coding-agent/cli/build-service";
+import type { BuildAnswer, BuildHost, BuildPatch, Fetch } from "@oh-my-pi/pi-coding-agent/cli/build-service";
 import * as pluginCli from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
@@ -79,6 +80,18 @@ async function withPlatform<T>(platform: NodeJS.Platform, fn: () => T | Promise<
 		return await fn();
 	} finally {
 		Object.defineProperty(process, "platform", descriptor);
+	}
+}
+
+/** Run `fn` with `process.arch` reporting `arch` until its promise settles. */
+async function withArch<T>(arch: string, fn: () => T | Promise<T>): Promise<T> {
+	const descriptor = Object.getOwnPropertyDescriptor(process, "arch");
+	if (!descriptor) throw new Error("process.arch descriptor missing");
+	Object.defineProperty(process, "arch", { ...descriptor, value: arch });
+	try {
+		return await fn();
+	} finally {
+		Object.defineProperty(process, "arch", descriptor);
 	}
 }
 
@@ -742,31 +755,53 @@ describe("migrateRenamedInstall transaction", () => {
 		expect(scripted.calls.join(" ")).toBe(calls);
 	});
 
-	it.each<[NodeJS.Platform, number[], boolean[], RegExp, string]>([
-		// A failed new install leaves the old one untouched.
-		["linux", [1], [], /left untouched/, "install"],
-		[
-			"linux",
-			[0, 0],
-			[false, false],
-			/curl -fsSL https:\/\/cnb\.cool\/jchanghong\/oh-my-pi\/-\/git\/raw\/main\/scripts\/install\.sh/,
-			restored,
-		],
-		// Windows gets the PowerShell hint and never a `| sh` pipe.
-		[
-			"win32",
-			[0, 0],
-			[false, false],
-			/^(?!.*\| sh).*irm https:\/\/cnb\.cool\/jchanghong\/oh-my-pi\/-\/git\/raw\/main\/scripts\/install\.ps1/s,
-			restored,
-		],
-	])("on %s, install %j / verify %j aborts with %s", async (platform, install, verify, hint, calls) => {
-		const scripted = scriptedSteps(install, verify);
-		await withPlatform(platform, () =>
-			expect(updateCli.migrateRenamedInstall(release, scripted.steps)).rejects.toThrow(hint),
-		);
-		expect(scripted.calls.join(" ")).toBe(calls);
+	const hostFor = (platform: NodeJS.Platform, asset: string): BuildHost => ({
+		target:
+			platform === "win32"
+				? "windows-x86_64"
+				: platform === "darwin"
+					? "macos-x86_64"
+					: asset === "linux-musl-x64"
+						? "linux-musl-x86_64"
+						: "linux-x86_64",
+		asset,
+		windows: platform === "win32",
 	});
+	const cnbShellHint = /curl -fsSL https:\/\/cnb\.cool\/jchanghong\/oh-my-pi\/-\/git\/raw\/main\/scripts\/install\.sh/;
+	const cnbPowerShellHint =
+		/^(?!.*\| sh).*irm https:\/\/cnb\.cool\/jchanghong\/oh-my-pi\/-\/git\/raw\/main\/scripts\/install\.ps1/s;
+	const upstreamShellHint = /curl -fsSL https:\/\/omp\.sh\/install \| sh -s -- --binary/;
+	const upstreamPowerShellHint = /^(?!.*\| sh).*irm https:\/\/omp\.sh\/install\.ps1/s;
+
+	it.each<[NodeJS.Platform, string, string, number[], boolean[], RegExp, string]>([
+		// A failed new install leaves the old one untouched.
+		["linux", "x64", "linux-x64", [1], [], /left untouched/, "install"],
+		// CNB publishes only Windows x64 and glibc Linux x64; the stubbed host
+		// keeps this independent of the real host's cached currentBuildHost().
+		["linux", "x64", "linux-x64", [0, 0], [false, false], cnbShellHint, restored],
+		["linux", "x64", "linux-musl-x64", [0, 0], [false, false], upstreamShellHint, restored],
+		["win32", "x64", "win32-x64", [0, 0], [false, false], cnbPowerShellHint, restored],
+		["darwin", "x64", "darwin-x64", [0, 0], [false, false], upstreamShellHint, restored],
+		["linux", "arm64", "linux-arm64", [0, 0], [false, false], upstreamShellHint, restored],
+		["win32", "arm64", "win32-arm64", [0, 0], [false, false], upstreamPowerShellHint, restored],
+		["darwin", "arm64", "darwin-arm64", [0, 0], [false, false], upstreamShellHint, restored],
+	])(
+		"on %s/%s (host asset %s), install %j / verify %j aborts with %s",
+		async (platform, arch, asset, install, verify, hint, calls) => {
+			const currentHost = spyOn(buildService, "currentBuildHost").mockResolvedValue(hostFor(platform, asset));
+			try {
+				const scripted = scriptedSteps(install, verify);
+				await withArch(arch, () =>
+					withPlatform(platform, () =>
+						expect(updateCli.migrateRenamedInstall(release, scripted.steps)).rejects.toThrow(hint),
+					),
+				);
+				expect(scripted.calls.join(" ")).toBe(calls);
+			} finally {
+				currentHost.mockRestore();
+			}
+		},
+	);
 
 	it("treats old-package removal failure as a warning when the new install verifies", async () => {
 		const { steps, calls } = scriptedSteps([0], [true], 1);

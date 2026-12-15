@@ -28,6 +28,7 @@ function grammarInfo(file: string, sha256: string): natives.WasmGrammarInfo {
 describe("wasm grammar install", () => {
 	let server: Bun.Server<undefined>;
 	let previousUrl: string | undefined;
+	const requests: string[] = [];
 
 	beforeAll(() => {
 		const compressed = Bun.zstdCompressSync(WASM);
@@ -35,6 +36,7 @@ describe("wasm grammar install", () => {
 			port: 0,
 			fetch(request) {
 				const { pathname } = new URL(request.url);
+				requests.push(pathname);
 				if (pathname.startsWith(`/${RELEASE}/`) && pathname.endsWith(".wasm.zst")) return new Response(compressed);
 				return new Response("not found", { status: 404 });
 			},
@@ -69,6 +71,42 @@ describe("wasm grammar install", () => {
 			expect(await installGrammar(next, primary)).toBe(true);
 			expect(await Bun.file(path.join(fallback, next.file)).bytes()).toEqual(WASM);
 			expect(fs.existsSync(primary)).toBe(false);
+		} finally {
+			lookup.mockRestore();
+			redirect.mockRestore();
+		}
+	});
+
+	it("reuses the requested grammar from the readable primary directory instead of downloading it", async () => {
+		using temp = TempDir.createSync("omp-grammar-reuse-");
+		const primary = path.join(temp.path(), "primary");
+		const fallback = path.join(temp.path(), "fallback");
+		fs.mkdirSync(primary);
+		const trigger = grammarInfo("trigger.wasm", WASM_SHA256);
+		// A directory at the destination makes the primary install's rename fail.
+		fs.mkdirSync(path.join(primary, trigger.file));
+		const redirect = spyOn(dirs, "intranetFallbackPath").mockImplementation(dir =>
+			dir === primary ? fallback : undefined,
+		);
+		const lookup = spyOn(natives, "__ompSetGrammarDir").mockImplementation(() => {});
+		try {
+			expect(await installGrammar(trigger, primary)).toBe(true);
+			expect(lookup).toHaveBeenCalledWith(fallback);
+			const local = grammarInfo("local.wasm", WASM_SHA256);
+			await Bun.write(path.join(primary, local.file), WASM);
+			const unrelated = grammarInfo("unrelated.wasm", WASM_SHA256);
+			await Bun.write(path.join(primary, unrelated.file), WASM);
+			requests.length = 0;
+			expect(await installGrammar(local, primary)).toBe(true);
+			expect(await Bun.file(path.join(fallback, local.file)).bytes()).toEqual(WASM);
+			expect(fs.existsSync(path.join(fallback, unrelated.file))).toBe(false);
+			expect(requests.some(pathname => pathname.endsWith(`${local.file}.zst`))).toBe(false);
+			const corrupt = grammarInfo("corrupt.wasm", WASM_SHA256);
+			await Bun.write(path.join(primary, corrupt.file), WASM.slice(0, -1));
+			requests.length = 0;
+			expect(await installGrammar(corrupt, primary)).toBe(true);
+			expect(await Bun.file(path.join(fallback, corrupt.file)).bytes()).toEqual(WASM);
+			expect(requests.some(pathname => pathname.endsWith(`${corrupt.file}.zst`))).toBe(true);
 		} finally {
 			lookup.mockRestore();
 			redirect.mockRestore();

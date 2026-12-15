@@ -1068,7 +1068,7 @@ async function validateExistingUpdateTarget(targetPath: string): Promise<void> {
 		? "is a shebang script, not an OMP binary"
 		: "does not report an OMP version when run directly";
 	throw new Error(
-		`Refusing to replace ${targetPath}: the resolved foreign symlink target ${reason}. Point PATH directly at the OMP binary you want to update, or reinstall with: ${installerHint()}`,
+		`Refusing to replace ${targetPath}: the resolved foreign symlink target ${reason}. Point PATH directly at the OMP binary you want to update, or reinstall with: ${await installerHint()}`,
 	);
 }
 
@@ -1122,7 +1122,7 @@ async function finishVerifiedUpdate(result: InstalledVersionVerification, expect
 		return;
 	}
 	console.log(chalk.yellow(`\nWarning: ${formatVerificationFailure(result, expectedVersion)}`));
-	console.log(chalk.yellow(`You may need to reinstall: ${installerHint()}`));
+	console.log(chalk.yellow(`You may need to reinstall: ${await installerHint()}`));
 }
 
 async function unlinkIfExists(filePath: string): Promise<void> {
@@ -2058,7 +2058,7 @@ export async function migrateRenamedInstall(release: ReleaseInfo, steps: RenameM
 	}
 	if (!verification.ok) {
 		throw new Error(
-			`${formatVerificationFailure(verification, release.version)}; reinstall with: ${installerHint()}`,
+			`${formatVerificationFailure(verification, release.version)}; reinstall with: ${await installerHint()}`,
 		);
 	}
 	await finishVerifiedUpdate(verification, release.version);
@@ -2236,7 +2236,7 @@ export async function updateViaManager(
 	}
 	console.log(
 		chalk.yellow(
-			`This install is no longer managed by ${steps.manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`,
+			`This install is no longer managed by ${steps.manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${await installerHint()}`,
 		),
 	);
 }
@@ -2655,14 +2655,21 @@ export async function updateViaShimTakeover(
 /**
  * Platform-appropriate installer one-liner for recovery instructions.
  *
- * Forces the installer's binary mode (`--binary` / `-Binary`): the default
- * mode prefers a bun-based install whenever bun is present, which would send
- * a user recovering from a binary-only release straight back through bun.
+ * The fork's CNB installer only publishes Windows x64 and glibc Linux x64,
+ * so other hosts fall back to the upstream installer. Both force binary mode
+ * (`--binary` / `-Binary`): the default mode prefers a bun-based install
+ * whenever bun is present, which would send a user recovering from a
+ * binary-only release straight back through bun.
  */
-function installerHint(): string {
+async function installerHint(): Promise<string> {
+	if (await cnbBinaryNameForHost()) {
+		return process.platform === "win32"
+			? "& ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Binary"
+			: "curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.sh | sh -s -- --binary";
+	}
 	return process.platform === "win32"
-		? "& ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Binary"
-		: "curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.sh | sh -s -- --binary";
+		? "& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary"
+		: "curl -fsSL https://omp.sh/install | sh -s -- --binary";
 }
 
 /** Persisted channel, or undefined when settings are unavailable (SDK/test embedding without `Settings.init()`). */
@@ -2882,8 +2889,8 @@ async function runBinaryUpdate(
 	let offered: boolean;
 	try {
 		candidate = await checkStandaloneBuild(request.channel, target?.path);
+		if (target) warnOnPathConflict(target.path);
 		if (candidate.source === "cnb") {
-			if (target) warnOnPathConflict(target.path);
 			offered = await announceCnbOffer(candidate.release.updatedAt, target?.path, request);
 		} else {
 			const currentVersion = target ? ((await reportedVersionAtPath(target.path)) ?? VERSION) : VERSION;
@@ -2934,17 +2941,18 @@ async function updateToStandaloneBinary(
 ): Promise<string> {
 	const target = await resolveUpdateTarget({ allowPackageManagers: false });
 	const candidate = await checkStandaloneBuild(channel, target.method === "binary" ? target.path : undefined);
+	const reinstallHint = await installerHint();
 	const validateVersion = (version: string): void => {
 		if (compareVersions(version, release.version) < 0 && compareVersions(version, VERSION) <= 0) {
 			throw new Error(
-				`${release.version} ships as a standalone binary, but the newest ${channel} build of it published for this platform is ${version}; retry in a few minutes once it finishes uploading, or reinstall with: ${installerHint()}`,
+				`${release.version} ships as a standalone binary, but the newest ${channel} build of it published for this platform is ${version}; retry in a few minutes once it finishes uploading, or reinstall with: ${reinstallHint}`,
 			);
 		}
 		if (version !== release.version) {
 			console.log(chalk.dim(`Installing the newest published ${channel} build, ${version}.`));
 		}
 	};
-	const unmanaged = `This install is no longer managed by ${manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`;
+	const unmanaged = `This install is no longer managed by ${manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${reinstallHint}`;
 	if (target.method === "binary") {
 		if (target.replacesSymlink) {
 			console.log(chalk.dim("Replacing the package-manager launcher with the standalone binary."));

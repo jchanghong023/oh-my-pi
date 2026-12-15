@@ -5,10 +5,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { fetchReadUrl } from "@oh-my-pi/pi-coding-agent/tools/fetch";
+import * as browseModule from "@oh-my-pi/pi-coding-agent/web/browse";
 import * as reader from "@oh-my-pi/pi-coding-agent/web/read";
 import * as scraperUtils from "@oh-my-pi/pi-coding-agent/web/scrapers/utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { mockFetch } from "../helpers/fetch-mock";
+import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 const ORIGIN = "https://example.com";
 
@@ -266,6 +268,90 @@ describe("URL site handlers use their session settings", () => {
 			if (previousOffline === undefined) delete process.env.OMP_OFFLINE;
 			else process.env.OMP_OFFLINE = previousOffline;
 		}
+	});
+
+	it("renders an intranet page in the browser when enabled without hosted credentials or remote readers", async () => {
+		using server = Bun.serve({
+			port: 0,
+			fetch: () => new Response("intranet sign-in required", { status: 401 }),
+		});
+		const origin = `http://127.0.0.1:${server.port}`;
+		const article = "Intranet calibration records remain on the isolated network.";
+		const rendered = `<html><body><article><h1>Calibration</h1><p>${article.repeat(4)}</p></article></body></html>`;
+		const browse = vi.spyOn(browseModule, "browse").mockImplementation(async url => ({
+			status: 200,
+			url,
+			headers: [{ name: "content-type", value: "text/html; charset=utf-8" }],
+			body: Buffer.from(rendered),
+		}));
+		const remoteCalls: string[] = [];
+		const realFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch((input, init) => {
+				const target = new URL(input instanceof Request ? input.url : String(input));
+				if (target.origin === origin) return realFetch(input, init);
+				remoteCalls.push(target.href);
+				return new Response("unavailable", { status: 503 });
+			}),
+		);
+		const settings = Settings.isolated({
+			"browser.enabled": true,
+			"fetch.enabled": true,
+			"providers.fetch": "jina",
+			"providers.webKeyless": true,
+		});
+		settings.setModelRole("web", "xai/grok-4.7");
+		cfgRetryFallbackChains.set(settings, { web: [] });
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("xai", "test-xai-key");
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		const resolveKey = vi.spyOn(modelRegistry, "resolver");
+
+		await withEnv({ OMP_OFFLINE: "1" }, async () => {
+			const result = await fetchReadUrl({ ...session(settings), modelRegistry }, { path: `${origin}/private` });
+
+			expect(browse).toHaveBeenCalledTimes(1);
+			expect(browse.mock.calls[0]?.[0]).toBe(`${origin}/private`);
+			expect(result.details.notes).toContain("Rendered in a headless browser");
+			expect(result.content).toContain(article);
+			expect(remoteCalls).toEqual([]);
+			expect(resolveKey).not.toHaveBeenCalled();
+		});
+	});
+
+	it("keeps an intranet URL read local when browser.enabled is false", async () => {
+		using server = Bun.serve({
+			port: 0,
+			fetch: () => new Response("intranet sign-in required", { status: 401 }),
+		});
+		const origin = `http://127.0.0.1:${server.port}`;
+		const browse = vi.spyOn(browseModule, "browse").mockResolvedValue({ status: 0, url: "", headers: [] });
+		const remoteCalls: string[] = [];
+		const realFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch((input, init) => {
+				const target = new URL(input instanceof Request ? input.url : String(input));
+				if (target.origin === origin) return realFetch(input, init);
+				remoteCalls.push(target.href);
+				return new Response("unavailable", { status: 503 });
+			}),
+		);
+		const settings = Settings.isolated({
+			"browser.enabled": false,
+			"fetch.enabled": true,
+			"providers.fetch": "jina",
+			"providers.webKeyless": true,
+		});
+
+		await withEnv({ OMP_OFFLINE: "1" }, async () => {
+			const result = await fetchReadUrl({ ...session(settings) }, { path: `${origin}/private` });
+
+			expect(browse).not.toHaveBeenCalled();
+			expect(result.details.method).toBe("failed");
+			expect(result.details.notes.join(" ")).toContain("401");
+			expect(remoteCalls).toEqual([]);
+		});
 	});
 
 	describe("under --offline", () => {

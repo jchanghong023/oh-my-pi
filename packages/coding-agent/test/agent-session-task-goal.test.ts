@@ -1151,7 +1151,6 @@ describe("AgentSession task-goal lifecycle", () => {
 describe("AgentSession task-goal ask", () => {
 	const kit = new LeanSessionKit("pi-task-goal-ask-", { keys: ["openai"] });
 	const recommended = '<form><label>Store <input name="store" required value="sqlite"></label></form>';
-	const noRecommendation = '<form><label>Store <input name="store" required></label></form>';
 	const timedOut = { data: { store: "unsent-draft" }, timedOut: true };
 	const done = { content: ["Done."] };
 	const ask = (id: string, html = recommended): MockResponse => ({
@@ -1210,10 +1209,6 @@ describe("AgentSession task-goal ask", () => {
 				done,
 				ask("recommended"),
 				{ content: [finalReply] },
-				ask("unanswered", noRecommendation),
-				done,
-				ask("repeated", noRecommendation),
-				done,
 				ask("manual", manual),
 				done,
 				{ content: [{ type: "toolCall", id: "approval", name: "bash", arguments: { command: "echo approved" } }] },
@@ -1273,9 +1268,6 @@ describe("AgentSession task-goal ask", () => {
 		});
 		await session.setVibeModeState(undefined);
 		await waitFor("ask to return after leaving Team", () => session.getActiveToolNames().includes("ask"));
-
-		await session.prompt("Ask a form without a recommendation.");
-		await session.prompt("Repeat that same unanswered form.");
 
 		await session.prompt("Answer the backup store form manually.");
 		expect(textOf(resultOf(session, "manual"))).toContain('User answers:\n{\n  "store": "user-choice"');

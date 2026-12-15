@@ -7,7 +7,10 @@
 import { beforeAll, describe, expect, test, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { splitQueuedMessages } from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/queue-input";
+import {
+	parseQueueShorthand,
+	splitQueuedMessages,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/queue-input";
 import type { DequeuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
@@ -57,6 +60,7 @@ function makeCtx(
 		texts,
 		dequeue: () => controller.handleDequeue(),
 		restoreScheduled: (text: string) => controller.restoreScheduledPromptToEditor(text),
+		restoreScheduledAll: (texts: readonly string[]) => controller.restoreScheduledPromptsToEditor(texts),
 		getText: () => composer.text(),
 	};
 }
@@ -133,9 +137,15 @@ describe("InputController.handleDequeue (Alt+Up)", () => {
 	});
 });
 
-test("merges multiple scheduled handbacks into an existing composer draft", () => {
+test("merges multiple scheduled handbacks into an existing composer draft in arrival order", () => {
 	const t = makeCtx({ draft: "new draft" });
-	t.restoreScheduled("first schedule");
-	t.restoreScheduled("second schedule");
-	expect(t.getText()).toBe("second schedule\n\nfirst schedule\n\nnew draft");
+	t.restoreScheduledAll(["first schedule", "second schedule"]);
+	expect(t.getText()).toBe("first schedule\n\nsecond schedule\n\nnew draft");
+});
+
+test("merges a scheduled handback into a leading-space queue shorthand draft as queued", () => {
+	const t = makeCtx({ draft: "  => queued body" });
+	t.restoreScheduled("scheduled prompt");
+	expect(t.getText()).toBe("=>\n1. scheduled prompt\n2. queued body");
+	expect(splitQueuedMessages(parseQueueShorthand(t.getText())!)).toEqual(["scheduled prompt", "queued body"]);
 });

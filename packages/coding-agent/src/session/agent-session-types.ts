@@ -669,7 +669,9 @@ export interface SendUserMessageOptions {
 	attribution?: MessageAttribution;
 	/**
 	 * Internal controlled send (task-goal acceptance): only deliver onto an idle
-	 * session; a race with a new run drops instead of falling back to a queue.
+	 * session; a race with a new run or maintenance rejects with AgentBusyError
+	 * instead of falling back to a queue, so the caller can retry at idle. Other
+	 * drops keep their ordinary PromptDroppedError semantics.
 	 */
 	idleOnly?: boolean;
 	/** Deferred submission may be superseded before it reaches the agent. */

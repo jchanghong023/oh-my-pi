@@ -85,6 +85,17 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 		expect(await SessionManager.isStrandedIn(listed, repo)).toBe(false);
 	});
 
+	it("does not list a session in a numeric-named worktree subdirectory as a sibling worktree", async () => {
+		const moved = await sessionMovedByWt("wt/live");
+		const numericDir = path.join(moved.worktree, "2");
+		fs.mkdirSync(numericDir, { recursive: true });
+		const numeric = await answeredSession(numericDir);
+
+		expect(await pickerIds(repo)).toEqual([moved.id]);
+		expect(await pickerIds(moved.worktree)).toEqual([moved.id]);
+		expect(await pickerIds(numericDir)).toEqual([numeric.getSessionId()]);
+	});
+
 	it.each([
 		{
 			name: "a removed worktree's session listed and relocates it into the checkout",

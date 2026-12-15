@@ -380,8 +380,10 @@ export class EventController {
 		startedAt: number | undefined;
 		request: RequestUsage;
 		block?: TranscriptBlock;
-		summary?: Signal<string | undefined>;
+		summary?: Signal<string | undefined> | string;
 	}> = [];
+	/** The last loop paused while its run stayed open; the next agent_start continues that run. */
+	#loopPaused = false;
 	/** When the last completed run ended; stale turn clocks are dropped against it. */
 	#lastAgentEndAt: number | undefined = undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
@@ -1779,6 +1781,7 @@ export class EventController {
 		this.#lastAssistantComponent = undefined;
 		this.#turnUsage.reset();
 		this.#pendingRequests.length = 0;
+		this.#loopPaused = false;
 		this.#lastAgentEndAt = undefined;
 		this.#stepCaption = undefined;
 		this.#pinnedErrorComponent = undefined;
@@ -1919,10 +1922,12 @@ export class EventController {
 	}
 
 	async #handleAgentStart(_event: Extract<AgentSessionEvent, { type: "agent_start" }>): Promise<void> {
-		// A run that never settled leaves its live rows without a Δ; the next run starts fresh.
-		// An inherited row (a replayed open run) has no block yet and was never drawn: it still
-		// belongs to that run, so keep it for the next end to print rather than drop it unseen.
-		this.#pendingRequests = this.#pendingRequests.filter(entry => entry.block === undefined);
+		// An in-run next loop follows its loop's agent_pause: the previous replies' rows still
+		// await this run's end for their Δ. Only a fresh run (without that pause) drops a run
+		// that never settled; an inherited row (a replayed open run) has no block yet and was
+		// never drawn, so it still belongs to that run for the next end to print.
+		if (this.#loopPaused) this.#loopPaused = false;
+		else this.#pendingRequests = this.#pendingRequests.filter(entry => entry.block === undefined);
 		// A loop started before the interrupt landed; that abort ends this loop
 		// as a plain user interrupt. Only main's run waits on outside work.
 		if (this.ctx.viewSession === this.ctx.session) this.#stoppedWaiting = false;
@@ -2423,8 +2428,9 @@ export class EventController {
 		startedAt: number | undefined,
 		request: RequestUsage,
 		block?: TranscriptBlock,
+		summary?: Signal<string | undefined> | string,
 	): void {
-		this.#pendingRequests.push({ message, startedAt, request, block });
+		this.#pendingRequests.push({ message, startedAt, request, block, summary });
 	}
 
 	/**
@@ -2878,8 +2884,7 @@ export class EventController {
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
 			const turnUsage = this.#turnUsage.add(event.message);
-			// A native footer replaces the text painter's usage row; a terminal already shows it above.
-			lastAssistant.turnUsage.set(turnUsage && this.ctx.shell.native() ? turnUsage : undefined);
+			lastAssistant.turnUsage.set(turnUsage);
 			// An unbilled reply still keeps its prompt→yield delta, but never prints zero counters.
 			const items = usageItems(settings);
 			const billedItems = assistantUsageIsBilled(event.message.usage)
@@ -3328,6 +3333,7 @@ export class EventController {
 	 * child agent resumes it (`yielded: true`), or the run's `agent_end` closes it.
 	 */
 	async #handleAgentPause(event: Extract<AgentSessionEvent, { type: "agent_pause" }>): Promise<void> {
+		this.#loopPaused = true;
 		this.#dropStalePendingReply();
 		if (event.awaiting) this.showAsyncWait();
 		// The plan-mode reconciler queues a model switch to apply once the current
@@ -3543,6 +3549,7 @@ export class EventController {
 	): Promise<void> {
 		this.#clearAsyncWait();
 		this.#waitPhase = undefined;
+		this.#loopPaused = false;
 		this.#syncTerminalProgress();
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();

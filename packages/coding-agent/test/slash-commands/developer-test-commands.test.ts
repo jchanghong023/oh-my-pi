@@ -118,6 +118,16 @@ describe("restored Developer Test batch commands", () => {
 		expect(text.slice(0, text.indexOf("用户请求原文"))).not.toContain("- 目标语言：");
 	});
 
+	it("recognizes help when a trailing --lang leaves surrounding whitespace", async () => {
+		const { runtime, output } = createRuntime();
+		for (const args of ["help --lang python", "--help --language=python"]) {
+			output.mockClear();
+			const result = await handler("dt")(command("dt", args), runtime);
+			expect(result).toBeUndefined();
+			expect(output).toHaveBeenCalledWith(expect.stringContaining("Developer Test Agent"));
+		}
+	});
+
 	it("registers the four commands in the terminal and renders the shared batch sections", async () => {
 		const expected = ["dt", "generate-dt-files", "generate-dt-dir", "incremental-dt"];
 		expect(BUILTIN_DEVELOPER_TEST_SLASH_COMMANDS.map(command => command.name)).toEqual(expected);

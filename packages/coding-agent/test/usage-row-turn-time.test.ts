@@ -225,7 +225,6 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 	function createFixture() {
 		const streamState: { isStreaming: boolean; runStartedAt?: number } = { isStreaming: false };
 		const ctx = createInteractiveModeContext({
-			settings,
 			session: {
 				get isStreaming() {
 					return streamState.isStreaming;
@@ -235,11 +234,6 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 				},
 			},
 		});
-		// The replay handoff needs a request item: the settings instance actually used by this
-		// fixture may only carry the default turn.* items, which never enable requestUsage.
-		const selectedItems = cfgDisplayUsageItems.get(ctx.settings);
-		if (!selectedItems.includes("request.delta"))
-			cfgDisplayUsageItems.set(ctx.settings, [...selectedItems, "request.delta"]);
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
 		const controller = new EventController(ctx);
@@ -318,13 +312,13 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		await controller.handleEvent({ type: "agent_end", messages: [first] });
 		const rows = transcriptText(ctx)
 			.split("\n")
-			.filter(line => line.includes(USAGE_LABEL) || line.includes("Δ "));
+			.filter(line => (line.includes(USAGE_LABEL) || line.includes("Δ ")) && !line.includes("this turn"));
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toContain(USAGE_LABEL);
 		expect(rows[0]).toContain("Δ ");
 	});
 
-	it("shows no elapsed row while a parked run waits and one when its woken reply actually finishes", async () => {
+	it("shows no elapsed row while a parked run waits and times every reply when the run finishes", async () => {
 		cfgDisplayUsageItems.set(settings, ["request.delta"]);
 		const { ctx, controller } = createFixture();
 		const first = assistantMessage({ timestamp: PROMPT_AT + 5_000, completedAt: PROMPT_AT + 10_000 });
@@ -334,7 +328,8 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
 		await controller.handleEvent({ type: "agent_start" });
 		await driveAssistantTurn(controller);
-		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+		// The woken loop continues the same run, so both replies get their prompt→yield Δ.
+		expect(elapsedRows(transcriptText(ctx))).toEqual(["Δ 10.0s", TURN_ELAPSED_LABEL]);
 	});
 
 	it("keeps a replayed open run's request row after its wake starts the next run", async () => {

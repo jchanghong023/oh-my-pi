@@ -472,6 +472,7 @@ function systemProxyForUrl(
 }
 
 let installedWindowsSystemProxy: WindowsSystemProxy | undefined;
+let deferredSystemProxyFetchInstalled = false;
 
 /**
  * Resolve the installed Windows proxy policy for transports that cannot apply
@@ -479,9 +480,13 @@ let installedWindowsSystemProxy: WindowsSystemProxy | undefined;
  * static system tier is exposed here; explicit `PI_PROXY` and environment
  * proxies stay on their own paths. Callers must skip this when the request
  * carries an explicit `proxy` (including `false`). Returns
- * `undefined` when direct.
+ * `undefined` when direct. When the deferred startup path is active, this
+ * lookup also starts its one shared background retry while staying direct.
  */
 export function getInstalledWindowsProxyForUrl(url: URL): string | undefined {
+	if (windowsSystemProxyCache === null && deferredSystemProxyFetchInstalled) {
+		retryWindowsSystemProxyRead();
+	}
 	const systemProxy = installedWindowsSystemProxy;
 	return (systemProxy && systemProxyForUrl(url, systemProxy, true)) || undefined;
 }
@@ -764,10 +769,11 @@ let globalProxyFetchInstalled = false;
 
 /**
  * The one background retry for a startup registry read that failed. The first
- * request starts it and stays direct; once it lands, `installedWindowsSystemProxy`
- * makes every later request route through the recovered proxy. Never awaiting
- * it keeps a slow `reg.exe` off the request path, and running it once keeps a
- * permanently unreadable registry from spawning it again per request.
+ * request — global fetch or a non-fetch transport lookup — starts it and stays
+ * direct; once it lands, `installedWindowsSystemProxy` makes every later
+ * request route through the recovered proxy. Never awaiting it keeps a slow
+ * `reg.exe` off the request path, and running it once keeps a permanently
+ * unreadable registry from spawning it again per request.
  */
 let deferredSystemProxyRead: Promise<void> | undefined;
 
@@ -776,6 +782,7 @@ export function __resetGlobalProxyFetch(): void {
 	globalProxyFetchInstalled = false;
 	installedWindowsSystemProxy = undefined;
 	deferredSystemProxyRead = undefined;
+	deferredSystemProxyFetchInstalled = false;
 }
 
 function retryWindowsSystemProxyRead(): void {
@@ -875,6 +882,7 @@ export function installGlobalProxyFetch(): void {
 			// retries it in the background so a cold boot or a scanner briefly
 			// blocking `reg.exe` cannot disable the system proxy for the session.
 			globalProxyFetchInstalled = true;
+			deferredSystemProxyFetchInstalled = true;
 			globalThis.fetch = wrapFetchWithDeferredSystemProxy(globalThis.fetch) as typeof globalThis.fetch;
 			logger.debug("global system proxy fetch deferred", {
 				reason: "windows system proxy read failed",

@@ -28,6 +28,7 @@ function makeDiff(
 	messages: readonly AgentMessage[] = [],
 	updates: readonly ToolExecutionUpdateEvent[] = [],
 	sessionManager = SessionManager.inMemory(process.cwd()),
+	focus?: { node?: UiNode },
 ): CompactFileDiff {
 	const field = new UiNode("editor", {});
 	const ctx: CompactDiffContext = {
@@ -37,7 +38,7 @@ function makeDiff(
 			agent: { state: { messages } },
 			activeToolExecutionUpdates: () => updates,
 		},
-		shell: { size: () => ({ columns: 80, rows: 30 }), focused: () => field, native: () => false },
+		shell: { size: () => ({ columns: 80, rows: 30 }), focused: () => focus?.node ?? field, native: () => false },
 		composer: { field, completing: () => false },
 		hyperlinks: () => true,
 	};
@@ -560,6 +561,68 @@ describe("CompactFileDiff live rendering", () => {
 		const replay = makeDiff(() => 30, messages);
 		replay.restore(messages);
 		expect(text(replay)).toBe(liveText);
+	});
+
+	it("shows one write card when bash reports the same new file through nested and snapshot dispatches", async () => {
+		initTheme();
+		const target = path.resolve("nested-write.ts");
+		const prompt: AgentMessage = { role: "user", content: "Write through Bash", timestamp: 1 };
+		const result: ToolResultMessage<BashToolDetails> = {
+			role: "toolResult",
+			toolCallId: "bash-write",
+			toolName: "bash",
+			content: [],
+			isError: false,
+			timestamp: 2,
+			details: {
+				toolCommands: [
+					{
+						tool: "write",
+						mode: "execute",
+						exitCode: 0,
+						args: { path: target, content: "NESTED\n" },
+						inner: { resolvedPath: target, filePreview: { content: "NESTED\n", truncated: false } },
+					},
+				],
+				changes: [
+					await fileChangeDispatch("nested-write.ts", null, "NESTED\n"),
+					{
+						tool: "write",
+						mode: "execute",
+						exitCode: 0,
+						args: { path: target, content: "APPENDED\n" },
+						inner: { resolvedPath: target },
+					},
+					await fileChangeDispatch("shell-write.ts", null, "SHELL\n"),
+				],
+			},
+		};
+		let available = 1;
+		const diff = makeDiff(() => available, [prompt]);
+		deliver(diff, {
+			type: "tool_execution_end",
+			toolCallId: result.toolCallId,
+			toolName: result.toolName,
+			result,
+			isError: false,
+		});
+		expect(text(diff)).toBe("3 项变更 · 写入 3 · Ctrl+O 展开");
+		available = 30;
+		expect(text(diff).match(/Write:.*nested-write\.ts/g)).toHaveLength(2);
+		expect(text(diff).match(/Write:.*shell-write\.ts/g)).toHaveLength(1);
+		expect(text(diff)).toContain("NESTED");
+		expect(text(diff)).toContain("APPENDED");
+		expect(text(diff)).toContain("SHELL");
+	});
+
+	it("expands the diff when another widget holds focus", () => {
+		initTheme();
+		const focus: { node?: UiNode } = {};
+		const diff = makeDiff(() => 4, [], [], undefined, focus);
+		deliver(diff, editEvent("focus", path.resolve("focus.ts")));
+		focus.node = new UiNode("input", { text: "", cursor: 0 });
+		expect(diff.toggle()).toBe(true);
+		expect(diff.expanded()).toBe(true);
 	});
 
 	it.each(["bash", "eval"] as const)(

@@ -8,6 +8,7 @@ import {
 	hasPositiveMovedProjectEvidence,
 	readCwdIdentity,
 	sessionDirForCwd,
+	worktreeSessionListing,
 	writeTerminalBreadcrumb,
 } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -22,6 +23,7 @@ import {
 	setAgentDir,
 } from "@oh-my-pi/pi-utils";
 import * as nativePath from "@oh-my-pi/pi-natives/path";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { resolveEquivalentPath } from "@oh-my-pi/pi-utils/dirs";
 
 const cleanup: string[] = [];
@@ -307,6 +309,61 @@ describe("custom session-file registry", () => {
 		await SessionManager.create(cwd, path.join(cwd, "virtual"), new MemorySessionStorage()).close();
 		const registry = getCustomSessionFilesDir(agentDir);
 		expect(fs.existsSync(registry) ? fs.readdirSync(registry) : []).toEqual([]);
+	});
+});
+
+describe("worktree session directories", () => {
+	test("filters numeric-named worktree subdirectory sessions without dropping a removed worktree root", async () => {
+		const root = fs.realpathSync(makeTempDir("omp-worktree-dirs-"));
+		const repo = path.join(root, "repo");
+		fs.mkdirSync(repo, { recursive: true });
+		await Bun.$`git init -q`.cwd(repo).quiet();
+		await Bun.$`git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty --no-verify -m init`
+			.cwd(repo)
+			.quiet();
+		const primaryRoot = vcs.git(repo)?.primaryRoot() ?? repo;
+		const worktree = path.join(root, `wt-live-${hashPath(primaryRoot)}`);
+		await Bun.$`git worktree add -q --detach ${worktree} HEAD`.cwd(repo).quiet();
+
+		const sessionsRoot = path.join(root, "sessions");
+		const primaryDir = sessionDirForCwd(repo, sessionsRoot);
+		const worktreeDir = sessionDirForCwd(worktree, sessionsRoot);
+		const numericDir = sessionDirForCwd(path.join(worktree, "2"), sessionsRoot);
+		// An allocated worktree root `<worktree>-2` is gone (missing path) but shares the numeric subdirectory's bucket.
+		const allocated = `${worktree}-2`;
+		expect(sessionDirForCwd(allocated, sessionsRoot)).toBe(numericDir);
+		writeFile(
+			path.join(worktreeDir, "root.jsonl"),
+			`${JSON.stringify({ type: "session", id: "root", cwd: worktree })}\n`,
+		);
+		const numericFile = path.join(numericDir, "numeric.jsonl");
+		writeFile(numericFile, `${JSON.stringify({ type: "session", id: "numeric", cwd: path.join(worktree, "2") })}\n`);
+		const allocatedFile = path.join(numericDir, "allocated.jsonl");
+		writeFile(allocatedFile, `${JSON.stringify({ type: "session", id: "allocated", cwd: allocated })}\n`);
+		const legacyFile = path.join(numericDir, "legacy.jsonl");
+		writeFile(legacyFile, `${JSON.stringify({ type: "session", id: "legacy" })}\n`);
+
+		const listing = await worktreeSessionListing(repo, primaryDir);
+		expect(listing.dirs).toContain(worktreeDir);
+		expect(listing.dirs).toContain(numericDir);
+		expect(listing.accept(path.join(worktreeDir, "root.jsonl"), worktree)).toBe(true);
+		expect(listing.accept(numericFile, path.join(worktree, "2"))).toBe(false);
+		expect(listing.accept(allocatedFile, allocated)).toBe(true);
+		expect(listing.accept(legacyFile, "")).toBe(true);
+		expect(listing.accept(legacyFile, undefined)).toBe(false);
+
+		const primarySubdir = path.join(repo, "2");
+		fs.mkdirSync(primarySubdir, { recursive: true });
+		const primarySubdirDir = sessionDirForCwd(primarySubdir, sessionsRoot);
+		writeFile(
+			path.join(primarySubdirDir, "primary.jsonl"),
+			`${JSON.stringify({ type: "session", id: "primary", cwd: primarySubdir })}\n`,
+		);
+		const fromSubdir = await worktreeSessionListing(primarySubdir, primarySubdirDir);
+		expect(fromSubdir.dirs).toContain(numericDir);
+		expect(fromSubdir.accept(numericFile, path.join(worktree, "2"))).toBe(true);
+		expect(fromSubdir.accept(allocatedFile, allocated)).toBe(false);
+		expect(fromSubdir.accept(legacyFile, "")).toBe(true);
 	});
 });
 

@@ -773,6 +773,90 @@ describe("runSubprocess soft request budget", () => {
 		expect((await relay)?.body).toContain(report);
 		expect(lifecycleFrames.at(-1)?.status).toBe("completed");
 	});
+
+	it.each([
+		{
+			name: "a structured report that fails its schema",
+			schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
+			reply: "Found the route.",
+			error: "Final report did not match the requested output schema.",
+		},
+		{
+			name: "an empty plain-text report",
+			schema: undefined,
+			reply: "",
+			error: "SYSTEM WARNING: Subagent ended without a final message.",
+		},
+	])("a scan wake turn stopped on budget reports $name as a failure", async ({ schema, reply, error }) => {
+		const id = "WakeInvalidBudgetScan";
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Parent", (_jobId, text) => {
+			delivered.push(text);
+		});
+		try {
+			const fake = scoutSession(handle => {
+				if (handle.prompts.at(-1)?.options?.reportOnly) {
+					handle.say(assistantText(reply));
+					return;
+				}
+				for (let request = 1; request <= 6; request++) handle.say(assistantText(`exploring ${request}`));
+			});
+			Object.assign(fake.session, { asyncJobManager: manager });
+			AgentRegistry.global().register({
+				id: "Parent",
+				displayName: "Parent",
+				kind: "sub",
+				session: null,
+				status: "idle",
+			});
+			AgentRegistry.global().register({
+				id: "PeerAgent",
+				displayName: "PeerAgent",
+				kind: "sub",
+				session: null,
+				status: "idle",
+			});
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: "Parent",
+				session: fake.session,
+				status: "running",
+			});
+			attachIrcWakeTurnMonitor(fake.session, {
+				id,
+				agent: scanAgent,
+				outputSchema: schema,
+				softRequestBudget: 4,
+				softRequestBudgetNotice: false,
+				reportOnlyOnBudgetStop: true,
+			});
+			const finishTurn = fake.wakeObserver()?.([
+				ircRecord("Parent", "scan the routes", "msg-parent"),
+				ircRecord("PeerAgent", "scan the routes", "msg-peer"),
+			]);
+			if (!finishTurn) throw new Error("wake turn was not observed");
+
+			for (let request = 1; request <= 6; request++) fake.say(assistantText(`exploring ${request}`));
+			expect(fake.aborts).toBe(1);
+
+			// The parent receives the turn through its wake job; the peer through the relay.
+			const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
+			await finishTurn(undefined);
+			await manager.waitForAll();
+			await manager.drainDeliveries({ timeoutMs: 1000 });
+
+			expect(manager.getJob(id)).toMatchObject({ status: "failed", errorText: expect.stringContaining(error) });
+			expect(delivered).toEqual([expect.stringContaining(error)]);
+			const body = (await relay)?.body ?? "";
+			expect(body).toMatch(/^Wake turn failed: /);
+			expect(body).toContain(error);
+		} finally {
+			await manager.dispose({ timeoutMs: 1000 });
+		}
+	});
 });
 
 describe("resolveSoftRequestBudget", () => {

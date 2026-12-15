@@ -18,8 +18,8 @@ import {
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { resolveRoleChain } from "../config/model-resolver";
-import { providerRoleCandidatePool, roleCandidatePool } from "../config/model-roles";
+import { resolveConfiguredModelPatterns, resolveModelRoleValue, resolveRoleChain } from "../config/model-resolver";
+import { formatModelRoleAlias, providerRoleCandidatePool, roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { CostGateApi } from "./cost-gate";
 import { cfgProvidersMaxInFlightRequests } from "./settings";
@@ -61,8 +61,8 @@ export interface SideRequest {
 	/** Telemetry kind of the request (`job_widget`, `job_caption`, `step_summary`). */
 	oneshotKind: string;
 	/**
-	 * Treat a local primary as an explicit on-device boundary, like session titles do: when the chain's first
-	 * model runs on the device (`local-inference`), it is the only one tried, so its failure never advances
+	 * Treat a local primary as an explicit on-device boundary, like session titles do: when the role selects a
+	 * model on the device (`local-inference`), it is the only one tried, so its failure or absence never advances
 	 * the request into an online fallback.
 	 */
 	localBoundary?: boolean;
@@ -79,11 +79,43 @@ export interface SideRequest {
 }
 
 /**
+ * Enforce a local-boundary request's primary selection. Only the role's
+ * primary selector decides the boundary; the unfiltered catalog is used only
+ * to identify a `local-inference` selection, never to add a candidate the
+ * role's accepted pool rejected. A local primary that is missing or
+ * incompatible has no verdict rather than falling through online.
+ */
+function localBoundaryCandidates(
+	role: string,
+	settings: Settings,
+	modelRegistry: ModelRegistry,
+	chain: ReturnType<typeof resolveRoleChain>,
+): ReturnType<typeof resolveRoleChain> {
+	if (chain[0]?.model.api === "local-inference") return chain.slice(0, 1);
+	const primary = settings.getModelRole(role)?.trim() || formatModelRoleAlias(role);
+	const patterns = resolveConfiguredModelPatterns(primary, settings);
+	const available = modelRegistry.getAvailable("all");
+	const resolved = resolveModelRoleValue(primary, available, { settings });
+	const catalog = typeof modelRegistry.getAll === "function" ? modelRegistry.getAll("all") : undefined;
+	const isLocalModel = (selector: string): boolean =>
+		resolveModelRoleValue(selector, catalog ?? available, { settings }).model?.api === "local-inference";
+	if (resolved.model) {
+		if (resolved.model.api === "local-inference") return [];
+		const skipped = patterns.slice(0, resolved.matchedPatternIndex ?? 0);
+		if (skipped.some(isLocalModel)) return [];
+		return chain;
+	}
+	if (patterns.some(isLocalModel)) return [];
+	return chain;
+}
+
+/**
  * Sends a side request. Tries each model of the role's chain with a usable
  * credential in order: the primary (configured, or resolved like the role's
  * alias), then `retry.fallbackChains.<role>`, else the role's built-in
- * defaults. A request with `localBoundary` whose primary is a local model
- * tries only that model; one with `avoidCappedProviders` skips capped
+ * defaults. A request with `localBoundary` whose primary is a local model tries
+ * only that model; a missing or incompatible local primary yields no request
+ * instead of an online fallback. One with `avoidCappedProviders` skips capped
  * providers; one with `maxAttempts` sends to at most that many models. Stops
  * at the first reply that is not an error, so one request may reach several
  * models. Every attempt passes the cost gate and reaches
@@ -113,7 +145,8 @@ export async function completeSideRequest(
 	markPerCallContextMessage(message);
 	const context = { systemPrompt: [request.systemPrompt], messages: [message], tools: request.tools };
 	let pool: Model[] = [];
-	if (!cfgOffline.get(settings)) {
+	const offline = cfgOffline.get(settings);
+	if (!offline) {
 		pool = roleCandidatePool(request.role, settings, modelRegistry);
 	} else {
 		// Offline mode reads only the session provider's catalog, and none without one.
@@ -121,7 +154,13 @@ export async function completeSideRequest(
 		if (provider) pool = providerRoleCandidatePool(request.role, settings, modelRegistry, provider);
 	}
 	const chain = resolveRoleChain(request.role, settings, pool);
-	const candidates = request.localBoundary && chain[0]?.model.api === "local-inference" ? chain.slice(0, 1) : chain;
+	const candidates = !request.localBoundary
+		? chain
+		: offline
+			? chain[0]?.model.api === "local-inference"
+				? chain.slice(0, 1)
+				: chain
+			: localBoundaryCandidates(request.role, settings, modelRegistry, chain);
 	const capped = request.avoidCappedProviders ? cfgProvidersMaxInFlightRequests.get(settings) : undefined;
 	const maxAttempts = request.maxAttempts;
 	let attempts = 0;

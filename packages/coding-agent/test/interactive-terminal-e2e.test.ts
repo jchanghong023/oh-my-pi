@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -12,6 +12,7 @@ import {
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { reportTextView } from "../src/modes/controllers/command-views";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -722,87 +723,92 @@ describe("libkitty end-to-end", () => {
 	});
 
 	it("keeps reply space, file identity and a usable draft across compact breakpoints", async () => {
-		const { mode, term, session } = fixture;
-		const messages: AgentMessage[] = [
-			{ role: "user", content: "Review the files", timestamp: 0 },
-			assistant([{ type: "thinking", thinking: "Inspecting changes" }]),
-		];
-		const root = `${session.sessionManager.getCwd()}/long-parent-directory/extra-long-component`;
-		for (const [i, path] of ["left/config.ts", "right/config.ts", "old.ts", "last.ts"].entries()) {
-			const source = `${root}/${path}`;
-			const move = i === 2 ? `${root}/new.ts` : undefined;
-			const id = `layout-${i}`;
-			messages.push(
-				assistant(
-					[{ type: "toolCall", id, name: "edit", arguments: { path: source, i: "Verify configuration" } }],
-					"toolUse",
-				),
-				{
-					role: "toolResult",
-					toolName: "edit",
-					toolCallId: id,
-					isError: false,
-					timestamp: 10 + i,
-					content: [],
-					details: { path: move ?? source, sourcePath: move && source, op: "update", diff: "+1| configured" },
-				},
-			);
-		}
-		const answer = Array.from({ length: 30 }, (_, i) => `ANSWER-${i}`).join("\n\n");
-		messages.push(assistant([{ type: "text", text: answer }]));
-		await mode.init({ suppressWelcomeIntro: true });
-		void mode.getUserInput();
-		session.agent.state.messages.push(...messages);
-		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
-		mode.setTodos([{ content: "Check config", status: "in_progress" }]);
-		term.paste("KEEP_DRAFT");
-		await term.waitFor(rows => rows.some(row => row.includes("KEEP_DRAFT")));
-		for (const [width, height, minimum] of [
-			[120, 40, 12],
-			[60, 30, 10],
-			[80, 24, 8],
-			[60, 20, 5],
-			[40, 12, 3],
-			[40, 10, 0],
-			[120, 40, 12],
-		] as const) {
-			term.resize(width, height);
+		const profileSpy = spyOn(piUtils, "getActiveProfile").mockReturnValue(undefined);
+		try {
+			const { mode, term, session } = fixture;
+			const messages: AgentMessage[] = [
+				{ role: "user", content: "Review the files", timestamp: 0 },
+				assistant([{ type: "thinking", thinking: "Inspecting changes" }]),
+			];
+			const root = `${session.sessionManager.getCwd()}/long-parent-directory/extra-long-component`;
+			for (const [i, path] of ["left/config.ts", "right/config.ts", "old.ts", "last.ts"].entries()) {
+				const source = `${root}/${path}`;
+				const move = i === 2 ? `${root}/new.ts` : undefined;
+				const id = `layout-${i}`;
+				messages.push(
+					assistant(
+						[{ type: "toolCall", id, name: "edit", arguments: { path: source, i: "Verify configuration" } }],
+						"toolUse",
+					),
+					{
+						role: "toolResult",
+						toolName: "edit",
+						toolCallId: id,
+						isError: false,
+						timestamp: 10 + i,
+						content: [],
+						details: { path: move ?? source, sourcePath: move && source, op: "update", diff: "+1| configured" },
+					},
+				);
+			}
+			const answer = Array.from({ length: 30 }, (_, i) => `ANSWER-${i}`).join("\n\n");
+			messages.push(assistant([{ type: "text", text: answer }]));
+			await mode.init({ suppressWelcomeIntro: true });
+			void mode.getUserInput();
+			session.agent.state.messages.push(...messages);
+			mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
+			mode.setTodos([{ content: "Check config", status: "in_progress" }]);
+			term.paste("KEEP_DRAFT");
+			await term.waitFor(rows => rows.some(row => row.includes("KEEP_DRAFT")));
+			for (const [width, height, minimum] of [
+				[120, 40, 12],
+				[60, 30, 10],
+				[80, 24, 8],
+				[60, 20, 5],
+				[40, 12, 3],
+				[40, 10, 0],
+				[120, 40, 12],
+			] as const) {
+				term.resize(width, height);
+				await term.settle();
+				const text = viewport().join("\n");
+				expect(text).toContain("KEEP_DRAFT");
+				expect(height - (mode.shell.rowsBelow("pendingMessages") ?? height)).toBeGreaterThanOrEqual(minimum);
+				if (minimum) expect(text).toContain("ANSWER-29");
+				if (height >= 20) {
+					expect(text).toContain("Check config");
+					expect(text).toContain("4 项变更");
+					expect(text).not.toContain("configured");
+				}
+				expect(text).toContain("已完成");
+				if (width < 60) {
+					expect(text).toContain("Sonnet");
+					expect(text).not.toContain("git main");
+					expect(mode.shell.rowsBelow("compact")).toBeLessThanOrEqual(3);
+				}
+				if (height >= 24) {
+					expect(text).toContain("修改 3 · 移动 1");
+					term.feed("\x1bOS");
+					await term.waitFor(rows => rows.some(row => row.includes("工具 1/")));
+					const history = viewport().join("\n");
+					expect(history).toMatch(/left[\\/]config\.ts/);
+					expect(history).toMatch(/right[\\/]config\.ts/);
+					expect(history).toMatch(/old\.ts → .*new\.ts/);
+					term.press("escape");
+					await term.waitFor(rows => rows.some(row => row.includes("已完成")));
+				}
+			}
+			mode.setTodos([{ content: "Check config", status: "completed" }]);
 			await term.settle();
-			const text = viewport().join("\n");
-			expect(text).toContain("KEEP_DRAFT");
-			expect(height - (mode.shell.rowsBelow("pendingMessages") ?? height)).toBeGreaterThanOrEqual(minimum);
-			if (minimum) expect(text).toContain("ANSWER-29");
-			if (height >= 20) {
-				expect(text).toContain("Check config");
-				expect(text).toContain("4 项变更");
-				expect(text).not.toContain("configured");
-			}
-			expect(text).toContain("已完成");
-			if (width < 60) {
-				expect(text).toContain("Sonnet");
-				expect(text).not.toContain("git main");
-				expect(mode.shell.rowsBelow("compact")).toBeLessThanOrEqual(3);
-			}
-			if (height >= 24) {
-				expect(text).toContain("修改 3 · 移动 1");
-				term.feed("\x1bOS");
-				await term.waitFor(rows => rows.some(row => row.includes("工具 1/")));
-				const history = viewport().join("\n");
-				expect(history).toMatch(/left[\\/]config\.ts/);
-				expect(history).toMatch(/right[\\/]config\.ts/);
-				expect(history).toMatch(/old\.ts → .*new\.ts/);
-				term.press("escape");
-				await term.waitFor(rows => rows.some(row => row.includes("已完成")));
-			}
+			expect(viewport().join("\n")).not.toContain("TODO");
+			term.press("ctrl+o");
+			await term.waitFor(rows => rows.some(row => row.includes("configured")));
+			expect(viewport().join("\n")).toMatch(/config\.ts · 1\/4 · 1–\d+\/\d+ · 整批 1–\d+\/\d+ · PgUp\/PgDn · Esc/);
+			term.press("escape");
+			await term.waitFor(rows => rows.some(row => row.includes("4 项变更")));
+		} finally {
+			profileSpy.mockRestore();
 		}
-		mode.setTodos([{ content: "Check config", status: "completed" }]);
-		await term.settle();
-		expect(viewport().join("\n")).not.toContain("TODO");
-		term.press("ctrl+o");
-		await term.waitFor(rows => rows.some(row => row.includes("configured")));
-		expect(viewport().join("\n")).toMatch(/config\.ts · 1\/4 · 1–\d+\/\d+ · 整批 1–\d+\/\d+ · PgUp\/PgDn · Esc/);
-		term.press("escape");
-		await term.waitFor(rows => rows.some(row => row.includes("4 项变更")));
 	});
 
 	it("pages a manually expanded plan in a short window and returns to the draft on Escape", async () => {

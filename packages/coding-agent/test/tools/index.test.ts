@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { getEnabledEvalPreludes } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { toolCommandNames } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
 import { createTools, resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { cfgBrowserEnabled } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockFetch } from "../helpers/fetch-mock";
 import { resultText } from "../helpers/ucodingagen7";
@@ -222,62 +224,70 @@ describe("createTools", () => {
 		}
 	});
 
-	it.each<[string, boolean, boolean]>([
-		["normal mode", false, false],
-		["only --offline", false, true],
-		["only OMP_OFFLINE", true, false],
-		["OMP_OFFLINE with --offline", true, true],
-	])("exposes search, browser and HTTP according to company mode: %s", async (_name, companyMode, modelsOffline) => {
-		await withEnv({ OMP_OFFLINE: companyMode ? "1" : undefined }, async () => {
-			using temp = TempDir.createSync("@tool-offline-");
-			const ownerId = `tool-offline-${crypto.randomUUID()}`;
-			const url = "http://intranet.example/health";
-			const body = "intranet health fixture";
-			const session = createTestSession(
-				{
-					cwd: temp.path(),
-					getEvalSessionId: () => ownerId,
-					getEvalKernelOwnerId: () => ownerId,
-					fetch: mockFetch(input =>
-						String(input) === url
-							? new Response(body, { headers: { "content-type": "text/plain" } })
-							: new Response(null, { status: 404 }),
-					),
-				},
-				{
-					"models.offline": modelsOffline,
-					"web_search.enabled": true,
-					"browser.enabled": true,
-					"fetch.enabled": true,
-					"eval.js": true,
-					"eval.py": false,
-				},
-			);
-			const browserPrelude = createBrowserPrelude(session);
-			session.getEvalPreludes = () => [browserPrelude];
-			session.getAdvertisedEvalPreludes = session.getEvalPreludes;
+	it.each<[string, boolean, boolean, boolean]>([
+		["normal mode", false, false, true],
+		["normal mode with browser disabled", false, false, false],
+		["only --offline", false, true, true],
+		["only OMP_OFFLINE", true, false, true],
+		["OMP_OFFLINE with browser disabled", true, false, false],
+		["OMP_OFFLINE with --offline", true, true, true],
+	])(
+		"disables search in company mode and honors browser.enabled: %s",
+		async (_name, companyMode, modelsOffline, browserEnabled) => {
+			await withEnv({ OMP_OFFLINE: companyMode ? "1" : undefined }, async () => {
+				using temp = TempDir.createSync("@tool-offline-");
+				const ownerId = `tool-offline-${crypto.randomUUID()}`;
+				const url = "http://intranet.example/health";
+				const body = "intranet health fixture";
+				const session = createTestSession(
+					{
+						cwd: temp.path(),
+						getEvalSessionId: () => ownerId,
+						getEvalKernelOwnerId: () => ownerId,
+						fetch: mockFetch(input =>
+							String(input) === url
+								? new Response(body, { headers: { "content-type": "text/plain" } })
+								: new Response(null, { status: 404 }),
+						),
+					},
+					{
+						"models.offline": modelsOffline,
+						"web_search.enabled": true,
+						"browser.enabled": browserEnabled,
+						"fetch.enabled": true,
+						"eval.js": true,
+						"eval.py": false,
+					},
+				);
+				const browserPrelude = createBrowserPrelude(session);
+				session.getEvalPreludes = () => [browserPrelude];
+				session.getAdvertisedEvalPreludes = () => getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
 
-			try {
-				const tools = await createTools(session, ["web_search", "eval", "read"]);
-				expect(tools.some(tool => tool.name === "web_search")).toBe(!companyMode);
-				expect(session.isToolActive?.("web_search")).toBe(!companyMode);
-				expect(session.getAdvertisedEvalPreludes().some(prelude => prelude.name === "browser")).toBe(!companyMode);
+				try {
+					const tools = await createTools(session, ["web_search", "eval", "read"]);
+					expect(cfgBrowserEnabled.get(session.settings)).toBe(browserEnabled);
+					expect(tools.some(tool => tool.name === "web_search")).toBe(!companyMode);
+					expect(session.isToolActive?.("web_search")).toBe(!companyMode);
+					expect(session.getAdvertisedEvalPreludes().some(prelude => prelude.name === "browser")).toBe(
+						browserEnabled,
+					);
 
-				const evalTool = tools.find(tool => tool.name === "eval")!;
-				const evalResult = await evalTool.execute("check-browser", {
-					language: "js",
-					code: 'print(typeof browser === "undefined" ? "absent" : typeof browser.open)',
-				});
-				expect(resultText(evalResult)).toBe(companyMode ? "absent" : "function");
+					const evalTool = tools.find(tool => tool.name === "eval")!;
+					const evalResult = await evalTool.execute("check-browser", {
+						language: "js",
+						code: 'print(typeof browser === "undefined" ? "absent" : typeof browser.open)',
+					});
+					expect(resultText(evalResult)).toBe(browserEnabled ? "function" : "absent");
 
-				const read = tools.find(tool => tool.name === "read")!;
-				const result = await read.execute("read-http", { path: `${url}:raw` });
-				expect(resultText(result)).toContain(body);
-			} finally {
-				await disposeVmContextsByOwner(ownerId);
-			}
-		});
-	});
+					const read = tools.find(tool => tool.name === "read")!;
+					const result = await read.execute("read-http", { path: `${url}:raw` });
+					expect(resultText(result)).toContain(body);
+				} finally {
+					await disposeVmContextsByOwner(ownerId);
+				}
+			});
+		},
+	);
 
 	it("omits report_issue from both tool surfaces even with Auto-QA configured", async () => {
 		const topLevel = createTestSession({}, { "dev.autoqa": true });

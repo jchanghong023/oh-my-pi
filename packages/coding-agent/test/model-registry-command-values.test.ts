@@ -9,7 +9,7 @@ import { invalidateAllCommandConfigs, resolveConfigValue } from "@oh-my-pi/pi-co
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 function shellQuote(value: string): string {
 	return `'${value.replaceAll("'", "'\\''")}'`;
@@ -264,18 +264,32 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 	});
 
 	test("401 refreshes a fetchDynamicModels command-backed header", async () => {
+		const offline = isCompanyOffline();
 		const bearerFile = file("bearer.txt", "stale-bearer");
 		const tenantFile = file("tenant.txt", "stale-tenant");
+		const bearerCounter = file("bearer-counter.txt");
+		const tenantCounter = file("tenant-counter.txt");
 		const registry = registryWith({});
+		let dynamicFetches = 0;
 		registry.registerProvider("dyn-proxy", {
 			baseUrl: "https://dyn.example.com/v1",
 			api: "openai-completions",
-			apiKey: tokenCommand(bearerFile),
+			apiKey: tokenCommand(bearerFile, bearerCounter),
 			authHeader: true,
-			fetchDynamicModels: async () => [dynModel({ "x-tenant-token": tokenCommand(tenantFile) })],
+			fetchDynamicModels: async () => {
+				dynamicFetches += 1;
+				return [dynModel({ "x-tenant-token": tokenCommand(tenantFile, tenantCounter) })];
+			},
 		});
 		await registry.refreshProvider("dyn-proxy", "online");
 		const model = registry.find("dyn-proxy", "dyn-model");
+		if (offline) {
+			expect(model).toBeUndefined();
+			expect(dynamicFetches).toBe(0);
+			expect(runs(bearerCounter)).toBe("");
+			expect(runs(tenantCounter)).toBe("");
+			return;
+		}
 		if (!model) throw new Error("Expected dynamic model");
 		await expect401RefreshesHeaders(registry, model, bearerFile, tenantFile);
 	});
@@ -301,6 +315,7 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 	test.each(["apiKey", "header", "stored key"] as const)(
 		"online refresh only resolves a command-backed %s on opt-in",
 		async field => {
+			const offline = isCompanyOffline();
 			const tokenFile = file("token.txt", "stale-key");
 			const counterFile = file("counter.txt");
 			const command = tokenCommand(tokenFile, counterFile);
@@ -333,8 +348,15 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 
 			// User-facing recovery: `omp models refresh`, TUI F5.
 			await registry.refresh("online", { refreshCommandCredentials: true });
-			expect(runs(counterFile)).toBe("11");
-			expect(await requestCredential()).toBe(`${prefix}fresh-key`);
+			if (offline) {
+				expect(runs(counterFile)).toBe("1");
+				expect(await requestCredential()).toBe(`${prefix}fresh-key`);
+				expect(runs(counterFile)).toBe("11");
+			} else {
+				expect(runs(counterFile)).toBe("11");
+				expect(await requestCredential()).toBe(`${prefix}fresh-key`);
+				expect(runs(counterFile)).toBe("11");
+			}
 		},
 	);
 
@@ -410,14 +432,19 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 	});
 
 	test("refreshProvider re-runs fetchDynamicModels header commands after explicit credential refresh", async () => {
+		const offline = isCompanyOffline();
 		const headerFile = file("dynamic-header.txt", "stale-dynamic");
 		const counterFile = file("dynamic-counter.txt");
 		const registry = registryWith({});
+		let dynamicFetches = 0;
 		registry.registerProvider("dyn-proxy", {
 			baseUrl: "https://dyn.example.com/v1",
 			api: "openai-completions",
 			apiKey: "literal-key",
-			fetchDynamicModels: async () => [dynModel({ "x-model-token": tokenCommand(headerFile, counterFile) })],
+			fetchDynamicModels: async () => {
+				dynamicFetches += 1;
+				return [dynModel({ "x-model-token": tokenCommand(headerFile, counterFile) })];
+			},
 		});
 		const header = async () => {
 			const model = registry.find("dyn-proxy", "dyn-model");
@@ -425,6 +452,19 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		};
 
 		await registry.refreshProvider("dyn-proxy", "online");
+		if (offline) {
+			expect(dynamicFetches).toBe(0);
+			expect(registry.find("dyn-proxy", "dyn-model")).toBeUndefined();
+			expect(await header()).toEqual([undefined, ""]);
+			fs.writeFileSync(headerFile, "fresh-dynamic");
+			await registry.refreshProvider("dyn-proxy", "online");
+			expect(dynamicFetches).toBe(0);
+			expect(await header()).toEqual([undefined, ""]);
+			await registry.refreshProvider("dyn-proxy", "online", { refreshCommandCredentials: true });
+			expect(dynamicFetches).toBe(0);
+			expect(await header()).toEqual([undefined, ""]);
+			return;
+		}
 		expect(await header()).toEqual(["stale-dynamic", "1"]);
 		fs.writeFileSync(headerFile, "fresh-dynamic");
 		await registry.refreshProvider("dyn-proxy", "online");

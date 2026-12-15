@@ -547,6 +547,27 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		});
 	});
 
+	it("rehydrates checkpoint state when returning to an in-memory session snapshot", async () => {
+		const { session } = await createHarness(cycle());
+		await session.prompt("investigate with a checkpoint");
+		const completedSnapshot = session.sessionManager.captureState();
+		expect(session.getLastCompletedRewind()).toEqual(completed("findings"));
+
+		// The mirrored conversation leaves a pending checkpoint in the runtime state;
+		// returning to the local snapshot must rebuild it from that branch instead.
+		session.setCheckpointState({
+			checkpointEntryId: "mirror-checkpoint",
+			startedAt: STARTED_AT,
+			checkpointMessageCount: 1,
+		});
+		expect(session.getCheckpointState()).toBeDefined();
+		expect(session.getLastCompletedRewind()).toBeUndefined();
+
+		await session.restoreInMemorySession(completedSnapshot);
+		expect(session.getCheckpointState()).toBeUndefined();
+		expect(session.getLastCompletedRewind()).toEqual(completed("findings"));
+	});
+
 	it("marks extension agent_end willContinue when enforceRewindBeforeYield continues", async () => {
 		const agentEnds: (boolean | undefined)[] = [];
 		const { session, mock } = await createHarness(

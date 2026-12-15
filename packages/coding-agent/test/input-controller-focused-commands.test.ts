@@ -18,7 +18,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
-import { createInputContext } from "./helpers/tcodingagen16";
+import { createInputContext, draftParts, pngImage } from "./helpers/tcodingagen16";
 
 function createFocused<V extends object = object, S extends object = object>(
 	view: V = {} as V,
@@ -81,6 +81,130 @@ describe("focused subagent view slash commands", () => {
 			expect(t.editor.text()).toBe("");
 			expect(t.ctx.withLocalSubmission).not.toHaveBeenCalled();
 		}
+	});
+
+	it("clears the focused draft after Ctrl+Enter runs a handled slash command", async () => {
+		const t = createFocused();
+		t.editor.setText("/usage");
+		await t.controller.handleFollowUp();
+		expect(t.mocks.handleUsageCommand).toHaveBeenCalledTimes(1);
+		expect(t.view.prompt).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/usage");
+	});
+
+	it("detaches the focused Ctrl+Enter draft so newer typing survives a handled slash command", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const handleUsageCommand = vi.fn(async () => {
+			started.resolve();
+			await release.promise;
+		});
+		const t = createFocused({}, { handleUsageCommand });
+		t.editor.setText("/usage");
+		const pending = t.controller.handleFollowUp();
+		await started.promise;
+		expect(t.editor.text()).toBe("");
+		t.editor.insertText("newer draft");
+		release.resolve();
+		await pending;
+		expect(t.editor.text()).toBe("newer draft");
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/usage");
+	});
+
+	it("restores a focused Ctrl+Enter slash draft beside newer typing when the command throws", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const handleExportCommand = vi.fn(async () => {
+			started.resolve();
+			await release.promise;
+			throw new Error("export failed");
+		});
+		const t = createFocused({}, { handleExportCommand });
+		const image = pngImage("b3JpZ2luYWw=");
+		const link = "local://original.png";
+		t.editor.pendingImages.push(image);
+		t.editor.pendingImageLinks.push(link);
+		t.editor.setRichText(draftParts(t.editor, "/export [Image #1]"));
+		const pending = t.controller.handleFollowUp();
+		await started.promise;
+		expect(t.editor.text()).toBe("");
+		t.editor.insertText("newer draft");
+		release.resolve();
+		await pending;
+		expect(t.ctx.showError).toHaveBeenCalledTimes(1);
+		expect(t.ctx.showError).toHaveBeenCalledWith("export failed");
+		expect(t.editor.expandedText()).toContain("/export");
+		expect(t.editor.expandedText()).toContain("newer draft");
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(t.editor.pendingImageLinks).toEqual([link]);
+	});
+
+	it("restores a focused Ctrl+Enter side-command draft once when its side question throws", async () => {
+		const side = {
+			name: "sitrep",
+			description: "",
+			content: "Report. Focus: $ARGUMENTS",
+			side: true,
+			source: "via OMP User",
+		};
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const handleBtwCommand = vi.fn(async () => {
+			started.resolve();
+			await release.promise;
+			throw new Error("side question failed");
+		});
+		const t = createFocused(
+			{},
+			{ fileSlashCommands: new Set(["sitrep"]), handleBtwCommand },
+			{ slashCommands: [side] },
+		);
+		const image = pngImage("b3JpZ2luYWw=");
+		const link = "local://original.png";
+		t.editor.pendingImages.push(image);
+		t.editor.pendingImageLinks.push(link);
+		t.editor.setRichText(draftParts(t.editor, "/sitrep the migration [Image #1]"));
+		const pending = t.controller.handleFollowUp();
+		await started.promise;
+		expect(t.editor.text()).toBe("");
+		t.editor.insertText("newer draft");
+		release.resolve();
+		await pending;
+		expect(handleBtwCommand).toHaveBeenCalledTimes(1);
+		expect(t.ctx.showError).toHaveBeenCalledTimes(1);
+		expect(t.ctx.showError).toHaveBeenCalledWith("side question failed");
+		expect(t.editor.expandedText()).toContain("/sitrep the migration");
+		expect(t.editor.expandedText()).toContain("newer draft");
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(t.editor.pendingImageLinks).toEqual([link]);
+	});
+
+	it("restores a focused Ctrl+Enter side-command draft once when its template fails to render", async () => {
+		const side = {
+			name: "sitrep",
+			description: "",
+			content: "Report {% if focus %} unclosed",
+			side: true,
+			source: "via OMP User",
+		};
+		const handleBtwCommand = vi.fn(async () => true);
+		const t = createFocused(
+			{},
+			{ fileSlashCommands: new Set(["sitrep"]), handleBtwCommand },
+			{ slashCommands: [side] },
+		);
+		const image = pngImage("b3JpZ2luYWw=");
+		const link = "local://original.png";
+		t.editor.pendingImages.push(image);
+		t.editor.pendingImageLinks.push(link);
+		t.editor.setRichText(draftParts(t.editor, "/sitrep the migration [Image #1]"));
+		await t.controller.handleFollowUp();
+		expect(handleBtwCommand).not.toHaveBeenCalled();
+		expect(t.ctx.showError).toHaveBeenCalledTimes(1);
+		expect(t.editor.expandedText().split("/sitrep").length - 1).toBe(1);
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(t.editor.pendingImageLinks).toEqual([link]);
 	});
 
 	it.each([

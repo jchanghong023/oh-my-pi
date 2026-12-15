@@ -252,8 +252,11 @@ export class ExtensionUiController {
 		});
 	}
 
-	async #reloadTranscript(): Promise<void> {
-		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+	async #reloadTranscript(resetCompactActivity?: "branch" | "session"): Promise<void> {
+		await this.ctx.renderInitialMessages({
+			clearTerminalHistory: true,
+			...(resetCompactActivity ? { resetCompactActivity } : {}),
+		});
 		await this.ctx.reloadTodos();
 	}
 
@@ -471,7 +474,7 @@ export class ExtensionUiController {
 					summarize: options?.summarize,
 				});
 				if (result.cancelled) return { cancelled: true };
-				await this.#reloadTranscript();
+				await this.#reloadTranscript("branch");
 				if (result.editorText && !this.ctx.composer.text().trim()) {
 					this.ctx.composer.setDraft(result.editorText, result.editorImages);
 				}

@@ -318,6 +318,63 @@ describe("AgentLifecycleManager", () => {
 		}
 	});
 
+	it("waits for an in-flight worker removal before a root session close returns", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const gate = Promise.withResolvers<void>();
+		const removing = makeSessionStub(() => gate.promise);
+		const ref = sub("InFlight-Root-Agent", {
+			status: "idle",
+			session: removing.session,
+			history: { rootSessionId: "a" },
+		});
+		manager.adopt(ref.id, { idleTtlMs: 0 }, ref);
+		try {
+			const releasing = manager.release(ref.id, ref);
+			let closed = false;
+			const closing = manager.releaseRootSessions(new Set(["a"])).then(() => {
+				closed = true;
+			});
+			await flushAsync();
+			expect(closed).toBe(false);
+
+			gate.resolve();
+			await Promise.all([releasing, closing]);
+			expect(closed).toBe(true);
+			expect(registry.get(ref.id)).toBeUndefined();
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("waits for an in-flight tombstone kill's dispose/onRelease before a root session close returns", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const onReleaseGate = Promise.withResolvers<void>();
+		const stub = makeSessionStub();
+		const ref = sub("Kill-InFlight-Root-Agent", {
+			status: "running",
+			session: stub.session,
+			sessionFile: null,
+			history: { rootSessionId: "a" },
+		});
+		manager.adopt(ref.id, { idleTtlMs: 0, onRelease: () => onReleaseGate.promise }, ref);
+		try {
+			const killing = manager.release(ref.id, ref, { tombstone: true });
+			let closed = false;
+			const closing = manager.releaseRootSessions(new Set(["a"])).then(() => {
+				closed = true;
+			});
+			await flushAsync();
+			expect(closed).toBe(false);
+
+			onReleaseGate.resolve();
+			await Promise.all([killing, closing]);
+			expect(closed).toBe(true);
+			expect(registry.get(ref.id)).toMatchObject({ status: "aborted", session: null });
+		} finally {
+			await manager.dispose();
+		}
+	});
+
 	it("reclaimDeadCorpse frees a parked, session-less, unadopted id and refuses live/adopted refs (#8490)", async () => {
 		// Registered running, then parked with no session and no adoption: unrevivable, it would poison its id.
 		const corpse = sub("Corpse-Sub", { status: "running" });

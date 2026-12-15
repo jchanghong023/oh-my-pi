@@ -1030,6 +1030,7 @@ export async function listSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	siblingDirs: readonly string[] = [],
+	acceptFile?: (file: string, cwd: string | undefined) => boolean,
 ): Promise<PickerListing> {
 	let files: string[];
 	try {
@@ -1037,7 +1038,7 @@ export async function listSessionsForPicker(
 	} catch {
 		return settledListing([]);
 	}
-	return pickerListing(files, storage, pinnedIds);
+	return pickerListing(files, storage, pinnedIds, false, acceptFile);
 }
 
 /** Warm session mentions from indexed titles without recovering backups or opening transcripts. */
@@ -1080,6 +1081,7 @@ async function pickerListing(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	dedupeAliases = false,
+	acceptFile?: (file: string, cwd: string | undefined) => boolean,
 ): Promise<PickerListing> {
 	const useIndex = storage instanceof FileSessionStorage;
 	const titles = useIndex ? listSessionTitles() : new Map<string, string>();
@@ -1089,7 +1091,13 @@ async function pickerListing(
 	for (const entry of await statNewestFirst(files, storage, dedupeAliases)) {
 		const cached = validScanEntry(cache, `s\0${entry.file}`, entry.stat);
 		if (!cached) missing.push(entry);
-		else if (cached.info && visibleInPicker(cached.info, pinnedIds)) visible.push({ ...cached.info });
+		else if (
+			cached.info &&
+			(!acceptFile || acceptFile(entry.file, cached.info.cwd)) &&
+			visibleInPicker(cached.info, pinnedIds)
+		) {
+			visible.push({ ...cached.info });
+		}
 	}
 
 	const finish = (): SessionInfo[] => {
@@ -1105,10 +1113,14 @@ async function pickerListing(
 			end,
 		);
 		for (const row of rows) {
-			if (row && visibleInPicker(row, pinnedIds)) visible.push(row);
+			if (row && (!acceptFile || acceptFile(row.path, row.cwd)) && visibleInPicker(row, pinnedIds)) {
+				visible.push(row);
+			}
 		}
 	};
 	let indexed = indexedSessions(missing, titles);
+	// Indexed rows carry no header cwd; defer them to the content scan when the file needs cwd validation.
+	if (acceptFile) indexed = indexed.filter(row => acceptFile(row.path, undefined));
 	if (dedupeAliases) {
 		fillIndexedSessionCwds(indexed);
 		// All projects needs a real grouping key. For files the index hasn't reached,
@@ -2052,14 +2064,34 @@ export async function resolveExplicitSessionId(
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
 	const { sessionDir, resume } = options;
-	// An unwritten session can publish and release its lease after we scanned its directory.
-	const canCreate = isSessionLeaseHeld(sessionId) !== true;
-	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
-		if (resume !== "never") return "resume";
-	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
-		if (resume === "global") return "resume";
-	} else if (canCreate && isSessionLeaseHeld(sessionId) !== true) {
-		return "create";
+	const pattern = `*_${sessionId}.jsonl`;
+	const hasLocalFile = () => sessionDir !== undefined && storage.listFilesSync(sessionDir, pattern).length > 0;
+	const hasGlobalFile = async () =>
+		(await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId);
+	const settle = (): "resume" => {
+		if (resume === "never") throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+		return "resume";
+	};
+	// A live draft can publish its file and release its lease while we scan. Check
+	// the lease around the scan and rescan the files once after a lease disappears;
+	// a released claim with no saved file leaves the id available to create.
+	const leaseObserved = isSessionLeaseHeld(sessionId) === true;
+	let rechecked = false;
+	for (;;) {
+		if (hasLocalFile()) return settle();
+		if (await hasGlobalFile()) {
+			if (resume === "global") return "resume";
+			throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+		}
+		// A local file can appear while the global scan awaits other buckets.
+		if (hasLocalFile()) return settle();
+		const lease = isSessionLeaseHeld(sessionId);
+		if (lease === true) break;
+		if (!leaseObserved) return "create";
+		// Once a held claim was observed, only an explicit free claim allows creation.
+		if (lease !== false) break;
+		if (rechecked) return "create";
+		rechecked = true;
 	}
 	throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 }

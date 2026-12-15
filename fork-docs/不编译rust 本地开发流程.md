@@ -91,10 +91,12 @@ Get-FileHash -LiteralPath $dest -Algorithm SHA256
 | 任务 | 仓库根目录命令 |
 | --- | --- |
 | 启动当前源码，交互调试 | `bun run dev` |
-| 用户要求调试绿色 WeLink | `bun run dev --welink` |
+| 用户要求调试绿色 WeLink | `$env:OMP_OFFLINE='1'; bun run dev --welink` |
 | 用户要求调试黄色 WeLink 聊天 | `bun run dev --yellow-welink` |
 | TS 类型检查、lint 等 | `bun run check:ts` |
 | 全量本地 TS 测试，仅在明确要求时 | `bun run test:ts` |
+
+绿色 WeLink 必须设置 `OMP_OFFLINE=1`，只对当前 PowerShell 生效；未设置时启动会报错。
 
 默认优先运行改动对应的测试。以下为 WeLink 示例，按涉及功能选取。运行测试无需另开 `omp` 或 `bun run dev`。不要为验证代码主动向真实联系人发送消息。
 

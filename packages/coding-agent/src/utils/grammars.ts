@@ -32,6 +32,14 @@ const inflight = new Map<string, Promise<boolean>>();
 /** Last failed install time keyed by destination path. */
 const failedAt = new Map<string, number>();
 
+function verifyGrammar(info: WasmGrammarInfo, wasm: Uint8Array): void {
+	if (wasm.byteLength !== info.size) {
+		throw new Error(`${info.file}: expected ${info.size} bytes, received ${wasm.byteLength}`);
+	}
+	const digest = new Bun.CryptoHasher("sha256").update(wasm).digest("hex");
+	if (digest !== info.sha256.toLowerCase()) throw new Error(`${info.file}: SHA-256 mismatch (${digest})`);
+}
+
 async function fetchGrammar(
 	info: WasmGrammarInfo,
 	dest: string,
@@ -45,17 +53,38 @@ async function fetchGrammar(
 	try {
 		await downloadFile(url, compressed, { timeoutMs: DOWNLOAD_TIMEOUT_MS, onProgress });
 		const wasm = Bun.zstdDecompressSync(await Bun.file(compressed).bytes());
-		if (wasm.byteLength !== info.size) {
-			throw new Error(`${info.file}: expected ${info.size} bytes, received ${wasm.byteLength}`);
-		}
-		const digest = new Bun.CryptoHasher("sha256").update(wasm).digest("hex");
-		if (digest !== info.sha256.toLowerCase()) throw new Error(`${info.file}: SHA-256 mismatch (${digest})`);
+		verifyGrammar(info, wasm);
 		await Bun.write(part, wasm);
 		// Rename, never rewrite in place: the addon reads `<dir>/<file>` lazily and must never see a partial file.
 		await fs.rename(part, dest);
 	} finally {
 		await fs.rm(compressed, { force: true });
 		await fs.rm(part, { force: true });
+	}
+}
+
+/**
+ * Reuse one grammar already installed in the readable primary directory when
+ * installing into the fallback, so an unloaded language or one the native
+ * directory no longer scans is not downloaded again. Only a file matching the
+ * grammar's pinned size and digest is reused.
+ */
+async function reuseInstalledGrammar(info: WasmGrammarInfo, from: string, dest: string): Promise<void> {
+	if (await Bun.file(dest).exists()) return;
+	let wasm: Uint8Array;
+	try {
+		wasm = await Bun.file(path.join(from, info.file)).bytes();
+		verifyGrammar(info, wasm);
+	} catch {
+		return;
+	}
+	const temp = `${dest}.${crypto.randomUUID()}.part`;
+	try {
+		await Bun.write(temp, wasm);
+		await fs.rename(temp, dest);
+	} catch {
+		await fs.rm(temp, { force: true }).catch(() => {});
+		logger.debug("grammar: could not reuse installed file", { file: info.file });
 	}
 }
 
@@ -67,6 +96,10 @@ async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): 
 			await withFileLock(
 				`${file}.install`,
 				async () => {
+					// The primary directory may still be readable when writes fail;
+					// reuse this language's installed file before downloading into
+					// the fallback, including when native lookup already moved here.
+					if (target !== dir) await reuseInstalledGrammar(info, dir, file);
 					// Another process may have finished the install while we waited.
 					if (await Bun.file(file).exists()) return;
 					await withDownload(

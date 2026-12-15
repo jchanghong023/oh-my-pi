@@ -297,10 +297,11 @@ git worktree list --porcelain                   Git >= 2.7
 git worktree remove <path>                      Git >= 2.17
 git rebase --rebase-merges                      Git >= 2.18
 git range-diff                                  Git >= 2.19
+git checkout --no-overwrite-ignore              Git >= 2.23
 git push --force-with-lease=<ref>:<sha>         Git >= 1.8.5
 ```
 
-The full command set's floor is Git 2.19 (the newest option cited; the other commands have lower per-command floors). The scripted write-window helper has a hard Git 2.5 floor and AUTO_BLOCKs below it before taking the lock. Before the first write operation of a call, probe `git --version`; on Git 2.5 through 2.18, either use a documented older-Git alternative with identical boundaries — for example, before 2.17 remove a skill-owned clean worktree by deleting its directory and its administrative record `$GIT_COMMON_DIR/worktrees/<name>/` instead of `git worktree remove`, and before 2.19 replace `range-diff` with a full patch comparison of both ranges — or stop with a clear report naming the missing capability. Never start a write flow the local Git cannot finish.
+The full command set's floor is Git 2.23 (the newest option cited; the other commands have lower per-command floors). The scripted write-window helper has a hard Git 2.5 floor and AUTO_BLOCKs below it before taking the lock. Before the first write operation of a call, probe `git --version`; on Git 2.5 through 2.22, either use a documented older-Git alternative with identical boundaries — for example, before 2.17 remove a skill-owned clean worktree by deleting its directory and its administrative record `$GIT_COMMON_DIR/worktrees/<name>/` instead of `git worktree remove`, before 2.19 replace `range-diff` with a full patch comparison of both ranges, and before 2.23 verify that checkout cannot overwrite ignored untracked files instead of using `git checkout --no-overwrite-ignore` — or stop with a clear report naming the missing capability. Never start a write flow the local Git cannot finish.
 
 This skill operates on the owner's maintenance machines with modern Git and `gh`, outside the repository's CentOS-7 Git 1.8.3.1 baseline; on older Git the probe-and-stop gate above is the only supported behavior.
 
@@ -821,7 +822,7 @@ MERGE_STATE
 
 If after performing an automated action the state returns exactly to the same fact fingerprint: the same action must not be performed mechanically again and should be re-attributed or marked AUTO_BLOCKED.
 
-When comparing fingerprints for this no-progress rule, exclude HEAD_SHA: every repair push creates a new HEAD_SHA, so compare FAILED_REQUIRED_CHECKS, ERROR_SIGNATURE, REVIEW_DECISION and MERGE_STATE only — a PR returning to the same failure signature after a repair push has made no progress even though HEAD_SHA changed. Additionally, count cumulative automatic repair pushes across invocations from the GitHub-visible PR history. Only commits carrying the automatic-repair trailer in Section 20.3 count; a base-sync rebase preserves that trailer on the commits it moves. Count the trailer-bearing commits on the current head after the latest non-trailer commit on its first-parent history, ignoring any base-sync merge commit this Skill created there. A user-pushed head after a block therefore starts a new chain at 0/3, while scheduled or automatic pushes never reset the chain. After 3 repair pushes in the current chain, mark the PR AUTO_BLOCKED instead of pushing again.
+When comparing fingerprints for this no-progress rule, exclude HEAD_SHA: every repair push creates a new HEAD_SHA, so compare FAILED_REQUIRED_CHECKS, ERROR_SIGNATURE, REVIEW_DECISION and MERGE_STATE only — a PR returning to the same failure signature after a repair push has made no progress even though HEAD_SHA changed. Additionally, count cumulative automatic repair pushes across invocations from the GitHub-visible PR history. Only commits carrying the `Convergence-Repair:` trailer in Section 20.3 count; because Section 20.3 requires one repair-trailer-bearing commit per automatic repair push, each such commit counts one repair push, not one per constituent change. A base-sync rebase preserves that trailer on the commits it moves. Count on the current head's first-parent history: skip any base-sync merge commit this Skill created (identified by the `Convergence-Base-Sync:` trailer required in Section 20.3), then stop at the first commit carrying neither `Convergence-Repair:` nor `Convergence-Base-Sync:`, and count the `Convergence-Repair:` commits before that stop. A user-pushed head after a block therefore starts a new chain at 0/3, while scheduled or automatic pushes never reset the chain. After 3 repair pushes in the current chain, mark the PR AUTO_BLOCKED instead of pushing again.
 
 ### 20.2 Every modification must make progress
 
@@ -833,11 +834,18 @@ Use minimum necessary CI/conflict repairs and upstream commit-message convention
 Do not amend user history or squash by default. Apply the signing/DCO rules in
 [history-maintenance.md, Section 13.3](references/history-maintenance.md#133-rebase-method-and-commit-processing).
 
-Every automatic CI or review repair commit MUST include the trailer
+Every automatic CI or review repair push MUST add exactly one new commit, and
+that commit's message MUST include the trailer
 `Convergence-Repair: <failed-check-or-reason>` so Section 20.1 can attribute it
-across invocations. Add the trailer only to new repair commits; never rewrite
-existing messages to add it. Upstream commit conventions take precedence
-(Section 4.3); if they forbid the trailer, report that automatic repair pushes
+across invocations; combine the minimal repair changes of that push into that
+single commit. Add the trailer only to new repair commits; never rewrite
+existing messages to add it. When this Skill synchronizes the base by creating a
+merge commit, include the trailer `Convergence-Base-Sync: <upstream-base-sha>`
+in that merge commit's message so Section 20.1 can distinguish the Skill's
+base-sync merge commits from commits carrying neither trailer. Upstream commit
+conventions take precedence (Section 4.3); if they forbid these trailers or
+require splitting one automatic repair push across multiple commits, report
+that automatic repair pushes
 cannot be attributed and mark the PR AUTO_BLOCKED (human decision required)
 before exceeding the chain limit.
 

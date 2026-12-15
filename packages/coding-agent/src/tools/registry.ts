@@ -105,7 +105,6 @@ import {
 } from "./settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
-import { cfgBrowserEnabled } from "./browser/settings";
 import { cfgEditMode } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgExternalThinking } from "../session/settings";
@@ -707,39 +706,18 @@ function canUseTaskTool(session: Pick<ToolSession, "settings" | "taskDepth">): b
 }
 
 /**
- * Company intranet mode disables external web access through the shared tool
- * registry and the browser eval prelude. One-shot `--offline` does not.
+ * Company intranet mode disables external web search through the shared tool
+ * registry. One-shot `--offline` does not. The browser prelude stays governed
+ * by the session's ordinary `browser.enabled` setting and safety restrictions.
  */
 function isIntranetDisabledTool(name: string): boolean {
 	return name === "web_search" && isCompanyOffline();
 }
 
-const INTRANET_DISABLED_EVAL_PRELUDES = new Set(["browser"]);
-const intranetPreludeRestrictedSessions = new WeakSet<ToolSession>();
-
-/**
- * Hide external-browser preludes from every consumer of the session's eval
- * prelude lists (prompt advertisement, MCP filtering, eval execution). The
- * session's local prelude builder reads `browser.enabled`, so the same mode
- * also pins both external-web settings off for this session without touching
- * persisted user configuration.
- */
+/** Pin intranet-disabled web settings off for this session without touching persisted config. */
 function applyIntranetToolRestrictions(session: ToolSession): void {
 	if (!isCompanyOffline()) return;
-	cfgBrowserEnabled.override(session.settings, false);
 	cfgWebSearchEnabled.override(session.settings, false);
-	if (intranetPreludeRestrictedSessions.has(session)) return;
-	intranetPreludeRestrictedSessions.add(session);
-	const getPreludes = session.getEvalPreludes?.bind(session);
-	if (getPreludes) {
-		session.getEvalPreludes = () =>
-			getPreludes().filter(prelude => !INTRANET_DISABLED_EVAL_PRELUDES.has(prelude.name));
-	}
-	const getAdvertised = session.getAdvertisedEvalPreludes?.bind(session);
-	if (getAdvertised) {
-		session.getAdvertisedEvalPreludes = () =>
-			getAdvertised().filter(prelude => !INTRANET_DISABLED_EVAL_PRELUDES.has(prelude.name));
-	}
 }
 
 /** Whether startup can begin the agent scan for the requested built-in task tool. */

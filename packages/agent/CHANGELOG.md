@@ -14,6 +14,7 @@
 
 - Request telemetry now shows the thinking effort actually used after queued input changes it.
 - Queued input withdrawn during request preparation no longer reaches the model or transcript, and other messages in the batch are prepared again with only the input still being delivered.
+- Replacing pending queues from a preview snapshot now cancels only uncommitted claims, keeping already-dequeued deliveries tracked so withdrawn messages never send and aborted deliveries return to the queue.
 - Fixed `scan` budget wrap-up failing with HTTP 400 on OpenCode Go after tool calls.
 
 ## [19.6.1] - 2026-12-14

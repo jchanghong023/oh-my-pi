@@ -276,30 +276,48 @@ export function sessionDirNamesForCwd(cwd: string): Set<string> {
 	return legacy;
 }
 
-/** Session buckets for both backends, including removed worktrees whose sessions can be resumed. */
-export async function worktreeSessionDirs(
+/** Sibling session buckets for `cwd`'s folder, plus the test for files in ambiguous numeric-suffix buckets. */
+export async function worktreeSessionListing(
 	cwd: string,
 	sessionDir: string,
 	options: { settings?: Settings; stranded?: boolean } = {},
-): Promise<string[]> {
+): Promise<{ dirs: string[]; accept: (file: string, sessionCwd: string | undefined) => boolean }> {
 	const sessionsRoot = resolveManagedSessionRoot(sessionDir, cwd);
-	if (!sessionsRoot) return [];
+	const acceptAll = () => true;
+	if (!sessionsRoot) return { dirs: [], accept: acceptAll };
 	try {
 		const family = await worktreeFamily(cwd, options.settings);
-		if (!family) return [];
+		if (!family) return { dirs: [], accept: acceptAll };
 		const { primary, prefix, locations } = family;
-		const dirs = new Set(managedWorktreeSessionDirs(primary, prefix, sessionsRoot));
+		const managed = await managedWorktreeSessionDirs(primary, prefix, sessionsRoot);
+		const dirs = new Set(managed.dirs);
 		for (const location of locations) {
 			const dir = sessionDirForCwd(path.resolve(location.root, prefix), sessionsRoot);
 			if (options.stranded && location.offline) dirs.delete(dir);
 			else dirs.add(dir);
 		}
 		dirs.delete(path.resolve(sessionDir));
-		return [...dirs];
+		const ambiguousDirs = new Set([...managed.ambiguousDirs].map(dir => path.resolve(dir)));
+		const accept = (file: string, sessionCwd: string | undefined): boolean => {
+			if (!ambiguousDirs.has(path.resolve(path.dirname(file)))) return true;
+			// Undefined is an index-only row whose header has not been read yet.
+			if (sessionCwd === undefined) return false;
+			return sessionCwd === "" || managed.acceptsCwd(sessionCwd);
+		};
+		return { dirs: [...dirs], accept };
 	} catch (error) {
 		logger.debug("Worktree session directory lookup failed", { cwd, error: String(error) });
-		return [];
+		return { dirs: [], accept: acceptAll };
 	}
+}
+
+/** Session buckets for both backends, including removed worktrees whose sessions can be resumed. */
+export async function worktreeSessionDirs(
+	cwd: string,
+	sessionDir: string,
+	options: { settings?: Settings; stranded?: boolean } = {},
+): Promise<string[]> {
+	return (await worktreeSessionListing(cwd, sessionDir, options)).dirs;
 }
 
 /**
@@ -308,9 +326,16 @@ export async function worktreeSessionDirs(
  * live at `<parent of a checkout root>/<slug>-<hashPath(primaryRoot)>[-<n>]`
  * or `<configured worktree base>/<slug>-<hashPath(primaryRoot)>[-<n>]` (see
  * `createLinkedSessionWorktree` and `resolveAvailableWorktreePath`), so the
- * match needs no git metadata and survives the worktree's removal.
+ * match needs no git metadata and survives the worktree's removal. Buckets
+ * with an allocation suffix, or query prefixes that could alias one, are
+ * ambiguous with `<worktree>/<n>` folders; `acceptsCwd` tells their sessions
+ * apart by recorded cwd.
  */
-function managedWorktreeSessionDirs(primaryRoot: string, prefix: string, sessionsRoot: string): string[] {
+async function managedWorktreeSessionDirs(
+	primaryRoot: string,
+	prefix: string,
+	sessionsRoot: string,
+): Promise<{ dirs: string[]; ambiguousDirs: ReadonlySet<string>; acceptsCwd: (cwd: string) => boolean }> {
 	const prefixParts = prefix ? path.normalize(prefix).split(path.sep).filter(Boolean) : [];
 	const suffix = encodeRelativeSessionDirName("", prefixParts.join(path.sep));
 	// An absolute-path bucket appends `--`; both forms must match.
@@ -320,26 +345,52 @@ function managedWorktreeSessionDirs(primaryRoot: string, prefix: string, session
 	const hashes = [...new Set([hashPath(primaryRoot), hashPath(resolveEquivalentPath(primaryRoot))])];
 	// resolveAvailableWorktreePath allocates the unsuffixed name or -2 through -100.
 	const base = `[\\w.-]+-(?:${hashes.join("|")})`;
-	const encodedName = new RegExp(`(?:^|-)${base}(?:-(?:[2-9]|[1-9]\\d|100))?$`);
+	const allocationSuffix = "(?:[2-9]|[1-9]\\d|100)";
+	const encodedName = new RegExp(`(?:^|-)${base}(?:-(${allocationSuffix}))?$`);
+	const worktreeName = new RegExp(`^[\\w.-]+-(?:${hashes.join("|")})(?:-${allocationSuffix})?$`);
+	const prefixAliasesAllocation =
+		prefixParts[0] !== undefined && new RegExp(`^${allocationSuffix}$`).test(prefixParts[0]);
 	let entries: string[];
 	try {
-		entries = fs.readdirSync(sessionsRoot);
+		entries = await fs.promises.readdir(sessionsRoot);
 	} catch {
-		return [];
+		return { dirs: [], ambiguousDirs: new Set<string>(), acceptsCwd: () => false };
 	}
 	const dirs: string[] = [];
+	const ambiguousDirs = new Set<string>();
 	for (const entry of entries) {
 		if (!entry.startsWith("-")) continue;
 		for (const tail of suffixes) {
 			if (tail !== suffix && !entry.startsWith("--")) continue;
 			if (!entry.endsWith(tail)) continue;
 			const worktreePath = tail ? entry.slice(0, -tail.length) : entry;
-			if (!encodedName.test(worktreePath)) continue;
-			dirs.push(path.join(sessionsRoot, entry));
+			const match = encodedName.exec(worktreePath);
+			if (!match) continue;
+			const dir = path.join(sessionsRoot, entry);
+			dirs.push(dir);
+			if (match[1] !== undefined || prefixAliasesAllocation) ambiguousDirs.add(dir);
 			break;
 		}
 	}
-	return dirs;
+	return {
+		dirs,
+		ambiguousDirs,
+		acceptsCwd: cwd => sessionCwdIsWorktreeFolder(cwd, prefixParts, worktreeName),
+	};
+}
+
+/** Whether `cwd` is a managed worktree root with `prefixParts` appended. */
+function sessionCwdIsWorktreeFolder(cwd: string, prefixParts: readonly string[], worktreeName: RegExp): boolean {
+	let root = path.resolve(cwd);
+	for (let index = prefixParts.length - 1; index >= 0; index--) {
+		const component = path.basename(root);
+		const expected = prefixParts[index]!;
+		const matches =
+			process.platform === "win32" ? component.toLowerCase() === expected.toLowerCase() : component === expected;
+		if (!matches) return false;
+		root = path.dirname(root);
+	}
+	return worktreeName.test(path.basename(root));
 }
 
 /**

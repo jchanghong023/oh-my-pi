@@ -4555,7 +4555,11 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				lastAssistant?.stopReason === "error"
 					? attributeSubagentError(lastAssistant.errorMessage, lastAssistant)
 					: undefined;
-			const reportedError = providerError ?? turnMonitor.terminalError();
+			// An invalid budget wrap-up report (schema mismatch or an empty plain-text
+			// answer) is a failure, not a successful reply: its error must reach the
+			// peer relay and parent wake job, not only the finalized result.
+			const reportError = budgetReport ? budgetReport.stderr || undefined : undefined;
+			const reportedError = providerError ?? reportError ?? turnMonitor.terminalError();
 			const thrown =
 				budgetReport === undefined && reportedError === undefined && turnError !== undefined && !yielded
 					? turnError

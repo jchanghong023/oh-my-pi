@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import unattendedBlock from "../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import {
 	TASK_GOAL_AUTHORIZATION,
@@ -211,6 +213,67 @@ describe("TaskGoalSupervisor continuations", () => {
 		expect(harness.sends[0].text).toBe(TASK_GOAL_AUTHORIZATION);
 		expect(harness.sends[0].text).not.toContain("禁止停下来等待用户决策");
 		expect(TASK_GOAL_AUTHORIZATION).toBe("本目标范围内的工作我已全程授权。不要提问，不要提醒，直接继续执行。");
+		expect(stateOf(harness).phase).toBe("pending");
+	});
+
+	it("rechecks at idle when a continuation send is rejected as busy", async () => {
+		let idle = true;
+		let attempts = 0;
+		const harness = createHarness({
+			isIdle: () => idle,
+			deliver: async () => {
+				attempts++;
+				// A concurrent run/maintenance claims the host before the send commits.
+				idle = false;
+				throw new AgentBusyError();
+			},
+		});
+		harness.supervisor.set("忙时续办被拒");
+		await startRun(harness);
+		await resolveCheck(harness, 0, { kind: "continue", message: "请补齐验收 2。" });
+		expect(attempts).toBe(1);
+		expect(stateOf(harness).phase).toBe("pending");
+		expect(harness.checks).toHaveLength(1);
+
+		// Still busy: no new review starts.
+		harness.supervisor.onIdle();
+		await flush();
+		expect(harness.checks).toHaveLength(1);
+
+		// The busy span ends: the pending goal gets its deferred review, not a
+		// permanent pending phase.
+		idle = true;
+		harness.supervisor.onIdle();
+		await flush();
+		expect(harness.checks).toHaveLength(2);
+		expect(stateOf(harness).phase).toBe("checking");
+		await resolveCheck(harness, 1, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("complete");
+	});
+
+	it("does not retry a non-busy send failure while the host is busy", async () => {
+		let idle = true;
+		let attempts = 0;
+		const harness = createHarness({
+			isIdle: () => idle,
+			deliver: async () => {
+				attempts++;
+				// A real dispatch failure that happens to overlap maintenance.
+				idle = false;
+				throw new PromptDroppedError();
+			},
+		});
+		harness.supervisor.set("真实失败不重试");
+		await startRun(harness);
+		await resolveCheck(harness, 0, { kind: "continue", message: "请补齐验收 2。" });
+		expect(attempts).toBe(1);
+		expect(stateOf(harness).phase).toBe("pending");
+
+		idle = true;
+		harness.supervisor.onIdle();
+		await flush();
+		expect(harness.checks).toHaveLength(1);
+		expect(attempts).toBe(1);
 		expect(stateOf(harness).phase).toBe("pending");
 	});
 

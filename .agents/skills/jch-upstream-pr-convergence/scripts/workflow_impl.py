@@ -337,7 +337,7 @@ def _dispatch(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(argv, 0)
-        return run(argv, cwd, remaining)
+        return run(argv, cwd, remaining, missing_command_result=True)
     return push(request, cwd, deadline)
 
 

@@ -210,6 +210,33 @@ def test_duplicate_ledger_fields_block_both_actions(tmp_path, ledger_path, ledge
     assert path.read_bytes() == before
 
 
+def test_bootstrap_interrupt_during_discovery_exits_130_in_chinese(tmp_path):
+    bootstrap = LAUNCHER.parents[1] / "bootstrap.py"
+    target = tmp_path / "target.py"
+    target.write_text("", encoding="utf-8")
+    harness = (
+        "import os, runpy, sys\n"
+        "sys.version_info = (3, 6, 0)\n"
+        "def interrupt(*args, **kwargs):\n"
+        "    raise KeyboardInterrupt\n"
+        "os.scandir = interrupt\n"
+        "sys.argv = [sys.argv[1], sys.argv[2]]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    env = launcher_environment()
+    env.pop("PYTHON_RUNTIME", None)
+    env["PATH"] = ""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", harness, str(bootstrap), str(target)],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=10,
+    )
+    assert result.returncode == 130, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert any("\u4e00" <= character <= "\u9fff" for character in result.stderr)
+    assert "Traceback" not in result.stderr
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows console interruption")
 def test_windows_launcher_interrupt_terminates_ignoring_child(tmp_path):
     child = tmp_path / "ignores-interrupt.py"

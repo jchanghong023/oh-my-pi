@@ -150,7 +150,7 @@ import {
 	hasPositiveMovedProjectEvidence,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
-	worktreeSessionDirs,
+	worktreeSessionListing,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
 import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
@@ -5835,8 +5835,9 @@ export class SessionManager {
 		const dir = path.resolve(sessionDir ?? SessionManager.getDefaultSessionDir(cwd));
 		const home = path.resolve(path.dirname(session.path));
 		if (home === dir) return resolveManagedSessionRoot(dir, cwd) !== undefined;
-		return (await worktreeSessionDirs(cwd, dir, { settings, stranded: true })).some(
-			sibling => path.resolve(sibling) === home,
+		const listing = await worktreeSessionListing(cwd, dir, { settings, stranded: true });
+		return listing.dirs.some(
+			sibling => path.resolve(sibling) === home && listing.accept(session.path, session.cwd ?? ""),
 		);
 	}
 
@@ -6116,11 +6117,11 @@ export class SessionManager {
 		settings?: Settings,
 	): Promise<PickerListing> {
 		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
-		const [pinned, siblingDirs] = await Promise.all([
+		const [pinned, siblings] = await Promise.all([
 			loadPinnedSessionIds(),
-			worktreeScope === "repo" ? worktreeSessionDirs(cwd, dir, { settings }) : [],
+			worktreeScope === "repo" ? worktreeSessionListing(cwd, dir, { settings }) : undefined,
 		]);
-		return listSessionsForPicker(dir, storage, pinned, siblingDirs);
+		return listSessionsForPicker(dir, storage, pinned, siblings?.dirs ?? [], siblings?.accept);
 	}
 
 	/** Picker-facing cross-project listing, same rules and passes as {@link listForPicker}. */

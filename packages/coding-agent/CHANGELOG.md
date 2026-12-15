@@ -44,7 +44,7 @@
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
 - Added `bun run cnb` and `bun run pack:sdk` for CNB publishing and SDK ZIPs.
 - Compact mode keeps the latest valid thinking summary visible and updating even when `Alt+P` hides the thinking body.
-- Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search and browser tools are unavailable, and enabled HTTP tools remain available.
+- Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search is unavailable, browser tools keep the same configuration as in ordinary mode for intranet services, and enabled HTTP tools remain available.
 - For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
 - Bundled OpenSpec, Superpowers skills and scripts, and the `/dt` Developer Test Agent in standalone builds.
@@ -113,6 +113,26 @@
 
 ### Fixed
 
+- WeLink 在等待退出确认时暂停群消息轮询；拒绝或取消退出后继续处理期间的群消息，确认退出后停止轮询。
+- Closing a root session now waits for its workers' in-flight removal and cancels in-flight restores, so closed roots no longer return before their workers stop or revive them.
+- Returning to an in-memory session snapshot restores checkpoint and rewind state from that snapshot and drops the other conversation's pending next-turn, excluded, and IRC messages.
+- Session lookup no longer lists a session saved in a numeric-named subdirectory of a worktree (such as `<worktree>/2`) as a sibling worktree, while still listing sessions from a removed allocated worktree root sharing that bucket and legacy sessions without a recorded cwd.
+- A background role set to a local model no longer falls back to an online model when that model is missing, unavailable, or outside the role's candidate list, including custom providers and incompatible local models; an online primary with a later local fallback stays online.
+- A task-goal continuation refused because the session was busy is retried when it next becomes idle; other delivery failures stay pending without retry.
+- A `scan` wake turn stopped by its request budget now reports an invalid or empty final report as a failure to the parent and peers instead of a successful reply.
+- Compact file diffs show one card when Bash reports the same write through nested commands and snapshot changes, and Ctrl+O expands the diff even while another widget has focus.
+- Compact mode rebuilds the result and thinking summary when navigating to another branch or branching `/btw`, keeps live-only failure state on a same-branch replay, and counts source files for multi-file `apply_patch` moves.
+- A loop continuing after a pause keeps the previous reply's Δ row; turn usage footers now render in plain terminals, and saved step summaries survive a view switch onto a deferred request row.
+- In a focused subagent view, a handled Ctrl+Enter slash command clears the submitted draft while keeping newer typing, and a failed command or submission returns the draft to the editor; Esc on a pending loop iteration also pauses a goal being checked.
+- Prompts returned to the editor by an expired preflight keep their arrival order and recognize a leading-space `=>` draft as a queue.
+- Developer Test batch reports now list skipped deletions, pure renames, and untracked files that were not analyzed, and skip only content-confirmed non-business files.
+- CLI commit and compression commands now print company model warnings to stderr.
+- `omp update` warns about a conflicting `omp` earlier on `PATH` on every standalone update path, and suggests the upstream installer on platforms without CNB binaries.
+- The Linux installer recognizes minimal glibc x64 hosts without `ldd`, and a failed replacement shows the retained candidate path actually reused.
+- Linux intranet grammar installation reuses the requested verified grammar from the readable shared directory in the private fallback instead of downloading it again.
+- Document work modes add their guidance once to a queued follow-up batch instead of repeating it for every queued message.
+- If the session goes away while a flushed compaction queue's first prompt is being admitted, its queued messages are withdrawn and returned to the editor instead of being dropped.
+- Branching `/btw` drops already-dequeued in-flight input with the pending queues so old queued input cannot reach the branched transcript.
 - 黄区 WeLink 转发在上传或重试期间继续保存新消息，重启后按序发送。红区收件不再中断持续传输的大文件，确定退出时立即停止下载。
 - WeLink 接管时保留本地快捷控制，`/new` 正确报告新建结果，`/stop` 可取消等待后台结束的回群回答。切换失败不丢群输入，断线切换后无法确定消息归属时提示重发。
 - 内网停用模型历史生成速度和首 Token 延迟统计，保留 Token 用量与费用统计。Linux 内网的 WeLink 解压和运行缓存遇到共享内存写入失败时回退到个人配置目录。
@@ -268,7 +288,7 @@
 - Compact mode keeps the names of files changed by Bash or Eval visible when their diffs are too large to preview.
 - Compact mode leaves a blank line above the live diff when the terminal has room.
 - Compact diff previews use the last visible row for file changes when the terminal clips a card.
-- A caller-chosen session ID cannot create a duplicate when a live draft is saved and closed during the session lookup.
+- A caller-chosen session ID cannot create a duplicate when a live draft is saved and closed during the session lookup, resumes the finished session instead of refusing an allowed ID, and creates under an ID whose unsaved draft claim was released.
 - `/team` asks before exiting while workers have running or queued work, including tasks sent directly to a worker, and defaults to keeping the team running.
 - `/team` lets implementers add or update tests while leaving test execution to the independent acceptance worker.
 - SDK packaging reports which native addon is needed when the addon directory is missing.
@@ -310,7 +330,7 @@
 - Compact mode keeps running tools visible ahead of completed ones, preserves the dock on replay of the same branch, and recomputes it after a `/tree` jump. Compaction, retry, and interruption report their state on the OMP row.
 - Compact mode's live diff keeps its `+N more files` marker when the visible cards fill the dock.
 - Composer status rows that wrap inside the box keep the left and right border.
-- `/dt` treats a missing `--base` value as an error instead of swallowing the next option, and leaves quoted `--lang` text inside the request. Batch command descriptions in the slash-command picker are in English.
+- `/dt` treats a missing `--base` value as an error instead of swallowing the next option, leaves quoted `--lang` text inside the request, and still shows help when `--lang` leaves surrounding whitespace. Batch command descriptions in the slash-command picker are in English.
 - `/collab2` no longer reports a relay reconnect when the service repeats `host-ready` on the same connection.
 - Developer Test Agent batch commands wait for each queued file's background job to finish before starting the next file.
 - `omp superpowers` no longer fails to prepare the bundled Node launcher when two runs start at the same time.

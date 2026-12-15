@@ -556,12 +556,13 @@ export class CompactFileDiff {
 						preview.content,
 						details,
 						preview.truncated === true ? "写入预览已截断" : undefined,
+						nestedCount,
 					);
 				}
 				return;
 			}
 			if (typeof details.diff !== "string" && typeof file === "string" && typeof nativeWriteContent === "string") {
-				this.#appendWrite(changes, file, nativeWriteContent, details);
+				this.#appendWrite(changes, file, nativeWriteContent, details, undefined, nestedCount);
 			} else {
 				this.#append(changes, details, nestedCount, file);
 			}
@@ -580,12 +581,18 @@ export class CompactFileDiff {
 		content: string,
 		details: Record<string, unknown>,
 		note?: string,
+		nestedCount = 0,
 	): void {
+		const normalized = sanitizeText(normalizeToLF(stripBom(content).text));
+		for (let index = 0; index < nestedCount; index++) {
+			const previous = changes[index]!;
+			if (previous.write && previous.path === file && previous.write.content === normalized) return;
+		}
 		changes.push({
 			path: file,
 			diff: "",
 			write: {
-				content: sanitizeText(normalizeToLF(stripBom(content).text)),
+				content: normalized,
 				details: { ...details, resolvedPath: file },
 				note,
 			},
@@ -658,8 +665,7 @@ export class CompactFileDiff {
 		if (
 			this.#batch.length === 0 ||
 			this.ctx.shell.size().columns < 2 ||
-			this.availableRows(true) < (this.ctx.shell.native() ? 2 : 1) ||
-			this.ctx.shell.focused() !== this.ctx.composer.field
+			this.availableRows(true) < (this.ctx.shell.native() ? 2 : 1)
 		)
 			return false;
 		this.expanded.set(true);
