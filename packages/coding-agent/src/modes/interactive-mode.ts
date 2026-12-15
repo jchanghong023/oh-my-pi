@@ -2655,6 +2655,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			persistentSettings: Settings.instance,
 		});
 
+		if (options.beforeSubmitReady) await options.beforeSubmitReady();
 		const refreshCommandAutocomplete = () => {
 			this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 			this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());

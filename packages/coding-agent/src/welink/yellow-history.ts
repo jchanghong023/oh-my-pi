@@ -1,11 +1,22 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { $env } from "@oh-my-pi/pi-utils/env";
+import { isFileLockHeld, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { CString, dlopen, JSCallback, type Pointer, ptr, read } from "bun:ffi";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { windowsSystemProgram } from "../utils/windows-system-program";
 
 export class TransferError extends Error {}
+
+export function tryAcquireWeLinkLock(machine: string) {
+	try {
+		return tryAcquireFileLock(machine);
+	} catch (error) {
+		// Another Windows account can own the mutex but deny us a handle to it.
+		if (isFileLockHeld(machine)) return null;
+		throw error;
+	}
+}
 
 async function newest(files: string[]) {
 	const existing = await Promise.all(
@@ -113,6 +124,7 @@ export async function openHistory(key: string, target: "redomp" | "yellowomp" = 
 			close,
 			account: path.dirname(file),
 			group,
+			groupName: matches[0][1],
 			get tail() {
 				return Number(query("SELECT max(RECORD_ID)" + from)[0][0]);
 			},

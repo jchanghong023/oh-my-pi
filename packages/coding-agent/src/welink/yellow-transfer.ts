@@ -118,16 +118,39 @@ export async function messageZip(account: string, messages: Message[]) {
 	return encodeArchive("zip", entries);
 }
 
-export function transferComplete(log: string) {
-	let target = false;
-	for (const line of log.split(/\r?\n/)) {
-		// A new data command or an abort can take over the next 226 reply.
-		const command = /\b(STOR|STOU|RETR|LIST|NLST|MLSD|APPE|ABOR)(?=\s|$)(?:[ \t]+(\S+))?/.exec(line);
-		if (command) target = command[1] === "STOR" && command[2] === "omp_welink.zip";
-		if (/\b[45]\d\d[ -]/.test(line)) target = false;
-		if (target && line.includes("226 Transfer complete.")) return true;
+function scanLine(line: string, target: boolean) {
+	// A new data command or an abort can take over the next 226 reply.
+	const command = /\b(STOR|STOU|RETR|LIST|NLST|MLSD|APPE|ABOR)(?=\s|$)(?:[ \t]+(\S+))?/.exec(line);
+	if (command) target = command[1] === "STOR" && command[2] === "omp_welink.zip";
+	if (/\b[45]\d\d[ -]/.test(line)) target = false;
+	return target ? (line.includes("226 Transfer complete.") ? "complete" : "target") : undefined;
+}
+
+export class UploadConfirmation {
+	#target = false;
+	#partial = "";
+	constructor(private offset: number) {}
+
+	async read(log: string) {
+		const file = Bun.file(log);
+		const size = file.size;
+		while (this.offset < size) {
+			const end = Math.min(size, this.offset + 64 * 1024);
+			// The protocol markers are ASCII in both UTF-8 and GBK logs.
+			const chunk = this.#partial + (await file.slice(this.offset, end).text());
+			this.offset = end;
+			let start = 0;
+			for (let newline = chunk.indexOf("\n"); newline >= 0; newline = chunk.indexOf("\n", start)) {
+				const result = scanLine(chunk.slice(start, newline), this.#target);
+				if (result === "complete") return true;
+				this.#target = result === "target";
+				start = newline + 1;
+			}
+			this.#partial = chunk.slice(start);
+		}
+		// A writer can leave the latest line unterminated. Keep it for the next poll.
+		return scanLine(this.#partial, this.#target) === "complete";
 	}
-	return false;
 }
 
 export async function upload(tool: string, zip: string, log: string, env: Record<string, string>) {
@@ -147,11 +170,10 @@ export async function upload(tool: string, zip: string, log: string, env: Record
 		timeout: 30000,
 	});
 	if ((await proc.exited) !== 0) throw new TransferError("GreeneTrans 上传工具失败或超时");
-	const end = Date.now() + 180000;
-	while (Date.now() < end) {
-		// The two protocol markers are ASCII in both UTF-8 and GBK logs.
-		const file = Bun.file(log);
-		if (file.size > offset && transferComplete(await file.slice(offset, offset + 2 * 1024 * 1024).text())) return;
+	const confirmation = new UploadConfirmation(offset);
+	const end = performance.now() + 180000;
+	while (performance.now() < end) {
+		if (await confirmation.read(log)) return;
 		await Bun.sleep(250);
 	}
 	throw new TransferError("GreeneTrans 上传确认超时");

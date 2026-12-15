@@ -3489,6 +3489,7 @@ export class EventController {
 		if (!this.isAwaitingAsyncWork()) return;
 		this.#stoppedWaiting = true;
 		this.#mainStoppedWaiting = true;
+		this.ctx.yellowChat?.cancelAnswer?.();
 		try {
 			await this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 		} catch (error) {

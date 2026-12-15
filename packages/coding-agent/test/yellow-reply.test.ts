@@ -4,12 +4,13 @@ import { sendReply } from "../src/welink/yellow-reply";
 
 afterEach(() => vi.restoreAllMocks());
 
-it("stops on a WeLink rejection despite exit zero and never logs echoed arguments or message IDs", async () => {
+it("accepts long WeLink successes but stops on a long rejection despite exit zero, without logging receipt data", async () => {
 	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 	const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 	const script = `
 		const success = process.argv.at(-1).includes("first");
-		console.log(JSON.stringify({resultCode:success ? "0" : "403", respData:{msgIds:[123456789]}, resultContext:success ? "Operate Success" : "permission denied "+process.argv.join(" ")}));
+		const resultContext = (success ? "Operate Success" : "permission denied "+process.argv.join(" ")) + "回执".repeat(2000);
+		console.log(JSON.stringify({resultContext, respData:{msgIds:[123456789]}, resultCode:success ? 0 : "403"}));
 	`;
 	const result = await sendReply(
 		[process.execPath, "-e", script],
@@ -26,7 +27,11 @@ it("stops on a WeLink rejection despite exit zero and never logs echoed argument
 		resultCode: "403",
 		stdout: { category: "permission" },
 	});
-	expect(JSON.stringify([warn.mock.calls, debug.mock.calls])).not.toMatch(/private|987654321|123456789/);
+	expect(debug.mock.calls.filter(([message]) => message === "WeLink send-to-group started")).toHaveLength(2);
+	expect(debug.mock.calls.filter(([message]) => message === "WeLink send-to-group exited successfully")).toEqual([
+		["WeLink send-to-group exited successfully", expect.objectContaining({ segment: 1, resultCode: "0" })],
+	]);
+	expect(JSON.stringify([warn.mock.calls, debug.mock.calls])).not.toMatch(/private|987654321|123456789|回执/);
 });
 
 it("reports CLI startup, nonzero exit and timeout separately without exposing stderr", async () => {
@@ -54,12 +59,39 @@ it("passes long group IDs intact and reports group not found even on a nonzero e
 	expect(JSON.stringify(warn.mock.calls)).not.toContain("912345678912345678");
 });
 
-it("drains large unrecognized output and records missing confirmation without exposing or retrying the reply", async () => {
+it("drains large unrecognized output and continues sending on exit zero without exposing or retrying the reply", async () => {
 	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-	const script = 'await Bun.write(Bun.stdout, "private".repeat(100000));';
-	await sendReply([process.execPath, "-e", script], {}, "987654321", "hello", () => true);
-	expect(warn).toHaveBeenCalledTimes(1);
-	expect(warn.mock.calls[0]?.[1]).toMatchObject({ exitCode: 0, stdout: { truncated: true } });
+	const script = `
+		const output = "private".repeat(100000);
+		await Promise.all([Bun.write(Bun.stderr, output), Bun.write(Bun.stdout, "{ " + output)]);
+	`;
+	expect(
+		await sendReply([process.execPath, "-e", script], {}, "987654321", "hello".repeat(500), () => true),
+	).toBeUndefined();
+	expect(warn.mock.calls.map(([, data]) => data)).toEqual(
+		[1, 2].map(segment =>
+			expect.objectContaining({
+				segment,
+				exitCode: 0,
+				stderr: expect.objectContaining({ truncated: true }),
+				stdout: expect.objectContaining({ truncated: true }),
+			}),
+		),
+	);
+	expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
+});
+
+it("stops without retrying when a potential receipt exceeds the parsing limit", async () => {
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+	const script = `
+		await Bun.write(Bun.stdout, JSON.stringify({resultContext:"private".repeat(100000),resultCode:403}));
+	`;
+	expect(await sendReply([process.execPath, "-e", script], {}, "987654321", "hello".repeat(500), () => true)).toBe(
+		"receiptTooLarge",
+	);
+	expect(debug).toHaveBeenCalledTimes(1);
+	expect(warn.mock.calls[0]?.[1]).toMatchObject({ segment: 1, exitCode: 0, reason: "receiptTooLarge" });
 	expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
 });
 
@@ -72,6 +104,8 @@ it("isolates welink-cli from proxy overrides without changing the caller's envir
 		PI_PROXY: "http://proxy.invalid",
 		PI_PROXY_CODEAGENT: "http://proxy.invalid",
 		npm_config_https_proxy: "http://proxy.invalid",
+		npm_config_noproxy: "*",
+		noProxy: "*",
 		NODE_USE_ENV_PROXY: "1",
 		WELINK_TEST_MARKER: "keep",
 	};

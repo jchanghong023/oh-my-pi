@@ -58,7 +58,7 @@ function pendingAnswer() {
 			busy = false;
 			wake();
 		},
-		[Symbol.dispose]: stop,
+		[Symbol.dispose]: () => stop[Symbol.dispose](),
 	};
 }
 

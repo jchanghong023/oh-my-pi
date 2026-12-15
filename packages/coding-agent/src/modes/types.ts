@@ -397,6 +397,8 @@ export interface InteractiveModeInitOptions {
 	autoStartCollab?: boolean;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
+	/** Finish connecting input sources before accepting local submissions. */
+	beforeSubmitReady?: () => Promise<void>;
 	/** Host-owned work that can wait until the live composer has had time to handle input. */
 	startupBackgroundWork?: () => void;
 }
@@ -909,7 +911,7 @@ export interface InteractiveModeContext {
 	waitForSubmissionDispatches(): Promise<void>;
 	/** True while a foreground submission is accepted but not yet handed to the session. */
 	hasPendingSubmission(): boolean;
-	yellowChat?: { readonly on: boolean; command(args: string): void; clear(): void };
+	yellowChat?: { readonly on: boolean; command(args: string): void; clear?(): void; cancelAnswer?(): void };
 	/** Move the `!`/`$` runs deferred by {@link presentExecRun} from the `pendingShell` slot into the transcript. */
 	flushPendingExecRuns(): void;
 	/** Drop the `!`/`$` runs deferred by {@link presentExecRun} (a transcript replay or session switch drops them with the transcript). */

@@ -715,6 +715,7 @@ async function runInteractiveMode(
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
+	startYellowChat?: typeof YellowChat.startYellowChat,
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -798,6 +799,7 @@ async function runInteractiveMode(
 				suppressWelcomeIntro: resuming || setupScenes.length > 0 || playStartupSplash,
 				clearInitialTerminalHistory: true,
 				autoStartCollab: joinLink === undefined,
+				beforeSubmitReady: startYellowChat && (() => startYellowChat(mode)),
 				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
 				// Setup scenes, the startup worktree question and the foreign-config offer wait on
 				// the user before any prompt runs, so they keep the boot `idle`.
@@ -2576,9 +2578,6 @@ export async function runRootCommand(
 			if (parsedArgs.welink) {
 				const { startWeLink }: typeof WeLink = require("./welink");
 				startWeLink(interactive);
-			} else if (parsedArgs.yellowWeLink) {
-				const { startYellowChat }: typeof YellowChat = require("./welink/yellow-chat");
-				void startYellowChat(interactive);
 			}
 			startDeferredInteractiveWork?.();
 			if (showsStartupChangelog) {
@@ -2737,6 +2736,9 @@ export async function runRootCommand(
 						: undefined,
 					modelFallbackMessage,
 					initialAudios,
+					parsedArgs.yellowWeLink
+						? (require("./welink/yellow-chat") as typeof YellowChat).startYellowChat
+						: undefined,
 				);
 			} finally {
 				startupLease?.dispose();

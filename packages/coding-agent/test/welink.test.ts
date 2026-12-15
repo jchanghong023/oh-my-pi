@@ -265,7 +265,8 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 	const abort = new AbortController();
 	const commands: string[] = [];
 	const controls: Duplex[] = [];
-	const replies = ["550", "150\r\n226", "421", "550"];
+	const replies = ["550", "150\r\n226", "421", "550", "150\r\n226", "150"];
+	const receiving = Promise.withResolvers<Duplex>();
 	const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(home.path());
 	const dial = vi.spyOn(tls, "connect").mockImplementation(options => {
 		const control = typeof options === "object" && options.port === 8001;
@@ -287,6 +288,8 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 		if (control) {
 			controls.push(socket);
 			socket.push("220\r\n");
+		} else if (replies.length === 1) {
+			receiving.resolve(socket);
 		} else {
 			socket.push("zip");
 			socket.push(null);
@@ -318,8 +321,20 @@ it("reuses one login across empty and successful polls, then reconnects after a 
 			...login,
 			...pollCommands,
 		]);
-		abort.abort();
+		await expect(
+			collect(abort.signal, () => {
+				throw new Error("disk full");
+			}),
+		).rejects.toThrow("disk full");
+		expect(commands.filter(verb => verb === "DELE")).toHaveLength(1);
 		expect(controls[1].destroyed).toBe(true);
+		const active = poll();
+		const data = await receiving.promise;
+		abort.abort();
+		await expect(active).rejects.toThrow();
+		expect(data.destroyed).toBe(true);
+		expect(controls[2].destroyed).toBe(true);
+		expect(saved).toEqual(["zip"]);
 	} finally {
 		abort.abort();
 		dial.mockRestore();

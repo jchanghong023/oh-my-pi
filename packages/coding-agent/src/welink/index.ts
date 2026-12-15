@@ -41,19 +41,24 @@ export function startWeLink(mode: InteractiveMode): void {
 export function mainChatSender(mode: InteractiveMode, active: () => boolean): WeLinkHost["send"] {
 	const { session } = mode;
 	return async ({ text, images }, delivered) => {
-		// The idle callback enforces an idle-only dispatch. Never pass it for a steer.
-		const steering = session.isStreaming;
+		// A paused run has no stream to interrupt. An explicit steer also wakes
+		// the native queue in that gap, without interpreting slash commands.
+		if (!session.isGoalQueueIdle()) {
+			await session.sendUserMessage(images.length ? [{ type: "text", text }, ...images] : text, {
+				deliverAs: "steer",
+				isStillCurrent: active,
+			});
+			delivered();
+			return;
+		}
 		await session.prompt(text, {
 			images,
 			runCommands: false,
 			expandPromptTemplates: false,
 			userInitiated: true,
 			throwOnDrop: true,
-			// If the turn ends during preparation, retry via the idle path.
-			isStillCurrent: () => active() && (!steering || session.isStreaming),
-			...(steering
-				? { streamingBehavior: "steer", onPromptQueued: delivered }
-				: { onGoalQueueDelivered: delivered }),
+			isStillCurrent: active,
+			onGoalQueueDelivered: delivered,
 		});
 	};
 }

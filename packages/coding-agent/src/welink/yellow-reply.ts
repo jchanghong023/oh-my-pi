@@ -1,6 +1,7 @@
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { tryParseJson } from "@oh-my-pi/pi-utils/json";
+import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
 
 export const replyPrefix = "【OMP】";
 
@@ -22,25 +23,50 @@ function* segments(text: string) {
 	if (part !== header) yield part;
 }
 
-// A CLI error can echo the entire command, including the group and reply.
-// Drain both pipes, retaining only a bounded prefix for local classification.
+const diagnosticBytes = 4096;
+const maxReceiptBytes = 256 * 1024;
+
+// Drain both pipes. Use a larger budget only for potential JSON receipts;
+// classify a short sample and never return any raw CLI output to the logger.
 async function diagnostic(stream: ReadableStream<Uint8Array>, signal: AbortSignal) {
-	const prefix = new Uint8Array(4096);
-	let truncated = false;
+	const decoder = new TextDecoder();
+	let buffer = new Uint8Array(diagnosticBytes);
+	let limit = maxReceiptBytes;
+	let sample: string | undefined;
+	let overflow = false;
 	let size = 0;
 	try {
 		for await (const chunk of abortableSource(stream, signal)) {
-			const slice = chunk.subarray(0, prefix.length - size);
-			if (slice.length !== chunk.length) truncated = true;
-			prefix.set(slice, size);
-			size += slice.length;
+			if (overflow) continue;
+			const available = size + chunk.length;
+			let offset = 0;
+			if (available > diagnosticBytes && sample === undefined) {
+				offset = diagnosticBytes - size;
+				buffer.set(chunk.subarray(0, offset), size);
+				size = diagnosticBytes;
+				sample = decoder.decode(buffer);
+				const first = sample.trimStart()[0];
+				if (first !== undefined && (first !== "{" || classifyJsonPrefix(sample) === "invalid")) {
+					limit = diagnosticBytes;
+				}
+			}
+			overflow = available > limit;
+			const end = Math.min(available, limit);
+			if (end === size) continue;
+			if (end > buffer.length) {
+				const grown = new Uint8Array(Math.min(limit, Math.max(buffer.length * 2, end)));
+				grown.set(buffer.subarray(0, size));
+				buffer = grown;
+			}
+			buffer.set(chunk.subarray(offset, offset + end - size), size);
+			size = end;
 		}
 	} catch {
 		return { category: "unavailable" };
 	}
 	if (!size) return { category: "empty" };
-	const output = new TextDecoder().decode(prefix.subarray(0, size));
-	const response = truncated ? null : tryParseJson<{ resultCode?: unknown }>(output);
+	const output = size === diagnosticBytes && sample !== undefined ? sample : decoder.decode(buffer.subarray(0, size));
+	const response = overflow ? null : tryParseJson<{ resultCode?: unknown }>(output);
 	const code = response?.resultCode;
 	const resultCode =
 		code === undefined
@@ -48,7 +74,17 @@ async function diagnostic(stream: ReadableStream<Uint8Array>, signal: AbortSigna
 			: (typeof code === "string" || typeof code === "number") && /^-?\d{1,12}$/.test(String(code))
 				? String(code)
 				: "other";
-	return { category: classifyOutput(output), resultCode, truncated };
+	const receiptTooLarge =
+		overflow &&
+		limit === maxReceiptBytes &&
+		output.trimStart()[0] === "{" &&
+		classifyJsonPrefix(output) !== "invalid";
+	return {
+		category: classifyOutput(sample ?? output),
+		resultCode,
+		truncated: size > diagnosticBytes || overflow,
+		receiptTooLarge,
+	};
 }
 
 function classifyOutput(output: string) {
@@ -66,6 +102,7 @@ export const replyFailures = {
 	exit: "回复工具异常退出",
 	rejected: "回复被服务端拒绝",
 	groupMissing: "回复失败，目标群不存在（2130000472）",
+	receiptTooLarge: "回复工具回执过长，无法确认发送结果",
 };
 
 export async function sendReply(
@@ -122,7 +159,9 @@ export async function sendReply(
 			};
 			// Preserve exit-code behavior for commands without a recognizable receipt. Keep sending subsequent segments in that case.
 			const rejected = resultCode !== undefined && resultCode !== "0";
-			if (!signal.aborted && exitCode === 0 && !child.signalCode && !rejected) {
+			const cleanExit = exitCode === 0 && !child.signalCode;
+			const receiptTooLarge = stdout.receiptTooLarge || (stdout.resultCode === undefined && stderr.receiptTooLarge);
+			if (!signal.aborted && cleanExit && !rejected && !receiptTooLarge) {
 				if (resultCode === undefined) {
 					logger.warn("WeLink send-to-group exited without a recognized receipt", { ...result, stderr, stdout });
 					continue;
@@ -134,6 +173,7 @@ export async function sendReply(
 			if (signal.aborted) reason = "timeout";
 			else if (resultCode === "2130000472") reason = "groupMissing";
 			else if (rejected) reason = "rejected";
+			else if (cleanExit && receiptTooLarge) reason = "receiptTooLarge";
 			logger.warn("WeLink send-to-group failed", { ...result, reason, stderr, stdout });
 			return reason;
 		} catch (error) {

@@ -1,8 +1,7 @@
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, parseHeifImageMimeType } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
-import { tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { $which, WhichCachePolicy } from "@oh-my-pi/pi-utils/which";
 import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
@@ -11,10 +10,11 @@ import { getRunningSubagentBadgeAgentIds } from "../modes/view-model/overlays/ru
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import { isTerminalTextAssistantAnswer } from "../session/queued-messages";
+import { loadHeifImageInput, loadTranscodedImageInput } from "../utils/image-loading";
 import { windowsSystemDirectory } from "../utils/windows-system-program";
 import { imageMime } from "./inbox";
 import { mainChatSender } from "./index";
-import { clientPid, openHistory, TransferError, weLinkToolEnv } from "./yellow-history";
+import { clientPid, openHistory, TransferError, tryAcquireWeLinkLock, weLinkToolEnv } from "./yellow-history";
 import { replyFailures, replyPrefix, sendReply } from "./yellow-reply";
 import { type Message, resolveAttachment } from "./yellow-transfer";
 
@@ -78,19 +78,37 @@ async function prepare(account: string, messages: Message[]) {
 			if (message.text && !message.text.includes("/:um_begin") && message.text !== name) lines.push(message.text);
 			const ext = path.extname(name || found?.file || "").toLowerCase();
 			const mimeType = imageMime.get(ext);
+			const transcode = ext === ".bmp" || ext === ".heic" || ext === ".heif";
 			if (
-				found &&
-				found.size <= 128 * 1024 * 1024 &&
-				total + found.size <= 256 * 1024 * 1024 &&
-				(mimeType || ext === ".pdf")
+				!found ||
+				found.size > 128 * 1024 * 1024 ||
+				total + found.size > 256 * 1024 * 1024 ||
+				(!mimeType && !transcode && ext !== ".pdf")
 			) {
-				total += found.size;
-				const bytes = Buffer.from(await Bun.file(found.file).arrayBuffer());
-				if (mimeType) images.push({ type: "image", mimeType, data: bytes.toString("base64") });
-				else lines.push((await new PdfConverter().convert(bytes, { filename: found.file })).markdown);
+				lines.push("[附件不可用 " + name + "]");
 				continue;
 			}
-			lines.push("[附件不可用 " + name + "]");
+			total += found.size;
+			const file = Bun.file(found.file);
+			if (transcode) {
+				const options = { path: found.file, resolvedPath: found.file, cwd: account, autoResize: true };
+				const detectedMimeType =
+					ext === ".bmp" ? "image/bmp" : parseHeifImageMimeType(await file.slice(0, 512).bytes());
+				if (!detectedMimeType) {
+					lines.push("[附件不可用 " + name + "]");
+					continue;
+				}
+				const image =
+					detectedMimeType === "image/bmp"
+						? await loadTranscodedImageInput({ ...options, detectedMimeType })
+						: await loadHeifImageInput({ ...options, detectedMimeType });
+				images.push({ type: "image", mimeType: image.mimeType, data: image.data });
+			} else if (mimeType) images.push({ type: "image", mimeType, data: (await file.bytes()).toBase64() });
+			else
+				lines.push(
+					(await new PdfConverter().convert(Buffer.from(await file.arrayBuffer()), { filename: found.file }))
+						.markdown,
+				);
 		} catch {
 			lines.push("[附件读取失败]");
 		}
@@ -114,7 +132,7 @@ export function watchFinalAnswers(
 	send: (text: string) => void,
 ) {
 	const registry = AgentRegistry.global();
-	let generation = session.sessionTransitionGeneration;
+	let generation: number | undefined = session.sessionTransitionGeneration;
 	let pending: string | undefined;
 	function finish() {
 		if (!pending) return;
@@ -145,10 +163,17 @@ export function watchFinalAnswers(
 	});
 	const wake = session.subscribeWakeState(finish);
 	const changed = registry.onChange(finish);
-	return () => {
-		unsubscribe();
-		wake();
-		changed();
+	return {
+		cancel() {
+			// Esc ends a paused run with its last normal answer, not an aborted message.
+			generation = undefined;
+			pending = undefined;
+		},
+		[Symbol.dispose]() {
+			unsubscribe();
+			wake();
+			changed();
+		},
 	};
 }
 
@@ -159,7 +184,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 	try {
 		const key = $env.WELINK_DB_KEY?.trim();
 		if (!key) throw new TransferError("请先配置 WELINK_DB_KEY");
-		const lock = tryAcquireFileLock(path.join(windowsSystemDirectory(), "omp-yellow-welink-chat"));
+		const lock = tryAcquireWeLinkLock(path.join(windowsSystemDirectory(), "omp-yellow-welink-chat"));
 		if (!lock) throw new TransferError("本机已有 yellowomp 会话正在运行");
 		cleanup.defer(() => lock.release());
 		const env = weLinkToolEnv();
@@ -190,6 +215,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 			clear() {
 				batch = new ChatBatch();
 			},
+			cancelAnswer: () => answers.cancel(),
 			command(args) {
 				if (args === "on") {
 					const cli = $which("welink-cli", { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass });
@@ -207,23 +233,21 @@ export async function startYellowChat(mode: InteractiveMode) {
 					return;
 				}
 				refresh();
-				mode.showStatus(status() + (tool ? "，当前任务完成后也会回复 yellowomp" : ""));
+				mode.showStatus(status() + (tool ? "，当前任务完成后也会回复 " + history.groupName : ""));
 			},
 		};
 		cleanup.defer(() => {
 			mode.yellowChat = undefined;
 		});
-		await mode.refreshSlashCommandState(undefined, session.slashCommands);
-		if (signal.aborted) return;
 		refresh();
-		mode.showStatus("WeLink 已连接 yellowomp 群 " + group);
+		mode.showStatus(`WeLink 已连接 ${history.groupName} 群 ${group}`);
 		function pause() {
 			if (!connected) return;
 			connected = false;
 			epoch++;
 			mode.showWarning("WeLink 已暂停收发，等待原账号和群恢复，可用 /welink off 关闭接管");
 		}
-		cleanup.defer(
+		const answers = cleanup.use(
 			watchFinalAnswers(
 				session,
 				() => session.getAsyncJobSnapshot()?.running.some(job => job.agentId === undefined) ?? false,
@@ -272,51 +296,57 @@ export async function startYellowChat(mode: InteractiveMode) {
 				rollback() {},
 			})),
 		);
-		let nextCheck = Date.now() + 5000;
-		let warned = false;
-		while (!signal.aborted && !mode.isShuttingDown) {
-			await Bun.sleep(1000);
-			if (signal.aborted) break;
-			try {
-				if (!connected || Date.now() >= nextCheck) {
-					const pid = await clientPid(env);
-					if (!pid || pid !== client) pause();
-					if (!pid) continue;
-					nextCheck = Date.now() + 5000;
-					if (!connected) {
-						const reopened = await openHistory(key, "yellowomp");
-						if (reopened.account !== account || reopened.group !== group) {
-							reopened.close();
-							throw new TransferError("WeLink 账号或群已变更，未自动切换");
+		const poll = async () => {
+			let nextCheck = performance.now() + 5000;
+			let warned = false;
+			while (!signal.aborted && !mode.isShuttingDown) {
+				await Bun.sleep(1000);
+				if (signal.aborted) break;
+				try {
+					if (performance.now() >= nextCheck) {
+						nextCheck = performance.now() + 5000;
+						const pid = await clientPid(env);
+						if (!pid || pid !== client) pause();
+						if (!pid) continue;
+						if (!connected) {
+							const reopened = await openHistory(key, "yellowomp");
+							if (reopened.account !== account || reopened.group !== group) {
+								reopened.close();
+								throw new TransferError("WeLink 账号或群已变更，未自动切换");
+							}
+							history.close();
+							history = reopened;
+							client = pid;
+							connected = true;
+							mode.showStatus(`WeLink 已恢复 ${history.groupName} 群 ${group}`);
 						}
-						history.close();
-						history = reopened;
-						client = pid;
-						connected = true;
-						mode.showStatus("WeLink 已恢复 yellowomp 群 " + group);
 					}
+					if (!connected || signal.aborted || session.isSessionTransitioning) continue;
+					if (generation !== session.sessionTransitionGeneration) resetInput();
+					const ids = history.after(cursor);
+					if (ids.length) {
+						batch.append(history.messages(ids), Date.now());
+						cursor = ids[ids.length - 1];
+					}
+					warned = false;
+					if (!batch.ready(Date.now()) || (!session.isStreaming && mode.hasPendingSubmission())) continue;
+					const pending = batch;
+					const valid = () => active(generation) && connected && pending === batch;
+					void pending.submit(mode, account, valid);
+				} catch (error) {
+					if (!warned)
+						mode.showWarning(error instanceof TransferError ? error.message : "WeLink 读取失败，稍后重试");
+					warned = true;
 				}
-				if (signal.aborted || session.isSessionTransitioning) continue;
-				if (generation !== session.sessionTransitionGeneration) resetInput();
-				const ids = history.after(cursor);
-				if (ids.length) {
-					batch.append(history.messages(ids), Date.now());
-					cursor = ids[ids.length - 1];
-				}
-				warned = false;
-				if (!batch.ready(Date.now()) || (!session.isStreaming && mode.hasPendingSubmission())) continue;
-				const pending = batch;
-				const valid = () => active(generation) && connected && pending === batch;
-				void pending.submit(mode, account, valid);
-			} catch (error) {
-				if (!warned) mode.showWarning(error instanceof TransferError ? error.message : "WeLink 读取失败，稍后重试");
-				warned = true;
 			}
-		}
+		};
+		const lifetime = cleanup.move();
+		void poll().finally(() => lifetime.dispose());
 	} catch (error) {
-		if (!signal.aborted)
-			mode.showWarning(
-				error instanceof TransferError ? error.message : "WeLink 启动失败，请检查客户端和 wxsqlite.dll",
-			);
+		if (signal.aborted) return;
+		const reason = error instanceof TransferError ? error.message : "WeLink 启动失败，请检查客户端和 wxsqlite.dll";
+		// Keep /welink local even when connection setup failed.
+		mode.yellowChat = { on: false, command: () => mode.showWarning(reason) };
+		mode.showWarning(reason);
 	}
 }

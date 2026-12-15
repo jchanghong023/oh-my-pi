@@ -10,7 +10,7 @@ import { spawnDetached } from "../subprocess/detached";
 import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { windowsSystemDirectory } from "../utils/windows-system-program";
-import { clientPid, weLinkToolEnv, openHistory, TransferError } from "../welink/yellow-history";
+import { clientPid, openHistory, TransferError, tryAcquireWeLinkLock, weLinkToolEnv } from "../welink/yellow-history";
 import { messageZip, upload } from "../welink/yellow-transfer";
 
 const usage = "omp yellow-welink start（启动）| stop（停止）| status（状态）";
@@ -19,7 +19,7 @@ const dir = path.join(os.homedir(), "AppData", "Local", "omp", "yellow-welink");
 const statusFile = path.join(dir, "status.json");
 const zip = path.join(dir, "omp_welink.zip");
 const pendingFile = path.join(dir, "pending.json");
-const stopFile = (token: string) => path.join(dir, token + ".stop");
+const stopFile = (token: string, stateDir = dir) => path.join(stateDir, token + ".stop");
 
 interface Status {
 	token: string;
@@ -47,6 +47,13 @@ function detail(e: unknown) {
 	return e instanceof TransferError ? e.message : "本地操作失败，请检查目录权限及磁盘空间";
 }
 
+export async function readServiceStatus(file = statusFile) {
+	const state = await load<Status>(file);
+	// A running instance holds its own lease, not the lease for a previous status file.
+	const owned = !!state && isFileLockHeld(stopFile(state.token, path.dirname(file)));
+	return { state, owned };
+}
+
 async function serve(token: string, ready: string) {
 	const key = $env.WELINK_DB_KEY?.trim();
 	if (!key) throw new TransferError("请配置 WELINK_DB_KEY 后重新打开终端");
@@ -57,18 +64,20 @@ async function serve(token: string, ready: string) {
 		"GreeneTransClientTool.exe",
 	);
 	if (!(await Bun.file(tool).exists())) throw new TransferError("未找到 GreeneTrans 客户端");
-	if (!(await clientPid(env))) throw new TransferError("请先启动并登录 WeLink");
+	let client = await clientPid(env);
+	if (!client) throw new TransferError("请先启动并登录 WeLink");
 	const log = path.join($env.APPDATA, "GreeneTrans", "log.txt");
-	const history = await openHistory(key).catch(e => {
+	const initialHistory = await openHistory(key).catch(e => {
 		if (e instanceof TransferError) throw e;
 		throw new TransferError("请检查 WeLink x64 版 wxsqlite.dll 及依赖");
 	});
+	let history: typeof initialHistory | undefined = initialHistory;
 	try {
-		const { account, group } = history;
+		const { account, group } = initialHistory;
 		const batch = (await load<Pending>(pendingFile)) ?? { account, group, ids: [] };
 		if (batch.account !== account || batch.group !== group)
 			throw new TransferError("待发消息属于其他账号或群，请恢复原账号");
-		let cursor = history.tail;
+		let cursor = initialHistory.tail;
 		let sealed = batch.ids.length > 0;
 		if (!sealed) await fs.rm(zip, { force: true });
 		const state: Status = { token, pid: process.pid, phase: "运行中", pending: batch.ids.length };
@@ -84,14 +93,32 @@ async function serve(token: string, ready: string) {
 		await publish();
 		await writeFileAtomically(ready, "");
 		let quietAt = 0;
-		let checkAt = Date.now() + 15000;
+		let checkAt = performance.now() + 15000;
 		let uploaded = false;
 		const stop = stopFile(token);
 		while (!(await Bun.file(stop).exists())) {
 			try {
-				if (Date.now() >= checkAt) {
-					if (!(await clientPid(env))) throw new TransferError("等待 WeLink 恢复");
-					checkAt = Date.now() + 15000;
+				if (performance.now() >= checkAt) {
+					checkAt = performance.now() + 15000;
+					const pid = await clientPid(env);
+					if (!pid || pid !== client) {
+						history?.close();
+						history = undefined;
+					}
+					if (!pid) throw new TransferError("等待 WeLink 恢复");
+					if (!history) {
+						const reopened = await openHistory(key);
+						if (reopened.account !== account || reopened.group !== group) {
+							reopened.close();
+							throw new TransferError("WeLink 账号或群已变更，等待原账号和群恢复");
+						}
+						history = reopened;
+						client = pid;
+					}
+				}
+				if (!history) {
+					await Bun.sleep(1000);
+					continue;
 				}
 				state.error = undefined;
 				if (!sealed) {
@@ -142,7 +169,7 @@ async function serve(token: string, ready: string) {
 		await publish();
 		await fs.rm(stop, { force: true });
 	} finally {
-		history.close();
+		history?.close();
 	}
 }
 
@@ -152,36 +179,34 @@ async function manage(action: string | undefined) {
 	const worker = $env.OMP_YELLOW_INSTANCE;
 	if (action === "start" && worker && /^[a-f0-9-]{36}$/.test(worker)) {
 		const ready = path.join(dir, worker + ".ready");
-		const lock = tryAcquireFileLock(machine);
-		if (!lock) {
-			await writeFileAtomically(ready, busy);
-			return;
-		}
 		try {
-			const owner = tryAcquireFileLock(statusFile);
-			if (!owner) throw new TransferError(busy);
+			const lock = tryAcquireWeLinkLock(machine);
+			if (!lock) {
+				await writeFileAtomically(ready, busy);
+				return;
+			}
 			try {
-				await serve(worker, ready);
+				const owner = tryAcquireFileLock(stopFile(worker));
+				if (!owner) throw new TransferError(busy);
+				try {
+					const state: Status = { token: worker, pid: process.pid, phase: "正在启动", pending: 0 };
+					await writeFileAtomically(statusFile, JSON.stringify(state));
+					await serve(worker, ready);
+				} finally {
+					owner.release();
+				}
 			} finally {
-				owner.release();
+				lock.release();
 			}
 		} catch (e) {
 			await writeFileAtomically(ready, detail(e));
 			process.exitCode = 1;
-		} finally {
-			lock.release();
 		}
 		return;
 	}
-	const owned = isFileLockHeld(statusFile);
-	const state = await load<Status>(statusFile);
+	const { state, owned } = await readServiceStatus();
 	if (!owned && isFileLockHeld(machine)) {
 		if (action === "stop") throw new TransferError(busy + "，无法从当前账号停止");
-		console.log(busy);
-		return;
-	}
-	if (owned && !state) {
-		if (action === "stop") throw new TransferError("服务正在启动，请稍后重试");
 		console.log(busy);
 		return;
 	}
@@ -219,10 +244,11 @@ async function manage(action: string | undefined) {
 			console.log("服务未运行");
 			return;
 		}
-		await Bun.write(stopFile(state.token), "");
+		const stop = stopFile(state.token);
+		await Bun.write(stop, "");
 		console.log("正在停止，等待当前上传结束…");
 		for (let i = 0; i < 1100; i++) {
-			if (!isFileLockHeld(statusFile)) {
+			if (!isFileLockHeld(stop)) {
 				const pending = await load<Pending>(pendingFile);
 				console.log("已停止，保留 " + (pending?.ids.length ?? 0) + " 条待发消息");
 				return;

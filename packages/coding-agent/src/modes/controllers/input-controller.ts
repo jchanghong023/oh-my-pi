@@ -277,6 +277,7 @@ const WELINK_LOCAL_CONTROLS = new Set([
 	"session",
 	"settings",
 	"stats",
+	"switch",
 	"tree",
 	"usage",
 ]);
@@ -3381,7 +3382,7 @@ export class InputController {
 	 */
 	#withdrawQueuedMessages(options?: { forInterrupt?: boolean; currentText?: string }): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
-		this.ctx.yellowChat?.clear();
+		this.ctx.yellowChat?.clear?.();
 		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.forInterrupt });
 		// Messages typed while compacting live in `compactionQueuedMessages`, not the
 		// agent queue `clearQueue()` drains — but the pending bar shows the same

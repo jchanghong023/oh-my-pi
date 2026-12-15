@@ -1,8 +1,12 @@
-import { expect, it } from "bun:test";
+import { expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { openArchive } from "@oh-my-pi/pi-utils/ar";
+import * as locks from "@oh-my-pi/pi-utils/file-lock";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { messageZip, transferComplete } from "../src/welink/yellow-transfer";
+import { readServiceStatus } from "../src/commands/yellow-welink";
+import { tryAcquireWeLinkLock } from "../src/welink/yellow-history";
+import { messageZip, UploadConfirmation } from "../src/welink/yellow-transfer";
 
 it("keeps ordered text and cached images in one receiver-compatible batch without attaching arbitrary paths", async () => {
 	await using tmp = await TempDir.create();
@@ -57,14 +61,64 @@ it("packs the cached original and falls back to the referenced thumbnail when no
 	expect(decoder.decode((await archive.readFile("files/102_preview.png")).bytes)).toBe("preview");
 });
 
-it("does not acknowledge a different upload or a success before the target STOR", () => {
-	const target = "STOR omp_welink.zip\r\n";
-	const done = "226 Transfer complete.\r\n";
-	expect(transferComplete(done + target + "STOR other.zip\r\n" + done)).toBe(false);
-	expect(transferComplete(target + done)).toBe(true);
+it("reports access denial as contention only if a machine lease actually exists", async () => {
+	await using tmp = await TempDir.create();
+	const machine = path.join(tmp.path(), "machine");
+	const owner = locks.tryAcquireFileLock(machine);
+	if (!owner) throw new Error("Could not acquire test lease");
+	const denied = vi.spyOn(locks, "tryAcquireFileLock").mockImplementation(() => {
+		throw new Error("Access denied");
+	});
+	try {
+		expect(tryAcquireWeLinkLock(machine)).toBeNull();
+		owner.release();
+		expect(() => tryAcquireWeLinkLock(machine)).toThrow("Access denied");
+	} finally {
+		denied.mockRestore();
+		owner.release();
+	}
 });
 
-it("does not acknowledge the upload when 226 belongs to a directory listing", () => {
-	const log = "STOR omp_welink.zip\r\nMLSD\r\n150 Opening data connection.\r\n226 Transfer complete.\r\n";
-	expect(transferComplete(log)).toBe(false);
+it("does not recognize the previous status as owned while the next service initializes", async () => {
+	await using tmp = await TempDir.create();
+	const file = path.join(tmp.path(), "status.json");
+	await Bun.write(file, JSON.stringify({ token: "previous", pid: 11, phase: "已停止", pending: 0 }));
+	const lock = locks.tryAcquireFileLock(path.join(tmp.path(), "next.stop"));
+	if (!lock) throw new Error("Could not acquire a new service lease");
+	try {
+		expect((await readServiceStatus(file)).owned).toBe(false);
+		await Bun.write(file, JSON.stringify({ token: "next", pid: 12, phase: "正在启动", pending: 0 }));
+		expect(await readServiceStatus(file)).toMatchObject({ owned: true, state: { token: "next", pid: 12 } });
+	} finally {
+		lock.release();
+	}
+});
+
+it("does not acknowledge an old STOR, a different upload, or a directory listing", async () => {
+	await using tmp = await TempDir.create();
+	const file = path.join(tmp.path(), "log.txt");
+	const target = "STOR omp_welink.zip\r\n";
+	const done = "226 Transfer complete.\r\n";
+	const offset = await Bun.write(file, target);
+	const confirmation = new UploadConfirmation(offset);
+
+	await fs.appendFile(file, done + target + "STOR other.zip\r\n" + done + target + "ML");
+	expect(await confirmation.read(file)).toBe(false);
+	await fs.appendFile(file, "SD\r\n150 Opening data connection.\r\n" + done);
+	expect(await confirmation.read(file)).toBe(false);
+	await fs.appendFile(file, target + done);
+	expect(await confirmation.read(file)).toBe(true);
+});
+
+it("acknowledges after more than 2 MiB of new logs and across read and poll boundaries", async () => {
+	await using tmp = await TempDir.create();
+	const file = path.join(tmp.path(), "log.txt");
+	const noise = ("x".repeat(254) + "\r\n").repeat(8_200);
+	const boundary = 33 * 64 * 1024;
+	await Bun.write(file, noise + "x".repeat(boundary - noise.length - 5) + "\nSTOR omp_welink.zip\r\n226 Transfer com");
+	const confirmation = new UploadConfirmation(0);
+
+	expect(await confirmation.read(file)).toBe(false);
+	await fs.appendFile(file, "plete.\r\n");
+	expect(await confirmation.read(file)).toBe(true);
 });

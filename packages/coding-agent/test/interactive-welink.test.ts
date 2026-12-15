@@ -2,10 +2,13 @@ import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
 import * as transfer from "../src/welink/green-trans";
-import { startWeLink } from "../src/welink";
+import { mainChatSender, startWeLink } from "../src/welink";
+import { startYellowChat, watchFinalAnswers } from "../src/welink/yellow-chat";
 import { useModeHarness } from "./helpers/tcodingagen19";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 describe("WeLink main chat", () => {
 	const h = useModeHarness({
@@ -13,6 +16,19 @@ describe("WeLink main chat", () => {
 			authStorage.keys.setRuntime("anthropic", "test-key");
 		},
 	});
+	it("keeps /welink local from the first submission even when connection setup fails", async () => {
+		const mock = createMockModel({ responses: [{ content: ["unexpected model reply"] }] });
+		h.session.agent.streamFn = mock.stream;
+		await withEnv({ WELINK_DB_KEY: undefined }, () =>
+			h.mode.init({ suppressWelcomeIntro: true, beforeSubmitReady: () => startYellowChat(h.mode) }),
+		);
+		const warn = vi.spyOn(h.mode, "showWarning");
+		h.mode.composer.setText("/welink on");
+		h.term.press("enter");
+		await h.term.waitFor(() => warn.mock.calls.some(([message]) => message.includes("WELINK_DB_KEY")));
+		expect(mock.calls).toHaveLength(0);
+	});
+
 	it("keeps local queue requests in the editor during takeover without blocking controls", async () => {
 		const started = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
@@ -60,6 +76,12 @@ describe("WeLink main chat", () => {
 			await h.term.settle();
 			expect(h.mode.composer.text()).toBe("/settings unexpected");
 			expect(h.session.agent.peekSteeringQueue()).toHaveLength(0);
+
+			h.mode.composer.setText("/switch");
+			h.term.press("enter");
+			await h.term.waitFor(rows => rows.some(row => /switch model/i.test(row)));
+			h.term.press("escape");
+			await h.term.settle();
 
 			h.mode.composer.setText("/welink off");
 			h.term.press("enter");
@@ -116,6 +138,68 @@ describe("WeLink main chat", () => {
 		} finally {
 			finish.resolve();
 			await run;
+		}
+	});
+});
+
+describe("WeLink while main waits on background work", () => {
+	let jobs: AsyncJobManager;
+	const h = useModeHarness({
+		setup: ({ authStorage }) => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+		},
+		session: () => {
+			jobs = new AsyncJobManager({});
+			return { agentId: "Main", asyncJobManager: jobs };
+		},
+	});
+
+	it("wakes main with a literal steer and never replies with the answer cancelled by Esc", async () => {
+		const mock = createMockModel({
+			responses: [
+				{ content: ["Waiting for the job"] },
+				{ content: ["Still waiting"] },
+				{ content: ["Next answer"] },
+			],
+		});
+		h.session.agent.streamFn = mock.stream;
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const sent: string[] = [];
+		using answers = watchFinalAnswers(
+			h.session,
+			() => !!h.session.getAsyncJobSnapshot()?.running.length,
+			text => sent.push(text),
+		);
+		h.mode.yellowChat = {
+			on: true,
+			cancelAnswer: answers.cancel,
+			command: () => {
+				throw new Error("Remote control command ran");
+			},
+		};
+		const gate = Promise.withResolvers<string>();
+		jobs.register("bash", "background job", () => gate.promise, { ownerId: "Main" });
+		try {
+			await h.session.prompt("Start work");
+			await h.term.waitFor(() => h.mode.eventController.isAwaitingAsyncWork());
+			let admissions = 0;
+			await mainChatSender(h.mode, () => true)({ text: "/welink off", images: [] }, () => admissions++);
+			await h.term.waitFor(() => mock.calls.length === 2 && h.mode.eventController.isAwaitingAsyncWork());
+			expect(admissions).toBe(1);
+			expect(JSON.stringify(mock.calls[1].context.messages)).toContain("/welink off");
+			h.term.press("escape");
+			await h.term.waitFor(() => !h.session.isRunActive);
+			gate.resolve("finished");
+			await jobs.waitForAll();
+			await jobs.drainDeliveries();
+			await h.session.waitForRunEnd();
+			expect(sent).toEqual([]);
+			await h.session.prompt("Next request");
+			await h.session.waitForRunEnd();
+			expect(sent).toEqual(["Next answer"]);
+		} finally {
+			gate.resolve("finished");
+			await jobs.dispose();
 		}
 	});
 });
