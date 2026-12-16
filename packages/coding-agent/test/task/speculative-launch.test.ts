@@ -206,20 +206,11 @@ describe("task speculative launch", () => {
 		expect(manager.getJob("Alpha")!.status).toBe("completed");
 	});
 
-	it.each([
-		{
-			label: "contains duplicate names",
-			tasks: [
-				{ name: "Alpha", task: "Do A." },
-				{ name: "alpha", task: "dup" },
-			],
-		},
-		{ label: "changes after launch", tasks: [{ ...args.tasks[0], task: "Do something else." }, args.tasks[1]] },
-	])("discards prepared agents when the final call $label", async ({ label, tasks }) => {
+	it("discards prepared agents when the final call changes after launch", async () => {
 		const { session } = await openSession();
 		session.update(toolCall, alphaClosed);
-		const finalArgs = { ...args, tasks };
-		if (label === "changes after launch") expect(session.matchesFinalArgs(finalArgs)).toBe(false);
+		const finalArgs = { ...args, tasks: [{ ...args.tasks[0], task: "Do something else." }, args.tasks[1]] };
+		expect(session.matchesFinalArgs(finalArgs)).toBe(false);
 		session.finalize({ toolCall, args: finalArgs });
 
 		// Adopt with the streamed Alpha's planned params: `finalize` must have
@@ -334,9 +325,12 @@ describe("discarded speculative launch", () => {
 		session.update(toolCall, alphaClosed);
 		const adopted = await session.adopt([{ agent: "task", name: "Alpha", task: "Do A.", context: "ctx" }]);
 		const run = adopted.get(0)!;
-		expect(run.identity.agentId).toBe(ref.id);
+		expect(run.identity.agentId).toBe("Alpha-2");
 		run.discard("background job was not admitted");
 		await expect(run.result).rejects.toThrow("background job was not admitted");
+		const token = registry.reserveLaunch("Alpha-2");
+		expect(token).toBeDefined();
+		registry.releaseLaunch("Alpha-2", token!);
 
 		expect(registry.get("Alpha")).toBe(ref);
 		expect(ref.session).toBe(other.session);

@@ -10,9 +10,10 @@ import { isSessionIrcEnabled } from "../irc/messaging";
 import { ToolError } from "../tools/tool-errors";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
+import type { AgentLaunch } from "./output-manager";
 import {
+	allocateStructuredSubagentLaunch,
 	type EffectiveSubagentPolicy,
-	reserveStructuredSubagentId,
 	runStructuredSubagent,
 } from "./structured-subagent";
 import { type AgentProgress, oneLineLabel, type SingleResult, type TaskToolDetails } from "./task-details";
@@ -313,13 +314,17 @@ export class WorkPool {
 
 	async #spawn(item: WorkPoolItem): Promise<void> {
 		const index = this.#nextAgentIndex++;
-		const id = await reserveStructuredSubagentId(this.session, { label: `${this.name}-${index}` });
-		if (this.closed || item.status !== "queued") return;
+		const launch = await allocateStructuredSubagentLaunch(this.session, `${this.name}-${index}`);
+		if (this.closed || item.status !== "queued") {
+			launch.release();
+			return;
+		}
+		const { id } = launch;
 		const agent: WorkPoolAgent = { id, index, state: "running", queue: [item], turns: 0 };
 		item.agentId = id;
 		this.agents.push(agent);
 		this.#card("spawned", id, `[${item.id}] ${item.text}`);
-		this.#drain(agent);
+		this.#drain(agent, launch);
 	}
 
 	#nextBusy(): WorkPoolAgent | undefined {
@@ -335,9 +340,14 @@ export class WorkPool {
 		return undefined;
 	}
 
-	#drain(agent: WorkPoolAgent): void {
+	#drain(agent: WorkPoolAgent, launch?: AgentLaunch): void {
 		if (agent.queue.length === 0) {
-			agent.state = "idle";
+			if (launch) {
+				launch.release();
+				this.#retireWorker(agent);
+			} else {
+				agent.state = "idle";
+			}
 			this.#notifyDrained();
 			return;
 		}
@@ -357,9 +367,16 @@ export class WorkPool {
 		}
 		agent.state = "running";
 		this.batches.push(batch);
-		const message = this.#batchMessage(batch);
+		let message: string;
+		try {
+			message = this.#batchMessage(batch);
+		} catch (error) {
+			launch?.release();
+			this.#rejectBatch(agent, batch, error);
+			return;
+		}
 		if (agent.turns > 0) this.#card("batch", agent.id, message);
-		this.#startTurn(agent, batch, message);
+		this.#startTurn(agent, batch, message, launch);
 	}
 
 	#batchMessage(batch: WorkPoolBatch): string {
@@ -370,9 +387,10 @@ export class WorkPool {
 		});
 	}
 
-	#startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string): void {
+	#startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string, launch?: AgentLaunch): void {
 		const manager = this.session.asyncJobManager;
 		if (!manager) {
+			launch?.release();
 			this.#rejectBatch(
 				agent,
 				batch,
@@ -380,13 +398,13 @@ export class WorkPool {
 			);
 			return;
 		}
-		const workPoolYieldItems: WorkPoolYieldItem[] = batch.items.map((item, index) => ({
-			id: item.id,
-			index: index + 1,
-		}));
-		const outputSchema = buildWorkPoolOutputSchema(workPoolYieldItems);
 		let jobId: string;
 		try {
+			const workPoolYieldItems: WorkPoolYieldItem[] = batch.items.map((item, index) => ({
+				id: item.id,
+				index: index + 1,
+			}));
+			const outputSchema = buildWorkPoolOutputSchema(workPoolYieldItems);
 			jobId = manager.register(
 				"task",
 				batch.id,
@@ -396,7 +414,12 @@ export class WorkPool {
 						// transport failure lands here so the batch is not left running.
 						await markRunning();
 					} catch (error) {
+						launch?.release();
 						throw this.#rejectBatch(agent, batch, error);
+					}
+					if (launch && signal.aborted) {
+						launch.release();
+						throw this.#rejectBatch(agent, batch, signal.reason, "cancelled");
 					}
 					const onProgress = (progress: AgentProgress): void => {
 						if (progress.contextTokens !== undefined) agent.contextTokens = progress.contextTokens;
@@ -412,6 +435,9 @@ export class WorkPool {
 					let result: SingleResult;
 					try {
 						if (agent.turns === 0) {
+							const identity = { id: agent.id, launch };
+							const enableIrc = isSessionIrcEnabled(this.session);
+							launch = undefined;
 							const execution = await runStructuredSubagent({
 								session: this.session,
 								invocationKind: "eval",
@@ -419,14 +445,14 @@ export class WorkPool {
 								...(this.context ? { context: this.context } : {}),
 								agent: this.policy.agentName,
 								...(this.#model !== undefined ? { perCallModel: this.#model } : {}),
-								identity: { id: agent.id },
+								identity,
 								customTools: this.customTools,
 								outputSchema,
 								schemaMode: "strict",
 								workPoolYieldItems,
 								keepAlive: true,
 								retainArtifacts: true,
-								enableIrc: isSessionIrcEnabled(this.session),
+								enableIrc,
 								signal,
 								onProgress,
 							});
@@ -451,6 +477,7 @@ export class WorkPool {
 							});
 						}
 					} catch (error) {
+						launch?.release();
 						const output = error instanceof Error ? error.message : String(error);
 						return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output });
 					}
@@ -459,6 +486,7 @@ export class WorkPool {
 				{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
 			);
 		} catch (error) {
+			launch?.release();
 			this.#rejectBatch(agent, batch, error);
 			return;
 		}
@@ -468,12 +496,17 @@ export class WorkPool {
 	}
 
 	/** Admission never touched a worker's lifecycle or yield contract. */
-	#rejectBatch(agent: WorkPoolAgent, batch: WorkPoolBatch, error: unknown): Error {
+	#rejectBatch(
+		agent: WorkPoolAgent,
+		batch: WorkPoolBatch,
+		error: unknown,
+		status: "failed" | "cancelled" = "failed",
+	): Error {
 		const output = error instanceof Error ? error.message : String(error);
 		batch.admissionRejected = true;
-		batch.status = "failed";
+		batch.status = status;
 		batch.output = output;
-		for (const item of batch.items) item.status = "failed";
+		for (const item of batch.items) item.status = status;
 		agent.jobId = undefined;
 		// The worker's registry entry was never claimed by this batch. Leave it
 		// alone and dispatch any other pending items with a new reservation.

@@ -52,12 +52,12 @@ import { isBundledDeveloperTestAgent } from "./agents";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
-import { generateTaskName } from "./name-generator";
-import { AgentOutputManager } from "./output-manager";
+import type { AgentLaunch } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
 import {
+	allocateStructuredSubagentLaunch,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
@@ -371,17 +371,6 @@ function validateSpawnParams(
 			const modelError = validateModel(item, label, settings);
 			if (modelError) return modelError;
 		}
-		const seen = new Map<string, string>();
-		for (const item of tasks) {
-			const name = item.name?.trim();
-			if (!name) continue;
-			const key = name.toLowerCase();
-			const existing = seen.get(key);
-			if (existing !== undefined) {
-				return `Duplicate task name ${existing === name ? `\`${name}\`` : `\`${existing}\` / \`${name}\``}. Provided names must be unique within a call (case-insensitive).`;
-			}
-			seen.set(key, name);
-		}
 		if (typeof params.context !== "string" || params.context.trim() === "") {
 			return "Missing `context`. Provide the shared background for this batch — goal, constraints, and any contract the tasks share.";
 		}
@@ -523,7 +512,7 @@ interface SyncSpawnRef {
 	item: TaskItem;
 	index: number;
 	run?: SpawnRun;
-	preAllocatedId?: string;
+	launch?: AgentLaunch;
 }
 
 /** Merged view of a sync spawn set's payloads: joined text plus flattened results/usage/paths. */
@@ -1013,32 +1002,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return resolveSpawnPolicy(this.session.getSessionSpawns()).defaultAgent;
 	}
 
-	/** Session-retained id allocator; async ids are claimed before job registration. */
-	#outputManager(): AgentOutputManager {
-		let manager = this.session.agentOutputManager;
-		if (!manager) {
-			manager = new AgentOutputManager(this.session.getArtifactsDir ?? (() => null), {
-				settings: this.session.settings,
-				sessionStorage: this.session.sessionManager?.getStorage?.(),
-			});
-			this.session.agentOutputManager = manager;
-		}
-		return manager;
-	}
-
 	/** Start one spawn's subagent run behind the session semaphore. */
 	#launch(spawn: {
 		toolCallId: string;
 		params: TaskParams;
 		index: number;
-		agentId?: string;
+		launch?: AgentLaunch;
 		detached: boolean;
 	}): SpawnRun {
-		const { agentId } = spawn;
+		const agentId = spawn.launch?.id;
 		let registeredRef: AgentRef | undefined;
 		const onWakeJob =
 			spawn.detached && agentId ? (update: WakeJobUpdate) => this.#wakeJobSinks.get(agentId)?.(update) : undefined;
-		return new SpawnRun(
+		const started = new SpawnRun(
 			this.#permit,
 			run =>
 				this.#runSpawn(
@@ -1046,7 +1022,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.params,
 					run.signal,
 					run.onUpdate,
-					agentId,
+					spawn.launch,
 					spawn.index,
 					spawn.detached,
 					run.timing,
@@ -1062,6 +1038,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (registeredRef) await this.#retireDiscarded(registeredRef);
 			},
 		);
+		// Permit/admission cancellation can settle a run before structured execution takes over.
+		if (spawn.launch) {
+			const release = () => spawn.launch?.release();
+			void started.result.then(release, release);
+		}
+		return started;
 	}
 
 	/**
@@ -1099,9 +1081,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			return undefined;
 		}
 		const detached = this.session.asyncJobManager !== undefined && !blocking;
-		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
-		if (signal.aborted) return undefined;
-		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
+		const launch = await allocateStructuredSubagentLaunch(this.session, spawn.name);
+		if (signal.aborted) {
+			launch.release();
+			return undefined;
+		}
+		return this.#launch({ toolCallId, params: spawn, index, launch, detached });
 	}
 
 	#getSpawnSemaphore(): Semaphore {
@@ -1306,26 +1291,31 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						this.session.getSessionSpawns?.() ?? "*",
 					),
 				});
-		const outputManager = this.#outputManager();
 		const callStartedAt = Date.now();
+		using pending = new DisposableStack();
 		const spawns: Array<{
 			agentId: string;
+			launch?: AgentLaunch;
 			item: TaskItem;
 			index: number;
 			blocking: boolean;
 			run: SpawnRun | undefined;
 			progress: AgentProgress;
 		}> = [];
+		pending.defer(() => {
+			for (const spawn of spawns) spawn.launch?.release();
+		});
 		for (const [index, item] of spawnItems.entries()) {
 			const agentType = resolvedAgents[index]!;
 			const policy = policies[index]!;
 			const agentSource = policy.agent.source;
 			const run = adopted.get(index);
-			const agentId =
-				run?.identity.agentId ?? (await outputManager.allocate(item.name?.trim() || generateTaskName()));
+			const launch = run ? undefined : await allocateStructuredSubagentLaunch(this.session, item.name);
+			const agentId = run?.identity.agentId ?? launch!.id;
 			const assignment = spawnAssignment(item);
 			spawns.push({
 				agentId,
+				launch,
 				item,
 				index,
 				blocking: itemBlocking[index],
@@ -1399,12 +1389,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					toolCallId,
 					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
 					agentId: spawn.agentId,
+					launch: spawn.launch,
 					run: spawn.run,
 					progress: spawn.progress,
 					ircEnabled,
 					buildDetails: buildAsyncDetails,
 					onUpdate,
 				});
+				spawn.launch = undefined; // The detached job now owns the reservation.
 				if (started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
 				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
@@ -1518,7 +1510,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			spawns: syncSpawns.map(spawn => ({
 				item: spawn.item,
 				index: spawn.index,
-				preAllocatedId: spawn.agentId,
+				launch: spawn.launch,
 				run: spawn.run,
 			})),
 			onItemProgress: onUpdate
@@ -1610,6 +1602,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		toolCallId: string;
 		spawnParams: TaskParams;
 		agentId: string;
+		launch?: AgentLaunch;
 		/** Run already started while the call streamed; the job adopts it instead of launching. */
 		run?: SpawnRun;
 		progress: AgentProgress;
@@ -1697,7 +1690,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					toolCallId,
 					params: spawnParams,
 					index: progress.index,
-					agentId,
+					launch: options.launch,
 					detached: true,
 				}));
 				activeRun.attach({
@@ -1829,6 +1822,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// queued, or failed before its session opened) never takes the messages
 		// held for it; drop them so none reach a later agent of the same id.
 		const dropHeld = () => {
+			if (!spawnRun) options.launch?.release();
 			if (AgentRegistry.global().get(agentId)) return;
 			const bus = IrcBus.existing();
 			let held = bus?.take(agentId);
@@ -1861,7 +1855,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					toolCallId,
 					params: spawnParamsFor(params, spawn.item, defaultAgent),
 					index: spawn.index,
-					agentId: spawn.preAllocatedId,
+					launch: spawn.launch,
 					detached: false,
 				});
 			run.attach({ signal, onUpdate });
@@ -1914,7 +1908,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	/**
 	 * Run a set of spawns to completion inline, bounded by the session spawn
-	 * semaphore. `preAllocatedId` reuses an id claimed up front (mixed calls);
+	 * semaphore. `launch` reuses an id claimed up front (mixed calls);
 	 * `index` is each item's position in the original call so progress rows and
 	 * merged results keep stable ordering. Per-item progress snapshots flow
 	 * through `onItemProgress`. Returns per-spawn payloads in input order;
@@ -1939,7 +1933,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						toolCallId,
 						params: spawnParamsFor(params, spawn.item, defaultAgent),
 						index: spawn.index,
-						agentId: spawn.preAllocatedId,
+						launch: spawn.launch,
 						detached: false,
 					});
 				run.attach({
@@ -1988,7 +1982,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		params: TaskParams,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
-		preAllocatedId?: string,
+		launch?: AgentLaunch,
 		spawnIndex = 0,
 		detached = false,
 		launchTiming?: { invokedAt: number; acquiredAt: number },
@@ -2023,7 +2017,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					: {}),
 				// `name` is the spawn handle: keep it for id allocation when this
 				// path did not pre-reserve one. Do not treat it as a HUD description.
-				identity: { id: preAllocatedId, label: params.name },
+				identity: { id: launch?.id, launch, label: params.name },
 				index: spawnIndex,
 				parentToolCallId: toolCallId,
 				detached,

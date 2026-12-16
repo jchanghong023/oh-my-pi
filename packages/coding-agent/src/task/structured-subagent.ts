@@ -66,7 +66,7 @@ import {
 	renderIsolationSummary,
 	runIsolatedSubprocess,
 } from "./isolation-runner";
-import { AgentOutputManager } from "./output-manager";
+import { type AgentLaunch, AgentOutputManager, allocateLaunch } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
 import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
@@ -119,8 +119,10 @@ export interface StructuredSubagentIsolationControls {
 
 /** Identity and presentation metadata supplied by the calling surface. */
 export interface StructuredSubagentIdentity {
-	/** A previously reserved output/registry id. */
+	/** An exact id when no new name should be allocated. */
 	id?: string;
+	/** A preallocated launch, owned by the runner as soon as it is called. */
+	launch?: AgentLaunch;
 	/** Stable user-facing label used when allocating a new id. */
 	label?: string;
 }
@@ -685,20 +687,25 @@ async function applySpawnHook(
 	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
 }
 
-/** Reserve a session-global agent id only after preflight has succeeded. */
+function outputManagerFor(session: ToolSession): AgentOutputManager {
+	session.agentOutputManager ??= new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
+		sessionStorage: session.sessionManager?.getStorage?.(),
+		settings: session.settings,
+	});
+	return session.agentOutputManager;
+}
+
+/** Reserve only a session-local output id, without starting an agent or holding a launch token. */
 export async function reserveStructuredSubagentId(
 	session: ToolSession,
 	identity: StructuredSubagentIdentity | undefined,
 ): Promise<string> {
-	if (identity?.id) return identity.id;
-	const manager =
-		session.agentOutputManager ??
-		new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
-			sessionStorage: session.sessionManager?.getStorage?.(),
-			settings: session.settings,
-		});
-	session.agentOutputManager ??= manager;
-	return manager.allocate(identity?.label);
+	return identity?.id || outputManagerFor(session).allocate(identity?.label);
+}
+
+/** Allocate and reserve a new id in the registry used by the executor. */
+export function allocateStructuredSubagentLaunch(session: ToolSession, name: string | undefined): Promise<AgentLaunch> {
+	return allocateLaunch(outputManagerFor(session), name);
 }
 
 interface ArtifactLease {
@@ -1024,8 +1031,16 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
-	const lease = await leaseArtifacts(request.session, request.invocationKind);
+	let launch = request.identity?.launch;
+	let policy: EffectiveSubagentPolicy;
+	let lease: ArtifactLease;
+	try {
+		policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
+		lease = await leaseArtifacts(request.session, request.invocationKind);
+	} catch (error) {
+		launch?.release();
+		throw error;
+	}
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
@@ -1042,12 +1057,17 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			? (result: SingleResult) => request.session.recordEvalSubagentUsage?.(result.usage?.output ?? 0)
 			: undefined;
 	try {
-		const id = await reserveStructuredSubagentId(request.session, {
-			...request.identity,
-			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
-		});
+		let id = request.identity?.id || launch?.id;
+		if (!id) {
+			launch = await allocateStructuredSubagentLaunch(
+				request.session,
+				request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
+			);
+			id = launch.id;
+		}
 		await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+		baseOptions.launchReservation = launch?.token;
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
@@ -1180,20 +1200,25 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			await fs.rm(lease.artifactsDir, { recursive: true, force: true });
 			lease.unregister?.();
 		};
-		if (shouldCleanup) {
-			if (deferredCleanup) {
-				trackLateCleanup(deferredCleanup.then(cleanupArtifacts), {
-					resource: "artifacts",
-					artifactsDir: lease.artifactsDir,
-				});
-			} else {
-				await cleanupArtifacts();
+		try {
+			if (shouldCleanup) {
+				if (deferredCleanup) {
+					deferredCleanup = deferredCleanup.finally(cleanupArtifacts);
+					trackLateCleanup(deferredCleanup, {
+						resource: "artifacts",
+						artifactsDir: lease.artifactsDir,
+					});
+				} else {
+					await cleanupArtifacts();
+				}
+			} else if (lease.temporary && request.onArtifactsRetained) {
+				// Retained rather than cleaned up now: the caller (e.g. an async
+				// job body) owns disposing it once the retained handle is no
+				// longer needed, instead of it leaking for the process lifetime.
+				request.onArtifactsRetained(cleanupArtifacts);
 			}
-		} else if (lease.temporary && request.onArtifactsRetained) {
-			// Retained rather than cleaned up now: the caller (e.g. an async
-			// job body) owns disposing it once the retained handle is no
-			// longer needed, instead of it leaking for the process lifetime.
-			request.onArtifactsRetained(cleanupArtifacts);
+		} finally {
+			launch?.release(deferredCleanup);
 		}
 	}
 }

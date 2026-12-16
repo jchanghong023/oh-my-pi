@@ -7,7 +7,7 @@
  *    directly. The stale `schema` field is never accepted.
  * 2. Shape validation rejects stale `schema`, `tasks`/`context` while batch
  *    is disabled, top-level `task` in batch calls, empty/invalid items,
- *    duplicate names, and a missing shared `context`.
+ *    and a missing shared `context`.
  * 3. A managed batch registers one job per nonblocking item.
  *    Both modes forward the shared `context`; the flat form stays accepted at
  *    runtime for internal callers.
@@ -224,10 +224,6 @@ describe("task.batch validation", () => {
 	beforeEach(() => mockDiscovery());
 
 	const stale = { agent: "task", task: "Work.", schema: "{}" };
-	const dupes = [
-		{ name: "Anna", task: "A." },
-		{ name: "anna", task: "B." },
-	];
 	it.each([
 		[false, stale, "uses `outputSchema`"],
 		[true, stale, "uses `outputSchema`"],
@@ -238,7 +234,6 @@ describe("task.batch validation", () => {
 		[true, { tasks: [{ task: "Work." }, { name: "Beta" }] }, "Task 2 (`Beta`) is missing `task`"],
 		[true, { context: "S.", tasks: "not a JSON array" }, "not a JSON string"],
 		[true, { tasks: [{ task: "Work." }] }, "Missing `context`"],
-		[true, { tasks: dupes }, "Duplicate task name"],
 	])("with task.batch %p, rejects %j: %s", async (batch, params, message) => {
 		const tool = await taskTool({ "task.batch": batch });
 		expect(firstText(await tool.execute("tool-call", params))).toContain(message);
@@ -446,17 +441,17 @@ describe("task.batch spawning", () => {
 			context: "# Goal\nShared background.",
 			tasks: [
 				{ name: "Alpha", task: "Do A.", outputSchema: alphaSchema, schemaMode: "strict" },
-				{ name: "Beta", task: "Do B.", outputSchema: betaSchema, schemaMode: "permissive" },
+				{ name: "alpha", task: "Do B.", outputSchema: betaSchema, schemaMode: "permissive" },
 			],
 		} as TaskParams);
 
 		const text = firstText(result);
 		expect(text).toContain("Spawned 2 background agents");
 		expect(text).toContain("- `Alpha`");
-		expect(text).toContain("- `Beta`");
-		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha", "Beta"]);
+		expect(text).toContain("- `alpha-2`");
+		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha", "alpha-2"]);
 		expect(result.details?.async?.state).toBe("running");
-		await Promise.all([manager.getJob("Alpha")?.promise, manager.getJob("Beta")?.promise]);
+		await Promise.all([manager.getJob("Alpha")?.promise, manager.getJob("alpha-2")?.promise]);
 
 		expect(spawns).toHaveLength(2);
 		const shared = {
@@ -471,7 +466,7 @@ describe("task.batch spawning", () => {
 			outputSchema: alphaSchema,
 			outputSchemaMode: "strict",
 		});
-		expect(spawns.byId("Beta")).toMatchObject({
+		expect(spawns.byId("alpha-2")).toMatchObject({
 			...shared,
 			assignment: "Do B.",
 			outputSchema: betaSchema,

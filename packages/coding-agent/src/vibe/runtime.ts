@@ -39,7 +39,7 @@ import { SessionManager, SessionPersistenceIndeterminateError } from "../session
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess, softRequestBudgetFor } from "../task/executor";
-import { AgentOutputManager } from "../task/output-manager";
+import { type AgentLaunch, AgentOutputManager, allocateLaunch } from "../task/output-manager";
 import { isReadOnlyAgent } from "../task/read-only-policy";
 import { spawnRootSessionId } from "../task/root-session";
 import { type AgentDefinition } from "../task/types";
@@ -982,47 +982,50 @@ export class VibeSessionRegistry {
 			});
 		}
 		const reservedIds = this.#persistedIds(session, scope);
+		// Keep the allocator's case-insensitive protection for already registered IDs.
 		for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
 		await session.agentOutputManager.reserve(reservedIds);
-		let id = await session.agentOutputManager.allocate(args.name);
-		// The output allocator and executor are separate; another scope may be between them.
-		while (AgentRegistry.global().get(id) || this.#hasLiveWorkerId(id)) {
-			id = await session.agentOutputManager.allocate(args.name);
+		let launch = await allocateLaunch(session.agentOutputManager, args.name);
+		while (this.#hasLiveWorkerId(launch.id)) {
+			launch.release();
+			launch = await allocateLaunch(session.agentOutputManager, args.name);
 		}
-		const parentSessionFile = scope.parentSessionFile;
-		const childSessionName = `${id}.jsonl`;
-		const childSessionFile = parentSessionFile
-			? path.resolve(parentSessionFile.slice(0, -6), childSessionName)
-			: undefined;
-		const createdAt = Date.now();
-		const record: VibeRecord = {
-			id,
-			cli: args.cli,
-			documentResearch,
-			ownerId: scope.ownerId,
-			parentSessionId: scope.parentSessionId,
-			parentSessionFile,
-			parentSessionKey: scope.parentSessionKey ?? session.getAgentSession?.()?.instanceKey,
-			childSessionFile,
-			sessionStorage: childSessionFile ? customSessionStorage(session.sessionManager?.getStorage?.()) : undefined,
-			agent,
-			modelOverride,
-			modelRole,
-			state: "starting",
-			createdAt,
-			lastActivityAt: createdAt,
-			queue: [],
-			turnCount: 0,
-			killed: false,
-			suspended: false,
-			terminalPersisted: false,
-		};
+		const { id } = launch;
 		const key = scopeKey(scope, id);
-		this.#records.set(key, record);
-		let spawnPersisted = false;
+		let record: VibeRecord | undefined;
+		let handedOff = false;
 		try {
+			const parentSessionFile = scope.parentSessionFile;
+			const childSessionName = `${id}.jsonl`;
+			const childSessionFile = parentSessionFile
+				? path.resolve(parentSessionFile.slice(0, -6), childSessionName)
+				: undefined;
+			const createdAt = Date.now();
+			record = {
+				id,
+				cli: args.cli,
+				documentResearch,
+				ownerId: scope.ownerId,
+				parentSessionId: scope.parentSessionId,
+				parentSessionFile,
+				parentSessionKey: scope.parentSessionKey ?? session.getAgentSession?.()?.instanceKey,
+				childSessionFile,
+				sessionStorage: childSessionFile ? customSessionStorage(session.sessionManager?.getStorage?.()) : undefined,
+				agent,
+				modelOverride,
+				modelRole,
+				state: "starting",
+				createdAt,
+				lastActivityAt: createdAt,
+				queue: [],
+				turnCount: 0,
+				killed: false,
+				suspended: false,
+				terminalPersisted: false,
+			};
+			this.#records.set(key, record);
 			if (childSessionFile) {
-				spawnPersisted = await this.#appendLifecycleEvent(
+				const spawnPersisted = await this.#appendLifecycleEvent(
 					session,
 					{
 						...this.#eventBase(record),
@@ -1036,14 +1039,16 @@ export class VibeSessionRegistry {
 				);
 				if (!spawnPersisted) throw new ToolError("Vibe parent session changed before the worker could start.");
 			}
-			const jobId = this.#registerTurnJob(session, manager, record, args.prompt, { first: true });
+			const jobId = this.#registerTurnJob(session, manager, record, args.prompt, launch);
+			handedOff = true;
 			return { id, jobId };
 		} catch (error) {
+			if (!record) throw error;
 			record.killed = true;
 			record.state = "dead";
 			record.lastActivityAt = Date.now();
 			record.lastActivity = "spawn failed";
-			if (childSessionFile) {
+			if (record.childSessionFile) {
 				// A rejected terminal write leaves this dead record in the map so mode exit can retry it.
 				record.terminalPersisted = await this.#appendTombstone(session, record, "spawn-failed");
 				if (!record.terminalPersisted) {
@@ -1052,6 +1057,8 @@ export class VibeSessionRegistry {
 			}
 			this.#records.delete(key);
 			throw error;
+		} finally {
+			if (!handedOff) launch.release();
 		}
 	}
 
@@ -1091,7 +1098,7 @@ export class VibeSessionRegistry {
 		}
 
 		const manager = this.#manager(session);
-		const jobId = this.#registerTurnJob(session, manager, record, message, { first: false });
+		const jobId = this.#registerTurnJob(session, manager, record, message);
 		return { id: record.id, mode: "turn", jobId };
 	}
 
@@ -1612,7 +1619,7 @@ export class VibeSessionRegistry {
 		manager: AsyncJobManagerApi,
 		record: VibeRecord,
 		message: string,
-		options: { first: boolean },
+		launch?: AgentLaunch,
 	): string {
 		const turnIndex = record.turnCount + 1;
 		const turn: VibeTurn = {
@@ -1646,6 +1653,7 @@ export class VibeSessionRegistry {
 				record.state = "running";
 				record.turnCount = turnIndex;
 				record.lastActivityAt = Date.now();
+				let pendingCleanup: Promise<void> | undefined;
 				try {
 					const turnStartedPersisted = await this.#appendLifecycleEvent(
 						session,
@@ -1659,8 +1667,14 @@ export class VibeSessionRegistry {
 					if (record.childSessionFile && !turnStartedPersisted) {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before its turn started.`);
 					}
-					const result = options.first
-						? await runSubprocess(await this.#buildSpawnOptions(session, record, message, signal, onProgress))
+					const result = launch
+						? await runSubprocess({
+								...(await this.#buildSpawnOptions(session, record, message, signal, onProgress)),
+								launchReservation: launch.token,
+								onCleanupDeferred: completion => {
+									pendingCleanup = completion;
+								},
+							})
 						: await runSubagentFollowUpTurn({
 								id: record.id,
 								agent: record.agent,
@@ -1683,6 +1697,8 @@ export class VibeSessionRegistry {
 					throw new VibeTurnError(
 						`[vibe:${record.id} cli=${record.cli} turn=${turnIndex}] turn failed: ${reason}`,
 					);
+				} finally {
+					launch?.release(pendingCleanup);
 				}
 			},
 			{ id: `${record.id}-t${turnIndex}`, agentId: record.id, ownerId: record.ownerId },
@@ -1755,7 +1771,7 @@ export class VibeSessionRegistry {
 		if (record.queue.length === 0) return;
 		const nextMessage = record.queue.splice(0, record.queue.length).join("\n\n");
 		try {
-			this.#registerTurnJob(session, manager, record, nextMessage, { first: false });
+			this.#registerTurnJob(session, manager, record, nextMessage);
 		} catch (error) {
 			// Leave the messages recoverable: a later vibe_send flushes again.
 			record.queue.unshift(nextMessage);

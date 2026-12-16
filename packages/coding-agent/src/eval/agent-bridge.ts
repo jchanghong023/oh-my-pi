@@ -5,11 +5,12 @@ import { type } from "@oh-my-pi/omptype";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
+import type { AgentLaunch } from "../task/output-manager";
 import {
+	allocateStructuredSubagentLaunch,
 	buildStructuredSubagentRecoveryHint,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
-	reserveStructuredSubagentId,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
 	StructuredSubagentError,
@@ -194,6 +195,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		? createEvalCustomTools(options.session, await describeEvalTools(options.session, parsed.tools, options.signal))
 		: undefined;
 
+	let pendingLaunch: AgentLaunch | undefined;
 	try {
 		const policy = await resolveEffectiveSubagentPolicy({
 			session: options.session,
@@ -210,15 +212,19 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		if (!manager) {
 			throw new ToolError("agent() needs the session's async job manager; unavailable here");
 		}
-		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
+		const launch = await allocateStructuredSubagentLaunch(options.session, parsed.label);
+		const { id } = launch;
+		pendingLaunch = launch;
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		manager.register(
 			"task",
 			id,
 			async ({ signal, reportProgress, markRunning }) => {
-				await markRunning();
 				let latestProgress: AgentProgress | undefined;
 				try {
+					await markRunning();
+					signal.throwIfAborted();
+					pendingLaunch = undefined;
 					const execution = await runStructuredSubagent({
 						session: options.session,
 						invocationKind: "eval",
@@ -227,7 +233,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
 						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
-						identity: { id, label: parsed.label },
+						identity: { id, launch, label: parsed.label },
 						...(isolation ? { isolation } : {}),
 						...(customTools ? { customTools } : {}),
 						retainArtifacts: true,
@@ -247,12 +253,17 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 				} catch (error) {
 					if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
 					throw error;
+				} finally {
+					pendingLaunch?.release();
+					pendingLaunch = undefined;
 				}
 			},
 			{ id, agentId: id, ownerId },
 		);
 		return { id, agent: policy.agentName };
 	} catch (error) {
+		pendingLaunch?.release();
+		pendingLaunch = undefined;
 		if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
 		throw error;
 	}

@@ -9,7 +9,7 @@ import { cfgLspShared } from "../lsp/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { discoverAuthStorage } from "../sdk";
 import { SessionManager } from "../session/session-manager";
-import { reserveStructuredSubagentId, runStructuredSubagent } from "../task/structured-subagent";
+import { allocateStructuredSubagentLaunch, runStructuredSubagent } from "../task/structured-subagent";
 import type { AgentProgress } from "../task/task-details";
 import type { ToolSession } from "../tools";
 import { EventBus } from "../utils/event-bus";
@@ -154,18 +154,22 @@ export async function createCleanseAgentRuntime(options: {
 				weight: assignment.weight,
 				files: assignment.groups.map(group => group.file ?? "<project>"),
 			});
-			const name = `CleanseA${context.worker}`;
-			options.hooks?.onStart?.(name, assignment);
-			const agentId = await reserveStructuredSubagentId(toolSession, { label: name });
-			workerAgentIds.set(context.worker, agentId);
+			const label = `CleanseA${context.worker}`;
+			const launch = await allocateStructuredSubagentLaunch(toolSession, label);
+			const name = launch.id;
+			let handedOff = false;
 			try {
+				options.hooks?.onStart?.(name, assignment);
+				workerAgentIds.set(context.worker, name);
+				const renderedAssignment = renderAssignment(assignment, context.peers, context.worker, context.checkers);
+				handedOff = true;
 				const result = await runStructuredSubagent({
 					session: toolSession,
 					invocationKind: "task",
-					assignment: renderAssignment(assignment, context.peers, context.worker, context.checkers),
+					assignment: renderedAssignment,
 					agent: "sonic",
 					model: modelSelector,
-					identity: { id: agentId, label: name },
+					identity: { id: name, launch, label },
 					index: assignment.index,
 					enableLsp: true,
 					enableIrc: true,
@@ -191,6 +195,7 @@ export async function createCleanseAgentRuntime(options: {
 				options.hooks?.onFinish?.(outcome, assignment);
 				return outcome;
 			} finally {
+				if (!handedOff) launch.release();
 				workerAgentIds.delete(context.worker);
 			}
 		},

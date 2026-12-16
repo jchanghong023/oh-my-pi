@@ -21,7 +21,7 @@ import {
 	recordMCPToolGrants,
 } from "../../task/executor";
 import { generateTaskName } from "../../task/name-generator";
-import { AgentOutputManager } from "../../task/output-manager";
+import { AgentOutputManager, allocateLaunch } from "../../task/output-manager";
 import type { AgentDefinition, SubagentRunEnd } from "../../task/types";
 import { cleanTinyMessage, formatTitleConversationContext, MAX_TINY_MESSAGE_CHARS } from "../../tiny/message-preproc";
 import { isDocumentMode } from "../../tools/plan-mode-guard";
@@ -249,15 +249,18 @@ export class TanCommandController {
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
 
-		// The clone's transcript nests beside the parent's task subagents, so its id
-		// comes from the same allocator; registry ids cover agents not yet on disk.
+		// The clone's transcript nests beside the parent's task subagents, so share
+		// their allocator and launch reservation before forking or publishing the ID.
 		const name = (await naming) ?? generateTaskName();
 		const ids =
 			session.agentOutputManager ?? new AgentOutputManager(() => sessionDir, { settings: this.ctx.settings });
-		await ids.reserve(agentRegistry.list().map(ref => ref.id));
-		const cloneId = await ids.allocate(name);
+		const launch = await allocateLaunch(ids, name, agentRegistry);
+		const { id: cloneId } = launch;
 		// Naming and ID allocation can yield while the parent enters a document mode.
-		if (this.#blockedByDocumentMode(session)) return false;
+		if (this.#blockedByDocumentMode(session)) {
+			launch.release();
+			return false;
+		}
 
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
 
@@ -288,24 +291,24 @@ export class TanCommandController {
 				"task",
 				label,
 				async ({ signal }) => {
-					if (signal.aborted) throw new Error("Aborted before execution");
-
 					let clone: AgentSession | undefined;
 					// Reports the run to the tray, HUD and agent hub; the job below delivers its result.
 					let observed: ObservedSubagentRun | undefined;
 					// A run that throws without being aborted failed.
 					let ended: SubagentRunEnd = "failed";
-					// Mint proxies at clone time (not dispatch time) and subscribe first,
-					// so the clone follows MCP reloads for its whole run. A fork of the owner
-					// starts from the owner's view, so it renders the owner's exact tools; its
-					// close keeps the view's grants on the tan's record, where its revive reads them.
-					const mcpFollower = mcpManager
-						? followMCPTools(mcpManager, {
-								scope: cloneManager.getSessionId(),
-								onClose: recordMCPToolGrants(cloneId),
-							})
-						: undefined;
 					try {
+						if (signal.aborted) throw new Error("Aborted before execution");
+
+						// Mint proxies at clone time (not dispatch time) and subscribe first,
+						// so the clone follows MCP reloads for its whole run. A fork of the owner
+						// starts from the owner's view, so it renders the owner's exact tools; its
+						// close keeps the view's grants on the tan's record, where its revive reads them.
+						const mcpFollower = mcpManager
+							? followMCPTools(mcpManager, {
+									scope: cloneManager.getSessionId(),
+									onClose: recordMCPToolGrants(cloneId),
+								})
+							: undefined;
 						try {
 							const created = await sdk.createAgentSession({
 								cwd,
@@ -507,27 +510,36 @@ export class TanCommandController {
 						// skips its unregister, then null the disposed session so the hub
 						// treats it as a transcript-only parked agent. An aborted tan is
 						// terminal — let dispose unregister it.
-						if (clone) {
-							observed?.end(signal.aborted ? "aborted" : ended);
-							if (signal.aborted) {
-								agentRegistry.setStatus(cloneId, "aborted");
-								await clone.dispose();
-							} else {
-								agentRegistry.setStatus(cloneId, "parked");
-								await clone.dispose();
-								agentRegistry.detachSession(cloneId);
-							}
+						const finished = clone;
+						if (finished) {
+							const cleanup = (async () => {
+								observed?.end(signal.aborted ? "aborted" : ended);
+								if (signal.aborted) {
+									agentRegistry.setStatus(cloneId, "aborted");
+									await finished.dispose();
+								} else {
+									agentRegistry.setStatus(cloneId, "parked");
+									await finished.dispose();
+									agentRegistry.detachSession(cloneId);
+								}
+							})();
+							launch.release(cleanup);
+							await cleanup;
+						} else {
+							launch.release();
 						}
 					}
 				},
 				{ ownerId, agentId: cloneId, request: trimmedWork, startTime },
 			);
-			card.start(cloneId);
 		} catch (error) {
-			if (cloneFile) await removeCloneSession(cloneFile);
+			const cleanup = removeCloneSession(cloneFile);
+			launch.release(cleanup);
+			await cleanup;
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return false;
 		}
+		card.start(cloneId);
 
 		// A breadcrumb for the user only. Kept out of the model's context: shown the
 		// user's work mid-turn, the agent reads it as an instruction or as its own job.

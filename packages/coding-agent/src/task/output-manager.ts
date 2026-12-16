@@ -16,6 +16,8 @@ import * as path from "node:path";
 import { isWindowsReservedBasename } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_STEM, JSONL_SUFFIX } from "../advisor/transcript-names";
 import type { Settings } from "../config/settings";
+import { releaseLaunchAfter } from "../registry/agent-lifecycle";
+import { AgentRegistry } from "../registry/agent-registry";
 import { RESERVED_AGENT_IDS } from "../session/artifacts-dir-entries";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { generateTaskName, sanitizeAgentId } from "./name-generator";
@@ -175,5 +177,41 @@ export class AgentOutputManager {
 		const name = sanitizeAgentId(id) ?? generateTaskName();
 		const usePrefix = /^\d+$/.test(name) && this.#settings && cfgTaskCrossInstance.get(this.#settings);
 		return this.#allocateUnique(usePrefix ? `Agent${name}` : name);
+	}
+}
+
+export interface AgentLaunch {
+	id: string;
+	token: string;
+	release(pending?: Promise<unknown>): void;
+}
+
+/** Only for fresh names. Reserve before publishing the id, including on worker threads. */
+export async function allocateLaunch(
+	manager: AgentOutputManager,
+	name: string | undefined,
+	registry = AgentRegistry.global(),
+): Promise<AgentLaunch> {
+	const base = sanitizeAgentId(name) ?? generateTaskName();
+	for (;;) {
+		const id = await manager.allocate(base);
+		const token = registry.reserveLaunch(id);
+		if (token === undefined) continue;
+		// Exact-id launches can reclaim dead parked refs. A preferred name never needs to.
+		if (registry.get(id)) {
+			registry.releaseLaunch(id, token);
+			continue;
+		}
+		let released = false;
+		return {
+			id,
+			token,
+			release(pending) {
+				// A queued run's fallback cleanup must not shorten deferred executor cleanup.
+				if (released) return;
+				released = true;
+				releaseLaunchAfter(registry, id, token, pending);
+			},
+		};
 	}
 }

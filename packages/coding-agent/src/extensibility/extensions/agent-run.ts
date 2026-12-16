@@ -18,11 +18,11 @@ import type { AsyncJobManagerApi, AsyncJobRun } from "../../async/job-manager";
 import type { IrcBusApi, IrcReceiver } from "../../irc/bus";
 import { OPERATOR_SENDER_ID } from "../../irc/irc-types";
 import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
-import type { AgentRegistryApi } from "../../registry/agent-registry";
+import type { AgentRef, AgentRegistryApi } from "../../registry/agent-registry";
 import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
 import { SessionManager } from "../../session/session-manager";
 import { customSessionStorage } from "../../session/session-storage";
-import type { AgentOutputManager } from "../../task/output-manager";
+import { type AgentOutputManager, allocateLaunch } from "../../task/output-manager";
 import {
 	type SubagentLifecyclePayload,
 	type SubagentProgressPayload,
@@ -100,61 +100,63 @@ export async function startExtensionAgent(
 	const description = (spec.description && extensionJobText(spec.description)) || undefined;
 	const model = (spec.model && extensionJobText(spec.model)) || undefined;
 
-	await host.outputManager.reserve(registry.list().map(ref => ref.id));
-	const id = await host.outputManager.allocate(spec.name);
 	const ownerSessionFile = host.sessionManager.getSessionFile();
+	const storage = host.sessionManager.getStorage();
+	const launch = await allocateLaunch(host.outputManager, spec.name, registry);
+	const { id } = launch;
 	// Where a spawned subagent's transcript goes: the owner's session folder.
 	const sessionFile = ownerSessionFile ? path.join(ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
-	const storage = host.sessionManager.getStorage();
-	let transcript: SessionManager;
-	if (sessionFile) {
-		await fs.mkdir(path.dirname(sessionFile), { recursive: true });
-		transcript = await SessionManager.open(sessionFile, undefined, storage, {
-			initialCwd: host.cwd,
-			parentSession: ownerSessionFile,
-			forkTrigger: "task",
-			suppressBreadcrumb: true,
-		});
-		// Marks the transcript as one driven elsewhere, for a scan after a restart (it never gets a `session_init`).
-		transcript.appendCustomEntry(EXTENSION_AGENT_ENTRY, { agent });
-		// A new session file is written lazily, at its first assistant message; readers need it now.
-		try {
-			await transcript.ensureOnDisk();
-		} catch (error) {
-			await transcript.close().catch(() => {});
-			await storage.unlink(sessionFile).catch(() => {});
-			throw error;
-		}
-	} else {
-		transcript = SessionManager.inMemory(host.cwd);
-	}
-	if (spec.task) transcript.appendMessage({ role: "user", content: spec.task, timestamp: Date.now() });
-
+	let opened: SessionManager | undefined;
 	const discardTranscript = async (): Promise<void> => {
-		await transcript.close().catch(() => {});
+		if (!opened) return;
+		await opened.close().catch(() => {});
 		if (sessionFile) await storage.unlink(sessionFile).catch(() => {});
 	};
-	const ref = registry.registerIfAvailable(
-		{
-			id,
-			displayName: id,
-			kind: "sub",
-			parentId: ownerId,
-			session: null,
-			sessionFile,
-			// Storage cannot cross threads: only a custom backend's owner is pinned to the registry's thread.
-			sessionStorage: sessionFile ? customSessionStorage(storage) : undefined,
-			status: "running",
-			activity: description,
-			history: { agent, resolvedModel: model },
-			runsElsewhere: true,
-		},
-		null,
-	);
-	if (!ref) {
-		await discardTranscript();
-		throw new Error(`Agent id "${id}" is already registered.`);
+	let ref: AgentRef;
+	try {
+		if (sessionFile) {
+			await fs.mkdir(path.dirname(sessionFile), { recursive: true });
+			opened = await SessionManager.open(sessionFile, undefined, storage, {
+				initialCwd: host.cwd,
+				parentSession: ownerSessionFile,
+				forkTrigger: "task",
+				suppressBreadcrumb: true,
+			});
+			// Marks the transcript as one driven elsewhere, for a scan after a restart (it never gets a `session_init`).
+			opened.appendCustomEntry(EXTENSION_AGENT_ENTRY, { agent });
+			// A new session file is written lazily, at its first assistant message; readers need it now.
+			await opened.ensureOnDisk();
+		} else {
+			opened = SessionManager.inMemory(host.cwd);
+		}
+		if (spec.task) opened.appendMessage({ role: "user", content: spec.task, timestamp: Date.now() });
+
+		const registered = registry.registerIfAvailable(
+			{
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: ownerId,
+				session: null,
+				sessionFile,
+				// Storage cannot cross threads: only a custom backend's owner is pinned to the registry's thread.
+				sessionStorage: sessionFile ? customSessionStorage(storage) : undefined,
+				status: "running",
+				activity: description,
+				history: { agent, resolvedModel: model },
+				runsElsewhere: true,
+			},
+			null,
+		);
+		if (!registered) throw new Error(`Agent id "${id}" is already registered.`);
+		ref = registered;
+	} catch (error) {
+		const cleanup = opened ? discardTranscript() : undefined;
+		launch.release(cleanup);
+		await cleanup;
+		throw error;
 	}
+	const transcript = opened;
 
 	/** Time spent in turns, not idle between them: what `durationMs` reports. */
 	let activeMs = 0;
@@ -270,7 +272,8 @@ export async function startExtensionAgent(
 	let closing: Promise<void> | undefined;
 	/** End the agent for good. Total: it never rejects. */
 	const close = (as: CloseAs): Promise<void> => {
-		closing ??= (async () => {
+		if (closing) return closing;
+		closing = (async () => {
 			phase = "closed";
 			stopWatchingTurn();
 			unsubscribe();
@@ -312,6 +315,7 @@ export async function startExtensionAgent(
 				safeDetachReceiver();
 			})
 			.finally(() => closed.resolve());
+		launch.release(closing);
 		return closing;
 	};
 	/** A kill after the agent's last turn already reported its end: observers see it end aborted. */
@@ -430,6 +434,10 @@ export async function startExtensionAgent(
 		};
 
 		const body: AsyncJobRun = async ({ jobId, signal, reportProgress }) => {
+			if (signal.aborted) {
+				await endTurn({ kind: isShutdownAbort(signal) ? "shutdown" : "cancelled" }, jobId);
+				throw signal.reason ?? new Error("Turn aborted");
+			}
 			reportJobProgress = reportProgress;
 			const aborted = Promise.withResolvers<never>();
 			const onAbort = (): void => {
@@ -572,10 +580,15 @@ export async function startExtensionAgent(
 		firstJobId = startTurn(run);
 	} catch (error) {
 		phase = "closed";
-		detachReceiver();
-		unsubscribe();
-		registry.unregister(id, ref);
-		await discardTranscript();
+		try {
+			detachReceiver();
+			unsubscribe();
+			registry.unregister(id, ref);
+		} finally {
+			const cleanup = discardTranscript();
+			launch.release(cleanup);
+			await cleanup;
+		}
 		throw error;
 	}
 	// Agents between turns have no job a teardown would abort; close them with the session.

@@ -114,6 +114,7 @@
 
 ### Fixed
 
+- 同一进程中的多个 SDK 会话新建同名子代理时自动分配数字后缀，不再因重名启动失败，也不影响原代理的追问。
 - WeLink 在等待退出确认时暂停群消息轮询；拒绝或取消退出后继续处理期间的群消息，确认退出后停止轮询。
 - Closing a root session now waits for its workers' in-flight removal and cancels in-flight restores, so closed roots no longer return before their workers stop or revive them.
 - Returning to an in-memory session snapshot restores checkpoint and rewind state from that snapshot and drops the other conversation's pending next-turn, excluded, and IRC messages.

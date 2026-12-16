@@ -511,7 +511,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let releasePromise: Promise<void> | undefined;
 	/** The run's IRC wake hold, released only once the run-end capture is done. */
 	let releaseIrcWakes: (() => void) | undefined;
-	/** The launch reservation of the id this launch holds, from the registry on main. */
+	const callerReservation = opts.baseOptions.launchReservation;
 	let reservation: string | undefined;
 	const refusal = (): SingleResult => ({
 		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
@@ -594,7 +594,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		// launch on any thread holds it, then asks whether the id is free while it
 		// holds that reservation.
 		const registry = AgentRegistry.global();
-		reservation = registry.reserveLaunch(opts.agentId);
+		reservation = registry.reserveLaunch(opts.agentId, callerReservation);
 		if (reservation === undefined) return refusal();
 		if (!(await freeAgentIdForSpawn(registry, opts.agentId))) return refusal();
 		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
@@ -764,7 +764,9 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		} finally {
 			// The id is this launch's until its run's deferred cleanup, and the workspace cleanup this `finally`
 			// hands on after it, have settled.
-			if (reservation !== undefined) {
+			if (callerReservation !== undefined) {
+				if (lateCleanup) opts.baseOptions.onCleanupDeferred?.(lateCleanup);
+			} else if (reservation !== undefined) {
 				releaseLaunchAfter(AgentRegistry.global(), opts.agentId, reservation, lateCleanup ?? deferredCleanup);
 			}
 		}

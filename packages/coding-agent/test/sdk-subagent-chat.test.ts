@@ -223,6 +223,73 @@ describe("SDK subagent chat", () => {
 		}
 	});
 
+	it("starts same-name tasks in independent SDK sessions without redirecting follow-ups", async () => {
+		const requests: string[] = [];
+		const child = createMockModel({
+			id: "same-name-child",
+			handler(context) {
+				const users = context.messages.filter(message => message.role === "user").map(textOf);
+				requests.push(users.join("\n"));
+				return { content: ["Done."] };
+			},
+		});
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([child]);
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({
+			agents: [
+				{
+					name: "task",
+					description: "Inspect",
+					systemPrompt: "Inspect.",
+					source: "bundled",
+					model: [`mock/${child.id}`],
+					tools: ["read"],
+					blocking: true,
+					memory: false,
+				},
+			],
+			projectAgentsDir: null,
+		});
+		const delegate = async (task: string) => {
+			const model = createMockModel({
+				id: `parent-${task}`,
+				responses: [
+					{
+						content: [
+							{
+								type: "toolCall",
+								name: "task",
+								arguments: {
+									name: CHILD,
+									agent: "task",
+									task,
+									solutionSpace: "Inspect the sample.",
+								},
+							},
+						],
+					},
+				],
+				handler: { content: ["Noted."] },
+			});
+			const parent = await kit.start({
+				...quietOptions(),
+				model,
+				toolNames: ["task"],
+				sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("sessions")),
+			});
+			await parent.prompt(task);
+			return parent;
+		};
+		const a = await delegate("InspectAlpha");
+		const b = await delegate("InspectBeta");
+		expect(requests).toEqual([expect.stringContaining("InspectAlpha"), expect.stringContaining("InspectBeta")]);
+		await a.promptSubagent(CHILD, "Alpha follow-up");
+		await b.promptSubagent(`${CHILD}-2`, "Beta follow-up");
+		expect(requests.slice(2)).toEqual([
+			expect.stringMatching(/InspectAlpha.*Alpha follow-up/s),
+			expect.stringMatching(/InspectBeta.*Beta follow-up/s),
+		]);
+	});
+
 	it("continues a real Team worker in the owning SDK's private registry context", async () => {
 		const id = "TeamChatWorker";
 		const assignment = "Remember the project code cobalt-41.";
