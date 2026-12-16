@@ -17,7 +17,7 @@ import type { AsyncJobSnapshotItem } from "../../session/agent-session-types";
 import { isUserAuthoredMessage } from "../../session/messages";
 import { isSettledJobFrame } from "../../session/transcript/tool-execution";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
-import type { CoordinationDetails, JobSnapshot } from "../../tools/details/wait";
+import { type CoordinationDetails, isOpenWaitDetails, type JobSnapshot } from "../../tools/details/wait";
 import { backgroundSpec } from "../../ui/dock/status";
 import { type WorkingSpec, workingLabel } from "../../ui/dock/working";
 import { expandKeyLabel, keyLabel } from "../../ui/keys/hints";
@@ -25,7 +25,7 @@ import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { truncateToWidth } from "../../utils/text-width";
 import { compactDisplayPath, CompactFileDiff } from "../compact-file-diff";
-import { type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
+import { compactBashWork, type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
 import { toolCallSummary } from "../view-model/overlays/agent-activity";
@@ -41,7 +41,7 @@ const MODEL_WORDS: Record<ModelStage, string> = {
 	waiting: "等待模型响应",
 	thinking: "思考中",
 	replying: "正在回复",
-	"tool-arguments": "准备调用",
+	"tool-arguments": "正在生成工具参数",
 };
 
 type ToolCategory = "read" | "exec" | "write" | "call" | "prepare";
@@ -81,6 +81,8 @@ type TrackedCall = {
 	background?: boolean;
 	/** Jobs named by an executing wait tool, not by an earlier poll. */
 	waitingFor?: readonly JobSnapshot[];
+	waitStartedAt?: number;
+	waitOffset?: number;
 };
 
 type JobState = "running" | "completed" | "failed" | "cancelled";
@@ -91,12 +93,14 @@ type JobGroup = {
 	role: "wait" | "bg";
 	state: JobState;
 	active: boolean;
+	startedAt?: number;
+	deadlineAt?: number;
 	endedAt?: number;
 	seen: number;
 };
 
 type DatedRow = { row: CompactRow; at: number; startedAt?: number };
-type CompactToolRow = DatedRow & { id: string; count?: number; operation?: string };
+type CompactToolRow = DatedRow & { id: string; count?: number; operation?: string; openWait?: boolean };
 
 const isLiveTool = (status: TspCardStatus): boolean => status === "running" || status === "pending";
 
@@ -144,7 +148,9 @@ function toolRow(
 	const source = target && compactDisplayPath(cwd, target, fullPath);
 	const intent = summary.summaryIsToolIntent ? gist : file?.intent;
 	const suffix = (file?.countSuffix ?? "") + (intent && intent !== target ? ` · ${intent}` : "");
-	const text = source ? source + (destination ? ` → ${destination}` : "") + suffix : gist;
+	const work =
+		name === "bash" && status === "done" && meta && asyncState !== "running" ? compactBashWork(cwd, meta) : undefined;
+	const text = source ? source + (destination ? ` → ${destination}` : "") + suffix : work ? work + suffix : gist;
 	const icon =
 		status === "done"
 			? (operation ?? "status.success")
@@ -250,6 +256,14 @@ function outcomeOf(messages: readonly AgentMessage[]): string | undefined {
 function waitedJobs(details: unknown): readonly JobSnapshot[] | undefined {
 	if (!isRecord(details) || details.op !== "wait" || !Array.isArray(details.jobs)) return undefined;
 	return (details as Partial<CoordinationDetails>).jobs;
+}
+
+function secondsLabel(seconds: number): string {
+	return seconds < 60 ? `${seconds}s` : formatDuration(seconds * 1000);
+}
+
+function elapsedLabel(start: number, now: number): string {
+	return secondsLabel(Math.max(0, Math.floor((now - start) / 1000)));
 }
 
 function jobState(status: AsyncJobSnapshotItem["status"]): JobState {
@@ -402,6 +416,10 @@ export class CompactDock {
 		return this.#recentTools(this.#browsing() ? Infinity : 4);
 	});
 	#stage: ModelStage | null = null;
+	#stageStart = 0;
+	#generating?: { index: number; id: string };
+	#previousWait?: { ids: Set<string>; elapsed: number };
+	#asyncWait?: { label: string; start: number };
 	#started = false;
 	#summary = "";
 	readonly #thinkingLines = new WeakMap<ThinkingContent, { source: string; proseOnly: boolean; line: string }>();
@@ -417,6 +435,7 @@ export class CompactDock {
 		private readonly ctx: CompactDockContext,
 		private readonly asyncWaitLabel: Accessor<string | undefined> = () => undefined,
 		private readonly trailer: Accessor<string | undefined> = () => undefined,
+		private readonly prompt: Accessor<string | undefined> = () => undefined,
 	) {
 		const invalidate = () => this.invalidate();
 		// Measure bottom-up. No slot reads the height of itself or anything above it.
@@ -480,12 +499,7 @@ export class CompactDock {
 				return `紧凑${marker}${tools}`;
 			},
 		);
-		// Wake-state refreshes arrive only as repaints; this is where a countdown
-		// rejected while work was pending gets armed once the dock settles.
-		this.invalidate = () => {
-			this.#syncOmpTimer();
-			repaint();
-		};
+		this.invalidate = repaint;
 		this.#syncJobs();
 	}
 
@@ -507,7 +521,8 @@ export class CompactDock {
 	}
 
 	observe(event: AgentSessionEvent): void {
-		this.#stage = nextModelStage(this.#stage, event);
+		const previousStage = this.#stage;
+		this.#stage = nextModelStage(previousStage, event);
 		if (event.type === "agent_end" && !this.#viewRunActive()) {
 			this.#completed = completedTurn(event.messages);
 		} else if (
@@ -526,6 +541,24 @@ export class CompactDock {
 			this.#reading.set(false);
 		}
 		this.#trackCalls(event);
+		if (this.#stage !== previousStage || event.type === "turn_start" || event.type === "agent_start") {
+			this.#stageStart = Date.now();
+			this.#generating = undefined;
+		}
+		if (this.#stage === "tool-arguments" && event.type === "message_update" && event.message.role === "assistant") {
+			const index = event.assistantMessageEvent?.contentIndex;
+			const block = index === undefined ? undefined : event.message.content[index];
+			if (index !== undefined && block?.type === "toolCall") {
+				// A provider can assign the id after streaming starts. The block's index is stable.
+				if (this.#generating?.index !== index) {
+					this.#generating = { index, id: block.id };
+					this.#stageStart = Date.now();
+				} else if (this.#generating.id !== block.id) {
+					this.#calls.delete(this.#generating.id);
+					this.#generating.id = block.id;
+				}
+			}
+		}
 		this.#trackThinking(event);
 		// Diffs stay current for a switch into compact mid-turn.
 		this.#diff.observe(event);
@@ -555,6 +588,9 @@ export class CompactDock {
 
 	resetActivity(preserveBranchTools = false): void {
 		this.#calls.clear();
+		this.#generating = undefined;
+		this.#previousWait = undefined;
+		this.#asyncWait = undefined;
 		this.#stage = null;
 		this.#started = false;
 		this.#completed = undefined;
@@ -682,6 +718,7 @@ export class CompactDock {
 	#trackCalls(event: AgentSessionEvent): void {
 		switch (event.type) {
 			case "agent_start":
+				this.#previousWait = undefined;
 				for (const call of this.#calls.values()) if (!call.background) this.#calls.delete(call.id);
 				this.#seedPendingCalls();
 				this.#stage = event.resumedToolCallIds?.length ? null : "waiting";
@@ -699,6 +736,7 @@ export class CompactDock {
 					event.message.attribution !== "agent" &&
 					event.message.synthetic !== true
 				) {
+					this.#previousWait = undefined;
 					this.#started = true;
 					this.#outcome = undefined;
 				}
@@ -737,21 +775,18 @@ export class CompactDock {
 						: `失败：${clean(event.finalError ?? "重试")}`;
 				return;
 			case "tool_execution_start": {
-				const call = this.#calls.get(event.toolCallId);
-				if (call) {
-					call.name = event.toolName;
-					call.args = event.args;
-					call.intent = event.intent ?? call.intent;
-					call.started = true;
-				} else {
-					this.#calls.set(event.toolCallId, {
-						id: event.toolCallId,
-						name: event.toolName,
-						args: event.args,
-						intent: event.intent,
-						started: true,
-					});
-				}
+				const previous = this.#previousWait;
+				const wait = event.toolName === "wait";
+				if (!wait) this.#previousWait = undefined;
+				this.#calls.set(event.toolCallId, {
+					id: event.toolCallId,
+					name: event.toolName,
+					args: event.args,
+					intent: event.intent ?? this.#calls.get(event.toolCallId)?.intent,
+					started: true,
+					waitStartedAt: wait ? Date.now() : undefined,
+					waitOffset: wait && previous?.ids.size === 0 ? previous.elapsed : undefined,
+				});
 				return;
 			}
 			case "tool_execution_update": {
@@ -762,7 +797,16 @@ export class CompactDock {
 					call.args = event.args;
 				const details = isRecord(event.partialResult?.details) ? event.partialResult.details : undefined;
 				if (call.name === "wait" && details?.op === "wait") {
-					call.waitingFor = waitedJobs(details);
+					const jobs = waitedJobs(details);
+					const previous = this.#previousWait;
+					if (previous && jobs && call.waitStartedAt !== undefined) {
+						call.waitOffset =
+							jobs.length === previous.ids.size && jobs.every(job => previous.ids.has(job.id))
+								? previous.elapsed
+								: 0;
+						this.#previousWait = undefined;
+					}
+					call.waitingFor = jobs;
 				}
 				if (isSettledJobFrame(details)) {
 					if (call.background) this.#calls.delete(event.toolCallId);
@@ -774,6 +818,20 @@ export class CompactDock {
 				const call = this.#calls.get(event.toolCallId);
 				if (!call) return;
 				const details = isRecord(event.result?.details) ? event.result.details : undefined;
+				if (call.name === "wait") {
+					const jobs = waitedJobs(details);
+					this.#previousWait =
+						!event.isError &&
+						call.waitStartedAt !== undefined &&
+						isOpenWaitDetails(details) &&
+						!details?.hasNewOutput &&
+						!details?.interrupted
+							? {
+									ids: new Set((jobs?.length ? jobs : call.waitingFor)?.map(job => job.id)),
+									elapsed: Date.now() - call.waitStartedAt + (call.waitOffset ?? 0),
+								}
+							: undefined;
+				}
 				const job = isRecord(details?.async) ? details.async : undefined;
 				if (!event.isError && details?.cancelled !== true && job?.state === "running") {
 					call.name = event.toolName;
@@ -856,6 +914,7 @@ export class CompactDock {
 		// lead so `truncate(cx.width)` never eats it (the `+N (/jobs)` marker included).
 		const textWidth = Math.max(1, contentWidth - rowLead(width));
 		const activity = this.ctx.statusLine.activityState();
+		const prompt = this.prompt() ?? (activity.awaiting ? "等待你回答" : undefined);
 		const rows: CompactRow[] = [];
 		const { shell } = this.ctx;
 		const height = shell.size().rows;
@@ -882,7 +941,7 @@ export class CompactDock {
 			this.#completed &&
 			!maintenance &&
 			!this.#outcome &&
-			!activity.awaiting &&
+			!prompt &&
 			!this.#viewRunActive() &&
 			!this.#calls.size &&
 			!this.ctx.viewSession.getAsyncJobSnapshot({ recentLimit: 0 })?.running.length &&
@@ -895,15 +954,33 @@ export class CompactDock {
 				text: summary,
 				tone: "muted",
 				detailTone: "text",
-				animated: activity.running && !activity.awaiting,
+				animated: activity.running && !prompt,
 			});
 		}
-		if (!completed && !this.#started && !maintenance) {
+		if (!completed && !this.#started && !maintenance && !prompt) {
 			this.#nativeActivityHeight = frame === 0 ? rows.length : 0;
 			return rows;
 		}
 		const slots = Math.min(completed ? Math.min(1, completed.calls) : 4, limit - rows.length - 1);
-		const content = slots > 0 ? this.#contentRows(textWidth, slots) : [];
+		const currentJobs = this.#currentJobs();
+		const content = slots > 0 ? this.#contentRows(textWidth, slots, currentJobs) : [];
+		const wait = this.asyncWaitLabel();
+		if (wait !== this.#asyncWait?.label) this.#asyncWait = wait ? { label: wait, start: Date.now() } : undefined;
+		const timedAction =
+			!prompt &&
+			(maintenance?.variant !== undefined ||
+				!!wait ||
+				this.#stage === "waiting" ||
+				this.#stage === "tool-arguments" ||
+				this.#currentCall()?.call.name === "wait");
+		this.#syncOmpTimer(
+			!completed &&
+				(timedAction ||
+					currentJobs.some(
+						(job, index) =>
+							index < slots && job.state === "running" && (job.role === "wait" || job.deadlineAt !== undefined),
+					)),
+		);
 		if (completed) {
 			const { calls, duration } = completed;
 			const label = calls ? `已完成 · ${calls} 次调用` : "已完成";
@@ -915,6 +992,8 @@ export class CompactDock {
 						? short + duration
 						: label;
 			rows.push({ tag: "omp", text, tone: "success", detailTone: "dim" });
+		} else if (prompt) {
+			rows.push({ tag: "omp", text: clean(prompt), tone: "warning", detailTone: "text", animated: false });
 		} else rows.push(this.#ompRow(activity, maintenance, textWidth, content));
 		rows.push(...content);
 		this.#nativeActivityHeight = frame === 0 ? rows.length : 0;
@@ -927,15 +1006,6 @@ export class CompactDock {
 		width: number,
 		content: readonly CompactRow[],
 	): CompactRow {
-		if (activity.awaiting) {
-			return {
-				tag: "omp",
-				text: "等待你回答",
-				tone: "warning",
-				detailTone: "text",
-				animated: false,
-			};
-		}
 		if (maintenance) {
 			const now = Date.now();
 			const { variant, interruptKey } = maintenance;
@@ -945,12 +1015,17 @@ export class CompactDock {
 				const seconds = Math.ceil((variant.delayMs - (now - maintenance.startedAt)) / 1000);
 				countdown = seconds > 0 ? `${seconds} 秒后重试` : "正在重试";
 				text = `${countdown} (${variant.attempt}/${variant.max})`;
-				if (variant.reason) {
+				if (variant.resetAt !== undefined && variant.resetAt > now) {
+					text += ` · 额度 ${secondsLabel(Math.ceil((variant.resetAt - now) / 1000))} 后重置`;
+				} else if (variant.reason) {
 					const timeout = AIError.is(AIError.classify(variant.reason), AIError.Flag.Timeout);
 					text += ` · ${timeout ? "响应超时" : clean(variant.reason)}`;
 				}
 			} else {
-				text = variant?.kind === "compaction" ? "正在压缩上下文…" : clean(workingLabel(maintenance, now));
+				text =
+					variant?.kind === "compaction"
+						? `正在压缩上下文 · ${elapsedLabel(maintenance.startedAt, now)}`
+						: clean(workingLabel(maintenance, now));
 			}
 			if (interruptKey) {
 				const key = interruptKey === "escape" ? "Esc" : keyLabel(currentTheme(), interruptKey);
@@ -966,11 +1041,12 @@ export class CompactDock {
 				...(maintenance.interruptKey ? { action: "interrupt" as const } : {}),
 			};
 		}
-		const wait = this.asyncWaitLabel();
+		const wait = this.#asyncWait;
 		if (wait) {
+			const now = Date.now();
 			return {
 				tag: "omp",
-				text: clean(wait),
+				text: clean(wait.label) + (now - wait.start >= 1000 ? ` · 已等待 ${elapsedLabel(wait.start, now)}` : ""),
 				tone: "muted",
 				detailTone: "text",
 				animated: activity.running,
@@ -979,6 +1055,34 @@ export class CompactDock {
 		const current = this.#currentCall();
 		if (current) {
 			const { call, running } = current;
+			if (call.name === "wait" && call.started) {
+				const jobs = call.waitingFor;
+				const who = jobs?.length
+					? `${jobs.length} 个${jobs.every(job => job.type === "task") ? "子代理" : "后台任务"}`
+					: "后台消息";
+				const elapsed =
+					call.waitStartedAt === undefined
+						? ""
+						: ` · 已等待 ${elapsedLabel(call.waitStartedAt - (call.waitOffset ?? 0), Date.now())}`;
+				return {
+					tag: "omp",
+					text: `等待 ${who}${elapsed}`,
+					tone: "muted",
+					detailTone: "text",
+					animated: activity.running,
+				};
+			}
+			if (!call.started && this.#stage === "tool-arguments") {
+				const action =
+					call.name === "edit" || call.name === "write" ? "正在生成编辑内容" : MODEL_WORDS["tool-arguments"];
+				return {
+					tag: "omp",
+					text: `${action} · ${clean(call.name)} · ${elapsedLabel(this.#stageStart, Date.now())}`,
+					tone: "muted",
+					detailTone: "text",
+					animated: activity.running,
+				};
+			}
 			const summary = summarizeCompactTool(call.name, call.args, call.intent);
 			const category = categoryOf(call.name, summary, call.started);
 			// A higher-priority job may have displaced this exact call. Never hide its only description.
@@ -1014,9 +1118,12 @@ export class CompactDock {
 			};
 		}
 		if (this.#stage) {
+			const now = Date.now();
+			const timed =
+				(this.#stage === "waiting" || this.#stage === "tool-arguments") && now - this.#stageStart >= 1000;
 			return {
 				tag: "omp",
-				text: MODEL_WORDS[this.#stage],
+				text: MODEL_WORDS[this.#stage] + (timed ? ` · ${elapsedLabel(this.#stageStart, now)}` : ""),
 				tone: "muted",
 				detailTone: "text",
 				animated: activity.running,
@@ -1071,20 +1178,23 @@ export class CompactDock {
 		return background ? backgroundSpec(background) : undefined;
 	}
 
-	#syncOmpTimer(): void {
-		const wanted = this.#active.peek() && this.ctx.working === "retry";
-		if (!wanted) {
+	#syncOmpTimer(wanted: boolean): void {
+		if (!wanted || !this.#active.peek()) {
 			this.#stopOmpTimer();
 			return;
 		}
 		if (this.#ompTimer) return;
-		this.#ompTimer = setInterval(() => this.invalidate(), 1000);
+		// Only a visible clock rearms the next tick, including after a switch to tool history.
+		this.#ompTimer = setTimeout(() => {
+			this.#ompTimer = undefined;
+			this.invalidate();
+		}, 1000);
 		this.#ompTimer.unref?.();
 	}
 
 	#stopOmpTimer(): void {
 		if (!this.#ompTimer) return;
-		clearInterval(this.#ompTimer);
+		clearTimeout(this.#ompTimer);
 		this.#ompTimer = undefined;
 	}
 
@@ -1112,11 +1222,28 @@ export class CompactDock {
 		const state = item ? jobState(item.status) : (existing?.state ?? "running");
 		const label = item ? jobDisplayLabel(item) : (existing?.label ?? id);
 		const endedAt = item && ("startTime" in item ? item.endTime : item.settledAtMs);
+		const startedAt =
+			item &&
+			("startTime" in item
+				? item.startTime
+				: (item.startedAtMs ?? existing?.startedAt ?? (endedAt ?? Date.now()) - item.durationMs));
+		// Wait progress has no deadline; only a fresh manager snapshot can replace it.
+		const deadlineAt =
+			item && "startTime" in item ? (item.type === "bash" ? item.deadlineAt : undefined) : existing?.deadlineAt;
 		if (existing) {
-			Object.assign(existing, { label, state, role, active, endedAt, seen: ++this.#groupSeq });
+			Object.assign(existing, {
+				label,
+				state,
+				role,
+				active,
+				startedAt: startedAt ?? existing.startedAt,
+				deadlineAt,
+				endedAt: endedAt ?? existing.endedAt,
+				seen: ++this.#groupSeq,
+			});
 			return existing;
 		}
-		const job: JobGroup = { id, label, role, state, active, endedAt, seen: ++this.#groupSeq };
+		const job: JobGroup = { id, label, role, state, active, startedAt, deadlineAt, endedAt, seen: ++this.#groupSeq };
 		this.#jobs.set(id, job);
 		this.#trimJobs();
 		return job;
@@ -1166,10 +1293,12 @@ export class CompactDock {
 				job.label = jobDisplayLabel(item);
 				job.state = jobState(item.status);
 			} else if (job.state === "running") {
-				job.state = "completed";
+				// An elapsed wait is not evidence that an unlisted job finished.
+				this.#jobs.delete(job.id);
+				continue;
 			}
 			job.active = false;
-			job.endedAt = item?.endTime ?? Date.now();
+			job.endedAt = item?.endTime ?? job.endedAt ?? Date.now();
 			job.seen = ++this.#groupSeq;
 		}
 		return current;
@@ -1187,14 +1316,20 @@ export class CompactDock {
 			if (isLiveTool(status)) return live.length < limit;
 			return frozen.length < limit || at > frozen.at(-1)!.at || previous !== undefined;
 		};
-		const keep = (id: string, item: DatedRow, status: TspCardStatus, operation?: string): void => {
+		const keep = (
+			id: string,
+			item: DatedRow,
+			status: TspCardStatus,
+			operation?: string,
+			openWait?: boolean,
+		): void => {
 			const last = previous;
 			previous = undefined;
 			if (isLiveTool(status)) {
 				live.push({ id, ...item });
 				return;
 			}
-			const current: CompactToolRow = { id, ...item, operation };
+			const current: CompactToolRow = { id, ...item, operation, openWait };
 			if (browsing) {
 				frozen.push(current);
 				return;
@@ -1268,6 +1403,7 @@ export class CompactDock {
 					),
 					status,
 					isRecord(result) && typeof result.op === "string" ? result.op : undefined,
+					call.name === "wait" && status === "done" && isOpenWaitDetails(details),
 				);
 			} else if (group) {
 				const entries = group.entries();
@@ -1306,6 +1442,8 @@ export class CompactDock {
 				}
 			}
 		}
+		// The transcript replaces an open poll with its successor; don't resurrect the displaced card.
+		for (const [id, row] of retained) if (row.openWait) retained.delete(id);
 		if (retained.size > 0) {
 			// A view rebuild may collapse committed cards.
 			for (const row of this.#frozenToolsOnBranch(retained)) {
@@ -1334,16 +1472,11 @@ export class CompactDock {
 		return kept;
 	}
 
-	#contentRows(width: number, limit: number): CompactRow[] {
-		const current = this.#currentJobs();
-		const rows = current.slice(0, limit).map(job => this.#jobRow(job));
-		const extra = current.length - rows.length;
-		if (extra > 0) {
-			const suffix = `  +${extra} (/jobs)`;
-			const room = Math.max(0, width - visibleWidth(suffix));
-			const last = rows.length - 1;
-			rows[last] = { ...rows[last]!, text: `${truncateToWidth(rows[last]!.text, room)}${suffix}` };
-		}
+	#contentRows(width: number, limit: number, current: JobGroup[]): CompactRow[] {
+		const extra = current.length - limit;
+		const rows = current
+			.slice(0, limit)
+			.map((job, index) => this.#jobRow(job, width, extra > 0 && index === limit - 1 ? `  +${extra} (/jobs)` : ""));
 		if (rows.length === limit) return rows;
 		const { live, frozen: tools } = this.#toolRows();
 		for (const { row } of live.slice(0, limit - rows.length)) rows.push(row);
@@ -1365,7 +1498,7 @@ export class CompactDock {
 			};
 		});
 		const jobs = [...this.#jobs.values()].filter(job => !job.active).sort((a, b) => b.seen - a.seen);
-		for (const job of jobs) frozen.push({ row: this.#jobRow(job), at: job.endedAt ?? 0 });
+		for (const job of jobs) frozen.push({ row: this.#jobRow(job, width), at: job.endedAt ?? 0 });
 		frozen.sort((a, b) => b.at - a.at);
 		for (const { row } of frozen) {
 			rows.push(row);
@@ -1374,9 +1507,9 @@ export class CompactDock {
 		return rows;
 	}
 
-	#jobRow(group: JobGroup): CompactRow {
+	#jobRow(group: JobGroup, width: number, suffix = ""): CompactRow {
 		const settled = group.state !== "running";
-		const tag = group.active
+		const tag = !settled
 			? group.role === "wait"
 				? "wait"
 				: "bg"
@@ -1385,7 +1518,7 @@ export class CompactDock {
 				: group.state === "failed"
 					? "failed"
 					: "cancel";
-		const tone = group.active
+		const tone = !settled
 			? group.role === "wait"
 				? "accent"
 				: "muted"
@@ -1394,9 +1527,21 @@ export class CompactDock {
 				: group.state === "cancelled"
 					? "warning"
 					: "muted";
+		const now = Date.now();
+		let timing = "";
+		if (group.startedAt !== undefined && (group.role === "wait" || group.deadlineAt !== undefined)) {
+			timing = ` · ${elapsedLabel(group.startedAt, group.endedAt ?? now)}`;
+		}
+		if (!settled && group.deadlineAt !== undefined) {
+			const seconds = Math.ceil((group.deadlineAt - now) / 1000);
+			timing += seconds > 0 ? ` · 剩余 ${secondsLabel(seconds)}` : " · 已到时限";
+		}
+		const label = clean(`#${group.id} · ${group.label}`);
+		const room = Math.max(0, width - visibleWidth(suffix));
+		if (visibleWidth(timing) >= room) timing = "";
 		return {
 			tag,
-			text: clean(`#${group.id} · ${group.label}`),
+			text: truncateToWidth(label, room - visibleWidth(timing)) + timing + suffix,
 			tone,
 			detailTone: settled ? "dim" : "text",
 			animated: group.active && group.state === "running",
@@ -1414,7 +1559,7 @@ export class CompactDock {
 	#currentCall(): { call: TrackedCall; running: number } | undefined {
 		// A backgrounded call's job keeps its own `bg` content row: it is not the
 		// work the OMP row announces.
-		let prepared: TrackedCall | undefined;
+		let prepared = this.#generating ? this.#calls.get(this.#generating.id) : undefined;
 		let running = 0;
 		for (const call of this.#calls.values()) {
 			if (call.started && !call.background) running++;

@@ -168,6 +168,53 @@ describe("libkitty end-to-end", () => {
 	});
 	const filler = () =>
 		Array.from({ length: 12 }, (_, i) => assistant([{ type: "text", text: `Filler answer ${i}.` }]));
+	const dispatch = (
+		tool: string,
+		inner: Record<string, unknown> = {},
+		exitCode = 0,
+		mode: "execute" | "help" = "execute",
+	) => ({ tool, mode, exitCode, inner });
+	const bashMessages = (
+		calls: ReadonlyArray<{
+			id: string;
+			args: Record<string, unknown>;
+			details?: Record<string, unknown>;
+			output?: string;
+			isError?: boolean;
+		}>,
+	): AgentMessage[] => {
+		const messages: AgentMessage[] = [];
+		for (const [index, call] of calls.entries()) {
+			const timestamp = Date.UTC(2026, 0, 1, 9, 10, 0) + index * 2000;
+			messages.push(
+				{
+					...assistant([{ type: "toolCall", id: call.id, name: "bash", arguments: call.args }], "toolUse"),
+					timestamp,
+				},
+				{
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: "bash",
+					content: [{ type: "text", text: call.output ?? "" }],
+					details: call.details ?? {},
+					isError: call.isError === true,
+					timestamp: timestamp + 1,
+				},
+			);
+		}
+		return messages;
+	};
+	const showCompact = async (messages: AgentMessage[], ready: (rows: readonly string[]) => boolean) => {
+		const { mode, term, session } = fixture;
+		await mode.init({ suppressWelcomeIntro: true });
+		mode.setToolActivity("compact");
+		void mode.getUserInput();
+		await term.settle();
+		session.agent.state.messages.push(...messages);
+		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
+		await term.waitFor(ready);
+		await term.settle();
+	};
 
 	it.each(["thinking", "tool activity"])(
 		"hides retired %s through the real shortcut and preserves the draft",
@@ -1458,6 +1505,139 @@ describe("libkitty end-to-end", () => {
 		mode.setToolActivity("compact");
 		await term.waitFor(rows => paths.every(path => rows.some(row => row.includes(path))));
 		expect(compactRows(mode)).toBe(8);
+	});
+
+	it("summarizes Bash tool commands and file changes in one compact row", async () => {
+		const intent = "Refresh examples";
+		const output = "BASH_OUTPUT_SECRET";
+		const diff = "NESTED_DIFF_SECRET";
+		const error = "NESTED_ERROR_SECRET";
+		const messages = bashMessages([
+			{
+				id: "bash-summary",
+				args: { command: "read a; read b; echo BASH_COMMAND_SECRET", i: intent },
+				output,
+				details: {
+					toolCommands: [
+						dispatch("read", { meta: { source: { type: "path", value: "src/read-a.ts" } } }),
+						dispatch("read", { resolvedPath: "src/read-b.ts" }),
+						dispatch("edit", {
+							perFileResults: [
+								{ path: "src/edited-shared.ts", diff },
+								{ path: "src/edited-multi.ts", diff },
+							],
+						}),
+						dispatch("edit", { path: "failed.ts", diff, error }, 1),
+						dispatch("edit", { path: "cancelled.ts", diff, cancelled: true }),
+						dispatch("edit", {}, 0, "help"),
+						dispatch("write", { resolvedPath: "src/created.ts" }),
+						dispatch("write", { resolvedPath: "src/edited-shared.ts" }),
+					],
+					changes: [
+						dispatch("edit", { path: "src/edited-shared.ts", diff }),
+						dispatch("write", { resolvedPath: "src/shell-created.ts" }),
+						dispatch("edit", {
+							path: "src/moved-to.ts",
+							sourcePath: "src/moved-from.ts",
+							move: "src/moved-to.ts",
+							diff: "",
+						}),
+						dispatch("edit", { path: "src/omitted-diff.ts", diff: "", diffOmitted: true }),
+					],
+				},
+			},
+		]);
+		await showCompact(messages, rows => rows.some(row => row.includes(intent)));
+		const row = viewport().find(row => row.includes("bash")) ?? "";
+		expect(row).toContain(`${currentTheme().symbols.symbol("status.success")} bash`);
+		for (const text of [intent, "read ×2", "edit ×1", "write ×2"]) expect(row).toContain(text);
+		expect(row).toMatch(/读取\s*2\s*个文件/);
+		expect(row).toMatch(/修改\s*6\s*个文件/);
+		expect(row).not.toMatch(/(?:read|edit|write)\s*×\s*[3-9]/);
+		for (const secret of ["BASH_COMMAND_SECRET", output, diff, error]) expect(row).not.toContain(secret);
+	});
+
+	it("falls back to Bash intent or command when structured results do not apply", async () => {
+		const messages = bashMessages([
+			{
+				id: "bash-intent-fallback",
+				args: { command: "echo CMD_ONE", i: "Keep first intent" },
+				output: "FIRST_OUTPUT_SECRET",
+			},
+			{
+				id: "bash-failed-fallback",
+				args: { command: "echo CMD_FAILED", i: "Keep failed intent" },
+				output: "FAILED_OUTPUT_SECRET\nFAILED_ERROR_SECRET",
+				isError: true,
+				details: {
+					exitCode: 1,
+					toolCommands: [dispatch("read", { resolvedPath: "failed-read.ts" })],
+					changes: [dispatch("edit", { path: "failed-change.ts", diff: "FAILED_ERROR_SECRET" })],
+				},
+			},
+			{
+				id: "bash-empty-structured",
+				args: { command: "echo CMD_THREE" },
+				output: "THIRD_OUTPUT_SECRET",
+				details: { toolCommands: [dispatch("read", {}, 1), dispatch("edit", {}, 0, "help")] },
+			},
+		]);
+		await showCompact(messages, rows =>
+			["Keep first intent", "Keep failed intent", "echo CMD_THREE"].every(text =>
+				rows.some(row => row.includes(text)),
+			),
+		);
+		const cases = [
+			{ text: "Keep first intent", glyph: "status.success", hidden: ["CMD_ONE", "FIRST_OUTPUT_SECRET"] },
+			{
+				text: "Keep failed intent",
+				glyph: "status.error",
+				hidden: ["CMD_FAILED", "FAILED_OUTPUT_SECRET", "FAILED_ERROR_SECRET"],
+			},
+			{ text: "echo CMD_THREE", glyph: "status.success", hidden: ["THIRD_OUTPUT_SECRET"] },
+		] as const;
+		for (const { text, glyph, hidden } of cases) {
+			const found = viewport().filter(row => row.includes(text));
+			if (found.length !== 1) dump(`compact row for ${text}`, viewport());
+			expect(found).toHaveLength(1);
+			const line = found[0]!;
+			expect(line).toContain(`${currentTheme().symbols.symbol(glyph)} bash`);
+			expect(line).not.toMatch(/read\s*×|edit\s*×|write\s*×|读取\s*\d+\s*个文件|修改\s*\d+\s*个文件/);
+			for (const secret of hidden) expect(line).not.toContain(secret);
+		}
+	});
+
+	it("summarizes Bash file changes without counting them as tool calls", async () => {
+		const intent = "Regenerate outputs";
+		const diff = "CHANGES_DIFF_SECRET";
+		const messages = bashMessages([
+			{
+				id: "bash-changes",
+				args: { command: "echo CHANGES_COMMAND_SECRET", i: intent },
+				output: "CHANGES_OUTPUT_SECRET",
+				details: {
+					changes: [
+						dispatch("edit", { path: "edited-by-shell.ts", diff }),
+						dispatch("write", { resolvedPath: "written-by-shell.ts" }),
+						dispatch("edit", { path: "edited-by-shell.ts", diff }),
+						dispatch("edit", {
+							path: "moved-by-shell.ts",
+							sourcePath: "origin-by-shell.ts",
+							move: "moved-by-shell.ts",
+							diff: "",
+						}),
+						dispatch("edit", { path: "omitted-by-shell.ts", diff: "", diffOmitted: true }),
+					],
+				},
+			},
+		]);
+		await showCompact(messages, rows => rows.some(row => row.includes(intent)));
+		const row = viewport().find(row => row.includes("bash")) ?? "";
+		expect(row).toContain(`${currentTheme().symbols.symbol("status.success")} bash`);
+		expect(row).toMatch(/修改\s*4\s*个文件/);
+		expect(row).toContain(intent);
+		expect(row).not.toMatch(/read\s*×|edit\s*×|write\s*×/);
+		for (const secret of ["CHANGES_COMMAND_SECRET", "CHANGES_OUTPUT_SECRET", diff]) expect(row).not.toContain(secret);
 	});
 
 	it("shows running tasks and tools, then freezes their rows at a settled height", async () => {

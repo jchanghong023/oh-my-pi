@@ -1,6 +1,7 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import { setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import {
 	CompactDock,
@@ -837,5 +838,334 @@ describe("CompactDock lifecycle", () => {
 		expect(row?.text).not.toContain("\u001b");
 		expect(row?.text).not.toContain("\n");
 		expect(row?.text).toContain("red line");
+	});
+});
+
+describe("CompactDock wait and timing", () => {
+	const BASE = 1_700_000_000_000;
+	const taskJob = (id: string, startTime = BASE): AsyncJobSnapshotItem => ({
+		...job(id),
+		type: "task",
+		label: `Agent ${id}`,
+		startTime,
+	});
+	const waitJobs = (items: readonly AsyncJobSnapshotItem[]) =>
+		items.map(item => ({
+			id: item.id,
+			type: item.type,
+			status: item.status,
+			label: item.label,
+			durationMs: Math.max(0, Date.now() - item.startTime),
+			startedAtMs: item.startTime,
+			...(item.endTime === undefined ? {} : { settledAtMs: item.endTime }),
+		}));
+	const startWait = (dock: CompactDock, toolCallId: string) =>
+		dock.observe({ type: "tool_execution_start", toolCallId, toolName: "wait", args: {} });
+	const updateWait = (dock: CompactDock, toolCallId: string, items: readonly AsyncJobSnapshotItem[]) =>
+		dock.observe({
+			type: "tool_execution_update",
+			toolCallId,
+			toolName: "wait",
+			args: {},
+			partialResult: { content: [], details: { op: "wait", jobs: waitJobs(items) } },
+		});
+	const endWait = (dock: CompactDock, toolCallId: string, details: unknown) =>
+		dock.observe({
+			type: "tool_execution_end",
+			toolCallId,
+			toolName: "wait",
+			isError: false,
+			result: { content: [], details },
+		});
+
+	afterEach(() => {
+		setSystemTime();
+	});
+
+	it("accumulates consecutive no-output waits on the same jobs without duplicating frozen records", () => {
+		setSystemTime(BASE);
+		const batch = [taskJob("a"), taskJob("b")];
+		const { dock, context } = makeDock({ runActive: true, jobs: () => snapshot(batch) });
+		const first = presentTool(context, "wait", {}, BASE);
+		const firstId = first.call!.id;
+		context.sessionManager.appendMessage({
+			...assistant,
+			content: [{ type: "toolCall", id: firstId, name: "wait", arguments: {} }],
+			stopReason: "toolUse",
+			timestamp: BASE,
+		});
+		first.setExecutionStarted(firstId, BASE);
+		startWait(dock, firstId);
+		updateWait(dock, firstId, batch);
+		const open = { op: "wait", jobs: waitJobs(batch) };
+		first.updateResult({ content: [], isError: false, details: open }, true, firstId, BASE);
+
+		setSystemTime(BASE + 5_000);
+		const expired = { op: "wait", jobs: [], expired: true };
+		first.updateResult({ content: [], isError: false, details: expired }, false, firstId, BASE + 5_000);
+		endWait(dock, firstId, expired);
+		const frozen = dock.render(120);
+		const firstWaitRow = frozen.find(row => row.tag === "tool" && row.tool?.name === "wait");
+		expect(firstWaitRow?.tool?.clock).toBeDefined();
+		const firstClock = firstWaitRow!.tool!.clock;
+
+		setSystemTime(BASE + 6_000);
+		first.seal();
+		context.shell.transcript.remove(first.block);
+		const second = presentTool(context, "wait", {}, BASE + 6_000);
+		const secondId = second.call!.id;
+		second.setExecutionStarted(secondId, BASE + 6_000);
+		startWait(dock, secondId);
+		updateWait(dock, secondId, batch);
+		second.updateResult({ content: [], isError: false, details: open }, true, secondId, BASE + 6_000);
+
+		setSystemTime(BASE + 13_000);
+		const rows = dock.render(120);
+		const omp = rows.find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("等待 2 个子代理");
+		expect(omp).toContain("12s");
+		expect(omp).not.toContain("13s");
+		const jobRows = rows.filter(row => row.tag === "wait");
+		expect(jobRows).toHaveLength(2);
+		expect(new Set(jobRows.map(row => row.text)).size).toBe(2);
+		expect(rows.filter(row => ["done", "failed", "cancel"].includes(row.tag))).toHaveLength(0);
+		const waitTools = rows.filter(row => row.tag === "tool" && row.tool?.name === "wait");
+		expect(waitTools.some(row => row.tool?.clock === firstClock)).toBe(false);
+		expect(waitTools.length).toBeLessThanOrEqual(1);
+		dock.setActive(false);
+	});
+
+	it("starts wait time over after a wait settles a job", () => {
+		setSystemTime(BASE);
+		const batch = [taskJob("a"), taskJob("b")];
+		const { dock } = makeDock({ runActive: true, jobs: () => snapshot(batch) });
+		startWait(dock, "wait-1");
+		updateWait(dock, "wait-1", batch);
+		setSystemTime(BASE + 5_000);
+		const settled = waitJobs(batch).map((item, index) =>
+			index === 0 ? { ...item, status: "completed", settledAtMs: BASE + 5_000 } : item,
+		);
+		endWait(dock, "wait-1", { op: "wait", jobs: settled });
+
+		setSystemTime(BASE + 6_000);
+		startWait(dock, "wait-2");
+		updateWait(dock, "wait-2", batch);
+		setSystemTime(BASE + 13_000);
+		const omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("等待 2 个子代理");
+		expect(omp).toContain("7s");
+		expect(omp).not.toContain("12s");
+		dock.setActive(false);
+	});
+
+	it("does not carry wait time over to a different batch of jobs", () => {
+		setSystemTime(BASE);
+		const firstBatch = [taskJob("a"), taskJob("b")];
+		const nextBatch = [taskJob("c")];
+		let running = firstBatch;
+		const { dock } = makeDock({ runActive: true, jobs: () => snapshot(running) });
+		startWait(dock, "wait-1");
+		updateWait(dock, "wait-1", firstBatch);
+		setSystemTime(BASE + 5_000);
+		endWait(dock, "wait-1", { op: "wait", jobs: [], expired: true });
+
+		running = nextBatch;
+		setSystemTime(BASE + 6_000);
+		startWait(dock, "wait-2");
+		updateWait(dock, "wait-2", nextBatch);
+		setSystemTime(BASE + 13_000);
+		const rows = dock.render(120);
+		const omp = rows.find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("等待 1 个子代理");
+		expect(omp).toContain("7s");
+		expect(omp).not.toContain("12s");
+		const waitRows = rows.filter(row => row.tag === "wait");
+		expect(waitRows).toHaveLength(1);
+		expect(waitRows[0]?.text).toContain("#c");
+		dock.setActive(false);
+	});
+
+	it("shows task elapsed time and bash remaining time while keeping plain background rows unchanged", () => {
+		setSystemTime(BASE);
+		const task = taskJob("task-1");
+		const deadline = { ...job("bash-deadline"), label: "bun run build", startTime: BASE, deadlineAt: BASE + 42_000 };
+		const plain = { ...job("bash-plain"), label: "plain job", startTime: BASE };
+		const { dock } = makeDock({
+			runActive: true,
+			awaited: ["task-1"],
+			jobs: () => snapshot([task, deadline, plain]),
+		});
+
+		setSystemTime(BASE + 12_000);
+		let rows = dock.render(120);
+		const waitRow = rows.find(row => row.tag === "wait");
+		expect(waitRow?.text).toContain("#task-1");
+		expect(waitRow?.text).toContain("12s");
+		expect(waitRow?.text).not.toContain("剩余");
+		const deadlineRow = rows.find(row => row.text.includes("#bash-deadline"));
+		expect(deadlineRow?.text).toContain("12s");
+		expect(deadlineRow?.text).toContain("剩余 30s");
+		const plainRow = rows.find(row => row.text.includes("#bash-plain"));
+		expect(plainRow?.text).toContain("plain job");
+		expect(plainRow?.text).not.toContain("12s");
+		expect(plainRow?.text).not.toContain("剩余");
+
+		setSystemTime(BASE + 155_000);
+		rows = dock.render(120);
+		expect(rows.find(row => row.tag === "wait")?.text).toContain("2m35s");
+		dock.setActive(false);
+	});
+
+	it("shows model waiting and compaction durations after one second", () => {
+		setSystemTime(BASE);
+		const { dock, context } = makeDock({ runActive: true });
+		dock.observe({ type: "turn_start" });
+		setSystemTime(BASE + 999);
+		let omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("等待模型响应");
+		expect(omp).not.toMatch(/\d+(?:ms|s)/);
+
+		setSystemTime(BASE + 1_000);
+		omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("等待模型响应");
+		expect(omp).toContain("1s");
+
+		setSystemTime(BASE + 155_000);
+		omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("等待模型响应");
+		expect(omp).toContain("2m35s");
+
+		const startedAt = BASE + 160_000;
+		const spec = {
+			label: "Compacting context…",
+			startedAt,
+			variant: { kind: "compaction" as const },
+			interruptKey: "escape",
+		};
+		context.showWorking("compaction", spec);
+		context.hud.status.row.set({ kind: "working", spec });
+		setSystemTime(startedAt + 12_000);
+		omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("正在压缩上下文");
+		expect(omp).toContain("12s");
+		dock.setActive(false);
+	});
+
+	it("shows the retry countdown and quota reset separately", () => {
+		setSystemTime(BASE);
+		const { dock, context } = makeDock({});
+		const spec = {
+			label: "Retrying (1/3)",
+			startedAt: BASE,
+			variant: {
+				kind: "retry" as const,
+				attempt: 1,
+				max: 3,
+				delayMs: 5_000,
+				resetAt: BASE + 30_000,
+			},
+			interruptKey: "escape",
+		};
+		context.showWorking("retry", spec);
+		context.hud.status.row.set({ kind: "working", spec });
+		let omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toMatch(/5\s*秒后重试/);
+		expect(omp).toContain("30s");
+		expect(omp).toContain("后重置");
+
+		setSystemTime(BASE + 5_000);
+		omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("正在重试");
+		expect(omp).toContain("25s");
+		expect(omp).toContain("后重置");
+		dock.setActive(false);
+	});
+
+	it("keeps the streaming edit duration steady when its id becomes real", () => {
+		setSystemTime(BASE);
+		const { dock } = makeDock({ runActive: true });
+		const streamingAssistant = (editId: string, editJson: string): AssistantMessage => {
+			const read: ToolCall = {
+				type: "toolCall",
+				id: "read-ready",
+				name: "read",
+				arguments: { path: "ready.ts" },
+			};
+			const edit: ToolCall = {
+				type: "toolCall",
+				id: editId,
+				name: "edit",
+				arguments: {},
+			};
+			setStreamingPartialJson(edit, editJson);
+			return { ...assistant, content: [read, edit] };
+		};
+		dock.observe({ type: "turn_start" });
+		const started = streamingAssistant("", '{"path":"src/app.ts","input":"Update');
+		dock.observe({
+			type: "message_update",
+			message: started,
+			assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, partial: started },
+		});
+		setSystemTime(BASE + 8_000);
+		let omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("正在生成编辑内容");
+		expect(omp).toContain("8s");
+
+		const delta = streamingAssistant("edit-real", '{"path":"src/app.ts","input":"Update the file');
+		dock.observe({
+			type: "message_update",
+			message: delta,
+			assistantMessageEvent: {
+				type: "toolcall_delta",
+				contentIndex: 1,
+				delta: " the file",
+				partial: delta,
+			},
+		});
+		setSystemTime(BASE + 9_000);
+		omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("正在生成编辑内容");
+		expect(omp).toContain("9s");
+		expect(omp).not.toContain("1s");
+		dock.setActive(false);
+	});
+
+	it("keeps bash remaining time when its live snapshot drops to wait progress only", () => {
+		setSystemTime(BASE);
+		const bash = { ...job("bash-1"), label: "bun run build", startTime: BASE, deadlineAt: BASE + 42_000 };
+		let running = [bash];
+		const { dock } = makeDock({ runActive: true, jobs: () => snapshot(running) });
+		startWait(dock, "wait-1");
+		updateWait(dock, "wait-1", running);
+		const initial = dock.render(120).find(row => row.text.includes("#bash-1"));
+		expect(initial?.text).toContain("剩余 42s");
+
+		running = [];
+		setSystemTime(BASE + 12_000);
+		const row = dock.render(120).find(row => row.text.includes("#bash-1"));
+		expect(row?.tag).toBe("wait");
+		expect(row?.text).toContain("12s");
+		expect(row?.text).toContain("剩余 30s");
+		dock.setActive(false);
+	});
+
+	it("does not carry an empty expired wait into the first real job frame", () => {
+		setSystemTime(BASE);
+		const batch = [taskJob("a")];
+		const { dock } = makeDock({ runActive: true, jobs: () => snapshot(batch) });
+		startWait(dock, "wait-empty");
+		setSystemTime(BASE + 5_000);
+		endWait(dock, "wait-empty", { op: "wait", jobs: [], expired: true });
+
+		setSystemTime(BASE + 6_000);
+		startWait(dock, "wait-jobs");
+		updateWait(dock, "wait-jobs", batch);
+		setSystemTime(BASE + 13_000);
+		const omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).toContain("等待 1 个子代理");
+		expect(omp).toContain("7s");
+		expect(omp).not.toContain("12s");
+		dock.setActive(false);
 	});
 });

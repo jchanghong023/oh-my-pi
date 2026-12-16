@@ -2113,6 +2113,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this,
 			() => this.#eventController.asyncWaitLabel,
 			() => this.#workingTitleTrailer(),
+			() => this.#extensionUiController.compactPrompt,
 		);
 		this.#commandController = new CommandController(this);
 		this.#todoCommandController = new TodoCommandController(this);
@@ -8018,6 +8019,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Compact owns the activity area; other modes keep the normal working rows.
 		this.hud.status.compact.set(mode === "compact");
 		this.#working.setDisplay(mode === "compact");
+		if (this.approvalOwnsComposer) this.#extensionUiController.syncPromptIndicator();
 		this.#compactDock.setActive(mode === "compact");
 		this.#eventController.resyncThinkingVisibility();
 		return true;

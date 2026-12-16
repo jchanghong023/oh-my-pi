@@ -133,6 +133,7 @@ const ASK_SKIP_NOTICE = "Sending your message skips these questions";
 /** The local ask shown above the composer (`#mountAsk`). */
 interface MountedAsk {
 	readonly node: UiNode;
+	readonly questionCount: number;
 	/** Settles the ask unanswered, as its Cancel does (the composer's Esc with no turn to interrupt). */
 	cancel(): void;
 	/** The view draws whether it holds the keys (the HTML form's faint state). */
@@ -208,6 +209,22 @@ export class ExtensionUiController {
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
 	readonly #ask = signal<MountedAsk | undefined>(undefined);
+	readonly #approvalTool = signal<string | undefined>(undefined);
+
+	syncPromptIndicator(): void {
+		this.ctx.statusLine.setAwaitingAnswer(
+			this.#ask.peek() !== undefined ||
+				(this.ctx.displayMode === "compact" && this.#approvalTool.peek() !== undefined),
+		);
+	}
+
+	get compactPrompt(): string | undefined {
+		const tool = this.#approvalTool();
+		if (tool !== undefined) return tool ? `等待你批准 · ${tool}` : "等待你批准";
+		const ask = this.#ask();
+		if (!ask) return undefined;
+		return ask.questionCount > 1 ? `等待你回答 · ${ask.questionCount} 个问题` : "等待你回答";
+	}
 	/**
 	 * The steering messages that last denied an approval. Steering waits for the tool batch to
 	 * end, so while any of them is still pending, later approvals of that batch (an exclusive call
@@ -716,9 +733,13 @@ export class ExtensionUiController {
 					if (node) this.ctx.shell.focus(node);
 					// Its submissions steer this (main) session, even from a focused agent's view.
 					this.ctx.approvalOwnsComposer = true;
+					this.#approvalTool.set(prompt.toolName ?? (prompt.shellCommand ? "bash" : ""));
+					this.syncPromptIndicator();
 					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
 						this.ctx.approvalOwnsComposer = false;
+						this.#approvalTool.set(undefined);
+						this.syncPromptIndicator();
 						releaseCaretFocus();
 						releaseComposerOwner();
 						slot.clear();
@@ -911,6 +932,7 @@ export class ExtensionUiController {
 	 * place and the keys back.
 	 */
 	#mountAsk(
+		questionCount: number,
 		view: () => JSXNode,
 		cancel: () => void,
 		setFocused?: (focused: boolean) => void,
@@ -920,15 +942,15 @@ export class ExtensionUiController {
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
-		const ask: MountedAsk = { node: node!, cancel, setFocused, keyHints };
+		const ask: MountedAsk = { node: node!, questionCount, cancel, setFocused, keyHints };
 		this.#ask.set(ask);
-		this.ctx.statusLine.setAwaitingAnswer(true);
+		this.syncPromptIndicator();
 		if (this.ctx.composer.text().trim()) setFocused?.(false);
 		else this.focusAsk();
 		return () => {
 			if (this.#ask.peek() === ask) this.#ask.set(undefined);
 			slot.clear();
-			this.ctx.statusLine.setAwaitingAnswer(this.#ask.peek() !== undefined);
+			this.syncPromptIndicator();
 			this.#focusComposer();
 		};
 	}
@@ -990,6 +1012,7 @@ export class ExtensionUiController {
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
 			const timeout = dialogOptions.timeout;
 			const unmount = this.#mountAsk(
+				form.fields.length,
 				() =>
 					HtmlFormDialog({
 						model,
@@ -1067,6 +1090,7 @@ export class ExtensionUiController {
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
 			const timeout = dialogOptions.timeout;
 			const unmount = this.#mountAsk(
+				form.cards.length,
 				() =>
 					SwipeDeckDialog({
 						model,
@@ -1380,6 +1404,7 @@ export class ExtensionUiController {
 				},
 			);
 			const unmount = this.#mountAsk(
+				questions.length,
 				() => AskDialog({ model }),
 				() => settle(undefined),
 			);

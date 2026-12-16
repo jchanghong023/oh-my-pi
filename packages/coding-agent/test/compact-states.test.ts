@@ -215,4 +215,84 @@ describe("compact terminal states", () => {
 		await mark("cancelled");
 		expect(omp()).toContain("已取消压缩");
 	});
+	scenario("ask row counts multiple questions and clears after close", async mark => {
+		const { mode, term } = fixture;
+		const finish = await begin("read", { path: "waiting.ts", i: "Inspect parser" });
+		await mark("reading");
+		const running = omp();
+		const ui = mode.getToolUIContext();
+		if (!ui?.askDialog) throw new Error("Expected the interactive ask dialog");
+		const abort = new AbortController();
+		const pending = ui.askDialog(
+			[
+				{ id: "first", question: "Keep the cache?", options: [{ label: "Yes" }, { label: "No" }] },
+				{ id: "second", question: "Drop the stale index?", options: [{ label: "Yes" }, { label: "No" }] },
+			],
+			{ signal: abort.signal },
+		);
+		try {
+			await term.waitFor(() => {
+				const row = omp();
+				return row.includes("等待你回答") && row.includes("2") && row.includes("问题");
+			});
+			await mark("ask waiting");
+			expect(omp()).not.toContain("正在读取");
+		} finally {
+			abort.abort();
+			await pending.catch(() => {});
+		}
+		await term.waitFor(() => omp() === running);
+		await mark("ask closed");
+		expect(omp()).not.toContain("等待你回答");
+		expect(omp()).not.toContain("问题");
+		await finish({});
+	});
+	scenario("approval row names the tool and clears after close", async mark => {
+		const { mode, term } = fixture;
+		const finish = await begin("read", { path: "waiting.ts", i: "Inspect parser" });
+		await mark("reading");
+		const running = omp();
+		const ui = mode.getToolUIContext();
+		if (!ui?.approve) throw new Error("Expected the interactive approval dialog");
+		for (const { tool, prompt } of [
+			{
+				tool: "write",
+				prompt: {
+					full: "Allow tool: write\nPath: out.ts",
+					compact: "Allow tool: write\nPath: out.ts",
+					toolName: "write",
+				},
+			},
+			{
+				tool: "bash",
+				prompt: {
+					full: "Allow tool: bash\nCommand: rm -rf build",
+					compact: "Allow tool: bash\nCommand: rm -rf build",
+					shellCommand: "rm -rf build",
+				},
+			},
+		]) {
+			const abort = new AbortController();
+			const pending = ui.approve(prompt, { signal: abort.signal });
+			try {
+				await term.waitFor(() => omp().includes("等待你批准") && omp().includes(tool));
+				expect(mode.statusLine.activityState().awaiting).toBe(true);
+				mode.syncDisplayMode("detailed");
+				expect(mode.statusLine.activityState().awaiting).toBe(false);
+				mode.syncDisplayMode("compact");
+				expect(mode.statusLine.activityState().awaiting).toBe(true);
+				await mark(`approval ${tool}`);
+				expect(omp()).not.toContain("正在读取");
+			} finally {
+				abort.abort();
+				await pending.catch(() => {});
+			}
+			await term.waitFor(() => omp() === running);
+			expect(mode.statusLine.activityState().awaiting).toBe(false);
+			await mark(`approval ${tool} closed`);
+			expect(omp()).not.toContain("等待你批准");
+			expect(omp()).not.toContain(tool);
+		}
+		await finish({});
+	});
 });

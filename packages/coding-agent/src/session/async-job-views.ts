@@ -27,6 +27,7 @@ function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined):
 		command: job.process?.command,
 		startTime: job.startTime,
 		endTime: job.endTime,
+		deadlineAt: job.deadlineAt,
 		agentId: job.agentId,
 		ownerId: job.ownerId,
 		...(typeof completionPercent === "number" && Number.isFinite(completionPercent) ? { completionPercent } : {}),

@@ -1,6 +1,6 @@
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, truncate as truncateToWidth } from "@oh-my-pi/pi-tui/text/width";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitMagicSections } from "../edit/magic-sections";
 import {
 	getEditInputSourcePaths,
@@ -10,6 +10,9 @@ import {
 } from "../tools/details/edit";
 import { fieldQuestions } from "../tools/html-form/data";
 import { parseHtmlForm } from "../tools/html-form/parse";
+import { isInternalUrlPath, resolveToCwd } from "../tools/path-utils";
+import { bashFileChangeDispatches, type ToolCommandDispatch, toolCommandDispatches } from "../tools/tool-commands";
+import { readLinkPath } from "../ui/tools/read";
 import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 
 export interface CompactFileSummary {
@@ -192,6 +195,50 @@ function freeformEdit(name: string, fields: Fields) {
 	const result = { input, paths, first };
 	editTargets.set(fields, result);
 	return result;
+}
+
+/** Summarize recorded work, never infer outcomes from the command or stdout. */
+export function compactBashWork(cwd: string, details: Fields): string | undefined {
+	if (
+		(!details.toolCommands && !details.changes) ||
+		details.timedOut ||
+		(details.exitCode !== undefined && details.exitCode !== 0)
+	)
+		return undefined;
+	const result = { details };
+	const calls = new Map<string, number>();
+	const changed = new Set<string>();
+	const read = new Set<string>();
+	const addFile = (files: Set<string>, path: unknown) => {
+		if (typeof path === "string" && path && !isInternalUrlPath(path)) files.add(resolveToCwd(path, cwd));
+	};
+	const addChange = (file: unknown) => {
+		if (!isRecord(file) || file.isError || file.touchesNoFiles || file.filePreview === null) return;
+		if (file.diff === "" && !file.diffOmitted && !file.move && file.op !== "delete" && file.op !== "create") return;
+		addFile(changed, file.resolvedPath ?? file.path);
+	};
+	const collect = ({ tool, mode, exitCode, inner }: ToolCommandDispatch, nested: boolean) => {
+		if (mode !== "execute" || exitCode !== 0 || (isRecord(inner) && (inner.isError || inner.cancelled))) return;
+		if (nested) calls.set(tool, (calls.get(tool) ?? 0) + 1);
+		if (!isRecord(inner)) return;
+		if (tool === "read" && !inner.isDirectory && inner.kind !== "url") {
+			addFile(read, readLinkPath(inner));
+		} else if (tool === "edit" || tool === "write" || tool === "apply_patch") {
+			if (Array.isArray(inner.perFileResults)) {
+				for (const file of inner.perFileResults) addChange(file);
+			} else addChange(inner);
+		}
+	};
+	for (const dispatch of toolCommandDispatches("bash", result)) collect(dispatch, true);
+	for (const dispatch of bashFileChangeDispatches(result)) collect(dispatch, false);
+	const parts: string[] = [];
+	for (const [tool, count] of calls) parts.push(`${tool} ×${count}`);
+	if (read.size) parts.push(`读取 ${read.size} 个文件`);
+	if (changed.size) {
+		const limited = typeof details.changesOmitted === "number" && details.changesOmitted > 0;
+		parts.push(`修改${limited ? "至少" : ""} ${changed.size} 个文件`);
+	}
+	return parts.length ? parts.join(" · ") : undefined;
 }
 
 /** Project only request-side intent, commands and known operation/target fields. */

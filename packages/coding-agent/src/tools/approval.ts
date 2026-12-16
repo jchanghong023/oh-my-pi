@@ -949,6 +949,7 @@ export async function buildApprovalPrompt(
 	// A shell call's command whole, so a host can draw it as the transcript draws the call.
 	const command = tool.name === "bash" && isRecord(args) ? args.command : undefined;
 	return {
+		toolName: tool.name,
 		full: sanitizeText(full),
 		compact: sanitizeText(compact),
 		...(typeof command === "string" && command !== "" ? { shellCommand: sanitizeText(command) } : {}),
