@@ -1,5 +1,5 @@
 import { countContextOverrun, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createProviderErrorMessage } from "@oh-my-pi/pi-ai/providers/error-message";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -23,6 +23,23 @@ function overCapacity(model: Model, context: Context): boolean {
 		tokenizers.set(model, tokenizer);
 	}
 	return countContextOverrun(context, model, tokenizer) !== undefined;
+}
+
+/** Same first-token criterion as `omp bench` so live timing and measurements agree. */
+function isFirstTokenEvent(event: AssistantMessageEvent): boolean {
+	switch (event.type) {
+		case "text_delta":
+		case "thinking_delta":
+		case "toolcall_delta":
+			return event.delta.length > 0;
+		case "text_end":
+		case "thinking_end":
+			return event.content.length > 0;
+		case "image_end":
+			return true;
+		default:
+			return false;
+	}
 }
 
 interface Failure {
@@ -84,6 +101,7 @@ export function streamFreeModel(
 	const storage = settings.getStorage() ?? undefined;
 	const { signal } = options;
 	const failures = new Map<string, Failure>();
+	const attempted = new Set<string>();
 	let previous: string | undefined;
 
 	// One transport invocation owns the entire upstream credential rotation. A replacement
@@ -110,10 +128,7 @@ export function streamFreeModel(
 			for await (const event of inner) {
 				active.throwIfAborted();
 				if (event.type === "error") return freeFailure(model, event.error);
-				if (
-					first === undefined &&
-					(("delta" in event && event.delta) || event.type === "toolcall_start" || event.type === "image_end")
-				) {
+				if (first === undefined && isFirstTokenEvent(event)) {
 					first = performance.now();
 					clearTimeout(timer);
 				}
@@ -123,8 +138,8 @@ export function streamFreeModel(
 					try {
 						recordFreeSuccess(
 							model,
-							(first ?? NaN) - start,
-							end - (first ?? NaN),
+							first === undefined ? undefined : first - start,
+							first === undefined ? end - start : end - first,
 							event.message.usage.output,
 							storage,
 						);
@@ -155,7 +170,10 @@ export function streamFreeModel(
 		let discoveryFailed = false;
 		async function tryModel(model: Model, timeout: number): Promise<boolean> {
 			signal?.throwIfAborted();
-			if (previous) notify(`${previous}：${failures.get(previous)?.reason}，切换至 ${model.id}`);
+			if (previous && previous !== model.id) {
+				notify(`${previous}：${failures.get(previous)?.reason}，切换至 ${model.id}`);
+			}
+			attempted.add(model.id);
 			const failure = await attempt(model, timeout);
 			if (!failure) return true;
 			previous = model.id;
@@ -164,18 +182,12 @@ export function streamFreeModel(
 			if (failure.cooldown) setFreeCooldown(model.id, Date.now() + failure.cooldown, storage);
 			return false;
 		}
-		for (const refresh of [false, true]) {
+		let batch = await getFreeCandidates(registry, "initial", signal);
+		for (;;) {
 			signal?.throwIfAborted();
-			let models: Model[];
-			try {
-				models = await getFreeCandidates(registry, refresh, signal);
-			} catch (error) {
-				signal?.throwIfAborted();
-				if (!refresh) throw error;
-				discoveryFailed = true;
-				break;
-			}
-			const ranked = rankFreeModels(models, storage);
+			discoveryFailed = batch.discoveryFailed;
+			if (discoveryFailed && !batch.models.length) break;
+			const ranked = rankFreeModels(batch.models, storage);
 			const candidates = freeOrder(ranked, context, getFreeCooldowns(storage), Date.now());
 			slow = candidates.find(m => failures.get(m.id)?.timeout);
 			for (const model of candidates) {
@@ -187,9 +199,25 @@ export function streamFreeModel(
 				if (await tryModel(model, 30000)) return;
 				if (!slow && failures.get(model.id)?.timeout) slow = model;
 			}
+			if (batch.refreshed) break;
+			try {
+				batch = await getFreeCandidates(registry, "retry", signal);
+			} catch {
+				signal?.throwIfAborted();
+				discoveryFailed = true;
+				break;
+			}
 		}
 		const results = [...failures.values()];
-		if (slow && results.every(f => f.timeout) && (await tryModel(slow, 60000))) return;
+		const attemptedFailures = Array.from(failures).flatMap(([id, failure]) => (attempted.has(id) ? [failure] : []));
+		if (
+			slow &&
+			attemptedFailures.length > 0 &&
+			attemptedFailures.every(f => f.timeout) &&
+			(await tryModel(slow, 60000))
+		) {
+			return;
+		}
 		signal?.throwIfAborted();
 		const details = Array.from(failures, ([id, f]) => `${id}: ${f.reason}`);
 		if (discoveryFailed) details.push("无法刷新 Go 目录");

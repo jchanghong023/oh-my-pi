@@ -120,11 +120,12 @@ describe("RPC fast mode with unsupported Fireworks model and priority tier", () 
 	beforeEach(async () => {
 		sessionDir = path.join(os.tmpdir(), `omp-rpc-fast-mode-test-${Snowflake.next()}`);
 		await Bun.write(path.join(sessionDir, "config.yml"), ["providers:", "  fireworksTier: priority", ""].join("\n"));
-		// Startup discovery stays inside the temp dir: the developer's home and this repo's
-		// context, plugins, and model caches are not part of the contract and slow the cold start.
+		// Startup discovery stays out of the developer's home and this repo's context, plugins,
+		// and model caches. cwd stays outside the fixture: on Windows a spawned child's cwd handle
+		// can keep the fixture directory busy after the child exits.
 		client = new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")],
-			cwd: sessionDir,
+			cwd: os.tmpdir(),
 			env: {
 				HOME: path.join(sessionDir, "home"),
 				XDG_CONFIG_HOME: path.join(sessionDir, "config"),

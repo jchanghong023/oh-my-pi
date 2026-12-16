@@ -138,6 +138,7 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 			sessionManager,
 			settings: {
 				"compaction.enabled": true,
+				"compaction.thresholdPercent": -1,
 				"compaction.methodOrder": ["shake"],
 				"retry.maxRetries": 10,
 				"retry.baseDelayMs": 1,

@@ -5,6 +5,7 @@ import { type Api, type AssistantMessage, completeSimple, type Model, type Usage
 import { prompt } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { isJchFree } from "../config/jch-free";
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
@@ -66,12 +67,14 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 	const offlineProvider = offline ? session.getActiveModel?.()?.provider : undefined;
 	let availableModels: Model<Api>[] = [];
 	if (!offline) {
-		availableModels = modelRegistry.getAvailable();
+		availableModels = modelRegistry.getAvailable().filter(model => !isJchFree(model));
 		if (availableModels.length === 0) {
 			throw new ToolError("No models available for image questions.");
 		}
 	} else if (offlineProvider) {
-		availableModels = modelRegistry.getAvailableForProviders(new Set([offlineProvider]));
+		availableModels = modelRegistry
+			.getAvailableForProviders(new Set([offlineProvider]))
+			.filter(model => !isJchFree(model));
 	}
 
 	const matchPreferences = getModelMatchPreferences(session.settings);

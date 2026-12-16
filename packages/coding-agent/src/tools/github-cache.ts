@@ -89,7 +89,12 @@ function protectDbFiles(dbPath: string): void {
 }
 
 function openCache(dbPath: string): Database {
-	fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+	try {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+	} catch (err) {
+		// `:memory:` (tests) resolves its parent to `.`, which Windows Bun rejects as EEXIST.
+		logger.debug("github cache: failed to create private parent dir", { err: String(err) });
+	}
 	return openSqliteDatabaseSync(dbPath, db => {
 		// Install the busy handler BEFORE any lock-taking statement. See #2421.
 		db.run("PRAGMA busy_timeout = 5000");

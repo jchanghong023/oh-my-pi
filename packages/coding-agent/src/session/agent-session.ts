@@ -4113,9 +4113,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the catalog the pickers and resolvers read.
 	 */
 	async #reconcileCompanyModelLane(): Promise<void> {
+		const reapply = this.#modelRegistry.reapplyModelPolicies();
 		try {
-			await initializeModelLane(this.settings);
-			await this.#modelRegistry.reapplyModelPolicies();
+			const offline = await initializeModelLane(this.settings);
+			await reapply;
+			if (offline) await this.#modelRegistry.reapplyModelPolicies();
 		} catch (error) {
 			logger.warn("Model availability reconcile failed", { error: String(error) });
 		}
@@ -18659,6 +18661,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#memory.resetContextForNewTranscript();
 			}
 			if (modelFallbackWarning) options?.onModelFallback?.(modelFallbackWarning);
+			generationSettled.resolve();
+			this.#sessionGenerationSettled = previousSessionGenerationSettled;
+			this.#reconnectToAgent();
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
@@ -18735,6 +18740,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.resetAllRuntimes();
 			this.#advisors.reattachRecorderFeeds();
 			this.#reconnectToAgent();
+			// The terminal must reconcile with the restored state before it becomes ready.
+			// SDK Team was never suspended, so its afterSwitch would disrupt the original workers.
+			try {
+				await this.#sessionSwitchReconciler?.();
+			} catch (reconcileError) {
+				logger.warn("Failed to reconcile session mode after switch rollback", {
+					targetSessionFile: sessionPath,
+					error: String(reconcileError),
+				});
+			}
 			if (cwdChangeTarget && error !== SESSION_CWD_CHANGE_REJECTED && options?.onCwdChange) {
 				let rollbackFailure: string | undefined;
 				try {
@@ -18756,16 +18771,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					throw new Error(`${original} (${rollbackFailure}; the process may remain in ${cwdChangeTarget})`);
 				}
 			}
-			// The terminal must reconcile with the restored state before it becomes ready.
-			// SDK Team was never suspended, so its afterSwitch would disrupt the original workers.
-			try {
-				await this.#sessionSwitchReconciler?.();
-			} catch (reconcileError) {
-				logger.warn("Failed to reconcile session mode after switch rollback", {
-					targetSessionFile: sessionPath,
-					error: String(reconcileError),
-				});
-			}
 			this.#bash.finishSessionTransition(bashTransition, false);
 			if (error === SESSION_CWD_CHANGE_REJECTED) return false;
 			throw error;
@@ -18781,9 +18786,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#releaseTtsrReservations(previousSteeringMessages);
 		this.#releaseTtsrReservations(previousFollowUpMessages);
 		this.#releaseHeldQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
-		generationSettled.resolve();
-		this.#sessionGenerationSettled = previousSessionGenerationSettled;
-		this.#reconnectToAgent();
 		this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 		if (!options?.preserveLocalCwd) this.#recordModelPreset();
 		if (switchingToDifferentSession || didReloadConversationChange) {

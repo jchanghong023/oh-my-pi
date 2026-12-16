@@ -196,6 +196,7 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 		settings: Settings.isolated(),
 		isGuidedGoalInterviewActive: () => false,
 		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
+		sessionManager: view.sessionManager,
 		viewSession: view,
 		focusedAgentId,
 		compactionQueuedMessages: [],

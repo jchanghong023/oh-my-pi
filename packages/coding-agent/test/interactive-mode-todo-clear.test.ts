@@ -305,7 +305,8 @@ describe("InteractiveMode todo HUD", () => {
 		const drawn = new ThemeSymbols({ preset: currentTheme().symbols.preset });
 		const second = lines.find(line => line.includes("second task"));
 		expect(second).toContain(drawn.symbol("tree.branch"));
-		expect(second).toContain(drawn.symbol("checkbox.unchecked"));
+		// The default compact display highlights the running task with the cursor marker.
+		expect(second).toContain(drawn.symbol("nav.cursor"));
 		expect(lines.find(line => line.includes("first task"))).toContain(drawn.symbol("checkbox.checked"));
 		expect(rowsWith(lines, "third task")).toBe(true);
 		expect(rowsWith(lines, "II. Verification", "0/1")).toBe(true);

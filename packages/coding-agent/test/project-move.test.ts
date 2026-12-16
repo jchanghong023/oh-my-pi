@@ -240,46 +240,51 @@ test("a reachable daemon rejecting the move client is not an offline move", asyn
 	}
 });
 
-test("a live RPC host keeps its session and writes the next turn only at the moved path", async () => {
-	const { daemon } = await TestDaemon.start();
-	daemonDir = daemon.dir;
-	const client = new RpcClient({
-		command: [process.execPath, path.join(import.meta.dir, "fixtures/fork-rpc-agent.ts"), source],
-		cwd: source,
-		env: {
-			PI_CODING_AGENT_DIR: agentDir,
-			OMP_DAEMON_DIR: daemonDir,
-			OMP_DAEMON_TCP: "",
-			PI_NO_TITLE: "1",
-			// The RPC client merges Bun.env: clear an ambient named profile so both sides share the fixture dir.
-			OMP_PROFILE: "",
-			PI_PROFILE: "",
-		},
-	});
-	try {
-		await client.start();
-		await client.promptAndWait("before moving");
-		const before = await client.getState();
-		if (!before.sessionFile) throw new Error("RPC session did not persist its first turn");
-		const moved = await cli(source, destination);
-		expect(moved.code, moved.stderr).toBe(0);
-		await client.promptAndWait("after moving");
-		const after = await client.getState();
-		const file = path.join(destination, path.relative(source, before.sessionFile));
-		expect(after).toMatchObject({ sessionId: before.sessionId, sessionFile: file });
-		expect((await readSessionHeaderPrefix(file))?.header.cwd).toBe(destination);
-		const transcript = await Bun.file(file).text();
-		expect(transcript).toContain("before moving");
-		expect(transcript).toContain("after moving");
-		expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
-	} finally {
+// Windows refuses to rename a directory that another live process uses as its cwd.
+test.skipIf(process.platform === "win32")(
+	"a live RPC host keeps its session and writes the next turn only at the moved path",
+	async () => {
+		const { daemon } = await TestDaemon.start();
+		daemonDir = daemon.dir;
+		const client = new RpcClient({
+			command: [process.execPath, path.join(import.meta.dir, "fixtures/fork-rpc-agent.ts"), source],
+			cwd: source,
+			env: {
+				PI_CODING_AGENT_DIR: agentDir,
+				OMP_DAEMON_DIR: daemonDir,
+				OMP_DAEMON_TCP: "",
+				PI_NO_TITLE: "1",
+				// The RPC client merges Bun.env: clear an ambient named profile so both sides share the fixture dir.
+				OMP_PROFILE: "",
+				PI_PROFILE: "",
+			},
+		});
 		try {
-			await client.stop();
+			await client.start();
+			await client.promptAndWait("before moving");
+			const before = await client.getState();
+			if (!before.sessionFile) throw new Error("RPC session did not persist its first turn");
+			const moved = await cli(source, destination);
+			expect(moved.code, moved.stderr).toBe(0);
+			await client.promptAndWait("after moving");
+			const after = await client.getState();
+			const file = path.join(destination, path.relative(source, before.sessionFile));
+			expect(after).toMatchObject({ sessionId: before.sessionId, sessionFile: file });
+			expect((await readSessionHeaderPrefix(file))?.header.cwd).toBe(destination);
+			const transcript = await Bun.file(file).text();
+			expect(transcript).toContain("before moving");
+			expect(transcript).toContain("after moving");
+			expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
 		} finally {
-			await daemon.dispose();
+			try {
+				await client.stop();
+			} finally {
+				await daemon.dispose();
+			}
 		}
-	}
-}, 30_000);
+	},
+	30_000,
+);
 
 test("rolls back published session edits and database changes when a resume marker collides", async () => {
 	const id = crypto.randomUUID();

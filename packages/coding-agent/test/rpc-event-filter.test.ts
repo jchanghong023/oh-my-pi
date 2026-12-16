@@ -1,6 +1,34 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { readLines, TempDir } from "@oh-my-pi/pi-utils";
+import { isPidAlive, readLines, TempDir } from "@oh-my-pi/pi-utils";
+import { probeDaemon } from "../src/daemon/client";
+
+/** The fixture's own daemon runs under its temp home; on Windows its cwd locks that tree. */
+async function stopFixtureDaemon(root: string): Promise<void> {
+	const previousDir = process.env.OMP_DAEMON_DIR;
+	const previousTcp = process.env.OMP_DAEMON_TCP;
+	process.env.OMP_DAEMON_DIR = join(root, ".omp/run/daemon");
+	delete process.env.OMP_DAEMON_TCP;
+	try {
+		const probe = await probeDaemon();
+		if (!probe) return;
+		const { pid } = probe.welcome.daemon;
+		try {
+			await probe.request({ op: "shutdown" });
+		} catch {
+			// The daemon may already be exiting.
+		} finally {
+			probe.close();
+		}
+		const deadline = Date.now() + 5_000;
+		while (isPidAlive(pid) && Date.now() < deadline) await Bun.sleep(25);
+	} finally {
+		if (previousDir === undefined) delete process.env.OMP_DAEMON_DIR;
+		else process.env.OMP_DAEMON_DIR = previousDir;
+		if (previousTcp === undefined) delete process.env.OMP_DAEMON_TCP;
+		else process.env.OMP_DAEMON_TCP = previousTcp;
+	}
+}
 
 describe("set_event_filter over RPC", () => {
 	test("rejects invalid replacements atomically and echoes projection resets in v1 and v2", async () => {
@@ -41,6 +69,7 @@ describe("set_event_filter over RPC", () => {
 			cwd: home,
 			env: {
 				HOME: home,
+				USERPROFILE: home,
 				PATH: process.env.PATH,
 				XDG_CONFIG_HOME: home,
 				XDG_DATA_HOME: home,
@@ -128,6 +157,7 @@ describe("set_event_filter over RPC", () => {
 			await child.exited;
 			await stderr;
 			server.stop(true);
+			await stopFixtureDaemon(home);
 			await dir.remove();
 		}
 	}, 60000);

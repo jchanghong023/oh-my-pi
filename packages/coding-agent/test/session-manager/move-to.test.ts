@@ -4,6 +4,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -96,8 +97,10 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	afterEach(async () => {
-		// Title changes open history.db under testAgentDir; Windows cannot delete an open file.
+		// Title changes open history.db and model lookups open models.db under testAgentDir;
+		// Windows cannot delete an open file.
 		closeSessionIndex();
+		closeModelCache();
 		setAgentDir(originalAgentDir || path.join(getConfigRootDir(), "agent"));
 		if (!originalAgentDir) delete process.env.PI_CODING_AGENT_DIR;
 		await fsp.rm(testAgentDir, { recursive: true, force: true });

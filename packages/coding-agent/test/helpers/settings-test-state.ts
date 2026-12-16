@@ -21,6 +21,10 @@ export function beginSettingsTest(): SettingsTestState {
 		env,
 		projectDir: getProjectDir(),
 	};
+	// A profile-launched session may carry its --config overlay in the environment;
+	// unit settings tests describe their own files unless they set this themselves.
+	delete process.env.PI_CONFIG_FILES;
+	delete Bun.env.PI_CONFIG_FILES;
 	resetSettingsForTest();
 	return state;
 }

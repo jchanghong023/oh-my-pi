@@ -87,7 +87,7 @@ describe("AgentSession prompt admission racing abort", () => {
 		await aborting;
 		normalization.release();
 
-		expect(await racing).toBe(true);
+		expect(await racing).toBe(!streaming);
 		await running;
 		await session.waitForIdle();
 		expect({ admitted, dropped }).toEqual({ admitted: false, dropped: ["racing"] });

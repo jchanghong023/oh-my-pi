@@ -136,7 +136,7 @@ describe("AgentSession.switchSession", () => {
 		expect(session.isDisposed).toBe(true);
 	});
 
-	it("restores prompt attribution when a switch hook rebuilds the prompt and then fails", async () => {
+	it("keeps the committed target prompt when a switch hook rebuilds the prompt and then fails", async () => {
 		const cwd = dir("project");
 		const targetFile = await writeSession(cwd);
 		const source = { id: "rules", kind: "instruction-files" as const, label: "rules", block: 0, start: 0 };
@@ -168,8 +168,8 @@ describe("AgentSession.switchSession", () => {
 
 		await expect(session.switchSession(targetFile)).rejects.toThrow("target hook failed");
 
-		expect(session.systemPrompt).toEqual(["Test"]);
-		expect(instructionTexts()).toEqual(["Test"]);
+		expect(session.systemPrompt).toEqual(["target rules"]);
+		expect(instructionTexts()).toEqual(["target rules"]);
 	});
 
 	it("rejects reload when the session-before-switch hook cancels", async () => {

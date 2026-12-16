@@ -2,7 +2,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getBundledModelSlice, type Model, modelKind, type ModelSpec, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBaseConfigRoot, isCompanyOffline, isRecord } from "@oh-my-pi/pi-utils";
+import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { getBaseConfigRoot, isCompanyOffline, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { getGoProvider, JCH_FREE_MODEL } from "./jch-free";
 import type { ModelRegistry } from "./model-registry";
@@ -201,7 +203,6 @@ export function readFreeGoSnapshot(snapshot: unknown, now: number): Model[] {
 }
 
 type EligibilitySnapshot = { fetchedAt: number; data: GoChatEntry["row"][]; version: 1 };
-const unpublishedSnapshots = new Map<string, EligibilitySnapshot>();
 const suppressed = new Map<string, Map<string, number>>();
 
 /** Locally withhold a withdrawn SKU until the official list confirms it again. */
@@ -221,66 +222,128 @@ async function loadSnapshot(file: string): Promise<unknown> {
 	}
 }
 
-/** Local reads never fetch. A foreground refresh either replaces eligibility or throws. */
-export async function getFreeCandidates(
-	registry: ModelRegistry,
-	refresh: boolean,
-	signal?: AbortSignal,
-): Promise<Model[]> {
-	signal?.throwIfAborted();
-	if (isCompanyOffline()) {
-		if (refresh) throw new Error("Company offline mode does not allow updating the OpenCode Go catalog");
-		return [];
+async function fetchEligibility(signal?: AbortSignal) {
+	const timeout = AbortSignal.timeout(15_000);
+	const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
+	const response = await fetch(GO_CATALOG_URL, {
+		signal: requestSignal,
+		redirect: "error",
+		cache: "no-store",
+		credentials: "omit",
+	});
+	if (!response.ok) throw new Error(`OpenCode Go catalog request failed (${response.status})`);
+	const result = collectEligibility(await response.json());
+	requestSignal.throwIfAborted();
+	return result;
+}
+
+// Mark the old list unusable before observing revocations. A crash or failed publication
+// must not revive it on restart. Only a failed fetch can roll back our own marker.
+async function refreshEligibility(file: string, strict: boolean, signal?: AbortSignal): Promise<Model[] | undefined> {
+	const root = path.dirname(file);
+	await fs.mkdir(root, { recursive: true });
+	return withFileLock(
+		file,
+		async () => {
+			const pending = `${file}.pending`;
+			let created = false;
+			try {
+				await fs.writeFile(pending, "", { flag: "wx", mode: 0o600 });
+				created = true;
+			} catch (error) {
+				if (!isRecord(error) || error.code !== "EEXIST") throw error;
+			}
+			const result = await fetchEligibility(signal).catch(async error => {
+				if (created) await fs.unlink(pending);
+				signal?.throwIfAborted();
+				if (strict) throw error;
+				logger.warn("Could not refresh OpenCode Go free catalog", { error: String(error) });
+				return undefined;
+			});
+			if (!result) return undefined;
+			const { models, rows } = result;
+			const snapshot: EligibilitySnapshot = { version: 1, fetchedAt: Date.now(), data: rows };
+			suppressed.delete(root);
+			try {
+				await writeFileAtomically(file, JSON.stringify(snapshot));
+				await fs.unlink(pending);
+			} catch (error) {
+				if (strict) throw new Error(`Could not save OpenCode Go free catalog: ${String(error)}`, { cause: error });
+				logger.warn("Could not persist OpenCode Go free catalog; keeping the fetched list in memory", {
+					error: String(error),
+				});
+			}
+			return models;
+		},
+		{ signal },
+	);
+}
+
+async function currentSnapshot(file: string): Promise<unknown> {
+	const stored = await loadSnapshot(file);
+	try {
+		await fs.stat(`${file}.pending`);
+		return null;
+	} catch (error) {
+		if (!isEnoent(error)) return null;
 	}
+	return stored;
+}
+
+export async function getFreeCandidates(
+	registry: Pick<ModelRegistry, "hasConfiguredAuth" | "getProviderBaseUrl" | "getProviderModels">,
+	mode: "initial" | "retry" | "update",
+	signal?: AbortSignal,
+): Promise<{ models: Model[]; refreshed: boolean; discoveryFailed: boolean }> {
+	signal?.throwIfAborted();
+	if (isCompanyOffline()) throw new Error("Company offline mode does not allow updating the OpenCode Go catalog");
+	if (!registry.hasConfiguredAuth(JCH_FREE_MODEL)) return { models: [], refreshed: true, discoveryFailed: false };
 	const provider = getGoProvider();
 	const root = getBaseConfigRoot();
 	const file = path.join(root, "go-free-catalog.json");
+	const snapshot = mode === "initial" ? await currentSnapshot(file) : undefined;
+	const refreshed = snapshot === undefined;
+	let discoveryFailed = false;
 	let candidates: Model[];
-	if (refresh) {
-		const timeout = AbortSignal.timeout(15_000);
-		const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
-		const response = await fetch(GO_CATALOG_URL, {
-			signal: requestSignal,
-			redirect: "error",
-			cache: "no-store",
-			credentials: "omit",
-		});
-		if (!response.ok) throw new Error(`OpenCode Go catalog request failed (${response.status})`);
-		const { models, rows } = collectEligibility(await response.json());
-		requestSignal.throwIfAborted();
-		const snapshot: EligibilitySnapshot = { version: 1, fetchedAt: Date.now(), data: rows };
-		// Keep the newest locally observed revocations even if persisting them fails.
-		unpublishedSnapshots.set(file, snapshot);
-		suppressed.delete(root);
-		await fs.mkdir(root, { recursive: true });
-		await writeFileAtomically(file, JSON.stringify(snapshot));
-		if (unpublishedSnapshots.get(file) === snapshot) unpublishedSnapshots.delete(file);
-		candidates = models;
+	if (!refreshed) {
+		candidates = readFreeGoSnapshot(snapshot, Date.now());
 	} else {
-		const stored = await loadSnapshot(file);
-		const cached = unpublishedSnapshots.get(file);
-		const snapshot =
-			cached && (!isRecord(stored) || typeof stored.fetchedAt !== "number" || cached.fetchedAt > stored.fetchedAt)
-				? cached
-				: stored;
-		candidates =
-			snapshot === undefined
-				? getBundledModelSlice(provider).filter(
-						model =>
-							hasExactFreeWireId(model) &&
-							goPaths.test(model.baseUrl) &&
-							model.pricingStatus === "free" &&
-							Object.values(model.cost).every(rate => rate === 0),
-					)
-				: readFreeGoSnapshot(snapshot, Date.now());
-		const withheld = suppressed.get(root);
-		if (withheld) {
-			const fetchedAt = isRecord(snapshot) && typeof snapshot.fetchedAt === "number" ? snapshot.fetchedAt : 0;
-			candidates = candidates.filter(candidate => (withheld.get(candidate.id) ?? -1) < fetchedAt);
+		const result = await refreshEligibility(file, mode === "update", signal);
+		if (result) {
+			candidates = result;
+		} else if (mode === "retry") {
+			return { models: [], refreshed, discoveryFailed: true };
+		} else {
+			discoveryFailed = true;
+			// A concurrent refresh may have published a restriction during our request.
+			const latest = await currentSnapshot(file);
+			candidates =
+				latest === undefined
+					? getBundledModelSlice(provider).filter(
+							model =>
+								hasExactFreeWireId(model) &&
+								goPaths.test(model.baseUrl) &&
+								Object.values(model.cost).every(rate => rate === 0) &&
+								resolveModelPolicy(model).catalog.pricingStatus === "free",
+						)
+					: readFreeGoSnapshot(latest, Date.now());
 		}
 	}
 	signal?.throwIfAborted();
-	if (!candidates.length || !registry.hasConfiguredAuth(JCH_FREE_MODEL)) return [];
+	const withheld = suppressed.get(root);
+	if (withheld) {
+		const fetchedAt = isRecord(snapshot) && typeof snapshot.fetchedAt === "number" ? snapshot.fetchedAt : 0;
+		candidates = candidates.filter(candidate => (withheld.get(candidate.id) ?? -1) < fetchedAt);
+	}
+	return { models: allowedCandidates(registry, provider, candidates), refreshed, discoveryFailed };
+}
+
+function allowedCandidates(
+	registry: Pick<ModelRegistry, "getProviderBaseUrl" | "getProviderModels">,
+	provider: string,
+	candidates: Model[],
+): Model[] {
+	if (!candidates.length) return [];
 	const baseUrl = registry.getProviderBaseUrl(provider);
 	if (baseUrl && !goPaths.test(baseUrl)) return [];
 	const byId = new Map(registry.getProviderModels(provider).map(model => [model.id, model]));

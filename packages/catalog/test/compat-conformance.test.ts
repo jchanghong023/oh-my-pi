@@ -42,6 +42,9 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	// company-models.ts `getCompanyChatModels()` from the cached Claude endpoint
 	// when OMP_OFFLINE enables the lane.
 	"company",
+	// Fork-owned free router selector: a `bundle="never"` seed served by
+	// model-registry.ts `#runtimeLaneModels()` and routed by free-router.ts.
+	"jch",
 ]);
 
 function collectReferencedProviders(): Map<string, string> {

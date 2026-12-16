@@ -42,6 +42,7 @@ import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { liveAfterGc } from "../helpers/gc";
+import { restoreEnvValue } from "../helpers/settings-test-state";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
@@ -164,6 +165,8 @@ async function liveSettings(agentConfig = "{}\n") {
 	const projectDir = path.join(root, "project");
 	const agentDir = path.join(root, "agent");
 	const configPath = path.join(agentDir, "config.yml");
+	const configFiles = process.env.PI_CONFIG_FILES;
+	restoreEnvValue("PI_CONFIG_FILES", undefined);
 	await fs.mkdir(projectDir, { recursive: true });
 	await Bun.write(configPath, agentConfig);
 	const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
@@ -172,10 +175,14 @@ async function liveSettings(agentConfig = "{}\n") {
 		projectDir,
 		configPath,
 		async [Symbol.asyncDispose]() {
-			settings.cancelPendingSaves();
-			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
-			AgentStorage.close();
-			await fs.rm(root, { recursive: true, force: true });
+			try {
+				settings.cancelPendingSaves();
+				// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
+				AgentStorage.close();
+				await fs.rm(root, { recursive: true, force: true });
+			} finally {
+				restoreEnvValue("PI_CONFIG_FILES", configFiles);
+			}
 		},
 	};
 }

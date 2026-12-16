@@ -8,12 +8,13 @@ const SECRETS_RULE = "Secrets: pass `$$SEC<N>$$`";
 
 it("applies a Hide Secrets change as a forced head fold, like security.enabled", async () => {
 	await using kit = new LeanSessionKit("pi-secrets-fold-", { keys: ["openai"] });
-	const settings = Settings.isolated({});
+	// The fork defaults secret protection to off; start enabled so the fold to off is observable.
+	const settings = Settings.isolated({ "secrets.enabled": "auto" });
 	const session = await kit.start({ settings });
 	const forced = session.forcedHeadSeq;
 	expect(session.systemPrompt.join("\n")).toContain(SECRETS_RULE);
 
-	cfgSecretsEnabled.set(settings, "off");
+	cfgSecretsEnabled.override(settings, "off");
 	// The settings listener is fire-and-forget (it re-keys the obfuscator, then folds) and exposes no
 	// promise to await: poll its observable effect, bounded.
 	const rendered = () => session.systemPrompt.join("\n").includes(SECRETS_RULE);

@@ -5308,7 +5308,10 @@ export class ModelRegistry {
 			if (available === undefined) {
 				// The virtual selector is listed before login. Only real Go requests resolve keys.
 				if (provider === JCH_FREE_PROVIDER) {
-					available = this.#includesJchFree() && !disabledProviders.has(provider);
+					available =
+						this.#includesJchFree() &&
+						!disabledProviders.has(provider) &&
+						!disabledProviders.has(getGoProvider());
 					byProvider.set(provider, available);
 					return available;
 				}
@@ -5459,7 +5462,10 @@ export class ModelRegistry {
 		const isAvailable = this.#createProviderAvailabilityCheck();
 		const otherAvailable = new Set<string>();
 		for (const other of this.#knownStaticProviders()) {
-			if (other.toLowerCase() === provider || !isAvailable(other)) continue;
+			const lower = other.toLowerCase();
+			// The virtual jch/free entry is listed before login but never competes for
+			// a default role or a bare-ID/alias lookup, so it cannot force a full hydration.
+			if (lower === provider || lower === JCH_FREE_PROVIDER || !isAvailable(other)) continue;
 			if (getBundledModelSlice(other).some(model => modelKind(model) === "chat")) {
 				return `conservative:available-roster:${other}`;
 			}
@@ -5532,7 +5538,10 @@ export class ModelRegistry {
 		if (this.#hasFullSnapshot) return "conservative:full-snapshot";
 		if (hasRuntimeProviderRules()) return "conservative:runtime-provider-rules";
 		const isAvailable = this.#createProviderAvailabilityCheck();
-		const competes = (other: string) => other.toLowerCase() !== provider && isAvailable(other);
+		const competes = (other: string) => {
+			const lower = other.toLowerCase();
+			return lower !== provider && lower !== JCH_FREE_PROVIDER && isAvailable(other);
+		};
 		for (const rows of [
 			this.#customModelOverlays,
 			this.#runtimeModelOverlays,
@@ -5550,6 +5559,7 @@ export class ModelRegistry {
 				if (!isAvailable(other)) return `conservative:provider-spelling:${other}`;
 				continue;
 			}
+			if (other.toLowerCase() === JCH_FREE_PROVIDER) continue;
 			if (!isAvailable(other)) continue;
 			// Reviewed renames, Cursor's synthesized families and per-model
 			// overrides can contribute spellings beyond those on the input rows.
@@ -5797,13 +5807,15 @@ export class ModelRegistry {
 
 	/** Whether settings disable `provider`, or its fork runtime lane is absent (gateway company uses broker auth). */
 	#isProviderDisabled(provider: string): boolean {
+		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		if (provider === CODEAGENT_PROVIDER_ID && !this.#includesCodeAgent()) return true;
 		if (provider === ASCEND_PROVIDER_ID && !this.#includesAscend()) return true;
-		if (provider === JCH_FREE_PROVIDER && !this.#includesJchFree()) return true;
+		if (provider === JCH_FREE_PROVIDER && (!this.#includesJchFree() || disabledProviders.has(getGoProvider())))
+			return true;
 		// `undefined` means a gateway registry: its broker catalog/auth decides,
 		// so an absent client-side company lane must not deny the provider.
 		if (provider === COMPANY_PROVIDER_ID && this.#localCompanyEligibility() === false) return true;
-		return getDisabledProviderIdsFromSettings(this.#settings).has(provider);
+		return disabledProviders.has(provider);
 	}
 
 	/**

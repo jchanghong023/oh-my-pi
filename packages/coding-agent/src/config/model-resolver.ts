@@ -55,7 +55,7 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { COMPANY_PROVIDER_ID, companyModelCredentialError, getCompanyConfigError } from "./company-provider";
-import { isJchFree, JCH_FREE_PROVIDER } from "./jch-free";
+import { isJchFree } from "./jch-free";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "./model-registry";
 import {
 	DEFAULT_MODEL_ROLE_ALIAS,
@@ -138,9 +138,7 @@ export interface ScopedModel {
 function matchingGlobModels(pattern: string, availableModels: readonly Model<Api>[]): Model<Api>[] {
 	const lower = pattern.toLowerCase();
 	const glob = new Bun.Glob(lower);
-	const namesVirtualProvider = lower.startsWith(`${JCH_FREE_PROVIDER}/`);
 	return availableModels.filter(model => {
-		if (isJchFree(model) && !namesVirtualProvider) return false;
 		const fullId = `${model.provider}/${model.id}`;
 		return glob.match(fullId.toLowerCase()) || glob.match(model.id.toLowerCase());
 	});

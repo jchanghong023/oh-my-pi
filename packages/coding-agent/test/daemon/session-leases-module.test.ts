@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { rejectionOf } from "../helpers/rejection";
 import type { ModuleClient, ModuleContext, ModuleTunnel } from "../../src/daemon/module";
@@ -210,9 +211,9 @@ it("fences new session writers, allows draining, and requires every phase ACK on
 	expect((await f.begin(other)).owners).toEqual(
 		["a", "b"].map(id => ({
 			id,
-			file: `/new/bucket/${id}`,
-			cwd: "/new",
-			directories: ["/older", "/new/src"],
+			file: path.join("/new/bucket", id),
+			cwd: path.normalize("/new"),
+			directories: ["/older", path.normalize("/new/src")],
 		})),
 	);
 });
@@ -333,5 +334,5 @@ it("orphaned committed publication retries failed adoption before thawing", asyn
 	await expect(f.begin(other)).rejects.toThrow("indeterminate");
 	await f.ack(writer, thaw);
 	await setImmediate();
-	expect((await f.begin(other)).owners[0].file).toBe("/new/bucket/a");
+	expect((await f.begin(other)).owners[0].file).toBe(path.join("/new/bucket", "a"));
 });

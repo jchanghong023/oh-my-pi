@@ -191,6 +191,26 @@ describe("MCPManager runtime mounts", () => {
 		});
 	});
 
+	it("does not start a configured replacement if the owner disconnects while its mount closes", async () => {
+		const mcp = create(loading(() => ({ live: http("replacement") })));
+		await mcp.mountServer("live", http("mounted"));
+		const tunnel = host.tunnel;
+		const close = tunnel.close.bind(tunnel);
+		let shutdown: Promise<void> | undefined;
+		tunnel.close = () => {
+			close();
+			shutdown = mcp.disconnectAll();
+		};
+		const result = await mcp.discoverAndConnect();
+		await shutdown;
+		expect(result.connectedServers).toEqual([]);
+		expect(host.tunnels).toHaveLength(1);
+		await mcp.discoverAndConnect();
+		await mcp.waitForStartup(0);
+		expect(mcp.getServerConfig("live")).toEqual(http("replacement"));
+		expect(mcp.getConnectionStatus("live")).toBe("connected");
+	});
+
 	it("connects mounts again after disconnectAll and rediscovery, until the config defines the name", async () => {
 		let configs: Record<string, MCPServerConfig> = { cfg: http("cfg") };
 		const mcp = create(loading(() => configs));

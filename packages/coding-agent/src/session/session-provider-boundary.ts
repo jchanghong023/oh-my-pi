@@ -222,9 +222,12 @@ export class SessionProviderBoundary {
 	 * when both see images.
 	 */
 	imageDescriptionModel(reader: Model | undefined): Model | undefined {
+		if (reader && isJchFree(reader)) return undefined;
 		const activeModel = this.#host.model();
-		if ((reader && isJchFree(reader)) || (activeModel && isJchFree(activeModel))) return undefined;
-		return this.#host.imageDescriptions?.textOnlyModel(reader, activeModel);
+		return this.#host.imageDescriptions?.textOnlyModel(
+			reader,
+			activeModel && isJchFree(activeModel) ? undefined : activeModel,
+		);
 	}
 
 	/** Describe the images of `messages` for `model`, a model that cannot see them. */

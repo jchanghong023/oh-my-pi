@@ -1,5 +1,9 @@
-import { expect, test } from "bun:test";
-import { readFreeGoSnapshot, selectFreeGoModels } from "../src/config/free-candidates";
+import { afterEach, expect, test, vi } from "bun:test";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { getFreeCandidates, readFreeGoSnapshot, selectFreeGoModels } from "../src/config/free-candidates";
+import * as atomic from "../src/utils/atomic-file";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const freeChat = {
 	id: "fresh-go-preview",
@@ -22,6 +26,78 @@ const freeChat = {
 
 const paid = { ...freeChat, cost: { text: { input: { price: 0 }, output: { price: 0.2 } } } };
 const eligible = (...data: unknown[]) => selectFreeGoModels({ data });
+
+const registry = {
+	hasConfiguredAuth: () => true,
+	getProviderBaseUrl: () => undefined,
+	getProviderModels: () => [],
+};
+
+afterEach(() => vi.restoreAllMocks());
+
+async function withCatalog(run: (file: string) => Promise<void>) {
+	await using dir = await TempDir.create("free-go-");
+	const root = process.env.OMP_CONFIG_ROOT;
+	const offline = process.env.OMP_OFFLINE;
+	try {
+		restoreEnvValue("OMP_CONFIG_ROOT", dir.path());
+		restoreEnvValue("OMP_OFFLINE", undefined);
+		await run(path.join(dir.path(), "go-free-catalog.json"));
+	} finally {
+		restoreEnvValue("OMP_CONFIG_ROOT", root);
+		restoreEnvValue("OMP_OFFLINE", offline);
+	}
+}
+
+test("cold start consults Go once, then reuses the published catalog without another request", async () => {
+	await withCatalog(async () => {
+		const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ data: [freeChat] }));
+		const first = await getFreeCandidates(registry, "initial");
+		expect(first.models.map(model => model.id)).toEqual([freeChat.id]);
+		expect(first.refreshed).toBe(true);
+		const cached = await getFreeCandidates(registry, "initial");
+		expect(cached.models.map(model => model.id)).toEqual([freeChat.id]);
+		expect(cached.refreshed).toBe(false);
+		expect(fetch).toHaveBeenCalledTimes(1);
+	});
+});
+
+test("only reviewed Go models survive an unreachable first catalog; an empty official list supersedes them", async () => {
+	await withCatalog(async () => {
+		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+		const fallback = await getFreeCandidates(registry, "initial");
+		expect(fallback.models.map(model => model.id).sort()).toEqual([
+			"beam-contributor",
+			"iceman-contributor-free",
+			"subq-savant-1.4-free",
+		]);
+		expect(fallback.refreshed).toBe(true);
+		fetch.mockResolvedValueOnce(Response.json({ data: [paid] }));
+		expect((await getFreeCandidates(registry, "initial")).models).toEqual([]);
+		expect((await getFreeCandidates(registry, "initial")).models).toEqual([]);
+		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+});
+
+test("failed publication blocks the previous list across reads until a successful refresh", async () => {
+	await withCatalog(async file => {
+		await Bun.write(file, JSON.stringify({ version: 1, fetchedAt: Date.now(), data: [freeChat] }));
+		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+		const write = vi.spyOn(atomic, "writeFileAtomically").mockRejectedValue(new Error("disk full"));
+		fetch.mockResolvedValueOnce(Response.json({ data: [paid] }));
+		await expect(getFreeCandidates(registry, "update")).rejects.toThrow("disk full");
+		expect((await getFreeCandidates(registry, "initial")).models).toEqual([]);
+		expect((await getFreeCandidates(registry, "retry")).models).toEqual([]);
+		const replacement = { ...freeChat, id: "replacement" };
+		fetch.mockResolvedValueOnce(Response.json({ data: [replacement] }));
+		expect((await getFreeCandidates(registry, "retry")).models.map(m => m.id)).toEqual(["replacement"]);
+		expect((await getFreeCandidates(registry, "initial")).models).toEqual([]);
+		write.mockRestore();
+		fetch.mockResolvedValueOnce(Response.json({ data: [replacement] }));
+		await getFreeCandidates(registry, "update");
+		expect((await getFreeCandidates(registry, "initial")).models.map(m => m.id)).toEqual(["replacement"]);
+	});
+});
 
 test("constructs an executable Go chat model for a new catalog ID using its published route and limits", () => {
 	expect(eligible(freeChat)).toMatchObject([

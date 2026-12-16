@@ -22,7 +22,7 @@ export default class UpdateFree extends Command {
 		const { modelRegistry, settings, close } = await createDefaultBenchRuntime();
 		try {
 			if (!modelRegistry.hasConcreteAuth(getGoProvider())) throw new Error(JCH_FREE_AUTH_ERROR);
-			const models = await getFreeCandidates(modelRegistry, true);
+			const { models } = await getFreeCandidates(modelRegistry, "update");
 			if (models.length === 0) {
 				throw new Error("No eligible free OpenCode Go chat models found; previous ranking was kept");
 			}

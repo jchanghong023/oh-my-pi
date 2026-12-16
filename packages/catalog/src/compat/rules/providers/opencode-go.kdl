@@ -4,6 +4,11 @@ provider "opencode-go" {
 	default-model "kimi-k2.7-code"
 	env "OPENCODE_API_KEY"
 	dynamic-models-authoritative #true
+	// Official Go catalog, 2026-12-17: zero text and cache rates, monthly_usage=null.
+	// Only for bundled fallback; a live catalog or saved snapshot supersedes this list.
+	models "beam-contributor" "iceman-contributor-free" "subq-savant-1.4-free" {
+		pricing-status "free"
+	}
 	// Replaces the provider check that disabled forced tool choice on Responses.
 	on-api "openai-responses" {
 		supports-forced-tool-choice #false

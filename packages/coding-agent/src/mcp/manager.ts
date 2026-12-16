@@ -911,6 +911,9 @@ export class MCPManager implements MCPManagerApi {
 
 	async #discoverAndConnect(options?: MCPDiscoverOptions): Promise<MCPLoadResult> {
 		this.#discoverOptions = options ? { ...options } : undefined;
+		// A dispose/reload that lands while config files are loading invalidates this pass:
+		// connecting afterwards would resurrect servers for a torn-down owner.
+		const epoch = this.#epoch;
 		let loadedConfigs: LoadMCPConfigsResult;
 		try {
 			loadedConfigs = await this.#discoverConfigs({
@@ -929,8 +932,12 @@ export class MCPManager implements MCPManagerApi {
 			throw error;
 		}
 		const { configs, exaApiKeys, sources } = loadedConfigs;
+		const merged = this.#epoch === epoch ? await this.#withMounts(configs) : undefined;
+		if (!merged || this.#epoch !== epoch) {
+			return { tools: [], errors: new Map(), connectedServers: [], exaApiKeys };
+		}
 		const result = await this.connectServers(
-			await this.#withMounts(configs),
+			merged,
 			sources,
 			options?.onStatus,
 			options?.startupTimeoutMs,

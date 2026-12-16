@@ -930,3 +930,20 @@ OMP 在 Git 工作区的子目录中加载 GitHub `@` 提及时，MUST 以当前
 #### Scenario: 回放旧版工作池记录
 - **WHEN** 成功提交最后一项后紧接空白、零用量的通用中断
 - **THEN** 不报告中断；仅部分提交时仍显示真实中断。
+
+### Requirement: 会话释放后 MCP 发现不得重新启动服务
+关闭或重载 MCP 管理器后，旧的在途发现 MUST NOT 再连接或启动 MCP 服务。
+
+#### Scenario: 配置读取期间会话被释放
+- **WHEN** MCP 发现正在读取配置文件，所属会话调用 `disconnectAll()` 释放管理器
+- **THEN** 该次发现不再连接服务；之后的显式刷新可重新发现并连接。
+
+##### 缺陷记录
+
+- 基线：`0ddb7599e4`（`upstream/main`；v19.7.0 `3f8bb10314` 同样受影响）。
+- 症状：SDK 会话在 MCP 配置读取期间关闭后，背景发现仍会启动或连接 MCP 服务，注销的会话清理可能被延后，Windows 上还可能锁住临时工作目录。
+- 根因：`MCPManager.#discoverAndConnect()` 在等待配置读取后直接调用 `connectServers()`，没有检查等待期间 `disconnectAll()` 已递增的 epoch；即使连接随后被中止，仍会先发起连接。
+- 本地修复：`packages/coding-agent/src/mcp/manager.ts` 在 `#discoverAndConnect()` 进入时记录 `#epoch`，配置读取完成后若已变化就返回空结果，不启动发现到的服务；保留显式刷新和现有连接中止逻辑。
+- 验证：`bun test packages/coding-agent/test/sdk-postmortem-process.test.ts --timeout=30000` 在本机安装插件提供 MCP 服务且后台发现跨越关闭时 3 通过、0 失败；同时确认没有新增会话级 postmortem 注册。
+- 上游状态：未提交。
+- 移除条件：上游的 MCP 发现与连接阶段能识别 `disconnectAll()`/重载并使旧发现失效，释放后的会话不再启动服务。

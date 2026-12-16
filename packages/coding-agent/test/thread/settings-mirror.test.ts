@@ -96,7 +96,7 @@ describe("settings worker mirror", () => {
 
 		expect(await probe("keepGlobal")).toBe(true);
 		expect(await probe("globalProxyCwd")).toBe(path.normalize(cwd));
-		expect(await probe("get", "global", THRESHOLD)).toBe(-1);
+		expect(await probe("get", "global", THRESHOLD)).toBe(80);
 		await probe("listen", "global", THRESHOLD);
 
 		cfgCompactionThresholdPercent.set(global, 40);

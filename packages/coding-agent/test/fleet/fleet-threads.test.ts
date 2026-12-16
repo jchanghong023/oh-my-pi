@@ -700,7 +700,7 @@ describe("composer address", () => {
 				isAddressable: (id: string) => id === "UxDialogs",
 				sendToAgent,
 				showError: vi.fn(),
-				sessionManager: { putBlob: vi.fn(), getSessionId: () => "s" },
+				sessionManager: { putBlob: vi.fn(), getSessionId: () => "s", getLeafId: () => null },
 				locallySubmittedUserSignatures: new Set<string>(),
 			} as unknown as InteractiveModeContext;
 			const controller = new InputController(ctx);
