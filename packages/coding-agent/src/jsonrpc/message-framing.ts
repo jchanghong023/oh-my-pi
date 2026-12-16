@@ -33,7 +33,11 @@ export class MessageFramingError extends Error {
  * same frame to several sockets.
  */
 export function encodeMessageFrame(message: unknown): Buffer {
-	const json = JSON.stringify(message);
+	return encodeJsonFrame(JSON.stringify(message));
+}
+
+/** Frame a message that is already serialized, e.g. a browser protocol packet. */
+export function encodeJsonFrame(json: string): Buffer {
 	const bodyLength = Buffer.byteLength(json, "utf8");
 	const header = `Content-Length: ${bodyLength}\r\n\r\n`;
 	const frame = Buffer.allocUnsafe(header.length + bodyLength);

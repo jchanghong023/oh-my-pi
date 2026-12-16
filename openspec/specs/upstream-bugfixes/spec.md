@@ -108,8 +108,8 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 分类：上游测试夹具和平台假设，非产品缺陷；按用户明确授权仅调整测试侧。
 - 症状：Windows x64 上 `bun run test:ts` 有 86 条失败，涉及 34 个测试文件：假 WebKit 主机无法启动、按钮名/区域设置断言不符、跨盘 TEMP 拼出 `C:\Users\jiang\F:\Temp\User\...`、临时目录与 SQLite WAL 删除时 `EBUSY`、Git 配置反斜杠与 `/tmp` 路径、环境 profile 泄漏。
 - 根因：上游用例假设 POSIX shebang 可执行、英文 Chrome、TEMP 与 home 同盘、POSIX 路径与即时文件句柄释放，以及无命名 profile 的环境；本机 TEMP 位于 `F:\Temp\User`，会话带有 `OMP_PROFILE=glm`。
-- 本地修复：`test/tools/webkit-fake-host.ts` 在 Windows 生成 `.cmd` 垫片；断言按平台派生路径与本地化名称；测试拆除前关闭 SQLite/会话/模型缓存句柄；测试内部隔离 profile 环境变量；`project-move`、`commit-git-config-global`、`python-executor.lifecycle` 等夹具按 Windows 路径与执行方式调整。未修改产品源码、环境变量或测试行为语义。
-- 验证：上述文件的分范围重跑均 0 失败（WebKit 21、浏览器/扩展 73、路径夹具 4+3+35+86、锁清理两轮 215+5、环境隔离两轮 80 pass/6 skip）；`bun run fmt`、`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0；Rust 全量 6958 pass/27 skip 且 doctest 通过。全量 TS 复跑在用户要求下停止，停止前已跑分桶均为 ✓、失败数 0，不据此宣称全量通过。
+- 本地修复：`test/tools/webkit-fake-host.ts` 在 Windows 生成 `.cmd` 垫片；断言按平台派生路径与本地化名称；测试拆除前关闭 SQLite/会话/模型缓存句柄；测试内部隔离 profile 环境变量；`project-move`、`commit-git-config-global`、`python-executor.lifecycle` 等夹具按 Windows 路径与执行方式调整；`daemon/session-leases-module.test.ts` 的移动后路径按平台 `path.join`/`path.normalize` 断言，`fleet/fleet-threads.test.ts` 的 sessionManager 夹具补充 `getLeafId`。未修改产品源码、环境变量或测试行为语义。
+- 验证：上述文件的分范围重跑均 0 失败（WebKit 21、浏览器/扩展 73、路径夹具 4+3+35+86、锁清理两轮 215+5、环境隔离两轮 80 pass/6 skip）；后续全量 TS 复核仅 `daemon/session-leases-module.test.ts` 与 `fleet/fleet-threads.test.ts` 失败，两文件定向重跑 35 通过、0 失败；`bun run fmt`、`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0；Rust 全量 6958 pass/27 skip 且 doctest 通过。全量 TS 复跑在用户要求下停止，停止前已跑分桶均为 ✓、失败数 0，不据此宣称全量通过。
 - 上游状态：未提交。
 - 移除条件：上游测试在 Windows 跨盘 TEMP、命名 profile、中文 Chrome 与真实句柄释放条件下能直接通过，且不再依赖 shebang 假主机。
 

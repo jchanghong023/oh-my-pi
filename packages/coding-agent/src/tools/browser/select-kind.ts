@@ -4,6 +4,7 @@ import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
 import type { BrowserParams } from "./actions";
 import { normalizeAppArgs } from "./attach";
+import { discoverNativeBrowser, nativeBrowserName, nativeDebugPage } from "./chrome-native-discovery";
 import { resolveCmuxKind } from "./cmux/rpc";
 import type { BrowserKind, PuppeteerBrowserKind } from "./registry";
 import { isRelayOnly, resolveRelayEndpoint, selectRelayKind } from "./relay/kind";
@@ -14,6 +15,7 @@ import { resolveWebKitKind } from "./webkit/kind";
 import {
 	cfgBrowserCdpUrl,
 	cfgBrowserCmux,
+	cfgBrowserEnabled,
 	cfgBrowserHeadless,
 	cfgBrowserRelay,
 	cfgBrowserRelayUrl,
@@ -23,7 +25,16 @@ import {
 } from "./settings";
 
 /** Browsers `app` names by keyword; any other `app` is a CDP endpoint URL or an executable path. */
-const APP_KEYWORDS: readonly string[] = ["relay", "tern", "webkit", "chromium", "own", "auto"];
+const APP_KEYWORDS: readonly string[] = [
+	"relay",
+	"tern",
+	"webkit",
+	"chromium",
+	"own",
+	"auto",
+	"chrome-native",
+	"edge-native",
+];
 
 /** A `scheme://` string names a CDP endpoint to attach to; Windows drive paths (`C:\`) do not match. */
 export const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
@@ -33,19 +44,29 @@ export function configuredRelayUrl(session: ToolSession, env: Record<string, str
 	return isRelayOnly(env) ? (env.PI_PANEL_RELAY_URL ?? url) : url;
 }
 
-/**
- * The browser an open drives, by precedence: an explicit `app` (executable path, CDP URL, or a
- * keyword; `tern`/`webkit` throw when unavailable), the relay, `browser.cdpUrl`, Tern (`target`
- * adopts a block over the `browser.tern` setting; `headed` does not opt out), a cmux surface, then
- * {@link ownBrowserKind}. `app: "auto"` skips the relay. Tern and cmux are automatic only while no
- * other omp owns the terminal, and no user surface is automatic for a subagent.
- * `PI_BROWSER_RELAY=only` (side-panel sessions) sends every open to the relay and rejects any other `app`.
- */
+/** Synchronous selection for guidance and installation decisions; does not discover native Chrome. */
 export function selectBrowserKind(
 	params: BrowserParams,
 	session: ToolSession,
 	env: Record<string, string | undefined> = process.env,
 ): BrowserKind {
+	return selectBrowserBeforeDiscovery(params, session, env) ?? ownBrowserKind(params, session, env);
+}
+
+/**
+ * The browser an open drives, by precedence: an explicit `app` (executable path, CDP URL, or a
+ * keyword; `tern`/`webkit` throw when unavailable), the relay, `browser.cdpUrl`, Tern (`target`
+ * adopts a block over the `browser.tern` setting; `headed` does not opt out), or a cmux surface.
+ * When no source takes it, the caller may discover native Chrome before {@link ownBrowserKind}.
+ * `app: "auto"` skips the relay and native discovery. Tern and cmux are automatic only while no
+ * other omp owns the terminal, and no user surface is automatic for a subagent.
+ * `PI_BROWSER_RELAY=only` (side-panel sessions) sends every open to the relay and rejects any other `app`.
+ */
+function selectBrowserBeforeDiscovery(
+	params: BrowserParams,
+	session: ToolSession,
+	env: Record<string, string | undefined>,
+): BrowserKind | undefined {
 	const app = params.app;
 	if (isRelayOnly(env)) {
 		if (app !== undefined && app !== "relay") {
@@ -96,6 +117,9 @@ export function selectBrowserKind(
 			return chromiumKind(params, session);
 		case "own":
 			return ownBrowserKind(params, session, env);
+		case "chrome-native":
+		case "edge-native":
+			return undefined;
 	}
 	// Relay before cdpUrl among settings: enabling the opt-out-by-default relay is a deliberate
 	// mode selection, while cdpUrl is a standing fallback endpoint; an explicit app wins over both.
@@ -124,16 +148,41 @@ export function selectBrowserKind(
 		const cmuxKind = resolveCmuxKind({ settingEnabled: ownsPane && cfgBrowserCmux.get(session.settings) }, env);
 		if (cmuxKind) return cmuxKind;
 	}
-	return ownBrowserKind(params, session, env);
+	return undefined;
 }
 
-/** Select the browser and, for a relay operation, discover the live endpoint. */
+/** Select the browser and discover its endpoint when using Relay or native Chrome. */
 export async function resolveBrowserKind(
 	params: BrowserParams,
 	session: ToolSession,
 	env: Record<string, string | undefined> = process.env,
 ): Promise<BrowserKind> {
-	const kind = selectBrowserKind(params, session, env);
+	const kind = selectBrowserBeforeDiscovery(params, session, env);
+	if (kind === undefined) {
+		const requested = params.app === "chrome-native" || params.app === "edge-native" ? params.app : undefined;
+		const automatic =
+			params.app === undefined &&
+			(params.action === "open" || params.action === "targets") &&
+			(session.taskDepth ?? 0) === 0 &&
+			cfgBrowserEnabled.get(session.settings);
+		if (requested || automatic) {
+			const found = await discoverNativeBrowser(
+				{
+					home: process.platform === "win32" ? env.USERPROFILE : env.HOME,
+					configHome: env.XDG_CONFIG_HOME || undefined,
+					localAppData: env.LOCALAPPDATA || undefined,
+				},
+				requested,
+			);
+			if (found)
+				return { kind: "connected", cdpUrl: found.app, native: { endpoint: found.endpoint, retry: !!requested } };
+			if (requested)
+				throw new ToolError(
+					`Enable remote debugging in ${nativeBrowserName(requested)} at ${nativeDebugPage(requested)}.`,
+				);
+		}
+		return ownBrowserKind(params, session, env);
+	}
 	if (kind.kind === "relay") return resolveRelayEndpoint(kind);
 	// A running relay's URL as `app` drives that relay (one runs per Chrome profile with the
 	// extension), not a bare CDP attach; PI_BROWSER_RELAY=0 leaves it a browser to attach to.

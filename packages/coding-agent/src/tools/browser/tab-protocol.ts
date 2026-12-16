@@ -167,7 +167,7 @@ export type WorkerInitPayload =
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
 
 export type WorkerInbound =
-	| { type: "init"; payload: WorkerInitPayload }
+	| { type: "init"; payload: WorkerInitPayload; nativePort?: MessagePort }
 	| { type: "run"; id: string; name: string; code: string; timeoutMs: number; session: SessionSnapshot }
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }

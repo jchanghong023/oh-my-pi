@@ -5,6 +5,7 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 - `await browser.open({name?, url?, app?, target?, timeout?, persist?})` returns a `BrowserTab`;
   `browser.tab(name)` returns an open one; `await browser.tabs()` lists them;
   `await browser.targets({app?})` lists pages `target` can adopt;
+  local Edge or Chrome with remote debugging enabled (`edge://inspect/#remote-debugging`, `chrome://inspect/#remote-debugging`) precedes omp's own browser. Only the user approves. NEVER retry (`app: "edge-native"` or `"chrome-native"`) unless the user explicitly requests reconnection.
   `await browser.close({name?, all?})` releases tabs. Python takes the same names as keyword arguments.
 - Relay tabs omp opened close when the session ends. For a page you leave open for the user, pass `persist: true` to `open`;
   for a tab already open, call `browser.open({ name, persist: true })` again with its name.

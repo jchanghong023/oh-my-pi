@@ -314,6 +314,7 @@ import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
+import { releaseNativeChrome } from "../tools/browser/registry";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
@@ -9161,6 +9162,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		} catch (error) {
 			logger.warn("Failed to release owned browser tabs during dispose", { error: String(error) });
+		} finally {
+			releaseNativeChrome(ownerId);
 		}
 	}
 

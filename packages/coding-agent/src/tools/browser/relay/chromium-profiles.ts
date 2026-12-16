@@ -60,8 +60,9 @@ function googleChrome(
 	};
 }
 
+const STABLE_CHROME = googleChrome("chrome", "", "google-chrome", "");
 const BROWSERS: readonly BrowserDefinition[] = [
-	googleChrome("chrome", "", "google-chrome", ""),
+	STABLE_CHROME,
 	googleChrome("chrome-beta", " Beta", "google-chrome-beta", ".beta"),
 	googleChrome("chrome-dev", " Dev", "google-chrome-unstable", ".dev"),
 	googleChrome("chrome-canary", " Canary", "google-chrome-canary", ".canary", "Chrome SxS"),
@@ -123,22 +124,47 @@ export interface ChromiumUserData {
 	dir: string;
 }
 
-function userDataDirs(options: ChromiumLocations): { definition: BrowserDefinition; dir: string }[] {
-	const platform = options.platform ?? process.platform;
+function userDataBase(options: ChromiumLocations, platform: NodeJS.Platform): string | undefined {
 	const home = options.home ?? os.homedir();
 	// The environment only applies to this user's home, not an explicit one.
 	const fromEnv = (name: string) => (options.home === undefined ? process.env[name] : undefined);
-	let base: string;
+	let base: string | undefined;
 	if (platform === "darwin") base = path.join(home, "Library", "Application Support");
 	else if (platform === "linux")
 		base = options.configHome ?? (fromEnv("XDG_CONFIG_HOME") || path.join(home, ".config"));
 	else if (platform === "win32")
 		base = options.localAppData ?? (fromEnv("LOCALAPPDATA") || path.join(home, "AppData", "Local"));
-	else return [];
-	return BROWSERS.map(definition => {
+	return base;
+}
+
+/** Stable browser profiles only; Edge discovery does not change Relay's supported browsers. */
+export function stableBrowserUserDataDir(
+	browser: "chrome-native" | "edge-native",
+	options: ChromiumLocations = {},
+): string | undefined {
+	const platform = options.platform ?? process.platform;
+	const base = userDataBase(options, platform);
+	if (!base) return undefined;
+	const profile =
+		browser === "edge-native"
+			? { win: "Microsoft/Edge", darwin: "Microsoft Edge", linux: "microsoft-edge" }
+			: STABLE_CHROME;
+	return path.join(
+		base,
+		platform === "win32" ? `${profile.win}/User Data` : platform === "darwin" ? profile.darwin : profile.linux,
+	);
+}
+
+function userDataDirs(options: ChromiumLocations): { definition: BrowserDefinition; dir: string }[] {
+	const platform = options.platform ?? process.platform;
+	if (platform !== "win32" && platform !== "darwin" && platform !== "linux") return [];
+	const base = userDataBase(options, platform)!;
+	const dirs: { definition: BrowserDefinition; dir: string }[] = [];
+	for (const definition of BROWSERS) {
 		const relative = platform === "win32" ? `${definition.win}/User Data` : definition[platform];
-		return { definition, dir: path.join(base, ...relative.split("/")) };
-	});
+		dirs.push({ definition, dir: path.join(base, ...relative.split("/")) });
+	}
+	return dirs;
 }
 
 /** The user data directory of every supported browser on this platform, whether or not it is installed. */

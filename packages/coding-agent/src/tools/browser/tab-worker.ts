@@ -7,6 +7,7 @@ import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
 import type {
 	Browser,
 	CDPSession,
+	ConnectionTransport,
 	ElementHandle,
 	Frame,
 	FrameWaitForFunctionOptions,
@@ -70,6 +71,7 @@ import {
 	BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
 	BROWSER_PROTOCOL_TIMEOUT_MS,
 	browserConnection,
+	connectNativeBrowser,
 	connectPuppeteer,
 	DEFAULT_VIEWPORT,
 	isPuppeteerHandle,
@@ -1984,6 +1986,25 @@ const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
 /** How long a run's end waits on its last look for in-page dialogs. */
 const FINAL_PAGE_DIALOG_LOOK_MS = 300;
 
+/** The supervisor owns the authorized socket. This port carries only this worker's CDP session. */
+function nativeCdpTransport(port: MessagePort): ConnectionTransport {
+	const transport: ConnectionTransport = {
+		send: message => port.postMessage(message),
+		close: () => port.close(),
+	};
+	const disconnect = () => transport.onclose?.();
+	port.addEventListener("close", disconnect, { once: true });
+	port.onmessage = event => {
+		if (event.data === null) {
+			port.close();
+			disconnect();
+		} else {
+			transport.onmessage?.(event.data);
+		}
+	};
+	return transport;
+}
+
 export class WorkerCore {
 	#transport: Transport;
 	#browser?: Browser;
@@ -2224,7 +2245,7 @@ export class WorkerCore {
 	async #handleMessage(msg: WorkerInbound): Promise<void> {
 		switch (msg.type) {
 			case "init":
-				await this.#init(msg.payload);
+				await this.#init(msg.payload, msg.nativePort);
 				return;
 			case "run":
 				await this.#run(msg);
@@ -2254,18 +2275,21 @@ export class WorkerCore {
 		}
 	}
 
-	async #init(payload: WorkerInitPayload): Promise<void> {
+	async #init(payload: WorkerInitPayload, nativePort?: MessagePort): Promise<void> {
 		try {
 			this.#mode = payload.mode;
 			this.#ownsPage = ownsPage(payload);
 			this.#uploads = new UploadStaging(payload.uploadDir);
 			const puppeteer = await loadPuppeteerInWorker(payload.safeDir);
+			if (this.#stopped) return;
 			registerSemanticQueryHandlers(puppeteer);
-			this.#browser = await connectPuppeteer(puppeteer, {
-				browserWSEndpoint: payload.browserWSEndpoint,
-				defaultViewport: null,
-				protocolTimeout: BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
-			});
+			this.#browser = nativePort
+				? await connectNativeBrowser(nativeCdpTransport(nativePort), BROWSER_PAGE_PROTOCOL_TIMEOUT_MS)
+				: await connectPuppeteer(puppeteer, {
+						browserWSEndpoint: payload.browserWSEndpoint,
+						defaultViewport: null,
+						protocolTimeout: BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
+					});
 			// Terminated while it connected: nothing will drop this connection later.
 			if (this.#stopped) {
 				void this.#browser.disconnect();
