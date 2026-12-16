@@ -84,6 +84,8 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { CODEAGENT_PROVIDER_ID } from "../config/codeagent-provider";
+import { usesCompanyModelLane } from "../config/company-provider";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
@@ -4735,6 +4737,11 @@ export class SessionMaintenance {
 		return candidate;
 	}
 
+	/** CodeAgent and company lanes fail closed on auth rejection instead of trying a public fallback model. */
+	static #isRestrictedCompactionProvider(provider: string): boolean {
+		return provider === CODEAGENT_PROVIDER_ID || usesCompanyModelLane(provider);
+	}
+
 	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean): Model[] {
 		return this.resolveCompactionModelCandidates(this.#model, availableModels, filter);
 	}
@@ -4899,7 +4906,10 @@ export class SessionMaintenance {
 				);
 			} catch (error) {
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
-				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
+				if (AIError.is(id, AIError.Flag.AuthFailed)) {
+					if (SessionMaintenance.#isRestrictedCompactionProvider(candidate.provider)) throw error;
+					continue;
+				}
 				if (error instanceof NativeCompactionError) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };
 					continue;
@@ -7452,7 +7462,7 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
-				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+				candidateLoop: for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
 					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
 					const hasMoreMethods = methodIndex + 1 < methods.length;
@@ -7528,6 +7538,10 @@ export class SessionMaintenance {
 								candidate.api,
 							);
 							if (AIError.is(id, AIError.Flag.AuthFailed)) {
+								if (SessionMaintenance.#isRestrictedCompactionProvider(candidate.provider)) {
+									lastError = error;
+									break candidateLoop;
+								}
 								if (!nativeCompactionFailure) lastError = this.#buildCompactionAuthError();
 								break;
 							}

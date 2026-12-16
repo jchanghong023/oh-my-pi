@@ -6,7 +6,14 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	isRecord,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	parseStreamingJson,
+	parseStreamingJsonThrottled,
+} from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -1035,6 +1042,17 @@ function redactCapturedErrorResponse(
 	return captured ? { status: captured.status, headers: captured.headers } : undefined;
 }
 
+/** Rare provider failures carry only local transport wording, which downstream recovery matches. */
+function isSafeRedactedTransportError(error: unknown): error is Error {
+	if (error instanceof AIError.StreamTimeoutError || error instanceof AIError.AbortError) return true;
+	if (error instanceof AIError.ProviderResponseError) return error.kind === "incomplete-stream";
+	return (
+		error instanceof Error &&
+		!(error instanceof AIError.ProviderHttpError) &&
+		isUnexpectedSocketCloseMessage(error.message)
+	);
+}
+
 /**
  * Preserve the original error's classification and transport metadata while
  * replacing every message-bearing field with a fixed safe reason. `finalize`
@@ -1049,6 +1067,7 @@ function redactProviderError(
 	captured: CapturedHttpErrorResponse | undefined,
 ): unknown {
 	const id = AIError.classify(error, api);
+	if (isSafeRedactedTransportError(error)) return AIError.attach(error, id);
 	const status = AIError.status(error) ?? captured?.status;
 	const headers = (error instanceof AIError.ProviderHttpError ? error.headers : undefined) ?? captured?.headers;
 	const code = error instanceof AIError.ProviderHttpError ? error.code : undefined;

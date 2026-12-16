@@ -3,6 +3,7 @@ provider "codeagent" {
 	default-model "deepseek-v4.1-flash-1017"
 	allow-unauthenticated #true
 	automatic-default #false
+	pricing-status "free"
 	// The gateway defaults to no thinking; reasoning_effort alone does not enable it.
 	reasoning-disable-mode "zai-thinking-disabled"
 	max-tokens-field "max_tokens"

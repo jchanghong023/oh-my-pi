@@ -4037,7 +4037,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						);
 						if (fallback.model) {
 							const fallbackKey = await modelRegistry.getApiKey(fallback.model);
-							if (isAuthenticated(fallbackKey)) {
+							if (fallbackKey === kNoAuth || isAuthenticated(fallbackKey)) {
 								selectedModel = fallback.model;
 								selectedThinkingLevel = fallback.thinkingLevel;
 								selectedExplicitThinkingLevel = fallback.explicitThinkingLevel;

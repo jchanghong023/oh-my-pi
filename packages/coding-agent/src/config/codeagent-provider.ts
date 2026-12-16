@@ -7,7 +7,7 @@ import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
-import { isCompanyOffline, logger } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline, isUnexpectedSocketCloseMessage, logger } from "@oh-my-pi/pi-utils";
 import { windowsSystemProgram } from "../utils/windows-system-program";
 
 export const CODEAGENT_PROVIDER_ID = "codeagent";
@@ -18,9 +18,22 @@ const RETRY_HINT_PATTERN = /\bretry-after-ms=\d+\b/;
 // Same wording the shared provider forwarder uses, so stream-stall handling
 // downstream (mid-stream continuation, abort & retry) recognises it.
 const STREAM_STALL_MESSAGE = "Provider stream stalled while waiting for the next event";
+const SAFE_TRANSPORT_MESSAGES: Record<string, true> = {
+	"OpenAI completions stream stalled while waiting for the next event": true,
+	"OpenAI completions stream closed before a finish_reason was received": true,
+	"Request was aborted": true,
+	"Request was aborted.": true,
+};
 
 /** The registry token and raw provider bodies must never reach a terminal event or result. */
 function safeCodeAgentErrorMessage(message: string | undefined, authFailed: boolean): string {
+	if (
+		!authFailed &&
+		message &&
+		(SAFE_TRANSPORT_MESSAGES[message] === true || isUnexpectedSocketCloseMessage(message))
+	) {
+		return message;
+	}
 	const safe = authFailed ? CODEAGENT_AUTH_ERROR_MESSAGE : CODEAGENT_SAFE_ERROR_MESSAGE;
 	const retryHint = message?.match(RETRY_HINT_PATTERN)?.[0];
 	return retryHint ? `${safe} ${retryHint}` : safe;
