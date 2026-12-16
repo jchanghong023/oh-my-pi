@@ -101,6 +101,17 @@ export interface ModelPerfStats {
 	ttftMs: number | null;
 }
 
+/** Router performance and bench degradation for a concrete model. */
+export interface FreeModelPerf {
+	tps: number | null;
+	ttftMs: number | null;
+	degraded: boolean;
+}
+
+export type FreeBenchRun = ({ ok: true } & ModelPerfSample) | { ok: false };
+
+const FREE_BENCH_PREFIX = "free_bench:";
+
 /**
  * Decay threshold for model_perf running sums: once a model accumulates this
  * many samples, each new sample first halves every aggregate, turning the
@@ -249,6 +260,10 @@ export interface AgentStorageApi {
 	recordModelPerf(modelKey: string, sample: ModelPerfSample, serviceTier?: ServiceTier | null): Promise<void>;
 	/** Recency-weighted perf averages keyed by "provider/modelId". */
 	getModelPerf(): Map<string, ModelPerfStats>;
+	getFreeModelPerf(modelKeys: readonly string[]): Map<string, FreeModelPerf>;
+	recordFreeModelSuccess(modelKey: string, sample: ModelPerfSample): void;
+	getFreeCooldowns(): Map<string, number>;
+	setFreeCooldown(id: string, until: number): void;
 	/** Claim a one-time notice across every process sharing the database. */
 	claimNotice(key: string, expiresAtMs: number): boolean;
 }
@@ -273,6 +288,7 @@ export class AgentStorage implements AgentStorageApi {
 	#perfBackfillChecked = false;
 	/** Coalesces per-turn perf samples into one deferred transaction off the turn's hot path. */
 	#perfDrain = new AsyncDrain<ModelPerfInsert>(MODEL_PERF_FLUSH_DELAY_MS, { unref: true });
+	readonly #freeCooldowns = new Map<string, number>();
 	#closing = false;
 
 	private constructor(dbPath: string) {
@@ -622,6 +638,11 @@ FROM model_usage_legacy
 		migrate();
 	}
 
+	/** Borrow the already-open default database without initiating another open. */
+	static getOpen(): AgentStorage | undefined {
+		return instances.get(getAgentDbPath());
+	}
+
 	/**
 	 * Returns singleton instance for the given database path, creating if needed.
 	 * Retries on the `SQLITE_BUSY` family (including `SQLITE_BUSY_RECOVERY`) with
@@ -866,6 +887,88 @@ FROM model_usage_legacy
 
 	#foldModelPerf(row: ModelPerfInsert): void {
 		this.#connection.upsertModelPerf.run(row.modelKey, row.outputTokens, row.durationMs, row.ttftSamples, row.ttftMs);
+	}
+
+	/** Commit all bench outcomes and valid samples together, never replacing measurements with failures. */
+	saveFreeBench(reports: readonly { modelKey: string; runs: readonly FreeBenchRun[] }[]): void {
+		if (isCompanyOffline()) throw new Error("Free model benchmarks are unavailable in company offline mode");
+		if (!reports.some(report => report.runs.some(run => run.ok))) {
+			throw new Error("All free model benchmarks failed; previous results were kept");
+		}
+		using save = this.#db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
+		const measuredAt = Date.now();
+		this.#db.transaction(() => {
+			for (const { modelKey, runs } of reports) {
+				let degraded = true;
+				for (const run of runs) {
+					if (!run.ok) continue;
+					degraded = false;
+					const row = normalizeModelPerfSample(modelKey, run);
+					if (row) this.#foldModelPerf(row);
+				}
+				save.run(FREE_BENCH_PREFIX + modelKey, JSON.stringify({ measuredAt, degraded, runs }));
+			}
+		})();
+	}
+
+	/** Also clears bench degradation when a response succeeds without measurable timing. */
+	recordFreeModelSuccess(modelKey: string, sample: ModelPerfSample): void {
+		if (isCompanyOffline()) return;
+		this.#freeCooldowns.delete(modelKey.slice(modelKey.indexOf("/") + 1));
+		try {
+			using recover = this.#db.prepare(`
+UPDATE meta SET value = json_set(value, '$.degraded', json('false'))
+WHERE key = ? AND json_extract(value, '$.degraded') = 1`);
+			const row = normalizeModelPerfSample(modelKey, sample);
+			this.#db.transaction(() => {
+				if (row) this.#foldModelPerf(row);
+				recover.run(FREE_BENCH_PREFIX + modelKey);
+			})();
+		} catch (error) {
+			logger.warn("AgentStorage failed to record free model perf", { error: String(error) });
+		}
+	}
+
+	getFreeModelPerf(modelKeys: readonly string[]): Map<string, FreeModelPerf> {
+		const stats = new Map<string, FreeModelPerf>();
+		if (isCompanyOffline() || modelKeys.length === 0) return stats;
+		void this.#perfDrain.flush();
+		try {
+			using select = this.#db.prepare(`
+SELECT keys.value AS model_key, perf.samples, perf.output_tokens, perf.gen_ms, perf.ttft_samples, perf.ttft_ms,
+       json_extract(bench.value, '$.degraded') AS degraded
+FROM json_each(?) AS keys
+LEFT JOIN model_perf AS perf ON perf.model_key = keys.value
+LEFT JOIN meta AS bench ON bench.key = ? || keys.value`);
+			for (const row of select.all(JSON.stringify(modelKeys), FREE_BENCH_PREFIX) as (ModelPerfRow & {
+				degraded: number | null;
+			})[]) {
+				// Subtract TTFT only when it covers every sample used in the duration sum.
+				// With incomplete TTFT, the full duration is the conservative estimate.
+				const decodeMs = row.ttft_samples === row.samples ? row.gen_ms - row.ttft_ms : row.gen_ms;
+				stats.set(row.model_key, {
+					tps: decodeMs > 0 ? (row.output_tokens * 1000) / decodeMs : null,
+					ttftMs: row.ttft_samples > 0 ? row.ttft_ms / row.ttft_samples : null,
+					degraded: row.degraded === 1,
+				});
+			}
+		} catch (error) {
+			logger.warn("AgentStorage failed to read free model perf", { error: String(error) });
+		}
+		return stats;
+	}
+
+	getFreeCooldowns(): Map<string, number> {
+		const now = Date.now();
+		for (const [id, until] of this.#freeCooldowns) {
+			if (until <= now) this.#freeCooldowns.delete(id);
+		}
+		return new Map(this.#freeCooldowns);
+	}
+
+	setFreeCooldown(id: string, until: number): void {
+		if (until <= Date.now()) this.#freeCooldowns.delete(id);
+		else if (until > (this.#freeCooldowns.get(id) ?? 0)) this.#freeCooldowns.set(id, until);
 	}
 
 	/**

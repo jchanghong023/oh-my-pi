@@ -126,8 +126,8 @@ const GENERATION_TOPICS = [
 	"the history of shipbuilding",
 ] as const;
 
-export interface BenchCommandArgs {
-	models: string[];
+/** Programmatic callers can pass exact eligible targets and handle the resulting status themselves. */
+export type BenchCommandArgs = ({ models: string[] } | { targets: readonly BenchTarget[] }) & {
 	flags: {
 		runs?: number;
 		maxTokens?: number;
@@ -150,7 +150,7 @@ export interface BenchCommandArgs {
 		cachePairs?: number;
 		cacheConcurrency?: number;
 	};
-}
+};
 
 export interface BenchRunSuccess {
 	ok: true;
@@ -997,7 +997,7 @@ function formatBenchTable(rows: readonly BenchTableRow[], spec: BenchTableSpec, 
 	return lines;
 }
 
-function assertCacheModeSupported(targets: BenchTarget[]): void {
+function assertCacheModeSupported(targets: readonly BenchTarget[]): void {
 	if (targets.some(({ model }) => model.api === "openai-codex-responses")) {
 		throw new Error(
 			"--cache is not supported for openai-codex-responses because Codex WebSocket chaining cannot produce independent prompt-cache pairs",
@@ -1089,20 +1089,22 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 	const baseStreamFn = deps.streamSimple ?? streamSimple;
 	const now = deps.now ?? (() => performance.now());
 	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
-	if (command.models.length === 0) {
+	if ("models" in command && command.models.length === 0) {
 		throw new Error("Pass at least one model selector, e.g. `omp bench opus gpt-5.2`");
 	}
 	// One row per model, filled as runs finish. Outside cache mode the comparison
 	// table doubles as the live footer; cache mode shows a one-line status.
 	let rows: BenchTableRow[] = [];
 	const renderLive = (spinner: string): string[] => {
-		if (!cacheMode) {
+		if (!cacheMode && "models" in command) {
 			return rows.some(row => row.state !== "done") ? ["", ...formatBenchTable(rows, tableSpec, spinner)] : [];
 		}
 		const running = rows.find(row => row.state === "running");
 		if (!running) return [];
 		const label = chalk.bold(formatBenchModelLabel(running.report));
-		return [`  ${chalk.yellow(spinner)} ${label}${chalk.dim(" · ")}${formatProgress(running.progress, "pairs")}`];
+		return [
+			`  ${chalk.yellow(spinner)} ${label}${chalk.dim(" · ")}${formatProgress(running.progress, cacheMode ? "pairs" : "runs")}`,
+		];
 	};
 	const board = json
 		? undefined
@@ -1133,7 +1135,10 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 			preferWebsockets: resolveWebsocketPreference(settings, model, options?.preferWebsockets),
 		});
 	try {
-		const targets = await resolveBenchTargets(command.models, runtime.modelRegistry, runtime.settings, writeStderr);
+		const targets =
+			"targets" in command
+				? command.targets
+				: await resolveBenchTargets(command.models, runtime.modelRegistry, runtime.settings, writeStderr);
 		if (cacheMode) assertCacheModeSupported(targets);
 		// Explicit `--service-tier` (a single value broadcast across families) wins;
 		// otherwise fall back to the configured per-family `tier.*` settings. Each
@@ -1189,14 +1194,20 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 					return result.apiKey;
 				};
 			}
-			const preflightKey = selectedResolver
-				? await selectedResolver({ error: undefined, lastChance: false })
-				: await runtime.modelRegistry.getApiKey(model, testSessionId);
-			if (!preflightKey) {
-				const failure: BenchRunFailure = {
-					ok: false,
-					error: `No credentials for provider "${model.provider}". Run \`omp\` and use /login, or set the provider API key.`,
-				};
+			let preflightError: string | undefined;
+			try {
+				const preflightKey = selectedResolver
+					? await selectedResolver({ error: undefined, lastChance: false })
+					: await runtime.modelRegistry.getApiKey(model, testSessionId);
+				if (!preflightKey) {
+					preflightError = `No credentials for provider "${model.provider}". Run \`omp\` and use /login, or set the provider API key.`;
+				}
+			} catch (error) {
+				if ("models" in command) throw error;
+				preflightError = getErrorMessage(error);
+			}
+			if (preflightError !== undefined) {
+				const failure: BenchRunFailure = { ok: false, error: preflightError };
 				results.push(failure);
 				if (!json) print(formatRunLine(failure, 0, runs, { tagKind }));
 				row.report = buildModelReport(selector, model, thinking, results);
@@ -1390,10 +1401,10 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 		};
 		if (json) {
 			writeStdout(`${JSON.stringify(summary, null, 2)}\n`);
-		} else if (!cacheMode && (reports.length > 1 || runs > 1)) {
+		} else if ("models" in command && !cacheMode && (reports.length > 1 || runs > 1)) {
 			print(["", ...formatBenchTable(rows, tableSpec)].join("\n"));
 		}
-		if (failures > 0) setExitCode(1);
+		if ("models" in command && failures > 0) setExitCode(1);
 		return summary;
 	} finally {
 		board?.close();

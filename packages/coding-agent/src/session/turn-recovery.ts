@@ -37,6 +37,7 @@ import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil }
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { CODEAGENT_PROVIDER_ID } from "../config/codeagent-provider";
 import { usesCompanyModelLane } from "../config/company-provider";
+import { isJchFree } from "../config/jch-free";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
@@ -869,13 +870,20 @@ export class TurnRecovery {
 		return this.#persistTerminalEmptyErrorTurn(message);
 	}
 
+	#usesFreeRouter(): boolean {
+		const model = this.#host.model();
+		return model !== undefined && isJchFree(model);
+	}
+
 	/** Handles empty terminal assistant turns and schedules bounded recovery. */
 	handleEmptyAssistantStop(message: AssistantMessage): Promise<"continue" | "terminal" | undefined> {
+		if (this.#usesFreeRouter()) return Promise.resolve(undefined);
 		return this.#handleEmptyAssistantStop(message);
 	}
 
 	/** Classifies suspicious terminal stops and schedules bounded recovery. */
 	handleUnexpectedAssistantStop(message: AssistantMessage): Promise<boolean> {
+		if (this.#usesFreeRouter()) return Promise.resolve(false);
 		return this.#handleUnexpectedAssistantStop(message);
 	}
 
@@ -900,7 +908,7 @@ export class TurnRecovery {
 	 * prompt; past the cap the error surfaces as before.
 	 */
 	handleMalformedFunctionCallStop(message: AssistantMessage): boolean {
-		if (message.stopReason !== "error") return false;
+		if (message.stopReason !== "error" || this.#usesFreeRouter()) return false;
 		const id = this.#classifyRetryMessage(message);
 		if (!AIError.is(id, AIError.Flag.MalformedFunctionCall)) {
 			this.#malformedFunctionCallRetryCount = 0;
@@ -961,6 +969,7 @@ export class TurnRecovery {
 	 * own `response.steer`, and the rejected steer drains as ordinary input next.
 	 */
 	handleCommittedTextStreamStall(message: AssistantMessage): boolean {
+		if (this.#usesFreeRouter()) return false;
 		const id = this.#classifyRetryMessage(message);
 		const socketClosed =
 			message.stopReason === "error" &&
@@ -1077,7 +1086,7 @@ export class TurnRecovery {
 	 * the active account.
 	 */
 	async recordUsageLimitOutcome(message: AssistantMessage): Promise<boolean> {
-		if (message.stopReason !== "error") return false;
+		if (message.stopReason !== "error" || this.#usesFreeRouter()) return false;
 		const id = this.#classifyRetryMessage(message);
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
@@ -2032,7 +2041,11 @@ export class TurnRecovery {
 	 * cannot fall through to the generic 408 replay path.
 	 */
 	async handleResponsesRequestBodyReadTimeout(message: AssistantMessage): Promise<RequestBodyReadTimeoutRecovery> {
-		if (message.stopReason !== "error" || !AIError.isResponsesRequestBodyReadTimeout(message)) {
+		if (
+			message.stopReason !== "error" ||
+			this.#usesFreeRouter() ||
+			!AIError.isResponsesRequestBodyReadTimeout(message)
+		) {
 			return "not-applicable";
 		}
 		const generation = this.#host.promptGeneration();
@@ -2074,7 +2087,7 @@ export class TurnRecovery {
 	 * Context overflow is NOT retryable (handled by compaction instead).
 	 */
 	isRetryableError(message: AssistantMessage): boolean {
-		if (message.stopReason !== "error") return false;
+		if (message.stopReason !== "error" || this.#usesFreeRouter()) return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
@@ -2503,7 +2516,7 @@ export class TurnRecovery {
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
-		if (!currentModel) return false;
+		if (!currentModel || isJchFree(currentModel)) return false;
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		let health: ModelUsageHealth;
@@ -2609,6 +2622,7 @@ export class TurnRecovery {
 	 * credential returns.
 	 */
 	async applyMissingCredentialFallback(signal: AbortSignal): Promise<boolean> {
+		if (this.#usesFreeRouter()) return false;
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel || usesCompanyModelLane(currentModel.provider)) return false;
@@ -3035,7 +3049,7 @@ export class TurnRecovery {
 	 * replay-unsafe output.
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
-		if (message.stopReason !== "error") return false;
+		if (message.stopReason !== "error" || this.#usesFreeRouter()) return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
@@ -3123,7 +3137,7 @@ export class TurnRecovery {
 
 	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
 		const active = this.#activeRetryFallback;
-		if (!active) return false;
+		if (!active || this.#usesFreeRouter()) return false;
 		if (active.pinned) return false;
 		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
 
@@ -3203,6 +3217,8 @@ export class TurnRecovery {
 	 * @returns true if retry was initiated, false if max retries exceeded or disabled
 	 */
 	async #handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
+		// The router already exhausted its model and account retry policy for this request.
+		if (this.#usesFreeRouter()) return false;
 		try {
 			return await this.#applyRetryPolicy(message, options);
 		} catch (error) {

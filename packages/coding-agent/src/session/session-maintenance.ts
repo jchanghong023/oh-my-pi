@@ -86,6 +86,7 @@ import { writeArtifact } from "./artifacts";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { CODEAGENT_PROVIDER_ID } from "../config/codeagent-provider";
 import { usesCompanyModelLane } from "../config/company-provider";
+import { isJchFree, JCH_FREE_AUTH_ERROR } from "../config/jch-free";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
@@ -809,6 +810,7 @@ export class SessionMaintenance {
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
 	#deferredResumeGeneration: number | undefined;
 	#autoCompactionAbortController: AbortController | undefined;
+	#freeOverflowCompactionGeneration: number | undefined;
 	/**
 	 * Live tool-loop contexts parked after mid-turn maintenance hit a no-progress
 	 * dead end. Membership suppresses the repeated rescue + warning while no cut
@@ -900,9 +902,18 @@ export class SessionMaintenance {
 	 * everything after it.
 	 */
 	get #compactionSettings(): CompactionSettings {
-		const settings = resolveModelCompactionSettings(this.#host.settings, this.#model);
-		const order = resolveCompactionMethodOrder(settings.methodOrder);
 		const model = this.#model;
+		const settings = resolveModelCompactionSettings(this.#host.settings, model);
+		if (model && isJchFree(model)) {
+			return {
+				...settings,
+				methodOrder: ["soft"],
+				remoteEndpoint: undefined,
+				idleEnabled: false,
+				experimentalContextManagement: false,
+			};
+		}
+		const order = resolveCompactionMethodOrder(settings.methodOrder);
 		if (!model || !order.includes("remote")) return settings;
 		const primary = this.#host.retryFallbackPrimary?.();
 		if (!primary || canReplayRemoteCompactionFrom(model, primary)) return settings;
@@ -975,6 +986,7 @@ export class SessionMaintenance {
 	/** Clears per-prompt recovery counters when a new user prompt starts. */
 	resetForNewPrompt(): void {
 		this.#incompleteRecoveryAttempts = 0;
+		this.#freeOverflowCompactionGeneration = undefined;
 	}
 
 	/** Whether blocking compaction owns prompt admission. */
@@ -1632,6 +1644,11 @@ export class SessionMaintenance {
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
+		const modeOrder = compactMode?.overrides.methodOrder;
+		const initialModel = this.#model;
+		if (initialModel && isJchFree(initialModel) && modeOrder && !modeOrder.includes("soft")) {
+			throw new Error("This compaction mode is not available with jch/free. Use /compact soft.");
+		}
 		const background = compactMode?.background === true;
 		if (
 			(this.#compactionAbortController && this.#compactionAbortController !== retryController) ||
@@ -1763,15 +1780,19 @@ export class SessionMaintenance {
 			// A reader that cannot replay the active model's native payload rules out the remote method; its
 			// native lanes run before a configured endpoint, so an endpoint does not make it portable.
 			const readerModel = options?.readerModel;
-			const modeOrder = compactMode?.overrides.methodOrder;
-			const order = resolveCompactionMethodOrder(modeOrder ?? compactionSettings.methodOrder).filter(
-				method => method !== "remote" || !readerModel || canReplayRemoteCompactionFrom(activeModel, readerModel),
-			);
+			const freeRouter = isJchFree(activeModel);
+			const order: CompactionMethod[] = freeRouter
+				? ["soft"]
+				: resolveCompactionMethodOrder(modeOrder ?? compactionSettings.methodOrder).filter(
+						method =>
+							method !== "remote" || !readerModel || canReplayRemoteCompactionFrom(activeModel, readerModel),
+					);
 			// A manual pass always compacts: soft summarization runs on any model, so it ends a configured
 			// order that omits it. `/compact <mode>` keeps its pinned chain.
 			methods = modeOrder || order.includes("soft") ? order : [...order, "soft"];
 			// One handoff request instead of a summary of history the reader cannot hold, even outside `methodOrder`.
-			const handoffForReader = !compactMode && !!readerModel && this.overrunsNativeCompaction(readerModel);
+			const handoffForReader =
+				!freeRouter && !compactMode && !!readerModel && this.overrunsNativeCompaction(readerModel);
 			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const explicitSpotlight = compactMode?.name === "spotlight";
@@ -1918,8 +1939,9 @@ export class SessionMaintenance {
 			const effectiveSettings = resolveMethodSettings(compactionSettings, selectedMethod);
 			const requireProviderRemote = selectedMethod === "remote" && !effectiveSettings.remoteEndpoint;
 			const remoteReader = selectedMethod === "remote" ? options?.readerModel : undefined;
-			const compactionCandidates =
-				selectedMethod === "handoff"
+			const compactionCandidates = freeRouter
+				? [activeModel]
+				: selectedMethod === "handoff"
 					? []
 					: this.#getCompactionModelCandidates(
 							this.#host.modelRegistry.getAvailable(),
@@ -2909,7 +2931,8 @@ export class SessionMaintenance {
 	 * {@link deferThresholdCompactionToSpeculation}'s grace band instead.
 	 */
 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
-		if (contextWindow <= 0 || this.#host.isDisposed()) return;
+		const model = this.#model;
+		if (!model || isJchFree(model) || contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) {
 			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
@@ -2939,8 +2962,6 @@ export class SessionMaintenance {
 				return;
 			this.cancelSpeculation();
 		}
-		const model = this.#model;
-		if (!model) return;
 		const method = resolveSpeculationMethod(model, settings, {
 			skipRemote: this.#remoteSpeculationFailed(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
@@ -3712,7 +3733,7 @@ export class SessionMaintenance {
 	): Promise<void> {
 		const model = this.#model;
 		const cold = options?.isUserTurn ? this.#takeColdCompactionState(model) : undefined;
-		if (!model) return;
+		if (!model || isJchFree(model)) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
@@ -3877,7 +3898,15 @@ export class SessionMaintenance {
 		signal: AbortSignal | undefined,
 		context: AgentTurnEndContext | undefined,
 	): Promise<void> {
-		if (signal?.aborted || this.#host.isDisposed() || this.isCompacting) return;
+		const modelAtBoundary = this.#model;
+		if (
+			signal?.aborted ||
+			this.#host.isDisposed() ||
+			this.isCompacting ||
+			(modelAtBoundary && isJchFree(modelAtBoundary))
+		) {
+			return;
+		}
 
 		const ready = this.#readyCompaction;
 		if (ready && context) {
@@ -4102,6 +4131,34 @@ export class SessionMaintenance {
 		skipAbortedCheck = true,
 		autoContinue = true,
 	): Promise<CompactionCheckResult> {
+		const activeModel = this.#model;
+		if (activeModel && isJchFree(activeModel)) {
+			if (assistantMessage.stopReason !== "error") {
+				if (assistantMessage.stopReason !== "aborted") this.#freeOverflowCompactionGeneration = undefined;
+				return COMPACTION_CHECK_NONE;
+			}
+			if (assistantMessage.provider !== activeModel.provider || assistantMessage.model !== activeModel.id) {
+				return COMPACTION_CHECK_NONE;
+			}
+			const generation = this.#host.promptGeneration();
+			// Only the router's explicit capacity result can authorize a rewrite.
+			// Ordinary candidate failures, including byte/media limits, stay terminal.
+			if (
+				!autoContinue ||
+				!this.#compactionSettings.enabled ||
+				!AIError.is(assistantMessage.errorId, AIError.Flag.ContextOverflow) ||
+				this.#freeOverflowCompactionGeneration === generation
+			) {
+				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			}
+			this.#freeOverflowCompactionGeneration = generation;
+			this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
+			const result = await this.#host.runRecoveryCompactionWithRollback("overflow", assistantMessage, {
+				autoContinue,
+			});
+			return result.continuationScheduled ? result : { ...result, automaticContinuationBlocked: true };
+		}
+
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
 		// A signed-content 400 fails the same way however short the request gets (#15377).
@@ -4713,6 +4770,7 @@ export class SessionMaintenance {
 		contextWindow: number,
 		signal?: AbortSignal,
 	): Promise<Model | undefined> {
+		if (isJchFree(currentModel)) return undefined;
 		const availableModels = this.#host.modelRegistry.getAvailable();
 		if (availableModels.length === 0) return undefined;
 
@@ -4751,6 +4809,10 @@ export class SessionMaintenance {
 		availableModels: Model[],
 		filter?: (model: Model) => boolean,
 	): Model[] {
+		if (preferredModel && isJchFree(preferredModel)) {
+			return !filter || filter(preferredModel) ? [preferredModel] : [];
+		}
+
 		// Shared catalog rows carry the registry's extended-window opt-ins; judge
 		// and compact with the window this session's settings select.
 		const registry = this.#host.modelRegistry;
@@ -4802,6 +4864,9 @@ export class SessionMaintenance {
 
 	#buildCompactionAuthError(): Error {
 		const currentModel = this.#model;
+		if (currentModel && isJchFree(currentModel)) {
+			return new Error(JCH_FREE_AUTH_ERROR);
+		}
 		if (!currentModel) {
 			return new Error(
 				"Compaction requires a model with usable credentials, but no authenticated compaction model is available.",
@@ -4867,8 +4932,8 @@ export class SessionMaintenance {
 					};
 
 		for (const candidate of candidates) {
-			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-			if (!apiKey) continue;
+			const freeRouter = isJchFree(candidate);
+			if (!freeRouter && !(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId()))) continue;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
 			try {
@@ -4882,6 +4947,7 @@ export class SessionMaintenance {
 					{
 						...options,
 						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+						...(freeRouter && { oneshotRetry: false }),
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
@@ -4905,6 +4971,7 @@ export class SessionMaintenance {
 					},
 				);
 			} catch (error) {
+				if (freeRouter) throw error;
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) {
 					if (SessionMaintenance.#isRestrictedCompactionProvider(candidate.provider)) throw error;
@@ -6721,6 +6788,9 @@ export class SessionMaintenance {
 			fallbackFromMethod?: CompactionMethod;
 		} = {},
 	): Promise<CompactionCheckResult> {
+		const activeModel = this.#model;
+		const freeRouter = activeModel !== undefined && isJchFree(activeModel);
+		if (freeRouter && reason !== "overflow") return COMPACTION_CHECK_NONE;
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
@@ -6745,11 +6815,12 @@ export class SessionMaintenance {
 		// were being persisted), drop the stale request rather than fall through
 		// to ordinary summary compaction: no summary-provider request was agreed.
 		if (explicitNewContextRequest) return COMPACTION_CHECK_NONE;
-		const methods =
-			options.methodsOverride ??
-			resolveCompactionMethodOrder(
-				reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
-			);
+		const methods: CompactionMethod[] = freeRouter
+			? ["soft"]
+			: (options.methodsOverride ??
+				resolveCompactionMethodOrder(
+					reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
+				));
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
 		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
 		const availability = this.#availability();
@@ -6774,7 +6845,7 @@ export class SessionMaintenance {
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
 			!suppressContinuation && options.autoContinue !== false && compactionSettings.autoContinue !== false;
-		const bridgeSpec = options.bridgeSpeculation;
+		const bridgeSpec = freeRouter ? undefined : options.bridgeSpeculation;
 		const startIndex = options.methodIndex ?? 0;
 		// Past the last method: a bridge commit that fails leaves the uncompacted history in place.
 		let methodIndex = bridgeSpec ? methods.length : -1;
@@ -6834,8 +6905,9 @@ export class SessionMaintenance {
 		// returned only when still valid for the current branch/model/settings.
 		// Snapcompact is local and instant, so an armed LLM summary (possible
 		// only when settings/model changed since arming) never overrides it.
-		const claimedSpec =
-			bridgeSpec ?? this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
+		const claimedSpec = freeRouter
+			? undefined
+			: (bridgeSpec ?? this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens));
 		const armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : claimedSpec;
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
@@ -6978,8 +7050,8 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 
-			const availableModels = this.#host.modelRegistry.getAvailable();
-			if (availableModels.length === 0) {
+			const availableModels = freeRouter ? [] : this.#host.modelRegistry.getAvailable();
+			if (!freeRouter && availableModels.length === 0) {
 				await emitAuto(
 					{
 						type: "auto_compaction_end",
@@ -7028,7 +7100,7 @@ export class SessionMaintenance {
 				// warning the user should see.
 				let frameRescueResult: snapcompact.CompactionResult | undefined;
 				let frameRescueCreatedHeadroom = false;
-				if (reason !== "idle") {
+				if (!freeRouter && reason !== "idle") {
 					const pendingTokens = this.#archiveTextPendingTokens(options.pendingContextTokens);
 					frameRescueResult = await this.#rescueSnapcompactFrameOverflow(
 						pathEntriesForCompaction,
@@ -7442,12 +7514,14 @@ export class SessionMaintenance {
 				preserveData = { ...compactionPrep.preserveData, ...snapcompactResult.preserveData };
 			} else {
 				const liveModel = this.#model;
-				const candidates = this.#getCompactionModelCandidates(
-					availableModels,
-					method === "remote" && !effectiveSettings.remoteEndpoint && liveModel
-						? candidate => canUseLiveProviderNativeCompaction(candidate, liveModel, effectiveSettings)
-						: undefined,
-				);
+				const candidates = freeRouter
+					? [activeModel]
+					: this.#getCompactionModelCandidates(
+							availableModels,
+							method === "remote" && !effectiveSettings.remoteEndpoint && liveModel
+								? candidate => canUseLiveProviderNativeCompaction(candidate, liveModel, effectiveSettings)
+								: undefined,
+						);
 				const retrySettings = cfgRetry.get(this.#host.settings);
 				const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 				let compactResult: CompactionResult | undefined;
@@ -7466,8 +7540,9 @@ export class SessionMaintenance {
 					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
 					const hasMoreMethods = methodIndex + 1 < methods.length;
-					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-					if (!apiKey) continue;
+					if (!freeRouter && !(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId()))) {
+						continue;
+					}
 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
 					let attempt = 0;
@@ -7478,7 +7553,7 @@ export class SessionMaintenance {
 						// uses the existing retry knobs exactly, replacing rather than multiplying
 						// the outer provider-retry budget once an inner retry actually runs.
 						const summaryRetry: SummaryOptions["oneshotRetry"] =
-							method === "soft" && retrySettings.enabled && !hasMoreCandidates && !hasMoreMethods
+							method === "soft" && !freeRouter && retrySettings.enabled && !hasMoreCandidates && !hasMoreMethods
 								? {
 										maxAttempts: retrySettings.maxRetries + 1,
 										baseDelayMs: retrySettings.baseDelayMs,
@@ -7528,7 +7603,7 @@ export class SessionMaintenance {
 							);
 							break;
 						} catch (error) {
-							if (autoCompactionSignal.aborted) {
+							if (autoCompactionSignal.aborted || freeRouter) {
 								throw error;
 							}
 
@@ -7946,7 +8021,10 @@ export class SessionMaintenance {
 			// won't include) is excluded. Reusing the auto-continue recovery band
 			// here turned recoverable overflows into manual dead-ends (#3412 review),
 			// so use the looser fit budget.
-			retryFits = this.#compactionCreatedRetryFit();
+			const activeModel = this.#model;
+			// Only the router knows the real candidates' context budgets. One
+			// post-compaction attempt will check the rewritten history against them.
+			retryFits = (activeModel !== undefined && isJchFree(activeModel)) || this.#compactionCreatedRetryFit();
 			if (!retryFits) {
 				rescueRan = true;
 				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {

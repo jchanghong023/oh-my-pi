@@ -1,6 +1,7 @@
 import { isCompanyOffline, isRecord } from "@oh-my-pi/pi-utils";
 import { Command } from "@oh-my-pi/pi-utils/cli";
 import { updateocgHelp } from "../cli/command-help";
+import { GO_CATALOG_URL, hasZeroGoTextPrice, readGoChatEntries } from "../config/free-candidates";
 import { cfgEnabledModels } from "../config/model-settings";
 import { Settings } from "../config/settings";
 
@@ -30,26 +31,16 @@ interface Choice {
 }
 
 function selectGoModels(catalog: unknown, markdown: string): Choice[] {
-	if (!isRecord(catalog) || !Array.isArray(catalog.data)) throw new Error("无效的 Go 模型目录");
+	const entries = readGoChatEntries(catalog);
 	const limits = allowances(markdown);
 	const free: Choice[] = [];
 	const paid: { id: string; limit: number }[] = [];
 	const ids = new Map<string, string>();
 	const names = new Map<string, boolean>();
-	for (const model of catalog.data) {
-		if (!isRecord(model) || typeof model.type !== "string") throw new Error("Go 模型类型缺失");
-		if (model.type !== "chat") continue;
-		const { id, name, cost } = model;
-		if (typeof id !== "string" || !/^[\w.-]+$/.test(id) || typeof name !== "string" || !name) {
-			throw new Error("Go 模型标识无效");
-		}
-		const text = isRecord(cost) && isRecord(cost.text) ? cost.text : undefined;
-		const input = isRecord(text?.input) ? text.input.price : undefined;
-		const output = isRecord(text?.output) ? text.output.price : undefined;
-		if (![input, output].every(price => typeof price === "number" && Number.isFinite(price) && price >= 0)) {
-			throw new Error(`Go 模型价格无效：${id}`);
-		}
-		const zero = input === 0 && output === 0;
+	for (const entry of entries) {
+		const { id, name, inputPrice, outputPrice } = entry;
+		if (inputPrice === undefined || outputPrice === undefined) throw new Error(`Go 模型价格无效：${id}`);
+		const zero = hasZeroGoTextPrice(entry);
 		if (ids.get(id) === name && names.get(name) === zero) continue;
 		if (ids.has(id) || names.has(name)) throw new Error(`Go 模型映射冲突：${id}`);
 		ids.set(id, name);
@@ -73,7 +64,7 @@ export default class UpdateOcg extends Command {
 		if (isCompanyOffline()) throw new Error("公司内网模式不支持更新 OpenCode Go 名单");
 		const signal = AbortSignal.timeout(15000);
 		const [catalog, page] = await Promise.all([
-			fetch("https://opencode.ai/zen/go/v1/models", { signal }),
+			fetch(GO_CATALOG_URL, { signal }),
 			fetch("https://opencode.ai/console/go", { signal, headers: { Accept: "text/markdown" } }),
 		]);
 		if (!catalog.ok || !page.ok) throw new Error(`OpenCode Go 请求失败：目录 ${catalog.status}，套餐 ${page.status}`);

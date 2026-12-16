@@ -28,6 +28,7 @@ import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
+import { getGoProvider, isJchFree } from "../../config/jch-free";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
@@ -789,8 +790,16 @@ export class SessionStatusLine implements StatusLineModel {
 					: "priority"
 				: undefined;
 
+		let displayed = model && statusModel(model);
+		if (model && displayed && isJchFree(model)) {
+			const reply = session.agent.state.streamMessage ?? session.state.messages.at(-1);
+			if (reply?.role === "assistant" && reply.provider === getGoProvider()) {
+				const label = `${model.provider}/${model.id} → ${reply.model}`;
+				displayed = { ...displayed, provider: undefined, id: label, name: label };
+			}
+		}
 		return {
-			...(model ? { model: statusModel(model) } : {}),
+			...(displayed ? { model: displayed } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(session.isAutoThinking ? { autoThinking: true } : {}),
 			...(session.isAutoThinking && session.autoResolvedThinkingLevel()

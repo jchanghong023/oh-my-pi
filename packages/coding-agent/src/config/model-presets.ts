@@ -23,6 +23,7 @@ import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser
 import { errorMessage, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { cfgDefaultThinkingLevel } from "../session/settings";
+import { isJchFree, JCH_FREE_AUTH_ERROR } from "./jch-free";
 import { pickDefaultAvailableModel, resolveModelRoleValue, scopeAllowList } from "./model-resolver";
 import {
 	cfgModelPreset,
@@ -359,6 +360,7 @@ function resolvePresetDefault(
 		}
 		// An implicit process default is a preference, not a required selector.
 		if (preview.getModelRoleProvenance("default") !== "default") {
+			if (resolved.model && isJchFree(resolved.model)) return JCH_FREE_AUTH_ERROR;
 			return resolved.model
 				? `no credentials for ${resolved.model.provider}/${resolved.model.id}`
 				: `default model \`${roleValue}\` is not available`;

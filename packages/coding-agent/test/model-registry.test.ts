@@ -21,7 +21,13 @@ import { type Api, type ModelSpec, modelKind } from "@oh-my-pi/pi-catalog/types"
 import { finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
 import { applyModelPatch, mergeDiscoveredModel } from "@oh-my-pi/pi-coding-agent/config/model-patch";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resolveRoleChain, resolveSessionModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import {
+	pickDefaultAvailableModel,
+	resolveCliModel,
+	resolveModelRoleValue,
+	resolveRoleChain,
+	resolveSessionModelSelector,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -153,6 +159,38 @@ describe("ModelRegistry", () => {
 		if (providers) writeConfig(providers);
 		return new ModelRegistry(authStorage, modelsJsonPath, options);
 	}
+
+	test("offers jch/free without login, but only real Go models receive the Go key", async () => {
+		const restore = clearEnv(["OMP_OFFLINE", "OPENCODE_API_KEY"]);
+		try {
+			const registry = create(undefined, { settings: Settings.isolated(), cacheDbPath: cacheDb });
+			const selector = "jch/free";
+			const visible = registry.getAvailableForProviders(new Set(["jch"]));
+			expect(visible.map(model => `${model.provider}/${model.id}`)).toEqual([selector]);
+			const model = visible[0]!;
+			expect(resolveCliModel({ cliModel: selector, modelRegistry: registry }).selector).toBe(selector);
+			expect(resolveModelRoleValue(selector, visible).model).toBe(model);
+			expect(resolveModelRoleValue("free", visible).model).toBeUndefined();
+			expect(resolveSessionModelSelector(registry, selector)?.model).toBe(model);
+			expect(pickDefaultAvailableModel(visible)).toBeUndefined();
+			expect(registry.hasConfiguredAuth(model)).toBe(false);
+			expect(await registry.getApiKeyAndHeaders(model)).toMatchObject({
+				ok: false,
+				error: expect.stringContaining("omp login opencode-go"),
+			});
+
+			authStorage.keys.setRuntime("opencode-go", "offline-test-key");
+			expect(registry.hasConfiguredAuth(model)).toBe(true);
+			expect(await registry.getApiKey(model)).toBeUndefined();
+			const goModels = registry.getAvailableForProviders(new Set(["opencode-go"]));
+			const goDefault = pickDefaultAvailableModel(goModels);
+			expect(goDefault?.provider).toBe("opencode-go");
+			expect(pickDefaultAvailableModel([model, ...goModels])).toBe(goDefault);
+			expect(await registry.getApiKey(goDefault!)).toBe("offline-test-key");
+		} finally {
+			restore();
+		}
+	});
 
 	test.skipIf(process.platform !== "win32")(
 		"fork regression: Windows Ascend models can be selected with ASCEND_API_KEY",

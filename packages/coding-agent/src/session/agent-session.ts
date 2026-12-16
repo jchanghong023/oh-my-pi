@@ -170,6 +170,7 @@ import type { SessionAccountPoolScope } from "../config/account-pools";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { initializeModelLane } from "../config/company-models";
 import { companyModelCredentialError } from "../config/company-provider";
+import { isJchFree } from "../config/jch-free";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
@@ -1908,6 +1909,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.rawSseDebugBuffer.toRawText();
 	}
 
+	#usesFreeRouter(): boolean {
+		const model = this.model;
+		return model !== undefined && isJchFree(model);
+	}
+
 	#resetPromptMaintenanceState(): void {
 		this.#recovery.resetForNewPrompt();
 		this.#maintenance.resetForNewPrompt();
@@ -3205,7 +3211,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#applyRewind(rewindReport, messages, context);
 			}
 			this.#loopGuards.recordTurn(messages, context);
-			await this.#prewalk.advanceAtTurnEnd(messages, context);
+			if (!this.#usesFreeRouter()) await this.#prewalk.advanceAtTurnEnd(messages, context);
 			// A tool loop reaches neither a new prompt nor a scheduled continuation, where a fallback's
 			// primary is otherwise restored once its cooldown ends. So check where a tool batch leads into
 			// a new turn: mid-run maintenance below then fits the history to the restored window before
@@ -3683,7 +3689,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolveContextPromotionTarget: (model, contextWindow, signal) =>
 				this.#maintenance.resolveContextPromotionTarget(model, contextWindow, signal),
 			resolveCompactionModelCandidates: (model, availableModels) =>
-				this.#maintenance.resolveCompactionModelCandidates(model, availableModels),
+				// Advisor compaction uses its own transport, not the session router.
+				this.#maintenance.resolveCompactionModelCandidates(
+					model,
+					availableModels,
+					candidate => !isJchFree(candidate),
+				),
 			resolveRetryFallbackRole: (selector, model, roleHint) =>
 				this.#recovery.resolveRetryFallbackRole(selector, model, roleHint),
 			retryFallbackChainKeys: (selector, model, options) =>
@@ -4134,6 +4145,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Resolve the configured startup/new-session handoff using the settings-change selection path. */
 	#resolveDefaultPrewalk(): Prewalk | undefined {
+		if (this.#usesFreeRouter()) return undefined;
 		const resolved = this.#resolvePrewalkTarget(cfgPrewalkInto.get(this.settings));
 		if (typeof resolved !== "string") return resolved;
 		this.emitNotice("warning", `Prewalk not armed: ${resolved}.`, "prewalk");
@@ -6400,10 +6412,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
-				// Fold this turn's timing into per-model perf aggregates (drives the
-				// /models TPS/TTFT display). Errored turns measure nothing; aborted
-				// turns with reported usage are still valid throughput samples.
-				if (!isCompanyOffline() && assistantMsg.stopReason !== "error" && assistantMsg.duration !== undefined) {
+				// The free router records its own successful real-model timings.
+				// Otherwise, fold non-error timings into /models TPS/TTFT, including
+				// aborted turns with reported usage.
+				if (
+					!isCompanyOffline() &&
+					!this.#usesFreeRouter() &&
+					assistantMsg.stopReason !== "error" &&
+					assistantMsg.duration !== undefined
+				) {
 					// Attribute the sample to the tier the provider reported serving, so a
 					// fast serving path's throughput does not blend into the standard
 					// average. Providers that report no tier record against the standard row.
@@ -6732,7 +6749,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
 					if (
 						compactionResult.automaticContinuationBlocked &&
-						(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
+						(this.#usesFreeRouter() ||
+							AIError.isPayloadRejection(msg) ||
+							!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
 					) {
 						await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 					}
@@ -6862,7 +6881,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 			}
-			if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
+			if (
+				compactionResult.automaticContinuationBlocked &&
+				(this.#usesFreeRouter() || AIError.isPayloadRejection(msg))
+			) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
 			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
@@ -8195,7 +8217,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	startCacheWarming(model: Model, context: Context, options: SimpleStreamOptions): void {
 		const warmer = this.#cacheWarmer;
-		if (!warmer) return;
+		if (!warmer || isJchFree(model)) return;
 		// The warmer keeps its confirmed entry across requests until a response
 		// replaces it; another transcript's entry says nothing about this one.
 		const sessionId = this.sessionManager.getSessionId();
@@ -9834,7 +9856,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	prewarmModelConnection(): void {
 		const model = this.model;
-		if (!model || this.#isDisposed || this.isStreaming) return;
+		if (!model || isJchFree(model) || this.#isDisposed || this.isStreaming) return;
 		// The user is active: a live cache-keepalive record keeps renewing.
 		const sessionId = this.agent.sessionId;
 		if (sessionId) noteClaudeCacheActivity(sessionId);
@@ -12516,20 +12538,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<QueuedMessagePreparation> {
 		const generation = this.#promptGeneration;
 		const laps = new Laps();
-		await this.#prewalk.beginAutoTask(message);
+		const freeRouter = this.#usesFreeRouter();
+		if (!freeRouter) await this.#prewalk.beginAutoTask(message);
 		laps.lap("beginTaskMs");
 		// Past the cap, the before-model-call gate refuses this task's first request and reports it; judging it, or
 		// moving it to an `escalate` planner, would only spend and switch for a request that is never sent.
 		const capped = this.#costGate.check() !== undefined;
 		const autoParallel = !capped && message.role === "user" ? this.#autoParallel.start(prompt, signal) : undefined;
-		const autoPrewalk = capped
-			? undefined
-			: await this.#prewalk.classifyAuto(
-					prompt,
-					signal,
-					message,
-					() => !signal.aborted && this.#promptGeneration === generation,
-				);
+		const autoPrewalk =
+			capped || freeRouter
+				? undefined
+				: await this.#prewalk.classifyAuto(
+						prompt,
+						signal,
+						message,
+						() => !signal.aborted && this.#promptGeneration === generation,
+					);
 		laps.lap("prewalkRouteMs");
 		const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
 		laps.lap("agentStartMs");
@@ -12543,7 +12567,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
 				const hint = this.#autoParallel.apply(plan);
-				this.#prewalk.applyAuto(decision);
+				if (!this.#usesFreeRouter()) this.#prewalk.applyAuto(decision);
 				return hint ? [...additional, hint] : additional;
 			},
 		};
@@ -12730,7 +12754,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
 			const userTask = this.#isUserTask(message);
-			if (userTask) await this.#prewalk.beginAutoTask(message);
+			if (userTask && !this.#usesFreeRouter()) await this.#prewalk.beginAutoTask(message);
 			// A capped session hands the prompt back rather than start a run whose first request it refuses; refusing
 			// before the judges spares their calls and keeps `escalate` from moving a task that will not run.
 			const refusal = this.#refuseOverCostCap();
@@ -12738,14 +12762,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
-			const autoPrewalk = userTask
-				? await this.#prewalk.classifyAuto(
-						expandedText,
-						setupAbort.signal,
-						message,
-						() => this.#promptGeneration === generation,
-					)
-				: undefined;
+			const autoPrewalk =
+				userTask && !this.#usesFreeRouter()
+					? await this.#prewalk.classifyAuto(
+							expandedText,
+							setupAbort.signal,
+							message,
+							() => this.#promptGeneration === generation,
+						)
+					: undefined;
 			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))
 				return false;
 			// Flush any pending bash messages before the new prompt
@@ -12774,9 +12799,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			}
 
-			// Validate API key; a provider without one walks the retry fallback chain first.
-			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
-			if (!apiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))) {
+			// The virtual route authenticates each real candidate at dispatch.
+			const hasApiKey =
+				isJchFree(model) ||
+				(await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId)));
+			if (!hasApiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))) {
 				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
 					companyModelCredentialError(model.provider, cfgDisabledProviders.get(this.settings)) ??
@@ -12791,13 +12818,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const lastAssistant = this.#findLastAssistantMessage();
 			if (
 				lastAssistant &&
+				!isJchFree(model) &&
 				!options?.skipCompactionCheck &&
 				(lastAssistant.stopReason === "error" || lastAssistant.stopReason === "length")
 			) {
 				await this.#maintenance.checkCompaction(lastAssistant, false, false);
 			}
 
-			await this.#prewalk.armPlanYoloIfNeeded();
+			if (!this.#usesFreeRouter()) await this.#prewalk.armPlanYoloIfNeeded();
 
 			// Build messages array (session context, eager todo prelude, then active prompt message)
 			const messages: AgentMessage[] = [];
@@ -12934,7 +12962,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return cancelled();
 				}
 				// Synchronous from here to dispatch, so the arm travels with this task.
-				if (this.#prewalk.applyAuto(decision)) {
+				if (!this.#usesFreeRouter() && this.#prewalk.applyAuto(decision)) {
 					// The first-turn eager todo reminder was built before this task armed. Like a configured
 					// prewalk (#10510), the plan nudge owns todo creation, so the reminder would contradict it.
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
@@ -17356,6 +17384,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #setModelWithProviderSessionReset(model: Model, options?: { restoringSession: boolean }): Promise<void> {
 		const currentModel = this.model;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
+		if (isChanging && isJchFree(model)) {
+			this.#cacheWarmer?.cancel();
+			this.#maintenance.cancelSpeculation();
+		}
 		if (currentModel) {
 			// Requests from here on open fresh provider sessions. A response still streaming over the
 			// retired ones keeps them until its run ends — the whole run, tool turns included, so an
@@ -18346,7 +18378,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));
 		if (queued) return queued;
 		const explicitModel = options?.model;
-		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
+		if (explicitModel && !isJchFree(explicitModel) && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
 		using _transition = this.#beginSessionTransition({ preserveTaskGoal: true });
@@ -19341,8 +19373,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let summaryDetails: unknown;
 		if (summarize && entriesToSummarize.length > 0 && !hookSummary) {
 			const model = this.model!;
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
-			if (!apiKey) {
+			if (!isJchFree(model) && !(await this.#modelRegistry.getApiKey(model, this.sessionId))) {
 				throw new Error(`No API key for ${model.provider}`);
 			}
 			// The summary is stored as a branch summary entry; only the spend needs journaling.

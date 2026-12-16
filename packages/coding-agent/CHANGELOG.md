@@ -22,6 +22,9 @@
 
 ### Added
 
+- OpenCode Go 订阅用户可选择 `jch/free`，优先使用预计最快的免费聊天模型，同一模型按原有账号策略尝试后仍失败时自动换模型。
+- `omp updatefree` 手动测速并保存免费模型排名，支持 `--runs N`；不后台测速，不改模型白名单。
+
 - Linux 内网版每 5 分钟检查一次共享程序，替换后提醒重启，文件暂不可用时提醒暂勿退出。
 
 - 接管 yellowomp 后，可在群里发送 `/help`、`/pwd`、`/list`、`/move 3`、`/status`、`/stop`、`/new`，由 OMP 直接处理。

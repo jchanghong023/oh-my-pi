@@ -12,6 +12,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { isJchFree } from "../config/jch-free";
 import type { Settings } from "../config/settings";
 import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
 import { obfuscateMessages } from "../secrets/message-transform";
@@ -221,7 +222,9 @@ export class SessionProviderBoundary {
 	 * when both see images.
 	 */
 	imageDescriptionModel(reader: Model | undefined): Model | undefined {
-		return this.#host.imageDescriptions?.textOnlyModel(reader, this.#host.model());
+		const activeModel = this.#host.model();
+		if ((reader && isJchFree(reader)) || (activeModel && isJchFree(activeModel))) return undefined;
+		return this.#host.imageDescriptions?.textOnlyModel(reader, activeModel);
 	}
 
 	/** Describe the images of `messages` for `model`, a model that cannot see them. */

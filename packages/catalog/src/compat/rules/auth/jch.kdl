@@ -1,0 +1,6 @@
+auth "jch" {
+	name "jch"
+	logo "opencode"
+	store-as "opencode-go"
+	show-in-login-list #false
+}

@@ -1,0 +1,70 @@
+import { expect, test } from "bun:test";
+import { readFreeGoSnapshot, selectFreeGoModels } from "../src/config/free-candidates";
+
+const freeChat = {
+	id: "fresh-go-preview",
+	name: "Fresh Go Preview",
+	type: "chat",
+	cost: { text: { input: { price: 0, cache: { read: 0 } }, output: { price: 0 } } },
+	go: { monthly_usage: null, limited_regions: true, training: false },
+	api: {
+		"chat-completions": { base_url: "https://opencode.ai/inference/go/openai/v1" },
+		responses: { base_url: "https://opencode.ai/inference/go/openai/v1" },
+	},
+	recommended_api: "responses",
+	modalities: { input: ["text", "image/png"], output: ["text"] },
+	capabilities: {
+		tools: { supported: false },
+		reasoning: { supported: true, effort: ["low", "high", "max"], default: { type: "effort", value: "high" } },
+	},
+	limit: { context: 262_144, output: 32_768 },
+};
+
+const paid = { ...freeChat, cost: { text: { input: { price: 0 }, output: { price: 0.2 } } } };
+const eligible = (...data: unknown[]) => selectFreeGoModels({ data });
+
+test("constructs an executable Go chat model for a new catalog ID using its published route and limits", () => {
+	expect(eligible(freeChat)).toMatchObject([
+		{
+			id: "fresh-go-preview",
+			provider: "opencode-go",
+			baseUrl: "https://opencode.ai/inference/go/openai/v1",
+			api: "openai-responses",
+			input: ["text", "image"],
+			contextWindow: 262_144,
+			maxTokens: 32_768,
+			supportsTools: false,
+		},
+	]);
+});
+
+test("explicit zero prices never permit paid quotas, unpriced inputs, surcharges, or non-chat rows", () => {
+	const text = freeChat.cost.text;
+	expect(
+		eligible(
+			{ ...freeChat, id: "missing-output", cost: { text: { input: text.input } } },
+			{ ...freeChat, id: "unknown-price", cost: { text: { input: { price: "0" }, output: text.output } } },
+			{ ...paid, id: "now-paid" },
+			{ ...freeChat, id: "quota", go: { monthly_usage: { go: 15 } } },
+			{ ...freeChat, id: "unknown-quota", go: {} },
+			{ ...freeChat, id: "audio-fee", cost: { text, audio: { input: { price: 1 } } } },
+			{ ...freeChat, id: "tiered", cost: { text: { ...text, output: { price: 0, overrides: [{ price: 1 }] } } } },
+			{ ...freeChat, id: "retired", status: "unavailable" },
+			{ ...freeChat, id: "not-chat", type: "decision" },
+			{ ...freeChat, id: "wrong-host", api: { responses: { base_url: "https://opencode.ai/inference/v1" } } },
+		),
+	).toEqual([]);
+	expect(eligible(freeChat, paid)).toEqual([]);
+	expect(eligible(freeChat, { ...freeChat, type: "embedding" })).toEqual([]);
+});
+
+test("a valid snapshot remains authoritative; replacement revokes missing and repriced IDs", () => {
+	const now = 2_000_000_000_000;
+	const snapshot = { version: 1, fetchedAt: now - 10 * 86_400_000, data: [freeChat, { ...freeChat, id: "delisted" }] };
+	expect(readFreeGoSnapshot(snapshot, now).map(model => model.id)).toEqual(["fresh-go-preview", "delisted"]);
+	expect(readFreeGoSnapshot({ ...snapshot, fetchedAt: now, data: [paid] }, now)).toEqual([]);
+	expect(readFreeGoSnapshot({ ...snapshot, fetchedAt: now, data: [] }, now)).toEqual([]);
+	expect(readFreeGoSnapshot({ ...snapshot, data: null }, now)).toEqual([]);
+	expect(readFreeGoSnapshot({ ...snapshot, fetchedAt: now + 1 }, now)).toEqual([]);
+	expect(readFreeGoSnapshot({ ...snapshot, version: 0 }, now)).toEqual([]);
+});
