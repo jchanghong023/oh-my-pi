@@ -16,7 +16,7 @@ import * as history from "../src/welink/yellow-history";
 import * as replies from "../src/welink/yellow-reply";
 import * as transfer from "../src/welink/green-trans";
 import { mainChatSender, startWeLink } from "../src/welink";
-import { ChatBatch, installReplyFormat, startYellowChat, watchFinalAnswers } from "../src/welink/yellow-chat";
+import { ChatBatch, installReplyFormat, startYellowChat } from "../src/welink/yellow-chat";
 import { useModeHarness } from "./helpers/tcodingagen19";
 import { withEnv } from "./helpers/Ucodingagen4";
 
@@ -165,29 +165,21 @@ describe("WeLink main chat", () => {
 		expect(JSON.stringify(mock.calls[0].context.messages)).not.toContain("待取消");
 	}, 15000);
 
-	it("cancels a completed answer still waiting for background work when the group sends /stop", async () => {
-		h.session.agent.streamFn = createMockModel({ responses: [{ content: ["do not send"] }] }).stream;
+	it("sends only messages completed during takeover, without replay on re-enable", async () => {
+		h.session.agent.streamFn = createMockModel({
+			responses: ["local", "first", "private", "last"].map(text => ({ content: [text] })),
+		}).stream;
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		const send = mockChatHistory(h.dir, []);
 		await h.mode.init({ suppressWelcomeIntro: true });
-		let busy = true;
-		const sent: string[] = [];
-		using answers = watchFinalAnswers(
-			h.session,
-			() => busy,
-			text => sent.push(text),
-		);
-		h.mode.yellowChat = { on: true, command() {}, cancelAnswer: answers.cancel };
-		await h.session.prompt("start");
-		await h.session.waitForRunEnd();
-		const result = await new YellowCommands(["test"]).run(
-			h.mode,
-			{ id: 1, time: 0, text: "/stop", files: "" },
-			false,
-			() => true,
-		);
-		expect(result).toContain("已停止等待");
-		busy = false;
-		h.session.holdIrcWakes()();
-		expect(sent).toEqual([]);
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		for (const state of ["off", "on", "off", "on"]) {
+			h.mode.yellowChat!.command(state);
+			await h.session.prompt("start");
+			await h.session.waitForRunEnd();
+		}
+		await h.term.waitFor(() => send.mock.calls.some(call => call[3] === "last"));
+		expect(send.mock.calls.map(call => call[3])).toEqual(["first", "last"]);
 	});
 
 	it("rejects /new while running and interrupts the active answer with /stop", async () => {
@@ -524,54 +516,63 @@ describe("WeLink while main waits on background work", () => {
 		},
 	});
 
-	it("wakes main with a literal steer and never replies with the answer cancelled by Esc", async () => {
-		const mock = createMockModel({
-			responses: [
-				{ content: ["Waiting for the job"] },
-				{ content: ["Still waiting"] },
-				{ content: ["Next answer"] },
-			],
-		});
-		h.session.agent.streamFn = mock.stream;
-		await h.mode.init({ suppressWelcomeIntro: true });
-		const sent: string[] = [];
-		using answers = watchFinalAnswers(
-			h.session,
-			() => !!h.session.getAsyncJobSnapshot()?.running.length,
-			text => sent.push(text),
-		);
-		h.mode.yellowChat = {
-			on: true,
-			cancelAnswer: answers.cancel,
-			command: () => {
-				throw new Error("Remote control command ran");
-			},
-		};
-		const gate = Promise.withResolvers<string>();
-		jobs.register("bash", "background job", () => gate.promise, { ownerId: "Main" });
-		try {
-			await h.session.prompt("Start work");
-			await h.term.waitFor(() => h.mode.eventController.isAwaitingAsyncWork());
-			let admissions = 0;
-			await mainChatSender(h.mode, () => true)({ text: "/welink off", images: [] }, () => admissions++);
-			await h.term.waitFor(() => mock.calls.length === 2 && h.mode.eventController.isAwaitingAsyncWork());
-			expect(admissions).toBe(1);
-			expect(JSON.stringify(mock.calls[1].context.messages)).toContain("/welink off");
-			h.term.press("escape");
-			await h.term.waitFor(() => !h.session.isRunActive);
-			gate.resolve("finished");
-			await jobs.waitForAll();
-			await jobs.drainDeliveries();
-			await h.session.waitForRunEnd();
-			expect(sent).toEqual([]);
-			await h.session.prompt("Next request");
-			await h.session.waitForRunEnd();
-			expect(sent).toEqual(["Next answer"]);
-		} finally {
-			gate.resolve("finished");
-			await jobs.dispose();
-		}
-	});
+	it.each(["Esc", "/stop"])(
+		"sends progress and a steer reply before background work ends, without replay after %s",
+		async stop => {
+			const mock = createMockModel({
+				responses: [
+					{ content: ["Waiting for the job"] },
+					{ content: ["Still waiting"] },
+					{ content: ["Next answer"] },
+				],
+			});
+			h.session.agent.streamFn = mock.stream;
+			await h.mode.init({ suppressWelcomeIntro: true });
+			vi.spyOn(history, "clientPid").mockResolvedValue("123");
+			const send = mockChatHistory(h.dir, []);
+			await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+			h.mode.yellowChat!.command("on");
+			const sent = () => send.mock.calls.map(call => call[3]);
+			const gate = Promise.withResolvers<string>();
+			jobs.register("bash", "background job", () => gate.promise, { ownerId: "Main" });
+			try {
+				await h.session.prompt("Start work");
+				await h.term.waitFor(() => h.mode.eventController.isAwaitingAsyncWork());
+				let admissions = 0;
+				await h.term.waitFor(() => sent().length === 1);
+				expect(sent()).toEqual(["Waiting for the job"]);
+				const text = stop === "Esc" ? "/welink off" : "进度";
+				await mainChatSender(h.mode, () => true)({ text, images: [] }, () => admissions++);
+				await h.term.waitFor(() => sent().length === 2 && h.mode.eventController.isAwaitingAsyncWork());
+				expect(admissions).toBe(1);
+				expect(JSON.stringify(mock.calls[1].context.messages)).toContain(text);
+				expect(sent()).toEqual(["Waiting for the job", "Still waiting"]);
+				if (stop === "Esc") h.term.press("escape");
+				else {
+					const result = await new YellowCommands(["test"]).run(
+						h.mode,
+						{ id: 1, time: 0, text: stop, files: "" },
+						false,
+						() => true,
+					);
+					expect(result).toContain("已停止等待");
+				}
+				await h.term.waitFor(() => !h.session.isRunActive);
+				gate.resolve("finished");
+				await jobs.waitForAll();
+				await jobs.drainDeliveries();
+				await h.session.waitForRunEnd();
+				expect(sent()).toEqual(["Waiting for the job", "Still waiting"]);
+				await h.session.prompt("Next request");
+				await h.session.waitForRunEnd();
+				await h.term.waitFor(() => sent().includes("Next answer"));
+				expect(sent()).toEqual(["Waiting for the job", "Still waiting", "Next answer"]);
+			} finally {
+				gate.resolve("finished");
+				await jobs.dispose();
+			}
+		},
+	);
 });
 
 it("rejects --welink without the company environment, even alongside --offline", async () => {

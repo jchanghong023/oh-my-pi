@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import type { AgentSessionEventListener } from "../src/session/agent-session-events";
-import { ChatBatch, watchFinalAnswers } from "../src/welink/yellow-chat";
+import { ChatBatch, watchReplies } from "../src/welink/yellow-chat";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 it("filters reply fragments before timing the quiet window", () => {
@@ -20,60 +20,37 @@ it("filters reply fragments before timing the quiet window", () => {
 	expect(batch.messages.map(m => m.text)).toEqual(["/welink on", "补充"]);
 });
 
-function pendingAnswer() {
+it("sends only visible progress and complete replies, never drafts or late messages from a previous session", () => {
 	let event!: AgentSessionEventListener;
-	let wake!: () => void;
-	let busy = true;
 	const session = {
-		isStreaming: false,
-		isRunActive: false,
 		isSessionTransitioning: false,
 		sessionTransitionGeneration: 0,
 		subscribe(listener: AgentSessionEventListener) {
 			event = listener;
 			return () => {};
 		},
-		subscribeWakeState(listener: () => void) {
-			wake = listener;
-			return () => {};
-		},
 	};
-	let on = false;
 	const sent: string[] = [];
-	const stop = watchFinalAnswers(
-		session,
-		() => busy,
-		text => {
-			if (on) sent.push(text);
-		},
+	watchReplies(session, text => sent.push(text));
+	const progress = createAssistantMessage("已检查。");
+	progress.stopReason = "toolUse";
+	progress.content.push(
+		{ type: "thinking", thinking: "internal" },
+		{ type: "toolCall", id: "1", name: "read", arguments: { path: "private" } },
+		{ type: "text", text: "继续验证。" },
 	);
-	event({ type: "agent_end", messages: [createAssistantMessage("最终回答")] });
-	return {
-		session,
-		sent,
-		enable() {
-			on = true;
-		},
-		settle() {
-			busy = false;
-			wake();
-		},
-		[Symbol.dispose]: () => stop[Symbol.dispose](),
-	};
-}
-
-it("decides whether to reply once, when the background work settles", () => {
-	using turn = pendingAnswer();
-	turn.enable();
-	turn.settle();
-	turn.settle();
-	expect(turn.sent).toEqual(["最终回答"]);
-});
-
-it("drops the previous session's answer on a late wake", () => {
-	using turn = pendingAnswer();
-	turn.enable();
-	turn.session.sessionTransitionGeneration++;
-	turn.settle();
-	expect(turn.sent).toEqual([]);
+	event({ type: "message_end", message: progress });
+	expect(sent).toEqual(["已检查。继续验证。"]);
+	event({ type: "message_end", message: { ...progress, content: progress.content.slice(1, 3) } });
+	for (const stopReason of ["error", "aborted", "length"] as const) {
+		event({ type: "message_end", message: { ...progress, stopReason } });
+	}
+	event({ type: "message_end", message: createAssistantMessage("  ") });
+	session.sessionTransitionGeneration++;
+	event({ type: "message_end", message: createAssistantMessage("旧会话") });
+	event({ type: "agent_start" });
+	const final = createAssistantMessage("已完成");
+	event({ type: "message_end", message: final });
+	event({ type: "agent_end", messages: [final] });
+	expect(sent).toEqual(["已检查。继续验证。", "已完成"]);
 });

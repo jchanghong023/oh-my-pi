@@ -55,14 +55,12 @@ export class YellowCommands {
 				].join("\n");
 			case "/stop": {
 				if (pending) mode.yellowChat?.clear?.();
-				const waiting = mode.yellowChat?.cancelAnswer?.();
-				if (!session.isRunActive && !session.isStreaming) {
-					if (waiting) return "已停止等待，后台任务继续运行";
-					return pending ? "已取消待提交的群消息" : "当前没有运行中的主任务";
-				}
 				if (mode.eventController.isAwaitingAsyncWork()) {
 					await mode.eventController.stopAwaitingAsyncWork();
 					return "已停止等待，后台任务继续运行";
+				}
+				if (!session.isRunActive && !session.isStreaming) {
+					return pending ? "已取消待提交的群消息" : "当前没有运行中的主任务";
 				}
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
 				return "已中断当前任务";

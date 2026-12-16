@@ -6,11 +6,8 @@ import { $env } from "@oh-my-pi/pi-utils/env";
 import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
 import { assistantText } from "../modes/view-model/overlays/copy-targets";
-import { getRunningSubagentBadgeAgentIds } from "../modes/view-model/overlays/running-subagent-badge";
 import replyFormat from "../prompts/session/yellow-welink-reply.md" with { type: "text" };
-import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
-import { isTerminalTextAssistantAnswer } from "../session/queued-messages";
 import { loadHeifImageInput, loadTranscodedImageInput } from "../utils/image-loading";
 import { windowsSystemDirectory } from "../utils/windows-system-program";
 import { imageMime } from "./inbox";
@@ -123,67 +120,25 @@ async function prepare(account: string, messages: Message[]) {
 	return { text: lines.join("\n\n"), images };
 }
 
-// Session agent_end already excludes pauses and retries. Other jobs visible in
-// the TUI can outlive that run, so re-check on their existing notifications.
-export function watchFinalAnswers(
-	session: Pick<
-		AgentSession,
-		| "subscribe"
-		| "subscribeWakeState"
-		| "isRunActive"
-		| "isStreaming"
-		| "sessionTransitionGeneration"
-		| "isSessionTransitioning"
-	>,
-	hasBackgroundJobs: () => boolean,
+export function watchReplies(
+	session: Pick<AgentSession, "subscribe" | "sessionTransitionGeneration" | "isSessionTransitioning">,
 	send: (text: string) => void,
 ) {
-	const registry = AgentRegistry.global();
-	let generation: number | undefined = session.sessionTransitionGeneration;
-	let pending: string | undefined;
-	function finish() {
-		if (!pending) return;
-		if (session.isSessionTransitioning || generation !== session.sessionTransitionGeneration) {
-			pending = undefined;
-			return;
-		}
+	let generation = session.sessionTransitionGeneration;
+	return session.subscribe(event => {
+		if (event.type === "agent_start") generation = session.sessionTransitionGeneration;
 		if (
-			session.isRunActive ||
-			session.isStreaming ||
-			hasBackgroundJobs() ||
-			getRunningSubagentBadgeAgentIds(registry).length
+			event.type !== "message_end" ||
+			session.isSessionTransitioning ||
+			generation !== session.sessionTransitionGeneration
 		)
 			return;
-		const text = pending;
-		pending = undefined;
-		send(text);
-	}
-	const unsubscribe = session.subscribe(event => {
-		if (event.type === "agent_start") {
-			generation = session.sessionTransitionGeneration;
-			pending = undefined;
-		}
-		if (event.type !== "agent_end") return;
-		const last = event.messages.findLast(m => m.role === "assistant");
-		pending = isTerminalTextAssistantAnswer(last) ? assistantText(last) : undefined;
-		finish();
+		const { message } = event;
+		// Tool turns can include a complete user-facing update before the calls.
+		if (message.role !== "assistant" || (message.stopReason !== "stop" && message.stopReason !== "toolUse")) return;
+		const text = assistantText(message);
+		if (text) send(text);
 	});
-	const wake = session.subscribeWakeState(finish);
-	const changed = registry.onChange(finish);
-	return {
-		cancel() {
-			// Esc ends a paused run with its last normal answer, not an aborted message.
-			const waiting = pending !== undefined;
-			generation = undefined;
-			pending = undefined;
-			return waiting;
-		},
-		[Symbol.dispose]() {
-			unsubscribe();
-			wake();
-			changed();
-		},
-	};
 }
 
 /** Keep the mobile format instruction out of the session and the reusable request prefix. */
@@ -237,7 +192,6 @@ export async function startYellowChat(mode: InteractiveMode) {
 			clear() {
 				batch = new ChatBatch();
 			},
-			cancelAnswer: () => answers.cancel(),
 			command(args) {
 				if (args === "on") {
 					const cli = findReplyCli();
@@ -255,7 +209,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 					return;
 				}
 				refresh();
-				mode.showStatus(status() + (takeover ? "，当前任务完成后也会回复 " + history.groupName : ""));
+				mode.showStatus(status() + (takeover ? "，当前任务后续的进展和最终回复都会发到 " + history.groupName : ""));
 			},
 		};
 		cleanup.defer(() => {
@@ -291,13 +245,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 					if (current()) mode.showWarning("WeLink 回复准备失败，未自动重发");
 				});
 		}
-		const answers = cleanup.use(
-			watchFinalAnswers(
-				session,
-				() => session.getAsyncJobSnapshot()?.running.some(job => job.agentId === undefined) ?? false,
-				reply,
-			),
-		);
+		cleanup.defer(watchReplies(session, reply));
 		function resetInput() {
 			sessionId = mode.sessionManager.getSessionId();
 			cwd = mode.sessionManager.getCwd();

@@ -1,1 +1,1 @@
-Final replies only: concise mobile plain text. Use short paragraphs or • lists. No Markdown, tables, HTML, diagrams or 【OMP】 prefix. Keep commands exact on separate lines.
+All user-facing replies, including progress updates and final answers, MUST use concise mobile plain text. Use short paragraphs or • lists. No Markdown, tables, HTML, diagrams or 【OMP】 prefix. Keep commands exact on separate lines.

@@ -29,7 +29,7 @@
 
 - 接管 yellowomp 后，可在群里发送 `/help`、`/pwd`、`/list`、`/move 3`、`/status`、`/stop`、`/new`，由 OMP 直接处理。
 
-- Windows 11 x64 支持 `omp --yellow-welink` 接收 yellowomp 群消息，最后一条有效消息到达 2 秒后合并提交，使用本机 `/welink on` 开启最终回答回传，`/welink off` 恢复仅接收。
+- Windows 11 x64 支持 `omp --yellow-welink` 接收 yellowomp 群消息，静默 2 秒后合并提交。用 `/welink on` 逐条接收主模型的进展、追问答复和最终回答，不转发思考、工具调用或结果；`/welink off` 恢复仅接收。
 - Windows 11 x64 可通过 `omp yellow-welink start|stop|status` 管理 redomp 群消息的后台转发。
 - Run `omp updateocg` to keep all free OpenCode Go chat models and the five other models with the highest estimated five-hour request allowances on standard Go.
 - Use `OMP_OFFLINE=1 omp --welink` to send GreenTrans messages to the main chat. WeLink reuses the FTPS login across three-second polls and reconnects automatically after a disconnect. New messages steer the active turn or start a turn when idle. Enable only for trusted senders.
@@ -141,7 +141,7 @@
 - If the session goes away while a flushed compaction queue's first prompt is being admitted, its queued messages are withdrawn and returned to the editor instead of being dropped.
 - Branching `/btw` drops already-dequeued in-flight input with the pending queues so old queued input cannot reach the branched transcript.
 - 黄区 WeLink 转发在上传或重试期间继续保存新消息，重启后按序发送。红区收件不再中断持续传输的大文件，确定退出时立即停止下载。
-- WeLink 接管时保留本地快捷控制，`/new` 正确报告新建结果，`/stop` 可取消等待后台结束的回群回答。切换失败不丢群输入，断线切换后无法确定消息归属时提示重发。
+- WeLink 接管时保留本地快捷控制，`/new` 正确报告新建结果。切换失败不丢群输入，断线切换后无法确定消息归属时提示重发。
 - 内网停用模型历史生成速度和首 Token 延迟统计，保留 Token 用量与费用统计。Linux 内网的 WeLink 解压和运行缓存遇到共享内存写入失败时回退到个人配置目录。
 - Linux 内网 `--welink` 在共享内存未通过校验时改用个人持久缓存解压，避免阻塞后续消息。
 - WeLink 转发跳过超限附件，收件不再被空文件阻塞，状态显示实际群名。缺少可信路径时仅使用内容校验通过的缓存附件。
@@ -149,7 +149,7 @@
 - WeLink 单独收到图片时，聊天区也会像粘贴图片一样显示附件编号和内联预览。
 - 内网 `--welink` 收件失败时，本机日志记录失败阶段和错误码，便于区分中转连接、下载、入库、解压、投递和确认问题。
 - Windows 黄区 WeLink 回群时绕过 npm 批处理脚本，避免回复前缀中的换行导致发送工具启动失败。
-- WeLink 在主会话等待后台任务时也能立即插入群消息；按 Esc 停止等待后，不再把中间回答发回群里。
+- WeLink 在主会话等待后台任务时也能插入群消息；按 Esc 或发送 `/stop` 停止等待时不重复发送已回群的内容。
 - Windows 黄区 WeLink 启动时显示实际群名，`/welink` 不再误发给模型，接管时可用 `/switch`；断线后降低重连频率，长回执报告拒绝时停止发送后续分段。
 - Windows 黄区聊天可读取 BMP 和本机能解码的 HEIC、HEIF 图片。
 - 黄区转发服务重启时不再误认旧实例，跨账号占用时给出提示；WeLink 重启后核对原账号和群，上传日志新增超过 2 MiB 时仍能识别成功回执。
