@@ -22,8 +22,11 @@
 
 ### Added
 
+- Use `/skill:jch-web-api` in regular or intranet mode to answer questions from observed website requests and responses. This bundled skill loads only when explicitly invoked.
+- In native Edge/Chrome and traditional CDP sessions, `tab.request(id, { postData: true })` reads the recorded request body when available and distinguishes no body from an unavailable body. Pass `saveTo: path` to save the full response body available to the browser without reissuing the request; Eval returns the saved path and byte count instead of the response body. Combine either option with the other, or omit both for the usual preview.
 - Edge 或 Chrome 开启原生远程调试后，OMP 优先发现系统默认浏览器。同一用户的多个 OMP 可共享授权，关闭全部 OMP 后再打开，只要后台连接仍有效就无需再次确认。关闭浏览器远程调试即可断开。
 - OpenCode Go 订阅用户可选择 `jch/free`，优先使用预计最快的免费聊天模型，同一模型按原有账号策略尝试后仍失败时自动换模型。
+- 调试日志可查看 `jch/free` 每次选用的模型、耗时、失败和切换原因，以及换账号重试时的匿名凭据编号。
 - `omp updatefree` 手动测速并保存免费模型排名，支持 `--runs N`；不后台测速，不改模型白名单。
 
 - Linux 内网版每 5 分钟检查一次共享程序，替换后提醒重启，文件暂不可用时提醒暂勿退出。

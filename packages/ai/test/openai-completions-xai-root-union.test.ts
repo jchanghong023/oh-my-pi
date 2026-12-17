@@ -34,6 +34,27 @@ const models = {
 	xai: completionsModel({ id: "grok-4", provider: "xai", baseUrl: "https://api.x.ai/v1" }),
 };
 
+it("keeps the path/source tool usable on Go Beam without weakening other Go models", async () => {
+	const parameters = {
+		type: "object",
+		properties: { path: { type: "string" }, source: { type: "string" } },
+		oneOf: [{ required: ["path"] }, { required: ["source"] }],
+		additionalProperties: false,
+	};
+	const tool = { ...coverageTool, parameters: parameters as unknown as Tool["parameters"] };
+	const go = { provider: "opencode-go", baseUrl: "https://opencode.ai/inference/go/openai/v1" };
+	const context = userContext("preview", { tools: [tool] });
+	const beam = (await capturePayload(completionsModel({ ...go, id: "beam-contributor" }), context)).tools?.[0]
+		?.function;
+	expect(beam?.name).toBe(tool.name);
+	expect(beam?.parameters?.properties).toMatchObject(parameters.properties);
+	expect(beam?.parameters).not.toHaveProperty("oneOf");
+	expect(beam?.parameters).not.toHaveProperty("anyOf");
+	const iceman = (await capturePayload(completionsModel({ ...go, id: "iceman-contributor-free" }), context)).tools?.[0]
+		?.function;
+	expect(iceman?.parameters?.oneOf ?? iceman?.parameters?.anyOf).toEqual(parameters.oneOf);
+});
+
 describe("openai-completions xAI leftover-union quarantine", () => {
 	it.each([
 		// Exclusive-required unions flatten on xAI and survive verbatim on OpenAI.

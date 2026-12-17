@@ -98,21 +98,30 @@ export async function writeFileAtomically(
 	filePath: string,
 	content: string | Uint8Array,
 	mode: number = 0o600,
+	signal?: AbortSignal,
 ): Promise<void> {
+	signal?.throwIfAborted();
 	const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 	let removeTemp = false;
 	try {
 		const handle = await fs.promises.open(tempPath, "wx", mode);
 		removeTemp = true;
 		try {
-			await handle.writeFile(content, "utf8");
+			await handle.writeFile(content, { encoding: "utf8", signal });
+			signal?.throwIfAborted();
 			await handle.sync();
 		} finally {
 			await handle.close();
 		}
 		// The umask narrows the mode passed to open(); restore it explicitly.
 		await fs.promises.chmod(tempPath, mode);
-		await replaceFileAtomically(tempPath, filePath);
+		if (signal) {
+			// Commit once, without a delayed retry or moving the old file aside after cancellation.
+			signal.throwIfAborted();
+			fs.renameSync(tempPath, filePath);
+		} else {
+			await replaceFileAtomically(tempPath, filePath);
+		}
 		removeTemp = false;
 	} finally {
 		if (removeTemp) {

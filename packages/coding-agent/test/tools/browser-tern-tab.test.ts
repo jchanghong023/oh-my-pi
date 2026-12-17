@@ -402,6 +402,7 @@ describe("TernTab", () => {
 		expect(response.status()).toBe(201);
 		const navigation = (await tab.requests()).find(record => record.resourceType === "document")!;
 		expect(navigation.responseHeaders).toEqual({ "content-type": "text/html" });
+		await expect(tab.request(navigation.id, { postData: true })).rejects.toThrow("Chromium CDP");
 	});
 
 	it("runs a string evaluate exactly once, as an expression or as statements", async () => {

@@ -44,7 +44,7 @@ diagnostics:  console({level?, since?, limit?, clear?}) → {entries, nextSeq, d
 recording:    recordStart(path, options?) (.mp4/.webm) recordStop recordRestart(path, options?) recording
 vitals/React: vitals reactEnable reactTree reactInspect reactRenders reactSuspense
 network:      route(urlGlob, {abort?, status?, headers?, contentType?, body?, delay?, resourceType?}) unroute routes
-              requests({filter?, type?, method?, status?, since?, limit?}) request(id) clearRequests harStart harStop allowedDomains
+              requests({filter?, type?, method?, status?, since?, limit?}) request(id, {postData?, saveTo?}) clearRequests harStart harStop allowedDomains
 WebMCP:       webmcpList webmcpInvoke webmcpEvents (Chromium only)
 execution:    evaluate(fnOrExpression) run(fnOrCode, {args?, timeout?})
 elements:     id(n) ref("e5") → BrowserElement (click dblclick check uncheck highlight type fill press hover focus select uploadFile scrollIntoView boundingBox isVisible isHidden text html value attr styles isEnabled isChecked evaluate)
@@ -78,7 +78,8 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 ## Execution, Network & Diagnostics
 - `evaluate`: SHOULD pass a function (`() => …`) over a code string (template literals unescape `\n`/`\d` before page parse). A string is a page expression (no top-level `return`; pass a function or IIFE), or on `BrowserElement` a function expression receiving the element.
 - `tab.run`: isolated JS runtime with Puppeteer `page`/`browser` + Eval helpers (closures NOT captured; prints/screenshots surface in the outer cell). Function receives `{tab, page, browser, wait, assert}`, then `args` (plain data, functions, `RegExp`). Python: JS code string ONLY (`await tab.run(code, timeout=…)`).
-- `route`: declarative (no handler callback; persists until `unroute` or close). `requests()` lists metadata; `request(id)` adds bodies; credential headers read `[redacted]`.
+- `route`: declarative (no handler callback; persists until `unroute` or close). `requests()` lists metadata; `request(id)` adds a response preview (1 MiB max); credential headers read `[redacted]`.
+- Chromium CDP: `request(id, {postData: true})` adds `postData` (text or `{base64}`; absent for no payload, `postDataUnavailable` for missing data). `saveTo` writes the full recorded response to a file and returns `path` and `bytes` instead of `body`. Both options work together without resending. Bodies can contain secrets.
 - `allowed_domains`: exact hosts or `*.example.com` (apex included); all other requests abort.
 - `console()` / `errors()`: pass `nextSeq` as `since` to read newer entries. Local/private/`file:`/`data:` pages capture from load; public sites start capture only after the tab's first call (call early for load logs).
 - `emulate`: merges viewport/device, geo, network/offline, media, headers/auth, UA, timezone/locale, CPU; `devices()` lists valid names.

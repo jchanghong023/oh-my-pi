@@ -106,10 +106,9 @@ export function streamFreeModel(
 
 	// One transport invocation owns the entire upstream credential rotation. A replacement
 	// stream's start event resets the agent loop's partial message, not the completed history.
-	async function attempt(model: Model, timeoutMs: number): Promise<Failure | undefined> {
+	async function attempt(model: Model, timeoutMs: number, start: number): Promise<Failure | undefined> {
 		const stop = new AbortController();
 		const active = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
-		const start = performance.now();
 		const timer = setTimeout(() => stop.abort(), timeoutMs);
 		let first: number | undefined;
 		async function pump(): Promise<Failure | undefined> {
@@ -174,7 +173,16 @@ export function streamFreeModel(
 				notify(`${previous}：${failures.get(previous)?.reason}，切换至 ${model.id}`);
 			}
 			attempted.add(model.id);
-			const failure = await attempt(model, timeout);
+			const started = performance.now();
+			const failure = await attempt(model, timeout, started);
+			logger.debug("jch/free model attempt", {
+				sessionId: route.sessionId,
+				model: model.id,
+				previousModel: previous,
+				switchReason: previous ? failures.get(previous)?.reason : undefined,
+				durationMs: Math.round(performance.now() - started),
+				outcome: failure?.reason ?? "success",
+			});
 			if (!failure) return true;
 			previous = model.id;
 			failures.set(model.id, failure);

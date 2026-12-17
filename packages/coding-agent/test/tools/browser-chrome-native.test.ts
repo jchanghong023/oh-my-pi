@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { acquireBrowser, releaseNativeChrome } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { getTab, releaseTabsForOwner } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -270,6 +271,220 @@ it.skipIf(!(await chromiumAvailable()))(
 			discover.mockRestore();
 			await releaseTabsForOwner(owner, { kill: true });
 			releaseNativeChrome(owner);
+			await closeLaunchedBrowser(launched);
+		}
+	},
+	30000,
+);
+
+it.skipIf(!(await chromiumAvailable()))(
+	"analyzes local traffic and saves recorded responses through native and traditional CDP",
+	async () => {
+		await using dir = await TempDir.create("omp-web-api-");
+		const launched = await launchHeadlessBrowser({ headless: true });
+		const owner = crypto.randomUUID();
+		const session: ToolSession = {
+			cwd: dir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getEvalKernelOwnerId: () => owner,
+			settings: Settings.isolated({
+				"browser.enabled": true,
+				"browser.relay": false,
+				"browser.cmux": false,
+				"browser.tern": false,
+			}),
+		};
+		const prelude = createBrowserPrelude(session);
+		const call = async (action: string, name: string, params: Record<string, unknown> = {}) =>
+			(await prelude.invoke({ action, name, ...params }, { session, toolCallId: owner, print: () => {} })).details;
+		const large = `${"x".repeat(1024 * 1024)}\n尾部\n`;
+		const binary = Uint8Array.of(0, 255, 0x80, 0xc0, 13, 10, 0, 254);
+		const first = '{ "group": "first" }';
+		const form = "label=one+two%2B%2F&tag=a&tag=b";
+		try {
+			await using _daemon = await browserDaemon(launched.wsEndpoint);
+			const discover = spyOn(discovery, "discoverNativeBrowser").mockResolvedValue({
+				app: "chrome-native",
+				endpoint: launched.wsEndpoint,
+			});
+			try {
+				const cdp = `http://${new URL(launched.wsEndpoint).host}`;
+				for (const [backend, app] of [
+					["native", "chrome-native"],
+					["traditional", cdp],
+				] as const) {
+					const name = `${owner}-${backend}`;
+					const run = (code: string) => call("run", name, { code });
+					const cookie = `session=${crypto.randomUUID()}`;
+					const calls: string[][] = [];
+					using server = Bun.serve({
+						hostname: "127.0.0.1",
+						port: 0,
+						async fetch(request) {
+							const endpoint = new URL(request.url).pathname;
+							const body = await request.text();
+							calls.push([request.method, endpoint, body]);
+							switch (`${request.method} ${endpoint}`) {
+								case "GET /":
+									return new Response(
+										`<!doctype html><link rel="icon" href="data:,"><body>
+											<div>Stale page estimate: 999</div>
+											<button id="search">Read first group</button><output></output>
+											<form method="post" action="/commit"><button>Submit changes</button></form>
+											<script>
+												fetch('/api/bootstrap').then(r => r.json()).then(() => {
+													document.body.dataset.ready = 'true';
+												});
+												document.querySelector('#search').onclick = async () => {
+													const response = await fetch('/api/query', {
+														method: 'POST',
+														headers: { 'content-type': 'application/json', authorization: 'Bearer fixture-first' },
+														body: ${JSON.stringify(first)},
+													});
+													document.querySelector('output').value = (await response.json()).count;
+													document.body.dataset.searched = 'true';
+												};
+											</script>`,
+										{ headers: { "content-type": "text/html", "set-cookie": `${cookie}; HttpOnly; Path=/` } },
+									);
+								case "GET /api/bootstrap":
+									return Response.json({ count: 5 });
+								case "POST /api/query": {
+									if (request.headers.get("cookie") !== cookie) return new Response(null, { status: 401 });
+									const headers = { "set-cookie": `${cookie}; HttpOnly; Path=/` };
+									switch (JSON.parse(body).group) {
+										case "first":
+											return Response.json({ count: 7 }, { headers });
+										case "next":
+											return Response.json({ count: 11 }, { headers });
+									}
+									break;
+								}
+								case "GET /api/large":
+									return new Response(large, { headers: { "content-type": "text/plain; charset=utf-8" } });
+								case "POST /api/export":
+									if (request.headers.get("content-type")?.startsWith("application/x-www-form-urlencoded")) {
+										return new Response(binary, { headers: { "content-type": "application/octet-stream" } });
+									}
+									break;
+							}
+							return new Response(null, { status: 404 });
+						},
+					});
+					await call("open", name, { app, url: "about:blank" });
+					expect(
+						await run(`
+						await tab.goto(${JSON.stringify(server.url.href)});
+						await tab.waitForSelector('[data-ready]', { timeout: 5000 });
+						const [bootstrap] = await tab.requests({ filter: '/api/bootstrap' });
+						const before = await tab.requests({ filter: '/api/query' });
+						const initial = JSON.parse((await tab.request(bootstrap.id)).body);
+						await tab.click('#search');
+						await tab.waitForSelector('[data-searched]', { timeout: 5000 });
+						const [query] = await tab.requests({ filter: '/api/query' });
+						const ordinary = await tab.request(query.id);
+						const withPost = await tab.request(query.id, { postData: true });
+						const criteria = JSON.parse(withPost.postData);
+						await tab.evaluate(async (url, method, group) => {
+							const response = await fetch(url, {
+								method, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ group }),
+							});
+							await response.json();
+						}, query.url, query.method, criteria.group === 'first' ? 'next' : criteria.group);
+						const [extra] = (await tab.requests({ filter: '/api/query' })).filter(record => record.seq > query.seq);
+						return {
+							initial, before, query, ordinary, withPost,
+							defaultExposesPost: Object.hasOwn(query, 'postData') || Object.hasOwn(ordinary, 'postData'),
+							extra: JSON.parse((await tab.request(extra.id)).body),
+							unobserved: await tab.requests({ filter: '/commit' }),
+						};
+					`),
+					).toMatchObject({
+						value: {
+							initial: { count: 5 },
+							before: [],
+							query: { requestHeaders: { authorization: "[redacted]" } },
+							ordinary: { body: '{"count":7}', requestHeaders: { authorization: "[redacted]" } },
+							withPost: {
+								body: '{"count":7}',
+								postData: first,
+								requestHeaders: { authorization: "[redacted]" },
+								responseHeaders: { "set-cookie": "[redacted]" },
+							},
+							defaultExposesPost: false,
+							extra: { count: 11 },
+							unobserved: [],
+						},
+					});
+					const textName = `${backend}.txt`;
+					const binaryName = `${backend}.bin`;
+					expect(
+						await run(`
+						await tab.evaluate(async () => {
+							await (await fetch('/api/large')).text();
+							await (await fetch('/api/export', {
+								method: 'POST', body: new URLSearchParams([['label', 'one two+/'], ['tag', 'a'], ['tag', 'b']]),
+							})).arrayBuffer();
+						});
+						const [large] = await tab.requests({ filter: '/api/large' });
+						const [binary] = await tab.requests({ filter: '/api/export' });
+						const preview = await tab.request(large.id, { postData: true });
+						const textSaved = await tab.request(large.id, { saveTo: ${JSON.stringify(textName)} });
+						const binarySaved = await tab.request(binary.id, { saveTo: ${JSON.stringify(binaryName)}, postData: true });
+						return {
+							previewLength: preview.body.length, truncated: preview.bodyTruncated,
+							noPostData: !Object.hasOwn(preview, 'postData') && !Object.hasOwn(preview, 'postDataUnavailable'),
+							returnedBody: Object.hasOwn(textSaved, 'body') || Object.hasOwn(binarySaved, 'body'),
+							textSaved, binarySaved,
+						};
+					`),
+					).toMatchObject({
+						value: {
+							previewLength: 1024 * 1024,
+							truncated: true,
+							noPostData: true,
+							returnedBody: false,
+							textSaved: { path: dir.join(textName), bytes: Buffer.byteLength(large) },
+							binarySaved: { path: dir.join(binaryName), bytes: binary.length, postData: form },
+						},
+					});
+					expect(await Bun.file(dir.join(textName)).text()).toBe(large);
+					expect(await Bun.file(dir.join(binaryName)).bytes()).toEqual(binary);
+					expect(
+						await run(`
+						const [query] = await tab.requests({ filter: '/api/query' });
+						const client = page._client();
+						await client.send('Network.disable');
+						const missing = await tab.request(query.id, { postData: true });
+						await tab.clearRequests();
+						const expired = await tab.request(query.id, { saveTo: 'expired.txt' }).catch(e => e.message);
+						return { unavailable: missing.postDataUnavailable, expired };
+					`),
+					).toMatchObject({
+						value: { unavailable: true, expired: expect.stringContaining("Unknown browser request id") },
+					});
+					expect(await Bun.file(dir.join("expired.txt")).exists()).toBe(false);
+					expect(calls).toEqual([
+						["GET", "/", ""],
+						["GET", "/api/bootstrap", ""],
+						["POST", "/api/query", first],
+						["POST", "/api/query", '{"group":"next"}'],
+						["GET", "/api/large", ""],
+						["POST", "/api/export", form],
+					]);
+					await call("close", name, { kill: true });
+				}
+			} finally {
+				discover.mockRestore();
+				try {
+					await releaseTabsForOwner(owner, { kill: true });
+				} finally {
+					releaseNativeChrome(owner);
+				}
+			}
+		} finally {
 			await closeLaunchedBrowser(launched);
 		}
 	},

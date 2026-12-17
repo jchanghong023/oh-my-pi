@@ -1071,6 +1071,7 @@ function streamSimpleRequest<TApi extends Api>(
 			const retryState = createAuthRetryKeyState(lastKey);
 			let failure = await runAttempt(initial);
 			if (!failure) return;
+			let credentialId = typeof initial === "object" ? initial.credentialId : undefined;
 			let reportedFailure = failure;
 			while (true) {
 				// Caller aborted between attempts: don't mint a fresh token or fire
@@ -1087,6 +1088,18 @@ function streamSimpleRequest<TApi extends Api>(
 					},
 				);
 				if (nextKey === undefined) break;
+				const nextId = typeof nextResolved === "object" ? nextResolved.credentialId : undefined;
+				if (credentialId !== undefined && nextId !== undefined && credentialId !== nextId) {
+					logger.debug("Retrying model with another credential", {
+						sessionId: requestOptions.sessionId,
+						provider: model.provider,
+						model: model.id,
+						fromCredentialId: credentialId,
+						toCredentialId: nextId,
+						status: AIError.status(failure.error),
+					});
+				}
+				credentialId = nextId;
 				const next = await runAttempt(nextResolved);
 				if (!next) return;
 				reportedFailure =

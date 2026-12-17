@@ -37,6 +37,10 @@ provider "opencode-go" {
 	// Anthropic Messages: claude-haiku-5-5 warmed under any key (control
 	// 2/2), so no Messages lane opts in.
 	on-api "openai-completions" {
+		// Beam rejects the entire request for MCP tools with root oneOf/anyOf (HTTP 400).
+		models "beam-contributor" {
+			reject-root-object-union #true
+		}
 		models "deepseek-v4-pro" "omen-alpha" {
 			shared-prompt-cache #true
 		}

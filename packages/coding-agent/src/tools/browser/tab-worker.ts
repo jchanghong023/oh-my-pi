@@ -157,6 +157,7 @@ import {
 	type HarContentPolicy,
 	type NetworkPattern,
 	type NetworkRequestDetail,
+	type NetworkRequestOptions,
 	type NetworkRequestRecord,
 	type NetworkRequestsOptions,
 	type NetworkRouteDescription,
@@ -591,7 +592,7 @@ interface TabApi {
 	unroute(pattern?: NetworkPattern): Promise<void>;
 	routes(): Promise<NetworkRouteDescription[]>;
 	requests(opts?: NetworkRequestsOptions): Promise<NetworkRequestRecord[]>;
-	request(id: string | number): Promise<NetworkRequestDetail>;
+	request(id: string | number, opts?: NetworkRequestOptions): Promise<NetworkRequestDetail>;
 	clearRequests(): Promise<void>;
 	harStart(opts?: { content?: HarContentPolicy }): Promise<void>;
 	harStop(opts?: { path?: string }): Promise<string>;
@@ -3744,8 +3745,17 @@ export class WorkerCore {
 					throwIfAborted(sig);
 					return this.#requireNetwork().requests(opts);
 				}),
-			request: id =>
-				op("tab.request()", quickOpMs, sig => untilAborted(sig, () => this.#requireNetwork().request(id, sig))),
+			request: (id, opts) =>
+				op("tab.request()", opts?.saveTo === undefined ? quickOpMs : INF, sig => {
+					if (opts?.saveTo === undefined) return this.#requireNetwork().request(id, opts, sig);
+					if (typeof opts.saveTo !== "string" || !opts.saveTo.trim())
+						throw new ToolError("tab.request(): saveTo must be a file path");
+					return this.#requireNetwork().request(
+						id,
+						{ ...opts, saveTo: resolveToCwd(opts.saveTo, session.cwd) },
+						sig,
+					);
+				}),
 			clearRequests: () =>
 				op("tab.clearRequests()", quickOpMs, async sig => {
 					throwIfAborted(sig);

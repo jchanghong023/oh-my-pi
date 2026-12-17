@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
 import { isModelScopedLimit, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { logger } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "./helpers/uai2";
 
 const SOURCE_ID = "stream-auth-retry-test";
@@ -169,7 +170,19 @@ describe("streamSimple resolver auth retry", () => {
 		await resolveApiKeyOnce(resolve, undefined, resolved => {
 			preflight = resolved;
 		});
+		using debug = spyOn(logger, "debug").mockImplementation(() => {});
 		const { events, result } = await run(seedApiKeyResolver(preflight, resolve));
+		const rotations = debug.mock.calls.filter(([message]) => message === "Retrying model with another credential");
+		expect(rotations.map(([, fields]) => fields)).toEqual([
+			{
+				sessionId: expect.anything(),
+				provider: model.provider,
+				model: model.id,
+				fromCredentialId: 1,
+				toCredentialId: 2,
+				status: 401,
+			},
+		]);
 		expect(attempts.map(({ apiKey, credentialId }) => ({ apiKey, credentialId }))).toEqual([
 			{ apiKey: "first", credentialId: 1 },
 			{ apiKey: "sibling", credentialId: 2 },
