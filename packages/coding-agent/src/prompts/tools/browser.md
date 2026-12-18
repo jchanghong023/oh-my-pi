@@ -1,4 +1,4 @@
-Drive real browser tabs. On Windows, user requests to open a site in the default browser use `browser.connectNative({ name, url })` in Eval. Otherwise start with `browser.open({ name, url })`.
+Drive real browser tabs. Prefer direct CDP to Relay for the user's browser; on Windows, use `browser.connectNative({ name, url })` for default-browser open requests in normal sessions.
 
 <instruction>
 - Static content? Use `read`. Use `browser` for JS execution, authenticated sessions, and interactive actions.
@@ -98,14 +98,14 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 - `fetchFile(url)`: downloads same-site/CORS URLs using page cookies (Chromium only).
 
 ## Browsers
-- Prefer native Edge/Chrome CDP. NEVER choose Relay or another connection method unless the user explicitly requests it; if CDP is unavailable, ask before switching.
-- Default (no `app`): relay (if enabled) > `browser.cdpUrl` > Tern > cmux > local Edge/Chrome with remote debugging enabled > omp's own (WebKit, else managed Chromium). Subagents skip relay, Tern, cmux and automatic local Edge/Chrome.
-- Windows: when the user asks to open a site in their browser (including a plain request to open a site, not just read it), use `await browser.connectNative({ url, name })` (Python: `await browser.connectNative(url=…, name=…)`). This explicit operation uses only the Windows default Edge or Chrome; if needed, it enables that browser's remote-debugging switch and accepts its new authorization prompt for this call. Use an eval cell timeout of at least 90 seconds for the default connection budget. Without `computer`, it can reuse a live connection; otherwise tell the user to run `/computer` or follow the manual steps in the error. On failure, report it; do not retry or switch browser without the user's request.
-- Ordinary native `open`/`targets`: the user enables `edge://inspect/#remote-debugging` or `chrome://inspect/#remote-debugging` and approves once per live connection. Same-user omp instances share it across restarts until the browser or daemon disconnects; disable remote debugging to end sharing. Both available? Prefer the system default. Use `targets()` and its exact `target`. After denial, timeout or disconnect NEVER retry unless the user explicitly requests reconnection (`app: "edge-native"` or `"chrome-native"`).
+- In normal sessions, prefer direct CDP over Relay for the user's browser. Use Relay only when the user explicitly requests it, when acting on an extension-attached tab, or in a Relay-only extension session. Installing or enabling Relay is not a request to use it for this task. If direct CDP is unavailable, report why and ask before switching.
+- API behavior, not a connection recommendation: an omitted `app` can resolve to enabled Relay ahead of a configured `browser.cdpUrl` or native Edge/Chrome. Select direct CDP explicitly instead of omitting `app`. Use `app: "auto"` for a configured direct `browser.cdpUrl` when you need to skip Relay; it also skips native Edge/Chrome discovery. Subagents skip automatic Relay, Tern, cmux and native Edge/Chrome.
+- Windows, ordinary sessions: for a request to open a site in the default browser (not just read a URL), use `await browser.connectNative({ url, name })` (Python: `await browser.connectNative(url=…, name=…)`). This uses only the Windows default Edge or Chrome; if needed, it enables remote debugging and accepts the new prompt for this call. Use an eval cell timeout of at least 90 seconds. Without `computer`, it can reuse a live connection; otherwise tell the user to run `/computer` or follow the manual steps in the error. On failure, report it; do not retry unless asked to reconnect, or switch without the user's permission.
+- Ordinary native `open`/`targets`: the user enables `edge://inspect/#remote-debugging` or `chrome://inspect/#remote-debugging` and approves once per live connection. Same-user omp instances share it until disconnection; disable remote debugging to end sharing. For an existing tab, specify the same native `app: "edge-native"` or `app: "chrome-native"` in `targets` and `open`, and reuse the exact returned `target`. If both browsers are available and none is specified, prefer the system default. After denial, timeout or disconnect, never retry unless the user explicitly requests reconnection.
 - `app`: `"relay"` (user's Chrome), `"tern"`, `"webkit"`, `"chromium"` (managed), `"own"` (omp's own; skips relay/CDP/Tern/cmux), `"auto"` (default order without relay or native Edge/Chrome), a CDP/relay URL (`http://127.0.0.1:9222`), or an executable path (uses omp profile unless `argv` passes `--user-data-dir`).
 - `targets({app?})` lists adoptable pages/Tern blocks; pass a returned `target`, NEVER guess. `headed`: show/hide window per open (WebKit toggles live where viewer exists; elsewhere Chromium). `insecure`: per-tab TLS bypass.
 - WebKit: sees a visible focused window with no automation flag; `target` unsupported. Core ops are engine-native; `route`, `emulate` (`geolocation`/`locale`/`offline`), `vitals`, `reactEnable`, `init_scripts`, recording cursor overlay, and persistent `evaluate` changes inject into page world — AVOID on fingerprinting sites.
-- Relay (`app: "relay"`): no `target` opens a background tab (`url` navigates it); `target` borrows an existing tab by URL/title substring; reopening a name you or a parent opened keeps it. Multi-profile: `targets()` lists all running relays; pass a relay URL in `app` to pin one.
+- When using authorized Relay (`app: "relay"`): no `target` opens a background tab (`url` navigates it); `target` borrows an existing tab by URL/title substring; reopening a name you or a parent opened keeps it. `targets({app: "relay"})` lists running relays; pass a relay URL in `app` to pin one.
 {% if x11Guidance %}
 {{ x11Guidance }}
 {% endif %}
@@ -123,8 +123,9 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 </instruction>
 
 <examples>
+With an existing tab named `docs`:
 ```javascript
-const tab = await browser.open({ name: "docs", url: "https://example.com" });
+const tab = browser.tab("docs");
 const observed = await tab.observe();
 await tab.id(observed.elements[0].id).click();
 const title = await tab.run(async ({ tab }, suffix) => (await tab.title()) + suffix, { args: ["!"] });
@@ -132,7 +133,7 @@ await tab.close();
 ```
 
 ```python
-tab = await browser.open(name="docs", url="https://example.com")
+tab = browser.tab("docs")
 observed = await tab.observe()
 await tab.id(observed["elements"][0]["id"]).click()
 title = await tab.run("return await tab.title();", timeout=30)

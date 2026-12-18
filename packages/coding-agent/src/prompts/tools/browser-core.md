@@ -2,14 +2,13 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 
 <instruction>
 - Static content? Use `read`. Use `browser` for JavaScript execution, authenticated sessions, and interactive actions.
+- In normal sessions, prefer direct CDP over Relay for the user's browser. If Relay is enabled, omitting `app` can select it; this is not the direct CDP route. Use Relay only when the user requests it, for an extension-attached tab, or in a Relay-only extension session. If direct CDP fails, report why and ask before switching.
+- Windows, ordinary sessions: for a request to open a site in the default browser, use `await browser.connectNative({ url, name })` (Python: `await browser.connectNative(url=…, name=…)`) with an eval cell timeout of at least 90 seconds. This uses the Windows default Edge/Chrome, enables remote debugging if needed, and can accept its new prompt for this call. If `computer` is off and no existing connection is usable, tell the user to run `/computer` or follow the manual steps in the error.
 - `await browser.open({name?, url?, app?, target?, timeout?, persist?})` returns a `BrowserTab`;
   `browser.tab(name)` returns an open one; `await browser.tabs()` lists them;
-  `await browser.targets({app?})` lists pages `target` can adopt;
-  local Edge or Chrome with remote debugging enabled (`edge://inspect/#remote-debugging`, `chrome://inspect/#remote-debugging`) precedes omp's own browser. On this ordinary path only the user approves. NEVER retry (`app: "edge-native"` or `"chrome-native"`) unless the user explicitly requests reconnection.
-- Windows: for a user request to open a site in their browser (not just read it), use `await browser.connectNative({ url, name })` (Python: `await browser.connectNative(url=…, name=…)`) with an eval cell timeout of at least 90 seconds. This explicit call uses only the Windows default Edge/Chrome, opens its remote-debugging switch if needed, and accepts only its new authorization prompt for this call. If `computer` is off and nothing can be reused, tell the user to run `/computer` or follow the manual steps in the error. Report failure without silently retrying or switching browser.
+  `await browser.targets({app?})` lists pages `target` can adopt. For an existing native Edge/Chrome tab, specify `app: "edge-native"` or `app: "chrome-native"` in both `targets` and `open`, using the exact returned `target`. The user handles ordinary native approvals. After denial, timeout or disconnect, never retry unless the user explicitly requests reconnection.
   `await browser.close({name?, all?})` releases tabs. Python takes the same names as keyword arguments.
-- Relay tabs omp opened close when the session ends. For a page you leave open for the user, pass `persist: true` to `open`;
-  for a tab already open, call `browser.open({ name, persist: true })` again with its name.
+- Relay tabs omp opened close when the session ends. For an authorized Relay tab you leave open for the user, use `persist: true`; when applying it to an existing tab, reopen by name with the same Relay `app`.
 - `open`, `close`, and `run` take `timeout` in seconds; `waitFor*` helpers take it in milliseconds.
 - Tab helpers:
   - Navigation: `url`, `title`, `goto`, `back`, `forward`, `reload`.
@@ -41,8 +40,9 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 </instruction>
 
 <examples>
+With an existing tab named `docs`, regardless of how it was connected:
 ```javascript
-const tab = await browser.open({ name: "docs", url: "https://example.com" });
+const tab = browser.tab("docs");
 const observed = await tab.observe();
 await tab.id(observed.elements[0].id).click();
 print(await tab.title());
