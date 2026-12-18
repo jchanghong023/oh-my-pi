@@ -1102,7 +1102,7 @@ export class UiHelpers {
 		// running while the main session sits idle (#10447).
 		if (!resume && backgroundCallIds.size > 0) ctx.eventController?.markBackgroundCalls(backgroundCallIds);
 		// The idle recap is journaled only in history.db, never in the session file, so a replay
-		// (resume, /restart, rebuild) would drop it. Re-show the newest one while the conversation
+		// (resume, rebuild) would drop it. Re-show the newest one while the conversation
 		// has not moved since it was recorded and the view still stands at that point.
 		const sessionManager = ctx.viewSession.sessionManager;
 		// A replica shows history only.

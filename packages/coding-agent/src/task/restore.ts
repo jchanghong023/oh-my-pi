@@ -17,9 +17,6 @@
  * job had, so a parent waiting on that job finds it again. A parent whose own
  * restored turn was cut off in the `task` call that spawned such subagents does not
  * replay that call ({@link ContinuingSubagents}): it would spawn them a second time.
- *
- * `/restart` relaunches with `--restore` after a teardown that cuts every running
- * turn off as a process exit does, so a restart and a crash go on the same way.
  */
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";

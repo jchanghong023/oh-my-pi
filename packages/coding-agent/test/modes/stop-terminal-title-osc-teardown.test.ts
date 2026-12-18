@@ -7,7 +7,6 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as restartSupervisor from "@oh-my-pi/pi-coding-agent/cli/restart-supervisor";
 import * as themeService from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { resendProgramResume, resetProgramResumeForTests } from "@oh-my-pi/pi-coding-agent/utils/program-resume";
 import { OSC_7577_TOKEN_ENV } from "@oh-my-pi/pi-coding-agent/utils/program-resume-token";
@@ -225,37 +224,6 @@ describe("InteractiveMode.stop() terminal title and OSC teardown", () => {
 		setRunStatus({ state: "done" });
 		const doneOut = driverOutputSince(doneOffset);
 		expect(doneOut).toContain(OSC_7501_DONE);
-	});
-
-	it("refreshes OSC 7577 with --restore before latching off on restart(), without clear=1", async () => {
-		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-		await initWithProgramStatus();
-		await session.sessionManager.ensureOnDisk();
-
-		vi.spyOn(restartSupervisor, "requestSupervisedRestart").mockReturnValue(Promise.resolve());
-		vi.spyOn(postmortem, "cleanup").mockResolvedValue();
-		vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
-		vi.spyOn(postmortem, "quit").mockResolvedValue();
-
-		const offset = term.memory.output.length;
-		stdoutWrites.length = 0;
-		await mode.restart();
-		const out = driverOutputSince(offset);
-		expect(stdoutWrites.join("")).toBe("");
-
-		const osc7577Records = extractOsc7577(out);
-		const restoreSeq = osc7577Records.find(w => decodeOsc7577Argv(w)?.includes("--restore"));
-		expect(restoreSeq).toBeDefined();
-		expect(osc7577Records.some(w => w.includes(":clear=1:"))).toBe(false);
-
-		const osc7577Idx = out.indexOf(restoreSeq!);
-		const osc7501Idx = out.indexOf(OSC_7501_CLEAR);
-		const titlePopIdx = out.indexOf(TITLE_CLEAR_AND_POP);
-
-		expect(osc7501Idx).toBeGreaterThan(osc7577Idx);
-		expect(titlePopIdx).toBeGreaterThan(osc7577Idx);
-		expect(countOccurrences(out, OSC_7501_CLEAR)).toBe(1);
-		expect(countOccurrences(out, TITLE_CLEAR_AND_POP)).toBe(1);
 	});
 
 	it("emits OSC 7577 clear=1 with no spurious --restore before it on user shutdown()", async () => {

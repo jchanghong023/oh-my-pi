@@ -18,7 +18,6 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
-import { restartLauncherArgv0 } from "../cli/restart-supervisor";
 import { decodeWorkerStdoutFrame, WorkerStdoutLineScanner } from "./stdout-frame";
 
 /**
@@ -137,8 +136,8 @@ export function resolveExecutablePath(): string {
 
 /**
  * Resolve the command that re-enters this CLI's entrypoint: the compiled
- * binary itself, or the runtime plus the declared worker-host entry. Used by
- * the TUI `/restart` relaunch; workers go through {@link resolveWorkerSpawnCmd},
+ * binary itself, or the runtime plus the declared worker-host entry.
+ * Workers go through {@link resolveWorkerSpawnCmd},
  * whose no-host fallback deliberately differs (cwd-relative entry pinned to the
  * package root for `bun test` IPC). Outside a CLI host this falls back to the
  * absolute path of `src/cli.ts` so the relaunch keeps the caller's cwd.
@@ -152,8 +151,7 @@ export function resolveCliEntryCmd(): string[] {
 }
 
 /**
- * Resolve the command that relaunches omp later: `/restart` re-execs it, and
- * OSC 7577 reports it as the resume command a terminal may run after a reboot.
+ * Resolve the OSC 7577 resume command a terminal may run after a reboot.
  * A compiled binary's `process.execPath` is the realpath of the image that
  * started this process; versioned installs (Homebrew kegs, mise, Nix, asdf)
  * put it in a per-version directory behind a stable launcher, repoint the
@@ -172,7 +170,7 @@ export function resolveCliEntryCmd(): string[] {
  */
 export function resolveRestartCmd(): string[] {
 	if (!isCompiledBinary()) return resolveCliEntryCmd();
-	const argv0 = stripWindowsExtendedLengthPathPrefix(restartLauncherArgv0());
+	const argv0 = stripWindowsExtendedLengthPathPrefix(process.argv0);
 	const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
 	const launcher = isPath
 		? isFullyQualifiedPath(argv0)

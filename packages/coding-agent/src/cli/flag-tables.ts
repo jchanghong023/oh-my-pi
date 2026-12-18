@@ -341,7 +341,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 };
 
 /**
- * Rewrite the launch argv for a relaunch of this session (`/restart`, `/fork pane|window`): keeps
+ * Rewrite the launch argv for terminal recovery or `/fork pane|window`: keeps
  * configuration flags, drops one-shot selectors, flags in `drop` (re-supplied by the caller), and
  * positionals (already in the transcript); the caller adds the `--restore` that reopens the session.
  * When `droppedValues` is supplied, records the last value supplied to each dropped `drop` flag.

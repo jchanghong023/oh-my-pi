@@ -815,8 +815,6 @@ export interface InteractiveModeContext {
 	playWelcomeIntro(): void;
 	/** Close and quit. Operator quits are cancellable by extensions; pass `cancellable: false` for forced closes. */
 	shutdown(options?: { cancellable?: boolean }): Promise<void>;
-	/** Restart with the original launch flags, resuming this session. Refuse if the working directory was removed. */
-	restart(): Promise<void>;
 	/** Request graceful shutdown at the next fully settled boundary, including background turns. */
 	requestShutdown(): void;
 	checkShutdownRequested(): Promise<void>;

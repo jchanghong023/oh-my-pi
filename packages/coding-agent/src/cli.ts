@@ -48,12 +48,10 @@ import {
 	resolveSuperpowersInvocation,
 	resolveTopLevelCommand,
 } from "./cli-commands";
-import type * as LaunchArgs from "./cli/args";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
-import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
 import {
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
@@ -70,16 +68,14 @@ import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbou
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { listenForPerfWindows } from "./perf/thread-listener";
-import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import type * as SessionLeaseClient from "./session/lease-client";
 import type * as SuperpowersCli from "./spec-driven/superpowers";
 import { encodeWorkerStdoutFrame } from "./subprocess/stdout-frame";
-import type * as WorkerClient from "./subprocess/worker-client";
 import type * as TermDrawClient from "./termdraw/client";
 import type * as TermDrawWorker from "./termdraw/worker-entry";
-import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
+import { captureProgramResumeToken } from "./utils/program-resume-token";
 
 // Capture OSC7577_TOKEN into memory and remove it from process.env before any
 // subprocess, worker, or tool can inherit it.
@@ -107,7 +103,6 @@ if (process.platform !== "win32") {
 // CLI builds are unaffected. A compiled binary's entry module is by definition
 // the process entry, so the define-folded PI_COMPILED marker stands in.
 const isProcessEntry = import.meta.main || process.env.PI_COMPILED === "true";
-const supervised = isProcessEntry && Bun.isMainThread && attachRestartSupervisor();
 
 /**
  * Worker inboxes must attach before this entry module reaches its first await,
@@ -487,41 +482,6 @@ async function runTinyWorker(): Promise<void> {
 /** Resolved top-level command name (never its arguments), for the unsettled-entry report. */
 let runningCommand: string | undefined;
 
-/**
- * Bun's flags to hand the supervised child: all but `--cwd`. Bun already applied it to this
- * process and the child inherits the result, so a relative `--cwd` passed on would be resolved a
- * second time from inside it (`bun --cwd=packages/coding-agent` → ENOENT). Other path-valued
- * flags (`--preload`, `--env-file`) still pass through as given.
- */
-function runtimeFlagsForRespawn(execArgv: readonly string[]): string[] {
-	const flags: string[] = [];
-	for (let i = 0; i < execArgv.length; i++) {
-		const flag = execArgv[i]!;
-		if (flag === "--cwd") i++;
-		else if (!flag.startsWith("--cwd=")) flags.push(flag);
-	}
-	return flags;
-}
-
-/** Whether this CLI route can enter the terminal UI and use `/restart`. */
-function canRestartFromTerminal(argv: string[]): boolean {
-	const routed = resolveCliArgv(argv);
-	if ("error" in routed) return false;
-	const [command, ...rest] = routed.argv;
-	if (command === "join" || command === "setup") return true;
-	if (command !== "launch" && command !== "acp") return false;
-	const { args, terminalAuth } = prepareAcpTerminalAuthArgs(rest);
-	if (command === "acp" && !terminalAuth) return false;
-	const { parseArgs }: typeof LaunchArgs = require("./cli/args");
-	try {
-		const parsed = parseArgs(args);
-		return !parsed.print && parsed.mode === undefined && !parsed.help && !parsed.version;
-	} catch {
-		// The command owns usage diagnostics and the corresponding exit status.
-		return false;
-	}
-}
-
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
 	// `omp zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,
@@ -627,22 +587,6 @@ export async function runCli(argv: string[]): Promise<void> {
 		const { smokeTestTermDrawWorker }: typeof TermDrawClient = require("./termdraw/client");
 		await smokeTestTermDrawWorker();
 		process.stdout.write("smoke-test-termdraw: ok\n");
-		return;
-	}
-
-	if (
-		process.platform === "win32" &&
-		isProcessEntry &&
-		Bun.isMainThread &&
-		!supervised &&
-		process.stdin.isTTY === true &&
-		canRestartFromTerminal(resolvedArgv)
-	) {
-		const { resolveCliEntryCmd }: typeof WorkerClient = require("./subprocess/worker-client");
-		const cmd = resolveCliEntryCmd();
-		if (cmd.length > 1) cmd.splice(1, 0, ...runtimeFlagsForRespawn(process.execArgv));
-		cmd.push(...argv);
-		process.exitCode = await superviseRestarts(cmd, getProgramResumeToken());
 		return;
 	}
 

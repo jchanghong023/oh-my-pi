@@ -23,10 +23,6 @@ export function captureProgramResumeToken(): string | undefined {
 	return token;
 }
 
-/**
- * Returns the captured OSC 7577 token solely so an in-place `/restart` can
- * pass it to the replacement omp process sharing the same PTY.
- */
 export function getProgramResumeToken(): string | undefined {
 	return token;
 }

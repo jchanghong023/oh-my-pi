@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Removed `/restart` and its extra Windows process. To resume a saved session, quit and run `omp --resume`.
 - WeLink transfers now use a separate ZIP per batch. Drain pending transfers before upgrading both ends together. The receiver ignores legacy `omp_welink.zip` files.
 - Profiles now share the default profile’s local model logins. `/login` and `/logout` affect all profiles using them. Older profile-only logins are kept but ignored; sign in again once to share them.
 - Use `--profile` instead of `-P` and `/review` instead of `/minireview`. Removed `minireviewer`; Team now uses `reviewer` for risky changes.

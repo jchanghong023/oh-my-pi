@@ -1,6 +1,6 @@
 /**
  * The idle recap is journaled in history.db, never in the session file, so a
- * transcript replay (resume, /restart, rebuild) must re-show it from the
+ * transcript replay (resume, rebuild) must re-show it from the
  * journal while the conversation has not moved since, and only on the history
  * it describes.
  */

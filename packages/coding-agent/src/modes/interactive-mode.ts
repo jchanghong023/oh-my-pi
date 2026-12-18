@@ -8,7 +8,6 @@ import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, Thinking
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
 import type { KeyId } from "../config/keybindings/key-id";
 import type { ModelSpeed } from "../config/service-tier";
@@ -44,7 +43,6 @@ import {
 } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
-import { requestSupervisedRestart } from "../cli/restart-supervisor";
 import type { CollabGuestLink } from "../collab/guest";
 import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
@@ -217,14 +215,7 @@ import {
 	setProgramStatusSupported,
 	settleStartupRun,
 } from "../utils/run-status";
-import {
-	buildResumeArgv,
-	clearProgramResume,
-	disposeProgramResume,
-	initProgramResume,
-	reportProgramResume,
-} from "../utils/program-resume";
-import { getProgramResumeToken, OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
+import { clearProgramResume, disposeProgramResume, initProgramResume } from "../utils/program-resume";
 import {
 	disposeTerminalTitleState,
 	initTerminalTitleState,
@@ -7387,9 +7378,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#commitExit();
 		const worktreePlan = await this.#planOwnedWorktreeExit(signal);
 		try {
-			await this.#teardown({ clearResume: true });
+			await this.#teardown();
 		} catch (error) {
-			this.#handleTeardownError("close", error);
+			this.#handleTeardownError(error);
 			return;
 		}
 		for (const message of await removeExitWorktrees(worktreePlan)) {
@@ -7405,15 +7396,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#quitHostOwned(0);
 	}
 
-	#handleTeardownError(action: "close" | "restart", error: unknown): void {
+	#handleTeardownError(error: unknown): void {
 		this.#abandonClose();
-		const detail = errorMessage(error);
+		const detail = `Could not close session: ${errorMessage(error)}`;
 		// Only a failure after dispose began is permanent (memoized); earlier ones stay retryable.
 		this.#teardownFailed = this.session.isDisposed;
 		this.showError(
 			this.#teardownFailed
-				? `Could not ${action} session: ${detail}\nPress ${actionKey("app.clear", this.keybindings)} again to exit without saving the session log.`
-				: `Could not ${action} session: ${detail}`,
+				? `${detail}\nPress ${actionKey("app.clear", this.keybindings)} again to exit without saving the session log.`
+				: detail,
 		);
 	}
 
@@ -7447,80 +7438,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	/**
-	 * Tear down as a process exit, then relaunch with the original argv, restoring this session when on disk.
-	 * The teardown cuts running turns off (main and subagents) instead of stopping them, so the relaunch goes on
-	 * with them through `--restore` exactly as after a crash.
-	 * POSIX replaces the process image; the Windows launcher waits for this runtime to exit before relaunching.
-	 */
-	async restart(): Promise<void> {
-		if (this.#isShuttingDown) return;
-		try {
-			// Bun can return a cached process.cwd() after the directory is unlinked. Linux fails
-			// `realpath(".")`; macOS still resolves the removed path, so stat what it names.
-			await fs.stat(await fs.realpath("."));
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-			if (!this.#isShuttingDown) {
-				this.showError("Could not restart: the working directory no longer exists. Run /move <dir> first.");
-			}
-			return;
-		}
-		if (this.#isShuttingDown) return;
-		this.#beginClose();
-		this.#commitExit();
-		try {
-			await this.#teardown({ reason: postmortem.Reason.EXIT });
-		} catch (error) {
-			this.#handleTeardownError("restart", error);
-			return;
-		}
-
-		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
-		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
-		const resumeToken = getProgramResumeToken();
-		await postmortem.cleanup();
-		await postmortem.drainStdout();
-		try {
-			const handoff = requestSupervisedRestart(cmd, resumeToken);
-			if (handoff) {
-				await handoff;
-				await postmortem.quit();
-				return;
-			}
-		} catch (err) {
-			process.stderr.write(`${chalk.red(`Restart handoff failed: ${errorMessage(err)}`)}\n`);
-			await postmortem.quit(1);
-			return;
-		}
-		if (process.platform !== "win32") {
-			try {
-				const env: Record<string, string> = {};
-				for (const key in process.env) {
-					const value = process.env[key];
-					if (value !== undefined) env[key] = value;
-				}
-				// Restore the captured OSC 7577 token only for the replacement omp on this PTY.
-				if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
-				execReplace(cmd[0], cmd, env, []); // never returns on success
-			} catch (err) {
-				process.stderr.write(`${chalk.red(`Restart exec failed: ${errorMessage(err)}`)}\n`);
-			}
-		}
-		try {
-			const child = Bun.spawn(cmd, {
-				stdin: "inherit",
-				stdout: "inherit",
-				stderr: "inherit",
-				...(resumeToken ? { env: { ...process.env, [OSC_7577_TOKEN_ENV]: resumeToken } } : {}),
-			});
-			await postmortem.quit(await child.exited);
-		} catch (err) {
-			process.stderr.write(`${chalk.red(`Restart spawn failed: ${errorMessage(err)}`)}\n`);
-			await postmortem.quit(1);
-		}
-	}
-
 	/** Session id only when its file was written (persistence is lazy; `--resume` needs the file, #8860). */
 	#resumableSessionId(): string | undefined {
 		const sessionId = this.sessionManager.getSessionId();
@@ -7528,7 +7445,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return sessionId && sessionFile && this.sessionManager.isSessionOnDisk() ? sessionId : undefined;
 	}
 
-	/** Claim the one-shot `shutdown()`/`restart()` close before any await. */
+	/** Claim the one-shot close before any await. */
 	#beginClose(): AbortSignal {
 		this.#isShuttingDown = true;
 		this.#closeAttempt = new AbortController();
@@ -7550,11 +7467,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!this.session.isDisposed) this.#scheduleGoalContinuation();
 	}
 
-	/**
-	 * Shared `shutdown()`/`restart()` teardown: dispose the session and hand the terminal back.
-	 * `reason` is the dispose reason; absent, running turns are stopped as by a quit.
-	 */
-	async #teardown(options?: { clearResume?: boolean; reason?: postmortem.Reason }): Promise<void> {
+	async #teardown(): Promise<void> {
 		// Discard queued LoopN prompts and stop automatic input before disposing the session.
 		this.statusLine.setHookStatus("loopn", undefined);
 		this.#clearLoopState();
@@ -7577,23 +7490,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#focusController.dispose();
 
 			// The memoized teardown shared with signals (registered in `init()`; before that, dispose directly).
-			if (this.#signalTeardown) await this.#signalTeardown(options?.reason);
-			else
-				await this.session.dispose({
-					mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
-					reason: options?.reason,
-				});
+			if (this.#signalTeardown) await this.#signalTeardown();
+			else await this.session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
 		} finally {
 			clearTimeout(stillClosingTimer);
 		}
 
-		// A user quit removes the record. `/restart` re-reports first: dispose may have just persisted
-		// the session, so the record gains its `--restore`.
-		if (options?.clearResume) clearProgramResume();
-		else {
-			reportProgramResume();
-			disposeProgramResume();
-		}
+		clearProgramResume();
 		this.stop();
 		// Also waits out a hand-back an earlier stop() left in flight.
 		try {

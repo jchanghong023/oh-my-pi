@@ -11,8 +11,6 @@
  * Per protocol:
  * - User-initiated quit (`shutdown()`) sends `clear=1` so the exited session
  *   is not brought back on the next terminal restart.
- * - `/restart` does NOT send `clear=1` and forwards the captured token only to
- *   the replacement omp process on the same PTY.
  * - SIGHUP, SIGTERM, terminal loss, and crashes do NOT send `clear=1`.
  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
  *   timestamp.
@@ -77,7 +75,7 @@ const runtime: {
 /**
  * Build the argv to relaunch/resume omp with its current flags, active profile,
  * current working directory (when `--cwd` was supplied at launch), and optional
- * on-disk `sessionFile` (`--restore`). Shared by `/restart` and OSC 7577 reporting.
+ * on-disk `sessionFile` (`--restore`) for OSC 7577 reporting.
  */
 export function buildResumeArgv(
 	sessionFile: string | undefined,
@@ -219,7 +217,7 @@ export function resendProgramResume(): void {
  * Remove the terminal's OSC 7577 record on user-initiated exit (`shutdown()`),
  * and latch reporting off so no late callback writes into the parent shell.
  *
- * MUST NOT be called on SIGHUP, SIGTERM, terminal loss, or `/restart`.
+ * MUST NOT be called on SIGHUP, SIGTERM, or terminal loss.
  */
 export function clearProgramResume(): void {
 	writeClearNow();
@@ -228,8 +226,7 @@ export function clearProgramResume(): void {
 }
 
 /**
- * Latch reporting off without clearing the terminal's record (used during
- * `/restart` and non-user teardown so the record survives terminal loss).
+ * Latch reporting off without clearing the terminal's record on terminal loss.
  */
 export function disposeProgramResume(): void {
 	runtime.disposed = true;

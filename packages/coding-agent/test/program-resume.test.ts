@@ -160,7 +160,7 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(writes).toHaveLength(5);
 	});
 
-	it("does not clear on disposeProgramResume (/restart or non-user teardown) and clears when a command cannot be reported", () => {
+	it("does not clear on non-user teardown and clears when a command cannot be reported", () => {
 		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
 		const state = start(SESSION_OK);
 		expect(writes).toHaveLength(1);
