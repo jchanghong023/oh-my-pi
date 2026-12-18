@@ -8,7 +8,7 @@
 
 ### Changed
 
-- 内网模型 `Deepseek-v4.1-Flash` 改用 Chat Completions，支持关闭思考及 `low`、`high`、`xhigh`、`max` 四档，默认 `high`。其他内网模型保持原协议和思考档位。
+- 内网 DeepSeek 4.1 Flash、GLM-5.3、Qwen3.8-27B 和两款 Qwen3.6 改用 Chat Completions，按各模型支持的档位选择推理强度。Qwen3.8 仅提供 `low`、`medium`、`xhigh`。
 
 ### Fixed
 

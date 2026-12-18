@@ -28,14 +28,14 @@ export const COMPANY_OFFLINE_CONTEXT_WINDOW = 204_800;
  */
 export const COMPANY_OFFLINE_ROLE_DEFAULTS: Readonly<Record<string, string>> = {
 	default: "company/Deepseek-v4.1-Flash:high",
-	smol: "company/Qwen3.8-27B",
-	tiny: "company/Qwen3.6-35B-A3B",
-	commit: "company/Qwen3.6-35B-A3B",
-	task: "company/Qwen3.8-27B",
-	vision: "company/Qwen3.8-27B",
-	advisor: "company/Qwen3.8-27B",
+	smol: "company/Qwen3.8-27B:low",
+	tiny: "company/Qwen3.6-35B-A3B:off",
+	commit: "company/Qwen3.6-35B-A3B:low",
+	task: "company/Deepseek-v4.1-Flash:high",
+	vision: "company/Qwen3.8-27B:medium",
+	advisor: "company/Qwen3.8-27B:xhigh",
 	plan: "company/Deepseek-v4.1-Flash:xhigh",
-	slow: "company/GLM-5.3-public",
+	slow: "company/GLM-5.3-public:xhigh",
 };
 
 let chatModels: Model[] | undefined;

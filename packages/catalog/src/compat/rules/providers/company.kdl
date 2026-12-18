@@ -20,17 +20,9 @@ provider "company" {
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=548576 max-tokens=81920
-			// This gateway exposes its own effort ladder and field names.
 			thinking-mode "effort"
 			thinking-default-level "high"
 			thinking-efforts "low" "high" "xhigh" "max"
-			supports-reasoning-effort #true
-			reasoning-disable-mode "none-effort"
-			reasoning-content-field "reasoning"
-			disable-reasoning-on-tool-choice #false
-			max-tokens-field "max_tokens"
-			supports-store #false
-			strip-image-input #false
 		}
 		model "GLM-5.2-public" name="GLM-5.2-public" {
 			reasoning #true
@@ -41,21 +33,15 @@ provider "company" {
 			thinking-mode "budget"
 			thinking-efforts "minimal" "low" "medium" "high"
 		}
-		model "GLM-5.3-public" name="GLM-5.3-public" {
+		model "GLM-5.3-public" name="GLM-5.3-public" api="openai-completions" {
 			reasoning #true
 			supports-tools #true
 			input "text"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=204800 max-tokens=81920
-			// Measured company gateway dialect: high can skip reasoning entirely;
-			// ultra is the stable deep-thinking tier. OMP exposes it as xhigh.
-			supports-output-effort #true
-			thinking-mode "anthropic-budget-effort"
-			thinking-default-level "medium"
-			thinking-efforts "low" "medium" "xhigh" "max"
-			thinking-effort-map {
-				xhigh "ultra"
-			}
+			thinking-mode "effort"
+			thinking-default-level "xhigh"
+			thinking-efforts "low" "medium" "high" "xhigh" "max"
 		}
 		model "MiniMax-M2.7" name="MiniMax-M2.7" {
 			reasoning #true
@@ -66,33 +52,48 @@ provider "company" {
 			thinking-mode "budget"
 			thinking-efforts "minimal" "low" "medium" "high"
 		}
-		model "Qwen3.6-27B-public" name="Qwen3.6-27B-public" {
+		model "Qwen3.6-27B-public" name="Qwen3.6-27B-public" api="openai-completions" {
 			reasoning #true
 			supports-tools #true
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=262144 max-tokens=81920
-			thinking-mode "budget"
-			thinking-efforts "minimal" "low" "medium" "high"
+			thinking-mode "effort"
+			thinking-default-level "medium"
+			thinking-efforts "low" "medium" "high" "max"
 		}
-		model "Qwen3.6-35B-A3B" name="Qwen3.6-35B-A3B" {
+		model "Qwen3.6-35B-A3B" name="Qwen3.6-35B-A3B" api="openai-completions" {
 			reasoning #true
 			supports-tools #true
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=149826 max-tokens=81920
-			thinking-mode "budget"
-			thinking-efforts "minimal" "low" "medium" "high"
+			thinking-mode "effort"
+			thinking-default-level "low"
+			thinking-efforts "low" "medium" "high" "max"
 		}
-		model "Qwen3.8-27B" name="Qwen3.8-27B" {
+		model "Qwen3.8-27B" name="Qwen3.8-27B" api="openai-completions" {
 			reasoning #true
 			supports-tools #true
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=262144 max-tokens=81920
-			thinking-mode "budget"
-			thinking-efforts "minimal" "low" "medium" "high"
+			thinking-mode "effort"
+			thinking-default-level "medium"
+			thinking-efforts "low" "medium" "xhigh"
+			// The gateway accepts none but the template has no verified off mode.
+			thinking-requires-effort #true
 		}
+	}
+	models "Deepseek-v4.1-Flash" "GLM-5.3-public" "Qwen3.6-27B-public" "Qwen3.6-35B-A3B" "Qwen3.8-27B" {
+		thinking-format "openai"
+		supports-reasoning-effort #true
+		reasoning-disable-mode "none-effort"
+		reasoning-content-field "reasoning"
+		disable-reasoning-on-tool-choice #false
+		max-tokens-field "max_tokens"
+		supports-store #false
+		strip-image-input #false
 	}
 	supports-context-management #false
 	supports-output-effort #false

@@ -54,7 +54,7 @@ interface Observation {
 		eager: string;
 		roles: Record<string, string | undefined>;
 		startupThinking?: string;
-		planThinking?: string;
+		efforts: Record<string, string | undefined>;
 		context?: number;
 		credentialReused?: boolean;
 	};
@@ -211,7 +211,9 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 									return [role, model && model.provider + "/" + model.id];
 								})),
 								startupThinking: session.configuredThinkingLevel(),
-								planThinking: session.resolveRoleModelWithThinking("plan").thinkingLevel,
+								efforts: Object.fromEntries(roles.map(role => [
+									role, session.resolveRoleModelWithThinking(role).thinkingLevel,
+								])),
 								context: session.model?.contextWindow,
 								credentialReused,
 							};
@@ -279,7 +281,7 @@ describe("fork model and delegation startup", () => {
 		expect(result.error).toBeUndefined();
 		expect(result.session?.model).toBe("resume-fixture/fresh");
 		expect(result.forkPolicy).toMatchObject({ modelOffline: true, eager: "default" });
-		expect(result.forkPolicy?.roles.task).not.toBe("company/Qwen3.8-27B");
+		expect(result.forkPolicy?.roles.task).not.toEqual(expect.stringMatching(/^company\//));
 	});
 
 	test("fork regression: intranet startup applies company roles and reuses the Claude credential snapshot", async () => {
@@ -290,7 +292,16 @@ describe("fork model and delegation startup", () => {
 			modelOffline: false,
 			eager: "default",
 			startupThinking: "high",
-			planThinking: "xhigh",
+			efforts: {
+				plan: "xhigh",
+				task: "high",
+				slow: "xhigh",
+				smol: "low",
+				vision: "medium",
+				advisor: "xhigh",
+				tiny: "off",
+				commit: "low",
+			},
 			context: 548_576,
 			credentialReused: true,
 			roles: {
@@ -298,7 +309,7 @@ describe("fork model and delegation startup", () => {
 				plan: "company/Deepseek-v4.1-Flash",
 				slow: "company/GLM-5.3-public",
 				smol: "company/Qwen3.8-27B",
-				task: "company/Qwen3.8-27B",
+				task: "company/Deepseek-v4.1-Flash",
 				vision: "company/Qwen3.8-27B",
 				advisor: "company/Qwen3.8-27B",
 				tiny: "company/Qwen3.6-35B-A3B",
@@ -315,7 +326,7 @@ describe("fork model and delegation startup", () => {
 			modelOffline: true,
 			eager: "default",
 			startupThinking: "low",
-			planThinking: "low",
+			efforts: { plan: "low" },
 			context: 262_144,
 			roles: {
 				// --model replaces the effective default without rewriting other role selections.
