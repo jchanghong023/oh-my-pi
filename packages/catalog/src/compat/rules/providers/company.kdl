@@ -1,7 +1,7 @@
 // Fork-owned intranet lane. The runtime supplies the cached Claude endpoint;
 // these rows are never bundled or discovered from a public catalog.
-// Context limits are the deployed intranet values: 200K for every row except
-// the Qwen3.8-27B SKU, which keeps its 256K window.
+// Context limits reflect the deployed intranet endpoints for each model.
+// Keep the 204800 default for models without a measured override.
 provider "company" {
 	default-model "GLM-5.3-public"
 	seed api="anthropic-messages" base-url="" bundle="never" {
@@ -19,7 +19,7 @@ provider "company" {
 			supports-tools #true
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
-			limits context=204800 max-tokens=81920
+			limits context=548576 max-tokens=81920
 			thinking-mode "budget"
 			thinking-efforts "minimal" "low" "medium" "high"
 		}
@@ -62,7 +62,7 @@ provider "company" {
 			supports-tools #true
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
-			limits context=204800 max-tokens=81920
+			limits context=262144 max-tokens=81920
 			thinking-mode "budget"
 			thinking-efforts "minimal" "low" "medium" "high"
 		}
@@ -71,7 +71,7 @@ provider "company" {
 			supports-tools #true
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
-			limits context=204800 max-tokens=81920
+			limits context=149826 max-tokens=81920
 			thinking-mode "budget"
 			thinking-efforts "minimal" "low" "medium" "high"
 		}

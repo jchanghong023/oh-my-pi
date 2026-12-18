@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- 内网模型 Deepseek-v4.1-Flash 和 Qwen3.6-27B-public 的上下文窗口分别扩大到 548,576 和 262,144 token，Qwen3.6-35B-A3B 的窗口下调至网关上限 149,826 token。
 - OpenCode Go 的 `beam-contributor` 不再因 Slint 预览工具要求文件路径和源码二选一而拒绝整轮请求。
 - Linux 内网模型缓存数据库无法在共享内存中创建或写入时，改用个人持久缓存。
 - Windows CodeAgent applies the gateway's 49152-token output limit and enables streamed tool arguments.
