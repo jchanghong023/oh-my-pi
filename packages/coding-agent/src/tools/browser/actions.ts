@@ -80,12 +80,14 @@ import {
 	configuredRelayUrl,
 	ownBrowserKind,
 	resolveBrowserKind,
+	resolveNativeDefault,
 	selectBrowserKind,
 	URL_SCHEME,
 } from "./select-kind";
 
 const DEFAULT_TAB_NAME = "main";
 const BROWSER_RUN_SCOPE: readonly string[] = ["tab", "page", "browser", "wait", "assert"];
+const nativeAttempts = new WeakMap<ToolSession, Map<string, AbortController>>();
 
 const tabCallStepSchema = type({
 	method: "string",
@@ -94,7 +96,7 @@ const tabCallStepSchema = type({
 
 const browserSchema = type({
 	action: type(
-		"'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets' | 'chromeDialogs' | 'answerChromeDialog' | 'allowDownloads'",
+		"'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets' | 'resolveNative' | 'cancelNative' | 'chromeDialogs' | 'answerChromeDialog' | 'allowDownloads'",
 	).describe("operation"),
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
@@ -127,6 +129,8 @@ const browserSchema = type({
 	"threshold?": type("0 < number <= 1").describe("act/expect: confidence needed"),
 	"dry_run?": type("boolean").describe("act: pick without acting"),
 	"timeout?": type("number").describe("timeout in seconds"),
+	"nativeAttempt?": "string",
+	"reuseNative?": "boolean",
 	"all?": type("boolean").describe("release every managed tab this agent opened"),
 	"kill?": type("boolean").describe("also kill spawned-app browsers"),
 	"persist?": type("boolean").describe(
@@ -148,6 +152,7 @@ interface BrowserPreludeDetails {
 	viewport?: { width: number; height: number; deviceScaleFactor?: number };
 	screenshots?: ScreenshotResult[];
 	value?: unknown;
+	nativeTimeout?: number;
 }
 
 /** Status-tree line for a completed browser call: `open main https://…`, `main.id(5).click()`, `close all`. */
@@ -179,6 +184,9 @@ export function describeBrowserCall(parameters: unknown, result: AgentToolResult
 			return "tabs";
 		case "targets":
 			return "targets";
+		case "resolveNative":
+		case "cancelNative":
+			return "connectNative";
 		case "chromeDialogs":
 			return "chromeDialogs";
 		case "answerChromeDialog":
@@ -312,7 +320,25 @@ export async function invokeBrowser(
 				details.value = listTabs();
 				return toolResult(details).done();
 			case "targets":
-				return await listTargets(session, parsed, details, timeoutMs, context);
+				return await listTargetsWithCancellation(session, parsed, details, timeoutMs, context);
+			case "resolveNative": {
+				if (process.platform !== "win32") throw new ToolError("browser.connectNative() only supports Windows.");
+				if (isRelayOnly())
+					throw new ToolError(
+						"This session can only use the browser extension; native connections are unavailable.",
+					);
+				const locked = parsed.app === "edge-native" || parsed.app === "chrome-native" ? parsed.app : undefined;
+				details.value = await resolveNativeDefault(locked);
+				details.nativeTimeout = clampTimeout(
+					"browser",
+					parsed.timeout ?? 75,
+					cfgToolsMaxTimeout.get(session.settings),
+				);
+				return toolResult(details).done();
+			}
+			case "cancelNative":
+				if (parsed.nativeAttempt) nativeAttempts.get(session)?.get(parsed.nativeAttempt)?.abort();
+				return toolResult(details).done();
 			case "chromeDialogs":
 				details.value = await listChromeDialogs();
 				return toolResult(details).done();
@@ -359,6 +385,31 @@ export async function invokeBrowser(
 			throw new ToolAbortError();
 		}
 		throw error;
+	}
+}
+
+async function listTargetsWithCancellation(
+	session: ToolSession,
+	params: BrowserParams,
+	details: BrowserPreludeDetails,
+	timeoutMs: number,
+	context: EvalPreludeContext,
+): Promise<AgentToolResult<unknown>> {
+	const id = params.nativeAttempt;
+	if (!id) return listTargets(session, params, details, timeoutMs, context);
+	if (params.app !== "edge-native" && params.app !== "chrome-native") {
+		throw new ToolError("A native connection attempt needs Edge or Chrome.");
+	}
+	let attempts = nativeAttempts.get(session);
+	if (!attempts) nativeAttempts.set(session, (attempts = new Map()));
+	if (attempts.has(id)) throw new ToolError("This native connection attempt is already pending.");
+	const controller = new AbortController();
+	attempts.set(id, controller);
+	const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
+	try {
+		return await listTargets(session, params, details, timeoutMs, { ...context, signal });
+	} finally {
+		attempts.delete(id);
 	}
 }
 
@@ -429,6 +480,13 @@ async function openBrowser(
 	if (held) claimTabName(held, opener, replacesTab(held, params) ? "replace" : "reuse");
 	// Explicit WebKit can require installation before selection. Otherwise discover Chrome first.
 	let resolved = params.app === "webkit" ? undefined : await resolveBrowserKind(params, session);
+	if (params.reuseNative) {
+		if (resolved?.kind !== "connected" || !resolved.native) throw new ToolError("No native browser to reuse.");
+		// A successful targets call holds the lease for this session. If the browser disconnects before opening
+		// the tab, end this call instead of requesting a second round of authorization.
+		resolved.native.retry = false;
+		resolved.native.reuseOnly = true;
+	}
 	if (resolved?.kind === "connected" && resolved.native) {
 		resolved.native.ownerId = opener.ownerSessionId;
 		if (held && !params.app && !params.target && held.browser.kind.kind !== "connected") resolved = held.browser.kind;
@@ -931,9 +989,16 @@ async function listTargets(
 				.text(describeCdpTargets(targets, `Pages at ${cdpUrl}`))
 				.done();
 		}
-		if (kind.kind === "connected" && kind.native) kind.native.ownerId = tabOwnerId(session);
+		if (kind.kind === "connected" && kind.native) {
+			kind.native.ownerId = tabOwnerId(session);
+			kind.native.reuseOnly = params.reuseNative;
+		}
 		const browser = await untilAborted(listSignal, () =>
-			acquireBrowser(kind, { cwd: session.cwd, signal: listSignal, onApproval: context.print }),
+			acquireBrowser(kind, {
+				cwd: session.cwd,
+				signal: listSignal,
+				onApproval: params.nativeAttempt ? undefined : context.print,
+			}),
 		);
 		holdBrowser(browser);
 		try {

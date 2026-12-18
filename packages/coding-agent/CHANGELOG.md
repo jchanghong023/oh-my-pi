@@ -25,6 +25,8 @@
 
 ### Added
 
+- On Windows, asking OMP to open a site in the default Edge or Chrome can now enable remote debugging and accept that connection's prompt in one call. With computer use off, OMP reuses an existing connection or explains how to proceed.
+
 - Use `/skill:jch-web-api` in regular or intranet mode to answer questions from observed website requests and responses. This bundled skill loads only when explicitly invoked.
 - In native Edge/Chrome and traditional CDP sessions, `tab.request(id, { postData: true })` reads the recorded request body when available and distinguishes no body from an unavailable body. Pass `saveTo: path` to save the full response body available to the browser without reissuing the request; Eval returns the saved path and byte count instead of the response body. Combine either option with the other, or omit both for the usual preview.
 - Edge 或 Chrome 开启原生远程调试后，OMP 优先发现系统默认浏览器。同一用户的多个 OMP 可共享授权，关闭全部 OMP 后再打开，只要后台连接仍有效就无需再次确认。关闭浏览器远程调试即可断开。

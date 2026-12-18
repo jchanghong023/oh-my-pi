@@ -503,7 +503,202 @@
 		const details = await invoke("answerChromeDialog", { dialog: String(id), button }, true);
 		return details.value;
 	};
+
+	const remoteDebugging = /远程调试|remote debugging/i;
+	const allowButton = /^(允许|allow)$/i;
+	const nativeApp = (win, apps) => {
+		const exe = apps.find(app => app.pid === win.pid && /\.exe$/i.test(app.path))?.path.split(/[\\/]/).pop()?.toLowerCase();
+		if (exe) return { "msedge.exe": "edge-native", "chrome.exe": "chrome-native" }[exe];
+		return { "Microsoft Edge": "edge-native", "Google Chrome": "chrome-native" }[win.app];
+	};
+	const requireManual = (url, reason) =>
+		`${reason} 也可手动打开 ${url}，开启远程调试，并在浏览器的授权提示中点击“允许”。`;
+	const waitForNativeControl = async read => {
+		const deadline = performance.now() + 4000;
+		do {
+			const result = await read();
+			if (result) return result;
+			await Bun.sleep(100);
+		} while (performance.now() < deadline);
+	};
+	const openNativeSettings = async (desktop, windows, apps, kind, url) => {
+		const main = windows.find(win => win.focused && !remoteDebugging.test(win.title) && nativeApp(win, apps) === kind)
+			?? windows.find(win => win.title && !remoteDebugging.test(win.title) && nativeApp(win, apps) === kind);
+		if (!main) throw new Error("请先打开默认浏览器，并让浏览器窗口保持可见（不要最小化）。");
+		const win = await desktop.window(main.id);
+		const onSettingsPage = async () => {
+			const entries = await win.find({ role: "edit" });
+			for (const entry of entries) {
+				if (/地址和搜索栏|地址栏|address and search bar|address bar/i.test(entry.title ?? "")) {
+					const value = await entry.value();
+					return value === url || value === url.replace(/^\w+:\/\//, "");
+				}
+			}
+			return false;
+		};
+		const readCheckbox = async () => {
+			if (!await onSettingsPage()) return undefined;
+			const controls = (await win.find({ role: "checkbox" })).filter(el =>
+				remoteDebugging.test(`${el.title ?? ""} ${el.description ?? ""}`),
+			);
+			if (controls.length !== 1) return undefined;
+			const element = controls[0];
+			const attributes = await element.attributes();
+			const state = /(?:^|\(|;)\s*checked=(true|false)(?=;|\)|$)/i.exec(attributes.AriaProperties ?? "")?.[1];
+			return { element, state: state?.toLowerCase() };
+		};
+		try {
+			await win.press("ctrl+t");
+			await win.type(url);
+			await win.press("enter");
+			const checkbox = await waitForNativeControl(readCheckbox);
+			if (checkbox?.state === "true") throw new Error("远程调试已勾选，但浏览器连接仍不可用。");
+			if (checkbox?.state !== "false") throw new Error("无法核对设置页地址和远程调试开关的状态，未更改开关。");
+			await checkbox.element.click();
+			if (!await waitForNativeControl(async () => (await readCheckbox())?.state === "true")) {
+				throw new Error("未能确认远程调试开关已打开。");
+			}
+			if (!await onSettingsPage()) throw new Error("活动标签页已切换，未关闭设置页。");
+			await win.press("ctrl+w");
+		} catch (error) {
+			throw new Error(requireManual(url, error.message), { cause: error });
+		}
+	};
+	const approveNative = async (desktop, dialog, priorFocus, browserWindows, pending) => {
+		const { id } = dialog;
+		const win = await desktop.window(id);
+		const buttons = async () => await win.find({ role: "button" });
+		const isAllow = button => allowButton.test((button.title || button.description || "").trim());
+		const popupOpen = async () => (await desktop.windows()).some(window => window.id === id);
+		const focusAfterClose = async () => {
+			if (await popupOpen()) return undefined;
+			const current = await desktop.focusedWindow();
+			if (!current) return undefined;
+			if (current.id === priorFocus?.id && current.pid === priorFocus.pid) return current;
+			return browserWindows.some(window => window.id === current.id && window.pid === current.pid) ? current : undefined;
+		};
+		const restoreAfterClose = async () => {
+			const current = await focusAfterClose();
+			if (!priorFocus || !current || current.id === priorFocus.id) return;
+			const response = await globalThis.__omp_prelude__("computer", {
+				action: "call",
+				chain: [
+					{ method: "window", args: [priorFocus.id] },
+					{ method: "restoreFocus", args: [current.id, current.pid, priorFocus.pid] },
+				],
+			});
+			if (response?.hasError) throw new Error(response.details?.error?.message ?? response.text);
+			if (response?.text) globalThis.__omp_log__("log", response.text);
+		};
+		const confirm = async send => {
+			try {
+				await send();
+			} catch (error) {
+				// Windows reports a focus change when Enter closes the foreground dialog itself.
+				// Accept that delivery only if the dialog really closed and focus is on its browser or the original window.
+				// The pending CDP request still has to succeed; never resend input after this error.
+				if (!/^InputFailed:/.test(error.message) ||
+					!error.message.includes("foreground changed during takeover") || !await focusAfterClose()) throw error;
+			}
+		};
+		if (!(await waitForNativeControl(async () => (await buttons()).filter(isAllow).length === 1 || !pending()))) {
+			throw new Error("未能找到授权弹窗的‘允许’按钮。");
+		}
+		for (let step = 0; step < 4 && pending(); step++) {
+			const controls = await buttons();
+			if (controls.filter(isAllow).length !== 1) break;
+			if (controls.some(button => button.focused && isAllow(button))) {
+				if (!pending()) return;
+				await confirm(() => win.press("enter"));
+				await Bun.sleep(200);
+				if (pending() && await popupOpen()) {
+					const allowed = (await buttons()).filter(isAllow);
+					if (allowed.length === 1 && allowed[0].focused && pending()) {
+						await confirm(() => allowed[0].click());
+						await Bun.sleep(200);
+					}
+				}
+				await restoreAfterClose();
+				return;
+			}
+			if (step < 3 && pending()) await win.press("tab");
+		}
+		if (pending()) throw new Error("无法核对授权弹窗的焦点是否在‘允许’按钮，未确认授权。");
+	};
+	const connectNative = async options => {
+		if (process.platform !== "win32") throw new Error("browser.connectNative() 仅支持 Windows。");
+		const opts = validateOptions("browser.connectNative", options);
+		if (Object.keys(opts).some(key => !["url", "name", "timeout"].includes(key)) ||
+			(opts.url !== undefined && typeof opts.url !== "string") ||
+			(opts.name !== undefined && (typeof opts.name !== "string" || !opts.name)) ||
+			(opts.timeout !== undefined && !Number.isFinite(opts.timeout))) {
+			throw new TypeError("browser.connectNative() accepts only { url?: string, name?: string, timeout?: number }.");
+		}
+		const resolution = opts.timeout === undefined ? {} : { timeout: opts.timeout };
+		const { value: { kind, endpointLive, inspectUrl }, nativeTimeout: timeout } = await invoke("resolveNative", resolution, true);
+		const desktop = globalThis.computer;
+		const manual = requireManual(inspectUrl, "当前会话没有启用 computer，且无可复用的浏览器连接。请先运行 /computer 再重试。");
+		if (!desktop) {
+			if (!endpointLive) throw new Error(manual);
+			try {
+				await invoke("targets", { app: kind, timeout: 3, reuseNative: true }, true);
+			} catch (error) {
+				throw new Error(`${manual} 短时连接等待已停止；若其他会话仍在等待，请在浏览器手动确认。`, { cause: error });
+			}
+		} else {
+			const windows = await desktop.windows();
+			const priorFocus = windows.find(win => win.focused);
+			const apps = await desktop.apps.list({ runningOnly: true });
+			const oldDialogs = new Set(windows.filter(win => remoteDebugging.test(win.title)).map(win => win.id));
+			if (!endpointLive) {
+				await openNativeSettings(desktop, windows, apps, kind, inspectUrl);
+				const current = await waitForNativeControl(async () => {
+					const resolved = await invoke("resolveNative", { app: kind, timeout }, true);
+					return resolved.value.endpointLive;
+				});
+				if (!current) throw new Error(requireManual(inspectUrl, "开关已开，但浏览器调试连接仍不可用。"));
+			}
+			const nativeAttempt = crypto.randomUUID();
+			let pending = true;
+			const attempt = invoke("targets", { app: kind, timeout, nativeAttempt }, true).then(
+				() => { pending = false; return { ok: true }; },
+				error => { pending = false; return { ok: false, error }; },
+			);
+			try {
+				while (pending) {
+					const dialogs = (await desktop.windows()).filter(win => !oldDialogs.has(win.id)
+						&& remoteDebugging.test(win.title) && nativeApp(win, apps) === kind);
+					if (!pending) break;
+					if (dialogs.length > 1) throw new Error("找到多个新授权弹窗，无法确认哪一个属于本次调用，未点击。");
+					if (dialogs.length === 1) {
+						const dialog = dialogs[0];
+						const owners = windows.filter(win => win.pid === dialog.pid && !oldDialogs.has(win.id)
+							&& nativeApp(win, apps) === kind);
+						await approveNative(desktop, dialog, priorFocus, owners, () => pending);
+						break;
+					}
+					await Bun.sleep(100);
+				}
+				const result = await attempt;
+				if (!result.ok) throw result.error;
+			} catch (error) {
+				if (pending) {
+					await invoke("cancelNative", { nativeAttempt }, true);
+					await attempt;
+				}
+				throw new Error(requireManual(inspectUrl, `${endpointLive ? "" : "开关已开，但"}连接未完成：${error.message}`), { cause: error });
+			}
+		}
+		const details = await invoke("open", {
+			app: kind,
+			reuseNative: true,
+			...(opts.url === undefined ? {} : { url: opts.url }),
+			...(opts.name === undefined ? {} : { name: opts.name }),
+		});
+		return makeTab(details.name);
+	};
 	globalThis.browser = Object.freeze({
+		connectNative,
 		async open(options) {
 			if (typeof options === "string") {
 				throw new TypeError(

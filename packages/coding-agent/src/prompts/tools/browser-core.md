@@ -5,7 +5,8 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 - `await browser.open({name?, url?, app?, target?, timeout?, persist?})` returns a `BrowserTab`;
   `browser.tab(name)` returns an open one; `await browser.tabs()` lists them;
   `await browser.targets({app?})` lists pages `target` can adopt;
-  local Edge or Chrome with remote debugging enabled (`edge://inspect/#remote-debugging`, `chrome://inspect/#remote-debugging`) precedes omp's own browser. Only the user approves. NEVER retry (`app: "edge-native"` or `"chrome-native"`) unless the user explicitly requests reconnection.
+  local Edge or Chrome with remote debugging enabled (`edge://inspect/#remote-debugging`, `chrome://inspect/#remote-debugging`) precedes omp's own browser. On this ordinary path only the user approves. NEVER retry (`app: "edge-native"` or `"chrome-native"`) unless the user explicitly requests reconnection.
+- Windows: for a user request to open a site in their browser (not just read it), use `await browser.connectNative({ url, name })` (Python: `await browser.connectNative(url=…, name=…)`) with an eval cell timeout of at least 90 seconds. This explicit call uses only the Windows default Edge/Chrome, opens its remote-debugging switch if needed, and accepts only its new authorization prompt for this call. If `computer` is off and nothing can be reused, tell the user to run `/computer` or follow the manual steps in the error. Report failure without silently retrying or switching browser.
   `await browser.close({name?, all?})` releases tabs. Python takes the same names as keyword arguments.
 - Relay tabs omp opened close when the session ends. For a page you leave open for the user, pass `persist: true` to `open`;
   for a tab already open, call `browser.open({ name, persist: true })` again with its name.

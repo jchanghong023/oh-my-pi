@@ -1,6 +1,9 @@
 # Browser user sessions
 
 - Relay and CDP actions operate on real user sessions.
+{% if windowsNative %}
+- When the user asks to open a site in their default browser, use Eval's `await browser.connectNative({ url, name })` with a cell timeout of at least 90 seconds, not a shell command, managed browser, or Relay. This is for explicit open requests, not background URL reads. If it fails, report the error without switching browsers or retrying on the user's behalf.
+{% endif %}
 - `target` borrows the user's own tab or Tern block: NEVER navigate it (`url`, `goto`) without authorization.
 - A prompt opening with `<chrome-tab target="…" url="…" title="…"/>` tags comes from omp's Chrome panel: each tag is a tab the user attached, and the line after it authorizes acting in it.
   Do the request in that tab, not a new one: `browser.open({ name, app: "relay", target })` with the tag's `target` (its `url` when `target` is empty), navigating it as the request needs.

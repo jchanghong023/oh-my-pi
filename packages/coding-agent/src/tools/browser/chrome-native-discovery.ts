@@ -15,12 +15,25 @@ export function nativeDebugPage(app: string): string {
 	return `${nativeBrowserName(app).toLowerCase()}://inspect/#remote-debugging`;
 }
 
-// Query OS preferences only if both browsers have live endpoints.
+export async function windowsHttpsProgId(): Promise<string | undefined> {
+	const key = "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice";
+	const result = await $`${windowsSystemProgram("reg.exe")} query ${key} /v ProgId`.quiet().nothrow();
+	return result.text().match(/^\s*ProgId\s+REG_SZ\s+(\S+)\s*$/im)?.[1];
+}
+
+export function windowsDefaultNativeApp(progId: string | undefined): NativeApp | undefined {
+	switch (progId?.toLowerCase()) {
+		case "msedgehtm":
+			return "edge-native";
+		case "chromehtml":
+			return "chrome-native";
+	}
+}
+
+// Automatic discovery only needs OS preferences if both browsers have live endpoints.
 async function prefersEdge(): Promise<boolean> {
 	if (process.platform === "win32") {
-		const key = "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice";
-		const result = await $`${windowsSystemProgram("reg.exe")} query ${key} /v ProgId`.quiet().nothrow();
-		return /\bMSEdgeHTM\b/i.test(result.text());
+		return windowsDefaultNativeApp(await windowsHttpsProgId()) === "edge-native";
 	}
 	if (process.platform === "darwin") {
 		const result = await $`/usr/bin/defaults read com.apple.LaunchServices/com.apple.launchservices.secure LSHandlers`

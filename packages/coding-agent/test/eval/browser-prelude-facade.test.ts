@@ -111,6 +111,159 @@ afterAll(async () => {
 });
 
 describe("browser JavaScript facade", () => {
+	it("uses a short native list probe, not a page open, when computer use is off", async () => {
+		const calls: unknown[] = [];
+		let probeFailed = true;
+		const context = createContext({
+			process: { platform: "win32" },
+			__omp_log__: () => {},
+			__omp_prelude__: async (_name: string, params: unknown) => {
+				calls.push(params);
+				switch (field(params, "action")) {
+					case "resolveNative":
+						return {
+							details: {
+								value: {
+									kind: "edge-native",
+									endpointLive: true,
+									inspectUrl: "edge://inspect/#remote-debugging",
+								},
+								nativeTimeout: 75,
+							},
+						};
+					case "targets":
+						if (probeFailed) throw new Error("Listing browser targets timed out");
+						return { details: { value: [] } };
+					default:
+						return { details: { name: "docs" } };
+				}
+			},
+		});
+		runInContext(createBrowserPrelude(makeSession()).javascript, context);
+		const call = () => runInContext('browser.connectNative({name:"docs",url:"https://example.test"})', context);
+		await expect(call()).rejects.toThrow("/computer");
+		expect(calls.map(call => field(call, "action"))).toEqual(["resolveNative", "targets"]);
+		probeFailed = false;
+		calls.length = 0;
+		const tab = await call();
+		expect(field(tab, "name")).toBe("docs");
+		expect(calls.slice(1)).toEqual([
+			{ action: "targets", app: "edge-native", timeout: 3, reuseNative: true },
+			{ action: "open", app: "edge-native", reuseNative: true, name: "docs", url: "https://example.test" },
+		]);
+		runInContext('process.platform = "linux"', context);
+		calls.length = 0;
+		await expect(call()).rejects.toThrow("仅支持 Windows");
+		expect(calls).toEqual([]);
+	});
+
+	it.each(["browser owner", "unrelated window"])(
+		"confirms only the new focused Allow and handles focus on the %s",
+		async focus => {
+			const calls: string[] = [];
+			const connected = Promise.withResolvers<void>();
+			const old = { id: "old-edge", app: "Microsoft Edge", title: "是否允许远程调试?", pid: 10 };
+			const chrome = { id: "new-chrome", app: "Google Chrome", title: "Allow remote debugging?", pid: 20 };
+			const edge = { ...old, id: "new-edge" };
+			const main = { ...old, id: "main", title: "Edge", focused: false };
+			const terminal = { id: "terminal", app: "Windows Terminal Host", title: "OMP", pid: 30, focused: true };
+			const unrelated = { id: "other-app", app: "Editor", title: "Notes", pid: 40, focused: false };
+			let opened = false;
+			let allowed = false;
+			let focused = false;
+			let current = terminal;
+			const context = createContext({
+				process: { platform: "win32" },
+				crypto,
+				performance,
+				Bun,
+				__omp_log__: () => {},
+				computer: {
+					windows: async () => [
+						terminal,
+						main,
+						old,
+						...(opened ? [chrome] : []),
+						...(opened && !allowed ? [edge] : []),
+					],
+					apps: {
+						list: async () => [
+							{ pid: 10, path: "C:\\Edge\\msedge.exe" },
+							{ pid: 20, path: "C:\\Chrome\\chrome.exe" },
+						],
+					},
+					focusedWindow: async () => current,
+					window: async (id: string) => {
+						expect(id).toBe(edge.id);
+						return {
+							find: async () => [
+								{ title: "取消", focused: !focused },
+								{ title: "允许", focused },
+							],
+							press: async (key: string, ...options: unknown[]) => {
+								expect(options).toEqual([]);
+								calls.push(key);
+								if (key === "tab") focused = true;
+								if (key === "enter") {
+									expect(focused).toBe(true);
+									allowed = true;
+									current = focus === "browser owner" ? main : unrelated;
+									connected.resolve();
+									throw new Error("InputFailed: foreground changed during takeover");
+								}
+							},
+						};
+					},
+				},
+				__omp_prelude__: async (name: string, params: unknown) => {
+					if (name === "computer") {
+						expect(params).toEqual({
+							action: "call",
+							chain: [
+								{ method: "window", args: ["terminal"] },
+								{ method: "restoreFocus", args: ["main", 10, 30] },
+							],
+						});
+						calls.push("restoreFocus");
+						current = terminal;
+						return {};
+					}
+					const action = field(params, "action");
+					calls.push(String(action));
+					if (action === "resolveNative") {
+						return {
+							details: {
+								value: {
+									kind: "edge-native",
+									endpointLive: true,
+									inspectUrl: "edge://inspect/#remote-debugging",
+								},
+								nativeTimeout: 20,
+							},
+						};
+					}
+					if (action === "targets") {
+						expect(field(params, "timeout")).toBe(20);
+						opened = true;
+						await connected.promise;
+					}
+					return { details: { name: "docs" } };
+				},
+			});
+			runInContext(createBrowserPrelude(makeSession()).javascript, context);
+			const result = runInContext('browser.connectNative({name:"docs"})', context);
+			if (focus === "browser owner") {
+				expect(field(await result, "name")).toBe("docs");
+				expect(calls).toEqual(["resolveNative", "targets", "tab", "enter", "restoreFocus", "open"]);
+				expect(current).toEqual(terminal);
+			} else {
+				await expect(result).rejects.toThrow("foreground changed during takeover");
+				expect(calls).toEqual(["resolveNative", "targets", "tab", "enter"]);
+				expect(current).toEqual(unrelated);
+			}
+		},
+	);
+
 	it("builds handles, chains, markers, and direct values against the shipped VM prelude", async () => {
 		const { calls, displays, context } = recordingFacade();
 		const run = (code: string) => runInContext(code, context);

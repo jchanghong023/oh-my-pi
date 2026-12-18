@@ -4,7 +4,14 @@ import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
 import type { BrowserParams } from "./actions";
 import { normalizeAppArgs } from "./attach";
-import { discoverNativeBrowser, nativeBrowserName, nativeDebugPage } from "./chrome-native-discovery";
+import {
+	discoverNativeBrowser,
+	type NativeApp,
+	nativeBrowserName,
+	nativeDebugPage,
+	windowsDefaultNativeApp,
+	windowsHttpsProgId,
+} from "./chrome-native-discovery";
 import { resolveCmuxKind } from "./cmux/rpc";
 import type { BrowserKind, PuppeteerBrowserKind } from "./registry";
 import { isRelayOnly, resolveRelayEndpoint, selectRelayKind } from "./relay/kind";
@@ -42,6 +49,25 @@ export const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
 export function configuredRelayUrl(session: ToolSession, env: Record<string, string | undefined>): string | undefined {
 	const url = cfgBrowserRelayUrl.get(session.settings);
 	return isRelayOnly(env) ? (env.PI_PANEL_RELAY_URL ?? url) : url;
+}
+
+function nativeLocations(env: Record<string, string | undefined>) {
+	return {
+		home: process.platform === "win32" ? env.USERPROFILE : env.HOME,
+		configHome: env.XDG_CONFIG_HOME || undefined,
+		localAppData: env.LOCALAPPDATA || undefined,
+	};
+}
+
+export async function resolveNativeDefault(
+	locked: NativeApp | undefined,
+	env: Record<string, string | undefined> = process.env,
+	readProgId = windowsHttpsProgId,
+) {
+	const kind = locked ?? windowsDefaultNativeApp(await readProgId());
+	if (!kind) throw new ToolError("The Windows default browser must be Microsoft Edge or Google Chrome.");
+	const endpointLive = (await discoverNativeBrowser(nativeLocations(env), kind)) !== undefined;
+	return { kind, endpointLive, inspectUrl: nativeDebugPage(kind) };
 }
 
 /** Synchronous selection for guidance and installation decisions; does not discover native Chrome. */
@@ -166,14 +192,7 @@ export async function resolveBrowserKind(
 			(session.taskDepth ?? 0) === 0 &&
 			cfgBrowserEnabled.get(session.settings);
 		if (requested || automatic) {
-			const found = await discoverNativeBrowser(
-				{
-					home: process.platform === "win32" ? env.USERPROFILE : env.HOME,
-					configHome: env.XDG_CONFIG_HOME || undefined,
-					localAppData: env.LOCALAPPDATA || undefined,
-				},
-				requested,
-			);
+			const found = await discoverNativeBrowser(nativeLocations(env), requested);
 			if (found)
 				return { kind: "connected", cdpUrl: found.app, native: { endpoint: found.endpoint, retry: !!requested } };
 			if (requested)

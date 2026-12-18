@@ -67,12 +67,24 @@ it("shares a pending Chrome prompt, cancels only the leaving request and never r
 	const endpoint = `ws://127.0.0.1:${server.port}/devtools/browser/secret`;
 	await using _daemon = await browserDaemon(endpoint);
 	const sibling = crypto.randomUUID();
+	const reuseOwner = crypto.randomUUID();
 	const open = (signal?: AbortSignal, retry = false, owner = ownerId) =>
 		acquireBrowser(
 			{ kind: "connected", cdpUrl: "chrome-native", native: { ownerId: owner, endpoint, retry } },
 			{ cwd: process.cwd(), signal },
 		);
 	try {
+		// The no-computer probe must not open a socket: Edge can leave a dialog even after that socket closes.
+		const reuse = acquireBrowser(
+			{
+				kind: "connected",
+				cdpUrl: "chrome-native",
+				native: { ownerId: reuseOwner, endpoint, retry: true, reuseOnly: true },
+			},
+			{ cwd: process.cwd() },
+		);
+		expect(await rejectionOf(reuse)).toBeInstanceOf(Error);
+		expect(prompts).toBe(0);
 		const controller = new AbortController();
 		const first = open(controller.signal);
 		const second = open(undefined, false, sibling);
@@ -94,6 +106,7 @@ it("shares a pending Chrome prompt, cancels only the leaving request and never r
 	} finally {
 		refuse.resolve();
 		releaseNativeChrome(sibling);
+		releaseNativeChrome(reuseOwner);
 		releaseNativeChrome(ownerId);
 	}
 });

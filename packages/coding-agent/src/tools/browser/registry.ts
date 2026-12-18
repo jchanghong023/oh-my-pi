@@ -51,6 +51,7 @@ interface NativeEndpoint {
 	endpoint: string;
 	ownerId?: string;
 	retry: boolean;
+	reuseOnly?: boolean;
 }
 
 export type PuppeteerBrowserKind =
@@ -298,20 +299,32 @@ async function openNativeChrome(
 	try {
 		await loadPuppeteer();
 		signal.throwIfAborted();
-		// Take the lease before waiting for approval so cancellation releases just this caller.
-		const opened = await client.open(
-			{
-				kind: "native-browser",
-				scope: GLOBAL_SCOPE,
-				key: `${app}:${Bun.hash(kind.native.endpoint)}`,
-				params: { app, retry: kind.native.retry },
-				awaitReady: false,
-			},
-			signal,
-		);
-		lease = opened.lease;
-		if (opened.created) onApproval?.(`请在 ${nativeBrowserName(app)} 中确认是否允许 OMP 远程调试。`);
-		const tunnel = await client.attach(opened.unit.id, undefined, signal);
+		const key = `${app}:${Bun.hash(kind.native.endpoint)}`;
+		let unitId: string;
+		if (kind.native.reuseOnly) {
+			// A find-or-start request can leave a Chromium approval dialog after its socket closes.
+			// Attach by id to an already approved unit instead; even a disconnect race can't start another one.
+			const { units } = await client.request({ op: "list", kind: "native-browser", scope: GLOBAL_SCOPE }, signal);
+			const shared = units.find(unit => unit.key === key && unit.state === "ready");
+			if (!shared) throw new ToolError("No authorized native browser connection to reuse.");
+			unitId = shared.id;
+		} else {
+			// Take the lease before waiting for approval so cancellation releases just this caller.
+			const opened = await client.open(
+				{
+					kind: "native-browser",
+					scope: GLOBAL_SCOPE,
+					key,
+					params: { app, retry: kind.native.retry },
+					awaitReady: false,
+				},
+				signal,
+			);
+			lease = opened.lease;
+			if (opened.created) onApproval?.(`请在 ${nativeBrowserName(app)} 中确认是否允许 OMP 远程调试。`);
+			unitId = opened.unit.id;
+		}
+		const tunnel = await client.attach(unitId, undefined, signal);
 		const peer = cdpTunnel(tunnel);
 		const connection = new NativeChromeTransport(peer);
 		transport = connection;

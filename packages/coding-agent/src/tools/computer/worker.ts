@@ -2146,6 +2146,29 @@ class Win extends WindowAccess {
 		await nativeCall(context.signal, () => this.#session.raiseWindow(this.id));
 	}
 
+	/** Return from a dismissed foreground modal only while its known owner still has focus. */
+	async restoreFocus(fromId: string, fromPid: number, originalPid: number): Promise<void> {
+		const context = this.#getContext();
+		guardRun(context, "restoreFocus");
+		refuseForeground(context, "restoreFocus()", "return keyboard focus", "Leave the current window untouched.");
+		validateString(fromId, "restoreFocus(fromId)", { nonEmpty: true });
+		if (!Number.isSafeInteger(fromPid) || !Number.isSafeInteger(originalPid)) {
+			throw new ToolError("restoreFocus() needs the process IDs of the two observed windows.");
+		}
+		const windows = await nativeCall(context.signal, () => this.#session.listWindows());
+		const original = windows.find(win => win.id === this.id && win.pid === originalPid);
+		if (original?.focused) return;
+		if (!original || !windows.some(win => win.focused && win.id === fromId && win.pid === fromPid)) {
+			throw new ToolError("Foreground changed after the dialog closed; the active window was left untouched.");
+		}
+		await nativeCall(context.signal, () => this.#session.raiseWindow(this.id));
+		const restored = (await nativeCall(context.signal, () => this.#session.listWindows())).find(win => win.focused);
+		if (restored?.id !== this.id || restored.pid !== originalPid) {
+			throw new ToolError("The original foreground window did not regain focus.");
+		}
+		context.output.push({ type: "text", text: `Focus returned to ${original.app}.` });
+	}
+
 	ref(ref: string): ElRef {
 		return elementRef(this.#session, this.#getContext, ref);
 	}

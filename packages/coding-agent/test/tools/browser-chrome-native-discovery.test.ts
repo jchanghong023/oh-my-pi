@@ -11,7 +11,7 @@ import {
 	chromiumUserDataDirs,
 	stableBrowserUserDataDir,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/chromium-profiles";
-import { resolveBrowserKind } from "@oh-my-pi/pi-coding-agent/tools/browser/select-kind";
+import { resolveBrowserKind, resolveNativeDefault } from "@oh-my-pi/pi-coding-agent/tools/browser/select-kind";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/registry";
 
 const browserPath = "/devtools/browser/123abc-456def";
@@ -104,6 +104,33 @@ async function chromeFixture() {
 
 const OPEN = { action: "open" } as const;
 const TARGETS = { action: "targets" } as const;
+
+it("locks the system default even with no endpoint, and never chooses a substitute", async () => {
+	const fixture = await chromeFixture();
+	const env = {
+		USERPROFILE: fixture.locations.home,
+		HOME: fixture.locations.home,
+		LOCALAPPDATA: fixture.locations.localAppData,
+	};
+	expect(await resolveNativeDefault(undefined, env, async () => "MSEdgeHTM")).toEqual({
+		kind: "edge-native",
+		endpointLive: false,
+		inspectUrl: "edge://inspect/#remote-debugging",
+	});
+	expect(await resolveNativeDefault(undefined, env, async () => "ChromeHTML")).toEqual({
+		kind: "chrome-native",
+		endpointLive: false,
+		inspectUrl: "chrome://inspect/#remote-debugging",
+	});
+	await fixture.publish();
+	expect(await resolveNativeDefault("edge-native", env, async () => "ChromeHTML")).toMatchObject({
+		kind: "edge-native",
+		endpointLive: false,
+	});
+	expect(String(await rejectionOf(resolveNativeDefault(undefined, env, async () => "FirefoxURL")))).toContain(
+		"default browser must be",
+	);
+});
 
 it.each([
 	["darwin", ["Library", "Application Support", "Microsoft Edge"]],
