@@ -106,7 +106,92 @@ test("intranet authentication rejection fails without sending the turn to a fall
 		const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
 		expect(exitCode).toBe(1);
 		expect(stderr).toMatch(/401|authentication/i);
-		expect(requests).toEqual(["/company/v1/messages"]);
+		expect(requests).toEqual(["/company/v1/chat/completions"]);
+	} finally {
+		proc.kill();
+		await proc.exited;
+	}
+}, 30_000);
+
+test("intranet chat reuses Claude credentials and replays streamed reasoning with the tool result", async () => {
+	using temp = TempDir.createSync("omp-company-chat-");
+	const requests: { path: string; auth: string | null; body: Record<string, unknown> }[] = [];
+	using server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			requests.push({
+				path: new URL(request.url).pathname,
+				auth: request.headers.get("authorization"),
+				body: (await request.json()) as Record<string, unknown>,
+			});
+			const first = requests.length === 1;
+			const deltas = first
+				? [
+						{ role: "assistant", reasoning: "Check file." },
+						{
+							tool_calls: [
+								{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: '{"path":' } },
+							],
+						},
+						{ tool_calls: [{ index: 0, function: { arguments: '"sample.txt"}' } }] },
+					]
+				: [{ role: "assistant", content: "Read complete." }];
+			const choices = [
+				...deltas.map(delta => ({ index: 0, delta, finish_reason: null })),
+				{ index: 0, delta: {}, finish_reason: first ? "tool_calls" : "stop" },
+			];
+			const events = choices.map(choice => `data: ${JSON.stringify({ model: "dsv41", choices: [choice] })}`);
+			return new Response(`${events.join("\n\n")}\n\ndata: [DONE]\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		},
+	});
+	const claudeDir = temp.join("claude");
+	await Bun.write(temp.join("sample.txt"), "fixture-829");
+	await Bun.write(
+		path.join(claudeDir, "settings.json"),
+		JSON.stringify({
+			env: { ANTHROPIC_BASE_URL: `${server.url.origin}/company/v1/`, ANTHROPIC_AUTH_TOKEN: "fixture-token" },
+		}),
+	);
+	const proc = spawnCliWithEnv(
+		temp,
+		{ CLAUDE_CONFIG_DIR: claudeDir, OMP_OFFLINE: "1" },
+		"--tools",
+		"read",
+		"--no-session",
+		"-p",
+		"Read sample.txt.",
+	);
+	try {
+		proc.stdin.end();
+		const [code, stdout, stderr] = await Promise.all([
+			proc.exited,
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+		]);
+		expect(code, stderr).toBe(0);
+		expect(stdout).toContain("Read complete.");
+		expect(requests).toHaveLength(2);
+		for (const request of requests) {
+			expect(request).toMatchObject({
+				path: "/company/v1/chat/completions",
+				auth: "Bearer fixture-token",
+				body: { model: "Deepseek-v4.1-Flash", reasoning_effort: "high", stream: true },
+			});
+			expect(request.body.thinking).toBeUndefined();
+		}
+		expect(requests[1].body.messages).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ role: "assistant", reasoning: "Check file." }),
+				expect.objectContaining({
+					role: "tool",
+					tool_call_id: "call_1",
+					content: expect.stringContaining("fixture-829"),
+				}),
+			]),
+		);
 	} finally {
 		proc.kill();
 		await proc.exited;

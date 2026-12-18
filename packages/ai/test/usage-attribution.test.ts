@@ -51,6 +51,38 @@ describe("OpenAI-compatible usage attribution", () => {
 	});
 
 	it.each([
+		{ cacheWriteField: undefined, cacheWrite: 300, input: 500 },
+		{ cacheWriteField: 250, cacheWrite: 250, input: 550 },
+	])(
+		"counts cache creation once with cache_write_tokens=$cacheWriteField",
+		({ cacheWriteField, cacheWrite, input }) => {
+			const usage = parseChunkUsage(
+				{
+					prompt_tokens: 1_000,
+					completion_tokens: 100,
+					prompt_tokens_details: {
+						cached_tokens: 200,
+						created_cache_tokens: 300,
+						cache_write_tokens: cacheWriteField,
+						multimodal_tokens: 50,
+					},
+					completion_tokens_details: { reasoning_tokens: 40 },
+				},
+				OPENAI_MODEL,
+				undefined,
+			);
+			expect(usage).toMatchObject({
+				input,
+				output: 100,
+				cacheRead: 200,
+				cacheWrite,
+				totalTokens: 1_100,
+				reasoningTokens: 40,
+			});
+		},
+	);
+
+	it.each([
 		[0, 5_500, 500],
 		[5_800, 0, 200],
 		[200, 5_000, 800],

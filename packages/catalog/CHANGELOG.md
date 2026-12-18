@@ -6,6 +6,10 @@
 
 - The built-in Windows Ascend provider now offers `qwen4-35b-a3b` and `glm-5.3-flash`, both with a 200K-token context window.
 
+### Changed
+
+- 内网模型 `Deepseek-v4.1-Flash` 改用 Chat Completions，支持关闭思考及 `low`、`high`、`xhigh`、`max` 四档，默认 `high`。其他内网模型保持原协议和思考档位。
+
 ### Fixed
 
 - 内网模型 Deepseek-v4.1-Flash 和 Qwen3.6-27B-public 的上下文窗口分别扩大到 548,576 和 262,144 token，Qwen3.6-35B-A3B 的窗口下调至网关上限 149,826 token。

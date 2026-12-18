@@ -44,6 +44,7 @@ import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
@@ -2730,7 +2731,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		if (level !== undefined) return level;
 		const roleLevel =
-			!hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel
+			!hasExplicitModel &&
+			!hasThinkingEntry &&
+			defaultRoleSpec.explicitThinkingLevel &&
+			routedModelsAreEqual(selectedModel, defaultRoleSpec.model)
 				? defaultRoleSpec.thinkingLevel
 				: undefined;
 		const presetLevel =

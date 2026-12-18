@@ -20,6 +20,7 @@
 - Explicit stream idle timeouts now floor the tiered first-response budget (the larger value wins) on Anthropic and Codex paths, and OpenAI-compatible providers' internal retries now use the tiered first-response budget per attempt.
 - Spotlight gateway credential selection now scans all saved OAuth logins for a Stencil Cloud issuer instead of giving up on the first non-matching login, and company offline mode refuses default public Spotlight requests.
 - Spotlight credential resolution no longer refreshes or disables unrelated Stencil logins.
+- OpenAI-compatible chat usage now counts cache writes reported as `prompt_tokens_details.created_cache_tokens`.
 - Windows CodeAgent includes gateway-reported reasoning tokens in usage details.
 - Company chat stays on its configured origin.
 - `PI_REQ_DEBUG=1` records CodeAgent HTTP requests and responses in the same way as other providers.

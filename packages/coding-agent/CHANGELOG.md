@@ -71,7 +71,7 @@
 
 ### Changed
 
-- 内网模式下，主对话和任务规划默认改用 `Deepseek-v4.1-Flash`，深度任务（`slow`）仍使用 `GLM-5.3-public`。
+- 内网 `Deepseek-v4.1-Flash` 复用现有 Claude 凭据，改用 OpenAI Chat Completions；主对话默认 `high`，任务规划默认 `xhigh`，深度任务（`slow`）仍使用 `GLM-5.3-public`。
 - 紧凑模式累计连续等待时间，显示后台命令剩余时间、模型和压缩耗时、待答问题数、待批准工具及额度重置倒计时；Bash 有明确记录时汇总嵌套工具调用和文件读写。
 - Automatic context compaction now defaults to 80% of the context window. Set `compaction.thresholdPercent` to `-1` to keep the reserve-based policy.
 - 开启 `/welink on` 后，主模型会收到简短的手机纯文本排版要求，关闭接管后恢复原有格式。

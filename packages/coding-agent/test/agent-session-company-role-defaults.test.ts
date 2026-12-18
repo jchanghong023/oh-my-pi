@@ -8,7 +8,8 @@ import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
-const COMPANY_DEFAULT = "company/Deepseek-v4.1-Flash";
+const COMPANY_FLASH = "company/Deepseek-v4.1-Flash";
+const COMPANY_DEFAULT = `${COMPANY_FLASH}:high`;
 const previousOffline = process.env.OMP_OFFLINE;
 const previousClaudeDir = process.env.CLAUDE_CONFIG_DIR;
 const previousCompanyLane = companyProvider.isCompanyLaneActive();
@@ -93,8 +94,8 @@ it("reports a disabled company provider without abandoning the selected model", 
 		"retry.fallbackChains": { default: ["anthropic/claude-sonnet-4-5"] },
 	});
 	await initializeModelLane(settings);
-	const model = getCompanyChatModels().find(model => `${model.provider}/${model.id}` === COMPANY_DEFAULT);
-	if (!model) throw new Error(`Expected ${COMPANY_DEFAULT} in the company catalog`);
+	const model = getCompanyChatModels().find(model => `${model.provider}/${model.id}` === COMPANY_FLASH);
+	if (!model) throw new Error(`Expected ${COMPANY_FLASH} in the company catalog`);
 	const modelRegistry = new ModelRegistry(h.auth, h.dir.join("models.yml"), { settings });
 	const { session } = h.create({ settings, model, modelRegistry });
 

@@ -494,6 +494,7 @@ type OpenAICompletionsUsageLike = {
 type OpenAICompletionsPromptTokenDetails = {
 	cached_tokens?: unknown;
 	cache_write_tokens?: unknown;
+	created_cache_tokens?: unknown;
 };
 
 type OpenAICompletionsCompletionTokenDetails = {
@@ -2709,7 +2710,10 @@ export function parseChunkUsage(
 		typeof completionTokenDetails?.reasoning_tokens === "number"
 			? completionTokenDetails.reasoning_tokens
 			: outputTokenDetails?.reasoning_tokens;
-	const cacheWriteTokens = promptTokenDetails?.cache_write_tokens;
+	const cacheWriteTokens =
+		typeof promptTokenDetails?.cache_write_tokens === "number"
+			? promptTokenDetails.cache_write_tokens
+			: promptTokenDetails?.created_cache_tokens;
 	const outputTokens = typeof completionTokens === "number" ? completionTokens : 0;
 	// droid CLI parity: the Factory completions route can report prompt-cache
 	// hits only through the `fireworks-cached-prompt-tokens` response header

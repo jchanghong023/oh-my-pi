@@ -407,6 +407,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			contextWindow: 123_456,
 		},
 		{
+			name: "does not apply a different default model's effort to a bare saved model",
+			keyed: ["anthropic"],
+			saved: SONNET,
+			roles: { default: "anthropic/claude-opus-4-5:high" },
+			values: { defaultThinkingLevel: Effort.Low },
+			model: SONNET,
+			thinking: Effort.Low,
+		},
+		{
 			name: "restores role model max selector from extension provider after startup resume",
 			keyed: ["anthropic"],
 			saved: SONNET,

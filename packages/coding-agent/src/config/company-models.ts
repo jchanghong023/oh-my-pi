@@ -27,18 +27,18 @@ export const COMPANY_OFFLINE_CONTEXT_WINDOW = 204_800;
  * role config and explicit CLI model arguments always win.
  */
 export const COMPANY_OFFLINE_ROLE_DEFAULTS: Readonly<Record<string, string>> = {
-	default: "company/Deepseek-v4.1-Flash",
+	default: "company/Deepseek-v4.1-Flash:high",
 	smol: "company/Qwen3.8-27B",
 	tiny: "company/Qwen3.6-35B-A3B",
 	commit: "company/Qwen3.6-35B-A3B",
 	task: "company/Qwen3.8-27B",
 	vision: "company/Qwen3.8-27B",
 	advisor: "company/Qwen3.8-27B",
-	plan: "company/Deepseek-v4.1-Flash",
+	plan: "company/Deepseek-v4.1-Flash:xhigh",
 	slow: "company/GLM-5.3-public",
 };
 
-let chatModels: Model<"anthropic-messages">[] | undefined;
+let chatModels: Model[] | undefined;
 
 /** Prepare the shared offline snapshot before any model registry consumes it. */
 export async function initializeCompanyModelLane(offline: boolean): Promise<string | undefined> {
@@ -78,15 +78,19 @@ export function canUseCompanyModels(settings: Settings): boolean {
 	return getCompanyConfig() !== undefined && !cfgDisabledProviders.get(settings).includes(COMPANY_PROVIDER_ID);
 }
 
-export function getCompanyChatModels(): Model<"anthropic-messages">[] {
+export function getCompanyChatModels(): Model[] {
 	const config = getCompanyConfig();
 	if (!config) return [];
-	return (chatModels ??= seedModels<"anthropic-messages">(COMPANY_PROVIDER_ID).map(spec =>
+	return (chatModels ??= seedModels(COMPANY_PROVIDER_ID).map(spec =>
 		buildModel({
 			...spec,
 			// KDL limits are authoritative; the lane default only fills rows without one.
 			contextWindow: spec.contextWindow ?? COMPANY_OFFLINE_CONTEXT_WINDOW,
-			baseUrl: config.baseUrl,
+			// Chat Completions appends /chat/completions; Messages handles /v1 itself.
+			baseUrl:
+				spec.api === "openai-completions" && !config.baseUrl.endsWith("/v1")
+					? `${config.baseUrl}/v1`
+					: config.baseUrl,
 		}),
 	));
 }

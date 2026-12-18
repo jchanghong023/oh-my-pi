@@ -53,6 +53,8 @@ interface Observation {
 		modelOffline: boolean;
 		eager: string;
 		roles: Record<string, string | undefined>;
+		startupThinking?: string;
+		planThinking?: string;
 		context?: number;
 		credentialReused?: boolean;
 	};
@@ -137,7 +139,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		if (scenario === "expired-deadline") args.push("--max-time", "30");
 		if (fork) args.push("--no-session");
 		if (scenario === "fork-model-offline" || explicit) args.push("--offline");
-		if (explicit) args.push("--model", "company/Qwen3.8-27B");
+		if (explicit) args.push("--model", "company/Qwen3.8-27B:low");
 		const claudeSettings = ${JSON.stringify(path.join(claudeDir, "settings.json"))};
 		const writeClaudeSettings = token => Bun.write(claudeSettings, JSON.stringify({
 			env: {
@@ -150,7 +152,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		const settings = Settings.isolated({
 			autoResume: !fork,
 			modelRoles: explicit
-				? { smol: "company/GLM-5.3-public" }
+				? { smol: "company/GLM-5.3-public", plan: "company/Deepseek-v4.1-Flash:low" }
 				: company ? {} : { default: "resume-fixture/fresh" },
 			...(explicit ? { "task.eager": "default" } : {}),
 			retry: { enabled: false, modelFallback: false }, compaction: { enabled: false },
@@ -208,6 +210,8 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 									const model = resolveRoleChain(role, settings, pool)[0]?.model;
 									return [role, model && model.provider + "/" + model.id];
 								})),
+								startupThinking: session.configuredThinkingLevel(),
+								planThinking: session.resolveRoleModelWithThinking("plan").thinkingLevel,
 								context: session.model?.contextWindow,
 								credentialReused,
 							};
@@ -285,6 +289,8 @@ describe("fork model and delegation startup", () => {
 		expect(result.forkPolicy).toMatchObject({
 			modelOffline: false,
 			eager: "default",
+			startupThinking: "high",
+			planThinking: "xhigh",
 			context: 548_576,
 			credentialReused: true,
 			roles: {
@@ -308,6 +314,8 @@ describe("fork model and delegation startup", () => {
 		expect(result.forkPolicy).toMatchObject({
 			modelOffline: true,
 			eager: "default",
+			startupThinking: "low",
+			planThinking: "low",
 			context: 262_144,
 			roles: {
 				// --model replaces the effective default without rewriting other role selections.
