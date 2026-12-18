@@ -2,6 +2,7 @@
  * Who may call Spotlight, in one place: the auxiliary-model policy gate, clients built on it, and what is known of a
  * session's access without the network. Shaping, `find`, compaction, and `omp spot` all go through these.
  */
+import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
@@ -52,6 +53,7 @@ export interface CreateSpotlightClientOptions {
  */
 export function createSpotlightClient(settings: Settings, options: CreateSpotlightClientOptions = {}): SpotlightClient {
 	const url = effectiveSpotlightUrl(cfgSpotlightUrl.get(settings));
+	const storage = settings.getStorage();
 	return new SpotlightClient({
 		url,
 		model: cfgSpotlightModel.get(settings),
@@ -60,7 +62,8 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 		credentialStorage: options.credentialStorage,
 		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
 		sessionId: options.sessionId,
-		storage: settings.getStorage(),
+		storage,
+		...(storage && { probeLockPath: `${getAgentDbPath(settings.getAgentDir())}.spotlight-access` }),
 	});
 }
 
@@ -71,7 +74,7 @@ export type SpotlightSessionAccess = "granted" | "unknown" | "unavailable";
  * What is known, without hitting the network, of whether Spotlight serves this session:
  * - `unavailable`: {@link spotlightAllowed} forbids it, no credential exists for the configured origin (a dedicated
  *   Cloud key or a validated Cloud login on the public endpoint, `STENCIL_API_KEY` on a gateway), or every available
- *   login was refused by Cloud (403 `waitlisted`/`forbidden`).
+ *   credential was refused (403 `waitlisted`/`forbidden`, or a 402).
  * - `granted`: permitted, and the account's verdict ({@link spotlightAccess}, shared through agent.db) grants it.
  * - `unknown`: permitted and credentialed, but no verdict for the account stands.
  */

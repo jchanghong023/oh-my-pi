@@ -707,11 +707,7 @@ describe("prefix-aware idle compaction routing", () => {
 			url: deniedUrl,
 			timeoutMs: 5_000,
 			credential: { resolve: async () => entitledToken, close() {} } as never,
-			fetch: (async () =>
-				Response.json({
-					answers: { q: { scores: [0.5] } },
-					usage: { input_tokens: 1 },
-				})) as unknown as typeof fetch,
+			fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
 		});
 		await entitled.probeAccess();
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", entitledEnv)).toBe("granted");
@@ -733,11 +729,7 @@ describe("prefix-aware idle compaction routing", () => {
 			timeoutMs: 5_000,
 			credential: { resolve: async () => cloudToken, close() {} } as never,
 			storage: session.settings.getStorage(),
-			fetch: (async () =>
-				Response.json({
-					answers: { q: { scores: [1] } },
-					usage: { input_tokens: 1 },
-				})) as unknown as typeof fetch,
+			fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
 		});
 		await cloudProbe.probeAccess();
 		expect(spotlightSessionAccess(session.settings, cloudAuth, "anthropic", {})).toBe("granted");

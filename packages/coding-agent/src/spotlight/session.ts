@@ -74,7 +74,7 @@ export const SPOTLIGHT_NOTICE_SOURCE = "spotlight";
 export const NO_CREDENTIAL_NOTICE =
 	"No Spotlight credential: ranking is off, and tool output is cut by the unranked fallback rules. For Stencil Cloud, use /login → Stencil or STENCIL_CLOUD_API_KEY. For a custom gateway, set STENCIL_API_KEY to its credential.";
 
-/** The warning a session shows when Stencil Cloud refuses the account Spotlight access (`waitlisted`/`forbidden`). */
+/** The warning a session shows when Stencil Cloud refuses the account Spotlight (403 `waitlisted`/`forbidden`, or a 402). */
 export function accessDeniedNotice(reason: string): string {
 	return `Spotlight ranking is off: ${reason} Tool output is cut by the unranked fallback rules; omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
 }
@@ -197,8 +197,7 @@ export class SpotlightExperiment implements SpotlightSession {
 }
 
 /**
- * Starts the experiment for a session when `spotlight.experiment.enabled`: journals the `spotlight:session` entry
- * and wakes Spotlight, which ranks both shaping and `find`.
+ * Starts the experiment for a session when `spotlight.experiment.enabled` and journals the `spotlight:session` entry.
  */
 export function startSpotlightExperiment(
 	settings: Settings,
@@ -216,7 +215,6 @@ export function startSpotlightExperiment(
 		tools: cfgSpotlightExperimentTools.get(settings),
 	});
 	experiment.log(SPOTLIGHT_ENTRY.session, { ...experiment.sessionEntry() });
-	client.warm();
 	return experiment;
 }
 

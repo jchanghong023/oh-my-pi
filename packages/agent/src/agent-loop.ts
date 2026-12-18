@@ -61,7 +61,7 @@ import {
 	recoverHarmonyToolCall,
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
+import { inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
@@ -93,7 +93,6 @@ import {
 	type ToolResultWithAdditionalContext,
 	transformToolResultMessage,
 } from "./tool-context";
-import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
 import type {
 	AgentContext,
 	AgentEvent,
@@ -161,14 +160,6 @@ const ABORTED: unique symbol = Symbol("agent-loop-aborted");
  * must not spin the loop forever. Resets whenever a turn carries tool calls.
  */
 const MAX_PAUSED_TURN_CONTINUATIONS = 8;
-
-/**
- * Cap on consecutive "tool call failed" nudges for a turn that ended with raw
- * DeepSeek DSML tool-call markup in its text and no structured call. A model
- * that keeps leaking after this many corrections is left to yield. Resets
- * whenever a turn carries tool calls.
- */
-const MAX_DSML_LEAK_NUDGES = 2;
 
 /**
  * Cap on consecutive forced escalations for a single soft tool requirement.
@@ -1508,7 +1499,6 @@ async function runLoopBody(
 		let harmonyRetryAttempt = 0;
 		let harmonyTruncateResumeCount = 0;
 		let pausedTurnContinuations = 0;
-		let dsmlLeakNudges = 0;
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
 		// The host-owned state survives only a gate stop between Agent.prompt calls.
@@ -2093,7 +2083,6 @@ async function runLoopBody(
 
 				if (toolCalls.length > 0) {
 					pausedTurnContinuations = 0;
-					dsmlLeakNudges = 0;
 					// The calls ran, but a paused reply leaves its turn open: the next request continues it.
 					if (hasMoreToolCalls && message.stopDetails?.type === "pause_turn") continuesTurn = true;
 				} else if (
@@ -2110,28 +2099,7 @@ async function runLoopBody(
 					pausedTurnContinuations++;
 					hasMoreToolCalls = true;
 					continuesTurn = true;
-				} else if (
-					!hasMoreToolCalls &&
-					message.stopReason === "stop" &&
-					dsmlLeakMessages.has(message) &&
-					dsmlLeakNudges < MAX_DSML_LEAK_NUDGES
-				) {
-					// DeepSeek wrote its tool call as raw DSML text the healer could not
-					// recover (often missing the opening envelope). The markup was
-					// stripped before commit; without a nudge the loop would yield as if
-					// the model were done, so tell it the call failed and re-sample.
-					const nudge = injectExecutionAdditionalContext(
-						currentContext,
-						newMessages,
-						stream,
-						dsmlToolCallLeakPrompt,
-					);
-					if (nudge) additionalMessages.push(nudge);
-					dsmlLeakNudges++;
-					hasMoreToolCalls = true;
-					continuesTurn = true;
 				}
-
 				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
@@ -2387,10 +2355,12 @@ async function prepareProviderCall(
 	const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
 	// The committed tool head, when the host pinned one for this model: live getters cannot move the prefix.
 	const wire = config.getWireTools?.(model);
-	const ownedDialect: Dialect | undefined = wire
+	// An in-band dialect turns the model's text into calls: only with text tool calls allowed.
+	const configuredDialect: Dialect | undefined = wire
 		? wire.dialect
 		: ((config.getDialect ? config.getDialect(model) : config.dialect) ??
 			resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT));
+	const ownedDialect = config.textToolCalls !== false ? configuredDialect : undefined;
 	if (reportOnly) {
 		// Keep history, but neither use nor mutate the normal tool catalog (including standby definitions).
 		let llmContext: Context = {
@@ -2438,8 +2408,15 @@ async function prepareProviderCall(
 		promptToolWireTools = llmContext.tools;
 		llmContext = {
 			...llmContext,
-			systemPrompt: [...(llmContext.systemPrompt ?? []), renderInbandToolPrompt(promptToolWireTools, ownedDialect)],
-			messages: encodeInbandToolHistory(llmContext.messages, ownedDialect, promptToolWireTools),
+			systemPrompt: inbandSystemPrompt(
+				llmContext.systemPrompt ?? [],
+				renderInbandToolPrompt(promptToolWireTools, ownedDialect),
+				ownedDialect,
+				model,
+			),
+			messages: encodeInbandToolHistory(llmContext.messages, ownedDialect, promptToolWireTools, model),
+			// Defused by the two lines above; the in-band wrapper restores the reply.
+			markupDefused: true,
 			tools: undefined,
 		};
 	}
@@ -2486,7 +2463,6 @@ async function streamAssistantResponse(
 	// per model without touching the shared session `serviceTier`.
 	const effectiveServiceTier = config.getServiceTier ? config.getServiceTier(model) : config.serviceTier;
 	const harmonyMitigationEnabled = !reportOnly && isHarmonyLeakMitigationTarget(model);
-	const dsmlLeakRecoveryEnabled = isDsmlLeakRecoveryTarget(model);
 	const harmonyAbortController = harmonyMitigationEnabled ? new AbortController() : undefined;
 	const requestSignal = harmonyAbortController
 		? signal
@@ -2674,6 +2650,7 @@ async function streamAssistantResponse(
 					ownedDialect,
 					() => promptToolAbortController?.abort(),
 					config.abortOnFabricatedToolResult ?? true,
+					model,
 				);
 			}
 
@@ -2807,13 +2784,16 @@ async function streamAssistantResponse(
 							}
 						}
 						finalMessage = snapshotAssistantMessage(finalMessage);
-						if (dsmlLeakRecoveryEnabled && removeDsmlLeak(finalMessage)) dsmlLeakMessages.add(finalMessage);
 						// Expand inline macros (and any other registered rewrite) on the
 						// finalized message before it reaches the context, the UI, or tool
 						// dispatch — so a single mutation is the source of truth for all three.
 						if (config.transformAssistantMessage) {
-							await config.transformAssistantMessage(finalMessage, requestSignal);
+							await config.transformAssistantMessage(finalMessage, requestSignal, {
+								model,
+								dialect: promptToolWireTools ? ownedDialect : undefined,
+							});
 						}
+						restoreReply(finalMessage, model, promptToolWireTools ? ownedDialect : undefined);
 						if (reportOnly) {
 							if (requestSignal?.aborted) return await finishAbortedStream();
 							finalMessage = sanitizeReportMessage(finalMessage);
@@ -3081,13 +3061,15 @@ async function streamAssistantResponse(
 					}
 				}
 				if (reportOnly) trailing = snapshotAssistantMessage(trailing);
-				const dsmlLeakNudge = dsmlLeakRecoveryEnabled && removeDsmlLeak(trailing);
 				if (config.transformAssistantMessage) {
-					await config.transformAssistantMessage(trailing, requestSignal);
+					await config.transformAssistantMessage(trailing, requestSignal, {
+						model,
+						dialect: promptToolWireTools ? ownedDialect : undefined,
+					});
 				}
 				if (reportOnly && requestSignal?.aborted) return await finishAbortedStream();
+				restoreReply(trailing, model, promptToolWireTools ? ownedDialect : undefined);
 				trailing = reportOnly ? sanitizeReportMessage(trailing) : snapshotAssistantMessage(trailing);
-				if (dsmlLeakNudge) dsmlLeakMessages.add(trailing);
 				const finalToolCallsCanDispatch =
 					!reportOnly &&
 					!requestSignal?.aborted &&
@@ -3175,6 +3157,11 @@ function withoutAssistantToolCallEvent(
 		if (event.partial.content[i]?.type === "toolCall") contentIndex--;
 	}
 	return { ...event, partial, contentIndex };
+}
+
+/** Restore `message`'s visible text once every recovery that reads it has run; a Cursor request is never defused. */
+function restoreReply(message: AssistantMessage, model: Model, dialect: Dialect | undefined): void {
+	if (model.api !== "cursor-agent") restoreReplyText(message, model, dialect);
 }
 
 function retainCompletedToolCalls(
@@ -3376,19 +3363,6 @@ interface PreparedToolCall {
 	blocked?: boolean;
 	blockReason?: string;
 	prepareError?: unknown;
-}
-
-/** Committed assistant messages whose unhealed DSML tool-call markup was stripped; the loop answers them with a failure nudge. */
-const dsmlLeakMessages = new WeakSet<AssistantMessage>();
-
-/**
- * Strip unhealed DSML markup from a finalized turn before anything dispatches
- * or commits it: text, reasoning, and tool-call arguments. Returns whether the
- * turn was a failed text-only call that needs the recovery nudge.
- */
-function removeDsmlLeak(message: AssistantMessage): boolean {
-	const hasToolCall = message.content.some(block => block.type === "toolCall");
-	return removeDsmlToolMarkupLeak(message) && message.stopReason === "stop" && !hasToolCall;
 }
 
 /**

@@ -4,7 +4,7 @@ import * as oauth from "@oh-my-pi/pi-ai/registry/oauth";
 import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
-import { type Gateway, GW_HEADERS, startGateway } from "./helpers/tai7";
+import { type Gateway, type GatewayOptions, GW_HEADERS, startGateway } from "./helpers/tai7";
 
 const REQUEST = {
 	model: "whiskers-latest",
@@ -24,7 +24,7 @@ const client = (models?: string[]): AuthGatewayClient => ({
 	...(models && { models }),
 });
 
-describe("auth-gateway POST /v1/spotlight", () => {
+describe("auth-gateway /v1/spotlight", () => {
 	let gw: Gateway | undefined;
 	let previousCloudKey: string | undefined;
 	let previousCloudUrl: string | undefined;
@@ -42,7 +42,7 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		if (previousCloudUrl === undefined) delete Bun.env.STENCIL_CLOUD_URL;
 		else Bun.env.STENCIL_CLOUD_URL = previousCloudUrl;
 	});
-	const boot = async (options: Parameters<typeof startGateway>[0] = {}) => {
+	const boot = async (options: GatewayOptions = {}) => {
 		gw = await startGateway({
 			keys: { stencil: "private-gateway-key" },
 			upstream: () =>
@@ -79,19 +79,51 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		await withEnv(
 			{ STENCIL_CLOUD_URL: "https://private.example.test/v1/", STENCIL_API_KEY: undefined, OMP_OFFLINE: "1" },
 			async () => {
-				const harness = await boot({ keys: {} });
+				const harness = await boot({
+					keys: {},
+					upstream: call => (call.method === "GET" ? new Response(null, { status: 204 }) : Response.json(REPLY)),
+				});
 				await withEnv({ STENCIL_SPOTLIGHT_URL: `${harness.url}/v1/spotlight` }, async () => {
+					expect((await harness.get("/v1/spotlight")).status).toBe(401);
 					expect((await harness.post("/v1/spotlight", REQUEST)).status).toBe(401);
 					expect(harness.calls).toHaveLength(0);
 					await withEnv({ STENCIL_API_KEY: "deployment-key" }, async () => {
+						expect((await harness.get("/v1/spotlight")).status).toBe(204);
 						expect((await harness.post("/v1/spotlight", REQUEST)).status).toBe(200);
 					});
 					expect(harness.calls).toMatchObject([
-						{ url: "https://private.example.test/v1/spotlight", auth: "Bearer deployment-key" },
+						{ url: "https://private.example.test/v1/spotlight", auth: "Bearer deployment-key", method: "GET" },
+						{ url: "https://private.example.test/v1/spotlight", auth: "Bearer deployment-key", method: "POST" },
 					]);
 				});
 			},
 		);
+	});
+
+	it("checks access under the stencil credential without forwarding a ranking body", async () => {
+		const harness = await boot({ upstream: () => new Response(null, { status: 204 }) });
+		const response = await harness.get("/v1/spotlight");
+
+		expect(response.status).toBe(204);
+		expect(await response.text()).toBe("");
+		expect(response.headers.get("cache-control")).toBe("no-store");
+		expect(harness.calls).toHaveLength(1);
+		const [call] = harness.calls;
+		expect(call).toMatchObject({
+			url: PUBLIC_SPOTLIGHT_URL,
+			method: "GET",
+			auth: "Bearer cloud-key",
+			init: { redirect: "error", tls: { rejectUnauthorized: true } },
+		});
+		expect(call.init?.body).toBeUndefined();
+	});
+
+	it("does not check Cloud access for a client scoped away from the stencil provider", async () => {
+		const harness = await boot({ clients: [client(["mock/granted"])] });
+		const response = await harness.get("/v1/spotlight", { Authorization: `Bearer ${CLIENT_TOKEN}` });
+		expect(response.status).toBe(403);
+		expect(await response.json()).toMatchObject({ error: "forbidden" });
+		expect(harness.calls).toHaveLength(0);
 	});
 
 	it("names the client and session behind the gateway to Cloud, else the gateway itself", async () => {
@@ -211,10 +243,11 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(harness.calls).toHaveLength(0);
 	});
 
-	it("refuses the public cloud under OMP_OFFLINE with the no-credential envelope, without calling Cloud", async () => {
+	it.each(["GET", "POST"])("blocks a public Spotlight %s under OMP_OFFLINE before forwarding", async method => {
 		await withEnv({ OMP_OFFLINE: "1" }, async () => {
 			const harness = await boot();
-			const response = await harness.post("/v1/spotlight", REQUEST);
+			const response =
+				method === "GET" ? await harness.get("/v1/spotlight") : await harness.post("/v1/spotlight", REQUEST);
 
 			expect(response.status).toBe(401);
 			expect(await response.json()).toEqual({
