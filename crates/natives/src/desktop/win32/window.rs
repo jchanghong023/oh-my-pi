@@ -1088,7 +1088,7 @@ pub(super) mod tests {
 
 	/// An ordinary opaque top-level window of class `class`, shown without
 	/// activation in the topmost band above the desktop's other windows.
-	fn window(class: &str, bounds: RECT) -> HWND {
+	pub(in crate::desktop::win32) fn window(class: &str, bounds: RECT) -> HWND {
 		let class = wide(class);
 		// SAFETY: the class name outlives the call; no parent, menu or data.
 		let hwnd = unsafe {
@@ -1151,7 +1151,12 @@ pub(super) mod tests {
 		}
 	}
 
-	const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+	pub(in crate::desktop::win32) const fn rect(
+		left: i32,
+		top: i32,
+		right: i32,
+		bottom: i32,
+	) -> RECT {
 		RECT { left, top, right, bottom }
 	}
 

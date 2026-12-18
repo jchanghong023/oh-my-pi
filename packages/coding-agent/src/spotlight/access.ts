@@ -2,7 +2,6 @@
  * Who may call Spotlight, in one place: the auxiliary-model policy gate, clients built on it, and what is known of a
  * session's access without the network. Shaping, `find`, compaction, and `omp spot` all go through these.
  */
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
@@ -13,7 +12,7 @@ import { cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./set
 
 /**
  * The policy that prevents Spotlight requests to `url`, if any. `models.noSpotlight` / `models.offline` forbid them, except to
- * the default endpoint for a session whose model Stencil itself serves (`sessionProvider` is `stencil`). Company
+ * the public Spotlight endpoint for a session whose model Stencil itself serves (`sessionProvider` is `stencil`). Company
  * offline mode (`OMP_OFFLINE`) also forbids the public cloud origin at every call site, but leaves custom gateways.
  */
 export function spotlightDenialReason(
@@ -22,10 +21,8 @@ export function spotlightDenialReason(
 	url = cfgSpotlightUrl.get(settings),
 ): "OMP_OFFLINE" | "models.noSpotlight" | "models.offline" | undefined {
 	const destination = effectiveSpotlightUrl(url);
-	if (isCompanyOffline() && URL.canParse(destination) && new URL(destination).origin === SPOTLIGHT_CLOUD_ORIGIN) {
-		return "OMP_OFFLINE";
-	}
-	if (destination === DEFAULT_SPOTLIGHT_URL && sessionProvider === "stencil") return undefined;
+	if (isCompanyOffline() && URL.parse(destination)?.origin === SPOTLIGHT_CLOUD_ORIGIN) return "OMP_OFFLINE";
+	if (destination === `${SPOTLIGHT_CLOUD_ORIGIN}/v1/spotlight` && sessionProvider === "stencil") return undefined;
 	if (cfgNoSpotlight.get(settings)) return "models.noSpotlight";
 	if (cfgOffline.get(settings)) return "models.offline";
 	return undefined;
@@ -39,6 +36,8 @@ export function spotlightAllowed(settings: Settings, sessionProvider?: string, u
 export interface CreateSpotlightClientOptions {
 	/** Provider of the session's model, read per request; omitted outside a session. */
 	sessionProvider?: () => string | undefined;
+	/** The agent session id, read per request; omitted outside a session. */
+	sessionId?: () => string | undefined;
 	/** An explicit credential; omit to let the client resolve one for its configured origin. */
 	credential?: StencilCredential;
 	/** Session auth store borrowed by a client-created credential, so it is neither reopened nor closed here. */
@@ -60,6 +59,7 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 		credential: options.credential,
 		credentialStorage: options.credentialStorage,
 		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
+		sessionId: options.sessionId,
 		storage: settings.getStorage(),
 	});
 }
@@ -84,7 +84,7 @@ export function spotlightSessionAccess(
 	const url = effectiveSpotlightUrl(cfgSpotlightUrl.get(settings));
 	if (!spotlightAllowed(settings, sessionProvider, url)) return "unavailable";
 	const storage = settings.getStorage();
-	if (URL.canParse(url) && new URL(url).origin === SPOTLIGHT_CLOUD_ORIGIN) {
+	if (URL.parse(url)?.origin === SPOTLIGHT_CLOUD_ORIGIN) {
 		const tokens = peekStencilAuthTokens(authStorage, env);
 		if (tokens.length === 0) return "unavailable";
 		// Mirror the request resolver: it presents the first login not known to be refused, in stored order. A later

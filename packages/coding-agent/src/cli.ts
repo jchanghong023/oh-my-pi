@@ -61,8 +61,9 @@ import {
 	STATS_ACTIVITY_WORKER_ARG,
 	SESSION_LEASE_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
-	TRANSCRIPT_INDEX_WORKER_ARG,
 	TERMDRAW_WORKER_ARG,
+	TRANSCRIPT_INDEX_WORKER_ARG,
+	WRAPPED_GIF_WORKER_ARG,
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
@@ -200,6 +201,7 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestMnemopiStoreWorker } = await import("./mnemopi/bank");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestJudgmentCacheWorker } = await import("./judgment/cache-worker-client");
+	const { smokeTestWrappedGifWorker } = await import("./wrapped/share");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
@@ -213,6 +215,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestSpotlightWorker();
 		await smokeTestStatsActivityWorker();
 		await smokeTestJudgmentCacheWorker();
+		await smokeTestWrappedGifWorker();
 		await smokeTestTranscriptIndexWorker();
 
 		const statsServer = await startServer(0);
@@ -363,6 +366,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./judgment/cache-worker");
+		return true;
+	}
+	if (arg === WRAPPED_GIF_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./wrapped/gif-worker");
 		return true;
 	}
 	if (arg === STATS_ACTIVITY_WORKER_ARG) {
@@ -679,7 +688,16 @@ export async function runCli(argv: string[]): Promise<void> {
 			commands,
 			metadataHelp: showHelp,
 			onCommandReady: name => {
-				if (name !== "launch" && name !== "join" && name !== "acp") cliLogger?.startRuntimeLogging();
+				// Bare setup enters the same interactive startup as launch and join.
+				if (
+					name === "launch" ||
+					name === "join" ||
+					name === "acp" ||
+					(name === "setup" && resolved.argv.length === 1)
+				) {
+					return;
+				}
+				cliLogger?.startRuntimeLogging();
 			},
 		});
 	} finally {

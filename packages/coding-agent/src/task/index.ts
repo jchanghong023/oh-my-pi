@@ -178,17 +178,23 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		const allowed = new Set(spawnPolicy.allowedAgents);
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
 	}
+	filteredAgents = filteredAgents.filter(agent => !isBundledDeveloperTestAgent(agent));
 	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
-	const renderedAgents = filteredAgents
-		.filter(agent => !isBundledDeveloperTestAgent(agent))
-		.map(agent => ({
+	const renderedAgents = filteredAgents.map(agent => {
+		const configured = configuredAgentModels(
+			agent,
+			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
+			options.settings,
+		);
+		return {
 			name: agent.name,
 			description: agent.description,
-			...configuredAgentModels(
-				agent,
-				Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
-				options.settings,
-			),
+			...configured,
+			// A user-tagged model the spawn still dispatches: it runs or the spawn fails, never the caller's model.
+			pinned:
+				options.sessionAgents.includes(agent) &&
+				configured.models?.length === 1 &&
+				configured.models[0] === agent.model?.[0],
 			readOnly: isReadOnlyAgent(agent),
 			// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
 			// `yield` is internal plumbing, never a capability the spawner routes on.
@@ -196,7 +202,8 @@ function renderDescription(options: TaskDescriptionOptions): string {
 			blocking: agent.blocking === true,
 			// Marked only while `task.structured` is off; with it on, every agent's result is structured.
 			structured: !options.structured && agent.structured === true,
-		}));
+		};
+	});
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
@@ -314,6 +321,12 @@ function validateEffort(effort: TaskEffort | undefined, label: string): string |
 	return `${label} has an invalid \`effort\` value ${JSON.stringify(effort)}. Use "lo", "med", or "hi".`;
 }
 
+/** Reject an unknown `wake` policy on internal/stale-transcript calls that bypass the wire schema. */
+function validateWake(wake: TaskParams["wake"], label: string): string | undefined {
+	if (wake === undefined || wake === "each" || wake === "all") return undefined;
+	return `${label} has an invalid \`wake\` value ${JSON.stringify(wake)}. Use "each" or "all".`;
+}
+
 /**
  * Check a spawn's work: a non-empty `task`, or non-empty `steps`. The wire schema
  * advertises only the one `task.steps` selects, which names the missing field;
@@ -370,11 +383,13 @@ function validateSpawnParams(
 			if (effortError) return effortError;
 			const modelError = validateModel(item, label, settings);
 			if (modelError) return modelError;
+			const wakeError = validateWake(item.wake, label);
+			if (wakeError) return wakeError;
 		}
 		if (typeof params.context !== "string" || params.context.trim() === "") {
 			return "Missing `context`. Provide the shared background for this batch — goal, constraints, and any contract the tasks share.";
 		}
-		return undefined;
+		return validateWake(params.wake, "The call");
 	}
 	if (batchEnabled && params.task === undefined && params.steps === undefined) {
 		return "Missing `tasks`. Provide a `tasks` array (one subagent per item) with a shared `context`.";
@@ -1382,7 +1397,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 		const started: Array<{ agentId: string; jobId: string }> = [];
 		const failedSchedules: string[] = [];
+		// Items whose `wake` (else the call's) is "all" form one wave per call: their
+		// results that land close together deliver as one batch (see AsyncJob.deliveryGroup).
+		// The key is fresh per call: a provider may reuse a tool-call id while an earlier wave is still open.
+		const wave = `wave:${crypto.randomUUID()}`;
+		let waveCount = 0;
 		for (const spawn of asyncSpawns) {
+			const deliveryGroup = (spawn.item.wake ?? params.wake) === "all" ? wave : undefined;
 			try {
 				const jobId = this.#registerSpawnJob({
 					manager,
@@ -1395,8 +1416,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					ircEnabled,
 					buildDetails: buildAsyncDetails,
 					onUpdate,
+					deliveryGroup,
 				});
 				spawn.launch = undefined; // The detached job now owns the reservation.
+				if (deliveryGroup) waveCount += 1;
 				if (started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
 				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
@@ -1447,6 +1470,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentLabel,
 					started,
 					scheduleFailureSummary,
+					waveCount: waveCount > 1 ? waveCount : 0,
 				})
 				.trim();
 		};
@@ -1609,6 +1633,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
+		/** See {@link AsyncJob.deliveryGroup}. */
+		deliveryGroup?: string;
 	}): string {
 		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
 		// A queued job launches (or adopts) its run when it starts; until then
@@ -1653,6 +1679,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// polling row reflects the resolved model, reasoning level,
 						// and running counters without reverting the "running"
 						// status back to the subagent's initial "pending" snapshot.
+						progress.description = nextProgress.description ?? progress.description;
 						progress.modelRole = nextProgress.modelRole ?? progress.modelRole;
 						progress.resolvedModel = nextProgress.resolvedModel;
 						progress.resolvedModelIdentity = nextProgress.resolvedModelIdentity;
@@ -1763,6 +1790,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.extractedToolData = singleResult?.extractedToolData;
 					progress.retryFailure = singleResult?.retryFailure;
 					progress.retryState = undefined;
+					progress.description = singleResult?.description ?? progress.description;
 					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
 					progress.advisor = singleResult?.advisor ?? progress.advisor;
 					progress.resolvedModelRoute = singleResult?.resolvedModelRoute ?? progress.resolvedModelRoute;
@@ -1806,6 +1834,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				agentId,
 				queued: true,
 				ownerId: this.session.getAgentId?.() ?? undefined,
+				deliveryGroup: options.deliveryGroup,
 				widgetInputs: createTaskWidgetInputs({
 					manager,
 					agentId,

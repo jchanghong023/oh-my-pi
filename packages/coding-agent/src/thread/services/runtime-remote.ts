@@ -71,6 +71,7 @@ export type AgentStorageProtocol = {
 	getFreeCooldowns: RpcMethod<[], Map<string, number>>;
 	setFreeCooldown: RpcMethod<[id: string, until: number], void>;
 	claimNotice: RpcMethod<[key: string, expiresAtMs: number], boolean>;
+	noticeClaimed: RpcMethod<[key: string], boolean>;
 };
 
 /**
@@ -285,6 +286,7 @@ export class RemoteAgentStorage
 		getFreeCooldowns: "callSync",
 		setFreeCooldown: "notify",
 		claimNotice: "callSync",
+		noticeClaimed: "callSync",
 	})
 	implements AgentStorageApi
 {

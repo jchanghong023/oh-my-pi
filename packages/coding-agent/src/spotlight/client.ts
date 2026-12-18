@@ -1,18 +1,26 @@
 import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
 import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
-import { isRecord, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL, MAX_SPOTLIGHT_BODY_BYTES } from "@oh-my-pi/pi-wire";
+import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
+import { STENCIL_SPOTLIGHT_MODELS, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
+import {
+	MAX_SPOTLIGHT_BODY_BYTES,
+	STENCIL_CLIENT_HEADER,
+	STENCIL_SESSION_HEADER,
+	STREAM_AUTH_PROVIDER,
+} from "@oh-my-pi/pi-wire";
 import type { AgentStorageApi } from "../session/agent-storage";
 import type { AuthStorage } from "../session/auth-storage";
 import { StencilCredential } from "../stencil/credential";
-import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
+import type { SpotlightThinking } from "./types";
 
-export const SPOTLIGHT_CLOUD_ORIGIN = new URL(DEFAULT_SPOTLIGHT_URL).origin;
+/** The fixed public origin; a configured deployment never inherits its credentials. */
+export const SPOTLIGHT_CLOUD_ORIGIN = new URL(providerBaseUrl(STREAM_AUTH_PROVIDER)!).origin;
 
-/** The destination a client actually uses: blank or whitespace-only values fall back to the public service. */
+/** The destination a client actually uses; blank values use the configured Stencil Cloud deployment. */
 export function effectiveSpotlightUrl(url?: string): string {
-	return url?.trim() || DEFAULT_SPOTLIGHT_URL;
+	return url?.trim() || stencilCloudUrl("/v1/spotlight");
 }
 
 /** How long a warm-up request may take. */
@@ -222,6 +230,8 @@ export interface SpotlightClientOptions {
 	credentialStorage?: AuthStorage;
 	/** Whether this request is permitted by the active session's auxiliary-model policy. */
 	allowRequest?: () => boolean;
+	/** The agent session id sent with each request, read per request; omitted outside a session. */
+	sessionId?: () => string | undefined;
 	fetch?: typeof fetch;
 	/** agent.db, where access verdicts ({@link spotlightAccess}) are shared by every omp process; omitted: this one's. */
 	storage?: AgentStorageApi | null;
@@ -241,6 +251,7 @@ export class SpotlightClient {
 	#ownsCredential: boolean;
 	#fetch: typeof fetch;
 	#allowRequest: () => boolean;
+	#sessionId: (() => string | undefined) | undefined;
 	#storage: AgentStorageApi | null | undefined;
 	/** The {@link warm} or {@link probeAccess} request in flight. */
 	#pinging?: Promise<void>;
@@ -259,15 +270,16 @@ export class SpotlightClient {
 
 	constructor(options: SpotlightClientOptions) {
 		this.url = effectiveSpotlightUrl(options.url);
-		this.model = options.model || DEFAULT_SPOTLIGHT_MODEL;
+		this.model = options.model || STENCIL_SPOTLIGHT_MODELS[0];
 		this.#timeoutMs = options.timeoutMs;
-		this.#cloud = URL.canParse(this.url) && new URL(this.url).origin === SPOTLIGHT_CLOUD_ORIGIN;
+		this.#cloud = URL.parse(this.url)?.origin === SPOTLIGHT_CLOUD_ORIGIN;
 		this.#credential =
 			options.credential ??
 			new StencilCredential(this.#cloud ? "spotlight-cloud" : "spotlight-gateway", options.credentialStorage);
 		this.#ownsCredential = options.credential === undefined;
 		this.#fetch = options.fetch ?? fetch;
 		this.#allowRequest = options.allowRequest ?? (() => true);
+		this.#sessionId = options.sessionId;
 		this.#storage = options.storage;
 	}
 
@@ -376,6 +388,7 @@ export class SpotlightClient {
 				requestSignal.throwIfAborted();
 				if (compressed.byteLength < size) body = compressed;
 			}
+			const sessionId = this.#sessionId?.();
 			response = await this.#fetch(this.url, {
 				method: "POST",
 				redirect: "error",
@@ -385,6 +398,8 @@ export class SpotlightClient {
 					"content-type": "application/json",
 					...(typeof body !== "string" && { "content-encoding": "zstd" }),
 					"user-agent": USER_AGENT,
+					[STENCIL_CLIENT_HEADER]: CLIENT_IDENTITY,
+					...(sessionId && { [STENCIL_SESSION_HEADER]: sessionId }),
 				},
 				body,
 				signal: requestSignal,

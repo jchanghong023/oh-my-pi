@@ -1,14 +1,15 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_SPOTLIGHT_URL, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
+import { STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { Settings } from "../../src/config/settings";
 import type { AgentStorageApi } from "../../src/session/agent-storage";
 import { AuthStorage, SqliteAuthCredentialStore } from "../../src/session/auth-storage";
 import { spotlightSessionAccess } from "../../src/spotlight/access";
-import { SpotlightClient } from "../../src/spotlight/client";
+import { SPOTLIGHT_CLOUD_ORIGIN, SpotlightClient } from "../../src/spotlight/client";
 import { peekStencilAuth } from "../../src/stencil/credential";
 
 const CLOUD_ISSUER = "https://auth.stencil.so";
+const CLOUD_SPOTLIGHT_URL = `${SPOTLIGHT_CLOUD_ORIGIN}/v1/spotlight`;
 
 /** A structurally valid, unsigned JWT so the preflight can read its `iss`/`sub` claims. */
 function jwt(iss: string, sub: string): string {
@@ -88,6 +89,7 @@ describe("Spotlight Cloud credential preflight", () => {
 		try {
 			// Record the first login's refusal at the same endpoint and in the same verdict cache the request uses.
 			await new SpotlightClient({
+				url: CLOUD_SPOTLIGHT_URL,
 				timeoutMs: 1_000,
 				credential: { resolve: async () => refused, close() {} } as never,
 				storage,
@@ -99,6 +101,7 @@ describe("Spotlight Cloud credential preflight", () => {
 			}).probeAccess();
 			const seen: string[] = [];
 			const client = new SpotlightClient({
+				url: CLOUD_SPOTLIGHT_URL,
 				timeoutMs: 1_000,
 				credentialStorage: auth,
 				storage,
@@ -127,7 +130,7 @@ describe("Spotlight Cloud credential preflight", () => {
 			getCache: (key: string) => cache.get(key) ?? null,
 			setCache: (key: string, value: string) => void cache.set(key, value),
 		} as unknown as AgentStorageApi;
-		const settings = Settings.isolated({ "spotlight.url": DEFAULT_SPOTLIGHT_URL }, { storage });
+		const settings = Settings.isolated({ "spotlight.url": CLOUD_SPOTLIGHT_URL }, { storage });
 		const savedKey = Bun.env.STENCIL_CLOUD_API_KEY;
 		const savedIssuer = Bun.env.STENCIL_AUTH_URL;
 		delete Bun.env.STENCIL_CLOUD_API_KEY;
@@ -135,6 +138,7 @@ describe("Spotlight Cloud credential preflight", () => {
 		try {
 			// Only the later login is known to work; the first has no verdict yet.
 			await new SpotlightClient({
+				url: CLOUD_SPOTLIGHT_URL,
 				timeoutMs: 1_000,
 				credential: { resolve: async () => grantedToken, close() {} } as never,
 				storage,
@@ -148,6 +152,7 @@ describe("Spotlight Cloud credential preflight", () => {
 			expect(spotlightSessionAccess(settings, auth, "anthropic", {})).toBe("unknown");
 			const seen: string[] = [];
 			const client = new SpotlightClient({
+				url: CLOUD_SPOTLIGHT_URL,
 				timeoutMs: 1_000,
 				credentialStorage: auth,
 				storage,
@@ -177,10 +182,11 @@ describe("Spotlight Cloud credential preflight", () => {
 			getCache: (key: string) => cache.get(key) ?? null,
 			setCache: (key: string, value: string) => void cache.set(key, value),
 		} as unknown as AgentStorageApi;
-		const settings = Settings.isolated({ "spotlight.url": DEFAULT_SPOTLIGHT_URL }, { storage });
+		const settings = Settings.isolated({ "spotlight.url": CLOUD_SPOTLIGHT_URL }, { storage });
 		const credential = (token: string) => ({ resolve: async () => token, close() {} }) as never;
 		try {
 			const denied = new SpotlightClient({
+				url: CLOUD_SPOTLIGHT_URL,
 				timeoutMs: 1_000,
 				credential: credential(refused),
 				storage,
@@ -194,6 +200,7 @@ describe("Spotlight Cloud credential preflight", () => {
 			// The refused login must not hide the second, whose verdict is still open.
 			expect(spotlightSessionAccess(settings, auth, "anthropic", {})).toBe("unknown");
 			const granted = new SpotlightClient({
+				url: CLOUD_SPOTLIGHT_URL,
 				timeoutMs: 1_000,
 				credential: credential(usable),
 				storage,

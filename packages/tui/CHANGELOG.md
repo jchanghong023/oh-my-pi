@@ -11,6 +11,13 @@
 - Escape now closes open panels even when a terminal cursor position reply arrives immediately after the keypress.
 - Long lines wrap faster when opening or resizing the `/annotate` dialog.
 
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Overlays can anchor directly to a node, even in another region, using `anchor={{ node, side }}`. In Tern, an overlay child keyed `end` appears at the end of the title row.
+- Editors and inputs now emit a `hold` UI event and call `onHold` when TSP reports a held key listed in the component’s `hold` prop.
+
 ## [19.7.0] - 2026-12-15
 
 ### Added

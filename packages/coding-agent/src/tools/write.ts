@@ -780,8 +780,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const displayPath = target ? path : formatPathRelativeToCwd(absolutePath, this.session.cwd);
 
 			const existing = await fs.stat(absolutePath).catch(() => undefined);
-			if (target && existing?.isDirectory()) {
-				throw new ToolError(`${target.url.protocol}// URL must resolve to a file: ${path}`);
+			if (existing?.isDirectory()) {
+				if (target) throw new ToolError(`${target.url.protocol}// URL must resolve to a file: ${path}`);
+				throw new ToolError(`Cannot write '${displayPath}': target is a directory.`);
 			}
 			const kind = existing && specialFileKind(existing);
 			if (kind) {
@@ -885,6 +886,15 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					...batchRequest,
 					formattedWrites,
 					writePreview: text => ({ toolCallId, resolvedPath: absolutePath, filePreview: filePreview(text) }),
+					onFormatted: (formattedFrom, formatted) => {
+						if (!before) return;
+						this.session.recordFileChange?.({
+							path: absolutePath,
+							tool: "write",
+							before: formattedFrom,
+							after: formatted,
+						});
+					},
 				},
 				dst => deferred?.begin(dst),
 				async committed => {

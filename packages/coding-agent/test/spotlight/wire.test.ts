@@ -5,12 +5,14 @@ import * as path from "node:path";
 import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { createSpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient, spotlightAccess } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
 import { buildCallContext, callSummary } from "@oh-my-pi/pi-coding-agent/spotlight/context";
@@ -30,9 +32,10 @@ import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-m
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
+
+const PUBLIC_SPOTLIGHT_URL = `${providerBaseUrl("stencil")}/v1/spotlight`;
 
 const tmpDirs: string[] = [];
 
@@ -116,6 +119,7 @@ async function scoreOnce(client: SpotlightClient) {
 
 it("uses distinct credentials for the fixed Spotlight origin and an explicit gateway", async () => {
 	const cloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
+	const cloudUrl = Bun.env.STENCIL_CLOUD_URL;
 	const genericKey = Bun.env.STENCIL_API_KEY;
 	const sent: [string, string | null][] = [];
 	const reply = fakeSpotlight({ score: () => 0.5 });
@@ -124,22 +128,29 @@ it("uses distinct credentials for the fixed Spotlight origin and an explicit gat
 		return reply(input, init);
 	}) as typeof fetch;
 	const gatewayUrl = "https://gateway.test/v1/spotlight";
-	const cloud = new SpotlightClient({ timeoutMs: 2_000, fetch: capture });
+	const cloud = new SpotlightClient({ url: PUBLIC_SPOTLIGHT_URL, timeoutMs: 2_000, fetch: capture });
+	Bun.env.STENCIL_CLOUD_URL = "https://deployment.test";
+	const deployment = new SpotlightClient({ url: "  ", timeoutMs: 2_000, fetch: capture });
 	const gateway = new SpotlightClient({ url: gatewayUrl, timeoutMs: 2_000, fetch: capture });
 	try {
 		Bun.env.STENCIL_CLOUD_API_KEY = "public-spotlight-key";
 		Bun.env.STENCIL_API_KEY = "private-gateway-key";
 		expect((await scoreOnce(cloud)).scores).toEqual([0.5]);
+		expect((await scoreOnce(deployment)).scores).toEqual([0.5]);
 		expect((await scoreOnce(gateway)).scores).toEqual([0.5]);
 		expect(sent).toEqual([
-			[DEFAULT_SPOTLIGHT_URL, "Bearer public-spotlight-key"],
+			[PUBLIC_SPOTLIGHT_URL, "Bearer public-spotlight-key"],
+			["https://deployment.test/v1/spotlight", "Bearer private-gateway-key"],
 			[gatewayUrl, "Bearer private-gateway-key"],
 		]);
 	} finally {
 		cloud.close();
+		deployment.close();
 		gateway.close();
 		if (cloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
 		else Bun.env.STENCIL_CLOUD_API_KEY = cloudKey;
+		if (cloudUrl === undefined) delete Bun.env.STENCIL_CLOUD_URL;
+		else Bun.env.STENCIL_CLOUD_URL = cloudUrl;
 		if (genericKey === undefined) delete Bun.env.STENCIL_API_KEY;
 		else Bun.env.STENCIL_API_KEY = genericKey;
 	}
@@ -399,9 +410,24 @@ describe("spotlight shaping hooks", () => {
 });
 
 describe("Spotlight request transport", () => {
+	it.each([undefined, "whiskers-1.0.0", "local-ranker"])("sends the configured Spotlight model %s", async model => {
+		const url = "http://spotlight.test/v1/spotlight";
+		const settings = Settings.isolated({ "spotlight.url": url, ...(model && { "spotlight.model": model }) });
+		const credential = new StencilCredential();
+		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch((input, init) => {
+				expect(String(input)).toBe(url);
+				expect(JSON.parse(requestBodyText(init)!).model).toBe(model ?? "whiskers-latest");
+				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+			}),
+		);
+		const client = createSpotlightClient(settings, { credential });
+		await client.rank({ state: {}, source: "read", items: ["x"], questions: { q: "?" } });
+	});
 	it.each([
 		{ name: "plain", item: "🔭", encoding: null, url: "http://spotlight.test/v1/spotlight" },
-		{ name: "zstd", item: "🔭\t星\n".repeat(130_000), encoding: "zstd", url: DEFAULT_SPOTLIGHT_URL },
+		{ name: "zstd", item: "🔭\t星\n".repeat(130_000), encoding: "zstd", url: PUBLIC_SPOTLIGHT_URL },
 	])("round-trips $name Unicode JSON with the original bearer", async ({ item, encoding, url }) => {
 		const client = spotlightClient(
 			asGlobalFetch((_url, init) => {
@@ -439,6 +465,35 @@ describe("Spotlight request transport", () => {
 		expect((await client.rank({ state: {}, source: "read", items: [item], questions: { q: "?" } })).scores).toEqual({
 			q: [1],
 		});
+	});
+
+	it("names omp and the live session on each ranking, and no session outside one", async () => {
+		const sent: Headers[] = [];
+		const credential = new StencilCredential();
+		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
+		let sessionId: string | undefined = "session-1";
+		const client = new SpotlightClient({
+			url: "http://spotlight.test/v1/spotlight",
+			timeoutMs: 2_000,
+			credential,
+			sessionId: () => sessionId,
+			fetch: asGlobalFetch((_url, init) => {
+				sent.push(new Headers(init?.headers));
+				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+			}),
+		});
+		const rank = () => client.rank({ state: {}, source: "read", items: ["x"], questions: { q: "?" } });
+		await rank();
+		sessionId = "session-2";
+		await rank();
+		sessionId = undefined;
+		await rank();
+		expect(sent.map(headers => headers.get("x-stencil-client"))).toEqual([
+			CLIENT_IDENTITY,
+			CLIENT_IDENTITY,
+			CLIENT_IDENTITY,
+		]);
+		expect(sent.map(headers => headers.get("x-session-id"))).toEqual(["session-1", "session-2", null]);
 	});
 
 	it("does not upload a large request after caller cancellation", async () => {
@@ -719,7 +774,7 @@ describe("spotlight holdout", () => {
 });
 
 describe("spotlight whole reads", () => {
-	it("shows short Markdown, instruction docs, and bounded/raw ranges up to ~3k chars whole, but cuts wider ranges, wide :raw, and long docs", async () => {
+	it("shows short Markdown, instruction docs, bounded ranges up to ~3k chars and :raw up to ~12k whole, but cuts wider ranges and long docs", async () => {
 		const shaped = await experimentSession(undefined, {}, { scoreFree: 1 });
 		const plain = await plainSession();
 		// Every line is past the 400-character cap a cut read applies; any range of a few of them is past ~3k.
@@ -743,18 +798,12 @@ describe("spotlight whole reads", () => {
 			"narrow.ts:1-10,20-30",
 			"narrow.ts:raw:5-40",
 			"wide.ts:raw:5-5",
+			"wide.ts:raw:5-15",
 			"narrow.ts:-20",
 		]) {
 			expect(await read(shaped, target)).toBe(await read(plain, target));
 		}
-		for (const target of [
-			"wide.md",
-			"wide.ts:5-40",
-			"wide.ts:1-10,20-30",
-			"wide.ts:raw:5-40",
-			"wide.ts:-20",
-			"wide.ts:5-",
-		]) {
+		for (const target of ["wide.md", "wide.ts:5-40", "wide.ts:1-10,20-30", "wide.ts:-20", "wide.ts:5-"]) {
 			expect(await read(shaped, target)).not.toBe(await read(plain, target));
 		}
 	});
@@ -790,31 +839,33 @@ describe("spotlight raw reads and path lists", () => {
 		return { shaped, plain };
 	}
 
-	it("returns short and single-line `:raw` reads verbatim, but shapes wide multi-line local `:raw` without capping line width", async () => {
+	it("returns `:raw` reads exactly up to ~12k chars and single-line ones at any size, and a wider multi-line one as its verbatim head", async () => {
 		const { shaped, plain } = await sessions();
 		const tool = new ReadTool(shaped.session);
+		const plainRead = async (path: string) => resultText(await new ReadTool(plain.session).execute("p", { path }));
 
-		// Short `:raw` (≤3k) and single-line wide `:raw:N-N` bypass shaping completely.
-		const shortRaw = await tool.execute("r1", { path: "narrow.ts:5-40:raw" });
-		const plainShort = await new ReadTool(plain.session).execute("r1", { path: "narrow.ts:5-40:raw" });
-		expect(resultText(shortRaw)).toBe(resultText(plainShort));
+		// Short, mid-size (11 rows of ~620 chars) and single-line wide `:raw` reads come back exactly as read.
+		for (const [id, path] of [
+			["r1", "narrow.ts:5-40:raw"],
+			["r2", "wide.ts:raw:5-15"],
+			["r3", "wide.ts:raw:5-5"],
+		]) {
+			expect(resultText(await tool.execute(id, { path }))).toBe(await plainRead(path));
+		}
 
-		const oneLine = await tool.execute("r2", { path: "wide.ts:raw:5-5" });
-		const plainOneLine = await new ReadTool(plain.session).execute("r2", { path: "wide.ts:raw:5-5" });
-		expect(resultText(oneLine)).toBe(resultText(plainOneLine));
-
-		// Wide multi-line local `:raw` (>3k) is windowed (not outlined or column-capped).
-		const wideRaw = await tool.execute("r3", { path: "wide.ts:raw" });
-		const wideText = resultText(wideRaw);
-		expect(wideText.length).toBeLessThan(WIDE.length);
-		expect(wideText).toContain(`const row0 = "${"0".repeat(600)}";`);
-		expect(wideText).not.toContain("chars: line");
+		// Multi-line local `:raw` past ~12k shows its first 14 rows verbatim (6,169 chars for rows 0-9, 1,218 each
+		// after) out of the 46 the read's page held, and names the next range that fits; that range comes back exact.
+		const wideText = resultText(await tool.execute("r4", { path: "wide.ts:raw" }));
+		expect(wideText.trimEnd()).toBe(
+			`${WIDE.split("\n").slice(0, 14).join("\n")}\n[:raw truncated at 12000 chars: lines 1-14 of 1-46 shown verbatim. Read on with wide.ts:15-23:raw.]`,
+		);
+		expect(resultText(await tool.execute("r5", { path: "wide.ts:15-23:raw" }))).toBe(
+			await plainRead("wide.ts:15-23:raw"),
+		);
 
 		const journal = entries(shaped.manager, SPOTLIGHT_ENTRY.shape);
-		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads ?? 0)).toEqual([1, 1, 0]);
-		expect(journal[2]?.steps).toContain("window");
-		expect(journal[2]?.steps).not.toContain("lines");
-		expect(journal[2]?.steps).not.toContain("outline");
+		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads ?? 0)).toEqual([1, 1, 1, 1, 1]);
+		expect(journal.map(entry => entry.steps)).toEqual([["none"], ["none"], ["none"], ["raw-truncated"], ["none"]]);
 	});
 
 	it("returns a URL `:raw` read's fetched bytes", async () => {
@@ -1377,6 +1428,30 @@ describe("spotlight shaping of any tool", () => {
 		// The last row stays, as the last line of any changed output does.
 		expect(resultText(result)).toMatch(/^↺ :2-10\n {2}24: /m);
 		expect(resultText(result).length).toBeLessThan(text.length / 2);
+	});
+
+	it("collapses what a call wrote only in its own result: a later view of the written file comes back whole", async () => {
+		const run = await experimentSession(ranked());
+		const plan = Array.from({ length: 20 }, (_, i) => `- step ${i + 1}: move ledger shard ${i} behind the edit gate`);
+		const write = { command: `cat > plan.md <<'EOF'\n${plan.join("\n")}\nEOF\ncat plan.md` };
+		const view = { command: "cat plan.md" };
+		const context: Message[] = [
+			{ role: "user", content: "write the plan", timestamp: 0 },
+			{ role: "assistant", content: [{ type: "toolCall", id: "b1", name: "bash", arguments: write }], timestamp: 0 },
+		] as unknown as Message[];
+		run.session.getContextMessages = () => context;
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(plan.join("\n")));
+		const bash = new BashTool(run.session);
+
+		const echo = await bash.execute("b1", write);
+		expect(resultText(echo)).toContain("↺ :");
+
+		context.push(shown("b1", echo), {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "b2", name: "bash", arguments: view }],
+			timestamp: 0,
+		} as unknown as Message);
+		expect(resultText(await bash.execute("b2", view))).toBe(plan.join("\n"));
 	});
 
 	it("collapses a repeated command after an intervening edit, even when the edit echoed the same rows", async () => {

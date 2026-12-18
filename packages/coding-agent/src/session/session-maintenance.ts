@@ -1485,6 +1485,7 @@ export class SessionMaintenance {
 	#spotlightClient(): SpotlightClient {
 		return createSpotlightClient(this.#host.settings, {
 			sessionProvider: () => this.#model?.provider,
+			sessionId: () => this.#host.sessionManager.getSessionId(),
 			credentialStorage: this.#host.modelRegistry.authStorage,
 			timeoutMs: 30_000,
 		});

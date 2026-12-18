@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { type AuthGatewayClient, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import * as oauth from "@oh-my-pi/pi-ai/registry/oauth";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
+import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import { type Gateway, GW_HEADERS, startGateway } from "./helpers/tai7";
 
@@ -15,6 +16,7 @@ const REQUEST = {
 };
 const REPLY = { answers: { q: { scores: [0.1, 0.9] } }, usage: { input_tokens: 42 } };
 
+const PUBLIC_SPOTLIGHT_URL = `${providerBaseUrl("stencil")}/v1/spotlight`;
 const CLIENT_TOKEN = "client-token";
 const client = (models?: string[]): AuthGatewayClient => ({
 	name: "ci",
@@ -25,15 +27,20 @@ const client = (models?: string[]): AuthGatewayClient => ({
 describe("auth-gateway POST /v1/spotlight", () => {
 	let gw: Gateway | undefined;
 	let previousCloudKey: string | undefined;
+	let previousCloudUrl: string | undefined;
 	beforeEach(() => {
 		previousCloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
+		previousCloudUrl = Bun.env.STENCIL_CLOUD_URL;
 		Bun.env.STENCIL_CLOUD_API_KEY = "cloud-key";
+		delete Bun.env.STENCIL_CLOUD_URL;
 	});
 	afterEach(async () => {
 		await gw?.close();
 		gw = undefined;
 		if (previousCloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
 		else Bun.env.STENCIL_CLOUD_API_KEY = previousCloudKey;
+		if (previousCloudUrl === undefined) delete Bun.env.STENCIL_CLOUD_URL;
+		else Bun.env.STENCIL_CLOUD_URL = previousCloudUrl;
 	});
 	const boot = async (options: Parameters<typeof startGateway>[0] = {}) => {
 		gw = await startGateway({
@@ -60,8 +67,46 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(response.headers.get("stencil-cost-usd")).toBe("0.0007");
 		expect(response.headers.get("x-request-id")).toBe("cloud-req-1");
 		expect(harness.calls).toHaveLength(1);
-		expect(harness.calls[0]).toMatchObject({ url: DEFAULT_SPOTLIGHT_URL, method: "POST", json: REQUEST });
-		expect(harness.calls[0]?.auth).toBe("Bearer cloud-key");
+		expect(harness.calls[0]).toMatchObject({
+			url: PUBLIC_SPOTLIGHT_URL,
+			method: "POST",
+			json: REQUEST,
+			auth: "Bearer cloud-key",
+		});
+	});
+
+	it("requires an explicit key for a private deployment and ignores the client-side Spotlight URL", async () => {
+		await withEnv(
+			{ STENCIL_CLOUD_URL: "https://private.example.test/v1/", STENCIL_API_KEY: undefined, OMP_OFFLINE: "1" },
+			async () => {
+				const harness = await boot({ keys: {} });
+				await withEnv({ STENCIL_SPOTLIGHT_URL: `${harness.url}/v1/spotlight` }, async () => {
+					expect((await harness.post("/v1/spotlight", REQUEST)).status).toBe(401);
+					expect(harness.calls).toHaveLength(0);
+					await withEnv({ STENCIL_API_KEY: "deployment-key" }, async () => {
+						expect((await harness.post("/v1/spotlight", REQUEST)).status).toBe(200);
+					});
+					expect(harness.calls).toMatchObject([
+						{ url: "https://private.example.test/v1/spotlight", auth: "Bearer deployment-key" },
+					]);
+				});
+			},
+		);
+	});
+
+	it("names the client and session behind the gateway to Cloud, else the gateway itself", async () => {
+		const harness = await boot();
+		await harness.post("/v1/spotlight", REQUEST, {
+			"X-Stencil-Client": "tern/2.1.0 (darwin-arm64)",
+			"X-Session-ID": "session-1",
+		});
+		await harness.post("/v1/spotlight", REQUEST);
+
+		expect(harness.calls.map(call => call.headers.get("x-stencil-client"))).toEqual([
+			"tern/2.1.0 (darwin-arm64)",
+			CLIENT_IDENTITY,
+		]);
+		expect(harness.calls.map(call => call.headers.get("x-session-id"))).toEqual(["session-1", null]);
 	});
 
 	it("relays Cloud's refusal with its status, error code and backoff hint", async () => {
@@ -288,7 +333,7 @@ describe("auth-gateway POST /v1/spotlight", () => {
 					if (status === 200) {
 						expect(harness.calls).toMatchObject([
 							{
-								url: DEFAULT_SPOTLIGHT_URL,
+								url: PUBLIC_SPOTLIGHT_URL,
 								auth: `Bearer ${access}`,
 								init: { redirect: "error", tls: { rejectUnauthorized: true } },
 							},
