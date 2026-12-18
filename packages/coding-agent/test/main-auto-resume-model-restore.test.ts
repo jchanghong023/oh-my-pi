@@ -281,15 +281,15 @@ describe("fork model and delegation startup", () => {
 	test("fork regression: intranet startup applies company roles and reuses the Claude credential snapshot", async () => {
 		const result = await runScenario("fork-company");
 		expect(result.error).toBeUndefined();
-		expect(result.session?.model).toBe("company/GLM-5.3-public");
+		expect(result.session?.model).toBe("company/Deepseek-v4.1-Flash");
 		expect(result.forkPolicy).toMatchObject({
 			modelOffline: false,
 			eager: "default",
-			context: 204_800,
+			context: 548_576,
 			credentialReused: true,
 			roles: {
-				default: "company/GLM-5.3-public",
-				plan: "company/GLM-5.3-public",
+				default: "company/Deepseek-v4.1-Flash",
+				plan: "company/Deepseek-v4.1-Flash",
 				slow: "company/GLM-5.3-public",
 				smol: "company/Qwen3.8-27B",
 				task: "company/Qwen3.8-27B",
@@ -313,7 +313,7 @@ describe("fork model and delegation startup", () => {
 				// --model replaces the effective default without rewriting other role selections.
 				default: "company/Qwen3.8-27B",
 				smol: "company/GLM-5.3-public",
-				plan: "company/GLM-5.3-public",
+				plan: "company/Deepseek-v4.1-Flash",
 			},
 		});
 	});

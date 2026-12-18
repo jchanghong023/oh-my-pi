@@ -8,7 +8,7 @@ import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
-const COMPANY_DEFAULT = "company/GLM-5.3-public";
+const COMPANY_DEFAULT = "company/Deepseek-v4.1-Flash";
 const previousOffline = process.env.OMP_OFFLINE;
 const previousClaudeDir = process.env.CLAUDE_CONFIG_DIR;
 const previousCompanyLane = companyProvider.isCompanyLaneActive();

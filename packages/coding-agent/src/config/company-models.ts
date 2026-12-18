@@ -27,14 +27,14 @@ export const COMPANY_OFFLINE_CONTEXT_WINDOW = 204_800;
  * role config and explicit CLI model arguments always win.
  */
 export const COMPANY_OFFLINE_ROLE_DEFAULTS: Readonly<Record<string, string>> = {
-	default: "company/GLM-5.3-public",
+	default: "company/Deepseek-v4.1-Flash",
 	smol: "company/Qwen3.8-27B",
 	tiny: "company/Qwen3.6-35B-A3B",
 	commit: "company/Qwen3.6-35B-A3B",
 	task: "company/Qwen3.8-27B",
 	vision: "company/Qwen3.8-27B",
 	advisor: "company/Qwen3.8-27B",
-	plan: "company/GLM-5.3-public",
+	plan: "company/Deepseek-v4.1-Flash",
 	slow: "company/GLM-5.3-public",
 };
 
