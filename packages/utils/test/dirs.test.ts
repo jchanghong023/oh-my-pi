@@ -102,7 +102,7 @@ describe("project directory state", () => {
 	});
 });
 
-describe("dated log path", () => {
+describe("local report day", () => {
 	it("keeps the local-day key under a forced non-UTC timezone", () => {
 		const probe = path.join(import.meta.dir, "fixtures", "local-day-probe.ts");
 		const proc = Bun.spawnSync([process.execPath, probe], {

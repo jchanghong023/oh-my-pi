@@ -15,15 +15,23 @@ import {
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
-import { getConfigRootDir, getLogsDir, localDay, logger, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
 
-const ENV_NAMES = ["PI_CODING_AGENT_DIR", "XDG_STATE_HOME", "HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"] as const;
+const ENV_NAMES = [
+	"PI_CODING_AGENT_DIR",
+	"XDG_STATE_HOME",
+	"HOME",
+	"USERPROFILE",
+	"OMP_LOG_LEVEL",
+	"OMP_REPORT_TEST_TOKEN",
+] as const;
 const originalEnv = ENV_NAMES.map(name => process.env[name]);
 const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
 afterEach(async () => {
+	logger.setTransports({ file: true });
 	vi.restoreAllMocks();
 	ENV_NAMES.forEach((name, index) => {
 		const value = originalEnv[index];
@@ -38,7 +46,7 @@ afterEach(async () => {
 /**
  * Points the report and logs dirs at a fresh temp root. XDG_STATE_HOME is only honored on Linux/macOS;
  * elsewhere the config root follows the home dir, so redirect that instead, or the bundle lands in the
- * user's real ~/.omp/reports. A test process's logs dir lives under the temp dir, so point that too.
+ * user's real ~/.omp/reports. Use a private log directory rather than the shared Bun test logs.
  */
 async function isolatedRoot(): Promise<string> {
 	const root = await tempDir("omp-report-");
@@ -49,9 +57,9 @@ async function isolatedRoot(): Promise<string> {
 		process.env.HOME = root;
 		process.env.USERPROFILE = root;
 	}
-	for (const name of ["TMPDIR", "TMP", "TEMP"]) process.env[name] = root;
 	setAgentDir(fallbackAgentDir);
-	await fs.mkdir(getLogsDir(), { recursive: true });
+	logger.setTransports({ file: false });
+	vi.spyOn(dirs, "getRuntimeLogDirs").mockResolvedValue([path.join(root, "logs")]);
 	return root;
 }
 
@@ -63,72 +71,84 @@ async function bundle(options: ReportBundleOptions) {
 	return { result, members, text };
 }
 
-const writeLog = (name: string, content: string) => Bun.write(path.join(getLogsDir(), name), content);
+const writeLog = (root: string, name: string, content: string) => Bun.write(path.join(root, "logs", name), content);
+
+function recordTime(hour: number, daysAgo = 0): string {
+	const now = new Date();
+	return new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo, hour).toISOString();
+}
+
+function logMessages(text: string): string[] {
+	return text ? text.split("\n").map(line => JSON.parse(line).message) : [];
+}
 
 describe("report bundle logs", () => {
-	it("collects every same-day PID log by local day, oldest first, not only the current process", async () => {
-		await isolatedRoot();
-		// Log files are named with the local day (RotatingFileSink naming), not the UTC key.
-		const today = localDay(new Date());
-		const crashedName = `omp.${today}.4242.log`;
-		const logs: Array<[string, string, number]> = [
-			[crashedName, "fatal in crashed pid", 1],
-			[`${crashedName}.1`, "earlier rotated crash output", 0],
-			[`omp.${today}.${process.pid}.log`, "later invocation", 2],
-		];
-		// When the local and UTC days differ, a log named with the stale UTC key is not collected.
-		const utcToday = new Date().toISOString().slice(0, 10);
-		const staleUtcName = utcToday === today ? undefined : `omp.${utcToday}.4243.log`;
-		if (staleUtcName) logs.push([staleUtcName, "stale utc-keyed", 3]);
-		for (const [name, message, mtime] of logs) {
-			await writeLog(name, `${JSON.stringify({ pid: 4242, message })}\n`);
-			await fs.utimes(path.join(getLogsDir(), name), mtime, mtime);
-		}
+	it("merges levels, services and PIDs in timestamp order, and only reports the current local day and profile", async () => {
+		const root = await isolatedRoot();
+		process.env.OMP_REPORT_TEST_TOKEN = "do-not-export-me";
+		const line = (message: string, timestamp: string, level: string, pid: number) =>
+			`${JSON.stringify({ timestamp, level, pid, message })}\n`;
+		await writeLog(root, "error_omp.log", line("fatal in crashed pid", recordTime(12), "error", 4242));
+		await writeLog(
+			root,
+			"info_omp.log",
+			line("later invocation", recordTime(13), "info", process.pid) +
+				line("previous day", recordTime(23, 1), "info", 4242) +
+				line("late arrival", recordTime(0), "info", 1234),
+		);
+		await writeLog(root, "warn_daemon.log", line("daemon warning", recordTime(11), "warn", 9876));
+		await writeLog(root, "omp.2026-01-01.4242.log", line("legacy", recordTime(10), "error", 4242));
+		await Bun.write(
+			path.join(root, "other-profile", "logs", "error_omp.log"),
+			line("another profile", recordTime(10), "error", 7777),
+		);
 
-		const { result, text } = await bundle({ sessionFile: undefined });
+		const { text } = await bundle({ sessionFile: undefined });
 
-		expect(result.files).toContain("logs.txt");
-		const logsText = await text("logs.txt");
-		for (const [name, message] of logs.slice(0, 3)) {
-			expect(logsText).toContain(name);
-			expect(logsText).toContain(message);
-		}
-		expect(logsText.indexOf(crashedName)).toBeLessThan(logsText.indexOf(logs[2][0]));
-		if (staleUtcName) expect(logsText).not.toContain(staleUtcName);
+		expect(logMessages(await text("logs.txt"))).toEqual([
+			"late arrival",
+			"daemon warning",
+			"fatal in crashed pid",
+			"later invocation",
+		]);
+		expect(JSON.parse(await text("env.json")).OMP_REPORT_TEST_TOKEN).toBe("[REDACTED]");
 	});
 
-	it("finds both halves of the same PID log after a shared-memory write failure", async () => {
+	it("shows both storage locations together and loads older calendar days across files", async () => {
 		const root = await isolatedRoot();
 		const fallback = path.join(root, "persistent", "logs");
-		const name = path.basename(dirs.getLogPath());
-		await writeLog(name, "before fallback\n");
-		const current = path.join(fallback, name);
-		await Bun.write(current, "after fallback\n");
-		vi.spyOn(dirs, "intranetFallbackPath").mockReturnValue(fallback);
-		vi.spyOn(logger, "currentLogFile").mockReturnValue(current);
+		vi.spyOn(dirs, "getRuntimeLogDirs").mockResolvedValue([path.join(root, "logs"), fallback]);
+		const line = (message: string, hour: number, daysAgo = 0) =>
+			`${JSON.stringify({ timestamp: recordTime(hour, daysAgo), level: "warn", message, pid: 4242 })}\n`;
+		await writeLog(
+			root,
+			"warn_omp.log",
+			line("before fallback", 12) + line("older first", 11, 1) + line("oldest", 14, 3),
+		);
+		await Bun.write(path.join(fallback, "warn_omp.log"), line("after fallback", 13) + line("older second", 12, 1));
 		const source = await createDebugLogSource();
-		expect(await source.getInitialText()).toContain("after fallback");
-		expect(await source.loadOlderLogs()).toContain("before fallback");
+		expect(logMessages(await source.getInitialText())).toEqual(["before fallback", "after fallback"]);
+		expect(source.hasOlderLogs()).toBe(true);
+		expect(logMessages(await source.loadOlderLogs())).toEqual(["older first", "older second"]);
+		expect(logMessages(await source.loadOlderLogs())).toEqual(["oldest"]);
+		expect(source.hasOlderLogs()).toBe(false);
 		const { text } = await bundle({ sessionFile: undefined });
-		const logs = await text("logs.txt");
-		expect(logs).toContain("before fallback");
-		expect(logs).toContain("after fallback");
+		expect(logMessages(await text("logs.txt"))).toEqual(["before fallback", "after fallback"]);
 	});
 
 	it("includes this process's records still buffered by the batching file transport", async () => {
-		await isolatedRoot();
-		logger.setTransports({ console: false, file: getLogsDir() });
+		const root = await isolatedRoot();
+		process.env.OMP_LOG_LEVEL = "debug";
+		logger.setTransports({ console: false, file: path.join(root, "embedded-logs") });
 		const marker = `report-buffered-${crypto.randomUUID()}`;
 		logger.debug("report bundle buffered probe", { marker });
 
-		const { text } = await bundle({ sessionFile: undefined }).finally(() => logger.setTransports({ file: true }));
+		const { text } = await bundle({ sessionFile: undefined });
 
-		const logsText = await text("logs.txt");
-		expect(logsText).toContain(`omp.${localDay(new Date())}.${process.pid}.log`);
-		expect(logsText).toContain(marker);
+		expect(await text("logs.txt")).toContain(marker);
 	});
 
-	it("bundles every same-day record of the session and its subagents, past the per-file tail", async () => {
+	it("keeps same-day session and subagent records outside the merged recent tail, but excludes unrelated sessions", async () => {
 		const root = await isolatedRoot();
 		const sessionFile = path.join(root, "session-main.jsonl");
 		await Bun.write(
@@ -146,46 +166,53 @@ describe("report bundle logs", () => {
 			path.join(root, "session-main", "local", "copied.jsonl"),
 			'{"type":"session","version":3,"id":"copied-session","cwd":"/"}\n',
 		);
-		const record = (message: string, sessionId?: string) =>
-			JSON.stringify({ level: "warn", pid: 4242, message, ...(sessionId ? { sessionId } : {}) });
+		const record = (message: string, sessionId?: string, timestamp = recordTime(12)) =>
+			JSON.stringify({ timestamp, level: "warn", pid: 4242, message, ...(sessionId ? { sessionId } : {}) });
 		const lines = [
 			record("main early", "main-session"),
 			record("subagent early", "sub-session"),
-			record("other session", "other-session"),
-			record("copied artifact's session", "copied-session"),
+			record("other session", "other-session", recordTime(15)),
+			record("copied artifact's session", "copied-session", recordTime(15)),
 			record("nested only", undefined).replace("}", ',"detail":{"sessionId":"main-session"}}'),
-			...Array.from({ length: 1500 }, (_, i) => record(`filler ${i}`)),
-			record("main late", "main-session"),
+			record("main yesterday", "main-session", recordTime(14, 1)),
+			...Array.from({ length: 750 }, (_, i) => record(`filler ${i}`, undefined, recordTime(13))),
+			record("main late", "main-session", recordTime(15)),
 		];
-		await writeLog(`omp.${localDay(new Date())}.4242.log`, `${lines.join("\n")}\n`);
+		await writeLog(root, "warn_omp.log", `${lines.join("\n")}\n`);
+		await writeLog(
+			root,
+			"warn_daemon.log",
+			`${Array.from({ length: 750 }, (_, i) => record(`daemon filler ${i}`, undefined, recordTime(14))).join("\n")}\n`,
+		);
 
 		const { text } = await bundle({ sessionFile });
 
-		// The 1000-line tail of the crashed process's file misses the early records.
-		expect(await text("logs.txt")).not.toContain("main early");
-		const sessionLogs = await text("session-logs.txt");
-		expect(sessionLogs.split("\n").map(line => JSON.parse(line).message)).toEqual([
-			"main early",
-			"subagent early",
-			"main late",
-		]);
+		const recent = logMessages(await text("logs.txt"));
+		expect(recent).toHaveLength(1000);
+		expect(recent.at(-1)).toBe("main late");
+		expect(recent).not.toContain("main early");
+		expect(recent).not.toContain("other session");
+		expect(recent).not.toContain("copied artifact's session");
+		expect(logMessages(await text("session-logs.txt"))).toEqual(["main early", "subagent early", "main late"]);
 	});
 
-	it("keeps the 2 MB tail cap on logs.txt when it also collects session records", async () => {
+	it("bounds each merged report member by UTF-8 bytes and skips a malformed or oversized record without losing the next", async () => {
 		const root = await isolatedRoot();
 		const sessionFile = path.join(root, "session-main.jsonl");
 		await Bun.write(sessionFile, '{"type":"session","version":3,"id":"main-session","cwd":"/"}\n');
-		const big = JSON.stringify({ level: "warn", message: "big", pad: "x".repeat(3 * 1024 * 1024) });
-		const last = JSON.stringify({ level: "warn", message: "last", sessionId: "main-session" });
-		await writeLog(`omp.${localDay(new Date())}.4242.log`, `${big}\n${last}\n`);
+		const record = (message: string, hour: number, pad: string) =>
+			JSON.stringify({ timestamp: recordTime(hour), level: "warn", message, sessionId: "main-session", pad });
+		const oversized = record("oversized", 14, "x".repeat(3 * 1024 * 1024));
+		const older = record("older", 12, "旧".repeat(375_000));
+		const newer = record("newer", 13, "新".repeat(375_000));
+		const last = record("last", 15, "");
+		await writeLog(root, "warn_omp.log", `${oversized}\n${older}\n${last}\n{"torn":`);
+		await writeLog(root, "warn_daemon.log", `{malformed}\n${newer}\n`);
 
 		const { text } = await bundle({ sessionFile });
 
-		// The 3 MB record starts before the tail window, so only the line after it remains.
-		const logsText = await text("logs.txt");
-		expect(logsText).not.toContain('"message":"big"');
-		expect(logsText).toContain('"message":"last"');
-		expect(await text("session-logs.txt")).toBe(last);
+		expect(await text("logs.txt")).toBe(`${newer}\n${last}`);
+		expect(await text("session-logs.txt")).toBe(`${newer}\n${last}`);
 	});
 });
 

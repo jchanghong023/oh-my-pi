@@ -23,6 +23,7 @@ import {
 	toError,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
+import { type RuntimeLogSource, runtimeLogSource } from "@oh-my-pi/pi-utils/dirs";
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
@@ -33,6 +34,10 @@ import {
 	DAEMON_DEFAULT_DIR_ENV,
 	DAEMON_DIR_ENV,
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_RUNTIME_LOGS_CAP,
+	DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES,
+	DAEMON_RUNTIME_LOGS_PREFIX,
+	DAEMON_RUNTIME_LOGS_VERSION,
 	DAEMON_TCP_ENV,
 	DAEMON_WORKER_ARG,
 	type DaemonClient,
@@ -266,11 +271,11 @@ function unreachableError(lastError: Error | undefined): Error {
 	);
 }
 
-function helloFrame(token: string): string {
+function helloFrame(token: string, logSource: RuntimeLogSource | undefined): string {
 	const hello: DaemonHello = {
 		v: DAEMON_PROTOCOL_VERSION,
 		token,
-		client: { pid: process.pid, build: daemonBuildId(), exe: resolveCliEntryCmd() },
+		client: { pid: process.pid, build: daemonBuildId(), exe: resolveCliEntryCmd(), logSource },
 	};
 	return JSON.stringify(hello);
 }
@@ -290,7 +295,12 @@ function isWelcome(value: unknown): value is DaemonWelcome {
 }
 
 /** Start `conn`, send the hello and resolve with the welcome; later lines go to `handlers`. */
-function handshake(conn: IpcConnection, token: string, handlers: LinkHandlers): Promise<Link> {
+function handshake(
+	conn: IpcConnection,
+	token: string,
+	handlers: LinkHandlers,
+	logSource?: RuntimeLogSource,
+): Promise<Link> {
 	const { promise, resolve, reject } = Promise.withResolvers<Link>();
 	const { promise: closed, resolve: markClosed } = Promise.withResolvers<void>();
 	let welcomed = false;
@@ -340,7 +350,7 @@ function handshake(conn: IpcConnection, token: string, handlers: LinkHandlers): 
 			handlers.onClose(reason);
 		},
 	);
-	conn.send(helloFrame(token));
+	conn.send(helloFrame(token, logSource));
 	return promise;
 }
 
@@ -792,10 +802,16 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	async #bind(conn: IpcConnection, token: string): Promise<Link> {
-		const link = await handshake(conn, token, {
-			onLine: line => this.#onLine(line),
-			onClose: () => this.#onClose(conn),
-		});
+		const logSource = shared?.client === this ? runtimeLogSource() : undefined;
+		const link = await handshake(
+			conn,
+			token,
+			{
+				onLine: line => this.#onLine(line),
+				onClose: () => this.#onClose(conn),
+			},
+			logSource,
+		);
 		if (this.#closed) {
 			conn.destroy();
 			throw new Error("Daemon client closed");
@@ -803,6 +819,31 @@ class DaemonConnection implements DaemonClient {
 		this.#link = link;
 		this.#welcome = link.welcome;
 		this.#updateRef();
+		if (shared?.client === this) {
+			if (conn.closed || link.welcome.caps[DAEMON_RUNTIME_LOGS_CAP] !== DAEMON_RUNTIME_LOGS_VERSION) {
+				logger.setRuntimeLogSender(undefined);
+			} else {
+				let congested = false;
+				logger.setRuntimeLogSender(records => {
+					if (congested || conn.closed) return;
+					const frame = DAEMON_RUNTIME_LOGS_PREFIX + JSON.stringify(records);
+					if (Buffer.byteLength(frame) + 1 > DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES) return;
+					// The native queue accepted this frame before reporting its high-water mark.
+					// Drop subsequent batches while it drains; no application-side retry queue.
+					if (!conn.send(frame)) {
+						congested = true;
+						void conn.drained().then(
+							() => {
+								congested = false;
+							},
+							() => {
+								/* A closed link stays blocked until the next handshake. */
+							},
+						);
+					}
+				});
+			}
+		}
 		return link;
 	}
 
@@ -1015,6 +1056,7 @@ class DaemonConnection implements DaemonClient {
 	#onClose(conn: IpcConnection): void {
 		if (this.#link?.conn !== conn) return;
 		this.#link = undefined;
+		if (shared?.client === this) logger.setRuntimeLogSender(undefined);
 		this.#cancelUpgradeRetry();
 		// Leases die with the connection; nothing left to release.
 		this.#abandonedOpens.clear();
@@ -1056,6 +1098,9 @@ class DaemonConnection implements DaemonClient {
 
 	#onEvent(event: DaemonEvent): void {
 		switch (event.ev) {
+			case "runtime-log-storage-failed":
+				if (shared?.client === this) logger.reportStorageFailure();
+				return;
 			case "completed":
 				void this.#deliverCompletion(event);
 				return;
@@ -1136,7 +1181,7 @@ class DaemonConnection implements DaemonClient {
 	}
 }
 
-let shared: Promise<DaemonConnection> | undefined;
+let shared: { client: DaemonConnection; pending: Promise<DaemonConnection> } | undefined;
 let cancelExitCleanup: (() => void) | undefined;
 
 /**
@@ -1145,17 +1190,20 @@ let cancelExitCleanup: (() => void) | undefined;
  */
 export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
 	const startupOnly = mode === "startup-only";
-	if (!startupOnly && shared) return shared;
+	if (!startupOnly && shared) return shared.pending;
 	const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: !startupOnly });
 	const pending = client.connect().then(() => client);
 	if (startupOnly) {
 		pending.catch(() => client.close());
 	} else {
-		shared = pending;
+		shared = { client, pending };
 		pending.then(bindBoardEntries, () => {});
 		pending.catch(() => {
 			client.close();
-			if (shared === pending) shared = undefined;
+			if (shared?.client === client) {
+				shared = undefined;
+				logger.setRuntimeLogSender(undefined);
+			}
 		});
 		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
 	}
@@ -1278,7 +1326,7 @@ function unregisterBoardUnit(client: DaemonConnection, unitId: string): void {
 export function registerOnBoard(entry: BoardEntryInit): BoardEntry {
 	const registration = new BoardRegistration(entry);
 	boardEntries.add(registration);
-	shared?.then(
+	shared?.pending.then(
 		client => registration.bind(client),
 		() => {},
 	);
@@ -1287,8 +1335,9 @@ export function registerOnBoard(entry: BoardEntryInit): BoardEntry {
 
 /** Close the process-shared daemon connection; its leases end with it. */
 export async function closeDaemonClient(): Promise<void> {
-	const pending = shared;
+	const pending = shared?.pending;
 	shared = undefined;
+	if (pending) logger.setRuntimeLogSender(undefined);
 	cancelExitCleanup?.();
 	cancelExitCleanup = undefined;
 	if (!pending) return;

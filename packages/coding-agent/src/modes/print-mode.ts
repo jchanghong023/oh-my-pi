@@ -620,6 +620,7 @@ async function runPrintModeCore(
 		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
 	};
 
+	if (logger.isStarting()) logger.startRuntimeLogging();
 	// Inputs run in order. The merged stdin/@file message is never dispatched
 	// (see dispatchCliMessage): it always prompts the model with its text.
 	if (initialMessage !== undefined) {

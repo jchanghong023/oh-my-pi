@@ -11,7 +11,6 @@ import {
 	APP_NAME,
 	directoryIsMissing,
 	getAgentDir,
-	getLogPath,
 	getProjectDir,
 	isCompanyOffline,
 	normalizePathForComparison,
@@ -378,10 +377,10 @@ function resumeStartupWatchdog(): void {
 	if (isBunTestRuntime() || !startupWatchdogActive || startupWatchdogTimer) return;
 	startupWatchdogTimer = setInterval(() => {
 		const elapsed = Math.round((Date.now() - startupWatchdogStartedAt) / 1000);
-		const phase = logger.openSpanPath().join(" > ") || "module load / pre-phase work";
+		const phase = postmortem.startupErrorSummary(logger.openSpanPath().join(" > ") || "module load / pre-phase work");
 		process.stderr.write(
 			`${chalk.yellow(`Still starting after ${elapsed}s`)}${chalk.dim(` — phase: ${phase}`)}\n` +
-				`${chalk.dim(`  logs: ${logger.currentLogFile() ?? getLogPath()} · re-run with PI_DEBUG_STARTUP=1 for streaming phase markers`)}\n`,
+				`${chalk.dim("  Re-run with PI_DEBUG_STARTUP=1 for streaming phase markers")}\n`,
 		);
 	}, STARTUP_WATCHDOG_INTERVAL_MS);
 	startupWatchdogTimer.unref?.();
@@ -718,6 +717,7 @@ async function runInteractiveMode(
 	initialAudios?: AudioContent[],
 	startYellowChat?: typeof YellowChat.startYellowChat,
 ): Promise<void> {
+	postmortem.setStartupPhase("initializing the interactive terminal");
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
 	// Interactive-only graph boundary; login dialogs and overlays load on first real use.
@@ -812,6 +812,37 @@ async function runInteractiveMode(
 			}),
 		);
 
+		if (logger.isStarting()) {
+			// Only a fully initialized mode can render notices. Until this point,
+			// including on a failed init, the startup handler writes to stderr.
+			const exitSignal = mode.exitSignal;
+			if (!exitSignal.aborted) {
+				logger.setStartupErrorHandler(message => {
+					try {
+						mode.showStartupError(message);
+					} catch {
+						postmortem.writeStartupDiagnostic(message);
+					}
+				});
+				logger.setStorageWarningHandler(message => {
+					try {
+						mode.showWarning(postmortem.startupErrorSummary(message));
+					} catch {
+						postmortem.writeStorageDiagnostic(message);
+					}
+				});
+				exitSignal.addEventListener(
+					"abort",
+					() => {
+						logger.setStartupErrorHandler(undefined);
+						logger.setStorageWarningHandler(postmortem.writeStorageDiagnostic);
+					},
+					{ once: true },
+				);
+			}
+		}
+
+		postmortem.setStartupPhase("rendering interactive startup");
 		if (setupWizard && playStartupSplash) await setupWizard.runStartupSplash(mode);
 		if (setupWizard && setupScenes.length > 0) await setupWizard.runSetupWizard(mode, setupScenes);
 
@@ -857,14 +888,32 @@ async function runInteractiveMode(
 		}
 		// Guest mutations stay gated through setup dialogs and replay; only a successful startup opens the room.
 		mode.collabController.startupComplete();
+		if (logger.isStarting()) {
+			logger.setStartupErrorHandler(undefined);
+			logger.startRuntimeLogging();
+		}
 	} catch (error) {
-		// Init publishes before startup dialogs: withdraw the room before restoring the terminal.
-		try {
-			await mode.collabController.shutdown("startup failed");
-		} catch (cleanupError) {
+		// Withdraw a room published before startup dialogs, without making
+		// terminal hand-back wait for collaboration cleanup.
+		const shutdownCollab = mode.collabController.shutdown("startup failed").catch(cleanupError => {
 			logger.warn("Failed to stop collaboration after startup failure", { error: String(cleanupError) });
-		} finally {
+		});
+		try {
 			mode.stop();
+		} catch (cleanupError) {
+			logger.warn("Interactive startup cleanup failed", { error: String(cleanupError) });
+		}
+		const handBack = mode.shell.stop().catch(cleanupError => {
+			logger.warn("Terminal hand-back failed during startup cleanup", { error: String(cleanupError) });
+		});
+		const cleanup = Promise.all([handBack, shutdownCollab]);
+		if (logger.isStarting()) {
+			// Postmortem bounds both teardown and reporting, keeping the original error.
+			postmortem.register("interactive-startup-cleanup", async () => {
+				await cleanup;
+			});
+		} else {
+			await cleanup;
 		}
 		throw error;
 	}
@@ -1790,6 +1839,7 @@ export async function runRootCommand(
 	rawArgs: string[],
 	deps: RunRootCommandDependencies = {},
 ): Promise<void> {
+	postmortem.setStartupPhase("launch options and project");
 	logger.startTiming();
 	startStartupWatchdog();
 	try {
@@ -1901,6 +1951,7 @@ export async function runRootCommand(
 		}
 		setInteractiveHost(isInteractive);
 		if (!isInteractive) stopPendingStartupComposer();
+		postmortem.setStartupPhase("settings and credentials");
 		let settingsInstance: Settings;
 		let authStorage: AuthStorage;
 		try {
@@ -2023,6 +2074,7 @@ export async function runRootCommand(
 			mode === "acp" && parsedArgs.models === undefined
 				? Promise.resolve([])
 				: resolveScopedModels(parsedArgs, modelRegistry, settingsInstance, hydrateLaunchModelCaches);
+		postmortem.setStartupPhase("model and session selection");
 		let scopedModels = await logger.time("resolveModelScope", resolveStartupScopedModels);
 
 		normalizeContinueSessionArgs(parsedArgs, rawArgs);
@@ -2309,6 +2361,7 @@ export async function runRootCommand(
 		};
 
 		if (mode === "acp") {
+			postmortem.setStartupPhase("initializing ACP");
 			// Per-session factories settle pending invalid flag values, since any extension may own the flag.
 			// With no extension able to load, fail the launch now instead of every `session/new`.
 			if (
@@ -2338,6 +2391,7 @@ export async function runRootCommand(
 			return;
 		}
 
+		postmortem.setStartupPhase("extensions and session initialization");
 		// Extension flags resolve before the session exists, so a bad `@file` leaves no junk session and
 		// `@file` classification is extension-aware; the result is reused via `preloadedExtensions`.
 		if (isInteractive && !parsedArgs.trustedExtensions?.length) {
@@ -2682,6 +2736,7 @@ export async function runRootCommand(
 		}
 
 		if (isRpcMode(mode)) {
+			postmortem.setStartupPhase("initializing RPC");
 			const { runRpcMode } = await import("./modes/rpc/rpc-mode");
 			stopStartupWatchdog();
 			logger.endTiming();
@@ -2746,6 +2801,7 @@ export async function runRootCommand(
 				startupLease?.dispose();
 			}
 		} else {
+			postmortem.setStartupPhase("initializing print mode");
 			stopStartupWatchdog();
 			// PI_TIMING prints the tree after the run; otherwise stop recording so subagents do not grow it.
 			if (!$env.PI_TIMING) logger.endTiming();

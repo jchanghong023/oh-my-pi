@@ -1,9 +1,9 @@
 /**
  * The single path of a subagent worker's log records to the main thread.
  *
- * The main thread owns the process log file (`omp.<DATE>.<PID>.log`, shared by
- * every thread) and the out-of-band sinks (`registerLogSink`, e.g. the OTLP
- * exporter). A worker never opens the file: from the first module its entry
+ * The main thread owns the process's runtime log transport and out-of-band
+ * sinks (`registerLogSink`, e.g. the OTLP exporter). A worker never opens a
+ * runtime log file: from the first module its entry
  * evaluates ({@link installWorkerLogPort}), the worker's logger posts every
  * record (scoped `withContext` fields merged in) as a raw
  * {@link SubagentWorkerLog} message on `parentPort`. The main side handles those
@@ -11,8 +11,8 @@
  * each record with the worker's `thread` id and writes it with its original
  * timestamp (`logger.emitForeign`). Records and RPC frames share the port, so
  * they arrive in send order; once the logger thread service connects a flush
- * ({@link WorkerLogPort.connectFlush}), `logger.flush()` in the worker blocks
- * until main wrote every record posted before it.
+ * ({@link WorkerLogPort.connectFlush}), `logger.flush()` in the worker waits
+ * for main to pass earlier records to its transports, not for disk writes.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ThreadId } from "./identity";
@@ -43,7 +43,7 @@ export class WorkerLogPort implements logger.LogForwarder {
 		this.#port.postMessage(message);
 	}
 
-	/** Block until main wrote every record posted so far; a no-op until {@link connectFlush}. */
+	/** Ask main to flush its transport buffers; a no-op until {@link connectFlush}. */
 	flush(): void {
 		this.#flush?.();
 	}
@@ -61,6 +61,7 @@ export function installWorkerLogPort(port: LogMessagePort): WorkerLogPort {
 	if (!installed) {
 		installed = new WorkerLogPort(port);
 		logger.setLogForwarder(installed);
+		if (logger.isStarting()) logger.startRuntimeLogging();
 	}
 	return installed;
 }

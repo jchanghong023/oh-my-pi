@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getLogPath } from "../../src/dirs";
 import * as logger from "../../src/logger";
 
 const scenario = process.argv[2];
@@ -165,8 +164,9 @@ switch (scenario) {
 		break;
 	case "default-file":
 		logger.info("mode-default", { mode: "default" });
+		logger.flush();
+		writeResult({ logPath: logger.currentLogFile() });
 		disableTransports();
-		writeResult({ logPath: getLogPath() });
 		break;
 	case "file-only":
 		logger.setTransports({ console: false, file: primaryDir });

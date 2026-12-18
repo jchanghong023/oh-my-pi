@@ -20,7 +20,7 @@ async function runProbe(source: string): Promise<{ exitCode: number | null; stdo
 			probePath,
 			`import * as fs from "node:fs";
 import { spyOn, vi } from "bun:test";
-import { postmortem } from "${postmortemModuleUrl}";
+import { logger, postmortem } from "${postmortemModuleUrl}";
 postmortem.installProcessHandlers();
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 const step = async (ms: number) => { await flush(); vi.advanceTimersByTime(ms); await flush(); };
@@ -158,6 +158,30 @@ describe("postmortem expected cleanup errors", () => {
 		if (exitCode === 0) expect(result.stdout).toContain("survived");
 		for (const text of present) expect(result.stderr).toContain(text);
 		for (const text of absent) expect(result.stderr).not.toContain(text);
+	});
+
+	it("delivers storage failures only once after startup without writing to the failed channel", async () => {
+		const result = await runProbe(`
+			logger.beginStartupLogging(postmortem.writeStartupDiagnostic);
+			logger.setStorageWarningHandler(postmortem.writeStorageDiagnostic);
+			logger.setRuntimeLogSender(() => { fs.writeSync(2, "runtime log batch\\n"); });
+			logger.error("startup fallback: password=do-not-print");
+			logger.setStartupErrorHandler(message => fs.writeSync(2, "interactive: " + postmortem.startupErrorSummary(message) + "\\n"));
+			logger.error("startup UI: token=also-private");
+			logger.setStartupErrorHandler(undefined);
+			logger.error("startup fallback restored");
+			logger.startRuntimeLogging();
+			logger.reportStorageFailure();
+			logger.reportStorageFailure();
+			fs.writeSync(1, '{"ok":true}\\n');
+		`);
+		expect(result.exitCode).toBe(0);
+		expect(result.stdout).toBe('{"ok":true}\n');
+		expect(result.stderr).toContain("Error: startup fallback: password=[REDACTED]\n");
+		expect(result.stderr).toContain("interactive: startup UI: token=[REDACTED]\n");
+		expect(result.stderr).toContain("Error: startup fallback restored\n");
+		expect(result.stderr.match(/^Warning: /gm)).toHaveLength(1);
+		expect(result.stderr).not.toMatch(/runtime log batch|do-not-print|also-private/);
 	});
 
 	it("prints recovery commands for a session that fatal cleanup saved, after the async handoff", async () => {

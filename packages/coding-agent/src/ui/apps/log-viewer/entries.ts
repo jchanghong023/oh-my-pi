@@ -11,8 +11,9 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 
 /** Entries the viewer shows at first, and per load-older step, before reading older history. */
 export const LOG_CHUNK = 50;
-/** Most entries kept; past it older history no longer loads (the newest entries are never dropped). */
+/** Limit both row count and log text when accumulating older pages. */
 const MAX_LOG_ENTRIES = 50_000;
+const MAX_LOG_HISTORY_BYTES = 20 * 1024 * 1024;
 
 interface LogEntry {
 	readonly rawLine: string;
@@ -58,14 +59,6 @@ function parseLine(rawLine: string): LogEntry {
 	return { rawLine, timestampMs, pid };
 }
 
-/** Nonempty lines of log text, parsed. */
-function parseLines(text: string): LogEntry[] {
-	return text
-		.split("\n")
-		.filter(line => line.length > 0)
-		.map(parseLine);
-}
-
 /** Clipboard text of raw log lines: sanitized, empty ones dropped. */
 export function logCopyPayload(lines: readonly string[]): string {
 	return lines
@@ -76,7 +69,9 @@ export function logCopyPayload(lines: readonly string[]): string {
 
 export class LogEntries {
 	/** Newest first, so loading older history appends; log index `i` lives at `length - 1 - i`. */
-	#entries: LogEntry[];
+	#entries: LogEntry[] = [];
+	#bytes = 0;
+	#historyClipped = false;
 	readonly #options: LogEntriesOptions;
 	readonly #max: number;
 	/** First loaded log index shown (earlier ones are loaded but not shown yet). */
@@ -94,8 +89,7 @@ export class LogEntries {
 	constructor(text: string, options: LogEntriesOptions) {
 		this.#options = options;
 		this.#max = Math.max(1, options.maxLogEntries ?? MAX_LOG_ENTRIES);
-		this.#entries = parseLines(text).reverse();
-		if (this.#entries.length > this.#max) this.#entries.length = this.#max;
+		this.#appendHistory(text);
 		this.#start = Math.max(0, this.#entries.length - LOG_CHUNK);
 		this.#rebuild();
 	}
@@ -109,7 +103,7 @@ export class LogEntries {
 	}
 
 	get historyLimitReached(): boolean {
-		return this.#entries.length >= this.#max;
+		return this.#historyClipped || this.#entries.length >= this.#max || this.#bytes >= MAX_LOG_HISTORY_BYTES;
 	}
 
 	get rows(): readonly LogRow[] {
@@ -243,12 +237,10 @@ export class LogEntries {
 	#prepend(text: string): number {
 		const cursor = this.#cursorToken();
 		const anchor = this.#anchorLogIndex();
-		const room = this.#max - this.#entries.length;
-		const parsed = room > 0 ? parseLines(text) : [];
-		const added = parsed.length > room ? parsed.slice(parsed.length - room) : parsed;
-		if (added.length === 0) return 0;
-		const offset = added.length;
-		for (let i = offset - 1; i >= 0; i--) this.#entries.push(added[i]!);
+		const previousLength = this.#entries.length;
+		this.#appendHistory(text);
+		const offset = this.#entries.length - previousLength;
+		if (offset === 0) return 0;
 		this.#start += offset;
 		this.#expanded = new Set([...this.#expanded].map(index => index + offset));
 		this.#rebuild(
@@ -256,6 +248,24 @@ export class LogEntries {
 			anchor === undefined ? undefined : anchor + offset,
 		);
 		return offset;
+	}
+
+	/** Append an oldest-first page in reverse, stopping before the next record exceeds the budget. */
+	#appendHistory(text: string): void {
+		for (let end = text.length; end > 0;) {
+			const start = text.lastIndexOf("\n", end - 1) + 1;
+			if (start < end) {
+				const line = text.slice(start, end);
+				const bytes = Buffer.byteLength(line) + 1;
+				if (this.#entries.length >= this.#max || this.#bytes + bytes > MAX_LOG_HISTORY_BYTES) {
+					this.#historyClipped = true;
+					break;
+				}
+				this.#bytes += bytes;
+				this.#entries.push(parseLine(line));
+			}
+			end = start - 1;
+		}
 	}
 
 	#reveal(count: number): boolean {

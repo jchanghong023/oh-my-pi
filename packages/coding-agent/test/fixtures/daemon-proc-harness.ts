@@ -112,14 +112,19 @@ export class DaemonConn {
 		);
 	}
 
-	static async connect(endpoint: string, token: string, onResult: (result: unknown) => void): Promise<DaemonConn> {
+	static async connect(
+		endpoint: string,
+		token: string,
+		onResult: (result: unknown) => void,
+		logSource?: unknown,
+	): Promise<DaemonConn> {
 		const conn = await IpcConnection.connect(endpoint, { framing: "lines", timeoutMs: 1_000 });
 		const instance = new DaemonConn(conn, onResult);
 		conn.send(
 			JSON.stringify({
 				v: DAEMON_PROTOCOL_VERSION,
 				token,
-				client: { pid: process.pid, build: "0.0.0-test", exe: [] },
+				client: { pid: process.pid, build: "0.0.0-test", exe: [], logSource },
 			}),
 		);
 		const timer = setTimeout(() => conn.destroy(), HELLO_TIMEOUT_MS);
@@ -136,6 +141,10 @@ export class DaemonConn {
 
 	get isClosed(): boolean {
 		return this.#isClosed;
+	}
+
+	sendFrame(frame: string): boolean {
+		return this.#conn.send(frame);
 	}
 
 	/** Send one operation; `id` lets a test `cancel` it. */
@@ -206,19 +215,21 @@ export class TestDaemon {
 	readonly #pids = new Map<number, number>();
 	#proc: Bun.Subprocess | undefined;
 	#spawns = 0;
+	readonly #preload: string | undefined;
 
-	private constructor(root: string, env: Record<string, string>) {
+	private constructor(root: string, env: Record<string, string>, preload?: string) {
 		this.root = root;
 		this.dir = path.join(root, "daemon");
 		this.#env = env;
+		this.#preload = preload;
 	}
 
 	/** Spawn a daemon in a fresh temp dir and return it with a first connection. */
 	static async start(
-		options: { env?: Record<string, string> } = {},
+		options: { env?: Record<string, string>; preload?: string } = {},
 	): Promise<{ daemon: TestDaemon; conn: DaemonConn }> {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-dt-")));
-		const daemon = new TestDaemon(root, options.env ?? {});
+		const daemon = new TestDaemon(root, options.env ?? {}, options.preload);
 		try {
 			const conn = await daemon.spawn();
 			return { daemon, conn };
@@ -264,7 +275,8 @@ export class TestDaemon {
 		env.PI_CODING_AGENT_DIR = path.join(this.root, "agent");
 		Object.assign(env, this.#env);
 		this.#spawns++;
-		const proc = Bun.spawn([process.execPath, CLI_ENTRY, DAEMON_WORKER_ARG], {
+		const argv = this.#preload ? ["--preload", this.#preload] : [];
+		const proc = Bun.spawn([process.execPath, ...argv, CLI_ENTRY, DAEMON_WORKER_ARG], {
 			cwd: PACKAGE_ROOT,
 			env,
 			stdin: "ignore",
@@ -293,10 +305,15 @@ export class TestDaemon {
 	}
 
 	/** Another control connection to the running daemon. */
-	async connect(): Promise<DaemonConn> {
+	async connect(logSource?: unknown): Promise<DaemonConn> {
 		const token = (await fs.readFile(path.join(this.dir, "token"), "utf8")).trim();
 		if (!token) throw new Error("Daemon token is not written yet");
-		const conn = await DaemonConn.connect(ipcEndpoint(this.dir, "daemon"), token, result => this.#track(result));
+		const conn = await DaemonConn.connect(
+			ipcEndpoint(this.dir, "daemon"),
+			token,
+			result => this.#track(result),
+			logSource,
+		);
 		this.#conns.add(conn);
 		void conn.closed.then(() => this.#conns.delete(conn));
 		return conn;

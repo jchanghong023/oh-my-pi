@@ -31,7 +31,7 @@ async function probe<T>(args: string[], env = {}) {
 	]);
 	expect(code, stderr).toBe(0);
 	const end = stdout.lastIndexOf("\n") + 1;
-	return { report: JSON.parse(stdout.slice(end)) as T, stdout: stdout.slice(0, end), stderr, pid: child.pid };
+	return { report: JSON.parse(stdout.slice(end)) as T, stdout: stdout.slice(0, end), stderr };
 }
 
 describe("terminal output guard", () => {
@@ -120,51 +120,17 @@ describe("terminal output guard", () => {
 		);
 	});
 
-	it("follows the rotating sink across a local-day boundary (#13003)", async () => {
-		const logs = path.join(root, "logs");
-		fs.mkdirSync(logs);
-		const fixtureDir = path.join(import.meta.dir, "fixtures");
-		const { report, stderr, pid } = await probe<{
-			forced: boolean;
-			logPathBasename: string;
-			startupFile: string;
-			currentFile?: string;
-			startupBody: string;
-			currentBody: string;
-		}>(
-			[
-				"--preload",
-				path.join(fixtureDir, "logger-fixed-date-preload.ts"),
-				path.join(fixtureDir, "terminal-output-guard-rotation-probe.ts"),
-				logs,
-				"2026-09-23T17:00:00Z",
-				"2026-09-24T17:00:00Z",
-			],
-			{
-				BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-				OMP_LOGGER_TEST_NOW: "2026-09-22T17:00:00Z",
-				TZ: "Asia/Singapore",
-			},
+	it("does not create or append to runtime logs before or after a file replacement", async () => {
+		const { report, stderr } = await probe<{ forced: boolean; files: string[]; body: string }>(
+			[path.join(import.meta.dir, "fixtures", "terminal-output-guard-rotation-probe.ts")],
+			{ OMP_CONFIG_ROOT: root, OMP_OFFLINE: "0", OMP_PROFILE: "", PI_PROFILE: "" },
 		);
-		expect(report).toMatchObject({
-			startupFile: `omp.2026-09-23.${pid}.log`,
-			logPathBasename: `omp.2026-09-23.${pid}.log`,
-			currentFile: `omp.2026-09-24.${pid}.log`,
-		});
-
-		if (report.forced) {
-			expect(report.startupBody).toContain("startup-day-marker");
-			expect(report.startupBody).not.toContain("next-day-marker");
-			expect(report.currentBody).toContain("next-day-marker");
-			// Written after restore and one more rotation: the guard must have
-			// released fd 2 back to the terminal and left it there.
-			expect(stderr).toBe("restored\n");
-		} else {
-			// libc fd ops unavailable: the guard stays inert, every marker
-			// reaches the real stderr and no log file absorbs them.
-			expect(stderr).toBe("startup-day-marker\nnext-day-marker\nrestored\n");
-			expect(report.startupBody).not.toContain("marker");
-			expect(report.currentBody).not.toContain("marker");
-		}
+		expect(report.files).toEqual(["error_omp.log"]);
+		expect(report.body).toBe('{"message":"retained record"}\n{"message":"new record"}\n');
+		expect(stderr).toBe(
+			report.forced
+				? "visible startup error\nrestored\n"
+				: "raw before\nvisible startup error\nraw after\nrestored\n",
+		);
 	});
 });

@@ -52,6 +52,8 @@ const probe: LoggerProbe = {
 
 const port = parentPort;
 if (!port) throw new Error("fixture must run in a worker");
+logger.beginStartupLogging();
+logger.info("before worker log port");
 installWorkerLogPort(port);
 
 port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) => {

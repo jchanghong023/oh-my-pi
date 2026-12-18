@@ -4,12 +4,17 @@
 
 ### Added
 
-- Added `OMP_CONFIG_ROOT` for persistent configuration and session data; Linux company intranet sessions keep caches, logs, and statistics in private shared memory.
+- Added `OMP_CONFIG_ROOT` for persistent configuration and session data; Linux company intranet sessions keep caches, non-error runtime logs, and statistics in private shared memory.
 - Company intranet logging defaults to warnings and errors; `OMP_LOG_LEVEL` changes the level.
+
+### Breaking Changes
+
+- The daemon now writes runtime logs to eight fixed files per log directory, one for each level and service (`omp` and `daemon`). Each file holds up to 20 MiB; when the next append would exceed that limit, the daemon retains the latest complete records within the last 10 MiB before appending. On upgrade, inactive legacy logs move to a sibling `logs-legacy/` directory without overwriting existing archives.
+- With `OMP_OFFLINE=1`, error logs stay on the same persistent filesystem as their profile's chats. On Linux, other levels still prefer private shared memory and fall back to `OMP_CONFIG_ROOT` if writing fails.
 
 ### Fixed
 
-- Linux 内网运行日志优先写入个人共享内存，创建、追加或轮转失败时切换至 `OMP_CONFIG_ROOT`。自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
+- Linux 内网模式自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
 
 ## [19.7.0] - 2026-12-15
 

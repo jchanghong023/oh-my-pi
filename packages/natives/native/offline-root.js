@@ -167,8 +167,8 @@ function isTrustedSharedMemoryRoot() {
  * Intranet cache root in `/dev/shm`; named profiles keep the usual layout.
  * Any unsafe or uncreatable level falls back to the persistent root.
  */
-export function resolveCacheRoot(profile) {
-	if (!offlineFromEnv()) return undefined;
+export function resolveCacheRoot(profile, offline = offlineFromEnv()) {
+	if (!offline) return undefined;
 	const root = resolveLinuxPrivateCacheRoot();
 	const uid = typeof process.geteuid === "function" ? process.geteuid() : undefined;
 	if (!root || uid === undefined || !isTrustedSharedMemoryRoot() || !ensurePrivateCacheRoot(root, uid)) return undefined;

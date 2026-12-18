@@ -1,4 +1,6 @@
 import { afterAll, describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
+import * as path from "node:path";
 import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -72,7 +74,13 @@ exit "$code"`;
 			const proc = Bun.spawn(
 				["sh", "-c", shell, "sh", process.execPath, `${import.meta.dir}/fixtures/fatal-tui.ts`, "--native"],
 				{
-					env: { PATH: process.env.PATH, HOME: home, TERM: "xterm-256color", TERM_PROGRAM: "tern" },
+					env: {
+						PATH: process.env.PATH,
+						HOME: home,
+						OMP_CONFIG_ROOT: home,
+						TERM: "xterm-256color",
+						TERM_PROGRAM: "tern",
+					},
 					terminal,
 					timeout: 20_000,
 				},
@@ -87,13 +95,12 @@ exit "$code"`;
 			// Order: close surface, restore modes, fence, then the report.
 			expect([close > -1, modes > close, fence > modes, report > fence]).toEqual([true, true, true, true]);
 			expect(output).not.toContain('"ev":"ack"');
-			expect(output.slice(report)).not.toContain("fatal-tui.ts:");
-			const log = /Details: ([^\r\n]+)/.exec(output.slice(report))?.[1];
-			expect(log).toStartWith(`${home}/`);
-			const persisted = await Bun.file(log!).text();
-			expect(persisted).toContain('"message":"Unhandled rejection"');
-			expect(persisted).toContain('"stack":"Error: unhandled native PTY fixture\\n');
-			expect(persisted).toContain("fatal-tui.ts:");
+			expect(output.slice(report)).toContain("fatal-tui.ts:");
+			expect(output.slice(report)).toContain("Caused by: Error: surface unavailable: password=[REDACTED]");
+			expect(output.slice(report)).toContain("Startup phase: starting the terminal surface");
+			expect(output).not.toMatch(/native-plaintext|duplicate PTY failure/);
+			expect(output.match(/\[Unhandled Rejection\]/g)).toHaveLength(1);
+			expect(existsSync(path.join(home, "logs"))).toBe(false);
 		} finally {
 			terminal.close();
 			await closed.promise;

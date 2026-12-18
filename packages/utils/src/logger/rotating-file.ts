@@ -29,15 +29,6 @@ export interface RotatingFileOptions {
 	 * Without it every record is written as it arrives.
 	 */
 	readonly batch?: RotatingFileBatchOptions;
-	/**
-	 * Called with the new active file path whenever the sink opens a different
-	 * file — first write, local-day rotation, and size rotation alike.
-	 *
-	 * Consumers that hold their own descriptor on the active log (the macOS
-	 * stderr guard dup2s it onto fd 2) use this to follow the sink instead of
-	 * staying pinned to a file the sink later prunes.
-	 */
-	readonly onRotate?: (filePath: string) => void;
 }
 
 /**
@@ -64,7 +55,6 @@ export class RotatingFileSink {
 	readonly #maxBytes: number;
 	readonly #maxFiles: number;
 	readonly #batch: RotatingFileBatchOptions | undefined;
-	readonly #onRotate: ((filePath: string) => void) | undefined;
 	/** Files this sink created, oldest first. */
 	readonly #files: string[] = [];
 	#activeDay: string | undefined;
@@ -92,7 +82,6 @@ export class RotatingFileSink {
 		this.#maxBytes = options.maxBytes;
 		this.#maxFiles = options.maxFiles;
 		this.#batch = options.batch;
-		this.#onRotate = options.onRotate;
 	}
 
 	/** The file currently open for records, including any size-rotation suffix. */
@@ -104,11 +93,6 @@ export class RotatingFileSink {
 		this.#closeFd();
 		this.#prepareDirectory?.(this.#directory);
 		this.#fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND);
-		try {
-			this.#onRotate?.(filePath);
-		} catch {
-			// A rotation observer must never break logging.
-		}
 	}
 
 	#closeFd(): void {

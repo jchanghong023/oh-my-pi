@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Runtime logs now use fixed level files such as `error_omp.log` and are written by the connected daemon. Startup errors no longer require a log file: recoverable errors appear in the UI or on stderr, and fatal errors restore the terminal and print redacted diagnostics on stderr. Logs are not buffered for later delivery while disconnected.
 - Removed `/restart` and its extra Windows process. To resume a saved session, quit and run `omp --resume`.
 - WeLink transfers now use a separate ZIP per batch. Drain pending transfers before upgrading both ends together. The receiver ignores legacy `omp_welink.zip` files.
 - Profiles now share the default profile’s local model logins. `/login` and `/logout` affect all profiles using them. Older profile-only logins are kept but ignored; sign in again once to share them.

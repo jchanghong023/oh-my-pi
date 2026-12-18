@@ -12,9 +12,8 @@
  * While the TUI owns the terminal, save a copy of each descriptor and dup2 a
  * redirect target over it; restore the saved copies whenever terminal
  * ownership is released (external editor, Ctrl+Z suspend, shutdown, crash
- * restore). This mirrors openai/codex#24459, but redirects to the omp log file
- * instead of /dev/null so diagnostics stay greppable and Bun native-crash
- * reports (which abort before any JS cleanup can restore fd 2) are preserved.
+ * restore). Unmanaged output is discarded by default; it must not enter the
+ * structured runtime logs or require opening a log file on the UI thread.
  *
  * Redirecting fd 1 takes the TUI's own output path with it, so a TUI that asks
  * for it must write the terminal through {@link terminalOutputFd}, a private
@@ -34,7 +33,6 @@ import { dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as tty from "node:tty";
-import { getLogPath, intranetFallbackPath, isIntranetStorageError } from "./dirs";
 
 const STDOUT_FILENO = 1;
 const STDERR_FILENO = 2;
@@ -74,9 +72,6 @@ function libcFdOps(): LibcFdOps | null {
 
 /** Saved copy of each redirected descriptor's terminal, by descriptor number. */
 const savedFds = new Map<number, number>();
-
-/** Newest log file the guard knows about; see {@link setTerminalOutputRedirectTarget}. */
-let redirectTarget: string | null = null;
 
 /** The private terminal descriptor; see {@link terminalOutputFd}. */
 let terminalFd: number | null | undefined;
@@ -136,21 +131,10 @@ export interface GuardTerminalOutputOptions {
 	 * {@link terminalOutputFd}: its own output would vanish otherwise.
 	 */
 	stdout?: boolean;
-	/**
-	 * Redirect target path; defaults to the log file the rotating sink last
-	 * reported (see {@link setTerminalOutputRedirectTarget}), then today's omp
-	 * log file, then /dev/null.
-	 */
+	/** Explicit redirect target; defaults to /dev/null. */
 	redirectPath?: string;
 	/** Bypass the same-terminal gates. Tests only. */
 	force?: boolean;
-}
-
-function openRedirectLog(target: string): number {
-	fs.mkdirSync(path.dirname(target), { recursive: true });
-	const fd = fs.openSync(target, "a");
-	redirectTarget = target;
-	return fd;
 }
 
 /**
@@ -184,22 +168,20 @@ export function guardTerminalOutput(options: GuardTerminalOutputOptions = {}): b
 
 	let redirectFd: number;
 	try {
-		// The guard may open the process log before the logger's first batch.
-		const target = options.redirectPath ?? redirectTarget ?? getLogPath();
-		try {
-			redirectFd = openRedirectLog(target);
-		} catch (error) {
-			const fallback = !options.redirectPath && isIntranetStorageError(error) && intranetFallbackPath(target);
-			if (!fallback) throw error;
-			redirectFd = openRedirectLog(fallback);
+		const target = options.redirectPath;
+		if (target !== undefined) {
+			try {
+				fs.mkdirSync(path.dirname(target), { recursive: true });
+				redirectFd = fs.openSync(target, "a");
+			} catch {
+				redirectFd = fs.openSync("/dev/null", "w");
+			}
+		} else {
+			redirectFd = fs.openSync("/dev/null", "w");
 		}
 	} catch {
-		try {
-			redirectFd = fs.openSync("/dev/null", "w");
-		} catch {
-			for (const copy of copies.values()) fs.closeSync(copy);
-			return savedFds.size > 0;
-		}
+		for (const copy of copies.values()) fs.closeSync(copy);
+		return savedFds.size > 0;
 	}
 
 	for (const [fd, copy] of copies) {
@@ -256,33 +238,9 @@ function unrouteStdoutWrites(): void {
 	else Reflect.deleteProperty(stdout, "write");
 }
 
-/**
- * Point the redirected descriptors at `logPath`, the log file the rotating
- * sink is currently writing.
- *
- * The logger calls this on every sink rotation. Without it the descriptors
- * keep the file opened at TUI start, so after local midnight raw output —
- * this process's and every child that inherited them — keeps landing in the
- * previous day's file, which the sink eventually prunes out from under it.
- *
- * The path is recorded even while the guard is inactive, so a later
- * {@link guardTerminalOutput} redirects to the live file instead of
- * re-deriving a dated name. Best-effort: if the new file cannot be opened,
- * the descriptors keep their current target.
- */
-export function setTerminalOutputRedirectTarget(logPath: string): void {
-	redirectTarget = logPath;
-	if (savedFds.size === 0) return;
-	const libc = libcFdOps();
-	if (!libc) return;
-	let redirectFd: number;
-	try {
-		redirectFd = fs.openSync(logPath, "a");
-	} catch {
-		return;
-	}
-	for (const fd of savedFds.keys()) libc.dup2(redirectFd, fd);
-	fs.closeSync(redirectFd);
+/** Write a user-facing diagnostic to stderr, even while unmanaged stderr is guarded. */
+export function writeUnguardedStderr(output: string): void {
+	fs.writeSync(savedFds.get(STDERR_FILENO) ?? STDERR_FILENO, output);
 }
 
 /**

@@ -7,6 +7,9 @@
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
+import { normalizeProfileName, type RuntimeLogSource, runtimeLogSource } from "@oh-my-pi/pi-utils/dirs";
+import type { RuntimeLogRecord } from "@oh-my-pi/pi-utils/logger";
+import { RuntimeLogFiles } from "@oh-my-pi/pi-utils/logger/runtime-files";
 import { daemonBuildId } from "./build";
 import { processStartTime } from "./children";
 import { liveHandover } from "./launch";
@@ -31,6 +34,10 @@ import {
 	DAEMON_RESUME_ENV,
 	DAEMON_RESUME_LEASE_GRACE_ENV,
 	DAEMON_RESUME_LEASE_GRACE_MS,
+	DAEMON_RUNTIME_LOGS_CAP,
+	DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES,
+	DAEMON_RUNTIME_LOGS_PREFIX,
+	DAEMON_RUNTIME_LOGS_VERSION,
 	DAEMON_WORKER_ARG,
 	type DaemonEvent,
 	type DaemonHello,
@@ -104,6 +111,8 @@ class DaemonConnection implements UnitConnection {
 	readonly connection: IpcConnection;
 	client: ModuleClient;
 	hello: DaemonHello | undefined;
+	logSource: RuntimeLogSource | undefined;
+	#logStorageFailed = false;
 	/** Set once the connection became a tunnel; control lines are no longer read or written. */
 	tunnel: ConnectionTunnel | undefined;
 	readonly inFlight = new Map<string, AbortController>();
@@ -121,6 +130,12 @@ class DaemonConnection implements UnitConnection {
 		if (this.tunnel || this.connection.closed) return;
 		this.connection.send(JSON.stringify(event));
 	}
+
+	readonly logStorageFailed = (): void => {
+		if (this.#logStorageFailed) return;
+		this.#logStorageFailed = true;
+		this.send({ ev: "runtime-log-storage-failed" });
+	};
 }
 
 function parseHello(line: string): DaemonHello {
@@ -138,6 +153,47 @@ function parseHello(line: string): DaemonHello {
 		throw new Error("Malformed daemon hello client");
 	}
 	return value as unknown as DaemonHello;
+}
+
+/** Invalid logging metadata disables logs on this connection, not its control requests. */
+function parseLogSource(value: unknown, pid: number): RuntimeLogSource | undefined {
+	if (!isRecord(value) || typeof value.offline !== "boolean" || !Number.isSafeInteger(pid) || pid <= 0) return;
+	if (Object.keys(value).some(key => key !== "profile" && key !== "offline")) return;
+	const { profile, offline } = value;
+	if (profile === undefined) return { offline };
+	if (typeof profile !== "string" || profile.length > 64) return;
+	try {
+		if (normalizeProfileName(profile) === profile) return { profile, offline };
+	} catch {
+		// Reject invalid profile names; never use a peer-provided path.
+	}
+}
+
+function parseLogBatch(frame: string, pid: number): RuntimeLogRecord[] | undefined {
+	if (Buffer.byteLength(frame) + 1 > DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES) return;
+	try {
+		const records: unknown = JSON.parse(frame.slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
+		if (!Array.isArray(records) || !records.length) return;
+		for (const record of records) {
+			if (!isRecord(record) || typeof record.line !== "string" || /[\r\n]/.test(record.line)) return;
+			const { level } = record;
+			if (level !== "debug" && level !== "info" && level !== "warn" && level !== "error") return;
+			const value: unknown = JSON.parse(record.line);
+			if (
+				!isRecord(value) ||
+				value.pid !== pid ||
+				value.level !== level ||
+				typeof value.timestamp !== "string" ||
+				!Number.isFinite(Date.parse(value.timestamp)) ||
+				typeof value.message !== "string"
+			) {
+				return;
+			}
+		}
+		return records as RuntimeLogRecord[];
+	} catch {
+		// Best-effort one-way traffic: bad batches do not get a response.
+	}
 }
 
 function parseRequest(value: unknown): DaemonRequest {
@@ -171,6 +227,7 @@ class Daemon {
 	readonly #token: string;
 	#lock: FileLock;
 	readonly #store: DaemonStore;
+	readonly #logFiles: RuntimeLogFiles;
 	readonly #units: UnitTable;
 	readonly #idleExitGraceMs: number;
 	readonly #startedAt = Date.now();
@@ -190,11 +247,13 @@ class Daemon {
 		resumed: boolean,
 		leaseGraceMs: number,
 		idleExitGraceMs: number,
+		logFiles: RuntimeLogFiles,
 	) {
 		this.#token = token;
 		this.#lock = lock;
 		this.#store = store;
 		this.#idleExitGraceMs = idleExitGraceMs;
+		this.#logFiles = logFiles;
 		this.#units = new UnitTable({
 			store,
 			modules: DAEMON_MODULES,
@@ -209,6 +268,14 @@ class Daemon {
 		await this.#units.start();
 		await this.#listen();
 		this.#scheduleIdleExit();
+	}
+
+	reportDaemonLogStorageFailure(source: RuntimeLogSource): void {
+		for (const state of this.#connections) {
+			if (state.logSource?.offline === source.offline && state.logSource.profile === source.profile) {
+				state.logStorageFailed();
+			}
+		}
 	}
 
 	/** Settles once the daemon has shut down or replaced itself. */
@@ -287,6 +354,7 @@ class Daemon {
 				if (hello.token !== this.#token) throw new Error("Daemon authentication failed");
 				if (this.#closing) throw new Error("Daemon is shutting down");
 				state.hello = hello;
+				state.logSource = parseLogSource(hello.client.logSource, hello.client.pid);
 				state.client = {
 					connectionId: state.client.connectionId,
 					pid: hello.client.pid,
@@ -297,12 +365,19 @@ class Daemon {
 				const welcome: DaemonWelcome = {
 					v: DAEMON_PROTOCOL_VERSION,
 					daemon: { pid: process.pid, build: daemonBuildId(), startedAt: this.#startedAt },
-					caps: this.#units.caps(),
+					caps: { ...this.#units.caps(), [DAEMON_RUNTIME_LOGS_CAP]: DAEMON_RUNTIME_LOGS_VERSION },
 				};
 				state.connection.send(JSON.stringify(welcome));
 			} catch (error) {
 				state.connection.send(JSON.stringify({ error: errorMessage(error) }));
 				state.connection.end();
+			}
+			return;
+		}
+		if (line.startsWith(DAEMON_RUNTIME_LOGS_PREFIX)) {
+			if (!this.#closing && state.logSource) {
+				const records = parseLogBatch(line, state.client.pid);
+				if (records) this.#logFiles.write(state.logSource, "omp", records, state.logStorageFailed);
 			}
 			return;
 		}
@@ -558,6 +633,13 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 	setProcessName("omp daemon");
 	let store: DaemonStore | undefined;
 	let daemon: Daemon | undefined;
+	const logFiles = new RuntimeLogFiles();
+	const logSource = runtimeLogSource();
+	const onLogStorageFailure = (): void => {
+		logger.reportStorageFailure();
+		daemon?.reportDaemonLogStorageFailure(logSource);
+	};
+	logger.startDaemonLogging(records => logFiles.write(logSource, "daemon", records, onLogStorageFailure));
 	let started = false;
 	try {
 		const token = await readOrCreateToken();
@@ -569,6 +651,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 			resumed,
 			graceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
 			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS),
+			logFiles,
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {

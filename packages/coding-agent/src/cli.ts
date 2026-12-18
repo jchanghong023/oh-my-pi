@@ -18,6 +18,7 @@ import * as fs from "node:fs";
 import type * as WorkerThreads from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
+import type * as Logger from "@oh-my-pi/pi-utils/logger";
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
 import {
 	APP_NAME,
@@ -481,6 +482,8 @@ async function runTinyWorker(): Promise<void> {
 
 /** Resolved top-level command name (never its arguments), for the unsettled-entry report. */
 let runningCommand: string | undefined;
+let cliLogger: typeof Logger | undefined;
+let cliPostmortem: typeof Postmortem | undefined;
 
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
@@ -499,6 +502,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		await runShellProcess(argv.slice(1));
 	}
 	let resolvedArgv = argv;
+	cliPostmortem?.setStartupPhase("profile selection");
 	try {
 		const extracted = extractProfileFlags(resolvedArgv);
 		resolvedArgv = extracted.argv;
@@ -554,7 +558,8 @@ export async function runCli(argv: string[]): Promise<void> {
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		process.stderr.write(`Error: ${message}\n`);
+		if (cliPostmortem) cliPostmortem.writeStartupDiagnostic(message);
+		else process.stderr.write(`Error: ${message}\n`);
 		process.exitCode = 1;
 		return;
 	}
@@ -571,6 +576,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	// worker's parked initial messages as soon as the entry module's
 	// top-level evaluation finishes.
 	if (isWorker) {
+		cliPostmortem?.setStartupPhase("worker initialization");
 		// Worker threads profile themselves when the main thread opens a sampling window (`dev.perfSampling`).
 		if (!Bun.isMainThread) listenForPerfWindows(workerSelector);
 		// Invoke dispatch first so its inbox is installed before asynchronous
@@ -579,6 +585,8 @@ export async function runCli(argv: string[]): Promise<void> {
 		if (!dispatched) {
 			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
 			process.exitCode = 1;
+		} else if (cliLogger?.isStarting()) {
+			cliLogger.startRuntimeLogging();
 		}
 		return;
 	}
@@ -607,7 +615,9 @@ export async function runCli(argv: string[]): Promise<void> {
 		const invocation = resolveSuperpowersInvocation(resolvedArgv);
 		if (invocation) {
 			runningCommand = "superpowers";
+			cliPostmortem?.setStartupPhase("loading superpowers");
 			const { runSuperpowersCommand }: typeof SuperpowersCli = require("./spec-driven/superpowers");
+			cliLogger?.startRuntimeLogging();
 			process.exitCode = await runSuperpowersCommand(invocation.args, invocation.cwd ?? getAccessibleCwd());
 			return;
 		}
@@ -625,6 +635,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	// (issue #15586); OFD locks are not. Help and version open no store and load no addon.
 	// A failed install is reported once the launch has a warning sink (`main.ts`,
 	// `ensureSqliteLockShim`); this module stays free of pi-utils' env snapshot.
+	cliPostmortem?.setStartupPhase("preparing the first frame");
 	if (isProcessEntry && !helpOrVersion) installSqliteLockShim();
 	let stopStartupComposer: (() => void) | undefined;
 	if (
@@ -636,20 +647,21 @@ export async function runCli(argv: string[]): Promise<void> {
 		stopStartupComposer = stopPendingStartupComposer;
 	}
 
-	// The speculative composer owns stdin before either loader yields, so input
-	// typed during initialization stays buffered. Neither graph is needed to
-	// produce that frame.
-	await Promise.all([
-		setFullProcessName(),
-		helpOrVersion ? Promise.resolve() : installNetworkBootstrap(allowsRuntimeTls(resolvedArgv)),
-	]);
-
-	if (resolvedArgv[0] === "--smoke-test") {
-		await runSmokeTest();
-		return;
-	}
-
 	try {
+		// The speculative composer owns stdin before either loader yields, so input
+		// typed during initialization stays buffered.
+		cliPostmortem?.setStartupPhase("network and process initialization");
+		await Promise.all([
+			setFullProcessName(),
+			helpOrVersion ? Promise.resolve() : installNetworkBootstrap(allowsRuntimeTls(resolvedArgv)),
+		]);
+
+		if (resolvedArgv[0] === "--smoke-test") {
+			await runSmokeTest();
+			return;
+		}
+
+		cliPostmortem?.setStartupPhase("command loading");
 		const { run } = await import("@oh-my-pi/pi-utils/cli");
 		// --help and --version are handled by run() directly; --license returned above.
 		// Everything else that isn't a known subcommand routes to "launch".
@@ -660,7 +672,16 @@ export async function runCli(argv: string[]): Promise<void> {
 			return;
 		}
 		runningCommand = resolved.argv[0];
-		await run({ bin: APP_NAME, version: VERSION, argv: resolved.argv, commands, metadataHelp: showHelp });
+		await run({
+			bin: APP_NAME,
+			version: VERSION,
+			argv: resolved.argv,
+			commands,
+			metadataHelp: showHelp,
+			onCommandReady: name => {
+				if (name !== "launch" && name !== "join" && name !== "acp") cliLogger?.startRuntimeLogging();
+			},
+		});
 	} finally {
 		stopStartupComposer?.();
 	}
@@ -668,9 +689,9 @@ export async function runCli(argv: string[]): Promise<void> {
 
 // Floating call instead of top-level await: TLA forces `--bytecode` (CJS
 // lowering) builds to fail, and the entrypoint needs nothing after this.
-// The catch mirrors what an unhandled TLA rejection produced: error dump to
-// stderr, exit code 1. A settled entry leaves the exit code to the command. An
-// entry still pending when the event loop drains (an await that can never
+// Failures go to postmortem so the terminal is restored before reporting. A
+// settled entry leaves the exit code to the command. An entry still pending
+// when the event loop drains (an await that can never
 // settle) exits 1 with a diagnostic: TLA would have hung there, and a bare
 // floating call exits 0 as if the command had succeeded.
 // Guarded so importing `runCli` (profile CLI tests, SDK embedding) does not
@@ -679,6 +700,11 @@ export async function runCli(argv: string[]): Promise<void> {
 // is admitted via `!Bun.isMainThread`.
 if (isProcessEntry || !Bun.isMainThread) {
 	const postmortem: typeof Postmortem = require("@oh-my-pi/pi-utils/postmortem.js");
+	const logger: typeof Logger = require("@oh-my-pi/pi-utils/logger.js");
+	cliPostmortem = postmortem;
+	cliLogger = logger;
+	logger.beginStartupLogging(postmortem.writeStartupDiagnostic);
+	logger.setStorageWarningHandler(postmortem.writeStorageDiagnostic);
 	postmortem.installProcessHandlers();
 	// A one-shot CLI run (`omp --help | head`, `omp --version | true`, `omp <sub> | grep -m1`)
 	// whose stdout consumer closes before the write drains gets an EPIPE that Bun surfaces as
@@ -689,9 +715,5 @@ if (isProcessEntry || !Bun.isMainThread) {
 	postmortem.registerStdioDisconnectHandling();
 	const entry = runCli(process.argv.slice(2));
 	postmortem.reportUnsettledEntry(entry, () => runningCommand);
-	entry.catch(async error => {
-		// Failure boundary: inspector/postmortem is irrelevant to successful startup.
-		const { fatal } = await import("@oh-my-pi/pi-utils/postmortem");
-		fatal(error);
-	});
+	void entry.catch(postmortem.fatal);
 }

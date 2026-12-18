@@ -1,5 +1,5 @@
 export function offlineFromEnv(): boolean;
-export function resolveCacheRoot(profile: string | undefined): string | undefined;
+export function resolveCacheRoot(profile: string | undefined, offline?: boolean): string | undefined;
 export interface NativeDirs {
 	/** Grammar cache root; follows the intranet `/dev/shm` cache when active. */
 	nativesDir: string;

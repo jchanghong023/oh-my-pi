@@ -7,10 +7,11 @@
  */
 
 import * as fs from "node:fs";
-import { APP_NAME } from "./dirs";
+import { APP_NAME, VERSION } from "./dirs";
 import * as logger from "./logger";
-import { isTerminalOutputGuarded, releaseTerminalOutput } from "./terminal-output-guard";
-import { toError } from "./type-guards";
+import { createDiagnosticRedactor } from "./logger/redact";
+import { releaseTerminalOutput, writeUnguardedStderr } from "./terminal-output-guard";
+import { stringProperty, toError } from "./type-guards";
 
 // Cleanup reasons, in order of priority/meaning.
 export enum Reason {
@@ -520,10 +521,12 @@ export function reportUnsettledEntry(work: Promise<unknown>, describe?: () => st
 		const command = describe?.();
 		const subject = command ? `\`${APP_NAME} ${command}\`` : "command";
 		const message = `${subject} ended before completing: the event loop drained while it was still pending (rerun with PI_DEBUG_STARTUP=1 to see the last phase reached)`;
-		try {
-			fs.writeSync(2, `${APP_NAME}: ${message}\n`);
-		} catch {}
-		logger.error(message, { command });
+		if (logger.isStarting()) {
+			writeTerminalReport(formatStartupFailure("Fatal Error", message, currentStartupPhase()));
+		} else {
+			writeTerminalReport(`${APP_NAME}: ${message}\n`);
+			logger.error(message, { command });
+		}
 		process.exitCode = 1;
 	});
 }
@@ -645,21 +648,118 @@ function formatFatalRecoveryHints(providers: Iterable<FatalRecoveryHintProvider>
 	return lines.length > 0 ? `\n[Recovery]\n${lines.join("\n")}\n` : "";
 }
 
-/** The terminal gets one cause line; the log retains the original multiline message and full stack. */
-function formatTerminalFatalError(label: string, err: Error, logFile: string): string {
-	const name = escapeFatalHintText(err.name || "Error");
-	const firstLine = String(err.message || "").split(/[\r\n\u2028\u2029]/u, 1)[0] || "(no message)";
-	const message = firstLine.length > 240 ? `${firstLine.slice(0, 239)}…` : firstLine;
-	return `\n[${label}] ${name}: ${escapeFatalHintText(message)}\nDetails: ${escapeFatalHintText(logFile)}\n`;
+let startupPhase = "CLI bootstrap";
+
+/** Name a startup phase without adding user arguments or configuration values. */
+export function setStartupPhase(phase: string): void {
+	if (logger.isStarting()) startupPhase = phase;
 }
 
-function formatFatalError(label: string, err: Error): string {
-	const name = err.name || "Error";
-	const message = err.message || "(no message)";
-	const stack = err.stack || "";
-	const stackLines = stack.split("\n").slice(1);
-	const formattedStack = stackLines.length > 0 ? `\n${stackLines.join("\n")}` : "";
-	return `\n[${label}] ${name}: ${message}${formattedStack}\n`;
+function currentStartupPhase(): string {
+	const open = logger.openSpanPath().join(" > ");
+	return open ? `${startupPhase} > ${open}` : startupPhase;
+}
+
+function diagnosticLine(text: string, redact: (text: string) => string, limit = 480): string {
+	const line = redact(text)
+		.split(/[\r\n\u2028\u2029]/u, 1)[0]!
+		.trim();
+	return escapeFatalHintText(line.length > limit ? `${line.slice(0, limit - 1)}…` : line);
+}
+
+/** A short, terminal-safe line for a recoverable startup error. */
+export function startupErrorSummary(message: string): string {
+	return diagnosticLine(message, createDiagnosticRedactor(), 240) || "An unexpected error occurred.";
+}
+
+/** Write a recoverable startup error without touching stdout or the runtime log channel. */
+export function writeStartupDiagnostic(message: string): void {
+	if (!fatalStarted) writeDiagnostic("Error", message);
+}
+
+/** Storage failures cannot safely be reported via the failed log channel. */
+export function writeStorageDiagnostic(message: string): void {
+	writeDiagnostic("Warning", message);
+}
+
+function writeDiagnostic(label: "Error" | "Warning", message: string): void {
+	if (terminalDeclaredDead) return;
+	try {
+		writeUnguardedStderr(`${label}: ${startupErrorSummary(message)}\n`);
+	} catch {
+		// Stderr may already be closed. Do not turn a diagnostic into another failure.
+	}
+}
+
+function formatErrorChain(error: unknown, redact: (text: string) => string): string[] {
+	const seen = new Set<Error>();
+	const lines: string[] = [];
+	function visit(value: unknown, prefix: string): void {
+		if (!(value instanceof Error)) {
+			lines.push(
+				`${prefix}Error: ${typeof value === "string" ? diagnosticLine(value, redact) : "Non-error value thrown"}`,
+			);
+			return;
+		}
+		if (seen.has(value) || seen.size >= 8) return;
+		seen.add(value);
+		const name =
+			stringProperty(value, "name") ??
+			(value instanceof DOMException ? value.name : stringProperty(Object.getPrototypeOf(value) ?? {}, "name"));
+		const message = stringProperty(value, "message") ?? (value instanceof DOMException ? value.message : undefined);
+		lines.push(
+			`${prefix}${name && /^[\w.]+$/.test(name) ? diagnosticLine(name, redact) : "Error"}: ${message ? diagnosticLine(message, redact) : "(no message)"}`,
+		);
+		for (const key of ["code", "syscall", "path", "dest"]) {
+			const field = stringProperty(value, key);
+			if (field) lines.push(`  ${key}: ${diagnosticLine(field, redact)}`);
+		}
+		const stack = stringProperty(value, "stack");
+		if (stack) {
+			// Pick frames only, never source excerpts, thrown-object properties, or multiline error messages.
+			const header = message && `${name || "Error"}: ${message}`;
+			const body = header && stack.startsWith(header) ? stack.slice(header.length) : stack;
+			let frames = 0;
+			for (const line of body.split("\n")) {
+				if (!/^\s+at (?:.*:\d+:\d+\)?|native|unknown)$/.test(line)) continue;
+				lines.push(`  ${diagnosticLine(line, redact)}`);
+				if (++frames === 12) break;
+			}
+		}
+		const cause: unknown = Object.getOwnPropertyDescriptor(value, "cause")?.value;
+		if (cause !== undefined) visit(cause, "Caused by: ");
+		if (value instanceof AggregateError) {
+			const errors: unknown = Object.getOwnPropertyDescriptor(value, "errors")?.value;
+			if (Array.isArray(errors)) {
+				for (const child of errors.slice(0, 4)) visit(child, "Related: ");
+			}
+		}
+	}
+	visit(error, "");
+	return lines;
+}
+
+function formatStartupFailure(
+	label: string,
+	error: unknown,
+	phase: string,
+	redact = createDiagnosticRedactor(),
+): string {
+	let cwd: string;
+	try {
+		cwd = process.cwd();
+	} catch {
+		cwd = "(unavailable)";
+	}
+	return [
+		`\n[${label}] ${formatErrorChain(error, redact).join("\n")}`,
+		`Startup phase: ${diagnosticLine(phase, redact)}`,
+		`Version: ${APP_NAME}/${VERSION} (Bun ${Bun.version})`,
+		`Platform: ${process.platform}/${process.arch}`,
+		`Working directory: ${diagnosticLine(cwd, redact)}`,
+		"Check the error and paths above. If needed, rerun with PI_DEBUG_STARTUP=1 to trace startup phases.",
+		"",
+	].join("\n");
 }
 
 /**
@@ -713,28 +813,29 @@ function writeRecoveryHints(providers: readonly FatalRecoveryHintProvider[], hea
 	writeTerminalReport(`${heading}${hints}`);
 }
 
-async function exitAfterFatal(
-	label: string,
-	logMessage: string,
-	err: Error,
-	reason: Reason,
-	detailedReport?: () => string,
-): Promise<never> {
+let fatalStarted = false;
+
+async function exitAfterFatal(label: string, logMessage: string, error: unknown, reason: Reason): Promise<never> {
+	// Cleanup may itself cause an unhandled rejection. The first failure owns the report and exit.
+	if (fatalStarted) return new Promise<never>(() => {});
+	fatalStarted = true;
 	const hintProviders = [...fatalRecoveryHintProviders];
-	// Persist the cause even when teardown hangs. Terminal output, unlike the log,
-	// must wait for an asynchronous owner to close its surface and restore echo.
-	logger.error(logMessage, { err });
-	// Capture the actual file that received the stack (including a rotation suffix).
-	// A pipe or redirected stderr retains the detailed report for its consumer.
-	const interactive =
-		process.stdin.isTTY && process.stdout.isTTY && (isTerminalOutputGuarded("stderr") || process.stderr.isTTY);
-	const file = interactive ? logger.currentLogFile() : undefined;
-	const output = file
-		? formatTerminalFatalError(label, err, file)
-		: (detailedReport?.() ?? formatFatalError(label, err));
+	const redact = createDiagnosticRedactor();
+	let output: string;
+	if (logger.isStarting()) {
+		// Fatal cleanup errors must not interrupt the terminal hand-back with
+		// separate recoverable notices.
+		logger.setStartupErrorHandler(() => {});
+		output = formatStartupFailure(label, error, currentStartupPhase(), redact);
+	} else {
+		const detail = formatErrorChain(error, redact).join("\n");
+		logger.error(logMessage, { detail });
+		output = `\n[${label}] ${detail}\n`;
+	}
 	function reportAndExit(): never {
-		writeTerminalReport(output);
-		writeRecoveryHints(hintProviders);
+		const hints = recoveryHintsWritten ? "" : redact(formatFatalRecoveryHints(hintProviders));
+		recoveryHintsWritten ||= hints !== "";
+		writeTerminalReport(`${output}${hints}`);
 		return exitProcess(1);
 	}
 	// The forced exit backs up the pass deadline, so it waits while a callback with
@@ -766,15 +867,16 @@ function handleWorkerSendEpipe(err: Error): boolean {
  * Reports a caught top-level failure after terminal owners restore their display, then exits.
  */
 export async function fatal(error: unknown): Promise<never> {
-	const err = toError(error);
-	const report = (): string => `${Bun.inspect(error, { colors: process.stderr.isTTY === true })}\n`;
 	if (!Bun.isMainThread) {
-		process.stderr.write(`${report()}${formatFatalRecoveryHints(fatalRecoveryHintProviders)}`);
+		const redact = createDiagnosticRedactor();
+		const lines = formatErrorChain(error, redact);
 		// An explicit exit alone leaves the parent only `close` with code 1; this reaches its `error` listeners.
-		reportError(err);
+		const reported = new Error(lines[0]?.replace(/^[\w.]+: /, ""));
+		reported.stack = lines.join("\n");
+		reportError(reported);
 		process.exit(1);
 	}
-	return exitAfterFatal("Fatal Error", "Fatal error", err, Reason.UNHANDLED_REJECTION, report);
+	return exitAfterFatal("Fatal Error", "Fatal error", error, Reason.UNHANDLED_REJECTION);
 }
 
 // Exit-time cleanup is safe in any host: it neither delays nor triggers an exit. Signal and fatal
@@ -872,7 +974,7 @@ export function installProcessHandlers(): void {
 				});
 				return;
 			}
-			await exitAfterFatal("Uncaught Exception", "Uncaught exception", err, Reason.UNCAUGHT_EXCEPTION);
+			await exitAfterFatal("Uncaught Exception", "Uncaught exception", thrown, Reason.UNCAUGHT_EXCEPTION);
 		})
 		.on("unhandledRejection", async reason => {
 			const err = toError(reason);
@@ -882,7 +984,7 @@ export function installProcessHandlers(): void {
 				return;
 			}
 			if (interceptRejection(reason)) return;
-			await exitAfterFatal("Unhandled Rejection", "Unhandled rejection", err, Reason.UNHANDLED_REJECTION);
+			await exitAfterFatal("Unhandled Rejection", "Unhandled rejection", reason, Reason.UNHANDLED_REJECTION);
 		})
 		.on("SIGTERM", async () => {
 			// A stopped session otherwise leaves its last frame above the shell prompt,

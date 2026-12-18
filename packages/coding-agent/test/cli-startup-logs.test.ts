@@ -1,0 +1,75 @@
+import { expect, it } from "bun:test";
+import { existsSync } from "node:fs";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+async function runCli(config: TempDir, connected: boolean, ready: boolean) {
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"--preload",
+			path.join(import.meta.dir, "fixtures/cli-startup-logs-preload.ts"),
+			path.join(import.meta.dir, "../src/cli.ts"),
+			...(ready ? ["config", "set", "collab.autoStart", "control"] : ["--mode", "json", "--no-session", "probe"]),
+		],
+		{
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: {
+				...process.env,
+				OMP_CONFIG_ROOT: config.path(),
+				OMP_LOG_LEVEL: "debug",
+				OMP_OFFLINE: "0",
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
+				STARTUP_TEST_SECRET: "private-env-secret",
+				STARTUP_TEST_OTHER: "unlisted-environment-value",
+				OMP_TEST_CONNECTED: connected ? "1" : undefined,
+				OMP_TEST_READY: ready ? "1" : undefined,
+			},
+			timeout: 10_000,
+		},
+	);
+	const [status, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]);
+	return { status, stdout, stderr };
+}
+
+it.each([false, true])("reports CLI startup failures only on stderr, connected=%s", async connected => {
+	using config = TempDir.createSync("omp-cli-startup-logs-");
+	const { status, stdout, stderr } = await runCli(config, connected, false);
+	expect(status, stderr).toBe(1);
+	expect(stdout).toBe("");
+	expect(stderr.match(/Recoverable startup probe/g)).toHaveLength(1);
+	expect(stderr.match(/\[Fatal Error\]/g)).toHaveLength(1);
+	expect(stderr).toContain("Startup phase: settings and credentials");
+	expect(stderr).toContain("Could not initialize using [REDACTED]");
+	expect(stderr).toContain("Caused by: Error: Could not open database: password=[REDACTED]");
+	expect(stderr).toContain("path: /config/settings.sqlite");
+	expect(stderr).toContain("Related: Error: Could not parse [request content omitted]");
+	expect(stderr).toContain("cli-startup-logs-preload.ts:");
+	for (const context of ["Version:", "Platform:", "Working directory:", "PI_DEBUG_STARTUP=1"]) {
+		expect(stderr).toContain(context);
+	}
+	expect(stderr).not.toMatch(
+		/startup (debug|info|warn) probe|daemon batch|private-|unlisted-environment-value|secret-(user|pass|query)|ignored second line/,
+	);
+	expect(existsSync(path.join(config.path(), "logs"))).toBe(false);
+});
+
+it.each([false, true])(
+	"exits after a noninteractive command without waiting for log storage, connected=%s",
+	async connected => {
+		using config = TempDir.createSync("omp-cli-runtime-logs-");
+		const { status, stdout, stderr } = await runCli(config, connected, true);
+		expect(status, stderr).toBe(0);
+		expect(stdout).toContain("Set collab.autoStart = control");
+		expect(stdout).not.toContain("runtime readiness probe");
+		expect(stderr.includes("runtime readiness probe")).toBe(connected);
+		expect(existsSync(path.join(config.path(), "logs"))).toBe(false);
+	},
+);

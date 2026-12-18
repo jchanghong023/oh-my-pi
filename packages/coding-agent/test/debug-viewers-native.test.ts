@@ -4,10 +4,9 @@
  * picker over the session, and the system, terminal and protocol reports
  * transcript blocks. Closing a viewer returns to the session, not to the debug menu.
  */
-import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
+import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { getLogPath } from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import type { TspNode, TspPickerProps } from "@oh-my-pi/pi-wire";
 import { DEBUG_TOOLS, type DebugTool } from "../src/debug/menu";
 import { setImageBlobWriter } from "../src/ui/transcript/image-links";
@@ -166,15 +165,24 @@ describe("debug viewers in a Tern terminal", () => {
 
 	it("opens the recent logs as a bare picker over the session: typing filters it, Escape returns to the session", async () => {
 		const marker = `debug-viewers-${Bun.randomUUIDv7()}`;
-		const logPath = getLogPath();
-		fs.mkdirSync(path.dirname(logPath), { recursive: true });
-		fs.appendFileSync(
-			logPath,
-			`${JSON.stringify({ timestamp: new Date().toISOString(), level: "warn", pid: process.pid, message: `${marker} entry`, reason: "fixture" })}\n`,
+		const directory = path.join(fixture.dir.path(), "logs");
+		const timestamp = new Date().toISOString();
+		await Bun.write(
+			path.join(directory, "warn_omp.log"),
+			`${JSON.stringify({ timestamp, level: "warn", pid: process.pid, message: `${marker} entry`, reason: "fixture" })}\n`,
+		);
+		await Bun.write(
+			path.join(directory, "error_daemon.log"),
+			`${JSON.stringify({ timestamp, level: "error", pid: process.pid + 1, message: `${marker} daemon` })}\n`,
 		);
 		await using ui = await nativeShell(fixture.mode.shell);
-		await pick(ui, "logs");
-		await until(() => has(ui, "picker"));
+		const locations = vi.spyOn(dirs, "getRuntimeLogDirs").mockResolvedValue([directory]);
+		try {
+			await pick(ui, "logs");
+			await until(() => has(ui, "picker"));
+		} finally {
+			locations.mockRestore();
+		}
 
 		const picker = () => ui.node("picker");
 		expect(surfaceOf(ui, "screen")).toBeUndefined();
@@ -187,10 +195,13 @@ describe("debug viewers in a Tern terminal", () => {
 		ui.type(marker);
 		const filtered: TspPickerProps = picker().p;
 		expect(filtered.query).toBe(marker);
-		// Only the fixture entry matches (older days' files add their "load older" row).
-		expect(filtered.items?.filter(item => item.id !== "older")).toMatchObject([
-			{ label: `${marker} entry`, detail: "reason=fixture", dot: "warning" },
-		]);
+		expect(filtered.items).toHaveLength(2);
+		expect(filtered.items).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ label: `${marker} entry`, detail: "reason=fixture", dot: "warning" }),
+				expect.objectContaining({ label: `${marker} daemon`, dot: "error" }),
+			]),
+		);
 		expect(filtered.preview).toBe("below");
 
 		ui.type(ESCAPE);

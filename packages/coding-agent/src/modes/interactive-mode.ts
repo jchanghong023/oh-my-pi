@@ -7948,6 +7948,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#uiHelpers.showStatus(message, options);
 	}
 
+	/** A startup diagnostic is not a prompt failure; leave the input and turn state alone. */
+	showStartupError(message: string): void {
+		this.#uiHelpers.showError(postmortem.startupErrorSummary(message));
+	}
+
 	showError(message: string): void {
 		this.#pendingSubmittedInput = undefined;
 		this.clearOptimisticUserMessage();

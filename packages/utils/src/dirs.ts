@@ -26,6 +26,7 @@ import { resolveCacheRoot } from "@oh-my-pi/pi-natives/offline-root";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import packageJson from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
+import type { LogLevel } from "./logger";
 import { isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
@@ -531,7 +532,7 @@ class DirResolver {
 		cache: new Map(),
 	};
 
-	constructor(options: { agentDirOverride?: string; profile?: string } = {}) {
+	constructor(options: { agentDirOverride?: string; profile?: string; existingXdgRoots?: ReadonlySet<string> } = {}) {
 		const profile = normalizeProfileName(options.profile);
 		this.#profile = profile;
 		this.configRoot = getProfileConfigRoot(profile);
@@ -559,6 +560,7 @@ class DirResolver {
 		const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
 		// An explicit OMP root owns profile data and caches, but not the shared session leases.
 		const useXdg = xdgPlatform && !resolveConfigRootOverride();
+		const exists = (dir: string) => options.existingXdgRoots?.has(dir) ?? fs.existsSync(dir);
 		if (useXdg && isDefault) {
 			const resolveIf = (envVar: string) => {
 				const value = process.env[envVar];
@@ -567,10 +569,10 @@ class DirResolver {
 					const appRoot = path.join(value, APP_NAME);
 					if (profile) {
 						const profilePath = path.join(appRoot, "profiles", profile);
-						if (fs.existsSync(profilePath)) return profilePath;
+						if (exists(profilePath)) return profilePath;
 						return undefined;
 					}
-					return fs.existsSync(appRoot) ? appRoot : undefined;
+					return exists(appRoot) ? appRoot : undefined;
 				} catch {}
 				return undefined;
 			};
@@ -590,7 +592,7 @@ class DirResolver {
 			if (!value) return undefined;
 			try {
 				const appRoot = path.join(value, APP_NAME);
-				return fs.existsSync(appRoot) ? appRoot : undefined;
+				return exists(appRoot) ? appRoot : undefined;
 			} catch {}
 			return undefined;
 		};
@@ -628,6 +630,13 @@ class DirResolver {
 		if (this.#intranetCacheRoot === undefined) this.#intranetCacheRoot = resolveCacheRoot(this.#profile) ?? null;
 		// Intranet runtime files keep the same relative layout even when XDG has been migrated.
 		return this.#intranetCacheRoot ?? (process.platform === "linux" ? this.configRoot : undefined);
+	}
+
+	/** A shared daemon may serve clients whose intranet setting differs from its own. */
+	logDirectory(offline: boolean): string {
+		if (!offline || process.platform !== "linux") return this.rootSubdir("logs", "state");
+		if (offline === isCompanyOffline()) return this.rootSubdir("logs", "cache");
+		return this.#runtimePath(resolveCacheRoot(this.#profile, offline) ?? this.configRoot, "logs");
 	}
 
 	/** Check existing runtime components once on selection. Writers still handle later storage failures. */
@@ -985,26 +994,108 @@ export function getLogsDir(): string {
 	if (isBunTestRuntime()) {
 		return getTestTempDir("omp-test-logs");
 	}
-	// Intranet run logs live on shared memory; config and sessions stay persistent.
-	if (dirs.cacheRoot) return dirs.rootSubdir("logs", "cache");
-	return dirs.rootSubdir("logs", "state");
+	return dirs.logDirectory(isCompanyOffline());
 }
 
-/**
- * Local-timezone `YYYY-MM-DD` day key (zero-padded), formatted exactly like
- * the rotating log sink's file naming: log files are named `omp.<day>.<pid>.log`
- * with the LOCAL day, not the UTC day `toISOString()` yields. Anything that
- * computes "today's" log path or matches same-day log files by name must use
- * this key, or between local midnight and UTC midnight it points at files that
- * do not exist (e.g. 00:00–08:00 in UTC+8).
- */
+export type LogService = "omp" | "daemon";
+
+export interface RuntimeLogSource {
+	profile?: string;
+	offline: boolean;
+}
+
+export function runtimeLogSource(): RuntimeLogSource {
+	return { profile: activeProfile, offline: isCompanyOffline() };
+}
+
+export function runtimeLogFilename(level: LogLevel, service: LogService): string {
+	return `${level}_${service}.log`;
+}
+
+export function getLogPath(level: LogLevel = "info", service: LogService = "omp"): string {
+	const directory =
+		level === "error" && isCompanyOffline() && !isBunTestRuntime() ? dirs.rootSubdir("logs") : getLogsDir();
+	return path.join(directory, runtimeLogFilename(level, service));
+}
+
+/** The daemon may serve another profile whose migrated XDG directories live on a slow mount. */
+async function logProfileResolver(profile: string | undefined): Promise<DirResolver> {
+	if (profile === activeProfile) return dirs;
+	const existingXdgRoots = new Set<string>();
+	if ((process.platform === "linux" || process.platform === "darwin") && !resolveConfigRootOverride()) {
+		await Promise.all(
+			["XDG_DATA_HOME", "XDG_STATE_HOME"].map(async key => {
+				const base = process.env[key];
+				if (!base) return;
+				const candidate = profile ? path.join(base, APP_NAME, "profiles", profile) : path.join(base, APP_NAME);
+				try {
+					await fs.promises.access(candidate);
+					existingXdgRoots.add(candidate);
+				} catch {
+					// Same fallback as an unmigrated or inaccessible XDG root at startup.
+				}
+			}),
+		);
+	}
+	return new DirResolver({ profile, agentDirOverride: preProfileAgentDirEnv, existingXdgRoots });
+}
+
+/** Resolve on the daemon, never accept a destination path from a client. */
+export async function runtimeLogPaths(
+	source: RuntimeLogSource,
+	level: LogLevel,
+): Promise<{ directory: string; fallback?: string }> {
+	const profile = normalizeProfileName(source.profile);
+	if (isBunTestRuntime()) {
+		const root = getLogsDir();
+		return { directory: profile ? path.join(root, "profiles", profile) : root };
+	}
+	const resolver = await logProfileResolver(profile);
+	const persistent = resolver.rootSubdir("logs");
+	if (source.offline && level === "error") {
+		const sessions = resolver.agentSubdir(undefined, "sessions", "data");
+		await fs.promises.mkdir(sessions, { recursive: true, mode: 0o700 });
+		const sessionStat = await fs.promises.stat(sessions);
+		if (process.platform === "linux" && (await fs.promises.statfs(sessions)).type === 0x01021994) {
+			throw new Error("Cannot persist error logs on tmpfs");
+		}
+		// A mount or junction at sessions/ may put it on another volume than its parent.
+		const sameDisk = async (directory: string) => {
+			await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+			const stat = await fs.promises.lstat(directory);
+			if (!stat.isDirectory() || stat.dev !== sessionStat.dev) return false;
+			if (process.platform !== "win32") return true;
+			const [a, b] = await Promise.all([fs.promises.realpath(sessions), fs.promises.realpath(directory)]);
+			return path.parse(a).root.toLowerCase() === path.parse(b).root.toLowerCase();
+		};
+		if (await sameDisk(persistent)) return { directory: persistent };
+		const directory = path.join(sessions, "logs");
+		if (!(await sameDisk(directory))) throw new Error("Cannot verify session volume for error logs");
+		return { directory };
+	}
+	const directory = resolver.logDirectory(source.offline);
+	return source.offline && process.platform === "linux" && directory !== persistent
+		? { directory, fallback: persistent }
+		: { directory };
+}
+
+/** Reading diagnostics must not create directories, including when the session disk is offline. */
+export async function getRuntimeLogDirs(): Promise<string[]> {
+	const primary = getLogsDir();
+	if (!isCompanyOffline() || isBunTestRuntime()) return [primary];
+	const result = new Set([primary, dirs.rootSubdir("logs")]);
+	const nested = path.join(getSessionsDir(), "logs");
+	try {
+		if ((await fs.promises.lstat(nested)).isDirectory()) result.add(nested);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	return [...result];
+}
+
+/** Local-timezone `YYYY-MM-DD` day key. */
 export function localDay(date: Date): string {
 	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
-/** Get this process's dated log path (~/.omp/logs/omp.YYYY-MM-DD.PID.log, local-day named like the rotating sink). */
-export function getLogPath(date = new Date(), pid = process.pid): string {
-	return path.join(getLogsDir(), `${APP_NAME}.${localDay(date)}.${pid}.log`);
 }
 
 /**

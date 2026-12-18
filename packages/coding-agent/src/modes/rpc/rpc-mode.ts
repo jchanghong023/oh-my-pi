@@ -3398,6 +3398,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// remains background-dispatched so abort_bash can overtake it. readRpcInputFrames reads line-by-line so a
 	// single malformed line is reported as an error frame and the loop keeps running instead of throwing out of
 	// the reader and killing the whole process (issue #5194).
+	if (logger.isStarting()) logger.startRuntimeLogging();
 	const held = heldFrames;
 	heldFrames = undefined;
 	for (const parsed of held) inputDispatcher.dispatch(parsed);

@@ -35,6 +35,20 @@ describe("InteractiveMode LSP startup events", () => {
 		}
 	});
 
+	it("shows a brief startup error without disturbing the draft or exposing credentials", async () => {
+		const { mode, term } = h;
+		await mode.init({ suppressWelcomeIntro: true });
+		mode.composer.setText("unfinished draft");
+		mode.showStartupError("Could not load integration: token=private-ui-secret\nverbose continuation");
+		await mode.renderInitialMessages({ preserveExistingChat: true });
+		await term.settle();
+
+		expect(term.text().match(/Could not load integration/g)).toHaveLength(1);
+		expect(term.text()).toContain("token=[REDACTED]");
+		expect(term.text()).not.toMatch(/private-ui-secret|verbose continuation/);
+		expect(mode.composer.text()).toBe("unfinished draft");
+	});
+
 	it("surfaces a sanitized warning when session persistence fails", async () => {
 		const { mode, session } = h;
 		await mode.init();

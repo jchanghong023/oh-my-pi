@@ -1,7 +1,8 @@
 /**
  * Centralized logger for omp.
  *
- * Default: rotating `~/.omp/logs/omp.<DATE>.<PID>.log`, no console output (writing
+ * CLI: no file during startup; after startup only the daemon writes runtime logs.
+ * Standalone library transports default to a process-local file, no console output (writing
  * to stdout/stderr would corrupt the TUI). Long-running headless services
  * (the auth broker, etc.) call {@link setTransports} to swap in a console
  * transport so a process supervisor (pm2, journald, k8s) captures the logs.
@@ -23,10 +24,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isPromise } from "node:util/types";
 import { getLogsDir, intranetFallbackPath, isCompanyOffline, localDay } from "./dirs";
+import { createDiagnosticRedactor } from "./logger/redact";
 import { RotatingFileSink } from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
 import { sanitizeText } from "./sanitize-text";
-import { setTerminalOutputRedirectTarget } from "./terminal-output-guard";
 import { drainModuleLoadEvents, type ModuleLoadEvent, stopModuleLoadTiming, timingModeIncludes } from "./timing-buffer";
 import { isRecord } from "./type-guards";
 /** Severity names accepted by the centralized logger. */
@@ -81,7 +82,7 @@ export function setLogForwarder(forwarder: LogForwarder | undefined): void {
  * merged in. On a thread that forwards itself, the record is forwarded on.
  */
 export function emitForeign(event: LogEvent): void {
-	if (isOfflineLevelFiltered(event.level)) return;
+	if (skipRecord(event.level, event.message)) return;
 	const forwarder = logForwarder;
 	if (forwarder) {
 		try {
@@ -313,6 +314,18 @@ function jsonReplacer(_key: string, value: unknown): unknown {
 	return value instanceof Error ? errorToRecord(value) : value;
 }
 
+const sensitiveField =
+	/^(?:authorization|proxy[-_]?authorization|cookies?|set-cookie|(?:access|refresh|id)?[-_]?token|api[-_]?key|password|secret|client[-_]?secret|(?:request[-_]?)?(?:body|payload)|requestBodyText|prompt|messages)$/i;
+let redactRuntimeText: ((text: string) => string) | undefined;
+
+function runtimeReplacer(key: string, value: unknown): unknown {
+	if (sensitiveField.test(key)) return "[REDACTED]";
+	if (typeof value !== "string") return jsonReplacer(key, value);
+	if (key === "timestamp" || key === "level") return value;
+	redactRuntimeText ??= createDiagnosticRedactor();
+	return redactRuntimeText(value);
+}
+
 /** An Error's fields as a plain object: name, message, stack, enumerable extras, and `cause`. */
 function errorToRecord(value: Error): Record<string, unknown> {
 	const out: Record<string, unknown> = {
@@ -423,6 +436,11 @@ function formatLogRecord(
 		if (metadata.stack) entry.stack = metadata.stack;
 		if (metadata.cause) entry.cause = metadata.cause;
 	}
+	// A child PID in user metadata must not change the authenticated producer.
+	if (runtimeMode) {
+		entry.pid = process.pid;
+		return JSON.stringify(entry, runtimeReplacer);
+	}
 	return mayContainError(entry) ? JSON.stringify(entry, jsonReplacer) : JSON.stringify(entry);
 }
 
@@ -430,6 +448,123 @@ function formatLogRecord(
 const FILE_FLUSH_INTERVAL_MS = 1_000;
 /** Buffered bytes at which the file batch is written immediately. */
 const FILE_FLUSH_BYTES = 64 * 1024;
+
+export interface RuntimeLogRecord {
+	level: LogLevel;
+	line: string;
+}
+
+type RuntimeLogSender = (records: RuntimeLogRecord[]) => void;
+type NoticeHandler = (message: string) => void;
+
+let runtimeMode: "startup" | "client" | "daemon" | undefined;
+let startupFallback: NoticeHandler | undefined;
+let startupErrorHandler: NoticeHandler | undefined;
+let storageWarningHandler: NoticeHandler | undefined;
+let runtimeSender: RuntimeLogSender | undefined;
+let runtimeBatch: RuntimeLogRecord[] = [];
+let runtimeBytes = 0;
+let runtimeTimer: NodeJS.Timeout | undefined;
+
+export function beginStartupLogging(fallback?: NoticeHandler): void {
+	runtimeMode = "startup";
+	startupFallback = fallback;
+}
+
+export function isStarting(): boolean {
+	return runtimeMode === "startup";
+}
+
+export function setStartupErrorHandler(handler: NoticeHandler | undefined): void {
+	startupErrorHandler = handler;
+}
+
+export function setStorageWarningHandler(handler: NoticeHandler | undefined): void {
+	storageWarningHandler = handler;
+}
+
+function notifyStorageWarning(message: string): void {
+	try {
+		storageWarningHandler?.(message);
+	} catch {
+		// The UI may already be gone when a failed write completes.
+	}
+}
+
+export function startRuntimeLogging(): void {
+	if (!isStarting()) return;
+	runtimeMode = "client";
+	startupErrorHandler = startupFallback = undefined;
+}
+
+export function startDaemonLogging(write: RuntimeLogSender): void {
+	runtimeMode = "daemon";
+	startupErrorHandler = startupFallback = undefined;
+	setRuntimeLogSender(write);
+}
+
+/** Connection ownership changes discard unsent records; never replay them to a successor. */
+export function setRuntimeLogSender(sender: RuntimeLogSender | undefined): void {
+	if (sender === runtimeSender) return;
+	clearTimeout(runtimeTimer);
+	runtimeTimer = undefined;
+	runtimeBatch = [];
+	runtimeBytes = 0;
+	runtimeSender = sender;
+}
+
+function skipRecord(level: LogLevel, message: string): boolean {
+	if (isStarting()) {
+		if (level === "error") {
+			try {
+				(startupErrorHandler ?? startupFallback)?.(message);
+			} catch {
+				// Diagnostics must not turn a recoverable startup problem into a fatal one.
+			}
+		}
+		return true;
+	}
+	if (runtimeMode === "client" && !runtimeSender && !logForwarder && !logSinks.size) return true;
+	return isOfflineLevelFiltered(level);
+}
+
+function sendBatch(): void {
+	clearTimeout(runtimeTimer);
+	runtimeTimer = undefined;
+	if (!runtimeBatch.length) return;
+	const records = runtimeBatch;
+	runtimeBatch = [];
+	runtimeBytes = 0;
+	try {
+		runtimeSender?.(records);
+	} catch {
+		// Lossy by design: do not reconnect, recursively log or wait for a reply.
+	}
+}
+
+function enqueueRuntimeRecord(level: LogLevel, line: string, timestamp: string): void {
+	// Reserve room for the record envelope. Even escaping every byte in the outer
+	// JSON frame leaves ample room under the daemon's 256 KiB frame limit.
+	const overhead = 32;
+	let bytes = Buffer.byteLength(line) + overhead;
+	if (bytes > FILE_FLUSH_BYTES) {
+		const { sessionId, message: safeMessage } = JSON.parse(line) as { sessionId?: unknown; message: string };
+		line = JSON.stringify({
+			timestamp,
+			level,
+			pid: process.pid,
+			sessionId: typeof sessionId === "string" && sessionId.length <= 512 ? sessionId : undefined,
+			message: safeMessage.slice(0, 4096).toWellFormed(),
+			truncated: true,
+		});
+		bytes = Buffer.byteLength(line) + overhead;
+	}
+	if (runtimeBytes + bytes > FILE_FLUSH_BYTES) sendBatch();
+	runtimeBatch.push({ level, line });
+	runtimeBytes += bytes;
+	if (LOG_LEVEL_RANK[level] <= IMMEDIATE_FLUSH_RANK || runtimeBytes >= FILE_FLUSH_BYTES) sendBatch();
+	else runtimeTimer ??= setTimeout(sendBatch, FILE_FLUSH_INTERVAL_MS).unref();
+}
 
 let exitFlushInstalled = false;
 /** Set once the process is exiting: every later record is written immediately. */
@@ -447,11 +582,12 @@ export function logStorageWarning(): string | undefined {
 	return storageWarning;
 }
 
-function reportStorageFailure(): void {
+export function reportStorageFailure(): void {
 	if (storageWarning) return;
 	storageWarning = "OMP 日志目录不可写，部分日志未保存";
 	// Never call warn() here: it would write to the failed sink again.
 	dispatchToSinks({ level: "warn", message: storageWarning, context: undefined, timestamp: new Date() });
+	notifyStorageWarning(storageWarning);
 }
 
 /** Build a rotating file sink with process-local rotation and shared retention. */
@@ -485,8 +621,6 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		maxBytes: 10 * 1024 * 1024,
 		maxFiles: 5,
 		batch: { intervalMs: FILE_FLUSH_INTERVAL_MS, maxBytes: FILE_FLUSH_BYTES },
-		// Keep the terminal output guard's redirected fds on the file this sink is writing.
-		onRotate: setTerminalOutputRedirectTarget,
 	});
 }
 
@@ -527,6 +661,7 @@ function isOfflineLevelFiltered(level: LogLevel): boolean {
 export function flush(): void {
 	try {
 		if (logForwarder) logForwarder.flush();
+		else if (runtimeMode) sendBatch();
 		else activeTransports?.file?.flush();
 	} catch {
 		// Flushing diagnostics must never mask the caller's own work or failure.
@@ -579,8 +714,15 @@ function emitLocally(
 	context: Record<string, unknown> | undefined,
 	foreignTimestamp?: Date,
 ): void {
-	const transports = getLocalTransports();
 	const rank = LOG_LEVEL_RANK[level];
+	if (runtimeMode) {
+		if (!runtimeSender || rank > resolveLevelRank()) return;
+		const timestamp = formatLocalTimestamp(foreignTimestamp ?? new Date());
+		const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
+		enqueueRuntimeRecord(level, formatLogRecord(level, message, context, timestamp, scoped), timestamp);
+		return;
+	}
+	const transports = getLocalTransports();
 	if (rank > transports.levelRank || (!transports.file && !transports.console)) return;
 	const now = new Date();
 	const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
@@ -598,6 +740,11 @@ function emitLocally(
  * each reconfiguration.
  */
 export function setTransports(opts: { console?: boolean; file?: boolean | string }): void {
+	if (runtimeMode) {
+		sendBatch();
+		setRuntimeLogSender(undefined);
+		runtimeMode = undefined;
+	}
 	storageWarning = undefined;
 	transportOpts = opts;
 	if (!activeTransports) return; // applied lazily when local logging is first initialized
@@ -613,6 +760,7 @@ export function setTransports(opts: { console?: boolean; file?: boolean | string
  * @param context - The context to log.
  */
 export function error(message: string, context?: Record<string, unknown>): void {
+	if (skipRecord("error", message)) return;
 	if (logForwarder) return forwardRecord(logForwarder, "error", message, context);
 	try {
 		emitLocally("error", message, context);
@@ -628,7 +776,7 @@ export function error(message: string, context?: Record<string, unknown>): void 
  * @param context - The context to log.
  */
 export function warn(message: string, context?: Record<string, unknown>): void {
-	if (isOfflineLevelFiltered("warn")) return;
+	if (skipRecord("warn", message)) return;
 	if (logForwarder) return forwardRecord(logForwarder, "warn", message, context);
 	try {
 		emitLocally("warn", message, context);
@@ -644,7 +792,7 @@ export function warn(message: string, context?: Record<string, unknown>): void {
  * @param context - The context to log.
  */
 export function info(message: string, context?: Record<string, unknown>): void {
-	if (isOfflineLevelFiltered("info")) return;
+	if (skipRecord("info", message)) return;
 	if (logForwarder) return forwardRecord(logForwarder, "info", message, context);
 	try {
 		emitLocally("info", message, context);
@@ -660,7 +808,7 @@ export function info(message: string, context?: Record<string, unknown>): void {
  * @param context - The context to log.
  */
 export function debug(message: string, context?: Record<string, unknown>): void {
-	if (isOfflineLevelFiltered("debug")) return;
+	if (skipRecord("debug", message)) return;
 	if (logForwarder) return forwardRecord(logForwarder, "debug", message, context);
 	try {
 		emitLocally("debug", message, context);

@@ -4,6 +4,7 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { LogViewer, LogViewerModel } from "../../../../src/ui/apps/log-viewer";
+import { LogEntries } from "../../../../src/ui/apps/log-viewer/entries";
 import { type AppDriver, type AppScreen, appSuite, paintAppRows } from "../harness";
 import { click, mouse } from "../raw-sse/mouse";
 
@@ -130,6 +131,22 @@ test("ASCII log controls show the fixed shortcut for loading older history", () 
 	expect(controls).toContain("Esc close · Ctrl+C copy · Up/Down/wheel move");
 	expect(controls).toContain("Ctrl+O older");
 	expect(rows.find(row => row.includes("when highlighted"))).toContain("Enter loads older");
+});
+
+test("loading history stops at the text budget without evicting the newest entries", async () => {
+	const newest = logEntry(0, 0);
+	const older = JSON.stringify({ message: "旧".repeat(600_000) });
+	const entries = new LogEntries(newest, {
+		processStartMs: LOG_START,
+		processPid: 4242,
+		hasOlderLogs: () => true,
+		loadOlderLogs: async () => older,
+	});
+	for (let i = 0; i < 11; i++) expect(await entries.loadOlder()).toBe(true);
+	expect(await entries.loadOlder()).toBe(false);
+	expect(entries.historyLimitReached).toBe(true);
+	expect(entries.canLoadOlder()).toBe(false);
+	expect(entries.rawLine(entries.count - 1)).toBe(newest);
 });
 
 appSuite(screen);

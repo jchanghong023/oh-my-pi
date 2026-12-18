@@ -4,17 +4,25 @@
  * One daemon owns every background process omp shares between sessions. It
  * listens on one endpoint (Unix socket / named pipe, or TCP when
  * {@link DAEMON_TCP_ENV} is set). Every connection starts in control mode:
- * LF-delimited JSON, first line a {@link DaemonHello}. A successful `attach`
- * turns that connection into a raw byte tunnel to one unit.
+ * LF-delimited frames, first line a JSON {@link DaemonHello}. Control traffic
+ * is JSON; negotiated runtime log batches have a prefix followed by JSON.
+ * A successful `attach` turns that connection into a raw byte tunnel to one unit.
  *
  * Implementations: `server.ts` (daemon), `client.ts` ({@link DaemonClient}).
  */
+import type { RuntimeLogSource } from "@oh-my-pi/pi-utils/dirs";
 import type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot } from "./daemon-types";
 
 export type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot };
 
 /** Bumped only for incompatible control-protocol changes; ops are otherwise additive. */
 export const DAEMON_PROTOCOL_VERSION = 1;
+/** Additive capability; logging alone never requests an upgrade. */
+export const DAEMON_RUNTIME_LOGS_CAP = "runtime-logs";
+export const DAEMON_RUNTIME_LOGS_VERSION = 1;
+/** A distinct line prefix lets the receiver enforce the tighter log limit before decoding JSON. */
+export const DAEMON_RUNTIME_LOGS_PREFIX = "runtime-logs ";
+export const DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES = 256 * 1024;
 /** Hidden CLI selector that runs the daemon. */
 export const DAEMON_WORKER_ARG = "__omp_worker_daemon";
 /** `host:port`; makes the daemon listen on, and clients dial, loopback TCP instead of the local IPC endpoint. */
@@ -56,6 +64,7 @@ export interface DaemonHello {
 		exe: string[];
 		session?: string;
 		project?: string;
+		logSource?: RuntimeLogSource;
 	};
 }
 
@@ -63,7 +72,7 @@ export interface DaemonHello {
 export interface DaemonWelcome {
 	v: number;
 	daemon: { pid: number; build: string; startedAt: number };
-	/** Module kind -> module protocol version. */
+	/** Capability name -> protocol version, including module kinds. */
 	caps: Record<string, number>;
 }
 
@@ -240,7 +249,11 @@ export interface DaemonNotifyEvent {
 	stopped: boolean;
 }
 
-export type DaemonEvent = DaemonUnitEvent | DaemonCompletionEvent | DaemonNotifyEvent;
+export type DaemonEvent =
+	| DaemonUnitEvent
+	| DaemonCompletionEvent
+	| DaemonNotifyEvent
+	| { ev: "runtime-log-storage-failed" };
 
 /** Raw byte stream to one unit, after `attach`. */
 export interface DaemonTunnel {
