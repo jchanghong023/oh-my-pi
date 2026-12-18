@@ -1,0 +1,6 @@
+auth "codeagent-local" {
+	name "CodeAgent"
+	login "api-key" {
+		prompt "请输入工号"
+	}
+}

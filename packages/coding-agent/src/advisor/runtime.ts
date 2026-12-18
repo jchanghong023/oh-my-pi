@@ -4,7 +4,6 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { extractRetryHint, logger } from "@oh-my-pi/pi-utils";
-import { CODEAGENT_PROVIDER_ID } from "../config/codeagent-provider";
 import { isEvalStateContext } from "../eval/state";
 import {
 	collectNativeReplayRegexSecretValues,
@@ -1576,21 +1575,6 @@ export class AdvisorRuntime {
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
 					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
-					// CodeAgent refreshes rejected credentials for future requests only.
-					// Do not replay this review via fallback, backoff, or a quota resume.
-					if (
-						terminalFailure?.provider === CODEAGENT_PROVIDER_ID &&
-						AIError.is(terminalFailureId, AIError.Flag.AuthFailed)
-					) {
-						this.#refusalModelsTried.clear();
-						this.#notifyFailureOnce(err);
-						this.#notifyTurnAbandoned();
-						this.#consecutiveFailures = 0;
-						this.#clearSeenContext();
-						this.#backlog = Math.max(0, this.#backlog - finalTurns);
-						this.#notifyWaiters();
-						continue;
-					}
 					const rawErrorId = AIError.classify(err);
 					const classifierRefusal =
 						(terminalFailure !== undefined && isClassifierRefusal(terminalFailure)) ||

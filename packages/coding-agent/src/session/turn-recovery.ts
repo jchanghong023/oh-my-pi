@@ -35,7 +35,6 @@ import {
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { CODEAGENT_PROVIDER_ID } from "../config/codeagent-provider";
 import { usesCompanyModelLane } from "../config/company-provider";
 import { isJchFree } from "../config/jch-free";
 import type { ModelRegistry } from "../config/model-registry";
@@ -465,11 +464,6 @@ type UsageLimitOutcome = {
 /** Request-time provider for the main Agent; not serialized into session history. */
 export const kUsageLimitRequestProvider = Symbol("usage-limit-request-provider");
 type IssuedProviderAssistantMessage = AssistantMessage & { [kUsageLimitRequestProvider]?: string };
-
-/** Lanes whose credential refresh only applies to later requests: never replay the failed turn. */
-function forbidsAuthReplay(provider: string | undefined): boolean {
-	return usesCompanyModelLane(provider) || provider === CODEAGENT_PROVIDER_ID;
-}
 
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
@@ -2093,7 +2087,7 @@ export class TurnRecovery {
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
 		const id = this.#classifyRetryMessage(message);
-		if (forbidsAuthReplay(message.provider) && AIError.is(id, AIError.Flag.AuthFailed)) return false;
+		if (usesCompanyModelLane(message.provider) && AIError.is(id, AIError.Flag.AuthFailed)) return false;
 		// Context overflow is handled by compaction, not retry.
 		const contextWindow = this.#host.model()?.contextWindow ?? 0;
 		if (AIError.isContextOverflow(message, contextWindow)) return false;
@@ -3058,7 +3052,7 @@ export class TurnRecovery {
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
 		if (this.isClassifierRefusal(message)) return false;
 		const id = this.#classifyRetryMessage(message);
-		if (forbidsAuthReplay(message.provider) && AIError.is(id, AIError.Flag.AuthFailed)) return false;
+		if (usesCompanyModelLane(message.provider) && AIError.is(id, AIError.Flag.AuthFailed)) return false;
 		if (AIError.is(id, AIError.Flag.Abort) || AIError.is(id, AIError.Flag.UserInterrupt)) return false;
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit))) return false;
 		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).

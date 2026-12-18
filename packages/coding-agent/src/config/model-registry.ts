@@ -200,7 +200,6 @@ import { type Settings, settings } from "./settings";
 import { cfgDisabledProviders } from "./model-settings";
 import { getCompanyChatModels } from "./company-models";
 import { COMPANY_PROVIDER_ID, type CompanyConfig, getCompanyConfig, isCompanyLaneActive } from "./company-provider";
-import { CODEAGENT_PROVIDER_ID, getCodeAgentModels, initializeCodeAgentProvider } from "./codeagent-provider";
 import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
@@ -603,7 +602,7 @@ export interface ModelRegistryRefreshOptions {
  * models.yml sections are dropped before any override, API key, discovery, or
  * model row is read, so config cannot replace their endpoint or credentials.
  */
-const RESERVED_MODEL_PROVIDER_IDS = new Set([COMPANY_PROVIDER_ID, CODEAGENT_PROVIDER_ID]);
+const RESERVED_MODEL_PROVIDER_IDS = new Set([COMPANY_PROVIDER_ID]);
 const ASCEND_PROVIDER_ID = "ascend";
 
 let ascendRuntimeModels: Model<"anthropic-messages">[] | undefined;
@@ -2077,7 +2076,6 @@ export class ModelRegistry {
 		} = logger.time("modelRegistry:loadCustomModels", () => this.#loadCustomModels());
 		this.#configError = configError;
 		this.#keylessProviders = keylessProviders;
-		if (this.#includesCodeAgent()) this.#keylessProviders.add(CODEAGENT_PROVIDER_ID);
 		this.#discoverableProviders = this.#staticCatalogOnly ? [] : discoverableProviders;
 		this.#customModelOverlays = customModels;
 		// Cold startup can select bundled rows before Stencil discovery runs.
@@ -2169,19 +2167,11 @@ export class ModelRegistry {
 		return !this.#ignoreLocalModelConfig;
 	}
 
-	/** Windows ordinary mode: fork runtime rosters exist only outside OMP_OFFLINE. */
-	#includesWindowsRuntimeLanes(): boolean {
+	/** Ascend's runtime roster is available in Windows ordinary mode. */
+	#includesAscend(): boolean {
 		return (
 			this.#honorsLocalModelConfig() && process.platform === "win32" && !isCompanyOffline() && !isCompanyLaneActive()
 		);
-	}
-
-	#includesCodeAgent(): boolean {
-		return this.#includesWindowsRuntimeLanes();
-	}
-
-	#includesAscend(): boolean {
-		return this.#includesWindowsRuntimeLanes();
 	}
 
 	#includesJchFree(): boolean {
@@ -2247,13 +2237,6 @@ export class ModelRegistry {
 			}
 		}
 		if (
-			this.#includesCodeAgent() &&
-			(!providerFilter || this.#providerFilterIncludes(providerFilter, CODEAGENT_PROVIDER_ID))
-		) {
-			initializeCodeAgentProvider();
-			rows.push(...getCodeAgentModels());
-		}
-		if (
 			this.#includesAscend() &&
 			(!providerFilter || this.#providerFilterIncludes(providerFilter, ASCEND_PROVIDER_ID))
 		) {
@@ -2279,7 +2262,6 @@ export class ModelRegistry {
 	#knownStaticProviders(): readonly string[] {
 		if (this.#knownProviderNames) return this.#knownProviderNames;
 		const providers = new Set<string>(getBundledProviders());
-		if (this.#includesCodeAgent()) providers.add(CODEAGENT_PROVIDER_ID);
 		if (this.#includesAscend()) providers.add(ASCEND_PROVIDER_ID);
 		if (this.#localCompanyEligibility() === true) providers.add(COMPANY_PROVIDER_ID);
 		if (this.#includesJchFree()) providers.add(JCH_FREE_PROVIDER);
@@ -5350,11 +5332,9 @@ export class ModelRegistry {
 				available =
 					!disabledProviders.has(provider) &&
 					(localCompany ??
-						(provider === CODEAGENT_PROVIDER_ID
-							? this.#includesCodeAgent()
-							: this.#keylessProviders.has(provider) ||
-								this.authStorage.keys.source(provider) !== undefined ||
-								this.authStorage.keys.keyless(provider)));
+						(this.#keylessProviders.has(provider) ||
+							this.authStorage.keys.source(provider) !== undefined ||
+							this.authStorage.keys.keyless(provider)));
 				byProvider.set(provider, available);
 			}
 			return available;
@@ -5699,7 +5679,6 @@ export class ModelRegistry {
 		}
 		const localCompany = model.provider === COMPANY_PROVIDER_ID ? this.#localCompanyEligibility() : undefined;
 		if (localCompany !== undefined) return localCompany;
-		if (model.provider === CODEAGENT_PROVIDER_ID) return this.#includesCodeAgent();
 		const keyConfig = this.#customProviderApiKeys.get(model.provider);
 		return (
 			keyConfig !== undefined ||
@@ -5721,7 +5700,6 @@ export class ModelRegistry {
 	hasConcreteAuth(provider: string): boolean {
 		const localCompany = provider === COMPANY_PROVIDER_ID ? this.#localCompanyEligibility() : undefined;
 		if (localCompany !== undefined) return localCompany;
-		if (provider === CODEAGENT_PROVIDER_ID) return this.#includesCodeAgent();
 		const keyConfig = this.#customProviderApiKeys.get(provider);
 		return (
 			keyConfig !== undefined ||
@@ -5831,7 +5809,6 @@ export class ModelRegistry {
 	/** Whether settings disable `provider`, or its fork runtime lane is absent (gateway company uses broker auth). */
 	#isProviderDisabled(provider: string): boolean {
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
-		if (provider === CODEAGENT_PROVIDER_ID && !this.#includesCodeAgent()) return true;
 		if (provider === ASCEND_PROVIDER_ID && !this.#includesAscend()) return true;
 		if (provider === JCH_FREE_PROVIDER && (!this.#includesJchFree() || disabledProviders.has(getGoProvider())))
 			return true;
@@ -5922,7 +5899,6 @@ export class ModelRegistry {
 				return localCompany ? this.#localCompanyToken(model.baseUrl) : undefined;
 			}
 		}
-		if (model.provider === CODEAGENT_PROVIDER_ID) return kNoAuth;
 		if (this.#isKeylessProvider(model.provider)) {
 			return kNoAuth;
 		}
@@ -6000,7 +5976,6 @@ export class ModelRegistry {
 				return token === undefined ? undefined : { apiKey: token };
 			}
 		}
-		if (provider === CODEAGENT_PROVIDER_ID) return { apiKey: kNoAuth };
 		if (options?.forceRefresh) this.#invalidateProviderCommandConfigs(provider);
 		if (this.#isKeylessProvider(provider)) {
 			return { apiKey: kNoAuth };
@@ -6046,7 +6021,6 @@ export class ModelRegistry {
 			const localCompany = this.#localCompanyEligibility();
 			if (localCompany !== undefined) return localCompany ? this.#localCompanyToken() : undefined;
 		}
-		if (provider === CODEAGENT_PROVIDER_ID) return kNoAuth;
 		if (this.#keylessProviders.has(provider) && this.authStorage.keys.source(provider) === undefined) {
 			return kNoAuth;
 		}

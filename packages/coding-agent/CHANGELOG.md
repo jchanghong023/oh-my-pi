@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- CodeAgent now uses `/login` → **CodeAgent** with your employee ID. Change model selections from `codeagent/deepseek-v4.1-flash-1017` to `codeagent-local/deepseek-v4.1-flash-1017`; Windows registry credentials are no longer used.
 - Runtime logs now use fixed level files such as `error_omp.log` and are written by the connected daemon. Startup errors no longer require a log file: recoverable errors appear in the UI or on stderr, and fatal errors restore the terminal and print redacted diagnostics on stderr. Logs are not buffered for later delivery while disconnected.
 - Removed `/restart` and its extra Windows process. To resume a saved session, quit and run `omp --resume`.
 - WeLink transfers now use a separate ZIP per batch. Drain pending transfers before upgrading both ends together. The receiver ignores legacy `omp_welink.zip` files.
@@ -68,7 +69,7 @@
 - Added `/jchime`, `/sketch`, and `/loopn` for input method troubleshooting, draft drawings, and ordered prompt loops.
 - `/task-goal set <objective>` and `/task-goal clear` run in the main Team or Vibe session. Once the agent is idle, an independent supervisor checks the last visible reply against the objective. The first pass completes the goal; missing work triggers follow-up and inconclusive results stay pending.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
-- On Windows, manually select CodeAgent with the current user's registry credentials or Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
+- On Windows, manually select Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 
 ### Changed
 
@@ -95,7 +96,6 @@
 - Task delegation now follows the selected model unless configured otherwise. When enabled, the default advisor can see the main agent's reasoning. Unknown models can be probed automatically for thinking support.
 - OMP now treats you as the product user and decision-maker rather than assuming you wrote the code or documentation, including with `--pi` and custom prompts.
 - In `omp --pi`, subagents that do not declare tools get `read`, `bash`, `edit`, and `write` by default and use the shorter base prompt.
-- CodeAgent now defaults to a 48K-token output limit.
 - Bundled OpenSpec skills no longer appear in the system prompt by default; invoke them with `/skill:openspec` or a command such as `/skill:openspec-propose`.
 - Hide Secrets now defaults to off, so pasted credentials can enter the draft and be sent as plain text. Set `secrets.enabled` to `auto` to restore paste and `@s:` protection.
 - In compact terminal mode, file diffs appear above the todo list and yield space to todos, activity, and the composer in short windows.

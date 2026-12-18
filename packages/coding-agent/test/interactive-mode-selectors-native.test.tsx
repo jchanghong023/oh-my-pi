@@ -167,6 +167,10 @@ describe("inline selectors in a Tern terminal", () => {
 
 		const picker = sheet(ui);
 		expect(picker).toMatchObject({ title: "Sign in", layout: "cards", size: "md" });
+		expect(picker.items?.find(item => item.id === "codeagent-local")).toMatchObject({
+			label: "CodeAgent",
+			detail: "Not configured",
+		});
 		const unconfigured = picker.items!.filter(item => item.detail === "Not configured");
 		expect(unconfigured.length).toBeGreaterThan(0);
 		expect(unconfigured.every(item => item.dot === "muted")).toBe(true);

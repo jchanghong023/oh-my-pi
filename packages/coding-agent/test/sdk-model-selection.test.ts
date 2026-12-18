@@ -1065,10 +1065,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}),
 		);
 		const settings = Settings.isolated({
-			disabledProviders: [
-				...(["codeagent", "ascend"] as const),
-				...(selection === "disabled shadow" ? ["opencode-go"] : []),
-			],
+			disabledProviders: ["ascend", ...(selection === "disabled shadow" ? ["opencode-go"] : [])],
 			modelRoles: { default: `@startupTest, ${provider}/${aliasTarget}`, startupTest: selector },
 		});
 		if (literal || variantAlias || selection === "thinking") {

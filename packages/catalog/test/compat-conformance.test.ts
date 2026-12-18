@@ -37,9 +37,6 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	// Fork-owned Ascend intranet lane: a `bundle="never"` seed served by
 	// model-registry.ts `getAscendRuntimeModels()` only in Windows ordinary mode.
 	"ascend",
-	// Fork-owned CodeAgent intranet lane: a `bundle="never"` seed served by
-	// codeagent-provider.ts `getCodeAgentModels()` from the HKCU-held token.
-	"codeagent",
 	// Fork-owned intranet lane: a `bundle="never"` seed served by
 	// company-models.ts `getCompanyChatModels()` from the cached Claude endpoint
 	// when OMP_OFFLINE enables the lane.

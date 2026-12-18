@@ -1520,37 +1520,6 @@ describe("AgentSession retry fallback", () => {
 		expect(advisor.requested).toEqual([sel(reviewer), sel(backup)]);
 	});
 
-	it("does not replay a CodeAgent advisor's rejected review, but runs the next review", async () => {
-		const codeAgent = { ...bundled(MINI), provider: "codeagent", id: "deepseek-v4.1-flash-1017" };
-		const rejection = "CodeAgent authentication was rejected";
-		vi.spyOn(h.registry, "getAvailable").mockReturnValue([bundled(MINI), bundled(FLASH), codeAgent]);
-		vi.spyOn(h.registry, "getApiKey").mockResolvedValue("test-key");
-		const { session, advisor, events } = advisorRun(h, {
-			chains: { advisor: [FLASH] },
-			roles: { default: MINI, advisor: sel(codeAgent) },
-			session: { advisorConfigs: [{ name: "Reviewer", model: sel(codeAgent) }] },
-			respond: (model, { attempt }) =>
-				model.provider === "codeagent" && attempt === 0
-					? errorStream(model, {
-							errorStatus: 401,
-							errorId: AIError.create(AIError.Flag.AuthFailed, AIError.Flag.Transient),
-							errorMessage: rejection,
-						})
-					: { content: ["Reviewed"] },
-		});
-
-		await turn(session, "Finish the first primary turn");
-		await session.waitForAdvisorCatchup(2_000, { waitThroughRecovery: true });
-		expect(advisor.requested).toEqual([sel(codeAgent)]);
-		expect(events("notice").filter(isAdvisorUnavailable)).toMatchObject([
-			{ message: expect.stringContaining(rejection) },
-		]);
-
-		await turn(session, "Finish a different primary turn");
-		expect(await session.waitForAdvisorCatchup(2_000, { waitThroughRecovery: true })).toBe(true);
-		expect(advisor.requested).toEqual([sel(codeAgent), sel(codeAgent)]);
-	});
-
 	it("keeps advisor fallback recovery on its role chain when another role shares its model", async () => {
 		vi.spyOn(h.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 		const quota =

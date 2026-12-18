@@ -84,7 +84,6 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { CODEAGENT_PROVIDER_ID } from "../config/codeagent-provider";
 import { usesCompanyModelLane } from "../config/company-provider";
 import { isJchFree, JCH_FREE_AUTH_ERROR } from "../config/jch-free";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
@@ -4796,11 +4795,6 @@ export class SessionMaintenance {
 		return candidate;
 	}
 
-	/** CodeAgent and company lanes fail closed on auth rejection instead of trying a public fallback model. */
-	static #isRestrictedCompactionProvider(provider: string): boolean {
-		return provider === CODEAGENT_PROVIDER_ID || usesCompanyModelLane(provider);
-	}
-
 	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean): Model[] {
 		return this.resolveCompactionModelCandidates(this.#model, availableModels, filter);
 	}
@@ -4975,7 +4969,7 @@ export class SessionMaintenance {
 				if (freeRouter) throw error;
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) {
-					if (SessionMaintenance.#isRestrictedCompactionProvider(candidate.provider)) throw error;
+					if (usesCompanyModelLane(candidate.provider)) throw error;
 					continue;
 				}
 				if (error instanceof NativeCompactionError) {
@@ -7614,7 +7608,7 @@ export class SessionMaintenance {
 								candidate.api,
 							);
 							if (AIError.is(id, AIError.Flag.AuthFailed)) {
-								if (SessionMaintenance.#isRestrictedCompactionProvider(candidate.provider)) {
+								if (usesCompanyModelLane(candidate.provider)) {
 									lastError = error;
 									break candidateLoop;
 								}

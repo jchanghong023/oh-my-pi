@@ -1,0 +1,45 @@
+provider "codeagent-local" {
+	default-model "deepseek-v4.1-flash-1017"
+
+	seed api="openai-completions" base-url="http://10.242.201.214:8317/v1" bundle="always" {
+		model "deepseek-v4.1-flash-1017" name="DeepSeek V4.1 Flash 1017 (CodeAgent)" {
+			reasoning #true
+			supports-tools #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=409600 max-tokens=49152
+		}
+	}
+
+	context-window-authoritative #true
+	max-tokens-field "max_tokens"
+	always-send-max-tokens #true
+	clamp-output-to-model-max #true
+	supports-store #false
+	supports-developer-role #false
+	supports-prompt-cache-key #false
+	supports-usage-in-streaming #true
+	// Keep the shared service's sampling defaults; it rejects optional extensions such as min_p.
+	supports-sampling-params #false
+	supports-penalty-and-stop-params #false
+
+	thinking-mode "effort"
+	thinking-efforts "low" "high" "max"
+	thinking-default-level "high"
+	thinking-requires-effort #false
+	thinking-effort-map {
+		minimal "low"
+		medium "high"
+		xhigh "max"
+	}
+	thinking-format "openai"
+	supports-reasoning-effort #true
+	reasoning-disable-mode "zai-thinking-disabled"
+	disable-reasoning-on-tool-choice #false
+	reasoning-content-field "reasoning_content"
+	requires-reasoning-content-for-tool-calls #false
+	requires-reasoning-content-for-all-assistant-turns #false
+	replay-reasoning-content #true
+	stream-first-event-timeout-ms 240000
+	stream-idle-timeout-ms 150000
+}
