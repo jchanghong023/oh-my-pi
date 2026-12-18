@@ -6,8 +6,13 @@
 
 - Native addons and grammars now follow `OMP_CONFIG_ROOT`, `OMP_PROFILE`/`PI_PROFILE`, and XDG cache locations; platform addons stay off the `/dev/shm` intranet cache, which may be mounted `noexec`.
 
+### Changed
+
+- 文件搜索的独立调度线程池在各平台每进程最多使用 16 个调度线程，仍可通过 `TOKIO_WORKER_THREADS` 设置更低的上限。
+
 ### Fixed
 
+- Windows 启动不再额外创建一组按逻辑处理器数量分配的异步调度线程，降低多开时的内存提交压力。
 - Linux 内网语法缓存与 OMP 使用相同的共享内存目录校验和持久目录回退规则。
 - On Windows, direnv preserves separate PATH entries and drive letters when adding or removing directories.
 - PTY launch failures identify the executable that could not be started.

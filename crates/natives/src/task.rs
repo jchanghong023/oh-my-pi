@@ -539,7 +539,15 @@ where
 /// Never dropped: dropping a runtime from inside another one panics, and this
 /// lives as long as the addon.
 static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+	// Preserve smaller Tokio overrides without multiplying per-core pools across
+	// sessions.
+	let workers = std::env::var("TOKIO_WORKER_THREADS")
+		.ok()
+		.and_then(|value| value.parse::<std::num::NonZeroUsize>().ok())
+		.or_else(|| std::thread::available_parallelism().ok())
+		.map_or(1, std::num::NonZeroUsize::get);
 	tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(workers.min(16))
 		// A distinct name so these threads are tellable apart from the
 		// scheduler's in `/proc/<pid>/task/*/comm` when a stall is diagnosed.
 		.thread_name("pi-fs-worker")
@@ -816,6 +824,7 @@ mod tests {
 			},
 		));
 		assert!(matches!(host.block_on(walk).unwrap(), Some(Ok(_))));
+		assert!(filesystem_runtime().metrics().num_workers() <= 16);
 
 		let parent_thread = parent.lock().unwrap().expect("the walk never ran");
 		let child_thread = child.lock().unwrap().expect("the walk spawned no child");

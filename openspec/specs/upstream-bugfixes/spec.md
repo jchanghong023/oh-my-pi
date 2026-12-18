@@ -947,3 +947,20 @@ OMP 在 Git 工作区的子目录中加载 GitHub `@` 提及时，MUST 以当前
 - 验证：`bun test packages/coding-agent/test/sdk-postmortem-process.test.ts --timeout=30000` 在本机安装插件提供 MCP 服务且后台发现跨越关闭时 3 通过、0 失败；同时确认没有新增会话级 postmortem 注册。
 - 上游状态：未提交。
 - 移除条件：上游的 MCP 发现与连接阶段能识别 `disconnectAll()`/重载并使旧发现失效，释放后的会话不再启动服务。
+
+### Requirement: Windows 原生模块不得重复创建异步调度线程池
+Windows 加载 OMP 原生模块时 MUST 只使用一组最多 4 个调度线程的通用 Tokio 运行时，不得在安装前额外按逻辑处理器数量启动默认池。文件搜索的独立调度线程和按需阻塞线程不计入此限制。
+
+#### Scenario: 多核 Windows 主机启动多个交互实例
+- **WHEN** 在 32 个逻辑处理器的 Windows 主机上打开多个 OMP 实例并调用原生异步功能
+- **THEN** 每个进程的原生异步调用使用受限运行时，不再为每个进程多建 32 个默认调度线程
+
+##### 缺陷记录
+
+- 基线：`72c608d70e`（本地 `upstream`），Windows x64，32 个逻辑处理器。
+- 症状：重大资源开销。空闲启动可观察到 36 个 `tokio-rt-worker`，而不是预期的 4 个。多开时每进程多建 32 个线程，增加系统内存提交压力；提交额度不足时有启动失败风险。不能把线程栈提交量当作实际常驻物理内存。
+- 根因：napi-rs 在注册原生模块时调用 `start_async_runtime()`，提前初始化了默认运行时。加载器在动态库加载返回后才安装受限运行时，后者无法替换已经生效的默认池，两个池同时保留。
+- 本地修复：Windows 注册阶段不强制首次构造 Tokio 运行时，保留已释放运行时的恢复路径；原生加载器并发安装时等待首次安装结束。保留动态库加载锁释放后的线程探测，不修改其他平台的通用调度策略。文件系统线程上限另见 `fork-runtime`。
+- 验证：Windows x64（32 个逻辑处理器），`cargo build -p omp-natives` 后在独立 Bun 进程直接加载新模块。注册、重复调用安装入口、并发完成文件名与全文搜索后，`tokio-rt-worker` 实测依次为 0、4、4；`pi-fs-worker` 默认 16，指定 `TOKIO_WORKER_THREADS=1/4/32` 时分别为 1/4/16。四组均校验匹配结果并正常退出。`bun run test:rs` 定向 19 项通过，包含 `windows_async_exports_use_the_bounded_runtime_after_registration`、文件调度隔离和取消测试；`bun run check` 通过。
+- 上游状态：本地修复，未向上游提交。
+- 移除条件：上游在 Windows 首次注册时不再抢先创建默认池，加载后异步调用实际使用受限运行时，并通过多核 Windows 原生加载、搜索和退出验证。
