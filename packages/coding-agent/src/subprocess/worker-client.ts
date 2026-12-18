@@ -7,6 +7,7 @@ import {
 	directoryIsEnterableSync,
 	getSafeProjectCwd,
 	isBunTestRuntime,
+	isBunVirtualPath,
 	isCompiledBinary,
 	isExecutable,
 	isFullyQualifiedPath,
@@ -182,6 +183,11 @@ export function resolveRestartCmd(): string[] {
 	return launcher && isExecutable(launcher) ? [launcher] : [resolveExecutablePath()];
 }
 
+/** An SDK loaded from disk by a standalone Bun app has a virtual main but an ordinary module URL. */
+export function canSpawnOmpWorkers(): boolean {
+	return workerHostEntry() !== null || !(isCompiledBinary() || isBunVirtualPath(Bun.main));
+}
+
 /** Whether the file at `process.execPath` is no longer the image this process runs (replaced or unlinked). */
 function runningImageReplaced(): boolean {
 	try {
@@ -211,6 +217,7 @@ function runningImageReplaced(): boolean {
  * different one, but Linux can still exec the running image.
  */
 export function resolveWorkerSpawnCmd(workerArg: string, options?: { sameBuild?: boolean }): WorkerSpawnCommand {
+	if (!canSpawnOmpWorkers()) throw new Error("The embedded SDK host cannot dispatch OMP worker arguments");
 	const executable =
 		options?.sameBuild && process.platform === "linux" && isCompiledBinary() && runningImageReplaced()
 			? "/proc/self/exe"

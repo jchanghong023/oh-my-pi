@@ -42,6 +42,7 @@ describe("executable fallback on unlinked binary", () => {
 		setProcessProp("execPath", running);
 		setProcessProp("argv0", argv0);
 		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(compiled);
+		vi.spyOn(utils, "workerHostEntry").mockReturnValue(running);
 		vi.spyOn(utils, "isExecutable").mockImplementation(file => executable.includes(file));
 		return vi.spyOn(utils, "$which").mockImplementation(name => commands[name] ?? null);
 	}
@@ -87,6 +88,8 @@ describe("executable fallback on unlinked binary", () => {
 			fs.copyFileSync(process.execPath, omp);
 			fs.writeFileSync(upgrade, "#!/bin/sh\necho installed build\n", { mode: 0o755 });
 			const probe = `import { resolveWorkerSpawnCmd } from ${JSON.stringify(path.join(import.meta.dir, "../src/subprocess/worker-client"))};
+import { declareWorkerHostEntry } from ${JSON.stringify(path.join(import.meta.dir, "../../utils/src/worker-host"))};
+declareWorkerHostEntry();
 const [intact] = resolveWorkerSpawnCmd("__omp_worker_probe", { sameBuild: true }).cmd;
 console.log("intact:" + (intact === process.execPath));
 require("node:fs").renameSync(${JSON.stringify(upgrade)}, ${JSON.stringify(omp)});

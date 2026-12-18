@@ -1,5 +1,6 @@
 import { TouchOwner } from "@oh-my-pi/pi-natives";
-import { errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger, postmortem, withTimeout } from "@oh-my-pi/pi-utils";
+import { canSpawnOmpWorkers } from "../subprocess/worker-client";
 import { daemonClient } from "./client";
 import { daemonTokenPath, daemonTouchEndpoint } from "./paths";
 import type { DaemonClient } from "./protocol";
@@ -68,6 +69,19 @@ function getLink(sock: string): OwnerLink {
 
 /** Open a route for one tool step; missing touch tracking must not fail the tool. */
 export async function openDaemonTouch(step: string): Promise<DaemonTouchRoute | undefined> {
+	const opening = openRoute(step);
+	if (canSpawnOmpWorkers()) return opening;
+	try {
+		return await withTimeout(opening, 250, "Daemon touch route timed out");
+	} catch (error) {
+		// A late route still belongs to this step, which is now running without tracking.
+		void opening.then(route => route?.close());
+		logger.debug("Daemon touch route unavailable", { error: errorMessage(error) });
+		return undefined;
+	}
+}
+
+async function openRoute(step: string): Promise<DaemonTouchRoute | undefined> {
 	let link: OwnerLink | undefined;
 	try {
 		link = getLink(daemonTouchEndpoint());

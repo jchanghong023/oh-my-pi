@@ -541,7 +541,10 @@ export function getDbBusyTimeoutMs(): number {
  */
 export function isCompiledBinary(): boolean {
 	if (process.env.PI_COMPILED || Bun.env.PI_COMPILED) return true;
-	const url = import.meta.url;
+	return isBunVirtualPath(import.meta.url);
+}
+
+export function isBunVirtualPath(url: string): boolean {
 	return url.includes("$bunfs") || url.includes("~BUN") || url.includes("%7EBUN");
 }
 

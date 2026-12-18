@@ -25,7 +25,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { type RuntimeLogSource, runtimeLogSource } from "@oh-my-pi/pi-utils/dirs";
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
-import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
+import { canSpawnOmpWorkers, resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
@@ -275,7 +275,12 @@ function helloFrame(token: string, logSource: RuntimeLogSource | undefined): str
 	const hello: DaemonHello = {
 		v: DAEMON_PROTOCOL_VERSION,
 		token,
-		client: { pid: process.pid, build: daemonBuildId(), exe: resolveCliEntryCmd(), logSource },
+		client: {
+			pid: process.pid,
+			build: daemonBuildId(),
+			exe: canSpawnOmpWorkers() ? resolveCliEntryCmd() : [],
+			logSource,
+		},
 	};
 	return JSON.stringify(hello);
 }
@@ -476,7 +481,8 @@ class DaemonConnection implements DaemonClient {
 	readonly #subscriptionId = crypto.randomUUID();
 
 	constructor(options: ConnectOptions) {
-		this.#options = options;
+		// An embedded executable can use an existing daemon, but cannot start or replace one.
+		this.#options = canSpawnOmpWorkers() ? options : { ...options, spawn: false, upgrade: false };
 	}
 
 	get welcome(): DaemonWelcome {

@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { IpcConnection, IpcServer, Process } from "@oh-my-pi/pi-natives";
+import * as utils from "@oh-my-pi/pi-utils";
 import { procmgr, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { SESSION_LEASES_CAPABILITY } from "../../src/session/move-control";
@@ -28,6 +29,8 @@ import {
 } from "../../src/daemon/protocol";
 import type { PerfWindow } from "../../src/perf/protocol";
 import { walPath } from "../../src/perf/wal";
+import { openDaemonTouch } from "../../src/daemon/touch-client";
+import { resolveWorkerSpawnCmd } from "../../src/subprocess/worker-client";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 setDefaultTimeout(60_000);
@@ -308,6 +311,51 @@ it("a lease capability probe uses the successor when an older daemon accepts the
 	} finally {
 		await old.close();
 	}
+});
+
+describe("standalone SDK host without OMP worker dispatch", () => {
+	beforeEach(() => {
+		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+		vi.spyOn(utils, "workerHostEntry").mockReturnValue(null);
+	});
+
+	afterEach(() => vi.restoreAllMocks());
+
+	it("does not relaunch the host or claim a daemon launch when tracking is unavailable", async () => {
+		expect(() => resolveWorkerSpawnCmd("__omp_worker_js_eval_process")).toThrow(/embedded SDK host/);
+		expect(await openDaemonTouch("missing")).toBeUndefined();
+		expect(await Bun.file(daemonTokenPath()).exists()).toBe(false);
+		await Bun.write(daemonTokenPath(), "stale-token");
+		await expect(daemonClient()).rejects.toThrow();
+		expect(await Bun.file(daemonLaunchClaimPath()).exists()).toBe(false);
+	});
+
+	it("reuses a running daemon without asking it to restart into the host", async () => {
+		await Bun.write(daemonTokenPath(), "token");
+		const daemon = await scriptedDaemon([]);
+		try {
+			const connected = await daemonClient();
+			expect(await connected.request({ op: "ping" })).toEqual({ pid: process.pid, build: "0.0.1+1" });
+			expect(daemon.upgrades).toBe(0);
+		} finally {
+			await daemon.close();
+		}
+	});
+
+	it("lets a command proceed when a daemon accepts but never answers the hello", async () => {
+		await Bun.write(daemonTokenPath(), "token");
+		const connections = new Set<IpcConnection>();
+		const server = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, conn => {
+			connections.add(conn);
+		});
+		try {
+			expect(await withTimeout(openDaemonTouch("silent"), 1_000, "tracking blocked the command")).toBeUndefined();
+			expect(connections.size).toBe(1);
+		} finally {
+			for (const conn of connections) conn.destroy();
+			await server.close();
+		}
+	});
 });
 
 it("an older daemon that already supports leases is not replaced for a lease probe", async () => {
