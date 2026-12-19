@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- CodeAgent now uses `/login` → **CodeAgent** with your employee ID. Change model selections from `codeagent/deepseek-v4.1-flash-1017` to `codeagent-local/deepseek-v4.1-flash-1017`; Windows registry credentials are no longer used.
+- CodeAgent uses `/login` → **CodeAgent** with your employee ID, not Windows registry credentials. If you used `codeagent-local`, sign in again and select `codeagent/deepseek-v4.1-flash-1017`.
 - Runtime logs now use fixed level files such as `error_omp.log` and are written by the connected daemon. Startup errors no longer require a log file: recoverable errors appear in the UI or on stderr, and fatal errors restore the terminal and print redacted diagnostics on stderr. Logs are not buffered for later delivery while disconnected.
 - Removed `/restart` and its extra Windows process. To resume a saved session, quit and run `omp --resume`.
 - WeLink transfers now use a separate ZIP per batch. Drain pending transfers before upgrading both ends together. The receiver ignores legacy `omp_welink.zip` files.

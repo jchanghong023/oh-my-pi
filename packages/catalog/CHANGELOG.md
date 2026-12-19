@@ -9,7 +9,7 @@
 ### Changed
 
 - 内网 DeepSeek 4.1 Flash、GLM-5.3、Qwen3.8-27B 和两款 Qwen3.6 改用 Chat Completions，按各模型支持的档位选择推理强度。Qwen3.8 仅提供 `low`、`medium`、`xhigh`。
-- CodeAgent connects to the company sharing service and offers a 409600-token context window, up to 49152 output tokens, and `low`, `high`, and `max` thinking.
+- CodeAgent now uses the provider ID `codeagent` and offers a 409600-token context window, up to 49152 output tokens, and `low`, `high`, and `max` thinking.
 
 ### Fixed
 

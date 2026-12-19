@@ -1,4 +1,4 @@
-provider "codeagent-local" {
+provider "codeagent" {
 	default-model "deepseek-v4.1-flash-1017"
 
 	seed api="openai-completions" base-url="http://10.242.201.214:8317/v1" bundle="always" {

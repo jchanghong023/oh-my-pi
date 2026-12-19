@@ -6,19 +6,19 @@
 
 ## Requirements
 
-### Requirement: Windows CodeAgent 模型
+### Requirement: CodeAgent 工号登录
 
-普通模式 Windows MUST 支持手动选择内置 CodeAgent，凭据取自 Windows 当前用户注册表。
+普通模式 MUST 支持通过 `/login` 选择 CodeAgent 并输入工号，使用内置 `codeagent/deepseek-v4.1-flash-1017`。不得读取 Windows 注册表凭据，包括未登录或认证被拒绝时。
+
+#### Scenario: 保存工号
+- **WHEN** 用户在 `/login` 中选择 CodeAgent 并输入工号
+- **THEN** 去除首尾空白后保存，拒绝空工号。保存时不向服务发起请求。
 
 #### Scenario: 按公司网关协议调用 CodeAgent
 - **WHEN** 用户选择内置 `deepseek-v4.1-flash-1017`
 - **THEN** 使用网关声明的 409600 token 总上下文。OMP 通过 `max_tokens` 发送 49152 token（48K）的默认输出上限，并允许调用方设置更小的限额。若网关按请求的输出上限预留空间，默认值对应 360448 token 的输入预算。
-- **AND** 请求发送 `tool_stream: true`，用户选择关闭思考时发送 `thinking.type: "disabled"`。
+- **AND** 使用工号作为 Bearer 凭据，不发送 `X-Auth-Token` 或 `tool_stream`。用户选择关闭思考时发送 `thinking.type: "disabled"`。
 - **AND** 用量优先采用 `completion_tokens_details.reasoning_tokens`，缺失时读取 `output_tokens_details.reasoning_tokens`。思考 token 只记明细，计入网关已报告的输出用量，不重复累加。
-
-#### Scenario: CodeAgent 凭据被拒绝
-- **WHEN** CodeAgent 请求因认证被拒绝
-- **THEN** 终端错误使用固定文案提示本次请求的认证被拒绝；只重新读取一次注册表凭据，新值只用于后续请求，不重放失败请求。
 
 #### Scenario: CodeAgent 流式响应诊断
 - **WHEN** CodeAgent 开始返回思考、正文或工具调用的流式数据

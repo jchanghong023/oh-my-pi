@@ -1,4 +1,4 @@
-auth "codeagent-local" {
+auth "codeagent" {
 	name "CodeAgent"
 	login "api-key" {
 		prompt "请输入工号"

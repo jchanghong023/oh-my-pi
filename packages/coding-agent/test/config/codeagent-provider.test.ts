@@ -5,7 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 
-const PROVIDER = "codeagent-local";
+const PROVIDER = "codeagent";
 const MODEL_ID = "deepseek-v4.1-flash-1017";
 const ACCOUNT = "001Ab-example";
 
@@ -16,7 +16,7 @@ test("CodeAgent saves a trimmed employee ID without calling the service", async 
 		const registry = new ModelRegistry(auth, dir.join("models.yml"), { settings: Settings.isolated() });
 		const providers = new Set([PROVIDER]);
 		expect(registry.getAvailableForProviders(providers)).toEqual([]);
-		expect(registry.find("codeagent", MODEL_ID)).toBeUndefined();
+		expect(registry.find("codeagent-local", MODEL_ID)).toBeUndefined();
 		const fetch = mock(async () => {
 			throw new Error("Login must not make a network request");
 		});

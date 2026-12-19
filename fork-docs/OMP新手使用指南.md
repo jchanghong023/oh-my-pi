@@ -147,7 +147,7 @@ omp
 }
 ```
 
-如果要使用 Ascend 模型，请先设置 Windows 用户环境变量 `ASCEND_API_KEY`。如果要使用 CodeAgent 模型，请确认这台 Windows 电脑已在当前用户环境中配置好 CodeAgent 凭据；凭据缺失或被拒绝时，选择 CodeAgent 会提示认证被拒绝。
+如果要使用 Ascend 模型，请先设置 Windows 用户环境变量 `ASCEND_API_KEY`。如果要使用 CodeAgent，启动 OMP 后输入 `/login`，选择 **CodeAgent**，输入工号并确认，再用 `/model` 选择 `codeagent/deepseek-v4.1-flash-1017`。
 **启动**。重开终端，进入项目目录。
 
 ```powershell
@@ -210,7 +210,7 @@ OMP 独立版已内置以下项目和插件。
 ### 对上游已有功能的改进
 
 - **安装与启动**。Windows 和 Linux x64 提供独立版，默认跳过设置向导。红区适配 CentOS 7 和旧终端，支持读取内网页面、查询公司知识库和用 `/jchime` 排查中文输入问题。
-- **模型选择**。红区可复用已有的 Claude 登录配置调用公司模型。黄区 Windows 可选 CodeAgent 和 Ascend，使用 Ascend 需设置 `ASCEND_API_KEY`，使用 CodeAgent 需当前用户已有公司配置的凭据。OpenCode Go 用户可用 `omp updateocg` 筛选免费和可用次数较多的模型。
+- **模型选择**。红区可复用已有的 Claude 登录配置调用公司模型。黄区 Windows 可选 CodeAgent 和 Ascend。使用 CodeAgent 时，在 `/login` 中选择 **CodeAgent** 并输入工号；使用 Ascend 需设置 `ASCEND_API_KEY`。OpenCode Go 用户可用 `omp updateocg` 筛选免费和可用次数较多的模型。
 - **多个工作环境**。用 `omp --profile work` 单独保存工作设置和对话，同时共用已有的模型登录。注销共享账号会影响其他配置。
 - **多语言记忆**。选择 Mnemopi 记忆后，默认支持跨语言检索，例如用中文找回英文记录。
 - **切换项目分支**。`/wt` 优先复用已有工作目录。切换时，未提交的改动留在原目录，不会随对话一起搬走。
