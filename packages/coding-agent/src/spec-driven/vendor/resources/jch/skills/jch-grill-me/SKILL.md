@@ -1,31 +1,31 @@
 ---
 name: jch-grill-me
-description: Thoroughly examine the user's plan or design through one-at-a-time questions and recommended answers, resolving each decision and its dependencies. Only explicit user invocation is allowed; do not trigger in any other situation.
+description: 分轮追问计划或设计，每轮提出所有前提已明确的问题并给出推荐答案。仅允许用户明确调用；不得在任何其他情况下触发。
 disable-model-invocation: true
 ---
 
-Interview the user relentlessly until you reach a shared understanding. Map this as a **design tree**: every decision branches into the decisions that hang off it.
+不懈地访谈用户，直到你们达成共识理解。将此构建为一棵**设计树**：每一个决策都会分出依赖于它的后续决策。
 
-Work the tree in **rounds**. The **frontier** is every decision whose prerequisites are already settled: the questions you can ask _now_ without guessing at answers you haven't heard yet. Ask the whole frontier in one round: number each question and give your recommended answer. Then wait for the user's answers before the next round.
+以**轮次**方式推进这棵树。**前沿**是那些前提已经定下来的所有决策：那些你现在就能提出、而不必猜测尚未听到的答案的问题。在一轮中提出整个前沿：为每个问题编号，并给出你的推荐答案。然后等待用户回答后再进行下一轮。
 
-Format a round like so:
+一轮的格式如下：
 
 ```
-❓ **Q1** - **<question title>**: <question body, might be multiple paragraphs, including multiple choices>
+❓ **Q1** - **<问题标题>**: <问题正文，可能包含多段，包括多个选项>
 
-➡️ <your recommended answer>
+➡️ <你的推荐答案>
 
 ---
 
-❓ **Q2** - **<question title>**: <question body, might be multiple paragraphs, including multiple choices>
+❓ **Q2** - **<问题标题>**: <问题正文，可能包含多段，包括多个选项>
 
-➡️ <your recommended answer>
+➡️ <你的推荐答案>
 ```
 
-Word each question so "yes" accepts your recommended answer.
+这样措辞每个问题，使得回答“是”即接受你的推荐答案。
 
-Each round the user answers reshapes the tree: settled decisions push the frontier outward and unblock questions that depended on them. Recompute the frontier and ask the next round. A question whose answer depends on another question still open in this round belongs to a _later_ round, not this one.
+用户回答的每一轮都会重塑这棵树：已定下的决策会将前沿向外推进，并解除那些依赖于它们的、被阻塞的问题。重新计算前沿并提出下一轮。一个问题的答案依赖于本轮中另一个仍未解决的问题时，它属于*后续*轮次，而非本轮。
 
-Finding _facts_ is your job, never the user's. When a frontier question needs a fact from the environment (filesystem, tools, etc.), dispatch a sub-agent with a fresh context window to find it; don't ask the user for anything you could look up yourself. Don't block on it: a running exploration is an unsettled prerequisite, so only the questions downstream of it wait for the sub-agent to report; ask the rest of the frontier now. The _decisions_ are the user's: put each to them and wait.
+查找*事实*是你的工作，绝不是用户的工作。当一个前沿问题需要来自环境（文件系统、工具等）的事实时，启动一个使用全新上下文、不继承当前会话的子代理去查找；不要向用户询问任何你自己可以查到的信息。不要为此阻塞：只有依赖该事实的问题需要等待查证结果；现在就提出前沿中其余的问题。*决策*由用户作出：将每一个决策都提交给用户并等待。
 
-The session is done when the frontier is empty: every branch of the design tree visited, nothing left silently assumed. Do not act on it until the user confirms you have reached a shared understanding.
+当前沿为空时，会话即完成：设计树的每个分支都已走过，所需事实均已查证，没有留下未经确认的假设。在用户确认双方理解一致之前，不得据此行动。
