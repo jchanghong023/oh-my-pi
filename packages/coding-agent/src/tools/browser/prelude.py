@@ -716,9 +716,6 @@ def _make_browser():
         def is_allow(button):
             return _allow_button.fullmatch((button.title or button.description or "").strip()) is not None
 
-        async def buttons():
-            return await win.find(role="button")
-
         async def popup_open():
             return any(window["id"] == window_id for window in await desktop.windows())
 
@@ -760,34 +757,21 @@ def _make_browser():
                     "foreground changed during takeover" not in str(error) or not await focus_after_close()):
                     raise
 
-        async def ready():
-            return attempt.done() or sum(is_allow(button) for button in await buttons()) == 1
-
-        if not await _wait_for_native_control(ready):
-            raise RuntimeError("未能找到授权弹窗的‘允许’按钮。")
-        for step in range(4):
+        async def find_allow():
             if attempt.done():
-                return
-            controls = await buttons()
-            allowed = [button for button in controls if is_allow(button)]
-            if len(allowed) != 1:
-                break
-            if allowed[0].focused:
-                if attempt.done():
-                    return
-                await confirm(lambda: win.press("enter"))
-                await asyncio.sleep(0.2)
-                if not attempt.done() and await popup_open():
-                    allowed = [button for button in await buttons() if is_allow(button)]
-                    if len(allowed) == 1 and allowed[0].focused and not attempt.done():
-                        await confirm(allowed[0].click)
-                        await asyncio.sleep(0.2)
-                await restore_after_close()
-                return
-            if step < 3 and not attempt.done():
-                await win.press("tab")
-        if not attempt.done():
-            raise RuntimeError("无法核对授权弹窗的焦点是否在‘允许’按钮，未确认授权。")
+                return True
+            matches = [button for button in await win.find(role="button") if is_allow(button)]
+            return matches[0] if len(matches) == 1 and matches[0].enabled else None
+
+        allow = await _wait_for_native_control(find_allow)
+        if allow is True or attempt.done():
+            return
+        if not allow:
+            raise RuntimeError("未能确认授权弹窗中唯一可用的‘允许’按钮。")
+        # Target the element so Win32 checks its focus within the same input call.
+        await confirm(lambda: allow.press("enter"))
+        await asyncio.sleep(0.2)
+        await restore_after_close()
 
     class _Browser:
         __slots__ = ()

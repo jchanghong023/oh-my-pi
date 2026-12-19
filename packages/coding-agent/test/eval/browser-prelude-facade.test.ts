@@ -157,20 +157,26 @@ describe("browser JavaScript facade", () => {
 		expect(calls).toEqual([]);
 	});
 
-	it.each(["browser owner", "unrelated window"])(
-		"confirms only the new focused Allow and handles focus on the %s",
-		async focus => {
+	it.each([
+		["edge", "browser owner"],
+		["chrome", "browser owner"],
+		["edge", "unrelated window"],
+	] as const)(
+		"confirms only the new %s Allow even with focus in the terminal, then handles focus on the %s",
+		async (browser, focus) => {
 			const calls: string[] = [];
 			const connected = Promise.withResolvers<void>();
-			const old = { id: "old-edge", app: "Microsoft Edge", title: "是否允许远程调试?", pid: 10 };
+			const edge = { id: "new-edge", app: "Microsoft Edge", title: "是否允许远程调试?", pid: 10 };
 			const chrome = { id: "new-chrome", app: "Google Chrome", title: "Allow remote debugging?", pid: 20 };
-			const edge = { ...old, id: "new-edge" };
-			const main = { ...old, id: "main", title: "Edge", focused: false };
+			const selected = browser === "edge" ? edge : chrome;
+			const other = browser === "edge" ? chrome : edge;
+			const kind = `${browser}-native`;
+			const old = { ...selected, id: "old-dialog" };
+			const main = { ...selected, id: "main", title: selected.app, focused: false };
 			const terminal = { id: "terminal", app: "Windows Terminal Host", title: "OMP", pid: 30, focused: true };
 			const unrelated = { id: "other-app", app: "Editor", title: "Notes", pid: 40, focused: false };
 			let opened = false;
 			let allowed = false;
-			let focused = false;
 			let current = terminal;
 			const context = createContext({
 				process: { platform: "win32" },
@@ -183,8 +189,8 @@ describe("browser JavaScript facade", () => {
 						terminal,
 						main,
 						old,
-						...(opened ? [chrome] : []),
-						...(opened && !allowed ? [edge] : []),
+						...(opened ? [other] : []),
+						...(opened && !allowed ? [selected] : []),
 					],
 					apps: {
 						list: async () => [
@@ -194,24 +200,25 @@ describe("browser JavaScript facade", () => {
 					},
 					focusedWindow: async () => current,
 					window: async (id: string) => {
-						expect(id).toBe(edge.id);
+						expect(id).toBe(selected.id);
 						return {
 							find: async () => [
-								{ title: "取消", focused: !focused },
-								{ title: "允许", focused },
+								{ title: "取消", enabled: true, focused: false },
+								{
+									title: browser === "edge" ? "允许" : "Allow",
+									enabled: true,
+									focused: false,
+									press: async (key: string) => {
+										expect(key).toBe("enter");
+										expect(current).toEqual(terminal);
+										calls.push("allow");
+										allowed = true;
+										current = focus === "browser owner" ? main : unrelated;
+										connected.resolve();
+										throw new Error("InputFailed: foreground changed during takeover");
+									},
+								},
 							],
-							press: async (key: string, ...options: unknown[]) => {
-								expect(options).toEqual([]);
-								calls.push(key);
-								if (key === "tab") focused = true;
-								if (key === "enter") {
-									expect(focused).toBe(true);
-									allowed = true;
-									current = focus === "browser owner" ? main : unrelated;
-									connected.resolve();
-									throw new Error("InputFailed: foreground changed during takeover");
-								}
-							},
 						};
 					},
 				},
@@ -221,7 +228,7 @@ describe("browser JavaScript facade", () => {
 							action: "call",
 							chain: [
 								{ method: "window", args: ["terminal"] },
-								{ method: "restoreFocus", args: ["main", 10, 30] },
+								{ method: "restoreFocus", args: ["main", selected.pid, 30] },
 							],
 						});
 						calls.push("restoreFocus");
@@ -234,19 +241,21 @@ describe("browser JavaScript facade", () => {
 						return {
 							details: {
 								value: {
-									kind: "edge-native",
+									kind,
 									endpointLive: true,
-									inspectUrl: "edge://inspect/#remote-debugging",
+									inspectUrl: `${browser}://inspect/#remote-debugging`,
 								},
 								nativeTimeout: 20,
 							},
 						};
 					}
 					if (action === "targets") {
+						expect(field(params, "app")).toBe(kind);
 						expect(field(params, "timeout")).toBe(20);
 						opened = true;
 						await connected.promise;
 					}
+					if (action === "open") expect(field(params, "app")).toBe(kind);
 					return { details: { name: "docs" } };
 				},
 			});
@@ -254,11 +263,11 @@ describe("browser JavaScript facade", () => {
 			const result = runInContext('browser.connectNative({name:"docs"})', context);
 			if (focus === "browser owner") {
 				expect(field(await result, "name")).toBe("docs");
-				expect(calls).toEqual(["resolveNative", "targets", "tab", "enter", "restoreFocus", "open"]);
+				expect(calls).toEqual(["resolveNative", "targets", "allow", "restoreFocus", "open"]);
 				expect(current).toEqual(terminal);
 			} else {
 				await expect(result).rejects.toThrow("foreground changed during takeover");
-				expect(calls).toEqual(["resolveNative", "targets", "tab", "enter"]);
+				expect(calls).toEqual(["resolveNative", "targets", "allow"]);
 				expect(current).toEqual(unrelated);
 			}
 		},

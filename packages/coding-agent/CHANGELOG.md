@@ -127,6 +127,7 @@
 
 ### Fixed
 
+- On Windows, automatic remote-debugging confirmation works when the default Edge or Chrome browser opens its prompt while another app has keyboard focus.
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.
 - Live Bash progress no longer resends an unchanged frame after a stale revision read.
 - 打包应用嵌入 SDK 时不再误启动宿主程序；可复用已有 OMP 后台服务，服务不可用时文件追踪不再让命令等待 10 秒。

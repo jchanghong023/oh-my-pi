@@ -567,7 +567,6 @@
 	const approveNative = async (desktop, dialog, priorFocus, browserWindows, pending) => {
 		const { id } = dialog;
 		const win = await desktop.window(id);
-		const buttons = async () => await win.find({ role: "button" });
 		const isAllow = button => allowButton.test((button.title || button.description || "").trim());
 		const popupOpen = async () => (await desktop.windows()).some(window => window.id === id);
 		const focusAfterClose = async () => {
@@ -601,29 +600,17 @@
 					!error.message.includes("foreground changed during takeover") || !await focusAfterClose()) throw error;
 			}
 		};
-		if (!(await waitForNativeControl(async () => (await buttons()).filter(isAllow).length === 1 || !pending()))) {
-			throw new Error("未能找到授权弹窗的‘允许’按钮。");
-		}
-		for (let step = 0; step < 4 && pending(); step++) {
-			const controls = await buttons();
-			if (controls.filter(isAllow).length !== 1) break;
-			if (controls.some(button => button.focused && isAllow(button))) {
-				if (!pending()) return;
-				await confirm(() => win.press("enter"));
-				await Bun.sleep(200);
-				if (pending() && await popupOpen()) {
-					const allowed = (await buttons()).filter(isAllow);
-					if (allowed.length === 1 && allowed[0].focused && pending()) {
-						await confirm(() => allowed[0].click());
-						await Bun.sleep(200);
-					}
-				}
-				await restoreAfterClose();
-				return;
-			}
-			if (step < 3 && pending()) await win.press("tab");
-		}
-		if (pending()) throw new Error("无法核对授权弹窗的焦点是否在‘允许’按钮，未确认授权。");
+		const allow = await waitForNativeControl(async () => {
+			if (!pending()) return true;
+			const matches = (await win.find({ role: "button" })).filter(isAllow);
+			return matches.length === 1 && matches[0].enabled ? matches[0] : undefined;
+		});
+		if (allow === true || !pending()) return;
+		if (!allow) throw new Error("未能确认授权弹窗中唯一可用的‘允许’按钮。");
+		// Target the element, not the window: Win32 sets and checks its focus inside the same input call.
+		await confirm(() => allow.press("enter"));
+		await Bun.sleep(200);
+		await restoreAfterClose();
 	};
 	const connectNative = async options => {
 		if (process.platform !== "win32") throw new Error("browser.connectNative() 仅支持 Windows。");
