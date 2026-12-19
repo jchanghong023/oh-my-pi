@@ -4,7 +4,7 @@
 
 FROM debian:bookworm-slim
 
-ARG BUN_VERSION=1.4.5
+ARG BUN_VERSION=1.5.0
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BUN_INSTALL=/opt/bun \

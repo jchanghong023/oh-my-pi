@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { COMPILED_EXTERNAL_DEPENDENCIES, compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
 import type { NativeEmbedTarget } from "../packages/natives/scripts/embed-native";
+import { detectHostMusl } from "./host-detect";
 
 interface BinaryTarget extends NativeEmbedTarget {
 	id: string;
@@ -127,7 +128,12 @@ async function runCommand(command: string[], cwd: string): Promise<void> {
 }
 
 async function buildBinary(target: BinaryTarget): Promise<void> {
-	console.log(`Building ${target.outfile}...`);
+	// Bun 1.5 can only generate AOT code for the running platform, architecture and libc.
+	const aot =
+		target.platform === process.platform &&
+		target.arch === process.arch &&
+		(target.platform !== "linux" || target.target.endsWith("-musl") === detectHostMusl());
+	console.log(`Building ${target.outfile} (${aot ? "AOT" : "cross-compiled bytecode"})...`);
 	if (isDryRun) {
 		// Report the intended ISA; only an explicit override selects by filename suffix.
 		const variant = target.x64Variant ?? (target.arch === "x64" ? "baseline" : "default");
@@ -143,6 +149,7 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 		outfile: path.join(repoRoot, target.outfile),
 		native: target,
 		target: target.target,
+		aot,
 		minifyIdentifiers: true,
 		skipBuiltinCodesign: shouldAdhocSignDarwinBinary(target),
 	});

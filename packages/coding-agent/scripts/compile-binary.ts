@@ -33,8 +33,10 @@ export interface CodingAgentCompileOptions {
 	 * compiles without one (probe builds that never load the addon).
 	 */
 	readonly native: NativeEmbedTarget | null;
-	/** Optional cross-compilation runtime target. */
+	/** Optional compilation runtime target. */
 	readonly target?: Bun.Build.CompileTarget;
+	/** Compile the CLI to machine code. SDK hosts and cross-builds retain bytecode. */
+	readonly aot?: boolean;
 	/** Optional unmodified Bun executable used as the standalone runtime template. */
 	readonly executablePath?: string;
 	/** Match release builds that minify identifiers while retaining names. */
@@ -60,6 +62,7 @@ const OMP_WINDOWS_BRANDING: WindowsBranding = {
  * Windows executables get omp's icon and version resources in place of Bun's.
  */
 export async function compileCodingAgent(options: CodingAgentCompileOptions): Promise<void> {
+	const windows = options.target ? options.target.startsWith("bun-windows") : process.platform === "win32";
 	const previousCodesignSetting = Bun.env.BUN_NO_CODESIGN_MACHO_BINARY;
 	if (options.skipBuiltinCodesign) {
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY = "1";
@@ -68,7 +71,11 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 		const output = await Bun.build({
 			entrypoints: [options.entrypoint],
 			root: options.repoRoot,
-			external: [...COMPILED_EXTERNAL_DEPENDENCIES],
+			external: options.aot
+				? [...COMPILED_EXTERNAL_DEPENDENCIES, "canvas", "proxy-agent", "yauzl"]
+				: [...COMPILED_EXTERNAL_DEPENDENCIES],
+			// AOT type-checks the vendored OpenSpec source too; its compiler settings differ from the CLI's.
+			...(options.aot ? { tsconfig: path.join(options.repoRoot, "tsconfig.aot.json") } : {}),
 			files: {
 				...(options.native ? await embeddedAddonFiles(options.native) : {}),
 				...(await embeddedRelayExtensionFiles()),
@@ -79,11 +86,9 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
 			},
-			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:
-			// `omp --version` 256 ms -> 30 ms on M4 Max (+52 MB binary).
-			// Keep import.meta.resolve in bundled dependencies valid under bytecode.
+			// The JIT build uses bytecode to avoid parsing the full bundle at startup.
 			format: "esm",
-			bytecode: true,
+			bytecode: !options.aot,
 			splitting: true,
 			// The legacy Pi registry lazily imports every exported module, so side-effect-only
 			// modules (e.g. tui `painters/input.ts` and `widgets/input.ts`) become facade chunks
@@ -100,6 +105,10 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				embedTermDrawNative(options.native ?? process),
 			],
 			compile: {
+				// User-installed extensions and custom commands are not known until runtime.
+				...(options.aot ? { aot: true, aotAllowCodeFromDisk: true } : {}),
+				// AOT's PE has a different payload layout; let Bun set the resources on Windows.
+				...(options.aot && windows ? { windows: { ...OMP_WINDOWS_BRANDING, hideConsole: false } } : {}),
 				// Bun's process-wide fetch User-Agent default. Any explicit
 				// provider fingerprint (Anthropic/Codex OAuth) still wins.
 				execArgv: [`--user-agent=${USER_AGENT}`],
@@ -119,7 +128,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 		if (!output.success) {
 			throw new Error(`Coding-agent binary bundle failed:\n${output.logs.map(log => log.message).join("\n")}`);
 		}
-		if (options.target ? options.target.startsWith("bun-windows") : process.platform === "win32") {
+		if (windows && !options.aot) {
 			await brandWindowsExecutable(output.outputs[0].path, OMP_WINDOWS_BRANDING);
 		}
 	} finally {

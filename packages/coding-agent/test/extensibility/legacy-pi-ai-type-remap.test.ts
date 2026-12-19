@@ -155,6 +155,8 @@ describe("legacy pi package root remaps (issue #1474)", () => {
 	});
 
 	it("falls back to legacy-scoped subpath peers for direct plugin imports", async () => {
+		// Simulate a missing host package before its resolution has been cached by another test.
+		__resetLegacyPiResolutionCache();
 		failResolve("@oh-my-pi/pi-ai/oauth");
 		const dir = await writeDir({
 			"node_modules/@mariozechner/pi-ai/package.json": JSON.stringify({

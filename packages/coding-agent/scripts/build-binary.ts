@@ -59,6 +59,7 @@ async function main(): Promise<void> {
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY !== "1";
 	const outName = crossBuild ? `omp-${crossBuild.id}` : "omp";
 	const outputPath = path.join(packageDir, "dist", outName);
+	const executablePath = Bun.env.BUN_COMPILE_EXECUTABLE_PATH || undefined;
 	// Generate inside the try so the finally always restores the empty checked-in
 	// placeholders (stats client archive, docs index) even on failure.
 	try {
@@ -72,7 +73,8 @@ async function main(): Promise<void> {
 			outfile: outputPath,
 			native: crossBuild ?? { platform: process.platform, arch: process.arch },
 			target: crossBuild?.target,
-			executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH || undefined,
+			aot: !crossBuild && !executablePath,
+			executablePath,
 			skipBuiltinCodesign: shouldAdhocSign,
 		});
 
