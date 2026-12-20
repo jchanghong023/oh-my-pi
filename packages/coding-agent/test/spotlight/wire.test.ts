@@ -17,6 +17,7 @@ import { SpotlightClient, spotlightAccess } from "@oh-my-pi/pi-coding-agent/spot
 import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
 import { buildCallContext, callSummary } from "@oh-my-pi/pi-coding-agent/spotlight/context";
 import { RecordingScorer } from "@oh-my-pi/pi-coding-agent/spotlight/scorer";
+import { cfgSpotlightExperimentEnabled } from "@oh-my-pi/pi-coding-agent/spotlight/settings";
 import { readArtifactText } from "@oh-my-pi/pi-coding-agent/spotlight/sink";
 import {
 	SpotlightExperiment,
@@ -411,7 +412,11 @@ describe("spotlight shaping hooks", () => {
 describe("Spotlight request transport", () => {
 	it.each([undefined, "whiskers-1.0.0", "local-ranker"])("sends the configured Spotlight model %s", async model => {
 		const url = "http://spotlight.test/v1/spotlight";
-		const settings = Settings.isolated({ "spotlight.url": url, ...(model && { "spotlight.model": model }) });
+		const settings = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"spotlight.url": url,
+			...(model && { "spotlight.model": model }),
+		});
 		const credential = new StencilCredential();
 		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 		vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -671,7 +676,7 @@ describe("spotlight access verdicts in agent.db", () => {
 		async refusal => {
 			const url = `http://denied-db-${refusal.status}.test/v1/spotlight`;
 			const apiKey = "sk-stencil-denied-db";
-			const { rows, storage } = agentDb();
+			const { rows, storage, open } = agentDb();
 			const deny = vi.fn(async () =>
 				Response.json({ error: refusal.error, message: refusal.message }, { status: refusal.status }),
 			);
@@ -679,17 +684,17 @@ describe("spotlight access verdicts in agent.db", () => {
 			expect(deny).toHaveBeenCalledTimes(1);
 			expect([...rows.keys()].join(" ")).not.toContain(apiKey);
 
-			const unsent = vi.fn(deny);
+			const other = open();
 			await expect(
-				client(url, apiKey, storage, asGlobalFetch(unsent)).rank({
+				client(url, apiKey, other, asGlobalFetch(deny)).rank({
 					state: {},
 					source: "test",
 					items: ["line"],
 					questions: { q: "probe" },
 				}),
 			).rejects.toMatchObject({ status: refusal.status, code: refusal.error });
-			expect(unsent).not.toHaveBeenCalled();
-			expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
+			expect(deny).toHaveBeenCalledTimes(1);
+			expect(spotlightAccess(url, apiKey, other)).toBe("denied");
 		},
 	);
 });
@@ -1684,6 +1689,31 @@ describe("spotlight session entry", () => {
 		new SpotlightExperiment(client, "low", manager, { holdout: 0.3 }).onSessionChange();
 
 		expect(entries(manager, SPOTLIGHT_ENTRY.session).map(entry => entry.holdout)).toEqual([0.15, 0.3]);
+	});
+
+	it("stops an already-started shaping experiment on a custom gateway when disabled", async () => {
+		const manager = SessionManager.inMemory(await tmpDir());
+		const settings = Settings.isolated({ "spotlight.url": "http://spotlight-gateway.test/v1/spotlight" });
+		cfgSpotlightExperimentEnabled.override(settings, true);
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(asGlobalFetch(() => new Response(null, { status: 500 })));
+		const experiment = startSpotlightExperiment(settings, manager);
+		if (!experiment) throw new Error("Expected a shaping experiment");
+		try {
+			cfgSpotlightExperimentEnabled.override(settings, false);
+			await expect(
+				experiment.client.rank({
+					state: { task: "find files" },
+					source: "search",
+					items: ["one"],
+					questions: { q: "relevant?" },
+				}),
+			).rejects.toThrow("disabled by model policy");
+			expect(fetchSpy).not.toHaveBeenCalled();
+		} finally {
+			experiment.client.close();
+		}
 	});
 
 	it("starts nothing while the experiment is off", async () => {

@@ -15,6 +15,7 @@ async function spot(
 		env: {
 			...process.env,
 			PI_CODING_AGENT_DIR: cwd,
+			PI_SPOTLIGHT_EXPERIMENT: "1",
 			...(url !== undefined && { STENCIL_SPOTLIGHT_URL: url.href }),
 			STENCIL_API_KEY: "test-key",
 			...extraEnv,
@@ -94,6 +95,19 @@ test.each(["", " \t\r\n\n"])("spot rejects empty or blank input %j without a ran
 	}
 });
 
+test("spot refuses the public cloud endpoint while the spotlight experiment is off", async () => {
+	using dir = TempDir.createSync("omp-spot-experiment-off-");
+	const { code, stdout, stderr } = await spot(dir.path(), undefined, "", {
+		OMP_OFFLINE: undefined,
+		PI_SPOTLIGHT_EXPERIMENT: undefined,
+		STENCIL_SPOTLIGHT_URL: undefined,
+		STENCIL_CLOUD_API_KEY: "public-cloud-key",
+	});
+	expect(code).toBe(1);
+	expect(stdout).toBe("");
+	expect(stderr).toContain("disabled by settings (spotlight.experiment.enabled)");
+});
+
 test.each([undefined, "", "   "])(
 	"spot refuses the public cloud endpoint under OMP_OFFLINE for spotlight.url %j",
 	async spotlightUrl => {
@@ -106,6 +120,7 @@ test.each([undefined, "", "   "])(
 		}
 		const { code, stdout, stderr } = await spot(dir.path(), undefined, "", {
 			OMP_OFFLINE: "1",
+			PI_SPOTLIGHT_EXPERIMENT: undefined,
 			STENCIL_SPOTLIGHT_URL: undefined,
 			STENCIL_CLOUD_API_KEY: undefined,
 		});
@@ -122,6 +137,7 @@ test.each(["noSpotlight", "offline"])(
 		await Bun.write(path.join(dir.path(), ".omp", "settings.json"), JSON.stringify({ models: { [setting]: true } }));
 		const { code, stdout, stderr } = await spot(dir.path(), new URL("http://127.0.0.1:1"), "", {
 			OMP_OFFLINE: "1",
+			PI_SPOTLIGHT_EXPERIMENT: undefined,
 		});
 		expect(code).toBe(1);
 		expect(stdout).toBe("");
@@ -146,7 +162,10 @@ test("spot still ranks through an explicit custom gateway under OMP_OFFLINE", as
 		},
 	});
 	try {
-		const { code, stderr } = await spot(dir.path(), server.url, "row\n", { OMP_OFFLINE: "1" });
+		const { code, stderr } = await spot(dir.path(), server.url, "row\n", {
+			OMP_OFFLINE: "1",
+			PI_SPOTLIGHT_EXPERIMENT: undefined,
+		});
 		expect(code, stderr).toBe(0);
 	} finally {
 		server.stop(true);

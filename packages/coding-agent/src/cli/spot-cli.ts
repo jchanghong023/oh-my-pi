@@ -174,13 +174,13 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	const settings = await Settings.init({ cwd });
 	const denial = spotlightDenialReason(settings);
 	if (denial !== undefined) {
-		console.error(
-			chalk.red(
-				denial === "OMP_OFFLINE"
-					? "Error: Spotlight calls are disabled in company offline mode (OMP_OFFLINE)"
-					: `Error: Spotlight calls are disabled by settings (${isCompanyOffline() ? denial : "models.noSpotlight / models.offline"})`,
-			),
-		);
+		const message =
+			denial === "OMP_OFFLINE"
+				? "Error: Spotlight calls are disabled in company offline mode (OMP_OFFLINE)"
+				: denial === "spotlight.experiment.enabled"
+					? "Error: Spotlight calls are disabled by settings (spotlight.experiment.enabled)"
+					: `Error: Spotlight calls are disabled by settings (${isCompanyOffline() ? denial : "models.noSpotlight / models.offline"})`;
+		console.error(chalk.red(message));
 		process.exit(1);
 	}
 	let read: ReadText;

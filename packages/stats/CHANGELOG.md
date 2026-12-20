@@ -6,6 +6,12 @@
 
 - Linux 内网统计库在共享内存不可用时改用个人配置目录，并从会话记录恢复统计。
 
+## [19.8.4] - 2026-12-19
+
+### Removed
+
+- Removed the year-in-review report for a calendar year.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

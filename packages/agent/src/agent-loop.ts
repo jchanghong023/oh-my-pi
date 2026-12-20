@@ -61,9 +61,10 @@ import {
 	recoverHarmonyToolCall,
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import { inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
+import { editPayloadTools, inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { isExcludedFromContext } from "./message-context";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
@@ -816,14 +817,6 @@ export function agentLoop(
 	return stream;
 }
 
-/**
- * Whether `message` is kept out of model context: drawn and saved, never sent (a `!!` bash run, a
- * custom row sent with `excludeFromContext`).
- */
-export function isExcludedFromContext(message: AgentMessage): boolean {
-	return "excludeFromContext" in message && message.excludeFromContext === true;
-}
-
 /** Index of the last message the model sees, or -1; rows kept out of context after it do not change the request tail. */
 export function lastContextIndex(messages: readonly AgentMessage[]): number {
 	let i = messages.length - 1;
@@ -1264,6 +1257,7 @@ function toolSpec(t: AgentTool, parameters: TSchema, description: string): Tool 
 	if (t.customWireName !== undefined) spec.customWireName = t.customWireName;
 	if (t.native !== undefined) spec.native = t.native;
 	if (t.examples !== undefined) spec.examples = t.examples;
+	if (t.editPayload) spec.editPayload = true;
 	return spec;
 }
 
@@ -2793,7 +2787,12 @@ async function streamAssistantResponse(
 								dialect: promptToolWireTools ? ownedDialect : undefined,
 							});
 						}
-						restoreReply(finalMessage, model, promptToolWireTools ? ownedDialect : undefined);
+						restoreReply(
+							finalMessage,
+							model,
+							promptToolWireTools ? ownedDialect : undefined,
+							promptToolWireTools ?? llmContext.tools,
+						);
 						if (reportOnly) {
 							if (requestSignal?.aborted) return await finishAbortedStream();
 							finalMessage = sanitizeReportMessage(finalMessage);
@@ -3068,7 +3067,12 @@ async function streamAssistantResponse(
 					});
 				}
 				if (reportOnly && requestSignal?.aborted) return await finishAbortedStream();
-				restoreReply(trailing, model, promptToolWireTools ? ownedDialect : undefined);
+				restoreReply(
+					trailing,
+					model,
+					promptToolWireTools ? ownedDialect : undefined,
+					promptToolWireTools ?? llmContext.tools,
+				);
 				trailing = reportOnly ? sanitizeReportMessage(trailing) : snapshotAssistantMessage(trailing);
 				const finalToolCallsCanDispatch =
 					!reportOnly &&
@@ -3159,9 +3163,17 @@ function withoutAssistantToolCallEvent(
 	return { ...event, partial, contentIndex };
 }
 
-/** Restore `message`'s visible text once every recovery that reads it has run; a Cursor request is never defused. */
-function restoreReply(message: AssistantMessage, model: Model, dialect: Dialect | undefined): void {
-	if (model.api !== "cursor-agent") restoreReplyText(message, model, dialect);
+/**
+ * Restore `message`'s visible text once every recovery that reads it has run; a Cursor request is never
+ * defused. `tools` are the request's: an edit payload tool among them had its edit headers defused too.
+ */
+function restoreReply(
+	message: AssistantMessage,
+	model: Model,
+	dialect: Dialect | undefined,
+	tools: Context["tools"],
+): void {
+	if (model.api !== "cursor-agent") restoreReplyText(message, model, dialect, editPayloadTools(tools).size > 0);
 }
 
 function retainCompletedToolCalls(

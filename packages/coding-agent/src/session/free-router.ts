@@ -117,7 +117,6 @@ export function streamFreeModel(
 				apiKey: registry.resolver(model, route.sessionId),
 				serviceTier: undefined,
 				fallbacks: [],
-				disableServerSideFallback: true,
 				fallbackCreditRedemption: undefined,
 				reasoning: clampThinkingLevelForModel(model, options.reasoning),
 				maxTokens:

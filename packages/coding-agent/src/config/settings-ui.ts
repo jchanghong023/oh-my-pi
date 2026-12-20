@@ -25,6 +25,7 @@ import { cfgContextFilesExtra } from "../session/context-settings";
 import { cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgToolsRestrictedFolders } from "../tools/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
+import { spotlightDenialReason } from "../spotlight/access";
 import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } from "../lsp/settings";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
@@ -58,7 +59,16 @@ const CONDITIONS: Record<string, () => boolean> = {
 	lspProjectConfigNotProject: whenSettings(s => cfgLspProjectConfig.provenance(s) !== "project"),
 	lspLocalBinariesNotProject: whenSettings(s => cfgLspLocalBinaries.provenance(s) !== "project"),
 	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),
+	spotlightEnabled: whenSettings(s => {
+		const denial = spotlightDenialReason(s);
+		return denial !== "OMP_OFFLINE" && denial !== "spotlight.experiment.enabled";
+	}),
 };
+
+/** Resolves a {@link SubmenuOption.condition} name; an unknown name holds. */
+function optionCondition(name: string): boolean {
+	return CONDITIONS[name]?.() ?? true;
+}
 
 /** Description suffix telling the panel user that an environment variable is in play. */
 function envNote(setting: AnySetting): string {
@@ -88,6 +98,7 @@ export function createSettingsHost(): SettingsHost {
 				enumValues: setting.enumValues,
 				credential: setting.isCredential,
 				condition: ui.condition ? CONDITIONS[ui.condition] : undefined,
+				optionCondition,
 			});
 		}
 	}

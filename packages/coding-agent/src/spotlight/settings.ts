@@ -20,7 +20,7 @@ export const cfgSpotlightExperimentEnabled = register({
 		group: "Developer",
 		label: "Spotlight Experiment",
 		description:
-			"Shape tool output and rank find results with Stencil Spotlight, and log each shaped result to the session",
+			"Shape tool output and rank find results. Also enables public Stencil Spotlight for compaction and omp spot; configured custom gateways may still serve those two uses when off.",
 	},
 });
 
@@ -98,6 +98,7 @@ export const cfgSpotlightModel = register({
 		group: "Developer",
 		label: "Spotlight Model",
 		description: "Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model.",
+		condition: "spotlightEnabled",
 		options: STENCIL_SPOTLIGHT_MODELS.map(id => ({ value: id, label: id })),
 	},
 });

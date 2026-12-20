@@ -415,13 +415,6 @@ function pickSmallest(...candidates: Array<{ buffer: Uint8Array; mimeType: strin
 	return candidates.reduce((best, c) => (c.buffer.length < best.buffer.length ? c : best));
 }
 
-// Older Bun versions may not expose the inherited Uint8Array method on Buffer.
-if (typeof Buffer.prototype.toBase64 !== "function") {
-	Buffer.prototype.toBase64 = function (this: Buffer) {
-		return new Uint8Array(this.buffer, this.byteOffset, this.byteLength).toBase64();
-	};
-}
-
 interface EncodedCandidate {
 	buffer: Uint8Array;
 	mimeType: string;

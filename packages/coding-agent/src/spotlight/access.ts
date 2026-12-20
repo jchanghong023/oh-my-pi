@@ -9,20 +9,24 @@ import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
 import { peekStencilAuth, peekStencilAuthTokens, type StencilCredential } from "../stencil/credential";
 import { effectiveSpotlightUrl, SPOTLIGHT_CLOUD_ORIGIN, SpotlightClient, spotlightAccess } from "./client";
-import { cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
+import { cfgSpotlightExperimentEnabled, cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
 
 /**
- * The policy that prevents Spotlight requests to `url`, if any. `models.noSpotlight` / `models.offline` forbid them, except to
- * the public Spotlight endpoint for a session whose model Stencil itself serves (`sessionProvider` is `stencil`). Company
- * offline mode (`OMP_OFFLINE`) also forbids the public cloud origin at every call site, but leaves custom gateways.
+ * The policy that prevents Spotlight requests to `url`, if any. The public Stencil Cloud origin requires
+ * `spotlight.experiment.enabled`; company offline mode (`OMP_OFFLINE`) forbids that origin at every call site and takes
+ * precedence over the setting. Explicitly configured custom gateways are not gated by the public experiment setting
+ * and remain usable under `OMP_OFFLINE`. `models.noSpotlight` / `models.offline` forbid requests too, except to the
+ * public Spotlight endpoint for a session whose model Stencil itself serves (`sessionProvider` is `stencil`).
  */
 export function spotlightDenialReason(
 	settings: Settings,
 	sessionProvider?: string,
 	url = cfgSpotlightUrl.get(settings),
-): "OMP_OFFLINE" | "models.noSpotlight" | "models.offline" | undefined {
+): "OMP_OFFLINE" | "spotlight.experiment.enabled" | "models.noSpotlight" | "models.offline" | undefined {
 	const destination = effectiveSpotlightUrl(url);
-	if (isCompanyOffline() && URL.parse(destination)?.origin === SPOTLIGHT_CLOUD_ORIGIN) return "OMP_OFFLINE";
+	const publicCloud = URL.parse(destination)?.origin === SPOTLIGHT_CLOUD_ORIGIN;
+	if (publicCloud && isCompanyOffline()) return "OMP_OFFLINE";
+	if (publicCloud && !cfgSpotlightExperimentEnabled.get(settings)) return "spotlight.experiment.enabled";
 	if (destination === `${SPOTLIGHT_CLOUD_ORIGIN}/v1/spotlight` && sessionProvider === "stencil") return undefined;
 	if (cfgNoSpotlight.get(settings)) return "models.noSpotlight";
 	if (cfgOffline.get(settings)) return "models.offline";
@@ -45,6 +49,8 @@ export interface CreateSpotlightClientOptions {
 	credentialStorage?: AuthStorage;
 	/** Defaults to `spotlight.timeoutMs`. */
 	timeoutMs?: number;
+	/** Shaping and `find` belong to the experiment even when using a custom gateway. */
+	requireExperiment?: boolean;
 }
 
 /**
@@ -60,7 +66,9 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 		timeoutMs: options.timeoutMs ?? cfgSpotlightTimeoutMs.get(settings),
 		credential: options.credential,
 		credentialStorage: options.credentialStorage,
-		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
+		allowRequest: () =>
+			(!options.requireExperiment || cfgSpotlightExperimentEnabled.get(settings)) &&
+			spotlightAllowed(settings, options.sessionProvider?.(), url),
 		sessionId: options.sessionId,
 		storage,
 		...(storage && { probeLockPath: `${getAgentDbPath(settings.getAgentDir())}.spotlight-access` }),

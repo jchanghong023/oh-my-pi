@@ -8,7 +8,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createSessionCommands } from "@oh-my-pi/pi-coding-agent/sdk-commands";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type AgentSession, CollabReplicaTurnError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -209,6 +209,10 @@ describe("SDK subagent chat", () => {
 
 			await AgentLifecycleManager.global().park(CHILD);
 			expect(registry.get(CHILD)).toMatchObject({ status: "parked", session: null });
+			session.setCollabReplica(true);
+			await expect(session.promptSubagent(CHILD, REJECTED_PROMPT)).rejects.toThrow(CollabReplicaTurnError);
+			expect(registry.get(CHILD)).toMatchObject({ status: "parked", session: null });
+			session.setCollabReplica(false);
 			expect(await session.promptSubagent(CHILD, recall)).toBe(true);
 			expect(replies).toEqual([steeredReply, memo, recalled]);
 			const resumed = registry.get(CHILD)?.session;

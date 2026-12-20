@@ -121,7 +121,6 @@ const serveAgentStorage: RpcServe<AgentStorage, AgentStorageProtocol> = {
 	getFreeCooldowns: storage => storage.getFreeCooldowns(),
 	setFreeCooldown: (storage, id, until) => storage.setFreeCooldown(id, until),
 	claimNotice: (storage, key, expiresAtMs) => storage.claimNotice(key, expiresAtMs),
-	noticeClaimed: (storage, key) => storage.noticeClaimed(key),
 };
 
 /**

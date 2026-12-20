@@ -114,6 +114,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
+				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["soft", "spotlight"],
 				"compaction.idleThresholdTokens": 1,
@@ -482,6 +483,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
+				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 500,
@@ -612,6 +614,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
+				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 500,
@@ -626,18 +629,40 @@ describe("prefix-aware idle compaction routing", () => {
 		};
 
 		// Without Stencil auth (no env var, no stencil authStorage entry, not in Tern), Spotlight is unavailable.
-		expect(spotlightSessionAccess(session.settings, undefined, "anthropic", {})).toBe("unavailable");
+		const spotlightOn = { "spotlight.experiment.enabled": true };
+		expect(spotlightSessionAccess(Settings.isolated(spotlightOn), undefined, "anthropic", {})).toBe("unavailable");
 		expect(
-			spotlightSessionAccess(Settings.isolated({ "models.noSpotlight": true }), undefined, "anthropic", {
-				STENCIL_API_KEY: "valid-token",
-			}),
+			spotlightSessionAccess(
+				Settings.isolated({ ...spotlightOn, "models.noSpotlight": true }),
+				undefined,
+				"anthropic",
+				{ STENCIL_API_KEY: "valid-token" },
+			),
 		).toBe("unavailable");
 		// The policy opt-out wins even with a credential configured for the public endpoint.
 		expect(
-			spotlightSessionAccess(Settings.isolated({ "models.noSpotlight": true }), undefined, "anthropic", {
+			spotlightSessionAccess(
+				Settings.isolated({ ...spotlightOn, "models.noSpotlight": true }),
+				undefined,
+				"anthropic",
+				{ STENCIL_CLOUD_API_KEY: "public-cloud-key" },
+			),
+		).toBe("unavailable");
+		// A credential alone does not turn the public experiment on: with the setting off, nothing may call Stencil Cloud.
+		expect(
+			spotlightSessionAccess(Settings.isolated({}), undefined, "anthropic", {
 				STENCIL_CLOUD_API_KEY: "public-cloud-key",
 			}),
 		).toBe("unavailable");
+		expect(
+			spotlightSessionAccess(Settings.isolated(spotlightOn), undefined, "anthropic", {
+				STENCIL_CLOUD_API_KEY: "public-cloud-key",
+			}),
+		).toBe("unknown");
+		// An explicitly configured custom gateway does not require the public experiment toggle.
+		const gateway = { "spotlight.url": "http://disabled-compaction.test/v1/spotlight" };
+		const credentialEnv = { STENCIL_API_KEY: "valid-token" };
+		expect(spotlightSessionAccess(Settings.isolated(gateway), undefined, "anthropic", credentialEnv)).toBe("unknown");
 		// The public endpoint accepts only its dedicated key; a gateway key is not counted there.
 		expect(
 			spotlightSessionAccess(session.settings, undefined, "anthropic", {
@@ -678,7 +703,7 @@ describe("prefix-aware idle compaction routing", () => {
 
 		// Verify 403 waitlisted denial immediately disables Spotlight availability for that Stencil account.
 		const deniedUrl = "http://waitlisted-compaction.test/v1/spotlight";
-		const waitlistedSettings = Settings.isolated({ "spotlight.url": deniedUrl });
+		const waitlistedSettings = Settings.isolated({ ...spotlightOn, "spotlight.url": deniedUrl });
 		const deniedToken = "waitlisted-compaction-token";
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", { STENCIL_API_KEY: deniedToken })).toBe(
 			"unknown",

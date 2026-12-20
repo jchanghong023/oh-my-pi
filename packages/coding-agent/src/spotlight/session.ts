@@ -206,6 +206,7 @@ export function startSpotlightExperiment(
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
 	const client = createSpotlightClient(settings, {
+		requireExperiment: true,
 		sessionProvider: getSessionProvider,
 		sessionId: () => sessionManager.getSessionId(),
 	});
@@ -219,14 +220,15 @@ export function startSpotlightExperiment(
 }
 
 /**
- * How `omp find` ranks filenames outside a session: Spotlight's handle when `spotlight.experiment.enabled`, else
- * undefined (the judge ranks). Nothing is journaled, since no session exists.
+ * How `omp find` ranks filenames outside a session: Spotlight's handle when `spotlight.experiment.enabled` and
+ * {@link spotlightAllowed}, else undefined (the judge ranks). Nothing is journaled, since no session exists.
  */
 export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSession, "client" | "thinking"> | undefined {
-	if (!cfgSpotlightExperimentEnabled.get(settings) || !spotlightAllowed(settings)) {
-		return undefined;
-	}
-	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
+	if (!cfgSpotlightExperimentEnabled.get(settings) || !spotlightAllowed(settings)) return undefined;
+	return {
+		client: createSpotlightClient(settings, { requireExperiment: true }),
+		thinking: cfgSpotlightThinking.get(settings),
+	};
 }
 
 /** The session's last journaled `spotlight:session` entry, as far as it is well-formed. */

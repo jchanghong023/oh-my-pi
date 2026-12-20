@@ -130,7 +130,10 @@ describe("Spotlight Cloud credential preflight", () => {
 			getCache: (key: string) => cache.get(key) ?? null,
 			setCache: (key: string, value: string) => void cache.set(key, value),
 		} as unknown as AgentStorageApi;
-		const settings = Settings.isolated({ "spotlight.url": CLOUD_SPOTLIGHT_URL }, { storage });
+		const settings = Settings.isolated(
+			{ "spotlight.experiment.enabled": true, "spotlight.url": CLOUD_SPOTLIGHT_URL },
+			{ storage },
+		);
 		const savedKey = Bun.env.STENCIL_CLOUD_API_KEY;
 		const savedIssuer = Bun.env.STENCIL_AUTH_URL;
 		delete Bun.env.STENCIL_CLOUD_API_KEY;
@@ -179,7 +182,10 @@ describe("Spotlight Cloud credential preflight", () => {
 			getCache: (key: string) => cache.get(key) ?? null,
 			setCache: (key: string, value: string) => void cache.set(key, value),
 		} as unknown as AgentStorageApi;
-		const settings = Settings.isolated({ "spotlight.url": CLOUD_SPOTLIGHT_URL }, { storage });
+		const settings = Settings.isolated(
+			{ "spotlight.experiment.enabled": true, "spotlight.url": CLOUD_SPOTLIGHT_URL },
+			{ storage },
+		);
 		const savedKey = Bun.env.STENCIL_CLOUD_API_KEY;
 		const savedIssuer = Bun.env.STENCIL_AUTH_URL;
 		delete Bun.env.STENCIL_CLOUD_API_KEY;

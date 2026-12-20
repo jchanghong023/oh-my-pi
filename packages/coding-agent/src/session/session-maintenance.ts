@@ -77,7 +77,7 @@ import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-c
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { createSpotlightClient } from "../spotlight/access";
+import { createSpotlightClient, spotlightDenialReason } from "../spotlight/access";
 import type { SpotlightClient } from "../spotlight/client";
 import { cfgSpotlightThinking } from "../spotlight/settings";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -1875,9 +1875,9 @@ export class SessionMaintenance {
 						);
 					}
 					const cause = result.spotlightFallbackCause ?? "unavailable";
-					throw new Error(
-						`spotlight compaction requires Stencil auth and Spotlight access (${cause}). Run /compact shake instead.`,
-					);
+					const denial = spotlightDenialReason(this.#host.settings, this.#model?.provider);
+					const detail = denial ? `disabled by ${denial}` : cause;
+					throw new Error(`Spotlight compaction is unavailable (${detail}). Run /compact shake instead.`);
 				}
 				if (countShakenItems(result) === 0 || result.tokensFreed === 0) {
 					throw new ManualCompactionNoOpError(
