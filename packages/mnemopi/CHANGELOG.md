@@ -9,6 +9,12 @@
 - Recalling across several memory banks now sends one embedding request, so an overloaded provider is no longer retried once per bank.
 - When a later query embedding batch fails, earlier results remain available and only missing queries fall back to keyword search.
 
+## [19.8.7] - 2026-12-21
+
+### Changed
+
+- Improved memory recall speed for multi-word queries that match many memories ([#23009](https://github.com/can1357/oh-my-pi/pull/23009) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

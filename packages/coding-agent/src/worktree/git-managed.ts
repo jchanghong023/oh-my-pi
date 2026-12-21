@@ -288,6 +288,7 @@ async function classifyPrCheckout(dir: string, gitEntry: string): Promise<DiskEn
 		};
 	}
 	const match = /^gitdir:\s*(.+?)\s*$/m.exec(contents);
+	// Git reads a relative gitdir (written under `worktree.useRelativePaths`) from the checkout, not the cwd.
 	if (!match?.[1]) {
 		return { path: dir, kind: "pr-checkout", orphanReason: "malformed .git file (no gitdir line)" };
 	}

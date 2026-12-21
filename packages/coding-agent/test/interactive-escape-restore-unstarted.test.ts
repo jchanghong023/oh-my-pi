@@ -127,7 +127,7 @@ describe("Scheduled prompt handback", () => {
 			const shown = vi.spyOn(h.mode, "showError").mockImplementation(() => {});
 			let accepted = false;
 			h.mode.composer.setAddressee(() => ({ doing: "" }));
-			h.mode.composer.addressTo("worker-1");
+			h.mode.composer.addressTo(["worker-1"]);
 			expect(h.mode.composer.address()).toBeDefined();
 
 			h.mode.restoreDroppedPrompt({
@@ -190,7 +190,7 @@ describe("Scheduled prompt handback", () => {
 			const shown = vi.spyOn(h.mode, "showError").mockImplementation(() => {});
 			let accepted = false;
 			h.mode.composer.setAddressee(() => ({ doing: "" }));
-			h.mode.composer.addressTo("worker-1");
+			h.mode.composer.addressTo(["worker-1"]);
 			h.mode.restoreDroppedPrompt({
 				text: "send this later",
 				reason: "The provider is disabled.",

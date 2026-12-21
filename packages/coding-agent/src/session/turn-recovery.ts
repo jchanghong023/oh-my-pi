@@ -27,7 +27,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { getModelPricingStatus, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	getSupportedEfforts,
 	mapEffortToAnthropicAdaptiveEffort,
@@ -110,7 +110,6 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
-import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
@@ -527,11 +526,8 @@ export class TurnRecovery {
 	// to served does not by itself move attribution — only a settled turn does.
 	/**
 	 * Attribution of the newest turn that produced output, tagged with the
-	 * session it belongs to. Anchoring rather than resetting follows
-	 * `#ensurePersistedMessageKeys`: every real switch mints a new session id, so
-	 * stale attribution drops itself and no mutation call site has to remember to
-	 * clear it. The id — not the file — is the anchor because an unpersisted
-	 * session has no file, and comparing two `undefined`s would never invalidate.
+	 * session it belongs to. A switch changes the session id even when both
+	 * sessions are unsaved and their file paths are `undefined`.
 	 */
 	#lastServed: { attribution: ServingModel; sessionId: string } | undefined;
 	/**
@@ -1830,7 +1826,7 @@ export class TurnRecovery {
 		assistantMessage: AssistantMessage,
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
-		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionEntryBefore = this.#host.sessionManager.getLatestCompaction();
 		await this.dropPersistedAssistantTurn(assistantMessage);
 		const result = await this.#host.runAutoCompaction(reason, true, {
 			autoContinue: options.autoContinue,
@@ -1838,7 +1834,7 @@ export class TurnRecovery {
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
 		});
-		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionEntryAfter = this.#host.sessionManager.getLatestCompaction();
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
 			this.#restoreFailedAssistantTurn(assistantMessage);
 		}
@@ -2852,7 +2848,8 @@ export class TurnRecovery {
 		currentSelector: string,
 		failedMessage: AssistantMessage,
 		options?: {
-			excludeProvider?: string;
+			/** Provider whose quota is spent: its priced models are skipped, its zero-rate models stay candidates. */
+			exhaustedQuotaProvider?: string;
 			pinFallback?: boolean;
 			preserveFailedTurn?: boolean;
 			wrapAround?: boolean;
@@ -2910,7 +2907,14 @@ export class TurnRecovery {
 				// sets `switchedModel`, and the retry budget is reset to 1 on every
 				// failure — an unbounded retry loop against a model that cannot work.
 				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
-				if (options?.excludeProvider === candidate.provider) continue;
+				// A provider quota bills only priced models; OpenCode Go's free models keep
+				// answering once its usage limit is reached (issue #23359).
+				if (
+					options?.exhaustedQuotaProvider === candidate.provider &&
+					getModelPricingStatus(candidate) === "fixed"
+				) {
+					continue;
+				}
 				// Redeeming Anthropic fallback credit replays the refused request's frozen
 				// body; the server validates thinking blocks across the boundary itself
 				// using the credit token.
@@ -3703,7 +3707,7 @@ export class TurnRecovery {
 					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
+					exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
 					pinFallback: classifierRefusal,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
@@ -3791,12 +3795,12 @@ export class TurnRecovery {
 			? `${terminalCause}\n\nUse /handoff --local to save your task and recorded tool activity for a fresh session without another model call.`
 			: terminalCause;
 
-		// Name the fallbacks the context guard skipped, so every saga exit below
-		// shows why no fallback was tried, not only its own reason.
+		// Log the skips even when recovery waits or succeeds without a final error.
 		const fitSkipped =
 			this.#contextFitRejections.length > 0
 				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
 				: undefined;
+		if (fitSkipped) logger.warn(fitSkipped, { sessionId });
 		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.

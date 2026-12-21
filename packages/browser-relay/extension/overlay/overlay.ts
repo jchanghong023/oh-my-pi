@@ -191,6 +191,7 @@ export class Overlay {
 		this.#activity = { state: "idle" };
 		mounted.listeners.abort();
 		mounted.picker.cancel();
+		mounted.pointer.dispose();
 		mounted.host.remove();
 	}
 

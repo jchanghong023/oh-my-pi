@@ -2113,7 +2113,8 @@ public static class Fixture {
 		let (window, other): (HWND, HWND) = (handle(words[1]), handle(words[2]));
 		let off_side: HWND = handle(words[3]);
 		app.window = window;
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };
@@ -2624,7 +2625,8 @@ public static class Fixture {
 		let (window, other): (HWND, HWND) = (handle(words[1]), handle(words[2]));
 		app.window = window;
 		app.until("other activated");
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		let target = Target::Window(window.expose_provenance().to_string());
 		// SAFETY: GetForegroundWindow has no preconditions.

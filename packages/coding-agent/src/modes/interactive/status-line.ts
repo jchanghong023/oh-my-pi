@@ -877,7 +877,9 @@ export class SessionStatusLine implements StatusLineModel {
 			...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
 			...(this.#brandEdgeAt !== undefined ? { brandEdgeAt: this.#brandEdgeAt } : {}),
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
-			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
+			...(this.#focusedAgentId === undefined && segments.includes("tree")
+				? { treePosition: this.#treePosition() }
+				: {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
 			...(taskGoalStatus ? { taskGoalStatus } : {}),
 			hooks: [...this.#hooks()]

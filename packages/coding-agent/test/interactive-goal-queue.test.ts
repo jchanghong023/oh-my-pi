@@ -188,7 +188,11 @@ describe("InteractiveMode /goal-queue command", () => {
 		);
 		expect(h.session.taskGoalState?.objective).toBe(ACTIVE);
 		expect(mock.calls).toHaveLength(1);
-		const remoteCommands = await buildAvailableSlashCommands(h.session, async () => []);
+		const remoteCommands = await buildAvailableSlashCommands(
+			h.session,
+			{ plan: true, loop: true, goal: true },
+			async () => [],
+		);
 		expect(remoteCommands.some(command => command.name === "goal-queue")).toBe(false);
 	}, 10_000);
 

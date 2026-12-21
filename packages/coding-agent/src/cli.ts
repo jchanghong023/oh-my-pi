@@ -76,11 +76,13 @@ import type * as SuperpowersCli from "./spec-driven/superpowers";
 import { encodeWorkerStdoutFrame } from "./subprocess/stdout-frame";
 import type * as TermDrawClient from "./termdraw/client";
 import type * as TermDrawWorker from "./termdraw/worker-entry";
+import { captureHibernationWake } from "./utils/hibernation-wake";
 import { captureProgramResumeToken } from "./utils/program-resume-token";
 
-// Capture OSC7577_TOKEN into memory and remove it from process.env before any
-// subprocess, worker, or tool can inherit it.
+// Capture OSC7577_TOKEN and Tern's hibernation wake into memory and remove them
+// from process.env before any subprocess, worker, or tool can inherit them.
 captureProgramResumeToken();
+captureHibernationWake();
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(

@@ -289,8 +289,14 @@ describe("terminal /termdraw fallback", () => {
 		await h.mode.refreshSlashCommandState(h.dir, []);
 		expect((await h.suggestions("/termdraw")).some(item => item.value === "termdraw")).toBe(false);
 		expect(await executeBuiltinSlashCommand("/termdraw", { ctx: h.mode })).toBe(false);
-		const available = async () =>
-			(await buildAvailableSlashCommands(h.session, async () => [])).filter(command => command.name === "termdraw");
+		const available = async () => {
+			const commands = await buildAvailableSlashCommands(
+				h.session,
+				{ plan: true, loop: true, goal: true },
+				async () => [],
+			);
+			return commands.filter(command => command.name === "termdraw");
+		};
 		expect(await available()).toEqual([]);
 
 		await h.runner.addExtensions([h.plugin]);

@@ -19,6 +19,7 @@ import { resolveInitScriptSources } from "@oh-my-pi/pi-coding-agent/tools/browse
 import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import type { Browser, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
@@ -56,7 +57,7 @@ function browserHost(settings: Record<string, unknown> = {}) {
 	const call = async (name: string, method: string, ...args: unknown[]) =>
 		returnedValue(await invoke({ action: "call", name, chain: [{ method, args }] }));
 	const open = async (parameters: Record<string, unknown>) => {
-		const result = await invoke({ action: "open", ...parameters });
+		const result = await invoke({ action: "open", app: "chromium", ...parameters });
 		return result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
 	};
 	return { invoke, run, call, open };
@@ -489,6 +490,48 @@ describe("browser open options CDP helpers", () => {
 		},
 	);
 
+	it("lists the file of a relay download Chrome resumed after an interruption, and takes no repeated change for a new end", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		// The relay hands a new worker the interruption it held, and repeats it when the next run arms the tab.
+		const interrupted = item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 });
+		emit(interrupted);
+		emit(interrupted);
+		// Chrome resumes the download, so it runs and ends a second time.
+		emit(item({ bytesReceived: 3 }));
+		const complete = item({ filename: "/d/statement.csv", state: "complete", bytesReceived: 8, fileSize: 8 });
+		emit(complete);
+		emit(complete);
+		emit(item({ id: 8, state: "interrupted", error: "USER_CANCELED" }));
+		expect(await downloads.wait()).toMatchObject({ state: "interrupted", error: "NETWORK_FAILED" });
+		expect(await downloads.wait()).toMatchObject({ state: "complete", path: "/d/statement.csv" });
+		expect(await downloads.wait()).toMatchObject({ state: "interrupted", error: "USER_CANCELED" });
+		expect(downloads.list().map(download => download.state)).toEqual(["interrupted", "complete", "interrupted"]);
+	});
+
+	it("lists the file of a resumed relay download whose running state never reached the tab", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		emit(item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 }));
+		// The extension reads the item after Chrome reports the resume. A short resume has completed by then.
+		emit(item({ filename: "/d/statement.csv", state: "complete", bytesReceived: 8, fileSize: 8 }));
+		expect(await downloads.wait()).toMatchObject({ state: "interrupted", error: "NETWORK_FAILED" });
+		expect(await downloads.wait()).toMatchObject({ state: "complete", path: "/d/statement.csv" });
+	});
+
+	it("disarms the tab at once when its worker closes with a run in flight, and stays unarmed after", async () => {
+		const { downloads, sent } = fakeRelayDownloads();
+		await downloads.start();
+		downloads.setRunActive(true);
+		expect(sent.at(-1)?.params).toMatchObject({ targetId: "PAGEx.1", armed: true });
+		downloads.disarm();
+		expect(sent.at(-1)).toMatchObject({ method: "OMP.armDownloads", params: { targetId: "PAGEx.1", armed: false } });
+		// The run the close cut off ends during the teardown and tells the relay nothing more.
+		const count = sent.length;
+		downloads.setRunActive(false);
+		expect(sent).toHaveLength(count);
+	});
+
 	it("takes no other tab's relay downloads, and names what it saw when its wait times out", async () => {
 		const { downloads, listeners, item, emit } = fakeRelayDownloads();
 		await downloads.start();
@@ -687,7 +730,9 @@ await Promise.withResolvers().promise;`;
 		const { invoke, open } = browserHost();
 		const name = `cancelled-${crypto.randomUUID()}`;
 		const controller = new AbortController();
-		const opening = rejectionOf(invoke({ action: "open", name, url: server.url.href }, controller.signal));
+		const opening = rejectionOf(
+			invoke({ action: "open", app: "chromium", name, url: server.url.href }, controller.signal),
+		);
 		await requested.promise;
 		const cancelled = getTab(name);
 		expect(cancelled?.state).toBe("alive");
@@ -742,7 +787,21 @@ await Promise.withResolvers().promise;`;
 			await open({ name: secondTab, url: `${server.url.href}?tab=second`, downloads: second });
 			gateOpened.resolve();
 			await firstDownload;
-			expect(await fs.readdir(second)).toEqual([]);
+			// Google Chrome also saves models it downloads for itself into the download folder for a while, under GUID
+			// names, so the folder need not be empty: none of its files may be the first tab's. One Chrome moved away
+			// in between reads as empty.
+			const firstContent = "tab first, download 1\n";
+			const strays: string[] = [];
+			for (const name of await fs.readdir(second)) {
+				const file = Bun.file(path.join(second, name));
+				if (file.size !== firstContent.length) continue;
+				const text = await file.text().catch(error => {
+					if (isEnoent(error)) return "";
+					throw error;
+				});
+				if (text === firstContent) strays.push(name);
+			}
+			expect(strays).toEqual([]);
 
 			await expectSaved(secondTab, second, "tab second, download 2\n");
 			await invoke({ action: "close", name: secondTab });

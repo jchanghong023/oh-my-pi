@@ -17,6 +17,22 @@
 - Replacing pending queues from a preview snapshot now cancels only uncommitted claims, keeping already-dequeued deliveries tracked so withdrawn messages never send and aborted deliveries return to the queue.
 - Fixed `scan` budget wrap-up failing with HTTP 400 on OpenCode Go after tool calls.
 
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Anthropic server compaction at xhigh or max effort now leaves enough output room for the longer summaries Claude Opus 5.6 writes, so they are no longer cut off or missing
+
+## [19.8.7] - 2026-12-21
+
+### Breaking Changes
+
+- Agents can now start without a model, and `Agent.setModel(undefined)` clears the current model. Callers must handle `undefined` when reading `AgentState.model`, or use `Agent.requireModel()` to get the model or throw a `No model configured` error ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
+
+### Fixed
+
+- Fixed an OpenAI prompt cache miss during remote compaction when conversation history quoted reasoning tags or edit headers.
+
 ## [19.8.5] - 2026-12-20
 
 ### Added
