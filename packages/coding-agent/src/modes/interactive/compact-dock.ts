@@ -464,7 +464,7 @@ export class CompactDock {
 		this.#diff = new CompactFileDiff(
 			ctx,
 			expanded => {
-				if (ctx.shell.native()) return this.#nativeDiffRows();
+				if (ctx.shell.native()) return expanded || this.#viewRunActive() ? this.#nativeDiffRows() : 0;
 				const available = terminalDiffRows();
 				if (expanded || ctx.statusLine.activityState().awaiting) return available;
 				const { rows } = ctx.shell.size();

@@ -720,6 +720,38 @@ describe("CompactDock branch replay", () => {
 });
 
 describe("CompactDock lifecycle", () => {
+	it("hides the native file preview when the run ends but keeps it available on demand", async () => {
+		const { dock, context } = makeDock({
+			runActive: true,
+			prepare: ctx => {
+				ctx.hyperlinks = () => false;
+			},
+			messages: [
+				{ role: "user", content: "Edit the parser", timestamp: 1000 },
+				{
+					role: "toolResult",
+					toolCallId: "edit-parser",
+					toolName: "edit",
+					content: [],
+					details: { path: "parser.ts", op: "update", diff: "@@ -1 +1 @@\n-old\n+NEW_PARSER_BODY\n" },
+					isError: false,
+					timestamp: 2000,
+				},
+			],
+		});
+		await using ui = await nativeShell(context.shell);
+		const screen = () => JSON.stringify(ui.surface().dock.map(node => ui.tree(node.id)));
+		expect(screen()).toContain("NEW_PARSER_BODY");
+
+		Object.assign(context.session, { isRunActive: false });
+		dock.observe({ type: "agent_end", messages: [{ ...assistant, content: [{ type: "text", text: "Done." }] }] });
+		expect(screen()).not.toContain("NEW_PARSER_BODY");
+		dock.toggleDetails();
+		expect(screen()).toContain("NEW_PARSER_BODY");
+		dock.toggleDetails();
+		expect(screen()).not.toContain("NEW_PARSER_BODY");
+	});
+
 	it("sends the successful turn's completion, call count and time to the Tern dock", async () => {
 		const { dock, context } = makeDock({});
 		await using ui = await nativeShell(context.shell);
