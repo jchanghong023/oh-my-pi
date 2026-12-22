@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgComposerTokenRate } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
@@ -72,5 +72,30 @@ describe("InteractiveMode native dock activity line", () => {
 		// The meter is not reactive: the session event after a reset refreshes the status facts.
 		h.mode.statusLine.refresh();
 		expect(rate()).toBeUndefined();
+	});
+
+	it("shows tok/s in the Tern composer bar by default unless explicitly disabled", async () => {
+		const rate = () => nodes(describeNode(h.mode.composer.node)).find(n => role(n) === "omp.composer.rate");
+		h.session.tokenRate.seed(1_000, 10_000);
+		const native = vi.spyOn(h.mode.shell, "native").mockReturnValue(true);
+		try {
+			h.mode.statusLine.refresh();
+			await Bun.sleep(0);
+			expect(rate()?.p).toMatchObject({ value: 100, unit: "tok/s" });
+
+			cfgComposerTokenRate.override(settings, true);
+			await Bun.sleep(0);
+			cfgComposerTokenRate.override(settings, false);
+			await Bun.sleep(0);
+			expect(rate()).toBeUndefined();
+
+			cfgComposerTokenRate.override(settings, true);
+			await Bun.sleep(0);
+			cfgComposerTokenRate.clearOverride(settings);
+			await Bun.sleep(0);
+			expect(rate()?.p).toMatchObject({ value: 100, unit: "tok/s" });
+		} finally {
+			native.mockRestore();
+		}
 	});
 });

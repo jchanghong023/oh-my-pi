@@ -2254,7 +2254,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				"session.move": dir => void this.handleMoveCommand(dir),
 				"dictation.toggle": () => void this.#toggleComposerDictation(),
 			},
-			rate: () => (showRate() ? this.statusLine.composerRate() : undefined),
+			rate: () =>
+				showRate() || (this.shell.native() && !cfgComposerTokenRate.isConfigured(settings))
+					? this.statusLine.composerRate()
+					: undefined,
 			providerIcon: showProviderIcon,
 			bar,
 		});

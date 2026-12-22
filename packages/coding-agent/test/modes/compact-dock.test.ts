@@ -15,6 +15,7 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { TspNode } from "@oh-my-pi/pi-wire";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { nativeShell } from "../helpers/native-shell";
@@ -870,6 +871,159 @@ describe("CompactDock lifecycle", () => {
 		expect(row?.text).not.toContain("\u001b");
 		expect(row?.text).not.toContain("\n");
 		expect(row?.text).toContain("red line");
+	});
+
+	function walk(node: TspNode): TspNode[] {
+		return [node, ...(node.c ?? []).flatMap(walk)];
+	}
+
+	function nativeProps(node: TspNode | undefined): Record<string, unknown> {
+		return (node?.p ?? {}) as Record<string, unknown>;
+	}
+
+	function treeText(nodes: readonly TspNode[]): string[] {
+		return nodes.flatMap(node => {
+			const p = nativeProps(node);
+			if (typeof p.text === "string") return [p.text];
+			if (Array.isArray(p.spans)) return (p.spans as { t?: unknown }[]).map(span => String(span.t ?? ""));
+			return [];
+		});
+	}
+
+	it("draws native compact rows with Tern nodes instead of terminal tags and padding", async () => {
+		const { dock, context } = makeDock({});
+		finish(presentTool(context, "bash", { command: "echo native" }));
+		await using ui = await nativeShell(context.shell);
+		dock.invalidate();
+		await Promise.resolve();
+		const nodes = walk(ui.tree(ui.node("col", "native").id));
+		const roles = nodes.map(node => node.p?.role);
+		expect(roles).toContain("omp.compact.summary");
+		expect(roles).toContain("omp.compact.action");
+		expect(roles).toContain("omp.compact.row");
+		const texts = treeText(nodes);
+		expect(texts).toContain("Inspecting the compact state.");
+		expect(texts).toContain("echo native");
+		expect(texts).not.toContain("think");
+		expect(texts).not.toContain("tool");
+		expect(texts).not.toContain("omp");
+		const icons = nodes.filter(node => node.k === "icon").map(node => nativeProps(node).name);
+		expect(icons).toContain("icon.omp");
+		expect(icons).toContain("status.success");
+		expect(nodes.some(node => node.k === "rows")).toBe(false);
+	});
+
+	it("makes the native compact stop control clickable without terminal key hint text", async () => {
+		const { dock, context } = makeDock({});
+		let interrupts = 0;
+		Object.assign(context, { interruptFromPointer: () => interrupts++ });
+		await using ui = await nativeShell(context.shell);
+		const spec = {
+			label: "Compacting context…",
+			startedAt: Date.now(),
+			variant: { kind: "compaction" as const },
+			interruptKey: "escape",
+		};
+		context.showWorking("compaction", spec);
+		context.hud.status.row.set({ kind: "working", spec });
+		dock.invalidate();
+		const nodes = walk(ui.tree(ui.node("col", "native").id));
+		const action = nodes.find(node => node.p?.role === "omp.compact.action");
+		expect(JSON.stringify(action)).toContain("正在压缩上下文");
+		expect(JSON.stringify(action)).not.toContain("取消");
+		const stop = nodes.find(node => node.p?.role === "omp.compact.stop");
+		expect(stop).toBeDefined();
+		expect(nativeProps(stop).actions).toEqual({ click: "interrupt" });
+		expect(walk(stop!).map(node => node.k)).toEqual(expect.arrayContaining(["kbd", "text"]));
+		ui.send({ ev: "action", sf: ui.sf, id: stop!.id, act: "interrupt" });
+		expect(interrupts).toBe(1);
+	});
+
+	it("renders native compact diffs as Tern cards and toggles them from the header", async () => {
+		const { context } = makeDock({
+			runActive: true,
+			prepare: ctx => {
+				ctx.hyperlinks = () => false;
+			},
+			messages: [
+				{ role: "user", content: "Edit the parser", timestamp: 1000 },
+				{
+					role: "toolResult",
+					toolCallId: "edit-parser",
+					toolName: "edit",
+					content: [],
+					details: { path: "parser.ts", op: "update", diff: "@@ -1 +1 @@\n-old\n+NEW_PARSER_BODY\n" },
+					isError: false,
+					timestamp: 2000,
+				},
+			],
+		});
+		await using ui = await nativeShell(context.shell);
+		const compact = () => walk(ui.tree(ui.node("col", "native").id));
+		const card = () => compact().find(node => node.p?.role === "omp.compact.diff.card");
+		expect(
+			compact().some(node => node.k === "diff" && String(nativeProps(node).text).includes("NEW_PARSER_BODY")),
+		).toBe(true);
+		expect(nativeProps(card()).collapsed).toBe(true);
+		const head = compact().find(node => node.p?.role === "omp.compact.diff.head");
+		expect(nativeProps(head).actions).toEqual({ click: "compact.diff.toggle" });
+		ui.send({ ev: "action", sf: ui.sf, id: head!.id, act: "compact.diff.toggle" });
+		expect(nativeProps(card()).collapsed).not.toBe(true);
+		const toggle = compact().find(node => node.p?.role === "omp.compact.diff.head");
+		ui.send({ ev: "action", sf: ui.sf, id: toggle!.id, act: "compact.diff.toggle" });
+		expect(nativeProps(card()).collapsed).toBe(true);
+	});
+
+	it("browses compact tool history from native Tern buttons", async () => {
+		const { context } = makeDock({});
+		for (let index = 0; index < 6; index++) finish(presentTool(context, "bash", { command: `echo ${index}` }));
+		await using ui = await nativeShell(context.shell);
+		const compact = () => walk(ui.tree(ui.node("col", "native").id));
+		const button = (role: string) => compact().find(node => node.p?.role === role);
+		const toggle = button("omp.compact.history.toggle");
+		expect(nativeProps(toggle).text).toBe("查看工具记录");
+		ui.send({ ev: "action", sf: ui.sf, id: toggle!.id, act: "compact.history.toggle" });
+		await Promise.resolve();
+		expect(treeText(compact())).toContain("工具 1/2");
+		expect(compact().filter(node => node.p?.role === "omp.compact.row")).toHaveLength(4);
+		const next = button("omp.compact.history.next");
+		ui.send({ ev: "action", sf: ui.sf, id: next!.id, act: "compact.history.next" });
+		await Promise.resolve();
+		expect(treeText(compact())).toContain("工具 2/2");
+		expect(compact().filter(node => node.p?.role === "omp.compact.row")).toHaveLength(2);
+		const back = button("omp.compact.history.toggle");
+		ui.send({ ev: "action", sf: ui.sf, id: back!.id, act: "compact.history.toggle" });
+		await Promise.resolve();
+		expect(nativeProps(button("omp.compact.history.toggle")).text).toBe("查看工具记录");
+		expect(treeText(compact())).not.toContain("工具 1/2");
+	});
+
+	it("draws native compact writes as Tern code cards without terminal canvas rows", async () => {
+		const { context } = makeDock({
+			runActive: true,
+			prepare: ctx => {
+				ctx.hyperlinks = () => false;
+			},
+			messages: [
+				{ role: "user", content: "Write a file", timestamp: 1000 },
+				{
+					role: "toolResult",
+					toolCallId: "write-native",
+					toolName: "write",
+					content: [],
+					details: { resolvedPath: "out.ts", filePreview: { content: "const native = true;\n" } },
+					isError: false,
+					timestamp: 2000,
+				},
+			],
+		});
+		await using ui = await nativeShell(context.shell);
+		const nodes = walk(ui.tree(ui.node("col", "native").id));
+		const card = nodes.find(node => node.p?.role === "omp.compact.diff.card");
+		expect(card).toBeDefined();
+		const code = walk(card!).find(node => node.k === "code");
+		expect(nativeProps(code).text).toBe("const native = true;\n");
+		expect(nodes.some(node => (node.k as string) === "canvas" || node.k === "rows")).toBe(false);
 	});
 });
 

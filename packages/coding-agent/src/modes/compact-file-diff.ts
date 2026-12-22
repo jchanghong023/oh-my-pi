@@ -137,6 +137,21 @@ function isSnapshotTool(name: string): boolean {
 	return name === "bash" || name === "eval";
 }
 
+/** One file change in a compact dock, as the Tern view draws it. */
+export interface CompactNativeDiff {
+	readonly key: string;
+	readonly title: string;
+	/** Raw file path, for the terminal's grammar choice. */
+	readonly path: string;
+	readonly displayPath: string;
+	readonly move?: string;
+	readonly added?: number;
+	readonly removed?: number;
+	readonly diff?: string;
+	readonly omitted: boolean;
+	readonly write?: { readonly content: string; readonly note?: string };
+}
+
 /**
  * Editor chrome: its rows can never be retired into terminal history. The turn's
  * diffs are live content: the latest edit batch uses the upstream edit cards
@@ -162,6 +177,33 @@ export class CompactFileDiff {
 	#stats?: { types: string; lines: string };
 	hasChanges(): boolean {
 		return this.#batch.length > 0;
+	}
+
+	/** File changes and stats for the native (Tern) compact view; never terminal rows. */
+	nativeChanges(): readonly CompactNativeDiff[] {
+		const cwd = this.ctx.viewSession.sessionManager.getCwd();
+		const expanded = this.expanded();
+		return this.#batch.map((change, index) => {
+			const origin = change.sourcePath ?? change.path;
+			const stats = change.diff && !change.diffOmitted ? diffStats(change.diff) : undefined;
+			return {
+				key: `${index}-${change.path}`,
+				title: change.write
+					? "Write"
+					: change.move && !change.diff && change.op !== "delete"
+						? "Move"
+						: operationTitle(change.op),
+				path: origin,
+				displayPath: compactDisplayPath(cwd, origin, expanded),
+				...(change.move ? { move: compactDisplayPath(cwd, change.move, expanded) } : {}),
+				...(stats ? { added: stats.added, removed: stats.removed } : {}),
+				...(change.diff && !change.diffOmitted ? { diff: change.diff } : {}),
+				omitted: change.diffOmitted === true,
+				...(change.write
+					? { write: { content: change.write.content, ...(change.write.note ? { note: change.write.note } : {}) } }
+					: {}),
+			};
+		});
 	}
 	#offset = 0;
 	#maxOffset = 0;

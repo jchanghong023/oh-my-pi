@@ -57,6 +57,7 @@
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
 - Added `bun run cnb` and `bun run pack:sdk` for CNB publishing and SDK ZIPs.
 - Compact mode keeps the latest valid thinking summary visible and updating even when `Alt+P` hides the thinking body.
+- In Tern, compact mode now uses native rows, diff cards, clickable stop/cancel and tool-history controls, and shows generation speed in the composer bar by default.
 - Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search is unavailable, browser tools keep the same configuration as in ordinary mode for intranet services, and enabled HTTP tools remain available.
 - For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.

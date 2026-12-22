@@ -498,6 +498,31 @@ export class CompactDock {
 				const tools = key && this.#toolRows().frozen.length ? ` · ${keyLabel(currentTheme(), key)} 工具记录` : "";
 				return `紧凑${marker}${tools}`;
 			},
+			() => ({
+				expanded: this.#diff.expanded(),
+				changes:
+					this.#diff.hasChanges() && (this.#diff.expanded() || this.#viewRunActive()) && this.#nativeDiffRows() > 0
+						? this.#diff.nativeChanges()
+						: [],
+			}),
+			() => {
+				this.#diff.toggle();
+			},
+			() => {
+				const page = this.#historyPage();
+				if (page !== undefined) return { active: true, available: true, page, last: this.#lastPage };
+				return {
+					active: false,
+					available: this.#toolRows().frozen.length > 0,
+					page: 0,
+					last: 0,
+				};
+			},
+			action => {
+				if (action === "compact.history.toggle") this.toggleHistory();
+				else if (action === "compact.history.prev") this.pageHistory(-1);
+				else this.pageHistory(1);
+			},
 		);
 		this.invalidate = repaint;
 		this.#syncJobs();
@@ -621,7 +646,26 @@ export class CompactDock {
 	handleKey(key: string): boolean {
 		if (!this.#active.peek() || key === "up" || key === "down") return false;
 		const { shell, composer, hud, keybindings } = this.ctx;
-		if (shell.native()) return this.#diff.handleKey(key);
+		if (shell.native()) {
+			if (keybindings.matchesId(key, "app.tools.activity")) return this.toggleHistory();
+			const history = this.#historyPage.peek();
+			if (history !== undefined) {
+				if (key === "escape") {
+					this.#historyPage.set(undefined);
+					this.invalidate();
+					return true;
+				}
+				const next = pageFor(key, history, this.#lastPage);
+				if (next !== undefined) {
+					if (next !== history) {
+						this.#historyPage.set(next);
+						this.invalidate();
+					}
+					return true;
+				}
+			}
+			return this.#diff.handleKey(key);
+		}
 		if (shell.focused() !== composer.field || composer.completing() || this.ctx.statusLine.activityState().awaiting)
 			return false;
 		const history = this.#historyPage.peek();
@@ -663,6 +707,23 @@ export class CompactDock {
 		if (!this.#active.peek()) return false;
 		this.#historyPage.set(undefined);
 		return this.#diff.toggle();
+	}
+
+	toggleHistory(): boolean {
+		if (!this.#active.peek()) return false;
+		this.#historyPage.set(this.#historyPage.peek() === undefined ? 0 : undefined);
+		this.invalidate();
+		return true;
+	}
+
+	pageHistory(delta: -1 | 1): boolean {
+		const page = this.#historyPage.peek();
+		if (page === undefined) return false;
+		const next = Math.max(0, Math.min(this.#lastPage, page + delta));
+		if (next === page) return false;
+		this.#historyPage.set(next);
+		this.invalidate();
+		return true;
 	}
 
 	#syncJobs(): void {
@@ -900,19 +961,20 @@ export class CompactDock {
 			this.#nativeActivityHeight = 0;
 			return [];
 		}
+		const isNative = this.ctx.shell.native();
 		// The terminal draws the upstream tool frame around these rows; native (Tern)
-		// has its own chrome and keeps the full width.
-		const frame = this.ctx.shell.native() ? 0 : 4;
-		const inset = Math.min(1, Math.max(0, width - 1));
-		const contentWidth = width - inset - frame;
-		if (contentWidth < 1) {
+		// has its own chrome and lays out full-width text itself.
+		const frame = isNative ? 0 : 4;
+		const inset = isNative ? 0 : Math.min(1, Math.max(0, width - 1));
+		const contentWidth = isNative ? 10_000 : width - inset - frame;
+		if (!isNative && contentWidth < 1) {
 			this.#nativeActivityHeight = 0;
 			return [];
 		}
 		// The row painter prepends pad + status glyph + the block's widest tag and then
 		// truncates the whole row to the frame's inner width: budget the text below that
 		// lead so `truncate(cx.width)` never eats it (the `+N (/jobs)` marker included).
-		const textWidth = Math.max(1, contentWidth - rowLead(width));
+		const textWidth = isNative ? 10_000 : Math.max(1, contentWidth - rowLead(width));
 		const activity = this.ctx.statusLine.activityState();
 		const prompt = this.prompt() ?? (activity.awaiting ? "等待你回答" : undefined);
 		const rows: CompactRow[] = [];
@@ -1027,7 +1089,8 @@ export class CompactDock {
 						? `正在压缩上下文 · ${elapsedLabel(maintenance.startedAt, now)}`
 						: clean(workingLabel(maintenance, now));
 			}
-			if (interruptKey) {
+			const isNative = this.ctx.shell.native();
+			if (interruptKey && !isNative) {
 				const key = interruptKey === "escape" ? "Esc" : keyLabel(currentTheme(), interruptKey);
 				const hint = `${key} 取消`;
 				text = withKey(text, visibleWidth(`${countdown}… ${hint}`) <= width ? hint : key, width);
@@ -1039,6 +1102,9 @@ export class CompactDock {
 				detailTone: "muted",
 				animated: activity.running,
 				...(maintenance.interruptKey ? { action: "interrupt" as const } : {}),
+				...(isNative && interruptKey
+					? { interruptKey, interruptLabel: maintenance.variant?.kind === "retry" ? "取消" : "停止" }
+					: {}),
 			};
 		}
 		const wait = this.#asyncWait;
