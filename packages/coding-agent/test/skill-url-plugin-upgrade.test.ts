@@ -359,30 +359,15 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		},
 	);
 
-	it("an upgrade that leaves another plugin's same-named skill the bare name still serves the new version", async () => {
+	it("does not substitute a different plugin when an upgrade loses a name collision", async () => {
 		writeRegistryWithCollidingPlugin("1.0.0");
 		const session = await startSession();
 		const skill = skillEntry(session);
-		const child = await startSession({ skills: session.skills });
-		// A tool session copied before the upgrade keeps the old list in `context.skills`.
-		const resolve = copiedResolver(session);
-
 		installPluginVersion("2.0.0", "1.0.0");
 		writeRegistryWithCollidingPlugin("2.0.0", true);
 
-		// The first lookup rediscovers; the second finds the session's list moved on.
-		for (let attempt = 0; attempt < 2; attempt++) {
-			const resource = await resolve(`skill://${SKILL}/notes.md`);
-			expect(resource.content).toContain("Notes of version 2.0.0.");
-		}
-		// The rediscovery gave the other plugin's skill the bare name; the upgraded one is namespaced.
-		expect(session.skills.find(entry => entry.name === SKILL)?.filePath.startsWith(otherPluginDir())).toBe(true);
-		const built = await session.buildUserSkillPrompt(skill, { args: "" });
-		expect(built.message).toContain("Body of version 2.0.0.");
-		// A fixed list re-points the entry under the name it already lists, so later reads by that name keep working.
-		for (let attempt = 0; attempt < 2; attempt++) {
-			expect(await readText(child)).toContain("Body of version 2.0.0.");
-		}
+		await expect(session.buildUserSkillPrompt(skill, { args: "" })).rejects.toThrow(`Unknown skill: ${SKILL}`);
+		expect(skillEntry(session)?.filePath.startsWith(otherPluginDir())).toBe(true);
 	});
 
 	it("a new version that gives the skill's name to another folder serves that folder, not the renamed old one", async () => {

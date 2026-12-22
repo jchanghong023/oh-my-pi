@@ -14,7 +14,7 @@ import {
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
 import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, setProfile, TempDir } from "@oh-my-pi/pi-utils";
 import { stubBundledSkills } from "./helpers/tcodingagen30-discovery-builtin";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
@@ -43,8 +43,6 @@ const loadCustom = (customDirectories: string[], options: LoadSkillsOptions = {}
 
 const names = (skills: Skill[]) => skills.map(skill => skill.name).sort();
 const fileOf = (skills: Skill[], name: string) => skills.find(skill => skill.name === name)?.filePath;
-const collisions = (warnings: Array<{ message: string }>) =>
-	warnings.filter(warning => warning.message.includes("name collision"));
 
 /** Writes `<root>/<dir>/SKILL.md` for each entry: extra frontmatter lines, or a full file when it starts with `---`. */
 async function writeSkills(root: string, skills: Record<string, string>): Promise<void> {
@@ -311,21 +309,11 @@ describe("manual skill visibility", () => {
 		expect(names(ignored.skills)).not.toContain("valid-skill");
 	});
 
-	it("matches raw names through namespaces and collision suffixes", async () => {
-		const pair = await loadCustom([first, second], { manualSkills: ["calendar"] });
-		expect(pair.skills).toHaveLength(2);
-		expect(pair.skills.every(skill => skill.hide === true)).toBe(true);
-		const triple = await loadCustom([first, second, nested], { manualSkills: ["calend*"] });
-		expect(names(triple.skills)).toEqual(["calendar", "second/calendar", "second/calendar~2"]);
-		expect(triple.skills.every(skill => skill.hide === true)).toBe(true);
-	});
-
-	it("matches namespaced final names and drops matches from the system prompt", async () => {
-		const { skills } = await loadCustom([first, second], { manualSkills: ["second/*"] });
-		expect(skills.map(skill => [skill.name, skill.hide === true])).toEqual([
-			["calendar", false],
-			["second/calendar", true],
-		]);
+	it("lists only the first custom skill and applies manual patterns to that winner", async () => {
+		const hidden = await loadCustom([first, second, nested], { manualSkills: ["calend*"] });
+		expect(hidden.skills.map(skill => [skill.name, skill.hide])).toEqual([["calendar", true]]);
+		const { skills } = await loadCustom([first, second, mirror]);
+		expect(names(skills)).toEqual(["calendar"]);
 		await using project = await TempDir.create("manual-skills-prompt-");
 		const prompt = await buildSystemPrompt({
 			cwd: project.path(),
@@ -341,191 +329,77 @@ describe("manual skill visibility", () => {
 });
 
 describe("collision handling", () => {
-	it("keeps the first-admitted skill on its bare name and namespaces a differing later one", async () => {
-		const { skills, warnings } = await loadCustom([first, second]);
-		expect(names(skills)).toEqual(["calendar", "second/calendar"]);
-		expect(fileOf(skills, "calendar")).toBe(skillFile(first));
-		expect(fileOf(skills, "second/calendar")).toBe(skillFile(second));
-		expect(collisions(warnings).map(warning => warning.message)).toEqual([
-			expect.stringContaining('available as "second/calendar"'),
-		]);
-
-		// skill:// resolves the bare name to the winner and the collision to its namespaced form.
-		const handler = new SkillProtocolHandler();
-		const resolve = async (url: string) => (await handler.resolve(parseInternalUrl(url)!, { skills })).content;
-		expect(await resolve("skill://calendar")).toContain("Calendar (First)");
-		expect(await resolve("skill://second/calendar")).toContain("Calendar (Second)");
-		expect(await resolve("skill://second/calendar/SKILL.md")).toContain("Calendar (Second)");
+	it("merges default skills into named profiles without overriding profile or project skills", async () => {
+		await using project = await TempDir.create(path.join(isolatedHome, "skills-profile-"));
+		const root = project.join("config");
+		const previous = process.env.OMP_CONFIG_ROOT;
+		try {
+			process.env.OMP_CONFIG_ROOT = root;
+			setProfile("work");
+			const defaults = path.join(root, "agent/skills");
+			const profile = path.join(root, "profiles/work/agent/skills");
+			const local = project.join(".omp/skills");
+			for (const dir of [defaults, project.join(".codex/skills")]) {
+				await writeSkills(dir, {
+					shared: "description: Shared",
+					personal: "description: Personal",
+					local: "description: Local",
+				});
+			}
+			await writeSkills(profile, { personal: "description: Profile", local: "description: Profile" });
+			await writeSkills(local, { local: "description: Project" });
+			const { skills } = await loadSkills({ cwd: project.path() });
+			expect(fileOf(skills, "shared")).toBe(skillFile(defaults, "shared"));
+			expect(fileOf(skills, "personal")).toBe(skillFile(profile, "personal"));
+			expect(fileOf(skills, "local")).toBe(skillFile(local, "local"));
+			setProfile("other");
+			const other = await loadSkills({ cwd: project.path() });
+			expect(fileOf(other.skills, "personal")).toBe(skillFile(defaults, "personal"));
+		} finally {
+			restoreEnvValue("OMP_CONFIG_ROOT", previous);
+			setProfile(undefined);
+		}
 	});
 
-	it("silently collapses identical skills, same-name or across namespaces", async () => {
-		const same = await loadCustom([first, mirror]);
-		expect(same.skills.map(skill => [skill.name, skill.filePath])).toEqual([["calendar", skillFile(first)]]);
-		expect(same.warnings.filter(warning => warning.message.includes("collision"))).toHaveLength(0);
-
-		await using temp = await TempDir.create("omp-skills-mirror-");
-		await copySkill(skillFile(second), skillFile(temp.join("third")));
-		const across = await loadCustom([first, second, temp.join("third")]);
-		expect(names(across.skills)).toEqual(["calendar", "second/calendar"]);
-		expect(collisions(across.warnings)).toHaveLength(1);
-	});
-
-	it("does not collapse identical bodies with differing frontmatter", async () => {
-		await using dirA = await TempDir.create("skills-fm-a-");
-		await using dirB = await TempDir.create("skills-fm-b-");
-		const body = "# Calendar\n\nSame body text for both skills.\n";
-		for (const [dir, letter] of [
-			[dirA, "A"],
-			[dirB, "B"],
-		] as const) {
-			await writeSkills(dir.path(), {
-				calendar: `---\nname: calendar\ndescription: Description ${letter}.\n---\n\n${body}`,
+	it("prefers bundled skills over Codex and Codex over other sources", async () => {
+		await using project = await TempDir.create(path.join(isolatedHome, "skills-priority-"));
+		for (const root of [".codex", ".claude", ".agents"]) {
+			await writeSkills(project.join(root, "skills"), {
+				"jch-grill-me": "description: External interview",
+				calendar: `---\nname: calendar\ndescription: Calendar\n---\nCalendar from ${root}`,
 			});
 		}
-		const { skills, warnings } = await loadCustom([dirA.path(), dirB.path()]);
-		const namespaced = `${path.basename(dirB.path())}/calendar`;
-		expect(skills.find(skill => skill.name === "calendar")).toMatchObject({
-			filePath: skillFile(dirA.path()),
-			description: "Description A.",
-		});
-		expect(skills.find(skill => skill.name === namespaced)).toMatchObject({
-			filePath: skillFile(dirB.path()),
-			description: "Description B.",
-		});
-		expect(collisions(warnings).length).toBeGreaterThan(0);
-	});
-
-	describe("against project provider skills", () => {
-		const providerOptions = { enableClaudeProject: true, enableAgentsProject: true };
-
-		// Project roots live under the isolated home: the Claude ancestor walk must stop
-		// there, or a real `~/.claude/skills` outside the mocked home leaks into the assertion.
-		it("lets a custom override that matches a namespaced provider alias take the bare name (#7190)", async () => {
-			// .claude holds the bare name, .agents is namespaced, and the override is byte-identical to .agents.
-			await using project = await TempDir.create(path.join(isolatedHome, "skills-provider-copies-"));
-			const claudeFile = skillFile(project.join(".claude/skills"));
-			await copySkill(skillFile(first), claudeFile);
-			await copySkill(skillFile(second), skillFile(project.join(".agents/skills")));
-			const { skills, warnings } = await loadCustom([second], { ...providerOptions, cwd: project.path() });
-			expect(names(skills)).toEqual(["calendar", "claude/calendar"]);
-			expect(fileOf(skills, "calendar")).toBe(skillFile(second));
-			expect(fileOf(skills, "claude/calendar")).toBe(claudeFile);
-			// Only the displacement is reported; the dropped alias's own warning is retracted.
-			expect(collisions(warnings).map(warning => warning.message)).toEqual([
-				expect.stringContaining('available as "claude/calendar"'),
-			]);
-		});
-
-		it("drops a provider skill identical to a custom override instead of re-admitting it", async () => {
-			await using project = await TempDir.create(path.join(isolatedHome, "skills-provider-identical-"));
-			await copySkill(skillFile(first), skillFile(project.join(".claude/skills")));
-			const { skills, warnings } = await loadCustom([mirror], { ...providerOptions, cwd: project.path() });
-			expect(skills.map(skill => [skill.name, skill.filePath])).toEqual([["calendar", skillFile(mirror)]]);
-			expect(warnings.filter(warning => warning.message.includes("collision"))).toHaveLength(0);
-		});
-
-		it("displaces a provider skill onto its namespace, suffixes a custom root taking that slot, and lets manualSkills target it", async () => {
-			// .claude/skills/calendar's dotted home falls back to the provider id "claude"; a custom root
-			// literally named "claude" derives the same namespace and collides with that taken slot.
-			await using project = await TempDir.create(path.join(isolatedHome, "skills-displaced-"));
-			const providerFile = skillFile(project.join(".claude/skills"));
-			const claudeRoot = project.join("x", "claude");
-			await copySkill(skillFile(first), providerFile);
-			await copySkill(skillFile(nested), skillFile(claudeRoot));
-			const options = { enableClaudeProject: true, cwd: project.path() };
-			const { skills } = await loadCustom([second, claudeRoot], options);
-			expect(skills.map(skill => [skill.name, skill.filePath]).sort()).toEqual([
-				["calendar", skillFile(second)],
-				["claude/calendar", providerFile],
-				["claude/calendar~2", skillFile(claudeRoot)],
-			]);
-
-			const manual = await loadCustom([second, claudeRoot], { ...options, manualSkills: ["claude/calendar"] });
-			expect(manual.skills.map(skill => [skill.name, skill.hide === true]).sort()).toEqual([
-				["calendar", false],
-				["claude/calendar", true],
-				["claude/calendar~2", false],
-			]);
-		});
-	});
-
-	it("normalizes derived namespaces to a token-safe, addressable form", async () => {
-		const spaced = await fs.mkdtemp(path.join(os.tmpdir(), "My Skills-"));
+		await writeSkills(project.join(".omp/skills"), { "jch-grill-me": "description: Project interview" });
+		restoreBundledSkills?.();
 		try {
-			await copySkill(skillFile(second), skillFile(spaced));
-			const { skills } = await loadCustom([first, spaced]);
-			const alias = skills.find(skill => skill.filePath.includes("My Skills"))!.name;
-			expect(alias).toMatch(/^My-Skills-[^/]+\/calendar$/);
-			const resolved = await new SkillProtocolHandler().resolve(parseInternalUrl(`skill://${alias}`)!, { skills });
-			expect(resolved.content).toContain("Calendar (Second)");
-			expect(parseSkillInvocation(`/skill:${alias}`)?.name).toBe(alias);
+			const { skills } = await loadSkills({ cwd: project.path(), customDirectories: [first] });
+			const interviews = skills.filter(skill => skill.name.endsWith("jch-grill-me"));
+			expect(interviews.map(skill => skill._source?.provider)).toEqual(["bundled-jch"]);
+			expect(skills.filter(skill => skill.name.endsWith("calendar")).map(skill => skill.filePath)).toEqual([
+				skillFile(project.join(".codex/skills")),
+			]);
+			const resource = await new SkillProtocolHandler().resolve(parseInternalUrl("skill://calendar")!, { skills });
+			expect(resource.content).toContain("Calendar from .codex");
 		} finally {
-			await removeWithRetries(spaced);
+			restoreBundledSkills = stubBundledSkills();
 		}
 	});
 
-	it("prefers an exact namespaced skill over a bare skill sharing the namespace", async () => {
-		// A root literally named "calendar" holding a differing "calendar" yields "calendar/calendar".
-		await using root = await TempDir.create("skills-selfnamed-");
-		const selfNamed = root.join("calendar");
-		await copySkill(skillFile(second), skillFile(selfNamed));
-		const { skills } = await loadCustom([first, selfNamed]);
-		expect(names(skills)).toEqual(["calendar", "calendar/calendar"]);
-		const handler = new SkillProtocolHandler();
-		expect((await handler.resolve(parseInternalUrl("skill://calendar")!, { skills })).content).toContain(
-			"Calendar (First)",
-		);
-		expect((await handler.resolve(parseInternalUrl("skill://calendar/calendar")!, { skills })).content).toContain(
-			"Calendar (Second)",
-		);
-	});
-
-	it("keeps every differing skill when two share a namespace, suffixing the later one", async () => {
-		const { skills, warnings } = await loadCustom([first, second, nested]);
-		expect(names(skills)).toEqual(["calendar", "second/calendar", "second/calendar~2"]);
-		expect(fileOf(skills, "second/calendar~2")).toBe(skillFile(nested));
-		expect(collisions(warnings)).toHaveLength(2);
-	});
-
-	it("keeps a differing skill whose body matches a genuine ~N raw name", async () => {
-		// A legal raw name ending in `~N` is not a generated suffix: `tilde-third/foo` keeps its own namespace.
-		const [main, tildeSecond, third] = ["tilde-main", "tilde-second", "tilde-third"].map(dir =>
-			path.join(collisionFixturesDir, dir),
-		);
-		const { skills, warnings } = await loadCustom([main!, tildeSecond!, third!]);
-		expect(skills.map(skill => [skill.name, skill.filePath]).sort()).toEqual([
-			["foo", skillFile(main!, "foo")],
-			["foo~2", skillFile(main!, "foo-raw")],
-			["tilde-second/foo", skillFile(tildeSecond!, "foo")],
-			["tilde-second/foo~2", skillFile(tildeSecond!, "foo-raw")],
-			["tilde-third/foo", skillFile(third!, "foo")],
-		]);
-		expect(collisions(warnings)).toHaveLength(3);
+	it("keeps custom directory precedence over other project skills", async () => {
+		await using project = await TempDir.create(path.join(isolatedHome, "skills-provider-copies-"));
+		await copySkill(skillFile(first), skillFile(project.join(".claude/skills")));
+		const { skills } = await loadCustom([second], { enableClaudeProject: true, cwd: project.path() });
+		expect(names(skills)).toEqual(["calendar"]);
+		expect(fileOf(skills, "calendar")).toBe(skillFile(second));
 	});
 
 	it("refuses a raw skill name that claims a namespaced address", async () => {
 		const { skills, warnings } = await loadCustom([path.join(collisionFixturesDir, "squatter"), first, second]);
-		expect(names(skills)).toEqual(["calendar", "second/calendar"]);
-		expect(fileOf(skills, "second/calendar")).toBe(skillFile(second));
+		expect(names(skills)).toEqual(["calendar"]);
 		expect(warnings.some(warning => warning.message.includes("path separator"))).toBe(true);
 	});
 
 	it.each<{ name: string; options: LoadSkillsOptions; expected: string[] }>([
-		{
-			name: "disables a namespaced skill by its own extension id",
-			options: { disabledExtensions: ["skill:second/calendar"] },
-			expected: ["calendar"],
-		},
-		{
-			name: "includes by namespaced pattern only the namespaced loser",
-			options: { includeSkills: ["second/*"] },
-			expected: ["second/calendar"],
-		},
-		{
-			name: "ignores by namespaced pattern only the namespaced loser",
-			options: { ignoredSkills: ["second/*"] },
-			expected: ["calendar"],
-		},
 		{
 			name: "keeps the bare winner when includeSkills names it directly",
 			options: { includeSkills: ["calendar"] },

@@ -112,7 +112,7 @@ describe("handleSkillList", () => {
 		}
 	}
 
-	test("keeps stdout to TSV rows and sends warnings to stderr", async () => {
+	test("lists only the winning TSV row for a shared skill name", async () => {
 		for (const root of ["first", "second"])
 			await writeSkill(path.join(directory, root), "calendar", `${root} calendar.`);
 		await Bun.write(
@@ -127,7 +127,8 @@ describe("handleSkillList", () => {
 		const rows = stdout.split("\n").filter(Boolean);
 		expect(rows).toContain("calendar\tfirst calendar.");
 		for (const row of rows) expect(row).toMatch(/^[^\t]+\t/);
-		expect(stderr).toContain('warning: name collision: "calendar"');
+		expect(stdout).not.toContain("second calendar.");
+		expect(stderr).not.toContain("name collision");
 	});
 
 	test("applies global manualSkills from config and lets a project list clear it", async () => {

@@ -161,6 +161,19 @@ OMP 的全局自动压缩阈值 `compaction.thresholdPercent` MUST 默认为 `80
 - **WHEN** 用户用默认设置启动，或显式开启语言服务或 AI 辅助提交
 - **THEN** 默认不自动进入向导或启用上述能力；AI 辅助提交的开关同时约束 `/commit` 和 Eval 的提交入口。
 
+### Requirement: 同名技能优先级与跨 Profile 共享
+
+OMP 自动发现技能时，MUST 在已启用的来源中按技能名称去重，不比较内容。优先级从高到低为：随包内置技能、项目 `.omp/skills/`（就近优先）、当前命名 Profile 的技能、默认用户技能、Codex、其他来源。其他来源之间沿用原有优先级。技能列表、命令补全和实际调用 MUST 使用同一版本，MUST NOT 为同名的低优先级版本生成带来源前缀的别名。
+
+#### Scenario: 内置技能与外部技能同名
+- **WHEN** 项目、Codex 和 OMP 软件包都提供 `jch-grill-me`，且内容不同
+- **THEN** 补全中只有一个 `/skill:jch-grill-me`，调用时使用内置版本
+
+#### Scenario: 命名 Profile 继承默认用户技能
+- **WHEN** 用户启用 OMP 用户级技能并以 `omp --profile work` 启动
+- **THEN** OMP MUST 同时加载 `~/.omp/profiles/work/agent/skills/` 和 `~/.omp/agent/skills/`，不同名的技能均保留
+- **AND** 没有同名内置或项目技能时，`work` 中的版本优先于默认用户版本；切换到没有该技能的 Profile 时，默认用户版本优先于 Codex 版本
+
 ### Requirement: Claude 用户技能默认发现
 
 OMP MUST 默认发现 Claude Code 用户目录中的技能；在 Claude Code 来源内部，同名项目技能 MUST 优先于用户技能。

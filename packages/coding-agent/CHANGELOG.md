@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Same-name skills now have one entry: bundled skills win, then project `.omp`, active profile, default user, Codex, and other sources. Named profiles also load default user skills. Source-prefixed aliases are no longer created.
 - CodeAgent uses `/login` → **CodeAgent** with your employee ID, not Windows registry credentials. If you used `codeagent-local`, sign in again and select `codeagent/deepseek-v4.1-flash-1017`.
 - Runtime logs now use fixed level files such as `error_omp.log` and are written by the connected daemon. Startup errors no longer require a log file: recoverable errors appear in the UI or on stderr, and fatal errors restore the terminal and print redacted diagnostics on stderr. Logs are not buffered for later delivery while disconnected.
 - Removed `/restart` and its extra Windows process. To resume a saved session, quit and run `omp --resume`.

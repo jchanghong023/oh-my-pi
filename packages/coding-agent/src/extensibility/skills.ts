@@ -21,7 +21,7 @@ import { skillCapability } from "../capability/skill";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import type { Settings } from "../config/settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "./settings";
-import { type Skill as CapabilitySkill, loadCapability, type SkillFrontmatter } from "../discovery";
+import { type Skill as CapabilitySkill, loadCapability } from "../discovery";
 import {
 	clearPluginRootsAndCaches,
 	compareSkillOrder,
@@ -111,143 +111,15 @@ export interface LoadSkillsResult {
 	warnings: SkillWarning[];
 }
 
-/**
- * Namespace a skill takes when its bare name is already claimed by a different
- * skill. Prefers the provider-supplied plugin identity (`_source.pluginName`,
- * set by every registry-backed provider) when present, since installed plugin
- * caches (`<marketplace>/<plugin>/<version>/skills/...`) put a version string,
- * not the plugin name, in the path segment owning `skills/` — path parsing
- * alone would namespace by version and change on every plugin update.
- * Otherwise derived from the path so every other provider gets one without
- * plumbing: the directory owning `skills/` (a plugin or package root), else
- * the directory holding the skill (a custom skills root), else the provider.
- * Dotted homes (`.claude/skills`, `~/.agents/skills`) are not meaningful names.
- */
-function skillNamespace(skill: Pick<CapabilitySkill, "path" | "_source">): string {
-	let root = skill._source.pluginName;
-	if (root === undefined) {
-		const segments = skill.path.split(/[\\/]/);
-		const skillsIndex = segments.lastIndexOf("skills");
-		// `<root>/skills/**/SKILL.md` → root; marketplace caches name the root
-		// `<marketplace>___<plugin>___<version>` → plugin.
-		// `<root>/<skill>/SKILL.md` (no `skills/` segment) → root.
-		const pathRoot = skillsIndex > 0 ? segments[skillsIndex - 1] : segments[segments.length - 3];
-		const cached = pathRoot?.split("___");
-		root = cached?.length === 3 ? cached[1] : pathRoot;
-	}
-	if (!root || root.startsWith(".")) return skill._source.provider;
-	// Namespaces are addressed through `/skill:<ns>/<name>` and `skill://<ns>/<name>`,
-	// so they must be a single token: collapse runs of whitespace and other
-	// non-name characters to `-` (a distinct root whose sanitized namespace
-	// collides just resolves through the normal `~N` suffix path).
-	const safe = root.replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "");
-	return safe || skill._source.provider;
-}
-
-interface AdmittedBody {
-	/** Pre-collision frontmatter name. Kept explicitly because a legal raw
-	 * name may itself end in `~N`, making a registered alias like
-	 * `<ns>/foo~2` indistinguishable from a generated collision suffix. */
-	rawName: string;
-	body: string;
-	/** Parsed frontmatter, compared alongside `body` for the identical-content
-	 * collapse: two skills can share a body but differ in `description`,
-	 * `allowed-tools`, or another field, and must not be silently merged. */
-	frontmatter: SkillFrontmatter | undefined;
-	namespace: string;
-	filePath: string;
-}
-
-interface CollisionResolution {
-	name: string;
-	warning?: string;
-	/** Registered names the candidate makes redundant: byte-identical content it
-	 * now covers under the bare name. Removed without an alias or a warning. */
-	dropped: string[];
-	/** The current bare holder, moved to `newName` to make room for an outranking candidate. */
-	displaced?: { newName: string; warning: string };
-}
-
-/**
- * Resolve a same-name skill against what is already loaded.
- * - Precedence, when raw names collide:
- *   1. An authored skill always outranks a registry-installed package
- *      (`omp skill install`, the `skillshare` provider) — installed steps
- *      aside regardless of admission order.
- *   2. A custom-directory skill always outranks a provider skill (#7190's
- *      override contract) — the provider skill steps aside even though it
- *      was admitted first (custom directories are merged after providers).
- *   3. Otherwise, whichever was admitted first — provider-priority order for
- *      providers, array order within `skills.customDirectories` for custom
- *      directories — keeps the bare name.
- * - A candidate that outranks the bare holder always takes the bare name (the
- *   override contract is about which FILE is authoritative, not which text
- *   renders the same). Registered copies with identical body AND frontmatter
- *   are dropped rather than kept as aliases; if the bare holder itself is
- *   identical it is dropped too, otherwise it is namespaced as
- *   `<namespace>/<name>` (a taken slot gets a numeric `~N` suffix).
- * - Any other candidate identical to a registered copy → silently dropped
- *   (`undefined`); a differing one is namespaced.
- */
-function resolveCollision(
-	skillMap: Map<string, Skill>,
-	admitted: Map<string, AdmittedBody>,
-	candidate: Skill,
-	candidateBody: string,
-	candidateFrontmatter: SkillFrontmatter | undefined,
-	namespace: string,
-): CollisionResolution | undefined {
-	const existingEntries = [...admitted.entries()].filter(([_, e]) => e.rawName === candidate.name);
-	if (existingEntries.length === 0) {
-		return { name: candidate.name, dropped: [] };
-	}
-
-	const bareSkill = skillMap.get(candidate.name);
-	const candidateInstalled = candidate._source?.provider === SKILLSHARE_PROVIDER_ID;
-	const bareInstalled = bareSkill?._source?.provider === SKILLSHARE_PROVIDER_ID;
-	const candidateCustom = candidate._source?.provider === CUSTOM_DIR_PROVIDER_ID;
-	const bareCustom = bareSkill?._source?.provider === CUSTOM_DIR_PROVIDER_ID;
-	const identical = existingEntries
-		.filter(([_, e]) => e.body === candidateBody && Bun.deepEquals(e.frontmatter, candidateFrontmatter))
-		.map(([name]) => name);
-
-	if (bareSkill && ((bareInstalled && !candidateInstalled) || (candidateCustom && !bareCustom))) {
-		if (identical.includes(candidate.name)) return { name: candidate.name, dropped: identical };
-		const bareEntry = admitted.get(candidate.name)!;
-		let namespacedBare = `${bareEntry.namespace}/${bareEntry.rawName}`;
-		for (let n = 2; skillMap.has(namespacedBare) && !identical.includes(namespacedBare); n++)
-			namespacedBare = `${bareEntry.namespace}/${bareEntry.rawName}~${n}`;
-		return {
-			name: candidate.name,
-			dropped: identical,
-			displaced: {
-				newName: namespacedBare,
-				warning: `name collision: ${bareInstalled ? "installed " : ""}"${bareEntry.rawName}" from ${bareSkill.filePath} is overridden by ${candidate.filePath}; available as "${namespacedBare}"`,
-			},
-		};
-	}
-	if (identical.length > 0) return undefined;
-
-	// Otherwise the already-admitted skill keeps the bare name (first-admitted
-	// wins, or the authored skill over an installed package); only the new
-	// candidate is namespaced.
-	let namespaced = `${namespace}/${candidate.name}`;
-	for (let n = 2; skillMap.has(namespaced); n++) {
-		namespaced = `${namespace}/${candidate.name}~${n}`;
-	}
-	if (bareSkill && !bareInstalled && candidateInstalled) {
-		return {
-			name: namespaced,
-			dropped: [],
-			warning: `name collision: installed "${candidate.name}" from ${candidate.filePath} is overridden by ${bareSkill.filePath}; available as "${namespaced}"`,
-		};
-	}
-	const referencePath = existingEntries[0][1].filePath;
-	return {
-		name: namespaced,
-		dropped: [],
-		warning: `name collision: "${candidate.name}" from ${candidate.filePath} differs from ${referencePath}; available as "${namespaced}"`,
-	};
+// Preserve discovery order within each tier. Explicit skill paths are merged separately.
+function skillPriority(skill: Skill): number {
+	const source = skill._source;
+	if (source?.origin?.startsWith("bundled-")) return 5;
+	if (source?.provider === "native") return 4;
+	if (source?.provider === "codex") return 3;
+	if (source?.provider === CUSTOM_DIR_PROVIDER_ID) return 2;
+	if (source?.provider === SKILLSHARE_PROVIDER_ID) return 0;
+	return 1;
 }
 
 let activeSkills: readonly Skill[] = [];
@@ -410,8 +282,6 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 
 	const skillMap = new Map<string, Skill>();
 	const realPathSet = new Set<string>();
-	/** Admission per registered skill name; identical raw name + body collapses silently. */
-	const admitted = new Map<string, AdmittedBody>();
 	const collisionWarnings: SkillWarning[] = [];
 
 	// Check if skill name matches any of the include patterns
@@ -432,10 +302,6 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	// Select authored skills from the pre-dedup superset. `loadCapability`
 	// dedupes before source toggles, so a disabled high-priority provider must
 	// not hide an enabled lower-priority provider with the same skill name.
-	// Same-name candidates survive here; `admit` below resolves them by content
-	// (identical → dropped) or namespace (different → `<ns>/<name>`). Exclusions
-	// apply to the raw name so a namespaced alias cannot bypass them; include
-	// patterns are matched against the final name the user actually sees.
 	const filteredSkills = result.all.filter(capSkill => {
 		if (capSkill._source.provider === MANAGED_SKILLS_PROVIDER_ID) return false;
 		if (disabledSkillNames.has(capSkill.name)) return false;
@@ -443,62 +309,18 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		return !matchesIgnorePatterns(capSkill.name);
 	});
 
-	/**
-	 * Resolve the skill's final name, apply the exclusion filters to it, and
-	 * store it. Returns the stored name, or undefined when the skill was a
-	 * duplicate, excluded, or rejected. Include patterns run once every name is
-	 * final (see the end of this function): filtering here would drop the bare
-	 * skill and leave a namespaced candidate with nothing to collide against.
-	 *
-	 * Every authored skill — any provider, any custom directory — is admitted
-	 * here, which makes this the one place to reserve `/` and `\`: they belong
-	 * to the `<namespace>/<name>` form and `skill://<name>/<path>` resolution,
-	 * so a raw name (frontmatter is untrusted for registry installs) must never
-	 * claim a namespaced address.
-	 */
-	function admit(
-		skill: Skill,
-		body: string,
-		frontmatter: SkillFrontmatter | undefined,
-		namespace: string,
-	): string | undefined {
+	function admit(skill: Skill): boolean {
 		if (/[\\/]/.test(skill.name)) {
 			collisionWarnings.push({
 				skillPath: skill.filePath,
 				message: `Skill name "${skill.name}" contains a path separator, skipping: ${skill.filePath}`,
 			});
-			return undefined;
+			return false;
 		}
-		const resolved = resolveCollision(skillMap, admitted, skill, body, frontmatter, namespace);
-		if (!resolved) return undefined;
-		const { name, warning, dropped, displaced } = resolved;
-		if (disabledSkillNames.has(name) || matchesIgnorePatterns(name)) return undefined;
-
-		for (const droppedName of dropped) {
-			skillMap.delete(droppedName);
-			admitted.delete(droppedName);
-			// The alias no longer exists: retract the warning that advertised it.
-			const stale = collisionWarnings.findIndex(w => w.message.endsWith(`available as "${droppedName}"`));
-			if (stale !== -1) collisionWarnings.splice(stale, 1);
-		}
-		if (displaced) {
-			// The bare holder; `name` is overwritten by the candidate below.
-			const displacedSkill = skillMap.get(name)!;
-			const displacedEntry = admitted.get(name)!;
-			displacedSkill.name = displaced.newName;
-			if (!disabledSkillNames.has(displaced.newName) && !matchesIgnorePatterns(displaced.newName)) {
-				skillMap.set(displaced.newName, displacedSkill);
-				admitted.set(displaced.newName, displacedEntry);
-			}
-			collisionWarnings.push({ skillPath: displacedSkill.filePath, message: displaced.warning });
-		}
-
-		if (warning) collisionWarnings.push({ skillPath: skill.filePath, message: warning });
-		const rawName = skill.name;
-		skill.name = name;
-		skillMap.set(name, skill);
-		admitted.set(name, { rawName, body, frontmatter, namespace, filePath: skill.filePath });
-		return name;
+		const current = skillMap.get(skill.name);
+		if (current && skillPriority(current) >= skillPriority(skill)) return false;
+		skillMap.set(skill.name, skill);
+		return true;
 	}
 
 	// Batch resolve all real paths in parallel
@@ -533,8 +355,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 			_source: capSkill._source,
 		};
-		if (admit(skill, capSkill.content, capSkill.frontmatter, skillNamespace(capSkill)) !== undefined)
-			realPathSet.add(resolvedPath);
+		if (admit(skill)) realPathSet.add(resolvedPath);
 	}
 
 	const customDirectoryResults = await Promise.all(
@@ -553,41 +374,28 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		}),
 	);
 
-	const allCustomSkills: Array<{
-		skill: Skill;
-		path: string;
-		body: string;
-		frontmatter: SkillFrontmatter | undefined;
-		namespace: string;
-	}> = [];
+	const allCustomSkills: Skill[] = [];
 	for (const { expandedDir, scanResult } of customDirectoryResults) {
 		for (const capSkill of scanResult.items) {
 			if (disabledSkillNames.has(capSkill.name)) continue;
 			if (matchesIgnorePatterns(capSkill.name)) continue;
 			allCustomSkills.push({
-				skill: {
-					name: capSkill.name,
-					description:
-						typeof capSkill.frontmatter?.description === "string" ? capSkill.frontmatter.description : "",
-					filePath: capSkill.path,
-					baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
-					source: "custom:user",
-					...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
-					...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
-					hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
-					_source: { ...capSkill._source, providerName: "Custom" },
-				},
-				path: capSkill.path,
-				body: capSkill.content,
-				frontmatter: capSkill.frontmatter,
-				namespace: skillNamespace(capSkill),
+				name: capSkill.name,
+				description: typeof capSkill.frontmatter?.description === "string" ? capSkill.frontmatter.description : "",
+				filePath: capSkill.path,
+				baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
+				source: "custom:user",
+				...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
+				...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
+				hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
+				_source: { ...capSkill._source, providerName: "Custom" },
 			});
 		}
 		collisionWarnings.push(...(scanResult.warnings ?? []).map(message => ({ skillPath: expandedDir, message })));
 	}
 
 	const customRealPaths = await Promise.all(
-		allCustomSkills.map(async ({ path }) => {
+		allCustomSkills.map(async ({ filePath: path }) => {
 			try {
 				return await fs.realpath(path);
 			} catch {
@@ -597,10 +405,10 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	);
 
 	for (let i = 0; i < allCustomSkills.length; i++) {
-		const { skill, body, frontmatter, namespace } = allCustomSkills[i];
+		const skill = allCustomSkills[i];
 		const resolvedPath = customRealPaths[i];
 		if (realPathSet.has(resolvedPath)) continue;
-		if (admit(skill, body, frontmatter, namespace) !== undefined) realPathSet.add(resolvedPath);
+		if (admit(skill)) realPathSet.add(resolvedPath);
 	}
 
 	// Managed (auto-learn) skills resolve dead-last with first-wins. Source from
@@ -668,8 +476,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	if (manualSkills.length > 0) {
 		const manualGlobs = manualSkills.map(pattern => new Bun.Glob(pattern));
 		for (const skill of skills) {
-			const rawName = admitted.get(skill.name)?.rawName ?? skill.name;
-			if (manualGlobs.some(glob => glob.match(rawName) || glob.match(skill.name))) {
+			if (manualGlobs.some(glob => glob.match(skill.name))) {
 				skill.hide = true;
 			}
 		}

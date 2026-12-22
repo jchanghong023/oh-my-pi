@@ -6,9 +6,6 @@
  * artifact). Discovery only scans `<root>/skills`, so `/skill:<name>` and
  * `skill://` behave exactly like ordinary filesystem skills. Prompt visibility
  * is controlled by each skill's frontmatter.
- *
- * Registered at the lowest skill priority so any authored user or project
- * skill with the same name overrides the bundled copy.
  */
 import * as path from "node:path";
 import { registerProvider } from "../capability";
@@ -22,7 +19,6 @@ export const BUNDLED_WORKFLOW_PROVIDER = "bundled-workflows";
 
 const DISPLAY_NAME = "Bundled Workflows";
 const DESCRIPTION = "Bundled OpenSpec and Superpowers skills";
-// Lowest priority: any authored user/project skill with the same name wins.
 const PRIORITY = 1;
 
 type BundledWorkflow = (typeof BUNDLED_WORKFLOW_DISCOVERY_NAMES)[number];

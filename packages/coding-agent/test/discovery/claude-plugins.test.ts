@@ -95,9 +95,7 @@ describe("listClaudePluginRoots", () => {
 		expect((await listClaudePluginRoots(ctx.home)).roots).toHaveLength(2);
 	});
 
-	test("derives the namespace from the plugin name, not the Claude cache version segment (#12151)", async () => {
-		// Claude Code's cache keeps `<marketplace>/<plugin>/<version>/skills/...`; deriving the
-		// namespace from the segment owning `skills/` would collide both plugins on "1-0-0".
+	test("lists one skill when two Claude plugins share a skill name", async () => {
 		const marketRoot = path.join(ctx.home, ".claude", "plugins", "cache", "test-market");
 		const pluginA = path.join(marketRoot, "plugin-a", "1.0.0");
 		const pluginB = path.join(marketRoot, "plugin-b", "1.0.0");
@@ -107,13 +105,12 @@ describe("listClaudePluginRoots", () => {
 		});
 		await writeRegistry(ctx.home, { "plugin-a@test-market": pluginA, "plugin-b@test-market": pluginB });
 
-		const { skills, warnings } = await loadSkills({ cwd: ctx.home });
+		const { skills } = await loadSkills({ cwd: ctx.home });
 		const names = skills
 			.map(skill => skill.name)
 			.filter(name => name === "shared-skill" || name.endsWith("/shared-skill"))
 			.sort();
-		expect(names).toEqual(["plugin-b/shared-skill", "shared-skill"]);
-		expect(warnings.some(warning => warning.message.includes("1-0-0"))).toBe(false);
+		expect(names).toEqual(["shared-skill"]);
 	});
 
 	test("ignores Claude Code's own plugin registry", async () => {

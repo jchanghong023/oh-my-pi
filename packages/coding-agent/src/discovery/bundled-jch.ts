@@ -7,8 +7,7 @@
  * under the agent cache on first discovery; `/skill:<name>` and `skill://` then
  * read them through the ordinary filesystem skill paths.
  *
- * Registered at the lowest skill priority so any authored user or project
- * skill with the same name overrides the bundled copy. `jch-grill-me`,
+ * `jch-grill-me`,
  * `jch-run-csh-serial`, `jch-web-api`, and `openwiki` are manual-only via
  * their frontmatter; `jch-codebase-design` is listed to agents and subagents.
  */
@@ -34,7 +33,6 @@ export const BUNDLED_JCH_SKILL_PROVIDER = "bundled-jch";
 const DISPLAY_NAME = "JCH Skills";
 const DESCRIPTION =
 	"Bundled JCH design interview, deep-module design, serial C Shell execution, web API analysis, and OpenWiki skills";
-// Lowest priority: any authored user/project skill with the same name wins.
 const PRIORITY = 1;
 
 interface BundledJchResource {

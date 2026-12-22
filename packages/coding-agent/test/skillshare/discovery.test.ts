@@ -170,10 +170,7 @@ describe("skillshare discovery provider", () => {
 			const { skills, warnings } = await loadSkills({ cwd: project, customDirectories: [first, second] });
 			const calendars = skills.filter(skill => skill.name.endsWith("calendar")).map(skill => skill.name);
 
-			expect(calendars.sort()).toEqual(["calendar", "second/calendar"]);
-			expect(skills.find(skill => skill.name === "second/calendar")?.filePath).toBe(
-				path.join(second, "calendar", "SKILL.md"),
-			);
+			expect(calendars).toEqual(["calendar"]);
 			expect(skills.some(skill => skill.filePath === evilPath)).toBe(false);
 			expect(warnings.some(w => w.skillPath === evilPath && w.message.includes("path separator"))).toBe(true);
 		},

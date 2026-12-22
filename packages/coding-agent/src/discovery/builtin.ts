@@ -4,7 +4,15 @@
  * Primary provider for OMP native configs. Supports all capabilities.
  */
 import * as path from "node:path";
-import { getAgentDir, logger, normalizePathForComparison, parseFrontmatter, tryParseJson } from "@oh-my-pi/pi-utils";
+import {
+	getActiveProfile,
+	getAgentDir,
+	getBaseConfigRoot,
+	logger,
+	normalizePathForComparison,
+	parseFrontmatter,
+	tryParseJson,
+} from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { getManagedSkillsDir, MANAGED_SKILLS_PROVIDER_ID } from "../autolearn/managed-skills";
 import { registerProvider } from "../capability";
@@ -323,9 +331,9 @@ registerProvider<SystemPrompt>(systemPromptCapability.id, {
 async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	// Walk up from cwd finding .omp/skills/ in ancestors (closest first). Home is
 	// the user config root, never a project (see findNearestProjectConfigDir).
-	const projectScans: Promise<LoadResult<Skill>>[] = [];
+	const scans: Promise<LoadResult<Skill>>[] = [];
 	for await (const { dir } of getProjectAncestorDirs(ctx)) {
-		projectScans.push(
+		scans.push(
 			scanSkillsFromDir(ctx, {
 				dir: path.join(dir, PATHS.projectDir, "skills"),
 				providerId: PROVIDER_ID,
@@ -335,16 +343,20 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 		);
 	}
 
-	// User-level scan from ~/.omp/agent/skills/
-	const userScan = scanSkillsFromDir(ctx, {
-		dir: path.join(getAgentDir(), "skills"),
-		providerId: PROVIDER_ID,
-		level: "user",
-		requireDescription: true,
-	});
-
-	const results = await Promise.all([...projectScans, userScan]);
-	return mergeLoadResults(results);
+	// First match wins: project, active profile, then shared default skills.
+	const userDirs = [getAgentDir()];
+	if (getActiveProfile()) userDirs.push(path.join(getBaseConfigRoot(), "agent"));
+	for (const dir of userDirs) {
+		scans.push(
+			scanSkillsFromDir(ctx, {
+				dir: path.join(dir, "skills"),
+				providerId: PROVIDER_ID,
+				level: "user",
+				requireDescription: true,
+			}),
+		);
+	}
+	return mergeLoadResults(await Promise.all(scans));
 }
 
 // Managed skills (auto-learn) are a SEPARATE provider at the lowest skill

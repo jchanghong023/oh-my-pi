@@ -151,33 +151,27 @@ describe("skill:// resolution honors skills.customDirectories (#7190)", () => {
 		}
 	});
 
-	it("keeps the first custom directory on the bare name and namespaces the other", async () => {
+	it("keeps only the first custom directory for a shared name", async () => {
 		const name = "same-name";
 		const first = path.join(root, "first");
 		const second = path.join(root, "second");
 		const a = await writeSkill(first, name);
-		const b = await writeSkill(second, name);
-		const { warnings } = await activate([first, second]);
-		expect(warnings.some(warning => warning.message.includes("collision"))).toBe(true);
+		await writeSkill(second, name);
+		const { skills } = await activate([first, second]);
+		expect(skills.some(skill => skill.name === `second/${name}`)).toBe(false);
 		expect((await resolve(name)).sourcePath).toBe(a);
-		expect((await resolve(`second/${name}`)).sourcePath).toBe(b);
 	});
 
 	it.each([false, true])("lets a custom skill override the default path (identical=%s)", async identical => {
 		const name = "shared-name";
 		const custom = path.join(root, "custom");
-		const fallback = await writeSkill(
-			path.join(root, ".claude", "skills"),
-			name,
-			"",
-			identical ? "custom" : "default",
-		);
+		await writeSkill(path.join(root, ".claude", "skills"), name, "", identical ? "custom" : "default");
 		const file = await writeSkill(custom, name, "", "custom");
 		const { skills } = await activate([custom], root);
 		const primary = await resolve(name);
 		expect(primary.sourcePath).toBe(file);
 		expect(primary.content).toContain("from custom");
 		const namespaced = skills.find(skill => skill.name === `claude/${name}`);
-		expect(namespaced?.filePath).toBe(identical ? undefined : fallback);
+		expect(namespaced).toBeUndefined();
 	});
 });

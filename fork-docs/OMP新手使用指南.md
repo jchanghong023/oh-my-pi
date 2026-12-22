@@ -189,6 +189,19 @@ OMP 独立版已内置以下项目和插件。
 | **TermDraw** | 在终端绘制字符图并插入对话草稿 | `/termdraw` 字符画 |
 | **pi-sketch** | 中文离线画板，支持手绘、粘贴截图和标注 | `/sketch` 画板 |
 
+### 同名技能会用哪一个？
+
+输入 `/skill:` 查看可用技能。同名技能只显示一个，即使内容不同，也按以下顺序使用第一个找到的版本：
+
+1. OMP 自带的技能
+2. 项目里的 `.omp/skills/`（从当前目录向上查找，离得近的优先）
+3. 当前工作环境的 `~/.omp/profiles/<环境名>/agent/skills/`
+4. 所有工作环境共用的 `~/.omp/agent/skills/`
+5. Codex 的 `.codex/skills/`
+6. 其他来源，例如 Claude Code 和 `.agents/skills/`
+
+想让所有工作环境都能用某个技能，把它放在 `~/.omp/agent/skills/`（`~` 表示用户主目录）。例如，运行 `omp --profile work` 后，共用技能仍然可用。如果 `~/.omp/profiles/work/agent/skills/` 里也有同名技能，且内置和项目中都没有，OMP 就用 `work` 里的版本。其他工作环境不受影响。
+
 ### 相比上游新增的功能
 
 | 场景 | 可以做什么 |

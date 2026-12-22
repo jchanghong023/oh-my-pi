@@ -389,7 +389,7 @@ describe("agent-plugins discovery", () => {
 		expect(await dataDirs()).toEqual([first, second]);
 	});
 
-	test("namespaces colliding plugin skills by manifest name, stable across version bumps (#12151)", async () => {
+	test("lists only one same-name plugin skill across version bumps", async () => {
 		const installBoth = async (versions: Record<string, string>) => {
 			const registry: Record<string, Record<string, unknown>[]> = {};
 			for (const plugin in versions) {
@@ -411,11 +411,7 @@ describe("agent-plugins discovery", () => {
 		};
 
 		const before = await installBoth({ superpowers: "1.2.0", "agent-skills": "4.0.3" });
-		// Namespaced by plugin name, never by the version directory owning skills/.
-		expect([
-			["agent-skills/tdd", "tdd"],
-			["superpowers/tdd", "tdd"],
-		]).toContainEqual(before);
+		expect(before).toEqual(["tdd"]);
 		expect(await installBoth({ superpowers: "1.3.0", "agent-skills": "4.1.0" })).toEqual(before);
 	});
 });
