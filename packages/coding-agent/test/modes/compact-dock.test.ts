@@ -965,6 +965,7 @@ describe("CompactDock lifecycle", () => {
 			compact().some(node => node.k === "diff" && String(nativeProps(node).text).includes("NEW_PARSER_BODY")),
 		).toBe(true);
 		expect(nativeProps(card()).collapsed).toBe(true);
+		expect(nativeProps(card()).preview).toBeUndefined();
 		const head = compact().find(node => node.p?.role === "omp.compact.diff.head");
 		expect(nativeProps(head).actions).toEqual({ click: "compact.diff.toggle" });
 		ui.send({ ev: "action", sf: ui.sf, id: head!.id, act: "compact.diff.toggle" });
@@ -972,6 +973,42 @@ describe("CompactDock lifecycle", () => {
 		const toggle = compact().find(node => node.p?.role === "omp.compact.diff.head");
 		ui.send({ ev: "action", sf: ui.sf, id: toggle!.id, act: "compact.diff.toggle" });
 		expect(nativeProps(card()).collapsed).toBe(true);
+	});
+
+	it("keeps native compact diff cards collapsed and height-bounded for multiple changed files", async () => {
+		const results = Array.from({ length: 5 }, (_, index) => ({
+			role: "toolResult",
+			toolCallId: `edit-${index}`,
+			toolName: "edit",
+			content: [],
+			details: {
+				path: `file-${index}.ts`,
+				op: "update",
+				diff: `@@ -1 +1 @@\n-old-${index}\n+new-${index}\n`,
+			},
+			isError: false,
+			timestamp: 2000 + index,
+		}));
+		const { context } = makeDock({
+			runActive: true,
+			prepare: ctx => {
+				ctx.hyperlinks = () => false;
+			},
+			messages: [{ role: "user", content: "Edit five files", timestamp: 1000 }, ...results],
+		});
+		await using ui = await nativeShell(context.shell);
+		const nodes = walk(ui.tree(ui.node("col", "native").id));
+		const diff = nodes.find(node => node.p?.role === "omp.compact.diff");
+		const cards = nodes.filter(node => node.p?.role === "omp.compact.diff.card");
+		expect(cards).toHaveLength(5);
+		for (const card of cards) {
+			expect(nativeProps(card).collapsed).toBe(true);
+			expect(nativeProps(card).preview).toBeUndefined();
+		}
+		const max = nativeProps(diff).max as { h?: string } | undefined;
+		const cappedRows = Number.parseInt(max?.h ?? "", 10);
+		expect(cappedRows).toBeGreaterThan(0);
+		expect(cappedRows).toBeLessThan(context.shell.size().rows);
 	});
 
 	it("browses compact tool history from native Tern buttons", async () => {

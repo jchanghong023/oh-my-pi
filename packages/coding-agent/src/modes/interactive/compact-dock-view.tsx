@@ -42,6 +42,7 @@ export interface CompactRow {
 export interface CompactNativeDiffView {
 	readonly changes: readonly CompactNativeDiff[];
 	readonly expanded: boolean;
+	readonly maxRows: number;
 }
 
 /** Native tool-history state for compact mode. */
@@ -272,10 +273,10 @@ function nativeHistoryView(model: CompactNativeHistoryView, onAction: (action: C
 }
 
 function nativeDiffView(model: CompactNativeDiffView, onToggle: () => void) {
-	const { changes, expanded } = model;
+	const { changes, expanded, maxRows } = model;
 	if (changes.length === 0) return undefined;
 	return (
-		<col key="native-diff" role="omp.compact.diff" gap="xs">
+		<col key="native-diff" role="omp.compact.diff" gap="xs" max={{ h: `${Math.max(1, maxRows)}lines` }}>
 			<row
 				key="diff-head"
 				role="omp.compact.diff.head"
@@ -301,7 +302,6 @@ function nativeDiffView(model: CompactNativeDiffView, onToggle: () => void) {
 					head={nativeDiffHead(change)}
 					collapsible
 					collapsed={!expanded}
-					preview={expanded ? undefined : "auto"}
 					onToggle={collapsed => {
 						if (collapsed === expanded) onToggle();
 					}}

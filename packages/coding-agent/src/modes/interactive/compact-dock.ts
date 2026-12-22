@@ -498,13 +498,17 @@ export class CompactDock {
 				const tools = key && this.#toolRows().frozen.length ? ` · ${keyLabel(currentTheme(), key)} 工具记录` : "";
 				return `紧凑${marker}${tools}`;
 			},
-			() => ({
-				expanded: this.#diff.expanded(),
-				changes:
-					this.#diff.hasChanges() && (this.#diff.expanded() || this.#viewRunActive()) && this.#nativeDiffRows() > 0
-						? this.#diff.nativeChanges()
-						: [],
-			}),
+			() => {
+				const maxRows = this.#nativeDiffRows();
+				return {
+					expanded: this.#diff.expanded(),
+					maxRows,
+					changes:
+						this.#diff.hasChanges() && (this.#diff.expanded() || this.#viewRunActive()) && maxRows > 0
+							? this.#diff.nativeChanges()
+							: [],
+				};
+			},
 			() => {
 				this.#diff.toggle();
 			},
