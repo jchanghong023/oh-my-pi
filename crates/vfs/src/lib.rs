@@ -47,6 +47,7 @@ mod provider;
 mod runtime;
 mod types;
 
+pub mod testing;
 #[cfg(test)]
 mod tests;
 

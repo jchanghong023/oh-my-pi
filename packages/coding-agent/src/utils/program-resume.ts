@@ -11,13 +11,18 @@
  * Per protocol:
  * - User-initiated quit (`shutdown()`) sends `clear=1` so the exited session
  *   is not brought back on the next terminal restart.
+ * - A launcher that wraps omp passes `--resume-prefix '<json argv array>'`; the report then
+ *   starts with those words and leaves the flag out. Only the launcher writes omp's argv, so
+ *   no source check is needed. The terminal replays `<prefix…> omp --restore <file> …`
+ *   without the flag, so the wrapper adds `--resume-prefix` itself each time it starts omp,
+ *   the replayed start included.
  * - SIGHUP, SIGTERM, terminal loss, and crashes do NOT send `clear=1`.
  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
  *   timestamp.
  */
 import * as path from "node:path";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
-import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { getActiveProfile, isTerminalHeadless, logger } from "@oh-my-pi/pi-utils";
 import { restartArgv } from "../cli/flag-tables";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 
@@ -65,39 +70,75 @@ const runtime: {
 	active: boolean;
 	/** Latched at teardown so late callbacks cannot write into the parent shell. */
 	disposed: boolean;
+	/** True once a rejected `--resume-prefix` was logged; every report rebuild parses it again. */
+	prefixWarned: boolean;
 } = {
 	source: undefined,
 	reportedKey: undefined,
 	active: false,
 	disposed: false,
+	prefixWarned: false,
 };
+
+/**
+ * Parse the `--resume-prefix` value: a JSON array of argv words whose first word may start an
+ * OSC 7577 command and none has a control character. Anything else yields `[]`; length is left
+ * to the report size limits.
+ */
+export function parseResumePrefix(raw: string | undefined): string[] {
+	if (raw === undefined) return [];
+	let value: unknown;
+	try {
+		value = JSON.parse(raw);
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(value) || value.length === 0) return [];
+	const words: unknown[] = value;
+	if (!words.every((word): word is string => typeof word === "string" && !hasControlChar(word))) return [];
+	return isValidProgram(words[0]) ? words : [];
+}
 
 /**
  * Build the argv to relaunch/resume omp with its current flags, active profile,
  * current working directory (when `--cwd` was supplied at launch), and optional
  * on-disk `sessionFile` (`--restore`) for OSC 7577 reporting.
+ * With `report`, the launcher's `--resume-prefix` words lead the command and the flag is
+ * left out of the kept flags; otherwise the flag stays in the argv.
  */
 export function buildResumeArgv(
 	sessionFile: string | undefined,
 	cwd: string,
-	options?: { launchArgs?: string[]; baseCmd?: string[] },
+	options?: { launchArgs?: string[]; baseCmd?: string[]; report?: boolean },
 ): string[] {
 	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();
 	const dropped = new Map<string, string>();
+	const flags = restartArgv(
+		launchArgs,
+		{
+			"--cwd": true,
+			...(options?.report ? { "--resume-prefix": true } : undefined),
+			...(activeProfile ? { "--profile": true } : undefined),
+		},
+		dropped,
+	);
+	const rawPrefix = dropped.get("--resume-prefix");
+	const prefix = parseResumePrefix(rawPrefix);
+	if (rawPrefix !== undefined && prefix.length === 0 && !runtime.prefixWarned) {
+		runtime.prefixWarned = true;
+		// The value is left out: it may carry the wrapper's private arguments.
+		logger.warn("Ignoring invalid --resume-prefix; the terminal will restore omp without its launcher", {
+			expected: "JSON array of strings starting with a command name or absolute path, without control characters",
+		});
+	}
 	const cmd = [
+		...prefix,
 		...(options?.baseCmd ?? resolveRestartCmd()),
 		// `--restore <file>` goes directly after the base command so trust rules can match
 		// `<base> --restore <under-pattern>` with kept launch flags following (OSC 7577).
 		...(sessionFile ? ["--restore", path.resolve(sessionFile)] : []),
-		...restartArgv(
-			launchArgs,
-			{
-				"--cwd": true,
-				...(activeProfile ? { "--profile": true } : undefined),
-			},
-			dropped,
-		),
+		...flags,
 	];
 	if (dropped.get("--cwd")) cmd.push("--cwd", path.resolve(cwd));
 	if (activeProfile) cmd.push("--profile", activeProfile);
@@ -189,6 +230,7 @@ export function reportProgramResume(): void {
 	const argv = buildResumeArgv(sessionFile, cwd, {
 		launchArgs: runtime.source.launchArgs?.(),
 		baseCmd: runtime.source.baseCmd?.(),
+		report: true,
 	});
 	const key = JSON.stringify({ argv, cwd });
 	if (key === runtime.reportedKey) return;
@@ -240,4 +282,5 @@ export function resetProgramResumeForTests(): void {
 	runtime.reportedKey = undefined;
 	runtime.active = false;
 	runtime.disposed = false;
+	runtime.prefixWarned = false;
 }

@@ -8,6 +8,7 @@ import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import type { SourceMeta } from "../../capability/types";
 import {
 	analyzeAuthError,
+	applyExaApiKeyEnv,
 	discoverOAuthEndpoints,
 	fetchResourceMetadataScopes,
 	loadAllMCPConfigs,
@@ -1079,10 +1080,14 @@ export class MCPCommandController {
 	async #connectEnabledMCPServer(name: string): Promise<void> {
 		const manager = this.#ctx.mcpManager;
 		if (!manager) return;
-		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
+		const { configs, sources, exaApiKeys } = await loadAllMCPConfigs(getProjectDir(), {
+			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
+			settings: this.#ctx.settings,
+			authStorage: this.#ctx.session.modelRegistry.authStorage,
 		});
+		applyExaApiKeyEnv(exaApiKeys);
 		const config = configs[name];
 		if (!config) {
 			await this.#ctx.session.refreshMCPTools(manager.getTools());
@@ -1121,6 +1126,7 @@ export class MCPCommandController {
 			}),
 			extensionRoots: session.effectiveExtensionRoots,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
+			settings: this.#ctx.settings,
 		});
 		this.#showMCPConnectionErrors(result.errors);
 	}
