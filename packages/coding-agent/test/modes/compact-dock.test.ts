@@ -901,6 +901,7 @@ describe("CompactDock lifecycle", () => {
 		expect(roles).toContain("omp.compact.summary");
 		expect(roles).toContain("omp.compact.action");
 		expect(roles).toContain("omp.compact.row");
+		expect(roles).not.toContain("omp.compact.history.toggle");
 		const texts = treeText(nodes);
 		expect(texts).toContain("Inspecting the compact state.");
 		expect(texts).toContain("echo native");
@@ -1009,30 +1010,6 @@ describe("CompactDock lifecycle", () => {
 		const cappedRows = Number.parseInt(max?.h ?? "", 10);
 		expect(cappedRows).toBeGreaterThan(0);
 		expect(cappedRows).toBeLessThan(context.shell.size().rows);
-	});
-
-	it("browses compact tool history from native Tern buttons", async () => {
-		const { context } = makeDock({});
-		for (let index = 0; index < 6; index++) finish(presentTool(context, "bash", { command: `echo ${index}` }));
-		await using ui = await nativeShell(context.shell);
-		const compact = () => walk(ui.tree(ui.node("col", "native").id));
-		const button = (role: string) => compact().find(node => node.p?.role === role);
-		const toggle = button("omp.compact.history.toggle");
-		expect(nativeProps(toggle).text).toBe("查看工具记录");
-		ui.send({ ev: "action", sf: ui.sf, id: toggle!.id, act: "compact.history.toggle" });
-		await Promise.resolve();
-		expect(treeText(compact())).toContain("工具 1/2");
-		expect(compact().filter(node => node.p?.role === "omp.compact.row")).toHaveLength(4);
-		const next = button("omp.compact.history.next");
-		ui.send({ ev: "action", sf: ui.sf, id: next!.id, act: "compact.history.next" });
-		await Promise.resolve();
-		expect(treeText(compact())).toContain("工具 2/2");
-		expect(compact().filter(node => node.p?.role === "omp.compact.row")).toHaveLength(2);
-		const back = button("omp.compact.history.toggle");
-		ui.send({ ev: "action", sf: ui.sf, id: back!.id, act: "compact.history.toggle" });
-		await Promise.resolve();
-		expect(nativeProps(button("omp.compact.history.toggle")).text).toBe("查看工具记录");
-		expect(treeText(compact())).not.toContain("工具 1/2");
 	});
 
 	it("draws native compact writes as Tern code cards without terminal canvas rows", async () => {

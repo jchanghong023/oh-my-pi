@@ -45,16 +45,6 @@ export interface CompactNativeDiffView {
 	readonly maxRows: number;
 }
 
-/** Native tool-history state for compact mode. */
-export interface CompactNativeHistoryView {
-	readonly active: boolean;
-	readonly available: boolean;
-	readonly page: number;
-	readonly last: number;
-}
-
-export type CompactNativeHistoryAction = "compact.history.toggle" | "compact.history.prev" | "compact.history.next";
-
 /** Widest content tag (`cancel`/`failed`), pinned so rows never re-align between frames. */
 const COMPACT_TAG_WIDTH = 6;
 
@@ -219,59 +209,6 @@ function nativeDiffBody(change: CompactNativeDiff) {
 	return undefined;
 }
 
-function nativeHistoryView(model: CompactNativeHistoryView, onAction: (action: CompactNativeHistoryAction) => void) {
-	if (!model.available && !model.active) return undefined;
-	return (
-		<row
-			key="history"
-			role="omp.compact.history"
-			gap="sm"
-			align="center"
-			onAction={act => {
-				if (act === "compact.history.toggle" || act === "compact.history.prev" || act === "compact.history.next")
-					onAction(act);
-			}}
-		>
-			<button
-				key="toggle"
-				role="omp.compact.history.toggle"
-				text={model.active ? "返回当前" : "查看工具记录"}
-				size="sm"
-				variant="quiet"
-				actions={{ click: "compact.history.toggle" }}
-			/>
-			{model.active
-				? [
-						<button
-							key="prev"
-							role="omp.compact.history.prev"
-							text="上一页"
-							size="sm"
-							variant="quiet"
-							disabled={model.page <= 0}
-							actions={{ click: "compact.history.prev" }}
-						/>,
-						<text
-							key="position"
-							role="omp.compact.history.position"
-							spans={[{ t: `工具 ${model.page + 1}/${model.last + 1}`, s: "muted" }]}
-							wrap="none"
-						/>,
-						<button
-							key="next"
-							role="omp.compact.history.next"
-							text="下一页"
-							size="sm"
-							variant="quiet"
-							disabled={model.page >= model.last}
-							actions={{ click: "compact.history.next" }}
-						/>,
-					]
-				: null}
-		</row>
-	);
-}
-
 function nativeDiffView(model: CompactNativeDiffView, onToggle: () => void) {
 	const { changes, expanded, maxRows } = model;
 	if (changes.length === 0) return undefined;
@@ -325,8 +262,6 @@ export function mountCompactDock(
 	head: Accessor<string | undefined>,
 	nativeDiff: () => CompactNativeDiffView,
 	onToggleDiff: () => void,
-	nativeHistory: () => CompactNativeHistoryView,
-	onHistoryAction: (action: CompactNativeHistoryAction) => void,
 ): () => void {
 	const revision = signal(0);
 	const paint = (render: (width: number) => readonly string[]) => (width: number) => {
@@ -345,13 +280,10 @@ export function mountCompactDock(
 							revision();
 							const rows = activity(columns());
 							const model = nativeDiff();
-							const history = nativeHistory();
-							if (rows.length === 0 && model.changes.length === 0 && !history.available && !history.active)
-								return undefined;
+							if (rows.length === 0 && model.changes.length === 0) return undefined;
 							return (
 								<col key="native" gap="xs" role="omp.compact">
 									{nativeActivityRows(rows, onInterrupt)}
-									{nativeHistoryView(history, onHistoryAction)}
 									{nativeDiffView(model, onToggleDiff)}
 								</col>
 							);

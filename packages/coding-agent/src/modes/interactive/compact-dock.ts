@@ -512,21 +512,6 @@ export class CompactDock {
 			() => {
 				this.#diff.toggle();
 			},
-			() => {
-				const page = this.#historyPage();
-				if (page !== undefined) return { active: true, available: true, page, last: this.#lastPage };
-				return {
-					active: false,
-					available: this.#toolRows().frozen.length > 0,
-					page: 0,
-					last: 0,
-				};
-			},
-			action => {
-				if (action === "compact.history.toggle") this.toggleHistory();
-				else if (action === "compact.history.prev") this.pageHistory(-1);
-				else this.pageHistory(1);
-			},
 		);
 		this.invalidate = repaint;
 		this.#syncJobs();
