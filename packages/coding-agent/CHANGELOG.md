@@ -132,6 +132,7 @@
 
 ### Fixed
 
+- On Windows, `bun run devNoRust` now uses the native addon embedded in the installed OMP executable even when several builds share a release version.
 - On Windows, automatic remote-debugging confirmation works when the default Edge or Chrome browser opens its prompt while another app has keyboard focus.
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.
 - Live Bash progress no longer resends an unchanged frame after a stale revision read.
@@ -378,7 +379,7 @@
 - In company intranet mode, `OMP_COMPANY_EMBEDDING_API_URL` and `OMP_COMPANY_EMBEDDING_API_KEY` supply defaults only when Mnemopi memory and embeddings are enabled and no explicit embedding settings are supplied. Explicit settings take precedence; if the company defaults are unavailable and embeddings are otherwise unconfigured, the local multilingual model remains the default.
 - CodeAgent reports raw stream events to request diagnostics, so the waiting indicator clears when thinking or output starts.
 - Public Spotlight uses `STENCIL_CLOUD_API_KEY` or cloud OAuth; custom gateways continue to use `STENCIL_API_KEY`.
-- Ascend requests use verified HTTPS.
+- Ascend model discovery and chat use the same proxy, certificate and redirect settings as other OpenAI-compatible providers.
 - Browser Act refuses stale targets after a tab navigates or another snapshot replaces the judged snapshot.
 - Waiting for a download honors Chrome's existing settings. With Chrome relay connected, you can explicitly allow multiple downloads for a site when the extension has permission. On macOS, Accessibility access lets OMP list and answer Chrome popups over visible or relayed tabs.
 - With linked ancestors, LSP rename reports that the link moved rather than its target.

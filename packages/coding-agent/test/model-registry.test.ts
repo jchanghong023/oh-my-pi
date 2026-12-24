@@ -193,7 +193,7 @@ describe("ModelRegistry", () => {
 	});
 
 	test.skipIf(process.platform !== "win32")(
-		"Ascend requires login and follows the authenticated roster without a proxy",
+		"Ascend requires login and respects provider proxy and NO_PROXY during discovery",
 		async () => {
 			const restore = clearEnv(["OMP_OFFLINE", "ASCEND_API_KEY", "PI_PROXY_ASCEND", "NO_PROXY", "no_proxy"]);
 			try {
@@ -215,14 +215,14 @@ describe("ModelRegistry", () => {
 				expect(requests).toHaveLength(0);
 				await authStorage.oauth.login("ascend", { onAuth: () => {}, onPrompt: async () => "synthetic-credential" });
 				await registry.refreshProvider("ascend", "online");
-				expect(requests[0]).toMatchObject({ proxy: false, redirect: "error" });
+				expect(requests[0]).toMatchObject({ proxy: "http://proxy.invalid:8080" });
 				expect(new Headers(requests[0]?.headers).get("authorization")).toBe("Bearer synthetic-credential");
 				const selected = resolveSessionModelSelector(registry, "ascend/qwen4-35b-a3b");
 				expect(selected?.model).toMatchObject({ api: "openai-completions", input: ["text", "image"] });
 				Bun.env.NO_PROXY = ".huawei.com,.localhost,internal.example";
 				ids = ["next-model"];
 				await registry.refreshProvider("ascend", "online");
-				expect(requests.at(-1)).toMatchObject({ proxy: false });
+				expect(requests.at(-1)).not.toHaveProperty("proxy");
 				expect(Bun.env.NO_PROXY).toBe(".huawei.com,.localhost,internal.example");
 				expect(providerModels(registry, "ascend").map(model => model.id)).toEqual(ids);
 				await authStorage.credentials.remove("ascend");

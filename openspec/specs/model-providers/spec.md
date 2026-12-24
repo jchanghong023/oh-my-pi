@@ -44,7 +44,7 @@
 
 #### Scenario: 调用模型
 - **WHEN** 获取列表或发起对话
-- **THEN** 即使已设置系统代理、环境变量代理或 OMP 代理且未配置 `NO_PROXY`，也必须直连 `models.ascend.huawei.com`，不修改其他域名的代理设置。使用 `Authorization: Bearer <API Key>`。对话使用 `openai-completions` 调用 `POST /v1/chat/completions`，支持工具和推理。
+- **THEN** 模型发现和聊天请求使用项目通用的代理、证书校验和重定向规则。Ascend 不单独指定代理或修改 `NO_PROXY`。使用 `Authorization: Bearer <API Key>`。对话使用 `openai-completions` 调用 `POST /v1/chat/completions`，支持工具和推理。
 - **WHEN** 选择任意 Ascend 型号
 - **THEN** 上下文为 200000，最大输出为 32768。Qwen 全系支持文本和图片，其余默认仅文本。`qwen4-35b-a3b` 的图文请求与手动设置 `baseUrl=https://models.ascend.huawei.com/v1`、`api=openai-completions`、`authHeader=true` 的行为一致。
 

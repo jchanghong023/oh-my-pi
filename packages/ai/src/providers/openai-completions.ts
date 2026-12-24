@@ -78,7 +78,6 @@ import {
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
-import { transportFetch } from "../utils/transport-fetch";
 import {
 	adaptSchemaForStrict,
 	findStrictToolSchemaViolation,
@@ -1078,10 +1077,7 @@ const streamOpenAICompletionsOnce = (
 						maxRetryDelayMs: options?.maxRetryDelayMs,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(
-								model.provider === "ascend" ? transportFetch(model, options?.fetch) : (options?.fetch ?? fetch),
-								model,
-							),
+							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,

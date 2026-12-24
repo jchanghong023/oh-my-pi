@@ -78,30 +78,16 @@ it("allows only the configured company origin, without URL credentials or redire
 	expect(send).toHaveBeenCalledTimes(1);
 });
 
-it("requires verified HTTPS for Ascend before dispatch and keeps TLS enabled despite relaxed runtime defaults", async () => {
+it("Ascend chat preserves the caller's proxy like other OpenAI-compatible requests", async () => {
 	const model = modelFixture({
 		id: "chat",
 		api: "openai-completions",
 		provider: "ascend",
-		baseUrl: "https://models.ascend.huawei.com",
+		baseUrl: "https://models.ascend.huawei.com/v1",
 	});
 	const send = mock(async (_input: string | URL | Request, _init?: RequestInit) => new Response("ok"));
-	const plaintext = { ...model, baseUrl: "http://models.ascend.huawei.com" };
-	await expect(transportFetch(plaintext, send)("http://models.ascend.huawei.com/v1/chat/completions")).rejects.toThrow(
-		"requires an HTTPS endpoint",
-	);
-	expect(send).not.toHaveBeenCalled();
-
-	await transportFetch(model, send)("https://models.ascend.huawei.com/v1/chat/completions", {
-		method: "POST",
-		tls: { rejectUnauthorized: false },
-	} as RequestInit);
-	expect(send).toHaveBeenCalledWith(
-		"https://models.ascend.huawei.com/v1/chat/completions",
-		expect.objectContaining({
-			proxy: false,
-			tls: { rejectUnauthorized: true, serverName: "models.ascend.huawei.com" },
-			redirect: "error",
-		}),
-	);
+	const url = `${model.baseUrl}/chat/completions`;
+	const init = { method: "POST", proxy: "http://proxy.invalid:8080", redirect: "manual" } as const;
+	await transportFetch(model, send)(url, init);
+	expect(send).toHaveBeenCalledWith(url, expect.objectContaining(init));
 });

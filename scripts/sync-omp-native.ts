@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { pathExists } from "@oh-my-pi/pi-utils/fs-error";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { initLoaderContext, loadNative, nativeAddonStatus } from "../packages/natives/native/loader-state.js";
 import { containsLegacyVersionSentinel, containsVersionStamp } from "../packages/natives/native/version-sentinel.js";
 
@@ -8,37 +9,69 @@ if (process.platform !== "win32") throw new Error("devNoRust 仅支持 Windows�
 
 const { nativeDir, versionedDir, addonFilename, packageVersion } = initLoaderContext();
 const dest = path.join(nativeDir, addonFilename);
-const omp = Bun.which("omp.exe");
-const installDir = Bun.env.PI_INSTALL_DIR || (omp ? path.dirname(omp) : path.join(Bun.env.LOCALAPPDATA!, "omp"));
-const dirs = [installDir, versionedDir];
-if (await pathExists(versionedDir)) {
-	for (const entry of await fs.readdir(versionedDir, { withFileTypes: true })) {
-		if (entry.isDirectory() && entry.name.startsWith("embedded-")) dirs.push(path.join(versionedDir, entry.name));
-	}
-}
-
+const omp = Bun.env.PI_INSTALL_DIR
+	? path.resolve(Bun.env.PI_INSTALL_DIR, "omp.exe")
+	: (Bun.which("omp.exe") ?? path.join(Bun.env.LOCALAPPDATA!, "omp", "omp.exe"));
+const installDir = path.dirname(omp);
 const names = [addonFilename];
 if (process.arch === "x64") names.push("pi_natives.win32-x64-baseline.node", "pi_natives.win32-x64-modern.node");
-let source: string | undefined;
-let addon: Buffer | undefined;
-for (const dir of dirs) {
-	for (const name of names) {
-		const file = path.join(dir, name);
-		if (!(await pathExists(file))) continue;
-		const bytes = await fs.readFile(file);
-		if (!containsVersionStamp(bytes, packageVersion) && !containsLegacyVersionSentinel(bytes, packageVersion))
-			continue;
-		if (addon && !addon.equals(bytes)) throw new Error(`找到不同的同版本插件，请确认来源：\n${source}\n${file}`);
-		source = file;
-		addon = bytes;
+
+async function findAddon(dirs: string[]): Promise<Buffer | undefined> {
+	let addon: Buffer | undefined;
+	for (const dir of dirs) {
+		for (const name of names) {
+			const file = path.join(dir, name);
+			if (!(await pathExists(file))) continue;
+			const bytes = await fs.readFile(file);
+			if (!containsVersionStamp(bytes, packageVersion) && !containsLegacyVersionSentinel(bytes, packageVersion))
+				continue;
+			if (addon && !addon.equals(bytes)) throw new Error(`无法确定安装版插件，请检查 PI_INSTALL_DIR 和 ${omp}。`);
+			addon = bytes;
+		}
 	}
+	return addon;
 }
 
+async function installedAddon(): Promise<Buffer | undefined> {
+	const installed = await pathExists(omp);
+	// Fork releases can share a version. Let the active executable extract its own
+	// build, without inheriting or pruning any other build's embedded-* cache.
+	await using temp = await TempDir.create("omp-native-");
+	if (installed) {
+		console.log(`使用安装版：${omp}`);
+		const result = Bun.spawnSync([omp, "grep", "pi-natives", path.join(nativeDir, "..", "package.json")], {
+			env: { ...process.env, PI_NATIVES_DIR: temp.absolute() },
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+		});
+		if (!result.success) throw new Error(`安装版无法加载原生插件：${omp}\n${result.stderr.toString()}`);
+	}
+	const root = installed ? temp.join(packageVersion) : versionedDir;
+	if (await pathExists(root)) {
+		const entries = await fs.readdir(root, { withFileTypes: true });
+		const dirs = entries
+			.filter(entry => entry.isDirectory() && entry.name.startsWith("embedded-"))
+			.map(entry => path.join(root, entry.name));
+		const embedded = await findAddon(dirs);
+		if (embedded) {
+			const hash = Bun.hash.xxHash64(embedded).toString(16).padStart(16, "0");
+			if (!dirs.includes(path.join(root, `embedded-${hash}`)))
+				throw new Error(`原生插件内容与构建标识不符：${root}`);
+			console.log(`原生插件构建：${hash}`);
+			return embedded;
+		}
+	}
+	// Unbundled installations can ship the addon next to the executable.
+	const loose = await findAddon(installed ? [installDir] : [installDir, root]);
+	if (!loose && installed)
+		throw new Error(`${omp} 未释放匹配的 ${addonFilename}，请检查安装版版本（需要 ${packageVersion}）和架构。`);
+	return loose;
+}
+
+const addon = await installedAddon();
 const existing = await pathExists(dest);
-if (!addon && !existing)
-	throw new Error(
-		`请先运行一次 Windows 安装版 OMP ${packageVersion}，再重试。未找到 ${addonFilename}：${versionedDir}`,
-	);
+if (!addon && !existing) throw new Error(`未找到 ${addonFilename}，请将 PI_INSTALL_DIR 指向安装版 omp.exe 所在目录。`);
 if (addon && (!existing || !addon.equals(await fs.readFile(dest)))) {
 	const temp = `${dest}.tmp.${process.pid}`;
 	try {
@@ -48,7 +81,7 @@ if (addon && (!existing || !addon.equals(await fs.readFile(dest)))) {
 		await fs.rm(temp, { force: true });
 		throw new Error(`无法更新 ${dest}，请关闭占用插件的进程后重试。`, { cause });
 	}
-	console.log(`已同步 ${source}`);
+	console.log("已同步安装版原生插件");
 }
 
 loadNative();

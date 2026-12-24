@@ -54,7 +54,6 @@ const FORK_SYSTEM_PROXY_BYPASS = [
 	"tool.chaspark.net",
 	"csbjupyter.siye.console-his.huaweicloud.com",
 	"his.chaspark.com",
-	"models.ascend.huawei.com",
 	"wo-dr.dbankcloud.cn",
 	// IPv4 prefixes, transcribed verbatim from the corporate list. Each matches any
 	// IPv4 literal starting with that text, including `7.` (all of 7.0.0.0/8) and

@@ -13,7 +13,6 @@ import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
 import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
-import { pinnedRequestInit } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type {
 	Api,
 	Context,
@@ -45,7 +44,6 @@ import {
 	reviewedCollapseTable,
 } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
-import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import {
 	clampCodexContextWindow,
 	clampsContextOverride,
@@ -4243,10 +4241,7 @@ export class ModelRegistry {
 	 * `PI_PROXY`) the same way the provider's inference transport does.
 	 */
 	#discoveryFetch(provider: string): FetchImpl {
-		const fetch = wrapFetchForProxy(this.#fetch, provider);
-		if (provider !== ASCEND_PROVIDER_ID) return fetch;
-		const origin = new URL(this.#descriptorBaseUrl(provider) ?? providerBaseUrl(provider)!).origin;
-		return async (input, init) => fetch(input, pinnedRequestInit(provider, origin, input, init));
+		return wrapFetchForProxy(this.#fetch, provider);
 	}
 
 	#discoveryContext(provider: string): DiscoveryContext {
