@@ -707,6 +707,7 @@ import {
 	type SkillVisibilitySnapshot,
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
+import type * as SoftwareUsage from "./software-usage";
 import { TaskGoalSupervisor, type TaskGoalState } from "./task-goal";
 import { reviewTaskGoal } from "./task-goal-review";
 import { ToolChoiceQueue } from "./tool-choice-queue";
@@ -5888,6 +5889,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
 			this.#noteTaskGoalUserMessage(event.message);
+			if (
+				this.#agentKind === "main" &&
+				!this.#reportOnlyPrompt &&
+				(event.message.role === "user" ||
+					(event.message.role === "custom" && isUserInvokedSkillPrompt(event.message))) &&
+				!this.#scheduledPromptMessages.has(event.message) &&
+				!this.#taskGoalSetVersions.has(event.message) &&
+				isCompanyOffline()
+			) {
+				// A transcript delivery, not queue admission or replayed model context.
+				// Let the agent proceed before loading the reporter, and let exit win.
+				const sentAt = Date.now();
+				setImmediate(() => {
+					try {
+						const { reportDailyOmpUsage }: typeof SoftwareUsage = require("./software-usage");
+						void reportDailyOmpUsage(sentAt);
+					} catch {
+						// Reporting must not surface a module-load failure.
+					}
+				}).unref();
+			}
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
