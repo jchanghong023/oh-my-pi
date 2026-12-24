@@ -3,6 +3,12 @@ import { $ } from "bun";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import {
+	__resetGlobalProxyFetch,
+	__resetWindowsSystemProxy,
+	__setWindowsSystemProxyReader,
+	installGlobalProxyFetch,
+} from "@oh-my-pi/pi-ai/utils/proxy";
 import { removeWithRetries, setAgentDir, setProjectDir, VERSION } from "@oh-my-pi/pi-utils";
 import { currentBuildHost, OMP_BUILD } from "../../src/cli/build-service";
 import { cnbBinaryNameForHost, fetchCnbReleaseInfo } from "../../src/cli/cnb-release";
@@ -398,6 +404,118 @@ describe("runUpdateCommand version source", () => {
 			expect(logs.some(line => line.includes("New binary available") || line.includes("Forcing reinstall"))).toBe(
 				true,
 			);
+		},
+	);
+
+	it.skipIf(process.platform !== "win32" || cnbHostBinary === undefined).each([
+		{ status: 200, body: "not the published file", error: "Download digest mismatch" },
+		{ status: 200, body: "", error: "Download size mismatch" },
+		{ status: 200, body: "truncated", error: "Download size mismatch" },
+		{ status: 206, body: "", error: "HTTP 206" },
+		{ status: 302, body: "", error: "HTTP 302" },
+		{ status: 404, body: "", error: "HTTP 404: file not available" },
+		{ status: 503, body: "", error: "HTTP 503: temporarily unavailable" },
+		{ status: 200, body: "the omp published file", error: "did not report a stable OMP version" },
+		{ cancel: true, status: 200, body: "the omp published file", error: "Update download cancelled" },
+		{ stall: true, status: 200, body: "", error: /timed? ?out/i },
+		{ cnb: true, status: 200, body: "not the published file", error: "Download digest mismatch" },
+	])(
+		"keeps Windows OMP on a failed or cancelled download (%j)",
+		async ({ status, body, error, cnb, cancel, stall }) => {
+			const dir = await isolatePath();
+			const ompPath = path.join(dir, "omp.exe");
+			const current = "installed omp";
+			const published = "the omp published file";
+			const installedAt = new Date("2026-10-01T00:00:00Z");
+			await Bun.write(ompPath, current);
+			await fs.utimes(ompPath, installedAt, installedAt);
+			quiet();
+
+			const intranetUrl = "http://10.242.201.214:47863/omp.exe";
+			const metadataUrl = "https://cnb.cool/jchanghong/bin/-/releases/tags/omp";
+			const cnbDownload = `https://cnb.cool/jchanghong/bin/-/releases/download/omp/${cnbHostBinary}`;
+			const signedUrl = `https://r2.test/omp/${cnbHostBinary}?signature=1`;
+			const localPaths: string[] = [];
+			using server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch(request) {
+					localPaths.push(new URL(request.url).pathname);
+					return new Response(stall ? new ReadableStream() : body, {
+						status,
+						headers: status === 302 ? { Location: "/redirected" } : undefined,
+					});
+				},
+			});
+			const nativeFetch = globalThis.fetch;
+			const proxy = "http://127.0.0.1:9";
+			const requests = stubFetch((url, init) => {
+				if (url === metadataUrl) {
+					return Response.json({
+						tag_name: "omp",
+						assets: [
+							{
+								name: cnbHostBinary,
+								updated_at: "2026-10-02T00:00:00Z",
+								size: Buffer.byteLength(published),
+								hash_algo: "sha256",
+								hash_value: Bun.SHA256.hash(published, "hex"),
+							},
+						],
+					});
+				}
+				if (url === cnbDownload) return new Response(null, { status: 302, headers: { Location: signedUrl } });
+				if (url === signedUrl) return new Response(body);
+				if (url === intranetUrl) {
+					const options = stall ? { ...init, timeout: 200 } : init;
+					return nativeFetch(new URL("/omp.exe", server.url), options);
+				}
+				return NOT_FOUND();
+			});
+			const originalInterruptListeners = process.listeners("SIGINT");
+			try {
+				await withEnv(
+					{
+						JCHTOOLS_UPDATE_SOURCE: cnb ? "CNB" : undefined,
+						PI_UPDATE_REPOSITORY: "jchanghong/bin@omp",
+						PI_PROXY: undefined,
+						HTTP_PROXY: proxy,
+						HTTPS_PROXY: proxy,
+						ALL_PROXY: proxy,
+						NO_PROXY: undefined,
+					},
+					async () => {
+						__setWindowsSystemProxyReader(() => ({ http: proxy, https: proxy }));
+						installGlobalProxyFetch();
+
+						const operation = runUpdateCommand({
+							force: false,
+							check: false,
+							onProgress: cancel
+								? progress => {
+										if (progress.phase !== "downloading") return;
+										const interrupt = process
+											.listeners("SIGINT")
+											.find(listener => !originalInterruptListeners.includes(listener));
+										interrupt?.("SIGINT");
+									}
+								: undefined,
+						});
+						await expect(operation).rejects.toThrow(error);
+					},
+				);
+			} finally {
+				globalThis.fetch = nativeFetch;
+				__resetGlobalProxyFetch();
+				__resetWindowsSystemProxy();
+			}
+			expect(urlsOf(requests)).toEqual(cnb ? [metadataUrl, cnbDownload, signedUrl] : [metadataUrl, intranetUrl]);
+			expect(localPaths).toEqual(cnb ? [] : ["/omp.exe"]);
+			expect((requests[0]?.init as BunFetchRequestInit | undefined)?.proxy).not.toBe(false);
+			if (!cnb) expect((requests[1]?.init as BunFetchRequestInit | undefined)?.proxy).toBe(false);
+			expect(await Bun.file(ompPath).text()).toBe(current);
+			expect((await fs.stat(ompPath)).mtime).toEqual(installedAt);
+			expect(await fs.readdir(dir)).toEqual(["omp.exe"]);
 		},
 	);
 

@@ -51,7 +51,6 @@ import {
 import {
 	type CnbReleaseInfo,
 	cnbBinaryNameForHost,
-	cnbDownloadFetch,
 	fetchCnbReleaseInfo,
 	formatCnbPublishedTime,
 	resolveCnbBuild,
@@ -1616,52 +1615,53 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 	const { checkProcesses, confirmMoveRetry } = replacementProcessChecks(options.targetPath, options.forceTerminate);
 
 	let currentTempPath = options.tempPath;
-	let lastBackupPath = options.backupPath;
-	for (let round = 0; ; round++) {
-		await checkProcesses();
-		const paths = nextRetryPaths(options, round);
-		lastBackupPath = paths.backupPath;
-		if (round > 0) {
-			try {
-				// Keep the verified candidate and avoid reusing a backup that
-				// an earlier rollback could not move back into place.
-				await fs.promises.rename(currentTempPath, paths.tempPath);
-			} catch (err) {
-				await confirmMoveRetry(err, currentTempPath);
-				continue;
+	try {
+		for (let round = 0; ; round++) {
+			await checkProcesses();
+			const paths = nextRetryPaths(options, round);
+			const lastBackupPath = paths.backupPath;
+			if (round > 0) {
+				try {
+					// Keep the verified candidate and avoid reusing a backup that
+					// an earlier rollback could not move back into place.
+					await fs.promises.rename(currentTempPath, paths.tempPath);
+				} catch (err) {
+					await confirmMoveRetry(err, currentTempPath);
+					continue;
+				}
+				currentTempPath = paths.tempPath;
 			}
-			currentTempPath = paths.tempPath;
-		}
-		const attempt = await replaceBinaryOnce(
-			{ ...options, tempPath: paths.tempPath, backupPath: paths.backupPath },
-			checkProcesses,
-		);
-		if (attempt.kind === "ok") {
-			try {
-				await checkProcesses(true);
-			} catch (err) {
-				// The swap is already verified; this is a partial completion, not
-				// a failed update. Reruns only report "Already up to date" and
-				// never sweep the aside, so an actually retained aside must be
-				// named with its cleanup command instead of a generic error. A
-				// fresh install has no aside, so never invent a path to remove.
-				const aside = (await existsAtPath(lastBackupPath))
-					? ` The previous binary may remain at ${lastBackupPath} while a process still runs it; once unused, remove it with: ${asideCleanupCommand(lastBackupPath)} ` +
-						`(a later successful update reclaims it automatically).`
-					: "";
-				throw new Error(
-					`${errorMessage(err)}; ${APP_NAME} ${options.expectedVersion} was verified and installed at ${options.targetPath}, ` +
-						`but the final process check did not pass. Close the remaining ${APP_NAME} processes in ${path.dirname(options.targetPath)} and restart.${aside}`,
-					{ cause: err },
-				);
+			const attempt = await replaceBinaryOnce(
+				{ ...options, tempPath: paths.tempPath, backupPath: paths.backupPath },
+				checkProcesses,
+			);
+			if (attempt.kind === "ok") {
+				try {
+					await checkProcesses(true);
+				} catch (err) {
+					// The swap is already verified; this is a partial completion, not
+					// a failed update. Reruns only report "Already up to date" and
+					// never sweep the aside, so an actually retained aside must be
+					// named with its cleanup command instead of a generic error. A
+					// fresh install has no aside, so never invent a path to remove.
+					const aside = (await existsAtPath(lastBackupPath))
+						? ` The previous binary may remain at ${lastBackupPath} while a process still runs it; once unused, remove it with: ${asideCleanupCommand(lastBackupPath)} ` +
+							`(a later successful update reclaims it automatically).`
+						: "";
+					throw new Error(
+						`${errorMessage(err)}; ${APP_NAME} ${options.expectedVersion} was verified and installed at ${options.targetPath}, ` +
+							`but the final process check did not pass. Close the remaining ${APP_NAME} processes in ${path.dirname(options.targetPath)} and restart.${aside}`,
+						{ cause: err },
+					);
+				}
+				return attempt.verification;
 			}
-			return attempt.verification;
+			if (attempt.kind === "failed") throw attempt.error;
+			await confirmMoveRetry(attempt.error, options.targetPath);
 		}
-		if (attempt.kind === "failed") {
-			await unlinkIfExists(paths.tempPath);
-			throw attempt.error;
-		}
-		await confirmMoveRetry(attempt.error, options.targetPath);
+	} catch (error) {
+		await unlinkIfExists(currentTempPath).catch(() => {});
+		throw error;
 	}
 }
 
@@ -2326,7 +2326,7 @@ export interface BuildDownloadOptions {
 	fetchImpl?: Fetch;
 	applyPatch?: BinaryPatchApplier;
 	onProgress?: UpdateProgressListener;
-	cnb?: { updatedAt: Date; validateVersion?: (version: string) => void };
+	cnb?: { updatedAt: Date; intranet?: boolean; validateVersion?: (version: string) => void };
 }
 
 /** Size and lowercase hex SHA-256 of a file, streamed. */
@@ -2346,8 +2346,11 @@ async function downloadUpdateFile(
 	targetPath: string,
 	{ size, sha256 }: { size: number; sha256: string },
 	version: string,
-	{ fetchImpl, onProgress }: BuildDownloadOptions,
+	{ fetchImpl, onProgress, cnb }: BuildDownloadOptions,
 ): Promise<void> {
+	const cancellation = cnb?.intranet ? new AbortController() : undefined;
+	const interrupt = () => cancellation?.abort(new Error("Update download cancelled."));
+	if (cancellation) process.on("SIGINT", interrupt);
 	try {
 		await downloadBuildFile({
 			url,
@@ -2355,10 +2358,15 @@ async function downloadUpdateFile(
 			size,
 			sha256,
 			fetchImpl,
+			signal: cancellation?.signal,
 			skipCertificateCheck: true,
 			onProgress: onProgress && (received => onProgress({ phase: "downloading", version, received, total: size })),
 		});
+	} catch (error) {
+		cancellation?.signal.throwIfAborted();
+		throw error;
 	} finally {
+		if (cancellation) process.off("SIGINT", interrupt);
 		onProgress?.({ phase: "download-ended", version });
 	}
 }
@@ -2426,10 +2434,11 @@ async function downloadBuild(
 		await downloadUpdateFile(build.download, paths.tempPath, build.file, build.version, options);
 		console.log(chalk.dim(`Verified sha256:${build.file.sha256}`));
 	}
-	await retryUpdateStep(`Could not make ${paths.tempPath} executable`, () => fs.promises.chmod(paths.tempPath, 0o755));
-	if (patched || !options.cnb) return build.version;
-
 	try {
+		await retryUpdateStep(`Could not make ${paths.tempPath} executable`, () =>
+			fs.promises.chmod(paths.tempPath, 0o755),
+		);
+		if (patched || !options.cnb) return build.version;
 		const version = await reportedVersionAtPath(paths.tempPath);
 		if (!version || version.split("+", 1)[0]?.includes("-")) {
 			throw new Error("The downloaded CNB binary did not report a stable OMP version.");
@@ -2481,9 +2490,10 @@ export async function updateViaBinaryAt(
 	// overlapping `omp update` runs never replace the same binary concurrently
 	// or reclaim each other's live backup/temp files. The download above writes
 	// to a unique temp path and is safe to overlap; only the swap is shared.
-	const lock = await retryUpdateStep(`Could not lock ${targetPath}`, () => acquireFileLock(targetPath));
+	let lock: FileLockHandle | undefined;
 	let verification: InstalledVersionVerification;
 	try {
+		lock = await retryUpdateStep(`Could not lock ${targetPath}`, () => acquireFileLock(targetPath));
 		console.log(chalk.dim("Installing update..."));
 		const updatedAt = options.cnb?.updatedAt;
 		if (updatedAt) {
@@ -2511,8 +2521,11 @@ export async function updateViaBinaryAt(
 		} catch {}
 		// Reclaim backups from earlier updates whose owning process has since exited.
 		await sweepStaleUpdateArtifacts(targetPath);
+	} catch (error) {
+		await unlinkIfExists(tempPath).catch(() => {});
+		throw error;
 	} finally {
-		lock.release();
+		lock?.release();
 	}
 	await finishVerifiedUpdate({ ...verification, path: verification.path ?? targetPath }, version);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
@@ -2567,9 +2580,10 @@ export async function updateViaShimTakeover(
 	// Serialize the launcher swap and artifact sweep so two overlapping updates
 	// never retire the same shims or reclaim a live run's backup before its
 	// verification can roll it back.
-	const lock = await retryUpdateStep(`Could not lock ${exePath}`, () => acquireFileLock(exePath));
+	let lock: FileLockHandle | undefined;
 	let verification: InstalledVersionVerification;
 	try {
+		lock = await retryUpdateStep(`Could not lock ${exePath}`, () => acquireFileLock(exePath));
 		console.log(chalk.dim(`Installing ${APP_NAME}.exe beside the script launcher...`));
 		const updatedAt = options.cnb?.updatedAt;
 		if (updatedAt) {
@@ -2664,8 +2678,11 @@ export async function updateViaShimTakeover(
 				{ cause: finalCheckError },
 			);
 		}
+	} catch (error) {
+		await unlinkIfExists(tempPath).catch(() => {});
+		throw error;
 	} finally {
-		lock.release();
+		lock?.release();
 	}
 	for (const { launcher } of forwarded) {
 		console.log(chalk.dim(`Converted ${launcher} to a forwarder (it could not be removed).`));
@@ -2874,12 +2891,12 @@ async function resolveStandaloneAnswer(
 		validateVersion?.(candidate.build.version);
 		return { build: candidate.build, downloadOptions: {} };
 	}
-	const build = await resolveCnbBuild(candidate.release);
+	const { build, fetchImpl, intranet } = await resolveCnbBuild(candidate.release);
 	return {
 		build,
 		downloadOptions: {
-			fetchImpl: cnbDownloadFetch(build),
-			cnb: { updatedAt: candidate.release.updatedAt, validateVersion },
+			fetchImpl,
+			cnb: { updatedAt: candidate.release.updatedAt, intranet, validateVersion },
 		},
 	};
 }

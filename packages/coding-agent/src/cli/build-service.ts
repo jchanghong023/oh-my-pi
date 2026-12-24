@@ -410,6 +410,7 @@ export interface BuildFileDownloadOptions {
 	/** Lowercase hex SHA-256 the build service answered for the file. */
 	sha256: string;
 	fetchImpl?: Fetch;
+	signal?: AbortSignal;
 	/** OMP binary updates bypass certificate verification and only follow HTTPS redirects. */
 	skipCertificateCheck?: boolean;
 	/** Bytes received so far, after each chunk. */
@@ -449,12 +450,14 @@ async function fetchReleaseDownload(url: string, fetchImpl: Fetch, signal: Abort
  */
 export async function downloadBuildFile(options: BuildFileDownloadOptions): Promise<void> {
 	await unlinkIfExists(options.targetPath);
-	const timeoutMessage = `Timed out downloading ${options.url} after ${BUILD_DOWNLOAD_TIMEOUT_MS / 60_000} minutes`;
+	const timeoutMessage = options.signal
+		? `Timed out downloading ${options.url}`
+		: `Timed out downloading ${options.url} after ${BUILD_DOWNLOAD_TIMEOUT_MS / 60_000} minutes`;
+	const signal = withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS, options.signal);
 
 	let response: Response;
 	try {
 		const fetchImpl = options.fetchImpl ?? fetch;
-		const signal = withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS);
 		response = options.skipCertificateCheck
 			? await fetchReleaseDownload(options.url, fetchImpl, signal)
 			: await fetchImpl(options.url, { redirect: "follow", signal });
@@ -479,7 +482,7 @@ export async function downloadBuildFile(options: BuildFileDownloadOptions): Prom
 	});
 
 	try {
-		await pipeline(response.body, verifier, fs.createWriteStream(options.targetPath, { mode: 0o600 }));
+		await pipeline(response.body, verifier, fs.createWriteStream(options.targetPath, { mode: 0o600 }), { signal });
 		if (size !== options.size) {
 			throw new Error(`Download size mismatch: expected ${options.size} bytes, received ${size}`);
 		}

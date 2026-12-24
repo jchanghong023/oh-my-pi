@@ -78,6 +78,7 @@
 
 ### Changed
 
+- Windows standalone updates still check CNB, but download `omp.exe` directly from the company file server by default and verify it against CNB. With `JCHTOOLS_UPDATE_SOURCE=CNB`, downloads continue to use CNB.
 - OMP defaults to Detailed in Tern’s native interface and Compact in other terminals; an explicit display preference still wins.
 - `bun run cnb` now builds Linux release assets in `Ubuntu-26.04` WSL with Zig while keeping glibc 2.17 compatibility. Windows-only releases still do not need WSL.
 - 紧凑模式下，原生界面在任务结束后自动隐藏文件预览，仍可按 `Ctrl+O` 查看本轮改动。

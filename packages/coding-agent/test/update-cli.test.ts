@@ -1255,13 +1255,16 @@ describe("update-cli binary replacement", () => {
 				running = false;
 			});
 			await withPlatform("win32", async () => {
-				const { result } = await swap(targetPath, "old", true, "", {
+				const { result, tempPath } = await swap(targetPath, "old", true, "", {
 					list: async () => (running ? [processInfo] : []),
 					confirm,
 					terminate,
 				});
 				if (approve) expect((await result).ok).toBe(true);
-				else await expect(result).rejects.toThrow("Update cancelled");
+				else {
+					await expect(result).rejects.toThrow("Update cancelled");
+					expect(await Bun.file(tempPath).exists()).toBe(false);
+				}
 			});
 			expect(confirm).toHaveBeenCalledWith(path.dirname(targetPath), [processInfo]);
 			expect(terminate).toHaveBeenCalledTimes(approve ? 1 : 0);

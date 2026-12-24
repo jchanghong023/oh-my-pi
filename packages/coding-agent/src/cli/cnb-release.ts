@@ -28,6 +28,8 @@ import {
 
 const CNB_MEDIA_TYPE = "application/vnd.cnb.api+json";
 const METADATA_TIMEOUT_MS = 30_000;
+const INTRANET_BINARY_URL = "http://10.242.201.214:47863/omp.exe";
+const INTRANET_DOWNLOAD_IDLE_TIMEOUT_MS = 15_000;
 const CNB_ASSET_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const BEIJING_TIME = new Intl.DateTimeFormat("sv-SE", {
 	timeZone: "Asia/Shanghai",
@@ -108,12 +110,6 @@ export interface CnbReleaseInfo extends CnbReleaseAsset {
 	binaryName: string;
 	/** Public release page URL, safe to print (the signed asset URL is not). */
 	releaseUrl: string;
-}
-
-/** A CNB asset ready for the shared binary installer. */
-export interface CnbBuild extends BuildAnswer {
-	/** Signed HTTPS asset URL; never print it or put it in an error. */
-	downloadUrl: string;
 }
 
 /** Validate the release and require its single asset for this platform. */
@@ -202,10 +198,9 @@ export async function fetchCnbReleaseInfo(binaryName: string, fetchImpl?: Fetch)
 }
 
 /** Resolve the verified asset's short-lived HTTPS download URL. */
-export async function resolveCnbBuild(info: CnbReleaseInfo, fetchImpl?: Fetch): Promise<CnbBuild> {
+async function resolveCnbDownloadUrl(info: CnbReleaseInfo): Promise<string> {
 	const response = await fetchCnbEndpoint(
 		`${info.releaseUrl}/download/${encodeURIComponent(info.tag)}/${info.binaryName}`,
-		fetchImpl,
 	);
 	if (response.status !== 302) {
 		throw new Error(`CNB asset request did not return a download redirect (HTTP ${response.status}).`);
@@ -216,13 +211,7 @@ export async function resolveCnbBuild(info: CnbReleaseInfo, fetchImpl?: Fetch): 
 	if (url.protocol !== "https:" || url.username || url.password) {
 		throw new Error("CNB returned an unsafe download URL.");
 	}
-	return {
-		// The shared download progress uses this label until the verified binary reports its version.
-		version: formatCnbPublishedTime(info.updatedAt),
-		file: { name: info.binaryName, size: info.size, sha256: info.sha256 },
-		download: info.releaseUrl,
-		downloadUrl: url.href,
-	};
+	return url.href;
 }
 
 /**
@@ -230,13 +219,49 @@ export async function resolveCnbBuild(info: CnbReleaseInfo, fetchImpl?: Fetch): 
  * download errors and diagnostics; the shared downloader sees the public
  * release URL, never the short-lived signature.
  */
-export function cnbDownloadFetch(build: CnbBuild, baseFetch: Fetch = fetchCnb): Fetch {
+function cnbDownloadFetch(downloadUrl: string): Fetch {
 	return async (_input, init) => {
 		try {
-			return await baseFetch(build.downloadUrl, { ...init, redirect: "error" });
+			return await fetchCnb(downloadUrl, { ...init, redirect: "error" });
 		} catch (error) {
 			if (isTimeoutError(error)) throw new DOMException("CNB binary download timed out.", "TimeoutError");
 			throw new Error("Could not download the CNB binary.");
 		}
+	};
+}
+
+const intranetDownloadFetch: Fetch = async (input, init) => {
+	const options: BunFetchRequestInit = {
+		...init,
+		proxy: false,
+		redirect: "manual",
+		headers: { "Accept-Encoding": "identity" },
+		decompress: false,
+		timeout: INTRANET_DOWNLOAD_IDLE_TIMEOUT_MS,
+	};
+	const response = await fetch(input, options);
+	if (response.status !== 200) {
+		void response.body?.cancel().catch(() => {});
+		const detail =
+			response.status === 404 ? ": file not available" : response.status === 503 ? ": temporarily unavailable" : "";
+		throw new Error(`Intranet OMP download failed (HTTP ${response.status}${detail}).`);
+	}
+	return response;
+};
+
+/** Change only the payload transport; size and SHA-256 always come from CNB. */
+export async function resolveCnbBuild(
+	info: CnbReleaseInfo,
+): Promise<{ build: BuildAnswer; fetchImpl: Fetch; intranet: boolean }> {
+	const intranet = process.platform === "win32" && process.env.JCHTOOLS_UPDATE_SOURCE !== "CNB";
+	return {
+		build: {
+			// The shared download progress uses this label until the verified binary reports its version.
+			version: formatCnbPublishedTime(info.updatedAt),
+			file: { name: info.binaryName, size: info.size, sha256: info.sha256 },
+			download: intranet ? INTRANET_BINARY_URL : info.releaseUrl,
+		},
+		fetchImpl: intranet ? intranetDownloadFetch : cnbDownloadFetch(await resolveCnbDownloadUrl(info)),
+		intranet,
 	};
 }
