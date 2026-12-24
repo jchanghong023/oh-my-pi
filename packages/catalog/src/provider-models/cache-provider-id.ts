@@ -21,6 +21,7 @@ export interface ModelCacheProviderIdOptions {
 
 const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = {
 	arkanecloud: true,
+	ascend: true,
 	neuralwatt: true,
 	"opencode-go": true,
 	"opencode-zen": true,
@@ -263,6 +264,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "muse-code":
 		case "otari":
 		case "arkanecloud":
+		case "ascend":
 		case "neuralwatt":
 		case "bifrost":
 		case "refuseless":

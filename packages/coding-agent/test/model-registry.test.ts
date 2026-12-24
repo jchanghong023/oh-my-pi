@@ -193,40 +193,60 @@ describe("ModelRegistry", () => {
 	});
 
 	test.skipIf(process.platform !== "win32")(
-		"fork regression: Windows Ascend models can be selected with ASCEND_API_KEY",
+		"Ascend requires login and follows the authenticated roster without a proxy",
 		async () => {
-			const restore = clearEnv(["OMP_OFFLINE", "ASCEND_API_KEY"]);
+			const restore = clearEnv(["OMP_OFFLINE", "ASCEND_API_KEY", "PI_PROXY_ASCEND", "NO_PROXY", "no_proxy"]);
 			try {
-				const registry = create();
-				const selector = "ascend/minimax2.7";
-				expect(resolveSessionModelSelector(registry, selector)).toBeUndefined();
-
-				Bun.env.ASCEND_API_KEY = "synthetic-ascend-key";
-				const selected = resolveSessionModelSelector(registry, selector);
-				expect(selected?.model).toMatchObject({ provider: "ascend", id: "minimax2.7" });
-				if (!selected) throw new Error("Ascend model was not selectable");
-				expect(await registry.getApiKey(selected.model)).toBe("synthetic-ascend-key");
+				Bun.env.ASCEND_API_KEY = "ignored-legacy-key";
+				Bun.env.PI_PROXY_ASCEND = "http://proxy.invalid:8080";
+				__resetProxyCache();
+				let ids = ["qwen4-35b-a3b"];
+				const requests: RequestInit[] = [];
+				const registry = create(undefined, {
+					cacheDbPath: cacheDb,
+					fetch: async (input, init) => {
+						if (String(input) !== "https://models.ascend.huawei.com/v1/models")
+							return new Response(null, { status: 404 });
+						requests.push(init ?? {});
+						return Response.json(listing(...ids));
+					},
+				});
+				await registry.refreshProvider("ascend", "online");
+				expect(requests).toHaveLength(0);
+				await authStorage.oauth.login("ascend", { onAuth: () => {}, onPrompt: async () => "synthetic-credential" });
+				await registry.refreshProvider("ascend", "online");
+				expect(requests[0]).toMatchObject({ proxy: false, redirect: "error" });
+				expect(new Headers(requests[0]?.headers).get("authorization")).toBe("Bearer synthetic-credential");
+				const selected = resolveSessionModelSelector(registry, "ascend/qwen4-35b-a3b");
+				expect(selected?.model).toMatchObject({ api: "openai-completions", input: ["text", "image"] });
+				Bun.env.NO_PROXY = ".huawei.com,.localhost,internal.example";
+				ids = ["next-model"];
+				await registry.refreshProvider("ascend", "online");
+				expect(requests.at(-1)).toMatchObject({ proxy: false });
+				expect(Bun.env.NO_PROXY).toBe(".huawei.com,.localhost,internal.example");
+				expect(providerModels(registry, "ascend").map(model => model.id)).toEqual(ids);
+				await authStorage.credentials.remove("ascend");
+				expect(registry.getAvailableForProviders(new Set(["ascend"]))).toEqual([]);
 			} finally {
+				__resetProxyCache();
 				restore();
 			}
 		},
 	);
 
-	test.skipIf(process.platform !== "win32")(
-		"fork regression: an override-only Ascend provider baseUrl redirects the built-in roster",
-		async () => {
-			const restore = clearEnv(["OMP_OFFLINE", "ASCEND_API_KEY"]);
-			try {
-				const gateway = "https://ascend-gateway.example.com/v1";
-				const registry = create({ ascend: { baseUrl: gateway } }, { cacheDbPath: cacheDb });
-				const rows = registry.getAll().filter(model => model.provider === "ascend");
-				expect(rows.length).toBeGreaterThan(0);
-				expect(new Set(rows.map(model => model.baseUrl))).toEqual(new Set([gateway]));
-			} finally {
-				restore();
-			}
-		},
-	);
+	test.skipIf(process.platform !== "win32")("Ascend uses an overridden endpoint for discovery and chat", async () => {
+		const restore = clearEnv(["OMP_OFFLINE"]);
+		try {
+			const baseUrl = "https://ascend-gateway.example.com/v1";
+			const { fetch } = routes({ [`${baseUrl}/models`]: listing("gateway-model") });
+			authStorage.keys.setRuntime("ascend", "synthetic-credential");
+			const registry = create({ ascend: { baseUrl } }, { cacheDbPath: cacheDb, fetch });
+			await registry.refreshProvider("ascend", "online");
+			expect(registry.find("ascend", "gateway-model")?.baseUrl).toBe(baseUrl);
+		} finally {
+			restore();
+		}
+	});
 
 	async function createFromYaml(providers: Providers): Promise<ModelRegistry> {
 		const modelsPath = path.join(tempDir, "models.yml");

@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- On Windows, use `/login` → **Ascend** to save your API key. `ASCEND_API_KEY` is no longer read. The model picker follows your account’s OpenAI-compatible catalog and supports images on all Qwen models.
 - Same-name skills now have one entry: bundled skills win, then project `.omp`, active profile, default user, Codex, and other sources. Named profiles also load default user skills. Source-prefixed aliases are no longer created.
 - CodeAgent uses `/login` → **CodeAgent** with your employee ID, not Windows registry credentials. If you used `codeagent-local`, sign in again and select `codeagent/deepseek-v4.1-flash-1017`.
 - Runtime logs now use fixed level files such as `error_omp.log` and are written by the connected daemon. Startup errors no longer require a log file: recoverable errors appear in the UI or on stderr, and fatal errors restore the terminal and print redacted diagnostics on stderr. Logs are not buffered for later delivery while disconnected.
@@ -73,7 +74,7 @@
 - Added `/jchime`, `/sketch`, and `/loopn` for input method troubleshooting, draft drawings, and ordered prompt loops.
 - `/task-goal set <objective>` and `/task-goal clear` run in the main Team or Vibe session. Once the agent is idle, an independent supervisor checks the last visible reply against the objective. The first pass completes the goal; missing work triggers follow-up and inconclusive results stay pending.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
-- On Windows, manually select Ascend with `ASCEND_API_KEY`. Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
+- Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 
 ### Changed
 

@@ -101,6 +101,9 @@ export function getOAuthProvider(id: OAuthProviderId): OAuthProviderInterface | 
  * takes the id back: that is the end user's choice.
  */
 export function providerPauseReason(provider: string): string | undefined {
+	if (provider === "ascend" && (process.platform !== "win32" || isCompanyOffline())) {
+		return "Ascend is available only in Windows ordinary mode";
+	}
 	if (customOAuthProviders.has(provider) || unpausedProviders.has(provider)) return undefined;
 	return providerDisabledReason(provider);
 }

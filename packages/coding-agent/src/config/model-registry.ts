@@ -13,6 +13,7 @@ import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
 import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
+import { pinnedRequestInit } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type {
 	Api,
 	Context,
@@ -44,7 +45,7 @@ import {
 	reviewedCollapseTable,
 } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
-import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
+import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import {
 	clampCodexContextWindow,
 	clampsContextOverride,
@@ -610,13 +611,6 @@ export interface ModelRegistryRefreshOptions {
  */
 const RESERVED_MODEL_PROVIDER_IDS = new Set([COMPANY_PROVIDER_ID]);
 const ASCEND_PROVIDER_ID = "ascend";
-
-let ascendRuntimeModels: Model<"anthropic-messages">[] | undefined;
-
-/** KDL-authored Ascend roster, synthesized only in Windows ordinary mode. */
-function getAscendRuntimeModels(): Model<"anthropic-messages">[] {
-	return (ascendRuntimeModels ??= seedModels<"anthropic-messages">(ASCEND_PROVIDER_ID).map(spec => buildModel(spec)));
-}
 
 /**
  * Drop fork-reserved provider sections before any models.yml consumer installs
@@ -1505,6 +1499,7 @@ export class ModelRegistry {
 			if (filter && !filter.has(providerId)) continue;
 			if (!isCredentialScopedModelCacheProvider(providerId)) continue;
 			if (
+				(providerId === ASCEND_PROVIDER_ID && !this.#includesAscend()) ||
 				disabledProviders.has(providerId) ||
 				configuredDiscoveryProviders.has(providerId) ||
 				(providerId !== STENCIL_PROVIDER &&
@@ -2308,18 +2303,6 @@ export class ModelRegistry {
 			) {
 				rows.push(...company);
 			}
-		}
-		if (
-			this.#includesAscend() &&
-			(!providerFilter || this.#providerFilterIncludes(providerFilter, ASCEND_PROVIDER_ID))
-		) {
-			// The KDL endpoint is only the seed default: a models.yml provider
-			// section applies to these runtime rows exactly as it does to bundled
-			// ones, so an override-only section can redirect the built-in roster.
-			const override = this.#providerOverrides.get(ASCEND_PROVIDER_ID);
-			const ascend = getAscendRuntimeModels();
-			const now = Date.now();
-			rows.push(...(override ? ascend.map(model => this.#overriddenBuiltInModel(model, override, now)) : ascend));
 		}
 		return rows;
 	}
@@ -4260,7 +4243,10 @@ export class ModelRegistry {
 	 * `PI_PROXY`) the same way the provider's inference transport does.
 	 */
 	#discoveryFetch(provider: string): FetchImpl {
-		return wrapFetchForProxy(this.#fetch, provider);
+		const fetch = wrapFetchForProxy(this.#fetch, provider);
+		if (provider !== ASCEND_PROVIDER_ID) return fetch;
+		const origin = new URL(this.#descriptorBaseUrl(provider) ?? providerBaseUrl(provider)!).origin;
+		return async (input, init) => fetch(input, pinnedRequestInit(provider, origin, input, init));
 	}
 
 	#discoveryContext(provider: string): DiscoveryContext {
@@ -4605,6 +4591,7 @@ export class ModelRegistry {
 		// the provider's listing API. Descriptors that ignore the override's base
 		// URL would also send the gateway key to the provider itself.
 		const discoverable = (providerId: string): boolean =>
+			(providerId !== ASCEND_PROVIDER_ID || this.#includesAscend()) &&
 			!disabledProviders.has(providerId) &&
 			(this.#runtimeProviderOverrides.get(providerId)?.transport ??
 				this.#providerOverrides.get(providerId)?.transport) !== "pi-native" &&

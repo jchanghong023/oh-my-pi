@@ -803,6 +803,27 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 	};
 }
 
+/** Ascend publishes the account's complete roster, with no bundled fallback. */
+export function ascendModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const baseUrl = config?.baseUrl ?? providerBaseUrl("ascend");
+	if (!baseUrl) throw new Error("Missing Ascend base URL");
+	const apiKey = config?.apiKey;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "ascend",
+		config,
+		baseUrl,
+		apiKey,
+		requireApiKey: true,
+		cacheProviderId: resolveModelCacheProviderId("ascend", { apiKey, baseUrl }),
+		discovery: { throwOnError: true },
+		dynamicModelsAuthoritative: true,
+		withoutBundledReferences: true,
+		skipPublishedEffortLadders: true,
+		mapModel: (_, defaults) => ({ ...defaults, reasoning: true, supportsTools: true }),
+	});
+}
+
 export function createSimpleOpenAICompletionsOptions(
 	providerId: Parameters<typeof getBundledModels>[0],
 	defaultBaseUrl: string,

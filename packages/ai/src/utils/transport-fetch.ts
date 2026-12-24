@@ -1,4 +1,5 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { ConfigurationError } from "../error";
@@ -96,21 +97,7 @@ export function transportFetch(
 		// when the caller aborts; a fetch that ignores the signal would send anyway.
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
-		if (pinnedOrigin !== undefined) {
-			const url = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input);
-			if (url.origin !== pinnedOrigin || url.username || url.password) {
-				throw new ConfigurationError(`${model.provider} requests must stay on the configured origin`);
-			}
-			if (ascend && (url.protocol !== "https:" || (init && "unix" in init && init.unix))) {
-				throw new ConfigurationError("Ascend requires an HTTPS endpoint with a trusted certificate");
-			}
-			// Do not delegate redirect following to a transport that can leave this origin.
-			init = { ...init, redirect: "error" };
-			if (ascend) {
-				const tls = (init as RequestInit & { tls?: { rejectUnauthorized?: boolean; serverName?: string } }).tls;
-				init = { ...init, tls: { ...tls, rejectUnauthorized: true, serverName: url.hostname } } as RequestInit;
-			}
-		}
+		if (pinnedOrigin !== undefined) init = pinnedRequestInit(model.provider, pinnedOrigin, input, init);
 		beforeDispatch?.();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
@@ -126,6 +113,31 @@ export function transportFetch(
 	if (base.preconnect) fetch.preconnect = base.preconnect;
 	fetch[TRANSPORT_FETCH] = true;
 	return fetch;
+}
+
+/** Apply the same origin, TLS and routing rules to the catalog and the chat endpoint. */
+export function pinnedRequestInit(
+	provider: string,
+	origin: string,
+	input: string | URL | Request,
+	init?: RequestInit,
+): RequestInit {
+	const url = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input);
+	if (url.origin !== origin || url.username || url.password) {
+		throw new ConfigurationError(`${provider} requests must stay on the configured origin`);
+	}
+	if (provider !== "ascend") return { ...init, redirect: "error" };
+	if (url.protocol !== "https:" || (init && "unix" in init && init.unix)) {
+		throw new ConfigurationError("Ascend requires an HTTPS endpoint with a trusted certificate");
+	}
+	const tls = (init as (RequestInit & { tls?: { rejectUnauthorized?: boolean; serverName?: string } }) | undefined)
+		?.tls;
+	return {
+		...init,
+		...(url.origin === new URL(providerBaseUrl("ascend")!).origin && { proxy: false }),
+		redirect: "error",
+		tls: { ...tls, rejectUnauthorized: true, serverName: url.hostname },
+	} as RequestInit;
 }
 
 const dispatchOrigins = new Map<string, string>();

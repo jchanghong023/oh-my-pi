@@ -91,6 +91,7 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
  * fallback-only policy below).
  */
 const CREDENTIAL_SCOPED_PROVIDERS = new Set([
+	"ascend",
 	"arkanecloud",
 	"neuralwatt",
 	"devin",

@@ -3435,10 +3435,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// Disable Bun's native ~300s pre-response fetch timeout (#2422): the client arms its own.
 	const fetchOptions: AnthropicFetchOptions = { ...buildClaudeCodeTlsFetchOptions(model, baseUrl), timeout: false };
 	// Compression sits beneath the cch rewriter, which must hash the uncompressed body.
-	const fetchImpl =
-		model.provider === "company" || model.provider === "ascend"
-			? transportFetch(model, args.fetch)
-			: (args.fetch ?? fetch);
+	const fetchImpl = model.provider === "company" ? transportFetch(model, args.fetch) : (args.fetch ?? fetch);
 	const baseFetch = wrapFetchForRequestCompression(fetchImpl, model);
 	// Only OAuth requests carry the CC billing header.
 	const cchFetch = oauthToken ? wrapFetchForCch(baseFetch) : baseFetch;

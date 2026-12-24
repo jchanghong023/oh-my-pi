@@ -35,8 +35,7 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"cloudflare-workers-ai",
 	// User-configured models.yml provider: the NousResearch inference API.
 	"nous",
-	// Fork-owned Ascend intranet lane: a `bundle="never"` seed served by
-	// model-registry.ts `getAscendRuntimeModels()` only in Windows ordinary mode.
+	// Ascend lists account-specific models at runtime only on Windows.
 	"ascend",
 	// Fork-owned intranet lane: a `bundle="never"` seed served by
 	// company-models.ts `getCompanyChatModels()` from the cached Claude endpoint

@@ -1,4 +1,6 @@
 auth "ascend" {
 	name "Ascend"
-	env "ASCEND_API_KEY"
+	login "api-key" {
+		prompt "请输入 Ascend API Key"
+	}
 }

@@ -30,11 +30,23 @@
 
 ### Requirement: Windows Ascend 模型
 
-普通模式 Windows MUST 提供内置 Ascend 模型，以 `ASCEND_API_KEY` 认证；支持文本、推理和工具，部分型号支持图片。
+仅 Windows 普通模式（排除公司内网离线模式和 CodeAgent 通道）MUST 提供内置 `ascend`。不得自动选为默认模型，不得打包到 `models.json`。
 
-#### Scenario: 显式选用 Ascend
-- **WHEN** 用户配置 `ASCEND_API_KEY` 并选择 Ascend 模型
-- **THEN** 可发起该型号支持的请求，图片支持按型号决定。
+#### Scenario: 登录与退出
+- **WHEN** 用户执行 `/login`，选择 Ascend 并输入 API Key
+- **THEN** 持久化凭据，重启复用，无需手写 `models.yml`。不得从 `ASCEND_API_KEY` 读取凭据。
+- **WHEN** 用户通过 `/logout` 退出 Ascend
+- **THEN** 清除保存的凭据，停止使用该凭据访问服务。
+
+#### Scenario: 同步模型列表
+- **WHEN** 登录成功或触发常规模型刷新
+- **THEN** 复用模型发现及缓存机制，通过 `GET https://models.ascend.huawei.com/v1/models` 同步可选型号，以成功返回的列表为准，不保留固定白名单。
+
+#### Scenario: 调用模型
+- **WHEN** 获取列表或发起对话
+- **THEN** 即使已设置系统代理、环境变量代理或 OMP 代理且未配置 `NO_PROXY`，也必须直连 `models.ascend.huawei.com`，不修改其他域名的代理设置。使用 `Authorization: Bearer <API Key>`。对话使用 `openai-completions` 调用 `POST /v1/chat/completions`，支持工具和推理。
+- **WHEN** 选择任意 Ascend 型号
+- **THEN** 上下文为 200000，最大输出为 32768。Qwen 全系支持文本和图片，其余默认仅文本。`qwen4-35b-a3b` 的图文请求与手动设置 `baseUrl=https://models.ascend.huawei.com/v1`、`api=openai-completions`、`authHeader=true` 的行为一致。
 
 ### Requirement: 公司模型认证
 
