@@ -132,7 +132,7 @@
 
 ### Fixed
 
-- On Windows, `bun run devNoRust` now uses the native addon embedded in the installed OMP executable even when several builds share a release version.
+- On Windows, `bun run devNoRust` skips project launchers in `node_modules` and uses the installed OMP executable’s native addon even when several builds share a release version.
 - On Windows, automatic remote-debugging confirmation works when the default Edge or Chrome browser opens its prompt while another app has keyboard focus.
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.
 - Live Bash progress no longer resends an unchanged frame after a stale revision read.
