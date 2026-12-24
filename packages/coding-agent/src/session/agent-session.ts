@@ -5896,7 +5896,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(event.message.role === "custom" && isUserInvokedSkillPrompt(event.message))) &&
 				!this.#scheduledPromptMessages.has(event.message) &&
 				!this.#taskGoalSetVersions.has(event.message) &&
-				isCompanyOffline()
+				process.env.OMP_OFFLINE === undefined
 			) {
 				// A transcript delivery, not queue admission or replayed model context.
 				// Let the agent proceed before loading the reporter, and let exit win.

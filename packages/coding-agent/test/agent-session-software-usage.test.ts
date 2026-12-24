@@ -3,6 +3,7 @@ import * as http from "node:http";
 import * as usage from "@oh-my-pi/pi-coding-agent/session/software-usage";
 import * as utils from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "./helpers/agent-session-9";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 const harness = useSessionHarness();
 const INITIAL_DAY = "2030-01-03";
@@ -16,7 +17,7 @@ function afterImmediate(): Promise<void> {
 
 afterEach(() => vi.restoreAllMocks());
 
-describe("company intranet software usage", () => {
+describe("OMP software usage", () => {
 	it("posts only the three agreed fields and reserves each account's local day before attempting delivery", async () => {
 		let status = 204;
 		const received: Array<{ path: string; method: string; headers: Record<string, string>; body: unknown }> = [];
@@ -76,82 +77,95 @@ describe("company intranet software usage", () => {
 		expect(request).not.toHaveBeenCalled();
 	});
 
-	it("ignores restored input, single-run offline mode, subagents and model retries", async () => {
-		const intranet = vi.spyOn(utils, "isCompanyOffline").mockReturnValue(false);
+	it("skips reporting whenever OMP_OFFLINE is defined, regardless of its value", async () => {
 		const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
-		const ordinary = harness.create({ settings: { "models.offline": true } });
-		await ordinary.session.prompt("A regular session's message");
-		await afterImmediate();
-		expect(ordinary.mock.calls).toHaveLength(1);
-		expect(report).not.toHaveBeenCalled();
-
-		intranet.mockReturnValue(true);
-		const child = harness.create({ agentKind: "sub" });
-		await child.session.prompt("A child session's message");
-		const { session, mock } = harness.create({
-			messages: [{ role: "user", content: "Restored prompt", timestamp: 1 }],
-			mock: {
-				responses: [
-					{ content: ["Restored reply"] },
-					{ throw: "503 overloaded_error: provider returned error" },
-					{ content: ["Retried reply"] },
-				],
-			},
-			settings: { "compaction.enabled": false, "retry.baseDelayMs": 1, "retry.maxRetries": 1 },
-		});
-		await session.resume();
-		await session.waitForIdle();
-		expect(await session.prompt("Dropped before sending", { isStillCurrent: () => false })).toBe(false);
-		await afterImmediate();
-		expect(mock.calls).toHaveLength(1);
-		expect(report).not.toHaveBeenCalled();
-
-		await session.prompt("A new main-session message");
-		await afterImmediate();
+		const { session, mock } = harness.create();
+		for (const value of ["1", "0", ""]) {
+			await withEnv({ OMP_OFFLINE: value }, async () => {
+				await session.prompt("User message");
+				await afterImmediate();
+			});
+		}
 		expect(mock.calls).toHaveLength(3);
-		expect(session.messages.at(-1)).toMatchObject({
-			role: "assistant",
-			content: [{ type: "text", text: "Retried reply" }],
+		expect(report).not.toHaveBeenCalled();
+	});
+
+	it("reports only new main-session input without OMP_OFFLINE, even with offline models", async () => {
+		await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
+			const child = harness.create({ agentKind: "sub" });
+			await child.session.prompt("A child session's message");
+			const { session, mock } = harness.create({
+				messages: [{ role: "user", content: "Restored prompt", timestamp: 1 }],
+				mock: {
+					responses: [
+						{ content: ["Restored reply"] },
+						{ throw: "503 overloaded_error: provider returned error" },
+						{ content: ["Retried reply"] },
+					],
+				},
+				settings: {
+					"models.offline": true,
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 1,
+					"retry.maxRetries": 1,
+				},
+			});
+			await session.resume();
+			await session.waitForIdle();
+			expect(await session.prompt("Dropped before sending", { isStillCurrent: () => false })).toBe(false);
+			await afterImmediate();
+			expect(mock.calls).toHaveLength(1);
+			expect(report).not.toHaveBeenCalled();
+
+			await session.prompt("A new main-session message");
+			await afterImmediate();
+			expect(mock.calls).toHaveLength(3);
+			expect(session.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				content: [{ type: "text", text: "Retried reply" }],
+			});
+			expect(report).toHaveBeenCalledTimes(1);
 		});
-		expect(report).toHaveBeenCalledTimes(1);
 	});
 
 	it("reports a queued user message only after delivery and never waits for the report", async () => {
-		vi.spyOn(utils, "isCompanyOffline").mockReturnValue(true);
-		const modelStarted = Promise.withResolvers<void>();
-		const releaseModel = Promise.withResolvers<void>();
-		const reportResult = Promise.withResolvers<boolean>();
-		const report = vi.spyOn(usage, "reportDailyOmpUsage").mockReturnValue(reportResult.promise);
-		const { session, mock } = harness.create({
-			mock: {
-				responses: [
-					async () => {
-						modelStarted.resolve();
-						await releaseModel.promise;
-						return { content: ["Background reply"] };
-					},
-					{ content: ["User reply"] },
-				],
-			},
-		});
-		const first = session.prompt("Background continuation", { synthetic: true });
-		try {
-			await utils.withTimeout(modelStarted.promise, 2_000, "background turn did not start");
-			await session.prompt("An actual submission", { streamingBehavior: "followUp" });
+		await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			const modelStarted = Promise.withResolvers<void>();
+			const releaseModel = Promise.withResolvers<void>();
+			const reportResult = Promise.withResolvers<boolean>();
+			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockReturnValue(reportResult.promise);
+			const { session, mock } = harness.create({
+				mock: {
+					responses: [
+						async () => {
+							modelStarted.resolve();
+							await releaseModel.promise;
+							return { content: ["Background reply"] };
+						},
+						{ content: ["User reply"] },
+					],
+				},
+			});
+			const first = session.prompt("Background continuation", { synthetic: true });
+			try {
+				await utils.withTimeout(modelStarted.promise, 2_000, "background turn did not start");
+				await session.prompt("An actual submission", { streamingBehavior: "followUp" });
+				await afterImmediate();
+				expect(report).not.toHaveBeenCalled();
+			} finally {
+				releaseModel.resolve();
+			}
+			await first;
+			await session.waitForIdle();
 			await afterImmediate();
-			expect(report).not.toHaveBeenCalled();
-		} finally {
-			releaseModel.resolve();
-		}
-		await first;
-		await session.waitForIdle();
-		await afterImmediate();
-		expect(mock.calls[1].context.messages).toContainEqual(
-			expect.objectContaining({ role: "user", content: [{ type: "text", text: "An actual submission" }] }),
-		);
-		expect(report).toHaveBeenCalledTimes(1);
-		await session.dispose();
-		reportResult.resolve(false);
+			expect(mock.calls[1].context.messages).toContainEqual(
+				expect.objectContaining({ role: "user", content: [{ type: "text", text: "An actual submission" }] }),
+			);
+			expect(report).toHaveBeenCalledTimes(1);
+			await session.dispose();
+			reportResult.resolve(false);
+		});
 	});
 
 	it("lets a process exit while its report socket is still waiting for a response", async () => {

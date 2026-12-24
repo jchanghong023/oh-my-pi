@@ -27,7 +27,7 @@
 
 ### Added
 
-- 在获准的公司内网启用 `OMP_OFFLINE=1` 后，主会话当天首次实际发送消息时，OMP 异步向既有 CodeAgent 中心上报本人登录工号、软件名称和版本，仅用于累计软件使用天数；不上传对话，实名汇总仅可在中心本机的「软件活跃」页签查看。启动、消息发送和退出不等待上报，仅传 `--offline` 不会上报。
+- 未设置 `OMP_OFFLINE` 时，主会话当天首次实际发送消息后，OMP 异步向固定内网 CodeAgent 中心上报本人登录工号、软件名称和版本，用于累计使用天数；不上传对话，实名汇总仅在中心本机可见。设置 `OMP_OFFLINE`（包括 `0` 或空值）即停用统计，单独传 `--offline` 不影响统计。
 - On Windows, asking OMP to open a site in the default Edge or Chrome can now enable remote debugging and accept that connection's prompt in one call. With computer use off, OMP reuses an existing connection or explains how to proceed.
 
 - Use `/skill:jch-web-api` in regular or intranet mode to answer questions from observed website requests and responses. This bundled skill loads only when explicitly invoked.
