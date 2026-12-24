@@ -14,7 +14,7 @@ import {
 import type { Source } from "./cnb-build";
 
 const root = path.resolve(import.meta.dir, "..");
-const distro = "Ubuntu-24.04";
+const distro = "Ubuntu-26.04";
 const wslSource = "/root/oh-my-pi";
 
 type Host = "Windows" | "Linux";
@@ -103,7 +103,7 @@ function target(): { repo: string; tag: string; assets: CnbAssetName[] } {
 			console.log(
 				`Usage: bun run cnb [--repo owner/repository] [--tag tag] [--asset exact-name]...\n` +
 					`Defaults: ${CNB_DEFAULT_RELEASE.repo}, existing tag ${CNB_DEFAULT_RELEASE.tag}, and these four assets:\n  ${CNB_ASSET_NAMES.join("\n  ")}\n` +
-					"Only selected hosts are synchronized and built. Linux builds in Ubuntu-24.04 WSL (/root/oh-my-pi). " +
+					`Only selected hosts are synchronized and built. Linux builds in ${distro} WSL (${wslSource}). ` +
 					"Selecting both hosts requires identical Git and Bun identities. Only selected existing attachments are overwritten.",
 			);
 			process.exit(0);
