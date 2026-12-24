@@ -26,6 +26,7 @@ import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { getModelPricingStatus, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -117,6 +118,7 @@ import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
+import { UsageResetWait } from "./usage-reset-wait";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
@@ -1061,7 +1063,12 @@ export class TurnRecovery {
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: {
+			autoContinue: boolean;
+			triggerContextTokens?: number;
+			excludeMediaMethods?: boolean;
+			suppressContinuation?: boolean;
+		},
 	): Promise<RecoveryCompactionResult> {
 		return this.#runRecoveryCompactionWithRollback(reason, message, options);
 	}
@@ -1625,7 +1632,7 @@ export class TurnRecovery {
 		}
 		const model = this.#host.model();
 		const runEphemeralTurn = this.#host.runEphemeralTurn;
-		if (!model || !runEphemeralTurn) return false;
+		if (!model || !runEphemeralTurn || !canCacheTurnEndSideTurn(model)) return false;
 
 		const extracted = extractPreciseTurnFacts(this.#host.agent.state.messages, assistantMessage);
 		if (!extracted) {
@@ -1851,7 +1858,12 @@ export class TurnRecovery {
 	async #runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		assistantMessage: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: {
+			autoContinue: boolean;
+			triggerContextTokens?: number;
+			excludeMediaMethods?: boolean;
+			suppressContinuation?: boolean;
+		},
 	): Promise<RecoveryCompactionResult> {
 		const compactionEntryBefore = this.#host.sessionManager.getLatestCompaction();
 		await this.dropPersistedAssistantTurn(assistantMessage);
@@ -1860,6 +1872,7 @@ export class TurnRecovery {
 			triggerContextTokens: options.triggerContextTokens,
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
+			suppressContinuation: options.suppressContinuation,
 		});
 		const compactionEntryAfter = this.#host.sessionManager.getLatestCompaction();
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
@@ -2014,6 +2027,7 @@ export class TurnRecovery {
 			errorId: message.errorId,
 			errorMessage: message.errorMessage,
 			errorStatus: message.errorStatus,
+			errorRequiresCompaction: message.errorRequiresCompaction,
 		});
 		message.errorId = id;
 		return id;
@@ -3174,6 +3188,7 @@ export class TurnRecovery {
 	 * compaction cannot help but a different model can.
 	 */
 	#overflowTextContradictedByFit(message: AssistantMessage, model: Model, contextWindow: number): boolean {
+		if (message.errorRequiresCompaction === true) return false;
 		if (contextWindow <= 0) return false;
 		if (AIError.isUsageBackedContextOverflow(message, contextWindow)) return false;
 		// Judge the text alone: a provider that attached the overflow flag itself keeps compaction.
@@ -3422,6 +3437,16 @@ export class TurnRecovery {
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
+		const limitedModel = this.#host.model();
+		// Created before the reset lookup below so a login that lands during it still ends the wait.
+		const usageResetWait =
+			AIError.is(id, AIError.Flag.UsageLimit) && !staleUsageLimit && limitedModel
+				? new UsageResetWait(this.#host.modelRegistry.authStorage, {
+						provider: limitedModel.provider,
+						modelId: limitedModel.id,
+						sessionId: this.#host.sessionId(),
+					})
+				: undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
@@ -4001,7 +4026,9 @@ export class TurnRecovery {
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
 		const retryAbortController = this.#armRetryWait();
 		try {
-			if (usageResetDeadline !== undefined) {
+			if (usageResetDeadline !== undefined && usageResetWait && !staleUsageLimit) {
+				await usageResetWait.until(usageResetDeadline, retryAbortController.signal);
+			} else if (usageResetDeadline !== undefined) {
 				await sleepUntil(usageResetDeadline, retryAbortController.signal);
 			} else {
 				await sleepLong(delayMs, retryAbortController.signal);

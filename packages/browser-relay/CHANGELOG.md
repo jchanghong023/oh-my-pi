@@ -9,6 +9,13 @@
 - Opening from the page overlay keeps the chat working in the tab, even when the side panel is slow to load its chat list; an older session that still lists the tab no longer takes over.
 - Reopening the panel later no longer jumps to a chat from an earlier, unhandled Open click.
 
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Sign-in and checkout popups no longer leave a saved “omp” tab group behind when closed ([#24065](https://github.com/can1357/oh-my-pi/pull/24065) by [@jorgoose](https://github.com/jorgoose)).
+- The side panel now focuses the message box when you open the panel, switch chats, or start a new chat. Pressing Esc to close a menu or sheet returns focus to the control that opened it ([#23528](https://github.com/can1357/oh-my-pi/pull/23528) by [@pike00](https://github.com/pike00)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed

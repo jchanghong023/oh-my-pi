@@ -6,6 +6,12 @@
 
 - Linux 内网统计库在共享内存不可用时改用个人配置目录，并从会话记录恢复统计。
 
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Fixed `omp stats --summary` so Total Tokens includes tokens from cache reads and writes ([#23934](https://github.com/can1357/oh-my-pi/issues/23934)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Removed

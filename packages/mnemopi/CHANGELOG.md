@@ -9,6 +9,12 @@
 - Recalling across several memory banks now sends one embedding request, so an overloaded provider is no longer retried once per bank.
 - When a later query embedding batch fails, earlier results remain available and only missing queries fall back to keyword search.
 
+## [19.8.12] - 2026-12-23
+
+### Fixed
+
+- Fixed resumed embedding rebuilds overwhelming the embedding worker and repeatedly timing out without progress; completed batches are saved before the next batch starts ([#23911](https://github.com/can1357/oh-my-pi/issues/23911)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed

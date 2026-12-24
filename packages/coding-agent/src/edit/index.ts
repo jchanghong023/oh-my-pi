@@ -25,7 +25,7 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { errorMessage, isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, isRecord, logger, pathIsWithin, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -66,6 +66,7 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { formatPathRelativeToCwd } from "../tools/path-utils";
 import {
 	type DocumentWriteScope,
 	documentWriteError,
@@ -81,6 +82,7 @@ import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox
 import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
+import { requireOnePlace } from "./payload-scope";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
 import { getLspBatchRequest, type LspBatchRequest } from "../lsp/batch";
 import {
@@ -439,6 +441,8 @@ interface OpenEditSession {
 	fetched: Map<string, { url: string; checksum: string }>;
 	/** Remote URLs whose previews were deferred: no mirror existed before the call ran. */
 	deferred: Set<string>;
+	/** Local files this call's internal-URL targets resolved to. */
+	urlFiles: Set<string>;
 }
 
 /** One version of an edit call's arguments, inspected and parsed. */
@@ -853,13 +857,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
 		if (this.#magic && "input" in params) {
+			const authoredPaths = magicEditPaths(params.input);
+			requireOnePlace(authoredPaths, this.session.cwd, "`# path` line", "put it in a code fence");
 			const documentScope = resolveDocumentWriteScope(this.session);
 			let targets: Map<string, string> | undefined;
 			if (documentScope) {
 				// Magic dispatches per file. Check the whole call first, then pin each dispatch to
 				// the checked path. File-URI encoding preserves the literal name through native expansion.
 				targets = new Map();
-				for (const path of magicEditPaths(params.input)) {
+				for (const path of authoredPaths) {
 					const target = await enforceDocumentWrite(this.session, documentScope, path);
 					targets.set(path, `file://${encodeURI(target)}`);
 				}
@@ -878,6 +884,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 						rawSnapshot,
 					),
 			});
+		}
+		if (this.editPayload) {
+			requireOnePlace(this.#writtenTargets(params), this.session.cwd, "`@@:open` row", "prefix that row with `\\`");
 		}
 		return this.#execute(toolCallId, params, batch, formattedWrites, signal);
 	}
@@ -965,6 +974,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 
 		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		if (details) details.editedPaths = this.#editedPaths(outcome.files, current);
 		// Rejected operations beside applied ones: the result is an error,
 		// though its diff landed.
 		const result: AgentToolResult<EditToolDetails, TInput> = {
@@ -1086,14 +1096,44 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			applying: false,
 			fetched: new Map(),
 			deferred: new Set(),
+			urlFiles: new Set(),
 		};
 		const native = new EditSession(
 			getEditStore(this.session),
 			this.#policy(rawInput, call),
 			onPreview,
-			(_error, url) => this.#resolveUrl(url, call),
+			async (_error, url) => {
+				const resolution = await this.#resolveUrl(url, call);
+				if (resolution.path !== undefined) call.urlFiles.add(resolution.path);
+				return resolution;
+			},
 		);
 		return Object.assign(call, { native });
+	}
+
+	/**
+	 * The changed files among `files`, as compaction file lists name them ({@link EditToolDetails.editedPaths}): not
+	 * the ones behind internal URLs or in a sandbox, which a snapshot tag or an absolute path reaches too.
+	 */
+	#editedPaths(files: readonly EditFileOutcome[], call: EditCall): string[] {
+		// Read now: a sandbox can move between a streamed preview and execution.
+		const sandboxRoots = InternalUrlRouter.instance().sandboxRoots(call.resolveContext);
+		const listed = (file: string) =>
+			!call.urlFiles.has(file) &&
+			// A move or deletion has already removed the source; its parent may be a symlink.
+			!sandboxRoots.some(root => pathIsWithin(root, file, { throughMissing: true }));
+		// Restricted Magic uses a file URI internally to pin the checked disk path.
+		const pinned = this.#magic && call.documentScope !== undefined;
+		const edited: string[] = [];
+		for (const file of files) {
+			// An update without a diff changed nothing: its operations were all rejected or no-ops.
+			if (!file.diff && !file.moveTo && file.op === "update") continue;
+			if (listed(file.path)) {
+				edited.push(pinned ? formatPathRelativeToCwd(file.path, this.session.cwd) : file.displayPath);
+			}
+			if (file.moveTo && listed(file.moveTo)) edited.push(formatPathRelativeToCwd(file.moveTo, this.session.cwd));
+		}
+		return edited;
 	}
 
 	#policy(rawInput: boolean, call: EditCall): EditPolicy {

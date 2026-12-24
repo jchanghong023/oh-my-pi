@@ -21,6 +21,8 @@ export interface ExtensionDiscoveryOptions {
 	extensionRoots?: () => EffectiveExtensionRoots;
 	/** Include ambient hooks (default true). */
 	includeAmbientHooks?: boolean;
+	/** Warn and skip an unreadable extension path, a malformed plugin manifest or an invalid provider instead of failing. */
+	skipInvalid?: boolean;
 }
 
 /**
@@ -42,6 +44,7 @@ export async function discoverSessionExtensionPaths(
 	return discoverExtensionPaths(configuredPaths, cwd, disabledExtensionIds, {
 		ambient: !explicitOnly,
 		includeAmbientHooks: options.includeAmbientHooks,
+		skipInvalid: options.skipInvalid,
 	});
 }
 

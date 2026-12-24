@@ -76,6 +76,7 @@ import {
 	connectPuppeteer,
 	DEFAULT_VIEWPORT,
 	isPuppeteerHandle,
+	type StealthState,
 	isPuppeteerTargetClose,
 	isPuppeteerTimeout,
 	loadPuppeteerInWorker,
@@ -2068,7 +2069,7 @@ export class WorkerCore {
 	#elementCounter = 0;
 	#active: ActiveRun | null = null;
 	#runtime: JsRuntime | null = null;
-	#unsub: () => void;
+	#unsub: () => void = () => {};
 	#isolated: boolean;
 	#uninstallRejectionGuard: () => void;
 	#mode?: WorkerInitPayload["mode"];
@@ -2228,10 +2229,15 @@ export class WorkerCore {
 	constructor(transport: Transport, isolated: boolean) {
 		this.#transport = transport;
 		this.#isolated = isolated;
-		this.#unsub = this.#transport.onMessage(msg => {
-			void this.#handleMessage(msg as WorkerInbound);
-		});
+		// The CLI host's inbox replays buffered messages synchronously inside `onMessage`, so a replayed close can stop
+		// the core before `onMessage` returns, while the replay goes on to the messages queued behind that close; the
+		// rejection guard must already be installed.
 		this.#uninstallRejectionGuard = this.#installRejectionGuard();
+		const unsub = this.#transport.onMessage(msg => {
+			if (!this.#stopped) void this.#handleMessage(msg as WorkerInbound);
+		});
+		if (this.#stopped) unsub();
+		else this.#unsub = unsub;
 	}
 
 	#installRejectionGuard(): () => void {
@@ -2353,6 +2359,7 @@ export class WorkerCore {
 			// page acquisition so the supervisor's cold-start budget bounds only the
 			// realm setup; page creation runs under the ready wait.
 			this.#transport.send({ type: "setup" });
+			let baseLocale: string | undefined;
 			if (payload.mode === "headless" || payload.page.kind === "create") {
 				// Create the target directly so its id is reportable before
 				// Puppeteer waits for target/page initialization. If that wait
@@ -2373,7 +2380,9 @@ export class WorkerCore {
 				}
 				this.#observeDialogs();
 				if (payload.mode === "headless") {
-					await applyStealthPatches(this.#browser, this.#page, { browserSession: null, override: null });
+					const stealth: StealthState = { browserSession: null, override: null };
+					await applyStealthPatches(this.#browser, this.#page, stealth);
+					baseLocale = stealth.locale ?? undefined;
 					if (payload.emulateViewport !== false) await applyViewport(this.#page, payload.viewport);
 				}
 				if (payload.dialogs) this.#applyDialogPolicy(payload.dialogs);
@@ -2456,6 +2465,7 @@ export class WorkerCore {
 				loadedKnownDevices(),
 				loadedNetworkConditions(),
 				baseUserAgent,
+				baseLocale,
 			);
 			await this.#consoleCapture.install(this.#page);
 			this.#tracing = new BrowserTracingController(this.#page);
@@ -2503,6 +2513,8 @@ export class WorkerCore {
 			if (payload.mode === "attach" && payload.page.kind === "create" && page && !page.isClosed()) {
 				await page.close().catch(() => undefined);
 			}
+			// After a close the supervisor waits only for `closed`; a stopped core sends nothing more.
+			if (this.#stopped) return;
 			this.#transport.send({ type: "init-failed", error: errorPayload(error) });
 		}
 	}

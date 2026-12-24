@@ -16,6 +16,7 @@ import {
 	isProbablyBinaryHeader,
 	isRecord,
 	prompt,
+	splitPathAndSel,
 	untilAborted,
 	withFileLock,
 } from "@oh-my-pi/pi-utils";
@@ -59,7 +60,6 @@ import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "./earlier-c
 import { approvalTargetKey } from "./approval-targets";
 import { assertEditableFile } from "./auto-generated-guard";
 import { recoverConflictUriPrefix } from "./conflict-detect";
-import { splitPathAndSel } from "./details/read";
 import type { FormattedWrite, WriteToolDetails } from "./details/write";
 import { docTopicsReadable } from "./doc-topics";
 import { isReadTruncationNotice } from "./hashline-format";
