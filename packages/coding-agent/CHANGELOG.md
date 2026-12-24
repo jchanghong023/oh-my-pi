@@ -70,7 +70,7 @@
 - Added `/solution` to find the relevant IR from your request, maintain one or more automatically numbered SRs and their dependencies, and dispatch the existing reviewer only on explicit request.
 - Added `/generate-dt-files`, `/generate-dt-dir`, and `/incremental-dt` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
 - Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases and verify downloads before replacement.
-- Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. `compact` is the default and shows current activity, tool summaries, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
+- Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. Compact mode shows current activity, tool summaries, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
 - Added `/jchime`, `/sketch`, and `/loopn` for input method troubleshooting, draft drawings, and ordered prompt loops.
 - `/task-goal set <objective>` and `/task-goal clear` run in the main Team or Vibe session. Once the agent is idle, an independent supervisor checks the last visible reply against the objective. The first pass completes the goal; missing work triggers follow-up and inconclusive results stay pending.
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
@@ -78,6 +78,7 @@
 
 ### Changed
 
+- OMP defaults to Detailed in Tern’s native interface and Compact in other terminals; an explicit display preference still wins.
 - `bun run cnb` now builds Linux release assets in `Ubuntu-26.04` WSL with Zig while keeping glibc 2.17 compatibility. Windows-only releases still do not need WSL.
 - 紧凑模式下，原生界面在任务结束后自动隐藏文件预览，仍可按 `Ctrl+O` 查看本轮改动。
 - `/skill:jch-grill-me` 改用新版中文访谈指引，仍仅手动触发；`/requirements` 要求先查证必要事实再成稿。

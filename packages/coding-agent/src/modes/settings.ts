@@ -1031,8 +1031,8 @@ const LEGACY_HIDDEN_MODE = "hidden";
 export const cfgDisplayToolActivity = register({
 	id: "display.toolActivity",
 	type: "enum",
-	values: [...TOOL_ACTIVITY_MODES, LEGACY_HIDDEN_MODE] as const,
-	default: "compact",
+	values: ["auto", ...TOOL_ACTIVITY_MODES, LEGACY_HIDDEN_MODE] as const,
+	default: "auto",
 	ui: {
 		tab: "appearance",
 		group: "Display",
@@ -1040,6 +1040,7 @@ export const cfgDisplayToolActivity = register({
 		description:
 			"How model-initiated tool calls show in the transcript (concise draws one status row per call; the tool-output toggle opens the full card)",
 		options: [
+			{ value: "auto", label: "Auto", description: "Detailed in the Tern native interface, compact elsewhere" },
 			{ value: "detailed", label: "Detailed", description: "Full tool cards with arguments and output previews" },
 			{
 				value: "concise",
@@ -1056,10 +1057,11 @@ export const cfgDisplayToolActivity = register({
 	},
 });
 
-/** Map a stored value to a selectable mode; legacy `hidden` reads as `clean`. */
-export function resolveDisplayMode(value: unknown): DisplayMode {
+/** Resolve Auto from the active renderer; legacy `hidden` reads as `clean`. */
+export function resolveDisplayMode(value: unknown, native = false): DisplayMode {
 	if (isDisplayMode(value)) return value;
-	return value === LEGACY_HIDDEN_MODE ? "clean" : "compact";
+	if (value === LEGACY_HIDDEN_MODE) return "clean";
+	return native ? "detailed" : "compact";
 }
 
 export function nextDisplayMode(mode: DisplayMode): DisplayMode {

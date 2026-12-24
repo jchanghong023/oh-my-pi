@@ -16,6 +16,7 @@ import * as piUtils from "@oh-my-pi/pi-utils";
 import { reportTextView } from "../src/modes/controllers/command-views";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { nativeShell } from "./helpers/native-shell";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 import { withEnv } from "./helpers/Ucodingagen4";
 
@@ -34,6 +35,78 @@ function directTerminalEnv(): Record<string, undefined> {
 	}
 	return overrides;
 }
+
+describe("Tern startup display", () => {
+	const fixture = interactiveFixture("pi-tern-display-", { columns: 120, rows: 32 });
+
+	function seedToolResult() {
+		const manager = fixture.session.sessionManager;
+		manager.appendMessage({ role: "user", content: "List the project files", timestamp: 1 });
+		manager.appendMessage({
+			...createAssistantMessage(""),
+			content: [{ type: "toolCall", id: "list-files", name: "bash", arguments: { command: "ls" } }],
+			stopReason: "toolUse",
+		});
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "list-files",
+			toolName: "bash",
+			content: [{ type: "text", text: "release-notes.txt" }],
+			isError: false,
+			timestamp: 3,
+		});
+	}
+
+	it.each([
+		["auto", "detailed"],
+		["compact", "compact"],
+	] as const)("opens a native surface with %s configured and shows %s", async (preference, expected) => {
+		const { mode, session, term } = fixture;
+		if (preference !== "auto") cfgDisplayToolActivity.set(session.settings, preference);
+		seedToolResult();
+		const start = term.frame.start.bind(term.frame);
+		await using ui = await nativeShell(mode.shell, {
+			features: ["inline"],
+			start: async driver => {
+				using _start = spyOn(term.frame, "start").mockImplementation(options =>
+					start({ ...options, driver, native: true }),
+				);
+				await mode.init({ suppressWelcomeIntro: true });
+			},
+		});
+		await mode.renderInitialMessages();
+		const bashVisible = () =>
+			ui.surface("inline")?.main.some(node => node.p.role === "omp.tool.bash" && node.p.hidden !== true);
+		expect(mode.displayMode).toBe(expected);
+		expect(ui.surface("inline")?.role).toBe("omp.session");
+		expect(bashVisible()).toBe(expected === "detailed");
+
+		if (preference === "auto") {
+			expect(cfgDisplayToolActivity.isConfigured(session.settings)).toBe(false);
+			mode.setToolActivity("compact");
+			await Promise.resolve();
+			expect(bashVisible()).toBe(false);
+			cfgDisplayToolActivity.unset(session.settings);
+			await Promise.resolve();
+			expect(bashVisible()).toBe(true);
+		}
+	});
+
+	it("keeps compact mode if an inherited Tern marker gets no native reply", async () => {
+		const { mode, term } = fixture;
+		seedToolResult();
+		const start = term.frame.start.bind(term.frame);
+		using _start = spyOn(term.frame, "start").mockImplementation(options =>
+			start({ ...options, native: true, driver: { env: { TERM_PROGRAM: "tern" } } }),
+		);
+		await mode.init({ suppressWelcomeIntro: true });
+		await mode.renderInitialMessages();
+		await term.waitFor(() => term.text().includes("List the project files"));
+		expect(mode.shell.native()).toBe(false);
+		expect(mode.displayMode).toBe("compact");
+		expect(term.text()).not.toContain("release-notes.txt");
+	});
+});
 
 describe("libkitty end-to-end", () => {
 	const fixture = interactiveFixture("pi-libkitty-e2e-", { columns: 120, rows: 32 });

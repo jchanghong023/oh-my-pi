@@ -111,7 +111,7 @@ export function createSettingsHost(): SettingsHost {
 		entries,
 		get: path => {
 			const value = lookup(path)?.layered(settings);
-			return path === cfgDisplayToolActivity.id ? resolveDisplayMode(value) : value;
+			return path === cfgDisplayToolActivity.id && value !== "auto" ? resolveDisplayMode(value) : value;
 		},
 		set: (path, value) => resolve(path).set(settings, value),
 		unset: path => resolve(path).unset(settings),

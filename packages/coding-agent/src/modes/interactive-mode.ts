@@ -887,7 +887,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#display.toolActivity.set(mode);
 	}
 	get displayMode(): DisplayMode {
-		return this.#displayMode() ?? resolveDisplayMode(cfgDisplayToolActivity.get(this.settings));
+		return this.#displayMode() ?? resolveDisplayMode(cfgDisplayToolActivity.get(this.settings), this.shell.native());
 	}
 	get cleanTranscript(): boolean {
 		return isCleanTranscript(this.displayMode);
@@ -2125,7 +2125,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#focusController = new SessionFocusController(this);
 		// Through the setter: the blocks read the synced signal, and its effective value needs the view session.
 		this.hideThinkingBlock = cfgHideThinkingBlock.get(settings);
-		this.syncDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(this.settings)));
+		// Use the negotiated renderer, not terminal environment variables that another app may inherit.
+		this.#effect(() => {
+			const native = this.shell.native();
+			untrack(() => {
+				if (this.syncDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(this.settings), native))) {
+					this.shell.host?.replayHistory();
+				}
+			});
+		});
 		this.#inputController = new InputController(this, undefined, this.#uiHelpers);
 		this.#effect(() => {
 			this.composer.address();
@@ -4419,8 +4427,11 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Field comparisons skip effects the keybinding toggles already applied. The blocks read
 		// these flags reactively; rows already in scrollback change only with a replay.
-		if (any("display.toolActivity")) {
-			if (this.syncDisplayMode(resolveDisplayMode(next["display.toolActivity"]))) resetDisplay = true;
+		if (
+			any("display.toolActivity") &&
+			this.syncDisplayMode(resolveDisplayMode(next["display.toolActivity"], this.shell.native()))
+		) {
+			resetDisplay = true;
 		}
 		if (
 			any(
