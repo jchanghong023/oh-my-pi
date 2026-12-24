@@ -77,7 +77,7 @@
 
 ### Changed
 
-- `bun run cnb` now builds Linux release assets in `Ubuntu-26.04` WSL; Windows-only releases still do not need WSL.
+- `bun run cnb` now builds Linux release assets in `Ubuntu-26.04` WSL with Zig while keeping glibc 2.17 compatibility. Windows-only releases still do not need WSL.
 - 紧凑模式下，原生界面在任务结束后自动隐藏文件预览，仍可按 `Ctrl+O` 查看本轮改动。
 - `/skill:jch-grill-me` 改用新版中文访谈指引，仍仅手动触发；`/requirements` 要求先查证必要事实再成稿。
 - 内网主对话和子任务默认使用 DeepSeek 4.1 Flash `high`，规划使用 `xhigh`，深度任务使用 GLM-5.3 `xhigh`。轻量、识图、顾问分别使用 Qwen3.8 的 `low`、`medium`、`xhigh`；微型任务关闭思考，提交说明使用 `low`。已有角色配置优先。

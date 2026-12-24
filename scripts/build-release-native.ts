@@ -82,11 +82,12 @@ export function releaseNativeEnvironment(): NodeJS.ProcessEnv {
 	env.NK_MARCH_NATIVE = "0";
 	env.RUSTFLAGS = linux ? "-C target-cpu=x86-64-v2" : "-C target-feature=+crt-static -C target-cpu=x86-64-v3";
 	if (linux) {
-		// NumKong's per-function dispatch needs EVEX-512 intrinsic support in
-		// Zig's Clang, not AVX2/AVX512F in baseline TUs. POPCNT is part of v2.
+		// Use Zig's CPU name and pass EVEX-512 to Clang for NumKong's
+		// per-function dispatch without enabling AVX2/AVX512F in baseline code.
+		const zigFlags = "-march=x86_64_v2 -Xclang -target-feature -Xclang +evex512 -mpopcnt";
 		// Preserve the Tree-sitter endian macros from .cargo/config.toml on glibc 2.17.
-		env.CFLAGS_x86_64_unknown_linux_gnu = "-D_GNU_SOURCE -march=x86-64-v2 -mevex512 -mpopcnt";
-		env.CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v2 -mevex512 -mpopcnt -stdlib=libc++";
+		env.CFLAGS_x86_64_unknown_linux_gnu = `-D_GNU_SOURCE ${zigFlags}`;
+		env.CXXFLAGS_x86_64_unknown_linux_gnu = `${zigFlags} -stdlib=libc++`;
 		env.CXXSTDLIB_x86_64_unknown_linux_gnu = "c++";
 		// No host pkg-config discoveries may inject Ubuntu libraries into the
 		// glibc 2.17 target. Optional system-library features are not enabled.
