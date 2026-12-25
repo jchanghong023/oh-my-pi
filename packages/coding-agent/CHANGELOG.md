@@ -78,10 +78,10 @@
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
 - Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 
- ### Changed
- 
-+- `jch-web-api` 盘点网站接口时默认只列返回 JSON 的接口；明确要求时才纳入其他格式。
-  - `/session info` shows transport, request compression and body size for every model. `none` means no data; `uncompressed` means the request was sent plain.
+### Changed
+
+- `jch-web-api` 盘点网站接口时默认列出 JSON 和 JSONP 接口，并区分触发操作、已确认用途和抓包未覆盖的范围。
+ - `/session info` shows transport, request compression and body size for every model. `none` means no data; `uncompressed` means the request was sent plain.
 - Windows standalone updates still check CNB, but download `omp.exe` directly from the company file server by default and verify it against CNB. With `JCHTOOLS_UPDATE_SOURCE=CNB`, downloads continue to use CNB.
 - OMP defaults to Detailed in Tern’s native interface and Compact in other terminals; an explicit display preference still wins.
 - `bun run cnb` now builds Linux release assets in `Ubuntu-26.04` WSL with Zig while keeping glibc 2.17 compatibility. Windows-only releases still do not need WSL.
