@@ -509,6 +509,7 @@ import { computeSessionContextBreakdownWithSavings } from "./context-usage-runti
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
+import type { SentImages } from "./sent-images";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
 import {
 	collectPendingToolCalls,
@@ -606,7 +607,7 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-import type { ServingModel } from "./retry-fallback-chains";
+import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
@@ -1785,6 +1786,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	#sentImages: SentImages | undefined;
 	/** {@link #branchMessagesByKey}'s index of `branch` up to `scanned`, valid for one body revision. */
 	#branchMessageIndex:
 		| {
@@ -3875,6 +3877,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
 		};
+		this.#sentImages = config.sentImages;
 		const sharedTransformProviderContext = config.transformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {
 			enabled: cfgAdvisorEnabled.get(this.settings),
@@ -5982,8 +5985,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
 		const key = this.#taskGoalSetVersions.has(message) ? undefined : sessionMessagePersistenceKey(message);
+		// Before the reply, so a move onto it keeps what its request left out. A reply without content records nothing:
+		// its request may never have gone out, and a retry evicts the same images again.
+		const recordEvictions =
+			message.role === "assistant" && message.content.length > 0 ? this.#sentImages?.takePending() : undefined;
 		const pending = this.#messageEndPersistenceTail
-			.then(() => this.#persistMessageEnd(message, promptGeneration))
+			.then(() => {
+				if (this.#promptGeneration === promptGeneration) recordEvictions?.();
+				return this.#persistMessageEnd(message, promptGeneration);
+			})
 			.finally(() => {
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
 					this.#pendingMessageEndPersistence.delete(key);
@@ -10166,6 +10176,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.retryFallbackPrimary();
 	}
 
+	/** The model a usage fallback stands in for while the session runs that fallback. */
+	get preferredModel(): PreferredModel | undefined {
+		return this.#recovery.preferredModel;
+	}
 	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
 	setUsageFallbackConfirmer(confirmer: UsageFallbackConfirmer | undefined): void {
 		this.#usageFallbackConfirmer = confirmer
@@ -13455,6 +13469,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						? getEditStore(this.#evalToolSession)
 						: (this.editStore ??= new EditStore()),
 					keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, this.sessionManager),
+					onMediaSkipped: message => this.emitNotice("warning", message, "media"),
 					signal: setupAbort.signal,
 				});
 				// Attached-file images follow images.noAutoResize for the WebP pass too; other payloads keep the cap.
@@ -16900,6 +16915,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// conversation's advisor spend is retired with it. Clearing at the commit
 				// point keeps the status line honest even if a later step below throws.
 				this.#advisors.clearCost();
+				this.#recovery.clearActiveUsageFallback();
 				sessionTransitioned = true;
 				this.clearTaskGoal();
 			} finally {
@@ -17907,6 +17923,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#taskGoalPrimaryEndPending = false;
 		this.#taskGoal?.onRewindAbort();
+		const keepEvictions = this.#sentImages?.holdEvictions();
 		this.#bash.withBranchTransition(() => {
 			try {
 				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
@@ -17932,6 +17949,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			details,
 			"agent",
 		);
+		// After the report, which model context pairs with the summary right before it.
+		keepEvictions?.();
 		// Rewind cuts the exploration branch, but sibling calls in this tool batch
 		// have already run. Reparent their calls and results together so the next
 		// provider turn (and a resumed session) can see their completed work.
@@ -19714,7 +19733,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Checks are complete. The old workers and queues cannot be restored from history, so
 		// retire them only now, before any session_switch hook starts work in the target.
 		if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
-		if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
+		if (switchingToDifferentSession) {
+			this.#recovery.clearActiveRetryFallback();
+			this.#cancelOwnAsyncJobs();
+		}
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
 		this.clearTaskGoal();

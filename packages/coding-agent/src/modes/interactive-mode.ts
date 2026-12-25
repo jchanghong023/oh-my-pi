@@ -249,7 +249,7 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
+import { type BtwAsideStage, BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -312,6 +312,7 @@ import type {
 } from "./types";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "./utils/conversation-position";
 import { feedback, type ShowStatusOptions } from "./view-model/chrome/status-notice";
+import type { FigureDisplay } from "../ui/overlays/panels/btw-figures";
 import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/transcript/figures/svg";
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
@@ -364,6 +365,7 @@ import {
 	cfgTerminalProgramStatus,
 	cfgTerminalShowImages,
 	cfgTuiHyperlinks,
+	cfgAsideHoldLatest,
 	cfgTuiMaxFps,
 	cfgTuiImeSafeCursor,
 	cfgTuiMaxInlineImages,
@@ -1618,8 +1620,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showWarning("That command is unavailable for a subagent running on a worker thread");
 		return undefined;
 	}
-	get assistantImagesVisible(): boolean {
-		return this.#display.showImages();
+	get figureDisplay(): FigureDisplay {
+		return this.#display;
 	}
 	get tableChartsVisible(): boolean {
 		return this.#focusController.target === undefined;
@@ -2384,13 +2386,13 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
 	#bindShellHost(): void {
-		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
-		// The compact diff consumes PageUp/PageDown/Home/End/Esc only while it is
-		// expanded; Up/Down stay with the composer.
 		this.#eventBusUnsubscribers.push(
+			cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()),
+			cfgAsideHoldLatest.listen(this.settings, hold => {
+				if (!hold) this.#btwController.placeHeldAside();
+			}),
+			// Keep Up/Down with the composer while compact panels handle paging and dismissal.
 			this.interceptInput(
-				// The composer owns up/down for history and cursor movement; the diff
-				// still scrolls with pageUp/pageDown/Home/End and closes on Esc.
 				event =>
 					event.type === "key" &&
 					event.key.kind !== "release" &&
@@ -8826,6 +8828,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.submitFollowUp(question, images);
 	}
 
+	stageBtwAside(message: BtwSpanMessage): BtwAsideStage | undefined {
+		return this.#btwController.stageAside(message);
+	}
+
 	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
 		return this.#btwController.askWhileWorking(message);
 	}
@@ -8875,8 +8881,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.handleFoldKey();
 	}
 
-	retireHeldAside(): void {
-		this.#btwController.retireHeldAside();
+	foldAnsweredAside(): void {
+		this.#btwController.foldAnsweredAside();
 	}
 
 	async handleBtwBranch(

@@ -16,6 +16,11 @@
 
 - Linux 内网模式自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
 
+
+### Added
+
+- Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

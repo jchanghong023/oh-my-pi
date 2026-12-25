@@ -818,6 +818,7 @@ export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	delete spec.promptCache;
 	delete spec.promptCacheConfig;
 	delete spec.kindConfig;
+	delete spec.inputConfig;
 	delete spec.accountAccess;
 	return buildModel(spec);
 }

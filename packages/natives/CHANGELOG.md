@@ -25,6 +25,10 @@
 - On Windows, direnv now maps `/d/...` and `/mnt/d/...` paths to their actual drive instead of the current one.
 - Git status now returns the complete change list for very large working trees, so knowledge-base generation completes when changes exceed the status capture limit.
 
+### Fixed
+
+- Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

@@ -17,7 +17,7 @@ import { Slot } from "./views";
 export type DockSlot =
 	/** `!`/`$` runs started while the agent streams, until they move into the transcript. */
 	| "pendingShell"
-	/** The latest mid-turn /btw answer (`steeringTarget: aside`), held at the transcript's end until main yields. */
+	/** The latest open side card (`aside` or `/btw`) while `aside.holdLatest` keeps it at the transcript's end. */
 	| "btwAside"
 	| "pendingMessages"
 	/** Compact mode's turn diff in the text terminal, before the todo HUD. */
