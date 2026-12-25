@@ -1,5 +1,8 @@
 import type { Api, Model, ProviderResponseMetadata, StreamOptions } from "../types";
 
+/** Associate sizes with the exact attempt, including concurrent requests and plain retries. */
+export const requestBodySizes = new WeakMap<Response, NonNullable<ProviderResponseMetadata["requestBody"]>>();
+
 export function normalizeProviderResponse(
 	response: Response,
 	requestId?: string | null,
@@ -13,6 +16,8 @@ export function normalizeProviderResponse(
 		status: response.status,
 		headers,
 	};
+	const requestBody = requestBodySizes.get(response);
+	if (requestBody) providerResponse.requestBody = requestBody;
 	if (requestId !== undefined) providerResponse.requestId = requestId;
 	if (metadata !== undefined) providerResponse.metadata = metadata;
 	return providerResponse;

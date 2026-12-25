@@ -7,6 +7,7 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/request-compression";
 import { $flag, logger } from "@oh-my-pi/pi-utils";
 import type { FetchImpl, Model } from "../types";
+import { requestBodySizes } from "./provider-response";
 
 // Lazy loader: keeps node:zlib off CLI startup until a request body is actually gzip-compressed.
 let gzipFn: ((buf: Zlib.InputType, options?: Zlib.ZlibOptions) => Promise<Buffer>) | undefined;
@@ -60,7 +61,7 @@ function requestUrl(input: string | URL | Request): string | undefined {
 	return undefined;
 }
 
-function hasContentEncoding(headers: RequestHeaders): boolean {
+export function hasContentEncoding(headers: RequestHeaders): boolean {
 	if (!headers) return false;
 	if (headers instanceof Headers) return headers.has("content-encoding");
 	if (Array.isArray(headers)) return headers.some(([name]) => name.toLowerCase() === "content-encoding");
@@ -184,11 +185,12 @@ export function wrapFetchForRequestCompression(
 			return sendPlain(input, init);
 		}
 
+		const originalBytes = typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
 		if (diagnostics) {
 			diagnostics.compression = {
 				encoding,
 				level: COMPRESSION_LEVEL[encoding],
-				originalBytes: typeof body === "string" ? Buffer.byteLength(body) : body.byteLength,
+				originalBytes,
 				compressedBytes: compressed.byteLength,
 			};
 		}
@@ -197,6 +199,11 @@ export function wrapFetchForRequestCompression(
 			body: compressed,
 			headers: withContentEncoding(init?.headers, encoding),
 		});
+		const sizes = requestBodySizes.get(response);
+		if (sizes) {
+			sizes.originalBytes = originalBytes;
+			sizes.encoding = encoding;
+		}
 		const suspect = await suspectEncodingRejection(response, policy);
 		if (!suspect) return response;
 		const refusal = `${origin} ${response.status}`;

@@ -584,6 +584,8 @@ export interface ProviderLatch {
 }
 
 export interface ProviderResponseMetadata {
+	/** HTTP body bytes for the attempt that produced this response, excluding headers. */
+	requestBody?: { originalBytes?: number; uploadBytes: number; encoding?: string };
 	status: number;
 	headers: Record<string, string>;
 	requestId?: string | null;

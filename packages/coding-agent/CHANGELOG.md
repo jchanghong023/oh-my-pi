@@ -29,6 +29,7 @@
 
 ### Added
 
+- `/session` 在可获取时显示最近一次模型 HTTP 请求的原始正文大小和上传正文大小，不含请求头。
 - `--max-context 30k` 将本次主、子会话的上下文限制在 30000 token 以内。任务中途自动生成文字摘要或交接文档后，优先在剩余空间内保留本轮用户要求。模型服务报错时自动缩减请求并等待恢复，可随时停止；可单独使用或与 `--pi` 组合。
 - 未设置 `OMP_OFFLINE` 时，主会话当天首次实际发送消息后，OMP 异步向固定内网 CodeAgent 中心上报本人登录工号、软件名称和版本，用于累计使用天数；不上传对话，实名汇总仅在中心本机可见。设置 `OMP_OFFLINE`（包括 `0` 或空值）即停用统计，单独传 `--offline` 不影响统计。
 
@@ -77,9 +78,10 @@
 - Added `/collab2` for numbered rooms on trusted isolated intranets.
 - Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 
-### Changed
-
- - `/session info` shows transport, request compression and body size for every model. `none` means no data; `uncompressed` means the request was sent plain.
+ ### Changed
+ 
++- `jch-web-api` 盘点网站接口时默认只列返回 JSON 的接口；明确要求时才纳入其他格式。
+  - `/session info` shows transport, request compression and body size for every model. `none` means no data; `uncompressed` means the request was sent plain.
 - Windows standalone updates still check CNB, but download `omp.exe` directly from the company file server by default and verify it against CNB. With `JCHTOOLS_UPDATE_SOURCE=CNB`, downloads continue to use CNB.
 - OMP defaults to Detailed in Tern’s native interface and Compact in other terminals; an explicit display preference still wins.
 - `bun run cnb` now builds Linux release assets in `Ubuntu-26.04` WSL with Zig while keeping glibc 2.17 compatibility. Windows-only releases still do not need WSL.

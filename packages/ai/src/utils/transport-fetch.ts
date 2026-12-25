@@ -15,7 +15,9 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 	return fn(input, init);
 };
 import type { Api, FetchImpl, Model } from "../types";
+import { requestBodySizes } from "./provider-response";
 import { getProxyForProvider, withProxyInit } from "./proxy";
+import { hasContentEncoding } from "./request-compression";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
 
@@ -115,9 +117,16 @@ export function transportFetch(
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
-		if (!isRequestDebugEnabled()) return base(input, init);
-		const session = await createFetchRequestDebugSession(input, init);
-		return session.wrapResponse(await base(input, init));
+		const session = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
+		const response = await base(input, init);
+		const result = session ? await session.wrapResponse(response) : response;
+		const body = init?.body;
+		if (!tunnelUrl && (typeof body === "string" || ArrayBuffer.isView(body) || body instanceof ArrayBuffer)) {
+			const uploadBytes = typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
+			const encoded = hasContentEncoding(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+			requestBodySizes.set(result, { uploadBytes, originalBytes: encoded ? undefined : uploadBytes });
+		}
+		return result;
 	};
 	if (base.preconnect) fetch.preconnect = base.preconnect;
 	fetch[TRANSPORT_FETCH] = true;

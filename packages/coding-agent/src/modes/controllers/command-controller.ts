@@ -701,6 +701,7 @@ export class CommandController {
 			const providerDetails = getProviderDetails({
 				model,
 				sessionId: session.sessionId,
+				requestBody: response?.requestBody,
 				lastTransport:
 					response?.transport === "http" && response.headers["content-type"]?.startsWith("text/event-stream")
 						? "sse"

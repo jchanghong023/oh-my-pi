@@ -34,6 +34,7 @@ export interface RequestResponse {
 	/** Epoch ms the headers arrived. */
 	readonly at: number;
 	readonly status: number;
+	readonly requestBody?: ProviderResponseMetadata["requestBody"];
 	readonly requestId: string | undefined;
 	/** `websocket` for a WebSocket handshake, else `http`. */
 	readonly transport: "http" | "websocket";
@@ -335,6 +336,7 @@ export class RequestTrace {
 		this.#response = {
 			at: Date.now(),
 			status: response.status,
+			requestBody: response.requestBody,
 			requestId: response.requestId ?? undefined,
 			transport: response.metadata?.transport === "websocket" ? "websocket" : "http",
 			headers,

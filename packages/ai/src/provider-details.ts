@@ -1,9 +1,10 @@
+import { formatBytes } from "@oh-my-pi/pi-utils";
 import {
 	getOpenAICodexTransportDetails,
 	getOpenAICodexWebSocketDebugStats,
 	type OpenAICodexTransportDetails,
 } from "./providers/openai-codex-state";
-import type { Api, Model, Provider, ProviderSessionState } from "./types";
+import type { Api, Model, Provider, ProviderResponseMetadata, ProviderSessionState } from "./types";
 
 export interface ProviderDetailField {
 	label: string;
@@ -28,6 +29,7 @@ export interface ProviderDetailsContext {
 	credentialSource?: string;
 	preferWebsockets?: boolean;
 	lastTransport?: "http" | "sse" | "websocket";
+	requestBody?: ProviderResponseMetadata["requestBody"];
 	providerSessionState?: Map<string, ProviderSessionState>;
 }
 
@@ -44,7 +46,7 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 	}
 
 	let transport: string = context.lastTransport ?? "none";
-	let compression = "none";
+	let compression = context.requestBody?.encoding ?? "none";
 	let bodySize = "none";
 	if (context.model.api === "openai-codex-responses") {
 		const model = context.model as Model<"openai-codex-responses">;
@@ -61,11 +63,19 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 			if (c) bodySize = `${(c.originalBytes / 1024).toFixed(1)} → ${(c.compressedBytes / 1024).toFixed(1)} KiB`;
 		}
 	}
-	fields.push(
-		{ label: "Transport", value: transport },
-		{ label: "Compression", value: compression },
-		{ label: "Body size", value: bodySize },
-	);
+	fields.push({ label: "Transport", value: transport }, { label: "Compression", value: compression });
+	const body = context.requestBody;
+	if (body) {
+		fields.push(
+			{
+				label: "Original body",
+				value: body.originalBytes === undefined ? "unknown" : formatBytes(body.originalBytes),
+			},
+			{ label: "Uploaded body", value: formatBytes(body.uploadBytes) },
+		);
+	} else {
+		fields.push({ label: "Body size", value: bodySize });
+	}
 
 	return {
 		provider: context.model.provider,
