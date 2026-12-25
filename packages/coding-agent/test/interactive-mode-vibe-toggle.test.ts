@@ -136,26 +136,18 @@ describe("InteractiveMode vibe mode toggle", () => {
 	}
 
 	/** Another session over stub `tools` (built-in: `builtIns`), with its own mode. */
-	function openMode(
-		tools: string[],
-		builtIns = tools,
-		restrictToolNames = false,
-		options: {
-			ownedAsyncJobManager?: AsyncJobManager;
-			sessionManager?: SessionManager;
-			extensionRunner?: ExtensionRunner;
-		} = {},
-	): Fixture {
-		const { extensionRunner, ownedAsyncJobManager, sessionManager = SessionManager.create(h.dir, h.dir) } = options;
+	function openMode(tools: string[], builtIns = tools, config: Partial<AgentSessionConfig> = {}): Fixture {
 		const session = new AgentSession({
-			agent: new Agent({ initialState: { model: h.model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager,
+			agent: new Agent({
+				initialState: { model: h.model, systemPrompt: ["Test"], tools: [], messages: [] },
+				convertToLlm,
+				streamFn: (...args) => streamFn!(...args),
+			}),
+			sessionManager: SessionManager.create(h.dir, h.dir),
 			settings: Settings.isolated(),
 			modelRegistry: h.modelRegistry,
-			restrictToolNames,
-			ownedAsyncJobManager,
-			extensionRunner,
 			...toolConfig(tools, builtIns),
+			...config,
 		});
 		const term = createModeTerminal();
 		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, new EventBus(), term.frame);
@@ -280,6 +272,51 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(mode.vibeModeEnabled).toBe(false);
 		expect(session.getActiveToolNames()).toEqual([]);
 		expect(session.getAllToolNames().toSorted()).toEqual(all);
+	});
+
+	it.each<{ as: string; mounted: string[] }>([
+		{ as: "a tool", mounted: [] },
+		{ as: "a bash command", mounted: ["rewind"] },
+	])("asks for a rewind of an open checkpoint outside Vibe mode only, with rewind as $as", async ({ mounted }) => {
+		const names = ["read", "bash", "rewind"];
+		const toolRegistry = new Map(names.map(name => [name, stubTool(name)]));
+		toolRegistry.get("rewind")!.loadMode = "discoverable";
+		const { session, mode } = openMode(names, names, {
+			toolRegistry,
+			toolCommands: {
+				tools: toolRegistry,
+				mountedNames: new Set(mounted),
+				builtInNames: new Set(names),
+				isActive: name => session.getActiveToolNames().includes(name),
+			},
+		});
+		await session.setActiveToolsByName(names);
+		expect(session.getMountedToolCommandNames()).toEqual(mounted);
+		session.setCheckpointState({
+			checkpointMessageCount: 0,
+			checkpointEntryId: null,
+			startedAt: new Date().toISOString(),
+		});
+
+		const { calls } = scriptStream();
+		const answer = streamFn!;
+		let first = 0;
+		streamFn = (...args) => {
+			// The model never rewinds: closing the checkpoint at the first reminder bounds the loop.
+			if (calls.length > first) session.setCheckpointState(undefined);
+			return answer(...args);
+		};
+		const requestsFor = async (text: string) => {
+			first = calls.length;
+			await session.prompt(text);
+			await session.waitForIdle();
+			return calls.length - first;
+		};
+
+		await mode.handleVibeModeCommand();
+		expect(await requestsFor("Delegate this")).toBe(1);
+		await mode.handleVibeModeCommand();
+		expect(await requestsFor("Back to work")).toBe(2);
 	});
 
 	it("removes the Vibe directive from provider context on exit, also when queued during a model turn", async () => {
@@ -492,7 +529,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		h.authStorage.keys.setRuntime(h.model.provider, "test-key");
 		const manager = new AsyncJobManager({});
 		const activeTools = ["read", "todo"];
-		const fixture = openMode(activeTools, undefined, false, { ownedAsyncJobManager: manager });
+		const fixture = openMode(activeTools, undefined, { ownedAsyncJobManager: manager });
 		const { mode, session } = fixture;
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -555,7 +592,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 	it.each(["/new", "/delete"] as const)("%s respects work mode in a --no-session conversation", async command => {
 		const sessionManager = SessionManager.inMemory(h.dir);
-		const { mode, session, term } = openMode(["read", "todo"], undefined, false, { sessionManager });
+		const { mode, session, term } = openMode(["read", "todo"], undefined, { sessionManager });
 		await mode.init({ suppressWelcomeIntro: true });
 		await mode.handleVibeModeCommand(undefined, undefined, "requirements");
 		const oldId = sessionManager.getSessionId();
@@ -868,7 +905,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 	});
 
 	it.each(workModes)("blocks /$command and its inline task in a --no-tools session", async ({ command }) => {
-		const { mode, session } = openMode([], [], true);
+		const { mode, session } = openMode([], [], { restrictToolNames: true });
 		const warning = vi.spyOn(mode, "showWarning");
 		const prompt = vi.spyOn(session, "prompt");
 		void mode.getUserInput();
@@ -888,7 +925,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		const target = openMode(["read", "todo"]);
 		const file = await persistVibe(target, ["read", "todo"], command);
 		await close(target);
-		const restricted = openMode([], [], true);
+		const restricted = openMode([], [], { restrictToolNames: true });
 		await restricted.mode.init({ suppressWelcomeIntro: true });
 		expect(await restricted.session.switchSession(file)).toBe(true);
 		expect(restricted.session.getVibeModeState()).toBeUndefined();
@@ -914,7 +951,6 @@ describe("InteractiveMode vibe mode toggle", () => {
 		const restored = openMode(
 			["read", "todo"],
 			undefined,
-			false,
 			route === "startup" ? { sessionManager: await SessionManager.open(file, h.dir) } : {},
 		);
 		await restored.session.setActiveToolsByName(["read", "todo"]);
@@ -1159,12 +1195,12 @@ describe("InteractiveMode vibe mode toggle", () => {
 	});
 
 	it("still enters and restores plain /vibe in a restricted tool session", async () => {
-		const target = openMode([], [], true);
+		const target = openMode([], [], { restrictToolNames: true });
 		const file = await persistVibe(target);
 		expect(target.session.getVibeModeState()).toEqual({ enabled: true });
 		await close(target);
 
-		const restored = openMode([], [], true);
+		const restored = openMode([], [], { restrictToolNames: true });
 		await restored.mode.init({ suppressWelcomeIntro: true });
 		expect(await restored.session.switchSession(file)).toBe(true);
 		expect(restored.session.getVibeModeState()).toEqual({ enabled: true });
@@ -1280,7 +1316,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 			))!;
 			extensionRunner = new ExtensionRunner([extension], runtime, h.dir, sessionManager, h.modelRegistry);
 		}
-		const fixture = openMode(["read", "todo"], undefined, false, {
+		const fixture = openMode(["read", "todo"], undefined, {
 			ownedAsyncJobManager: manager,
 			sessionManager,
 			extensionRunner,
@@ -1356,7 +1392,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 	it("asks before exiting Team while a worker runs a task sent directly by the user", async () => {
 		const manager = new AsyncJobManager({});
-		const fixture = openMode(["read", "todo"], undefined, false, { ownedAsyncJobManager: manager });
+		const fixture = openMode(["read", "todo"], undefined, { ownedAsyncJobManager: manager });
 		const { mode, session, term } = fixture;
 		const workerSession = h.session;
 		const { hung } = scriptStream(1);

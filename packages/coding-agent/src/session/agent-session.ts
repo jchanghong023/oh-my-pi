@@ -13457,7 +13457,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
 					companyModelCredentialError(model.provider, cfgDisabledProviders.get(this.settings)) ??
-						`No API key found for ${model.provider}.\n\nUse /login, set an API key environment variable, or create ${getProfileCredentialDbPath()}`,
+						(this.#modelRegistry.authStorage.credentials.isSealed(model.provider)
+							? new AIError.SealedCredentialError(model.provider).message
+							: `No API key found for ${model.provider}.\n\nUse /login, set an API key environment variable, or create ${getProfileCredentialDbPath()}`),
 				);
 			}
 
@@ -17941,6 +17943,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!this.#checkpointState || this.#pendingRewindReport) {
 			return false;
 		}
+		// A tool set without `rewind` (vibe mode) cannot close the checkpoint: demanding it would loop forever.
+		if (!this.getEnabledToolNames().includes("rewind")) return false;
 		const reminder = [
 			"<system-warning>",
 			"You are in an active checkpoint. You MUST call rewind with your investigation findings before yielding. Do NOT yield without completing the checkpoint.",
