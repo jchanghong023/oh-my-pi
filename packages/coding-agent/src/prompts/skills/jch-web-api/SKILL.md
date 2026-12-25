@@ -1,6 +1,6 @@
 ---
 name: jch-web-api
-description: Use for website data queries, extraction or aggregation (dashboards, paginated tables, authenticated records) and analysis of website API requests and responses. Not for ordinary browsing, layout checks or simple UI actions.
+description: 查询、提取或汇总网站数据，或分析后端接口（API）、网络请求与响应时必须使用。仅浏览网页、检查布局或简单操作页面时不用。
 ---
 
 <system-conventions>
