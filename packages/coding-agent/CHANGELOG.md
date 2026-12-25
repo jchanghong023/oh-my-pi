@@ -32,7 +32,7 @@
 - `--max-context 30k` 将本次主、子会话的上下文限制在 30000 token 以内。任务中途自动生成文字摘要或交接文档后，优先在剩余空间内保留本轮用户要求。模型服务报错时自动缩减请求并等待恢复，可随时停止；可单独使用或与 `--pi` 组合。
 - 未设置 `OMP_OFFLINE` 时，主会话当天首次实际发送消息后，OMP 异步向固定内网 CodeAgent 中心上报本人登录工号、软件名称和版本，用于累计使用天数；不上传对话，实名汇总仅在中心本机可见。设置 `OMP_OFFLINE`（包括 `0` 或空值）即停用统计，单独传 `--offline` 不影响统计。
 
-- Use `/skill:jch-web-api` in regular or intranet mode to answer questions from observed website requests and responses. This bundled skill loads only when explicitly invoked.
+- OMP now prefers Tern when opening a new browser tab if available and enabled. In regular and intranet sessions, OMP can select `jch-web-api` for website data queries and API analysis without a slash command. `/skill:jch-web-api` remains available, including in manual-only `--pi` mode.
 - OpenCode Go 订阅用户可选择 `jch/free`，优先使用预计最快的免费聊天模型，同一模型按原有账号策略尝试后仍失败时自动换模型。
 - 调试日志可查看 `jch/free` 每次选用的模型、耗时、失败和切换原因，以及换账号重试时的匿名凭据编号。
 - `omp updatefree` 手动测速并保存免费模型排名，支持 `--runs N`；不后台测速，不改模型白名单。

@@ -1,5 +1,7 @@
 # Browser user sessions
 
+- Honor the user's chosen browser or attached tab. Otherwise reuse a relevant open tab; for a new one, prefer `app: "tern"` when Tern is available and enabled.
+- Let sign-in redirects finish. Check the resulting page before asking the user to log in; stay in the authenticated session.
 - Relay and CDP actions operate on real user sessions.
 - `target` borrows the user's own tab or Tern block: NEVER navigate it (`url`, `goto`) without authorization.
 - A prompt opening with `<chrome-tab target="…" url="…" title="…"/>` tags comes from omp's Chrome panel: each tag is a tab the user attached, and the line after it authorizes acting in it.
