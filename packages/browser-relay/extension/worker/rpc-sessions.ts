@@ -71,11 +71,6 @@ export class RpcSessions {
 		return () => this.#lineListeners.delete(listener);
 	}
 
-	/** Whether this exact session still has a native port. */
-	isLive(sessionKey: string): boolean {
-		return this.#live.has(sessionKey);
-	}
-
 	/** The running session that works in `tabId`, if any. */
 	async forTab(tabId: number): Promise<RpcSessionInfo | undefined> {
 		const sessions = await this.list();

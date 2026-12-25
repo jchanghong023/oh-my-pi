@@ -30,7 +30,7 @@
 
 初始记录来自此前 45 项审查中已修复、可在上游发布版确认的缺陷；各条「基线」是已确认受影响的版本，不随同步变更。「验证」保留对应历史验收结果，不代表在 v19.4.4 重新执行。初始审查引用的 Windows 根目录 `bun run check` 通过，`bun run test:changed` 11,563 通过、326 跳过、0 失败；Windows Rust 验收 6,867 通过、21 跳过，文档测试 8 通过、30 忽略；Ubuntu Rust 验收 8,236 通过、58 失败、68 跳过，不视为 Linux 整体通过。
 
-v19.4.9（`67e3ac158b31c811b126d7e0e201ce62c60001b7`）复核：保留现有本地修复。Git 的 `core.hooksPath` 展开修复没有改变 Reftable 补丁读取；Browser Relay 共用每个标签页的调试连接，没有替代浮层按当前会话归属路由；粘贴新增的密钥选项没有改变批量取消与回退的次序。上游仍未改动 Unix 超时的进程身份判断、VFS 重新打开、公共 Spotlight 和 Mnemopi 凭据选择、子代理恢复集合持久化及 JS Eval 子进程输出通道。上游会话导航改为原地移动，没有替代定时提示的持久确认或 SDK 按根会话释放子代理。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
+v19.4.9（`67e3ac158b31c811b126d7e0e201ce62c60001b7`）复核：保留现有本地修复。Git 的 `core.hooksPath` 展开修复没有改变 Reftable 补丁读取；粘贴新增的密钥选项没有改变批量取消与回退的次序。上游仍未改动 Unix 超时的进程身份判断、VFS 重新打开、公共 Spotlight 和 Mnemopi 凭据选择、子代理恢复集合持久化及 JS Eval 子进程输出通道。上游会话导航改为原地移动，没有替代定时提示的持久确认或 SDK 按根会话释放子代理。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
 
 v19.4.11（`466650e50829dfbc461ec28540dc2394d9cabe0f`）复核：保留现有本地修复，未发现上游替代。相比 v19.4.10，v19.4.11 的 `crates/` 变更只有 `crates/natives/src/hpatch/mod.rs`，没有改动 Unix 超时的进程身份、VFS 宿主文件池、文档根与固定文件名匹配、fold 的 UTF-8 locale 选择或 xkb 的 memfd 测试。本轮确认的 Rust 变更：`crates/vfs/src/{fs,file}.rs` 仍移除 VFS 宿主文件池；`crates/edit/src/path_policy.rs` 的文档根与固定文件名在 Windows 上按 ASCII 大小写不敏感、Unix 上精确；`crates/builtins/src/fold.rs` 的 UTF-8 测试在 `C.UTF-8` 不可加载时回退 `en_US.UTF-8`；`crates/natives/src/desktop/linux/wayland/xkb.rs` 的 memfd 测试改用 `SYS_memfd_create` 系统调用。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
 
@@ -229,16 +229,6 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 验证：Windows 浏览器快照文件 6 通过，含替换快照与新文档路径，使用一次性 Chromium。
 - 上游状态：未提交。
 - 移除条件：上游能确保浏览器动作只操作判定时对应的元素，无法确认时拒绝。
-
-##### Browser Relay 浮层未按标签页当前归属路由
-
-- 基线：`b28a3d938d`（v19.4.0；v19.4.1 仍受影响）。
-- 症状：标签页工作会话变更后，页面浮层的停止可能无效或发给旧会话，打开侧栏也可能选错会话。
-- 根因：浮层把任意侧栏在线当作有人接管停止，打开时也没有让侧栏按标签页重新确定当前归属。
-- 本地修复：`packages/browser-relay/extension/worker/{overlay-host,rpc-sessions}.ts` 和侧栏按窗口及当前会话路由；匹配侧栏确认后保留队列恢复，否则由 worker 停止当前会话。
-- 验证：Windows 门禁中 `overlay-routing.test.ts` 通过，覆盖匹配与过期侧栏的路由；未使用真实用户浏览器。
-- 上游状态：未提交。
-- 移除条件：上游打开和停止均按标签页当前归属派送，并保留匹配侧栏的队列恢复。
 
 ##### 旧提示模板迁移误译外层循环元数据
 

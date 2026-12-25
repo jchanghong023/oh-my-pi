@@ -1,4 +1,4 @@
-Drive real browser tabs. Prefer direct CDP to Relay for the user's browser; on Windows, use `browser.connectNative({ name, url })` for default-browser open requests in normal sessions.
+Drive real browser tabs; start with `const tab = await browser.open({ name, url })`.
 
 <instruction>
 - Static content? Use `read`. Use `browser` for JS execution, authenticated sessions, and interactive actions.
@@ -44,7 +44,7 @@ diagnostics:  console({level?, since?, limit?, clear?}) → {entries, nextSeq, d
 recording:    recordStart(path, options?) (.mp4/.webm) recordStop recordRestart(path, options?) recording
 vitals/React: vitals reactEnable reactTree reactInspect reactRenders reactSuspense
 network:      route(urlGlob, {abort?, status?, headers?, contentType?, body?, delay?, resourceType?}) unroute routes
-              requests({filter?, type?, method?, status?, since?, limit?}) request(id, {postData?, saveTo?}) clearRequests harStart harStop allowedDomains
+              requests({filter?, type?, method?, status?, since?, limit?}) request(id) clearRequests harStart harStop allowedDomains
 WebMCP:       webmcpList webmcpInvoke webmcpEvents (Chromium only)
 execution:    evaluate(fnOrExpression) run(fnOrCode, {args?, timeout?})
 elements:     id(n) ref("e5") → BrowserElement (click dblclick check uncheck highlight type fill press hover focus select uploadFile scrollIntoView boundingBox isVisible isHidden text html value attr styles isEnabled isChecked evaluate)
@@ -60,7 +60,6 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 - Navigation and re-renders invalidate `id`/`ref` handles → re-observe before acting.
 - A cover refusal lists the banner's buttons when available: click one (e.g. `text/Accept` scoped to the refusal's selector) and retry. For transient overlays on `click`/`dblclick`, pass `waitUnobscured: ms`.
 - `<select>`: MUST use `select(selector, …values)`, NEVER `fill`. Accepts strings (value or label), `{value}`, `{label}`, or `{index}` (returns array for `multiple`).
-- Date and color inputs: use `fill(selector, value)`, not browser popup helpers.
 - `form(selector?)`: structured fields (labels + current values), hidden inputs, submit buttons; omitted → all forms plus loose controls.
 - `extract`: without a selector, filter, or outline, returns the main article if it contains most of the page's text, otherwise the whole visible page.
 - `clickAt`/`mouseMove`/`drag` `{x, y}`: latest-screenshot coordinates; pass `{css: true}` for DOM-measured (`box`/`evaluate`) coordinates after a scaled screenshot.
@@ -78,8 +77,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 ## Execution, Network & Diagnostics
 - `evaluate`: SHOULD pass a function (`() => …`) over a code string (template literals unescape `\n`/`\d` before page parse). A string is a page expression (no top-level `return`; pass a function or IIFE), or on `BrowserElement` a function expression receiving the element.
 - `tab.run`: isolated JS runtime with Puppeteer `page`/`browser` + Eval helpers (closures NOT captured; prints/screenshots surface in the outer cell). Function receives `{tab, page, browser, wait, assert}`, then `args` (plain data, functions, `RegExp`). Python: JS code string ONLY (`await tab.run(code, timeout=…)`).
-- `route`: declarative (no handler callback; persists until `unroute` or close). `requests()` lists metadata; `request(id)` adds a response preview (1 MiB max); credential headers read `[redacted]`.
-- Chromium CDP: `request(id, {postData: true})` adds `postData` (text or `{base64}`; absent for no payload, `postDataUnavailable` for missing data). `saveTo` writes the full recorded response to a file and returns `path` and `bytes` instead of `body`. Both options work together without resending. Bodies can contain secrets.
+- `route`: declarative (no handler callback; persists until `unroute` or close). `requests()` lists metadata; `request(id)` adds bodies; credential headers read `[redacted]`.
 - `allowed_domains`: exact hosts or `*.example.com` (apex included); all other requests abort.
 - `console()` / `errors()`: pass `nextSeq` as `since` to read newer entries. Local/private/`file:`/`data:` pages capture from load; public sites start capture only after the tab's first call (call early for load logs).
 - `emulate`: merges viewport/device, geo, network/offline, media, headers/auth, UA, timezone/locale, CPU; `devices()` lists valid names.
@@ -98,14 +96,11 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 - `fetchFile(url)`: downloads same-site/CORS URLs using page cookies (Chromium only).
 
 ## Browsers
-- In normal sessions, prefer direct CDP over Relay for the user's browser. Use Relay only when the user explicitly requests it, when acting on an extension-attached tab, or in a Relay-only extension session. Installing or enabling Relay is not a request to use it for this task. If direct CDP is unavailable, report why and ask before switching.
-- API behavior, not a connection recommendation: an omitted `app` can resolve to enabled Relay ahead of a configured `browser.cdpUrl` or native Edge/Chrome. Select direct CDP explicitly instead of omitting `app`. Use `app: "auto"` for a configured direct `browser.cdpUrl` when you need to skip Relay; it also skips native Edge/Chrome discovery. Subagents skip automatic Relay, Tern, cmux and native Edge/Chrome.
-- Windows, ordinary sessions: for a request to open a site in the default browser (not just read a URL), use `await browser.connectNative({ url, name })` (Python: `await browser.connectNative(url=…, name=…)`). This uses only the Windows default Edge or Chrome; if needed, it enables remote debugging and accepts the new prompt for this call. Use an eval cell timeout of at least 90 seconds. Without `computer`, it can reuse a live connection; otherwise tell the user to run `/computer` or follow the manual steps in the error. On failure, report it; do not retry unless asked to reconnect, or switch without the user's permission.
-- Ordinary native `open`/`targets`: the user enables `edge://inspect/#remote-debugging` or `chrome://inspect/#remote-debugging` and approves once per live connection. Same-user omp instances share it until disconnection; disable remote debugging to end sharing. For an existing tab, specify the same native `app: "edge-native"` or `app: "chrome-native"` in `targets` and `open`, and reuse the exact returned `target`. If both browsers are available and none is specified, prefer the system default. After denial, timeout or disconnect, never retry unless the user explicitly requests reconnection.
-- `app`: `"relay"` (user's Chrome), `"tern"`, `"webkit"`, `"chromium"` (managed), `"own"` (omp's own; skips relay/CDP/Tern/cmux), `"auto"` (default order without relay or native Edge/Chrome), a CDP/relay URL (`http://127.0.0.1:9222`), or an executable path (uses omp profile unless `argv` passes `--user-data-dir`).
+- Default (no `app`): relay (if enabled) > `browser.cdpUrl` > Tern > cmux > omp's own (WebKit, else managed Chromium). Subagents skip relay, Tern, and cmux — pass `app: "relay"` or `"tern"` explicitly if needed.
+- `app`: `"relay"` (user's Chrome), `"tern"`, `"webkit"`, `"chromium"` (managed), `"own"` (omp's own; skips relay/CDP/Tern/cmux), `"auto"` (default order without relay), a CDP/relay URL (`http://127.0.0.1:9222`), or an executable path (uses omp profile unless `argv` passes `--user-data-dir`).
 - `targets({app?})` lists adoptable pages/Tern blocks; pass a returned `target`, NEVER guess. `headed`: show/hide window per open (WebKit toggles live where viewer exists; elsewhere Chromium). `insecure`: per-tab TLS bypass.
 - WebKit: sees a visible focused window with no automation flag; `target` unsupported. Core ops are engine-native; `route`, `emulate` (`geolocation`/`locale`/`offline`), `vitals`, `reactEnable`, `init_scripts`, recording cursor overlay, and persistent `evaluate` changes inject into page world — AVOID on fingerprinting sites.
-- When using authorized Relay (`app: "relay"`): no `target` opens a background tab (`url` navigates it); `target` borrows an existing tab by URL/title substring; reopening a name you or a parent opened keeps it. `targets({app: "relay"})` lists running relays; pass a relay URL in `app` to pin one.
+- Relay (`app: "relay"`): no `target` opens a background tab (`url` navigates it); `target` borrows an existing tab by URL/title substring; reopening a name you or a parent opened keeps it. Multi-profile: `targets()` lists all running relays; pass a relay URL in `app` to pin one.
 {% if x11Guidance %}
 {{ x11Guidance }}
 {% endif %}
@@ -123,9 +118,8 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 </instruction>
 
 <examples>
-With an existing tab named `docs`:
 ```javascript
-const tab = browser.tab("docs");
+const tab = await browser.open({ name: "docs", url: "https://example.com" });
 const observed = await tab.observe();
 await tab.id(observed.elements[0].id).click();
 const title = await tab.run(async ({ tab }, suffix) => (await tab.title()) + suffix, { args: ["!"] });
@@ -133,7 +127,7 @@ await tab.close();
 ```
 
 ```python
-tab = browser.tab("docs")
+tab = await browser.open(name="docs", url="https://example.com")
 observed = await tab.observe()
 await tab.id(observed["elements"][0]["id"]).click()
 title = await tab.run("return await tab.title();", timeout=30)

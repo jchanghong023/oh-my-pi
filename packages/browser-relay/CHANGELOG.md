@@ -2,13 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Page overlay Stop targets the displayed chat over RPC or collaboration, including after a tab is added or the relay reconnects; Open still targets the chat that currently owns the tab.
-- Scheduled shortcuts no longer clear the page activity of another chat that took over the tab; they clear only their own run's activity.
-- Opening from the page overlay keeps the chat working in the tab, even when the side panel is slow to load its chat list; an older session that still lists the tab no longer takes over.
-- Reopening the panel later no longer jumps to a chat from an earlier, unhandled Open click.
-
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

@@ -73,9 +73,7 @@ export function createBrowserPreludeDefinition(
 		get guidance() {
 			const mode = host.relay;
 			const fallback = mode?.mode === "default" ? mode.fallback : undefined;
-			const guidance = prompt.doc(userSessionGuidance, {
-				windowsNative: process.platform === "win32" && mode?.mode !== "only",
-			});
+			const guidance = prompt.doc(userSessionGuidance, {});
 			if (mode) {
 				guidance.block("relay").append(
 					prompt.fragment(relayGuidance, {

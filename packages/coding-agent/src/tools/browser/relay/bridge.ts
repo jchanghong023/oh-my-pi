@@ -2972,9 +2972,10 @@ export class RelayBridge {
 	}
 
 	/**
-	 * Answer `OMP.armDownloads` (`{ targetId, armed, wait?, frames?, filename? }`) from the worker driving the tab.
-	 * Arming (a wait or a run in flight) attributes matching downloads to the tab. A wait can name the tab's next
-	 * download relative to Chrome's folder, but does not change Chrome's download settings.
+	 * Answer `OMP.armDownloads` (`{ targetId, armed, wait?, frames?, filename? }`) from the worker driving the tab. Arming (a wait
+	 * or a run in flight) lets Chrome's downloads that fit the tab be attributed to it. A wait also lets the tab's site
+	 * start several downloads without Chrome's prompt, answering the setting (`{ setting }`, an
+	 * `AutomaticDownloadsSetting` or null), and names the tab's next download `filename` (relative to Chrome's folder).
 	 */
 	async #armDownloads(conn: CdpConnection, msg: CdpCommand): Promise<void> {
 		const found = this.#downloadTab(conn, msg);
@@ -2999,11 +3000,25 @@ export class RelayBridge {
 		const named = filename === undefined ? this.#downloadNames.delete(tab.tabKey) : true;
 		if (filename !== undefined) this.#downloadNames.set(tab.tabKey, filename);
 		if (named) await this.#syncDownloadNaming(inst.instanceId);
-		if (wait && inst.info?.downloadsProtocol !== DOWNLOADS_PROTOCOL_VERSION) {
+		if (!wait) {
+			this.#reply(conn, msg, {});
+			return;
+		}
+		if (inst.info?.downloadsProtocol !== DOWNLOADS_PROTOCOL_VERSION) {
 			this.#replyError(conn, msg, DOWNLOADS_OUTDATED);
 			return;
 		}
-		this.#reply(conn, msg, {});
+		let setting: unknown = null;
+		try {
+			setting = await this.#rpc({ op: "allowDownloads", url: tab.url }, inst);
+		} catch (err) {
+			// The wait goes on without it; Chrome may still ask the user.
+			this.#log("automatic downloads setting failed", {
+				tabKey: tab.tabKey,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+		this.#reply(conn, msg, { setting });
 	}
 
 	/** The tab and browser a download command names by `targetId`; answers the error itself when there is none. */
@@ -3141,25 +3156,19 @@ export class RelayBridge {
 	}
 
 	/**
-	 * Attribute a new item to a tab in the browser that reported it, name it if requested, and tell the other armed
-	 * tabs in that browser why it is not theirs. The owner gets `OMP.download` on every change.
+	 * A download Chrome created or changed. A new one is attributed to the tab that started it (`reportedTabId`, the
+	 * tab whose page reported it, when one did), named if that tab's wait asked for a name, and every other armed tab
+	 * hears why it is not theirs. The owner's page sessions get `OMP.download` with the item on every change.
 	 */
 	#onDownload(inst: ExtInstance, item: RelayDownloadItem, reportedTabId: number | undefined): void {
 		const itemKey = tabKeyOf(inst.code, item.id);
 		let owner = this.#downloadOwners.owner(itemKey);
 		if (owner === undefined) {
 			const reportedBy = reportedTabId === undefined ? undefined : tabKeyOf(inst.code, reportedTabId);
-			const instancePrefix = `${inst.code}:`;
-			owner = this.#downloadOwners.created(
-				itemKey,
-				item,
-				reportedBy,
-				tabKey => tabKey.startsWith(instancePrefix) && this.#tabDriven(tabKey),
-			);
+			owner = this.#downloadOwners.created(itemKey, item, reportedBy, tabKey => this.#tabDriven(tabKey));
 			this.#log("download attributed", { item: itemKey, owner });
 			this.#nameDownload(inst, item.id, owner);
 			for (const tabKey of this.#downloadOwners.armedTabs()) {
-				if (!tabKey.startsWith(instancePrefix)) continue;
 				if (owner.kind === "tab" && owner.tabKey === tabKey) continue;
 				this.#emitToTab(tabKey, "OMP.downloadSeen", {
 					url: item.finalUrl || item.url,

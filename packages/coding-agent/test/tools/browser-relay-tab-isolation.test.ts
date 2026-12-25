@@ -763,35 +763,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	it("reports a relay tab's downloads at the path Chrome saved them to, each its own file even when a later one finishes first", async () => {
 		await withRelay(async ({ fixture, open }) => {
 			const { name } = await open("download", { url: "/download" });
-			const primaryUrl = JSON.stringify(`${fixture.origin}/`);
-			const automaticDownloads = () =>
-				fixture.inExtension(
-					`chrome.contentSettings.automaticDownloads.get({ primaryUrl: ${primaryUrl} }).then(found => found.setting)`,
-				);
-			const before = await automaticDownloads();
-			expect(before).toBe("ask");
-			// A wait names the file Chrome saves, and moves it to the caller's folder.
-			const wanted = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-wanted-"));
-			tempDirs.push(wanted);
-			const placed = (
-				await run(
-					name,
-					`const pending = tab.waitForDownload({ dir: ${JSON.stringify(wanted)}, filename: "march.csv", timeout: 10000 }); await tab.click('#report'); return await pending;`,
-					20_000,
-				)
-			).returnValue as BrowserDownload;
-			expect(placed).toMatchObject({
-				path: path.join(wanted, "march.csv"),
-				filename: "march.csv",
-				state: "complete",
-			});
-			expect(await Bun.file(placed.path).text()).toBe("a,b\n1,2\n");
-			expect(await automaticDownloads()).toBe(before);
-
-			// The fixture, not the browser tool, approves this site for the overlapping-download cases below.
-			await fixture.inExtension(
-				`chrome.contentSettings.automaticDownloads.set({ primaryPattern: ${JSON.stringify(`${fixture.origin}/*`)}, setting: "allow" })`,
-			);
 			const waitForDownload = async () =>
 				(await run(name, "return await tab.waitForDownload({ timeout: 10000 });", 20_000))
 					.returnValue as BrowserDownload;
@@ -815,6 +786,13 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 				state: "complete",
 			});
 			expect(await Bun.file(download.path).text()).toBe("a,b\n1,2\n");
+			// The wait let the site start several downloads without Chrome's prompt.
+			expect(
+				await fixture.inExtension(
+					`chrome.contentSettings.automaticDownloads.get({ primaryUrl: ${JSON.stringify(`${fixture.origin}/`)} }).then(found => found.setting)`,
+				),
+			).toBe("allow");
+
 			// From a cross-site frame.
 			await run(
 				name,
@@ -824,7 +802,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const framed = await waitForDownload();
 			expect(framed.url).toBe(`http://localhost:${new URL(fixture.origin).port}/report.csv`);
 			expect(framed.path).toBe(path.join(fixture.downloads, "report (1).csv"));
-			expect((await run(name, "return await tab.downloads();")).returnValue).toEqual([placed, download, framed]);
+			expect((await run(name, "return await tab.downloads();")).returnValue).toEqual([download, framed]);
 
 			// Two downloads of one URL: Chrome names the first `held.csv` and the second `held (1).csv`; the second
 			// finishes first.
@@ -852,6 +830,23 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const popped = await waitForDownload();
 			expect(popped).toMatchObject({ url: `${fixture.origin}/report.csv`, state: "complete" });
 			expect(await Bun.file(popped.path).text()).toBe("a,b\n1,2\n");
+
+			// A wait names the file Chrome saves, and moves it to the caller's folder.
+			const wanted = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-wanted-"));
+			tempDirs.push(wanted);
+			const placed = (
+				await run(
+					name,
+					`const pending = tab.waitForDownload({ dir: ${JSON.stringify(wanted)}, filename: "march.csv", timeout: 10000 }); await tab.click('#report'); return await pending;`,
+					20_000,
+				)
+			).returnValue as BrowserDownload;
+			expect(placed).toMatchObject({
+				path: path.join(wanted, "march.csv"),
+				filename: "march.csv",
+				state: "complete",
+			});
+			expect(await Bun.file(placed.path).text()).toBe("a,b\n1,2\n");
 		});
 	}, 60_000);
 

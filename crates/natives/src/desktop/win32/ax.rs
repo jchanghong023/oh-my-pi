@@ -1749,12 +1749,7 @@ impl AxBackend for Win32Ax {
 	}
 
 	fn focus(&mut self, handle: &AxHandle) -> CoreResult<()> {
-		let element = Self::element(handle)?;
-		element.set_focus().map_err(ax_error)?;
-		if !element.has_keyboard_focus().map_err(ax_error)? {
-			return Err(DesktopError::ax_failed("the element did not take keyboard focus"));
-		}
-		Ok(())
+		Self::element(handle)?.set_focus().map_err(ax_error)
 	}
 
 	fn element_at(&mut self, x: f64, y: f64) -> CoreResult<Option<AxHandle>> {

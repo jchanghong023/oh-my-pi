@@ -9,7 +9,6 @@ import { ImagePlus, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
 	GifFrame,
-	OverlayStopTarget,
 	PanelCollabHost,
 	PanelEvent,
 	PanelPastSession,
@@ -25,7 +24,7 @@ import { type Attached, Header, hostTitle, type PastSessions } from "./header";
 import { imageSize } from "./images";
 import { useModelList } from "./model-picker";
 import type { PanelSession, PanelSnapshot } from "./session";
-import { openCollabSession, openRpcSession, overlayOpenKeepsCurrent } from "./sessions/index";
+import { openCollabSession, openRpcSession } from "./sessions/index";
 import { SettingsSheet } from "./sheets/settings";
 import { type ShortcutDraft, ShortcutSheet } from "./sheets/shortcut";
 import { TeachSheet, teachPromptText, teachShots } from "./sheets/teach";
@@ -356,11 +355,10 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 
 	// ---- sessions ----
 	const idleTabs = useCallback(
-		(session: PanelSession, tabIds: readonly number[]): void => {
-			const activity = { state: "idle", owner: { kind: session.kind, sessionKey: session.id } } as const;
+		(tabIds: readonly number[]): void => {
 			for (const tabId of tabIds) {
 				if (!sentActivity.current.delete(tabId)) continue;
-				void worker.request("setActivity", { tabId, activity }).catch(() => undefined);
+				void worker.request("setActivity", { tabId, activity: { state: "idle" } }).catch(() => undefined);
 			}
 		},
 		[worker],
@@ -371,7 +369,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 			const previous = sessionRef.current;
 			if (previous !== null && previous !== next) {
 				// Nobody watches that session from here anymore, so nothing would ever clear its tags.
-				idleTabs(previous, conversationsRef.current[previous.id]?.tabIds ?? []);
+				idleTabs(conversationsRef.current[previous.id]?.tabIds ?? []);
 				previous.detach();
 			}
 			sessionRef.current = next;
@@ -414,20 +412,6 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 			return next;
 		},
 		[worker, show, updateConversation],
-	);
-
-	const openOverlayOwner = useCallback(
-		async (tabId?: number): Promise<boolean> => {
-			const owner = await worker.request("takeOverlayOpen", { windowId }).catch(() => null);
-			if (owner === null) return false;
-			const current = sessionRef.current;
-			const tabIds = current === null ? undefined : conversationsRef.current[current.id]?.tabIds;
-			// Open means the chat working in the tab. The worker names its RPC owner; only a collaboration chat keeps
-			// a tab from the panel's own list, so a stale RPC conversation cannot outrank the worker.
-			if (!overlayOpenKeepsCurrent(current, tabIds, owner.sessionKey, tabId)) openRpc(owner);
-			return true;
-		},
-		[openRpc, windowId, worker],
 	);
 
 	/** Starts a panel session that takes `tabIds` over; with `resume`, it continues that session file. */
@@ -513,11 +497,9 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	useEffect(() => {
 		if (booted || !settings.ready) return;
 		let alive = true;
-		// Claim the short-lived click before waiting for background state such as the relay's host list.
-		void Promise.all([openOverlayOwner(), refresh()]).then(([opened, { tab, sessions, hostList }]) => {
+		void refresh().then(({ tab, sessions, hostList }) => {
 			if (!alive) return;
 			setBooted(true);
-			if (opened || sessionRef.current !== null) return;
 			const mine =
 				tab === null ? undefined : sessions.find(info => info.exited === undefined && info.tabIds[0] === tab.tabId);
 			if (mine !== undefined) {
@@ -539,31 +521,24 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		return () => {
 			alive = false;
 		};
-	}, [booted, settings.ready, settings.value.newChat, refresh, openRpc, openOverlayOwner, attachHost]);
+	}, [booted, settings.ready, settings.value.newChat, refresh, openRpc, attachHost]);
 
-	const stopTarget = useCallback((target: PanelSession, overlayStopToken?: string): void => {
-		target.abort(overlayStopToken).then(
+	const stop = useCallback((): void => {
+		const target = sessionRef.current;
+		if (target === null) return;
+		target.abort().then(
 			drafts => {
-				if (sessionRef.current === target && drafts.length > 0) composerRef.current?.restoreQueued(drafts);
+				if (drafts.length > 0) composerRef.current?.restoreQueued(drafts);
 			},
 			error => {
 				setStrip({
 					tone: "error",
 					message: `Stop didn’t reach omp: ${errorMessage(error)}`,
-					action: {
-						label: "Retry",
-						run: () => {
-							if (sessionRef.current === target) stopTarget(target);
-						},
-					},
+					action: { label: "Retry", run: stop },
 				});
 			},
 		);
 	}, []);
-	const stop = useCallback((): void => {
-		const target = sessionRef.current;
-		if (target !== null) stopTarget(target);
-	}, [stopTarget]);
 
 	useEffect(() => {
 		const onEvent = (event: PanelEvent): void => {
@@ -579,16 +554,16 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					setRpcSessions(event.sessions);
 					break;
 				case "overlay": {
-					if (event.action === "open") {
-						if (event.windowId === windowId) void openOverlayOwner(event.tabId);
-					} else {
-						const current = sessionRef.current;
-						if (current?.kind !== event.owner.kind || current.id !== event.owner.sessionKey) break;
-						if (event.owner.kind === "rpc") {
-							stopTarget(current, event.owner.token);
-						} else if (!current.getSnapshot().readOnly && conversationsRef.current[current.id]?.tabIds.includes(event.tabId)) {
-							stopTarget(current);
-						}
+					const current = sessionRef.current;
+					const mine =
+						current !== null && (conversationsRef.current[current.id]?.tabIds.includes(event.tabId) ?? false);
+					if (event.action === "stop") {
+						if (mine) stop();
+					} else if (!mine) {
+						const owner = rpcSessionsRef.current.find(
+							info => info.exited === undefined && info.tabIds.includes(event.tabId),
+						);
+						if (owner !== undefined) openRpc(owner);
 					}
 					break;
 				}
@@ -609,7 +584,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 			offEvent();
 			offConnection();
 		};
-	}, [worker, windowId, refresh, refreshHosts, openRpc, openOverlayOwner, stopTarget]);
+	}, [worker, windowId, refresh, refreshHosts, openRpc, stop]);
 	// The switcher shows live state: poll the registry while it is open.
 	useEffect(() => {
 		if (!switcherOpen) return;
@@ -642,30 +617,13 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	const verb = working ? liveVerb(view) : "";
 	const waiting = view.uiRequest !== null;
 	const readOnly = view.readOnly;
-	const conversationTabIds = conversation?.tabIds;
-	useEffect(() => {
-		const target: OverlayStopTarget | null =
-			session?.kind === "rpc"
-				? { kind: "rpc", sessionKey: session.id }
-				: session && working && !waiting && !readOnly && conversationTabIds?.length
-					? { kind: "collab", sessionKey: session.id, tabIds: conversationTabIds }
-					: null;
-		const publish = () => {
-			void worker.request("setOverlayStopTarget", { target }).catch(() => undefined);
-		};
-		publish();
-		return worker.onConnection(connected => {
-			if (connected) publish();
-		});
-	}, [worker, session, working, waiting, readOnly, conversationTabIds]);
 	useEffect(() => {
 		if (session === null) return;
-		const owner = { kind: session.kind, sessionKey: session.id };
 		const activity: TabActivity = waiting
-			? { state: "waiting", session: title, owner }
+			? { state: "waiting", session: title }
 			: working
-				? { state: "working", session: title, label: verb, canStop: !readOnly, owner }
-				: { state: "idle", owner };
+				? { state: "working", session: title, label: verb, canStop: !readOnly }
+				: { state: "idle" };
 		const key = JSON.stringify(activity);
 		for (const tabId of conversation?.tabIds ?? []) {
 			if (sentActivity.current.get(tabId) === key || (activity.state === "idle" && !sentActivity.current.has(tabId)))
@@ -1099,7 +1057,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 				danger: true,
 				onSelect: () => {
 					const ending = session;
-					idleTabs(ending, conversationsRef.current[ending.id]?.tabIds ?? []);
+					idleTabs(conversationsRef.current[ending.id]?.tabIds ?? []);
 					show(null, null);
 					ending.close();
 				},

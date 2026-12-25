@@ -7,7 +7,7 @@ import { ToolError } from "../tool-errors";
 import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
 import { devtoolsFrameId } from "./frames";
 import { browserConnection } from "./launch";
-import type { RelayDownloadItem } from "./relay/protocol";
+import type { AutomaticDownloadsSetting, RelayDownloadItem } from "./relay/protocol";
 
 /** How a download ended: saved, stopped part way (Chrome's reason in `error`), or refused by Chrome or a policy. */
 export type DownloadState = "complete" | "interrupted" | "blocked";
@@ -124,6 +124,8 @@ export class DownloadManager {
 	readonly #notes: Array<{ at: number; text: string }> = [];
 	/** Notices no call was running to carry, for the next. */
 	readonly #heldNotices: string[] = [];
+	/** Origins whose automatic-downloads setting this tab already told the user about. */
+	readonly #toldOrigins = new Set<string>();
 	/** Main-frame navigations Chrome turns into downloads (attachments, PDFs omp saves), by URL. */
 	readonly #navigationDownloads = new Set<string>();
 	#runActive = false;
@@ -199,18 +201,24 @@ export class DownloadManager {
 		return this.#directory ?? this.#defaultDirectory;
 	}
 
-	/** Wait for the next ended download of this tab no wait took yet, then put it where `options` say. */
+	/**
+	 * Wait for the next ended download of this tab no wait took yet, then put it where `options` say. A relay wait first
+	 * lets the tab's site download without Chrome's "download multiple files" prompt, and fails at once when Chrome's
+	 * setting blocks the site.
+	 */
 	async wait(options: DownloadWaitOptions = {}): Promise<BrowserDownload> {
 		const { signal } = options;
 		const placement: DownloadPlacement = {
 			...(options.dir === undefined ? {} : { dir: options.dir }),
 			...(options.filename === undefined ? {} : { filename: plainFilename(options.filename) }),
 		};
-		if (!this.#relay && this.#unclaimed.length === 0) {
+		if (this.#unclaimed.length === 0) {
 			// A rejected `arming` nobody awaits would surface as an unhandled rejection.
 			if (signal?.aborted) throw signal.reason;
 			// The tab that pointed Chromium last resets it to the browser's default folder when it closes, so re-point it.
-			const arming = (this.#arming ??= this.enable(this.#directory).finally(() => {
+			const arming = (this.#arming ??= (
+				this.#relay ? this.#armRelayWait(placement) : this.enable(this.#directory)
+			).finally(() => {
 				this.#arming = undefined;
 			}));
 			try {
@@ -220,6 +228,15 @@ export class DownloadManager {
 				if (signal?.aborted) throw signal.reason;
 				throw error;
 			}
+		} else if (this.#relay) {
+			// A download that finished before the wait still makes this a wait: the site may then start several
+			// downloads without Chrome's prompt, as after any other. The one in hand is returned even if Chrome blocks more.
+			try {
+				await untilAborted(signal, this.#armRelayWait({}, false));
+			} finally {
+				// The download in hand ends the wait: the tab owns downloads again only while a wait or run says so.
+				this.#rearm();
+			}
 		}
 		const ready = this.#unclaimed.shift();
 		if (ready instanceof ToolError) throw ready;
@@ -228,8 +245,8 @@ export class DownloadManager {
 		const { promise, resolve, reject } = Promise.withResolvers<BrowserDownload>();
 		const onAbort = () => {
 			const index = this.#waiters.indexOf(waiter);
-			this.#waiters.splice(index, 1);
-			if (index === 0) this.#rearm();
+			if (index >= 0) this.#waiters.splice(index, 1);
+			this.#rearm();
 			reject(signal?.reason);
 		};
 		const waiter: DownloadWaiter = {
@@ -240,9 +257,6 @@ export class DownloadManager {
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
 		this.#waiters.push(waiter);
-		// Queue the wait before sending its filename so cancellation can replace or withdraw the name
-		// even while its arming reply is in flight.
-		if (this.#waiters.length === 1) this.#rearm();
 		return await promise;
 	}
 
@@ -286,13 +300,13 @@ export class DownloadManager {
 		if (active) {
 			for (const text of this.#heldNotices.splice(0)) if (!this.#notice(text)) this.#heldNotices.push(text);
 		}
-		if (!this.#arming) this.#rearm();
+		this.#rearm();
 	}
 
 	/** Tell the relay at once that this worker expects no more downloads, before its awaited teardown drops the connection. */
 	disarm(): void {
 		if (!this.#relay || this.#closed) return;
-		void this.#sendRelayArm({ armed: false, frames: this.#frameUrls() }).catch(() => {
+		void this.#sendRelay("OMP.armDownloads", { armed: false, frames: this.#frameUrls() }).catch(() => {
 			// The relay is gone or the tab with it; a later wait reports that.
 		});
 		// A run that ends during the teardown must not arm the tab again.
@@ -302,7 +316,6 @@ export class DownloadManager {
 	/** Detach event listeners and reject outstanding waits. */
 	async close(): Promise<void> {
 		this.#closed = true;
-		if (this.#relay) this.#arming = undefined;
 		this.#page.off("response", this.#onResponse);
 		const connection = this.#connection;
 		if (connection) {
@@ -331,8 +344,8 @@ export class DownloadManager {
 		if (!this.#notice(text)) this.#heldNotices.push(text);
 	}
 
-	/** Send the relay-private arming command naming this tab: Puppeteer's protocol map cannot express it. */
-	async #sendRelayArm(params: Record<string, unknown>): Promise<void> {
+	/** Send a relay-private command naming this tab: Puppeteer's protocol map cannot express it. */
+	async #sendRelay(method: string, params: Record<string, unknown>): Promise<unknown> {
 		const connection = this.#connection;
 		if (!connection) throw new ToolError("the relay connection is closed");
 		const send = connection.send as unknown as (
@@ -340,7 +353,7 @@ export class DownloadManager {
 			method: string,
 			params: Record<string, unknown>,
 		) => Promise<unknown>;
-		await send.call(connection, "OMP.armDownloads", { targetId: this.#targetId, ...params });
+		return await send.call(connection, method, { targetId: this.#targetId, ...params });
 	}
 
 	/** The tab's frame URLs, which a download from the tab may name as its referrer. */
@@ -352,32 +365,49 @@ export class DownloadManager {
 		}
 	}
 
+	/**
+	 * Arm the tab for a relay wait: the relay lets its site download freely and names the next download, and Chrome's
+	 * setting for the site is checked. A site Chrome blocks fails the wait at once, unless `refuseBlocked` is false (the
+	 * wait already holds a download).
+	 */
+	async #armRelayWait(placement: DownloadPlacement, refuseBlocked = true): Promise<void> {
+		const reply = await this.#sendRelay("OMP.armDownloads", {
+			armed: true,
+			wait: true,
+			frames: this.#frameUrls(),
+			...(placement.filename === undefined ? {} : { filename: placement.filename }),
+		});
+		const setting = isRecord(reply) && isAutomaticDownloadsSetting(reply.setting) ? reply.setting : undefined;
+		if (!setting) return;
+		if (setting.setting === "block") {
+			const error = `blocked by the multiple-downloads setting for ${setting.origin}`;
+			this.#note(error);
+			if (!refuseBlocked) return;
+			throw new ToolError(
+				`Download ${error} (state: blocked): Chrome lets this site start no download after its first. A policy holds the setting, or the user blocked the site at chrome://settings/content/automaticDownloads.`,
+			);
+		}
+		if (setting.changed && !this.#toldOrigins.has(setting.origin)) {
+			this.#toldOrigins.add(setting.origin);
+			this.#tell(
+				`omp let ${setting.origin} download several files without Chrome's "download multiple files" prompt (Chrome's automatic-downloads setting for the site is now Allow).`,
+			);
+		}
+	}
+
 	/** Tell the relay whether this tab expects downloads now: a wait pending (with its name) or a run in flight. */
 	#rearm(): void {
 		if (!this.#relay || this.#closed) return;
 		const head = this.#waiters[0];
-		const arming = this.#sendRelayArm({
+		void this.#sendRelay("OMP.armDownloads", {
 			armed: head !== undefined || this.#runActive,
 			frames: this.#frameUrls(),
 			...(head === undefined
 				? {}
 				: { wait: true, ...(head.placement.filename === undefined ? {} : { filename: head.placement.filename }) }),
+		}).catch(() => {
+			// The relay is gone or the tab with it; a later wait reports that.
 		});
-		this.#arming = head === undefined ? undefined : arming;
-		// The bridge applies the name before awaiting the extension, so older replies cannot restore it.
-		void arming.then(
-			() => {
-				if (this.#arming === arming) this.#arming = undefined;
-			},
-			error => {
-				if (head === undefined || this.#arming !== arming) return;
-				this.#arming = undefined;
-				this.#waiters.shift();
-				head.release();
-				head.reject(error);
-				this.#rearm();
-			},
-		);
 	}
 
 	readonly #onRelaySeen = (event: unknown): void => {
@@ -615,6 +645,15 @@ function describeEnded(download: BrowserDownload, navigation: boolean): string {
 		: `A download of ${download.finalUrl}`;
 	if (download.state === "complete") return `${what} was saved to ${download.path} (tab.downloads() lists it).`;
 	return `${what} ended ${download.state}: ${download.error ?? "no reason given"}.`;
+}
+
+function isAutomaticDownloadsSetting(value: unknown): value is AutomaticDownloadsSetting {
+	return (
+		isRecord(value) &&
+		typeof value.origin === "string" &&
+		typeof value.changed === "boolean" &&
+		(value.setting === null || value.setting === "allow" || value.setting === "block" || value.setting === "ask")
+	);
 }
 
 /** A relay `OMP.download` item, checked field by field: it comes off a socket. */

@@ -2349,26 +2349,16 @@ describe("RelayBridge downloads", () => {
 		expect(received(next)).toEqual([]);
 	});
 
-	it("attributes unreported downloads and sends notices only within the originating browser", async () => {
+	it("gives an unreported download to the one armed tab its referrer belongs to, never to another tab", async () => {
 		const { bridge, ext } = relay(
 			[tab({ tabId: 1, url: "https://bank.example/statements" }), tab({ tabId: 2, url: "https://mail.example/" })],
 			{},
 			{ downloadsProtocol: 2 },
 		);
-		const edge = extension(bridge, [tab({ tabId: 1, url: "https://bank.example/statements" })], {
-			instanceId: "edge",
-			downloadsProtocol: 2,
-		});
-		const edgeTarget = pageId(1, "edge");
-		const [edgeClient, edgeConn] = client(bridge, edgeTarget);
-		await attachPage(bridge, edge, edgeClient, edgeConn, 1, "edge");
 		const [bank, bankConn] = await driveTab(bridge, ext, 1);
 		const [mail, mailConn] = await driveTab(bridge, ext, 2);
-		await arm(bridge, bankConn, 1, { wait: true, filename: "bank.csv" });
-		await arm(bridge, mailConn, 2, { wait: true, filename: "mail.csv" });
-		await arm(bridge, edgeConn, 1, { targetId: edgeTarget, wait: true, filename: "edge.csv" });
-		await ack(bridge, ext, "nameDownloads");
-		await ack(bridge, edge, "nameDownloads");
+		await arm(bridge, bankConn, 1);
+		await arm(bridge, mailConn, 2);
 		await fromExt(bridge, ext, { t: "download", download: item(6) });
 		expect(events(bank, "OMP.download")).toHaveLength(1);
 		expect(events(mail, "OMP.download")).toEqual([]);
@@ -2376,25 +2366,6 @@ describe("RelayBridge downloads", () => {
 			targetId: pageId(2),
 			reason: "it started in another tab omp drives",
 		});
-		expect(ext.rpcs("nameDownload")[0]).toMatchObject({ downloadId: 6, filename: "bank.csv" });
-		await ack(bridge, ext, "nameDownload");
-
-		// Only Edge still matches the referrer. Chrome must leave the item unowned, not borrow Edge's wait or name.
-		await fromExt(bridge, ext, { t: "tabRemoved", tabId: 1 });
-		await fromExt(bridge, ext, { t: "download", download: item(7) });
-		expect(events(bank, "OMP.download")).toHaveLength(1);
-		expect(events(mail, "OMP.download")).toEqual([]);
-		expect(events(mail, "OMP.downloadSeen").at(-1)?.params).toMatchObject({
-			targetId: pageId(2),
-			reason: "neither its page nor its URL belongs to a tab omp drives",
-		});
-		expect(events(edgeClient, "OMP.download")).toEqual([]);
-		expect(events(edgeClient, "OMP.downloadSeen")).toEqual([]);
-		expect(edge.rpcs("nameDownload")).toEqual([]);
-		const unownedName = ext.rpcs("nameDownload").at(-1);
-		expect(unownedName).toMatchObject({ downloadId: 7 });
-		expect(unownedName).not.toHaveProperty("filename");
-		await ack(bridge, ext, "nameDownload");
 	});
 
 	it("follows a popup the armed tab opened, and gives a download that fits two armed tabs to neither", async () => {
@@ -2427,21 +2398,13 @@ describe("RelayBridge downloads", () => {
 		});
 	});
 
-	it("names the download its wait asked for without granting the site download permission", async () => {
+	it("lets a waiting tab's site download freely and names the download its wait asked for", async () => {
 		const { bridge, ext } = relay(
 			[tab({ tabId: 1, url: "https://bank.example/statements" })],
 			{},
 			{ downloadsProtocol: 2 },
 		);
 		const [cdp, connId] = await driveTab(bridge, ext, 1);
-		const permission = await request(bridge, connId, {
-			method: "OMP.allowDownloads",
-			params: { origin: "https://bank.example" },
-		});
-		await flush();
-		expect(ext.rpcs("allowDownloads").map(rpc => rpc.url)).toEqual(["https://bank.example"]);
-		await ack(bridge, ext, "allowDownloads");
-		expect(cdp.reply(permission)?.result).toEqual({ settings: [{}] });
 		const id = sendCdp(bridge, connId, {
 			method: "OMP.armDownloads",
 			params: { targetId: pageId(1), armed: true, wait: true, frames: [], filename: "march.csv" },
@@ -2449,7 +2412,10 @@ describe("RelayBridge downloads", () => {
 		await flush();
 		expect(ext.rpcs("nameDownloads").map(rpc => rpc.active)).toEqual([true]);
 		await ack(bridge, ext, "nameDownloads");
-		expect(cdp.reply(id)?.result).toEqual({});
+		expect(ext.pending("allowDownloads").map(rpc => rpc.url)).toEqual(["https://bank.example/statements"]);
+		const setting = { origin: "https://bank.example", setting: "allow", changed: true };
+		await ack(bridge, ext, "allowDownloads", setting);
+		expect(cdp.reply(id)).toMatchObject({ result: { setting } });
 		await fromExt(bridge, ext, { t: "download", download: item(9), tabId: 1 });
 		expect(ext.rpcs("nameDownload").map(({ downloadId, filename }) => ({ downloadId, filename }))).toEqual([
 			{ downloadId: 9, filename: "march.csv" },
@@ -2458,8 +2424,6 @@ describe("RelayBridge downloads", () => {
 		await flush();
 		// The name was for one download: Chrome no longer holds its choice.
 		expect(ext.rpcs("nameDownloads").map(rpc => rpc.active)).toEqual([true, false]);
-		// Only the explicit permission request above granted downloads; the wait itself did not.
-		expect(ext.rpcs("allowDownloads")).toHaveLength(1);
 	});
 
 	it("tells an extension installed before download tracking to update, without asking it", async () => {

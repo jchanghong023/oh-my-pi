@@ -1,10 +1,8 @@
-import { isUtf8 } from "node:buffer";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
-import { writeFileAtomically } from "../../utils/atomic-file";
 import { ToolError } from "../tool-errors";
 import { LocalHtmlCharset } from "./local-html-charset";
 
@@ -91,19 +89,8 @@ export interface NetworkRequestRecord {
 	sizes: NetworkRequestSizes;
 }
 
-export interface NetworkRequestOptions {
-	postData?: boolean;
-	saveTo?: string;
-}
-
 /** Full request-log record returned by tab.request(). */
 export interface NetworkRequestDetail extends NetworkRequestRecord {
-	postData?: string | { base64: string };
-	/** The request had a payload but the browser could not supply it in full. */
-	postDataUnavailable?: boolean;
-	/** Complete response saved instead of an inline preview. */
-	path?: string;
-	bytes?: number;
 	/** Lazily loaded response body as text or base64 bytes. */
 	body?: string | { base64: string };
 	/** MIME type used to classify the response body. */
@@ -365,44 +352,11 @@ export class BrowserNetworkManager {
 		return result;
 	}
 
-	/** Read the recorded exchange; never resend it to recover an unavailable body. */
-	async request(
-		id: string | number,
-		options?: NetworkRequestOptions,
-		signal?: AbortSignal,
-	): Promise<NetworkRequestDetail> {
+	/** Load one request detail and its capped response body on demand. */
+	async request(id: string | number, signal?: AbortSignal): Promise<NetworkRequestDetail> {
 		const record = this.#recordsById.get(String(id));
 		if (!record) throw new ToolError(`Unknown browser request id ${JSON.stringify(id)}`);
 		const detail: NetworkRequestDetail = toPublicRecord(record);
-		if (options?.postData && record.request.hasPostData()) {
-			const type = headerValue(record.requestHeaders, "content-type") ?? "";
-			// CDP can omit file parts from multipart uploads. Require proof of completeness in that case.
-			const length = parseContentLength(record.requestHeaders);
-			const data = await untilAborted(signal, () => record.request.content());
-			if (!data || (length !== undefined ? data.byteLength !== length : /^multipart\//i.test(type)))
-				detail.postDataUnavailable = true;
-			else {
-				detail.sizes.requestBody = data.byteLength;
-				const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-				detail.postData =
-					isTextualContentType(type) && isUtf8(bytes)
-						? bytes.toString("utf8")
-						: { base64: bytes.toString("base64") };
-			}
-		}
-		if (options?.saveTo !== undefined) {
-			const { response } = record;
-			if (!response || record.failureText) throw new ToolError(`Response body unavailable for ${record.id}`);
-			// Puppeteer caches the original bytes, even after a capped preview.
-			const data = await untilAborted(signal, () => response.content());
-			if (record.failureText) throw new ToolError(`Response failed: ${record.failureText}`);
-			await fs.mkdir(path.dirname(options.saveTo), { recursive: true });
-			await writeFileAtomically(options.saveTo, data, 0o600, signal);
-			detail.path = options.saveTo;
-			detail.bytes = data.byteLength;
-			detail.contentType = headerValue(record.responseHeaders, "content-type");
-			return detail;
-		}
 		const loaded = await this.#loadBody(record, signal);
 		if (loaded) {
 			detail.body = loaded.value;

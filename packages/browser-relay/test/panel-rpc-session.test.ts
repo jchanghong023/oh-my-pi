@@ -27,7 +27,6 @@ class FakeWorker implements PanelWorker {
 	readonly sent: Sent[] = [];
 	readonly closed: string[] = [];
 	#listeners = new Set<(event: PanelEvent) => void>();
-	acceptOverlayStop = true;
 	onSend?: (command: Sent) => void;
 
 	request: PanelWorker["request"] = async (op, fields) => {
@@ -35,13 +34,6 @@ class FakeWorker implements PanelWorker {
 			const command: Sent = JSON.parse(fields.line);
 			this.sent.push(command);
 			this.onSend?.(command);
-		}
-		if (op === "acceptOverlayStop" && "commandId" in fields && typeof fields.commandId === "string") {
-			if (!this.acceptOverlayStop) return false as never;
-			const command: Sent = { type: "abort_and_restore_queue", id: fields.commandId };
-			this.sent.push(command);
-			this.onSend?.(command);
-			return true as never;
 		}
 		if (op === "rpcClose" && "sessionKey" in fields) this.closed.push(String(fields.sessionKey));
 		return undefined as never;
@@ -190,21 +182,6 @@ it("steers with image attachments and restores the queue only after stop is ackn
 		{ text: "fix the header", images: [] },
 		{ text: "then deploy", images: [image] },
 	]);
-	expect(snap().state?.isAborting).toBeUndefined();
-});
-
-it("sends an overlay Stop through its offer and restores the queue on acknowledgment", async () => {
-	const { worker, session } = await attached();
-	const stop = session.abort("stop-offer");
-	worker.respond("abort_and_restore_queue", { steering: [{ text: "fix" }], followUp: [] });
-	expect(await stop).toEqual([{ text: "fix", images: [] }]);
-});
-
-it("restores nothing when the worker no longer offers the overlay Stop", async () => {
-	const { worker, session, snap } = await attached();
-	worker.acceptOverlayStop = false;
-	expect(await session.abort("stale-offer")).toEqual([]);
-	expect(worker.sent.some(command => command.type === "abort_and_restore_queue")).toBe(false);
 	expect(snap().state?.isAborting).toBeUndefined();
 });
 

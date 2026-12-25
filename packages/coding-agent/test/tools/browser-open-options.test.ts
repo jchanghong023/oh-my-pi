@@ -407,52 +407,21 @@ describe("browser open options CDP helpers", () => {
 		expect(downloads.list()).toEqual([expected]);
 	});
 
-	it("replaces a relay filename wait aborted before ACK and moves the successor's download", async () => {
+	it("moves a relay download where the wait asked, after asking Chrome for its name", async () => {
 		const chromeFolder = await tempDir("omp-relay-chrome-");
 		const wanted = await tempDir("omp-relay-wanted-");
 		const saved = path.join(chromeFolder, "march.csv");
 		await Bun.write(saved, "data");
-		const firstAck = Promise.withResolvers<object>();
-		const nextAck = Promise.withResolvers<object>();
-		const { downloads, sent, item, emit } = fakeRelayDownloads((_method, params) => {
-			if (params.filename === "cancelled.csv") return firstAck.promise;
-			if (params.filename === "march.csv") return nextAck.promise;
-			return {};
-		});
+		const { downloads, sent, item, emit } = fakeRelayDownloads();
 		await downloads.start();
-		const controller = new AbortController();
-		const cancelled = rejectionOf(downloads.wait({ filename: "cancelled.csv", signal: controller.signal }));
-		const firstArming = downloads.arming;
-		expect(sent.at(-1)?.params).toMatchObject({ armed: true, wait: true, filename: "cancelled.csv" });
-		const beforeAbort = sent.length;
 		const waiting = downloads.wait({ dir: wanted, filename: "march.csv" });
-		expect(sent).toHaveLength(beforeAbort);
-		const reason = new Error("cancelled before relay ACK");
-		controller.abort(reason);
-		expect(await cancelled).toBe(reason);
-		expect(sent.slice(beforeAbort)).toMatchObject([
-			{
-				method: "OMP.armDownloads",
-				params: { targetId: "PAGEx.1", armed: true, wait: true, filename: "march.csv" },
-			},
-		]);
-		const successorArming = downloads.arming;
-		firstAck.resolve({});
-		await firstArming;
-		expect(sent).toHaveLength(beforeAbort + 1);
-		expect(downloads.arming).toBe(successorArming);
-		nextAck.resolve({});
-		await successorArming;
+		await downloads.arming;
+		expect(sent.at(-1)?.params).toMatchObject({ wait: true, filename: "march.csv" });
 		emit(item({ filename: saved, state: "complete", fileSize: 4 }));
 		const download = await waiting;
 		expect(download.path).toBe(path.join(wanted, "march.csv"));
 		expect(await Bun.file(download.path).text()).toBe("data");
 		expect(downloads.list()[0]?.path).toBe(download.path);
-		expect(sent.at(-1)?.params).toEqual({
-			targetId: "PAGEx.1",
-			armed: false,
-			frames: ["https://bank.example/statements"],
-		});
 	});
 
 	it("resolves a relay wait with an interrupted download and Chrome's reason, and lists it", async () => {
@@ -472,23 +441,6 @@ describe("browser open options CDP helpers", () => {
 		emit(item({ state: "interrupted", error: "FILE_BLOCKED" }));
 		expect(await downloads.wait()).toMatchObject({ state: "blocked", error: "FILE_BLOCKED" });
 	});
-
-	it.each(["allow", "block"] as const)(
-		"waits for Chrome's download event despite a legacy %s setting reply",
-		async setting => {
-			const saved = path.join(await tempDir("omp-relay-legacy-"), "statement.csv");
-			await Bun.write(saved, "a,b\n1,2\n");
-			const { downloads, item, emit, notices } = fakeRelayDownloads(() => ({
-				setting: { origin: "https://bank.example", setting, changed: setting === "allow" },
-			}));
-			await downloads.start();
-			const waiting = downloads.wait();
-			await downloads.arming;
-			emit(item({ filename: saved, state: "complete", fileSize: 8 }));
-			expect(await waiting).toMatchObject({ path: saved, state: "complete", bytes: 8 });
-			expect(notices).not.toContainEqual(expect.stringContaining("automatic-downloads setting"));
-		},
-	);
 
 	it("lists the file of a relay download Chrome resumed after an interruption, and takes no repeated change for a new end", async () => {
 		const { downloads, item, emit } = fakeRelayDownloads();
@@ -530,6 +482,42 @@ describe("browser open options CDP helpers", () => {
 		const count = sent.length;
 		downloads.setRunActive(false);
 		expect(sent).toHaveLength(count);
+	});
+
+	it("fails a relay wait at once when Chrome's multiple-downloads setting blocks the site", async () => {
+		const { downloads, sent } = fakeRelayDownloads(method =>
+			method === "OMP.armDownloads"
+				? { setting: { origin: "https://bank.example", setting: "block", changed: false } }
+				: {},
+		);
+		await downloads.start();
+		const error = await rejectionOf(downloads.wait());
+		expect(error).toBeInstanceOf(ToolError);
+		expect((error as ToolError).message).toContain(
+			"blocked by the multiple-downloads setting for https://bank.example",
+		);
+		expect(sent.map(command => [command.method, command.params.wait])).toEqual([
+			["OMP.armDownloads", undefined],
+			["OMP.armDownloads", true],
+		]);
+	});
+
+	it("tells the user once when a wait lets the site download without Chrome's prompt", async () => {
+		const { downloads, notices } = fakeRelayDownloads(() => ({
+			setting: { origin: "https://bank.example", setting: "allow", changed: true },
+		}));
+		await downloads.start();
+		const controller = new AbortController();
+		const first = rejectionOf(downloads.wait({ signal: controller.signal }));
+		await downloads.arming;
+		controller.abort(new Error("done"));
+		await first;
+		const again = new AbortController();
+		const second = rejectionOf(downloads.wait({ signal: again.signal }));
+		await downloads.arming;
+		again.abort(new Error("done"));
+		await second;
+		expect(notices.filter(text => text.includes("https://bank.example"))).toHaveLength(1);
 	});
 
 	it("takes no other tab's relay downloads, and names what it saw when its wait times out", async () => {

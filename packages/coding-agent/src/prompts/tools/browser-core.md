@@ -2,13 +2,12 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 
 <instruction>
 - Static content? Use `read`. Use `browser` for JavaScript execution, authenticated sessions, and interactive actions.
-- In normal sessions, prefer direct CDP over Relay for the user's browser. If Relay is enabled, omitting `app` can select it; this is not the direct CDP route. Use Relay only when the user requests it, for an extension-attached tab, or in a Relay-only extension session. If direct CDP fails, report why and ask before switching.
-- Windows, ordinary sessions: for a request to open a site in the default browser, use `await browser.connectNative({ url, name })` (Python: `await browser.connectNative(url=…, name=…)`) with an eval cell timeout of at least 90 seconds. This uses the Windows default Edge/Chrome, enables remote debugging if needed, and can accept its new prompt for this call. If `computer` is off and no existing connection is usable, tell the user to run `/computer` or follow the manual steps in the error.
 - `await browser.open({name?, url?, app?, target?, timeout?, persist?})` returns a `BrowserTab`;
   `browser.tab(name)` returns an open one; `await browser.tabs()` lists them;
-  `await browser.targets({app?})` lists pages `target` can adopt. For an existing native Edge/Chrome tab, specify `app: "edge-native"` or `app: "chrome-native"` in both `targets` and `open`, using the exact returned `target`. The user handles ordinary native approvals. After denial, timeout or disconnect, never retry unless the user explicitly requests reconnection.
+  `await browser.targets({app?})` lists pages `target` can adopt;
   `await browser.close({name?, all?})` releases tabs. Python takes the same names as keyword arguments.
-- Relay tabs omp opened close when the session ends. For an authorized Relay tab you leave open for the user, use `persist: true`; when applying it to an existing tab, reopen by name with the same Relay `app`.
+- Relay tabs omp opened close when the session ends. For a page you leave open for the user, pass `persist: true` to `open`;
+  for a tab already open, call `browser.open({ name, persist: true })` again with its name.
 - `open`, `close`, and `run` take `timeout` in seconds; `waitFor*` helpers take it in milliseconds.
 - Tab helpers:
   - Navigation: `url`, `title`, `goto`, `back`, `forward`, `reload`.
@@ -40,9 +39,8 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 </instruction>
 
 <examples>
-With an existing tab named `docs`, regardless of how it was connected:
 ```javascript
-const tab = browser.tab("docs");
+const tab = await browser.open({ name: "docs", url: "https://example.com" });
 const observed = await tab.observe();
 await tab.id(observed.elements[0].id).click();
 print(await tab.title());

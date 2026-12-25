@@ -3,8 +3,6 @@
  * routing to the handlers feature modules register, and event broadcast.
  */
 import {
-	type OverlayStopOwner,
-	type OverlayStopTarget,
 	PANEL_PORT,
 	type PanelEvent,
 	type PanelHandler,
@@ -23,24 +21,19 @@ function isOp<Op extends PanelRequestOp>(request: PanelRequest, op: Op): request
 export class PanelHub {
 	/** Each connected panel's window; null until its `hello`. */
 	readonly #ports = new Map<chrome.runtime.Port, number | null>();
-	readonly #stopTargets = new Map<chrome.runtime.Port, OverlayStopTarget>();
-	readonly #handlers = new Map<PanelRequestOp, (request: PanelRequest, port: chrome.runtime.Port) => Promise<unknown>>();
+	readonly #handlers = new Map<PanelRequestOp, (request: PanelRequest) => Promise<unknown>>();
 	readonly #onHello: (port: chrome.runtime.Port, windowId: number) => void;
 
 	/** `onHello` runs once per panel after it named its window, e.g. to send it the current state. */
 	constructor(onHello: (port: chrome.runtime.Port, windowId: number) => void) {
 		this.#onHello = onHello;
-		this.handle("setOverlayStopTarget", async ({ target }, port) => {
-			this.#stopTargets.delete(port);
-			if (target && this.#ports.has(port)) this.#stopTargets.set(port, target);
-		});
 	}
 
 	/** Serve a panel request op; one handler per op. */
 	handle<Op extends PanelRequestOp>(op: Op, handler: PanelHandler<Op>): void {
 		if (this.#handlers.has(op)) throw new Error(`panel request ${op} already has a handler`);
-		this.#handlers.set(op, (request, port) =>
-			isOp(request, op) ? handler(request, port) : Promise.reject(new Error(`misrouted panel request ${request.op}`)),
+		this.#handlers.set(op, request =>
+			isOp(request, op) ? handler(request) : Promise.reject(new Error(`misrouted panel request ${request.op}`)),
 		);
 	}
 
@@ -49,25 +42,14 @@ export class PanelHub {
 		for (const port of this.#ports.keys()) send(port, { kind: "event", event });
 	}
 
-	/** Send one event to one panel; false when the port has gone away. */
-	emitTo(port: chrome.runtime.Port, event: PanelEvent): boolean {
-		return this.#ports.has(port) && send(port, { kind: "event", event });
+	/** Send one event to one panel. */
+	emitTo(port: chrome.runtime.Port, event: PanelEvent): void {
+		send(port, { kind: "event", event });
 	}
 
-	/** Find the most recent connected panel able to stop the conversation displayed in this tab. */
-	stopPanel(tabId: number, owner: OverlayStopOwner): chrome.runtime.Port | undefined {
-		let match: chrome.runtime.Port | undefined;
-		for (const [port, target] of this.#stopTargets) {
-			if (target.kind !== owner.kind || target.sessionKey !== owner.sessionKey) continue;
-			if (target.kind === "collab" && !target.tabIds.includes(tabId)) continue;
-			match = port;
-		}
-		return match;
-	}
-
-	showsRpcSession(port: chrome.runtime.Port, sessionKey: string): boolean {
-		const target = this.#stopTargets.get(port);
-		return target?.kind === "rpc" && target.sessionKey === sessionKey;
+	/** Whether any panel is connected. */
+	get connected(): boolean {
+		return this.#ports.size > 0;
 	}
 
 	/** Whether a panel is open in `windowId`. */
@@ -90,7 +72,6 @@ export class PanelHub {
 		});
 		port.onDisconnect.addListener(() => {
 			this.#ports.delete(port);
-			this.#stopTargets.delete(port);
 		});
 	}
 
@@ -98,7 +79,7 @@ export class PanelHub {
 		const handler = this.#handlers.get(request.op);
 		try {
 			if (!handler) throw new Error(`no handler for panel request ${request.op}`);
-			const result = await handler(request, port);
+			const result = await handler(request);
 			send(port, { kind: "response", id, ok: true, result });
 		} catch (error) {
 			send(port, { kind: "response", id, ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -107,11 +88,10 @@ export class PanelHub {
 }
 
 /** Post to a panel that may have closed meanwhile. */
-function send(port: chrome.runtime.Port, frame: WorkerToPanel): boolean {
+function send(port: chrome.runtime.Port, frame: WorkerToPanel): void {
 	try {
 		port.postMessage(frame);
-		return true;
 	} catch {
-		return false;
+		// The panel closed; its onDisconnect removes it.
 	}
 }

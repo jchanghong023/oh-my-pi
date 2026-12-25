@@ -23,7 +23,6 @@ import type {
 	Browser,
 	CDPSession,
 	Connection,
-	ConnectionTransport,
 	ConnectOptions,
 	Device,
 	JSHandle,
@@ -34,8 +33,6 @@ import type {
 	Target,
 	Viewport,
 } from "puppeteer-core";
-import type { CdpBrowser } from "puppeteer-core/internal/cdp/Browser.js";
-import type { Connection as CdpConnection } from "puppeteer-core/internal/cdp/Connection.js";
 import stealthTamperingScript from "../puppeteer/00_stealth_tampering.txt" with { type: "text" };
 import stealthActivityScript from "../puppeteer/01_stealth_activity.txt" with { type: "text" };
 import stealthHairlineScript from "../puppeteer/02_stealth_hairline.txt" with { type: "text" };
@@ -168,7 +165,6 @@ let jsHandleConstructor: typeof JSHandle | undefined;
 let timeoutErrorConstructor: typeof TimeoutError | undefined;
 /** Puppeteer exports `TargetCloseError` at runtime but leaves it out of its public types. */
 let targetCloseErrorConstructor: unknown;
-let nativeCdp: { Connection: typeof CdpConnection; CdpBrowser: typeof CdpBrowser };
 let knownDevices: Readonly<Record<string, Device>> | undefined;
 let predefinedNetworkConditions: Readonly<Record<string, NetworkConditions>> | undefined;
 
@@ -223,7 +219,6 @@ async function importPuppeteerWithSafeCwd(safeDir: string): Promise<typeof Puppe
 			// Dynamic import is intentional: Puppeteer probes cwd during module initialization.
 			const module = await import("puppeteer-core");
 			loaded = module.default;
-			nativeCdp = module as unknown as typeof nativeCdp;
 			jsHandleConstructor = module.JSHandle;
 			timeoutErrorConstructor = module.TimeoutError;
 			targetCloseErrorConstructor = Reflect.get(module, "TargetCloseError");
@@ -285,42 +280,6 @@ export async function loadPuppeteerInWorker(safeDir: string): Promise<typeof Pup
 	const loaded = await loadPuppeteerImport(safeDir, false);
 	puppeteerModuleWorker = loaded;
 	return loaded;
-}
-
-/**
- * Edge can expose tab targets without a page (including transient browser UI).
- * Puppeteer's public connect waits for a page under every initial tab. Use its
- * CDP connector with that barrier off; workers already await their exact page.
- * Called only after the safe Puppeteer import above.
- */
-export async function connectNativeBrowser(transport: ConnectionTransport, timeout: number): Promise<Browser> {
-	const logger = () => undefined;
-	const connection = new nativeCdp.Connection("", transport, 0, timeout, false, undefined, logger);
-	try {
-		const { browserContextIds } = await connection.send("Target.getBrowserContexts");
-		const browser = await nativeCdp.CdpBrowser._create(
-			connection,
-			browserContextIds,
-			false,
-			null,
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			/* waitForInitiallyDiscoveredTargets */ false,
-			true,
-			true,
-			false,
-			undefined,
-			undefined,
-			logger,
-		);
-		return browser as unknown as Browser;
-	} catch (error) {
-		connection.dispose();
-		throw error;
-	}
 }
 
 /** Normalize transport event rejections before they cross browser or worker boundaries. */
@@ -1191,21 +1150,12 @@ async function activePortEndpoint(file: BunFile, stale: string | undefined): Pro
 	for (;;) {
 		const published = await readActivePort(file);
 		if (published !== undefined && published !== stale) {
-			const endpoint = parseDevToolsActivePort(published);
-			if (endpoint) return endpoint;
+			const [port, browserPath] = published.split("\n");
+			if (port && browserPath) return `ws://127.0.0.1:${port}${browserPath}`;
 		}
 		if (Date.now() >= deadline) throw new Error(`Chromium did not publish its DevTools port in ${file.name}`);
 		await Bun.sleep(50);
 	}
-}
-
-/** Parse Chromium's two-line port file without accepting a host or a page target. */
-export function parseDevToolsActivePort(published: string): string | undefined {
-	const match = /^([0-9]{1,5})\r?\n(\/devtools\/browser\/[A-Za-z0-9_-]+)(?:\r?\n)?$/.exec(published);
-	if (!match) return undefined;
-	const port = Number(match[1]);
-	if (port < 1 || port > 65_535) return undefined;
-	return `ws://127.0.0.1:${port}${match[2]}`;
 }
 
 async function readActivePort(file: BunFile): Promise<string | undefined> {

@@ -1,7 +1,4 @@
-import { afterAll, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveBrowserKind, resolveTernKind, type TernKind } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import type { BrowserParams } from "@oh-my-pi/pi-coding-agent/tools/browser/actions";
@@ -18,8 +15,6 @@ const disabled = { "browser.tern": false };
 const relay = { "browser.relay": true };
 const cdpUrl = "http://127.0.0.1:9333";
 const cdp = { "browser.cdpUrl": cdpUrl };
-const profileRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tern-kind-"));
-afterAll(() => fs.rm(profileRoot, { recursive: true, force: true }));
 
 function select(
 	options: Partial<BrowserParams> = {},
@@ -29,12 +24,7 @@ function select(
 	const session = toolSession("/tmp", {
 		settings: Settings.isolated({ "browser.webkit": false, "browser.relay": false, ...settings }),
 	});
-	return resolveBrowserKind({ ...options, action: "open" }, session, {
-		HOME: profileRoot,
-		LOCALAPPDATA: profileRoot,
-		XDG_CONFIG_HOME: profileRoot,
-		...env,
-	});
+	return resolveBrowserKind({ ...options, action: "open" }, session, env);
 }
 
 it("requires a daemon socket and numeric pane, and gives the env precedence over settings", () => {

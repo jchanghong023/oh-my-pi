@@ -97,7 +97,6 @@ export const WINDOW_METHODS: MethodPolicies = {
 	zoom: "read",
 	...INPUT_METHODS,
 	raise: "exec",
-	restoreFocus: "exec",
 	ax: "read",
 	find: "read",
 	ref: "read",

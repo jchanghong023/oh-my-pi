@@ -1,10 +1,5 @@
 def _make_browser():
-    import asyncio
-    import math
     import re
-    import sys
-    import time
-    import uuid
 
     def _require_name(name, label):
         if not isinstance(name, str) or not name:
@@ -640,213 +635,11 @@ def _make_browser():
                 {"name": self._name, "kill": kill, "timeout": timeout},
             )
 
-    _remote_debugging = re.compile(r"远程调试|remote debugging", re.IGNORECASE)
-    _allow_button = re.compile(r"允许|allow", re.IGNORECASE)
-
-    def _native_app(win, apps):
-        for app in apps:
-            if app.get("pid") != win.get("pid"):
-                continue
-            exe = re.split(r"[\\/]", app.get("path", ""))[-1].lower()
-            if exe.endswith(".exe"):
-                return {"msedge.exe": "edge-native", "chrome.exe": "chrome-native"}.get(exe)
-        return {"Microsoft Edge": "edge-native", "Google Chrome": "chrome-native"}.get(win.get("app"))
-
-    def _require_manual(url, reason):
-        return f"{reason} 也可手动打开 {url}，开启远程调试，并在浏览器的授权提示中点击“允许”。"
-
-    async def _wait_for_native_control(read):
-        deadline = time.monotonic() + 4
-        while True:
-            result = await read()
-            if result:
-                return result
-            if time.monotonic() >= deadline:
-                return None
-            await asyncio.sleep(0.1)
-
-    async def _open_native_settings(desktop, windows, apps, kind, url):
-        candidates = [win for win in windows if win.get("title") and
-                      not _remote_debugging.search(win["title"]) and _native_app(win, apps) == kind]
-        if not candidates:
-            raise RuntimeError("请先打开默认浏览器，并让浏览器窗口保持可见（不要最小化）。")
-        main = next((win for win in candidates if win.get("focused")), candidates[0])
-        win = await desktop.window(main["id"])
-
-        async def on_settings_page():
-            for entry in await win.find(role="edit"):
-                if re.search(r"地址和搜索栏|地址栏|address and search bar|address bar", entry.title or "", re.I):
-                    value = await entry.value()
-                    return value in (url, re.sub(r"^\w+://", "", url))
-            return False
-
-        async def read_checkbox():
-            if not await on_settings_page():
-                return None
-            controls = [el for el in await win.find(role="checkbox") if
-                        _remote_debugging.search(f"{el.title or ''} {el.description or ''}")]
-            if len(controls) != 1:
-                return None
-            attributes = await controls[0].attributes()
-            state = re.search(r"(?:^|\(|;)\s*checked=(true|false)(?=;|\)|$)", attributes.get("AriaProperties", ""), re.I)
-            return controls[0], state[1].lower() if state else None
-
-        async def checked():
-            checkbox = await read_checkbox()
-            return checkbox is not None and checkbox[1] == "true"
-
-        try:
-            await win.press("ctrl+t")
-            await win.type(url)
-            await win.press("enter")
-            checkbox = await _wait_for_native_control(read_checkbox)
-            if checkbox and checkbox[1] == "true":
-                raise RuntimeError("远程调试已勾选，但浏览器连接仍不可用。")
-            if not checkbox or checkbox[1] != "false":
-                raise RuntimeError("无法核对设置页地址和远程调试开关的状态，未更改开关。")
-            await checkbox[0].click()
-            if not await _wait_for_native_control(checked):
-                raise RuntimeError("未能确认远程调试开关已打开。")
-            if not await on_settings_page():
-                raise RuntimeError("活动标签页已切换，未关闭设置页。")
-            await win.press("ctrl+w")
-        except Exception as error:
-            raise RuntimeError(_require_manual(url, str(error))) from error
-
-    async def _approve_native(desktop, dialog, prior_focus, browser_windows, attempt):
-        window_id = dialog["id"]
-        win = await desktop.window(window_id)
-
-        def is_allow(button):
-            return _allow_button.fullmatch((button.title or button.description or "").strip()) is not None
-
-        async def popup_open():
-            return any(window["id"] == window_id for window in await desktop.windows())
-
-        async def focus_after_close():
-            if await popup_open():
-                return None
-            current = await desktop.focusedWindow()
-            if current is None:
-                return None
-            if prior_focus and current.id == prior_focus["id"] and current.pid == prior_focus.get("pid"):
-                return current
-            if any(window["id"] == current.id and window.get("pid") == current.pid for window in browser_windows):
-                return current
-            return None
-
-        async def restore_after_close():
-            current = await focus_after_close()
-            if not prior_focus or not current or current.id == prior_focus["id"]:
-                return
-            response = await _omp_prelude("computer", {
-                "action": "call",
-                "chain": [
-                    {"method": "window", "args": [prior_focus["id"]]},
-                    {"method": "restoreFocus", "args": [current.id, current.pid, prior_focus.get("pid")]},
-                ],
-            })
-            if response.get("hasError"):
-                raise RuntimeError(response.get("details", {}).get("error", {}).get("message", response.get("text")))
-            if response.get("text"):
-                print(response["text"])
-
-        async def confirm(send):
-            try:
-                await send()
-            except Exception as error:
-                # Closing the foreground popup returns focus to its owner. Don't resend input;
-                # only accept the report if the modal is gone and the original window or its browser is in front.
-                if (not str(error).startswith("InputFailed:") or
-                    "foreground changed during takeover" not in str(error) or not await focus_after_close()):
-                    raise
-
-        async def find_allow():
-            if attempt.done():
-                return True
-            matches = [button for button in await win.find(role="button") if is_allow(button)]
-            return matches[0] if len(matches) == 1 and matches[0].enabled else None
-
-        allow = await _wait_for_native_control(find_allow)
-        if allow is True or attempt.done():
-            return
-        if not allow:
-            raise RuntimeError("未能确认授权弹窗中唯一可用的‘允许’按钮。")
-        # Target the element so Win32 checks its focus within the same input call.
-        await confirm(lambda: allow.press("enter"))
-        await asyncio.sleep(0.2)
-        await restore_after_close()
-
     class _Browser:
         __slots__ = ()
 
         def __repr__(self):
             return "<browser>"
-
-        async def connectNative(self, *, url=None, name=None, timeout=None):
-            """Connect to the Windows default Edge/Chrome, then open a tab."""
-            if sys.platform != "win32":
-                raise RuntimeError("browser.connectNative() 仅支持 Windows。")
-            if (url is not None and not isinstance(url, str) or
-                name is not None and (not isinstance(name, str) or not name) or
-                timeout is not None and (isinstance(timeout, bool) or
-                    not isinstance(timeout, (int, float)) or not math.isfinite(timeout))):
-                raise TypeError("browser.connectNative() accepts only url, name, and a numeric timeout.")
-            details = await _invoke("resolveNative", {"timeout": timeout}, quiet=True)
-            resolved = details["value"]
-            timeout = details["nativeTimeout"]
-            kind, endpoint_live, inspect_url = (resolved[key] for key in ("kind", "endpointLive", "inspectUrl"))
-            desktop = globals().get("computer")
-            manual = _require_manual(inspect_url, "当前会话没有启用 computer，且无可复用的浏览器连接。请先运行 /computer 再重试。")
-            if desktop is None:
-                if not endpoint_live:
-                    raise RuntimeError(manual)
-                try:
-                    await _invoke("targets", {"app": kind, "timeout": 3, "reuseNative": True}, quiet=True)
-                except Exception as error:
-                    raise RuntimeError(f"{manual} 短时连接等待已停止；若其他会话仍在等待，请在浏览器手动确认。") from error
-            else:
-                windows = await desktop.windows()
-                prior_focus = next((win for win in windows if win.get("focused")), None)
-                apps = await desktop.apps.list(runningOnly=True)
-                old_dialogs = {win["id"] for win in windows if _remote_debugging.search(win["title"])}
-                if not endpoint_live:
-                    await _open_native_settings(desktop, windows, apps, kind, inspect_url)
-
-                    async def endpoint_ready():
-                        current = await _invoke("resolveNative", {"app": kind, "timeout": timeout}, quiet=True)
-                        return current["value"]["endpointLive"]
-
-                    if not await _wait_for_native_control(endpoint_ready):
-                        raise RuntimeError(_require_manual(inspect_url, "开关已开，但浏览器调试连接仍不可用。"))
-                attempt_id = str(uuid.uuid4())
-                attempt = asyncio.create_task(_invoke("targets", {
-                    "app": kind, "timeout": timeout, "nativeAttempt": attempt_id,
-                }, quiet=True))
-                try:
-                    while not attempt.done():
-                        dialogs = [win for win in await desktop.windows() if win["id"] not in old_dialogs and
-                                   _remote_debugging.search(win["title"]) and _native_app(win, apps) == kind]
-                        if attempt.done():
-                            break
-                        if len(dialogs) > 1:
-                            raise RuntimeError("找到多个新授权弹窗，无法确认哪一个属于本次调用，未点击。")
-                        if dialogs:
-                            dialog = dialogs[0]
-                            owners = [win for win in windows if win.get("pid") == dialog.get("pid") and
-                                      win["id"] not in old_dialogs and _native_app(win, apps) == kind]
-                            await _approve_native(desktop, dialog, prior_focus, owners, attempt)
-                            break
-                        await asyncio.wait([attempt], timeout=0.1)
-                    await attempt
-                except Exception as error:
-                    if not attempt.done():
-                        await _invoke("cancelNative", {"nativeAttempt": attempt_id}, quiet=True)
-                    await asyncio.gather(attempt, return_exceptions=True)
-                    prefix = "" if endpoint_live else "开关已开，但"
-                    raise RuntimeError(_require_manual(inspect_url, f"{prefix}连接未完成：{error}")) from error
-            opened = await _invoke("open", {"app": kind, "reuseNative": True, "url": url, "name": name})
-            return _Tab(_require_name(opened.get("name"), "browser.connectNative()"))
 
         async def open(
             self,
@@ -919,14 +712,14 @@ def _make_browser():
             value = details.get("value")
             return value if isinstance(value, list) else []
 
-        async def answerChromeDialog(self, id, button):
-            """Press `button` (case-insensitive; "Escape" dismisses) in popup `id`, an id chromeDialogs() listed."""
-            if not isinstance(id, (str, int)) or isinstance(id, bool) or str(id) == "":
+        async def answerChromeDialog(self, dialog, button):
+            """Press `button` (case-insensitive; "Escape" dismisses) in popup `dialog`, an id chromeDialogs() listed."""
+            if not isinstance(dialog, (str, int)) or isinstance(dialog, bool) or str(dialog) == "":
                 raise TypeError("browser.answerChromeDialog() expects the popup id browser.chromeDialogs() listed")
             if not isinstance(button, str) or not button.strip():
                 raise TypeError('browser.answerChromeDialog() expects a button name, such as "Allow" or "Escape"')
             details = await _invoke(
-                "answerChromeDialog", {"dialog": str(id), "button": button}, quiet=True
+                "answerChromeDialog", {"dialog": str(dialog), "button": button}, quiet=True
             )
             return details.get("value")
 

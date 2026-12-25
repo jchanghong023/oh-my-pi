@@ -630,7 +630,7 @@ function isAdoptableRelayEntry(entry: RelayJsonEntry): boolean {
 
 /** A page of a CDP browser (the relay's Chrome, an attached endpoint) as `browser.targets()` lists it: its `target` (the URL) adopts it. */
 export interface CdpTarget {
-	/** URL, or the exact page id for native Chrome. */
+	/** The page URL, as `target` takes it (a URL/title substring). */
 	target: string;
 	title: string;
 	url: string;
@@ -643,15 +643,6 @@ export interface CdpTarget {
 /** The adoptable pages among CDP `/json` entries; malformed, discarded, and internal entries are skipped. */
 export function cdpTargets(entries: readonly unknown[]): CdpTarget[] {
 	return cdpTargetEntries(entries).map(entry => entry.target);
-}
-
-/** Native Chrome provides targetIds instead of /json entries. URLs need not be unique. */
-export function nativeCdpTargets(
-	entries: readonly { targetId: string; type: string; url: string; title: string }[],
-): CdpTarget[] {
-	return entries
-		.filter(entry => entry.type === "page" && isAdoptableRelayEntry({ ...entry, id: entry.targetId }))
-		.map(({ targetId, title, url }) => ({ target: targetId, title, url }));
 }
 
 /**

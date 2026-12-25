@@ -1,4 +1,3 @@
-import { MessageChannel } from "node:worker_threads";
 import {
 	errorMessage,
 	getProjectDir,
@@ -317,7 +316,6 @@ const tabs = new Map<string, TabSession>();
 // recorded target instead. A shared browser's other targets must never be
 // touched.
 const workerPageTargets = new WeakMap<WorkerHandle, string>();
-const nativeWorkerPorts = new WeakMap<WorkerHandle, () => void>();
 // Tags a worker that exited on its own. A tab keeps its exited worker until the reattach publishes a replacement, and
 // a release meanwhile must not wait out a `closed` reply that worker can no longer send.
 const kWorkerExited = Symbol("tabWorker.exited");
@@ -594,7 +592,7 @@ export function listTabs(): ManagedTabInfo[] {
 function workerTargetGone(tab: TabSession): boolean {
 	if (tab.backend !== "worker" || tab.kindTag === "relay" || tab.connectionScoped) return false;
 	const browser = tab.browser.browser;
-	if (!browser.connected) return !!tab.browser.nativeTransport;
+	if (!browser.connected) return false;
 	return !browser.targets().some(target => privateTargetId(target) === tab.targetId);
 }
 
@@ -718,10 +716,6 @@ async function acquireTabImpl(
 				await releaseTab(name, { kill: false });
 			} else if (
 				(opts.allowedDomains !== undefined && !sameAllowedDomains(opts.allowedDomains, existing.allowedDomains)) ||
-				(existing.backend === "worker" &&
-					existing.browser.nativeTransport &&
-					opts.target !== undefined &&
-					opts.target !== existing.targetId) ||
 				(existing.backend === "tern" && opts.target !== undefined && !(await adoptsSameBlock(existing, opts)))
 			) {
 				claimTabName(existing, opts, "replace");
@@ -884,20 +878,18 @@ async function acquireTabImpl(
 	// phase positive for sub-second budgets, and the caller's abort signal is
 	// the hard backstop for floor overshoot.
 	const initBudgetMs = opts.timeoutMs + GRACE_MS;
-	const nativeTransport = browser.nativeTransport;
-	const initSignal = nativeTransport ? opts.signal : undefined;
 	let info: ReadyInfo;
 	try {
-		info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt, initSignal, nativeTransport);
+		info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt);
 	} catch (error) {
 		// `BuildMessage`-class failures arrive asynchronously via the worker's `error` event,
 		// after `spawnTabWorker`'s synchronous try/catch has already returned. Fall back to
 		// the inline worker here so module-resolution failures don't poison every tab open.
-		await terminateTabWorker(worker);
+		await worker.terminate().catch(() => undefined);
 		// A worker that died mid-init may have created a tab in headless Chromium,
 		// the relay, or a spawned Chrome — close exactly the reported target.
 		closeAbandonedWorkerPage(browser, worker);
-		if (worker.mode === "inline" || isReportedInitFailure(error) || initSignal?.aborted) {
+		if (worker.mode === "inline" || isReportedInitFailure(error)) {
 			if (tempHold || browser.refCount === 0) await releaseBrowser(browser, { kill: false });
 			throw error;
 		}
@@ -913,9 +905,9 @@ async function acquireTabImpl(
 		});
 		worker = await spawnInlineWorker();
 		try {
-			info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt, initSignal, nativeTransport);
+			info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt);
 		} catch (inlineError) {
-			await terminateTabWorker(worker);
+			await worker.terminate().catch(() => undefined);
 			closeAbandonedWorkerPage(browser, worker);
 			if (tempHold || browser.refCount === 0) await releaseBrowser(browser, { kill: false });
 			const finalError = new ToolError(
@@ -930,7 +922,6 @@ async function acquireTabImpl(
 	// list that answers without the page marks it connection-scoped; a probe that fails says nothing about scoping.
 	const connectionScoped =
 		browser.kind.kind === "connected" &&
-		!nativeTransport &&
 		ownsPage(initPayload) &&
 		(await listedOnSupervisorConnection(browser, info.targetId)) === false;
 
@@ -942,7 +933,7 @@ async function acquireTabImpl(
 	// the registry; a browser still leased/held elsewhere (refCount > 0) is left
 	// for its owner to release.
 	if (opts.signal?.aborted) {
-		await terminateTabWorker(worker);
+		await worker.terminate().catch(() => undefined);
 		closeAbandonedWorkerPage(browser, worker);
 		if (tempHold || browser.refCount === 0) await releaseBrowser(browser, { kill: false }).catch(() => undefined);
 		throw new ToolAbortError("Browser tab open aborted");
@@ -2133,7 +2124,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 			// The close by id below confirms an owned page is gone either way.
 		}
 	}
-	await terminateTabWorker(tab.worker);
+	await tab.worker.terminate().catch(() => undefined);
 	// Decided after the worker is gone, so a close that joined meanwhile still closes the page by id below. A page
 	// kept open stays the user's: its staged uploads wait for the sweep like a borrowed page's. A connection-scoped
 	// page cannot be kept: it closed with its worker's connection.
@@ -2645,7 +2636,7 @@ export function frontTabSource(kind: PuppeteerBrowserKind): FrontTabSource | und
 async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTabOptions): Promise<WorkerInitPayload> {
 	const safeDir = getPuppeteerDir();
 	const uploadDir = newUploadStagingDir();
-	const browserWSEndpoint = browser.nativeTransport ? "" : browser.wsEndpoint;
+	const browserWSEndpoint = browser.wsEndpoint;
 	if (browser.kind.kind === "headless") {
 		return {
 			mode: "headless",
@@ -2682,9 +2673,6 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		// a new name opens its own page there and never navigates one it found (or one another name drives).
 		// Only `target` borrows an existing page.
 		page = { kind: "create" };
-	} else if (browser.nativeTransport && opts.target) {
-		// The open resolved an exact id on this connection; never rematch it if the page vanishes.
-		page = { kind: "borrowed", targetId: opts.target };
 	} else {
 		// A spawned app (Electron) without a target adopts its first window; an explicit target is borrowed.
 		const picked = await pickElectronTarget(browser.browser, {
@@ -3051,9 +3039,9 @@ async function recycleTimedOutWorkerTab(
 	// Same deadline carry-over as acquireTabImpl: the inline-fallback retry
 	// must not restart the recycle's init budget.
 	const startedAt = performance.now();
-	await terminateTabWorker(tab.worker);
-	const nativeTransport = tab.browser.nativeTransport;
-	const browserWSEndpoint = nativeTransport ? "" : tab.browser.wsEndpoint;
+	const oldWorker = tab.worker;
+	await oldWorker.terminate().catch(() => undefined);
+	const browserWSEndpoint = tab.browser.wsEndpoint;
 	// A connection-scoped page closed with the old worker's connection, and no other connection can adopt it: the
 	// new worker opens a new page and loads the old one's URL, within half the budget so its report still lands.
 	const lastUrl = tab.info.url;
@@ -3089,7 +3077,7 @@ async function recycleTimedOutWorkerTab(
 	// replacement published after it would drive a closed tab.
 	const publish = async (replacement: WorkerHandle, info: ReadyInfo): Promise<boolean> => {
 		if (tab.state === "dead" || tabs.get(tab.name) !== tab) {
-			await terminateTabWorker(replacement);
+			await replacement.terminate().catch(() => undefined);
 			return false;
 		}
 		tab.worker = replacement;
@@ -3103,13 +3091,10 @@ async function recycleTimedOutWorkerTab(
 	};
 	let worker = await spawnTabWorker();
 	try {
-		return await publish(
-			worker,
-			await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal, nativeTransport),
-		);
+		return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
 	} catch (error) {
-		await terminateTabWorker(worker);
-		if (opts.signal?.aborted || (nativeTransport && isReportedInitFailure(error))) throw error;
+		await worker.terminate().catch(() => undefined);
+		if (opts.signal?.aborted) throw error;
 		// The page crashed again as this attach brought it back; a second attach would only revive it once more.
 		if (error instanceof RendererCrashedError) throw error;
 		// The recycle's budget is exhausted: the run caller already timed out, so a
@@ -3120,12 +3105,9 @@ async function recycleTimedOutWorkerTab(
 		}
 		worker = await spawnInlineWorker();
 		try {
-			return await publish(
-				worker,
-				await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal, nativeTransport),
-			);
+			return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
 		} catch (inlineError) {
-			await terminateTabWorker(worker);
+			await worker.terminate().catch(() => undefined);
 			const finalError = new ToolError(
 				`Failed to recycle timed-out browser tab worker (inline fallback also failed): ${inlineError instanceof Error ? inlineError.message : String(inlineError)}`,
 			);
@@ -3188,7 +3170,7 @@ async function forceKillSurfaceTab(
  * still finish: the tab is already dead to its callers.
  */
 async function forceKillTabTeardown(tab: WorkerTabSession): Promise<void> {
-	await terminateTabWorker(tab.worker);
+	await tab.worker.terminate().catch(() => undefined);
 	if (tab.ownsPage) await removeUploadStaging(tab.uploadDir);
 	let targetClosed = true;
 	// A connection-scoped page closed with the worker's connection, and no other connection can see it.
@@ -3553,43 +3535,6 @@ async function spawnInlineWorker(): Promise<WorkerHandle> {
 	};
 }
 
-async function terminateTabWorker(worker: WorkerHandle): Promise<void> {
-	nativeWorkerPorts.get(worker)?.();
-	await worker.terminate().catch(() => undefined);
-}
-
-async function sendNativeWorkerInit(
-	worker: WorkerHandle,
-	payload: WorkerInitPayload,
-	nativeTransport: NonNullable<PuppeteerBrowserHandle["nativeTransport"]>,
-): Promise<void> {
-	const { port1, port2 } = new MessageChannel();
-	let detach: (() => void) | undefined;
-	let closed = false;
-	const unlistenExit = worker.onExit(() => close());
-	const close = () => {
-		if (closed) return;
-		closed = true;
-		nativeWorkerPorts.delete(worker);
-		unlistenExit();
-		detach?.();
-		port1.close();
-		port2.close();
-	};
-	nativeWorkerPorts.set(worker, close);
-	try {
-		detach = await nativeTransport.attach(port1);
-	} catch (error) {
-		close();
-		throw markReportedInitFailure(error instanceof Error ? error : new ToolError(errorMessage(error)));
-	}
-	if (closed) {
-		detach();
-		return;
-	}
-	worker.send({ type: "init", payload, nativePort: port2 }, [port2]);
-}
-
 /**
  * Init a tab worker under a single listener spanning the whole init: a short
  * `setup` handshake (bounded by the cold-start guard so a stalled cold start
@@ -3616,7 +3561,6 @@ async function initializeTabWorker(
 	timeoutMs: number,
 	deadlineStart: number = performance.now(),
 	signal?: AbortSignal,
-	nativeTransport?: PuppeteerBrowserHandle["nativeTransport"],
 ): Promise<ReadyInfo> {
 	// Derive both phase budgets from the remaining caller budget so a
 	// retried attempt (inline fallback) cannot outlive the caller's timeout.
@@ -3650,16 +3594,8 @@ async function initializeTabWorker(
 	const unlistenError = worker.onError(error => {
 		failStartup(new ToolError(`Tab worker failed during startup: ${error.message}`));
 	});
-	const unlistenExit = nativeTransport
-		? worker.onExit(code => failStartup(new ToolError(`Tab worker exited during startup (exit code ${code})`)))
-		: undefined;
 	try {
-		if (nativeTransport) {
-			if (signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
-			void sendNativeWorkerInit(worker, payload, nativeTransport).catch(failStartup);
-		} else {
-			worker.send({ type: "init", payload });
-		}
+		worker.send({ type: "init", payload });
 		await raceWithTimeout(
 			untilAborted(signal, setup.promise),
 			setupBudgetMs,
@@ -3677,7 +3613,6 @@ async function initializeTabWorker(
 	} finally {
 		unlisten();
 		unlistenError();
-		unlistenExit?.();
 	}
 }
 /**

@@ -58,7 +58,6 @@ import type {
 	HarContentPolicy,
 	NetworkPattern,
 	NetworkRequestDetail,
-	NetworkRequestOptions,
 	NetworkRequestRecord,
 	NetworkRequestsOptions,
 	NetworkResponseBody,
@@ -4234,9 +4233,7 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** One request with its captured body. */
-	async request(id: string | number, opts?: NetworkRequestOptions): Promise<NetworkRequestDetail> {
-		if (opts?.postData || opts?.saveTo !== undefined)
-			throw new ToolError("tab.request(): postData and saveTo require Chromium CDP");
+	async request(id: string | number): Promise<NetworkRequestDetail> {
 		await this.#pull();
 		return await this.#network.request(id, this.loadBody);
 	}

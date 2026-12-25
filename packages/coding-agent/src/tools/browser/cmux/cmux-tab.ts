@@ -48,7 +48,6 @@ import type {
 	HarContentPolicy,
 	NetworkPattern,
 	NetworkRequestDetail,
-	NetworkRequestOptions,
 	NetworkRequestRecord,
 	NetworkRequestsOptions,
 	NetworkRouteDescription,
@@ -1277,9 +1276,7 @@ export class CmuxTab implements InProcessRunTab {
 		return records;
 	}
 
-	async request(id: string | number, opts?: NetworkRequestOptions): Promise<NetworkRequestDetail> {
-		if (opts?.postData || opts?.saveTo !== undefined)
-			throw new ToolError("tab.request(): postData and saveTo require Chromium CDP");
+	async request(id: string | number): Promise<NetworkRequestDetail> {
 		await this.#installResponseObserver();
 		const numericId = typeof id === "number" ? id : Number(String(id).replace(/^request-/, ""));
 		const record = (await this.#responseRecordsAfter(0)).find(candidate => candidate.id === numericId);

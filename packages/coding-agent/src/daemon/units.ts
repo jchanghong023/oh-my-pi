@@ -1747,7 +1747,7 @@ export class UnitTable {
 		const unit = entry.moduleRuntime?.unit;
 		if (unit?.released) {
 			try {
-				unit.released(lease.connection.client, entry.leases.size);
+				unit.released(lease.connection.client);
 			} catch (error) {
 				logger.warn("Module unit release hook failed", { id: entry.snapshot.id, error: errorMessage(error) });
 			}

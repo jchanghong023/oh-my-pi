@@ -38,7 +38,7 @@ const PANE = { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "42" };
 const CMUX = { CMUX_SOCKET_PATH: "/tmp/cmux.sock" };
 const CDP = { "browser.cdpUrl": "http://127.0.0.1:9333" };
 const kind = (params: BrowserParams, settings: Record<string, unknown>, env: Record<string, string>) =>
-	resolveBrowserKind(params, session(settings), { HOME: root, LOCALAPPDATA: root, XDG_CONFIG_HOME: root, ...env });
+	resolveBrowserKind(params, session(settings), env);
 /** Env naming the engine directory with a host. */
 const ENGINE = { PI_BROWSER_WEBKIT_PATH: engineDir };
 const EMPTY = { PI_BROWSER_WEBKIT_PATH: emptyDir };

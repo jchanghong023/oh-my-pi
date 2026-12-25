@@ -117,7 +117,7 @@ export interface ModuleUnit {
 	/** A client attached. `channel` selects a sub-stream when the unit has several. */
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void | Promise<void>;
 	/** A lease was released or its connection closed. */
-	released?(client: ModuleClient, remaining: number): void;
+	released?(client: ModuleClient): void;
 	/** Save state before an `onIdle: "flush-stop"` stop or a daemon replacement. */
 	flush?(): Promise<void>;
 	stop(reason: string): Promise<void>;

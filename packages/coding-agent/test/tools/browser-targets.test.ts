@@ -148,11 +148,10 @@ describe("browser targets in Tern", () => {
 });
 
 describe("browser targets elsewhere", () => {
-	it("points to Chrome's permission switch when no adoptable browser is selected", async () => {
-		const failure = await invoke(session(), { action: "targets", app: "own", timeout: 5 }).catch(
-			(error: unknown) => error,
-		);
-		expect(String(failure)).toContain("chrome://inspect/#remote-debugging");
+	it("explains that targets exist only inside Tern, with the relay, or at a CDP endpoint", async () => {
+		const failure = await invoke(session(), { action: "targets", timeout: 5 }).catch((error: unknown) => error);
+		expect(String(failure)).toContain("targets exist only inside a Tern pane");
+		expect(String(failure)).toContain("at a CDP endpoint");
 	});
 
 	it("lists a CDP endpoint's pages from its /json list", async () => {

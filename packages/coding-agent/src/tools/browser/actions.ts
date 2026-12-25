@@ -10,14 +10,12 @@ import { CmuxUnavailableError } from "./cmux/rpc";
 import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
 import {
 	type CdpTarget,
-	nativeCdpTargets,
 	dedupeRelayTargets,
 	describeCdpTargets,
 	findRelayForTarget,
 	listCdpTargetEntries,
 	listCdpTargets,
 } from "./attach";
-import { nativeBrowserName } from "./chrome-native-discovery";
 import {
 	acquireBrowser,
 	browserKey,
@@ -42,7 +40,7 @@ import { installWebKitEngine, webKitEngineToInstall } from "./webkit/install";
 import { VIEWER_PLATFORMS } from "./webkit/kind";
 import type { ScreenshotResult } from "./tab-protocol";
 import type { OutputMeta } from "../output-meta-format";
-import type { Browser, Viewport } from "puppeteer-core";
+import type { Viewport } from "puppeteer-core";
 import {
 	type AcquireTabResult,
 	acquireTab,
@@ -80,14 +78,12 @@ import {
 	configuredRelayUrl,
 	ownBrowserKind,
 	resolveBrowserKind,
-	resolveNativeDefault,
 	selectBrowserKind,
 	URL_SCHEME,
 } from "./select-kind";
 
 const DEFAULT_TAB_NAME = "main";
 const BROWSER_RUN_SCOPE: readonly string[] = ["tab", "page", "browser", "wait", "assert"];
-const nativeAttempts = new WeakMap<ToolSession, Map<string, AbortController>>();
 
 const tabCallStepSchema = type({
 	method: "string",
@@ -96,12 +92,12 @@ const tabCallStepSchema = type({
 
 const browserSchema = type({
 	action: type(
-		"'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets' | 'resolveNative' | 'cancelNative' | 'chromeDialogs' | 'answerChromeDialog' | 'allowDownloads'",
+		"'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets' | 'chromeDialogs' | 'answerChromeDialog' | 'allowDownloads'",
 	).describe("operation"),
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
 	"app?": type("string").describe(
-		"browser to drive: 'edge-native' or 'chrome-native' (user-requested connection), 'relay' (the user's Chrome), 'tern' (Tern picture-in-picture), 'webkit', 'chromium' (managed), 'own' (omp's own browser: WebKit if installed, else Chromium), 'auto' (skip relay and native discovery), a CDP endpoint URL to attach to, or an executable path to spawn",
+		"browser to drive: 'relay' (the user's Chrome), 'tern' (Tern picture-in-picture), 'webkit', 'chromium' (managed), 'own' (omp's own browser: WebKit if installed, else Chromium), 'auto' (default choice without the relay), a CDP endpoint URL to attach to, or an executable path to spawn",
 	),
 	"argv?": type("string[]").describe("extra cli args when app is an executable path"),
 	"target?": type("string").describe(
@@ -129,8 +125,6 @@ const browserSchema = type({
 	"threshold?": type("0 < number <= 1").describe("act/expect: confidence needed"),
 	"dry_run?": type("boolean").describe("act: pick without acting"),
 	"timeout?": type("number").describe("timeout in seconds"),
-	"nativeAttempt?": "string",
-	"reuseNative?": "boolean",
 	"all?": type("boolean").describe("release every managed tab this agent opened"),
 	"kill?": type("boolean").describe("also kill spawned-app browsers"),
 	"persist?": type("boolean").describe(
@@ -152,7 +146,6 @@ interface BrowserPreludeDetails {
 	viewport?: { width: number; height: number; deviceScaleFactor?: number };
 	screenshots?: ScreenshotResult[];
 	value?: unknown;
-	nativeTimeout?: number;
 }
 
 /** Status-tree line for a completed browser call: `open main https://…`, `main.id(5).click()`, `close all`. */
@@ -184,9 +177,6 @@ export function describeBrowserCall(parameters: unknown, result: AgentToolResult
 			return "tabs";
 		case "targets":
 			return "targets";
-		case "resolveNative":
-		case "cancelNative":
-			return "connectNative";
 		case "chromeDialogs":
 			return "chromeDialogs";
 		case "answerChromeDialog":
@@ -313,32 +303,14 @@ export async function invokeBrowser(
 
 		switch (parsed.action) {
 			case "open":
-				return await openBrowser(session, name, parsed, details, timeoutMs, context);
+				return await openBrowser(session, name, parsed, details, timeoutMs, context.signal);
 			case "close":
 				return await closeBrowser(session, name, parsed, details, timeoutMs, context.signal);
 			case "tabs":
 				details.value = listTabs();
 				return toolResult(details).done();
 			case "targets":
-				return await listTargetsWithCancellation(session, parsed, details, timeoutMs, context);
-			case "resolveNative": {
-				if (process.platform !== "win32") throw new ToolError("browser.connectNative() only supports Windows.");
-				if (isRelayOnly())
-					throw new ToolError(
-						"This session can only use the browser extension; native connections are unavailable.",
-					);
-				const locked = parsed.app === "edge-native" || parsed.app === "chrome-native" ? parsed.app : undefined;
-				details.value = await resolveNativeDefault(locked);
-				details.nativeTimeout = clampTimeout(
-					"browser",
-					parsed.timeout ?? 75,
-					cfgToolsMaxTimeout.get(session.settings),
-				);
-				return toolResult(details).done();
-			}
-			case "cancelNative":
-				if (parsed.nativeAttempt) nativeAttempts.get(session)?.get(parsed.nativeAttempt)?.abort();
-				return toolResult(details).done();
+				return await listTargets(session, parsed, details, timeoutMs, context.signal);
 			case "chromeDialogs":
 				details.value = await listChromeDialogs();
 				return toolResult(details).done();
@@ -385,31 +357,6 @@ export async function invokeBrowser(
 			throw new ToolAbortError();
 		}
 		throw error;
-	}
-}
-
-async function listTargetsWithCancellation(
-	session: ToolSession,
-	params: BrowserParams,
-	details: BrowserPreludeDetails,
-	timeoutMs: number,
-	context: EvalPreludeContext,
-): Promise<AgentToolResult<unknown>> {
-	const id = params.nativeAttempt;
-	if (!id) return listTargets(session, params, details, timeoutMs, context);
-	if (params.app !== "edge-native" && params.app !== "chrome-native") {
-		throw new ToolError("A native connection attempt needs Edge or Chrome.");
-	}
-	let attempts = nativeAttempts.get(session);
-	if (!attempts) nativeAttempts.set(session, (attempts = new Map()));
-	if (attempts.has(id)) throw new ToolError("This native connection attempt is already pending.");
-	const controller = new AbortController();
-	attempts.set(id, controller);
-	const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
-	try {
-		return await listTargets(session, params, details, timeoutMs, { ...context, signal });
-	} finally {
-		attempts.delete(id);
 	}
 }
 
@@ -470,37 +417,15 @@ async function openBrowser(
 	params: BrowserParams,
 	details: BrowserPreludeDetails,
 	timeoutMs: number,
-	context: EvalPreludeContext,
+	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	const { signal } = context;
 	const opener = tabOpener(session);
 	const held = getTab(name);
 	// Another agent's tab under the name is refused before an engine is installed or a browser discovered, and so is an
 	// ancestor's that the open would close to reopen.
 	if (held) claimTabName(held, opener, replacesTab(held, params) ? "replace" : "reuse");
-	// Explicit WebKit can require installation before selection. Otherwise discover Chrome first.
-	let resolved = params.app === "webkit" ? undefined : await resolveBrowserKind(params, session);
-	if (params.reuseNative) {
-		if (resolved?.kind !== "connected" || !resolved.native) throw new ToolError("No native browser to reuse.");
-		// A successful targets call holds the lease for this session. If the browser disconnects before opening
-		// the tab, end this call instead of requesting a second round of authorization.
-		resolved.native.retry = false;
-		resolved.native.reuseOnly = true;
-	}
-	if (resolved?.kind === "connected" && resolved.native) {
-		resolved.native.ownerId = opener.ownerSessionId;
-		if (held && !params.app && !params.target && held.browser.kind.kind !== "connected") resolved = held.browser.kind;
-	}
-	if (params.target && !params.app && (resolved?.kind === "headless" || resolved?.kind === "webkit")) {
-		throw new ToolError(
-			"No browser to adopt this page from. Enable remote debugging at edge://inspect/#remote-debugging or chrome://inspect/#remote-debugging, then list browser.targets().",
-		);
-	}
-	let webkitDownloadFailure: string | undefined;
-	if (!resolved || resolved.kind === "headless" || resolved.kind === "webkit") {
-		webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
-		resolved = selectBrowserKind(params, session);
-	}
+	const webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
+	const resolved = await resolveBrowserKind(params, session);
 	const autoTern = resolved.kind === "tern" && params.app !== "tern" && params.target === undefined;
 	const autoWebKit = params.app !== "webkit";
 	const existing = getTab(name);
@@ -582,7 +507,7 @@ async function openBrowser(
 		);
 		const remainingMs = Math.max(1, timeoutMs - (performance.now() - startedAt));
 		try {
-			return await openOnKind(session, opener, name, params, details, kind, remainingMs, notes, context);
+			return await openOnKind(session, opener, name, params, details, kind, remainingMs, notes, signal);
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			let next: BrowserKind;
@@ -762,9 +687,8 @@ async function openOnKind(
 	kind: BrowserKind,
 	timeoutMs: number,
 	notes: readonly string[],
-	context: EvalPreludeContext,
+	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	const { signal } = context;
 	const downloadsPath = params.downloads === undefined ? undefined : resolveToCwd(params.downloads, session.cwd);
 	details.browser = kind.kind;
 
@@ -822,7 +746,6 @@ async function openOnKind(
 				cwd: session.cwd,
 				viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
 				signal: openSignal,
-				onApproval: context.print,
 			}),
 		);
 
@@ -864,29 +787,13 @@ async function openOnKind(
 				await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
 				stage = `opening tab ${JSON.stringify(name)}`;
 			}
-			let target = params.target;
-			if (target && kind.kind === "connected" && "browser" in browser && browser.nativeTransport) {
-				const pages = await nativePages(browser.browser, openSignal);
-				const needle = target.toLowerCase();
-				const exact = pages.find(page => page.target === target);
-				const matches = exact
-					? [exact]
-					: pages.filter(
-							page => page.url.toLowerCase().includes(needle) || page.title.toLowerCase().includes(needle),
-						);
-				if (matches.length !== 1)
-					throw new ToolError(
-						`${matches.length} ${nativeBrowserName(kind.cdpUrl)} pages matched. Pass the exact target from browser.targets().`,
-					);
-				target = matches[0].target;
-			}
 			result = await untilAborted(openSignal, () =>
 				acquireTab(name, browser, {
 					url: params.url,
 					// Playwright's `networkidle` (no connections for 500 ms) is Puppeteer's `networkidle0`.
 					waitUntil: params.wait_until === "networkidle" ? "networkidle0" : params.wait_until,
 					viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
-					target,
+					target: params.target,
 					timeoutMs,
 					deadlineStartMs: deadlineStart,
 					dialogs: params.dialogs,
@@ -949,12 +856,6 @@ async function openOnKind(
 	}
 }
 
-/** Chrome's permission-gated endpoint has no /json list. IDs distinguish tabs with identical URLs. */
-async function nativePages(browser: Browser, signal: AbortSignal): Promise<CdpTarget[]> {
-	const { targetInfos } = await untilAborted(signal, () => browserConnection(browser).send("Target.getTargets"));
-	return nativeCdpTargets(targetInfos);
-}
-
 /**
  * The pages `target` can adopt, from the browser an open with `target` would drive: a Tern window's browser
  * blocks, the relay's Chrome pages, or the pages of an attached CDP endpoint. The relay and Tern are acquired as
@@ -965,14 +866,13 @@ async function listTargets(
 	params: BrowserParams,
 	details: BrowserPreludeDetails,
 	timeoutMs: number,
-	context: EvalPreludeContext,
+	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	const { signal } = context;
 	// Resolve as an open naming a target: inside Tern that selects Tern even when the `browser.tern` setting is off.
 	const resolved = await resolveBrowserKind({ ...params, target: params.target ?? "" }, session);
 	if (resolved.kind !== "tern" && resolved.kind !== "relay" && resolved.kind !== "connected") {
 		throw new ToolError(
-			`No pages to adopt here (the browser would be ${describeKind(resolved)}). Enable remote debugging at edge://inspect/#remote-debugging or chrome://inspect/#remote-debugging and approve in the browser, or use a Tern pane, the omp relay or a CDP endpoint.`,
+			`No pages to adopt here (the browser would be ${describeKind(resolved)}): targets exist only inside a Tern pane (its browser blocks), with the omp relay (app: "relay" or the browser.relay setting), or at a CDP endpoint (app: "http://127.0.0.1:9222" or the browser.cdpUrl setting).`,
 		);
 	}
 	details.browser = resolved.kind;
@@ -981,7 +881,7 @@ async function listTargets(
 	try {
 		const wslRelay = automaticWslRelay(resolved, session);
 		const kind = wslRelay ? await resolveWslRelay(wslRelay, listSignal) : resolved;
-		if (kind.kind === "connected" && !kind.native) {
+		if (kind.kind === "connected") {
 			const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
 			const targets = await untilAborted(listSignal, () => listCdpTargets(cdpUrl, listSignal));
 			details.value = targets;
@@ -989,16 +889,8 @@ async function listTargets(
 				.text(describeCdpTargets(targets, `Pages at ${cdpUrl}`))
 				.done();
 		}
-		if (kind.kind === "connected" && kind.native) {
-			kind.native.ownerId = tabOwnerId(session);
-			kind.native.reuseOnly = params.reuseNative;
-		}
 		const browser = await untilAborted(listSignal, () =>
-			acquireBrowser(kind, {
-				cwd: session.cwd,
-				signal: listSignal,
-				onApproval: params.nativeAttempt ? undefined : context.print,
-			}),
+			acquireBrowser(kind, { cwd: session.cwd, signal: listSignal }),
 		);
 		holdBrowser(browser);
 		try {
@@ -1008,9 +900,6 @@ async function listTargets(
 				({ targets, text } = await untilAborted(listSignal, () =>
 					listRelayPages(kind.cdpUrl, boundRelayUrl(params, session, kind), listSignal),
 				));
-			} else if (kind.kind === "connected" && "browser" in browser && browser.nativeTransport) {
-				targets = await nativePages(browser.browser, listSignal);
-				text = describeCdpTargets(targets, `Pages in ${nativeBrowserName(kind.cdpUrl)}`);
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
 				const taken = ternBlocksTaken();
@@ -1051,12 +940,7 @@ async function allowDownloads(
 			`browser.allowDownloads() expects a site, such as "https://bank.example", got ${JSON.stringify(params.origin ?? "")}`,
 		);
 	}
-	const tab = params.app === undefined ? getTab(details.name) : undefined;
-	// This is a browser-level setting: it neither drives nor closes the tab, so reuse any alive relay tab's handle
-	// (even another agent's) instead of claiming the tab, which would refuse a shared `main`.
-	const boundRelay = tab?.state === "alive" && tab.browser.kind.kind === "relay" ? tab : undefined;
-	const resolved =
-		boundRelay?.browser.kind ?? (await resolveBrowserKind({ ...params, app: params.app ?? "relay" }, session));
+	const resolved = await resolveBrowserKind(params, session);
 	if (resolved.kind !== "relay") {
 		throw new ToolError(
 			`browser.allowDownloads() sets the user's Chrome's automatic-downloads setting through the omp relay (app: "relay"); ${describeKind(resolved)} asks nobody before a download, so it has no such setting.`,
@@ -1066,11 +950,11 @@ async function allowDownloads(
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	const callSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	try {
-		const wslRelay = !boundRelay && automaticWslRelay(resolved, session);
+		const wslRelay = automaticWslRelay(resolved, session);
 		const kind = wslRelay ? await resolveWslRelay(wslRelay, callSignal) : resolved;
-		const handle =
-			boundRelay?.browser ??
-			(await untilAborted(callSignal, () => acquireBrowser(kind, { cwd: session.cwd, signal: callSignal })));
+		const handle = await untilAborted(callSignal, () =>
+			acquireBrowser(kind, { cwd: session.cwd, signal: callSignal }),
+		);
 		holdBrowser(handle);
 		try {
 			if (!("browser" in handle)) throw new ToolError(`${describeKind(kind)} has no download settings.`);

@@ -7,7 +7,6 @@ import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
 import type {
 	Browser,
 	CDPSession,
-	ConnectionTransport,
 	ElementHandle,
 	Frame,
 	FrameWaitForFunctionOptions,
@@ -72,7 +71,6 @@ import {
 	BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
 	BROWSER_PROTOCOL_TIMEOUT_MS,
 	browserConnection,
-	connectNativeBrowser,
 	connectPuppeteer,
 	DEFAULT_VIEWPORT,
 	isPuppeteerHandle,
@@ -159,7 +157,6 @@ import {
 	type HarContentPolicy,
 	type NetworkPattern,
 	type NetworkRequestDetail,
-	type NetworkRequestOptions,
 	type NetworkRequestRecord,
 	type NetworkRequestsOptions,
 	type NetworkRouteDescription,
@@ -605,7 +602,7 @@ interface TabApi {
 	unroute(pattern?: NetworkPattern): Promise<void>;
 	routes(): Promise<NetworkRouteDescription[]>;
 	requests(opts?: NetworkRequestsOptions): Promise<NetworkRequestRecord[]>;
-	request(id: string | number, opts?: NetworkRequestOptions): Promise<NetworkRequestDetail>;
+	request(id: string | number): Promise<NetworkRequestDetail>;
 	clearRequests(): Promise<void>;
 	harStart(opts?: { content?: HarContentPolicy }): Promise<void>;
 	harStop(opts?: { path?: string }): Promise<string>;
@@ -2038,25 +2035,6 @@ const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
 /** How long a run's end waits on its last look for in-page dialogs. */
 const FINAL_PAGE_DIALOG_LOOK_MS = 300;
 
-/** The supervisor owns the authorized socket. This port carries only this worker's CDP session. */
-function nativeCdpTransport(port: MessagePort): ConnectionTransport {
-	const transport: ConnectionTransport = {
-		send: message => port.postMessage(message),
-		close: () => port.close(),
-	};
-	const disconnect = () => transport.onclose?.();
-	port.addEventListener("close", disconnect, { once: true });
-	port.onmessage = event => {
-		if (event.data === null) {
-			port.close();
-			disconnect();
-		} else {
-			transport.onmessage?.(event.data);
-		}
-	};
-	return transport;
-}
-
 export class WorkerCore {
 	#transport: Transport;
 	#browser?: Browser;
@@ -2304,7 +2282,7 @@ export class WorkerCore {
 	async #handleMessage(msg: WorkerInbound): Promise<void> {
 		switch (msg.type) {
 			case "init":
-				await this.#init(msg.payload, msg.nativePort);
+				await this.#init(msg.payload);
 				return;
 			case "run":
 				await this.#run(msg);
@@ -2334,21 +2312,18 @@ export class WorkerCore {
 		}
 	}
 
-	async #init(payload: WorkerInitPayload, nativePort?: MessagePort): Promise<void> {
+	async #init(payload: WorkerInitPayload): Promise<void> {
 		try {
 			this.#mode = payload.mode;
 			this.#ownsPage = ownsPage(payload);
 			this.#uploads = new UploadStaging(payload.uploadDir);
 			const puppeteer = await loadPuppeteerInWorker(payload.safeDir);
-			if (this.#stopped) return;
 			registerSemanticQueryHandlers(puppeteer);
-			this.#browser = nativePort
-				? await connectNativeBrowser(nativeCdpTransport(nativePort), BROWSER_PAGE_PROTOCOL_TIMEOUT_MS)
-				: await connectPuppeteer(puppeteer, {
-						browserWSEndpoint: payload.browserWSEndpoint,
-						defaultViewport: null,
-						protocolTimeout: BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
-					});
+			this.#browser = await connectPuppeteer(puppeteer, {
+				browserWSEndpoint: payload.browserWSEndpoint,
+				defaultViewport: null,
+				protocolTimeout: BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
+			});
 			// Terminated while it connected: nothing will drop this connection later.
 			if (this.#stopped) {
 				void this.#browser.disconnect();
@@ -3831,17 +3806,8 @@ export class WorkerCore {
 					throwIfAborted(sig);
 					return this.#requireNetwork().requests(opts);
 				}),
-			request: (id, opts) =>
-				op("tab.request()", opts?.saveTo === undefined ? quickOpMs : INF, sig => {
-					if (opts?.saveTo === undefined) return this.#requireNetwork().request(id, opts, sig);
-					if (typeof opts.saveTo !== "string" || !opts.saveTo.trim())
-						throw new ToolError("tab.request(): saveTo must be a file path");
-					return this.#requireNetwork().request(
-						id,
-						{ ...opts, saveTo: resolveToCwd(opts.saveTo, session.cwd) },
-						sig,
-					);
-				}),
+			request: id =>
+				op("tab.request()", quickOpMs, sig => untilAborted(sig, () => this.#requireNetwork().request(id, sig))),
 			clearRequests: () =>
 				op("tab.clearRequests()", quickOpMs, async sig => {
 					throwIfAborted(sig);

@@ -18,7 +18,6 @@ import { CmuxSocketClient } from "./cmux/socket-client";
 import {
 	BROWSER_PROTOCOL_TIMEOUT_MS,
 	closeLaunchedBrowser,
-	connectNativeBrowser,
 	connectPuppeteer,
 	DEFAULT_VIEWPORT,
 	launchHeadlessBrowser,
@@ -27,10 +26,6 @@ import {
 	seedOwnedProfilePreferences,
 	type StealthState,
 } from "./launch";
-import { nativeBrowserName, nativeDebugPage } from "./chrome-native-discovery";
-import { cdpTunnel, NativeChromeTransport } from "./native-transport";
-import { daemonClient } from "../../daemon/client";
-import { GLOBAL_SCOPE } from "../../daemon/protocol";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
 import type { RelayKind } from "./relay/kind";
 import { canRunRelayNativeHostLauncher, relayNativeHostLauncher } from "./relay/native-host-manifest";
@@ -47,13 +42,6 @@ import type { UnitLease } from "./unit-lease";
 import { WebKitHost } from "./webkit/host";
 import type { WebKitKind } from "./webkit/kind";
 
-interface NativeEndpoint {
-	endpoint: string;
-	ownerId?: string;
-	retry: boolean;
-	reuseOnly?: boolean;
-}
-
 export type PuppeteerBrowserKind =
 	| {
 			kind: "headless";
@@ -62,7 +50,7 @@ export type PuppeteerBrowserKind =
 			insecure?: boolean;
 	  }
 	| { kind: "spawned"; path: string; args?: string[] }
-	| { kind: "connected"; cdpUrl: string; native?: NativeEndpoint }
+	| { kind: "connected"; cdpUrl: string }
 	| RelayKind;
 
 export type BrowserKind = PuppeteerBrowserKind | CmuxKind | TernKind | WebKitKind;
@@ -78,7 +66,6 @@ interface BrowserHandleCommon {
 export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	kind: PuppeteerBrowserKind;
 	browser: Browser;
-	nativeTransport?: NativeChromeTransport;
 	/** Browser-level WebSocket endpoint tab workers attach through. */
 	wsEndpoint: string;
 	cdpUrl?: string;
@@ -235,7 +222,6 @@ export function browserKey(kind: BrowserKind): string {
 		case "spawned":
 			return `spawned:${JSON.stringify([kind.path, kind.args ?? []])}`;
 		case "connected":
-			if (kind.native) return `${kind.cdpUrl}:${kind.native.ownerId ?? ""}:${Bun.hash(kind.native.endpoint)}`;
 			return `connected:${kind.cdpUrl}`;
 		case "relay":
 			return kind.windowsInstance === undefined
@@ -256,7 +242,6 @@ export interface AcquireBrowserOptions {
 	signal?: AbortSignal;
 	/** Ask a relay served by an older omp to restart from the installed one. Default true. */
 	restartRelay?: boolean;
-	onApproval?: (message: string) => void;
 }
 
 function isConnected(handle: BrowserHandle): boolean {
@@ -266,129 +251,7 @@ function isConnected(handle: BrowserHandle): boolean {
 	return handle.browser.connected;
 }
 
-type NativeKind = Extract<BrowserKind, { kind: "connected" }> & { native: NativeEndpoint };
-
-interface NativeLease {
-	key: string;
-	controller: AbortController;
-	waiters: number;
-	open: Promise<PuppeteerBrowserHandle>;
-	handle?: PuppeteerBrowserHandle;
-}
-
-// Keep even a rejected request until explicit retry: a normal tool call must never re-prompt.
-const nativeLeases = new Map<string | undefined, NativeLease>();
-
-export function releaseNativeChrome(ownerId: string | undefined): void {
-	const lease = nativeLeases.get(ownerId);
-	if (!lease) return;
-	nativeLeases.delete(ownerId);
-	lease.controller.abort();
-	if (lease.handle) void releaseBrowser(lease.handle, { kill: false });
-}
-
-async function openNativeChrome(
-	kind: NativeKind,
-	signal: AbortSignal,
-	onApproval: AcquireBrowserOptions["onApproval"],
-): Promise<PuppeteerBrowserHandle> {
-	const client = await daemonClient();
-	const app = kind.cdpUrl;
-	let transport: NativeChromeTransport | undefined;
-	let lease: string | undefined;
-	try {
-		await loadPuppeteer();
-		signal.throwIfAborted();
-		const key = `${app}:${Bun.hash(kind.native.endpoint)}`;
-		let unitId: string;
-		if (kind.native.reuseOnly) {
-			// A find-or-start request can leave a Chromium approval dialog after its socket closes.
-			// Attach by id to an already approved unit instead; even a disconnect race can't start another one.
-			const { units } = await client.request({ op: "list", kind: "native-browser", scope: GLOBAL_SCOPE }, signal);
-			const shared = units.find(unit => unit.key === key && unit.state === "ready");
-			if (!shared) throw new ToolError("No authorized native browser connection to reuse.");
-			unitId = shared.id;
-		} else {
-			// Take the lease before waiting for approval so cancellation releases just this caller.
-			const opened = await client.open(
-				{
-					kind: "native-browser",
-					scope: GLOBAL_SCOPE,
-					key,
-					params: { app, retry: kind.native.retry },
-					awaitReady: false,
-				},
-				signal,
-			);
-			lease = opened.lease;
-			if (opened.created) onApproval?.(`请在 ${nativeBrowserName(app)} 中确认是否允许 OMP 远程调试。`);
-			unitId = opened.unit.id;
-		}
-		const tunnel = await client.attach(unitId, undefined, signal);
-		const peer = cdpTunnel(tunnel);
-		const connection = new NativeChromeTransport(peer);
-		transport = connection;
-		const browser = await untilAborted(signal, () => {
-			const pending = connectNativeBrowser(connection, BROWSER_PROTOCOL_TIMEOUT_MS);
-			peer.start();
-			return pending;
-		});
-		transport.browser = browser;
-		return puppeteerHandle({ ...kind, native: { ...kind.native, retry: false } }, browser, {
-			nativeTransport: transport,
-		});
-	} catch {
-		transport?.close();
-		throw new ToolError(
-			`${nativeBrowserName(app)} 未连接。请检查 ${nativeDebugPage(app)} 和授权提示，需要重连时请明确要求重新连接。`,
-		);
-	} finally {
-		if (lease) void client.release(lease).catch(() => {});
-	}
-}
-
-async function acquireNativeChrome(kind: NativeKind, opts: AcquireBrowserOptions): Promise<PuppeteerBrowserHandle> {
-	const { ownerId, retry } = kind.native;
-	const key = browserKey(kind);
-	let lease = nativeLeases.get(ownerId);
-	if (lease && lease.key === key && lease.handle?.browser.connected) return lease.handle;
-	if (lease && (lease.key !== key || lease.handle || lease.controller.signal.aborted)) {
-		if (!retry)
-			throw new ToolError(`原生浏览器连接已结束或发生变化。请用户明确要求重新连接后再使用 app: "${kind.cdpUrl}"。`);
-		releaseNativeChrome(ownerId);
-		lease = undefined;
-	}
-	if (opts.signal?.aborted) throw new ToolAbortError();
-	if (!lease) {
-		const controller = new AbortController();
-		const entry: NativeLease = {
-			key,
-			controller,
-			waiters: 0,
-			open: openNativeChrome(kind, controller.signal, opts.onApproval).then(handle => {
-				if (controller.signal.aborted) {
-					void handle.browser.disconnect();
-					throw new ToolAbortError();
-				}
-				holdBrowser(handle);
-				entry.handle = handle;
-				return handle;
-			}),
-		};
-		nativeLeases.set(ownerId, entry);
-		lease = entry;
-	}
-	const current = lease;
-	current.waiters++;
-	try {
-		return await untilAborted(opts.signal, () => current.open);
-	} finally {
-		if (--current.waiters === 0 && !current.handle) current.controller.abort();
-	}
-}
-
 export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
-	if (kind.kind === "connected" && kind.native) return acquireNativeChrome({ ...kind, native: kind.native }, opts);
 	if (kind.kind === "spawned") kind = { ...kind, args: normalizeAppArgs(kind.path, kind.args, opts.cwd) };
 	const key = browserKey(kind);
 	for (;;) {

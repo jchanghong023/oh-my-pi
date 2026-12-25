@@ -84,13 +84,12 @@ export interface Capture {
 }
 
 /** What a panel conversation is doing in a tab; drives the page overlay's edge and tag. */
-export type TabActivity = (
+export type TabActivity =
 	| { state: "idle" }
 	/** `label` is the live verb shown in the tag (“Clicking”); `canStop` shows the Stop control. */
 	| { state: "working"; session: string; label?: string; canStop: boolean }
 	/** The agent asked a question or finished waiting on the user. */
-	| { state: "waiting"; session: string }
-) & { owner?: OverlayStopOwner };
+	| { state: "waiting"; session: string };
 
 /** Relay link status as the worker sees it. */
 export interface RelayStatus {
@@ -118,14 +117,6 @@ export interface RpcSessionInfo {
 	/** Set once the native host process exited. */
 	exited?: { code: number | null; stderr: string };
 }
-
-/** The conversation that published a tab's activity, not necessarily the tab's startup RPC owner. */
-export type OverlayStopOwner = { kind: "rpc" | "collab"; sessionKey: string };
-
-/** The live chat a panel can stop, independent of which window contains its tabs. */
-export type OverlayStopTarget =
-	| { kind: "rpc"; sessionKey: string }
-	| { kind: "collab"; sessionKey: string; tabIds: readonly number[] };
 
 /** One recorded Teach step. */
 export interface TeachStep {
@@ -233,12 +224,6 @@ export interface PanelRequestMap {
 	rpcSend: [{ sessionKey: string; line: string }, void];
 	rpcClose: [{ sessionKey: string }, void];
 	rpcSessions: [{}, RpcSessionInfo[]];
-	/** Consume a page overlay's Open in this window and resolve the tab's current RPC owner. */
-	takeOverlayOpen: [{ windowId: number }, RpcSessionInfo | null];
-	/** Advertise the chat this panel is currently able to stop. */
-	setOverlayStopTarget: [{ target: OverlayStopTarget | null }, void];
-	/** Accept an overlay Stop offer and send the panel's queue-restoring RPC to its current owner. */
-	acceptOverlayStop: [{ token: string; sessionKey: string; commandId: string }, boolean];
 	/** Forwarded to the relay as the `pastSessions` call. */
 	pastSessions: [{ cwds: string[] }, PanelPastSession[]];
 	teachStart: [{ tabId: number }, void];
@@ -258,14 +243,8 @@ export type PanelEvent =
 	| { event: "relay"; status: RelayStatus }
 	/** The active tab of `windowId` changed, navigated, or was retitled. */
 	| { event: "activeTab"; windowId: number; tab: TabContext | null }
-	/** Open goes to the tab's window; Stop goes to the panel driving the chat. */
-	| { event: "overlay"; windowId: number; tabId: number; action: "open" }
-	| {
-			event: "overlay";
-			tabId: number;
-			action: "stop";
-			owner: { kind: "rpc"; sessionKey: string; token: string } | { kind: "collab"; sessionKey: string };
-	  }
+	/** The user pressed Stop or Open on a tab's page overlay. */
+	| { event: "overlay"; tabId: number; action: "stop" | "open" }
 	| { event: "rpcLine"; sessionKey: string; line: string }
 	| { event: "rpcSessions"; sessions: RpcSessionInfo[] }
 	| { event: "teachStep"; step: TeachStep }
@@ -311,12 +290,7 @@ export type OverlayCommand =
 	| { omp: "overlay"; op: "stopAck"; delivered: boolean };
 
 /** Overlay → worker (`chrome.runtime.sendMessage`); the sender tab identifies the tab. */
-export type OverlayEvent = {
-	omp: "overlay-event";
-	op: "stop" | "open" | "dismiss";
-	/** For Stop, the owner rendered by this page. An unowned tag cannot stop a chat. */
-	owner?: OverlayStopOwner;
-};
+export type OverlayEvent = { omp: "overlay-event"; op: "stop" | "open" | "dismiss" };
 
 // ---- worker ↔ Teach recorder ------------------------------------------------------------
 
@@ -331,7 +305,6 @@ export type TeachEvent = { omp: "teach-step"; step: Omit<TeachStep, "screenshot"
 /** Handler for one panel request op. */
 export type PanelHandler<Op extends PanelRequestOp> = (
 	request: Extract<PanelRequest, { op: Op }>,
-	port: chrome.runtime.Port,
 ) => Promise<PanelResult<Op>>;
 
 /** What `background.ts` gives feature modules (schedules, Teach, GIF export) so they never touch its internals. */

@@ -3,27 +3,12 @@
  * and `input` pushes, panel activity (edge, tag, group pill), and the overlay's Stop/Open/Dismiss events.
  */
 import type { OverlayAction, OverlayInput } from "../../../coding-agent/src/tools/browser/relay/protocol";
-import type {
-	OverlayCommand,
-	OverlayEvent,
-	OverlayStopOwner,
-	PanelEvent,
-	PanelRequestMap,
-	RpcSessionInfo,
-	TabActivity,
-} from "../messages";
+import type { OverlayCommand, OverlayEvent, PanelEvent, TabActivity } from "../messages";
 import { setBusy } from "./relay";
-import { RPC_ABORT_LINE, type RpcSessions } from "./rpc-sessions";
 import { SessionValue } from "./session-store";
 
 /** The overlay bundle, relative to the extension root. */
 const OVERLAY_SCRIPT = "overlay.js";
-
-/** Give a panel already showing the owner one local round trip to accept Stop. */
-const PANEL_STOP_ACK_MS = 300;
-
-/** Allow a newly opened panel to boot without carrying a click over to unrelated reopens. */
-const PANEL_OPEN_INTENT_MS = 5_000;
 
 /** What a tab's overlay was last told to show. */
 interface StoredActivity {
@@ -139,17 +124,12 @@ export async function setActivity(tabId: number, activity: TabActivity): Promise
 			: (await chrome.tabs.query({ groupId: tab.groupId })).flatMap(peer =>
 					peer.id === undefined || peer.id === tabId ? [] : [peer.id],
 				);
-	// A panel switching away from a chat must not clear another chat's activity on the same tab.
-	const previous = stored[tabId]?.activity.owner;
-	if (activity.state === "idle" && !mayClearOnIdle(activity.owner, previous)) return;
 	const deliveries: Promise<unknown>[] = [];
 	if (activity.state === "idle") {
 		delete stored[tabId];
 		deliveries.push(overlayIfPresent(tabId, { omp: "overlay", op: "activity", activity, role: "main" }, true));
 		for (const peer of peers) {
-			const shown = stored[peer];
-			if (shown?.role !== "secondary") continue;
-			if (!mayClearOnIdle(activity.owner, shown.activity.owner)) continue;
+			if (stored[peer]?.role !== "secondary") continue;
 			delete stored[peer];
 			deliveries.push(overlayIfPresent(peer, { omp: "overlay", op: "activity", activity, role: "secondary" }, true));
 		}
@@ -205,19 +185,10 @@ export async function forgetTab(tabId: number): Promise<void> {
 /** What the overlay's controls reach in the rest of the worker. */
 export interface OverlayEventDeps {
 	emit(event: PanelEvent): void;
-	emitTo(port: chrome.runtime.Port, event: PanelEvent): boolean;
-	hasPanel(windowId: number): boolean;
-	stopPanel(tabId: number, owner: OverlayStopOwner): chrome.runtime.Port | undefined;
-	showsRpcSession(port: chrome.runtime.Port, sessionKey: string): boolean;
-}
-
-function sameOwner(left: OverlayStopOwner, right: OverlayStopOwner): boolean {
-	return left.kind === right.kind && left.sessionKey === right.sessionKey;
-}
-
-/** Unowned idle keeps the legacy all-clear; an owned idle may clear only the same owner's activity. */
-function mayClearOnIdle(owner: OverlayStopOwner | undefined, current: OverlayStopOwner | undefined): boolean {
-	return owner === undefined || current === undefined || sameOwner(owner, current);
+	/** Whether any side panel is connected to hear a Stop. */
+	panelConnected(): boolean;
+	/** Stop the worker-owned rpc session working in `tabId` directly; false when none does. */
+	abortTab(tabId: number): Promise<boolean>;
 }
 
 function isOverlayEvent(message: unknown): message is OverlayEvent {
@@ -232,76 +203,7 @@ function isOverlayEvent(message: unknown): message is OverlayEvent {
 }
 
 /** Handle Stop, Open and Dismiss from page overlays. */
-export function installOverlayEvents(
-	sessions: RpcSessions,
-	deps: OverlayEventDeps,
-): {
-	takeOpen(windowId: number): Promise<RpcSessionInfo | null>;
-	acceptStop(request: PanelRequestMap["acceptOverlayStop"][0], port: chrome.runtime.Port): Promise<boolean>;
-} {
-	// Open is consumed by a listening panel or during boot. Keep the tab, not the potentially stale owner.
-	const opened = new Map<number, { tabId: number; expiresAt: number }>();
-	const offers = new Map<string, { tabId: number; sessionKey: string; port: chrome.runtime.Port; accept(): void }>();
-	// The page may still show the previous tag while Chrome delivers the next activity update.
-	const withDisplayedStopOwner = async (
-		tabId: number,
-		owner: OverlayStopOwner,
-		use: () => boolean | Promise<boolean>,
-	): Promise<boolean> => {
-		const shown = (await activities.get())[tabId];
-		if (
-			shown?.role !== "main" ||
-			shown.activity.state !== "working" ||
-			!shown.activity.canStop ||
-			!shown.activity.owner ||
-			!sameOwner(shown.activity.owner, owner) ||
-			(owner.kind === "rpc" && !sessions.isLive(owner.sessionKey))
-		) {
-			return false;
-		}
-		return await use();
-	};
-	const abort = (tabId: number, owner: OverlayStopOwner | undefined): Promise<boolean> => {
-		if (!owner) return Promise.resolve(false);
-		return withDisplayedStopOwner(tabId, owner, async () => {
-			const { sessionKey } = owner;
-			const panel = deps.stopPanel(tabId, owner);
-			if (owner.kind === "collab") {
-				return (
-					panel !== undefined &&
-					deps.emitTo(panel, { event: "overlay", tabId, action: "stop", owner: { kind: "collab", sessionKey } })
-				);
-			}
-			if (!panel) {
-				sessions.send(sessionKey, RPC_ABORT_LINE);
-				return true;
-			}
-			const token = crypto.randomUUID();
-			const ack = Promise.withResolvers<boolean>();
-			offers.set(token, { tabId, sessionKey, port: panel, accept: () => ack.resolve(true) });
-			const timer = setTimeout(() => {
-				offers.delete(token);
-				ack.resolve(false);
-			}, PANEL_STOP_ACK_MS);
-			try {
-				const posted = deps.emitTo(panel, {
-					event: "overlay",
-					tabId,
-					action: "stop",
-					owner: { kind: "rpc", sessionKey, token },
-				});
-				if (posted && (await ack.promise)) return true;
-			} finally {
-				clearTimeout(timer);
-				offers.delete(token);
-			}
-			// A stale panel cannot accept the offer, and fallback must never stop a replacement chat.
-			return await withDisplayedStopOwner(tabId, owner, () => {
-				sessions.send(sessionKey, RPC_ABORT_LINE);
-				return true;
-			});
-		});
-	};
+export function installOverlayEvents(deps: OverlayEventDeps): void {
 	// Activity stored before a worker restart is still on screen.
 	void activities.get().then(reportWorking);
 	chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
@@ -310,19 +212,15 @@ export function installOverlayEvents(
 		if (tab?.id === undefined || sender.id !== chrome.runtime.id) return;
 		const tabId = tab.id;
 		switch (message.op) {
-			case "open": {
-				const { windowId } = tab;
-				const intent = { tabId, expiresAt: Date.now() + PANEL_OPEN_INTENT_MS };
-				opened.set(windowId, intent);
+			case "open":
 				// Called synchronously so the click in the page still counts as the user gesture `open` requires.
-				chrome.sidePanel.open({ windowId }).catch(() => {
-					if (!deps.hasPanel(windowId) && opened.get(windowId) === intent) opened.delete(windowId);
-				});
-				deps.emit({ event: "overlay", windowId, tabId, action: "open" });
+				chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+				deps.emit({ event: "overlay", tabId, action: "open" });
 				break;
-			}
 			case "stop": {
-				void abort(tabId, message.owner)
+				deps.emit({ event: "overlay", tabId, action: "stop" });
+				const toPanel = deps.panelConnected();
+				void (toPanel ? Promise.resolve(true) : deps.abortTab(tabId))
 					.catch(() => false)
 					.then(delivered => overlayIfPresent(tabId, { omp: "overlay", op: "stopAck", delivered }, true))
 					.catch(() => {});
@@ -341,27 +239,4 @@ export function installOverlayEvents(
 		}
 		sendResponse(true);
 	});
-	return {
-		async takeOpen(windowId) {
-			const intent = opened.get(windowId);
-			if (intent === undefined) return null;
-			opened.delete(windowId);
-			if (Date.now() >= intent.expiresAt) return null;
-			return (await sessions.forTab(intent.tabId)) ?? null;
-		},
-		async acceptStop({ token, sessionKey, commandId }, port) {
-			const offer = offers.get(token);
-			if (offer?.sessionKey !== sessionKey || offer.port !== port) return false;
-			return await withDisplayedStopOwner(offer.tabId, { kind: "rpc", sessionKey }, () => {
-				if (offers.get(token) !== offer || !deps.showsRpcSession(port, sessionKey)) {
-					return false;
-				}
-				// Acknowledge only after posting the exact panel RPC to the owner's native port.
-				sessions.send(sessionKey, JSON.stringify({ id: commandId, type: "abort_and_restore_queue" }));
-				offers.delete(token);
-				offer.accept();
-				return true;
-			});
-		},
-	};
 }

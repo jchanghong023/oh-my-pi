@@ -31,11 +31,8 @@
 
 - `--max-context 30k` 将本次主、子会话的上下文限制在 30000 token 以内。任务中途自动生成文字摘要或交接文档后，优先在剩余空间内保留本轮用户要求。模型服务报错时自动缩减请求并等待恢复，可随时停止；可单独使用或与 `--pi` 组合。
 - 未设置 `OMP_OFFLINE` 时，主会话当天首次实际发送消息后，OMP 异步向固定内网 CodeAgent 中心上报本人登录工号、软件名称和版本，用于累计使用天数；不上传对话，实名汇总仅在中心本机可见。设置 `OMP_OFFLINE`（包括 `0` 或空值）即停用统计，单独传 `--offline` 不影响统计。
-- On Windows, asking OMP to open a site in the default Edge or Chrome can now enable remote debugging and accept that connection's prompt in one call. With computer use off, OMP reuses an existing connection or explains how to proceed.
 
 - Use `/skill:jch-web-api` in regular or intranet mode to answer questions from observed website requests and responses. This bundled skill loads only when explicitly invoked.
-- In native Edge/Chrome and traditional CDP sessions, `tab.request(id, { postData: true })` reads the recorded request body when available and distinguishes no body from an unavailable body. Pass `saveTo: path` to save the full response body available to the browser without reissuing the request; Eval returns the saved path and byte count instead of the response body. Combine either option with the other, or omit both for the usual preview.
-- Edge 或 Chrome 开启原生远程调试后，OMP 优先发现系统默认浏览器。同一用户的多个 OMP 可共享授权，关闭全部 OMP 后再打开，只要后台连接仍有效就无需再次确认。关闭浏览器远程调试即可断开。
 - OpenCode Go 订阅用户可选择 `jch/free`，优先使用预计最快的免费聊天模型，同一模型按原有账号策略尝试后仍失败时自动换模型。
 - 调试日志可查看 `jch/free` 每次选用的模型、耗时、失败和切换原因，以及换账号重试时的匿名凭据编号。
 - `omp updatefree` 手动测速并保存免费模型排名，支持 `--runs N`；不后台测速，不改模型白名单。
@@ -141,7 +138,6 @@
 - `--pi` 手动调用技能后可读取该技能的附属文件；恢复需求模式的查证工作者时仍按本次启动的只读知识库权限运行。
 - `--max-context` 自动压缩改用其他方式成功后不再误裁剪下一次请求；持续重试中遇到新错误时仍可按配置切换模型。
 - On Windows, `bun run devNoRust` skips project launchers in `node_modules` and uses the installed OMP executable’s native addon even when several builds share a release version.
-- On Windows, automatic remote-debugging confirmation works when the default Edge or Chrome browser opens its prompt while another app has keyboard focus.
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.
 - Live Bash progress no longer resends an unchanged frame after a stale revision read.
 - 打包应用嵌入 SDK 时不再误启动宿主程序；可复用已有 OMP 后台服务，服务不可用时文件追踪不再让命令等待 10 秒。
@@ -283,7 +279,6 @@
 - Compact mode shows numbered writes alongside edits, uses the available height, and reflects batch formatting. Restored writes also recognize home-relative paths and label submitted or truncated previews.
 - `omp --pi` now keeps the six-tool surface (`read`, `bash`, `edit`, `write`, `task`, `wait`) and the shorter base prompt while loading project context, skills, rules, and `APPEND_SYSTEM.md`; `task`/`wait` add subagent delegation without communication tools, prompt and append overrides are accepted, while `--tools`, `--no-tools`, and `--plan-yolo` conflict with the fixed tool surface.
 - An `ask` request that times out without an answer now shows its result text in collaboration Web views and exports.
-- `browser.allowDownloads()` no longer fails when another agent's `main` tab is open.
 - `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.
 - Pressing Esc before the first reply now pauses `/task-goal` or a goal with waiting objectives instead of rewinding the conversation and losing the queue.
 - `/task-goal` resumes acceptance when you return from a worker to the idle main session.
@@ -389,7 +384,7 @@
 - Public Spotlight uses `STENCIL_CLOUD_API_KEY` or cloud OAuth; custom gateways continue to use `STENCIL_API_KEY`.
 - Ascend model discovery and chat use the same proxy, certificate and redirect settings as other OpenAI-compatible providers.
 - Browser Act refuses stale targets after a tab navigates or another snapshot replaces the judged snapshot.
-- Waiting for a download honors Chrome's existing settings. With Chrome relay connected, you can explicitly allow multiple downloads for a site when the extension has permission. On macOS, Accessibility access lets OMP list and answer Chrome popups over visible or relayed tabs.
+- On macOS, Accessibility access lets OMP list and answer Chrome popups over visible or relayed tabs.
 - With linked ancestors, LSP rename reports that the link moved rather than its target.
 - JS Eval completes when native code writes stdout without a trailing newline.
 - MCP reconnects established HTTP event listeners even when they have no event ID.

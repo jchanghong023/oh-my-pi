@@ -24,7 +24,6 @@ it("cmux tab.requests() reads a * filter as a URL glob and rejects an invalid st
 		const matched = await tab.requests({ filter: "*/api/*" });
 		expect(matched.map(record => record.url)).toEqual(["https://example.test/api/users"]);
 		await expect(tab.requests({ status: "nope" })).rejects.toBeInstanceOf(ToolError);
-		await expect(tab.request(1, { saveTo: "response.bin" })).rejects.toThrow("Chromium CDP");
 	} finally {
 		request.mockRestore();
 	}
