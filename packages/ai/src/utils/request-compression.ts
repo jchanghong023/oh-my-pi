@@ -21,14 +21,18 @@ function gzip(buf: Zlib.InputType, options?: Zlib.ZlibOptions): Promise<Buffer> 
 /** Bodies below one TCP segment gain nothing from compression; skip them. */
 export const MIN_COMPRESSED_BODY_BYTES = 1024;
 
-/**
- * zlib's default level: on multi-MB transcripts ~35% smaller than level 1 for
- * ~2x the CPU — a few ms per MB.
- */
-const GZIP_LEVEL = 6;
-
 // Favor smaller uploads over compression speed for long transcripts.
-const ZSTD_LEVEL = 22;
+const COMPRESSION_LEVEL = { gzip: 6, zstd: 22 } as const;
+
+export interface RequestCompressionDiagnostics {
+	/** Set at dispatch, including retries. `null` means the body was sent plain. */
+	compression?: {
+		encoding: RequestBodyEncoding;
+		level: number;
+		originalBytes: number;
+		compressedBytes: number;
+	} | null;
+}
 
 /**
  * `<origin> <encoding>` pairs a host has rejected. Latched per host and
@@ -80,7 +84,8 @@ function withContentEncoding(headers: RequestHeaders, encoding: RequestBodyEncod
 /** Off the event loop: a synchronous codec stalls the TUI ~120ms on a 9MB body. */
 function compress(body: string | ArrayBufferView, encoding: RequestBodyEncoding): Promise<Uint8Array> {
 	const bytes = typeof body === "string" ? body : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-	return encoding === "zstd" ? Bun.zstdCompress(bytes, { level: ZSTD_LEVEL }) : gzip(bytes, { level: GZIP_LEVEL });
+	const level = COMPRESSION_LEVEL[encoding];
+	return encoding === "zstd" ? Bun.zstdCompress(bytes, { level }) : gzip(bytes, { level });
 }
 
 /** Reads a clone of {@link response}'s body; `undefined` when it cannot be read. */
@@ -137,7 +142,17 @@ async function suspectEncodingRejection(
  * recurs uncompressed with the same status and a non-JSON body, that status
  * stops being re-checked for the host.
  */
-export function wrapFetchForRequestCompression(base: FetchImpl, model: Model): FetchImpl {
+export function wrapFetchForRequestCompression(
+	base: FetchImpl,
+	model: Model,
+	diagnostics?: RequestCompressionDiagnostics,
+): FetchImpl {
+	const sendPlain: FetchImpl = diagnostics
+		? (input, init) => {
+				diagnostics.compression = null;
+				return base(input, init);
+			}
+		: base;
 	const wrapped: FetchImpl = async (input, init) => {
 		const body = init?.body;
 		const url = requestUrl(input);
@@ -149,13 +164,13 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model): F
 			hasContentEncoding(init?.headers) ||
 			!$flag("PI_REQUEST_COMPRESSION", true)
 		) {
-			return base(input, init);
+			return sendPlain(input, init);
 		}
 		const policy = resolveRequestCompression(model, url);
-		if (!policy) return base(input, init);
+		if (!policy) return sendPlain(input, init);
 		const origin = new URL(url).origin;
 		const encoding = policy.encodings.find(candidate => !rejectedEncodings.has(`${origin} ${candidate}`));
-		if (!encoding) return base(input, init);
+		if (!encoding) return sendPlain(input, init);
 
 		let compressed: Uint8Array;
 		try {
@@ -166,9 +181,17 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model): F
 				encoding,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return base(input, init);
+			return sendPlain(input, init);
 		}
 
+		if (diagnostics) {
+			diagnostics.compression = {
+				encoding,
+				level: COMPRESSION_LEVEL[encoding],
+				originalBytes: typeof body === "string" ? Buffer.byteLength(body) : body.byteLength,
+				compressedBytes: compressed.byteLength,
+			};
+		}
 		const response = await base(input, {
 			...init,
 			body: compressed,
@@ -180,7 +203,7 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model): F
 		if (suspect === "proxy" && encodingUnrelatedRefusals.has(refusal)) return response;
 
 		await response.body?.cancel().catch(() => {});
-		const plain = await base(input, init);
+		const plain = await sendPlain(input, init);
 		if (plain.ok) {
 			rejectedEncodings.add(`${origin} ${encoding}`);
 			logger.warn("Endpoint rejected compressed request body; disabling this encoding for the host", {

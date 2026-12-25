@@ -78,7 +78,7 @@ import {
 } from "../utils/idle-iterator";
 import { getProxyForUrl } from "../utils/proxy";
 import { notifyProviderResponse } from "../utils/provider-response";
-import { wrapFetchForRequestCompression } from "../utils/request-compression";
+import { type RequestCompressionDiagnostics, wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
@@ -407,7 +407,7 @@ interface CodexResponseUsage {
 }
 
 /** Shape of the Codex request sent on the latest provider turn. */
-export interface OpenAICodexTurnRequestDiagnostics {
+export interface OpenAICodexTurnRequestDiagnostics extends RequestCompressionDiagnostics {
 	transport: "sse" | "websocket";
 	previousResponseIdPresent: boolean;
 	inputItemCount: number;
@@ -2167,7 +2167,7 @@ async function openCodexSseTransport(
 			},
 			options?.codexSseMaxAttempts,
 			codexRawEventObserver(options, model),
-			wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+			wrapFetchForRequestCompression(options?.fetch ?? fetch, model, diagnostics),
 			options?.onResponse
 				? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 				: undefined,
@@ -2182,7 +2182,7 @@ async function openCodexSseTransport(
 		wireBody = replacementWireBody as RequestBody;
 	}
 	requestContext.recordSentLivePrefix?.(wireBody);
-	recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
+	const diagnostics = recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
 	// SSE turns never chain, so later reads need only the per-turn knobs (summary
 	// delivery, service tier); copying the whole transcript would be wasted work.
 	const requestBodyForState: RequestBody = {
@@ -3935,7 +3935,7 @@ function recordCodexTurnRequestDiagnostics(
 	request: Record<string, unknown>,
 	transport: CodexTransport,
 	canAppendBeforeRequest: boolean,
-): void {
+): OpenAICodexTurnRequestDiagnostics | undefined {
 	if (!state) return;
 	const input = request.input;
 	state.stats.lastInputItems = Array.isArray(input) ? input.length : 0;
@@ -3956,6 +3956,7 @@ function recordCodexTurnRequestDiagnostics(
 		request: buildCodexTurnRequestDiagnostics(request, transport, canAppendBeforeRequest),
 	};
 	CODEX_DEBUG && logger.debug("[codex] codex turn request diagnostics", { diagnostics: state.stats.lastTurn.request });
+	return state.stats.lastTurn.request;
 }
 
 function recordCodexTurnUsageDiagnostics(

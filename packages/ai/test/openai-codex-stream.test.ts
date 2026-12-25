@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { completeSimple, streamSimple } from "@oh-my-pi/pi-ai";
+import { completeSimple, getProviderDetails, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as codexAttestation from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import {
@@ -2174,6 +2174,10 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
 		const { context: secondContext } = await runTurns(model, options, [firstContext, "Second question"]);
+		expect(getProviderDetails({ model, ...options }).fields).toContainEqual({
+			label: "Last request",
+			value: "incremental",
+		});
 
 		const [first, second] = ws.requests;
 		expect(first?.previous_response_id).toBeUndefined();
@@ -2276,6 +2280,7 @@ describe("openai-codex streaming", () => {
 		const model = createCodexTestModel();
 		using options = wsSession("ws-sanitized-replay");
 		await runTurns(model, options, ["First question", "Second question"]);
+		expect(getProviderDetails({ model, ...options }).fields).toContainEqual({ label: "Last request", value: "full" });
 
 		expect(ws.requests).toHaveLength(2);
 		expect(ws.requests[1]?.previous_response_id).toBeUndefined();

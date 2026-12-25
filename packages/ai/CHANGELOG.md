@@ -32,6 +32,7 @@
 
 ### Added
 
+- `/session info` shows whether the last Codex WebSocket request was incremental or full, or the HTTP compression level and before/after sizes. Plain retries show `uncompressed`.
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed

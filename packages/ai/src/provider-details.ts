@@ -1,4 +1,8 @@
-import { getOpenAICodexTransportDetails, type OpenAICodexTransportDetails } from "./providers/openai-codex-state";
+import {
+	getOpenAICodexTransportDetails,
+	getOpenAICodexWebSocketDebugStats,
+	type OpenAICodexTransportDetails,
+} from "./providers/openai-codex-state";
 import type { Api, Model, Provider, ProviderSessionState } from "./types";
 
 export interface ProviderDetailField {
@@ -39,15 +43,21 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 	}
 
 	if (context.model.api === "openai-codex-responses") {
-		const codexDetails = getOpenAICodexTransportDetails(context.model as Model<"openai-codex-responses">, {
-			sessionId: context.sessionId,
-			baseUrl: context.model.baseUrl,
-			preferWebsockets: context.preferWebsockets,
-			providerSessionState: context.providerSessionState,
-		});
+		const model = context.model as Model<"openai-codex-responses">;
+		const codexDetails = getOpenAICodexTransportDetails(model, context);
 		fields.push({ label: "Transport", value: formatCodexTransport(codexDetails) });
 		fields.push({ label: "WebSocket", value: formatCodexWebSocket(codexDetails) });
 		fields.push({ label: "Reuse", value: formatCodexReuse(codexDetails, context.sessionId) });
+		const request = getOpenAICodexWebSocketDebugStats(model, context)?.lastTurn?.request;
+		if (request?.transport === "websocket") {
+			fields.push({ label: "Last request", value: request.previousResponseIdPresent ? "incremental" : "full" });
+		} else if (request?.compression !== undefined) {
+			const c = request.compression;
+			const value = c
+				? `${c.encoding}-${c.level} (${(c.originalBytes / 1024).toFixed(1)} → ${(c.compressedBytes / 1024).toFixed(1)} KiB)`
+				: "uncompressed";
+			fields.push({ label: "Last request", value });
+		}
 	}
 
 	return {

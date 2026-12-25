@@ -1,14 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { getProviderDetails } from "@oh-my-pi/pi-ai/provider-details";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request-compression";
 import { withEnv } from "./helpers";
 import {
 	createCodexTestContext,
-	createCodexTestToken,
 	createCompletedCodexSse,
 	createSseTestModel,
 	installCodexTestHooks,
+	wsSession,
 } from "./helpers/tai5";
 
 installCodexTestHooks();
@@ -21,7 +22,7 @@ const PLAIN = JSON.stringify({
 	stream: true,
 	input: [{ role: "user", content: [{ type: "input_text", text: "Say hello" }] }],
 	prompt_cache_key: "zstd-test-cache-key",
-	instructions: "Be helpful. ".repeat(100),
+	instructions: "Be helpful. 请简答。".repeat(100),
 });
 
 interface CapturedRequest {
@@ -42,14 +43,23 @@ async function run(
 			? new Response(createCompletedCodexSse("Hello"), { headers: { "content-type": "text/event-stream" } })
 			: new Response("unsupported content encoding", { status, headers: { "content-type": "text/plain" } });
 	};
+	const model = createSseTestModel(opts.baseUrl);
+	using session = wsSession("zstd-report", { fetch, onPayload: async () => JSON.parse(PLAIN) });
 	await withEnv({ PI_REQUEST_COMPRESSION: opts.compression }, async () => {
-		const result = await streamOpenAICodexResponses(createSseTestModel(opts.baseUrl), createCodexTestContext(), {
-			apiKey: createCodexTestToken(),
-			fetch,
-			onPayload: async () => JSON.parse(PLAIN),
-		}).result();
+		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), session).result();
 		expect(result.stopReason).toBe("stop");
 	});
+	// The final send wins, even when the first attempt was compressed and the proxy rejected it.
+	const last = getProviderDetails({ model, ...session }).fields.find(field => field.label === "Last request");
+	const body = captured.at(-1)?.body;
+	if (body instanceof Uint8Array) {
+		expect(last?.value).toMatch(/^zstd-\d+ /);
+		expect(last?.value).toContain(
+			`${(Buffer.byteLength(PLAIN) / 1024).toFixed(1)} → ${(body.byteLength / 1024).toFixed(1)} KiB`,
+		);
+	} else {
+		expect(last?.value).toBe("uncompressed");
+	}
 	return captured;
 }
 
