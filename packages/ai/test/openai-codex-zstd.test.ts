@@ -50,15 +50,18 @@ async function run(
 		expect(result.stopReason).toBe("stop");
 	});
 	// The final send wins, even when the first attempt was compressed and the proxy rejected it.
-	const last = getProviderDetails({ model, ...session }).fields.find(field => field.label === "Last request");
+	const fields = getProviderDetails({ model, ...session }).fields;
+	const compression = fields.find(field => field.label === "Compression");
+	const size = fields.find(field => field.label === "Body size");
 	const body = captured.at(-1)?.body;
 	if (body instanceof Uint8Array) {
-		expect(last?.value).toMatch(/^zstd-\d+ /);
-		expect(last?.value).toContain(
+		expect(compression?.value).toMatch(/^zstd-\d+$/);
+		expect(size?.value).toBe(
 			`${(Buffer.byteLength(PLAIN) / 1024).toFixed(1)} → ${(body.byteLength / 1024).toFixed(1)} KiB`,
 		);
 	} else {
-		expect(last?.value).toBe("uncompressed");
+		expect(compression?.value).toBe("uncompressed");
+		expect(size?.value).toBe("none");
 	}
 	return captured;
 }

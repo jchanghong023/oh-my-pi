@@ -79,6 +79,7 @@
 
 ### Changed
 
+ - `/session info` shows transport, request compression and body size for every model. `none` means no data; `uncompressed` means the request was sent plain.
 - Windows standalone updates still check CNB, but download `omp.exe` directly from the company file server by default and verify it against CNB. With `JCHTOOLS_UPDATE_SOURCE=CNB`, downloads continue to use CNB.
 - OMP defaults to Detailed in Tern’s native interface and Compact in other terminals; an explicit display preference still wins.
 - `bun run cnb` now builds Linux release assets in `Ubuntu-26.04` WSL with Zig while keeping glibc 2.17 compatibility. Windows-only releases still do not need WSL.
@@ -136,6 +137,7 @@
 ### Fixed
 
 - `--pi` 手动调用技能后可读取该技能的附属文件；恢复需求模式的查证工作者时仍按本次启动的只读知识库权限运行。
+ - `--max-context` 下，回答达到输出上限或查完资料只写出多行标题时自动接着回答，无需手动发送“继续”。
 - `--max-context` 自动压缩改用其他方式成功后不再误裁剪下一次请求；持续重试中遇到新错误时仍可按配置切换模型。
 - On Windows, `bun run devNoRust` skips project launchers in `node_modules` and uses the installed OMP executable’s native addon even when several builds share a release version.
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.

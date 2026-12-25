@@ -27,6 +27,7 @@ export interface ProviderDetailsContext {
 	 */
 	credentialSource?: string;
 	preferWebsockets?: boolean;
+	lastTransport?: "http" | "sse" | "websocket";
 	providerSessionState?: Map<string, ProviderSessionState>;
 }
 
@@ -42,10 +43,13 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 		fields.push({ label: "Source", value: context.credentialSource });
 	}
 
+	let transport: string = context.lastTransport ?? "none";
+	let compression = "none";
+	let bodySize = "none";
 	if (context.model.api === "openai-codex-responses") {
 		const model = context.model as Model<"openai-codex-responses">;
 		const codexDetails = getOpenAICodexTransportDetails(model, context);
-		fields.push({ label: "Transport", value: formatCodexTransport(codexDetails) });
+		if (codexDetails.lastTransport) transport = formatCodexTransport(codexDetails);
 		fields.push({ label: "WebSocket", value: formatCodexWebSocket(codexDetails) });
 		fields.push({ label: "Reuse", value: formatCodexReuse(codexDetails, context.sessionId) });
 		const request = getOpenAICodexWebSocketDebugStats(model, context)?.lastTurn?.request;
@@ -53,12 +57,15 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 			fields.push({ label: "Last request", value: request.previousResponseIdPresent ? "incremental" : "full" });
 		} else if (request?.compression !== undefined) {
 			const c = request.compression;
-			const value = c
-				? `${c.encoding}-${c.level} (${(c.originalBytes / 1024).toFixed(1)} → ${(c.compressedBytes / 1024).toFixed(1)} KiB)`
-				: "uncompressed";
-			fields.push({ label: "Last request", value });
+			compression = c ? `${c.encoding}-${c.level}` : "uncompressed";
+			if (c) bodySize = `${(c.originalBytes / 1024).toFixed(1)} → ${(c.compressedBytes / 1024).toFixed(1)} KiB`;
 		}
 	}
+	fields.push(
+		{ label: "Transport", value: transport },
+		{ label: "Compression", value: compression },
+		{ label: "Body size", value: bodySize },
+	);
 
 	return {
 		provider: context.model.provider,
@@ -82,8 +89,7 @@ function formatCodexTransport(details: OpenAICodexTransportDetails): string {
 	if (details.lastTransport === "sse" && (details.websocketDisabled || details.fallbackCount > 0)) {
 		return "sse (fallback)";
 	}
-	if (details.lastTransport === "sse") return "sse";
-	return details.websocketPreferred ? "websocket preferred" : "sse";
+	return "sse";
 }
 
 function formatCodexWebSocket(details: OpenAICodexTransportDetails): string {

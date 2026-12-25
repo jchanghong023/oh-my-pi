@@ -54,6 +54,7 @@ import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
 import schemaEnforcementRetryTemplate from "../prompts/system/schema-enforcement-retry.md" with { type: "text" };
+import boundedAnswerTemplate from "../prompts/system/context-limit-continue.md" with { type: "text" };
 import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
@@ -1067,6 +1068,44 @@ export class TurnRecovery {
 		});
 	}
 
+	continueBoundedAnswer(message: AssistantMessage, turn: readonly AgentMessage[]): boolean {
+		if (
+			(message.stopReason !== "length" && message.stopReason !== "stop") ||
+			this.#host.abortInProgress() ||
+			this.#host.isDisposed() ||
+			this.#host.hasQueuedMessages?.() ||
+			this.#retryCancelRequested ||
+			message.content.some(
+				block => block.type === "toolCall" || block.type === "image" || block.type === "anthropicServerTool",
+			)
+		)
+			return false;
+
+		// Some providers report a normal stop after producing only a report outline.
+		// Require tool work in this run, not a short reply or a standalone title.
+		if (message.stopReason === "stop") {
+			if (!turn.some(item => item.role === "toolResult")) return false;
+			const text = message.content
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("\n");
+			const lines = text.trim().split(/\r?\n/).filter(hasNonWhitespace);
+			if (lines.length < 2 || !lines.every(line => /^#{1,6}[ \t]+\S/.test(line))) return false;
+		} else if (!message.content.some(block => block.type === "text" && hasNonWhitespace(block.text))) {
+			return false;
+		}
+
+		const buffered = this.#host.textOutput() === "buffered";
+		this.#host.agent.appendMessage({
+			role: "developer",
+			content: [{ type: "text", text: prompt.render(boundedAnswerTemplate, { buffered }) }],
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		this.#host.scheduleAgentContinue({ source: "bounded-answer", generation: this.#host.promptGeneration() });
+		return true;
+	}
+
 	/** Last resort after all normal owners declined the failed dispatch. */
 	recoverDispatch(message: IssuedProviderAssistantMessage, reportOnly: boolean): Promise<boolean> | false {
 		if (
@@ -1080,6 +1119,8 @@ export class TurnRecovery {
 		if (message.stopReason === "aborted") {
 			if (!this.isRetryableReasonlessAbort(message) && !this.classifyResolvedInterruptedToolTurn(message))
 				return false;
+		} else if (message.stopReason === "length") {
+			if (message.content.some(block => block.type === "toolCall")) return false;
 		} else if (
 			message.stopReason !== "error" ||
 			AIError.is(id, AIError.Flag.MalformedFunctionCall) ||
@@ -4144,7 +4185,8 @@ export class TurnRecovery {
 		dispatch: AgentContinueOptions,
 		usageResetWait?: UsageResetWait,
 	): Promise<boolean> {
-		const errorMessage = message.errorMessage || "Unknown error";
+		const errorMessage =
+			message.errorMessage || (message.stopReason === "length" ? "Response hit the output limit." : "Unknown error");
 		// There is no running model request to enforce --max-time during backoff.
 		const deadline = this.limit && this.#host.agent.deadline;
 		const expiresDuringWait = deadline !== undefined && deadline <= Date.now() + delayMs;

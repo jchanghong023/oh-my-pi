@@ -496,10 +496,15 @@ export class RequestMonitor {
 		this.#live = undefined;
 	}
 
-	/** Release the live request and drop every listener (session teardown). */
-	dispose(): void {
+	/** Forget the prior session's request without disconnecting the UI. */
+	reset(): void {
 		this.release();
 		this.#last = undefined;
+	}
+
+	/** Release the live request and drop every listener (session teardown). */
+	dispose(): void {
+		this.reset();
 		this.#listeners.clear();
 	}
 }

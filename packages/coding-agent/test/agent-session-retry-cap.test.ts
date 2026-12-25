@@ -2024,6 +2024,54 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "The next task is complete" }]);
 	});
 
+	it("finishes a bounded report after an outline-only stop and repeated length stops without repeating the lookup", async () => {
+		const outline = "## Changes\n\n### Overview";
+		const { session, requested, contexts } = await run(
+			{
+				maxContext: 30_000,
+				tools: [
+					{
+						name: "lookup",
+						label: "Lookup",
+						description: "Read evidence",
+						parameters: type({}),
+						execute: async () => ({ content: [{ type: "text", text: "Invoice 73" }], details: {} }),
+					},
+				],
+				replies: [
+					{ content: [{ type: "toolCall", id: "read-once", name: "lookup", arguments: {} }] },
+					{ content: [outline] },
+					{ content: ["Invoice 73 was"], stopReason: "length" },
+					{ content: ["overcharged by"], stopReason: "length" },
+					{ content: ["three dollars."] },
+				],
+			},
+			"Review the invoice",
+		);
+		expect(requested).toHaveLength(5);
+		const resumed = contexts.at(-1)?.messages ?? [];
+		expect(resumed.filter(message => message.role === "toolResult")).toHaveLength(1);
+		expect(
+			resumed
+				.filter(message => message.role === "assistant")
+				.flatMap(message => message.content.flatMap(block => (block.type === "text" ? [block.text] : []))),
+		).toEqual([outline, "Invoice 73 was", "overcharged by"]);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "three dollars." }]);
+	});
+
+	it("recovers a reasoning-only length stop even if compaction is unavailable", async () => {
+		const { session, requested, events } = await run({
+			maxContext: 30_000,
+			replies: [
+				{ content: [{ type: "thinking", thinking: "not delivered" }], stopReason: "length" },
+				{ content: ["Complete answer"] },
+			],
+		});
+		expect(requested).toHaveLength(2);
+		expect(events("auto_retry_start")[0]?.errorMessage).toMatch(/output limit/i);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Complete answer" }]);
+	});
+
 	it("uses the configured quota fallback when a continuing 403 changes to a usage limit", async () => {
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		const { requested, session } = await run({

@@ -7029,6 +7029,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#lastSuccessfulYieldToolCallId = undefined;
 
+			// Resume visible progress before length recovery can roll it back for compaction.
+			if (
+				this.#recovery.limit &&
+				!ttsrAbortPendingAtAgentEnd &&
+				generation === this.#promptGeneration &&
+				!this.#costGate.check() &&
+				this.#recovery.continueBoundedAnswer(msg, settledMessages)
+			) {
+				maintenanceRoute("bounded-answer-continue");
+				endLoop({ continuing: true });
+				return;
+			}
 			// Empty-stop cleanup MUST run before any compaction continuation: an
 			// empty toolUse stop must be stripped from active context + session
 			// history before we schedule another turn, otherwise the next
@@ -7301,7 +7313,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
 			endLoop(
-				sessionStopWillContinue || (this.#recovery.limit && msg.stopReason === "error" && (await recover()))
+				sessionStopWillContinue ||
+					(this.#recovery.limit &&
+						(msg.stopReason === "error" || msg.stopReason === "length") &&
+						(await recover()))
 					? { continuing: true }
 					: undefined,
 			);
@@ -10001,6 +10016,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#closeAllProviderSessions(reason: string): void {
+		this.requests.reset();
 		this.#closeRetiredProviderSessions();
 		for (const [providerKey, state] of this.#providerSessionState) {
 			try {

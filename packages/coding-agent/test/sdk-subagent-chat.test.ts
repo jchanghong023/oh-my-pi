@@ -443,6 +443,34 @@ describe("SDK subagent chat", () => {
 		}
 	});
 
+	it("resumes a cut-off answer above the fixed-context recovery band without losing its ending", async () => {
+		const requests: Context[] = [];
+		const model = createMockModel({
+			contextWindow: 128_000,
+			handler(context) {
+				requests.push(context);
+				if (requests.length === 1) return { content: ["The outstanding balance is"], stopReason: "length" };
+				return { content: ["42 dollars."] };
+			},
+		});
+		const options = quietOptions({ "compaction.enabled": true, "compaction.asyncEnabled": false });
+		options.settings.maxContext = 30_000;
+		const session = await kit.start({
+			...options,
+			model,
+			toolNames: [],
+			customSystemPrompt: " rule".repeat(20_000),
+		});
+		await session.prompt("Report the outstanding balance.");
+		await session.waitForIdle();
+		expect(requests).toHaveLength(2);
+		expect(JSON.stringify(requests[1]?.messages)).toContain("The outstanding balance is");
+		expect(session.messages.filter(m => m.role === "assistant").map(textOf)).toEqual([
+			"The outstanding balance is",
+			"42 dollars.",
+		]);
+	});
+
 	it("does not dispatch a request if the fixed rules exceed the cap, and remains cancellable", async () => {
 		const model = createMockModel({ handler: { content: ["Unexpected request"] } });
 		const options = quietOptions();
