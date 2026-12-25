@@ -3,18 +3,17 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
-import { CliUsageError } from "@oh-my-pi/pi-coding-agent/cli/usage-error";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { loadTrustedSessionExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/session-discovery";
 import { closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { createSessionCommands } from "@oh-my-pi/pi-coding-agent/sdk-commands";
 import { loadSessionExtensions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getProjectDir, setAgentDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
@@ -76,11 +75,19 @@ test("trusted extension allowlists are canonical and cannot be expanded by retar
 	expect(result.extensions.map(extension => extension.resolvedPath)).toEqual([canonical]);
 });
 
-const piTools = ["read", "bash", "edit", "write", "task", "wait"];
+const piTools = ["read", "bash", "edit", "write", "task", "wait", "eval"];
 
-test("rejects a bare --tools at the CLI entry before opening a --pi session", async () => {
+test("rejects a trusted extension at the CLI entry before opening a --pi session", async () => {
 	const cli = path.join(import.meta.dir, "../src/cli.ts");
-	const child = Bun.spawn([process.execPath, cli, "--pi", "--cwd", "must-not-open", "-p", "inspect logs", "--tools"], {
+	const extension = tempDir.join("must-not-load.ts");
+	const marker = tempDir.join("trusted-loaded");
+	await Bun.write(
+		extension,
+		`import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(marker)}, "loaded");
+export default function () {}`,
+	);
+	const child = Bun.spawn([process.execPath, cli, "--pi", "-p", "inspect logs", "--trusted-extension", extension], {
 		cwd: tempDir.path(),
 		env: {
 			...process.env,
@@ -94,63 +101,64 @@ test("rejects a bare --tools at the CLI entry before opening a --pi session", as
 	});
 	const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
 	expect(exit).toBe(2);
-	expect(stderr).toContain("Drop one of --pi, --no-tools, --tools");
+	expect(stderr).toContain("--pi");
+	expect(stderr).toContain("--trusted-extension");
+	expect(await Bun.file(marker).exists()).toBe(false);
 });
 
-test("--pi binds the trusted file's command and hook without admitting its tool", async () => {
-	await using kit = new LeanSessionKit("cli-pi-trusted-");
-	const extension = kit.dir.join("trusted.ts");
-	const marker = kit.dir.join("hook-ran");
-	await Bun.write(
-		extension,
-		`
-export default api => {
-	api.registerCommand("trusted-probe", { handler: async () => {} });
-	api.on("session_start", async () => { await Bun.write(${JSON.stringify(marker)}, "yes"); });
-	api.registerTool({
-		name: "extra_trusted_tool", label: "Trusted probe", description: "Trusted probe",
-		parameters: api.arktype({}), execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
-	});
-};`,
-	);
-	expect(() => parseArgs(["--no-tools", "--trusted-extension", extension])).toThrow(CliUsageError);
-	const settings = Settings.isolated();
-	const resolved = await options(settings, "--pi", "--trusted-extension", extension);
-	const eventBus = new EventBus();
-	const preloadedExtensions = await loadTrustedSessionExtensions(resolved, kit.dir.path(), eventBus);
-	expect(preloadedExtensions.errors).toEqual([]);
-	const session = await kit.start({ ...resolved, settings, eventBus, preloadedExtensions, bindProcessState: false });
-	expect(session.extensionRunner?.getCommand("trusted-probe")).toBeDefined();
-	await session.extensionRunner?.emit({ type: "session_start" });
-	expect(await Bun.file(marker).text()).toBe("yes");
-	expect(session.getEnabledToolNames()).toEqual(piTools);
-	expect(session.getAllToolNames()).not.toContain("extra_trusted_tool");
-});
-
-test("--pi discovers configured package skills and rules without loading the configured extension module", async () => {
-	await using kit = new LeanSessionKit("cli-pi-package-");
+test("--pi keeps package rules and manual skills without executing extensions or exposing skill bodies to the model", async () => {
+	await using kit = new LeanSessionKit("cli-pi-package-", { keys: ["openai"] });
 	const cwd = kit.dir.join("project");
 	const root = kit.dir.join("project", "local-package");
 	const module = kit.dir.join("project", "local-package", "index.ts");
 	const hook = kit.dir.join("project", "explicit-hook.ts");
 	const skill = kit.dir.join("project", "local-package", "skills", "package-probe", "SKILL.md");
+	const explicitSkill = kit.dir.join("explicit-skill", "SKILL.md");
+	const packageLoaded = kit.dir.join("package-module-loaded");
 	const rule = "PACKAGE_RULE_PROBE";
+	const projectContext = "PROJECT_CONTEXT_PROBE";
+	const appendPrompt = "APPEND_PROMPT_PROBE";
+	const skillDescription = "Package skill fixture";
+	const skillBody = "Inspect the package (package-body-canary).";
+	const explicitDescription = "Explicit skill fixture";
+	const explicitBody = "Inspect the explicit skill (explicit-body-canary).";
 	await Promise.all([
-		Bun.write(module, `export default api => api.registerCommand("package-probe", { handler: async () => {} });`),
+		Bun.write(kit.dir.join("project", "AGENTS.md"), projectContext),
+		Bun.write(kit.dir.join("project", ".omp", "APPEND_SYSTEM.md"), appendPrompt),
+		Bun.write(
+			module,
+			`import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(packageLoaded)}, "loaded");
+export default api => api.registerCommand("package-probe", { handler: async () => {} });`,
+		),
 		Bun.write(hook, `export default api => api.registerCommand("explicit-probe", { handler: async () => {} });`),
-		Bun.write(skill, "---\nname: package-probe\ndescription: Package fixture\n---\nInspect the package.\n"),
+		Bun.write(skill, `---\nname: package-probe\ndescription: ${skillDescription}\n---\n${skillBody}\n`),
+		Bun.write(path.join(path.dirname(skill), "guide.txt"), "package guide material"),
+		Bun.write(
+			explicitSkill,
+			`---\nname: explicit-skill\ndescription: ${explicitDescription}\n---\n${explicitBody}\n`,
+		),
 		Bun.write(
 			kit.dir.join("project", "local-package", "rules", "probe.md"),
 			`---\nalwaysApply: true\n---\n${rule}\n`,
 		),
 	]);
 	const agentDir = getAgentDir();
+	const projectDir = getProjectDir();
 	const home = spyOn(os, "homedir").mockReturnValue(kit.dir.path());
 	setAgentDir(kit.dir.path());
 	try {
-		for (const pi of [false, true]) {
-			const settings = Settings.isolated({ extensions: [root], "skills.includeSkills": ["package-probe"] });
-			const resolved = await options(settings, ...(pi ? ["--pi", "--hook", hook] : ["--hook", hook]));
+		setProjectDir(cwd);
+		for (const pi of [true, false]) {
+			const settings = Settings.isolated({ extensions: [root], "skills.enableSkillCommands": true, skillful: true });
+			const resolved = await options(
+				settings,
+				"--skill",
+				explicitSkill,
+				"--skills",
+				"package-probe",
+				...(pi ? ["--pi"] : ["--hook", hook]),
+			);
 			const eventBus = new EventBus();
 			const preloadedExtensions = await loadSessionExtensions(resolved, cwd, settings, eventBus);
 			const session = await kit.start({
@@ -159,24 +167,57 @@ test("--pi discovers configured package skills and rules without loading the con
 				cwd,
 				settings,
 				eventBus,
+				contextFiles: undefined,
 				skills: undefined,
 				preloadedExtensions,
 				bindProcessState: false,
 			});
 			const commands = await createSessionCommands(session);
-			expect((await commands.complete("/skill:package")).map(item => item.value.trim())).toEqual([
-				"/skill:package-probe",
-			]);
-			expect(session.skills.find(item => item.name === "package-probe")?.filePath).toBe(skill);
-			expect(session.systemPrompt.join("\n")).toContain(rule);
-			expect(session.extensionRunner?.getCommand("explicit-probe")).toBeDefined();
+			expect(await commands.complete("/skill:package")).toMatchObject([{ value: "/skill:package-probe " }]);
+			const systemPrompt = session.systemPrompt.join("\n");
+			for (const text of [rule, projectContext, appendPrompt]) expect(systemPrompt).toContain(text);
 			expect(session.extensionRunner?.getCommand("package-probe") !== undefined).toBe(!pi);
-			if (pi) {
-				expect(session.getEnabledToolNames()).toEqual(piTools);
-				await session.refreshProjectScope();
-				expect(session.extensionRunner?.getCommand("package-probe")).toBeUndefined();
+			expect(await Bun.file(packageLoaded).exists()).toBe(!pi);
+			if (!pi) {
+				expect(systemPrompt).toContain(skillDescription);
 				expect(session.extensionRunner?.getCommand("explicit-probe")).toBeDefined();
+				continue;
 			}
+
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [{ type: "toolCall", name: "read", arguments: { path: "skill://package-probe" } }],
+					},
+				],
+				handler: { content: ["Done"] },
+			});
+			session.agent.streamFn = mock.stream;
+			await commands.submit("Inspect this project.");
+			expect(mock.calls[1]?.context.messages.some(message => message.role === "toolResult")).toBe(true);
+
+			await session.refreshProjectScope();
+			expect(await commands.complete("/skill:package")).toMatchObject([{ value: "/skill:package-probe " }]);
+			expect(await Bun.file(packageLoaded).exists()).toBe(false);
+			await commands.submit("Continue inspecting the project.");
+			for (const { context } of mock.calls) {
+				const request = JSON.stringify(context);
+				for (const text of [skillDescription, skillBody, explicitDescription, explicitBody]) {
+					expect(request).not.toContain(text);
+				}
+			}
+
+			expect((await commands.submit("/skill:package-probe")).agentInvoked).toBe(true);
+			const manual = mock.calls.at(-1)!.context;
+			expect(JSON.stringify(manual.messages)).toContain(skillBody);
+			expect(JSON.stringify(manual)).not.toContain(explicitBody);
+			const reader = session.getToolByName("read")!;
+			const guide = await reader.execute("manual-guide", { path: "skill://package-probe/guide.txt" });
+			expect(JSON.stringify(guide.content)).toContain("package guide material");
+			await expect(reader.execute("unselected", { path: "skill://explicit-skill" })).rejects.toThrow(
+				"/skill:explicit-skill",
+			);
+			expect(session.getEnabledToolNames()).toEqual(piTools);
 		}
 	} finally {
 		try {
@@ -185,6 +226,7 @@ test("--pi discovers configured package skills and rules without loading the con
 			closeExtensionParseCacheForTests();
 			home.mockRestore();
 			setAgentDir(agentDir);
+			setProjectDir(projectDir);
 		}
 	}
 });

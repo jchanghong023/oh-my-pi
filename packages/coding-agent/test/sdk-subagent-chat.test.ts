@@ -10,9 +10,11 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createSessionCommands } from "@oh-my-pi/pi-coding-agent/sdk-commands";
 import { type AgentSession, CollabReplicaTurnError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { computeSessionContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { type SubagentEventPayload, TASK_SUBAGENT_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const MOCK_API_SOURCE = "test/sdk-subagent-chat";
@@ -37,7 +39,9 @@ function userTurns(session: AgentSession, userAuthoredOnly = false): string[] {
 		);
 }
 
-function quietOptions(settings: Readonly<Record<string, unknown>> = {}): Partial<CreateAgentSessionOptions> {
+function quietOptions(
+	settings: Readonly<Record<string, unknown>> = {},
+): Partial<CreateAgentSessionOptions> & { settings: Settings } {
 	return {
 		bindProcessState: false,
 		cacheWarming: "off",
@@ -102,6 +106,8 @@ describe("SDK subagent chat", () => {
 		const steerSeenAtEachStep: boolean[] = [];
 		const childModel = createMockModel({
 			id: "sdk-chat-child",
+			contextWindow: 128_000,
+			maxTokens: 4_096,
 			async handler(context) {
 				if (!context.tools?.some(tool => tool.name === "read")) return { content: ["Side request"] };
 				const userText = context.messages.findLast(message => message.role === "user");
@@ -169,8 +175,10 @@ describe("SDK subagent chat", () => {
 				};
 			},
 		});
+		const capped = quietOptions();
+		capped.settings.maxContext = 30_000;
 		const { session, subagentEventBus } = await kit.create({
-			...quietOptions(),
+			...capped,
 			model: parentModel,
 			toolNames: ["task"],
 			sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("sessions")),
@@ -218,6 +226,7 @@ describe("SDK subagent chat", () => {
 			const resumed = registry.get(CHILD)?.session;
 			if (!resumed || !isLocalAgentSession(resumed)) throw new Error("Expected the revived SDK child");
 			expect(resumed).not.toBe(child);
+			expect(resumed.getContextUsage()?.contextWindow).toBe(30_000);
 			expect(userTurns(resumed, true)).toEqual([steer, remember, recall]);
 			expect(userTurns(session)).toEqual([delegate]);
 		} finally {
@@ -225,6 +234,16 @@ describe("SDK subagent chat", () => {
 			await spawn.catch(() => {});
 			stopReading();
 		}
+
+		const rootFile = session.sessionFile!;
+		await session.dispose();
+		const resumedRoot = await kit.start({
+			...quietOptions(),
+			model: parentModel,
+			sessionManager: await SessionManager.open(rootFile),
+		});
+		expect(resumedRoot.getContextUsage()?.contextWindow).toBe(parentModel.contextWindow);
+		expect(userTurns(resumedRoot)).toEqual([delegate]);
 	});
 
 	it("starts same-name tasks in independent SDK sessions without redirecting follow-ups", async () => {
@@ -292,6 +311,296 @@ describe("SDK subagent chat", () => {
 			expect.stringMatching(/InspectAlpha.*Alpha follow-up/s),
 			expect.stringMatching(/InspectBeta.*Beta follow-up/s),
 		]);
+	});
+
+	it("inherits the launch cap through an explicit nested model without narrowing an ordinary peer", async () => {
+		const leafName = "ContextLeaf";
+		const leafModel = createMockModel({
+			id: "sdk-context-leaf",
+			contextWindow: 128_000,
+			maxTokens: 4_096,
+			handler: { content: ["Found the evidence."] },
+		});
+		const leafSelector = `mock/${leafModel.id}`;
+		const middleModel = createMockModel({
+			id: "sdk-context-middle",
+			contextWindow: 16_000,
+			maxTokens: 4_096,
+			handler(context) {
+				if (
+					!context.tools?.some(tool => tool.name === "task") ||
+					context.messages.some(message => message.role === "toolResult" && message.toolName === "task")
+				) {
+					return { content: ["Checked the evidence."] };
+				}
+				return {
+					content: [
+						{
+							type: "toolCall",
+							name: "task",
+							arguments: {
+								name: leafName,
+								agent: "inspector",
+								model: leafSelector,
+								task: "Locate the evidence.",
+								solutionSpace: "Report the evidence without editing files.",
+							},
+						},
+					],
+				};
+			},
+		});
+		const models = [middleModel, leafModel];
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue(models);
+		vi.spyOn(kit.modelRegistry, "getAll").mockReturnValue(models);
+		const findModel = kit.modelRegistry.find.bind(kit.modelRegistry);
+		vi.spyOn(kit.modelRegistry, "find").mockImplementation((provider, id) =>
+			provider === "mock" ? models.find(model => model.id === id) : findModel(provider, id),
+		);
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({
+			agents: [
+				{
+					name: "coordinator",
+					description: "Delegate evidence collection",
+					systemPrompt: "Delegate the evidence check to the inspector.",
+					source: "bundled",
+					model: [`mock/${middleModel.id}`],
+					tools: ["task"],
+					spawns: ["inspector"],
+					blocking: true,
+					memory: false,
+				},
+				{
+					name: "inspector",
+					description: "Inspect evidence",
+					systemPrompt: "Return the evidence.",
+					source: "bundled",
+					model: [`mock/${middleModel.id}`],
+					tools: ["read"],
+					blocking: true,
+					memory: false,
+				},
+			],
+			projectAgentsDir: null,
+		});
+		const startRoot = (id: string, cap?: number) => {
+			const options = quietOptions({
+				"task.maxRecursionDepth": 2,
+				"task.perCallModel": "on",
+				modelRoles: { review: leafSelector },
+			});
+			if (cap !== undefined) options.settings.maxContext = cap;
+			return kit.start({
+				...options,
+				toolNames: ["task"],
+				sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("sessions")),
+				model: createMockModel({
+					id,
+					contextWindow: 128_000,
+					maxTokens: 4_096,
+					responses: [
+						{
+							content: [
+								{
+									type: "toolCall",
+									name: "task",
+									arguments: {
+										name: CHILD,
+										agent: "coordinator",
+										task: "Coordinate inspection of the evidence.",
+										solutionSpace: "Use the inspector to collect evidence.",
+									},
+								},
+							],
+						},
+					],
+					handler: { content: ["Inspection completed."] },
+				}),
+			});
+		};
+		const capped = await startRoot("sdk-context-capped", 30_000);
+		const ordinary = await startRoot("sdk-context-ordinary");
+		await Promise.all([capped.prompt("Check the capped fixture."), ordinary.prompt("Check the ordinary fixture.")]);
+
+		for (const [root, outerWindow] of [
+			[capped, 30_000],
+			[ordinary, 128_000],
+		] as const) {
+			const windows = new Map<string, number | undefined>();
+			for (const ref of AgentRegistry.global().list()) {
+				if (ref.kind !== "sub" || ref.history?.rootSessionId !== root.sessionManager.getSessionId()) continue;
+				const worker = ref.session;
+				if (!worker || !isLocalAgentSession(worker) || !worker.model) continue;
+				windows.set(worker.model.id, worker.getContextUsage()?.contextWindow);
+			}
+			expect(root.getContextUsage()?.contextWindow).toBe(outerWindow);
+			expect(windows).toEqual(
+				new Map([
+					[middleModel.id, 16_000],
+					[leafModel.id, outerWindow],
+				]),
+			);
+		}
+	});
+
+	it("does not dispatch a request if the fixed rules exceed the cap, and remains cancellable", async () => {
+		const model = createMockModel({ handler: { content: ["Unexpected request"] } });
+		const options = quietOptions();
+		options.settings.maxContext = 100;
+		const session = await kit.start({ ...options, model, customSystemPrompt: "fixed rules ".repeat(500) });
+		const waiting = Promise.withResolvers<string>();
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") waiting.resolve(event.errorMessage);
+		});
+		const turn = session.prompt("Keep the fixed rules.");
+		const reason = await Promise.race([waiting.promise, turn.then(() => "stopped")]);
+		await session.abort();
+		await turn;
+		expect(reason).toContain("--max-context");
+		expect(model.calls).toHaveLength(0);
+	});
+
+	it("uses local history after a failed automatic summary and does not repeat a delivered answer", async () => {
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		const question = "Keep route A or B?";
+		const goal = "Track public routes";
+		sessionManager.appendMessage({ role: "user", content: goal, timestamp: Date.now() });
+		for (const service of ["gateway", "app", "store"]) {
+			sessionManager.appendMessage(createAssistantMessage(`${service}: ${" server evidence".repeat(5_000)}`));
+			sessionManager.appendMessage({ role: "user", content: `Check ${service}.`, timestamp: Date.now() });
+		}
+		sessionManager.appendMessage(createAssistantMessage("Done."));
+		sessionManager.appendMessage({ role: "user", content: "Show the options.", timestamp: Date.now() });
+		sessionManager.appendMessage(createAssistantMessage(question));
+		const summaries: Context[] = [];
+		const answers: Context[] = [];
+		const model = createMockModel({
+			handler(context) {
+				if (context.tools?.length) {
+					answers.push(context);
+					return { content: ["Route A."] };
+				}
+				summaries.push(context);
+				return { stopReason: "error", errorMessage: "HTTP 403 Forbidden" };
+			},
+		});
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model]);
+		const options = quietOptions({
+			"compaction.enabled": true,
+			"compaction.asyncEnabled": false,
+			"compaction.methodOrder": ["soft"],
+			"compaction.keepRecentTokens": 512,
+			"retry.baseDelayMs": 1,
+		});
+		options.settings.maxContext = 30_000;
+		const session = await kit.start({ ...options, model, sessionManager });
+		const failures: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end" && event.errorMessage) failures.push(event.errorMessage);
+		});
+		await session.prompt("选 A");
+		await session.waitForIdle();
+		expect(summaries.some(context => JSON.stringify(context.messages).includes("server evidence"))).toBe(true);
+		expect(failures.length).toBeGreaterThan(0);
+		expect(answers).toHaveLength(1);
+		const answer = JSON.stringify(answers[0]?.messages);
+		for (const text of [goal, question, "选 A"]) expect(answer).toContain(text);
+		expect(answer.match(/server evidence/g)?.length ?? 0).toBeLessThan(15_000);
+	});
+
+	it("shrinks rejected requests without losing a choice, its question, or the original transcript", async () => {
+		const goal = "Produce the route inventory";
+		const question = "A: group by module or B: by date?";
+		const log = " service log".repeat(7_000);
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		sessionManager.appendMessage({ role: "user", content: goal, timestamp: Date.now() });
+		sessionManager.appendMessage(createAssistantMessage(log));
+		sessionManager.appendMessage({ role: "user", content: "What are the choices?", timestamp: Date.now() });
+		sessionManager.appendMessage(createAssistantMessage(question));
+		const requests: Context[] = [];
+		const model = createMockModel({
+			handler(context) {
+				requests.push(context);
+				if (requests.length === 1)
+					return { stopReason: "error", errorMessage: "403", responseStatus: 403, responseHeaders: {} };
+				return { content: ["Grouped by module."] };
+			},
+		});
+		const options = quietOptions({ "retry.baseDelayMs": 1 });
+		options.settings.maxContext = 30_000;
+		const session = await kit.start({ ...options, sessionManager, model });
+		await session.prompt("选 A");
+		expect(requests).toHaveLength(2);
+		const retried = JSON.stringify(requests[1]?.messages);
+		expect(retried.length).toBeLessThan(JSON.stringify(requests[0]?.messages).length);
+		for (const text of [goal, question, "选 A"]) expect(retried).toContain(text);
+		expect(retried).not.toContain(log);
+		expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
+	});
+
+	it("budgets conversation and summary payloads against the effective window after switching models", async () => {
+		const requests: { context: Context; outputTokens: number }[] = [];
+		const outputLimit = 4_096;
+		const large = createMockModel({
+			id: "sdk-capped-dialogue",
+			contextWindow: 128_000,
+			maxTokens: outputLimit,
+			handler(context, options) {
+				requests.push({ context, outputTokens: options?.maxTokens ?? outputLimit });
+				return { content: ["The route is /health."] };
+			},
+		});
+		const small = createMockModel({
+			id: "sdk-small-dialogue",
+			contextWindow: 16_000,
+			maxTokens: 4_096,
+			handler: { content: ["Small window."] },
+		});
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([large, small]);
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		for (const section of ["server log", "proxy log", "client log"]) {
+			sessionManager.appendMessage({
+				role: "user",
+				content: `${section}: ${" log".repeat(12_000)}`,
+				timestamp: Date.now(),
+			});
+			sessionManager.appendMessage(createAssistantMessage("Recorded."));
+		}
+		sessionManager.appendMessage({ role: "user", content: "The key route is /health.", timestamp: Date.now() });
+		sessionManager.appendMessage(createAssistantMessage("Noted."));
+		const options = quietOptions({
+			"compaction.enabled": true,
+			"compaction.asyncEnabled": false,
+			"compaction.methodOrder": ["soft"],
+			"compaction.keepRecentTokens": 512,
+		});
+		options.settings.maxContext = 30_000;
+		const session = await kit.start({ ...options, model: large, sessionManager });
+
+		expect(computeSessionContextBreakdown(session)).toMatchObject({ contextWindow: 30_000, thresholdTokens: 24_000 });
+		await session.setModel(small);
+		expect(computeSessionContextBreakdown(session)).toMatchObject({ contextWindow: 16_000, thresholdTokens: 12_800 });
+		await session.setModel(large);
+		expect(session.getContextUsage()?.contextWindow).toBe(30_000);
+		await session.compact();
+		expect(requests.length).toBeGreaterThan(0);
+		expect(requests.every(({ context }) => !context.tools?.length)).toBe(true);
+
+		await session.prompt(`What is the key route? ${" log".repeat(30_000)}`);
+		const dialogue = requests.find(({ context }) => context.tools?.some(tool => tool.name === "read"));
+		expect(JSON.stringify(dialogue?.context.messages)).toContain("What is the key route?");
+		for (const { context, outputTokens } of requests) {
+			const messages = context.messages.map(message =>
+				typeof message.content === "string"
+					? message.content
+					: message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join(""),
+			);
+			const inputTokens = session.agent.tokenizer.countTokens(
+				[...(context.systemPrompt ?? []), JSON.stringify(context.tools ?? []), ...messages],
+				"strict",
+			);
+			expect(inputTokens + outputTokens).toBeLessThanOrEqual(30_000);
+		}
 	});
 
 	it("continues a real Team worker in the owning SDK's private registry context", async () => {
@@ -381,13 +690,15 @@ describe("SDK subagent chat", () => {
 		shortPrompt?: true;
 		editMode?: "none";
 		structured?: true;
+		cap?: number;
 	};
 
 	it.each<DispatchCase>([
 		{
-			name: "--pi with omitted tools",
+			name: "--pi with omitted tools and a launch cap",
 			expectedTools: ["bash", "edit", "read", "write"],
 			shortPrompt: true,
+			cap: 30_000,
 		},
 		{ name: "--pi with explicit named tools", tools: ["grep"], expectedTools: ["grep"] },
 		{ name: "--pi with explicit empty tools", tools: [], expectedTools: [] },
@@ -483,13 +794,15 @@ describe("SDK subagent chat", () => {
 				};
 			},
 		});
+		const options = quietOptions({
+			"task.batch": true,
+			"task.structured": testCase.structured ?? false,
+			"tools.commands": false,
+			...(testCase.editMode ? { "edit.mode": testCase.editMode } : {}),
+		});
+		if (testCase.cap !== undefined) options.settings.maxContext = testCase.cap;
 		const session = await kit.start({
-			...quietOptions({
-				"task.batch": true,
-				"task.structured": testCase.structured ?? false,
-				"tools.commands": false,
-				...(testCase.editMode ? { "edit.mode": testCase.editMode } : {}),
-			}),
+			...options,
 			model: parentModel,
 			customSystemPrompt: parentPrompt,
 			toolNames: ["task"],
@@ -501,6 +814,12 @@ describe("SDK subagent chat", () => {
 
 		const request = childRequests[0];
 		if (!request) throw new Error("Expected the dispatched assignment to reach the child model");
+		if (testCase.cap !== undefined) {
+			const child = AgentRegistry.global().get(CHILD)?.session;
+			if (!child || !isLocalAgentSession(child)) throw new Error("Expected the PI child to remain addressable");
+			expect(session.getContextUsage()?.contextWindow).toBe(testCase.cap);
+			expect(child.getContextUsage()?.contextWindow).toBe(testCase.cap);
+		}
 		const toolNames = (request.tools ?? []).map(tool => tool.name).sort();
 		if (testCase.expectedTools) {
 			expect(toolNames).toEqual(testCase.expectedTools);

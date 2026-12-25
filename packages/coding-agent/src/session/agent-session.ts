@@ -3904,7 +3904,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
-			sideStreamFn: this.#sideStreamFn,
+			sideStreamFn: this.#recovery.limit
+				? (model, context, options) => {
+						const fitted = { ...options };
+						this.#recovery.limit?.fit(model, context, fitted, this.agent.tokenizer, false);
+						return this.#sideStreamFn(model, context, fitted);
+					}
+				: this.#sideStreamFn,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
@@ -4429,6 +4435,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	get timedPromotion(): boolean {
 		return this.#evalToolSession?.timedPromotion !== false;
+	}
+
+	get researchMCP(): ToolSession["researchMCP"] {
+		return this.#evalToolSession?.researchMCP;
 	}
 
 	/** Only a committed change of session identity retires its leftovers; scan while its shells still hold them. */
@@ -5765,6 +5775,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
+		if (event.type === "auto_compaction_end" && !event.aborted && this.#recovery.limit) {
+			// A later method can succeed in the same pass. Only clear the summary failure, not dispatch backoff.
+			if (event.result) this.#recovery.limit.compactionFailed = false;
+			else if (event.errorMessage) this.#recovery.limit.compactionFailed = true;
+		}
 		if (event.type === "tool_execution_update") {
 			// Returned background calls have no later tool result to persist their
 			// terminal frame. Keep the latest update for future focus rebuilds;
@@ -6904,6 +6919,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			};
 			maintenanceRoute("entered");
+			const generation = this.#promptGeneration;
+			const recover = () =>
+				this.#recovery.limit &&
+				generation === this.#promptGeneration &&
+				!this.#costGate.check() &&
+				!ttsrAbortPendingAtAgentEnd &&
+				!isUserInterruptAbort(msg) &&
+				this.#recovery.recoverDispatch(msg, reportOnlyPrompt);
 
 			// Surface failed turns in the main log. The routing trace
 			// above is debug-only and drops the error fields, so a session dying
@@ -6918,7 +6941,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await this.#recovery.recordUsageLimitOutcome(msg);
 					await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 				}
-				endLoop();
+				endLoop(this.#recovery.limit && (await recover()) ? { continuing: true } : undefined);
 				return;
 			}
 
@@ -7067,7 +7090,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
 					this.#recovery.resolveRetry();
-					endLoop(compactionResult.continuationScheduled ? { continuing: true } : undefined);
+					endLoop(
+						compactionResult.continuationScheduled || (this.#recovery.limit && (await recover()))
+							? { continuing: true }
+							: undefined,
+					);
 					return;
 				}
 			}
@@ -7099,7 +7126,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.resolveRetry();
 				this.#recovery.resetPreciseCorrectionCount();
 				this.#resetSessionStopContinuationState();
-				endLoop(ttsrAbortPendingAtAgentEnd ? { continuing: true } : undefined);
+				endLoop(
+					ttsrAbortPendingAtAgentEnd || (this.#recovery.limit && (await recover()))
+						? { continuing: true }
+						: undefined,
+				);
 				return;
 			}
 			const requestBodyTimeoutRecovery = await this.#recovery.handleResponsesRequestBodyReadTimeout(msg);
@@ -7203,7 +7234,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool-use loop still gets prodded to keep the live HUD honest (issue #3651).
 			const hasToolCalls = msg.content.some(content => content.type === "toolCall");
 			if (hasToolCalls) {
-				endLoop();
+				endLoop(
+					this.#recovery.limit && !compactionResult.continuationScheduled && (await recover())
+						? { continuing: true }
+						: undefined,
+				);
 				return;
 			}
 			// When compaction queued recovery or hit a deliberate dead-end, skip the
@@ -7211,7 +7246,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// here would race the retry, auto-continue prompt, queued-message drain, or
 			// the explicit pause that is preventing a compaction loop.
 			if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
-				endLoop(compactionResult.continuationScheduled ? { continuing: true } : undefined);
+				endLoop(
+					compactionResult.continuationScheduled || (this.#recovery.limit && (await recover()))
+						? { continuing: true }
+						: undefined,
+				);
 				return;
 			}
 			// A capped empty stop still has stopReason "stop"; built-in reminders
@@ -7262,7 +7301,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
-			endLoop(sessionStopWillContinue ? { continuing: true } : undefined);
+			endLoop(
+				sessionStopWillContinue || (this.#recovery.limit && msg.stopReason === "error" && (await recover()))
+					? { continuing: true }
+					: undefined,
+			);
 		}
 	};
 
@@ -7355,6 +7398,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
 			const isAutomaticRetry = request.options.source === "automatic-retry";
+			// A worker may have spent the shared budget during backoff. End the pending retry
+			// through onSkip rather than waiting for a model response that will never start.
+			if (isAutomaticRetry && this.#recovery.limit && this.#refuseOverCostCap()) {
+				return { status: "skipped", reason: "session-unavailable" };
+			}
 			let reverted = false;
 			if (!isAutomaticRetry) {
 				try {
@@ -7399,6 +7447,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
+					if (request.options.reportOnly) this.#reportOnlyPrompt = true;
 					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {
@@ -8790,6 +8839,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
 			if (found?.modelKey === key) {
+				// PI and ordinary launches must never adopt each other's prompt or tool roster.
+				if (this.piMode || found.version?.endsWith(":pi")) break;
 				head = found;
 				break;
 			}
@@ -8931,7 +8982,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightFold = undefined;
 		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
 		const data: PersistedHeadData = {
-			version: VERSION,
+			version: this.piMode ? `${VERSION}:pi` : VERSION,
 			modelKey: fold.modelKey,
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
@@ -18745,13 +18796,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prepared.onPayload = this.#wrapPrefixEpochGuard(model, prepared.onPayload, role);
 		}
 		const persistent = this.#persistentThinking;
-		if (!persistent) return { context, options: prepared };
-		return {
-			context: isMain
+		if (persistent) {
+			context = isMain
 				? persistent.transform(context, model, prepared, this.#runStartedAt)
-				: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent),
-			options: prepared,
-		};
+				: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent);
+		}
+		if (this.#recovery.limit) {
+			const fitted = this.#recovery.limit.fit(model, context, prepared, this.agent.tokenizer, isMain);
+			if (isMain && fitted !== context) this.#prefixEpochGuard.reset();
+			context = fitted;
+		}
+		return { context, options: prepared };
 	}
 
 	#wrapPrefixEpochGuard(

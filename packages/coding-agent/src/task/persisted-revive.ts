@@ -15,8 +15,8 @@ import {
 } from "../config/model-resolver";
 import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
-import { MCPManager } from "../mcp/manager";
-import { scopeMCPManager } from "../mcp/server-scope";
+import { MCPManager, type MCPManagerApi } from "../mcp/manager";
+import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
@@ -127,6 +127,7 @@ export interface PersistedReviveSpec {
 	/** {@link root}'s `allowRestrictedExtensionTools` policy, applied when the revived contract is restricted. */
 	readonly allowRestrictedExtensionTools: boolean;
 	readonly piMode?: boolean;
+	readonly researchMCP?: { manager: MCPManagerApi; servers: readonly string[] | undefined };
 	readonly authStorage: AuthStorage;
 	readonly modelRegistry: ModelRegistry;
 	readonly settings: Settings;
@@ -208,6 +209,7 @@ export function createPersistedSubagentReviverFactory(
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
 		if (!peek?.init) return undefined;
+		const { init } = peek;
 		// Isolated runs are never resumable: their worktree is merged + cleaned,
 		// and the parent was told messaging is impossible. A retained workspace
 		// (capture/persist failure) still exists on disk and would pass the cwd
@@ -234,6 +236,11 @@ export function createPersistedSubagentReviverFactory(
 		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
+			// PI owns a private research connection. Pass the manager and server scope separately across workers.
+			const research =
+				ctx.piMode && init.restrictToolNames && init.allowReadOnlyMCP && init.mcpServers?.length !== 0
+					? await root.researchMCP?.()
+					: undefined;
 			const spec: PersistedReviveSpec = {
 				id: ref.id,
 				displayName: ref.displayName,
@@ -253,6 +260,7 @@ export function createPersistedSubagentReviverFactory(
 				preparedExtensions: ctx.session.preparedExtensions,
 				allowRestrictedExtensionTools: ctx.session.allowRestrictedExtensionTools,
 				piMode: ctx.piMode,
+				researchMCP: research && unscopeMCPManager(research),
 				authStorage: ctx.authStorage,
 				modelRegistry: ctx.modelRegistry,
 				settings: ctx.settings,
@@ -470,9 +478,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const restrictToolNames = init.restrictToolNames === true;
 	const allowReadOnlyMCP = restrictToolNames && init.allowReadOnlyMCP === true;
 	// A subagent limited to no MCP server revives without one, as it spawned.
-	const mcpServers = init.mcpServers;
+	const mcpServers = intersectMCPServers(spec.researchMCP?.servers, init.mcpServers);
 	const mcpManager =
-		mcpServers?.length !== 0 && (!restrictToolNames || allowReadOnlyMCP) ? MCPManager.instance() : undefined;
+		mcpServers?.length !== 0 && (!restrictToolNames || allowReadOnlyMCP)
+			? spec.piMode && allowReadOnlyMCP
+				? spec.researchMCP?.manager
+				: MCPManager.instance()
+			: undefined;
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.

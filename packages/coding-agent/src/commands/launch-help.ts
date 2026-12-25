@@ -100,7 +100,7 @@ export const launchHelp = {
 		}),
 		pi: Flags.boolean({
 			description:
-				"Use a shorter base system prompt with only read, bash, edit, write, task, and wait; no communication tools",
+				"Use a short prompt with read, bash, edit, write, task, wait and eval (including Tern); manual skills only, no extensions. /requirements uses its own restricted tools.",
 		}),
 		"no-judge": Flags.boolean({ description: "Restrict judge calls to the active model's provider" }),
 		"no-spotlight": Flags.boolean({ description: "Restrict Spotlight calls to the active model's provider" }),
@@ -191,6 +191,10 @@ export const launchHelp = {
 		}),
 		"print-thoughts": Flags.boolean({ description: "Include thinking blocks in print mode text output" }),
 		"max-time": Flags.string({ description: "Stop the session after this duration (e.g., 600, 10m, 1h)" }),
+		"max-context": Flags.string({
+			description:
+				"Limit the total token window (e.g. 30k) and keep retrying model errors until stopped, including subagents, for this launch only",
+		}),
 		"output-schema": Flags.string({
 			description:
 				"Headless runs only: end the run with a yield whose data matches this schema (JTD or JSON Schema), inline JSON or a file path; adds the yield tool, also under --no-tools",

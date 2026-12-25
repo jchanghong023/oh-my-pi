@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { appendFile } from "node:fs/promises";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
@@ -33,6 +34,7 @@ import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -78,6 +80,7 @@ const MODEL_DENIAL =
 const CAP = { "retry.baseDelayMs": 5, "retry.maxDelayMs": 100 };
 const WAIT_FOR_RESET = { ...CAP, "retry.maxRetries": 2, "retry.modelFallback": false, "retry.waitForUsageReset": true };
 const TRANSIENT = { "retry.baseDelayMs": 5, "retry.maxDelayMs": 5_000, "retry.maxRetries": 1 };
+const BARE_403 = { errorStatus: 403, errorMessage: "403" };
 
 /** Wall-clock `YYYY-MM-DD HH:mm:ss` stamp `inMs` from now, shifted into a UTC+`zoneHours` zone. */
 function wallStamp(inMs: number, zoneHours = 8): string {
@@ -166,6 +169,7 @@ interface RetrySetup {
 	replies?: readonly Reply[] | Respond;
 	/** Settings overrides on top of disabled compaction. */
 	settings?: Readonly<Record<string, unknown>>;
+	maxContext?: number;
 	/** Role assignments; default `{ default: <model> }`. */
 	roles?: Readonly<Record<string, string>>;
 	registry?: ModelRegistry;
@@ -298,6 +302,7 @@ describe("AgentSession retry delay cap", () => {
 			},
 		});
 		const settings = Settings.isolated({ "compaction.enabled": false, ...setup.settings });
+		if (setup.maxContext !== undefined) settings.maxContext = setup.maxContext;
 		const roles = setup.roles ?? { default: sel(model) };
 		for (const role in roles) settings.setModelRole(role, roles[role]);
 		if (!setup.registry && !setup.pool) authStorage.keys.setRuntime(model.provider, `${model.provider}-test-key`);
@@ -1966,6 +1971,206 @@ describe("AgentSession retry delay cap", () => {
 			expect(last.content).toContainEqual({ type: "text", text: "recovered after envelope retry" });
 		},
 	);
+
+	it.each([
+		{ name: "ordinary startup", maxContext: undefined },
+		{ name: "bounded startup", maxContext: 30_000 },
+	])("handles repeated bare 403 responses under $name", async ({ maxContext }) => {
+		const failures = 4;
+		const originalTask = "Complete the original task";
+		const recovered = "The original task is complete";
+		const { session, requested, contexts, events } = await run(
+			{
+				maxContext,
+				settings: { ...TRANSIENT, "retry.modelFallback": false },
+				replies: ({ model, n }) => {
+					if (n <= failures || n === failures + 2) return scriptedStream(model, [], BARE_403);
+					return { content: [n === failures + 1 ? recovered : "The next task is complete"] };
+				},
+			},
+			originalTask,
+		);
+
+		if (maxContext === undefined) {
+			expect(requested).toHaveLength(1);
+			expect(lastAssistant(session)).toMatchObject({ stopReason: "error", errorMessage: "403" });
+			return;
+		}
+
+		expect(requested).toHaveLength(failures + 1);
+		expect(contexts.at(-1)?.messages.filter(message => message.role === "user")).toEqual([
+			expect.objectContaining({ content: [{ type: "text", text: originalTask }] }),
+		]);
+		expect(session.messages.filter(message => message.role === "user")).toHaveLength(1);
+		expect(lastAssistant(session)).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: recovered }],
+		});
+		expect(
+			events("message_end").filter(({ message }) => message.role === "assistant" && message.stopReason === "stop"),
+		).toHaveLength(1);
+		const delays = events("auto_retry_start").map(event => event.delayMs);
+		expect(delays).toHaveLength(failures);
+		const [firstDelay = 0] = delays;
+		const longestDelay = Math.max(...delays);
+		expect(firstDelay).toBeGreaterThan(0);
+		expect(longestDelay).toBeGreaterThan(firstDelay);
+
+		await turn(session, "Complete the next task");
+		expect(requested).toHaveLength(failures + 3);
+		const nextRetries = events("auto_retry_start").slice(delays.length);
+		expect(nextRetries).toHaveLength(1);
+		expect(nextRetries[0]?.delayMs).toBeLessThan(longestDelay);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "The next task is complete" }]);
+	});
+
+	it("uses the configured quota fallback when a continuing 403 changes to a usage limit", async () => {
+		authStorage.keys.setRuntime("openai", "openai-test-key");
+		const { requested, session } = await run({
+			maxContext: 30_000,
+			settings: {
+				...TRANSIENT,
+				"retry.modelFallback": true,
+				"retry.fallbackOn": "usage-limit",
+				"retry.fallbackChains": { [SONNET]: [MINI] },
+			},
+			replies: ({ model, n }) => {
+				if (n <= 2) return scriptedStream(model, [], BARE_403);
+				if (n === 3)
+					return scriptedStream(model, [], {
+						errorStatus: 429,
+						errorMessage: `${QUOTA_ERROR} retry-after-ms=60000`,
+					});
+				return { content: ["Recovered"] };
+			},
+		});
+		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
+		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered" });
+	});
+
+	it("leaves a tool's HTTP 403 to the model without entering dispatch recovery", async () => {
+		const { events, requested, contexts } = await run({
+			maxContext: 30_000,
+			tools: [
+				{
+					name: "lookup",
+					label: "Lookup",
+					description: "Read evidence",
+					parameters: type({}),
+					execute: async () => {
+						throw new Error("HTTP 403 Forbidden");
+					},
+				},
+			],
+			replies: [
+				{ content: [{ type: "toolCall", id: "lookup-request", name: "lookup", arguments: {} }] },
+				{ content: ["Access denied."] },
+			],
+		});
+		expect(requested).toHaveLength(2);
+		expect(contexts[1]?.messages).toContainEqual(expect.objectContaining({ role: "toolResult", isError: true }));
+		expect(events("auto_retry_start")).toEqual([]);
+	});
+
+	it("honors a server wait longer than the normal retry ceiling during continuous recovery", async () => {
+		const { events, session } = await run({
+			maxContext: 30_000,
+			settings: { ...CAP, "retry.enabled": false },
+			replies: ({ model, n }) =>
+				n === 1
+					? scriptedStream(model, [], { errorStatus: 403, errorMessage: "403 retry-after-ms=60000" })
+					: { content: ["Recovered"] },
+		});
+		expect(events("auto_retry_start")[0]?.delayMs).toBeGreaterThanOrEqual(60_000);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Recovered" }]);
+	});
+
+	it.each(["stop", "new session"])("cancels bounded recovery during its countdown on %s", async action => {
+		const { session, requested } = retrySession({
+			maxContext: 30_000,
+			settings: { ...TRANSIENT, "retry.modelFallback": false },
+			replies: ({ model, n }) =>
+				n === 1 ? scriptedStream(model, [], BARE_403) : { content: ["Answered the new task"] },
+			clock: false,
+		});
+		const clock = mockSchedulerWaitWithClock();
+		const waiting = Promise.withResolvers<AbortSignal | undefined>();
+		const release = Promise.withResolvers<void>();
+		let armed = false;
+		session.subscribe(event => {
+			if (event.type !== "auto_retry_start" || armed) return;
+			armed = true;
+			clock.mockImplementationOnce(async (_delay, options) => {
+				waiting.resolve(options?.signal);
+				await release.promise;
+				options?.signal?.throwIfAborted();
+			});
+		});
+		const stopped = turn(session, "Stop this task during recovery");
+		const signal = await Promise.race([waiting.promise, stopped.then(() => undefined)]);
+		const stopping = action === "stop" ? session.abort({ reason: USER_INTERRUPT_LABEL }) : session.newSession();
+		release.resolve();
+		await Promise.all([stopping, stopped]);
+
+		expect(signal?.aborted).toBe(true);
+		expect(requested).toHaveLength(1);
+		await turn(session, "Start a new task");
+		expect(requested).toHaveLength(2);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Answered the new task" }]);
+	});
+
+	it("does not dispatch a retry if the shared cost cap is reached during the wait", async () => {
+		const { session, requested } = retrySession({
+			maxContext: 30_000,
+			settings: { ...TRANSIENT, "session.maxCost": 1, "retry.modelFallback": false },
+			replies: ({ model, n }) => (n === 1 ? scriptedStream(model, [], BARE_403) : { content: ["unexpected"] }),
+		});
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") session.costGate.record(1);
+		});
+		await turn(session, "Stop when the budget is spent");
+		expect(session.costGate.capped).toBe(true);
+		expect(requested).toHaveLength(1);
+	});
+
+	it("recovers after an executed write and repeated stream interruptions without replaying the write", async () => {
+		const logPath = path.join(tempDir.path(), "bounded-retry-writes.log");
+		const call: ToolCall = { type: "toolCall", id: "bounded-write", name: "write", arguments: {} };
+		const result = [{ type: "text" as const, text: "Write committed" }];
+		const { session, requested, contexts } = await run({
+			maxContext: 30_000,
+			settings: { ...TRANSIENT, "retry.modelFallback": false },
+			tools: [
+				{
+					name: call.name,
+					label: "Append write log",
+					description: "Append a line so a repeated write is observable",
+					parameters: type({}),
+					execute: async () => {
+						await appendFile(logPath, "committed\n");
+						return { content: result };
+					},
+				},
+			],
+			replies: ({ n, model }) => {
+				if (n === 1) return { content: [call] };
+				if (n <= 3) return scriptedStream(model, [], { errorMessage: "Socket is closed" });
+				return { content: ["Completed using the committed write"] };
+			},
+		});
+
+		expect(requested).toHaveLength(4);
+		expect(await Bun.file(logPath).text()).toBe("committed\n");
+		const resumed = contexts.at(-1)?.messages ?? [];
+		const toolHistory = resumed.flatMap(message =>
+			message.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [],
+		);
+		expect(toolHistory).toEqual([expect.objectContaining({ id: call.id, name: call.name })]);
+		expect(resumed.filter(message => message.role === "toolResult")).toEqual([
+			expect.objectContaining({ toolCallId: call.id, isError: false, content: result }),
+		]);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Completed using the committed write" }]);
+	});
 
 	it("stops same-model retries after three consecutive generic aborts", async () => {
 		const abort: MockResponse = { stopReason: "aborted", errorMessage: "Request was aborted" };

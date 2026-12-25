@@ -211,7 +211,7 @@ import {
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModelRoles } from "./config/model-settings";
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
-import { cfgSkillsIncludeSkills } from "./extensibility/settings";
+import { cfgSkillsIncludeSkills, cfgSkillsManualSkills } from "./extensibility/settings";
 import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
 import { ensureTheme, getTerminalAppearance, initTheme, stopThemeWatcher } from "./ui/theme/service";
 
@@ -1768,12 +1768,13 @@ export async function buildSessionOptions(
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
 
 	if (parsed.noTools) {
-		// The list is the whole tool surface. --pi binds only explicit extension modules,
-		// but keeps ordinary discovery of skills and rules from extension packages.
+		// PI keeps package discovery for rules and manually invoked skills.
 		options.toolNames = parsed.tools && parsed.tools.length > 0 ? parsed.tools : [];
 		options.restrictToolNames = true;
-		if (parsed.pi) options.piMode = true;
-		else options.disableExtensionDiscovery = true;
+		if (parsed.pi) {
+			options.piMode = true;
+			cfgSkillsManualSkills.override(activeSettings, ["**"]);
+		} else options.disableExtensionDiscovery = true;
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
 	}
@@ -1782,6 +1783,7 @@ export async function buildSessionOptions(
 		options.outputSchemaMode = parsed.outputSchemaMode ?? "strict";
 		options.requireYieldTool = true;
 	}
+	if (parsed.maxContext !== undefined) activeSettings.maxContext = parsed.maxContext;
 	if (parsed.noLsp) options.enableLsp = false;
 	if (parsed.noSkills) {
 		options.skills = [];

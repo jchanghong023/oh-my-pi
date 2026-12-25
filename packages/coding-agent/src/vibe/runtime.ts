@@ -1556,8 +1556,10 @@ export class VibeSessionRegistry {
 		// worker is restricted from its first turn, not only after a revive.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
 		const { documentResearch } = record;
+		const researchMCP = documentResearch ? await session.researchMCP?.() : undefined;
 		return {
 			cwd: session.cwd,
+			piMode: session.piMode,
 			costGate: session.costGate,
 			agent: record.agent,
 			task: message,
@@ -1578,7 +1580,7 @@ export class VibeSessionRegistry {
 			artifactsDir,
 			enableLsp: !documentResearch && (session.enableLsp ?? true),
 			...(documentResearch
-				? { restrictToolNames: true, allowReadOnlyMCP: true, enableMCP: session.enableMCP }
+				? { restrictToolNames: true, allowReadOnlyMCP: true, enableMCP: researchMCP ? true : session.enableMCP }
 				: undefined),
 			signal,
 			eventBus: session.eventBus,
@@ -1591,7 +1593,9 @@ export class VibeSessionRegistry {
 			backgroundLifecycle: session.backgroundLifecycle,
 			timedPromotion: session.timedPromotion,
 			inheritedSessionAgents: session.getSessionAgents?.(),
-			mcpManager: documentResearch ? session.mcpManager : (session.mcpManager ?? MCPManager.instance()),
+			mcpManager: documentResearch
+				? (researchMCP ?? session.mcpManager)
+				: (session.mcpManager ?? MCPManager.instance()),
 			mcpToolScope: session.mcpToolScope,
 			mcpServers: session.mcpServers,
 			contextFiles: session.contextFiles,

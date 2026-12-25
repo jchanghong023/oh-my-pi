@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -10,6 +12,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -22,10 +25,14 @@ import {
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { cfgTaskAgentSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
+import {
+	type AgentDefinition,
+	type SubagentLifecyclePayload,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+} from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { LeanSessionKit } from "../helpers/sdk-lean-session";
 import {
 	assistantText,
 	executorOptions,
@@ -268,9 +275,11 @@ describe("runSubprocess soft request budget", () => {
 			stoppedBeforeReport = handle.aborts === 1;
 			handle.say(assistantText(reply));
 		});
+		const settings = Settings.isolated();
+		if (status === "invalid" || !reply) settings.maxContext = 30_000;
 		const result = await runScout("BudgetScan", fake, {
 			agent: scanAgent,
-			settings: Settings.isolated(),
+			settings,
 			outputSchema: schema,
 		});
 
@@ -290,6 +299,99 @@ describe("runSubprocess soft request budget", () => {
 			expect(result.stderr).toMatch(/output schema|final message/i);
 		} else {
 			expect(result).toMatchObject({ exitCode: 0, aborted: false, output: reply });
+		}
+	});
+
+	it("counts scan work across six 403s and retries a failed wrap-up without tools", async () => {
+		const source = "test/scan-budget-recovery";
+		await using kit = new LeanSessionKit("pi-scan-budget-recovery-", { keys: ["mock"] });
+		const settings = Settings.isolated({
+			"advisor.enabled": false,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"retry.baseDelayMs": 1,
+			"task.completionProbe": false,
+			"task.isolation.enabled": false,
+			"task.workerThreads": 0,
+			"todo.enabled": false,
+			"todo.reminders": false,
+		});
+		settings.maxContext = 30_000;
+
+		const report = "The route is present in the fixture.";
+		const evidence = "GET /api/status";
+		const inputFile = kit.dir.join("routes.txt");
+		await Bun.write(inputFile, evidence);
+		const send = vi.spyOn(AgentSession.prototype, "sendUserMessage");
+		const notice = buildBudgetNotice(4, 4);
+		const calls: { tools: string[]; noticed: boolean; hasEvidence: boolean }[] = [];
+		const forbidden = {
+			stopReason: "error",
+			errorMessage: "HTTP 403 Forbidden",
+			responseStatus: 403,
+			responseHeaders: {},
+		} as const;
+		const model = createMockModel({
+			id: "scan-budget-recovery",
+			contextWindow: 128_000,
+			maxTokens: 4_096,
+			handler(context) {
+				const request = calls.push({
+					tools: (context.tools ?? []).map(tool => tool.name),
+					noticed: send.mock.calls.some(([text]) => text === notice),
+					hasEvidence: context.messages.some(
+						message =>
+							message.role === "toolResult" &&
+							message.content.some(part => part.type === "text" && part.text.includes(evidence)),
+					),
+				});
+				if ((request >= 4 && request <= 9) || request === 13) return forbidden;
+				if (request >= 14) return { content: [report] };
+				return { content: [{ type: "toolCall", name: "read", arguments: { path: inputFile } }] };
+			},
+		});
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model]);
+		const eventBus = new EventBus();
+		const statuses: SubagentLifecyclePayload["status"][] = [];
+		const stopReading = eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
+			const payload = data as SubagentLifecyclePayload;
+			statuses.push(payload.status);
+		});
+
+		registerMockApi(source);
+		try {
+			const result = await runSubprocess(
+				budgetOptions("RecoveringScan", {
+					agent: { ...scanAgent, tools: ["read"] },
+					cwd: kit.dir.path(),
+					description: "Read route evidence",
+					settings,
+					modelOverride: `mock/${model.id}`,
+					modelRegistry: kit.modelRegistry,
+					authStorage: kit.authStorage,
+					enableMCP: false,
+					enableIrc: false,
+					restrictToolNames: true,
+					keepAlive: false,
+					eventBus,
+				}),
+			);
+
+			expect(result).toMatchObject({ exitCode: 0, aborted: false, output: report });
+			expect(calls.slice(0, 12).map(call => call.tools)).toEqual(Array.from({ length: 12 }, () => ["read"]));
+			// Attempts 4–9 failed; the first resumed work request (attempt 10) earns the notice.
+			expect(calls.slice(0, 10).some(call => call.noticed)).toBe(false);
+			expect(calls[10]?.noticed).toBe(true);
+			expect(send.mock.calls.filter(([text]) => text === notice)).toHaveLength(1);
+			expect(calls.slice(12)).toEqual([
+				{ tools: [], noticed: true, hasEvidence: true },
+				{ tools: [], noticed: true, hasEvidence: true },
+			]);
+			expect(result.requests).toBe(calls.length);
+			expect(statuses).toEqual(["started", "completed"]);
+		} finally {
+			stopReading();
+			unregisterCustomApis(source);
 		}
 	});
 
@@ -352,9 +454,11 @@ describe("runSubprocess soft request budget", () => {
 			},
 			() => controller.abort("scan cancelled"),
 		);
+		const settings = Settings.isolated();
+		settings.maxContext = 30_000;
 		const result = await runScout("CancelledBudgetScan", fake, {
 			agent: scanAgent,
-			settings: Settings.isolated(),
+			settings,
 			signal: controller.signal,
 		});
 

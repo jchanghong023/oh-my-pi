@@ -67,6 +67,7 @@ describe("SDK provider-directed recovery", () => {
 			compaction?: boolean;
 			history?: boolean;
 			activeGoal?: boolean;
+			maxContext?: number;
 			keepRecentTokens?: number;
 			staleArchive?: boolean;
 			errorText?: string;
@@ -94,6 +95,7 @@ describe("SDK provider-directed recovery", () => {
 			"todo.enabled": false,
 			"features.unexpectedStopDetection": "none",
 		});
+		settings.maxContext = options.maxContext;
 		settings.setModelRole("default", `${provider}/${primary}`);
 		const requests: Array<{ model: string; messages: string[] }> = [];
 		const stopErrors: string[] = [];
@@ -240,6 +242,23 @@ describe("SDK provider-directed recovery", () => {
 		});
 		return { session, sessionManager, requests, stopErrors, compactions, notices };
 	}
+
+	it("continues an active goal only after the normal provider recovery runs out", async () => {
+		const { session, requests, compactions } = await create({
+			maxContext: 30_000,
+			replies: [429, 500, 503, "success"],
+			history: true,
+			keepRecentTokens: 512,
+			activeGoal: true,
+			beforeReply: (session, call) =>
+				call === 0 ? session.steer("Add this clarification. ".repeat(200)) : undefined,
+		});
+		await session.prompt(rejectedPrompt);
+		await session.waitForIdle();
+		expect(compactions).toEqual(["overflow", "overflow"]);
+		expect(requests.map(request => request.model)).toEqual([primary, primary, primary, primary]);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+	});
 
 	it("recovers an exact 429-step rejection on the same model without promotion or transport retry", async () => {
 		const { session, requests, compactions } = await create({ replies: [429], history: true });

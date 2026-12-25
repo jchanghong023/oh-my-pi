@@ -250,6 +250,64 @@ describe("AgentSession mid-run threshold compaction", () => {
 		if (compacts) expect(nextContext()).toContain(SUMMARY);
 	});
 
+	it.each(["user", "agent"] as const)(
+		"keeps the %s assignment and its final constraint after a mid-run summary",
+		async attribution => {
+			const { session, sessionManager, nextContext } = createHarness(
+				{ "compaction.keepRecentTokens": 1, "compaction.v2RetainedMessageBudget": 80 },
+				{
+					wrapSettings: settings => {
+						settings.maxContext = 30_000;
+						return attribution === "agent" ? createSubagentSettings(settings) : settings;
+					},
+				},
+			);
+			mockCompaction();
+			const request = `Audit invoices. ${"trace ".repeat(100)}Only report unpaid invoices.`;
+			await session.prompt(request, { attribution });
+			const sent = nextContext();
+			expect(sent).toContain(SUMMARY);
+			expect(sent).toContain("Audit invoices.");
+			expect(sent).toContain("Only report unpaid invoices.");
+			expect(sent).not.toContain("trace ".repeat(70));
+			expect(sessionManager.getBranch().filter(e => e.type === "message" && e.message.role === "user")).toHaveLength(
+				1,
+			);
+		},
+	);
+
+	it("does not halve the next request after a failed handoff falls back to a successful summary", async () => {
+		const { session, sessionManager } = createHarness(
+			{ "compaction.asyncEnabled": false, "compaction.keepRecentTokens": 1 },
+			{
+				wrapSettings: settings => {
+					settings.maxContext = 30_000;
+					return settings;
+				},
+			},
+		);
+		sessionManager.appendMessage({ role: "user", content: "evidence ".repeat(2000), timestamp: 1 });
+		sessionManager.appendMessage(createAssistantMessage("Finished reading."));
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockRejectedValue(new Error("HTTP 403"));
+		mockCompaction();
+		const outcomes: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") outcomes.push(event.errorMessage ?? event.result?.summary ?? "");
+		});
+		await session.runIdleCompaction({ methods: ["handoff", "soft"] });
+		expect(outcomes[0]).toContain("403");
+		expect(outcomes[1]).toBe(SUMMARY);
+		const text = `Continue from the summary. ${"evidence ".repeat(2000)}End of evidence.`;
+		const { context } = session.prepareConversationRequest(
+			model,
+			{
+				messages: [{ role: "user", content: text, timestamp: 2 }],
+			},
+			{},
+		);
+		expect(context.messages).toEqual([expect.objectContaining({ content: text })]);
+	});
+
 	it.each([
 		["server", false],
 		["estimate", true],

@@ -25,6 +25,14 @@ const FIXED_ENTRY_PATTERN = /^f(\d+)$/i;
 const TOKEN_INPUT_PATTERN = /^(f)?(\d+)([kmb])?$/i;
 const TOKEN_SUFFIX_SCALE: Record<string, number> = { k: 1_000, m: 1_000_000, b: 1_000_000_000 };
 
+/** Positive, safe token count; CLI window limits accept only the decimal k suffix. */
+export function parseContextLimit(text: string): number | undefined {
+	const match = TOKEN_INPUT_PATTERN.exec(text.trim());
+	if (!match || match[1] || (match[3] && match[3].toLowerCase() !== "k")) return undefined;
+	const tokens = Number(match[2]) * (match[3] ? TOKEN_SUFFIX_SCALE.k : 1);
+	return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : undefined;
+}
+
 function parseThresholdEntry(entry: unknown, allowFixed: boolean): CompactionThresholdPair | undefined {
 	if (typeof entry === "number") {
 		if (Number.isSafeInteger(entry) && entry > 0) return { thresholdPercent: -1, thresholdTokens: entry };

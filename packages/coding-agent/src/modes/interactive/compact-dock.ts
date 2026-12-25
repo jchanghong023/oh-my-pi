@@ -1065,7 +1065,7 @@ export class CompactDock {
 			if (variant?.kind === "retry") {
 				const seconds = Math.ceil((variant.delayMs - (now - maintenance.startedAt)) / 1000);
 				countdown = seconds > 0 ? `${seconds} 秒后重试` : "正在重试";
-				text = `${countdown} (${variant.attempt}/${variant.max})`;
+				text = `${countdown} (${variant.attempt}${variant.max ? `/${variant.max}` : ""})`;
 				if (variant.resetAt !== undefined && variant.resetAt > now) {
 					text += ` · 额度 ${secondsLabel(Math.ceil((variant.resetAt - now) / 1000))} 后重置`;
 				} else if (variant.reason) {

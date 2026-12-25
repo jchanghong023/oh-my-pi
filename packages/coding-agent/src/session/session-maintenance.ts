@@ -3536,6 +3536,7 @@ export class SessionMaintenance {
 		providerReplayThroughEntryId?: string;
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
+		retainRequest?: boolean;
 	}): Promise<CompactionEntry | undefined> {
 		// Built before the append so `tokensAfter` counts the snapshot appended after the entry: a later
 		// correction of the entry would rewrite the whole session file.
@@ -3566,6 +3567,31 @@ export class SessionMaintenance {
 		this.#coldCompactionSuppressed = undefined;
 		const newEntries = this.#host.sessionManager.getEntries();
 		const sessionContext = this.#host.buildDisplaySessionContext();
+		if (args.retainRequest && this.#model?.contextWindow && (args.method === "soft" || args.method === "handoff")) {
+			// Keep the user's words outside the model's summary, only in this run. Never
+			// journal a second submission or fill the space needed to resume the turn.
+			const threshold = resolveThresholdTokens(this.#model.contextWindow, this.#compactionSettings);
+			const room =
+				Math.floor(threshold * COMPACTION_RECOVERY_BAND) -
+				this.#estimateStoredContextTokens([], this.#tokenizer, sessionContext.messages);
+			const branch = this.#host.sessionManager.getBranchView();
+			let budget = Math.min(room, cfgCompactionV2RetainedMessageBudget.get(this.#host.settings));
+			while (budget > 0) {
+				const block = pendingRetainedPromptsBlock(branch, args.firstKeptEntryId, budget, true);
+				if (!block) break;
+				const message: AgentMessage = {
+					role: "user",
+					content: [block],
+					attribution: "agent",
+					timestamp: Date.now(),
+				};
+				if (this.#tokenizer.countMessage(message) <= room) {
+					sessionContext.messages.unshift(message);
+					break;
+				}
+				budget = Math.floor(budget / 2);
+			}
+		}
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
 		// Compaction discarded the conversation history that carried the approved
@@ -5060,7 +5086,7 @@ export class SessionMaintenance {
 			// scan below doesn't reintroduce them; the filter just suppresses
 			// inclusion in this caller's candidate chain.
 			if (filter && !filter(model)) return;
-			candidates.push(model);
+			candidates.push(settings.maxContext ? registry.fitContextWindow(model, settings) : model);
 		};
 
 		if (preferredModel) {
@@ -8335,6 +8361,8 @@ export class SessionMaintenance {
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 			advisorResetReason: "auto-compaction",
 			detachExtensionEmit: detachPostCommit,
+			retainRequest:
+				!!this.#host.settings.maxContext && (willRetry || (this.#host.isStreaming() && !args.terminalTextAnswer)),
 		});
 
 		const result: CompactionResult = {

@@ -495,7 +495,8 @@ async function runPrintModeCore(
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
 		} else if (
 			event.type === "notice" &&
-			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
+			(event.source === "retry-deadline" ||
+				event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
 				event.source === COST_GATE_NOTICE_SOURCE ||
 				event.source === HINDSIGHT_NOTICE_SOURCE ||
 				event.source === MNEMOPI_NOTICE_SOURCE ||
@@ -506,11 +507,17 @@ async function runPrintModeCore(
 			// say when it crossed its cost thresholds, a memory failure must not pass
 			// as an answer that used memories, and Spotlight must say when it lost its
 			// credential or Cloud access and fell back to unranked cuts.
-			writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
+			writeStderrLine(
+				event.source === COST_GATE_NOTICE_SOURCE || event.source === "retry-deadline"
+					? event.message
+					: `Warning: ${event.message}`,
+			);
 		} else if (event.type === "auto_retry_start") {
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
 			// (offline, an outage) must say why instead of looking like a slow answer.
-			writeStderrLine(`Retrying (${event.attempt}/${event.maxAttempts}): ${singleLine(event.errorMessage)}`);
+			writeStderrLine(
+				`Retrying (${event.attempt}${event.maxAttempts ? `/${event.maxAttempts}` : ""}): ${singleLine(event.errorMessage)}`,
+			);
 		}
 	});
 

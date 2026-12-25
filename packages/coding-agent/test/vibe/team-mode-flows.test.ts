@@ -1,14 +1,16 @@
 import { describe, expect, it, vi } from "bun:test";
-import { type } from "@oh-my-pi/omptype";
+import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { VibeListTool, VibeSendTool, VibeSpawnTool, VibeWaitTool } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { manyToolName } from "../fixtures/many-tools-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
@@ -111,7 +113,7 @@ describe("Vibe worker reports", () => {
 		}
 	});
 
-	it("delivers a tool-free /requirements report at the request limit on each turn", async () => {
+	it("keeps PI Requirements scans read-only and bounded across MCP refresh and tool-free reports", async () => {
 		const cwd = workspace.join("home", "work");
 		const evidence = "Local evidence for the scan";
 		await Bun.write(workspace.join("home", "work", "evidence.txt"), evidence);
@@ -119,51 +121,74 @@ describe("Vibe worker reports", () => {
 		authStorage.keys.setRuntime("mock", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage, workspace.join("models.yml"));
 		const mcpManager = new MCPManager(cwd, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
-		const mcpTool = (name: string, readOnlyHint?: boolean): ReturnType<MCPManager["getTools"]>[number] => ({
-			name: `mcp__knowledge_${name}`,
-			label: name,
-			description: `Knowledge fixture: ${name}`,
-			parameters: type({}),
-			mcpServerName: "knowledge",
-			mcpToolName: name,
-			mcpReadOnlyHint: readOnlyHint,
-			execute: async () => ({ content: [{ type: "text", text: "Knowledge evidence" }] }),
-		});
-		const lookup = mcpTool("lookup", true);
-		const denied = [mcpTool("update", false), mcpTool("read_unlabelled")];
-		using _mcp = vi.spyOn(mcpManager, "getTools").mockReturnValue([lookup, ...denied]);
+		const connectKnowledge = (flags: string[] = []) =>
+			mcpManager.connectServers(
+				{
+					knowledge: {
+						type: "stdio",
+						command: process.execPath,
+						args: [path.join(import.meta.dir, "../fixtures/many-tools-mcp.ts"), "--read-only-hints", ...flags],
+					},
+				},
+				{},
+				undefined,
+				0,
+			);
+		const firstLookup = `mcp__knowledge_${manyToolName(0)}`;
+		const retainedLookup = `mcp__knowledge_${manyToolName(3)}`;
+		const denied = [
+			"lsp",
+			"write",
+			"edit",
+			"bash",
+			"eval",
+			`mcp__knowledge_${manyToolName(1)}`,
+			`mcp__knowledge_${manyToolName(2)}`,
+		];
+		let lookup = firstLookup;
 		let requests = 0;
 		let report = "Initial evidence report";
 		const mock = createMockModel({
+			maxTokens: 4096,
 			handler: context => {
 				if (!context.tools?.length) return { content: [report] };
 				if (++requests > 6) return { content: ["Scan exceeded its exploration limit."] };
-				return { content: [{ type: "toolCall", name: "read", arguments: { path: "evidence.txt" } }] };
+				return {
+					content: [
+						requests === 1
+							? { type: "toolCall", name: lookup, arguments: {} }
+							: { type: "toolCall", name: "read", arguments: { path: "evidence.txt" } },
+					],
+				};
 			},
 		});
 		using _model = vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([mock]);
+		const settings = quietWorkerSettings({
+			modelRoles: { default: "mock/mock-model", smol: "mock/mock-model" },
+			"model.toolCallLoopGuard.enabled": false,
+			"task.workerThreads": 0,
+			"tools.approvalMode": "yolo",
+		});
+		settings.maxContext = 30_000;
 		const parent = vibeParent(workspace.manager, {
 			cwd,
+			piMode: true,
 			getAgentId: () => "RequirementsDirector",
 			getVibeModeState: () => ({ enabled: true, workModeId: "requirements" }),
 			authStorage,
 			modelRegistry,
-			mcpManager,
-			enableMCP: true,
+			researchMCP: async () => mcpManager,
+			enableMCP: false,
 			enableLsp: true,
-			settings: quietWorkerSettings({
-				modelRoles: { default: "mock/mock-model", smol: "mock/mock-model" },
-				"model.toolCallLoopGuard.enabled": false,
-				"task.workerThreads": 0,
-				"tools.approvalMode": "yolo",
-			}),
+			settings,
 		});
 		const registry = VibeSessionRegistry.global();
 		let workerId: string | undefined;
 		try {
+			await connectKnowledge();
 			const spawned = await new VibeSpawnTool(parent, "requirements").execute("spawn", {
 				cli: "scan",
-				prompt: "Check the local evidence.",
+				prompt: "Check the knowledge base and local evidence.",
 			});
 			const id = spawned.details?.spawned?.id;
 			if (!id) throw new Error("Requirements did not spawn a scan worker.");
@@ -176,11 +201,22 @@ describe("Vibe worker reports", () => {
 				const calls = mock.calls.slice(offset);
 				expect(calls).toHaveLength(7);
 				const tools = calls[0]?.context.tools?.map(tool => tool.name);
-				expect(tools).toContain(lookup.name);
-				for (const name of ["lsp", "write", "edit", "bash", ...denied.map(tool => tool.name)]) {
+				expect(tools).toContain(lookup);
+				for (const name of denied) {
 					expect(tools).not.toContain(name);
 				}
+				if (lookup !== firstLookup) expect(tools).not.toContain(firstLookup);
 				expect(calls.at(-1)?.context.tools ?? []).toEqual([]);
+				expect(calls.at(-1)?.context.messages).toContainEqual(
+					expect.objectContaining({
+						role: "toolResult",
+						toolName: lookup,
+						isError: false,
+						content: expect.arrayContaining([
+							expect.objectContaining({ text: `Called ${lookup.slice("mcp__knowledge_".length)}` }),
+						]),
+					}),
+				);
 				expect(calls.at(-1)?.context.messages).toContainEqual(
 					expect.objectContaining({
 						role: "toolResult",
@@ -192,20 +228,32 @@ describe("Vibe worker reports", () => {
 				);
 			};
 			await checkReport(0);
+			const child = AgentRegistry.global().get(id)?.session;
+			if (!child || !isLocalAgentSession(child)) throw new Error("Expected the PI scan to stay live for follow-up");
+			expect(child.getContextUsage()?.contextWindow).toBe(30_000);
+
+			const staleLookup = child.getToolByName(firstLookup);
+			if (!staleLookup) throw new Error("Expected the initial read-only lookup");
+			await mcpManager.disconnectAll();
+			await connectKnowledge(["--revoke-first-read-only"]);
+			await child.runToolRegistryMutation(async () => undefined);
+			expect((await staleLookup.execute("revoked-lookup", {})).details).toMatchObject({ isError: true });
 			const offset = mock.calls.length;
 			requests = 0;
+			lookup = retainedLookup;
 			report = "Follow-up evidence report";
-			await registry.send(parent, { session: id, message: "Verify the evidence again." });
+			await registry.send(parent, { session: id, message: "Verify the evidence again after the refresh." });
 			await checkReport(offset);
 		} finally {
 			try {
 				if (workerId) await registry.kill(parent, workerId);
 			} finally {
+				await mcpManager.disconnectAll();
 				VibeSessionRegistry.resetGlobalForTests();
 				authStorage.close();
 			}
 		}
-	});
+	}, 15_000);
 
 	it("honors a Team scout's configured request budget on spawn and after vibe_send", async () => {
 		const cwd = workspace.join("home", "work");

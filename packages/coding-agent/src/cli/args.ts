@@ -33,6 +33,7 @@ export interface Args extends TableFlagFields {
 	/** Objective for a fresh interactive goal session. */
 	goal?: string;
 	maxTime?: number;
+	maxContext?: number;
 	warnCost?: number;
 	maxCost?: number;
 	thinking?: ConfiguredThinkingLevel;
@@ -234,11 +235,15 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		const hasValue = next !== undefined && next !== PROFILE_BOOTSTRAP_BOUNDARY_ARG;
 		const valueLike = hasValue && (inlineValue || !next.startsWith("-"));
 		if (arg === "--tools") sawToolsFlag = true;
+		if (arg === "--max-context" && !valueLike)
+			throw new CliUsageError("--max-context requires a token limit (e.g. 30k)");
 
 		// Extension-registered flags shadow same-named built-ins: a value-taking built-in branch would
 		// eat the user's message. `--preset` and `--pi` apply before extensions load.
 		const extFlag =
-			arg.startsWith("--") && arg !== "--preset" && arg !== "--pi" ? extensionFlags?.get(arg.slice(2)) : undefined;
+			arg.startsWith("--") && arg !== "--preset" && arg !== "--pi" && arg !== "--max-context"
+				? extensionFlags?.get(arg.slice(2))
+				: undefined;
 		if (extFlag) {
 			// A standalone `--` stays the end-of-options marker; `--flag=--` passes a literal "--".
 			if (extFlag.type === "boolean") {
@@ -292,16 +297,16 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
 	}
 
-	// `--pi` fixes the tool surface to the six built-ins and swaps in the shorter base prompt;
+	// `--pi` fixes the tool surface and swaps in the shorter base prompt;
 	// explicit prompt inputs keep their normal priority.
 	if (result.pi) {
 		if (result.noTools === true || sawToolsFlag || result.planYolo === true || result.outputSchema !== undefined) {
 			throw new CliUsageError(
-				"--pi fixes the tool surface to read, bash, edit, write, task, and wait; a structured result also needs the yield tool, so --output-schema cannot be combined with --pi. Drop one of --pi, --no-tools, --tools, --plan-yolo, or --output-schema.",
+				"--pi fixes the tool surface to read, bash, edit, write, task, wait, and eval; a structured result also needs the yield tool, so --output-schema cannot be combined with --pi. Drop one of --pi, --no-tools, --tools, --plan-yolo, or --output-schema.",
 			);
 		}
 		result.noTools = true;
-		result.tools = ["read", "bash", "edit", "write", "task", "wait"];
+		result.tools = ["read", "bash", "edit", "write", "task", "wait", "eval"];
 		if (result.systemPrompt === undefined && result.systemPromptTemplate === undefined) {
 			result.systemPrompt = prompt.render(piSystemPrompt, { delegation: true }).trim();
 		}
@@ -324,10 +329,10 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			throw new CliUsageError(`--trusted-extension requires an absolute path: ${trustedPath}`);
 		}
 	}
-	// Unlike an explicit --no-tools launch, --pi can bind CLI extensions and hooks
-	// without exposing their tools.
-	if (result.noTools && !result.pi && (extensionCount > 0 || trustedFlagCount > 0)) {
-		throw new CliUsageError("--no-tools cannot be combined with --extension, -e, --hook, or --trusted-extension");
+	if (result.noTools && (extensionCount > 0 || trustedFlagCount > 0)) {
+		throw new CliUsageError(
+			`${result.pi ? "--pi" : "--no-tools"} cannot be combined with --extension, -e, --hook, or --trusted-extension`,
+		);
 	}
 	if (result.systemPrompt !== undefined && result.systemPromptTemplate !== undefined) {
 		throw new CliUsageError("--system-prompt and --system-prompt-template cannot be combined");

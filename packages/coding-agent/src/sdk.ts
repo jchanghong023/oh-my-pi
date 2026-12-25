@@ -971,7 +971,7 @@ export interface CreateAgentSessionOptions {
 	 * {@link AgentSession.loadDeferredExtensions} call (the CLI starts it once the
 	 * composer accepts input; every submission and turn awaits it). They bind
 	 * into the session runtime of {@link preloadedExtensions}, after it. Ignored
-	 * for restricted-tool sessions other than a top-level `--pi` launch with explicit paths.
+	 * for restricted-tool sessions.
 	 *
 	 * @internal
 	 */
@@ -2480,12 +2480,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Agent identity and rule/custom-tool discovery depend only on options/cwd/agentDir;
 	// kick off their filesystem scans in parallel with the other independent discoveries.
 	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix);
-	// `--pi` fixes the root tool surface at six built-ins; a structured-output run
-	// also needs `yield`, which would make a seventh. Subagents may still combine
-	// both because only the root surface is fixed.
+	// Only the PI root has a fixed roster that cannot admit `yield`.
 	if (options.piMode === true && options.requireYieldTool === true && !isSubagentSession) {
 		throw new Error(
-			"--pi fixes the main session to read, bash, edit, write, task, and wait; --output-schema also needs the yield tool, so the two cannot be combined. Drop --pi or --output-schema.",
+			"--pi fixes the main session to read, bash, edit, write, task, wait, and eval; --output-schema also needs the yield tool, so the two cannot be combined. Drop --pi or --output-schema.",
 		);
 	}
 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
@@ -2900,7 +2898,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		skillWarnings = discovered.warnings;
 	}
 	const explicitLoads = await Promise.all((options.skillPaths ?? []).map(skillPath => loadSkillPath(skillPath, cwd)));
-	const explicitSkills = explicitLoads.flatMap(load => load.skills);
+	const explicitSkills = explicitLoads.flatMap(load =>
+		options.piMode ? load.skills.map(skill => ({ ...skill, hide: true })) : load.skills,
+	);
 	if (explicitLoads.length > 0) {
 		skillWarnings = [...skillWarnings, ...explicitLoads.flatMap(load => load.warnings)];
 		skills = withExplicitSkills(skills, explicitSkills);
@@ -2951,10 +2951,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasSession = false;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
-	// --pi binds explicitly requested extensions at the root without admitting their tools.
-	// Restricted children still only rebind the prepared factories they inherit.
-	const canLoadSessionExtensions =
-		!restrictToolNames || (options.piMode === true && !isSubagentSession && extensionRoots.explicit.length > 0);
+	const piRoot = options.piMode === true && !isSubagentSession;
+	const canLoadSessionExtensions = !restrictToolNames && !options.piMode;
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
 	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
@@ -3347,12 +3345,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 		let initialEvalBoundToolNames: readonly string[] = [];
 		const getEvalPreludes = (): readonly EvalPreludeDefinition[] => {
-			if (restrictToolNames || !toolRegistry.has("eval") || !activeToolNames.has("eval")) return [];
+			if ((restrictToolNames && !piRoot) || !toolRegistry.has("eval") || !activeToolNames.has("eval")) return [];
 			const builtins: EvalPreludeDefinition[] = [];
 			if (cfgBrowserEnabled.get(settings)) {
 				browserPrelude ??= createBrowserPrelude(toolSession);
 				builtins.push(browserPrelude);
 			}
+			if (piRoot) return getEnabledEvalPreludes(builtins);
 			if (cfgComputerEnabled.get(settings)) {
 				if (!computerPrelude) {
 					const { createComputerPrelude } = require("./tools/computer") as typeof import("./tools/computer");
@@ -3509,6 +3508,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionRoots: buildSessionExtensionRoots(),
 			allowedServers: cfgMcpAllowedServers.get(settings),
 		};
+		// Keep the manager off the PI root (including native resources). Only a
+		// document worker asks for it; the executor mints its read-only proxies.
+		if (piRoot && options.enableMCP !== false && mcpServers?.length !== 0) {
+			let research: Promise<MCPManagerApi> | undefined;
+			toolSession.researchMCP = () =>
+				(research ??= (async () => {
+					if (options.mcpManager) return scopeMCPManager(options.mcpManager, mcpServers);
+					const manager = new MCPManager(sessionManager.getCwd(), undefined, mcpIdleStopMs);
+					manager.setAuthStorage(authStorage);
+					disposeCallbacks.add(() => manager.disconnectAll());
+					const result = await manager.discoverAndConnect(mcpDiscoverOptions);
+					logMCPLoadErrors(result.errors);
+					return scopeMCPManager(manager, mcpServers);
+				})());
+		}
 		if (ownsMCPDiscovery && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
 				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs);
@@ -3605,7 +3619,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const inlineExtensions: ExtensionFactory[] = [];
 		/** The startup cwd's file custom tools; loaded below as that cwd's custom-tool generation. */
 		let customToolsFactory: ExtensionFactory | undefined;
-		if (!restrictToolNames) {
+		if (canLoadSessionExtensions) {
 			// Discover custom tools from `.omp/tools/`, `.claude/tools/`, plugins, etc.
 			// Subagents reuse the parent's scan via `preloadedCustomToolPaths` to skip
 			// the FS walk, but ALWAYS re-call `loadCustomTools` here so factories bind
@@ -3664,7 +3678,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Restricted children retain parent hooks, not ambient discovery, new
 			// extension inputs, or parent-bound instances. Their tools are admitted only
 			// with `allowRestrictedExtensionTools`.
-			const preparedExtensions = options.preloadedPreparedExtensions ?? [];
+			const preparedExtensions = options.piMode ? [] : (options.preloadedPreparedExtensions ?? []);
 			// As above, `<inline-N>` source ids are not source paths: a child falling back to
 			// this list would try to import them as modules.
 			extensionPaths = preparedExtensions
@@ -5296,7 +5310,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: fileTemplate ?? options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				modelInstructions: selectModelInstructions(agent?.state.model ?? model),
-				skills: cfgSkillful.get(settings) ? (session?.skills ?? skills) : [],
+				skills: !options.piMode && cfgSkillful.get(settings) ? (session?.skills ?? skills) : [],
 				hiddenSkills: hiddenSkillNames,
 				contextFiles,
 				tools: promptTools,

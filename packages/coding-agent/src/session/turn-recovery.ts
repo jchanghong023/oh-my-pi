@@ -34,7 +34,14 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	minimumSupportedEffort,
 } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import {
+	extractHttpStatusFromError,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	prompt,
+	sleepLong,
+	sleepUntil,
+} from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { usesCompanyModelLane } from "../config/company-provider";
 import { isJchFree } from "../config/jch-free";
@@ -120,6 +127,7 @@ import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persist
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 import { UsageResetWait } from "./usage-reset-wait";
+import { ContextLimit, NO_CONTEXT_ROOM } from "./context-limit";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
@@ -468,6 +476,7 @@ type RetrySagaEnd = Omit<Extract<AgentSessionEvent, { type: "auto_retry_end" }>,
 
 /** How {@link TurnRecovery.handleRetryableError} may recover a failed turn. */
 type RetryPolicyOptions = {
+	continuous?: { reportOnly: boolean };
 	allowModelFallback?: boolean;
 	fireworksFastFallback?: boolean;
 	hardErrorFallback?: boolean;
@@ -490,6 +499,7 @@ type IssuedProviderAssistantMessage = AssistantMessage & { [kUsageLimitRequestPr
 
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
+	readonly limit?: ContextLimit;
 	readonly #host: TurnRecoveryHost;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
@@ -613,6 +623,7 @@ export class TurnRecovery {
 
 	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions = {}) {
 		this.#host = host;
+		if (host.settings.maxContext) this.limit = new ContextLimit(host.settings.maxContext);
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
 		if (options.initialRetryFallback) {
 			this.#activeRetryFallback = {
@@ -757,6 +768,10 @@ export class TurnRecovery {
 
 	/** Resets per-prompt recovery counters and terminal-stop acceptance. */
 	resetForNewPrompt(): void {
+		if (this.limit) {
+			this.limit.reset();
+			this.#retryCancelRequested = false;
+		}
 		this.#emptyStopRetryCount = 0;
 		this.#unexpectedStopRetryCount = 0;
 		this.#preciseCorrectionCount = 0;
@@ -830,6 +845,7 @@ export class TurnRecovery {
 		if (!assistantTurnProducedOutput(message)) {
 			return;
 		}
+		if (message.stopReason !== "error" && message.stopReason !== "aborted") this.limit?.reset();
 		// A turn that produced output is forward progress: later history growth is
 		// new, so the next exact full-replay body-read timeout gets its own single
 		// shake-and-retry. Back-to-back timeouts never reach this point, so the
@@ -1034,25 +1050,47 @@ export class TurnRecovery {
 			provider: message.provider,
 			errorMessage: message.errorMessage,
 		});
-		this.#host.agent.appendMessage({
-			role: "developer",
-			content: [
-				{
-					type: "text",
-					text: prompt.render(streamStallContinueTemplate, {
-						retryCount: this.#streamStallContinueCount,
-						maxRetries: STREAM_STALL_CONTINUE_MAX_RETRIES,
-					}),
-				},
-			],
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
+		this.#appendStreamReminder(this.#streamStallContinueCount, STREAM_STALL_CONTINUE_MAX_RETRIES);
 		this.#host.scheduleAgentContinue({
 			source: "stream-stall-continue",
 			generation: this.#host.promptGeneration(),
 		});
 		return true;
+	}
+
+	#appendStreamReminder(retryCount: number, maxRetries: number | string): void {
+		this.#host.agent.appendMessage({
+			role: "developer",
+			content: [{ type: "text", text: prompt.render(streamStallContinueTemplate, { retryCount, maxRetries }) }],
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+	}
+
+	/** Last resort after all normal owners declined the failed dispatch. */
+	recoverDispatch(message: IssuedProviderAssistantMessage, reportOnly: boolean): Promise<boolean> | false {
+		if (
+			!this.limit ||
+			this.#retryCancelRequested ||
+			this.#host.streamingEditAbortTriggered() ||
+			isSchemaEnforcementFailure(message)
+		)
+			return false;
+		const id = this.#classifyRetryMessage(message);
+		if (message.stopReason === "aborted") {
+			if (!this.isRetryableReasonlessAbort(message) && !this.classifyResolvedInterruptedToolTurn(message))
+				return false;
+		} else if (
+			message.stopReason !== "error" ||
+			AIError.is(id, AIError.Flag.MalformedFunctionCall) ||
+			(!message[kUsageLimitRequestProvider] &&
+				!message.errorStatus &&
+				!AIError.retriable(id) &&
+				!extractHttpStatusFromError({ message: message.errorMessage }) &&
+				!message.errorMessage?.includes(NO_CONTEXT_ROOM))
+		)
+			return false;
+		return this.#handleRetryableError(message, { continuous: { reportOnly } });
 	}
 
 	/** Removes a persisted failed assistant turn after its persistence slot settles; returns the dropped branch entry id. */
@@ -1110,7 +1148,15 @@ export class TurnRecovery {
 
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
 	handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
+		// A different failure (e.g. quota after a bare 403) may have its own credential or model fallback.
+		if (this.limit?.lastFailure && this.limit.lastFailure === this.#failureKey(message))
+			return Promise.resolve(false);
 		return this.#handleRetryableError(message, options);
+	}
+
+	#failureKey(message: AssistantMessage, id = this.#classifyRetryMessage(message)): string {
+		const status = message.errorStatus ?? extractHttpStatusFromError({ message: message.errorMessage });
+		return `${message.provider}/${message.model}:${status}:${id}`;
 	}
 
 	/**
@@ -3378,7 +3424,7 @@ export class TurnRecovery {
 	 */
 	async #handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
 		// The router already exhausted its model and account retry policy for this request.
-		if (this.#usesFreeRouter()) return false;
+		if (!options?.continuous && this.#usesFreeRouter()) return false;
 		try {
 			return await this.#applyRetryPolicy(message, options);
 		} catch (error) {
@@ -3407,7 +3453,7 @@ export class TurnRecovery {
 		// The Fireworks Fast→base degrade is an intrinsic model-selection safety net,
 		// not a retry loop, so it runs even when the user disabled retries: it switches
 		// the model once and lets the base turn proceed.
-		if (!retrySettings.enabled && !options?.fireworksFastFallback) return false;
+		if (!retrySettings.enabled && !options?.fireworksFastFallback && !options?.continuous) return false;
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
@@ -3446,6 +3492,25 @@ export class TurnRecovery {
 		// configured chain.
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
+		if (options?.continuous && this.limit) {
+			this.limit.lastFailure = this.#failureKey(message, id);
+			const attempt = ++this.limit.failures;
+			const delayMs = Math.max(
+				this.#parseRetryAfterMsFromError(errorMessage) ?? 0,
+				Math.ceil(calculateRetryBackoffDelayMs(Math.max(1, retrySettings.baseDelayMs), attempt)),
+			);
+			const preserveFailedTurn =
+				this.#host.agent.state.messages[lastContextIndex(this.#host.agent.state.messages)]?.role === "toolResult";
+			const partial =
+				!preserveFailedTurn &&
+				this.#host.textOutput() !== "buffered" &&
+				message.content.some(block => block.type === "text" && hasNonWhitespace(block.text)) &&
+				!message.content.some(block => block.type === "toolCall");
+			if (partial) this.#appendStreamReminder(attempt, "unlimited");
+			return this.#waitAndContinue(message, id, generation, delayMs, 0, preserveFailedTurn || partial, false, {
+				reportOnly: options.continuous.reportOnly,
+			});
+		}
 		// Stencil has already tried the upstream chain. Allow one fresh generation, not ten
 		// repeats of a multi-minute wait. Rate limits keep their own reset and rotation policy.
 		const stencilFailure =
@@ -4055,12 +4120,44 @@ export class TurnRecovery {
 		}
 
 		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
+		return this.#waitAndContinue(
+			message,
+			id,
+			generation,
+			delayMs,
+			maxRetries,
+			preserveFailedTurn,
+			switchedModel,
+			{ firstRequestEffort },
+			staleUsageLimit ? undefined : usageResetWait,
+		);
+	}
+
+	async #waitAndContinue(
+		message: AssistantMessage,
+		id: number,
+		generation: number,
+		delayMs: number,
+		maxRetries: number,
+		preserveFailedTurn: boolean,
+		switchedModel: boolean,
+		dispatch: AgentContinueOptions,
+		usageResetWait?: UsageResetWait,
+	): Promise<boolean> {
+		const errorMessage = message.errorMessage || "Unknown error";
+		// There is no running model request to enforce --max-time during backoff.
+		const deadline = this.limit && this.#host.agent.deadline;
+		const expiresDuringWait = deadline !== undefined && deadline <= Date.now() + delayMs;
+		if (expiresDuringWait) {
+			delayMs = Math.max(0, deadline - Date.now());
+			preserveFailedTurn = true;
+		}
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
 
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
-			attempt: this.#retryAttempt,
+			attempt: maxRetries === 0 ? (this.limit?.failures ?? this.#retryAttempt) : this.#retryAttempt,
 			maxAttempts: maxRetries,
 			delayMs,
 			errorMessage,
@@ -4077,12 +4174,14 @@ export class TurnRecovery {
 			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
 		}
 
-		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
+		if (maxRetries) this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
 		const retryAbortController = this.#armRetryWait();
 		try {
-			if (usageResetDeadline !== undefined && usageResetWait && !staleUsageLimit) {
+			if (expiresDuringWait) {
+				await sleepUntil(deadline, retryAbortController.signal);
+			} else if (usageResetDeadline !== undefined && usageResetWait) {
 				await usageResetWait.until(usageResetDeadline, retryAbortController.signal);
 			} else if (usageResetDeadline !== undefined) {
 				await sleepUntil(usageResetDeadline, retryAbortController.signal);
@@ -4098,6 +4197,10 @@ export class TurnRecovery {
 		}
 		if (this.#retryAbortController === retryAbortController) {
 			this.#retryAbortController = undefined;
+		}
+		if (deadline !== undefined && Date.now() >= deadline) {
+			this.#host.emitNotice?.("error", "--max-time reached while waiting to retry.", "retry-deadline");
+			return this.#endCancelledRetry();
 		}
 
 		// The identity-keyed removal above can miss when a context rebuild
@@ -4120,7 +4223,7 @@ export class TurnRecovery {
 		// the in-flight prompt() (and the TUI retry indicator) hang forever.
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
-			firstRequestEffort,
+			...dispatch,
 			delayMs: 1,
 			generation,
 			shouldContinue: () =>

@@ -3838,7 +3838,7 @@ export class EventController {
 		);
 		// Replaces the turn's row with the countdown.
 		this.ctx.showWorking("retry", {
-			label: `Retrying (${event.attempt}/${event.maxAttempts})`,
+			label: `Retrying (${event.attempt}${event.maxAttempts ? `/${event.maxAttempts}` : ""})`,
 			startedAt,
 			variant: {
 				kind: "retry",

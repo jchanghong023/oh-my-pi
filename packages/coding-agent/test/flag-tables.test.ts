@@ -223,8 +223,29 @@ it.each([
 	expect(parsed.profile).toBeUndefined();
 });
 
+describe("--max-context", () => {
+	it.each([
+		[["--max-context", "30k"], 30_000, undefined],
+		[["--pi", "--max-context", "30000"], 30_000, true],
+		[["--max-context", "64K", "--pi"], 64_000, true],
+	] as const)("parses %j independently of PI mode", (argv, maxContext, pi) => {
+		const parsed = parseArgs([...argv, "continue"]);
+		expect(parsed).toMatchObject({ maxContext, messages: ["continue"], unrecognizedFlags: [] });
+		expect(parsed.pi).toBe(pi);
+	});
+
+	it.each([undefined, "0", "-1", "1.5", "30%", "30m", "9007199254740992", "--"])(
+		"rejects invalid context limit %j before launch",
+		value => {
+			const parse = () => parseArgs(value === undefined ? ["--max-context"] : ["--max-context", value]);
+			expect(parse).toThrow(CliUsageError);
+			expect(parse).toThrow(/--max-context.*30k/);
+		},
+	);
+});
+
 describe("--pi", () => {
-	it("selects the shorter base prompt with the six-tool launch", () => {
+	it("selects the shorter base prompt with the seven-tool launch", () => {
 		const parsed = parseArgs(["--pi", "continue"]);
 		expect(parsed).toMatchObject({
 			pi: true,
@@ -233,7 +254,8 @@ describe("--pi", () => {
 		});
 		expect(parsed.systemPrompt).toContain("`task`: delegate independent work");
 		expect(parsed.noTools).toBe(true);
-		expect(parsed.tools).toEqual(["read", "bash", "edit", "write", "task", "wait"]);
+		expect(parsed.tools).toEqual(["read", "bash", "edit", "write", "task", "wait", "eval"]);
+		expect(parsed.maxContext).toBeUndefined();
 		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([undefined, undefined, undefined]);
 	});
 
@@ -284,16 +306,32 @@ describe("--pi", () => {
 		}
 	});
 
+	it.each(["--extension", "-e", "--trusted-extension", "--hook"])(
+		"rejects %s with PI in either order but not as literal text",
+		flag => {
+			const extension = [flag, import.meta.path];
+			for (const argv of [
+				["--pi", ...extension],
+				[...extension, "--pi"],
+			]) {
+				expect(() => parseArgs(argv)).toThrow(CliUsageError);
+			}
+			expect(parseArgs(["--pi", "--", ...extension]).messages).toEqual(extension);
+		},
+	);
+
 	it("keeps --pi and --tools conflicts on the option side of the separator", () => {
 		expect(() => parseArgs(["--pi", "-p", "inspect logs", "--tools"])).toThrow(CliUsageError);
 		expect(parseArgs(["--pi", "--", "--tools"]).messages).toEqual(["--tools"]);
 		expect(parseArgs(["--tools", "--", "--pi"]).messages).toEqual(["--pi"]);
 	});
 
-	it("treats --pi after -- as literal text", () => {
-		const parsed = parseArgs(["--", "--pi", "--tools", "read"]);
-		expect(parsed.messages).toEqual(["--pi", "--tools", "read"]);
+	it("treats --pi and --max-context after -- as literal text", () => {
+		const messages = ["--pi", "--max-context", "30k", "--tools", "read"];
+		const parsed = parseArgs(["--", ...messages]);
+		expect(parsed.messages).toEqual(messages);
 		expect(parsed.pi).toBeUndefined();
+		expect(parsed.maxContext).toBeUndefined();
 		expect(parsed.tools).toBeUndefined();
 		expect(parsed.noTools).toBeUndefined();
 	});

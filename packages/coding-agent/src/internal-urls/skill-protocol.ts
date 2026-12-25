@@ -12,7 +12,7 @@
 import type * as fsTypes from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { resolveContainedPath } from "../discovery/contained-path";
 import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
 import {
@@ -25,6 +25,7 @@ import {
 } from "../extensibility/skills";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
+import { isUserInvokedSkillPrompt } from "../session/messages";
 import skillDoc from "../prompts/internal-urls/skill.md" with { type: "text" };
 import {
 	buildDirectoryResource,
@@ -246,6 +247,19 @@ async function locateSkillTarget(
 	const skills = context?.skills ?? getActiveSkills();
 	const host = contextRediscoveryHost(skills, context);
 	const named = await findUrlSkillAnew(url, skills, host);
+	if (
+		context?.session?.piMode &&
+		!context.session
+			.getAgentSession?.()
+			?.messages.some(
+				message =>
+					message.role === "custom" &&
+					isUserInvokedSkillPrompt(message) &&
+					isRecord(message.details) &&
+					message.details.name === named.skill.name,
+			)
+	)
+		throw new Error(`--pi: invoke /skill:${named.skill.name} before reading this skill.`);
 	let target = await skillTargetPath(url, named, directory, create, contain);
 	let stats = await statIfExists(target.path);
 	if (await isStaleTarget(target, stats, host)) {

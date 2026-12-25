@@ -1906,6 +1906,26 @@ describe("ModelRegistry", () => {
 			expect(registry.fitContextWindow(row, subagentScope).contextWindow).toBe(128_000);
 		});
 
+		test("fits larger, smaller and unknown windows without changing shared candidate rows", () => {
+			const registry = create();
+			const capped = Settings.isolated();
+			capped.maxContext = 30_000;
+			const ordinary = Settings.isolated();
+			const larger = row("custom", "larger", "openai-completions", PROXY);
+			const smaller = row("custom", "smaller", "openai-completions", PROXY, { contextWindow: 16_000 });
+			const unknown = { ...larger, id: "unknown", contextWindow: null };
+			const candidates = [larger, smaller, unknown, larger];
+			expect(candidates.map(model => registry.fitContextWindow(model, capped).contextWindow)).toEqual([
+				30_000, 16_000, 30_000, 30_000,
+			]);
+			expect(candidates.map(model => registry.fitContextWindow(model, ordinary).contextWindow)).toEqual([
+				128_000,
+				16_000,
+				null,
+				128_000,
+			]);
+		});
+
 		test("an overlay that authors no window keeps the bundled row's tiers", () => {
 			const testSettings = Settings.isolated();
 			cfgCompactionModelThresholds.set(testSettings, { "openai/gpt-5.6-terra": 400_000 });

@@ -107,7 +107,7 @@ function retryReason(variant: Extract<WorkingVariant, { kind: "retry" }>, now: n
 export function workingLabel(spec: WorkingSpec, now: number): string {
 	const variant = spec.variant;
 	if (variant?.kind === "retry") {
-		const attempt = `Retrying · attempt ${variant.attempt} of ${variant.max}`;
+		const attempt = `Retrying · attempt ${variant.attempt}${variant.max ? ` of ${variant.max}` : ""}`;
 		const reason = retryReason(variant, now);
 		return reason ? `${attempt} · ${reason}` : attempt;
 	}
@@ -122,7 +122,7 @@ export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: s
 		variant === undefined || spec.interruptKey === undefined ? "" : ` (${keyLabel(spec.interruptKey)} to cancel)`;
 	if (variant?.kind === "retry") {
 		const remaining = Math.max(0, variant.delayMs - (now - spec.startedAt));
-		const wait = `Retrying (${variant.attempt}/${variant.max}) in ${formatDuration(remaining)}`;
+		const wait = `Retrying (${variant.attempt}${variant.max ? `/${variant.max}` : ""}) in ${formatDuration(remaining)}`;
 		const reason = retryReason(variant, now);
 		return `${reason ? `${wait} · ${reason}` : `${wait}…`}${cancel}`;
 	}

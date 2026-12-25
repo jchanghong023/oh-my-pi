@@ -830,7 +830,7 @@ export function progressRows(
 		const retry = progress.retryState;
 		const remaining = Math.max(0, retry.startedAtMs + retry.delayMs - cx.nowMs);
 		const wait = remaining > 0 ? `in ${formatDuration(remaining)}` : "now";
-		const summary = `retrying ${retry.attempt}/${retry.maxAttempts} ${wait}: ${previewLine(sanitizeText(retry.errorMessage), 60)}`;
+		const summary = `retrying ${retry.attempt}${retry.maxAttempts ? `/${retry.maxAttempts}` : ""} ${wait}: ${previewLine(sanitizeText(retry.errorMessage), 60)}`;
 		lines.push([...cp, hook, seg(" "), seg(summary, "warning")]);
 	} else if (progress.retryFailure && !running) {
 		const failure = progress.retryFailure;

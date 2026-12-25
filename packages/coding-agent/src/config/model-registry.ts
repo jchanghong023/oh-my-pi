@@ -5104,16 +5104,25 @@ export class ModelRegistry {
 	 */
 	fitContextWindow(model: Model<Api>, scope: Settings): Model<Api> {
 		const tiers = this.contextWindowTiers(model);
-		if (!tiers || (model.contextWindow !== tiers.standard && model.contextWindow !== tiers.extended)) return model;
-		const window =
-			isExtendedContextEnabledFromSettings(scope) ||
-			compactionPointReaches(getModelCompactionPointsFromSettings(scope), model, tiers.standard)
-				? tiers.extended
-				: tiers.standard;
-		if (model.contextWindow === window) return model;
+		let window = model.contextWindow;
+		if (tiers && (window === tiers.standard || window === tiers.extended)) {
+			window =
+				isExtendedContextEnabledFromSettings(scope) ||
+				compactionPointReaches(getModelCompactionPointsFromSettings(scope), model, tiers.standard)
+					? tiers.extended
+					: tiers.standard;
+		}
+		if (scope.maxContext !== undefined && (!window || window < 0 || window > scope.maxContext))
+			window = scope.maxContext;
+		if (window === null || model.contextWindow === window) return model;
 		const cached = this.#refittedRows.get(model);
 		if (cached?.contextWindow === window) return cached;
-		const refitted = applyModelOverride(model, { contextWindow: window });
+		const refitted =
+			scope.maxContext === undefined
+				? applyModelOverride(model, { contextWindow: window })
+				: Object.assign(Object.create(Object.getPrototypeOf(model)) as Model<Api>, model, {
+						contextWindow: window,
+					});
 		this.#refittedRows.set(model, refitted);
 		return refitted;
 	}

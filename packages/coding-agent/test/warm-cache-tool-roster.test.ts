@@ -61,6 +61,7 @@ interface TestSession {
 }
 
 interface SessionOptions {
+	piMode?: boolean;
 	beforeAgentStartSystemPrompt?: string[];
 	sessionManager?: SessionManager;
 	/** Runs after a request captured its prompt, before its reply starts. */
@@ -141,6 +142,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		agentKind: options.agentKind,
+		piMode: options.piMode,
 		modelRegistry: {
 			getApiKey: async () => "test-key",
 			find: (provider: string, id: string) =>
@@ -930,6 +932,25 @@ describe("tool roster changes against a warm prompt cache", () => {
 	});
 
 	describe("after a resume, switching models", () => {
+		it.each([true, false])(
+			"does not restore the previous launch's tools or instructions when PI changes to %s",
+			async piMode => {
+				const sessionManager = SessionManager.inMemory();
+				const live = fixture({ sessionManager, piMode: !piMode });
+				await roster(live, BOTH);
+				await live.session.prompt("first");
+				live.session.agent.setModel(SECOND_MODEL);
+				await live.session.prompt("second");
+				const resumed = fixture({ sessionManager, model: SECOND_MODEL, piMode });
+				await roster(resumed, READ);
+				await resumed.session.prompt("resume");
+				resumed.session.agent.setModel(FIRST_MODEL);
+				await resumed.session.prompt("switch back");
+				expect(resumed.wireTools).toEqual([READ, READ]);
+				expect(resumed.systemPrompts).toEqual([["tools:read"], ["tools:read"]]);
+			},
+		);
+
 		it("reuses the persisted head of a model whose cache is still warm", async () => {
 			const sessionManager = SessionManager.inMemory();
 			const live = fixture({ sessionManager });

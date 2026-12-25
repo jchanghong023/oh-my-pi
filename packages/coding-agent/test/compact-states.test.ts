@@ -130,6 +130,12 @@ describe("compact terminal states", () => {
 			expect(omp()).toContain("响应超时");
 			expect(omp()).toContain("Esc 取消");
 		}
+		await dispatch({ type: "auto_retry_start", attempt: 4, maxAttempts: 0, delayMs: 3000, errorMessage: "403" });
+		await refresh();
+		await mark("continuous retry");
+		expect(omp()).toContain("秒后重试 (4)");
+		expect(omp()).toContain("403");
+		setSystemTime(now + 6000);
 		fixture.term.resize(40, 12);
 		await fixture.term.settle();
 		expect(omp()).toContain("Esc 取消");

@@ -119,6 +119,7 @@ import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
+import { kUsageLimitRequestProvider } from "../session/turn-recovery";
 import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../tools/streaming-output";
@@ -2426,30 +2427,32 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	 * 1.5x, and hard-abort {@link BUDGET_STOP_GRACE_REQUESTS} requests later if
 	 * the forced final yield never lands.
 	 */
+	let failedRequests = 0;
 	const evaluateSoftRequestBudget = () => {
 		if (softRequestBudget <= 0 || abortSent) return;
+		const workRequests = progress.requests - failedRequests;
 		const stopThreshold = softRequestBudget * 1.5;
 		if (budgetStopRequested) {
 			// Grace window after the stop: the forced yield needs a request or
 			// two; a child that keeps burning requests instead of yielding is
 			// hard-aborted.
-			if (progress.requests >= stopThreshold + BUDGET_STOP_GRACE_REQUESTS) {
+			if (workRequests >= stopThreshold + BUDGET_STOP_GRACE_REQUESTS) {
 				requestAbort("budget");
 			}
 			return;
 		}
-		if (progress.requests >= stopThreshold) {
+		if (workRequests >= stopThreshold) {
 			requestBudgetStop();
 			return;
 		}
-		if (!softRequestBudgetNotice || budgetSteerSent || progress.requests < softRequestBudget) return;
+		if (!softRequestBudgetNotice || budgetSteerSent || workRequests < softRequestBudget) return;
 		budgetSteerSent = true;
 		const steerSession = activeSession;
 		if (!steerSession) return;
 		// Build the notice now (the count at crossing time), but send behind an
 		// async boundary: a synchronously-throwing send must never take down
 		// event processing (which escalates to terminate).
-		const notice = buildBudgetNotice(progress.requests, softRequestBudget);
+		const notice = buildBudgetNotice(workRequests, softRequestBudget);
 		void Promise.resolve()
 			.then(() => steerSession.sendUserMessage(notice, { deliverAs: "steer", attribution: "agent" }))
 			.catch(err => {
@@ -2760,6 +2763,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				const role = event.message?.role;
 				if (role === "assistant") {
 					assistantStreaming = false;
+					// Aborting at the work limit can emit a synthetic final message before another dispatch.
+					if (
+						budgetStopRequested &&
+						activeSession?.settings.maxContext &&
+						isRecord(event.message) &&
+						event.message.stopReason === "aborted" &&
+						!(kUsageLimitRequestProvider in event.message)
+					)
+						break;
 					// Reasoning and prose end with the response; a call it wrote stays until it runs.
 					if (!streamingCall) setStreaming(undefined);
 					sawAssistantMessage = true;
@@ -2798,6 +2810,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						// ran, so only server work it completed counts.
 						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
 						const failedAttempt = stopReason === "error" || stopReason === "aborted";
+						if (failedAttempt && activeSession?.settings.maxContext && !startedMoreWork && !completedServerWork)
+							failedRequests++;
 						if (!failedAttempt && !startedMoreWork && hasText) awaitingToolReply = false;
 						const didWork = completedServerWork || (startedMoreWork && !(answeringTodoReminder && failedAttempt));
 						if (answeringTodoReminder && !didWork) {
@@ -5895,7 +5909,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
 	const piDefaults = options.piMode === true && agent.tools === undefined;
-	const restrictToolNames = piDefaults || options.restrictToolNames === true;
+	const restrictToolNames = options.piMode === true || options.restrictToolNames === true;
 	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
 
 	// Add tools if specified. Unstructured runs never get `yield`, even when
@@ -6779,7 +6793,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 
 			checkAbort();
 			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>)
-			if (options.autoloadSkills?.length) {
+			if (!options.piMode && options.autoloadSkills?.length) {
 				for (const skill of options.autoloadSkills) {
 					const { message, details } = await buildSkillPromptMessage(skill, { args: "" }, "autoload", session);
 					await session.sendCustomMessage(

@@ -1009,7 +1009,10 @@ export function AgentHub<T extends AgentRecordLike>(
 			const value = [span(sanitizeDisplaySingleLine(current))];
 			if (progress?.retryState)
 				value.push(
-					span(`${SEP}retry ${progress.retryState.attempt}/${progress.retryState.maxAttempts}`, "warning"),
+					span(
+						`${SEP}retry ${progress.retryState.attempt}${progress.retryState.maxAttempts ? `/${progress.retryState.maxAttempts}` : ""}`,
+						"warning",
+					),
 				);
 			facts.push({ k: "Current", v: value });
 		}
@@ -1300,7 +1303,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			task: agentTask(ref, session),
 			current: agentCurrent(ref, session, SEP),
 			retry: progress?.retryState
-				? `retry ${progress.retryState.attempt}/${progress.retryState.maxAttempts}`
+				? `retry ${progress.retryState.attempt}${progress.retryState.maxAttempts ? `/${progress.retryState.maxAttempts}` : ""}`
 				: undefined,
 			metrics,
 			parent: ref.parentId ?? MAIN_AGENT_ID,

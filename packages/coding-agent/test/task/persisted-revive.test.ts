@@ -196,6 +196,8 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 }
 
 interface ReviveOwnerOptions {
+	piMode?: boolean;
+	researchMCP?: AgentSession["researchMCP"];
 	extensionRoots?: () => EffectiveExtensionRoots;
 	preparedExtensions?: readonly PreparedExtension[];
 	/** The root's `allowRestrictedExtensionTools` policy. */
@@ -222,6 +224,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;
 		},
 		preparedExtensions: owner.preparedExtensions,
+		researchMCP: owner.researchMCP,
 		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
 		model: owner.model,
@@ -231,6 +234,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		authStorage: owner.authStorage ?? ({} as never),
 		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
 		settings: owner.settings ?? Settings.isolated(),
+		piMode: owner.piMode,
 		enableLsp: true,
 		eventBus: owner.eventBus,
 	});
@@ -523,9 +527,11 @@ describe("persisted subagent revival", () => {
 	});
 
 	it.each([
-		{ policy: "requirements scout", allowReadOnlyMCP: true },
-		{ policy: "legacy restricted session", allowReadOnlyMCP: undefined },
-	])("cold-revives a $policy with only authorized MCP tools", async ({ allowReadOnlyMCP }) => {
+		{ policy: "requirements scout", allowReadOnlyMCP: true, piMode: false },
+		{ policy: "legacy restricted session", allowReadOnlyMCP: undefined, piMode: false },
+		{ policy: "PI requirements scan", allowReadOnlyMCP: true, piMode: true },
+		{ policy: "PI scan with MCP disabled", allowReadOnlyMCP: true, piMode: true, disabled: true },
+	])("cold-revives a $policy with only authorized MCP tools", async ({ allowReadOnlyMCP, piMode, disabled }) => {
 		const mcpTool = (name: string, mcpReadOnlyHint?: boolean): CustomTool => ({
 			name: `mcp__knowledge_${name}`,
 			label: `knowledge/${name}`,
@@ -541,27 +547,33 @@ describe("persisted subagent revival", () => {
 		});
 		const lookup = mcpTool("lookup", true);
 		const denied = [mcpTool("update", false), mcpTool("read_notes")];
-		MCPManager.setInstance(fakeMcpManager(() => [lookup, ...denied]));
-		const { revive } = await realReviver(makeTempDir(), {
-			agent: "scout",
-			modelRole: "default",
-			restrictToolNames: true,
-			...(allowReadOnlyMCP ? { allowReadOnlyMCP } : {}),
-			// Current annotations win over saved names, including a newly available lookup.
-			tools: ["read", "yield", ...denied.map(tool => tool.name), ...(allowReadOnlyMCP ? [] : [lookup.name])],
-		});
+		const manager = fakeMcpManager(() => [lookup, ...denied]);
+		MCPManager.setInstance(piMode ? fakeMcpManager(() => [mcpTool("other_session", true)]) : manager);
+		const { revive } = await realReviver(
+			makeTempDir(),
+			{
+				agent: piMode ? "scan" : "scout",
+				modelRole: "default",
+				restrictToolNames: true,
+				...(allowReadOnlyMCP ? { allowReadOnlyMCP } : {}),
+				// Current annotations win over saved names, including a newly available lookup.
+				tools: ["read", "yield", ...denied.map(tool => tool.name), ...(allowReadOnlyMCP ? [] : [lookup.name])],
+			},
+			{ piMode, researchMCP: piMode && !disabled ? async () => manager : undefined },
+		);
 
 		const revived = await revive();
 		const enabled = revived.getEnabledToolNames();
-		expect(enabled.filter(name => name.startsWith("mcp__"))).toEqual(allowReadOnlyMCP ? [lookup.name] : []);
+		const authorized = allowReadOnlyMCP && !disabled;
+		expect(enabled.filter(name => name.startsWith("mcp__"))).toEqual(authorized ? [lookup.name] : []);
 		expect(revived.getActiveToolNames()).toEqual(
-			expect.arrayContaining(allowReadOnlyMCP ? ["read", "yield", lookup.name] : ["read", "yield"]),
+			expect.arrayContaining(authorized ? ["read", "yield", lookup.name] : ["read", "yield"]),
 		);
 		for (const name of ["write", "edit", "bash"]) expect(enabled).not.toContain(name);
 		for (const tool of denied) expect(revived.getToolByName(tool.name)).toBeUndefined();
 
 		const restoredLookup = revived.getToolByName(lookup.name);
-		if (!allowReadOnlyMCP) {
+		if (!authorized) {
 			expect(restoredLookup).toBeUndefined();
 			return;
 		}

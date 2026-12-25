@@ -405,12 +405,32 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getActiveToolNames()).not.toContain("think");
 	});
 
-	it("rejects a --pi root session whose structured result would add a seventh tool", async () => {
+	it.each([true, false])("honors browser.enabled=%s in PI eval without exposing optional preludes", async enabled => {
+		const session = await open({
+			piMode: true,
+			restrictToolNames: true,
+			toolNames: ["read", "bash", "edit", "write", "task", "wait", "eval"],
+			settings: Settings.isolated({
+				"browser.enabled": enabled,
+				"eval.js": true,
+				"eval.py": false,
+				"archive.enabled": true,
+			}),
+		});
+		expect(session.getAdvertisedEvalPreludes().map(prelude => prelude.name)).toEqual(enabled ? ["browser"] : []);
+		const result = await session.getToolByName("eval")!.execute("pi-eval-browser", {
+			language: "js",
+			code: 'print(typeof browser === "undefined" ? "absent" : typeof browser.open)',
+		});
+		expect(toolResultText(result).split("\n").at(-1)).toBe(enabled ? "function" : "absent");
+	});
+
+	it("rejects a --pi root session whose structured result would add an eighth tool", async () => {
 		await expect(
 			open({
 				piMode: true,
 				restrictToolNames: true,
-				toolNames: ["read", "bash", "edit", "write", "task", "wait"],
+				toolNames: ["read", "bash", "edit", "write", "task", "wait", "eval"],
 				requireYieldTool: true,
 				outputSchema: { type: "object" },
 			}),

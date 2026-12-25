@@ -42,7 +42,7 @@ export async function uninstallVibeMode(
 	let killed = 0;
 	// A queued input must not restart until both the workers and the mode tools are gone.
 	await session.withQueueDrainPaused(async () => {
-		if (session.isStreaming) await session.abort();
+		if (session.isStreaming || (session.settings.maxContext && session.isRetrying)) await session.abort();
 		killed = await VibeSessionRegistry.global().killAll(parent, scope);
 		await session.deactivateVibeTools(previousTools);
 		await session.setVibeModeState(undefined);

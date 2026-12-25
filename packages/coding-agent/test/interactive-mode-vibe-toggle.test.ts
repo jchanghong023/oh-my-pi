@@ -5,9 +5,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
@@ -17,6 +19,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -25,6 +28,7 @@ import { convertToLlm, VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-codin
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { VibeToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
@@ -58,6 +62,9 @@ const toolConfig = (tools: string[], builtIns = tools): Partial<AgentSessionConf
 
 const vibeEntryCount = (manager: SessionManager): number =>
 	manager.getEntries().filter(entry => entry.type === "mode_change" && entry.mode === "vibe").length;
+
+const piTools = ["bash", "edit", "eval", "read", "task", "wait", "write"];
+const piRequirementsTools = ["edit", "read", "write", ...VIBE_TOOL_NAMES].toSorted();
 
 /** Drain the microtasks in which an unguarded schedule would act. */
 async function ticks(): Promise<void> {
@@ -152,6 +159,41 @@ describe("InteractiveMode vibe mode toggle", () => {
 		});
 		const term = createModeTerminal();
 		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, new EventBus(), term.frame);
+		const fixture = { session, mode, term };
+		fixtures.push(fixture);
+		return fixture;
+	}
+
+	async function openPiMode(
+		kit: LeanSessionKit,
+		sessionManager = SessionManager.create(h.dir, h.dir),
+		flags: string[] = [],
+		mcpOptions: { mcpManager?: MCPManager; enableMCP?: boolean } = {},
+	): Promise<Fixture> {
+		const settings = Settings.isolated({
+			"startup.quiet": true,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"tools.approvalMode": "yolo",
+		});
+		const args = parseArgs(["--pi", "--cwd", h.dir, ...flags]);
+		if (args.maxContext !== undefined) settings.maxContext = args.maxContext;
+		const options = await buildSessionOptions(args, [], undefined, kit.modelRegistry, settings);
+		const eventBus = new EventBus();
+		const session = await kit.start({
+			...options,
+			...mcpOptions,
+			bindProcessState: false,
+			eventBus,
+			settings,
+			sessionManager,
+		});
+		session.agent.streamFn = (...args) => {
+			if (!streamFn) throw new Error("No test stream configured");
+			return streamFn(...args);
+		};
+		const term = createModeTerminal();
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
 		const fixture = { session, mode, term };
 		fixtures.push(fixture);
 		return fixture;
@@ -886,48 +928,234 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(restored.session.getVibeModeState()).toBeUndefined();
 	});
 
-	it("keeps the six --pi tools while restoring and toggling a saved ordinary Vibe mode", async () => {
-		const target = openMode(["read", "todo"]);
-		const file = await persistVibe(target, ["read"]);
-		await close(target);
-		await using kit = new LeanSessionKit("pi-vibe-resume-");
-		const settings = Settings.isolated({ "startup.quiet": true });
-		const eventBus = new EventBus();
-		const options = await buildSessionOptions(
-			parseArgs(["--pi", "--cwd", h.dir]),
-			[],
-			undefined,
-			kit.modelRegistry,
-			settings,
-		);
-		const session = await kit.start({
-			...options,
-			bindProcessState: false,
-			eventBus,
-			settings,
-			sessionManager: await SessionManager.open(file, h.dir),
+	it.each(["vibe", "team", "solution"] as const)(
+		"keeps the seven --pi tools when restoring or toggling /%s",
+		async command => {
+			const target = openMode(["read", "todo"]);
+			const workModeId = command === "vibe" ? undefined : command;
+			const file = await persistVibe(target, ["read"], workModeId);
+			await close(target);
+			await using kit = new LeanSessionKit("pi-vibe-resume-");
+			const fixture = await openPiMode(kit, await SessionManager.open(file, h.dir));
+			const { session, mode } = fixture;
+			try {
+				await mode.init({ suppressWelcomeIntro: true });
+				expect(session.getActiveToolNames().toSorted()).toEqual(piTools);
+				expect(session.getVibeModeState()).toBeUndefined();
+
+				const warning = vi.spyOn(mode, "showWarning");
+				await submitCommand(`/${command}`, mode);
+				expect(warning).toHaveBeenCalledWith(`/${command} is unavailable in a --pi session.`);
+				expect(session.getActiveToolNames().toSorted()).toEqual(piTools);
+				expect(session.sessionManager.buildSessionContext().mode).toBe("vibe");
+			} finally {
+				await close(fixture);
+			}
+
+			await h.mode.init({ suppressWelcomeIntro: true });
+			expect(await h.session.switchSession(file)).toBe(true);
+			expect(h.session.getVibeModeState()).toEqual(workModeId ? { enabled: true, workModeId } : { enabled: true });
+		},
+	);
+
+	it("submits a PI Requirements task once, then restores and exits using the ordinary launch tools", async () => {
+		await using kit = new LeanSessionKit("pi-requirements-", { keys: ["openai"] });
+		const manager = new MCPManager(h.dir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
+		const fixture = await openPiMode(kit, undefined, ["--max-context", "30k"], {
+			mcpManager: manager,
+			enableMCP: true,
 		});
-		const term = createModeTerminal();
-		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
-		const fixture = { session, mode, term };
-		fixtures.push(fixture);
+		const { mode, session } = fixture;
+		const { calls } = scriptStream();
+		const task = "Investigate access requirements";
+		let file: string;
 		try {
 			await mode.init({ suppressWelcomeIntro: true });
-			const tools = ["bash", "edit", "read", "task", "wait", "write"];
-			expect(session.getActiveToolNames().toSorted()).toEqual(tools);
-			expect(session.getVibeModeState()).toBeUndefined();
+			expect(session.getActiveToolNames().toSorted()).toEqual(piTools);
+			const pending = mode.getUserInput();
+			await submitCommand(`/requirements ${task}`, mode);
+			expect(mode.onInputCallback).toBeUndefined();
+			const input = await pending;
+			expect(input.text).toBe(task);
+			expect(mode.markPendingSubmissionStarted(input)).toBe(true);
+			try {
+				await session.prompt(input.text, { streamingBehavior: input.streamingBehavior ?? "followUp" });
+			} finally {
+				mode.finishPendingSubmission(input);
+			}
+			await session.waitForIdle();
+			expect(calls).toHaveLength(1);
+			expect(calls[0]!.tools.toSorted()).toEqual(piRequirementsTools);
+			const submitted = calls[0]!.messages.filter(message => message.role === "user");
+			expect(submitted).toHaveLength(1);
+			expect(submitted[0]?.content).toContainEqual({ type: "text", text: task });
 
-			await submitCommand("/vibe", mode);
-			await term.waitFor(rows => rows.some(row => row.includes("unavailable in a --pi session")));
-			expect(session.getActiveToolNames().toSorted()).toEqual(tools);
-			expect(session.sessionManager.buildSessionContext().mode).toBe("vibe");
+			await session.refreshMCPTools([
+				{
+					name: "mcp__knowledge_lookup",
+					label: "Knowledge lookup",
+					description: "Look up knowledge base entries",
+					parameters: type({}),
+					mcpServerName: "knowledge",
+					mcpToolName: "lookup",
+					mcpReadOnlyHint: true,
+					async execute() {
+						return { content: [{ type: "text", text: "Knowledge evidence" }] };
+					},
+				},
+			]);
+			expect(session.getActiveToolNames().toSorted()).toEqual(piRequirementsTools);
+			await expect(session.getToolByName("read")!.execute("deny-resources", { path: "mcp://" })).rejects.toThrow(
+				"No MCP manager available",
+			);
+
+			const disallowed = path.join(h.dir, "outside-requirements.md");
+			await expect(
+				session.getToolByName("write")!.execute("deny-pi-write", { path: disallowed, content: "not allowed" }),
+			).rejects.toThrow("Requirements mode:");
+			expect(await Bun.file(disallowed).exists()).toBe(false);
+			await session.sessionManager.ensureOnDisk();
+			file = session.sessionFile!;
 		} finally {
 			await close(fixture);
 		}
 
-		await h.mode.init({ suppressWelcomeIntro: true });
-		expect(await h.session.switchSession(file)).toBe(true);
-		expect(h.session.getVibeModeState()).toEqual({ enabled: true });
+		const ordinaryTools = ["grep", "read"];
+		const ordinary = openMode(ordinaryTools);
+		ordinary.session.agent.streamFn = session.agent.streamFn;
+		await ordinary.session.setActiveToolsByName(ordinaryTools);
+		await ordinary.mode.init({ suppressWelcomeIntro: true });
+		expect(await ordinary.session.switchSession(file, { keepModel: true })).toBe(true);
+		expect(ordinary.session.getVibeModeState()).toEqual({ enabled: true, workModeId: "requirements" });
+		expect(ordinary.session.getActiveToolNames().toSorted()).toEqual(piRequirementsTools);
+
+		await submitCommand("/requirements", ordinary.mode);
+		expect(ordinary.session.getVibeModeState()).toBeUndefined();
+		expect(ordinary.session.getActiveToolNames().toSorted()).toEqual(ordinaryTools);
+		expect(ordinary.session.settings.maxContext).toBeUndefined();
+		expect(calls).toHaveLength(1);
+	});
+
+	it("resumes ordinary Requirements in PI and restores this launch's tools and window on exit", async () => {
+		const target = openMode(["read", "todo"]);
+		const file = await persistVibe(target, ["read"], "requirements");
+		target.session.sessionManager.appendMessage({
+			role: "user",
+			content: "Earlier interview task",
+			timestamp: Date.now(),
+		});
+		target.session.sessionManager.appendMessage(createAssistantMessage("Earlier interview reply"));
+		await close(target);
+		await using kit = new LeanSessionKit("pi-requirements-resume-", { keys: ["openai"] });
+		const fixture = await openPiMode(kit, await SessionManager.open(file, h.dir), ["--max-context", "30k"]);
+		const { mode, session } = fixture;
+		const { calls } = scriptStream();
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			expect(session.getVibeModeState()).toEqual({ enabled: true, workModeId: "requirements" });
+			expect(session.getActiveToolNames().toSorted()).toEqual(piRequirementsTools);
+			expect(calls).toEqual([]);
+
+			await submitCommand("/requirements", mode);
+			expect(session.getVibeModeState()).toBeUndefined();
+			await session.prompt("Continue outside Requirements.");
+			expect(calls).toHaveLength(1);
+			expect(calls[0]!.tools.toSorted()).toEqual(piTools);
+			expect(session.getContextUsage()?.contextWindow).toBe(30_000);
+		} finally {
+			await close(fixture);
+		}
+	});
+
+	it.each(["enter", "exit"] as const)("cancels a pending PI retry when users %s Requirements", async transition => {
+		await using kit = new LeanSessionKit("pi-requirements-retry-", { keys: ["openai"] });
+		const manager = new MCPManager(h.dir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
+		const fixture = await openPiMode(kit, undefined, ["--max-context", "30k"], {
+			mcpManager: manager,
+			enableMCP: false,
+		});
+		const { mode, session } = fixture;
+		const provider = createMockModel({
+			responses: [{ stopReason: "error", errorMessage: "HTTP 403 Forbidden" }],
+			handler: { content: ["Done"] },
+		});
+		streamFn = provider.stream;
+		const workerStarted = Promise.withResolvers<void>();
+		const workerRelease = Promise.withResolvers<void>();
+		const waiting = Promise.withResolvers<AbortSignal>();
+		const release = Promise.withResolvers<void>();
+		let retryStarted = false;
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStarted = true;
+		});
+		const wait = scheduler.wait.bind(scheduler);
+		using _clock = vi.spyOn(scheduler, "wait").mockImplementation(async (delay, options) => {
+			const signal = options?.signal;
+			if (!retryStarted || !signal) return wait(delay, options);
+			waiting.resolve(signal);
+			const abort = () => release.resolve();
+			signal.addEventListener("abort", abort, { once: true });
+			try {
+				if (!signal.aborted) await release.promise;
+				signal.throwIfAborted();
+			} finally {
+				signal.removeEventListener("abort", abort);
+			}
+		});
+		using runScan = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
+			const signal = options.signal;
+			const abort = () => workerRelease.resolve();
+			signal?.addEventListener("abort", abort, { once: true });
+			workerStarted.resolve();
+			try {
+				if (!signal?.aborted) await workerRelease.promise;
+				return finishedVibeRun(options);
+			} finally {
+				signal?.removeEventListener("abort", abort);
+			}
+		});
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			if (transition === "exit") await submitCommand("/requirements", mode);
+			expect(provider.calls).toHaveLength(0);
+			const oldPrompt = session.prompt("Old task");
+			const signal = await waiting.promise;
+			retryStarted = false;
+			// A worker already running at agent_end owns the wake instead of the retry.
+			let worker: VibeToolDetails["spawned"];
+			if (transition === "exit") {
+				const spawned = await session.getToolByName("vibe_spawn")!.execute("scan", {
+					cli: "scan",
+					prompt: "Check access policy.",
+				});
+				worker = (spawned.details as VibeToolDetails).spawned;
+				if (!worker) throw new Error("Expected a Requirements scan");
+				await workerStarted.promise;
+				expect(runScan.mock.calls[0]?.[0].mcpManager).toBeUndefined();
+			}
+
+			await submitCommand("/requirements", mode);
+			expect(signal.aborted).toBe(true);
+			await oldPrompt;
+			await session.waitForIdle();
+			expect(provider.calls).toHaveLength(1);
+			if (worker) {
+				expect(session.asyncJobManager?.getJob(worker.jobId)?.status).toBe("cancelled");
+				expect(runScan).toHaveBeenCalledTimes(1);
+			}
+
+			await session.prompt("New task after switching modes");
+			expect(provider.calls).toHaveLength(2);
+			expect(provider.calls[1]!.context.tools?.map(tool => tool.name).toSorted()).toEqual(
+				transition === "enter" ? piRequirementsTools : piTools,
+			);
+			expect(session.getContextUsage()?.contextWindow).toBe(30_000);
+		} finally {
+			unsubscribe();
+			release.resolve();
+			workerRelease.resolve();
+			await close(fixture);
+		}
 	});
 
 	it("still enters and restores plain /vibe in a restricted tool session", async () => {

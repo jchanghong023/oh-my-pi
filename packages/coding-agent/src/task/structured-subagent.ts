@@ -776,7 +776,7 @@ function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
  */
 async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefinition): Promise<void> {
 	const names = agent.autoloadSkills;
-	if (!names?.length || !session.refreshSkills) return;
+	if (session.piMode || !names?.length || !session.refreshSkills) return;
 	const known = new Set((session.skills ?? []).map(skill => skill.name));
 	if (names.every(name => known.has(name))) return;
 	await session.refreshSkills();
@@ -788,9 +788,12 @@ function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
 	const skills = (session.skills ?? []).map(skill =>
 		hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
 	);
-	const autoloadSkills = agent.autoloadSkills?.length
-		? agent.autoloadSkills.map(name => skills.find(skill => skill.name === name)).filter(skill => skill !== undefined)
-		: [];
+	const autoloadSkills =
+		!session.piMode && agent.autoloadSkills?.length
+			? agent.autoloadSkills
+					.map(name => skills.find(skill => skill.name === name))
+					.filter(skill => skill !== undefined)
+			: [];
 	return { skills, autoloadSkills };
 }
 

@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
 import { type } from "@oh-my-pi/omptype";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -11,7 +10,7 @@ import { type CustomTool, createAgentSession, type ExtensionFactory } from "@oh-
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 // `--no-tools` must give the model exactly the `--tools` names. It used to clear
@@ -94,54 +93,47 @@ describe("--no-tools", () => {
 		for (const absent of ["manage_skill", "long-term memory", "report_issue"]) expect(prompt).not.toContain(absent);
 	});
 
-	it.each(["--extension", "-e", "--hook"])("keeps the explicit --no-tools conflict with %s", flag => {
-		for (const args of [
-			["--no-tools", flag, "./ext.ts"],
-			[flag, "./ext.ts", "--no-tools"],
+	it.each(["--extension", "-e", "--trusted-extension", "--hook"])(
+		"keeps the explicit --no-tools conflict with %s",
+		flag => {
+			for (const args of [
+				["--no-tools", flag, import.meta.path],
+				[flag, import.meta.path, "--no-tools"],
+			]) {
+				expect(() => parseArgs(args)).toThrow(CliUsageError);
+			}
+		},
+	);
+
+	it("applies PI and the context limit independently to each continued launch", async () => {
+		const cwd = tempDir.path();
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		const continued = SessionManager.inMemory(cwd);
+		continued.appendMessage({ role: "user", content: "Earlier conversation", timestamp: 1 });
+		for (const { argv, pi, limit } of [
+			{ argv: ["--pi", "--max-context", "64K"], pi: true, limit: 64_000 },
+			{ argv: [], pi: undefined, limit: undefined },
+			{ argv: ["--pi"], pi: true, limit: undefined },
+			{ argv: ["--max-context", "30k"], pi: undefined, limit: 30_000 },
 		]) {
-			expect(() => parseArgs(args)).toThrow(CliUsageError);
-		}
-	});
-
-	it("--pi keeps context files, rules, skills and APPEND_SYSTEM.md like a normal launch", async () => {
-		const piDir = await TempDir.create("cli-pi-");
-		const originalProjectDir = process.cwd();
-		try {
-			await fs.mkdir(piDir.join(".omp"), { recursive: true });
-			await fs.writeFile(piDir.join("AGENTS.md"), "# Project instructions\n");
-			await fs.writeFile(piDir.join(".omp", "APPEND_SYSTEM.md"), "appended text\n");
-			setProjectDir(piDir.path());
 			const settings = Settings.isolated({});
-			const modelRegistry = new ModelRegistry(authStorage, piDir.join("models.yml"));
-			const warn = () => {};
-
-			const piOptions = await buildSessionOptions(
-				parseArgs(["--pi", "--cwd", piDir.path()]),
+			const options = await buildSessionOptions(
+				parseArgs(["-c", "--cwd", cwd, ...argv]),
 				[],
-				undefined,
+				continued,
 				modelRegistry,
 				settings,
-				warn,
+				() => {},
 			);
-			expect(piOptions.systemPrompt).toBeUndefined();
-			expect(piOptions.appendSystemPrompt).toContain("appended text");
-			expect(piOptions.toolNames).toEqual(["read", "bash", "edit", "write", "task", "wait"]);
-			expect(piOptions.restrictToolNames).toBe(true);
-
-			// Control: the same launch without --pi uses the same prompt inputs.
-			const plain = await buildSessionOptions(
-				parseArgs(["--cwd", piDir.path()]),
-				[],
-				undefined,
-				modelRegistry,
-				settings,
-				warn,
-			);
-			expect(plain.appendSystemPrompt).toBe(piOptions.appendSystemPrompt);
-			expect(plain.customSystemPrompt).toBeUndefined();
-		} finally {
-			setProjectDir(originalProjectDir);
-			await piDir.remove();
+			expect(settings.maxContext).toBe(limit);
+			expect(options.piMode).toBe(pi);
+			if (pi) {
+				expect(options.customSystemPrompt).toContain("You are a coding assistant in OMP.");
+				expect(options.toolNames).toEqual(["read", "bash", "edit", "write", "task", "wait", "eval"]);
+			} else {
+				expect(options.customSystemPrompt).toBeUndefined();
+				expect(options.toolNames).toBeUndefined();
+			}
 		}
 	});
 });

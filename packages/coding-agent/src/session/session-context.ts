@@ -43,6 +43,7 @@ import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from 
 import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
 import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
+import { clipUserText } from "./context-limit";
 import {
 	type CompactionEntry,
 	type CustomMessageEntry,
@@ -337,6 +338,7 @@ function retainedUserTextBlock(
 	start: number,
 	end: number,
 	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
+	currentRequestOnly = false,
 ): TextContent | undefined {
 	const kept: string[] = [];
 	let remaining = maxTokens;
@@ -349,7 +351,12 @@ function retainedUserTextBlock(
 				: entry.type === "custom_message"
 					? customMessageEntryMessage(entry)
 					: undefined;
-		const text = message ? userWrittenText(message)?.trim() : undefined;
+		if (!message) continue;
+		// A worker's initial assignment is a real request attributed to its parent.
+		const text =
+			currentRequestOnly && message.role === "user" && !message.synthetic
+				? textContent(message.content, "\n").trim()
+				: userWrittenText(message)?.trim();
 		if (!text) continue;
 		if (remaining <= 0) {
 			truncated = true;
@@ -364,7 +371,9 @@ function retainedUserTextBlock(
 		// Cut at the budget, never inside a surrogate pair.
 		const cut = remaining * 4;
 		const unit = text.charCodeAt(cut - 1);
-		kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
+		kept.push(
+			currentRequestOnly ? clipUserText(text, cut) : text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut),
+		);
 		remaining = 0;
 		truncated = true;
 	}
@@ -382,6 +391,7 @@ export function pendingRetainedPromptsBlock(
 	path: readonly SessionEntry[],
 	firstKeptEntryId: string,
 	maxTokens?: number,
+	currentRequestOnly = false,
 ): TextContent | undefined {
 	let start = 0;
 	let end = path.length;
@@ -389,8 +399,13 @@ export function pendingRetainedPromptsBlock(
 		const entry = path[i];
 		if (entry.type === "reset_boundary") start = i + 1;
 		else if (entry.id === firstKeptEntryId) end = i;
+		// Scan the kept tail too: a newer assignment there supersedes the entire old request.
+		if (currentRequestOnly && isRolloverRequestEntry(entry) && !isRolloverInterjection(entry)) {
+			if (entry.type === "message" && entry.message.role === "user" && entry.message.synthetic) continue;
+			start = i;
+		}
 	}
-	return retainedUserTextBlock(path, start, Math.max(start, end), maxTokens);
+	return retainedUserTextBlock(path, start, Math.max(start, end), maxTokens, currentRequestOnly);
 }
 
 /** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */

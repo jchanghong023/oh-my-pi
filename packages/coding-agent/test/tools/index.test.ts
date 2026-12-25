@@ -57,12 +57,14 @@ describe("createTools", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("creates the six --pi tools without communication tools", async () => {
-		const requested = ["read", "bash", "edit", "write", "task", "wait"];
-		const names = await toolNames({ restrictToolNames: true }, {}, requested);
-		expect(new Set(names)).toEqual(new Set(requested));
-		expect(names).not.toContain("ask");
-		expect(names).not.toContain("vibe_spawn");
+	it("creates exactly the seven --pi tools even when communication tools are available", async () => {
+		const requested = ["read", "bash", "edit", "write", "task", "wait", "eval"];
+		const names = await toolNames(
+			{ piMode: true, restrictToolNames: true, hasUI: true },
+			{ "ask.enabled": true, "eval.js": true, "eval.py": false },
+			requested,
+		);
+		expect(names.toSorted()).toEqual(requested.toSorted());
 	});
 
 	it("creates all builtin tools by default", async () => {

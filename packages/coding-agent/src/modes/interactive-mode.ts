@@ -5357,7 +5357,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		const persistedWorkModeId = sessionContext.mode === "vibe" ? sessionContext.modeData?.workModeId : undefined;
 		const workModeId = parseWorkModeId(persistedWorkModeId);
 		const unsupportedWorkMode = persistedWorkModeId !== undefined && workModeId === undefined;
-		const restrictedWorkMode = this.session.piMode || (workModeId !== undefined && this.session.restrictToolNames);
+		const restrictedWorkMode = this.session.piMode
+			? workModeId !== "requirements"
+			: workModeId !== undefined && this.session.restrictToolNames;
 		const restoresVibe = sessionContext.mode === "vibe" && !unsupportedWorkMode && !restrictedWorkMode;
 		const vibeSession = vibeParentSession(this.session);
 		const vibeRegistry = VibeSessionRegistry.global();
@@ -5425,7 +5427,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					persistModeChange: false,
 					workModeId,
 					previousTools:
-						workModeId !== undefined || vibeToolsetLostToTeardown
+						!this.session.piMode && (workModeId !== undefined || vibeToolsetLostToTeardown)
 							? readPersistedToolNames(sessionContext.modeData?.previousTools)
 							: undefined,
 				});
@@ -6417,7 +6419,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Exit goal mode first.");
 			return false;
 		}
-		if (this.session.piMode || (workModeId !== undefined && this.session.restrictToolNames)) {
+		if (
+			this.session.piMode
+				? workModeId !== "requirements"
+				: workModeId !== undefined && this.session.restrictToolNames
+		) {
 			this.showWarning(
 				`/${workModeId ?? "vibe"} is unavailable in a ${this.session.piMode ? "--pi" : "--no-tools"} session.`,
 			);
@@ -6527,7 +6533,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#updateVibeModeStatus();
 			if (options?.persistModeChange !== false) {
 				this.sessionManager.appendModeChange("vibe", {
-					previousTools,
+					...(!this.session.piMode && { previousTools }),
 					...(workModeId ? { workModeId } : {}),
 				});
 			}
@@ -6542,7 +6548,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// before it can retain its tool snapshot, and release queued user input on the new roster.
 		const entry = isDocumentWorkMode(workModeId)
 			? this.session.withQueueDrainPaused(async () => {
-					if (this.session.isStreaming) await this.session.abort();
+					if (this.session.isStreaming || (this.session.settings.maxContext && this.session.isRetrying))
+						await this.session.abort();
 					await activate();
 				})
 			: activate();

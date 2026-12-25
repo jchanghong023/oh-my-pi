@@ -387,6 +387,8 @@ export interface AgentPromptOptions {
 /** Controls a continuation without changing the model or the session's configured reasoning level. */
 export interface AgentContinueOptions {
 	queuedOnly?: boolean;
+	/** Retry a report dispatch without reopening the tool loop. */
+	reportOnly?: boolean;
 	/** Apply to the first model dispatch only, and only if it still targets this model. */
 	firstRequestEffort?: { model: Model; effort: Effort };
 }
@@ -485,7 +487,7 @@ export class Agent {
 	#followUpMode: "all" | "one-at-a-time";
 	#interruptMode: "immediate" | "wait";
 	#sessionId?: string;
-	#deadline?: number;
+	readonly deadline?: number;
 	#promptCacheKey?: string;
 	#metadata?: Record<string, unknown>;
 	#metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
@@ -625,7 +627,7 @@ export class Agent {
 		this.#interruptMode = opts.interruptMode || "immediate";
 		this.streamFn = opts.streamFn || streamSimple;
 		this.#sessionId = opts.sessionId;
-		this.#deadline = opts.deadline;
+		this.deadline = opts.deadline;
 		this.#promptCacheKey = opts.promptCacheKey;
 		this.#providerSessionState = opts.providerSessionState;
 		if (opts.sentToolDefinitions) this.#sentToolDefinitions = opts.sentToolDefinitions;
@@ -2299,8 +2301,8 @@ export class Agent {
 		const signals: AbortSignal[] = [];
 		if (this.#abortController) signals.push(this.#abortController.signal);
 		if (signal) signals.push(signal);
-		if (this.#deadline !== undefined) {
-			const delay = this.#deadline - Date.now();
+		if (this.deadline !== undefined) {
+			const delay = this.deadline - Date.now();
 			if (delay <= 0) {
 				const controller = new AbortController();
 				controller.abort(new DOMException("Deadline exceeded", "TimeoutError"));
@@ -2549,7 +2551,7 @@ export class Agent {
 			interruptMode: this.#interruptMode,
 			detachSignal: detachController.signal,
 			sessionId: this.#sessionId,
-			deadline: this.#deadline,
+			deadline: this.deadline,
 			// Read at each model call: a host that commits a model switch in a before-model-call hook
 			// drops a key the switched request no longer shares before that request goes out.
 			get promptCacheKey() {

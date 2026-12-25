@@ -4,6 +4,8 @@
 
 ### Breaking Changes
 
+- `--pi` 增加 `eval`，可按浏览器设置操作 Tern；技能改为仅手动调用，不加载扩展和钩子。支持 `/requirements`，需求模式下不开放浏览器。
+
 - On Windows, use `/login` → **Ascend** to save your API key. `ASCEND_API_KEY` is no longer read. The model picker follows your account’s OpenAI-compatible catalog and supports images on all Qwen models.
 - Same-name skills now have one entry: bundled skills win, then project `.omp`, active profile, default user, Codex, and other sources. Named profiles also load default user skills. Source-prefixed aliases are no longer created.
 - CodeAgent uses `/login` → **CodeAgent** with your employee ID, not Windows registry credentials. If you used `codeagent-local`, sign in again and select `codeagent/deepseek-v4.1-flash-1017`.
@@ -27,6 +29,7 @@
 
 ### Added
 
+- `--max-context 30k` 将本次主、子会话的上下文限制在 30000 token 以内。任务中途自动生成文字摘要或交接文档后，优先在剩余空间内保留本轮用户要求。模型服务报错时自动缩减请求并等待恢复，可随时停止；可单独使用或与 `--pi` 组合。
 - 未设置 `OMP_OFFLINE` 时，主会话当天首次实际发送消息后，OMP 异步向固定内网 CodeAgent 中心上报本人登录工号、软件名称和版本，用于累计使用天数；不上传对话，实名汇总仅在中心本机可见。设置 `OMP_OFFLINE`（包括 `0` 或空值）即停用统计，单独传 `--offline` 不影响统计。
 - On Windows, asking OMP to open a site in the default Edge or Chrome can now enable remote debugging and accept that connection's prompt in one call. With computer use off, OMP reuses an existing connection or explains how to proceed.
 
@@ -135,6 +138,8 @@
 
 ### Fixed
 
+- `--pi` 手动调用技能后可读取该技能的附属文件；恢复需求模式的查证工作者时仍按本次启动的只读知识库权限运行。
+- `--max-context` 自动压缩改用其他方式成功后不再误裁剪下一次请求；持续重试中遇到新错误时仍可按配置切换模型。
 - On Windows, `bun run devNoRust` skips project launchers in `node_modules` and uses the installed OMP executable’s native addon even when several builds share a release version.
 - On Windows, automatic remote-debugging confirmation works when the default Edge or Chrome browser opens its prompt while another app has keyboard focus.
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.

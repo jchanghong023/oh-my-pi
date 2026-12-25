@@ -8,6 +8,7 @@
  */
 
 import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../config/service-tier";
+import { parseContextLimit } from "../config/compaction-threshold";
 import { parseMaxFps } from "../config/frame-rate";
 import { parseMotionMode } from "../config/motion-presets";
 import { parseSpinnerInterval } from "../config/spinner-interval";
@@ -223,6 +224,11 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		return value.trim();
 	}),
 	"--max-time": assign("maxTime", parseMaxTimeSeconds),
+	"--max-context": assign("maxContext", value => {
+		const limit = parseContextLimit(value);
+		if (!limit) throw new CliUsageError("--max-context requires a positive integer token limit (e.g. 30000 or 30k)");
+		return limit;
+	}),
 	"--warn-cost": assign("warnCost", parseCostUsd),
 	"--max-cost": assign("maxCost", parseCostUsd),
 	"--service-tier": assign("serviceTier", value => {

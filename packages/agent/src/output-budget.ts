@@ -156,7 +156,7 @@ function countContextTokens(context: Context, tokenizer: Tokenizer): number {
 }
 
 /** System prompt and tool schemas: the request prefix outside `messages`. */
-function countFramingTokens(context: Context, tokenizer: Tokenizer): number {
+export function countFramingTokens(context: Context, tokenizer: Tokenizer): number {
 	const { systemPrompt, tools, inactiveTools } = context;
 	return (
 		countFraming(systemPrompt, tokenizer, () => [...(systemPrompt ?? [])]) +
