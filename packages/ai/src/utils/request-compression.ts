@@ -27,11 +27,8 @@ export const MIN_COMPRESSED_BODY_BYTES = 1024;
  */
 const GZIP_LEVEL = 6;
 
-/**
- * Measured on real 1–2 MB transcripts: smaller than gzip-6 at about a quarter
- * of its CPU; higher levels triple the cost for ~1pp.
- */
-const ZSTD_LEVEL = 3;
+// Favor smaller uploads over compression speed for long transcripts.
+const ZSTD_LEVEL = 22;
 
 /**
  * `<origin> <encoding>` pairs a host has rejected. Latched per host and

@@ -8,6 +8,7 @@
 
 ### Changed
 
+- HTTP requests that use Zstd now use level 22 to reduce upload size at the cost of more CPU time.
 - Debug logs now show the previous and next credential numbers when a model retries with a different saved login.
 - Ollama, Azure OpenAI Responses, and OpenAI Completions/Responses now default first-event recovery to 900 seconds; explicit first-event timeouts are unchanged.
 - For retry chains that pass an explicit attempt number, the default first-response budget is one minute for attempts 1–3, two minutes for 4–5, five minutes for 6–9, and fifteen minutes for attempt 10 when the provider retries that far; requests that pass no attempt keep the previous default. Explicit first-event timeouts take precedence.
