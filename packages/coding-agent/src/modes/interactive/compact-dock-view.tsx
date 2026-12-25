@@ -283,8 +283,8 @@ export function mountCompactDock(
 							if (rows.length === 0 && model.changes.length === 0) return undefined;
 							return (
 								<col key="native" gap="xs" role="omp.compact">
-									{nativeActivityRows(rows, onInterrupt)}
 									{nativeDiffView(model, onToggleDiff)}
+									{nativeActivityRows(rows, onInterrupt)}
 								</col>
 							);
 						}
