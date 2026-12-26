@@ -5,7 +5,6 @@
  * by providing authorization URL, token URL, and client credentials.
  */
 
-import { isProfileLocalCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { OAuthCallbackFlowOptions } from "@oh-my-pi/pi-ai/oauth/callback-server";
 import { OAuthCallbackFlow } from "@oh-my-pi/pi-ai/oauth/callback-server";
 import type { OAuthController, OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
@@ -37,7 +36,10 @@ export function mcpOAuthCredentialId(serverUrl: string, profile: string | undefi
 
 /** Whether a credential id was minted by OMP's MCP OAuth flows (either era). */
 export function isManagedMCPOAuthCredentialId(credentialId: string | undefined): credentialId is string {
-	return !!credentialId && isProfileLocalCredential(credentialId);
+	return (
+		!!credentialId &&
+		(credentialId.startsWith("mcp_oauth_") || credentialId.startsWith(MCP_OAUTH_URL_CREDENTIAL_PREFIX))
+	);
 }
 
 /**
