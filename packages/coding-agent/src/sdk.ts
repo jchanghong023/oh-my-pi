@@ -287,6 +287,7 @@ import {
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
 	dropUnreadableContextImages,
+	fitBoundedContextImages,
 } from "./session/provider-image-budget";
 import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import { loadProviderMedia } from "./session/provider-media";
@@ -5719,6 +5720,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
+				// The broker can upload images before the model stream sees the request.
+				if (settings.maxContext && blobBroker.current) {
+					transformed = await fitBoundedContextImages(transformed, transformModel);
+				}
 				// Switching kept-inline images to references over the byte budget is a sanctioned prefix move.
 				transformed = await blobBroker.decorateContext(transformed, transformModel, sent);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.

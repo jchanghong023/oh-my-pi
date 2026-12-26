@@ -1085,10 +1085,11 @@ interface CodexStreamCompletion {
 	firstTokenTime?: number;
 }
 
-function isCodexWebSocketRetryableStreamError(error: unknown): boolean {
+function isCodexWebSocketRetryableStreamError(error: unknown, socketErrorFallback = false): boolean {
 	if (!(error instanceof CodexWebSocketTransportError)) return false;
 	const message = error.message.toLowerCase();
 	return (
+		(socketErrorFallback && CODEX_WEBSOCKET_FATAL_PATTERNS.some(pattern => message.includes(pattern))) ||
 		message.includes("websocket closed (") ||
 		message.includes("websocket closed before response completion") ||
 		message.includes("websocket connection is unavailable") ||
@@ -3248,7 +3249,7 @@ class CodexStreamProcessor {
 		const canReplay =
 			this.runtime.transport === "websocket" &&
 			websocketState &&
-			isCodexWebSocketRetryableStreamError(error) &&
+			isCodexWebSocketRetryableStreamError(error, this.options?.codexSocketErrorFallback) &&
 			this.runtime.canSafelyReplayWebsocketOverSse &&
 			!this.runtime.sawTerminalEvent &&
 			!this.options?.signal?.aborted;

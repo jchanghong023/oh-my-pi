@@ -14,7 +14,7 @@ import { $which, isRecord, logger, readImageMetadata } from "@oh-my-pi/pi-utils"
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { noteBlobSourceFile } from "../session/blob-store";
 import { resolveReadPath } from "../tools/path-utils";
-import { formatDimensionNote, type ImageResizeOptions, resizeImage } from "./image-resize";
+import { fitImage, formatDimensionNote, type ImageResizeOptions, resizeImage } from "./image-resize";
 import { decodeStillImageJpeg, VideoError } from "./video";
 
 /** Largest edge rasterized from SVG before it enters the image pipeline. */
@@ -71,6 +71,32 @@ function modelBoundaryImageCacheKey(image: ImageContent, resize: ImageResizeOpti
 		resize?.jpegQuality,
 	].join(",");
 	return `${resizeKey}:${image.mimeType}:${image.data.length}:${image.data.slice(0, 32)}:${image.data.slice(-32)}:${String(Bun.hash(image.data))}`;
+}
+
+/** Per-image wire limit for --max-context. Include the data URL prefix and round down to whole base64 groups. */
+export const IMAGE_WIRE_LIMIT = 100_000;
+const MAX_IMAGE_BYTES = Math.floor((IMAGE_WIRE_LIMIT - 1 - "data:image/jpeg;base64,".length) / 4) * 3;
+
+export async function fitBoundedImage(image: ImageContent, model: Model): Promise<ImageContent> {
+	if (image.data.length + `data:${image.mimeType};base64,`.length < IMAGE_WIRE_LIMIT) return image;
+
+	const excludeWebP = modelLacksWebpSupport(model);
+	const key = `bounded:${excludeWebP}:${modelBoundaryImageCacheKey(image, undefined)}`;
+	let payload = modelBoundaryImageCache.get(key);
+	if (!payload) {
+		const resized = await resizeImage(image, { maxBytes: MAX_IMAGE_BYTES, excludeWebP: excludeWebP || undefined });
+		// resizeImage is best-effort: it can return an oversized candidate or the original.
+		const fitted =
+			resized.buffer.length <= MAX_IMAGE_BYTES
+				? resized
+				: (await fitImage(image, { maxSide: 320, minSide: 200, maxBytes: MAX_IMAGE_BYTES })).image;
+		payload = { data: fitted.data, mimeType: fitted.mimeType };
+		if (payload.data.length + `data:${payload.mimeType};base64,`.length >= IMAGE_WIRE_LIMIT) {
+			throw new Error("--max-context: encoded image must be smaller than 100,000 bytes");
+		}
+		modelBoundaryImageCache.set(key, payload);
+	}
+	return { ...image, ...payload };
 }
 
 async function memoizedStbImageNormalization(

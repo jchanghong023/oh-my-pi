@@ -116,6 +116,7 @@ const OPTION_TIERS = {
 	cursorExternalToolExecutor: "server",
 	codexCompaction: "server",
 	codexSseMaxAttempts: "server",
+	codexSocketErrorFallback: "server",
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
 	fallbacks: "server",

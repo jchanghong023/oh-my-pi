@@ -9,7 +9,21 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { dropUnreadableContextImages } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	dropUnreadableContextImages,
+	fitBoundedContextImages,
+} from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import {
+	captureFetch,
+	CHATGPT_BACKEND,
+	createCodexTestModel,
+	installCodexTestHooks,
+	installScriptedWebSocket,
+	wsSession,
+} from "../../ai/test/helpers/tai5";
 
 // This PNG decodes despite unusual IEND framing; the corrupt variant retains the signature and trailer.
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -61,6 +75,77 @@ function native(imageUrl: string): ProviderPayload {
 		],
 	};
 }
+
+describe("--max-context image requests", () => {
+	installCodexTestHooks();
+
+	test("only bounded requests shrink each image and replay a frame error over HTTP", async () => {
+		const large = { ...inline, data: encodeRawPng(new Uint8Array(600 * 600 * 3), 600, 600, 3, 0).toBase64() };
+		const context = { messages: [user([plain, large, inline])] };
+		const codex = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"] });
+		const ws = installScriptedWebSocket(socket => {
+			socket.emit("error", new ErrorEvent("error", { message: "Invalid WebSocket frame: FIN must be set" }));
+		});
+		const fetch = captureFetch();
+		const settings = Settings.isolated({ "images.noAutoResize": true });
+		const send = createSettingsAwareStreamFn(settings);
+		using ordinary = wsSession("ordinary");
+		const before = await send(codex, context, {
+			apiKey: ordinary.apiKey,
+			sessionId: ordinary.sessionId,
+			providerSessionState: ordinary.providerSessionState,
+			fetch,
+		});
+		expect((await before.result()).errorMessage).toContain("FIN must be set");
+		expect(fetch.requests).toHaveLength(0);
+		expect(JSON.stringify(ws.requests[0])).toContain(large.data);
+
+		settings.maxContext = 30_000;
+		using bounded = wsSession("bounded");
+		const options = {
+			apiKey: bounded.apiKey,
+			sessionId: bounded.sessionId,
+			providerSessionState: bounded.providerSessionState,
+			fetch,
+		};
+		for (let i = 0; i < 2; i++) {
+			const stream = await send(codex, context, options);
+			expect((await stream.result()).stopReason).toBe("stop");
+		}
+		expect(ws.requests).toHaveLength(2);
+		expect(fetch.requests).toHaveLength(2);
+		for (const body of [ws.requests[1], ...fetch.requests.map(request => request.body)]) {
+			const urls = JSON.stringify(body).match(/data:image\/[^"]+/g);
+			expect(urls).toHaveLength(2);
+			expect(urls?.[1]).toBe(`data:image/png;base64,${png}`);
+			expect(urls![0]!.length).toBeLessThan(100_000);
+			const decoded = Buffer.from(urls![0]!.split(",")[1]!, "base64");
+			expect((await new Bun.Image(decoded).metadata()).width).toBe(600);
+		}
+		expect(context.messages[0]?.content).toEqual([plain, large, inline]);
+	});
+
+	test("caps native history and computer screenshots at the exact wire boundary without modifying originals", async () => {
+		const data = Buffer.alloc(74_983);
+		data.set(bytes);
+		const reference = `data:image/png;base64,${data.toBase64().replace(/=+$/, "")}`;
+		expect(reference.length).toBe(100_000);
+		const screenshot: ToolResultMessage = {
+			...tool([plain]),
+			providerMetadata: {
+				type: "computer",
+				screenshot: { type: "computer_screenshot", image_url: reference },
+				acknowledgedSafetyChecks: [],
+			},
+		};
+		const context = { messages: [user([plain], native(reference)), screenshot] };
+		const fitted = await fitBoundedContextImages(context, model);
+		const urls = JSON.stringify(fitted).match(/data:image\/[^"]+/g);
+		expect(urls).toHaveLength(2);
+		for (const url of urls!) expect(url.length).toBeLessThan(100_000);
+		expect(JSON.stringify(context)).toContain(reference);
+	});
+});
 
 describe("dropUnreadableContextImages", () => {
 	test("degrades only the undecodable block and keeps sibling bytes", async () => {

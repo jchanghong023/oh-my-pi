@@ -38,6 +38,16 @@ v19.5.1（`1260b67459232c47a4bfacc979d95c929f6e3525`）复核：本次仅对合�
 
 v19.6.0（`f8e5b80af1229795be26731e0904864a0090f3de`）复核：仅对批量粘贴取消与 ACP 显式关闭两条记录做源码对照，未重跑测试。相较上次同步点 `09b153697ccc1e51916f3ac3caddbd1ca632ece9`，上游 `input-controller.ts` 仅新增 `/precise` 的草稿分派，取消粘贴仍立即释放暂存输入，不替代 fork 在路径回退后才重放输入的修复。上游 ACP 关闭仍调用无参 `dropOnCloseIfEmpty()`，未替代 fork 对原始空占位会话文件与标头的校验。两条修复继续保留；其余条目未逐条复核。
 
+##### Codex 连接建立后遇到 WebSocket 帧错误未切换到 HTTP 流式传输
+
+- 基线：`197d70f47b60a47df7190c43e7ed01b5d1c1247e`。
+- 症状：请求发出后遇到 `Invalid WebSocket frame: FIN must be set`，可安全重发的请求仍报错，后续重试可能反复使用故障通道。
+- 根因：流式错误筛选未放行已有的连接故障类别，无法进入立即切换备用通道的分支。
+- 本地修复：仅 `--max-context` 启用 `packages/ai/src/providers/openai-codex-responses.ts` 的流式连接错误降级，沿用取消、终态和已交付工具调用的重放限制。
+- 验证：`provider-image-integrity.test.ts` 模拟连接建立后收到上述帧错误，普通模式保留报错，`--max-context` 下当前请求及下一轮均通过 HTTP 流式传输完成，故障通道仅尝试一次。
+- 上游状态：未提交。
+- 移除条件：上游在连接建立后也能对这类错误安全切换通道，且上述回归用例通过。
+
 ##### Esc 紧接光标位置回复时被误识别为 Alt+F3
 
 - 基线：v19.6.0（`f8e5b80af122`）。

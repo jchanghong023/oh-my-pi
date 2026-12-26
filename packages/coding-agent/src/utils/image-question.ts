@@ -17,7 +17,7 @@ import { journalCompletion } from "../session/model-usage-journal";
 import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
-import type { LoadedImageInput } from "./image-loading";
+import { fitBoundedImage, type LoadedImageInput } from "./image-loading";
 
 import { cfgImagesBlockImages } from "../modes/settings";
 import { cfgImagesQuestionRouting, cfgImagesQuestionTimeoutMs } from "../tools/settings";
@@ -174,6 +174,7 @@ export async function askImageQuestion(
 	const journal = journalCompletion(session.sessionManager, { purpose: "image-question" });
 	let response: AssistantMessage;
 	try {
+		const input = { type: "image" as const, data: image.data, mimeType: image.mimeType };
 		response = await instrumentedCompleteSimple(
 			model,
 			{
@@ -182,7 +183,7 @@ export async function askImageQuestion(
 					{
 						role: "user",
 						content: [
-							{ type: "image", data: image.data, mimeType: image.mimeType },
+							session.settings.maxContext ? await fitBoundedImage(input, model) : input,
 							{ type: "text", text: question },
 						],
 						timestamp: Date.now(),
@@ -193,6 +194,7 @@ export async function askImageQuestion(
 				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
 				signal: effectiveSignal,
 				reasoning,
+				...(session.settings.maxContext && { codexSocketErrorFallback: true }),
 			},
 			{ telemetry, oneshotKind: "image_question", completeImpl },
 		);

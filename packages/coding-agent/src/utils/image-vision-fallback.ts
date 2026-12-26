@@ -41,6 +41,7 @@ import { cfgImagesBlockImages } from "../modes/settings";
 import type { CostGateApi } from "../session/cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
+import { fitBoundedImage } from "./image-loading";
 import describeUserPrompt from "../prompts/tools/image-attachment-describe.md" with { type: "text" };
 import describeSystemPrompt from "../prompts/tools/image-attachment-describe-system.md" with { type: "text" };
 import offlineNoVisionTemplate from "../prompts/tools/image-attachment-offline.md" with { type: "text" };
@@ -183,6 +184,7 @@ async function describeImage(
 	// that needed it.
 	const journal = journalCompletion(deps.usageLedger, { purpose: "image-describe", usageOnly: true });
 	try {
+		if (deps.settings.maxContext) image = await fitBoundedImage(image, visionModel);
 		const response = await instrumentedCompleteSimple(
 			visionModel,
 			{
@@ -198,7 +200,11 @@ async function describeImage(
 					},
 				],
 			},
-			{ apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId), signal },
+			{
+				apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
+				signal,
+				...(deps.settings.maxContext && { codexSocketErrorFallback: true }),
+			},
 			{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
 		);
 		deps.costGate?.record(response.usage.cost.total);

@@ -26,6 +26,7 @@ import { capFrameDataBytes, frameDataBytesBudget, providerImageBudget } from "@o
 import { supportsRemoteImageUrls } from "../blob-broker/context-images";
 import { declaredTools } from "../utils/tool-declarations";
 import { imageDecodeFailureReason } from "../utils/image-input";
+import { fitBoundedImage, IMAGE_WIRE_LIMIT } from "../utils/image-loading";
 
 const IMAGE_OMISSION: TextContent = {
 	type: "text",
@@ -705,15 +706,47 @@ function inlineImageFromDataUri(imageUrl: unknown): ImageContent | undefined {
 	}
 }
 
-/** `undefined` when every image decodes, so callers can keep the original array. */
+/** Validate existing data URLs, or cap them in an already validated --max-context request. */
+async function prepareImageUrl(url: string, boundedModel?: Model): Promise<string | TextContent> {
+	if (boundedModel && Buffer.byteLength(url) < IMAGE_WIRE_LIMIT) return url;
+	if (isUnresolvedBlobRef(url))
+		return { type: "text", text: "[image omitted: undecodable image data (unresolved blob reference)]" };
+	const image = inlineImageFromDataUri(url);
+	if (!image) return url;
+	if (boundedModel) {
+		const fitted = await fitBoundedImage(image, boundedModel);
+		return `data:${fitted.mimeType};base64,${fitted.data}`;
+	}
+	const reason = await unreadableImageReason(image);
+	return reason === null
+		? url
+		: { type: "text", text: `[image omitted: undecodable ${image.mimeType} data (${reason})]` };
+}
+
 async function replaceUnreadableContent(
 	content: readonly UserContentBlock[],
 	model: Model,
+	bounded: boolean,
 ): Promise<UserContentBlock[] | undefined> {
 	let replaced: UserContentBlock[] | undefined;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
-		if (part.type !== "image" || !sendsInlineImageBytes(part, model)) continue;
+		if (part.type !== "image") continue;
+		if (!sendsInlineImageBytes(part, model)) {
+			if (!bounded || !part.url) continue;
+			const url = await prepareImageUrl(part.url, model);
+			if (url === part.url) continue;
+			replaced ??= [...content];
+			replaced[index] = typeof url === "string" ? { ...part, url } : url;
+			continue;
+		}
+		if (bounded) {
+			const fitted = await fitBoundedImage(part, model);
+			if (fitted === part) continue;
+			replaced ??= [...content];
+			replaced[index] = fitted;
+			continue;
+		}
 		const reason = await unreadableImageReason(part);
 		if (reason === null) continue;
 		replaced ??= [...content];
@@ -731,32 +764,28 @@ async function replaceUnreadableContent(
  * same position, so the surrounding item keeps its shape, its ids, and its
  * ordering.
  */
-async function replaceUnreadableNativePart(part: unknown): Promise<Record<string, unknown> | undefined> {
-	if (!isRecord(part) || part.type !== "input_image") return undefined;
-	// `resolveImageDataUrl` leaves a bare `blob:sha256:` ref when the blob is
-	// missing. `inlineImageFromDataUri` only decodes `data:` URLs, so that
-	// replayed `image_url` would otherwise go to the provider unchanged.
-	if (typeof part.image_url === "string" && isUnresolvedBlobRef(part.image_url)) {
-		return { type: "input_text", text: `[image omitted: undecodable image data (unresolved blob reference)]` };
-	}
-	const image = inlineImageFromDataUri(part.image_url);
-	if (!image) return undefined;
-	const reason = await unreadableImageReason(image);
-	if (reason === null) return undefined;
-	return { type: "input_text", text: `[image omitted: undecodable ${image.mimeType} data (${reason})]` };
+async function replaceUnreadableNativePart(
+	part: unknown,
+	boundedModel?: Model,
+): Promise<Record<string, unknown> | undefined> {
+	if (!isRecord(part) || part.type !== "input_image" || typeof part.image_url !== "string") return undefined;
+	const url = await prepareImageUrl(part.image_url, boundedModel);
+	if (url === part.image_url) return undefined;
+	return typeof url === "string" ? { ...part, image_url: url } : { type: "input_text", text: url.text };
 }
 
 /** `undefined` when the item needs no rewrite. */
 async function replaceUnreadableNativeItem(
 	item: Record<string, unknown>,
+	boundedModel?: Model,
 ): Promise<Record<string, unknown> | undefined> {
-	const rewrittenItem = await replaceUnreadableNativePart(item);
+	const rewrittenItem = await replaceUnreadableNativePart(item, boundedModel);
 	if (rewrittenItem) return rewrittenItem;
 	if (!Array.isArray(item.content)) return undefined;
 
 	let content: unknown[] | undefined;
 	for (let index = 0; index < item.content.length; index++) {
-		const rewritten = await replaceUnreadableNativePart(item.content[index]);
+		const rewritten = await replaceUnreadableNativePart(item.content[index], boundedModel);
 		if (!rewritten) continue;
 		content ??= [...item.content];
 		content[index] = rewritten;
@@ -777,16 +806,16 @@ async function replaceUnreadableNativeItem(
  * what keeps this safe: payload items also carry `compaction` /
  * `compaction_summary` markers and native call ids that the generic content does
  * NOT reproduce, so clearing the payload would trade one broken request for
- * silent history loss. A valid image is never touched: every level returns
- * `undefined` when nothing changed, so the original objects survive by identity.
+ * silent history loss. Every level returns `undefined` when nothing changed.
  */
 async function replaceUnreadableNativePayload(
 	payload: ProviderPayload | undefined,
+	boundedModel?: Model,
 ): Promise<ProviderPayload | undefined> {
 	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return undefined;
 	let items: Array<Record<string, unknown>> | undefined;
 	for (let index = 0; index < payload.items.length; index++) {
-		const rewritten = await replaceUnreadableNativeItem(payload.items[index]!);
+		const rewritten = await replaceUnreadableNativeItem(payload.items[index]!, boundedModel);
 		if (!rewritten) continue;
 		items ??= [...payload.items];
 		items[index] = rewritten;
@@ -795,43 +824,50 @@ async function replaceUnreadableNativePayload(
 }
 
 /**
- * Why a computer screenshot cannot be decoded, or `null` when there is nothing
- * wrong (or nothing inline to check).
+ * Keep the screenshot reference, replace its inline bytes or clear invalid metadata.
  *
  * `openai-shared.ts` `appendResponsesToolResultMessages()` replays
  * `providerMetadata.screenshot` verbatim into `computer_call_output.output`,
  * which accepts only a `computer_screenshot` ref — there is no text part to
  * degrade it to in place, so the caller clears the metadata instead.
  */
-async function unreadableComputerScreenshotReason(
+async function prepareComputerScreenshot(
 	metadata: ToolResultProviderMetadata | undefined,
-): Promise<string | null> {
-	if (metadata?.type !== "computer") return null;
-	if (typeof metadata.screenshot.image_url === "string" && isUnresolvedBlobRef(metadata.screenshot.image_url)) {
-		return "unresolved blob reference";
-	}
-	const image = inlineImageFromDataUri(metadata.screenshot.image_url);
-	return image ? await unreadableImageReason(image) : null;
+	boundedModel?: Model,
+): Promise<ToolResultProviderMetadata | undefined> {
+	if (metadata?.type !== "computer") return metadata;
+	const url = metadata.screenshot.image_url;
+	if (!url) return metadata;
+	const image_url = await prepareImageUrl(url, boundedModel);
+	if (image_url === url) return metadata;
+	if (typeof image_url !== "string") return undefined;
+	return { ...metadata, screenshot: { type: "computer_screenshot", image_url } };
 }
 
 /** `undefined` when the message needs no rewrite. */
-async function dropUnreadableFromMessage(message: Message, model: Model): Promise<Message | undefined> {
+async function prepareImageMessage(message: Message, model: Model, bounded: boolean): Promise<Message | undefined> {
 	switch (message.role) {
 		case "user":
 		case "developer": {
 			// Both views matter, and they can disagree: a native input image is
 			// stripped out of generic content and survives only on the payload.
 			const content = Array.isArray(message.content)
-				? await replaceUnreadableContent(message.content, model)
+				? await replaceUnreadableContent(message.content, model, bounded)
 				: undefined;
-			const providerPayload = await replaceUnreadableNativePayload(message.providerPayload);
+			const providerPayload = await replaceUnreadableNativePayload(
+				message.providerPayload,
+				bounded ? model : undefined,
+			);
 			if (!content && !providerPayload) return undefined;
 			return { ...message, ...(content ? { content } : {}), ...(providerPayload ? { providerPayload } : {}) };
 		}
 		case "toolResult": {
-			const content = await replaceUnreadableContent(message.content, model);
-			const screenshotReason = await unreadableComputerScreenshotReason(message.providerMetadata);
-			if (!content && screenshotReason === null) return undefined;
+			const content = await replaceUnreadableContent(message.content, model, bounded);
+			const providerMetadata = await prepareComputerScreenshot(
+				message.providerMetadata,
+				bounded ? model : undefined,
+			);
+			if (!content && providerMetadata === message.providerMetadata) return undefined;
 			// Dropping the computer metadata is safe here specifically because the
 			// provider layer then takes its `computerCallIds` fallback and emits an
 			// assistant note built from this result's generic `content`, so the model
@@ -840,7 +876,7 @@ async function dropUnreadableFromMessage(message: Message, model: Model): Promis
 			return {
 				...message,
 				...(content ? { content } : {}),
-				...(screenshotReason === null ? {} : { providerMetadata: undefined }),
+				...(providerMetadata === message.providerMetadata ? {} : { providerMetadata }),
 			};
 		}
 		case "assistant":
@@ -863,9 +899,17 @@ async function dropUnreadableFromMessage(message: Message, model: Model): Promis
  * travel are checked — see {@link sendsInlineImageBytes}.
  */
 export async function dropUnreadableContextImages(context: Context, model: Model): Promise<Context> {
+	return prepareContextImages(context, model, false);
+}
+
+export function fitBoundedContextImages(context: Context, model: Model): Promise<Context> {
+	return prepareContextImages(context, model, true);
+}
+
+async function prepareContextImages(context: Context, model: Model, bounded: boolean): Promise<Context> {
 	let messages: Message[] | undefined;
 	for (let index = 0; index < context.messages.length; index++) {
-		const rewritten = await dropUnreadableFromMessage(context.messages[index], model);
+		const rewritten = await prepareImageMessage(context.messages[index], model, bounded);
 		if (!rewritten) continue;
 		messages ??= [...context.messages];
 		messages[index] = rewritten;

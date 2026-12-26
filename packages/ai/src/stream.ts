@@ -1998,6 +1998,7 @@ function mapOptionsForApi<TApi extends Api>(
 				serviceTier: options?.serviceTier,
 				preferWebsockets: options?.preferWebsockets,
 				codexCompaction: options?.codexCompaction,
+				codexSocketErrorFallback: options?.codexSocketErrorFallback,
 				codexAccessPrograms: options?.codexAccessPrograms,
 				reasoningSummary,
 				textVerbosity: options?.textVerbosity,

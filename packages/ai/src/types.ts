@@ -1032,6 +1032,8 @@ export interface StreamOptions {
 	 * omission preserves the provider default.
 	 */
 	codexSseMaxAttempts?: number;
+	/** Fall back to SSE on socket errors after the Codex handshake when replay is safe. */
+	codexSocketErrorFallback?: boolean;
 	/**
 	 * Optional retry delay hook for tests and transports that need custom scheduling.
 	 */
