@@ -720,6 +720,51 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(h.session.getVibeModeState()).toBeUndefined();
 	});
 
+	it("/new keeps the old Team session current until a slow worker stops", async () => {
+		h.authStorage.keys.setRuntime(h.model.provider, "test-key");
+		const manager = new AsyncJobManager({});
+		const fixture = openMode(["read", "todo"], undefined, { ownedAsyncJobManager: manager });
+		const { mode, session, term } = fixture;
+		const started = Promise.withResolvers<void>();
+		const stopWorker = Promise.withResolvers<void>();
+		const registry = VibeSessionRegistry.global();
+		registry.setTeardownGraceForTesting(10);
+		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
+			started.resolve();
+			await stopWorker.promise;
+			return finishedVibeRun(options);
+		});
+
+		let replacing: Promise<void> | undefined;
+		try {
+			const file = await persistVibe(fixture, undefined, "team");
+			const id = session.sessionId;
+			const parent = vibeParent(manager, {
+				cwd: h.dir,
+				getAgentId: () => session.getAgentId() ?? null,
+				getSessionId: () => id,
+				getSessionFile: () => file,
+				sessionManager: session.sessionManager,
+			});
+			await registry.spawn(parent, { cli: "fast", prompt: "Run the job" });
+			await started.promise;
+
+			replacing = mode.handleNewCommand();
+			await term.waitFor(() => !mode.vibeModeEnabled, 1500);
+			await term.settle();
+			expect(session.sessionId).toBe(id);
+
+			stopWorker.resolve();
+			await replacing;
+			expect(session.sessionId).not.toBe(id);
+			expect(await Bun.file(file).exists()).toBe(true);
+		} finally {
+			stopWorker.resolve();
+			await replacing;
+			await close(fixture);
+		}
+	});
+
 	it.each([
 		{ scenario: "the current Team", resume: false },
 		{ scenario: "a Team just resumed after switching away", resume: true },

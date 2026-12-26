@@ -463,6 +463,24 @@
 - Open sessions no longer freeze when the omp daemon restarts or upgrades: idle sessions reconnect to it in the background ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Sessions keep saving after the omp daemon takes more than 10 seconds to answer; before, every later save in that process could fail with "Another writer holds session" ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Entering `/vibe` with a checkpoint still open no longer makes the agent reply over and over that it cannot run `rewind` ([#23720](https://github.com/can1357/oh-my-pi/issues/23720)) ([#24077](https://github.com/can1357/oh-my-pi/pull/24077) by [@wolfiesch](https://github.com/wolfiesch))
+- Continuous recovery under `--max-context` no longer reports a retry as successful when the turn has actually ended, and starts the next task with a fresh retry budget.
+- A truncated tool-free final report is kept as-is instead of triggering an extra model request, while a service failure still retries once.
+- Failed stream responses whose tool calls never ran no longer consume the `scan` soft request budget.
+- Yellow WeLink chat no longer drops in-flight reply segments when a fork is rejected or the session switches.
+- Yellow WeLink chat now preserves the original text and image order of group messages sent to the model.
+- Yellow WeLink forwarding now keeps attachment captions without metadata placeholders and skips unreadable attachments instead of aborting the batch.
+- Red WeLink inbox now decodes BMP, HEIC, and HEIF attachments for vision models and warns when an image cannot be decoded instead of silently dropping it.
+- In company intranet mode, ACP sessions with a custom `--session-dir` now write error logs with that session's disk instead of the default session logs.
+- Raising `/maxconcurrency` or running `/maxconcurrency reset` now wakes spawns that were already queued.
+- Active `/goal-autopilot` goals now also block `ask` calls through eval, so they no longer stop to show a question.
+- `/new` now waits for the previous Team or Vibe workers to stop before switching to the new session.
+- `Alt+P` keeps its default thinking-visibility toggle even when an extension registers the same shortcut; unbinding it in the keymap still yields to extensions.
+- `/todo expand` now pages through long todo lists on short terminals in detailed, concise, and clean display modes.
+- Undoing a rewind now restores pending audio attachments, including replacement audio when the draft text has not changed.
+- Leaving a collaboration room now returns a temporary conversation to its selected history branch.
+- Uninstalling through a linked state directory keeps your profile without an error.
+- SDK sessions no longer advertise slash commands whose mode requires a terminal host controller, such as `/plan`, `/goal`, and `/loop`.
+- SDK `/mcp disable` completion now includes servers discovered for the current session.
 
 ## [19.8.14] - 2026-12-24
 

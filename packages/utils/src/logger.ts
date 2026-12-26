@@ -93,7 +93,11 @@ export function emitForeign(event: LogEvent): void {
 		return;
 	}
 	try {
-		emitLocally(event.level, event.message, event.context, event.timestamp);
+		if (event.level === "error" && logContextStorage.getStore()?.sessionFile) {
+			withoutContext(() => emitLocally(event.level, event.message, event.context, event.timestamp));
+		} else {
+			emitLocally(event.level, event.message, event.context, event.timestamp);
+		}
 	} catch {
 		// Silently ignore logging failures
 	}
@@ -123,7 +127,7 @@ function forwardRecord(
 function forwardableContext(context: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
 	// An Error passed as the context carries its fields as non-enumerable properties.
 	let merged = context instanceof Error ? errorToRecord(context) : context;
-	const scoped = logContextStorage.getStore();
+	const scoped = logContextStorage.getStore()?.fields;
 	if (scoped) {
 		try {
 			merged = { ...scoped, ...merged };
@@ -154,7 +158,7 @@ function emitToSinks(level: LogLevel, message: string, context: Record<string, u
 	if (logSinks.size === 0) return;
 	// The enclosing {@link withContext} fields reach sinks as they reach the file;
 	// call-site fields win, and a record outside any context keeps its own object.
-	const scoped = logContextStorage.getStore();
+	const scoped = logContextStorage.getStore()?.fields;
 	let merged = context;
 	if (scoped) {
 		try {
@@ -383,7 +387,12 @@ function formatLocalTimestamp(date: Date): string {
 
 const FORMAT_TOKEN_PATTERN = /%[scdjifoO%]/;
 
-const logContextStorage = new AsyncLocalStorage<Readonly<Record<string, unknown>>>();
+interface LogContext {
+	fields?: Readonly<Record<string, unknown>>;
+	sessionFile?: () => string | undefined;
+}
+
+const logContextStorage = new AsyncLocalStorage<LogContext>();
 
 /**
  * Run `fn` with `context`'s fields on every record logged while it runs,
@@ -393,13 +402,11 @@ const logContextStorage = new AsyncLocalStorage<Readonly<Record<string, unknown>
  * record is written, so a getter stays current.
  */
 export function withContext<T>(context: Readonly<Record<string, unknown>>, fn: () => T): T {
-	return logContextStorage.run(context, fn);
+	return logContextStorage.run({ fields: context, sessionFile: logContextStorage.getStore()?.sessionFile }, fn);
 }
 
 /**
- * Run `fn` outside any {@link withContext}: for process-wide work started on
- * behalf of one caller, such as a shared server's read loop, whose later
- * records belong to no single caller.
+ * Run process-wide work without the caller's log fields or scoped session destination.
  */
 export function withoutContext<T>(fn: () => T): T {
 	return logContextStorage.exit(fn);
@@ -501,8 +508,13 @@ export function setRuntimeLogSessionFile(getFile: (() => string | undefined) | u
 	runtimeSessionFile = getFile;
 }
 
+/** Bind a session's destination to its own async work, without replacing the foreground resolver. */
+export function withRuntimeLogSessionFile<T>(getFile: () => string | undefined, work: () => T): T {
+	return logContextStorage.run({ fields: logContextStorage.getStore()?.fields, sessionFile: getFile }, work);
+}
+
 export function getRuntimeLogSessionFile(): string | undefined {
-	return runtimeSessionFile?.();
+	return (logContextStorage.getStore()?.sessionFile ?? runtimeSessionFile)?.();
 }
 
 export function startRuntimeLogging(): void {
@@ -576,6 +588,7 @@ function enqueueRuntimeRecord(level: LogLevel, line: string, timestamp: string):
 	if (runtimeBytes + bytes > FILE_FLUSH_BYTES) sendBatch();
 	runtimeBatch.push({ level, line });
 	runtimeBytes += bytes;
+	// Send errors in the originating async scope so the daemon client can resolve their session.
 	if (LOG_LEVEL_RANK[level] <= IMMEDIATE_FLUSH_RANK || runtimeBytes >= FILE_FLUSH_BYTES) sendBatch();
 	else runtimeTimer ??= setTimeout(sendBatch, FILE_FLUSH_INTERVAL_MS).unref();
 }
@@ -732,14 +745,14 @@ function emitLocally(
 	if (runtimeMode) {
 		if (!runtimeSender || rank > resolveLevelRank()) return;
 		const timestamp = formatLocalTimestamp(foreignTimestamp ?? new Date());
-		const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
+		const scoped = foreignTimestamp ? undefined : logContextStorage.getStore()?.fields;
 		enqueueRuntimeRecord(level, formatLogRecord(level, message, context, timestamp, scoped), timestamp);
 		return;
 	}
 	const transports = getLocalTransports();
 	if (rank > transports.levelRank || (!transports.file && !transports.console)) return;
 	const now = new Date();
-	const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
+	const scoped = foreignTimestamp ? undefined : logContextStorage.getStore()?.fields;
 	const line = formatLogRecord(level, message, context, formatLocalTimestamp(foreignTimestamp ?? now), scoped);
 	transports.file?.write(line, rank <= IMMEDIATE_FLUSH_RANK || exiting, localDay(now));
 	if (transports.console) fs.writeSync(1, `${line}${os.EOL}`);

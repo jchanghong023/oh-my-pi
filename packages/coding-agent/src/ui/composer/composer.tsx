@@ -518,6 +518,8 @@ export class Composer {
 	readonly pendingAudios: AudioContent[] = [];
 	/** Each pending audio's source link (file path), parallel to {@link pendingAudios}. */
 	readonly pendingAudioLinks: (string | undefined)[] = [];
+	/** Source links that arrived after a loading clip left the draft but can still be restored. */
+	readonly #detachedAudioLinks = new WeakMap<AudioContent, string>();
 	/**
 	 * Placeholders of attachments still loading ({@link beginAttachment} / {@link beginAudioAttachment}),
 	 * each holding its chip's place among {@link pendingImages} or {@link pendingAudios}, with how far along
@@ -979,7 +981,7 @@ export class Composer {
 				if (part.type !== "audio") return [part];
 				const n = slots[part.n - 1];
 				if (!n) return [];
-				const link = links?.[part.n - 1] ?? part.link;
+				const link = links?.[part.n - 1] ?? part.link ?? this.#detachedAudioLinks.get(this.pendingAudios[n - 1]!);
 				if (link) this.pendingAudioLinks[n - 1] = link;
 				return n === part.n && link === part.link ? [part] : [{ ...part, n, ...(link ? { link } : {}) }];
 			});
@@ -1089,6 +1091,7 @@ export class Composer {
 				Object.assign(placeholder, audio);
 				const at = this.pendingAudios.indexOf(placeholder);
 				if (at !== -1) this.pendingAudioLinks[at] = link;
+				else if (link) this.#detachedAudioLinks.set(placeholder, link);
 				const { document, offset } = this.#document.peek().updateAtom(
 					atom => atom.audio === placeholder,
 					atom => ({

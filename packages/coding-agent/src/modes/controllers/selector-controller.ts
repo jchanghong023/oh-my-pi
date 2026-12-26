@@ -1,5 +1,5 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -318,6 +318,8 @@ interface RewindDraft {
 	richText: readonly RichTextPart[];
 	images: ImageContent[];
 	links: (string | undefined)[];
+	audios: AudioContent[];
+	audioLinks: (string | undefined)[];
 }
 
 interface RewindDraftChange {
@@ -2024,6 +2026,8 @@ export class SelectorController {
 			richText: composer.richText(),
 			images: composer.pendingImages.slice(),
 			links: composer.pendingImageLinks.slice(),
+			audios: composer.pendingAudios.slice(),
+			audioLinks: composer.pendingAudioLinks.slice(),
 		};
 	}
 
@@ -2064,14 +2068,30 @@ export class SelectorController {
 			if (draft) {
 				const { before, restored } = draft;
 				const composer = this.ctx.composer;
-				// The composer fills missing links asynchronously without editing the draft.
+				// The composer fills missing image links asynchronously without editing the draft.
 				if (
 					composer.pendingImages.length === restored.images.length &&
 					composer.pendingImages.every((image, i) => image === restored.images[i]) &&
 					restored.links.every((link, i) => link === undefined || link === composer.pendingImageLinks[i]) &&
+					composer.pendingAudios.length === restored.audios.length &&
+					composer.pendingAudios.every(
+						(audio, i) =>
+							audio === restored.audios[i] && composer.pendingAudioLinks[i] === restored.audioLinks[i],
+					) &&
 					Bun.deepEquals(composer.richText(), restored.richText)
 				) {
-					composer.setRichText(before.richText, before.images, before.links);
+					if (before.audios.length > 0) {
+						composer.clearDraft({ recall: false });
+						composer.insertRichText(
+							before.richText,
+							before.images,
+							before.links,
+							before.audios,
+							before.audioLinks,
+						);
+					} else {
+						composer.setRichText(before.richText, before.images, before.links);
+					}
 				}
 			}
 			this.ctx.showStatus("Rewind undone");

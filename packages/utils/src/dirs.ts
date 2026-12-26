@@ -1453,6 +1453,44 @@ export function getStatsDbPath(): string {
 	return dirs.rootSubdir("stats.db", dirs.cacheRoot ? "cache" : "data");
 }
 
+/** Identify the persistent config and session directories behind an intranet stats store. */
+export function getStatsStorageScope(): string {
+	const scope = JSON.stringify([getConfigRootDir(), getSessionsDir()]);
+	return new Bun.CryptoHasher("sha256").update(scope).digest("hex");
+}
+
+const SNAPCOMPACT_SAVINGS_JOURNAL = "snapcompact-savings.jsonl";
+
+function snapcompactSavingsScopeDir(): string {
+	return `stats-${getStatsStorageScope()}`;
+}
+
+export function getSnapcompactSavingsJournalPath(): string {
+	return dirs.cacheRoot
+		? path.join(dirs.rootSubdir(snapcompactSavingsScopeDir(), "cache"), SNAPCOMPACT_SAVINGS_JOURNAL)
+		: dirs.rootSubdir(SNAPCOMPACT_SAVINGS_JOURNAL, "data");
+}
+
+export function getSnapcompactSavingsJournalReadPaths(): { journals: readonly string[]; legacyShared?: string } {
+	const primary = getSnapcompactSavingsJournalPath();
+	const cacheRoot = dirs.cacheRoot;
+	if (cacheRoot) {
+		const legacyPersistent = dirs.rootSubdir(SNAPCOMPACT_SAVINGS_JOURNAL);
+		const fallback = intranetFallbackPath(primary);
+		return {
+			journals: fallback ? [primary, fallback, legacyPersistent] : [primary, legacyPersistent],
+			legacyShared: cacheRoot === dirs.configRoot ? undefined : path.join(cacheRoot, SNAPCOMPACT_SAVINGS_JOURNAL),
+		};
+	}
+	if (process.platform === "linux" && dirs.rootDirs.data === dirs.configRoot) {
+		// The same persistent root may also contain writes made during intranet fallback.
+		return {
+			journals: [primary, path.join(dirs.configRoot, snapcompactSavingsScopeDir(), SNAPCOMPACT_SAVINGS_JOURNAL)],
+		};
+	}
+	return { journals: [primary] };
+}
+
 /** Get the autoresearch state directory (~/.omp/autoresearch). */
 export function getAutoresearchDir(): string {
 	return dirs.rootSubdir("autoresearch", "state");

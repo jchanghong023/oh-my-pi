@@ -147,6 +147,10 @@ export class Semaphore {
 		this.#max = normalizedMax > 0 ? normalizedMax : Number.POSITIVE_INFINITY;
 	}
 
+	get hasWaiters(): boolean {
+		return this.#queue.length > 0;
+	}
+
 	/**
 	 * Resolves when a slot is available. Pass an `AbortSignal` so callers that
 	 * stop waiting (parent task cancelled, wall-clock budget elapsed) also stop

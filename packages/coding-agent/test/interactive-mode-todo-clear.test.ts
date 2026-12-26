@@ -409,6 +409,35 @@ describe("InteractiveMode todo HUD", () => {
 		expect(render()).toContain("3 more todos");
 	});
 
+	it("pages an expanded todo list in detailed display at 17 rows", async () => {
+		const { term } = harness;
+		const tasks = Array.from({ length: 30 }, (_, index) => ({
+			content: `Paging task ${String(index + 1).padStart(2, "0")}`,
+			status: index === 0 ? ("in_progress" as const) : ("pending" as const),
+		}));
+		await mode.init({ suppressWelcomeIntro: true });
+		mode.setToolActivity("detailed");
+		void mode.getUserInput();
+		term.resize(120, 17);
+		mode.setTodos(tasks);
+		const firstTask = tasks[0]!.content;
+		const secondTask = tasks[1]!.content;
+		await term.waitFor(rows => mode.shell.size().rows === 17 && rows.some(row => row.includes(firstTask)), 1500);
+		expect(term.screen().join("\n")).not.toContain(secondTask);
+
+		term.type("/todo expand");
+		term.press("enter");
+		await term.settle();
+		expect({ expanded: mode.todoExpanded, screen: term.screen().join("\n") }).toMatchObject({
+			expanded: true,
+			screen: expect.stringContaining(secondTask),
+		});
+
+		term.press("pagedown");
+		await term.settle();
+		expect(term.screen().join("\n")).not.toContain(firstTask);
+	});
+
 	describe("compact todo for small terminal height (< 18 rows)", () => {
 		beforeEach(() => harness.term.start());
 

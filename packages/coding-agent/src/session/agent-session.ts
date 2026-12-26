@@ -732,7 +732,12 @@ import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey }
 import { streamBoundedRequest } from "./bounded-request";
 import { compressMessages } from "./compress-role";
 import { type ContextLimit, NO_CONTEXT_ROOM } from "./context-limit";
-import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import {
+	type RecoveryCompactionResult,
+	type TextOutputSink,
+	TurnRecovery,
+	type TurnRecoveryHost,
+} from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -6031,6 +6036,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return processing;
 		}
 		const loopEpoch = this.#runEpoch;
+		const generation = this.#promptGeneration;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#trackPostPromptTask(promise);
 		this.#inFlightAgentEndMaintenance.add(promise);
@@ -6046,7 +6052,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const message = toError(error).message;
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
-			if (this.#settledAgentEnd !== event) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
+			if (this.#settledAgentEnd !== event) {
+				this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
+				if (
+					this.#recovery.limit &&
+					this.#recovery.isRetrying &&
+					generation === this.#promptGeneration &&
+					loopEpoch === this.#runEpoch
+				) {
+					const assistant = event.messages.findLast(
+						(message): message is AssistantMessage => message.role === "assistant",
+					);
+					if (assistant) await this.#recovery.settleBoundedRetry(assistant);
+				}
+			}
 		} finally {
 			this.#inFlightAgentEndMaintenance.delete(promise);
 			resolve();
@@ -6969,35 +6988,58 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			maintenanceRoute("entered");
 			const generation = this.#promptGeneration;
-			const recover = () =>
-				this.#recovery.limit &&
-				generation === this.#promptGeneration &&
-				!this.#costGate.check() &&
-				!ttsrAbortPendingAtAgentEnd &&
-				!isUserInterruptAbort(msg) &&
-				this.#recovery.recoverDispatch(msg, reportOnlyPrompt);
+			const bounded = this.#recovery.limit !== undefined;
+
+			// Keep the retry open until all continuation owners, including bounded recovery, have decided.
+			const finishRecovery = async ({
+				compaction = COMPACTION_CHECK_NONE,
+				continuing = compaction.continuationScheduled,
+				allowRecovery = true,
+			}: {
+				compaction?: RecoveryCompactionResult;
+				continuing?: boolean;
+				allowRecovery?: boolean;
+			} = {}) => {
+				if (
+					bounded &&
+					!continuing &&
+					allowRecovery &&
+					!compaction.continuationScheduled &&
+					!compaction.cancelled &&
+					(msg.stopReason === "error" || msg.stopReason === "length" || msg.stopReason === "aborted") &&
+					generation === this.#promptGeneration &&
+					!this.#costGate.check() &&
+					!ttsrAbortPendingAtAgentEnd &&
+					!isUserInterruptAbort(msg) &&
+					(await this.#recovery.recoverDispatch(msg, reportOnlyPrompt))
+				) {
+					endLoop({ continuing: true });
+					return;
+				}
+				if (bounded && generation === this.#promptGeneration) {
+					await this.#recovery.settleBoundedRetry(msg, continuing || compaction.continuationScheduled);
+				}
+				endLoop(continuing ? { continuing: true } : undefined);
+			};
 
 			// Surface failed turns in the main log. The routing trace
 			// above is debug-only and drops the error fields, so a session dying
 			// repeatedly on provider errors otherwise leaves no actionable trace
 			// outside the session transcript (issue #6177).
 			logTurnError(msg);
-			if (this.#recovery.limit && msg.stopReason === "error" && msg.errorMessage === NO_CONTEXT_ROOM) {
+			if (bounded && msg.stopReason === "error" && msg.errorMessage === NO_CONTEXT_ROOM) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
-				await this.#recovery.onErrorSettledWithoutRetry(msg, COMPACTION_CHECK_NONE);
-				this.#recovery.resolveRetry();
-				endLoop();
+				await finishRecovery({ allowRecovery: false });
 				return;
 			}
 			if (reportOnlyPrompt) {
-				// An empty or unsuccessful report is terminal too; recovery must not
-				// turn it into another model request or reopen tool execution.
+				// Only a provider failure may retry the same tool-free report request.
 				this.#lastSuccessfulYieldToolCallId = undefined;
 				if (msg.stopReason === "error") {
 					await this.#recovery.recordUsageLimitOutcome(msg);
 					await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 				}
-				endLoop(this.#recovery.limit && (await recover()) ? { continuing: true } : undefined);
+				await finishRecovery();
 				return;
 			}
 
@@ -7161,14 +7203,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
-					if (compactionResult.cancelled) await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
-					this.#recovery.resolveRetry();
-					endLoop(
-						compactionResult.continuationScheduled ||
-							(!compactionResult.cancelled && this.#recovery.limit && (await recover()))
-							? { continuing: true }
-							: undefined,
-					);
+					if (!bounded) {
+						if (compactionResult.cancelled) {
+							await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
+						}
+						this.#recovery.resolveRetry();
+					}
+					await finishRecovery({ compaction: compactionResult });
 					return;
 				}
 			}
@@ -7197,14 +7238,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// continuations — except TTSR self-repair, which already scheduled a
 			// hidden retry while #ttsrAbortPending is still true.
 			if (msg.stopReason === "aborted") {
-				this.#recovery.resolveRetry();
+				if (!bounded) this.#recovery.resolveRetry();
 				this.#recovery.resetPreciseCorrectionCount();
 				this.#resetSessionStopContinuationState();
-				endLoop(
-					ttsrAbortPendingAtAgentEnd || (this.#recovery.limit && (await recover()))
-						? { continuing: true }
-						: undefined,
-				);
+				await finishRecovery({ continuing: ttsrAbortPendingAtAgentEnd });
 				return;
 			}
 			const requestBodyTimeoutRecovery = await this.#recovery.handleResponsesRequestBodyReadTimeout(msg);
@@ -7286,7 +7323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// persisting one would replay an empty assistant turn on reload.
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
-			this.#recovery.resolveRetry();
+			if (!bounded) this.#recovery.resolveRetry();
 
 			if (!checkedCompaction) {
 				maintenanceRoute("bottom-checkCompaction");
@@ -7301,9 +7338,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
-			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
+			if (!bounded) await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
 			if (compactionResult.cancelled) {
-				endLoop();
+				await finishRecovery({ compaction: compactionResult });
 				return;
 			}
 			// Stop-time todo reconciliation only fires at a text-only final stop. A run
@@ -7313,11 +7350,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool-use loop still gets prodded to keep the live HUD honest (issue #3651).
 			const hasToolCalls = msg.content.some(content => content.type === "toolCall");
 			if (hasToolCalls) {
-				endLoop(
-					this.#recovery.limit && !compactionResult.continuationScheduled && (await recover())
-						? { continuing: true }
-						: undefined,
-				);
+				await finishRecovery({ compaction: compactionResult, continuing: false });
 				return;
 			}
 			// When compaction queued recovery or hit a deliberate dead-end, skip the
@@ -7325,41 +7358,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// here would race the retry, auto-continue prompt, queued-message drain, or
 			// the explicit pause that is preventing a compaction loop.
 			if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
-				endLoop(
-					compactionResult.continuationScheduled || (this.#recovery.limit && (await recover()))
-						? { continuing: true }
-						: undefined,
-				);
+				await finishRecovery({ compaction: compactionResult });
 				return;
 			}
 			// A capped empty stop still has stopReason "stop"; built-in reminders
 			// must not restart it after recovery has declared the turn terminal.
 			if (msg.stopReason !== "error" && emptyOutputRecovery !== "terminal") {
 				if (this.#enforceRewindBeforeYield()) {
-					endLoop({ continuing: true });
+					await finishRecovery({ continuing: true });
 					return;
 				}
 				const planModeContinuationScheduled = await this.#enforcePlanModeDecisionAtSettle();
 				if (planModeContinuationScheduled) {
-					endLoop({ continuing: true });
+					await finishRecovery({ continuing: true });
 					return;
 				}
 				const todoContinuationScheduled =
 					this.#stopTimeTodoRemindersEnabled && (await this.#todo.checkCompletion(msg));
 				if (todoContinuationScheduled) {
-					endLoop({ continuing: true });
+					await finishRecovery({ continuing: true });
 					return;
 				}
 				if (await this.#leftoverProcesses.remind()) {
 					this.#scheduleAgentContinue({ source: "leftover-processes", generation: this.#promptGeneration });
-					endLoop({ continuing: true });
+					await finishRecovery({ continuing: true });
 					return;
 				}
 				// Ahead of the wake-source pause and the stop hooks: agents blocked on this one stay
 				// blocked once nothing wakes it (a subagent's job that waits on it included).
 				if (this.#continueForStalledWaiters()) {
 					maintenanceRoute("stalled-waiters-notice");
-					endLoop({ continuing: true });
+					await finishRecovery({ continuing: true });
 					return;
 				}
 			}
@@ -7367,7 +7396,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// queued peer message): the run pauses until it does, so stop hooks wait for a loop that
 			// actually ends the run (the todo reminder above defers the same way).
 			if (this.#wakeSources()) {
-				endLoop();
+				await finishRecovery({ allowRecovery: false });
 				return;
 			}
 			if (
@@ -7376,18 +7405,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				(await this.#recovery.handlePreciseModeStop(msg))
 			) {
 				maintenanceRoute("precise-mode-handled");
-				endLoop({ continuing: true });
+				await finishRecovery({ continuing: true });
 				return;
 			}
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
-			endLoop(
-				sessionStopWillContinue ||
-					(this.#recovery.limit &&
-						(msg.stopReason === "error" || msg.stopReason === "length") &&
-						(await recover()))
-					? { continuing: true }
-					: undefined,
-			);
+			await finishRecovery({ continuing: sessionStopWillContinue });
 		}
 	};
 
@@ -9377,6 +9399,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#sessionTransitionGeneration = 0;
+	#committedTranscriptGeneration = 0;
+
+	/** Advances when a committed transition can replace the transcript without changing its ID. */
+	get committedTranscriptGeneration(): number {
+		return this.#committedTranscriptGeneration;
+	}
 
 	/** Changes even for a reload of the same session file. */
 	get sessionTransitionGeneration(): number {
@@ -10262,6 +10290,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// calls, and error state. agent.reset() keeps the model and system prompt.
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
+		this.#committedTranscriptGeneration++;
 		this.#invalidateTaskGoalEvidence();
 		this.#prunedTerminalFailure = undefined;
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
@@ -15502,6 +15531,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
 					inputSource: options?.inputSource,
+					richText: options?.richText,
 					rawText: text,
 					isStillCurrent: options?.isStillCurrent,
 					taskGoalSet: options?.taskGoalSet,
@@ -15525,6 +15555,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const accepted = await this.prompt(text, {
 			attribution: options?.attribution,
 			inputSource: options?.inputSource,
+			richText: options?.richText,
 			expandPromptTemplates: false,
 			images,
 			streamingBehavior: options?.idleOnly ? undefined : deliveredAsAside ? "aside" : "steer",
@@ -16944,6 +16975,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeAllProviderSessions("session restore");
 		this.#freshProviderSessionId = undefined;
 		this.sessionManager.restoreState(snapshot);
+		this.#committedTranscriptGeneration++;
 		// Rebuild checkpoint/rewind runtime state from the restored branch, exactly as
 		// switchSession does; the mirrored conversation's state must not survive.
 		this.#rehydrateCheckpointRewindState();
@@ -19982,6 +20014,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Checks are complete. The old workers and queues cannot be restored from history, so
 		// retire them only now, before any session_switch hook starts work in the target.
+		this.#committedTranscriptGeneration++;
 		if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
 		if (switchingToDifferentSession) {
 			this.#recovery.clearActiveRetryFallback();
@@ -20739,6 +20772,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					this.sessionManager.branch(newLeafId);
 				}
+				this.#committedTranscriptGeneration++;
 				this.#bash.markSessionTransition(bashTransition);
 				branchTransitioned = true;
 				this.#prunedTerminalFailure = undefined;

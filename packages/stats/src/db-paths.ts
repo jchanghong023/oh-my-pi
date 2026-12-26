@@ -4,8 +4,8 @@ import {
 	getActiveProfile,
 	getAutoQaDbPath,
 	getConfigRootDir,
-	getSessionsDir,
 	getStatsDbPath,
+	getStatsStorageScope,
 	intranetFallbackPath,
 	resolveLinuxPrivateCacheRoot,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -16,8 +16,7 @@ export function persistentStatsDbPath(): string {
 }
 
 function scopedFilename(): string {
-	const scope = JSON.stringify([getConfigRootDir(), getSessionsDir()]);
-	return `stats-${new Bun.CryptoHasher("sha256").update(scope).digest("hex")}.db`;
+	return `stats-${getStatsStorageScope()}.db`;
 }
 
 function ownedEntry(file: string, directory: boolean, optional = false): boolean {

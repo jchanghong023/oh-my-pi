@@ -1132,6 +1132,7 @@ export interface SessionManagerStateSnapshot {
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
 	entries: SessionEntry[];
+	leafId: string | null;
 }
 
 interface DiskQueueOptions {
@@ -1494,6 +1495,7 @@ export class SessionManager {
 	 * back to the most-recent session instead of being treated as a fresh crumb.
 	 */
 	#breadcrumbFresh = false;
+	#customRuntimeLogFile: string | undefined;
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
@@ -1605,6 +1607,7 @@ export class SessionManager {
 				? this.#storage.statSync(this.#sessionFile).size
 				: null;
 		}
+		if (this.#customRuntimeLogFile) this.#customRuntimeLogFile = map(this.#customRuntimeLogFile);
 		this.#cwd = map(this.#cwd);
 		this.#sessionDir = map(this.#sessionDir);
 		this.#sessionStorageDirs = this.#sessionStorageDirs.map(map);
@@ -1627,7 +1630,7 @@ export class SessionManager {
 	#rememberBreadcrumb(cwd: string, sessionFile: string, fresh = false): void {
 		this.#breadcrumbFresh = fresh;
 		if (this.#suppressBreadcrumb || this.#origin) return;
-		writeTerminalBreadcrumb(cwd, sessionFile, fresh, {
+		this.#customRuntimeLogFile = writeTerminalBreadcrumb(cwd, sessionFile, fresh, {
 			remoteStorage: !(this.#storage instanceof FileSessionStorage),
 		});
 	}
@@ -3016,6 +3019,7 @@ export class SessionManager {
 			// a rollback observe the move it is undoing.
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
+			leafId: this.#index.leafId(),
 		};
 	}
 
@@ -3059,6 +3063,7 @@ export class SessionManager {
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
+		this.#index.setLeaf(snapshot.leafId);
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
 
@@ -4396,6 +4401,13 @@ export class SessionManager {
 
 	getSessionFile(): string | undefined {
 		return this.#sessionFile;
+	}
+
+	/** Custom destination determined by the last registration, without inspecting storage. */
+	getCustomRuntimeLogSessionFile(): string | undefined {
+		const file = this.#sessionFile;
+		const custom = this.#customRuntimeLogFile;
+		if (file && custom && (file === custom || path.resolve(this.#cwd, file) === custom)) return custom;
 	}
 
 	/**

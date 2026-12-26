@@ -9,8 +9,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { createAgentsHubDeps } from "@oh-my-pi/pi-coding-agent/modes/agents-hub-deps";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -517,6 +519,35 @@ describe("task spawn routing", () => {
 		runs.release("Third");
 		await third.promise;
 		expect([first.status, third.status]).toEqual(["completed", "completed"]);
+	});
+
+	it.each(["100", "reset"])("/maxconcurrency %s wakes an already queued spawn", async arg => {
+		const runs = mockGatedRuns();
+		const { manager, session, spawn } = await setup({ "task.maxConcurrency": 2 });
+		const commandSession = {
+			settings: session.settings,
+			asyncJobManager: manager,
+			taskConcurrencyOverride: undefined as number | undefined,
+		};
+		manager.getTaskConcurrencyOverride = () => commandSession.taskConcurrencyOverride;
+		const ctx = { session: commandSession, showStatus() {} } as unknown as InteractiveModeContext;
+		const run = (arg: string) => executeBuiltinSlashCommand(`/maxconcurrency ${arg}`, { ctx, draftDetached: true });
+
+		try {
+			await run("1");
+			const first = await spawn("First");
+			await pollUntil(() => runs.started.includes("First"));
+			const second = await spawn("Second");
+			expect(second.queued).toBe(true);
+
+			await run(arg);
+			await pollUntil(() => runs.started.includes("Second"));
+			expect(first.status).toBe("running");
+		} finally {
+			runs.release("First");
+			runs.release("Second");
+			await manager.waitForAll();
+		}
 	});
 
 	it("resizes a derived task queue using the live root limit instead of the child's settings", async () => {

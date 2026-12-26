@@ -2,12 +2,15 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { IMAGE_METADATA_HEADER_BYTES, parseHeifImageMimeType } from "@oh-my-pi/pi-utils";
 import { ArchiveError, openArchive } from "@oh-my-pi/pi-utils/ar";
 import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { getAgentCacheDir, isCompanyOffline, isIntranetStorageError } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import type { PdfConverter } from "../markit/converters/pdf";
+import { ImageInputTooLargeError, InvalidImageDataError } from "../utils/image-input";
+import { loadHeifImageInput, loadTranscodedImageInput, parseTranscodedImageMimeType } from "../utils/image-loading";
 import { createCollector, WeLinkInboxError } from "./green-trans";
 
 // Never log raw errors: they can contain server replies, filenames or user content.
@@ -26,13 +29,36 @@ export const imageMime = new Map([
 	[".webp", "image/webp"],
 ]);
 
-async function unpack(bytes: Uint8Array, host: WeLinkHost) {
+const MAX_ARCHIVE_MEMBER_BYTES = 128 * 1024 * 1024;
+
+async function loadArchiveImage(content: Uint8Array, ext: string, filename: string, dir: string, signal: AbortSignal) {
+	const detectedMimeType =
+		ext === ".bmp"
+			? parseTranscodedImageMimeType(content)
+			: parseHeifImageMimeType(content.subarray(0, IMAGE_METADATA_HEADER_BYTES));
+	if (detectedMimeType !== "image/bmp" && detectedMimeType !== "image/heic" && detectedMimeType !== "image/heif")
+		return;
+
+	const options = { path: filename, resolvedPath: filename, cwd: dir, autoResize: true, detectedMimeType };
+	try {
+		return detectedMimeType === "image/bmp"
+			? await loadTranscodedImageInput({ ...options, sourceBytes: content })
+			: await loadHeifImageInput({ ...options, maxSourceBytes: MAX_ARCHIVE_MEMBER_BYTES }, signal);
+	} catch (error) {
+		if (signal.aborted) throw error;
+		if (error instanceof ImageInputTooLargeError || error instanceof InvalidImageDataError) return;
+		if (error instanceof Error && /^Could not decode HEI[CF] image\./.test(error.message)) return;
+		throw error;
+	}
+}
+
+async function unpack(bytes: Uint8Array, host: WeLinkHost, signal: AbortSignal) {
 	await using cleanup = new AsyncDisposableStack();
 	const cache = process.platform === "linux" && isCompanyOffline() ? getAgentCacheDir() : undefined;
 	let temp: TempDir | undefined;
 	const archive = await openArchive(
 		{ bytes, format: "zip" },
-		{ limits: { maxEntries: 10000, maxMemberSize: 128 * 1024 * 1024 } },
+		{ limits: { maxEntries: 10000, maxMemberSize: MAX_ARCHIVE_MEMBER_BYTES } },
 	);
 	const images: ImageContent[] = [];
 	const texts: string[] = [];
@@ -42,7 +68,8 @@ async function unpack(bytes: Uint8Array, host: WeLinkHost) {
 		if (entry.isDirectory || entry.storage?.type === "link") continue;
 		const ext = path.extname(entry.path).toLowerCase();
 		const mimeType = imageMime.get(ext);
-		if (!mimeType && ![".txt", ".md", ".markdown", ".pdf"].includes(ext)) continue;
+		const transcode = ext === ".bmp" || ext === ".heic" || ext === ".heif";
+		if (!mimeType && !transcode && ![".txt", ".md", ".markdown", ".pdf"].includes(ext)) continue;
 		total += entry.size;
 		if (total > 256 * 1024 * 1024) throw new ArchiveError("WeLink expanded size exceeds 256 MiB");
 		const content = Buffer.from((await archive.readFile(entry.path)).bytes);
@@ -53,13 +80,21 @@ async function unpack(bytes: Uint8Array, host: WeLinkHost) {
 				if (root) await fs.mkdir(root, { recursive: true, mode: 0o700 });
 				temp = cleanup.use(await TempDir.create(path.join(root, "omp-welink-")));
 			}
-			if ((await Bun.write(temp.join(name), content)) !== content.length)
+			const filename = temp.join(name);
+			if ((await Bun.write(filename, content)) !== content.length)
 				throw Object.assign(new Error("Incomplete WeLink extraction"), { code: "EIO" });
+			if (transcode) return loadArchiveImage(content, ext, filename, temp.path(), signal);
 		};
-		if (cache) await withCacheFallback(cache, writeEntry);
-		else await writeEntry("");
+		const converted = cache ? await withCacheFallback(cache, writeEntry) : await writeEntry("");
+		signal.throwIfAborted();
 		if (mimeType) images.push({ type: "image", mimeType, data: content.toString("base64") });
-		else if (ext === ".pdf") {
+		else if (transcode) {
+			if (converted) images.push({ type: "image", mimeType: converted.mimeType, data: converted.data });
+			else {
+				logger.warn("WeLink inbox skipped image", { stage: "image", format: ext });
+				host.warn("WeLink 已跳过无法解析的图片");
+			}
+		} else if (ext === ".pdf") {
 			try {
 				const result = await host.pdf.convert(content, { filename: entry.path });
 				texts.push(result.markdown);
@@ -180,7 +215,7 @@ export class WeLinkInbox {
 					.get();
 				if (!row) return;
 				stage = "unpack";
-				const message = await unpack(row.zip, this.#host).catch(error => {
+				const message = await unpack(row.zip, this.#host, this.#abort.signal).catch(error => {
 					if (isIntranetStorageError(error))
 						throw new WeLinkInboxError(weLinkErrorCode(error), "WeLink 解压失败，已保留消息等待重试");
 					if (!(error instanceof ArchiveError)) throw error;

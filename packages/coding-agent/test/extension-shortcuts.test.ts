@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -12,7 +13,9 @@ import {
 	setKeybindings,
 } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { logger } from "@oh-my-pi/pi-utils";
+import { pressKey } from "./helpers/mode-terminal";
 import { noopContextActions, noopExtensionActions } from "./helpers/sdk-bare-session";
+import { interactiveFixture } from "./helpers/ucodingagen25";
 
 const noop = (): void => {};
 /** An extension factory that registers `keys` as shortcuts. */
@@ -148,4 +151,50 @@ describe("extension shortcuts", () => {
 		const second = (await loadRunner(undefined, keys("?"), noop)).apis[1]!;
 		expect(second.getShortcutConflict("shift+?")).toEqual({ kind: "extension", extensionPath: "ext-0" });
 	});
+});
+
+describe("thinking visibility with an extension on Alt+P", () => {
+	const fixture = interactiveFixture("thinking-extension-shortcut-", { columns: 120, rows: 32 });
+
+	it.each(["alt+p", "ctrl+alt+y"] as const)(
+		"uses %s for thinking visibility while the composer is focused",
+		async thinkingKey => {
+			const { mode, session } = fixture;
+			session.setThinkingLevel(ThinkingLevel.High);
+
+			const { sessionManager, modelRegistry } = session;
+			const cwd = sessionManager.getCwd();
+			const runtime = new ExtensionRuntime();
+			let extensionCalls = 0;
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.registerShortcut("alt+p", {
+						handler: () => {
+							extensionCalls++;
+						},
+					});
+				},
+				cwd,
+				new EventBus(),
+				runtime,
+				"thinking-shortcut-extension",
+			);
+			const runner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
+			using _runner = vi.spyOn(session, "extensionRunner", "get").mockReturnValue(runner);
+			await mode.init({ suppressWelcomeIntro: true });
+			const isDefault = thinkingKey === "alt+p";
+			mode.keybindings.setUserBindings(isDefault ? {} : { "app.thinking.toggle": thinkingKey });
+			mode.hideThinkingBlock = false;
+
+			pressKey(mode.shell, "alt+p");
+			expect({ hidden: mode.hideThinkingBlock, extensionCalls }).toEqual({
+				hidden: isDefault,
+				extensionCalls: isDefault ? 0 : 1,
+			});
+			if (!isDefault) {
+				pressKey(mode.shell, thinkingKey);
+				expect(mode.hideThinkingBlock).toBe(true);
+			}
+		},
+	);
 });

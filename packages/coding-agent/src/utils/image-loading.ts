@@ -508,15 +508,16 @@ export async function loadSvgImageInput(options: LoadImageInputOptions): Promise
 
 /** Decodes a local HEIC, HEIF or AVIF still image with ffmpeg into a vision-model image input. */
 export async function loadHeifImageInput(
-	options: LoadImageInputOptions,
+	options: LoadImageInputOptions & { maxSourceBytes?: number },
 	signal?: AbortSignal,
 ): Promise<LoadedImageInput> {
 	const resolvedPath = options.resolvedPath ?? (await resolveReadPath(options.path, options.cwd));
 	const sourceMimeType = options.detectedMimeType ?? "image/heif";
 	const maxBytes = options.maxBytes ?? MAX_IMAGE_INPUT_BYTES;
+	const maxSourceBytes = options.maxSourceBytes ?? maxBytes;
 	const stat = await Bun.file(resolvedPath).stat();
-	if (stat.size > maxBytes) {
-		throw new ImageInputTooLargeError(stat.size, maxBytes);
+	if (stat.size > maxSourceBytes) {
+		throw new ImageInputTooLargeError(stat.size, maxSourceBytes);
 	}
 
 	let jpeg: Uint8Array;
@@ -563,17 +564,21 @@ export function parseTranscodedImageMimeType(header: Uint8Array): "image/bmp" | 
 
 /** Decodes a local BMP or TIFF to PNG for a vision-model image input. */
 export async function loadTranscodedImageInput(
-	options: LoadImageInputOptions & { detectedMimeType: string },
+	options: LoadImageInputOptions & { detectedMimeType: string; sourceBytes?: Uint8Array },
 ): Promise<LoadedImageInput> {
 	const resolvedPath = options.resolvedPath ?? (await resolveReadPath(options.path, options.cwd));
 	const maxBytes = options.maxBytes ?? MAX_IMAGE_INPUT_BYTES;
-	const stat = await Bun.file(resolvedPath).stat();
-	if (stat.size > maxBytes) {
-		throw new ImageInputTooLargeError(stat.size, maxBytes);
+	// A caller supplying bytes has already applied its own source size limit.
+	let source = options.sourceBytes;
+	if (!source) {
+		const file = Bun.file(resolvedPath);
+		const stat = await file.stat();
+		if (stat.size > maxBytes) throw new ImageInputTooLargeError(stat.size, maxBytes);
+		source = await file.bytes();
 	}
 	let png: Uint8Array;
 	try {
-		png = await new Bun.Image(await Bun.file(resolvedPath).bytes()).png().bytes();
+		png = await new Bun.Image(source).png().bytes();
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
 		throw new InvalidImageDataError(resolvedPath, options.detectedMimeType, reason);

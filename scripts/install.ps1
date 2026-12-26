@@ -1659,12 +1659,6 @@ function Remove-OmpState {
     if ($homeFull.StartsWith($statePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to delete omp's state at ${stateRoot}: it contains your profile directory (check PI_CONFIG_DIR)"
     }
-    for ($dir = Get-Item -LiteralPath $stateRoot -Force; $dir; $dir = $dir.Parent) {
-        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to delete omp's state through the linked directory $($dir.FullName)"
-        }
-    }
-
     if (-not $Purge) {
         $confirmed = $false
         if (Test-InstallPromptAvailable) {
@@ -1678,8 +1672,14 @@ function Remove-OmpState {
         if (-not $confirmed) {
             Write-Host ""
             Write-Host "Kept omp's state (sessions, settings, credentials, caches, worktrees) in $stateRoot"
-            Write-Host "To delete it as well, re-run with -Purge."
+            Write-Host "Use -Purge only if neither the state directory nor any parent directory is linked."
             return
+        }
+    }
+
+    for ($dir = Get-Item -LiteralPath $stateRoot -Force; $dir; $dir = $dir.Parent) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to delete omp's state through the linked directory $($dir.FullName)"
         }
     }
 

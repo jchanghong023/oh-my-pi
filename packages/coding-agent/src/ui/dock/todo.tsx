@@ -44,9 +44,11 @@ export class TodoHudModel {
 	readonly expanded = signal(false);
 	/** Dismissed (`/todo hide`, the auto-clear after a finished plan). */
 	readonly hidden = signal(false);
-	/** The terminal is shorter than {@link TODO_COMPACT_ROWS}: the status row carries the plan. */
+	/** The short-terminal plan is folded into the status row. */
 	readonly compact = signal(false);
-	/** Terminal compact mode allocates space after measuring the activity and input below this slot. */
+	/** Style follows the display mode, not whether the terminal needs paging. */
+	compactDisplay: Accessor<boolean> = () => false;
+	/** Space left after measuring the activity and input below this slot. */
 	rowBudget?: Accessor<number>;
 	readonly page = signal(0);
 	lastPage = 0;

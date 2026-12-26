@@ -610,18 +610,27 @@ function isFoundByManagedScan(file: string): boolean {
  * `sessionFile` may be relative (e.g. `--session .omp-sessions/work`); it is
  * resolved against the recorded `cwd`, matching how the breadcrumb stores it.
  */
-function recordCustomSessionFile(cwd: string, sessionFile: string, scope: CustomSessionFileScope | undefined): void {
+function recordCustomSessionFile(
+	cwd: string,
+	sessionFile: string,
+	scope: CustomSessionFileScope | undefined,
+): string | undefined {
 	if (scope?.remoteStorage) return;
 	// Suites' temp transcripts would otherwise pile up as dangling markers in the real registry,
 	// which `omp mv` and gc scan in full.
 	if (isTestOnRealAgentDir()) return;
+	let customFile: string | undefined;
 	try {
 		const resolvedSessionFile = path.resolve(cwd, sessionFile);
 		if (isFoundByManagedScan(resolvedSessionFile)) return;
+		customFile = resolvedSessionFile;
 		writeIfChangedSync(path.join(getCustomSessionFilesDir(), hashPath(resolvedSessionFile)), resolvedSessionFile);
 	} catch (err) {
 		if (!isEnoent(err)) logger.debug("Custom session file record failed", { err });
 	}
+	// Keep the required destination even if writing its marker failed. The
+	// daemon will reject an unverifiable registration rather than use the default disk.
+	return customFile;
 }
 
 /**
@@ -649,14 +658,14 @@ export function writeTerminalBreadcrumb(
 	sessionFile: string,
 	fresh = false,
 	scope?: CustomSessionFileScope,
-): void {
+): string | undefined {
 	// Persist session files the managed-root glob scan cannot fully account for,
 	// regardless of terminal identity. Storage GC needs the exact path after the
 	// per-terminal breadcrumb is overwritten by a later session.
-	recordCustomSessionFile(cwd, sessionFile, scope);
+	const customFile = recordCustomSessionFile(cwd, sessionFile, scope);
 
 	const terminalId = getTerminalId();
-	if (!terminalId) return;
+	if (!terminalId) return customFile;
 
 	const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId);
 	const extras: string[] = [];
@@ -676,6 +685,7 @@ export function writeTerminalBreadcrumb(
 	} catch (err) {
 		if (!isEnoent(err)) logger.debug("Terminal breadcrumb write failed", { err });
 	}
+	return customFile;
 }
 
 export interface TerminalBreadcrumb {

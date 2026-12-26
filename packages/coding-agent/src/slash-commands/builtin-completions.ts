@@ -172,7 +172,7 @@ export function buildMcpArgumentCompletions(
 	subcommands: SubcommandDef[],
 	context: Pick<InteractiveModeContext, "mcpManager">,
 	getCwd: () => string = getProjectDir,
-	getTestServerNames?: () => Promise<string[]>,
+	getServerNames?: (subcommand: string) => Promise<string[]> | undefined,
 ): (argumentPrefix: string) => Promise<AutocompleteItem[] | null> {
 	const genericCompletions = buildArgumentCompletions(subcommands);
 	return async (argumentPrefix: string) => {
@@ -193,10 +193,10 @@ export function buildMcpArgumentCompletions(
 
 		let serverNames: string[];
 		try {
-			serverNames =
-				lowerSubcommand === "test" && getTestServerNames
-					? (await getTestServerNames()).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }))
-					: await collectMcpServerNames(context, undefined, disabledOnly, disabledConfig, getCwd());
+			const customNames = getServerNames?.(lowerSubcommand);
+			serverNames = customNames
+				? (await customNames).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }))
+				: await collectMcpServerNames(context, undefined, disabledOnly, disabledConfig, getCwd());
 		} catch (error) {
 			logger.warn("MCP server-name autocomplete failed to read config", { error });
 			return null;

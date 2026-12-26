@@ -8,6 +8,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
@@ -1104,6 +1105,36 @@ describe("InteractiveMode goal mode integration", () => {
 				onUserAction: () => {},
 			};
 		}
+
+		it("blocks eval bridge ask calls only while the autopilot goal is active", async () => {
+			await session.setActiveToolsByName(["read", "ask"]);
+			const ask = session.getToolByName("ask");
+			if (!ask) throw new Error("Expected the fixture's ask tool");
+			// Stop at the dialog entry point rather than leave a form waiting for input.
+			vi.spyOn(ask, "execute").mockRejectedValue(new Error("ask dialog reached"));
+			const callAsk = () =>
+				callSessionTool(
+					"ask",
+					{ html: '<label>Release note <input name="note"></label>' },
+					{
+						session: {
+							...toolSession,
+							getToolByName: name => session.getToolByName(name),
+							getToolForEvalBridge: name => session.getToolForEvalBridge(name),
+						},
+					},
+				);
+
+			await expect(callAsk()).rejects.toThrow("ask dialog reached");
+
+			await startAutopilotGoal();
+			expect(session.getEvalBridgeToolNames()).not.toContain("ask");
+			await expect(callAsk()).rejects.toThrow("Tool is registered but not available in this session: ask");
+
+			await mode.handleGoalModeCommand("pause");
+			expect(session.getEvalBridgeToolNames()).toContain("ask");
+			await expect(callAsk()).rejects.toThrow("ask dialog reached");
+		});
 
 		it("marks goals created or replaced through /goal-autopilot and restores the mark from session records", async () => {
 			await startAutopilotGoal();

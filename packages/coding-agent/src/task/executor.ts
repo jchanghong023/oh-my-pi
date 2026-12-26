@@ -2806,12 +2806,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						}
 						const text = turnText.join("\n");
 						const hasText = text.trim().length > 0;
-						// A reminder reply's failed attempt is retried: its calls never
-						// ran, so only server work it completed counts.
 						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
 						const failedAttempt = stopReason === "error" || stopReason === "aborted";
-						if (failedAttempt && activeSession?.settings.maxContext && !startedMoreWork && !completedServerWork)
-							failedRequests++;
+						// Failed responses never dispatch local calls; server work may already have run.
+						if (failedAttempt && activeSession?.settings.maxContext && !completedServerWork) failedRequests++;
 						if (!failedAttempt && !startedMoreWork && hasText) awaitingToolReply = false;
 						const didWork = completedServerWork || (startedMoreWork && !(answeringTodoReminder && failedAttempt));
 						if (answeringTodoReminder && !didWork) {

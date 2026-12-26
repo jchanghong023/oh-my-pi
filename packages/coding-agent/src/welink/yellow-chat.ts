@@ -3,6 +3,8 @@ import type { DeveloperMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { logger, parseHeifImageMimeType } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
+import { richTextToPlainCopy } from "../atoms/format";
 import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
 import { assistantText } from "../modes/view-model/overlays/copy-targets";
@@ -73,17 +75,25 @@ export class ChatBatch {
 
 async function prepare(account: string, messages: Message[]) {
 	const images: ImageContent[] = [];
-	const lines: string[] = [];
+	const parts: RichTextPart[] = [];
+	const append = (part: RichTextPart) => {
+		if (parts.length) parts.push("\n\n");
+		parts.push(part);
+	};
+	const appendImage = (image: ImageContent) => {
+		images.push(image);
+		append({ type: "image", n: images.length, inline: true });
+	};
 	let total = 0;
 	for (const message of messages) {
 		try {
 			const attachment = await resolveAttachment(account, message);
 			if (!attachment) {
-				if (message.text) lines.push(message.text);
+				if (message.text) append(message.text);
 				continue;
 			}
 			const { name, found } = attachment;
-			if (message.text && !message.text.includes("/:um_begin") && message.text !== name) lines.push(message.text);
+			if (message.text && !message.text.includes("/:um_begin") && message.text !== name) append(message.text);
 			const ext = path.extname(name || found?.file || "").toLowerCase();
 			const mimeType = imageMime.get(ext);
 			const transcode = ext === ".bmp" || ext === ".heic" || ext === ".heif";
@@ -93,7 +103,7 @@ async function prepare(account: string, messages: Message[]) {
 				total + found.size > 256 * 1024 * 1024 ||
 				(!mimeType && !transcode && ext !== ".pdf")
 			) {
-				lines.push("[附件不可用 " + name + "]");
+				append("[附件不可用 " + name + "]");
 				continue;
 			}
 			total += found.size;
@@ -103,45 +113,60 @@ async function prepare(account: string, messages: Message[]) {
 				const detectedMimeType =
 					ext === ".bmp" ? "image/bmp" : parseHeifImageMimeType(await file.slice(0, 512).bytes());
 				if (!detectedMimeType) {
-					lines.push("[附件不可用 " + name + "]");
+					append("[附件不可用 " + name + "]");
 					continue;
 				}
 				const image =
 					detectedMimeType === "image/bmp"
 						? await loadTranscodedImageInput({ ...options, detectedMimeType })
 						: await loadHeifImageInput({ ...options, detectedMimeType });
-				images.push({ type: "image", mimeType: image.mimeType, data: image.data });
-			} else if (mimeType) images.push({ type: "image", mimeType, data: (await file.bytes()).toBase64() });
+				appendImage({ type: "image", mimeType: image.mimeType, data: image.data });
+			} else if (mimeType) appendImage({ type: "image", mimeType, data: (await file.bytes()).toBase64() });
 			else
-				lines.push(
+				append(
 					(await new PdfConverter().convert(Buffer.from(await file.arrayBuffer()), { filename: found.file }))
 						.markdown,
 				);
 		} catch {
-			lines.push("[附件读取失败]");
+			append("[附件读取失败]");
 		}
 	}
-	return { text: lines.join("\n\n"), images };
+	return { text: richTextToPlainCopy(parts), images, richText: images.length ? parts : undefined };
+}
+
+type ReplySession = Pick<AgentSession, "committedTranscriptGeneration" | "isSessionTransitioning"> & {
+	sessionManager: Pick<AgentSession["sessionManager"], "getSessionId">;
+};
+
+interface ReplyOrigin {
+	id: string;
+	generation: number;
+}
+
+function replyOrigin(session: ReplySession): ReplyOrigin {
+	return { id: session.sessionManager.getSessionId(), generation: session.committedTranscriptGeneration };
+}
+
+function replyBelongsToSession(session: ReplySession, origin: ReplyOrigin): boolean {
+	return (
+		origin.generation === session.committedTranscriptGeneration &&
+		(session.isSessionTransitioning || origin.id === session.sessionManager.getSessionId())
+	);
 }
 
 export function watchReplies(
-	session: Pick<AgentSession, "subscribe" | "sessionTransitionGeneration" | "isSessionTransitioning">,
-	send: (text: string) => void,
+	session: ReplySession & Pick<AgentSession, "subscribe">,
+	send: (text: string, origin: ReplyOrigin) => void,
 ) {
-	let generation = session.sessionTransitionGeneration;
+	let origin = replyOrigin(session);
 	return session.subscribe(event => {
-		if (event.type === "agent_start") generation = session.sessionTransitionGeneration;
-		if (
-			event.type !== "message_end" ||
-			session.isSessionTransitioning ||
-			generation !== session.sessionTransitionGeneration
-		)
-			return;
+		if (event.type === "agent_start") origin = replyOrigin(session);
+		if (event.type !== "message_end" || !replyBelongsToSession(session, origin)) return;
 		const { message } = event;
 		// Tool turns can include a complete user-facing update before the calls.
 		if (message.role !== "assistant" || (message.stopReason !== "stop" && message.stopReason !== "toolUse")) return;
 		const text = assistantText(message);
-		if (text) send(text);
+		if (text) send(text, origin);
 	});
 }
 
@@ -227,20 +252,35 @@ export async function startYellowChat(mode: InteractiveMode) {
 			epoch++;
 			mode.showWarning("WeLink 已暂停收发，等待原账号和群恢复，可用 /welink off 关闭接管");
 		}
-		function reply(text: string) {
+		function reply(text: string, origin = replyOrigin(session)) {
 			const cli = takeover?.cli;
-			const origin = session.sessionTransitionGeneration;
-			if (!cli || !active(origin) || !connected) return;
+			if (!cli || !connected || signal.aborted || mode.isShuttingDown) return;
 			const version = epoch;
-			const current = () => active(origin) && connected && version === epoch;
+			const current = () =>
+				!signal.aborted &&
+				!mode.isShuttingDown &&
+				!session.isDisposed &&
+				connected &&
+				version === epoch &&
+				replyBelongsToSession(session, origin);
 			outgoing = outgoing
 				.then(async () => {
 					if (!current()) return;
-					if ((await clientPid(env)) !== client) {
+					const pid = await clientPid(env);
+					if (!current()) return;
+					if (pid !== client) {
 						pause();
 						return;
 					}
-					const reason = await sendReply(cli, env, group, text, current);
+					// Wait on the send queue, never in the session event callback: the transition
+					// may need the old turn to end before it can commit or roll back.
+					const reason = await sendReply(
+						cli,
+						env,
+						group,
+						text,
+						() => current() && (session.isSessionTransitioning ? session.waitForSessionTransition() : true),
+					);
 					if (!reason || !current()) return;
 					mode.showWarning("WeLink " + replyFailures[reason] + "，未自动重发");
 				})

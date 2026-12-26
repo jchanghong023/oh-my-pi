@@ -66,14 +66,17 @@ $requiredFunctions = @(
     'Request-InstallRetry'
     'Close-RunningOmpBeforeInstall'
     'Complete-InstallEnvironment'
+    'Get-ExplicitConfigRoot'
     'Get-InstallFileSha256'
     'Install-Binary'
     'Move-InstallFile'
     'Move-InstallFileWithRetry'
     'Remove-EmptyInstallDirectory'
+    'Remove-OmpState'
     'Set-InstallStage'
     'Test-InstalledBinaryCurrent'
     'Uninstall-Binary'
+    'Uninstall-Omp'
     'Write-InstallMoveBlockers'
 )
 $definitions = @($bodyAst.FindAll({
@@ -291,6 +294,58 @@ function Test-RelativeUninstallUsesPowerShellLocation {
     }
 }
 
+function Test-UninstallKeepsLinkedState {
+    param([string]$Sandbox, [switch]$LinkedProfile)
+    $stored = [IO.Directory]::CreateDirectory((Join-Path $Sandbox 'stored')).FullName
+    $fixtureProfile = Join-Path $Sandbox 'profile'
+    if ($LinkedProfile) {
+        $junction = $fixtureProfile
+        $data = [IO.Directory]::CreateDirectory((Join-Path $stored '.omp')).FullName
+    } else {
+        $null = [IO.Directory]::CreateDirectory($fixtureProfile)
+        $junction = Join-Path $fixtureProfile '.omp'
+        $data = $stored
+    }
+    $state = Join-Path $data 'session.txt'
+    [IO.File]::WriteAllText($state, 'saved session')
+
+    $savedProfile = $env:USERPROFILE
+    $savedConfigDir = $env:PI_CONFIG_DIR
+    $savedConfigRoot = $env:OMP_CONFIG_ROOT
+    $Purge = $false
+    # Load only the orchestration and state decision; no real uninstall, PATH or process calls.
+    function Uninstall-Binary { return $true }
+    function Uninstall-BunPackage { return $false }
+    function Uninstall-NpmPackage { return $false }
+    function Get-Command { param($Name, $CommandType, $ErrorAction) }
+    function Test-InstallPromptAvailable { return [bool]$LinkedProfile }
+    function Read-Host { param($Prompt) return 'n' }
+    function Remove-OmpPath { param($Path) throw 'Unexpected state deletion' }
+
+    try {
+        $null = New-Item -ItemType Junction -Path $junction -Target $stored
+        $env:USERPROFILE = $fixtureProfile
+        $env:PI_CONFIG_DIR = $null
+        $env:OMP_CONFIG_ROOT = $null
+        $output = & {
+            try { Uninstall-Omp }
+            catch { Write-Host $_.Exception.Message }
+        } 6>&1 | Out-String
+        Assert-True ($output.Contains("Kept omp's state") -and $output -notmatch 'Refusing to delete') "uninstall reports kept linked state without a deletion error ($junction)"
+
+        $Purge = $true
+        $failure = ''
+        try { Remove-OmpState } catch { $failure = $_.Exception.Message }
+        Assert-True ($failure.Contains('through the linked directory')) "explicit purge rejects linked state ($junction)"
+        Assert-Equal 'saved session' ([IO.File]::ReadAllText($state)) "linked state contents remain unchanged ($junction)"
+    } finally {
+        $env:USERPROFILE = $savedProfile
+        $env:PI_CONFIG_DIR = $savedConfigDir
+        $env:OMP_CONFIG_ROOT = $savedConfigRoot
+        if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
+    }
+}
+
 function Test-MoveFailureReportsLockingProcess {
     param([string]$Sandbox)
     $file = Join-Path $Sandbox 'locked fixture'
@@ -317,6 +372,8 @@ try {
     $install = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'install')).FullName
     Test-LateOccupancyRestoresOriginal $install
     Test-RelativeUninstallUsesPowerShellLocation $sandbox
+    Test-UninstallKeepsLinkedState (Join-Path $sandbox 'linked-state')
+    Test-UninstallKeepsLinkedState (Join-Path $sandbox 'linked-profile') -LinkedProfile
     Test-MoveFailureReportsLockingProcess $sandbox
 } finally { Remove-Item -LiteralPath $sandbox -Recurse -Force }
 

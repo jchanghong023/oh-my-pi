@@ -41,7 +41,16 @@ async function isolateMcpConfig(kit: LeanSessionKit): Promise<() => void> {
 }
 
 const directoryCommands = ["move", "wt", "worktree"];
-const excludedCommands = [...directoryCommands, "settings", "vibe", "requirements"];
+const excludedCommands = [
+	...directoryCommands,
+	"settings",
+	"vibe",
+	"requirements",
+	"plan",
+	"goal",
+	"guided-goal",
+	"loop",
+];
 
 function reasoningModel(id: "claude-sonnet-4-5" | "claude-sonnet-4-6") {
 	const model = getBundledModel("anthropic", id);

@@ -13,7 +13,11 @@ import {
 	buildModelRoleCompletions,
 } from "./slash-commands/builtin-completions";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "./slash-commands/builtin-registry";
-import { getMcpConfiguredServers, isTuiOnlyMcpSubcommand } from "./slash-commands/helpers/mcp";
+import {
+	getMcpConfiguredServers,
+	getSdkMcpDisableServerNames,
+	isTuiOnlyMcpSubcommand,
+} from "./slash-commands/helpers/mcp";
 import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import type { SlashCommandSpec, SubcommandDef } from "./slash-commands/types";
 import { createSdkTeamController, type SdkTeamExitConfirmation } from "./work-modes/sdk-team";
@@ -72,11 +76,15 @@ export async function createSessionCommands(
 	const getCwd = () => session.sessionManager.getCwd();
 	const completeEffort = buildEffortArgumentCompletions(() => session);
 	const completeModelRole = buildModelRoleCompletions(session.settings);
-	const getMcpTestServerNames = async () =>
-		(await getMcpConfiguredServers({ cwd: getCwd(), settings: session.settings, sdkMcpManager })).map(
-			({ name }) => name,
-		);
 	const skillsEnabled = () => session.skillsSettings?.enableSkillCommands === true;
+
+	function getMcpCompletionServerNames(subcommand: string): Promise<string[]> | undefined {
+		if (subcommand !== "disable" && subcommand !== "test") return undefined;
+		const runtime = { cwd: getCwd(), settings: session.settings, sdkMcpManager };
+		return subcommand === "disable"
+			? getSdkMcpDisableServerNames(runtime)
+			: getMcpConfiguredServers(runtime).then(entries => entries.map(({ name }) => name));
+	}
 
 	function availableSubcommands(command: SlashCommandSpec): SubcommandDef[] | undefined {
 		return command.name === "mcp"
@@ -88,9 +96,9 @@ export async function createSessionCommands(
 
 	function getAvailableCommands(): SessionCommand[] {
 		const commands: SessionCommand[] = [];
-		const teamAvailable = team.isAvailable();
 		for (const command of BUILTIN_SLASH_COMMANDS_INTERNAL) {
-			if (!acceptsBuiltin(command) || (command.name === "team" && !teamAvailable)) continue;
+			if (!acceptsBuiltin(command) || command.hostFeature || (command.name === "team" && !team.isAvailable()))
+				continue;
 			commands.push({
 				name: command.name,
 				source: "builtin",
@@ -133,14 +141,25 @@ export async function createSessionCommands(
 			return matches;
 		}
 		const command = lookupBuiltinSlashCommand(body.slice(0, separator));
-		if (!command || !acceptsBuiltin(command) || (command.name === "team" && !team.isAvailable())) return [];
+		if (
+			!command ||
+			!acceptsBuiltin(command) ||
+			command.hostFeature ||
+			(command.name === "team" && !team.isAvailable())
+		)
+			return [];
 		const args = body.slice(separator + 1).trimStart();
 		const subcommands = availableSubcommands(command);
 		const matches =
 			command.name === "effort"
 				? completeEffort(args)
 				: command.name === "mcp" && subcommands
-					? await buildMcpArgumentCompletions(subcommands, { mcpManager }, getCwd, getMcpTestServerNames)(args)
+					? await buildMcpArgumentCompletions(
+							subcommands,
+							{ mcpManager },
+							getCwd,
+							getMcpCompletionServerNames,
+						)(args)
 					: subcommands
 						? buildArgumentCompletions(subcommands, { optional: command.subcommandOptional })(args)
 						: command.modelArgument

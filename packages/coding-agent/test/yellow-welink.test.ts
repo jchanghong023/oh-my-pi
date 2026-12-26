@@ -112,6 +112,98 @@ it("skips oversized attachments and still forwards later text and files", async 
 	expect(text).toContain("later");
 });
 
+it.each([
+	{ code: "EBUSY", lookup: true },
+	{ code: "EACCES", lookup: false },
+	{ code: "ENOENT", lookup: false },
+])("skips unreadable attachments ($code) and forwards later messages", async ({ code, lookup }) => {
+	await using tmp = await TempDir.create();
+	const blocked = tmp.join("ReceiveFiles", "blocked.png");
+	const later = tmp.join("ReceiveFiles", "later.txt");
+	await Bun.write(blocked, "blocked");
+	await Bun.write(later, "later file");
+	const blockedPath = await fs.realpath(blocked);
+	const error = Object.assign(new Error("Attachment cannot be read"), { code });
+	const realFile = Bun.file.bind(Bun);
+	const fileSpy = vi.spyOn(Bun, "file").mockImplementation((source, options) => {
+		const file = realFile(source as string, options);
+		if (source !== blockedPath) return file;
+		if (lookup) {
+			file.stream = () =>
+				new ReadableStream<Uint8Array<ArrayBuffer>>({
+					start(controller) {
+						controller.error(error);
+					},
+				});
+		} else {
+			file.bytes = async () => {
+				throw error;
+			};
+		}
+		return file;
+	});
+	const files = (info: Record<string, string>) => Buffer.from(JSON.stringify([info])).toString("base64");
+	try {
+		const bytes = await messageZip(tmp.path(), [
+			{
+				id: 1,
+				time: 1,
+				text: "",
+				files: files(
+					lookup
+						? { file_name: "blocked.png", file_md5: Bun.MD5.hash("blocked", "hex") }
+						: { file_name: "blocked.png", file_path: blocked },
+				),
+			},
+			{ id: 2, time: 1, text: "later message", files: "" },
+			{ id: 3, time: 1, text: "", files: files({ file_name: "later.txt", file_path: later }) },
+		]);
+		const archive = await openArchive({ bytes, format: "zip" });
+		const paths = [...archive.indexEntries()].map(entry => entry.path);
+		expect(paths).not.toContain("files/1_blocked.png");
+		const decoder = new TextDecoder();
+		expect(decoder.decode((await archive.readFile("files/3_later.txt")).bytes)).toBe("later file");
+		const transcript = decoder.decode((await archive.readFile(paths.find(p => p.endsWith(".md"))!)).bytes);
+		expect(transcript).toContain("未取到本地文件（blocked.png）");
+		expect(transcript).toContain("later message");
+	} finally {
+		fileSpy.mockRestore();
+	}
+});
+
+it("propagates cache root failures instead of marking an attachment missing", async () => {
+	await using tmp = await TempDir.create();
+	const files = Buffer.from(JSON.stringify([{ file_name: "photo.png" }])).toString("base64");
+	await expect(messageZip(tmp.join("missing-account"), [{ id: 1, time: 1, text: "", files }])).rejects.toMatchObject({
+		code: "ENOENT",
+	});
+});
+
+it("preserves WeLink attachment captions without printing metadata placeholders", async () => {
+	await using tmp = await TempDir.create();
+	const file_path = tmp.join("ReceiveFiles", "photo.png");
+	await Bun.write(file_path, "pixels");
+	const files = (file_name?: string, file_path?: string) =>
+		Buffer.from(JSON.stringify([{ file_name, file_path }])).toString("base64");
+	const bytes = await messageZip(tmp.path(), [
+		{ id: 1, time: 1, text: "请看图片中的第二行", files: files("photo.png", file_path) },
+		{ id: 2, time: 1, text: "这张也请对比", files: files("missing.png") },
+		{ id: 3, time: 1, text: "photo.png", files: files(undefined, file_path) },
+		{ id: 4, time: 1, text: "/:um_begin{image}/:um_end", files: files("descriptor.png", file_path) },
+	]);
+	const archive = await openArchive({ bytes, format: "zip" });
+	const paths = [...archive.indexEntries()].map(entry => entry.path);
+	const transcript = new TextDecoder().decode((await archive.readFile(paths.find(p => p.endsWith(".md"))!)).bytes);
+	expect(transcript).toContain("请看图片中的第二行");
+	expect(transcript).toContain("files/1_photo.png");
+	expect(transcript).toContain("这张也请对比");
+	expect(transcript).toContain("未取到本地文件（missing.png）");
+	expect(transcript).toContain("files/3_photo.png");
+	expect(transcript.match(/photo\.png/g)).toHaveLength(2);
+	expect(transcript).toContain("files/4_descriptor.png");
+	expect(transcript).not.toContain("/:um_begin");
+});
+
 it("reports access denial as contention only if a machine lease actually exists", async () => {
 	await using tmp = await TempDir.create();
 	const machine = path.join(tmp.path(), "machine");
@@ -159,9 +251,14 @@ it("reuses the original batch name and ZIP after restart even when attachment co
 	const batch = { account: "a", group: "1", ids: [101, 103] };
 	const clock = vi.spyOn(Date, "now").mockReturnValue(1797327076176);
 	try {
-		const first = await prepareWeLinkZip(file, batch, async () => Buffer.from("original"));
-		expect(path.basename(first)).toBe(batchName);
+		await expect(
+			prepareWeLinkZip(file, batch, async () => {
+				throw new Error("cannot build archive");
+			}),
+		).rejects.toThrow("cannot build archive");
 		clock.mockReturnValue(1797327076177);
+		const first = await prepareWeLinkZip(file, await Bun.file(file).json(), async () => Buffer.from("original"));
+		expect(path.basename(first)).toBe(batchName);
 		const restored = await prepareWeLinkZip(file, await Bun.file(file).json(), async () => Buffer.from("changed"));
 		expect(restored).toBe(first);
 		expect(await Bun.file(restored).text()).toBe("original");

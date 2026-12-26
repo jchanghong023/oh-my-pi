@@ -7,9 +7,14 @@ import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
 import { Settings } from "../src/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import type { Extension } from "../src/extensibility/extensions/types";
 import { cfgBareSlashCommands } from "../src/modes/settings";
 import { buildSampleImage } from "../src/modes/view-model/apps/debug/protocol-probe";
+import { convertToLlm, wrapSteeringForModel } from "../src/session/messages";
 import * as listing from "../src/session/session-listing";
+import { EventBus } from "../src/utils/event-bus";
 import * as windows from "../src/utils/windows-system-program";
 import { YellowCommands } from "../src/welink/yellow-commands";
 import * as history from "../src/welink/yellow-history";
@@ -38,7 +43,26 @@ function mockChatHistory(dir: string, texts: string[]) {
 }
 
 describe("WeLink session boundaries", () => {
-	const h = useModeHarness({ session: () => ({ providerSessionId: "fixed-provider-id" }) });
+	let runtime: ExtensionRuntime;
+	let extension: Extension;
+	let beforeSwitch: (() => Promise<{ cancel: boolean }>) | undefined;
+	const h = useModeHarness({
+		setup: async ({ dir, authStorage }) => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			runtime = new ExtensionRuntime();
+			extension = await loadExtensionFromFactory(
+				pi => pi.on("session_before_switch", async () => beforeSwitch?.()),
+				dir,
+				new EventBus(),
+				runtime,
+				"welink-test-switch",
+			);
+		},
+		session: ({ dir, sessionManager, modelRegistry }) => ({
+			providerSessionId: "fixed-provider-id",
+			extensionRunner: new ExtensionRunner([extension], runtime, dir, sessionManager, modelRegistry),
+		}),
+	});
 
 	it("keeps pending input after a rejected fork and skips ambiguous messages after an offline switch", async () => {
 		const texts: string[] = [];
@@ -70,6 +94,162 @@ describe("WeLink session boundaries", () => {
 		await h.term.waitFor(() => sent.length > 3, 3000);
 		expect(sent.slice(3).map(call => call[3])).toEqual([h.dir]);
 	}, 20000);
+
+	it.each([true, false])("waits to send remaining segments during a switch (commit=%s)", async commit => {
+		const continuing = Promise.withResolvers<void>();
+		const finishReply = Promise.withResolvers<void>();
+		const finishSegment = Promise.withResolvers<void>();
+		const switchEntered = Promise.withResolvers<void>();
+		const finishSwitch = Promise.withResolvers<void>();
+		const segmentChecked = Promise.withResolvers<void>();
+		beforeSwitch = async () => {
+			switchEntered.resolve();
+			await finishSwitch.promise;
+			return { cancel: !commit };
+		};
+		h.session.agent.streamFn = createMockModel({
+			responses: [
+				{ content: ["Long reply"] },
+				async () => {
+					continuing.resolve();
+					await finishReply.promise;
+					return { content: ["Next reply"] };
+				},
+				{ content: ["Later reply"] },
+			],
+		}).stream;
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		const sent: string[] = [];
+		mockChatHistory(h.dir, [])
+			.mockImplementationOnce(async (_cli, _env, _group, _text, current) => {
+				sent.push("first segment");
+				await finishSegment.promise;
+				const readiness = current();
+				segmentChecked.resolve();
+				if (typeof readiness !== "boolean") await readiness;
+				if (current() === true) sent.push("remaining segment");
+				return undefined;
+			})
+			.mockImplementation(async (_cli, _env, _group, text) => {
+				sent.push(text);
+				return undefined;
+			});
+
+		let switching: Promise<boolean> | undefined;
+		let run: Promise<boolean> | undefined;
+		try {
+			await h.mode.init({ suppressWelcomeIntro: true });
+			await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+			h.mode.yellowChat!.command("on");
+			await h.session.prompt("Start");
+			await h.session.waitForRunEnd();
+			await h.term.waitFor(() => sent.includes("first segment"));
+			const id = h.session.sessionManager.getSessionId();
+			if (!commit) {
+				run = h.session.prompt("Continue in this session");
+				await continuing.promise;
+			}
+
+			switching = h.session.newSession();
+			await switchEntered.promise;
+			finishSegment.resolve();
+			await segmentChecked.promise;
+			expect(sent).toEqual(["first segment"]);
+
+			finishSwitch.resolve();
+			expect(await switching).toBe(commit);
+			expect(h.session.sessionManager.getSessionId() !== id).toBe(commit);
+			if (commit) run = h.session.prompt("Start in the new session");
+			finishReply.resolve();
+			await run;
+			await h.session.waitForRunEnd();
+			await h.session.prompt("Send after the boundary");
+			await h.session.waitForRunEnd();
+			await h.term.waitFor(() => sent.includes("Later reply"));
+			expect(sent).toEqual(
+				commit
+					? ["first segment", "Next reply", "Later reply"]
+					: ["first segment", "remaining segment", "Next reply", "Later reply"],
+			);
+		} finally {
+			finishSegment.resolve();
+			finishReply.resolve();
+			finishSwitch.resolve();
+			beforeSwitch = undefined;
+			await switching;
+			await run;
+		}
+	});
+});
+
+describe("WeLink model input", () => {
+	const h = useModeHarness({
+		// The bare Agent converter does not project rich text like the coding-agent SDK does.
+		agent: {
+			convertToLlm,
+			transformContext: async messages => wrapSteeringForModel(messages),
+		},
+		setup: ({ authStorage }) => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+		},
+	});
+
+	it.each(["idle", "steer"])("preserves yellow group text and image order at the model (%s)", async mode => {
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses:
+				mode === "idle"
+					? [{ content: ["Done"] }]
+					: [
+							async () => {
+								entered.resolve();
+								await finish.promise;
+								return { content: ["Initial reply"] };
+							},
+							{ content: ["Done"] },
+						],
+		});
+		h.session.agent.streamFn = mock.stream;
+		await h.mode.init({ suppressWelcomeIntro: true });
+
+		const imageFile = path.join(h.dir, "originalImgfiles", "example.png");
+		await Bun.write(imageFile, Buffer.from(buildSampleImage().base64, "base64"));
+		const files = Buffer.from(JSON.stringify([{ file_name: "example.png", file_path: imageFile }])).toString(
+			"base64",
+		);
+		const batch = new ChatBatch();
+		batch.append(
+			[
+				{ id: 1, time: 0, text: "before image", files: "" },
+				{ id: 2, time: 0, text: "example.png", files },
+				{ id: 3, time: 0, text: "after image", files: "" },
+			],
+			0,
+		);
+
+		const run = mode === "steer" ? h.session.prompt("Initial task") : undefined;
+		try {
+			if (run) await entered.promise;
+			await batch.submit(h.mode, h.dir, () => true);
+			finish.resolve();
+			await run;
+			await h.session.waitForRunEnd();
+			const call = mock.calls[mode === "idle" ? 0 : 1];
+			const input = call?.context.messages.findLast(message => message.role === "user")?.content;
+			const order = Array.isArray(input)
+				? input.flatMap(part => {
+						if (part.type === "image") return ["image"];
+						if (part.type === "text") return part.text.match(/before image|after image/g) ?? [];
+						return [];
+					})
+				: input;
+			expect(order).toEqual(["before image", "image", "after image"]);
+		} finally {
+			finish.resolve();
+			await run;
+		}
+	});
 });
 
 describe("WeLink main chat", () => {

@@ -906,6 +906,16 @@ export class TurnRecovery {
 		this.#clearPendingRetryErrors();
 	}
 
+	/** Settles bounded recovery after routing the loop end. Successful output belongs to message_end. */
+	async settleBoundedRetry(message: AssistantMessage, continuationScheduled = false): Promise<void> {
+		if (assistantTurnProducedOutput(message)) return;
+		if (continuationScheduled || this.#retryAttempt === 0) {
+			this.resolveRetry();
+			return;
+		}
+		await this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError: message.errorMessage }, {});
+	}
+
 	/** Persists an otherwise skipped terminal empty error turn. */
 	persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
 		return this.#persistTerminalEmptyErrorTurn(message);
@@ -1115,7 +1125,7 @@ export class TurnRecovery {
 			if (!this.isRetryableReasonlessAbort(message) && !this.classifyResolvedInterruptedToolTurn(message))
 				return false;
 		} else if (message.stopReason === "length") {
-			if (message.content.some(block => block.type === "toolCall")) return false;
+			if (reportOnly || message.content.some(block => block.type === "toolCall")) return false;
 		} else if (
 			message.stopReason !== "error" ||
 			AIError.is(id, AIError.Flag.MalformedFunctionCall) ||
@@ -3496,6 +3506,11 @@ export class TurnRecovery {
 				{ terminalTurn: message },
 			);
 			return false;
+		}
+		if (!options?.continuous && this.limit?.lastFailure) {
+			// A new failure gets the normal retry budget, without closing the open retry.
+			this.limit.lastFailure = undefined;
+			this.#retryAttempt = 0;
 		}
 		if (this.#retryAttempt === 0) {
 			this.#genericAbortStreak = 0;

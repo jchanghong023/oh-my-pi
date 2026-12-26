@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { Duplex } from "node:stream";
 import { scheduler } from "node:timers/promises";
 import * as tls from "node:tls";
+import { parseImageMetadata } from "@oh-my-pi/pi-utils";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -15,6 +16,21 @@ import { WeLinkInbox, type WeLinkHost } from "../src/welink/inbox";
 
 async function zip(text: string) {
 	return Buffer.from(await encodeArchive("zip", [["nested/task.md", text]]));
+}
+
+function bmp(width: number, height: number): Buffer {
+	// 24-bit black pixels; BMP rows are padded to a multiple of four bytes.
+	const data = Buffer.alloc(54 + Math.ceil((width * 3) / 4) * 4 * height);
+	data.write("BM");
+	data.writeUInt32LE(data.length, 2);
+	data.writeUInt32LE(54, 10);
+	data.writeUInt32LE(40, 14);
+	data.writeInt32LE(width, 18);
+	data.writeInt32LE(height, 22);
+	data.writeUInt16LE(1, 26);
+	data.writeUInt16LE(24, 28);
+	data.writeUInt32LE(data.length - 54, 34);
+	return data;
 }
 
 function host(send: WeLinkHost["send"]): WeLinkHost {
@@ -214,14 +230,14 @@ it.skipIf(process.platform !== "linux")(
 );
 
 it.skipIf(process.platform !== "linux")(
-	"continues a partially extracted ZIP on disk without repeating conversion or submission",
+	"continues a partially extracted ZIP on disk without repeating conversion or losing a BMP",
 	async () => {
 		await using home = await TempDir.create();
 		const shared = home.join("shared");
 		const persistent = home.join("persistent");
-		const sent: string[] = [];
-		const receiver = host(async ({ text }, delivered) => {
-			sent.push(text);
+		const sent: Parameters<WeLinkHost["send"]>[0][] = [];
+		const receiver = host(async (message, delivered) => {
+			sent.push(message);
 			delivered();
 		});
 		const inbox = new WeLinkInbox(":memory:", receiver);
@@ -229,6 +245,7 @@ it.skipIf(process.platform !== "linux")(
 			Buffer.from(
 				await encodeArchive("zip", [
 					["a.pdf", "first"],
+					["picture.bmp", bmp(1, 1)],
 					["b.txt", "second"],
 				]),
 			),
@@ -237,6 +254,16 @@ it.skipIf(process.platform !== "linux")(
 		const location = vi.spyOn(dirs, "getAgentCacheDir").mockReturnValue(shared);
 		const fallback = vi.spyOn(dirs, "intranetFallbackPath").mockReturnValue(persistent);
 		const write = vi.spyOn(Bun, "write");
+		const bunFile = Bun.file.bind(Bun);
+		const file = vi.spyOn(Bun, "file").mockImplementation((source, options) => {
+			const result = bunFile(source as string, options);
+			if (typeof source === "string" && source.startsWith(persistent + path.sep) && source.endsWith(".bmp")) {
+				result.bytes = async () => {
+					throw Object.assign(new Error("cache read failed"), { code: "EIO" });
+				};
+			}
+			return result;
+		});
 		const convert = vi.spyOn(receiver.pdf, "convert").mockImplementation(async () => {
 			write.mockRejectedValueOnce(Object.assign(new Error("disk full"), { code: "ENOSPC" }));
 			return { markdown: "first" };
@@ -244,12 +271,18 @@ it.skipIf(process.platform !== "linux")(
 		try {
 			await inbox.deliver();
 			await inbox.deliver();
-			expect(sent).toEqual(["first\n\nsecond"]);
+			expect(sent).toEqual([
+				{
+					text: "first\n\nsecond",
+					images: [{ type: "image", mimeType: expect.stringMatching(/^image\//), data: expect.any(String) }],
+				},
+			]);
 			expect(convert).toHaveBeenCalledTimes(1);
 			expect(await fs.readdir(shared)).toEqual([]);
 			expect(await fs.readdir(persistent)).toEqual([]);
 		} finally {
 			convert.mockRestore();
+			file.mockRestore();
 			write.mockRestore();
 			fallback.mockRestore();
 			location.mockRestore();
@@ -313,6 +346,45 @@ it("discards broken and unsupported ZIPs and sends nested supported files in one
 	expect(sent[0]).toMatchObject({
 		images: [{ type: "image", mimeType: "image/png", data: "cG5n" }],
 	});
+});
+
+it("delivers BMP attachments over 20 MiB and reports an unrecognizable HEIF without dropping the batch", async () => {
+	// This real 4K BMP exceeds the 20 MiB model input cap but fits the ZIP member cap.
+	const picture = bmp(3840, 2160);
+	// A truncated HEIF ftyp box has no brand; decoding must not depend on ffmpeg.
+	const truncatedHeif = Buffer.from("0000002466747970", "hex");
+	const text = "[图片] files/101_photo.HEIF\n[图片] files/102_photo.BMP";
+	const sent: Parameters<WeLinkHost["send"]>[0][] = [];
+	const warnings: string[] = [];
+	const ui = host(async (message, delivered) => {
+		sent.push(message);
+		delivered();
+	});
+	ui.warn = message => warnings.push(message);
+	const inbox = new WeLinkInbox(":memory:", ui);
+	try {
+		inbox.enqueue(
+			Buffer.from(
+				await encodeArchive("zip", [
+					["files/101_photo.HEIF", truncatedHeif],
+					["files/102_photo.BMP", picture],
+					["messages/batch.md", text],
+				]),
+			),
+		);
+		await inbox.deliver();
+		expect(sent).toHaveLength(1);
+		expect(sent[0].text).toContain(text);
+		expect(sent[0].images).toHaveLength(1);
+		const [image] = sent[0].images;
+		const imageBytes = Buffer.from(image.data, "base64");
+		expect(parseImageMetadata(imageBytes)).toMatchObject({ mimeType: image.mimeType });
+		expect(imageBytes.byteLength).toBeLessThanOrEqual(20 * 1024 * 1024);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("图片");
+	} finally {
+		inbox.stop();
+	}
 });
 
 it("skips unreadable PDFs without losing adjacent files or blocking later tasks", async () => {

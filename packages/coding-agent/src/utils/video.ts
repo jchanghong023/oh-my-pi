@@ -282,25 +282,29 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 	};
 }
 
+type MediaProcess = {
+	readonly stdout: ReadableStream<Uint8Array>;
+	readonly stderr: ReadableStream<Uint8Array>;
+	readonly exited: Promise<number>;
+	kill(): void;
+};
+
 /** Collects a media tool's stdout, stderr and exit code, killing it when `signal` aborts (reported as a `VideoError`). */
-export async function waitForMediaProcess(
-	child: {
-		readonly stdout: ReadableStream<Uint8Array>;
-		readonly stderr: ReadableStream<Uint8Array>;
-		readonly exited: Promise<number>;
-		kill(): void;
-	},
+export function waitForMediaProcess(child: MediaProcess, signal: AbortSignal | undefined) {
+	return collectMediaProcess(child, signal, Bun.readableStreamToText(child.stdout));
+}
+
+async function collectMediaProcess<T>(
+	child: MediaProcess,
 	signal: AbortSignal | undefined,
-): Promise<[stdout: string, stderr: string, exitCode: number]> {
+	stdout: Promise<T>,
+): Promise<[stdout: T, stderr: string, exitCode: number]> {
 	const killOnAbort = () => {
 		child.kill();
 	};
 	signal?.addEventListener("abort", killOnAbort, { once: true });
 	try {
-		return await untilAborted(
-			signal,
-			Promise.all([Bun.readableStreamToText(child.stdout), Bun.readableStreamToText(child.stderr), child.exited]),
-		);
+		return await untilAborted(signal, Promise.all([stdout, Bun.readableStreamToText(child.stderr), child.exited]));
 	} catch (error) {
 		if (signal?.aborted) throw new VideoError("Video operation aborted.");
 		throw error;
@@ -492,6 +496,17 @@ export async function extractVideoFramePng(
 /** ffmpeg `-q:v` JPEG qualities for HEIF stills: near-lossless, then a pass under half that size. */
 const STILL_IMAGE_JPEG_QUALITIES = [3, 12] as const;
 
+async function readStillJpeg(stdout: ReadableStream<Uint8Array>, maxBytes: number) {
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for await (const chunk of stdout) {
+		size += chunk.byteLength;
+		if (size <= maxBytes) chunks.push(chunk);
+		else chunks.length = 0;
+	}
+	return { size, chunks };
+}
+
 /**
  * Decode a HEIC, HEIF or AVIF still, which the image pipeline cannot read, to a full-resolution
  * JPEG of at most `maxBytes`, so the resize note keeps the photo's true size. A dense
@@ -509,25 +524,43 @@ export async function decodeStillImageJpeg(
 			`ffmpeg ${release.major}.${release.minor} cannot decode tiled HEIF images such as camera photos; ffmpeg 8.1 or newer can.`,
 		);
 	}
-	const tmp = await TempDir.create("omp-still-image-");
-	try {
-		const out = tmp.join("image.jpg");
-		let decodedBytes = 0;
-		for (const quality of STILL_IMAGE_JPEG_QUALITIES) {
-			await runFfmpeg(["-i", absolutePath, "-frames:v", "1", "-q:v", String(quality), out], signal);
-			const bytes = await Bun.file(out)
-				.bytes()
-				.catch(() => null);
-			if (!bytes || bytes.length === 0) throw new VideoError("ffmpeg wrote no image.");
-			if (bytes.length <= maxBytes) return bytes;
-			decodedBytes = bytes.length;
-		}
-		throw new VideoError(
-			`It decodes to ${formatByteSize(decodedBytes)} of JPEG, over the ${formatByteSize(maxBytes)} image limit.`,
+	const ffmpeg = requireMediaBinary("ffmpeg");
+	let decodedBytes = 0;
+	for (const quality of STILL_IMAGE_JPEG_QUALITIES) {
+		if (signal?.aborted) throw new VideoError("Video operation aborted.");
+		const child = Bun.spawn(
+			[
+				ffmpeg,
+				"-hide_banner",
+				"-loglevel",
+				"error",
+				"-i",
+				absolutePath,
+				"-frames:v",
+				"1",
+				"-q:v",
+				String(quality),
+				"-c:v",
+				"mjpeg",
+				"-f",
+				"image2pipe",
+				"pipe:1",
+			],
+			{ stdout: "pipe", stderr: "pipe" },
 		);
-	} finally {
-		await tmp.remove().catch(() => {});
+		const [{ size, chunks }, stderr, exitCode] = await collectMediaProcess(
+			child,
+			signal,
+			readStillJpeg(child.stdout, maxBytes),
+		);
+		if (exitCode !== 0) throw new VideoError(`ffmpeg failed (exit ${exitCode}): ${stderr.trim().slice(-300)}`);
+		if (size === 0) throw new VideoError("ffmpeg wrote no image.");
+		if (size <= maxBytes) return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
+		decodedBytes = size;
 	}
+	throw new VideoError(
+		`It decodes to ${formatByteSize(decodedBytes)} of JPEG, over the ${formatByteSize(maxBytes)} image limit.`,
+	);
 }
 
 /** Contact-sheet layout: thumbnails, grid columns/rows. */

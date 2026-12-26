@@ -1320,6 +1320,10 @@ export class SessionTools {
 		return resolveMCPToolAlias(name, candidate => this.#toolRegistry.get(candidate));
 	}
 
+	#isToolSuppressedByGoal(name: string): boolean {
+		return name === "ask" && this.#host.isGoalAskSuppressed?.() === true;
+	}
+
 	/**
 	 * Looks up an enabled tool through the same ACP permission gate as direct calls.
 	 *
@@ -1332,7 +1336,11 @@ export class SessionTools {
 		const enabled = new Set(this.getEnabledToolNames());
 		const named = resolveToolWireName(this.#toolRegistry, name);
 		// A registered name never falls through to an alias guess, even when disabled.
-		if (named) return enabled.has(named.name) ? this.#wrapToolForAcpPermission(named) : undefined;
+		if (named) {
+			return enabled.has(named.name) && !this.#isToolSuppressedByGoal(named.name)
+				? this.#wrapToolForAcpPermission(named)
+				: undefined;
+		}
 		const alias = resolveMCPToolAlias(name, candidate =>
 			enabled.has(candidate) ? this.#toolRegistry.get(candidate) : undefined,
 		);
@@ -1343,6 +1351,7 @@ export class SessionTools {
 	getEvalBridgeToolNames(): string[] {
 		const names = new Set<string>();
 		for (const name of this.getEnabledToolNames()) {
+			if (this.#isToolSuppressedByGoal(name)) continue;
 			const tool = this.#toolRegistry.get(name);
 			if (!tool || !isEvalBridgeToolCallable(tool)) continue;
 			names.add(name);
@@ -1948,8 +1957,7 @@ export class SessionTools {
 		});
 		// Keep the selection so unblocking a goal neither enables an unselected ask
 		// nor loses one that was selected. Apply the mask to extensions as well.
-		const suppressAsk =
-			selectedTools.some(({ name }) => name === "ask") && this.#host.isGoalAskSuppressed?.() === true;
+		const suppressAsk = selectedTools.some(({ name }) => this.#isToolSuppressedByGoal(name));
 		const availableTools = suppressAsk ? selectedTools.filter(({ name }) => name !== "ask") : selectedTools;
 		// Tool commands run inside the `bash` tool: mounting engages only while it
 		// is enabled and a tool that can run them is still there; every mountable

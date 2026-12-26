@@ -732,6 +732,8 @@ export interface SteerOptions {
 export interface SendUserMessageOptions {
 	/** Origin of inbound chat; separate from how the message is shown in the transcript. */
 	inputSource?: PromptInputSource;
+	/** The submitted document, including positions of attached images. */
+	richText?: PromptOptions["richText"];
 	/** Queue behavior; omitted starts a turn when idle and steers while streaming. */
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */

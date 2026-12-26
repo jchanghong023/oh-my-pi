@@ -2011,6 +2011,7 @@ describe("AgentSession retry delay cap", () => {
 		).toHaveLength(1);
 		const delays = events("auto_retry_start").map(event => event.delayMs);
 		expect(delays).toHaveLength(failures);
+		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
 		const [firstDelay = 0] = delays;
 		const longestDelay = Math.max(...delays);
 		expect(firstDelay).toBeGreaterThan(0);
@@ -2292,6 +2293,28 @@ describe("AgentSession retry delay cap", () => {
 		const resetAt = await session.resolveRateLimitResetAt();
 		expect(resetAt).toBeGreaterThanOrEqual(started + resetDelay);
 		expect(resetAt).toBeLessThanOrEqual(Date.now() + resetDelay);
+	});
+
+	it("retries a bounded report service failure without retrying the truncated report", async () => {
+		const { session, requested, contexts } = retrySession({
+			maxContext: 30_000,
+			replies: ({ model, n }) => {
+				if (n === 1) return scriptedStream(model, [], BARE_403);
+				if (n === 2) return { content: ["Partial findings"], stopReason: "length" };
+				return { content: ["Unexpected replacement report"] };
+			},
+			session: { agentKind: "sub" },
+		});
+
+		await session.prompt("Return the final report", { reportOnly: true });
+		await session.waitForIdle();
+
+		expect(requested).toHaveLength(2);
+		expect(contexts.map(context => context.tools)).toEqual([[], []]);
+		expect(lastAssistant(session)).toMatchObject({
+			stopReason: "length",
+			content: [{ type: "text", text: "Partial findings" }],
+		});
 	});
 
 	it("settles an empty terminal report without retrying and leaves later prompts usable", async () => {

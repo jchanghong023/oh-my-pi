@@ -2065,7 +2065,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncEditorMaxHeight();
 		this.#effect(() => {
 			const { rows } = this.shell.size();
-			const expandTodo = !this.shell.native() && this.hud.status.compact() && this.hud.todo.expanded();
+			const expandTodo = !this.shell.native() && this.hud.todo.expanded();
 			// Tern lays figures out itself: its rasters keep their full size.
 			const figureRows = nativeRendering() ? undefined : computeFigureMaxRows(rows);
 			untrack(() => {
@@ -8462,9 +8462,9 @@ export class InteractiveMode implements InteractiveModeContext {
 					throw new Error("Delete cancelled because the current session or work mode changed.");
 				}
 				const registry = VibeSessionRegistry.global();
-				const scope = deletion?.file
-					? (this.#vibeModeOwnerScope ?? registry.ownerScope(vibeParentSession(this.session)))
-					: undefined;
+				let scope = this.#vibeModeOwnerScope;
+				if (deletion)
+					scope = deletion.file ? (scope ?? registry.ownerScope(vibeParentSession(this.session))) : undefined;
 				await this.#exitVibeMode();
 				if (scope) await registry.waitForWorkerTeardown(scope);
 			});

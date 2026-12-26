@@ -2,18 +2,27 @@
  * Aggregates token-savings data for the Gain dashboard.
  *
  * Sources:
- *   1. Imaged tool results: colocated with stats.db as snapcompact-savings.jsonl
- *      (a missing file is zero records, never an error)
+ *   1. Imaged tool results: snapcompact-savings.jsonl (a missing file is zero records)
  *   2. Snapcompact compactions: the `snapcompact_compactions` table the session sync fills
  */
 
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getStatsDbPath, intranetFallbackPath, isEnoent, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
+import {
+	getConfigRootDir,
+	getSessionsDir,
+	getSnapcompactSavingsJournalReadPaths,
+	isEnoent,
+	logger,
+	parseJsonlLenient,
+	pathIsWithinLexical,
+	relativePathWithinNormalizedRoot,
+} from "@oh-my-pi/pi-utils";
 import { format } from "@oh-my-pi/pi-utils/dates";
 import { getTimeRangeConfig } from "./aggregator";
 import { initDb } from "./db";
+import { isExcludedTranscriptPath } from "./parser";
 import type { GainDashboardStats, GainSourceTotals, GainTimeSeriesPoint } from "./shared-types";
 
 const BYTES_PER_TOKEN_ESTIMATE = 4;
@@ -159,10 +168,11 @@ interface SnapcompactCache {
 
 const snapcompactCache = new Map<string, SnapcompactCache>();
 
-async function readSnapcompactJournal(filePath: string): Promise<SnapcompactRecord[]> {
+async function readSnapcompactJournal(filePath: string, legacyShared = false): Promise<SnapcompactRecord[]> {
 	let stat: Stats;
 	try {
-		stat = await fs.stat(filePath);
+		stat = await (legacyShared ? fs.lstat(filePath) : fs.stat(filePath));
+		if (legacyShared && !stat.isFile()) return [];
 	} catch (err) {
 		if (isEnoent(err)) return [];
 		logger.debug("gain-aggregator: failed to stat snapcompact-savings.jsonl", { err: String(err) });
@@ -191,19 +201,54 @@ async function readSnapcompactJournal(filePath: string): Promise<SnapcompactReco
 	return parsed;
 }
 
+async function* ownedLegacyRecords(filePath: string, cutoff: number | null): AsyncGenerator<SnapcompactRecord> {
+	const root = getSessionsDir();
+	// An external override may deliberately be shared by different config roots.
+	if (!pathIsWithinLexical(getConfigRootDir(), root)) return;
+	const records = await readSnapcompactJournal(filePath, true);
+	if (records.length === 0) return;
+	const realRoot = await fs.realpath(root).catch(() => undefined);
+	if (realRoot === undefined) return;
+
+	const ownership = new Map<string, boolean>();
+	for (const rec of records) {
+		const session = rec?.session;
+		if (typeof session !== "string" || !path.isAbsolute(session) || !session.endsWith(".jsonl")) continue;
+		if (cutoff !== null && !(rec.ts >= cutoff)) continue;
+		let owned = ownership.get(session);
+		if (owned === undefined) {
+			const relative = relativePathWithinNormalizedRoot(root, session);
+			owned = false;
+			if (relative && !isExcludedTranscriptPath(relative)) {
+				try {
+					owned = (await fs.lstat(session)).isFile() && pathIsWithinLexical(realRoot, await fs.realpath(session));
+				} catch {
+					// A missing, unreadable, or unresolvable transcript cannot establish ownership.
+				}
+			}
+			ownership.set(session, owned);
+		}
+		if (owned) yield rec;
+	}
+}
+
 async function readSnapcompactRecords(cutoff: number | null, project: string | null): Promise<SnapcompactSets> {
-	const filePath = path.join(path.dirname(getStatsDbPath()), "snapcompact-savings.jsonl");
-	const fallback = intranetFallbackPath(filePath);
-	const primary = await readSnapcompactJournal(filePath);
-	const parsed = fallback ? primary.concat(await readSnapcompactJournal(fallback)) : primary;
-	const filtered = cutoff === null ? parsed : parsed.filter(rec => rec.ts >= cutoff);
 	const seen = new Set<string>();
 	const deduped: SnapcompactRecord[] = [];
-	for (const rec of filtered) {
+	const include = (rec: SnapcompactRecord) => {
 		const key = `${rec.session}:${rec.toolCallId}`;
-		if (seen.has(key)) continue;
+		if (seen.has(key)) return;
 		seen.add(key);
 		deduped.push(rec);
+	};
+	const { journals, legacyShared } = getSnapcompactSavingsJournalReadPaths();
+	for (const filePath of journals) {
+		for (const rec of await readSnapcompactJournal(filePath)) {
+			if (cutoff === null || rec.ts >= cutoff) include(rec);
+		}
+	}
+	if (legacyShared) {
+		for await (const rec of ownedLegacyRecords(legacyShared, cutoff)) include(rec);
 	}
 	const projectsBySession = await readProjectsBySession(deduped.map(rec => rec.session));
 	const projects = new Set<string>();

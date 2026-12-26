@@ -28,7 +28,7 @@ import type { AutocompleteProvider, SlashCommand } from "../../autocomplete/auto
 import { expandEmoticons } from "../../autocomplete/emoji";
 import { createModelMentionSource } from "../../autocomplete/model-mention";
 import { createPromptActionAutocompleteProvider } from "../../autocomplete/prompt-actions";
-import type { Keybinding } from "../../config/keybindings/app-keybindings";
+import { type Keybinding, KEYBINDINGS } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import { resolveModelRoleValue } from "../../config/model-resolver";
 import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-roles";
@@ -978,6 +978,9 @@ export class InputController {
 			["app.session.observe", () => this.ctx.showAgentHub()],
 		];
 		for (const [action, handler] of actions) if (km.matches(key, action)) return handler;
+		// Let the global thinking toggle see its default key before extensions, unless the keymap freed it.
+		if (key.id === KEYBINDINGS["app.thinking.toggle"].defaultKeys && km.matches(key, "app.thinking.toggle"))
+			return undefined;
 		return key.kind === "release" ? undefined : this.#extensionShortcuts.get(key.id);
 	}
 

@@ -13,10 +13,8 @@ import {
 	directoryIsMissing,
 	getAgentDir,
 	getProjectDir,
-	getSessionsDir,
 	isCompanyOffline,
 	normalizePathForComparison,
-	pathIsWithinLexical,
 	setProjectDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -97,6 +95,7 @@ import {
 } from "./extensibility/plugins/marketplace-auto-update";
 import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
+import { withAcpSessionLog } from "./modes/acp/session-log";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
@@ -144,7 +143,6 @@ import {
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
-import { FileSessionStorage } from "./session/session-storage";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -615,52 +613,56 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			cwd,
 			args.sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
 		);
-		// The launch-cwd title prompt does not apply: re-discover `TITLE_SYSTEM.md` for this workspace (PR #3736).
-		const titleSystemPrompt = await resolvePromptInput(discoverTitleSystemPromptFile(cwd), "title system prompt");
-		const eventBus = new EventBus();
-		const trustedExtensions = args.parsedArgs.trustedExtensions?.length
-			? await loadTrustedSessionExtensions(args.baseOptions, cwd, eventBus)
-			: undefined;
-		if (trustedExtensions) assertTrustedExtensionsLoaded(trustedExtensions.errors);
-		// Like every top-level session, it holds process-wide effects on its own project's settings until disposed.
-		const { session: nextSession, setToolUIContext } = await args.createSession({
-			...nextOptions,
-			cwd,
-			sessionManager: nextSessionManager,
-			settings: nextSettings,
-			authStorage: args.authStorage,
-			modelRegistry: args.modelRegistry,
-			agentId: `acp:${nextSessionManager.getSessionId()}`,
-			// ACP defers `ask` and reserve-policy confirmation until client capabilities are known.
-			interactivePrompts: factoryOptions?.interactivePrompts,
-			deferUsageReserveConfirmation: true,
-			enableMCP: false,
-			titleSystemPrompt,
-			eventBus,
-			preloadedExtensions: trustedExtensions,
-		});
-		const runner = nextSession.extensionRunner;
-		const reparsedArgs = applyExtensionFlags(
-			runner && {
-				getFlags: () => runner.getFlags(),
-				setFlagValue: (name, value) => {
-					runner.setFlagValue(name, value);
+		const { session: nextSession, setToolUIContext } = await withAcpSessionLog(nextSessionManager, async () => {
+			// The launch-cwd title prompt does not apply: re-discover `TITLE_SYSTEM.md` for this workspace (PR #3736).
+			const titleSystemPrompt = await resolvePromptInput(discoverTitleSystemPromptFile(cwd), "title system prompt");
+			const eventBus = new EventBus();
+			const trustedExtensions = args.parsedArgs.trustedExtensions?.length
+				? await loadTrustedSessionExtensions(args.baseOptions, cwd, eventBus)
+				: undefined;
+			if (trustedExtensions) assertTrustedExtensionsLoaded(trustedExtensions.errors);
+			// Like every top-level session, it holds process-wide effects on its own project's settings until disposed.
+			const result = await args.createSession({
+				...nextOptions,
+				cwd,
+				sessionManager: nextSessionManager,
+				settings: nextSettings,
+				authStorage: args.authStorage,
+				modelRegistry: args.modelRegistry,
+				agentId: `acp:${nextSessionManager.getSessionId()}`,
+				// ACP defers `ask` and reserve-policy confirmation until client capabilities are known.
+				interactivePrompts: factoryOptions?.interactivePrompts,
+				deferUsageReserveConfirmation: true,
+				enableMCP: false,
+				titleSystemPrompt,
+				eventBus,
+				preloadedExtensions: trustedExtensions,
+			});
+			const { session } = result;
+			const runner = session.extensionRunner;
+			const reparsedArgs = applyExtensionFlags(
+				runner && {
+					getFlags: () => runner.getFlags(),
+					setFlagValue: (name, value) => {
+						runner.setFlagValue(name, value);
+					},
 				},
-			},
-			args.rawArgs,
-		);
-		try {
-			const effectiveArgs = reparsedArgs ?? args.parsedArgs;
-			if (effectiveArgs.invalidFlagValues.length > 0) {
-				throw new CliUsageError(effectiveArgs.invalidFlagValues.join("\n"));
+				args.rawArgs,
+			);
+			try {
+				const effectiveArgs = reparsedArgs ?? args.parsedArgs;
+				if (effectiveArgs.invalidFlagValues.length > 0) {
+					throw new CliUsageError(effectiveArgs.invalidFlagValues.join("\n"));
+				}
+				const requestedTools = reparsedArgs?.tools ?? args.parsedArgs.tools;
+				if (requestedTools) validateToolNames(requestedTools, session.getAllToolNames());
+				if (apiKey && !nextOptions.model) bindApiKey(session.model?.provider, apiKey);
+			} catch (error) {
+				await session.dispose();
+				throw error;
 			}
-			const requestedTools = reparsedArgs?.tools ?? args.parsedArgs.tools;
-			if (requestedTools) validateToolNames(requestedTools, nextSession.getAllToolNames());
-			if (apiKey && !nextOptions.model) bindApiKey(nextSession.model?.provider, apiKey);
-		} catch (error) {
-			await nextSession.dispose();
-			throw error;
-		}
+			return result;
+		});
 		nextSession.setScopedModelsRefresher(async () => {
 			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 		});
@@ -2733,14 +2735,7 @@ export async function runRootCommand(
 
 		// All foreground modes already activate runtime logs at their own ready boundary.
 		if (isCompanyOffline()) {
-			const defaultRoot = path.resolve(getSessionsDir());
-			logger.setRuntimeLogSessionFile(() => {
-				const manager = session.sessionManager;
-				const file = manager.getSessionFile();
-				if (!file || !(manager.getStorage() instanceof FileSessionStorage)) return;
-				const resolved = path.resolve(manager.getCwd(), file);
-				if (!pathIsWithinLexical(defaultRoot, resolved)) return resolved;
-			});
+			logger.setRuntimeLogSessionFile(() => session.sessionManager.getCustomRuntimeLogSessionFile());
 			session.addDisposer(() => logger.setRuntimeLogSessionFile(undefined));
 		}
 

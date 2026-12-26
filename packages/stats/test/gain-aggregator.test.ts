@@ -5,7 +5,7 @@ import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import { initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
 import { dedupeProjects, getGainDashboardStats, normalizeProjectPath } from "@oh-my-pi/omp-stats/gain-aggregator";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
-import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, getSnapcompactSavingsJournalPath } from "@oh-my-pi/pi-utils";
 import { format } from "@oh-my-pi/pi-utils/dates";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
@@ -37,8 +37,10 @@ function makeMessage(sessionFile: string, folder: string, entryId: string, times
 	};
 }
 
-async function writeSnapcompactJournal(records: unknown[]): Promise<void> {
-	const journalPath = path.join(path.dirname(getStatsDbPath()), "snapcompact-savings.jsonl");
+async function writeSnapcompactJournal(
+	records: unknown[],
+	journalPath = getSnapcompactSavingsJournalPath(),
+): Promise<void> {
 	await Bun.write(journalPath, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 }
 
@@ -98,19 +100,17 @@ describe("getGainDashboardStats", () => {
 			model: "gpt",
 			savedTokens: 100,
 		};
-		await writeSnapcompactJournal([record]);
-		const secondary = path.join(path.dirname(getStatsDbPath()), "persistent", "snapcompact-savings.jsonl");
-		await Bun.write(
-			secondary,
-			[record, { ...record, toolCallId: "b" }].map(row => JSON.stringify(row)).join("\n") + "\n",
-		);
-		const fallback = vi
-			.spyOn(dirs, "intranetFallbackPath")
-			.mockImplementation(file => (file.endsWith(".jsonl") ? secondary : undefined));
+		const primary = getSnapcompactSavingsJournalPath();
+		const secondary = path.join(path.dirname(primary), "persistent", "snapcompact-savings.jsonl");
+		await writeSnapcompactJournal([record], primary);
+		await writeSnapcompactJournal([record, { ...record, toolCallId: "b" }], secondary);
+		const paths = vi
+			.spyOn(dirs, "getSnapcompactSavingsJournalReadPaths")
+			.mockReturnValue({ journals: [primary, secondary] });
 		try {
 			expect((await getGainDashboardStats("all")).overall).toMatchObject({ hits: 2, savedTokens: 200 });
 		} finally {
-			fallback.mockRestore();
+			paths.mockRestore();
 		}
 	});
 

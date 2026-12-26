@@ -21,6 +21,7 @@ import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/
 import { isUnansweredAskTimeout } from "../../tools/details/ask";
 import { type CoordinationDetails, isOpenWaitDetails, type JobSnapshot } from "../../tools/details/wait";
 import { backgroundSpec } from "../../ui/dock/status";
+import { TODO_COMPACT_ROWS } from "../../ui/dock/todo";
 import { type WorkingSpec, workingLabel } from "../../ui/dock/working";
 import { keyLabel } from "../../ui/keys/hints";
 import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-hub-model";
@@ -470,14 +471,16 @@ export class CompactDock {
 		const invalidate = () => this.invalidate();
 		// Measure bottom-up. No slot reads the height of itself or anything above it.
 		const todo = ctx.hud.todo;
+		todo.compactDisplay = this.#active;
 		todo.rowBudget = computed(() => {
-			if (!this.#active()) return Infinity;
-			if (todo.expanded()) {
-				return Math.max(0, ctx.shell.size().rows - (ctx.shell.rowsBelow("todo") ?? 0));
+			const compact = this.#active();
+			const { rows } = ctx.shell.size();
+			if (todo.expanded() && (compact || (!ctx.shell.native() && rows < TODO_COMPACT_ROWS))) {
+				return Math.max(0, rows - (ctx.shell.rowsBelow("todo") ?? 0));
 			}
+			if (!compact) return Infinity;
 			const view = todo.window();
 			if (view && view.closed === view.total && this.#reading()) return 0;
-			const { rows } = ctx.shell.size();
 			const below = ctx.shell.rowsBelow(todo.compact() ? "status" : "todo") ?? 0;
 			const room = rows - below - (this.#diff.expanded() ? 0 : replyRows(rows));
 			if (room < 1) return 0;
@@ -659,12 +662,14 @@ export class CompactDock {
 	}
 
 	handleKey(key: string): boolean {
-		if (!this.#active.peek()) return false;
+		const compact = this.#active.peek();
 		const { shell, composer, hud, keybindings } = this.ctx;
+		const todo = hud.todo;
+		if (!compact && !todo.expanded()) return false;
 		if (shell.focused() !== composer.field || composer.completing() || this.ctx.statusLine.activityState().awaiting)
 			return false;
 		const history = this.#historyPage.peek();
-		if (keybindings.matchesId(key, "app.tools.activity")) {
+		if (compact && keybindings.matchesId(key, "app.tools.activity")) {
 			this.#historyPage.set(history === undefined ? 0 : undefined);
 			return true;
 		}
@@ -678,20 +683,21 @@ export class CompactDock {
 			}
 			return true;
 		}
-		if (hud.todo.expanded() && hud.todo.window()) {
+		const budget = todo.expanded() && !todo.compact() && todo.window() ? todo.rowBudget!() : 0;
+		if (budget >= 1 && Number.isFinite(budget)) {
 			if (key === "escape") {
 				this.ctx.setTodoExpanded(false);
 				return true;
 			}
-			if (hud.todo.lastPage > 0) {
-				const next = pageFor(key, hud.todo.page.peek(), hud.todo.lastPage);
+			if (todo.lastPage > 0) {
+				const next = pageFor(key, todo.page.peek(), todo.lastPage);
 				if (next !== undefined) {
-					hud.todo.page.set(next);
+					todo.page.set(next);
 					return true;
 				}
 			}
 		}
-		return this.#diff.handleKey(key);
+		return compact && this.#diff.handleKey(key);
 	}
 
 	/** The rows this block paints at `width`: summary, OMP action, then up to four content rows. */

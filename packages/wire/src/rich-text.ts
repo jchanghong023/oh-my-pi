@@ -14,6 +14,8 @@ export type RichTextAtom =
 	| {
 			readonly type: "image";
 			readonly n: number;
+			/** Place the attached image at the atom in the model request. */
+			readonly inline?: true;
 			/** Session-scoped wire reference number (`$$IMG<ref>$$`), assigned at submission. */
 			readonly ref?: number;
 			readonly dims?: RichTextPixelSize;

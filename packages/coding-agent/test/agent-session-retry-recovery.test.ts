@@ -6,12 +6,17 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { recordEvents } from "./helpers/retry-fallback-harness";
 
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
 
@@ -254,6 +259,74 @@ describe("AgentSession retry recovery", () => {
 		await prompt("Resume explicitly after abort");
 		expect(mock.calls).toHaveLength(2);
 		expect(agent.state.messages.at(-1)).toMatchObject({ content: [{ type: "text", text: "resumed on request" }] });
+	});
+
+	it("keeps bounded recovery open while an extension delays the successful message_end", async () => {
+		const cwd = harness.dir.path();
+		const sessionManager = SessionManager.inMemory(cwd);
+		harness.defer(() => sessionManager.close());
+		const releaseMessage = Promise.withResolvers<void>();
+		const messageReached = Promise.withResolvers<void>();
+		const stopReached = Promise.withResolvers<void>();
+		const runtime = new ExtensionRuntime();
+		const bus = new EventBus();
+		// Deliveries are ordered per extension, so the stop observer must not share the blocker.
+		const blocker = await loadExtensionFromFactory(
+			pi => {
+				pi.on("message_end", async event => {
+					if (event.message.role !== "assistant" || event.message.stopReason !== "stop") return;
+					messageReached.resolve();
+					await releaseMessage.promise;
+				});
+			},
+			cwd,
+			bus,
+			runtime,
+			"delay-recovered-message",
+		);
+		const observer = await loadExtensionFromFactory(
+			pi => {
+				pi.on("session_stop", ({ last_assistant_message: message }) => {
+					if (message?.role === "assistant" && message.stopReason === "stop") stopReached.resolve();
+				});
+			},
+			cwd,
+			bus,
+			runtime,
+			"observe-recovered-stop",
+		);
+		const extensionRunner = new ExtensionRunner([blocker, observer], runtime, cwd, sessionManager, harness.registry);
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"retry.baseDelayMs": 5,
+		});
+		settings.maxContext = 30_000;
+		const { session, mock } = harness.create({
+			sessionManager,
+			extensionRunner,
+			settings,
+			mock: {
+				responses: [{ stopReason: "error", errorMessage: "HTTP 403" }, { content: ["Recovered after retry."] }],
+			},
+		});
+		mockSchedulerWaitWithClock();
+		const events = recordEvents(session);
+		const prompt = session.prompt("Recover after the provider failure");
+		try {
+			await Promise.race([Promise.all([messageReached.promise, stopReached.promise]), prompt]);
+			// Let agent_end finish routing while the successful message_end is still parked.
+			const nextImmediate = Promise.withResolvers<void>();
+			setImmediate(nextImmediate.resolve);
+			await nextImmediate.promise;
+			expect(events("auto_retry_end")).toEqual([]);
+		} finally {
+			releaseMessage.resolve();
+			await prompt;
+			await session.waitForIdle();
+		}
+		expect(mock.calls).toHaveLength(2);
+		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
 	});
 
 	it("an abort during a recovered retry's slow end delivery neither hangs nor ends the retry twice", async () => {

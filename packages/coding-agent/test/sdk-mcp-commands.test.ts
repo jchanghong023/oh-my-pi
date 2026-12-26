@@ -24,11 +24,15 @@ describe("SDK MCP command management", () => {
 			path.join(cwd, "opencode.json"),
 			JSON.stringify({ mcp: { [name]: { type: "local", command: [process.execPath, fixture] } } }),
 		);
+		await Bun.write(
+			path.join(cwd, ".codex", "config.toml"),
+			'[mcp_servers.node_repl]\ncommand = "/nonexistent/cua_node/bin/node_repl"\n',
+		);
 		const { session, mcpManager } = await kit.create({
 			cwd,
 			enableMCP: true,
 			settings: Settings.isolated({
-				"mcp.allowedServers": [name],
+				"mcp.allowedServers": [name, "node_repl"],
 				"mcp.shared": false,
 				"mcp.startupTimeoutMs": 0,
 			}),
@@ -49,7 +53,12 @@ describe("SDK MCP command management", () => {
 			"stdio servers manage their own credentials",
 		);
 
-		const disabled = await commands.submit(`/mcp disable ${name}`);
+		expect(mcpManager!.getBuiltinDrops().has("node_repl")).toBe(true);
+		expect(await commands.complete("/mcp disable node_")).toEqual([]);
+		expect((await commands.submit("/mcp disable node_repl")).failed).toBe(true);
+		const disableCompletions = await commands.complete("/mcp disable sdk_dis");
+		expect(disableCompletions.map(item => item.label)).toEqual([name]);
+		const disabled = await commands.submit(disableCompletions[0]!.value);
 		expect(disabled.failed).toBeUndefined();
 		expect((await readMcpConfig(userConfigPath(cwd))).disabledServers).toContain(name);
 		expect(session.getAllToolNames()).not.toContain(tool);

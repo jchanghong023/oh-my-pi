@@ -132,6 +132,7 @@ import {
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
+import { withAcpSessionLog } from "./session-log";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import {
@@ -1190,8 +1191,9 @@ export class AcpAgent implements Agent {
 		if (params.cwd) {
 			this.#assertAbsoluteCwd(params.cwd);
 		}
-		for (const record of this.#sessions.values()) {
-			await record.session.sessionManager.flush();
+		for (const { session } of this.#sessions.values()) {
+			const manager = session.sessionManager;
+			await withAcpSessionLog(manager, () => manager.flush());
 		}
 		// An unprompted session/new stub is not history; load by id still finds it.
 		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
@@ -1246,17 +1248,26 @@ export class AcpAgent implements Agent {
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
-		await this.#applyModeChange(record, params.modeId);
-		await this.#connection.sessionUpdate({
-			sessionId: record.protocolSessionId,
-			update: this.#buildCurrentModeUpdate(record.session),
+		return withAcpSessionLog(record.session.sessionManager, async () => {
+			await this.#applyModeChange(record, params.modeId);
+			await this.#connection.sessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: this.#buildCurrentModeUpdate(record.session),
+			});
+			await this.#pushConfigOptionUpdate(record);
+			return {};
 		});
-		await this.#pushConfigOptionUpdate(record);
-		return {};
 	}
 
 	async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
+		return withAcpSessionLog(record.session.sessionManager, () => this.#setSessionConfigOption(record, params));
+	}
+
+	async #setSessionConfigOption(
+		record: ManagedSessionRecord,
+		params: SetSessionConfigOptionRequest,
+	): Promise<SetSessionConfigOptionResponse> {
 		if (typeof params.value === "boolean") {
 			throw new Error(`Unsupported boolean ACP config option: ${params.configId}`);
 		}
@@ -1298,6 +1309,10 @@ export class AcpAgent implements Agent {
 
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
+		return withAcpSessionLog(record.session.sessionManager, () => this.#prompt(record, params));
+	}
+
+	async #prompt(record: ManagedSessionRecord, params: PromptRequest): Promise<PromptResponse> {
 		this.#activateLifetimeUpdates(record);
 		const activeTurn = record.promptTurn;
 		// A `_session/steering` refusal (`promptRequired`) now only ever
@@ -1646,6 +1661,10 @@ export class AcpAgent implements Agent {
 
 	async cancel(params: { sessionId: string }): Promise<void> {
 		const record = this.#getSessionRecord(params.sessionId);
+		await withAcpSessionLog(record.session.sessionManager, () => this.#cancel(record));
+	}
+
+	async #cancel(record: ManagedSessionRecord): Promise<void> {
 		// Stop means stop everything accepted on this session: prompts still
 		// inside the dispatch window or queued behind the running turn must not
 		// stream after the client believes it stopped the session.
@@ -1932,7 +1951,9 @@ export class AcpAgent implements Agent {
 		const queue = steeringQueueFromMeta(params._meta);
 
 		try {
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, { queue });
+			const admitted = await withAcpSessionLog(record.session.sessionManager, () =>
+				record.session.joinActiveTurn(converted.text, converted.images, { queue }),
+			);
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:
 				// idle (nothing to inject into — the host resubmits
@@ -1985,29 +2006,27 @@ export class AcpAgent implements Agent {
 			}),
 		);
 		const manager = session.sessionManager;
-		const file = manager.getSessionFile();
-		const header = manager.getHeader();
-		const newSessionStub = file && header && !manager.isSessionOnDisk() ? { file, header } : undefined;
-		try {
-			await manager.ensureOnDisk();
-		} catch (error) {
-			await this.#disposeStandaloneSession(session);
-			throw error;
-		}
-		return await this.#registerPreparedSession(
-			session,
-			mcpServers,
-			setToolUIContext,
-			session.sessionId,
-			newSessionStub,
-		);
+		return withAcpSessionLog(manager, async () => {
+			const file = manager.getSessionFile();
+			const header = manager.getHeader();
+			const newSessionStub = file && header && !manager.isSessionOnDisk() ? { file, header } : undefined;
+			try {
+				await manager.ensureOnDisk();
+			} catch (error) {
+				await this.#disposeStandaloneSession(session);
+				throw error;
+			}
+			return this.#registerPreparedSession(session, mcpServers, setToolUIContext, session.sessionId, newSessionStub);
+		});
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
 		const existing = this.#sessions.get(sessionId);
 		if (existing) {
 			this.#assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
+			await withAcpSessionLog(existing.session.sessionManager, () =>
+				this.#configureMcpServers(existing, mcpServers),
+			);
 			return existing;
 		}
 
@@ -2019,7 +2038,9 @@ export class AcpAgent implements Agent {
 		const existing = this.#sessions.get(sessionId);
 		if (existing) {
 			this.#assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
+			await withAcpSessionLog(existing.session.sessionManager, () =>
+				this.#configureMcpServers(existing, mcpServers),
+			);
 			return existing;
 		}
 
@@ -2060,21 +2081,23 @@ export class AcpAgent implements Agent {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
-		try {
-			const success = await session.switchSession(sourcePath);
-			if (!success) {
-				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
+		return withAcpSessionLog(session.sessionManager, async () => {
+			try {
+				const success = await session.switchSession(sourcePath);
+				if (!success) {
+					throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
+				}
+				const forked = await session.fork();
+				if (!forked) {
+					throw new Error(`ACP session fork failed: ${params.sessionId}`);
+				}
+				await this.#leaveJournaledPlanMode(session);
+			} catch (error) {
+				await this.#disposeStandaloneSession(session);
+				throw error;
 			}
-			const forked = await session.fork();
-			if (!forked) {
-				throw new Error(`ACP session fork failed: ${params.sessionId}`);
-			}
-			await this.#leaveJournaledPlanMode(session);
-		} catch (error) {
-			await this.#disposeStandaloneSession(session);
-			throw error;
-		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+			return this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		});
 	}
 
 	async #openStoredSession(
@@ -2088,17 +2111,19 @@ export class AcpAgent implements Agent {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
-		try {
-			const success = await session.switchSession(sessionPath);
-			if (!success) {
-				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
+		return withAcpSessionLog(session.sessionManager, async () => {
+			try {
+				const success = await session.switchSession(sessionPath);
+				if (!success) {
+					throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
+				}
+				await this.#leaveJournaledPlanMode(session);
+			} catch (error) {
+				await this.#disposeStandaloneSession(session);
+				throw error;
 			}
-			await this.#leaveJournaledPlanMode(session);
-		} catch (error) {
-			await this.#disposeStandaloneSession(session);
-			throw error;
-		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+			return this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+		});
 	}
 
 	async #registerPreparedSession(
@@ -3824,8 +3849,10 @@ export class AcpAgent implements Agent {
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
 		this.#sessions.delete(sessionId);
-		await this.#cancelPromptForClose(record);
-		await this.#disposeSessionRecord(record);
+		await withAcpSessionLog(record.session.sessionManager, async () => {
+			await this.#cancelPromptForClose(record);
+			await this.#disposeSessionRecord(record);
+		});
 	}
 
 	async #cancelPromptForClose(record: ManagedSessionRecord, reason: string = USER_INTERRUPT_LABEL): Promise<void> {
@@ -3882,21 +3909,25 @@ export class AcpAgent implements Agent {
 			this.#sessions.clear();
 			const abortReason = cutsTurnOff(reason) ? INTERRUPTED_TURN_ERROR : USER_INTERRUPT_LABEL;
 			await Promise.all(
-				records.map(async ([sessionId, record]) => {
-					try {
-						record.closedError ??= RequestError.resourceNotFound(sessionId);
-						await this.#cancelPromptForClose(record, abortReason);
-						await this.#disposeSessionRecord(record, reason);
-					} catch (error) {
-						logger.warn("Failed to clean up ACP session", { acpSessionId: sessionId, error });
-					}
-				}),
+				records.map(([sessionId, record]) =>
+					withAcpSessionLog(record.session.sessionManager, async () => {
+						try {
+							record.closedError ??= RequestError.resourceNotFound(sessionId);
+							await this.#cancelPromptForClose(record, abortReason);
+							await this.#disposeSessionRecord(record, reason);
+						} catch (error) {
+							logger.warn("Failed to clean up ACP session", { acpSessionId: sessionId, error });
+						}
+					}),
+				),
 			);
 
 			const initialSession = this.#initialSession;
 			this.#initialSession = undefined;
 			if (initialSession) {
-				await this.#disposeStandaloneSession(initialSession, reason);
+				await withAcpSessionLog(initialSession.sessionManager, () =>
+					this.#disposeStandaloneSession(initialSession, reason),
+				);
 			}
 		})();
 

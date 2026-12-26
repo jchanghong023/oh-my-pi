@@ -17,11 +17,11 @@
  * for a given (session, toolCallId) are stable, so any-per-key is correct.
  */
 
-import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { getStatsDbPath, logger } from "@oh-my-pi/pi-utils";
+import { getSnapcompactSavingsJournalPath, logger } from "@oh-my-pi/pi-utils";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 
 export interface SnapcompactSavingsRecord {
 	/** Epoch milliseconds when the swap was applied. */
@@ -32,11 +32,6 @@ export interface SnapcompactSavingsRecord {
 	model: string;
 	toolCallId: string;
 	savedTokens: number;
-}
-
-/** `~/.omp/.../snapcompact-savings.jsonl`, colocated with stats.db. */
-export function snapcompactSavingsJournalPath(): string {
-	return path.join(path.dirname(getStatsDbPath()), "snapcompact-savings.jsonl");
 }
 
 /**
@@ -54,7 +49,7 @@ export type SnapcompactSavingsRecorder = (
 
 export function createSnapcompactSavingsRecorder(
 	getSession: () => string | null,
-	journalPath: string = snapcompactSavingsJournalPath(),
+	journalPath: string = getSnapcompactSavingsJournalPath(),
 ): SnapcompactSavingsRecorder {
 	const seen = new Set<string>();
 	let ensuredPath: string | undefined;

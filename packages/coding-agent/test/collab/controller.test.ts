@@ -651,7 +651,7 @@ describe("interactive collaboration startup", () => {
 		expect(local.collabHost?.sessionId).toBe(local.sessionManager.getSessionId());
 	});
 
-	it("restores a temporary conversation in place after leaving a room", async () => {
+	it("restores a temporary conversation to its rewound branch after leaving a room", async () => {
 		transientSession = await createTestSession({
 			inMemory: true,
 			settingsOverrides: {
@@ -663,7 +663,7 @@ describe("interactive collaboration startup", () => {
 				"marketplace.autoUpdate": "off",
 			},
 		});
-		transientSession.sessionManager.appendMessage({
+		const retainedPromptId = transientSession.sessionManager.appendMessage({
 			role: "user",
 			content: "temporary local transcript",
 			timestamp: 0,
@@ -681,16 +681,31 @@ describe("interactive collaboration startup", () => {
 		mode = new InteractiveMode(transientSession.session, "test", undefined, undefined, undefined, undefined, frame);
 		spyOn(transientSession.session, "prewarmModelConnection").mockImplementation(() => {});
 		await mode.init({ suppressWelcomeIntro: true });
+		const rewoundPromptId = mode.sessionManager.appendMessage({
+			role: "user",
+			content: "prompt rewound into the editor",
+			timestamp: 1,
+		});
+		expect(await mode.session.navigateTree(rewoundPromptId, { summarize: false, requireIdle: true })).toMatchObject({
+			cancelled: false,
+			editorText: "prompt rewound into the editor",
+		});
+		expect(mode.sessionManager.getLeafId()).toBe(extensionEntryId);
 		const remote = await startRemote();
 		const guest = new CollabGuestLink(mode);
 		await guest.join(remote.link);
 		expect(mode.sessionManager.getSessionId()).not.toBe(sessionId);
-		await guest.leave("left");
+		await executeBuiltinSlashCommand("/leave", { ctx: mode });
 		// The same temporary conversation comes back, in memory and under its own id.
 		expect(mode.sessionManager.getSessionId()).toBe(sessionId);
 		expect(mode.sessionManager.getSessionFile()).toBeUndefined();
-		// Restoring the local thinking selector must not journal a change entry.
-		expect(mode.sessionManager.getEntries().map(entry => entry.type)).toEqual(["message", "custom"]);
+		expect(mode.sessionManager.getLeafId()).toBe(extensionEntryId);
+		// Keep the inactive history without journaling a change entry.
+		expect(mode.sessionManager.getEntries().map(entry => entry.id)).toEqual([
+			retainedPromptId,
+			extensionEntryId,
+			rewoundPromptId,
+		]);
 		const extensionEntry = mode.sessionManager.getEntry(extensionEntryId);
 		expect(extensionEntry?.type === "custom" && extensionEntry.data).toBe(extensionData);
 		expect(mode.session.messages).toMatchObject([{ role: "user", content: "temporary local transcript" }]);

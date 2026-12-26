@@ -23,8 +23,9 @@ it("filters reply fragments before timing the quiet window", () => {
 it("sends only visible progress and complete replies, never drafts or late messages from a previous session", () => {
 	let event!: AgentSessionEventListener;
 	const session = {
+		committedTranscriptGeneration: 0,
 		isSessionTransitioning: false,
-		sessionTransitionGeneration: 0,
+		sessionManager: { getSessionId: () => "same-session" },
 		subscribe(listener: AgentSessionEventListener) {
 			event = listener;
 			return () => {};
@@ -46,7 +47,7 @@ it("sends only visible progress and complete replies, never drafts or late messa
 		event({ type: "message_end", message: { ...progress, stopReason } });
 	}
 	event({ type: "message_end", message: createAssistantMessage("  ") });
-	session.sessionTransitionGeneration++;
+	session.committedTranscriptGeneration++;
 	event({ type: "message_end", message: createAssistantMessage("旧会话") });
 	event({ type: "agent_start" });
 	const final = createAssistantMessage("已完成");

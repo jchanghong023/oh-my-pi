@@ -137,7 +137,7 @@ export async function sendReply(
 	env: Record<string, string>,
 	group: string,
 	text: string,
-	current: () => boolean,
+	current: () => boolean | Promise<void>,
 	timeoutMs = 30000,
 ) {
 	// Leave system proxy discovery to welink-cli. The caller shares env with other tools.
@@ -148,7 +148,13 @@ export async function sendReply(
 	const replyId = crypto.randomUUID();
 	let segment = 0;
 	for (const part of segments(text)) {
-		if (!current()) return;
+		// A pending transition only delays sending. Recheck synchronously before spawning the CLI.
+		let ready = current();
+		while (typeof ready !== "boolean") {
+			await ready;
+			ready = current();
+		}
+		if (!ready) return;
 		const context = {
 			replyId,
 			segment: ++segment,

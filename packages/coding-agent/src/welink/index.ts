@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
 import type { PromptInputSource } from "../session/agent-session-types";
@@ -49,14 +50,18 @@ export function mainChatSender(
 	mode: InteractiveMode,
 	active: () => boolean,
 	inputSource: PromptInputSource = "welink",
-): WeLinkHost["send"] {
+): (
+	input: Parameters<WeLinkHost["send"]>[0] & { richText?: readonly RichTextPart[] },
+	delivered: () => void,
+) => Promise<void> {
 	const { session } = mode;
-	return async ({ text, images }, delivered) => {
+	return async ({ text, images, richText }, delivered) => {
 		// A paused run has no stream to interrupt. An explicit steer also wakes
 		// the native queue in that gap, without interpreting slash commands.
 		if (!session.isGoalQueueIdle()) {
 			await session.sendUserMessage(images.length ? [{ type: "text", text }, ...images] : text, {
 				deliverAs: "steer",
+				richText,
 				inputSource,
 				isStillCurrent: active,
 			});
@@ -65,6 +70,7 @@ export function mainChatSender(
 		}
 		await session.prompt(text, {
 			images,
+			richText,
 			runCommands: false,
 			expandPromptTemplates: false,
 			userInitiated: true,

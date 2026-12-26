@@ -302,7 +302,7 @@ describe("runSubprocess soft request budget", () => {
 		}
 	});
 
-	it("counts scan work across six 403s and retries a failed wrap-up without tools", async () => {
+	it("counts executed scan work across a tool-call stream error and six 403s", async () => {
 		const source = "test/scan-budget-recovery";
 		await using kit = new LeanSessionKit("pi-scan-budget-recovery-", { keys: ["mock"] });
 		const settings = Settings.isolated({
@@ -321,7 +321,11 @@ describe("runSubprocess soft request budget", () => {
 		const report = "The route is present in the fixture.";
 		const evidence = "GET /api/status";
 		const inputFile = kit.dir.join("routes.txt");
+		const unexecutedEvidence = "GET /api/unexecuted";
+		const unexecutedFile = kit.dir.join("unexecuted.txt");
 		await Bun.write(inputFile, evidence);
+		await Bun.write(unexecutedFile, unexecutedEvidence);
+		const toolOutput: string[] = [];
 		const send = vi.spyOn(AgentSession.prototype, "sendUserMessage");
 		const notice = buildBudgetNotice(4, 4);
 		const calls: { tools: string[]; noticed: boolean; hasEvidence: boolean }[] = [];
@@ -345,8 +349,15 @@ describe("runSubprocess soft request budget", () => {
 							message.content.some(part => part.type === "text" && part.text.includes(evidence)),
 					),
 				});
-				if ((request >= 4 && request <= 9) || request === 13) return forbidden;
-				if (request >= 14) return { content: [report] };
+				if (request === 4) {
+					return {
+						content: [{ type: "toolCall", name: "read", arguments: { path: unexecutedFile } }],
+						stopReason: "error",
+						errorMessage: "Connection lost while streaming the response",
+					};
+				}
+				if ((request >= 5 && request <= 10) || request === 14) return forbidden;
+				if (request >= 15) return { content: [report] };
 				return { content: [{ type: "toolCall", name: "read", arguments: { path: inputFile } }] };
 			},
 		});
@@ -373,20 +384,25 @@ describe("runSubprocess soft request budget", () => {
 					enableIrc: false,
 					restrictToolNames: true,
 					keepAlive: false,
+					onToolResult: ({ text }) => {
+						toolOutput.push(text);
+					},
 					eventBus,
 				}),
 			);
 
-			expect(result).toMatchObject({ exitCode: 0, aborted: false, output: report });
-			expect(calls.slice(0, 12).map(call => call.tools)).toEqual(Array.from({ length: 12 }, () => ["read"]));
-			// Attempts 4–9 failed; the first resumed work request (attempt 10) earns the notice.
-			expect(calls.slice(0, 10).some(call => call.noticed)).toBe(false);
-			expect(calls[10]?.noticed).toBe(true);
+			expect(toolOutput.some(text => text.includes(evidence))).toBe(true);
+			expect(toolOutput.some(text => text.includes(unexecutedEvidence))).toBe(false);
+			// Attempts 4–10 failed; the first resumed work request (attempt 11) earns the notice.
+			expect(calls.slice(0, 11).some(call => call.noticed)).toBe(false);
+			expect(calls[11]?.noticed).toBe(true);
 			expect(send.mock.calls.filter(([text]) => text === notice)).toHaveLength(1);
-			expect(calls.slice(12)).toEqual([
+			expect(calls.slice(0, 13).map(call => call.tools)).toEqual(Array.from({ length: 13 }, () => ["read"]));
+			expect(calls.slice(13)).toEqual([
 				{ tools: [], noticed: true, hasEvidence: true },
 				{ tools: [], noticed: true, hasEvidence: true },
 			]);
+			expect(result).toMatchObject({ exitCode: 0, aborted: false, output: report });
 			expect(result.requests).toBe(calls.length);
 			expect(statuses).toEqual(["started", "completed"]);
 		} finally {

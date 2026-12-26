@@ -156,9 +156,8 @@ function paintTodoHud(node: UiNode, cx: PaintContext): Block {
 	if (!model || !view || model.compact()) return EMPTY_BLOCK;
 	const budget = model.rowBudget?.() ?? Infinity;
 	if (budget < 1) return EMPTY_BLOCK;
-	// Only the terminal compact display sets a finite budget. model.compact() means a short window in any mode.
-	const compactMode = Number.isFinite(budget);
-	if (model.expanded() && compactMode) {
+	const compactMode = model.compactDisplay();
+	if (model.expanded() && Number.isFinite(budget)) {
 		const all = todoHudRows(cx.theme, view, cx.width, compactMode);
 		const size = Math.max(1, budget - 1);
 		const end = all.length - 1; // The decorative tail is not a page of todo content.

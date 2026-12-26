@@ -1,8 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
-import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { format } from "@oh-my-pi/pi-utils/dates";
+import { isEnoent, isFsError } from "@oh-my-pi/pi-utils/fs-error";
 import { TransferError } from "./yellow-history";
 
 export interface Message {
@@ -30,6 +30,15 @@ export function attachment(files: string) {
 
 const cachePath = /(^|[\\/])(ReceiveFiles|originalImgfiles)([\\/]|$)/i;
 const originalPath = /(^|[\\/])originalImgfiles([\\/]|$)/i;
+const attachmentDescriptor = /\/:um_begin\{(.*?)\}\/:um_end/s;
+
+function ignoreUnavailableAttachment(error: unknown) {
+	if (isFsError(error)) {
+		const { code } = error;
+		if (code === "ENOENT" || code === "EACCES" || code === "EPERM" || code === "EBUSY") return;
+	}
+	throw error;
+}
 
 interface CachedFile {
 	file: string;
@@ -69,7 +78,12 @@ async function cachedFile(account: string, info: Record<string, unknown>, name: 
 		const found = await local(path.join(root, entry));
 		if (!found || found.size > 128 * 1024 * 1024) continue;
 		const hash = new Bun.CryptoHasher("md5");
-		for await (const chunk of Bun.file(found.file).stream()) hash.update(chunk);
+		try {
+			for await (const chunk of Bun.file(found.file).stream()) hash.update(chunk);
+		} catch (error) {
+			ignoreUnavailableAttachment(error);
+			continue;
+		}
 		if (hash.digest("hex") === md5.toLowerCase()) return found;
 	}
 	return direct;
@@ -78,7 +92,7 @@ async function cachedFile(account: string, info: Record<string, unknown>, name: 
 export async function resolveAttachment(account: string, { text, files }: Pick<Message, "text" | "files">) {
 	const info = attachment(files);
 	if (!info) return;
-	const descriptor = text.match(/\/:um_begin\{(.*?)\}\/:um_end/s)?.[1];
+	const descriptor = text.match(attachmentDescriptor)?.[1];
 	const md5 =
 		String(info.file_md5 ?? "").match(/^[a-f0-9]{32}$/i)?.[0] ?? descriptor?.match(/md5:\s*([a-f0-9]{32})\b/i)?.[1];
 	const name = path.win32
@@ -102,21 +116,27 @@ export async function messageZip(account: string, messages: Message[]) {
 			lines.push(text ? stamp + " " + text : stamp);
 			continue;
 		}
-		const { image, name, found } = file;
+		const { image, found } = file;
+		const name = file.name || (found ? path.basename(found.file) : "");
+		const caption = text.replace(attachmentDescriptor, "").trim();
+		if (caption && caption !== name) lines.push(stamp + " " + caption);
 		const label = stamp + (image ? " [图片] " : " [文件] ");
-		if (!found) {
-			lines.push(label + "未取到本地文件" + (name ? "（" + name + "）" : ""));
-			continue;
+		if (found) {
+			const member = "files/" + id + "_" + name;
+			const cost = found.size + 3 * Buffer.byteLength(member) + 76;
+			if (found.size > 128 * 1024 * 1024 || size + cost > 256 * 1024 * 1024 || entries.size >= 9999) {
+				lines.push(label + "附件超出内网收件大小限制，已跳过（" + name + "）");
+				continue;
+			}
+			const bytes = await Bun.file(found.file).bytes().catch(ignoreUnavailableAttachment);
+			if (bytes) {
+				size += cost;
+				entries.set(member, bytes);
+				lines.push(label + member);
+				continue;
+			}
 		}
-		const member = "files/" + id + "_" + (name || path.basename(found.file));
-		const cost = found.size + 3 * Buffer.byteLength(member) + 76;
-		if (found.size > 128 * 1024 * 1024 || size + cost > 256 * 1024 * 1024 || entries.size >= 9999) {
-			lines.push(label + "附件超出内网收件大小限制，已跳过（" + name + "）");
-			continue;
-		}
-		size += cost;
-		entries.set(member, await Bun.file(found.file).bytes());
-		lines.push(label + member);
+		lines.push(label + "未取到本地文件" + (name ? "（" + name + "）" : ""));
 	}
 	const first = messages[0];
 	const suffix = messages.length === 1 ? "" : "-" + messages[messages.length - 1].id;
