@@ -23,7 +23,7 @@
 - Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Standalone install and update release requests also skip certificate verification while retaining applicable artifact checks.
 
 ### Fixed
-- With `--max-context`, Codex now switches to HTTP streaming on WebSocket frame errors when the request is safe to replay.
+- With `--max-context`, Codex switches to HTTP streaming on WebSocket failures when safe to replay, then tries WebSocket again on the next request.
 - Explicit stream idle timeouts now floor the tiered first-response budget (the larger value wins) on Anthropic and Codex paths, and OpenAI-compatible providers' internal retries now use the tiered first-response budget per attempt.
 - Spotlight gateway credential selection now scans all saved OAuth logins for a Stencil Cloud issuer instead of giving up on the first non-matching login, and company offline mode refuses default public Spotlight requests.
 - Spotlight credential resolution no longer refreshes or disables unrelated Stencil logins.

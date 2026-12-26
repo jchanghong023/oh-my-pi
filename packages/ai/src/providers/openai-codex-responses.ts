@@ -1087,9 +1087,9 @@ interface CodexStreamCompletion {
 
 function isCodexWebSocketRetryableStreamError(error: unknown, socketErrorFallback = false): boolean {
 	if (!(error instanceof CodexWebSocketTransportError)) return false;
+	if (socketErrorFallback) return true;
 	const message = error.message.toLowerCase();
 	return (
-		(socketErrorFallback && CODEX_WEBSOCKET_FATAL_PATTERNS.some(pattern => message.includes(pattern))) ||
 		message.includes("websocket closed (") ||
 		message.includes("websocket closed before response completion") ||
 		message.includes("websocket connection is unavailable") ||
@@ -1694,8 +1694,11 @@ async function openInitialCodexEventStream(
 	transport: CodexTransport;
 }> {
 	const { transformedBody, websocketState } = requestContext;
+	// In --max-context mode a failure selects HTTP for this request only. The next
+	// request tries the socket again, still respecting model and user preferences.
+	if (options?.codexSocketErrorFallback && websocketState) websocketState.disableWebsocket = false;
 	if (websocketState && shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)) {
-		const websocketRetryBudget = CODEX_WEBSOCKET_RETRY_BUDGET;
+		const websocketRetryBudget = options?.codexSocketErrorFallback ? 0 : CODEX_WEBSOCKET_RETRY_BUDGET;
 		let websocketRetries = 0;
 		while (true) {
 			try {
@@ -1709,6 +1712,7 @@ async function openInitialCodexEventStream(
 				);
 			} catch (error) {
 				if (!(error instanceof CodexWebSocketTransportError)) throw error;
+				if (options?.codexSocketErrorFallback && requestSetup.requestSignal.aborted) throw error;
 				// Another request owns the shared socket: send this one over SSE and
 				// leave the socket and session state to that request.
 				if (error instanceof CodexWebSocketBusyError) break;
@@ -3105,9 +3109,8 @@ class CodexStreamProcessor {
 				retry: this.runtime.websocketStreamRetries,
 			});
 
-		if (this.output.content.length > 0) {
-			// Content already emitted to the caller — cannot safely continue on a new WS.
-			// Reset and replay the full request over SSE.
+		if (this.output.content.length > 0 || this.options?.codexSocketErrorFallback) {
+			// Reset and replay over SSE rather than continuing partial output on a new socket.
 			this.runtime.resetAccumulators();
 			resetOutputState(this.output);
 			this.firstTokenTime = undefined;
@@ -3273,6 +3276,7 @@ class CodexStreamProcessor {
 			fatalWebSocketMessage.includes(pattern.toLowerCase()),
 		);
 		const activateFallback =
+			this.options?.codexSocketErrorFallback ||
 			replayingBufferedOutputOverSse ||
 			isFatal ||
 			this.runtime.websocketStreamRetries >= CODEX_WEBSOCKET_RETRY_BUDGET;
@@ -3394,7 +3398,7 @@ class CodexStreamProcessor {
 			signal: this.requestSetup.requestSignal,
 		});
 
-		if (this.runtime.transport === "websocket" && websocketState) {
+		if (this.runtime.transport === "websocket" && websocketState && !this.options?.codexSocketErrorFallback) {
 			await this.#reopenWebSocketStream(websocketState);
 			return true;
 		}

@@ -22,6 +22,8 @@ import {
 	createCodexTestModel,
 	installCodexTestHooks,
 	installScriptedWebSocket,
+	nextTurn,
+	replyWithAnswer,
 	wsSession,
 } from "../../ai/test/helpers/tai5";
 
@@ -79,14 +81,15 @@ function native(imageUrl: string): ProviderPayload {
 describe("--max-context image requests", () => {
 	installCodexTestHooks();
 
-	test("only bounded requests shrink each image and replay a frame error over HTTP", async () => {
+	test("only bounded requests shrink images, replay frame errors over HTTP and return to WebSocket", async () => {
 		const large = { ...inline, data: encodeRawPng(new Uint8Array(600 * 600 * 3), 600, 600, 3, 0).toBase64() };
 		const context = { messages: [user([plain, large, inline])] };
 		const codex = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"] });
-		const ws = installScriptedWebSocket(socket => {
+		const fetch = captureFetch();
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (fetch.requests.length === 2) return replyWithAnswer(socket, request, index);
 			socket.emit("error", new ErrorEvent("error", { message: "Invalid WebSocket frame: FIN must be set" }));
 		});
-		const fetch = captureFetch();
 		const settings = Settings.isolated({ "images.noAutoResize": true });
 		const send = createSettingsAwareStreamFn(settings);
 		using ordinary = wsSession("ordinary");
@@ -108,13 +111,19 @@ describe("--max-context image requests", () => {
 			providerSessionState: bounded.providerSessionState,
 			fetch,
 		};
+		let turn: Context = context;
 		for (let i = 0; i < 2; i++) {
-			const stream = await send(codex, context, options);
-			expect((await stream.result()).stopReason).toBe("stop");
+			const reply = await (await send(codex, turn, options)).result();
+			expect(reply.stopReason).toBe("stop");
+			expect(fetch.requests).toHaveLength(i + 1);
+			turn = nextTurn(turn, reply, `Continue ${i + 1}`);
 		}
-		expect(ws.requests).toHaveLength(2);
+		const recovered = await (await send(codex, turn, options)).result();
+		expect(recovered.content).toContainEqual(expect.objectContaining({ type: "text", text: "Answer 4" }));
+		expect(ws.requests).toHaveLength(4);
 		expect(fetch.requests).toHaveLength(2);
-		for (const body of [ws.requests[1], ...fetch.requests.map(request => request.body)]) {
+		expect(JSON.stringify(ws.requests[3]?.input)).toContain("Continue 1");
+		for (const body of [...ws.requests.slice(1), ...fetch.requests.map(request => request.body)]) {
 			const urls = JSON.stringify(body).match(/data:image\/[^"]+/g);
 			expect(urls).toHaveLength(2);
 			expect(urls?.[1]).toBe(`data:image/png;base64,${png}`);
