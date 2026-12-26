@@ -5685,7 +5685,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: await imageDescriptions.transform(context, transformModel, signal);
 				// Before the obfuscator, so it also redacts the source paths the dropped recordings' notes name.
 				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
-				const systemPromptWithNotice = providerSystemPrompt(transformed.systemPrompt);
+				const systemPromptWithNotice = providerSystemPrompt(
+					transformed.systemPrompt,
+					settings.maxContext !== undefined,
+				);
 				if (systemPromptWithNotice !== transformed.systemPrompt) {
 					transformed = { ...transformed, systemPrompt: systemPromptWithNotice };
 				}

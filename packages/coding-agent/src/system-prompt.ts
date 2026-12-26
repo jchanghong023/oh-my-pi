@@ -35,6 +35,7 @@ import { isSkillListed, loadSkills, type Skill } from "./extensibility/skills";
 import { InternalUrlRouter } from "./internal-urls/router";
 import type { SchemeHost } from "./internal-urls/types";
 import activeRepoContextTemplate from "./prompts/system/active-repo-context.md" with { type: "text" };
+import boundedContextNotice from "./prompts/system/bounded-context-notice.md" with { type: "text" };
 import customSystemPromptTemplate from "./prompts/system/custom-system-prompt.md" with { type: "text" };
 import defaultPersonality from "./prompts/system/personalities/default.md" with { type: "text" };
 import friendlyPersonality from "./prompts/system/personalities/friendly.md" with { type: "text" };
@@ -706,8 +707,12 @@ export function appendOfflineSystemNotice(systemPrompt: string[] | undefined): s
 }
 
 /** Apply after session and extension overrides, leaving template source offsets intact. */
-export function providerSystemPrompt(blocks: string[] | undefined): string[] | undefined {
-	const systemPrompt = appendOfflineSystemNotice(blocks);
+export function providerSystemPrompt(blocks: string[] | undefined, boundedContext = false): string[] | undefined {
+	let systemPrompt = appendOfflineSystemNotice(blocks);
+	if (boundedContext) {
+		const notice = boundedContextNotice.trim();
+		if (!systemPrompt?.includes(notice)) systemPrompt = [...(systemPrompt ?? []), notice];
+	}
 	const role = userRole.trim();
 	if (!systemPrompt?.length) return systemPrompt;
 	const atStart = systemPrompt[0] === role;

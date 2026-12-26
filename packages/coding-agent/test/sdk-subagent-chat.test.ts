@@ -855,6 +855,15 @@ describe("SDK subagent chat", () => {
 			expect(toolNames).toEqual(expect.arrayContaining(["bash", "edit", "grep", "read", "write"]));
 			expect(toolNames).not.toContain("yield");
 		}
+		const parentRequest = parentModel.calls.find(call => call.context.tools?.some(tool => tool.name === "task"));
+		if (!parentRequest) throw new Error("Expected the delegation request to reach the parent model");
+		for (const context of [parentRequest.context, request]) {
+			const notices = context.systemPrompt?.filter(block =>
+				/Context is limited.*read files in small batches/.test(block),
+			);
+			expect(notices).toHaveLength(testCase.cap === undefined ? 0 : 1);
+		}
+
 		const systemPrompt = request.systemPrompt?.join("\n");
 		expect(systemPrompt).toContain(role);
 		expect(systemPrompt).toContain(sharedContext);
