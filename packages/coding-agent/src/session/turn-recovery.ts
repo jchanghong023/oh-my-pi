@@ -3538,8 +3538,10 @@ export class TurnRecovery {
 		if (options?.continuous && this.limit) {
 			this.limit.lastFailure = this.#failureKey(message, id);
 			const attempt = ++this.limit.failures;
+			const oversized = errorMessage.includes(REQUEST_SIZE_EXCEEDED);
+			if (oversized) this.limit.imageSizeRetries++;
 			const delayMs =
-				errorMessage.includes(REQUEST_SIZE_EXCEEDED) && attempt === 1
+				oversized && attempt === 1
 					? 0
 					: Math.max(
 							this.#parseRetryAfterMsFromError(errorMessage) ?? 0,

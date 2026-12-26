@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Context, UserMessage } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { REQUEST_SIZE_EXCEEDED } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -15,6 +16,7 @@ import { computeSessionContextBreakdown } from "@oh-my-pi/pi-coding-agent/sessio
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { type SubagentEventPayload, TASK_SUBAGENT_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 
@@ -470,6 +472,49 @@ describe("SDK subagent chat", () => {
 			"The outstanding balance is",
 			"42 dollars.",
 		]);
+	});
+
+	it("reduces inline images only on local HTTP overflow and restores quality for the next prompt", async () => {
+		const pixels = new Uint8Array(300 * 300 * 3);
+		let seed = 7;
+		for (let i = 0; i < pixels.length; i++) {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			pixels[i] = seed >>> 24;
+		}
+		const data = encodeRawPng(pixels, 300, 300, 3).toBase64();
+		const image = { type: "image", mimeType: "image/png", data } as const;
+		const lengths: number[] = [];
+		const model = createMockModel({
+			handler(context) {
+				const latest = context.messages.findLast(message => message.role === "user");
+				const part = Array.isArray(latest?.content)
+					? latest.content.find(block => block.type === "image")
+					: undefined;
+				lengths.push(part ? `data:${part.mimeType};base64,${part.data}`.length : 0);
+				if (lengths.length === 1)
+					return { stopReason: "error", errorMessage: "403", responseStatus: 403, responseHeaders: {} };
+				if (lengths.length <= 5)
+					return { stopReason: "error", errorMessage: `${REQUEST_SIZE_EXCEEDED} 30000 bytes` };
+				return { content: ["Inspected."] };
+			},
+		});
+		model.input.push("image");
+		const options = quietOptions({ "retry.baseDelayMs": 1, "images.noAutoResize": true });
+		options.settings.maxContext = 30_000;
+		const session = await kit.start({ ...options, model, toolNames: [], customSystemPrompt: "Read the image." });
+		await session.prompt("Inspect.", { images: [image] });
+		await session.prompt("Inspect again.", { images: [image] });
+		expect(lengths).toHaveLength(7);
+		expect(lengths[0]).toBeGreaterThan(50_000);
+		expect(lengths[0]).toBeLessThan(100_000);
+		expect(lengths[1]).toBe(lengths[0]);
+		for (const [i, cap] of [50_000, 25_000, 12_500].entries()) {
+			expect(lengths[i + 2]).toBeGreaterThan(0);
+			expect(lengths[i + 2]).toBeLessThan(cap);
+		}
+		expect(lengths[5]).toBe(lengths[4]);
+		expect(lengths[6]).toBe(lengths[0]);
+		expect(image.data).toBe(data);
 	});
 
 	it("shrinks only the bounded HTTP request before dispatch, retaining the local transcript", async () => {
