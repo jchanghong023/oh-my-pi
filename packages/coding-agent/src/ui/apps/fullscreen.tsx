@@ -9,7 +9,7 @@
  * mode's `/git`, `/debug`); {@link runStandalone} starts a shell of its own
  * for a CLI command and restores the terminal when the app finishes.
  */
-import { type Accessor, batch, type JSXNode, type PageProps, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { type Accessor, type JSXNode, type PageProps, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { sheetView, type SheetAttributes } from "../overlays/sheet";
@@ -37,10 +37,6 @@ export interface FullscreenApp<T> {
 	readonly done: Promise<T>;
 	/** Node inside the view that takes keyboard focus (default: the view's root). */
 	focus?(root: UiNode): UiNode;
-	/** Defer terminal focus requests from views this app hides. */
-	readonly blockUnderlyingFocus?: boolean;
-	/** Keep focused keyboard and paste input out of shell input interceptors. */
-	readonly exclusiveKeyboard?: boolean;
 	/** Mouse reporting while the app is open (default off). */
 	readonly mouse?: MouseTracking;
 	/** The page Tern draws the app as (default: a page of the session's role, all `main`). */
@@ -58,10 +54,8 @@ function terminalSize(shell: FullscreenShell): { columns: Accessor<number>; rows
 	const rows = signal(driver?.rows ?? process.stdout.rows ?? 24);
 	const stop =
 		driver?.onResize((nextColumns, nextRows) => {
-			batch(() => {
-				columns.set(nextColumns);
-				rows.set(nextRows);
-			});
+			columns.set(nextColumns);
+			rows.set(nextRows);
 		}) ?? (() => {});
 	return { columns, rows, stop };
 }
@@ -83,12 +77,7 @@ export async function presentFullscreen<T>(
 					{app.view()}
 				</overlay>
 			),
-		{
-			focus: root => (focus ? focus(root) : (root.children()[0] ?? root)),
-			mouse: app.mouse ?? "off",
-			blockUnderlyingFocus: app.blockUnderlyingFocus,
-			exclusiveKeyboard: app.exclusiveKeyboard,
-		},
+		{ focus: root => (focus ? focus(root) : (root.children()[0] ?? root)), mouse: app.mouse ?? "off" },
 	);
 	try {
 		return await app.done;

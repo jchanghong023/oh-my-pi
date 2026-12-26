@@ -16,7 +16,7 @@
 - Use `--profile` instead of `-P` and `/review` instead of `/minireview`. Removed `minireviewer`; Team now uses `reviewer` for risky changes.
 - Removed `/task-goal config` and additional review rounds. A queued goal can start after the first acceptance and cleanup.
 - Removed `/workspace`, `/minimal`, `/ultrathink`, `/orchestrate`, `/workflowz`, the `Alt+U` draft rewrite, and tool search and details in `/tree`. Branch navigation remains available.
-- Removed `/cloud-dt-fix` and `/dt cloud-fix`; local unit-test workflows remain available.
+- Removed the bundled unit-test workflows, development skill suite, terminal drawing tool and browser sketchpad. User-installed skills and plugins remain available.
 - Standalone installers report errors in the terminal rather than writing separate installation logs. The maintainer-only `bun run local` and `bun run test:changed` scripts are no longer provided.
 - Removed `worktree.cleanSource`; `/wt` always leaves staged, unstaged, and untracked changes in the source checkout.
 - Removed startup update checks and automatic app updates. Use `omp update --check` to check manually and `omp update` to install an update.
@@ -47,13 +47,11 @@
 
 - Windows 11 x64 支持 `omp --yellow-welink` 接收 yellowomp 群消息，静默 2 秒后合并提交。用 `/welink on` 逐条接收主模型的进展、追问答复和最终回答，不转发思考、工具调用或结果；`/welink off` 恢复仅接收。
 - Windows 11 x64 可通过 `omp yellow-welink start|stop|status` 管理 redomp 群消息的后台转发。
-- Run `omp updateocg` to keep all free OpenCode Go chat models and the five other models with the highest estimated five-hour request allowances on standard Go.
 - Use `OMP_OFFLINE=1 omp --welink` to send GreenTrans messages to the main chat. WeLink reuses the FTPS login across three-second polls and reconnects automatically after a disconnect. New messages steer the active turn or start a turn when idle. Enable only for trusted senders.
 
 - Use `/maxconcurrency` to check the current session's subagent limit, `/maxconcurrency 1` through `/maxconcurrency 100` to change it temporarily, or `/maxconcurrency reset` to restore your configuration.
 
 - Added terminal `/goal-queue <objective>` to line up goals one at a time behind the current `/goal`, `/goal-autopilot`, or `/task-goal`. The next goal starts in the same mode after the current one completes and the session is idle. Use `/goal-queue` to list waiting goals, `clear` to discard them, or `retry` to retry a failed start. Waiting goals are not saved when you leave the session.
-- Added `/termdraw` for full-screen character drawing in text terminals. Insert a drawing anywhere in the current draft without sending, or cancel without losing your place. An enabled `/termdraw` plugin still takes priority; the built-in works offline in supported standalone builds.
 - Added `omp --pi` to launch with only `read`, `bash`, `edit`, `write`, `task`, and `wait` and a shorter base system prompt; `task`/`wait` provide basic subagent delegation without communication tools, prompt length is not capped, and all other startup behavior matches a normal launch.
 - Added `allowReadOnlyMCP` for SDK hosts to accept explicitly supplied read-only MCP proxies in a restricted session.
 - Added `createSessionCommands()` for SDK hosts to complete and run session commands, invoke skills, and toggle `/team` with host-managed exit confirmation.
@@ -67,18 +65,16 @@
 - Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search is unavailable, browser tools keep the same configuration as in ordinary mode for intranet services, and enabled HTTP tools remain available.
 - For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
-- Bundled OpenSpec, Superpowers skills and scripts, and the `/dt` Developer Test Agent in standalone builds.
+- Bundled OpenSpec in standalone builds.
 - Added `/requirements` and `/team` as terminal modes with the same toggle, optional inline task, and continuation behavior as `/vibe`. The status line and slash-command autocomplete identify the active mode by name.
   - `/requirements` researches independent questions in parallel using available local materials, authorized read-only MCP, and permitted web sources. It refers to interview examples as needed and saves only to `docs/areq/<ir-id>/requirements.md` after you confirm the IR ID, draft, and path.
   - `/team` prioritizes fast, high-quality delivery: workers take independent tasks in parallel, and you can add, revise, or cancel work in flight. Risky changes go to `reviewer` for focused code review, followed by separate acceptance testing.
 - Added `scan`, a built-in read-only agent for quick fact-checking. Use `agent: "scan"` with `task` without extra setup; `/requirements` uses it by default for new research tasks.
 - Added `/solution` to find the relevant IR from your request, maintain one or more automatically numbered SRs and their dependencies, and dispatch the existing reviewer only on explicit request.
-- Added `/generate-dt-files`, `/generate-dt-dir`, and `/incremental-dt` as direct Developer Test Agent entries; batch modes queue files, run them serially, and print one execution report.
 - Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases and verify downloads before replacement.
 - Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. Compact mode shows current activity, tool summaries, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
-- Added `/jchime`, `/sketch`, and `/loopn` for input method troubleshooting, draft drawings, and ordered prompt loops.
+- Added `/jchime` and `/loopn` for input method troubleshooting and ordered prompt loops.
 - `/task-goal set <objective>` and `/task-goal clear` run in the main Team or Vibe session. Once the agent is idle, an independent supervisor checks the last visible reply against the objective. The first pass completes the goal; missing work triggers follow-up and inconclusive results stay pending.
-- Added `/collab2` for numbered rooms on trusted isolated intranets.
 - Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 
 ### Changed
@@ -147,7 +143,7 @@
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.
 - Live Bash progress no longer resends an unchanged frame after a stale revision read.
 - 打包应用嵌入 SDK 时不再误启动宿主程序；可复用已有 OMP 后台服务，服务不可用时文件追踪不再让命令等待 10 秒。
-- `jch/free` 可查看实际模型的上下文用量，切换模型时说明原因；长对话先利用更大的免费窗口，再按设置压缩。固定子代理和 `completion()` 复用 Go 登录，不转用付费备用模型；免费资格过期或运行 `omp updateocg` 时重新核对。
+- `jch/free` 可查看实际模型的上下文用量，切换模型时说明原因；长对话先利用更大的免费窗口，再按设置压缩。固定子代理和 `completion()` 复用 Go 登录，不转用付费备用模型；免费资格过期时重新核对。
 - `jch/free` now checks the official Go catalog before using verified bundled free models when no cache exists. `omp updatefree` reports catalog save failures, and restarting no longer restores the superseded list.
 - A session disposed while MCP servers are still being discovered no longer starts those servers afterward.
 - 同一进程中的多个 SDK 会话新建同名子代理时自动分配数字后缀，不再因重名启动失败，也不影响原代理的追问。
@@ -163,7 +159,6 @@
 - A loop continuing after a pause keeps the previous reply's Δ row; turn usage footers now render in plain terminals, and saved step summaries survive a view switch onto a deferred request row.
 - In a focused subagent view, a handled Ctrl+Enter slash command clears the submitted draft while keeping newer typing, and a failed command or submission returns the draft to the editor; Esc on a pending loop iteration also pauses a goal being checked.
 - Prompts returned to the editor by an expired preflight keep their arrival order and recognize a leading-space `=>` draft as a queue.
-- Developer Test batch reports now list skipped deletions, pure renames, and untracked files that were not analyzed, and skip only content-confirmed non-business files.
 - CLI commit and compression commands now print company model warnings to stderr.
 - `omp update` warns about a conflicting `omp` earlier on `PATH` on every standalone update path, and suggests the upstream installer on platforms without CNB binaries.
 - The Linux installer recognizes minimal glibc x64 hosts without `ldd`, and a failed replacement shows the retained candidate path actually reused.
@@ -208,12 +203,11 @@
 - Closing one SDK session no longer prevents other sessions from waking parked agents.
 - If the first memory bank cannot embed a query, other banks can still recall by keyword.
 - With embeddings disabled, keyword recall no longer waits for a worker to compute unused query vectors.
-- Switching sessions during a queued drawing command restores the draft, and `/display` and `/loopn` refuse images without discarding them.
+- `/display` and `/loopn` refuse images without discarding them.
 - Step summaries survive the end of a turn, and compact mode in text terminals shows the completed turn's tool count and elapsed time.
 - Narrow compact status bars stay on one line, and settings show legacy `hidden` as `Clean`.
 - Non-Bash intranet commands no longer wait for the Bash Modules initialization script.
 - `/vibe` now directs its independent verifier to use applicable project checks unless the user restricts them.
-- Superpowers scripts other than the server launcher no longer require a writable Node launcher cache.
 - Terminal update progress ends on its own line before subsequent messages or errors.
 - Custom `scan` agents keep their configured request budget. Team follow-up turns honor configured worker budgets, and batches that never launch no longer link to unrelated workers.
 - Refusing a session switch leaves Team and Vibe workers and pending work intact. A new main turn invalidates old goal reviews even while you are viewing a worker.
@@ -221,7 +215,7 @@
 - Stopping a loop or replacing an undelivered goal withdraws only its own messages, even during request preparation, without changing the next message's thinking effort. Unrelated side discussions no longer hold up the next loop step or queued goal.
 - Scheduled prompts preserve extension messages reserved for the next turn.
 - Cancelling an unfinished image paste with Escape takes precedence over closing the compact diff, and a pending Enter sees the restored paths before it submits.
-- Work mode shortcuts preserve drafts started after submission. Pasted supervision objectives are sent as typed, and terminal drawing keeps enhanced paste inside the canvas.
+- Work mode shortcuts preserve drafts started after submission. Pasted supervision objectives are sent as typed.
 - The compact terminal shows actual file-edit targets and workers being waited on, keeps the latest finished tool rows, and refreshes todos when background Bash finishes.
 - Compact thinking summaries survive replay across compaction. Hidden thinking no longer delays the visible answer, and a paused run does not display final turn time early.
 - The conversation tree shows saved background-tool results, keeps tool details keyboard-accessible without mouse mode, and rewraps long records without repeatedly scanning the same line.
@@ -236,8 +230,6 @@
 - A failed standalone update with no previous binary retains the verified download and reports its path. Linux installation shows startup errors, and Windows installation recognizes existing PATH entries with a trailing slash.
 - Opening a temporary conversation in collaboration preserves extension data. Backup cleanup reports when it could not check the directory, and the default background service performs its normal startup maintenance.
 - Todo `append` shows a correction example only for malformed arguments, at most once per batch.
-- Leaving a numbered Collab2 room now returns a temporary conversation to its messages and model instead of starting empty.
-- Developer Test now runs when `glob` or `todo` is unavailable, using `bash` and an in-message stage declaration instead.
 - A verification run that already reported its result in the last turn is no longer asked for another answer.
 - A report whose schema legitimately includes a top-level `data` field is no longer rejected as malformed.
 - Hiding turn statistics no longer hides the copy-answer button.
@@ -247,7 +239,6 @@
 - A rejected CodeAgent login no longer replays the same request; recovery continues only with later requests.
 - Re-enabling a company model during a session now restores the default model roles without a restart.
 - Pressing F5 while a CodeAgent request is running now stops the old request instead of letting it finish in the background.
-- Closing a numbered Collab2 room and immediately reusing its number no longer reports the number as in use.
 - An independent side discussion no longer blocks the next queued goal.
 - A custom plan-mode shortcut is no longer taken over by the default `Alt+E` thinking shortcut.
 - Restricted `--pi` sessions no longer gain a hidden `think` tool after a model switch, and combining `--pi` with `--output-schema` now reports the conflict instead of adding a seventh tool.
@@ -255,7 +246,6 @@
 - Compact mode now labels a paused run as waiting for advisor review instead of showing the model stage.
 - Compact mode no longer truncates a file-edit preview when the available space fits it.
 - Leaving a session no longer deletes another session's checkout recreated at the same path.
-- Standalone builds for programs that do not use the terminal drawing canvas no longer fail.
 - A brief intranet Modules outage no longer drops a running Bash session's loaded environment.
 - A failed intranet Modules load no longer leaves a shell with only part of its environment applied.
 - Retrying `/wt` after a failed directory change now runs the checkout's post-checkout setup instead of skipping it.
@@ -264,13 +254,9 @@
 - A Windows update no longer asks to close sessions started from the newly installed binary.
 - Updates now detect a running instance started from a downloaded file with a non-standard name.
 - Spotlight compaction can use a later Cloud login when access for the first login is already known to be denied.
-- On Windows, shipped Superpowers scripts now find Git Bash installed through Scoop.
 - Interrupting a JavaScript Eval cell no longer drops its final output lines.
 - A JavaScript Eval cell whose output block is too large to transfer now reports failure instead of success.
-- In the sketch canvas, pressing Enter after clicking a toolbar button submits the drawing instead of repeating that button.
-- TermDRAW now returns draft attachments when an approval dialog prevents it from opening.
 - `omp worktree clear --all` leaves shared checkouts intact even under a configured worktree directory.
-- Opening `/sketch` with images in the draft keeps them local instead of sending a chat message.
 - Cancelling a Bash command or reaching its timeout stops waiting for an unresponsive intranet Modules path.
 - Automatic session restore stops on invalid company credentials instead of starting a new chat with another provider.
 - `--pi` runs explicitly requested extensions and hooks without exposing their tools.
@@ -364,10 +350,6 @@
 - Compact mode keeps running tools visible ahead of completed ones, preserves the dock on replay of the same branch, and recomputes it after a `/tree` jump. Compaction, retry, and interruption report their state on the OMP row.
 - Compact mode's live diff keeps its `+N more files` marker when the visible cards fill the dock.
 - Composer status rows that wrap inside the box keep the left and right border.
-- `/dt` treats a missing `--base` value as an error instead of swallowing the next option, leaves quoted `--lang` text inside the request, and still shows help when `--lang` leaves surrounding whitespace. Batch command descriptions in the slash-command picker are in English.
-- `/collab2` no longer reports a relay reconnect when the service repeats `host-ready` on the same connection.
-- Developer Test Agent batch commands wait for each queued file's background job to finish before starting the next file.
-- `omp superpowers` no longer fails to prepare the bundled Node launcher when two runs start at the same time.
 - Subagent recent output keeps bracketed assistant lines such as `[Showing …]` and `[took …]` instead of treating them as runner notices.
 - Session memory no longer uses chat gateway models or API keys for embeddings.
 - Uninstalling with `--purge` preserves state under a custom `OMP_CONFIG_ROOT`.
@@ -408,20 +390,16 @@
 - Session lock acquisition failures no longer split a session into new files with every write; writes stop with the underlying error instead.
 - Task-goal supervision reviews wait until subagents and background jobs started by the run finish instead of reviewing work still in progress.
 - Compact mode shortens long file paths in tool summaries so more activity fits on screen.
-- Sketch reports a failed submission accurately instead of saying the drawing was kept.
 - Eval cells keep receiving later responses after an oversized line of worker output with no newline.
 - `/reload-plugins` rediscovers task agents with the session's current directory and extension roots.
-- Incremental Developer Test branch comparisons use a valid three-dot Git range, so the diff binds to the resolved base and head commits.
 - `omp update --check --force` now reports the CNB build as available when it was published in the same second as the local binary, instead of claiming it is already up to date.
 - The Windows uninstaller no longer reports success when nothing was installed.
 - A replayed open run's live elapsed-time row is kept when the run wakes, so the usage line is not lost at the next run's start.
 - Compact mode counts each edited source file once, ignoring move destinations and repeated sections.
 - A multi-path paste whose audio finishes first now waits for the remaining paths and submits the whole batch in one message.
 - A scheduled prompt rejected because its model is unavailable is held until the main session and an unaddressed editor are available, instead of being placed into an agent view or a replacement session.
-- `/generate-dt-files` now lists files with unsupported extensions as invalid instead of creating tasks for them.
 - `/jchime` labels the detected process as the parent process, which is not always the terminal emulator.
 - If `/wt` creates a worktree but cannot record ownership, it reports that the worktree was created and will not be removed automatically on exit.
-- `/sketch` pastes images at native resolution up to the canvas limits instead of shrinking them to 1000x600.
 - A `scan` agent woken by an interrupt still returns its evidence report when it stops at its request budget.
 - The bundled direnv standard library's `PATH_rm` now removes backslash-separated Windows PATH entries.
 - `omp --license` and the packaged notices now include `jsdom`, `marked`, and `mermaid`.

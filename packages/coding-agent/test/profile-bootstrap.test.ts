@@ -1,9 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { parseArgs } from "../src/cli/args";
 import { PROFILE_BOOTSTRAP_BOUNDARY_ARG } from "../src/cli/flag-tables";
 import { extractProfileFlags } from "../src/cli/profile-bootstrap";
-import { isSubcommand, resolveCliArgv, resolveSuperpowersInvocation } from "../src/cli-commands";
+import { isSubcommand, resolveCliArgv } from "../src/cli-commands";
 
 describe("extractProfileFlags", () => {
 	const profile = ["--profile", "work"];
@@ -48,18 +47,6 @@ describe("extractProfileFlags", () => {
 		expect(extractProfileFlags(input)).toEqual({ argv, profile, aliasName, ...(resume !== undefined && { resume }) });
 	});
 
-	it("preserves Superpowers script options and resolves leading launch flags", () => {
-		const args = ["skills/example.js", "-P", "child", "--profile", "child profile", "--alias", "--help", "--", ""];
-		const leading = ["--cwd", "old-repo", "--cwd=repo", "--print", "--script-flag=leading"];
-		const extracted = extractProfileFlags([...profile, ...leading, "superpowers", ...args]);
-		expect(extracted).toEqual({ argv: [...leading, "superpowers", ...args], profile: "work", aliasName: undefined });
-		const cwd = path.resolve("invocation");
-		expect(resolveSuperpowersInvocation(extracted.argv, cwd)).toEqual({
-			args: ["--script-flag=leading", ...args],
-			cwd: path.join(cwd, "repo"),
-		});
-	});
-
 	it.each<[string, string[]]>([
 		["without leading flags", []],
 		["behind a leading cwd", ["--cwd=repo"]],
@@ -67,7 +54,6 @@ describe("extractProfileFlags", () => {
 		expect(isSubcommand("openspec")).toBe(false);
 		const extracted = extractProfileFlags([...leading, "openspec", "status", ...profile]);
 		expect(extracted.profile).toBe("work");
-		expect(resolveSuperpowersInvocation(extracted.argv)).toBeUndefined();
 		expect(resolveCliArgv(extracted.argv)).toEqual({ argv: ["launch", ...leading, "openspec", "status"] });
 	});
 

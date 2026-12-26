@@ -8,9 +8,7 @@
  * `launch` — see #1496 for the original "args silently leak to the LLM"
  * regression that motivated the split.
  */
-import * as path from "node:path";
 import type { CommandEntry } from "@oh-my-pi/pi-utils/cli";
-import { getAccessibleCwd } from "@oh-my-pi/pi-utils/dirs";
 import * as commandHelp from "./cli/command-help";
 import {
 	EXTENSION_SHADOWABLE_STRING_FLAGS,
@@ -21,19 +19,11 @@ import {
 	VALUELESS_FLAGS,
 } from "./cli/flag-tables";
 import type * as LaunchHelp from "./commands/launch-help";
-import type * as SuperpowersCommand from "./commands/superpowers";
 import type * as YellowWeLink from "./commands/yellow-welink";
 
 function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
 	const module: typeof LaunchHelp = require("./commands/launch-help");
 	return module.launchHelp;
-}
-
-// This workflow command stays off the startup module graph: its runtime loads
-// only when dispatched, not for root help or other commands.
-function loadSuperpowersCommand(): Promise<typeof SuperpowersCommand.default> {
-	const module: typeof SuperpowersCommand = require("./commands/superpowers");
-	return Promise.resolve(module.default);
 }
 
 export const commands: CommandEntry[] = [
@@ -310,11 +300,6 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.skillHelp,
 	},
 	{
-		name: "superpowers",
-		load: loadSuperpowersCommand,
-		help: commandHelp.superpowersHelp,
-	},
-	{
 		name: "spot",
 		load: () => import("./commands/spot").then(m => m.default),
 		aliases: ["spotlight"],
@@ -344,11 +329,6 @@ export const commands: CommandEntry[] = [
 		name: "updatefree",
 		load: () => import("./commands/updatefree").then(m => m.default),
 		help: commandHelp.updatefreeHelp,
-	},
-	{
-		name: "updateocg",
-		load: () => import("./commands/updateocg").then(m => m.default),
-		help: commandHelp.updateocgHelp,
 	},
 	{
 		name: "usage",
@@ -533,9 +513,8 @@ const CONFIG_OVERLAY_COMMANDS: ReadonlySet<string> = new Set(["config", "models"
  * whose strict parser would otherwise reject them with a cryptic
  * `node:util.parseArgs` error (#8891). Tokens the launch tables don't recognize
  * are kept, so a subcommand's own leading flags still reach it.
- * Superpowers uses `captureCwd` to apply a stripped `--cwd` to its script.
  */
-function stripLaunchGlobalFlags(sub: string, leading: readonly string[], captureCwd?: (cwd: string) => void): string[] {
+function stripLaunchGlobalFlags(sub: string, leading: readonly string[]): string[] {
 	const keepsConfig = CONFIG_OVERLAY_COMMANDS.has(sub);
 	const kept: string[] = [];
 	for (let index = 0; index < leading.length; index += 1) {
@@ -546,53 +525,12 @@ function stripLaunchGlobalFlags(sub: string, leading: readonly string[], capture
 			continue;
 		}
 		if (isLaunchGlobalFlag(arg)) {
-			const next = leading[index + 1];
-			if (flagConsumesValue(arg, next)) {
-				if (arg === "--cwd") captureCwd?.(next);
-				index += 1;
-			} else if (captureCwd && arg.startsWith("--cwd=")) {
-				captureCwd(arg.slice("--cwd=".length));
-			}
+			if (flagConsumesValue(arg, leading[index + 1])) index += 1;
 			continue;
 		}
 		kept.push(arg);
 	}
 	return kept;
-}
-
-interface SuperpowersInvocation {
-	/** Arguments owned by the child CLI, in their original order. */
-	readonly args: string[];
-	/** Absolute cwd from the leading `--cwd` (last one wins), if any. */
-	readonly cwd: string | undefined;
-}
-
-/**
- * Resolve Superpowers behind leading launch-global flags (`omp --cwd <dir>
- * superpowers ...`). It owns every argument after its name, including `--help`,
- * so only the leading segment is classified: `--cwd` becomes the child cwd
- * (resolved against the invocation directory). Other recognized launch-global
- * flags are dropped; unknown leading tokens are kept ahead of the raw suffix,
- * just as {@link resolveCliArgv} does for a hoisted subcommand.
- *
- * Returns `undefined` for top-level meta actions and anything that is not a
- * direct Superpowers command, leaving prompt/command routing to the resolver.
- */
-export function resolveSuperpowersInvocation(
-	argv: readonly string[],
-	invocationCwd?: string,
-): SuperpowersInvocation | undefined {
-	const commandIndex = leadingSubcommandIndex(argv);
-	if (commandIndex < 0 || argv[commandIndex] !== "superpowers") return undefined;
-
-	let cwd: string | undefined;
-	const forwarded = stripLaunchGlobalFlags("superpowers", argv.slice(0, commandIndex), value => {
-		cwd = value;
-	});
-	return {
-		args: [...forwarded, ...argv.slice(commandIndex + 1)],
-		cwd: cwd === undefined ? undefined : path.resolve(invocationCwd ?? getAccessibleCwd(), cwd),
-	};
 }
 
 /**

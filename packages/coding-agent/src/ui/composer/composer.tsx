@@ -913,18 +913,15 @@ export class Composer {
 		return compactImageAtoms(kept.toRichText(), this.pendingImages)?.keep.length ?? this.pendingImages.length;
 	}
 
-	/** Insert at the caret, replacing the selection, or at an explicit offset without replacing it. */
+	/** Insert structured text at the caret, replacing the selection. */
 	insertRichText(
 		rich: RichText,
 		images?: readonly (DraftImage | undefined)[],
 		links?: readonly (string | undefined)[],
-		options?: { at: number },
 		audios?: readonly (AudioContent | undefined)[],
 		audioLinks?: readonly (string | undefined)[],
 	): void {
-		const at = options && this.#document.peek().clampCursor(options.at, options.at);
-		const { from, to } = at === undefined ? this.#selectionRange() : { from: at, to: at };
-		if (at !== undefined) this.field.fieldSelection!.anchor = null;
+		const { from, to } = this.#selectionRange();
 		const before = this.#snapshot();
 		const pasteRemapped = this.#remapPasteNumbers(rich, from, to);
 		const withImages = images ? this.#appendImageSlots(pasteRemapped, images, links) : pasteRemapped;
@@ -932,9 +929,6 @@ export class Composer {
 		let result = this.#document
 			.peek()
 			.insertRichText(from, to, content, this.#symbols, this.pendingImages, this.pendingAudios);
-		if (at !== undefined) {
-			result.cursor = before.cursor < at ? before.cursor : before.cursor + result.cursor - at;
-		}
 		if (images?.length) {
 			result = this.#compactDocumentMedia(result.document, result.cursor);
 		}
@@ -1076,7 +1070,7 @@ export class Composer {
 			...(options.waveform && options.waveform.length > 0 ? { waveform: options.waveform } : {}),
 			...(options.link ? { link: options.link } : {}),
 		};
-		this.insertRichText([atom, " "], undefined, undefined, undefined, [audio], [options.link]);
+		this.insertRichText([atom, " "], undefined, undefined, [audio], [options.link]);
 	}
 
 	/** Insert the chip for an audio attachment still preparing; tracks progress until it lands or fails. */
@@ -2194,7 +2188,7 @@ export class Composer {
 			this.#forceFiles = !regular;
 			if (regular && before.includes("/")) {
 				const result = commandName
-					? provider.trySyncSlashCompletion?.(before, lines, line, col)
+					? provider.trySyncSlashCompletion?.(before)
 					: provider.trySyncMidPromptSlashCompletion?.(lines, line, col);
 				if (result) {
 					show(result);

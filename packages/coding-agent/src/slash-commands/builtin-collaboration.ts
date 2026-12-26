@@ -355,8 +355,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 						p.role === "host" ? `${p.name} (host)` : p.readOnly ? `${p.name} (view-only)` : p.name,
 					);
 					const link = host.access === "view" ? host.webViewLink : host.webLink;
-					const where = host.numberedRoom ? "numbered room (no shareable link)" : collabBrowserLink(link);
-					ctx.showStatus(`Collab: ${names.join(", ")} — ${where}`);
+					ctx.showStatus(`Collab: ${names.join(", ")} — ${collabBrowserLink(link)}`);
 				} else if (ctx.collabGuest) {
 					ctx.showStatus(
 						`In a collab session as a ${ctx.collabGuest.readOnly ? "read-only " : ""}guest (/leave to exit)`,

@@ -48,7 +48,6 @@ import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { AGENT_KILL_LABEL } from "../session/messages";
 import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
-import { isBundledDeveloperTestAgent } from "./agents";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
@@ -178,7 +177,6 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		const allowed = new Set(spawnPolicy.allowedAgents);
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
 	}
-	filteredAgents = filteredAgents.filter(agent => !isBundledDeveloperTestAgent(agent));
 	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
 	const renderedAgents = filteredAgents.map(agent => {
 		const configured = configuredAgentModels(

@@ -95,7 +95,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 			nativesDir: path.join(privateRoot, "natives"),
 			addonCacheDir: path.join(home, ".omp", "natives"),
 		});
-		expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(path.join(home, ".omp", "natives"));
 	});
 
 	it("keeps grammars off an XDG cache when the private root is unavailable", () => {
@@ -132,12 +131,10 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		try {
 			const addonCacheDir = path.join(home, ".omp", "natives");
 			expect(offlineRoot.resolveNativeDirs()).toEqual({ nativesDir, addonCacheDir });
-			expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(addonCacheDir);
 
 			const override = path.join(nativesDir, "custom");
 			process.env.PI_NATIVES_DIR = override;
 			expect(offlineRoot.resolveNativeDirs()).toEqual({ nativesDir: override, addonCacheDir });
-			expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(addonCacheDir);
 		} finally {
 			resolveSymlink.mockRestore();
 		}
@@ -154,7 +151,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 			nativesDir: path.join(privateRoot, "natives"),
 			addonCacheDir: path.join(xdgCache, "omp", "natives"),
 		});
-		expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(path.join(xdgCache, "omp", "natives"));
 	});
 
 	it("uses a shared-memory PI_NATIVES_DIR for grammars but not for the addon", () => {
@@ -166,7 +162,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 			nativesDir: sharedNatives,
 			addonCacheDir: path.join(configRoot, "natives"),
 		});
-		expect(offlineRoot.resolveNativeAddonCacheDir()).toBe(path.join(configRoot, "natives"));
 	});
 
 	it("falls back to the persistent root when /dev/shm is unavailable", () => {

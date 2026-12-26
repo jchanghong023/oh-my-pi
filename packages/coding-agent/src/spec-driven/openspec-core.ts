@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
-import { getBundledWorkflowRoot } from "./bundled-workflows";
+import { getBundledOpenSpecRoot } from "./bundled-workflows";
 import type { OpenSpecRequest } from "./openspec-request";
 
 export type { OpenSpecRequest } from "./openspec-request";
@@ -18,7 +18,7 @@ export async function runBundledOpenSpec(
 	agentDir: string | undefined,
 	request: OpenSpecRequest,
 ): Promise<unknown> {
-	const schemasDir = path.join(await getBundledWorkflowRoot("openspec", agentDir), "schemas");
+	const schemasDir = path.join(await getBundledOpenSpecRoot(agentDir), "schemas");
 	if (!openSpecCore) {
 		// Bun resolves this exact literal to the vendored source in builds and
 		// to the published in-process bundle in npm source installs.

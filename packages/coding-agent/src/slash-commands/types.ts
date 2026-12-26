@@ -148,10 +148,8 @@ export interface TuiSlashCommandRuntime {
 	draftDetached?: boolean;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
-	/** Do not open a local canvas when replaying queued text. */
+	/** Queued goal commands replay as literal messages. */
 	replay?: true;
-	/** Releases submission ordering once a long-running local command owns the input. */
-	onAdmitted?: () => void;
 }
 
 // Handlers are unions of a result-returning and a void-returning function type so a bare

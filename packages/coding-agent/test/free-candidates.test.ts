@@ -99,6 +99,20 @@ test("expired eligibility refreshes on demand and keeps only the last reliable l
 	});
 });
 
+test("manual refresh replaces a still-fresh list and revokes a repriced model", async () => {
+	await withCatalog(async file => {
+		const replacement = { ...freeChat, id: "replacement" };
+		await Bun.write(file, JSON.stringify({ version: 1, fetchedAt: Date.now(), data: [freeChat] }));
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ data: [paid, replacement] }));
+
+		const result = await getFreeCandidates(registry, "update");
+		expect(result.models.map(model => model.id)).toEqual([replacement.id]);
+		expect(readFreeGoSnapshot(await Bun.file(file).json(), Date.now()).map(model => model.id)).toEqual([
+			replacement.id,
+		]);
+	});
+});
+
 test("local capacity uses cached restrictions without asking the official catalog", async () => {
 	await withCatalog(async file => {
 		const fetchedAt = Date.now() - 60 * 60_000;

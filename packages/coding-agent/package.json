@@ -612,17 +612,12 @@
 		"@opentelemetry/sdk-logs": "catalog:",
 		"@opentelemetry/sdk-metrics": "catalog:",
 		"@opentelemetry/sdk-trace": "catalog:",
-		"@opentui/core": "0.1.97",
-		"@opentui/react": "0.1.97",
-		"@termdraw/opentui": "0.4.1",
 		"axe-core": "4.14.1",
 		"puppeteer-core": "catalog:",
-		"react": "catalog:",
 		"yaml": "catalog:"
 	},
 	"devDependencies": {
 		"@types/bun": "catalog:",
-		"@types/react": "catalog:",
 		"resedit": "3.1.1"
 	},
 	"engines": {

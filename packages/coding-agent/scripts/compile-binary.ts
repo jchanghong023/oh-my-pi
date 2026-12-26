@@ -7,7 +7,6 @@ import { author } from "../package.json" with { type: "json" };
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { embeddedBundledWorkflowFiles } from "./embed-bundled-workflows";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
-import { embedTermDrawNative } from "./embed-termdraw-native";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
 import { brandWindowsExecutable, type WindowsBranding } from "./windows-branding";
@@ -97,11 +96,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				identifiers: options.minifyIdentifiers ?? false,
 				keepNames: true,
 			},
-			plugins: [
-				createJsonParsePlugin(),
-				await createLegacyPiVirtualModulePlugin(),
-				embedTermDrawNative(options.native ?? process),
-			],
+			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin()],
 			compile: {
 				// User-installed extensions and custom commands are not known until runtime.
 				...(options.aot ? { aot: true, aotAllowCodeFromDisk: true } : {}),

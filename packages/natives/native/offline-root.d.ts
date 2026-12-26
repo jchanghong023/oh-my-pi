@@ -13,4 +13,3 @@ export interface NativeDirs {
 	addonCacheDir: string;
 }
 export function resolveNativeDirs(): NativeDirs;
-export function resolveNativeAddonCacheDir(): string;

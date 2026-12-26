@@ -1,19 +1,12 @@
 /**
- * Bundled workflow resources shared by OpenSpec, Superpowers, and the
- * Developer Test Agent.
+ * Bundled OpenSpec skills and schemas.
  *
- * A checkout resolves the known `vendor/<name>` trees directly. Compiled
- * binaries and npm bundles carry one gzip-compressed Bun archive; the first
- * lookup materializes every root under the agent cache and later lookups reuse
- * that root. A source install without `vendor/` (an npm SDK importing `src`)
- * falls back to the single archive emitted beside `dist/`. The cache key is the
- * digest of the compressed archive bytes, and publication renames a fully
- * verified temporary tree into place so concurrent processes never observe a
- * partial extraction.
- *
- * Member and cache paths are never derived from a caller-selected member or
- * archive path: the workflow name selects one of the fixed roots below, and
- * every archive member is validated as a relative path under one of them.
+ * A checkout resolves `vendor/openspec` directly. Compiled binaries and npm
+ * bundles carry one gzip-compressed Bun archive; the first lookup materializes
+ * its contents under the agent cache and later lookups reuse that root. A source
+ * install without `vendor/` falls back to the archive emitted beside `dist/`.
+ * Publication renames a fully verified temporary tree into place so concurrent
+ * processes never observe a partial extraction.
  */
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -23,21 +16,12 @@ import type * as FileLock from "@oh-my-pi/pi-utils/file-lock";
 import { isPackagedBuild } from "../utils/packaged-runtime";
 import { embeddedBundledWorkflowArchive } from "./bundled-workflows-archive";
 
-/** Roots callers may request; the same names are top-level archive directories. */
-export const BUNDLED_WORKFLOW_NAMES = ["openspec", "superpowers", "developer-test-agent"] as const;
-export type BundledWorkflowName = (typeof BUNDLED_WORKFLOW_NAMES)[number];
-
-/** Files that prove a vendored or extracted workflow tree is complete before use. */
-export const BUNDLED_WORKFLOW_MARKERS: Record<BundledWorkflowName, readonly string[]> = {
-	openspec: ["LICENSE", "schemas/spec-driven/schema.yaml", "skills/openspec-new-change/SKILL.md"],
-	superpowers: ["LICENSE", "skills/using-superpowers/SKILL.md"],
-	"developer-test-agent": [
-		"package.json",
-		"scripts/local-gitbranch.js",
-		"skills/SKILL.md",
-		"skills/generate-ut/SKILL.md",
-	],
-};
+export const BUNDLED_OPENSPEC_DIR = "openspec";
+export const BUNDLED_OPENSPEC_MARKERS = [
+	"LICENSE",
+	"schemas/spec-driven/schema.yaml",
+	"skills/openspec-new-change/SKILL.md",
+] as const;
 
 const SOURCE_PACKAGE_ROOT = path.resolve(import.meta.dir, "../../../..");
 const SOURCE_PACKAGE_DIR = path.resolve(import.meta.dir, "../..");
@@ -59,25 +43,14 @@ export function bundledWorkflowArchiveDigest(bytes: Uint8Array): string {
 	return crypto.createHash("sha256").update(DIGEST_DOMAIN).update("\0").update(bytes).digest("hex");
 }
 
-function isBundledWorkflowName(value: string): value is BundledWorkflowName {
-	return (BUNDLED_WORKFLOW_NAMES as readonly string[]).includes(value);
-}
-
-/**
- * Resolve the absolute directory holding a workflow's `skills`, OpenSpec's
- * schemas, or the Developer Test Agent's runtime scripts.
- *
- * In a checkout this is `vendor/<name>`. In a compiled or bundled artifact it
- * is a verified extraction under `<agentDir>/cache/bundled-workflows/<digest>`.
- */
-export async function getBundledWorkflowRoot(name: BundledWorkflowName, agentDir?: string): Promise<string> {
-	if (!isBundledWorkflowName(name)) throw new Error(`Unknown bundled workflow: ${String(name)}`);
-	if (!isPackagedBuild()) return resolveSourceRoot(name, agentDir);
+/** Resolve the absolute OpenSpec resource directory in the checkout or agent cache. */
+export async function getBundledOpenSpecRoot(agentDir?: string): Promise<string> {
+	if (!isPackagedBuild()) return resolveSourceRoot(agentDir);
 
 	const archive = embeddedBundledWorkflowArchive;
 	if (!archive) throw new Error("Bundled workflow resources are missing from this build; rebuild omp.");
 	if (!DIGEST_PATTERN.test(archive.digest)) throw new Error("Bundled workflow archive has an invalid content digest");
-	return resolveArchiveRoot(name, archive.path, archive.digest, cacheRootFor(agentDir));
+	return resolveArchiveRoot(archive.path, archive.digest, cacheRootFor(agentDir));
 }
 
 /** Static `dirs` import keeps the build helper free of the pi-utils native barrel. */
@@ -89,9 +62,9 @@ function cacheRootFor(agentDir: string | undefined): string {
 	return path.resolve(agentDir ?? defaultAgentDir(), CACHE_DIRECTORY);
 }
 
-async function resolveSourceRoot(name: BundledWorkflowName, agentDir: string | undefined): Promise<string> {
-	const root = path.join(SOURCE_PACKAGE_ROOT, "vendor", name);
-	const missing = await firstMissingMarker(root, BUNDLED_WORKFLOW_MARKERS[name]);
+async function resolveSourceRoot(agentDir: string | undefined): Promise<string> {
+	const root = path.join(SOURCE_PACKAGE_ROOT, "vendor", BUNDLED_OPENSPEC_DIR);
+	const missing = await firstMissingMarker(root);
 	if (!missing) return fs.realpath(root);
 
 	// npm ships `src` but not `vendor/`; the release build emits the same single
@@ -99,11 +72,11 @@ async function resolveSourceRoot(name: BundledWorkflowName, agentDir: string | u
 	const archive = await findSourceArchive();
 	if (!archive) {
 		throw new Error(
-			`Bundled ${name} resources are unavailable: ${root} is incomplete (${missing}) and no ` +
+			`Bundled OpenSpec resources are unavailable: ${root} is incomplete (${missing}) and no ` +
 				`${SOURCE_ARCHIVE_PATTERN.source} asset exists in ${path.join(SOURCE_PACKAGE_DIR, "dist")}.`,
 		);
 	}
-	return resolveArchiveRoot(name, archive.path, archive.digest, cacheRootFor(agentDir));
+	return resolveArchiveRoot(archive.path, archive.digest, cacheRootFor(agentDir));
 }
 
 const sourceArchives = new Map<string, Promise<{ path: string; digest: string } | undefined>>();
@@ -139,14 +112,8 @@ async function readSourceArchive(): Promise<{ path: string; digest: string } | u
 }
 
 const extractions = new Map<string, Promise<string>>();
-const roots = new Map<string, Promise<string>>();
 
-function resolveArchiveRoot(
-	name: BundledWorkflowName,
-	archivePath: string,
-	digest: string,
-	cacheRoot: string,
-): Promise<string> {
+function resolveArchiveRoot(archivePath: string, digest: string, cacheRoot: string): Promise<string> {
 	const extractionKey = `${cacheRoot}\0${digest}`;
 	let extraction = extractions.get(extractionKey);
 	if (!extraction) {
@@ -156,30 +123,14 @@ function resolveArchiveRoot(
 		});
 		extractions.set(extractionKey, extraction);
 	}
-
-	const rootKey = `${extractionKey}\0${name}`;
-	let resolved = roots.get(rootKey);
-	if (!resolved) {
-		resolved = extraction
-			.then(async base => {
-				const root = path.join(base, name);
-				const missing = await firstMissingMarker(root, BUNDLED_WORKFLOW_MARKERS[name]);
-				if (missing) throw new Error(`Bundled ${name} resources are incomplete (${missing})`);
-				return fs.realpath(root);
-			})
-			.catch(error => {
-				roots.delete(rootKey);
-				throw error;
-			});
-		roots.set(rootKey, resolved);
-	}
-	return resolved;
+	return extraction;
 }
 
 async function extractArchive(archivePath: string, digest: string, cacheRoot: string): Promise<string> {
 	const root = path.join(cacheRoot, digest);
+	const openSpecRoot = path.join(root, BUNDLED_OPENSPEC_DIR);
 	const marker = path.join(root, COMPLETE_MARKER);
-	if (await isPublished(root, marker, digest)) return fs.realpath(root);
+	if (await isPublished(root, marker, digest)) return fs.realpath(openSpecRoot);
 
 	await fs.mkdir(cacheRoot, { recursive: true });
 	const { withFileLock }: typeof FileLock = require("@oh-my-pi/pi-utils/file-lock.js");
@@ -199,15 +150,9 @@ async function extractArchive(archivePath: string, digest: string, cacheRoot: st
 					const target = resolveMemberTarget(temporary, relative);
 					await fs.mkdir(path.dirname(target), { recursive: true });
 					await Bun.write(target, member);
-					if (process.platform !== "win32") {
-						const head = new Uint8Array(await member.slice(0, 2).arrayBuffer());
-						await fs.chmod(target, hasShebang(head) ? 0o755 : 0o644);
-					}
 				}
-				for (const name of BUNDLED_WORKFLOW_NAMES) {
-					const missing = await firstMissingMarker(path.join(temporary, name), BUNDLED_WORKFLOW_MARKERS[name]);
-					if (missing) throw new Error(`Bundled workflow archive is incomplete (${missing})`);
-				}
+				const missing = await firstMissingMarker(path.join(temporary, BUNDLED_OPENSPEC_DIR));
+				if (missing) throw new Error(`Bundled workflow archive is incomplete (${missing})`);
 				await fs.writeFile(path.join(temporary, MANIFEST_FILE), manifestContents(members), { flag: "wx" });
 				await fs.writeFile(path.join(temporary, COMPLETE_MARKER), digest, { flag: "wx" });
 				// Other digest directories may still be in use by older sessions.
@@ -222,7 +167,7 @@ async function extractArchive(archivePath: string, digest: string, cacheRoot: st
 	if (!(await isPublished(root, marker, digest))) {
 		throw new Error("Bundled workflow resources could not be published; retry after removing the cache entry.");
 	}
-	return fs.realpath(root);
+	return fs.realpath(openSpecRoot);
 }
 
 async function readArchive(archivePath: string, expectedDigest: string): Promise<Map<string, File>> {
@@ -246,7 +191,7 @@ async function readArchive(archivePath: string, expectedDigest: string): Promise
 	return members;
 }
 
-/** Reject anything that is not a relative member of one of the three known roots. */
+/** Reject anything that is not a relative file path under the OpenSpec directory. */
 function assertArchiveMember(relative: string): void {
 	if (
 		!relative ||
@@ -258,6 +203,9 @@ function assertArchiveMember(relative: string): void {
 		throw new Error(`Invalid bundled workflow archive member: ${relative}`);
 	}
 	const segments = relative.split("/");
+	if (segments.length < 2 || segments[0] !== BUNDLED_OPENSPEC_DIR) {
+		throw new Error(`Invalid bundled workflow archive member: ${relative}`);
+	}
 	for (const segment of segments) {
 		if (
 			segment === "" ||
@@ -268,9 +216,6 @@ function assertArchiveMember(relative: string): void {
 		) {
 			throw new Error(`Invalid bundled workflow archive member: ${relative}`);
 		}
-	}
-	if (!isBundledWorkflowName(segments[0]!)) {
-		throw new Error(`Invalid bundled workflow archive member: ${relative}`);
 	}
 }
 
@@ -289,9 +234,7 @@ async function isPublished(root: string, marker: string, digest: string): Promis
 	} catch {
 		return false;
 	}
-	for (const name of BUNDLED_WORKFLOW_NAMES) {
-		if (await firstMissingMarker(path.join(root, name), BUNDLED_WORKFLOW_MARKERS[name])) return false;
-	}
+	if (await firstMissingMarker(path.join(root, BUNDLED_OPENSPEC_DIR))) return false;
 	// A tree published before the manifest existed (or with files deleted or
 	// truncated since) fails the full check and is re-extracted.
 	const manifest = await readManifest(root);
@@ -392,8 +335,8 @@ async function pruneStaleTrees(cacheRoot: string): Promise<void> {
 	}
 }
 
-async function firstMissingMarker(root: string, markers: readonly string[]): Promise<string | undefined> {
-	for (const marker of markers) {
+async function firstMissingMarker(root: string): Promise<string | undefined> {
+	for (const marker of BUNDLED_OPENSPEC_MARKERS) {
 		const target = path.join(root, ...marker.split("/"));
 		try {
 			const stat = await fs.stat(target);
@@ -402,8 +345,4 @@ async function firstMissingMarker(root: string, markers: readonly string[]): Pro
 		return marker;
 	}
 	return undefined;
-}
-
-function hasShebang(bytes: Uint8Array): boolean {
-	return bytes.length >= 2 && bytes[0] === 0x23 && bytes[1] === 0x21;
 }

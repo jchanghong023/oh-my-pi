@@ -254,16 +254,6 @@ function resolvePersistentNativeDirs(profile) {
 }
 
 /**
- * Platform addon cache, without resolving the separate WASM grammar cache.
- * A `PI_NATIVES_DIR` on the shared-memory mount applies to grammars only.
- */
-export function resolveNativeAddonCacheDir() {
-	const override = resolveNativesDirOverride();
-	if (override && !isSharedMemoryPath(override)) return override;
-	return resolvePersistentNativeDirs(activeProfile()).addonCacheDir;
-}
-
-/**
  * The platform addon stays on the persistent cache root, since `/dev/shm`
  * may be mounted `noexec`; the WASM grammar cache can use shared memory. An
  * XDG or `PI_NATIVES_DIR` root on that mount therefore serves grammars only.

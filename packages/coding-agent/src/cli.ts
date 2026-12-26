@@ -22,7 +22,6 @@ import type * as Logger from "@oh-my-pi/pi-utils/logger";
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
 import {
 	APP_NAME,
-	getAccessibleCwd,
 	getActiveProfile,
 	MIN_BUN_VERSION,
 	normalizeProfileName,
@@ -42,13 +41,7 @@ import {
 	SHELL_PROCESS_SELECTOR,
 } from "@oh-my-pi/pi-utils/worker-host";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
-import {
-	commands,
-	isHelpOrVersion,
-	resolveCliArgv,
-	resolveSuperpowersInvocation,
-	resolveTopLevelCommand,
-} from "./cli-commands";
+import { commands, isHelpOrVersion, resolveCliArgv, resolveTopLevelCommand } from "./cli-commands";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
@@ -61,7 +54,6 @@ import {
 	STATS_ACTIVITY_WORKER_ARG,
 	SESSION_LEASE_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
-	TERMDRAW_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
@@ -72,10 +64,7 @@ import { listenForPerfWindows } from "./perf/thread-listener";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import type * as SessionLeaseClient from "./session/lease-client";
-import type * as SuperpowersCli from "./spec-driven/superpowers";
 import { encodeWorkerStdoutFrame } from "./subprocess/stdout-frame";
-import type * as TermDrawClient from "./termdraw/client";
-import type * as TermDrawWorker from "./termdraw/worker-entry";
 import { captureHibernationWake } from "./utils/hibernation-wake";
 import { captureProgramResumeToken } from "./utils/program-resume-token";
 
@@ -305,13 +294,6 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		if (parentPort) installWorkerInbox(parentPort);
 		const { startComputerWorker } = await import("./tools/computer/worker-entry");
 		startComputerWorker();
-		return true;
-	}
-	if (arg === TERMDRAW_WORKER_ARG) {
-		const parentPort = getWorkerParentPort();
-		if (!parentPort) throw new Error("termDRAW must run in a worker thread");
-		const { startTermDrawWorkerEntry }: typeof TermDrawWorker = require("./termdraw/worker-entry");
-		startTermDrawWorkerEntry(parentPort);
 		return true;
 	}
 	if (arg === JS_EVAL_WORKER_ARG) {
@@ -593,13 +575,6 @@ export async function runCli(argv: string[]): Promise<void> {
 		return;
 	}
 
-	if (resolvedArgv[0] === "--smoke-test-termdraw") {
-		const { smokeTestTermDrawWorker }: typeof TermDrawClient = require("./termdraw/client");
-		await smokeTestTermDrawWorker();
-		process.stdout.write("smoke-test-termdraw: ok\n");
-		return;
-	}
-
 	// The user waits on this process (startup, typing, redraws), not on its
 	// workers: on macOS its main thread runs above the default class a busy
 	// machine's builds compete in.
@@ -609,21 +584,6 @@ export async function runCli(argv: string[]): Promise<void> {
 	if (isProcessEntry) materializeDatalessFiles();
 	// Also before anything is spawned: a startup-enabled JSC jitdump stays this process's.
 	if (isProcessEntry) adoptJitDump();
-
-	// Superpowers owns all of its arguments, including nested --help. Resolve it
-	// behind leading launch flags too (`omp --cwd <dir> superpowers ...`), keeping
-	// the leading `--cwd` as the script's actual cwd.
-	if (resolvedArgv.includes("superpowers")) {
-		const invocation = resolveSuperpowersInvocation(resolvedArgv);
-		if (invocation) {
-			runningCommand = "superpowers";
-			cliPostmortem?.setStartupPhase("loading superpowers");
-			const { runSuperpowersCommand }: typeof SuperpowersCli = require("./spec-driven/superpowers");
-			cliLogger?.startRuntimeLogging();
-			process.exitCode = await runSuperpowersCommand(invocation.args, invocation.cwd ?? getAccessibleCwd());
-			return;
-		}
-	}
 
 	if (resolvedArgv[0] === "--license") {
 		// Command boundary: bundled notices are read only when requested.

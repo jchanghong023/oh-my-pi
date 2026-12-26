@@ -47,11 +47,7 @@ import {
 	splitAssistantMessageToolTimeline,
 	spokenAssistantMessage,
 } from "../../session/transcript/transcript-render-helpers";
-import {
-	executeBuiltinSlashCommand,
-	isSketchInvocation,
-	lookupBuiltinSlashCommand,
-} from "../../slash-commands/builtin-registry";
+import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
@@ -1844,11 +1840,7 @@ export class UiHelpers {
 				return true;
 			}
 		}
-		if (
-			commandName !== "goal-queue" &&
-			!isSketchInvocation(text, message.richText) &&
-			this.ctx.isKnownSlashCommand(text)
-		) {
+		if (commandName !== "goal-queue" && this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
 			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
@@ -2051,7 +2043,6 @@ export class UiHelpers {
 				const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 				if (
 					message.loopNCycle ||
-					isSketchInvocation(text, message.richText) ||
 					parseSlashCommand(text)?.name === "goal-queue" ||
 					!this.ctx.isKnownSlashCommand(text)
 				) {

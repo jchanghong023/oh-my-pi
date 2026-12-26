@@ -205,10 +205,6 @@ export const spotHelp = {
 		"Print the first 1 MiB of a file (or stdin) heat-tinted, ranking its nonblank lines together with Stencil Spotlight",
 } satisfies CommandMetadata;
 
-export const superpowersHelp = {
-	description: "Run a trusted bundled Superpowers skill script",
-} satisfies CommandMetadata;
-
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;
 
 export const statsHelp = {
@@ -237,11 +233,6 @@ export const updateHelp = { description: "Check for and install updates" } satis
 
 export const updatefreeHelp = {
 	description: "Refresh the jch/free ranking by benchmarking eligible free OpenCode Go chat models",
-} satisfies CommandMetadata;
-
-export const updateocgHelp = {
-	description:
-		"Update the global OpenCode Go chat list: all free models plus the top 5 others by estimated requests per 5 hours (standard Go)",
 } satisfies CommandMetadata;
 
 export const usageHelp = {

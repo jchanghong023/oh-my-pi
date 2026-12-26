@@ -25,7 +25,7 @@
 - **THEN** 依次使用已有可靠缓存、内置目录的明确免费候选，不以旧数据覆盖已知限制；没有合格候选则说明原因。
 
 ### Requirement: 用户主动刷新免费模型排名
-`omp updatefree` MUST 前台获取最新 Go 目录，复用 `omp bench` 的普通对话测速，每个合格模型默认一次，支持 `--runs N`。测速只用独立测试内容，显示模型、首 token 延迟、生成速度、状态和排名。MUST NOT 修改 `enabledModels`、默认模型或现有 `bench`、`updateocg` 行为。
+`omp updatefree` MUST 前台获取最新 Go 目录，复用 `omp bench` 的普通对话测速，每个合格模型默认一次，支持 `--runs N`。测速只用独立测试内容，显示模型、首 token 延迟、生成速度、状态和排名。MUST NOT 修改 `enabledModels`、默认模型或现有 `bench` 行为。
 
 #### Scenario: 部分测速失败
 - **WHEN** 部分模型测速超时，其他模型成功

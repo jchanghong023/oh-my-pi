@@ -108,8 +108,6 @@ export interface CollabSocketOptions {
 	wsUrl: string;
 	role: "host" | "guest";
 	key: CryptoKey;
-	/** Numbered rooms are direct, have one connection lifetime, and explicitly admit hosts. */
-	numberedRoom?: boolean;
 }
 
 export class CollabSocket {
@@ -129,7 +127,6 @@ export class CollabSocket {
 	#attempt = 0;
 	/** Terminal state: intentional close or fatal failure. Cleared by connect(). */
 	#closed = false;
-	#pendingNumberedClose: Promise<void> | undefined;
 	/** Allows a previously joined guest to outlive room recreation races. */
 	#retryMissingRoom = false;
 	/** Set while a transient drop is being retried; the next open is a new room. */
@@ -145,11 +142,6 @@ export class CollabSocket {
 	/** A reclaim-time open not yet confirmed by the relay: not writable, not reported open. */
 	#provisional: WebSocket | undefined;
 	#confirmTimer: NodeJS.Timeout | undefined;
-	/**
-	 * Set for each socket until its open is reported. The intranet service repeats
-	 * `host-ready`; a second one on the same connection is not a reconnect.
-	 */
-	#openUnreported = false;
 	#heartbeatTimer: NodeJS.Timeout | undefined;
 	/** When the current socket last received anything, pongs included. */
 	#lastHeard = 0;
@@ -218,7 +210,7 @@ export class CollabSocket {
 	onRoomRecreated?: () => void;
 
 	connect(): void {
-		if (this.#ws || this.#retry.pending || this.#pendingNumberedClose) return;
+		if (this.#ws || this.#retry.pending) return;
 		this.#closed = false;
 		this.#retryMissingRoom = false;
 		this.#hostReclaimUntil = undefined;
@@ -254,7 +246,7 @@ export class CollabSocket {
 	}
 
 	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string, advisory = false): boolean {
-		if (this.#closed || this.#pendingNumberedClose) return false;
+		if (this.#closed) return false;
 		let serialized: string;
 		try {
 			serialized = typeof frame === "string" ? frame : JSON.stringify(frame);
@@ -293,7 +285,7 @@ export class CollabSocket {
 	 * @returns whether the batch was admitted.
 	 */
 	sendBatch(frames: Iterable<CollabFrame | EncodedFrame>, targetPeer: number, retainedBytes: number): boolean {
-		if (this.#closed || this.#pendingNumberedClose) return false;
+		if (this.#closed) return false;
 		return this.#enqueueSend({
 			frames: frames[Symbol.iterator](),
 			targetPeer,
@@ -659,29 +651,19 @@ export class CollabSocket {
 		this.#stopHeartbeat();
 		const wasClosed = this.#closed;
 		this.#closed = true;
-		this.#pendingNumberedClose = undefined;
 		this.#retryMissingRoom = false;
 		const ws = this.#ws;
 		this.#ws = null;
 		const prepared =
-			ws && !this.#opts.numberedRoom
+			ws?.readyState === WebSocket.OPEN
 				? this.#pendingSends.flatMap(pending => (pending.preparedEnvelope ? [pending.preparedEnvelope] : []))
 				: undefined;
 		this.#discardPendingSends();
 		if (ws) {
 			try {
-				if (this.#opts.numberedRoom) {
-					// Revocation must drop frames already buffered by Bun as well.
-					ws.terminate();
-				} else {
-					// Closing is terminal, so backpressure no longer matters: every
-					// prepared envelope (typically a final `bye`) enters the socket buffer
-					// ahead of the close frame.
-					if (prepared && ws.readyState === WebSocket.OPEN) {
-						for (const envelope of prepared) ws.send(envelope);
-					}
-					ws.close(1000);
-				}
+				// Send prepared envelopes (typically a final `bye`) before the close frame.
+				if (prepared) for (const envelope of prepared) ws.send(envelope);
+				ws.close(1000);
 			} catch {
 				// already closing/closed
 			}
@@ -693,18 +675,14 @@ export class CollabSocket {
 		this.#clearBackpressureDrain();
 		const url = `${this.#opts.wsUrl}?role=${this.#opts.role}`;
 		const options = {
-			proxy: this.#opts.numberedRoom ? "" : getProxyForUrl("collab", new URL(url)),
+			proxy: getProxyForUrl("collab", new URL(url)),
 		} satisfies Bun.WebSocketOptions;
 		const ws: WebSocket = Reflect.construct(WebSocket, [url, options]);
 		ws.binaryType = "arraybuffer";
 		this.#ws = ws;
-		this.#openUnreported = true;
 		ws.onopen = () => {
 			if (this.#ws !== ws) return;
 			this.#startHeartbeat(ws);
-			// The intranet service admits hosts explicitly; do not commit (or send)
-			// until its host-ready message confirms this connection owns the room.
-			if (this.#opts.numberedRoom && this.#opts.role === "host") return;
 			if (this.#rejoining && this.#hostReclaimUntil !== undefined && Date.now() < this.#hostReclaimUntil) {
 				// The relay may still refuse this socket as a duplicate host; commit only
 				// once it has had the chance to.
@@ -760,12 +738,7 @@ export class CollabSocket {
 				}
 				return;
 			}
-			logger.debug(
-				this.#opts.numberedRoom
-					? "collab: relay connection went silent"
-					: "collab: relay connection went silent; reconnecting",
-				{ role: this.#opts.role },
-			);
+			logger.debug("collab: relay connection went silent; reconnecting", { role: this.#opts.role });
 			this.#clearBackpressureDrain();
 			this.#clearProvisional();
 			this.#stopHeartbeat();
@@ -787,8 +760,7 @@ export class CollabSocket {
 	}
 
 	#commitOpen(ws: WebSocket): void {
-		if (this.#ws !== ws || !this.#openUnreported) return;
-		this.#openUnreported = false;
+		if (this.#ws !== ws) return;
 		this.#clearProvisional();
 		if (!this.#retryMissingRoom) this.#attempt = 0;
 		// Before waking the sender, or it resumes a stale targeted iterator.
@@ -817,22 +789,14 @@ export class CollabSocket {
 
 	#handleMessage(ws: WebSocket, data: unknown): void {
 		if (typeof data === "string") {
-			let msg: RelayControlMessage | { t: "host-ready" };
+			let msg: RelayControlMessage;
 			try {
-				msg = JSON.parse(data) as typeof msg;
+				msg = JSON.parse(data) as RelayControlMessage;
 			} catch {
 				logger.debug("collab: ignoring malformed control message");
 				return;
 			}
 			if (typeof msg !== "object" || msg === null) return;
-			if (msg.t === "host-ready") {
-				if (this.#opts.numberedRoom && this.#opts.role === "host") this.#commitOpen(ws);
-				return;
-			}
-			if (this.#opts.numberedRoom && this.#opts.role === "guest" && msg.t === "room-closed") {
-				this.#closeNumberedRoom("room closed");
-				return;
-			}
 			this.#applyPeerLifecycle(msg);
 			this.onControl?.(msg);
 			return;
@@ -913,12 +877,6 @@ export class CollabSocket {
 
 	#handleClose(code: number, reason: string): void {
 		if (this.#closed) return;
-		if (this.#opts.numberedRoom) {
-			const closeReason = RELAY_CLOSE_REASONS[code] ?? `connection lost (code ${code})`;
-			if (this.#opts.role === "guest") this.#closeNumberedRoom(closeReason);
-			else this.#failFatal(closeReason);
-			return;
-		}
 		if (code === 4009 && this.#hostReclaimUntil !== undefined && Date.now() < this.#hostReclaimUntil) {
 			logger.debug("collab: relay still holds this host's dropped connection; retrying", {
 				attempt: this.#reclaimAttempt,
@@ -954,32 +912,6 @@ export class CollabSocket {
 		this.#scheduleRetry(this.#attempt++);
 	}
 
-	#closeNumberedRoom(reason: string): void {
-		if (this.#closed || this.#pendingNumberedClose) return;
-		// Freeze sends and new input while delivering records already received.
-		// Only the send queue is revoked here: #discardPendingSends would also bump
-		// #roomGeneration, and the queued receive callbacks check that generation —
-		// bumping it now would drop every frame still decrypting, tail frames
-		// included. The terminal discard (generation bump included) happens in
-		// #failFatal once the chain has drained.
-		const draining = this.#recvChain;
-		this.#pendingNumberedClose = draining;
-		this.discardPendingSends();
-		this.#stopHeartbeat();
-		const ws = this.#ws;
-		this.#ws = null;
-		try {
-			ws?.terminate();
-		} catch {
-			// Already closed.
-		}
-		void draining.then(() => {
-			if (this.#pendingNumberedClose !== draining) return;
-			this.#pendingNumberedClose = undefined;
-			this.#failFatal(reason);
-		});
-	}
-
 	/** Decryption failure: wrong key or corrupted frame. Never reconnect. */
 	#failFatal(reason: string): void {
 		if (this.#closed) return;
@@ -992,8 +924,7 @@ export class CollabSocket {
 		this.#ws = null;
 		if (ws) {
 			try {
-				if (this.#opts.numberedRoom) ws.terminate();
-				else ws.close(1000);
+				ws.close(1000);
 			} catch {
 				// already closing/closed
 			}

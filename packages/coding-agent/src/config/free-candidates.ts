@@ -28,7 +28,7 @@ function price(direction: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-export function readGoChatEntries(catalog: unknown): GoChatEntry[] {
+function readGoChatEntries(catalog: unknown): GoChatEntry[] {
 	const entries: GoChatEntry[] = [];
 	for (const row of catalogRows(catalog)) {
 		if (!isRecord(row) || typeof row.type !== "string") throw new Error("Go 模型类型缺失");
@@ -48,7 +48,7 @@ function catalogRows(catalog: unknown): unknown[] {
 	return catalog.data;
 }
 
-export function hasZeroGoTextPrice(entry: GoChatEntry): boolean {
+function hasZeroGoTextPrice(entry: GoChatEntry): boolean {
 	return entry.inputPrice === 0 && entry.outputPrice === 0;
 }
 
@@ -242,7 +242,7 @@ async function fetchEligibility(signal?: AbortSignal) {
 	if (!response.ok) throw new Error(`OpenCode Go catalog request failed (${response.status})`);
 	const catalog: unknown = await response.json();
 	requestSignal.throwIfAborted();
-	return { catalog, ...collectEligibility(catalog) };
+	return collectEligibility(catalog);
 }
 
 async function withCatalogLock<T>(file: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -262,7 +262,7 @@ async function refreshEligibility(file: string, signal?: AbortSignal) {
 	} catch (error) {
 		if (!isRecord(error) || error.code !== "EEXIST") throw error;
 	}
-	const { catalog, models, rows } = await fetchEligibility(signal).catch(async error => {
+	const { models, rows } = await fetchEligibility(signal).catch(async error => {
 		if (created) await fs.unlink(pending);
 		throw error;
 	});
@@ -277,7 +277,7 @@ async function refreshEligibility(file: string, signal?: AbortSignal) {
 		saveError = new Error(`Could not save OpenCode Go free catalog: ${String(error)}`, { cause: error });
 		logger.warn(saveError.message);
 	}
-	return { catalog, models, fetchedAt, saveError };
+	return { models, fetchedAt, saveError };
 }
 
 async function currentSnapshot(file: string): Promise<unknown> {
@@ -288,13 +288,6 @@ async function currentSnapshot(file: string): Promise<unknown> {
 		if (!isEnoent(error)) return null;
 	}
 	return loadSnapshot(file);
-}
-
-/** The whitelist command uses the full directory but shares its eligibility observation with jch/free. */
-export async function refreshGoCatalog(signal?: AbortSignal): Promise<unknown> {
-	const file = path.join(getBaseConfigRoot(), "go-free-catalog.json");
-	const result = await withCatalogLock(file, () => refreshEligibility(file, signal), signal);
-	return result.catalog;
 }
 
 function localCandidates(snapshot: unknown, provider: string, now: number): Model[] {

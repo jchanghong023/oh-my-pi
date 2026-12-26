@@ -46,12 +46,7 @@ import { cfgHideThinkingBlock } from "../../session/settings";
 import {
 	executeBuiltinSlashCommand,
 	executeInlineBuiltinSlashCommand,
-	isSketchInvocation,
-	isStaleTerminalSlashCommand,
-	keepsQueuedSlashPrefix,
 	lookupBuiltinSlashCommand,
-	lookupTuiBuiltinSlashCommand,
-	runsTuiBuiltinBeforeQueuedFollowUp,
 } from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
@@ -78,7 +73,7 @@ import {
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
 } from "../../utils/clipboard";
-import { EnhancedPasteController, isOsc5522Packet } from "../../utils/enhanced-paste";
+import { EnhancedPasteController } from "../../utils/enhanced-paste";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { htmlToPaste, withoutBlankImages } from "../../utils/html-paste";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
@@ -171,8 +166,8 @@ export function shouldSkipHistory(slashText: string): boolean {
 	// /login <anything> — parseCallbackInput() accepts redirect URLs, query
 	// strings (?code=...), and raw auth codes, all of which carry secrets.
 	if (name === "login" && hasArgs) return true;
-	// /join <link> and /collab2 <room> are credentials: neither belongs in history.
-	if ((name === "join" || name === "collab2") && hasArgs) return true;
+	// /join <link> carries a credential that doesn't belong in history.
+	if (name === "join" && hasArgs) return true;
 	if (name === "secrets" && hasArgs) return true;
 	if (name === "mcp") {
 		const args = body.slice(sep + 1).trim();
@@ -254,7 +249,6 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"omfg",
 	"handoff",
 	"cleanse",
-	"collab2",
 ]);
 
 // During takeover, only reviewed controls may consume a local submission. A
@@ -1717,19 +1711,7 @@ export class InputController {
 			});
 		}
 		const enhancedPaste = this.#enhancedPaste;
-		const { shell } = this.ctx;
-		shell.onExclusiveClipboardPacket = raw => {
-			if (!isOsc5522Packet(raw)) return false;
-			const target = shell.overlays.ownsKeyboard() ? shell.focused() : null;
-			if (!target) return enhancedPaste.isolatedPasteActive && enhancedPaste.handleInput(raw);
-			return enhancedPaste.handleInput(raw, text => {
-				if (shell.focused() === target && shell.overlays.ownsKeyboard()) shell.paste(text);
-			});
-		};
 		this.#keyHooks.push(
-			() => {
-				shell.onExclusiveClipboardPacket = undefined;
-			},
 			this.ctx.interceptInput(event => event.type === "osc" && enhancedPaste.handleInput(event.raw)),
 		);
 		// A terminal already started (the startup frame) takes the mode now; one started later gets it then.
@@ -1828,24 +1810,13 @@ export class InputController {
 		return true;
 	}
 
-	#restoreStaleFollowUp(draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">): void {
-		restoreDetachedDraft(this.ctx.composer, draft.richText ?? draft.text, draft.images, draft.imageLinks);
-		this.ctx.showStatus("Conversation changed: queued input returned to the editor");
-	}
-
 	/** Run deferred extension loading and input hooks on the detached draft. */
 	async #prepareSubmissionInput(
 		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
 		origin: TuiSubmissionOrigin,
-		mode: "steer" | "followUp" = "steer",
 	): Promise<boolean> {
 		let { text, richText, images, imageLinks } = draft;
-		const isStale = () => {
-			if (this.#returnStaleDocumentDraft(origin, draft, text)) return true;
-			if (!isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft)) return false;
-			if (mode === "followUp") this.#restoreStaleFollowUp(draft);
-			return true;
-		};
+		const isStale = () => this.#returnStaleDocumentDraft(origin, draft, text);
 		if (isStale()) return false;
 		// A startup-deferred extension's input hook must see the first submission.
 		const { session } = this.ctx;
@@ -1854,8 +1825,7 @@ export class InputController {
 			if (isStale()) return false;
 		}
 		const runner = session.extensionRunner;
-		// A numbered-room join carries a credential; never route it through extensions.
-		if (!runner?.hasHandlers("input") || parseSlashCommand(text)?.name === "collab2") return true;
+		if (!runner?.hasHandlers("input")) return true;
 		const masked = session.obfuscator?.obfuscate(text) ?? text;
 		const result = await runner.emitInput(masked, images, "interactive");
 		if (result?.handled) return false;
@@ -1903,7 +1873,7 @@ export class InputController {
 			return true;
 		}
 		if (!yellowChat.on) return false;
-		const builtin = command && lookupTuiBuiltinSlashCommand(this.ctx, command.name);
+		const builtin = command && lookupBuiltinSlashCommand(command.name);
 		if (command && builtin && WELINK_LOCAL_CONTROLS.has(builtin.name) && (!command.args || builtin.allowArgs)) {
 			if (bare?.confirm) {
 				this.#confirmBareCommand(raw, text);
@@ -1934,12 +1904,7 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (
-			raw: string,
-			document: readonly RichTextPart[],
-			admitted: () => void,
-			origin: TuiSubmissionOrigin,
-		) => {
+		const submit = async (raw: string, document: readonly RichTextPart[], origin: TuiSubmissionOrigin) => {
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			const draft = this.#captureDraft(raw, document);
@@ -2122,21 +2087,12 @@ export class InputController {
 			this.#submissionHookOrder = hooksDone.promise;
 			try {
 				await earlier;
-				if (
-					!(await this.#prepareSubmissionInput(draft, origin)) ||
-					this.#returnStaleDocumentDraft(origin, draft) ||
-					isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft)
-				) {
+				if (!(await this.#prepareSubmissionInput(draft, origin)) || this.#returnStaleDocumentDraft(origin, draft)) {
 					return;
 				}
 			} catch (error) {
 				if (this.#returnStaleDocumentDraft(origin, draft)) return;
-				if (!isSketchInvocation(text, richText)) throw error;
-				if (!isStaleTerminalSlashCommand(this.ctx, origin, text, richText)) {
-					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
-				}
-				this.ctx.showError(error instanceof Error ? error.message : String(error));
-				return;
+				throw error;
 			} finally {
 				hooksDone.resolve();
 			}
@@ -2144,9 +2100,7 @@ export class InputController {
 			const hasInputImages = Boolean(inputImages?.length);
 			let loopNCycle: InteractiveModeContext["loopNCycle"];
 			const submittedMode = parseSlashCommand(text)?.name;
-			const draftDetached =
-				isSketchInvocation(text, richText) ||
-				(submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode));
+			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
 
 			if (!text && !hasInputImages && !richText?.length) return;
 
@@ -2167,10 +2121,7 @@ export class InputController {
 				this.#confirmBareCommand(text, bareSlashCommand.command);
 				return;
 			}
-			if (bareSlashCommand) {
-				text = bareSlashCommand.command;
-				if (isStaleTerminalSlashCommand(this.ctx, origin, text, richText)) return;
-			}
+			if (bareSlashCommand) text = bareSlashCommand.command;
 
 			// Handle built-in slash commands
 			if (text) {
@@ -2180,7 +2131,6 @@ export class InputController {
 					const settled = await this.#runBuiltinSlashCommandForEntry(text, submittedMode, richText, {
 						input,
 						draftDetached,
-						onAdmitted: admitted,
 					});
 					if (settled === undefined) return;
 					loopNCycle = settled.loopNCycle;
@@ -2532,7 +2482,7 @@ export class InputController {
 		}
 		if (!isSettingsInitialized() || !cfgBareSlashCommands.get(settings)) return undefined;
 		for (const token of folded === text ? [text] : [text, folded]) {
-			if (lookupTuiBuiltinSlashCommand(this.ctx, token) || this.#isKnownNonBuiltinSlashCommandToken(token)) {
+			if (lookupBuiltinSlashCommand(token) || this.#isKnownNonBuiltinSlashCommandToken(token)) {
 				return {
 					command: `/${token}`,
 					confirm: !emptySession && armed !== text,
@@ -2972,14 +2922,7 @@ export class InputController {
 		// left in the queue keep theirs so their delivery echo is still recognized
 		// as local and does not blank the editor the dequeue just restored to.
 		this.ctx.locallySubmittedUserSignatures.delete(`${popped.text}\u0000${popped.images?.length ?? 0}`);
-		const keepQueuePrefix =
-			popped.queue === "followUp" &&
-			!this.ctx.focusedAgentId &&
-			keepsQueuedSlashPrefix(popped.text, popped.richText);
-		this.#restoreEntriesToEditor([popped], {
-			queued: keepQueuePrefix || this.#restoresAsQueued(popped),
-			keepQueuePrefix,
-		});
+		this.#restoreEntriesToEditor([popped], { queued: this.#restoresAsQueued(popped) });
 		this.ctx.showStatus("Restored last queued message to editor", feedback.state);
 	}
 
@@ -3324,14 +3267,7 @@ export class InputController {
 			this.#submissionHookOrder = hooksDone.promise;
 			try {
 				await earlier;
-				if (
-					!(await this.#prepareSubmissionInput(draft, origin, "followUp")) ||
-					this.#returnStaleDocumentDraft(origin, draft)
-				) {
-					return;
-				}
-				if (isStaleTerminalSlashCommand(this.ctx, origin, text, richText, draft)) {
-					this.#restoreStaleFollowUp(draft);
+				if (!(await this.#prepareSubmissionInput(draft, origin)) || this.#returnStaleDocumentDraft(origin, draft)) {
 					return;
 				}
 			} catch (error) {
@@ -3386,25 +3322,22 @@ export class InputController {
 			await this.ctx.session.waitForSessionTransition();
 		}
 		this.releaseStaleYieldCompaction();
-		const restoreStaleSubmission = () => this.#restoreStaleFollowUp({ text, richText, images, imageLinks });
+		const restoreStaleSubmission = () => {
+			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			this.ctx.showStatus("Conversation changed: queued input returned to the editor");
+		};
 		const sameConversation = continuesConversation(this.ctx.sessionManager, origin.position);
 		// A stale /compact goes to its own handler, which returns the draft and warns.
 		if (!sameConversation && queuedCommand !== "compact") {
 			restoreStaleSubmission();
 			return;
 		}
-		// `/collab2` must not wait for (or queue behind) compaction, where a room
-		// number could reach the pending-message display: stop only touches the
-		// socket, and join refuses itself in `guest.ts` while a local compaction
-		// still runs rather than switching the replica out from under it.
 		if (
 			sameConversation &&
 			(this.ctx.session.isCompacting || this.ctx.yieldCompaction) &&
 			!shouldSkipHistory(text) &&
-			queuedCommand !== "collab2" &&
 			queuedCommand !== "loopn" &&
-			queuedCommand !== "secrets" &&
-			!runsTuiBuiltinBeforeQueuedFollowUp(this.ctx, text, richText)
+			queuedCommand !== "secrets"
 		) {
 			if (
 				text &&
@@ -3429,7 +3362,6 @@ export class InputController {
 					input,
 					draftDetached: true,
 					followUp: origin.position,
-					onAdmitted: admitted,
 				});
 				if (settled === undefined) return;
 				loopNCycle = settled.loopNCycle;
@@ -3565,12 +3497,7 @@ export class InputController {
 			...(yieldCompaction ? [yieldCompaction] : []),
 			...compactionFollowUps,
 		];
-		this.#restoreEntriesToEditor(allQueued, {
-			currentText: options?.currentText,
-			keepQueuePrefix:
-				followUp.some(e => keepsQueuedSlashPrefix(e.text, e.richText)) ||
-				compactionFollowUps.some(e => keepsQueuedSlashPrefix(e.text, e.richText)),
-		});
+		this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
 		return allQueued.length;
 	}
 
@@ -3584,11 +3511,7 @@ export class InputController {
 		detached?: readonly CompactionQueuedMessage[],
 	): void {
 		if (detached) {
-			if (
-				this.#restoreEntriesToEditor(detached, {
-					keepQueuePrefix: detached.some(e => e.mode === "followUp" && keepsQueuedSlashPrefix(e.text, e.richText)),
-				})
-			) {
+			if (this.#restoreEntriesToEditor(detached)) {
 				this.ctx.showStatus(status);
 			}
 			return;
@@ -3599,9 +3522,7 @@ export class InputController {
 		if (!request && held.length === 0) return;
 		this.ctx.yieldCompaction = undefined;
 		this.ctx.compactionQueuedMessages = [];
-		this.#restoreEntriesToEditor(request ? [request, ...held] : held, {
-			keepQueuePrefix: held.some(e => e.mode === "followUp" && keepsQueuedSlashPrefix(e.text, e.richText)),
-		});
+		this.#restoreEntriesToEditor(request ? [request, ...held] : held);
 		this.ctx.showStatus(status);
 	}
 
@@ -3639,12 +3560,7 @@ export class InputController {
 	async #trackSubmission(
 		text: string,
 		richText: readonly RichTextPart[],
-		dispatch: (
-			text: string,
-			richText: readonly RichTextPart[],
-			admitted: () => void,
-			origin: TuiSubmissionOrigin,
-		) => Promise<void>,
+		dispatch: (text: string, richText: readonly RichTextPart[], origin: TuiSubmissionOrigin) => Promise<void>,
 	): Promise<void> {
 		if (this.ctx.yellowChat && (await this.#handleWeLink(text, richText))) return;
 		const origin = this.#submissionOrigin();
@@ -3653,11 +3569,11 @@ export class InputController {
 		}
 		const admitted = this.#beginSubmissionDispatch();
 		try {
-			await dispatch(text, richText, admitted, origin);
+			await dispatch(text, richText, origin);
 		} catch (error) {
 			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
 			logger.error("Interactive submission failed", { err: error });
-			if (!isStaleTerminalSlashCommand(this.ctx, origin, text, richText)) this.#restoreResetSubmission(richText);
+			this.#restoreResetSubmission(richText);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
 			admitted();
@@ -4624,7 +4540,7 @@ export class InputController {
 			return;
 		}
 		const parsedName = parseSlashCommand(text)?.name;
-		const builtin = parsedName ? lookupTuiBuiltinSlashCommand(this.ctx, parsedName) : undefined;
+		const builtin = parsedName ? lookupBuiltinSlashCommand(parsedName) : undefined;
 		if (builtin) commandUsage.record(builtin.name);
 	}
 

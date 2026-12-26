@@ -2,7 +2,7 @@
 
 ## Purpose
 
-让用户直接调用随 OMP 交付的需求规划、代码组织、开发测试和工作流能力，不因功能迁移失去现有入口或被迫额外安装工具。
+让用户直接调用随 OMP 交付的需求规划、代码组织和工作流能力，不因功能迁移失去现有入口或被迫额外安装工具。
 
 ## Requirements
 
@@ -61,27 +61,6 @@ OMP MUST 随内置 OpenSpec 提供名为 `fast` 的流程，无需项目安装�
 #### Scenario: 校验并归档已完成的快速变更
 - **WHEN** 用户已完成 `fast` 变更的任务、通过现有校验，并通过归档技能选择同步规格
 - **THEN** 正式规格反映差异所描述的行为，未被差异涉及的内容保留；同步核对成功后，变更连同规格差异与已完成的任务清单移入归档。
-
-### Requirement: 内置 Superpowers 和脚本入口
-
-OMP MUST 随应用提供可手动调用的 Superpowers 技能，无需另装插件或联网；`omp superpowers` 支持执行和中止指定脚本。
-
-#### Scenario: 运行脚本或报告不可用
-- **WHEN** 用户运行清单内脚本，或脚本不在清单或缺少运行环境
-- **THEN** 可运行脚本返回输出和退出结果；不可运行时说明原因，不静默下载补装。
-
-### Requirement: Developer Test Agent
-
-OMP MUST 提供可手动调用的 Developer Test Agent（如 `/dt`），用于 Python、Java、C/C++ 和 Go 的单元测试生成或修复、覆盖率报告和达标判断、断言审查。OMP MUST 同时提供 `/generate-dt-files`、`/generate-dt-dir` 和 `/incremental-dt` 直接入口。
-
-#### Scenario: 执行开发测试任务
-- **WHEN** 用户针对受支持语言显式发起测试任务，或该操作所需的本地工具缺失
-- **THEN** 可执行时提供所请求的测试操作及结果；必需工具不可用时指出缺项，不声称完成验收。
-
-#### Scenario: 批量生成单元测试
-- **WHEN** 用户用 `/generate-dt-files <文件...>`、`/generate-dt-dir <目录>` 或 `/incremental-dt [--base <分支>]` 发起批量任务
-- **THEN** 按文件顺序建立队列并串行调度 `developer-test-agent`，单个文件失败不阻塞后续文件，结束后输出统一执行报告。
-- **AND** 文件和目录入口支持 Python、Java、C/C++ 和 Go；`/incremental-dt` 只将变更的 Java 和 Python 业务源码纳入队列。增量入口先用 `ask` 确认本地变更或分支对比；宿主不提供 `ask` 时停止并说明原因，不猜测模式。
 
 ### Requirement: 按需使用 jch-web-api 分析网站网络数据
 

@@ -35,7 +35,6 @@ import type { SessionEntry as StoredSessionEntry } from "../session/session-entr
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
-import { type NumberedRoomClient, noteNumberedRoomReleased } from "./numbered-room";
 import {
 	type AgentSnapshot,
 	COLLAB_PROMPT_MESSAGE_TYPE,
@@ -188,15 +187,6 @@ function progressKey(data: unknown): string | undefined {
 	return `bus-progress:${data.progress.id}`;
 }
 const CONNECT_TIMEOUT_MS = 15_000;
-/**
- * A numbered room's transport is terminated without a close acknowledgement.
- * The service releases the number when it observes that disconnect, so `stop()`
- * waits this bounded settle before resolving; otherwise an immediately
- * restarted room can register before the old claim is gone and be refused
- * as occupied.
- */
-const NUMBERED_ROOM_CLOSE_SETTLE_MS = 200;
-
 /** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
 export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
@@ -240,12 +230,6 @@ export interface CollabHostOptions {
 	instanceId?: string;
 	generation?: number;
 	access?: CollabAccess;
-	/**
-	 * Present for a numbered room: connect straight to the intranet service and
-	 * claim `roomNumber` only after the service admits the host. Numbered rooms
-	 * never publish to local discovery and never rotate or reconnect on their own.
-	 */
-	numberedRoom?: { client: NumberedRoomClient; roomNumber: string };
 	/**
 	 * Whether guests may drive the session yet: prompts, interrupts, and agent
 	 * commands are refused with an error frame while this returns false. Joins,
@@ -301,11 +285,6 @@ export class CollabHost {
 	readonly #guestActionsReady: () => boolean;
 	readonly #onEnded: (() => void) | undefined;
 	readonly #access: CollabAccess;
-	readonly #numberedRoom: CollabHostOptions["numberedRoom"];
-	/** Aborts the in-flight number claim when the room stops mid-registration. */
-	#registration: AbortController | undefined;
-	/** True once the intranet service admitted this room's number. */
-	#numberClaimed = false;
 	#relayConnected = false;
 	#registryPublication: CollabHostPublication | null = null;
 	/** Publication still being created; teardown awaits and withdraws it. */
@@ -358,7 +337,6 @@ export class CollabHost {
 		this.#access = options.access ?? "control";
 		this.#guestActionsReady = options.guestActionsReady ?? (() => true);
 		this.#onEnded = options.onEnded;
-		this.#numberedRoom = options.numberedRoom;
 		// The room mirrors the session that is active when it is created; the
 		// frame guard and the registry snapshot compare against this from then on.
 		this.#sessionId = ctx.sessionManager.getSessionId();
@@ -417,11 +395,6 @@ export class CollabHost {
 
 	get relayConnected(): boolean {
 		return this.#relayConnected;
-	}
-
-	/** True when this room is addressed by number instead of a shared link. */
-	get numberedRoom(): boolean {
-		return this.#numberedRoom !== undefined;
 	}
 
 	get link(): string {
@@ -576,21 +549,12 @@ export class CollabHost {
 		const writeToken = generateWriteToken();
 		const roomId = generateRoomId();
 		this.#writeToken = writeToken;
-		const numberedRoom = this.#numberedRoom;
-		let wsUrl: string;
-		if (numberedRoom) {
-			// The intranet service is the relay: no shareable link, plain ws to the
-			// trusted endpoint, and the number is claimed only after it admits us.
-			wsUrl = numberedRoom.client.socketUrl(roomId);
-		} else {
-			this.#link = formatCollabLink(relayUrl, roomId, rawKey, writeToken);
-			this.#webLink = formatCollabWebLink(relayUrl, roomId, rawKey, writeToken, webUrl);
-			this.#viewLink = formatCollabLink(relayUrl, roomId, rawKey);
-			this.#webViewLink = formatCollabWebLink(relayUrl, roomId, rawKey, undefined, webUrl);
-			const parsed = parseCollabLink(this.#link);
-			if ("error" in parsed) throw new Error(parsed.error);
-			wsUrl = parsed.wsUrl;
-		}
+		this.#link = formatCollabLink(relayUrl, roomId, rawKey, writeToken);
+		this.#webLink = formatCollabWebLink(relayUrl, roomId, rawKey, writeToken, webUrl);
+		this.#viewLink = formatCollabLink(relayUrl, roomId, rawKey);
+		this.#webViewLink = formatCollabWebLink(relayUrl, roomId, rawKey, undefined, webUrl);
+		const parsed = parseCollabLink(this.#link);
+		if ("error" in parsed) throw new Error(parsed.error);
 		const firstOpen = Promise.withResolvers<void>();
 		// stop() may reject this before start() reaches its await (during key
 		// import); mark the rejection handled so it can only surface at the await.
@@ -599,7 +563,7 @@ export class CollabHost {
 		const key = await importRoomKey(rawKey);
 		if (this.ending) throw new CollabHostStoppedError("collab host stopped before connecting");
 
-		const socket = new CollabSocket({ wsUrl, role: "host", key, numberedRoom: this.numberedRoom });
+		const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "host", key });
 		this.#socket = socket;
 
 		const relayStatus = { key: "collab-relay" };
@@ -717,30 +681,6 @@ export class CollabHost {
 		};
 		this.#updateStatusSegment();
 
-		if (numberedRoom) {
-			if (this.ending) throw new CollabHostStoppedError("Collab2 room ended during startup");
-			const registration = new AbortController();
-			this.#registration = registration;
-			try {
-				await numberedRoom.client.register(
-					numberedRoom.roomNumber,
-					roomId,
-					rawKey,
-					writeToken,
-					registration.signal,
-				);
-				this.#numberClaimed = true;
-				// A late admission must not report a room that stopped, changed
-				// session, or lost its transport while the number was being claimed.
-				if (!this.#guestTrafficAllowed() || !socket.isOpen || this.#ctx.session.isSessionTransitioning) {
-					throw new CollabHostStoppedError("Collab2 room ended during registration");
-				}
-			} finally {
-				if (this.#registration === registration) this.#registration = undefined;
-			}
-			return;
-		}
-
 		// Publish to the local host registry only after the relay connection
 		// succeeded. Publication failure warns but never breaks hosting (#6099).
 		// The in-flight task is tracked so a stop() that overtakes it withdraws
@@ -793,19 +733,7 @@ export class CollabHost {
 		if (this.#ctx.collabHost === this) this.#ctx.collabHost = undefined;
 		this.#abortStart?.(new CollabHostStoppedError(`collab host stopped: ${reason}`));
 		const socket = this.#socket;
-		if (this.numberedRoom) {
-			// Revocation is immediate: drop buffered application frames and close
-			// without a goodbye so the service releases the number with this room.
-			this.#registration?.abort();
-			if (socket) {
-				socket.discardPendingSends();
-				socket.close();
-				// The transport has no close ack. Keep `stop()` pending until the
-				// service has had time to observe the disconnect and drop the
-				// number, so a same-number start right after it is safe.
-				await Bun.sleep(NUMBERED_ROOM_CLOSE_SETTLE_MS);
-			}
-		} else if (socket) {
+		if (socket) {
 			// Revocation drops queued application data; only the goodbye may drain.
 			socket.discardPendingSends();
 			// Sealing is asynchronous; without the flush the goodbye would still be
@@ -824,11 +752,6 @@ export class CollabHost {
 	async #runTeardown(): Promise<void> {
 		if (this.#stopped) return;
 		this.#stopped = true;
-		// The service drops a claimed number from its own close handler. Let a
-		// successor claim of this same number retry that handler, never another
-		// process's live room.
-		if (this.#numberClaimed && this.#numberedRoom) noteNumberedRoomReleased(this.#numberedRoom.roomNumber);
-		this.#registration?.abort();
 		// A room that ended on its own (fatal relay close) reaches here without
 		// `#runStop`: leave the public slot before the first await as well.
 		if (this.#ctx.collabHost === this) this.#ctx.collabHost = undefined;

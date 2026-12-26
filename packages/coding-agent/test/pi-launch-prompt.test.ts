@@ -5,7 +5,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { appendOfflineSystemNotice } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { prompt, TempDir } from "@oh-my-pi/pi-utils";
-import developerTestAgentMd from "../src/prompts/agents/developer-test-agent.md" with { type: "text" };
 import offlineNoticeFull from "../src/prompts/system/offline-notice.md" with { type: "text" };
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -39,12 +38,6 @@ describe("--pi launch prompt", () => {
 			authStorage.close();
 			await tempDir.remove();
 		}
-	});
-
-	it("keeps the developer-test agent's file discovery on the four-tool pi surface", () => {
-		// A --pi subagent without declared tools gets read, bash, edit and write only.
-		expect(developerTestAgentMd).toContain("Use **bash** to search the project root for `DTAgent.md`");
-		expect(developerTestAgentMd).not.toContain("Use **glob**");
 	});
 
 	it("keeps the full notice for ordinary OMP_OFFLINE sessions", () => {

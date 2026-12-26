@@ -158,11 +158,7 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-import {
-	addTuiTerminalSlashCommand,
-	BUILTIN_SLASH_COMMAND_RESERVED_NAMES,
-	buildTuiBuiltinSlashCommands,
-} from "../slash-commands/builtin-registry";
+import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
@@ -3106,12 +3102,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		const commands = [...this.#pendingSlashCommands, ...fileSlashCommands];
 		if (this.yellowChat)
 			commands.push({ name: "welink", description: "查看或切换 WeLink 接管", argumentHint: "[on|off]" });
-		addTuiTerminalSlashCommand(
-			this,
-			commands,
-			name => void this.#inputController.runInlineBuiltin(name),
-			slashIconFields("action"),
-		);
 		const reservedNames = new Set(commands.flatMap(command => [command.name, ...(command.aliases ?? [])]));
 		const promptTemplateCommands: SlashCommand[] = this.session.promptTemplates
 			.filter(template => !reservedNames.has(template.name))
