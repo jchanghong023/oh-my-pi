@@ -4,6 +4,7 @@ import {
 	resetRequestCompressionForTesting,
 	wrapFetchForRequestCompression,
 } from "@oh-my-pi/pi-ai/utils/request-compression";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { Api } from "@oh-my-pi/pi-catalog/types";
 import { testModel } from "./helpers/uai7";
 
@@ -63,6 +64,29 @@ const proxyPage = (status: number) =>
 afterEach(() => resetRequestCompressionForTesting());
 
 describe("wrapFetchForRequestCompression", () => {
+	it("admits the exact UTF-8 boundary and blocks an extra byte before dispatch", async () => {
+		const { calls, fetch } = captureFetch([]);
+		const bounded = transportFetch(anthropic, fetch, undefined, undefined, 70_000);
+		const body = "中".repeat(23_333) + "a";
+		await bounded(ANTHROPIC_URL, { method: "POST", body });
+		await expect(bounded(ANTHROPIC_URL, { method: "POST", body: `${body}b` })).rejects.toThrow("--max-context");
+		await expect(bounded(new Request(ANTHROPIC_URL, { method: "POST", body: `${body}b` }))).rejects.toThrow(
+			"--max-context",
+		);
+		expect(calls).toHaveLength(1);
+		expect(calls[0].body).toBe(body);
+	});
+
+	it("checks compressed bytes and blocks an oversized plain resend after rejection", async () => {
+		const { calls, fetch } = captureFetch([anthropicRejection()]);
+		const bounded = transportFetch(anthropic, fetch, undefined, undefined, 1024);
+		await expect(wrapFetchForRequestCompression(bounded, anthropic)(ANTHROPIC_URL, post())).rejects.toThrow(
+			"--max-context",
+		);
+		expect(calls).toHaveLength(1);
+		expect(decode(calls[0].body, Bun.gunzipSync)).toBe(LARGE_BODY);
+	});
+
 	it("gzips large bodies to the official Anthropic API without disturbing other headers", async () => {
 		const { calls, fetch } = captureFetch([]);
 		await wrapFetchForRequestCompression(fetch, anthropic)(ANTHROPIC_URL, post());

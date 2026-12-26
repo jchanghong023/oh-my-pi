@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Context, UserMessage } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -15,7 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { type SubagentEventPayload, TASK_SUBAGENT_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const MOCK_API_SOURCE = "test/sdk-subagent-chat";
 const CHILD = "ChatWorker";
@@ -469,6 +470,45 @@ describe("SDK subagent chat", () => {
 			"The outstanding balance is",
 			"42 dollars.",
 		]);
+	});
+
+	it("shrinks only the bounded HTTP request before dispatch, retaining the local transcript", async () => {
+		const model = buildModel({
+			id: "byte-limit",
+			name: "Byte limit",
+			api: "openai-completions",
+			provider: "byte-test",
+			baseUrl: "https://byte-test.invalid/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 4096,
+		});
+		kit.authStorage.keys.setRuntime(model.provider, "test-key");
+		const bodies = captureFetchBodies(undefined, { url: model.baseUrl });
+		const log = " service log".repeat(7000);
+		for (const cap of [70_000, undefined]) {
+			const options = quietOptions({ "retry.baseDelayMs": 1 });
+			options.settings.maxContext = cap;
+			const sessionManager = SessionManager.inMemory(kit.dir.path());
+			sessionManager.appendMessage({ role: "user", content: "Inspect logs", timestamp: Date.now() });
+			sessionManager.appendMessage(createAssistantMessage(log));
+			const session = await kit.start({
+				...options,
+				model,
+				sessionManager,
+				customSystemPrompt: "Check the log.",
+				toolNames: [],
+			});
+			await session.prompt("Report the result.");
+			expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
+		}
+		expect(bodies).toHaveLength(2);
+		expect(Buffer.byteLength(bodies[0]!)).toBeLessThanOrEqual(70_000);
+		expect(bodies[0]).toContain("Report the result.");
+		expect(bodies[0]).not.toContain(log);
+		expect(bodies[1]).toContain(log);
 	});
 
 	it("does not dispatch a request if the fixed rules exceed the cap, and remains cancellable", async () => {
