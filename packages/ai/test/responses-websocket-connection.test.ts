@@ -9,6 +9,7 @@ import {
 const connections: ResponsesWebSocketConnection[] = [];
 let server: Bun.Server<undefined>;
 let beforeUpgrade: (() => Promise<void>) | undefined;
+let onPing: (() => void) | undefined;
 let onMessage: (socket: Bun.ServerWebSocket<undefined>, frame: Record<string, unknown>) => void;
 let upgrades: number;
 let sent: Record<string, unknown>[];
@@ -16,6 +17,7 @@ let rejectedBody: string | ReadableStream<Uint8Array>;
 
 beforeEach(() => {
 	beforeUpgrade = undefined;
+	onPing = undefined;
 	upgrades = 0;
 	sent = [];
 	rejectedBody = "upgrade is not supported";
@@ -33,6 +35,9 @@ beforeEach(() => {
 			return new Response("upgrade required", { status: 426 });
 		},
 		websocket: {
+			ping() {
+				onPing?.();
+			},
 			message(socket, message) {
 				const frame = JSON.parse(String(message)) as Record<string, unknown>;
 				sent.push(frame);
@@ -234,6 +239,22 @@ describe("Responses physical WebSocket channel", () => {
 		expect((await pending).value).toEqual({ type: "response.completed", response: { id: "resp_1" } });
 		await owner.return(undefined);
 		expect(socket.hasActiveRequest()).toBe(false);
+	});
+
+	it("keeps an inspected WebSocket alive between response readers", async () => {
+		const seenPing = Promise.withResolvers<void>();
+		onPing = seenPing.resolve;
+		const socket = connection({
+			inspectUpgradeResponse: true,
+			heartbeat: { intervalMs: 10, pongTimeoutMs: 100, trackUpgradePongs: true },
+		});
+		await socket.connect();
+		await seenPing.promise;
+		expect(sent).toHaveLength(0);
+		const reader = socket.streamRequest({ send: { type: "response.create" } }, {});
+		expect((await reader.next()).value).toMatchObject({ type: "response.completed" });
+		await reader.return(undefined);
+		expect(upgrades).toBe(1);
 	});
 
 	it("fails a request once its pings go unanswered past the pong timeout", async () => {

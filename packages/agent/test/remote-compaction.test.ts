@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { rejectOversize, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import {
 	type CompactionPreparation,
 	compact,
@@ -2057,6 +2058,34 @@ describe("requestCompactionV2Streaming", () => {
 			for (const state of providerSessionState.values()) state.close?.();
 			await server.stop(true);
 		}
+	});
+
+	test("a refused text summary delegates the original history once instead of retrying an oversized request", async () => {
+		const model = makeModel("openai-responses", { remoteCompaction: { enabled: false } });
+		const messages = [{ role: "user" as const, content: "Preserve order 417.", timestamp: 1 }];
+		const requestBudget: RequestBudget = { httpOnly: true };
+		let attempts = 0;
+		const result = await compact(
+			v2Preparation({
+				messagesToSummarize: messages,
+				settings: { enabled: true, keepRecentTokens: 20000, remoteEnabled: false },
+			}),
+			model,
+			"test-key",
+			undefined,
+			undefined,
+			{
+				requestBudget,
+				completeImpl: async (_model, _context, opts) => {
+					attempts++;
+					return rejectOversize(opts!.requestBudget!, 100_001, false);
+				},
+				compressMessages: async history =>
+					history[0]?.content === "Preserve order 417." ? "Order 417 remains." : undefined,
+			},
+		);
+		expect(result.summary).toContain("Order 417 remains.");
+		expect(attempts).toBe(1);
 	});
 
 	test("local summarization fallback under isolateCompactionTransport passes cursorRole=fork and preferWebsockets=false", async () => {
@@ -4222,6 +4251,31 @@ describe("compact() remote compaction", () => {
 		await runCompact(preparation, model, { fetch, buildProviderContext });
 
 		expect(pathnames(requests)).toEqual(["/v1/responses/compact"]);
+	});
+
+	test("a failed native compaction can recover the prior summary and unsent history without replacing the kept tail", async () => {
+		const { model, preparation } = protocolCase("v1", {
+			previousSummary: "Earlier: use route A.",
+			messagesToSummarize: [{ role: "user", content: "Add caching.", timestamp: 1 }],
+			recentMessages: [{ role: "user", content: "Still pending.", timestamp: 2 }],
+		});
+		const { fetch, requests } = recordFetch();
+		const result = await runCompact(preparation, model, {
+			fetch,
+			buildProviderContext: async () => {
+				throw new Error("native unavailable");
+			},
+			compressMessages: async messages => {
+				const text = JSON.stringify(messages);
+				expect(text).toContain("Earlier: use route A.");
+				expect(text).toContain("Add caching.");
+				expect(text).not.toContain("Still pending.");
+				return "Cache route A.";
+			},
+		});
+		expect(result.summary).toContain("Cache route A.");
+		expect(result.firstKeptEntryId).toBe(preparation.firstKeptEntryId!);
+		expect(requests).toHaveLength(0);
 	});
 
 	test("reports a live context failure as a native compaction failure", async () => {

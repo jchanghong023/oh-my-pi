@@ -23,6 +23,7 @@ export type ModelRole =
 	| "default"
 	| "smol"
 	| "slow"
+	| "compress"
 	| "vision"
 	| "plan"
 	| "commit"
@@ -41,6 +42,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"default",
 	"smol",
 	"slow",
+	"compress",
 	"vision",
 	"plan",
 	"commit",
@@ -56,6 +58,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"judge",
 ];
 
+/** Ordinary chat fallbacks; `compress` is only used by the explicitly requested side channel. */
 export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"default",
 	"smol",

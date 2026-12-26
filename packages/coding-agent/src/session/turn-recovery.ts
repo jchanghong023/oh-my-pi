@@ -128,6 +128,7 @@ import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persist
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 import { UsageResetWait } from "./usage-reset-wait";
+import { REQUEST_SIZE_EXCEEDED } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { ContextLimit, NO_CONTEXT_ROOM } from "./context-limit";
 
 import {
@@ -1110,6 +1111,7 @@ export class TurnRecovery {
 	recoverDispatch(message: IssuedProviderAssistantMessage, reportOnly: boolean): Promise<boolean> | false {
 		if (
 			!this.limit ||
+			message.errorMessage?.includes(REQUEST_SIZE_EXCEEDED) ||
 			this.#retryCancelRequested ||
 			this.#host.streamingEditAbortTriggered() ||
 			isSchemaEnforcementFailure(message)
@@ -3464,6 +3466,7 @@ export class TurnRecovery {
 	 * @returns true if retry was initiated, false if max retries exceeded or disabled
 	 */
 	async #handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
+		if (this.limit && message.errorMessage?.includes(REQUEST_SIZE_EXCEEDED)) return false;
 		// The router already exhausted its model and account retry policy for this request.
 		if (!options?.continuous && this.#usesFreeRouter()) return false;
 		try {

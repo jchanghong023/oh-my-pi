@@ -161,7 +161,12 @@ export function streamFreeModel(
 			});
 			for await (const event of inner) {
 				active.throwIfAborted();
-				if (event.type === "error") return freeFailure(model, event.error);
+				if (event.type === "error") {
+					// A size refusal belongs to the caller, not the candidate's health record.
+					if (!options.requestBudget?.rejected) return freeFailure(model, event.error);
+					outer.push(event);
+					return;
+				}
 				if (first === undefined && isFirstTokenEvent(event)) {
 					first = performance.now();
 					clearTimeout(timer);
@@ -190,7 +195,7 @@ export function streamFreeModel(
 		} catch (error) {
 			signal?.throwIfAborted();
 			if (stop.signal.aborted) return { reason: "首 token 超时", timeout: true, cooldown: 60000 };
-			if (error instanceof CostCapError) throw error;
+			if (error instanceof CostCapError || options.requestBudget?.rejected) throw error;
 			return freeFailure(model, createProviderErrorMessage(model, error));
 		} finally {
 			clearTimeout(timer);

@@ -600,7 +600,7 @@ const TOOL_ENUM_VALUES: Record<string, ReadonlySet<string>> = {
 	execution: new Set(["started", "completed"]),
 	storage: new Set(["session", "file"]),
 	agentSource: new Set(["bundled", "user", "project"]),
-	modelRole: new Set(["default", "smol", "slow", "plan", "vision", "commit"]),
+	modelRole: new Set(["default", "smol", "slow", "compress", "plan", "vision", "commit"]),
 	resolvedThinkingLevel: new Set(["off", ...THINKING_EFFORTS, "auto"]),
 	outcome: new Set(["injected", "woken", "revived", "failed"]),
 	server: new Set(["typescript-native", "typescript-language-server", "rust-analyzer", "gopls", "pyright", "clangd"]),

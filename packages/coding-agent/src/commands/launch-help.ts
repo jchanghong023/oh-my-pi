@@ -193,7 +193,7 @@ export const launchHelp = {
 		"max-time": Flags.string({ description: "Stop the session after this duration (e.g., 600, 10m, 1h)" }),
 		"max-context": Flags.string({
 			description:
-				"Limit the total token window (e.g. 30k) and keep retrying model errors until stopped, including subagents, for this launch only",
+				"Limit the token window (e.g. 30k), target 100,000 bytes per request and retry model errors until stopped. Includes subagents for this launch only",
 		}),
 		"output-schema": Flags.string({
 			description:

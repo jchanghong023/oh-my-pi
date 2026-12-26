@@ -48,6 +48,7 @@ import { notifyProviderResponse } from "../utils/provider-response";
 import { getProxyForUrl } from "../utils/proxy";
 import { toolNamesByWire } from "../utils/tool-names";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
+import type { RequestBudget } from "../utils/request-budget";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { reportProviderLatch } from "../utils/provider-latch";
 import {
@@ -103,7 +104,11 @@ import type {
 	ResponseInputText,
 	ResponseStreamEvent,
 } from "./openai-responses-wire";
-import { type StandardResponsesWebSocketLease, OpenAIResponsesTransportSessions } from "./openai-responses-session";
+import {
+	OpenAIResponsesTransportSessions,
+	ResponsesWebSocketFullRequestTooLarge,
+	type StandardResponsesWebSocketLease,
+} from "./openai-responses-session";
 import {
 	applyCommonResponsesSamplingParams,
 	applyOpenAIExtraBody,
@@ -802,6 +807,7 @@ const streamOpenAIResponsesOnce = (
 		let sentPreviousResponseId: string | undefined;
 		let lastSubmittedRequestWasFullReplay: boolean | undefined;
 		let webSocketLease: StandardResponsesWebSocketLease | undefined;
+		const requestBudget = options?.requestBudget;
 		const abortTracker = createAbortSourceTracker(options?.signal);
 		const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(OPENAI_RESPONSES_FIRST_EVENT_TIMEOUT_MESSAGE);
 		const { requestAbortController, requestSignal } = abortTracker;
@@ -838,6 +844,7 @@ const streamOpenAIResponsesOnce = (
 			let transportSessions = providerSessionState?.transports;
 			// A Stencil speed belongs to one generation, not a Responses WebSocket handshake.
 			// Its own delta tunnel carries this HTTP header separately on every turn.
+			if (requestBudget?.httpOnly) attemptContext.mode = "sse";
 			attemptContext.mode ??=
 				model.provider !== "stencil" && resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
 					? "websocket"
@@ -859,6 +866,9 @@ const streamOpenAIResponsesOnce = (
 			const isSameSessionFork =
 				options?.cursorRole === "fork" &&
 				(options.parentSessionId === undefined || options.parentSessionId === options.sessionId);
+			if (requestBudget?.httpOnly && transportScope && !isSameSessionFork) {
+				transportSessions?.releaseIdle(transportScope);
+			}
 			if (attemptContext.mode === "websocket") {
 				const endpoint = new URL(requestUrl);
 				const scope = transportScope ?? { url: endpoint.href, modelId: model.id, sessionId: undefined };
@@ -872,6 +882,7 @@ const streamOpenAIResponsesOnce = (
 						headers,
 						proxy: getProxyForUrl(model.provider, endpoint),
 						connectTimeoutMs: Math.min(30_000, requestTimeoutMs ?? 30_000),
+						keepAlive: requestBudget !== undefined,
 						role: routingSessionId !== undefined && !isSameSessionFork ? "main" : "fork",
 					});
 				}
@@ -971,10 +982,51 @@ const streamOpenAIResponsesOnce = (
 			let { builtParams, chained } = await prepareRequest();
 			let activeParams = builtParams.params;
 			let activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
+			// Validation errors index the last frame's input (only the suffix for an append).
+			let sentInput: OpenAIResponsesSamplingParams["input"];
+			const prepareWebSocketStream = (requestParams: OpenAIResponsesSamplingParams) => {
+				if (requestParams.previous_response_id != null) {
+					throw new Error(
+						"OpenAI responses WebSocket previous_response_id is connection-owned and cannot be injected",
+					);
+				}
+				if ("background" in requestParams && requestParams.background === true) {
+					throw new Error("OpenAI responses WebSocket requests do not support background: true");
+				}
+				const lease = webSocketLease!;
+				return lease.session.events(requestParams, {
+					signal: requestSignal,
+					chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
+					requestBudget,
+					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+					onSseEvent: onSseEvent ? event => onSseEvent(event, model) : undefined,
+					onChainResult: accepted => lease.recordChainResult(accepted),
+					onSend: input => {
+						sentInput = input;
+					},
+				});
+			};
+			const selectSse = async (disableStrictTools = false) => {
+				attemptContext.mode = "sse";
+				useWebSocket = false;
+				if (providerSessionState && routingSessionId) {
+					const state = getOpenAIResponsesChainState(providerSessionState, model, baseUrl, routingSessionId);
+					resetOpenAIResponsesChainState(state);
+					if (isOpenAIResponsesStatefulEnabled(options, model)) chainState = state;
+				}
+				webSocketLease?.release();
+				webSocketLease = undefined;
+				// Rebuild transport-owned storage and chaining controls before running the payload hook.
+				({ builtParams, chained } = await prepareRequest(disableStrictTools));
+				activeParams = builtParams.params;
+				activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
+			};
+			let preparedWebSocketStream: AsyncGenerator<ResponseStreamEvent> | undefined;
 			if (webSocketLease) {
 				const connection = webSocketLease.session.connection;
 				const freshHandshake = !connection.isOpen();
 				try {
+					if (requestBudget) preparedWebSocketStream = prepareWebSocketStream(chained.params);
 					await connection.connect(requestSignal);
 					if (freshHandshake && connection.handshakeHeaders) {
 						await options?.onResponse?.(
@@ -987,8 +1039,11 @@ const streamOpenAIResponsesOnce = (
 						);
 					}
 				} catch (error) {
-					const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
-					try {
+					preparedWebSocketStream = undefined;
+					if (error instanceof ResponsesWebSocketFullRequestTooLarge) {
+						webSocketLease.session.close();
+					} else {
+						const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
 						if (!isPreSendTransportFallback(error, requestSignal)) {
 							if (upgrade?.status !== undefined && !requestSignal.aborted) {
 								throw new AIError.ProviderHttpError(upgrade.message, upgrade.status, {
@@ -998,26 +1053,11 @@ const streamOpenAIResponsesOnce = (
 							}
 							throw error;
 						}
-						// A definite upgrade rejection proves the endpoint lacks WS; a network
-						// failure or timeout may be a blip, so only repeated ones stick.
+						// A definite upgrade rejection proves the endpoint lacks WS; only repeated network failures stick.
 						if (upgrade?.status !== undefined) webSocketLease.markSseOnly();
 						else webSocketLease.recordConnectFailure();
-						attemptContext.mode = "sse";
-						useWebSocket = false;
-						if (providerSessionState && routingSessionId) {
-							const state = getOpenAIResponsesChainState(providerSessionState, model, baseUrl, routingSessionId);
-							resetOpenAIResponsesChainState(state);
-							if (isOpenAIResponsesStatefulEnabled(options, model)) chainState = state;
-						}
-					} finally {
-						webSocketLease.release();
-						webSocketLease = undefined;
 					}
-					// A different transport is a different candidate: rebuild HTTP
-					// storage/chaining controls, then let the hook replace that body.
-					({ builtParams, chained } = await prepareRequest());
-					activeParams = builtParams.params;
-					activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
+					await selectSse();
 				}
 			}
 			const activeRawRequestDump: RawHttpRequestDump = {
@@ -1029,9 +1069,6 @@ const streamOpenAIResponsesOnce = (
 				body: chained.params,
 			};
 			rawRequestDump = activeRawRequestDump;
-			// The input the latest frame actually sent: a chained WebSocket frame sends only its
-			// delta, so validation errors name positions within it.
-			let sentInput: OpenAIResponsesSamplingParams["input"];
 			const openResponsesStream = async (
 				requestParams: OpenAIResponsesSamplingParams,
 			): Promise<AsyncIterable<ResponseStreamEvent>> => {
@@ -1052,26 +1089,9 @@ const streamOpenAIResponsesOnce = (
 				}
 				try {
 					if (useWebSocket) {
-						if (requestParams.previous_response_id != null) {
-							throw new Error(
-								"OpenAI responses WebSocket previous_response_id is connection-owned and cannot be injected",
-							);
-						}
-						if ("background" in requestParams && requestParams.background === true) {
-							throw new Error("OpenAI responses WebSocket requests do not support background: true");
-						}
-						const lease = webSocketLease!;
-						return lease.session.events(requestParams, {
-							signal: requestSignal,
-							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
-							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
-							// WebSocket frames already carry the raw event, including outbound request size.
-							onSseEvent: onSseEvent ? event => onSseEvent(event, model) : undefined,
-							onChainResult: accepted => lease.recordChainResult(accepted),
-							onSend: input => {
-								sentInput = input;
-							},
-						});
+						const events = preparedWebSocketStream ?? prepareWebSocketStream(requestParams);
+						preparedWebSocketStream = undefined;
+						return events;
 					}
 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
@@ -1208,6 +1228,14 @@ const streamOpenAIResponsesOnce = (
 							}
 							break;
 						} catch (error) {
+							if (useWebSocket && requestBudget?.rejected?.remote) throw error;
+							if (error instanceof ResponsesWebSocketFullRequestTooLarge) {
+								webSocketLease?.session.close();
+								await selectSse(forceDisableStrictTools);
+								activeRawRequestDump.body = chained.params;
+								activeStrictToolsApplied = builtParams.strictToolsApplied;
+								continue;
+							}
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 							const reasoningEffortFallback =
 								activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
@@ -1703,12 +1731,13 @@ const streamOpenAIResponsesOnce = (
 			const failure = abortTracker.getLocalAbortReason() ?? error;
 			if (
 				attemptContext.mode === "websocket" &&
+				!requestBudget?.rejected?.remote &&
 				!abortTracker.wasCallerAbort() &&
 				isPostSendTransportFailure(failure)
 			) {
 				webSocketLease?.markSseOnly();
 			}
-			webSocketLease?.session.close();
+			if (!requestBudget?.rejected?.incremental) webSocketLease?.session.close();
 			const classifiedError =
 				attemptContext.mode === "websocket" &&
 				failure instanceof ResponsesWebSocketTransportError &&
@@ -2403,6 +2432,7 @@ export interface OpenAIResponsesCompactionStreamOptions {
 	sessionId: string | undefined;
 	providerSessionState: Map<string, ProviderSessionState> | undefined;
 	preferWebsockets: boolean | undefined;
+	requestBudget?: RequestBudget;
 	signal: AbortSignal | undefined;
 	callerSignal: AbortSignal | undefined;
 	timeoutMs: number | undefined;
@@ -2436,7 +2466,11 @@ export async function openOpenAIResponsesCompactionEventStream(
 	body: Record<string, unknown>,
 	options: OpenAIResponsesCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>> | undefined> {
-	if (model.provider === "stencil" || !resolveResponsesWebSocketPreference(model, options.preferWebsockets)) {
+	if (
+		options.requestBudget?.httpOnly ||
+		model.provider === "stencil" ||
+		!resolveResponsesWebSocketPreference(model, options.preferWebsockets)
+	) {
 		return undefined;
 	}
 	const providerSessionState = getOpenAIResponsesProviderSessionState(model, options.providerSessionState);
@@ -2464,11 +2498,19 @@ export async function openOpenAIResponsesCompactionEventStream(
 		connectTimeoutMs: Math.min(30_000, options.timeoutMs ?? 30_000),
 		role: "fork",
 	});
+	let events: AsyncGenerator<ResponseStreamEvent>;
 	try {
+		events = lease.session.events(body as unknown as ResponseCreateParamsStreaming, {
+			signal: options.signal ?? new AbortController().signal,
+			chain: false,
+			requestBudget: options.requestBudget,
+			supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+		});
 		await lease.session.connection.connect(options.signal);
 	} catch (error) {
 		const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
 		try {
+			if (error instanceof ResponsesWebSocketFullRequestTooLarge) return undefined;
 			if (!isPreSendTransportFallback(error, options.signal)) {
 				if (upgrade?.status !== undefined && !options.signal?.aborted) {
 					throw new AIError.ProviderHttpError(upgrade.message, upgrade.status, {
@@ -2486,14 +2528,9 @@ export async function openOpenAIResponsesCompactionEventStream(
 		}
 	}
 
-	const streamSignal = options.signal ?? new AbortController().signal;
 	return (async function* (): AsyncGenerator<Record<string, unknown>> {
 		try {
-			for await (const event of lease.session.events(body as unknown as ResponseCreateParamsStreaming, {
-				signal: streamSignal,
-				chain: false,
-				supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
-			})) {
+			for await (const event of events) {
 				yield event as unknown as Record<string, unknown>;
 			}
 		} catch (error) {

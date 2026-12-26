@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Context, UserMessage } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -15,7 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { type SubagentEventPayload, TASK_SUBAGENT_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const MOCK_API_SOURCE = "test/sdk-subagent-chat";
 const CHILD = "ChatWorker";
@@ -469,6 +470,56 @@ describe("SDK subagent chat", () => {
 			"The outstanding balance is",
 			"42 dollars.",
 		]);
+	});
+
+	it("uses an isolated role for oversized HTTP history, remembers its summary, and preserves unbounded uploads", async () => {
+		const model = buildModel({
+			id: "byte-limit",
+			name: "Byte limit",
+			api: "openai-completions",
+			provider: "byte-test",
+			baseUrl: "https://byte-test.invalid/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 4096,
+		});
+		const compressor = createMockModel({
+			id: "log-summary",
+			handler: { content: ["Log finding: port 8081 is closed."] },
+		});
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model, compressor]);
+		kit.authStorage.keys.setRuntime(model.provider, "test-key");
+		const bodies = captureFetchBodies(undefined, { url: model.baseUrl });
+		const log = " service log".repeat(10_000);
+		for (const cap of [200_000, undefined]) {
+			const options = quietOptions({ modelRoles: { compress: `mock/${compressor.id}` } });
+			options.settings.maxContext = cap;
+			const sessionManager = SessionManager.inMemory(kit.dir.path());
+			sessionManager.appendMessage({ role: "user", content: "Inspect logs", timestamp: Date.now() });
+			sessionManager.appendMessage(createAssistantMessage(log));
+			const session = await kit.start({
+				...options,
+				model,
+				sessionManager,
+				customSystemPrompt: "Check the log.",
+				toolNames: [],
+			});
+			await session.prompt("Report the result.");
+			if (cap) await session.prompt("And the port?");
+			expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
+		}
+		expect(compressor.calls).toHaveLength(1);
+		expect(JSON.stringify(compressor.calls[0]!.context)).toContain(log);
+		expect(bodies).toHaveLength(3);
+		for (const body of bodies.slice(0, 2)) {
+			expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+			expect(body).toContain("port 8081 is closed");
+			expect(body).toContain("Report the result.");
+			expect(body).not.toContain(log);
+		}
+		expect(bodies[2]).toContain(log);
 	});
 
 	it("does not dispatch a request if the fixed rules exceed the cap, and remains cancellable", async () => {

@@ -723,6 +723,8 @@ import { TaskGoalSupervisor, type TaskGoalState } from "./task-goal";
 import { reviewTaskGoal } from "./task-goal-review";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
+import type { ContextLimit } from "./context-limit";
+import { compressMessages } from "./compress-role";
 import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
@@ -3905,6 +3907,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
+			compressMessages: this.#recovery.limit
+				? (messages, signal) => compressMessages(this, messages, signal)
+				: undefined,
 			sideStreamFn: this.#recovery.limit
 				? (model, context, options) => {
 						const fitted = { ...options };
@@ -3913,7 +3918,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				: this.#sideStreamFn,
 			providerSessionState: this.#providerSessionState,
-			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
+			preferWebsockets: model =>
+				this.#recovery.limit?.httpOnly ? false : resolveWebsocketPreference(this.settings, model),
 			model: () => this.#maintenanceModel,
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
@@ -4041,8 +4047,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
-			rebaseAfterCompaction: () => {
-				this.#recovery.limit?.clearHistory();
+			rebaseAfterCompaction: committed => {
+				if (committed) this.#recovery.limit?.clearHistory();
 				this.#stats.rebaseAfterCompaction();
 				// The history the head's cache covered is gone: fold held drift into the head now.
 				this.forceHeadFold().catch(error => {
@@ -18832,7 +18838,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		model: Model,
 		context: Context,
 		options: SimpleStreamOptions,
-	): { context: Context; options: SimpleStreamOptions } {
+	): { context: Context; options: SimpleStreamOptions; limit?: ContextLimit; source?: Context["messages"] } {
 		const policy = this.conversationReasoningPolicy(model);
 		const prepared: SimpleStreamOptions = {
 			...this.observeProviderLatches(options),
@@ -18860,6 +18866,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const budgetModel = isMain && model === this.model ? (this.#maintenanceModel ?? model) : model;
 			const fitted = this.#recovery.limit.fit(budgetModel, context, prepared, this.agent.tokenizer, isMain);
 			if (isMain && fitted !== context) this.#prefixEpochGuard.reset();
+			if (isMain)
+				return { context: fitted, options: prepared, limit: this.#recovery.limit, source: context.messages };
 			context = fitted;
 		}
 		return { context, options: prepared };

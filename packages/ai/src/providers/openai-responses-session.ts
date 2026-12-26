@@ -1,6 +1,7 @@
 import { cloneJsonTree, extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 import type { RawSseEvent } from "../types";
 import { sanitizeOpenAIResponsesAssistantHistoryItemsForReplay } from "../utils";
+import type { RequestBudget } from "../utils/request-budget";
 import { toWebSocketUrl } from "../utils/websocket";
 import { hasOpenAIResponsesGenerationEvidence, readOpenAIResponsesRequestRejection } from "./openai-request-error";
 import type {
@@ -10,10 +11,16 @@ import type {
 	ResponseStreamEvent,
 } from "./openai-responses-wire";
 import { buildResponsesDeltaInput, isOpenAIResponsesStalePreviousResponseError } from "./openai-shared";
-import { ResponsesWebSocketConnection, ResponsesWebSocketTransportError } from "./responses-websocket-connection";
+import {
+	ResponsesWebSocketConnection,
+	ResponsesWebSocketTransportError,
+	serializeBoundedResponsesRequest,
+	type SerializedResponsesRequest,
+} from "./responses-websocket-connection";
 import type { OpenAICursorRole, OpenAIWireTransport } from "./openai-wire-prefix";
 
 const IDLE_REUSE_MS = 30_000;
+const BOUNDED_HEARTBEAT = { intervalMs: 10_000, pongTimeoutMs: 20_000, trackUpgradePongs: true };
 /** Consecutive definite anchor rejections before a logical session stops sending continuation anchors (matches HTTP). */
 const STALE_ANCHOR_LIMIT = 3;
 /** Consecutive pre-send network failures before a logical session sticks to HTTP/SSE. */
@@ -23,6 +30,20 @@ export interface ResponsesTransportScope {
 	url: string;
 	modelId: string;
 	sessionId?: string;
+}
+
+export class ResponsesWebSocketFullRequestTooLarge extends Error {}
+
+interface ResponsesWebSocketSessionRequest {
+	signal: AbortSignal;
+	chain: boolean;
+	requestBudget?: RequestBudget;
+	supportsImageDetailOriginal?: boolean;
+	onSseEvent?: (event: RawSseEvent) => void;
+	/** Reports whether a continuation anchor was accepted or definitely rejected as stale. */
+	onChainResult?: (accepted: boolean) => void;
+	/** Receives the input each frame actually sends: a chained frame sends only its delta. */
+	onSend?: (input: ResponseCreateParamsBase["input"]) => void;
 }
 
 /** Standard Responses protocol state; all networking belongs to the shared Codex-derived channel. */
@@ -36,8 +57,9 @@ export class StandardResponsesWebSocketSession {
 	constructor(
 		url: string,
 		readonly headers: Record<string, string>,
-		proxy: string | undefined,
+		readonly proxy: string | undefined,
 		connectTimeoutMs: number,
+		readonly keepAlive = false,
 	) {
 		this.connection = new ResponsesWebSocketConnection({
 			url: toWebSocketUrl(url),
@@ -46,6 +68,7 @@ export class StandardResponsesWebSocketSession {
 			connectTimeoutMs,
 			maxIdleReuseMs: IDLE_REUSE_MS,
 			messageQueueCapacity: 4096,
+			heartbeat: keepAlive ? BOUNDED_HEARTBEAT : undefined,
 			inspectUpgradeResponse: true,
 		});
 	}
@@ -60,20 +83,10 @@ export class StandardResponsesWebSocketSession {
 		this.#lastResponseItems = undefined;
 	}
 
-	async *events(
+	events(
 		body: ResponseCreateParamsBase,
-		options: {
-			signal: AbortSignal;
-			chain: boolean;
-			supportsImageDetailOriginal?: boolean;
-			onSseEvent?: (event: RawSseEvent) => void;
-			/** Reports whether a sent continuation anchor was accepted or definitely rejected as stale. */
-			onChainResult?: (accepted: boolean) => void;
-			/** Receives the input each frame actually sends: a chained frame sends only its delta. */
-			onSend?: (input: ResponseCreateParamsBase["input"]) => void;
-		},
+		options: ResponsesWebSocketSessionRequest,
 	): AsyncGenerator<ResponseStreamEvent> {
-		this.#completed = false;
 		const request: ResponseCreateParamsBase & Record<string, unknown> & { type: string } = {
 			...body,
 			type: "response.create",
@@ -85,10 +98,32 @@ export class StandardResponsesWebSocketSession {
 			options.chain && this.#lastResponseId
 				? buildResponsesDeltaInput(this.#lastRequest, this.#lastResponseItems, request)
 				: null;
-		let wireRequest =
+		const wireRequest =
 			delta !== null ? { ...request, previous_response_id: this.#lastResponseId, input: delta } : request;
-		let chained = delta !== null;
-		this.#clearBaseline();
+		const serialized = this.#serialize(wireRequest, options.requestBudget, delta !== null);
+		return this.#events(request, wireRequest, options, delta !== null, serialized);
+	}
+
+	#serialize(
+		frame: Record<string, unknown>,
+		budget: RequestBudget | undefined,
+		incremental: boolean,
+	): SerializedResponsesRequest | undefined {
+		if (!budget) return undefined;
+		const serialized = serializeBoundedResponsesRequest(frame, budget, incremental, this.connection.compression);
+		if (serialized === undefined) throw new ResponsesWebSocketFullRequestTooLarge();
+		return serialized;
+	}
+
+	async *#events(
+		request: ResponseCreateParamsBase & Record<string, unknown>,
+		wireRequest: ResponseCreateParamsBase & Record<string, unknown>,
+		options: ResponsesWebSocketSessionRequest,
+		chained: boolean,
+		serialized: SerializedResponsesRequest | undefined,
+	): AsyncGenerator<ResponseStreamEvent> {
+		this.#completed = false;
+		if (!serialized?.oversizedAppendBudget) this.#clearBaseline();
 		for (;;) {
 			let exchangeEnded = false;
 			let staleRetry = false;
@@ -99,12 +134,22 @@ export class StandardResponsesWebSocketSession {
 				if (closedError) throw closedError;
 				options.onSend?.(wireRequest.input);
 				for await (const raw of this.connection.streamRequest(
-					{ send: wireRequest },
+					{ send: wireRequest, serialized },
 					{},
 					options.signal,
 					options.onSseEvent,
 				)) {
 					const event = raw as unknown as ResponseStreamEvent;
+					if (first && serialized?.oversizedAppendBudget) {
+						// A definite pre-generation size refusal did not consume the anchor.
+						if (serialized.oversizedAppendBudget.rejected?.remote) {
+							exchangeEnded = true;
+							this.#completed = true;
+							yield event;
+							return;
+						}
+						this.#clearBaseline();
+					}
 					const anchorError = event.type === "response.failed" ? event.response.error : raw;
 					if (
 						first &&
@@ -171,12 +216,13 @@ export class StandardResponsesWebSocketSession {
 				if (!exchangeEnded) this.close();
 			}
 			if (!staleRetry) return;
+			chained = false;
+			wireRequest = request;
+			serialized = this.#serialize(wireRequest, options.requestBudget, false);
 			// A definite first-frame rejection permits one full exchange, not a reconnect or uncertain replay.
 			if (!this.connection.isOpen()) {
 				throw new ResponsesWebSocketTransportError("unavailable", "stream", "websocket connection is unavailable");
 			}
-			chained = false;
-			wireRequest = request;
 		}
 	}
 
@@ -293,6 +339,7 @@ export class OpenAIResponsesTransportSessions {
 		headers: Record<string, string>;
 		proxy?: string;
 		connectTimeoutMs: number;
+		keepAlive?: boolean;
 		/** `"main"` owns/reuses the pooled socket; `"fork"` opens an isolated disposable socket. */
 		role: OpenAICursorRole;
 	}): StandardResponsesWebSocketLease {
@@ -318,7 +365,14 @@ export class OpenAIResponsesTransportSessions {
 			const sameHeaders =
 				names.length === Object.keys(previousHeaders).length &&
 				names.every(name => args.headers[name] === previousHeaders[name]);
-			if (!cached.session.reusable || !sameHeaders || entry?.sseOnly) {
+			const sameKeepAlive = cached.session.keepAlive === (args.keepAlive ?? false);
+			if (
+				!cached.session.reusable ||
+				!sameHeaders ||
+				!sameKeepAlive ||
+				(args.keepAlive && cached.session.proxy !== args.proxy) ||
+				entry?.sseOnly
+			) {
 				cached.session.close();
 				entry!.connection = undefined;
 				cached = undefined;
@@ -335,6 +389,7 @@ export class OpenAIResponsesTransportSessions {
 							args.headers,
 							args.proxy,
 							args.connectTimeoutMs,
+							args.keepAlive,
 						),
 						busy: false,
 					};
@@ -404,6 +459,7 @@ export class OpenAIResponsesTransportSessions {
 					!entry.sseOnly &&
 					leased.session.reusable
 				) {
+					if (leased.session.keepAlive) return;
 					leased.timer = setTimeout(() => {
 						if (this.#sessions.get(key) === entry && entry.connection === leased) {
 							entry.connection = undefined;
@@ -420,6 +476,18 @@ export class OpenAIResponsesTransportSessions {
 				if (key && entry) this.#discardUnused(key, entry);
 			},
 		};
+	}
+
+	releaseIdle(scope: ResponsesTransportScope): void {
+		const key = this.#key(scope);
+		if (!key) return;
+		const entry = this.#sessions.get(key);
+		const idle = entry?.connection;
+		if (!entry || !idle || idle.busy) return;
+		clearTimeout(idle.timer);
+		idle.session.close();
+		entry.connection = undefined;
+		this.#discardUnused(key, entry);
 	}
 
 	releaseSession(sessionId?: string): void {

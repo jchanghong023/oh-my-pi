@@ -117,6 +117,7 @@ const OPTION_TIERS = {
 	codexCompaction: "server",
 	codexSseMaxAttempts: "server",
 	codexSocketErrorFallback: "server",
+	requestBudget: "server",
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
 	fallbacks: "server",

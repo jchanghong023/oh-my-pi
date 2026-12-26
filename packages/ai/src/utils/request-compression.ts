@@ -8,6 +8,7 @@ import {
 import { $flag, logger } from "@oh-my-pi/pi-utils";
 import type { FetchImpl, Model } from "../types";
 import { requestBodySizes } from "./provider-response";
+import { recordSizeRefusal, rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "./request-budget";
 
 // Lazy loader: keeps node:zlib off CLI startup until a request body is actually gzip-compressed.
 let gzipFn: ((buf: Zlib.InputType, options?: Zlib.ZlibOptions) => Promise<Buffer>) | undefined;
@@ -24,6 +25,7 @@ export const MIN_COMPRESSED_BODY_BYTES = 1024;
 
 // Favor smaller uploads over compression speed for long transcripts.
 const COMPRESSION_LEVEL = { gzip: 6, zstd: 22 } as const;
+const BOUNDED_COMPRESSION_LEVEL = { gzip: 9, zstd: 22 } as const;
 
 export interface RequestCompressionDiagnostics {
 	/** Set at dispatch, including retries. `null` means the body was sent plain. */
@@ -50,10 +52,18 @@ const rejectedEncodings = new Set<string>();
  */
 const encodingUnrelatedRefusals = new Set<string>();
 
-/** Why a failed compressed request may be an encoding rejection. */
-type RejectionSuspect = "host" | "proxy";
+type RequestRefusal = "host" | "proxy" | "size";
+let httpSizeRefusals: WeakSet<Response> | undefined;
 
 type RequestHeaders = RequestInit["headers"];
+
+const COMPRESSION_HANDLED = Symbol("omp.compressionHandled");
+const COMPRESSION_DIAGNOSTICS = Symbol("omp.compressionDiagnostics");
+const boundedCompressionFetches = new WeakSet<FetchImpl>();
+type CompressionInit = RequestInit & {
+	[COMPRESSION_HANDLED]?: true;
+	[COMPRESSION_DIAGNOSTICS]?: RequestCompressionDiagnostics;
+};
 
 function requestUrl(input: string | URL | Request): string | undefined {
 	if (typeof input === "string") return input;
@@ -72,21 +82,52 @@ export function hasContentEncoding(headers: RequestHeaders): boolean {
 }
 
 /** Adds `Content-Encoding`, preserving the caller's header container and casing. */
-function withContentEncoding(headers: RequestHeaders, encoding: RequestBodyEncoding): RequestHeaders {
+function withContentEncoding(headers: RequestHeaders, encoding: RequestBodyEncoding, bounded: boolean): RequestHeaders {
 	if (headers instanceof Headers) {
 		const copy = new Headers(headers);
 		copy.set("Content-Encoding", encoding);
+		if (bounded) copy.delete("Content-Length");
 		return copy;
 	}
-	if (Array.isArray(headers)) return [...headers, ["Content-Encoding", encoding]];
-	return { ...headers, "Content-Encoding": encoding };
+	if (Array.isArray(headers)) {
+		const copy = bounded ? headers.filter(([name]) => name.toLowerCase() !== "content-length") : [...headers];
+		copy.push(["Content-Encoding", encoding]);
+		return copy;
+	}
+	const copy: Record<string, string> = { ...headers, "Content-Encoding": encoding };
+	if (bounded) {
+		for (const name in copy) {
+			if (name.toLowerCase() === "content-length") delete copy[name];
+		}
+	}
+	return copy;
 }
 
 /** Off the event loop: a synchronous codec stalls the TUI ~120ms on a 9MB body. */
-function compress(body: string | ArrayBufferView, encoding: RequestBodyEncoding): Promise<Uint8Array> {
+function compress(body: string | ArrayBufferView, encoding: RequestBodyEncoding, level: number): Promise<Uint8Array> {
 	const bytes = typeof body === "string" ? body : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-	const level = COMPRESSION_LEVEL[encoding];
 	return encoding === "zstd" ? Bun.zstdCompress(bytes, { level }) : gzip(bytes, { level });
+}
+
+function sendPlain(
+	base: FetchImpl,
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+	diagnostics: RequestCompressionDiagnostics | undefined,
+	budget?: RequestBudget,
+): Promise<Response> {
+	if (diagnostics) diagnostics.compression = null;
+	const sent = base(input, init);
+	return budget ? sent.then(response => inspectPlainResponse(response, input, init, budget)) : sent;
+}
+
+function latchRejectedEncoding(origin: string, encoding: RequestBodyEncoding, status: number): void {
+	rejectedEncodings.add(`${origin} ${encoding}`);
+	logger.warn("Endpoint rejected compressed request body; disabling this encoding for the host", {
+		origin,
+		encoding,
+		status,
+	});
 }
 
 /** Reads a clone of {@link response}'s body; `undefined` when it cannot be read. */
@@ -107,23 +148,108 @@ function isJson(text: string): boolean {
 	}
 }
 
+function isLargeUpload(originalBytes: number, uploadBytes: number): boolean {
+	return originalBytes > REQUEST_BODY_LIMIT || uploadBytes >= REQUEST_BODY_LIMIT * 0.9;
+}
+
+/** Distinguish an edge refusal from a provider permission or codec error. */
+function gatewayRefusal(response: Response, body: string): "size" | "encoding" | undefined {
+	const accessOrRateRefusal =
+		/\b(?:access[-_\s]*(?:(?:is\s+)?denied|forbidden)|(?:un|not )authori[sz]ed|authenticat(?:e|ion)|authori[sz]ation|credentials?|api[-_ ]?key|permissions?|(?:insufficient|missing)[-_ ]?scopes?|rate[-_ ]?limit(?:ed|ing)?|too many requests|throttl(?:ed|ing))\b/i;
+	if (
+		response.headers.has("www-authenticate") ||
+		response.headers.has("proxy-authenticate") ||
+		response.headers.has("retry-after") ||
+		accessOrRateRefusal.test(body) ||
+		accessOrRateRefusal.test(response.statusText)
+	) {
+		return undefined;
+	}
+	if (/\b(?:content[-_ ]encoding|unsupported (?:compression|encoding)|gzip|zstd|deflate|brotli)\b/i.test(body)) {
+		return "encoding";
+	}
+	const trimmed = body.trim();
+	if (
+		!trimmed ||
+		/^(?:403 )?forbidden$/i.test(trimmed) ||
+		response.headers.has("via") ||
+		/\btext\/html\b/i.test(response.headers.get("content-type") ?? "") ||
+		/<(?:!doctype\s+html|html\b)|\b(?:proxy|gateway)\b|\b(?:payload|request body|request entity) (?:is )?too large\b/i.test(
+			body,
+		)
+	) {
+		return "size";
+	}
+	return undefined;
+}
+
+function isJsonResponse(response: Response): boolean {
+	return /[/+]json\b/i.test(response.headers.get("content-type") ?? "");
+}
+
+/** Provider retry policies must leave budgeted upload refusals to the caller. */
+export function isHttpSizeRefusal(response: Response): boolean {
+	return httpSizeRefusals?.has(response) === true;
+}
+
+function recordHttpSizeRefusal(
+	response: Response,
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+	budget: RequestBudget,
+	bytes: number,
+): void {
+	const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+	if (signal?.aborted) return;
+	(httpSizeRefusals ??= new WeakSet()).add(response);
+	recordSizeRefusal(budget, bytes, false);
+}
+
+async function inspectPlainResponse(
+	response: Response,
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+	budget: RequestBudget,
+): Promise<Response> {
+	if (response.status !== 413 && response.status !== 403) return response;
+	const bytes = requestBodySizes.get(response)?.uploadBytes ?? 0;
+	if (response.status === 403) {
+		if (!isLargeUpload(bytes, bytes) || isJsonResponse(response)) return response;
+		const body = await bodyText(response);
+		if (body === undefined || isJson(body) || gatewayRefusal(response, body) !== "size") return response;
+	}
+	recordHttpSizeRefusal(response, input, init, budget, bytes);
+	return response;
+}
+
 /**
  * `host`: a JSON 400/415 matching the host's rejection pattern (or any JSON
  * 400/415 when none is assigned). `proxy`: a 400/403/415 whose body is not JSON,
  * empty included — provider APIs answer errors in JSON, so the body is presumed
  * to come from a proxy or TLS-inspecting gateway that may refuse a compressed
- * upload the host itself decodes.
+ * upload the host itself decodes. Large budgeted uploads also recognize
+ * gateway 403s that would not be rescued by changing the encoding.
  */
-async function suspectEncodingRejection(
+async function inspectCompressedResponse(
 	response: Response,
 	policy: RequestCompressionPolicy,
-): Promise<RejectionSuspect | undefined> {
+	boundedLarge: boolean | undefined,
+): Promise<RequestRefusal | undefined> {
+	if (response.status === 413 && boundedLarge !== undefined) return "size";
 	if (response.status !== 400 && response.status !== 403 && response.status !== 415) return undefined;
+	const gatewayCandidate = response.status === 403 && boundedLarge;
+	if (gatewayCandidate && isJsonResponse(response)) return undefined;
 	const body = await bodyText(response);
 	if (body === undefined) return undefined;
-	if (!isJson(body)) return "proxy";
-	if (response.status === 403) return undefined;
-	return (policy.rejection?.test(body) ?? true) ? "host" : undefined;
+	if (isJson(body)) {
+		if (response.status === 403) return undefined;
+		return (policy.rejection?.test(body) ?? true) ? "host" : undefined;
+	}
+	if (gatewayCandidate) {
+		const refusal = gatewayRefusal(response, body);
+		return refusal === "encoding" ? "proxy" : refusal;
+	}
+	return "proxy";
 }
 
 /**
@@ -147,15 +273,29 @@ export function wrapFetchForRequestCompression(
 	base: FetchImpl,
 	model: Model,
 	diagnostics?: RequestCompressionDiagnostics,
+	budget?: RequestBudget,
 ): FetchImpl {
-	const sendPlain: FetchImpl = diagnostics
-		? (input, init) => {
-				diagnostics.compression = null;
-				return base(input, init);
-			}
-		: base;
-	const wrapped: FetchImpl = async (input, init) => {
-		const body = init?.body;
+	// The bounded transport owns compression, so provider adapters only attach diagnostics.
+	if (boundedCompressionFetches.has(base)) {
+		if (!diagnostics) return base;
+		const observed: FetchImpl = (input, init) =>
+			base(input, { ...init, [COMPRESSION_DIAGNOSTICS]: diagnostics } as CompressionInit);
+		if (base.preconnect) observed.preconnect = base.preconnect;
+		boundedCompressionFetches.add(observed);
+		return observed;
+	}
+	const wrapped: FetchImpl = async (input, init?: CompressionInit) => {
+		if (init?.[COMPRESSION_HANDLED]) return base(input, init);
+		const observation = init?.[COMPRESSION_DIAGNOSTICS] ?? diagnostics;
+		// In particular, a nested unbounded compressor must not recompress the
+		// plain fallback after the bounded transport has measured it.
+		if (budget) {
+			init?.signal?.throwIfAborted();
+			if (observation) observation.compression = null;
+			init = { ...init, [COMPRESSION_HANDLED]: true };
+		}
+		const raw = init?.body;
+		const body = budget && raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw;
 		const url = requestUrl(input);
 		if (
 			url === undefined ||
@@ -165,68 +305,82 @@ export function wrapFetchForRequestCompression(
 			hasContentEncoding(init?.headers) ||
 			!$flag("PI_REQUEST_COMPRESSION", true)
 		) {
-			return sendPlain(input, init);
+			return sendPlain(base, input, init, observation, budget);
 		}
 		const policy = resolveRequestCompression(model, url);
-		if (!policy) return sendPlain(input, init);
+		if (!policy) return sendPlain(base, input, init, observation, budget);
 		const origin = new URL(url).origin;
-		const encoding = policy.encodings.find(candidate => !rejectedEncodings.has(`${origin} ${candidate}`));
-		if (!encoding) return sendPlain(input, init);
+		let originalBytes: number | undefined;
+		let rejected: { encoding: RequestBodyEncoding; status: number } | undefined;
+		for (const encoding of policy.encodings) {
+			if (rejectedEncodings.has(`${origin} ${encoding}`)) continue;
+			const level = (budget ? BOUNDED_COMPRESSION_LEVEL : COMPRESSION_LEVEL)[encoding];
+			let compressed: Uint8Array;
+			try {
+				compressed = await compress(body, encoding, level);
+			} catch (error) {
+				logger.debug("Request body compression failed", {
+					origin,
+					encoding,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				if (budget) continue;
+				return sendPlain(base, input, init, observation);
+			}
+			if (budget && compressed.byteLength > REQUEST_BODY_LIMIT) continue;
 
-		let compressed: Uint8Array;
-		try {
-			compressed = await compress(body, encoding);
-		} catch (error) {
-			logger.debug("Request body compression failed; sending uncompressed", {
-				origin,
-				encoding,
-				error: error instanceof Error ? error.message : String(error),
-			});
-			return sendPlain(input, init);
-		}
+			originalBytes ??= typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
+			const headers = withContentEncoding(init?.headers, encoding, budget !== undefined);
+			if (observation) {
+				observation.compression = { encoding, level, originalBytes, compressedBytes: compressed.byteLength };
+			}
+			const response = await base(input, { ...init, body: compressed, headers });
+			const sizes = requestBodySizes.get(response);
+			if (sizes) {
+				sizes.originalBytes = originalBytes;
+				sizes.encoding = encoding;
+			}
+			const suspect = await inspectCompressedResponse(
+				response,
+				policy,
+				budget ? isLargeUpload(originalBytes, compressed.byteLength) : undefined,
+			);
+			if (suspect === "size" && budget) {
+				recordHttpSizeRefusal(response, input, init, budget, originalBytes);
+				return response;
+			}
+			if (!suspect) {
+				if (response.ok && rejected) latchRejectedEncoding(origin, rejected.encoding, rejected.status);
+				return response;
+			}
+			const refusal = `${origin} ${response.status}`;
+			if (suspect === "proxy" && encodingUnrelatedRefusals.has(refusal)) return response;
 
-		const originalBytes = typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
-		if (diagnostics) {
-			diagnostics.compression = {
-				encoding,
-				level: COMPRESSION_LEVEL[encoding],
-				originalBytes,
-				compressedBytes: compressed.byteLength,
-			};
+			await response.body?.cancel().catch(() => {});
+			// A fitting alternate encoding can rescue a body that cannot be resent plain.
+			if (budget && originalBytes > REQUEST_BODY_LIMIT) {
+				rejected ??= { encoding, status: response.status };
+				continue;
+			}
+			const plain = await sendPlain(base, input, init, observation, budget);
+			if (plain.ok) {
+				latchRejectedEncoding(origin, encoding, response.status);
+			} else if (suspect === "proxy" && plain.status === response.status) {
+				// A JSON body means the resend reached the provider; its own error says
+				// nothing about whether the proxy refuses every request.
+				const plainBody = await bodyText(plain);
+				if (plainBody !== undefined && !isJson(plainBody)) encodingUnrelatedRefusals.add(refusal);
+			}
+			return plain;
 		}
-		const response = await base(input, {
-			...init,
-			body: compressed,
-			headers: withContentEncoding(init?.headers, encoding),
-		});
-		const sizes = requestBodySizes.get(response);
-		if (sizes) {
-			sizes.originalBytes = originalBytes;
-			sizes.encoding = encoding;
+		if (budget && originalBytes !== undefined && originalBytes > REQUEST_BODY_LIMIT) {
+			init?.signal?.throwIfAborted();
+			rejectOversize(budget, originalBytes, false);
 		}
-		const suspect = await suspectEncodingRejection(response, policy);
-		if (!suspect) return response;
-		const refusal = `${origin} ${response.status}`;
-		if (suspect === "proxy" && encodingUnrelatedRefusals.has(refusal)) return response;
-
-		await response.body?.cancel().catch(() => {});
-		const plain = await sendPlain(input, init);
-		if (plain.ok) {
-			rejectedEncodings.add(`${origin} ${encoding}`);
-			logger.warn("Endpoint rejected compressed request body; disabling this encoding for the host", {
-				origin,
-				encoding,
-				status: response.status,
-			});
-		} else if (suspect === "proxy" && plain.status === response.status) {
-			// A JSON body means the resend reached the provider; its own error says
-			// nothing about whether the proxy refuses every request.
-			const plainBody = await bodyText(plain);
-			if (plainBody !== undefined && !isJson(plainBody)) encodingUnrelatedRefusals.add(refusal);
-		}
-		return plain;
+		return sendPlain(base, input, init, observation, budget);
 	};
 	if (base.preconnect) wrapped.preconnect = base.preconnect;
+	if (budget) boundedCompressionFetches.add(wrapped);
 	return wrapped;
 }
 

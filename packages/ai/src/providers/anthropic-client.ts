@@ -27,6 +27,7 @@ import { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeout
 export { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeoutError };
 
 import type { FetchImpl } from "../types";
+import { isHttpSizeRefusal } from "../utils/request-compression";
 import { getShouldRetryFromHeaders } from "../utils/retry-after";
 import type { MessageCreateParams } from "./anthropic-wire";
 
@@ -102,6 +103,7 @@ function createAbortError(): Error {
 
 /** `x-should-retry` override, then 408/409/429/5xx. */
 function shouldRetryResponse(response: Response): boolean {
+	if (isHttpSizeRefusal(response)) return false;
 	const verdict = getShouldRetryFromHeaders(response.headers);
 	if (verdict !== undefined) return verdict;
 	const status = response.status;

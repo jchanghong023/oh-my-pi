@@ -34,6 +34,7 @@ import {
 	type OpenAIWirePrefix,
 } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
@@ -343,6 +344,7 @@ export async function requestCompactionV2Streaming(
 		providerSessionState?: Map<string, ProviderSessionState>;
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
+		requestBudget?: RequestBudget;
 		codexAccessPrograms?: boolean;
 		isolateCompactionTransport?: boolean;
 	},
@@ -389,6 +391,7 @@ export async function requestCompactionV2Streaming(
 				providerSessionState: options?.providerSessionState,
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
+				requestBudget: options?.requestBudget,
 				codexAccessPrograms: options?.codexAccessPrograms,
 				isolateCompactionTransport: options?.isolateCompactionTransport === true,
 				callerSignal: signal,
@@ -396,7 +399,7 @@ export async function requestCompactionV2Streaming(
 			});
 		} catch (err) {
 			const error = toError(err);
-			if (signal?.aborted) throw error;
+			if (signal?.aborted || options?.requestBudget?.rejected) throw error;
 
 			if (isRetryableCompactionError(error) && attempt < V2_COMPACTION_MAX_RETRIES) {
 				lastError = error;
@@ -429,6 +432,7 @@ async function attemptCompactionV2Streaming(
 		providerSessionState: Map<string, ProviderSessionState> | undefined;
 		codexCompaction: CodexCompactionContext | undefined;
 		preferWebsockets: boolean | undefined;
+		requestBudget?: RequestBudget;
 		codexAccessPrograms: boolean | undefined;
 		isolateCompactionTransport: boolean;
 		callerSignal: AbortSignal | undefined;
@@ -455,6 +459,7 @@ async function attemptCompactionV2Streaming(
 			cacheAffinitySessionId: request.cacheAffinitySessionId,
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
+			requestBudget: options.requestBudget,
 			codexAccessPrograms: options.codexAccessPrograms,
 			responsesLite: request.responsesLite,
 			isolateCompactionTransport: options.isolateCompactionTransport,
@@ -481,6 +486,7 @@ async function attemptCompactionV2Streaming(
 			sessionId: request.sessionId,
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
+			requestBudget: options.requestBudget,
 			signal,
 			callerSignal: options.callerSignal,
 			timeoutMs: options.timeoutMs,

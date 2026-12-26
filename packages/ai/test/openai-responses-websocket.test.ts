@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { type as schemaType } from "@oh-my-pi/omptype";
-import { streamOpenAIResponses, type OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import {
+	openOpenAIResponsesCompactionEventStream,
+	type OpenAIResponsesOptions,
+	streamOpenAIResponses,
+} from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
@@ -12,6 +16,7 @@ import type {
 	SimpleStreamOptions,
 	Tool,
 } from "@oh-my-pi/pi-ai/types";
+import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	endpoint as createEndpoint,
@@ -258,6 +263,167 @@ const marked = (text: string) => [{ type: "input_text", text, prompt_cache_break
 
 // These tests exercise the public provider stream against real Bun HTTP/WS endpoints.
 describe("standard OpenAI Responses WebSocket opt-in", () => {
+	it("sends oversized full frames over HTTP instead of opening WebSocket and honors the resulting HTTP-only budget", async () => {
+		const f = endpoint(undefined, { perMessageDeflate: true });
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const result = await f.run({
+			requestBudget,
+			statefulResponses: true,
+			onPayload: payload =>
+				requestBudget.httpOnly ? undefined : { ...(payload as object), instructions: "界".repeat(34_000) },
+		});
+		expectText(result, "HTTP");
+		expect(requestBudget.httpOnly).toBe(true);
+		expect(f.httpRequests[0]).toMatchObject({ store: true, stream: true });
+		expectText(await f.run({ requestBudget }), "HTTP");
+		expect(f.counts()).toEqual({ ws: 0, upgrades: 0, http: 2 });
+		expectText(await f.run({ requestBudget: { httpOnly: false } }), "WS");
+	});
+
+	it("allows a frame at exactly 100,000 serialized bytes", async () => {
+		const f = endpoint();
+		const requestBudget: RequestBudget = { httpOnly: false };
+		expectText(
+			await f.run({
+				requestBudget,
+				onPayload: payload => {
+					const body = { ...(payload as Record<string, unknown>), instructions: "" };
+					const frame: Record<string, unknown> = { ...body, type: "response.create" };
+					delete frame.stream;
+					delete frame.stream_options;
+					delete frame.background;
+					return {
+						...body,
+						instructions: "a".repeat(REQUEST_BODY_LIMIT - Buffer.byteLength(JSON.stringify(frame))),
+					};
+				},
+			}),
+			"WS",
+		);
+		expect(Buffer.byteLength(JSON.stringify(f.requests[0]?.body))).toBe(REQUEST_BODY_LIMIT);
+		expect(requestBudget.httpOnly).toBe(false);
+	});
+
+	it("declines an oversized V2 compaction WebSocket before upgrading", async () => {
+		const f = endpoint();
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const events = await openOpenAIResponsesCompactionEventStream(
+			f.model,
+			{ model: f.model.id, instructions: "界".repeat(34_000) },
+			{
+				endpoint: `${f.model.baseUrl}/responses`,
+				headers: { authorization: "Bearer test-key" },
+				sessionId: f.ws.sessionId,
+				providerSessionState: f.providerSessionState,
+				preferWebsockets: true,
+				requestBudget,
+				signal: undefined,
+				callerSignal: undefined,
+				timeoutMs: 1000,
+			},
+		);
+		expect(events).toBeUndefined();
+		expect(requestBudget.httpOnly).toBe(true);
+		expect(f.counts()).toEqual({ ws: 0, upgrades: 0, http: 0 });
+	});
+
+	it("keeps the uncompressed socket and response anchor when a UTF-8 delta exceeds the cap", async () => {
+		const f = endpoint(undefined, { perMessageDeflate: false, upgradeHeaders: { "x-request-id": "plain" } });
+		const first = await f.run({ requestBudget: { httpOnly: false } });
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const failed = await f.run({ requestBudget }, f.next(first, "界".repeat(34_000)));
+		expect(failed).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringContaining(REQUEST_SIZE_EXCEEDED),
+		});
+		expect(requestBudget).toMatchObject({ httpOnly: false, rejected: { incremental: true } });
+		expect(requestBudget.rejected?.bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 1, http: 0 });
+		expectText(await f.run({ requestBudget: { httpOnly: false } }, f.next(first, "Shortened suffix")), "WS");
+		expect(f.chain()).toEqual(["full:1", "resp_1:1"]);
+		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });
+	});
+
+	it("lets a negotiated socket accept an oversized continuation and reports its raw bytes", async () => {
+		const f = endpoint(undefined, { perMessageDeflate: true });
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const first = await f.run({ requestBudget });
+		// The input stays above the target even with deflate. The server, not
+		// an estimate, decides whether to accept the oversized continuation.
+		const data = Buffer.alloc(120_000);
+		let seed = 1;
+		for (let i = 0; i < data.length; i++) {
+			seed = Math.imul(seed, 1664525) + 1013904223;
+			data[i] = seed >>> 24;
+		}
+		const onSseEvent = mock(() => {});
+		expectText(await f.run({ requestBudget, onSseEvent }, f.next(first, data.toString("base64"))), "WS");
+		const bytes = Buffer.byteLength(JSON.stringify(f.requests[1]?.body));
+		expect(bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
+		expect(onSseEvent).toHaveBeenCalledWith(
+			expect.objectContaining({ webSocketRequest: { bytes, compression: "permessage-deflate" } }),
+			f.model,
+		);
+		expect(f.chain()).toEqual(["full:1", "resp_1:1"]);
+		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });
+		expect(requestBudget.rejected).toBeUndefined();
+	});
+
+	it.each([
+		["1009 close", (socket: ResponsesSocket) => socket.close(1009, "Message too big"), true],
+		["close without a code", (socket: ResponsesSocket) => socket.terminate(), true],
+		["413", [errorFrame("payload_too_large", "Request body too large", {}, 413)], true],
+		["size-related 403", [errorFrame("request_body_too_large", "Rejected by proxy", {}, 403)], true],
+		["auth 403", [errorFrame("forbidden", "Forbidden", {}, 403)], false],
+		["rate limit", [errorFrame("rate_limit_exceeded", "Slow down", {}, 429)], false],
+		[
+			"413 after acceptance",
+			[
+				{ type: "response.created", response: { id: "accepted" } },
+				errorFrame(undefined, "Request body too large", {}, 413),
+			],
+			false,
+		],
+		[
+			"413 after output",
+			[
+				...textEvents("PARTIAL", "resp_partial").slice(0, 4),
+				errorFrame(undefined, "Request body too large", {}, 413),
+			],
+			false,
+		],
+	] satisfies Array<[string, Answer, boolean]>)(
+		"does not send a full replay when an oversized append meets %s",
+		async (name, answer, remote) => {
+			const f = endpoint(script("FIRST", answer, "SHORTER"), { perMessageDeflate: true });
+			const requestBudget: RequestBudget = { httpOnly: false };
+			const first = await f.run({ requestBudget });
+			const result = await f.run({ requestBudget }, f.next(first, "界".repeat(34_000)));
+			expect(result.stopReason).toBe("error");
+			const bytes = Buffer.byteLength(JSON.stringify(f.requests[1]?.body));
+			expect(requestBudget.rejected).toEqual(remote ? { bytes, incremental: true, remote: true } : undefined);
+			expect(f.chain()).toEqual(["full:1", "resp_1:1"]);
+			expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });
+			if (name === "413") {
+				expectText(await f.run({ requestBudget: { httpOnly: false } }, f.next(first, "Shorter")), "SHORTER");
+				expect(f.counts()).toEqual({ ws: 3, upgrades: 1, http: 0 });
+				expect(f.chain()).toEqual(["full:1", "resp_1:1", "resp_1:1"]);
+			}
+		},
+	);
+
+	it("falls back to HTTP when a stale continuation would require an oversized full WebSocket replay", async () => {
+		const f = endpoint(script("FIRST", [STALE]), { perMessageDeflate: true });
+		const base: Context = { messages: [{ role: "user", content: "界".repeat(20_000), timestamp: 1 }] };
+		const first = await f.run({ requestBudget: { httpOnly: false } }, base);
+		expectText(first, "FIRST");
+		const requestBudget: RequestBudget = { httpOnly: false };
+		expectText(await f.run({ requestBudget }, f.next(first, "字".repeat(20_000), base)), "HTTP");
+		expect(requestBudget.httpOnly).toBe(true);
+		expect(f.chain()).toEqual(["full:1", "resp_1:1"]);
+		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 1 });
+	});
+
 	it.each(localRejections)("settles %s locally", async (_name, extra, stopReason, message, upgrades) => {
 		const f = endpoint();
 		let payloadCalls = 0;

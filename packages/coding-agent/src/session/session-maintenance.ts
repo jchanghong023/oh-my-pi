@@ -73,6 +73,7 @@ import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolveCacheAffinitySessionId } from "@oh-my-pi/pi-ai/utils";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import {
@@ -578,6 +579,7 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	compressMessages?: SummaryOptions["compressMessages"];
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -667,7 +669,7 @@ export interface SessionMaintenanceHost {
 	resetAdvisorRuntimes(reason?: string, options?: { compacted?: boolean }): void;
 	/** Re-aligns advisors after an in-place prune their own contexts already cover (no re-prime). */
 	rebaseAdvisorPrefix(reason: string): void;
-	rebaseAfterCompaction(): void;
+	rebaseAfterCompaction(committed?: boolean): void;
 	shakeAnchorSnapshot(
 		assistant: AssistantMessage,
 		tokensRemoved: number,
@@ -3594,7 +3596,7 @@ export class SessionMaintenance {
 			}
 		}
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.rebaseAfterCompaction();
+		this.#host.rebaseAfterCompaction(true);
 		// Compaction discarded the conversation history that carried the approved
 		// plan reference. Clear the sent-flag so #buildPlanReferenceMessage re-reads
 		// the plan from disk and re-injects it on the next turn (issue #1246).
@@ -5238,7 +5240,14 @@ export class SessionMaintenance {
 		convertToLlm: SummaryOptions["convertToLlm"],
 		telemetry: SummaryOptions["telemetry"],
 	): SummaryOptions {
+		const preferWebsockets = this.#host.preferWebsockets(candidate);
+		const requestBudget = this.#host.settings.maxContext ? { httpOnly: preferWebsockets === false } : undefined;
 		return {
+			...(requestBudget && {
+				requestBudget,
+				fetch: transportFetch(candidate, undefined, undefined, undefined, requestBudget),
+				compressMessages: this.#host.compressMessages,
+			}),
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
 			buildProviderContext: (summarized, retained, signal, model) =>
@@ -5267,7 +5276,7 @@ export class SessionMaintenance {
 				cacheRetention: configuredCacheRetention(this.#host.settings),
 			}),
 			providerSessionState: this.#host.providerSessionState,
-			preferWebsockets: this.#host.preferWebsockets(candidate),
+			preferWebsockets,
 			textVerbosity: this.#host.conversationTextVerbosity?.(candidate) ?? cfgTextVerbosity.get(this.#host.settings),
 			codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 		};
@@ -6413,7 +6422,7 @@ export class SessionMaintenance {
 		this.#failedSpeculations = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.rebaseAfterCompaction();
+		this.#host.rebaseAfterCompaction(true);
 		// Same post-rewrite bookkeeping as the regular compaction append: the
 		// rebuilt context no longer carries the transient plan reference (#1246),
 		// and advisor cursors / todo phases were derived from the replaced

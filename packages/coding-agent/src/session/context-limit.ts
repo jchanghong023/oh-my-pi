@@ -13,7 +13,7 @@ export const NO_CONTEXT_ROOM = "--max-context: not enough room for instructions,
 interface ReducedHistory {
 	source: Message[];
 	sent: Message[];
-	notice: Message;
+	notice?: Message;
 }
 
 /** One session, not one model. Only the wire projection is shortened. */
@@ -21,13 +21,21 @@ export class ContextLimit {
 	failures = 0;
 	lastFailure?: string;
 	compactionFailed = false;
+	httpOnly = false;
 	#accepted?: ReducedHistory;
 	#pending?: ReducedHistory;
 
 	constructor(readonly ceiling: number) {}
 
 	clearHistory(): void {
+		this.httpOnly = false;
 		this.#accepted = this.#pending = undefined;
+	}
+
+	/** Commit only on a successful assistant turn, just like a token-budget reduction. */
+	stageRequest(source: Message[], sent: Message[]): void {
+		const notice = this.#pending?.notice ?? this.#accepted?.notice;
+		this.#pending = { source: source.slice(), sent, notice: notice && sent.includes(notice) ? notice : undefined };
 	}
 
 	accept(): void {

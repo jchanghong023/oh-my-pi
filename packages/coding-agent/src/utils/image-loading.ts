@@ -14,7 +14,7 @@ import { $which, isRecord, logger, readImageMetadata } from "@oh-my-pi/pi-utils"
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { noteBlobSourceFile } from "../session/blob-store";
 import { resolveReadPath } from "../tools/path-utils";
-import { fitImage, formatDimensionNote, type ImageResizeOptions, resizeImage } from "./image-resize";
+import { formatDimensionNote, type ImageResizeOptions, resizeImage } from "./image-resize";
 import { decodeStillImageJpeg, VideoError } from "./video";
 
 /** Largest edge rasterized from SVG before it enters the image pipeline. */
@@ -73,30 +73,72 @@ function modelBoundaryImageCacheKey(image: ImageContent, resize: ImageResizeOpti
 	return `${resizeKey}:${image.mimeType}:${image.data.length}:${image.data.slice(0, 32)}:${image.data.slice(-32)}:${String(Bun.hash(image.data))}`;
 }
 
-/** Per-image wire limit for --max-context. Include the data URL prefix and round down to whole base64 groups. */
-export const IMAGE_WIRE_LIMIT = 50_000;
-const MAX_IMAGE_BYTES = Math.floor((IMAGE_WIRE_LIMIT - 1 - "data:image/jpeg;base64,".length) / 4) * 3;
+/** Base64 image bytes including the data URL header used by URL-based APIs. */
+export function inlineImageWireBytes(image: Pick<ImageContent, "data" | "mimeType">): number {
+	return "data:;base64,".length + image.mimeType.length + image.data.length;
+}
 
-export async function fitBoundedImage(image: ImageContent, model: Model): Promise<ImageContent> {
-	if (image.data.length + `data:${image.mimeType};base64,`.length < IMAGE_WIRE_LIMIT) return image;
+/** Fits a single share of the caller's request budget, or returns null if no image fits. */
+export async function fitBoundedImage(
+	image: ImageContent,
+	model: Model,
+	wireBytes: number,
+): Promise<ImageContent | null> {
+	if (inlineImageWireBytes(image) <= wireBytes) return image;
+	const maxBytes = Math.floor((wireBytes - "data:image/jpeg;base64,".length) / 4) * 3;
+	// A PNG needs at least a signature, IHDR, IDAT, and IEND; WebP also has a fixed container overhead.
+	if (maxBytes < 32) return null;
 
-	const excludeWebP = modelLacksWebpSupport(model);
-	const key = `bounded:${excludeWebP}:${modelBoundaryImageCacheKey(image, undefined)}`;
+	const excludeWebP = modelLacksWebpSupport(model) || /^(?:1|true)$/i.test(Bun.env.OMP_NO_WEBP ?? "");
+	const resize = {
+		maxBytes,
+		maxWidth: Infinity,
+		maxHeight: Infinity,
+		minDimension: 0,
+		excludeWebP,
+	} satisfies ImageResizeOptions;
+	const key = `bounded:${wireBytes}:${excludeWebP}:${modelBoundaryImageCacheKey(image, resize)}`;
 	let payload = modelBoundaryImageCache.get(key);
-	if (!payload) {
-		const resized = await resizeImage(image, { maxBytes: MAX_IMAGE_BYTES, excludeWebP: excludeWebP || undefined });
-		// resizeImage is best-effort: it can return an oversized candidate or the original.
-		const fitted =
-			resized.buffer.length <= MAX_IMAGE_BYTES
-				? resized
-				: (await fitImage(image, { maxSide: 320, minSide: 200, maxBytes: MAX_IMAGE_BYTES })).image;
-		payload = { data: fitted.data, mimeType: fitted.mimeType };
-		if (payload.data.length + `data:${payload.mimeType};base64,`.length >= IMAGE_WIRE_LIMIT) {
-			throw new Error(`--max-context: encoded image must be smaller than ${IMAGE_WIRE_LIMIT} bytes`);
-		}
+	if (payload === undefined) {
+		payload = await resizeBoundedImage(image, resize, wireBytes);
 		modelBoundaryImageCache.set(key, payload);
 	}
-	return { ...image, ...payload };
+	return payload ? { ...image, ...payload } : null;
+}
+
+async function resizeBoundedImage(
+	image: ImageContent,
+	resize: ImageResizeOptions & { maxBytes: number },
+	wireBytes: number,
+): Promise<NormalizedImagePayload | null> {
+	try {
+		const resized = await resizeImage(image, resize);
+		if (resized.decodeFailed) return null;
+		if ("data:;base64,".length + resized.mimeType.length + 4 * Math.ceil(resized.buffer.length / 3) <= wireBytes) {
+			return { data: resized.data, mimeType: resized.mimeType };
+		}
+		// The general-purpose resize stops its dimension ladder at 100 px. Continue
+		// below that when necessary, keeping the aspect ratio and never growing an edge.
+		let side = Math.max(resized.width, resized.height);
+		let size = resized.buffer.length;
+		const pngBytes = Math.floor((wireBytes - "data:image/png;base64,".length) / 4) * 3;
+		for (;;) {
+			side = Math.max(1, Math.floor(side * Math.min(0.75, Math.sqrt(pngBytes / size))));
+			const downscaled = () =>
+				new Bun.Image(resized.buffer).resize(side, side, { fit: "inside", withoutEnlargement: true });
+			const png = await downscaled().png().bytes();
+			if (png.length <= pngBytes) return { data: png.toBase64(), mimeType: "image/png" };
+			size = png.length;
+			if (!resize.excludeWebP) {
+				const webp = await downscaled().webp({ quality: 40 }).bytes();
+				if (webp.length <= resize.maxBytes) return { data: webp.toBase64(), mimeType: "image/webp" };
+				size = Math.min(size, webp.length);
+			}
+			if (side === 1) return null;
+		}
+	} catch {
+		return null; // No decodable encoding for this model and budget.
+	}
 }
 
 async function memoizedStbImageNormalization(

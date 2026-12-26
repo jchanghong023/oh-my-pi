@@ -375,7 +375,9 @@ describe("ModelHub", () => {
 		});
 
 		test("separates chat and kind roles and filters role tabs", () => {
-			const settings = { modelRoles: { default: "test/chat-model", image: "test/image-model" } };
+			const settings = {
+				modelRoles: { default: "test/chat-model", compress: "test/chat-model", image: "test/image-model" },
+			};
 			const { hub } = createHub([CHAT, IMAGE], { scoped: true, settings });
 			press(hub, UP);
 			const frame = lines(hub);
@@ -386,9 +388,9 @@ describe("ModelHub", () => {
 			expect(frame.slice(chatIndex + 1, kindIndex).some(line => line.includes("─"))).toBe(true);
 
 			press(hub, ALT_RIGHT);
-			expectText(screen(hub), ["DEFAULT"], ["IMAGE"]);
+			expectText(screen(hub), ["DEFAULT", "COMPRESS"], ["IMAGE"]);
 			press(hub, OPTION_RIGHT_MAC);
-			expectText(screen(hub), ["IMAGE"], ["DEFAULT"]);
+			expectText(screen(hub), ["IMAGE"], ["DEFAULT", "COMPRESS"]);
 		});
 
 		test.each([

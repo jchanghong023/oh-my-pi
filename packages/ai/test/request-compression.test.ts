@@ -1,10 +1,18 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { AnthropicMessagesClient } from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import { wrapFetchForCopilotFallback } from "@oh-my-pi/pi-ai/providers/github-copilot-headers";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import {
+	isHttpSizeRefusal,
+	type RequestCompressionDiagnostics,
 	resetRequestCompressionForTesting,
 	wrapFetchForRequestCompression,
 } from "@oh-my-pi/pi-ai/utils/request-compression";
+import { transportFetch, withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { Api } from "@oh-my-pi/pi-catalog/types";
+import { COPILOT_CHAT_INTEGRATION_ID } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { fetchWithRetry } from "@oh-my-pi/pi-utils";
 import { testModel } from "./helpers/uai7";
 
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages?beta=true";
@@ -61,6 +69,241 @@ const proxyPage = (status: number) =>
 	});
 
 afterEach(() => resetRequestCompressionForTesting());
+
+describe("bounded HTTP transport", () => {
+	const large = "中".repeat(40_000);
+	const go = model("opencode-go", "openai-completions", "https://opencode.ai/zen/go/v1");
+	const goUrl = `${go.baseUrl}/chat/completions`;
+	const encoding = (call: Captured) => new Headers(call.headers as Record<string, string>).get("content-encoding");
+
+	it("admits the exact UTF-8 limit and refuses an extra byte without retrying or dispatching", async () => {
+		const { calls, fetch } = captureFetch([]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = withTransportFetch(go, { fetch, requestBudget: budget }).fetch;
+		const body = "中".repeat(33_333) + "a";
+		await bounded(goUrl, { method: "POST", body });
+		let retries = 0;
+		await expect(
+			fetchWithRetry(goUrl, {
+				fetch: bounded,
+				method: "POST",
+				body: `${body}b`,
+				defaultDelayMs: 0,
+				onRetry: () => retries++,
+			}),
+		).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
+		expect(budget.rejected).toEqual({ bytes: REQUEST_BODY_LIMIT + 1, incremental: false });
+		await expect(bounded(new Request(goUrl, { method: "POST", body: `${body}b` }))).rejects.toThrow(
+			REQUEST_SIZE_EXCEEDED,
+		);
+		expect(retries).toBe(0);
+		expect(calls.map(call => call.body)).toEqual([body]);
+	});
+
+	it("checks compressed upload bytes and refuses oversized raw fallback before dispatch", async () => {
+		const { calls, fetch } = captureFetch([Response.json({}), anthropicRejection()]);
+		const budget: RequestBudget = { httpOnly: false };
+		const diagnostics: RequestCompressionDiagnostics = {};
+		const bounded = transportFetch(anthropic, fetch, undefined, undefined, budget);
+		const wrapped = wrapFetchForRequestCompression(bounded, anthropic, diagnostics);
+		const request = { ...post({ "Content-Length": String(Buffer.byteLength(large)) }), body: large };
+		expect((await wrapped(ANTHROPIC_URL, request)).ok).toBe(true);
+		expect(diagnostics.compression?.level).toBe(9);
+		expect(diagnostics.compression?.compressedBytes).toBeLessThanOrEqual(REQUEST_BODY_LIMIT);
+		expect(new Headers(calls[0].headers as Record<string, string>).has("content-length")).toBe(false);
+		await expect(wrapped(ANTHROPIC_URL, request)).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
+		expect(calls.map(encoding)).toEqual(["gzip", "gzip"]);
+		expect(decode(calls[1].body, Bun.gunzipSync)).toBe(large);
+		expect(budget.rejected).toEqual({ bytes: Buffer.byteLength(large), incremental: false });
+	});
+
+	it("uses another supported encoding before refusing an oversized raw fallback", async () => {
+		const { calls, fetch } = captureFetch([copilotRejection()]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(copilot, fetch, undefined, undefined, budget);
+		const response = await bounded(COPILOT_URL, { ...post(), body: large });
+		expect(response.ok).toBe(true);
+		await bounded(COPILOT_URL, { ...post(), body: large });
+		expect(calls.map(encoding)).toEqual(["zstd", "gzip", "gzip"]);
+		expect(decode(calls[1].body, Bun.gunzipSync)).toBe(large);
+		expect(budget.rejected).toBeUndefined();
+	});
+
+	it("records an HTTP 413 on a compressed upload using the original byte count", async () => {
+		const error = { error: { message: "upload rejected" } };
+		const refusal = Response.json(error, { status: 413 });
+		const { calls, fetch } = captureFetch([refusal]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(copilot, fetch, undefined, undefined, budget);
+
+		const response = await bounded(COPILOT_URL, { ...post(), body: large });
+
+		expect(calls.map(encoding)).toEqual(["zstd"]);
+		expect(response).toBe(refusal);
+		expect(isHttpSizeRefusal(response)).toBe(true);
+		expect(await response.json()).toEqual(error);
+		expect(budget.rejected).toEqual({ bytes: Buffer.byteLength(large), incremental: false, remote: true });
+	});
+
+	it("does not repeat a rejected Anthropic upload even when a gateway adds x-should-retry", async () => {
+		const refusal = new Response("payload too large", {
+			status: 413,
+			headers: { "x-should-retry": "true", "retry-after-ms": "1" },
+		});
+		const { calls, fetch } = captureFetch([refusal]);
+		const client = new AnthropicMessagesClient({
+			apiKey: "test",
+			maxRetries: 1,
+			fetch: transportFetch(anthropic, fetch, undefined, undefined, { httpOnly: false }),
+		});
+		const request = client.messages.create({
+			model: anthropic.id,
+			max_tokens: 64,
+			messages: [{ role: "user", content: large }],
+			stream: true,
+		});
+		await expect(request.asResponse()).rejects.toMatchObject({ status: 413 });
+		expect(calls).toHaveLength(1);
+	});
+
+	it("records an HTTP 413 on a plain upload even with no refusal body", async () => {
+		const refusal = new Response(null, { status: 413 });
+		const { calls, fetch } = captureFetch([refusal]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(go, fetch, undefined, undefined, budget);
+		const body = new Blob(["中"]);
+
+		expect(await bounded(goUrl, { method: "POST", body })).toBe(refusal);
+		expect(calls.map(encoding)).toEqual([null]);
+		expect(budget.rejected).toEqual({ bytes: body.size, incremental: false, remote: true });
+	});
+
+	it.each(["<html><title>Forbidden</title><body>Request blocked</body></html>", "Forbidden", null])(
+		"surfaces a large gateway 403 (%j) without retrying another encoding or Copilot identity",
+		async gateway => {
+			const { calls, fetch } = captureFetch([new Response(gateway, { status: 403 })]);
+			const budget: RequestBudget = { httpOnly: false };
+			const bounded = transportFetch(copilot, fetch, undefined, undefined, budget);
+			const send = wrapFetchForCopilotFallback(bounded, true);
+
+			const response = await send(COPILOT_URL, {
+				...post({ "Content-Type": "application/json", "Copilot-Integration-Id": COPILOT_CHAT_INTEGRATION_ID }),
+				body: large,
+			});
+
+			expect(calls.map(encoding)).toEqual(["zstd"]);
+			expect(response.status).toBe(403);
+			expect(isHttpSizeRefusal(response)).toBe(true);
+			expect(await response.text()).toBe(gateway ?? "");
+			expect(budget.rejected).toEqual({ bytes: Buffer.byteLength(large), incremental: false, remote: true });
+		},
+	);
+
+	it("records a gateway 403 for a plain upload near the wire limit", async () => {
+		const gateway = "<html><title>Forbidden</title></html>";
+		const { calls, fetch } = captureFetch([new Response(gateway, { status: 403 })]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(go, fetch, undefined, undefined, budget);
+		const body = "a".repeat(REQUEST_BODY_LIMIT - 1);
+
+		const response = await bounded(goUrl, { method: "POST", body });
+
+		expect(calls.map(encoding)).toEqual([null]);
+		expect(response.status).toBe(403);
+		expect(await response.text()).toBe(gateway);
+		expect(budget.rejected).toEqual({ bytes: body.length, incremental: false, remote: true });
+	});
+
+	it.each<[number, string]>([
+		[403, "<html><title>Access Denied</title></html>"],
+		[403, '{"error":"Your workspace does not have permission for this model"}'],
+		[407, "<html>Proxy Authentication Required</html>"],
+		[429, "<html>Too Many Requests</html>"],
+	])("does not treat unrelated HTTP %i as a large-upload refusal", async (status, error) => {
+		const { calls, fetch } = captureFetch([new Response(error, { status })]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(copilot, fetch, undefined, undefined, budget);
+
+		const response = await bounded(COPILOT_URL, { ...post(), body: large });
+
+		expect(calls.map(encoding)).toEqual(["zstd"]);
+		expect(response.status).toBe(status);
+		expect(isHttpSizeRefusal(response)).toBe(false);
+		expect(await response.text()).toBe(error);
+		expect(budget.rejected).toBeUndefined();
+	});
+
+	it("still negotiates another encoding for an encoding-specific gateway 403", async () => {
+		const refusal = new Response("<html>Unsupported Content-Encoding: zstd</html>", { status: 403 });
+		const { calls, fetch } = captureFetch([refusal]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(copilot, fetch, undefined, undefined, budget);
+
+		expect((await bounded(COPILOT_URL, { ...post(), body: large })).ok).toBe(true);
+		expect(calls.map(encoding)).toEqual(["zstd", "gzip"]);
+		expect(budget.rejected).toBeUndefined();
+	});
+
+	it("does not treat a small compressed gateway 403 as a size refusal", async () => {
+		const { calls, fetch } = captureFetch([proxyPage(403), proxyPage(403)]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(anthropic, fetch, undefined, undefined, budget);
+
+		expect((await bounded(ANTHROPIC_URL, post())).status).toBe(403);
+		expect(calls.map(encoding)).toEqual(["gzip", null]);
+		expect(budget.rejected).toBeUndefined();
+	});
+
+	it("retains the normal raw resend on a large gateway 403 without a budget", async () => {
+		const { calls, fetch } = captureFetch([proxyPage(403)]);
+		const direct = transportFetch(anthropic, fetch);
+		const unbounded = wrapFetchForRequestCompression(direct, anthropic);
+
+		expect((await unbounded(ANTHROPIC_URL, { ...post(), body: large })).ok).toBe(true);
+		expect(calls.map(encoding)).toEqual(["gzip", null]);
+		expect(calls[1].body).toBe(large);
+	});
+
+	it("never dispatches a body that remains oversized after compression", async () => {
+		const { calls, fetch } = captureFetch([]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(anthropic, fetch, undefined, undefined, budget);
+		const body = new Uint8Array(2 * REQUEST_BODY_LIMIT);
+		let state = 0x12345678;
+		for (let i = 0; i < body.length; i++) {
+			state ^= state << 13;
+			state ^= state >>> 17;
+			state ^= state << 5;
+			body[i] = state;
+		}
+		await expect(bounded(ANTHROPIC_URL, { method: "POST", body })).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
+		expect(calls).toHaveLength(0);
+		expect(budget.rejected).toEqual({ bytes: body.byteLength, incremental: false });
+	});
+
+	it("does not recompress a valid raw fallback in a nested compression wrapper", async () => {
+		const { calls, fetch } = captureFetch([anthropicRejection()]);
+		const nested = wrapFetchForRequestCompression(fetch, anthropic);
+		const bounded = withTransportFetch(anthropic, { fetch: nested }, { httpOnly: false });
+		const response = await bounded.fetch(ANTHROPIC_URL, post());
+		expect(response.ok).toBe(true);
+		expect(calls.map(encoding)).toEqual(["gzip", null]);
+		expect(calls[1].body).toBe(LARGE_BODY);
+	});
+
+	it("retains the cap while rerouting an already wrapped free model to its serving endpoint", async () => {
+		const { calls, fetch } = captureFetch([]);
+		const free = model("jch", "openai-completions", "https://virtual.invalid");
+		const stale: RequestBudget = { httpOnly: false };
+		const budget: RequestBudget = { httpOnly: false };
+		const wrapped = withTransportFetch(free, { fetch, requestBudget: stale });
+		const routed = withTransportFetch(go, wrapped, budget);
+		await expect(routed.fetch(goUrl, { ...post(), body: large })).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
+		expect(calls).toHaveLength(0);
+		expect(stale.rejected).toBeUndefined();
+		expect(budget.rejected).toEqual({ bytes: Buffer.byteLength(large), incremental: false });
+	});
+});
 
 describe("wrapFetchForRequestCompression", () => {
 	it("gzips large bodies to the official Anthropic API without disturbing other headers", async () => {

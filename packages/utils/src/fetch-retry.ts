@@ -406,6 +406,9 @@ export interface FetchWithRetryOptions extends RequestInit {
 const DEFAULT_MAX_DELAY_MS = 60_000;
 const DEFAULT_MAX_ATTEMPTS = 5;
 
+/** Local dispatch refusal: repeating the same request cannot succeed. */
+export class NonRetryableFetchError extends Error {}
+
 /**
  * Fetch with bounded retries and sensible defaults. Retries on any
  * `isRetryableStatus` (5xx, 408, 429) and on transient network errors. Server
@@ -453,6 +456,7 @@ export async function fetchWithRetry(
 			response = await fetchImpl(requestUrl, init);
 		} catch (error) {
 			if (signal?.aborted) throw new Error("Request was aborted");
+			if (error instanceof NonRetryableFetchError) throw error;
 			const wrapped = wrapNetworkError(error);
 			if (attempt + 1 >= maxAttempts) throw wrapped;
 			const delayMs = resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs);
@@ -645,6 +649,7 @@ const VALIDATION_MESSAGE_PATTERN =
  * and validation-shaped messages short-circuit to `false`.
  */
 export function isRetryableError(error: unknown): boolean {
+	if (error instanceof NonRetryableFetchError) return false;
 	const info = error as { message?: string; name?: string } | null;
 	const message = info?.message ?? "";
 	const name = info?.name ?? "";

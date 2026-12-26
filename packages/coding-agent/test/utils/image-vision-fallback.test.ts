@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Api, Context, completeSimple, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type { ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -11,6 +12,7 @@ import {
 	describeAttachedImagesForTextModel,
 	ImageDescriptions,
 } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../helpers/ucodingagen14";
 
@@ -126,6 +128,35 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(block!.text).toMatch(/^<image path="local:\/\/[^"]+\.png">\nA man holding a red balloon\.\n<\/image>$/);
 		expect(stub.calls).toHaveLength(1);
 		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);
+	});
+
+	it("fits an image only after the bounded request is refused and retains the saved original", async () => {
+		const original = image(encodeRawPng(new Uint8Array(200 * 200 * 3), 200, 200, 3, 0).toBase64());
+		const settings = Settings.isolated();
+		settings.maxContext = 30_000;
+		const calls: string[] = [];
+		const complete = (async (_model, context, options) => {
+			const message = context.messages[0];
+			const input = message && Array.isArray(message.content) ? message.content[0] : undefined;
+			if (input?.type !== "image") throw new Error("expected an image in the vision request");
+			calls.push(input.data);
+			const bytes = Buffer.byteLength(JSON.stringify(context));
+			if (bytes > REQUEST_BODY_LIMIT && options?.requestBudget) {
+				options.requestBudget.rejected = { bytes, incremental: false };
+				return assistantMessage([], { stopReason: "error", errorMessage: REQUEST_SIZE_EXCEEDED });
+			}
+			return assistantMessage([{ type: "text", text: "A black square." }]);
+		}) satisfies typeof completeSimple;
+
+		const [block] = await describeAttachedImagesForTextModel(
+			[original],
+			makeDeps([textModel, visionModel], complete, settings),
+		);
+		expect(calls).toHaveLength(2);
+		expect(calls[0]).toBe(original.data);
+		expect((await new Bun.Image(Buffer.from(calls[1]!, "base64")).metadata()).width).toBe(200);
+		expect(block!.text).toContain("A black square.");
+		expect(await savedImage(block!.text)).toBe(original.data);
 	});
 
 	it("counts each description against the session's cost cap and describes nothing at it", async () => {

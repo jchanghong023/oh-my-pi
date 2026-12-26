@@ -1,7 +1,8 @@
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
+import { type Api, type AssistantMessage, completeSimple, type Context, type Model, type Usage } from "@oh-my-pi/pi-ai";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -14,10 +15,11 @@ import {
 } from "../config/model-resolver";
 import imageQuestionSystemPromptTemplate from "../prompts/tools/image-question-system.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
+import { completeBoundedImageRequest } from "../session/provider-image-budget";
 import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
-import { fitBoundedImage, type LoadedImageInput } from "./image-loading";
+import type { LoadedImageInput } from "./image-loading";
 
 import { cfgImagesBlockImages } from "../modes/settings";
 import { cfgImagesQuestionRouting, cfgImagesQuestionTimeoutMs } from "../tools/settings";
@@ -175,29 +177,31 @@ export async function askImageQuestion(
 	let response: AssistantMessage;
 	try {
 		const input = { type: "image" as const, data: image.data, mimeType: image.mimeType };
-		response = await instrumentedCompleteSimple(
-			model,
-			{
-				systemPrompt: [prompt.render(imageQuestionSystemPromptTemplate)],
-				messages: [
-					{
-						role: "user",
-						content: [
-							session.settings.maxContext ? await fitBoundedImage(input, model) : input,
-							{ type: "text", text: question },
-						],
-						timestamp: Date.now(),
-					},
-				],
-			},
-			{
-				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
-				signal: effectiveSignal,
-				reasoning,
-				...(session.settings.maxContext && { codexSocketErrorFallback: true }),
-			},
-			{ telemetry, oneshotKind: "image_question", completeImpl },
-		);
+		const context: Context = {
+			systemPrompt: [prompt.render(imageQuestionSystemPromptTemplate)],
+			messages: [
+				{
+					role: "user",
+					content: [input, { type: "text", text: question }],
+					timestamp: Date.now(),
+				},
+			],
+		};
+		const send = (outgoing: Context, requestBudget?: RequestBudget) =>
+			instrumentedCompleteSimple(
+				model,
+				outgoing,
+				{
+					apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
+					signal: effectiveSignal,
+					reasoning,
+					...(requestBudget && { requestBudget, codexSocketErrorFallback: true }),
+				},
+				{ telemetry, oneshotKind: "image_question", completeImpl },
+			);
+		response = await (session.settings.maxContext
+			? completeBoundedImageRequest(model, context, send)
+			: send(context));
 		session.costGate?.record(response.usage.cost.total);
 		journal?.(response, question);
 	} catch (error) {

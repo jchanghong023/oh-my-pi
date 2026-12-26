@@ -1,6 +1,7 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { ConfigurationError } from "../error";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
@@ -17,7 +18,8 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 import type { Api, FetchImpl, Model } from "../types";
 import { requestBodySizes } from "./provider-response";
 import { getProxyForProvider, withProxyInit } from "./proxy";
-import { hasContentEncoding } from "./request-compression";
+import { rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "./request-budget";
+import { hasContentEncoding, wrapFetchForRequestCompression } from "./request-compression";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
 
@@ -49,7 +51,43 @@ function deltaTunnelUrl(model: Model<Api>): string | undefined {
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
-type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
+type TransportFetch = FetchImpl & {
+	[TRANSPORT_FETCH]?: {
+		model: Model<Api>;
+		source?: FetchImpl;
+		beforeDispatch?: () => void;
+		budget?: RequestBudget;
+	};
+};
+
+/** Check the bytes selected for HTTP, including an uncompressed resend. */
+function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
+	const bounded: FetchImpl = async (input, init) => {
+		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+		signal?.throwIfAborted();
+		const body = init?.body;
+		let bytes: number;
+		if (typeof body === "string") bytes = Buffer.byteLength(body);
+		else if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) bytes = body.byteLength;
+		else if (body instanceof Blob) bytes = body.size;
+		else if (body != null || (input instanceof Request && input.body)) {
+			// Preserve native serialization (for example, a multipart boundary) while
+			// retaining at most the budget, even for a streaming body.
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			const data = await readBoundedBody(request, REQUEST_BODY_LIMIT, { signal: request.signal });
+			if (data?.truncated) rejectOversize(budget, REQUEST_BODY_LIMIT + 1, false);
+			return send(request, {
+				...init,
+				headers: request.headers,
+				body: data?.bytes as Uint8Array<ArrayBuffer> | undefined,
+			});
+		} else return send(input, init);
+		if (bytes > REQUEST_BODY_LIMIT) rejectOversize(budget, bytes, false);
+		return send(input, init);
+	};
+	if (send.preconnect) bounded.preconnect = send.preconnect;
+	return bounded;
+}
 
 /**
  * The one fetch every inference request goes through. Per call it applies, in
@@ -64,9 +102,10 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  *
  * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
  * the provider's inference POSTs through its WebSocket delta tunnel when it has
- * one ({@link deltaTunnelUrl}); without it no socket is ever opened.
+ * one ({@link deltaTunnelUrl}); budgeted turns skip this optional tunnel.
  *
- * Idempotent: the built fetch is stamped and returned as-is on later passes.
+ * Idempotent: the built fetch is stamped and returned as-is on later passes
+ * for the same budget and route.
  * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
  * on auth retries, so without the stamp each entry point would add another
  * layer (three PI_REQ_DEBUG dumps for one request).
@@ -76,18 +115,36 @@ export function transportFetch(
 	fetchImpl: FetchImpl | undefined,
 	beforeDispatch?: () => void,
 	deltaTunnel?: { sessionId?: string },
+	budget?: RequestBudget,
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
-	if (given?.[TRANSPORT_FETCH]) return given;
+	const previous = given?.[TRANSPORT_FETCH];
+	if (given && previous) {
+		budget ??= previous.budget;
+		if (
+			!budget ||
+			(previous.budget === budget &&
+				previous.model.provider === model.provider &&
+				previous.model.api === model.api &&
+				previous.model.baseUrl === model.baseUrl &&
+				previous.model.id === model.id)
+		) {
+			return given;
+		}
+		// Rebuild around the original fetch: a virtual model may route to a
+		// different endpoint, and a stale inner budget must not receive refusals.
+		fetchImpl = previous.source;
+		beforeDispatch ??= previous.beforeDispatch;
+	}
 	const direct =
-		given ??
+		fetchImpl ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
 	const pinnedOrigin = model.provider === "company" ? new URL(model.baseUrl).origin : undefined;
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
 	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
-	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
+	const tunnelUrl = !budget && deltaTunnel ? deltaTunnelUrl(model) : undefined;
 	const base =
 		deltaTunnel && tunnelUrl
 			? lazyTunnelFetch(direct, {
@@ -121,16 +178,28 @@ export function transportFetch(
 		const response = await base(input, init);
 		const result = session ? await session.wrapResponse(response) : response;
 		const body = init?.body;
-		if (!tunnelUrl && (typeof body === "string" || ArrayBuffer.isView(body) || body instanceof ArrayBuffer)) {
-			const uploadBytes = typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
-			const encoded = hasContentEncoding(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-			requestBodySizes.set(result, { uploadBytes, originalBytes: encoded ? undefined : uploadBytes });
+		if (!tunnelUrl) {
+			const uploadBytes =
+				typeof body === "string"
+					? Buffer.byteLength(body)
+					: ArrayBuffer.isView(body) || body instanceof ArrayBuffer
+						? body.byteLength
+						: budget && body instanceof Blob
+							? body.size
+							: undefined;
+			if (uploadBytes !== undefined) {
+				const encoded = hasContentEncoding(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+				requestBodySizes.set(result, { uploadBytes, originalBytes: encoded ? undefined : uploadBytes });
+			}
 		}
 		return result;
 	};
 	if (base.preconnect) fetch.preconnect = base.preconnect;
-	fetch[TRANSPORT_FETCH] = true;
-	return fetch;
+	const result: TransportFetch = budget
+		? wrapFetchForRequestCompression(limitHttpBody(fetch, budget), model, undefined, budget)
+		: fetch;
+	result[TRANSPORT_FETCH] = { model, source: fetchImpl, beforeDispatch, budget };
+	return result;
 }
 
 const dispatchOrigins = new Map<string, string>();
@@ -168,15 +237,17 @@ export function resetDispatchOriginsForTesting(): void {
 }
 
 /** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
-	model: Model<Api>,
-	options: T,
-): T {
+export function withTransportFetch<
+	T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string; requestBudget?: RequestBudget },
+>(model: Model<Api>, options: T, budget?: RequestBudget): T {
+	budget ??= options.requestBudget ?? (options.fetch as TransportFetch | undefined)?.[TRANSPORT_FETCH]?.budget;
 	const fetch = transportFetch(
 		model,
 		options.fetch,
 		undefined,
 		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
+		budget,
 	);
-	return fetch === options.fetch ? options : { ...options, fetch };
+	if (fetch === options.fetch && budget === options.requestBudget) return options;
+	return budget ? { ...options, fetch, requestBudget: budget } : { ...options, fetch };
 }

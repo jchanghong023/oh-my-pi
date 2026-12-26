@@ -49,6 +49,7 @@ import { isExcludedFromContext } from "../message-context";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import type { AgentMessage } from "../types";
 import {
 	buildAnthropicCompactionInstructions,
@@ -715,6 +716,9 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
  * If previousSummary is provided, uses the update prompt to merge.
  */
 export interface SummaryOptions {
+	requestBudget?: RequestBudget;
+	/** Optional independent summary when the native route fails or its upload cannot fit. */
+	compressMessages?: (messages: Message[], signal?: AbortSignal) => Promise<string | undefined>;
 	promptOverride?: string;
 	extraContext?: string[];
 	/** Additional summary context fetched only when a compaction request consumes it. */
@@ -1113,6 +1117,7 @@ function completeSummaryPrompt(
 			initiatorOverride: options?.initiatorOverride,
 			metadata: options?.metadata,
 			fetch: options?.fetch,
+			...(options?.requestBudget && { requestBudget: options.requestBudget }),
 			sessionId: options?.sessionId,
 			promptCacheKey: options?.promptCacheKey,
 			cacheAffinitySessionId: options?.cacheAffinitySessionId,
@@ -1412,6 +1417,7 @@ async function generateShortSummary(
 					initiatorOverride: options?.initiatorOverride,
 					metadata: options?.metadata,
 					fetch: options?.fetch,
+					...(options?.requestBudget && { requestBudget: options.requestBudget }),
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
 					cacheAffinitySessionId: options?.cacheAffinitySessionId,
@@ -2332,6 +2338,7 @@ export async function compact(
 				key =>
 					requestCompactionV2Streaming(model, key, request, signal, {
 						fetch: summaryOptions.fetch,
+						requestBudget: summaryOptions.requestBudget,
 						providerSessionState: summaryOptions.providerSessionState,
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
@@ -2612,15 +2619,22 @@ export async function compact(
 		}
 	}
 
-	if (!usedRemoteCompaction && nativeCompactionFailure !== undefined && !summaryOptions.remoteEndpoint) {
-		throw new NativeCompactionError(nativeCompactionFailure.error, nativeCompactionFailure.transportRetried);
-	}
-	if (!usedRemoteCompaction && nativeSummary === undefined) await ensureExtraContext();
-
-	// Generate summaries (can be parallel if both needed) and merge into one
+	const compressHistory = async () => {
+		if (!summaryOptions.compressMessages || signal?.aborted) return undefined;
+		const previous = createPreviousSummaryMessage(undefined);
+		const history = previous
+			? [previous, ...messagesToSummarize, ...turnPrefixMessages]
+			: [...messagesToSummarize, ...turnPrefixMessages];
+		return summaryOptions.compressMessages((summaryOptions.convertToLlm ?? defaultConvertToLlm)(history), signal);
+	};
+	let fallbackSummary: string | undefined;
 	let summary: string;
-
-	if (nativeSummary !== undefined) {
+	if (!usedRemoteCompaction && nativeCompactionFailure !== undefined && !summaryOptions.remoteEndpoint) {
+		fallbackSummary = await compressHistory();
+		if (!fallbackSummary)
+			throw new NativeCompactionError(nativeCompactionFailure.error, nativeCompactionFailure.transportRetried);
+		summary = fallbackSummary;
+	} else if (nativeSummary !== undefined) {
 		// The API wrote a real summary; it is the entry text. The replayed
 		// block below stays verbatim so it matches the opaque state.
 		summary = nativeSummary;
@@ -2633,39 +2647,52 @@ export async function compact(
 		// locally then (see remotePreserveReusable).
 		const inputTokens = getCompactionV2PreserveData(preserveData)?.usedTokens ?? 0;
 		summary = formatRemoteCompactionSummary(inputTokens);
-	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
-		// Generate both summaries in parallel. The first failure aborts the other
-		// request with that failure as the reason, and compaction throws it only
-		// after both requests have stopped, so no summary request outlives the
-		// compaction that started it. The caller's signal, with its own reason,
-		// still reaches both requests.
-		const splitAbort = new AbortController();
-		const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
-		const requests = [
-			messagesToSummarize.length > 0 || previousSummaryForCompaction
-				? generateSummary(
-						messagesToSummarize,
-						model,
-						reserveTokens,
-						apiKey,
-						summarySignal,
-						customInstructions,
-						previousSummaryForCompaction,
-						summaryOptions,
-					)
-				: Promise.resolve("No prior history."),
-			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
-		] as const;
-		const [historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
-			splitAbort.abort(error);
-			await Promise.allSettled(requests);
-			throw error;
-		});
-		// Merge into single summary
-		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
-	} else if (messagesToSummarize.length > 0) {
-		// Generate history summary from messages to summarize
-		summary = await generateSummary(
+	} else {
+		await ensureExtraContext();
+		try {
+			summary = await summarizeLocally();
+		} catch (error) {
+			if (!summaryOptions.requestBudget?.rejected || signal?.aborted) throw error;
+			fallbackSummary = await compressHistory();
+			if (!fallbackSummary) throw error;
+			summary = fallbackSummary;
+		}
+	}
+
+	async function summarizeLocally(): Promise<string> {
+		if (isSplitTurn && turnPrefixMessages.length > 0) {
+			// Generate both summaries in parallel. The first failure aborts the other
+			// request with that failure as the reason, and compaction throws it only
+			// after both requests have stopped, so no summary request outlives the
+			// compaction that started it. The caller's signal, with its own reason,
+			// still reaches both requests.
+			const splitAbort = new AbortController();
+			const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
+			const requests = [
+				messagesToSummarize.length > 0 || previousSummaryForCompaction
+					? generateSummary(
+							messagesToSummarize,
+							model,
+							reserveTokens,
+							apiKey,
+							summarySignal,
+							customInstructions,
+							previousSummaryForCompaction,
+							summaryOptions,
+						)
+					: Promise.resolve("No prior history."),
+				generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
+			] as const;
+			const [historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
+				splitAbort.abort(error);
+				await Promise.allSettled(requests);
+				throw error;
+			});
+			// Merge into single summary
+			return `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
+		}
+		if (!messagesToSummarize.length) return previousSummaryForCompaction || "No prior history.";
+		return generateSummary(
 			messagesToSummarize,
 			model,
 			reserveTokens,
@@ -2675,17 +2702,13 @@ export async function compact(
 			previousSummaryForCompaction,
 			summaryOptions,
 		);
-	} else if (previousSummaryForCompaction) {
-		// No new messages to summarize, preserve previous summary
-		summary = previousSummaryForCompaction;
-	} else {
-		// No messages and no previous summary
-		summary = "No prior history.";
 	}
 
-	const shortSummary = usedRemoteCompaction
-		? "Remote compaction"
-		: await generateShortSummary(recentMessages, summary, model, reserveTokens, apiKey, signal, summaryOptions);
+	const shortSummary = fallbackSummary
+		? undefined
+		: usedRemoteCompaction
+			? "Remote compaction"
+			: await generateShortSummary(recentMessages, summary, model, reserveTokens, apiKey, signal, summaryOptions);
 
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = snapcompact.computeFileLists(fileOps);

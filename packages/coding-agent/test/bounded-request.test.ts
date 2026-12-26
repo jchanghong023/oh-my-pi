@@ -1,0 +1,179 @@
+import { describe, expect, test, vi } from "bun:test";
+import type { Context } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { streamBoundedRequest } from "@oh-my-pi/pi-coding-agent/session/bounded-request";
+import * as compressor from "@oh-my-pi/pi-coding-agent/session/compress-role";
+import { ContextLimit } from "@oh-my-pi/pi-coding-agent/session/context-limit";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import {
+	captureFetch,
+	CHATGPT_BACKEND,
+	createCodexTestModel,
+	installCodexTestHooks,
+	installScriptedWebSocket,
+	nextTurn,
+	replyWithAnswer,
+	wsSession,
+} from "../../ai/test/helpers/tai5";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
+
+const model = createCodexTestModel(CHATGPT_BACKEND);
+const large = " evidence".repeat(12_000);
+function prompt(text: string): Context {
+	return { messages: [{ role: "user", content: text, timestamp: 1 }] };
+}
+
+describe("bounded conversation transport", () => {
+	installCodexTestHooks();
+	test("reduces only an oversized append, keeps its socket, and reuses that exact prefix", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = Settings.isolated();
+		settings.maxContext = 200_000;
+		const session = await kit.start({ settings });
+		const send = createSettingsAwareStreamFn(settings);
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect(connection) {
+				connection.handshakeHeaders = { "sec-websocket-extensions": "" };
+			},
+		});
+		using socket = wsSession("bounded-append");
+		const { apiKey, sessionId, providerSessionState, fetch } = socket;
+		const options = { apiKey, sessionId, providerSessionState, fetch };
+		const limit = new ContextLimit(settings.maxContext);
+		const turn = async (context: Context) => {
+			const fitted = limit.fit(model, context, {}, session.agent.tokenizer, true);
+			const result = await streamBoundedRequest(
+				session,
+				limit,
+				model,
+				context.messages,
+				fitted,
+				options,
+				send,
+			).result();
+			expect(result.stopReason).toBe("stop");
+			limit.accept();
+			return result;
+		};
+		const first = prompt("First question");
+		const second = nextTurn(first, await turn(first), `Start ${large} End`);
+		await turn(nextTurn(second, await turn(second), "Continue"));
+		expect(ws.sockets).toHaveLength(1);
+		expect(ws.requests.map(r => r.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
+		expect(JSON.stringify(ws.requests[1])).toContain("Start");
+		expect(JSON.stringify(ws.requests[1])).toContain("End");
+		expect(JSON.stringify(ws.requests[2])).not.toContain("evidence");
+		for (const request of ws.requests)
+			expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThanOrEqual(100_000);
+	});
+
+	test.each([false, true])(
+		"a large compressed append only delegates new evidence on refusal (refused=%s)",
+		async refused => {
+			await using kit = new LeanSessionKit();
+			const settings = Settings.isolated();
+			settings.maxContext = 200_000;
+			const session = await kit.start({ settings });
+			const send = createSettingsAwareStreamFn(settings);
+			const limit = new ContextLimit(settings.maxContext);
+			const fetch = captureFetch();
+			using socket = wsSession("refused-compressed-append");
+			const { apiKey, sessionId, providerSessionState } = socket;
+			const options = { apiKey, sessionId, providerSessionState, fetch };
+			const ws = installScriptedWebSocket(
+				(connection, request, index) => {
+					if (!refused || index !== 1) return replyWithAnswer(connection, request, index);
+					connection.emit("close", new CloseEvent("close", { code: 1009 }));
+				},
+				{
+					onConnect(connection) {
+						connection.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
+					},
+				},
+			);
+			const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue("Rollout code is SAGE-411.");
+			const turn = (context: Context) =>
+				streamBoundedRequest(session, limit, model, context.messages, context, options, send).result();
+			const first = prompt("Existing history, not part of the delta");
+			const second = nextTurn(first, await turn(first), `${large} SAGE-411 ${large}`);
+			const result = await turn(second);
+			expect(result.stopReason).toBe("stop");
+			expect(ws.requests[1]?.previous_response_id).toBe("resp_1");
+			expect(Buffer.byteLength(JSON.stringify(ws.requests[1]))).toBeGreaterThan(100_000);
+			if (!refused) {
+				expect(summarize).not.toHaveBeenCalled();
+				expect(ws.requests).toHaveLength(2);
+				expect(fetch.requests).toHaveLength(0);
+				return;
+			}
+			expect(summarize).toHaveBeenCalledTimes(1);
+			expect(summarize.mock.calls[0]![1]).toEqual(second.messages.slice(-1));
+			const retry = JSON.stringify([...ws.requests.slice(2), ...fetch.requests.map(request => request.body)]);
+			expect(retry).toContain("Rollout code is SAGE-411.");
+			expect(retry).not.toContain(large);
+			expect(ws.requests.length + fetch.requests.length).toBe(3);
+		},
+	);
+
+	test("a second gateway rejection returns to normal recovery instead of cycling the compressor", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = Settings.isolated();
+		settings.maxContext = 200_000;
+		const session = await kit.start({ settings });
+		const limit = new ContextLimit(settings.maxContext);
+		limit.httpOnly = true;
+		const send = createSettingsAwareStreamFn(settings);
+		using socket = wsSession("repeat-refusal");
+		const { apiKey, sessionId, providerSessionState } = socket;
+		const fetch = captureFetch(() => new Response("request too large", { status: 413 }));
+		const context = prompt("check the log ".repeat(3000));
+		const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue("The record is missing.");
+		const result = await streamBoundedRequest(
+			session,
+			limit,
+			model,
+			context.messages,
+			context,
+			{ apiKey, sessionId, providerSessionState, fetch },
+			send,
+		).result();
+		expect(result.stopReason).toBe("error");
+		expect(String(result.errorStatus ?? result.errorMessage)).toContain("413");
+		expect(summarize).toHaveBeenCalledTimes(1);
+		expect(fetch.requests).toHaveLength(2);
+		expect(JSON.stringify(fetch.requests[1]!.body)).toContain("The record is missing.");
+	});
+
+	test("oversized full switches to HTTP until history resets; immovable excess cannot spin", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = Settings.isolated();
+		settings.maxContext = 200_000;
+		const session = await kit.start({ settings });
+		const send = createSettingsAwareStreamFn(settings);
+		const ws = installScriptedWebSocket();
+		const fetch = captureFetch();
+		using socket = wsSession("bounded-full");
+		const { apiKey, sessionId, providerSessionState } = socket;
+		const options = { apiKey, sessionId, providerSessionState, fetch };
+		const limit = new ContextLimit(settings.maxContext);
+		const turn = (context: Context) =>
+			streamBoundedRequest(session, limit, model, context.messages, context, options, send).result();
+		expect((await turn(prompt(large))).stopReason).toBe("stop");
+		expect((await turn(prompt("Still HTTP"))).stopReason).toBe("stop");
+		expect(fetch.requests).toHaveLength(2);
+		expect(ws.requests).toHaveLength(0);
+		limit.clearHistory();
+		expect((await turn(prompt("After compaction"))).stopReason).toBe("stop");
+		expect(ws.requests).toHaveLength(1);
+		const noise = new Uint8Array(140_000);
+		let seed = 9;
+		for (let i = 0; i < noise.length; i++) {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			noise[i] = seed >>> 24;
+		}
+		const rejected = await turn({ ...prompt("Question"), systemPrompt: [noise.toBase64()] });
+		expect(rejected.errorMessage).toContain("100000");
+		expect(fetch.requests).toHaveLength(2);
+		expect(ws.requests).toHaveLength(1);
+	});
+});

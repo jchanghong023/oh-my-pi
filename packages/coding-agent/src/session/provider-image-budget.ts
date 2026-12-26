@@ -1,4 +1,5 @@
 import type {
+	AssistantMessage,
 	Context,
 	DeveloperMessage,
 	ImageContent,
@@ -22,11 +23,12 @@ import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-m
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
+import { REQUEST_BODY_LIMIT, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { capFrameDataBytes, frameDataBytesBudget, providerImageBudget } from "@oh-my-pi/snapcompact";
 import { supportsRemoteImageUrls } from "../blob-broker/context-images";
 import { declaredTools } from "../utils/tool-declarations";
 import { imageDecodeFailureReason } from "../utils/image-input";
-import { fitBoundedImage, IMAGE_WIRE_LIMIT } from "../utils/image-loading";
+import { fitBoundedImage, inlineImageWireBytes } from "../utils/image-loading";
 
 const IMAGE_OMISSION: TextContent = {
 	type: "text",
@@ -660,31 +662,89 @@ async function unreadableImageReason(image: ImageContent): Promise<string | null
  * bytes the provider is never sent.
  */
 function sendsInlineImageBytes(image: ImageContent, model: Model): boolean {
+	return !usesProviderImageFile(image, model) && !(image.url && supportsRemoteImageUrls(model));
+}
+
+function usesProviderImageFile(image: ImageContent, model: Model): boolean {
 	const reference = image.providerFile;
-	if (reference) {
-		switch (reference.provider) {
-			case "openai":
-				if (
-					reference.id &&
-					(model.api === "openai-responses" ||
-						model.api === "openai-codex-responses" ||
-						model.api === "azure-openai-responses")
-				) {
-					return false;
-				}
-				break;
-			case "anthropic":
-				if (reference.id && model.api === "anthropic-messages") return false;
-				break;
-			case "google":
-				if (reference.uri && (model.api === "google-generative-ai" || model.api === "google-vertex")) {
-					return false;
-				}
-				break;
+	switch (reference?.provider) {
+		case "openai":
+			return Boolean(
+				reference.id &&
+				(model.api === "openai-responses" ||
+					model.api === "openai-codex-responses" ||
+					model.api === "azure-openai-responses"),
+			);
+		case "anthropic":
+			return Boolean(reference.id && model.api === "anthropic-messages");
+		case "google":
+			return Boolean(reference.uri && (model.api === "google-generative-ai" || model.api === "google-vertex"));
+		default:
+			return false;
+	}
+}
+
+function inlineImageUrlBytes(url: string | undefined): number {
+	return url?.slice(0, 5).toLowerCase() === "data:" ? Buffer.byteLength(url) : 0;
+}
+
+function nativeImageUrl(part: unknown): string | undefined {
+	return isRecord(part) && part.type === "input_image" && typeof part.image_url === "string"
+		? part.image_url
+		: undefined;
+}
+
+function nativeImageBytes(payload: ProviderPayload | undefined): number {
+	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return 0;
+	let bytes = 0;
+	for (const item of payload.items) {
+		bytes += inlineImageUrlBytes(nativeImageUrl(item));
+		if (Array.isArray(item.content)) {
+			for (const part of item.content) bytes += inlineImageUrlBytes(nativeImageUrl(part));
 		}
 	}
-	if (image.url && supportsRemoteImageUrls(model)) return false;
-	return true;
+	return bytes;
+}
+
+function boundedContentImageBytes(image: ImageContent, model?: Model): number {
+	if (model ? usesProviderImageFile(image, model) : image.providerFile) return 0;
+	if (image.url && (!model || supportsRemoteImageUrls(model))) return inlineImageUrlBytes(image.url);
+	return image.data && !isUnresolvedBlobRef(image.data) ? inlineImageWireBytes(image) : 0;
+}
+
+/** Estimates image payload bytes, excluding external references and non-image JSON. */
+export function boundedImageBytes(context: Context, model?: Model): number {
+	let bytes = 0;
+	for (const message of context.messages) {
+		if (message.role === "assistant") continue;
+		let contentBytes = 0;
+		if (Array.isArray(message.content)) {
+			for (const part of message.content) {
+				const image = part.type === "image" ? part : part.type === "video" ? part.preview : undefined;
+				if (image) contentBytes += boundedContentImageBytes(image, model);
+			}
+		}
+		// Native history and generic content are alternative representations, not cumulative.
+		const alternativeBytes =
+			message.role === "toolResult"
+				? toolMetadataImageBytes(message.providerMetadata)
+				: nativeImageBytes(message.providerPayload);
+		bytes += Math.max(contentBytes, alternativeBytes);
+	}
+	return bytes;
+}
+
+function toolMetadataImageBytes(metadata: ToolResultProviderMetadata | undefined): number {
+	if (metadata?.type === "computer") return inlineImageUrlBytes(metadata.screenshot.image_url);
+	if (metadata?.type !== "video_read" || typeof metadata.output === "string") return 0;
+	let bytes = 0;
+	for (const frame of metadata.output.frames ?? []) bytes += inlineImageUrlBytes(frame.image_url);
+	return bytes;
+}
+
+interface BoundedImageFit {
+	model: Model;
+	ratio: number;
 }
 
 /**
@@ -706,54 +766,62 @@ function inlineImageFromDataUri(imageUrl: unknown): ImageContent | undefined {
 	}
 }
 
-/** Validate existing data URLs, or cap them in an already validated --max-context request. */
-async function prepareImageUrl(url: string, boundedModel?: Model): Promise<string | TextContent> {
-	if (boundedModel && Buffer.byteLength(url) < IMAGE_WIRE_LIMIT) return url;
+/** Validate existing data URLs, or fit them to their share of an explicit request budget. */
+async function prepareImageUrl(url: string, fit?: BoundedImageFit): Promise<string | TextContent> {
+	const bytes = fit ? inlineImageUrlBytes(url) : 0;
+	if (fit && bytes === 0) return url;
 	if (isUnresolvedBlobRef(url))
 		return { type: "text", text: "[image omitted: undecodable image data (unresolved blob reference)]" };
+	if (fit?.ratio === 0) return IMAGE_OMISSION;
 	const image = inlineImageFromDataUri(url);
-	if (!image) return url;
-	if (boundedModel) {
-		const fitted = await fitBoundedImage(image, boundedModel);
-		return `data:${fitted.mimeType};base64,${fitted.data}`;
+	if (fit) {
+		const fitted = image && (await fitBoundedImage(image, fit.model, Math.floor(bytes * fit.ratio)));
+		return fitted ? `data:${fitted.mimeType};base64,${fitted.data}` : IMAGE_OMISSION;
 	}
+	if (!image) return url;
 	const reason = await unreadableImageReason(image);
 	return reason === null
 		? url
 		: { type: "text", text: `[image omitted: undecodable ${image.mimeType} data (${reason})]` };
 }
 
-async function replaceUnreadableContent(
+async function prepareImageBlock(image: ImageContent, model: Model, fit?: BoundedImageFit): Promise<UserContentBlock> {
+	if (fit) {
+		const bytes = boundedContentImageBytes(image, model);
+		if (bytes === 0) return image;
+		if (fit.ratio === 0) return IMAGE_OMISSION;
+		if (image.url && supportsRemoteImageUrls(model)) {
+			const url = await prepareImageUrl(image.url, fit);
+			return typeof url === "string" ? { ...image, url } : url;
+		}
+		return (await fitBoundedImage(image, model, Math.floor(bytes * fit.ratio))) ?? IMAGE_OMISSION;
+	}
+	if (!sendsInlineImageBytes(image, model)) return image;
+	const reason = await unreadableImageReason(image);
+	return reason === null
+		? image
+		: { type: "text", text: `[image omitted: undecodable ${image.mimeType ?? "image"} data (${reason})]` };
+}
+
+async function prepareImageContent(
 	content: readonly UserContentBlock[],
 	model: Model,
-	bounded: boolean,
+	fit?: BoundedImageFit,
 ): Promise<UserContentBlock[] | undefined> {
 	let replaced: UserContentBlock[] | undefined;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
-		if (part.type !== "image") continue;
-		if (!sendsInlineImageBytes(part, model)) {
-			if (!bounded || !part.url) continue;
-			const url = await prepareImageUrl(part.url, model);
-			if (url === part.url) continue;
+		if (part.type === "video" && fit && part.preview) {
+			const preview = await prepareImageBlock(part.preview, model, fit);
+			if (preview === part.preview) continue;
 			replaced ??= [...content];
-			replaced[index] = typeof url === "string" ? { ...part, url } : url;
-			continue;
-		}
-		if (bounded) {
-			const fitted = await fitBoundedImage(part, model);
-			if (fitted === part) continue;
+			replaced[index] = { ...part, preview: preview.type === "image" ? preview : undefined };
+		} else if (part.type === "image") {
+			const image = await prepareImageBlock(part, model, fit);
+			if (image === part) continue;
 			replaced ??= [...content];
-			replaced[index] = fitted;
-			continue;
+			replaced[index] = image;
 		}
-		const reason = await unreadableImageReason(part);
-		if (reason === null) continue;
-		replaced ??= [...content];
-		replaced[index] = {
-			type: "text",
-			text: `[image omitted: undecodable ${part.mimeType ?? "image"} data (${reason})]`,
-		};
 	}
 	return replaced;
 }
@@ -764,28 +832,26 @@ async function replaceUnreadableContent(
  * same position, so the surrounding item keeps its shape, its ids, and its
  * ordering.
  */
-async function replaceUnreadableNativePart(
-	part: unknown,
-	boundedModel?: Model,
-): Promise<Record<string, unknown> | undefined> {
-	if (!isRecord(part) || part.type !== "input_image" || typeof part.image_url !== "string") return undefined;
-	const url = await prepareImageUrl(part.image_url, boundedModel);
-	if (url === part.image_url) return undefined;
+async function prepareNativePart(part: unknown, fit?: BoundedImageFit): Promise<Record<string, unknown> | undefined> {
+	const imageUrl = nativeImageUrl(part);
+	if (!isRecord(part) || imageUrl === undefined) return undefined;
+	const url = await prepareImageUrl(imageUrl, fit);
+	if (url === imageUrl) return undefined;
 	return typeof url === "string" ? { ...part, image_url: url } : { type: "input_text", text: url.text };
 }
 
 /** `undefined` when the item needs no rewrite. */
-async function replaceUnreadableNativeItem(
+async function prepareNativeItem(
 	item: Record<string, unknown>,
-	boundedModel?: Model,
+	fit?: BoundedImageFit,
 ): Promise<Record<string, unknown> | undefined> {
-	const rewrittenItem = await replaceUnreadableNativePart(item, boundedModel);
+	const rewrittenItem = await prepareNativePart(item, fit);
 	if (rewrittenItem) return rewrittenItem;
 	if (!Array.isArray(item.content)) return undefined;
 
 	let content: unknown[] | undefined;
 	for (let index = 0; index < item.content.length; index++) {
-		const rewritten = await replaceUnreadableNativePart(item.content[index], boundedModel);
+		const rewritten = await prepareNativePart(item.content[index], fit);
 		if (!rewritten) continue;
 		content ??= [...item.content];
 		content[index] = rewritten;
@@ -808,14 +874,14 @@ async function replaceUnreadableNativeItem(
  * NOT reproduce, so clearing the payload would trade one broken request for
  * silent history loss. Every level returns `undefined` when nothing changed.
  */
-async function replaceUnreadableNativePayload(
+async function prepareNativePayload(
 	payload: ProviderPayload | undefined,
-	boundedModel?: Model,
+	fit?: BoundedImageFit,
 ): Promise<ProviderPayload | undefined> {
 	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return undefined;
 	let items: Array<Record<string, unknown>> | undefined;
 	for (let index = 0; index < payload.items.length; index++) {
-		const rewritten = await replaceUnreadableNativeItem(payload.items[index]!, boundedModel);
+		const rewritten = await prepareNativeItem(payload.items[index]!, fit);
 		if (!rewritten) continue;
 		items ??= [...payload.items];
 		items[index] = rewritten;
@@ -833,46 +899,70 @@ async function replaceUnreadableNativePayload(
  */
 async function prepareComputerScreenshot(
 	metadata: ToolResultProviderMetadata | undefined,
-	boundedModel?: Model,
+	fit?: BoundedImageFit,
 ): Promise<ToolResultProviderMetadata | undefined> {
 	if (metadata?.type !== "computer") return metadata;
 	const url = metadata.screenshot.image_url;
 	if (!url) return metadata;
-	const image_url = await prepareImageUrl(url, boundedModel);
+	const image_url = await prepareImageUrl(url, fit);
 	if (image_url === url) return metadata;
 	if (typeof image_url !== "string") return undefined;
 	return { ...metadata, screenshot: { type: "computer_screenshot", image_url } };
 }
 
+async function fitVideoReadFrames(
+	metadata: Extract<ToolResultProviderMetadata, { type: "video_read" }>,
+	fit: BoundedImageFit,
+): Promise<ToolResultProviderMetadata> {
+	const output = metadata.output;
+	if (typeof output === "string" || !output.frames) return metadata;
+	let frames: NonNullable<typeof output.frames> | undefined;
+	for (let index = 0; index < output.frames.length; index++) {
+		const frame = output.frames[index];
+		const image_url = await prepareImageUrl(frame.image_url, fit);
+		if (image_url !== frame.image_url) frames ??= output.frames.slice(0, index);
+		if (frames && typeof image_url === "string") {
+			frames.push(image_url === frame.image_url ? frame : { ...frame, image_url });
+		}
+	}
+	if (!frames) return metadata;
+	return {
+		...metadata,
+		output: frames.length || output.audio ? { ...output, frames } : IMAGE_OMISSION.text,
+	};
+}
+
 /** `undefined` when the message needs no rewrite. */
-async function prepareImageMessage(message: Message, model: Model, bounded: boolean): Promise<Message | undefined> {
+async function prepareImageMessage(
+	message: Message,
+	model: Model,
+	fit?: BoundedImageFit,
+): Promise<Message | undefined> {
 	switch (message.role) {
 		case "user":
 		case "developer": {
 			// Both views matter, and they can disagree: a native input image is
 			// stripped out of generic content and survives only on the payload.
 			const content = Array.isArray(message.content)
-				? await replaceUnreadableContent(message.content, model, bounded)
+				? await prepareImageContent(message.content, model, fit)
 				: undefined;
-			const providerPayload = await replaceUnreadableNativePayload(
-				message.providerPayload,
-				bounded ? model : undefined,
-			);
+			const providerPayload = await prepareNativePayload(message.providerPayload, fit);
 			if (!content && !providerPayload) return undefined;
 			return { ...message, ...(content ? { content } : {}), ...(providerPayload ? { providerPayload } : {}) };
 		}
 		case "toolResult": {
-			const content = await replaceUnreadableContent(message.content, model, bounded);
-			const providerMetadata = await prepareComputerScreenshot(
-				message.providerMetadata,
-				bounded ? model : undefined,
-			);
+			const content = await prepareImageContent(message.content, model, fit);
+			const metadata = message.providerMetadata;
+			const providerMetadata =
+				fit && metadata?.type === "video_read"
+					? await fitVideoReadFrames(metadata, fit)
+					: await prepareComputerScreenshot(metadata, fit);
 			if (!content && providerMetadata === message.providerMetadata) return undefined;
 			// Dropping the computer metadata is safe here specifically because the
 			// provider layer then takes its `computerCallIds` fallback and emits an
 			// assistant note built from this result's generic `content`, so the model
 			// still learns the call ran and what it reported — the screenshot bytes
-			// were the only thing lost, and they were unreadable anyway.
+			// were the only thing lost, whether unreadable or too large.
 			return {
 				...message,
 				...(content ? { content } : {}),
@@ -898,18 +988,37 @@ async function prepareImageMessage(message: Message, model: Model, bounded: bool
  * a computer result's `providerMetadata.screenshot`. Only bytes that actually
  * travel are checked — see {@link sendsInlineImageBytes}.
  */
-export async function dropUnreadableContextImages(context: Context, model: Model): Promise<Context> {
-	return prepareContextImages(context, model, false);
+export function dropUnreadableContextImages(context: Context, model: Model): Promise<Context> {
+	return prepareContextImages(context, model);
 }
 
-export function fitBoundedContextImages(context: Context, model: Model): Promise<Context> {
-	return prepareContextImages(context, model, true);
+/** Shares the available bytes proportionally across inline images, without mutating the transcript. */
+export function fitBoundedContextImages(context: Context, model: Model, totalBytes: number): Promise<Context> {
+	const used = boundedImageBytes(context, model);
+	if (used === 0 || totalBytes >= used) return Promise.resolve(context);
+	return prepareContextImages(context, model, { model, ratio: Math.max(0, totalBytes) / used });
 }
 
-async function prepareContextImages(context: Context, model: Model, bounded: boolean): Promise<Context> {
+/** One-shot vision calls have no session recovery loop. Refit only on a local size refusal. */
+export async function completeBoundedImageRequest(
+	model: Model,
+	context: Context,
+	send: (context: Context, budget: RequestBudget) => Promise<AssistantMessage>,
+): Promise<AssistantMessage> {
+	const budget: RequestBudget = { httpOnly: false };
+	const response = await send(context, budget);
+	if (response.stopReason !== "error" || !budget.rejected) return response;
+	const imageBytes = boundedImageBytes(context, model);
+	if (imageBytes === 0) return response;
+	const spare = Math.max(0, REQUEST_BODY_LIMIT - (budget.rejected.bytes - imageBytes));
+	const fitted = await fitBoundedContextImages(context, model, spare);
+	return send(fitted, { httpOnly: budget.httpOnly });
+}
+
+async function prepareContextImages(context: Context, model: Model, fit?: BoundedImageFit): Promise<Context> {
 	let messages: Message[] | undefined;
 	for (let index = 0; index < context.messages.length; index++) {
-		const rewritten = await prepareImageMessage(context.messages[index], model, bounded);
+		const rewritten = await prepareImageMessage(context.messages[index], model, fit);
 		if (!rewritten) continue;
 		messages ??= [...context.messages];
 		messages[index] = rewritten;

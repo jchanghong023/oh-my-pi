@@ -8,6 +8,7 @@ import {
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import type { FetchImpl, Message } from "../types";
+import { isHttpSizeRefusal } from "../utils/request-compression";
 /**
  * Infer whether the current request to Copilot is user-initiated or agent-initiated.
  * Accepts `unknown[]` because providers may pass pre-converted message shapes.
@@ -214,6 +215,7 @@ export function wrapFetchForCopilotFallback(
 				: normalizeCopilotIntegrationId(cacheSnapshot);
 		const response = await inner(input, init);
 		if (response.status !== 403 && response.status !== 400) return response;
+		if (isHttpSizeRefusal(response)) return response;
 		if (input instanceof Request) return response;
 		if (normalizeCopilotIntegrationId(integrationId) !== undefined) return response;
 		const outgoing = new Headers(init?.headers);

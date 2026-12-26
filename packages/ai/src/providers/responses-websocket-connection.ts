@@ -1,5 +1,7 @@
 import type { IncomingMessage } from "node:http";
+import { extractHttpStatusFromError, isRecord } from "@oh-my-pi/pi-utils";
 import type { RawSseEvent, WebSocketRequestInfo } from "../types";
+import { recordSizeRefusal, rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "../utils/request-budget";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -7,6 +9,8 @@ import {
 	isOpenAIResponsesProgressEvent,
 	toWebSocketHeaders,
 } from "../utils/websocket";
+import { hasOpenAIResponsesGenerationEvidence } from "./openai-request-error";
+import type { ResponseStreamEvent } from "./openai-responses-wire";
 
 export type ResponsesWebSocketTransportErrorReason =
 	| "closed"
@@ -46,10 +50,19 @@ export interface ResponsesWebSocketTimeouts {
 	idleTimeoutMs?: number;
 }
 
+export interface SerializedResponsesRequest {
+	payload: string;
+	bytes: number;
+	/** Present only for oversized appends whose on-wire byte count is unknown. */
+	oversizedAppendBudget?: RequestBudget;
+}
+
 /** `more` are frames the peer must receive right after `send`, before anything else. */
 export type ResponsesWebSocketExchange =
 	| {
 			send: Record<string, unknown>;
+			/** Pre-serialized and checked against the request budget. */
+			serialized?: SerializedResponsesRequest;
 			more?: readonly Record<string, unknown>[];
 			diagnostics?: { webSocketRequest?: WebSocketRequestInfo };
 	  }
@@ -80,7 +93,7 @@ export interface ResponsesWebSocketConnectionOptions {
 	connectTimeoutMs: number;
 	maxIdleReuseMs: number;
 	messageQueueCapacity: number;
-	heartbeat?: { intervalMs: number; pongTimeoutMs: number };
+	heartbeat?: { intervalMs: number; pongTimeoutMs: number; trackUpgradePongs?: boolean };
 	inspectUpgradeResponse?: boolean;
 	onHandshakeHeaders?: (headers: Headers) => void;
 	controlFrames?: ResponsesWebSocketControlFrames;
@@ -93,9 +106,69 @@ export interface ResponsesWebSocketConnectionOptions {
 	codec?: ResponsesWebSocketFrameCodec;
 }
 
+/** Returns no frame when the full transcript must use the HTTP transport instead. */
+export function serializeBoundedResponsesRequest(
+	frame: Record<string, unknown>,
+	budget: RequestBudget,
+	incremental: boolean,
+	compression: WebSocketRequestInfo["compression"],
+): SerializedResponsesRequest | undefined {
+	const payload = JSON.stringify(frame);
+	const bytes = Buffer.byteLength(payload);
+	if (bytes <= REQUEST_BODY_LIMIT) return { payload, bytes };
+	if (incremental) {
+		// A compressed frame has no exact preflight size; let the peer accept or refuse it.
+		if (compression !== "none") return { payload, bytes, oversizedAppendBudget: budget };
+		rejectOversize(budget, bytes, true);
+	}
+	budget.httpOnly = true;
+	return undefined;
+}
+
+const SIZE_REFUSAL_CODE = /^(?:payload|(?:request_|message_)?body|message|request_entity|request)_too_large$/i;
+const SIZE_REFUSAL_MESSAGE =
+	/\b(?:payload|request(?: body| entity)?|(?:message|frame)(?: size)?)\b.{0,40}\b(?:too large|too big|exceeds? (?:the )?(?:maximum|(?:size )?limit))\b/i;
+
+function confirmsBodyTooLarge(detail: unknown): boolean {
+	return (
+		isRecord(detail) &&
+		((typeof detail.code === "string" && SIZE_REFUSAL_CODE.test(detail.code)) ||
+			(typeof detail.message === "string" && SIZE_REFUSAL_MESSAGE.test(detail.message)))
+	);
+}
+
+function isSizeRefusalFrame(frame: Record<string, unknown>): boolean {
+	if (frame.type !== "error" && frame.type !== "response.failed") return false;
+	if (hasOpenAIResponsesGenerationEvidence(frame as unknown as ResponseStreamEvent)) return false;
+	const nested = frame.type === "response.failed" && isRecord(frame.response) ? frame.response.error : frame.error;
+	const status = extractHttpStatusFromError(frame) ?? extractHttpStatusFromError(nested);
+	return (
+		status === 413 ||
+		((status === undefined || status === 400 || status === 403 || status === 422) &&
+			(confirmsBodyTooLarge(frame) || confirmsBodyTooLarge(nested)))
+	);
+}
+
+function isEarlySizeRefusal(error: Error, closedError: ResponsesWebSocketTransportError | undefined): boolean {
+	if (!(error instanceof ResponsesWebSocketTransportError)) return false;
+	const event = error.cause;
+	if (error === closedError && error.reason === "closed" && isRecord(event)) {
+		if (event.code === 1009) return true;
+		const reason = typeof event.reason === "string" ? event.reason.trim() : "";
+		if (!reason) return !event.code || event.code === 1005 || event.code === 1006;
+		const detail = { message: reason };
+		const status = extractHttpStatusFromError(detail);
+		return status === 413 || (status === 403 && confirmsBodyTooLarge(detail));
+	}
+	const status = extractHttpStatusFromError(error);
+	return status === 413 || (status === 403 && (confirmsBodyTooLarge(error) || confirmsBodyTooLarge(event)));
+}
+
 interface UpgradeInspectableWebSocket extends Bun.WebSocket {
 	once(event: "upgrade", listener: (response: IncomingMessage) => void): this;
 	once(event: "unexpected-response", listener: (request: unknown, response: IncomingMessage) => void): this;
+	on(event: "pong", listener: () => void): this;
+	off(event: "pong", listener: () => void): this;
 }
 
 const InspectableSocket = require("ws") as new (
@@ -486,10 +559,11 @@ export class ResponsesWebSocketConnection {
 				this.#debugResponseLog = debugSession
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
-				const request = this.sendControl(exchange.send);
+				const request = this.sendControl(exchange.send, exchange.serialized);
 				if (exchange.diagnostics) exchange.diagnostics.webSocketRequest = request;
 				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
 			}
+			const serialized = "send" in exchange ? exchange.serialized : undefined;
 			let sawFirstEvent = false;
 			let lastProgressAt = Date.now();
 			let lastProgressEventType: string | undefined;
@@ -517,7 +591,17 @@ export class ResponsesWebSocketConnection {
 					timeoutMs = timeouts.firstEventTimeoutMs;
 				}
 				const next = await this.#nextMessage(timeoutMs, reason, phase);
-				if (next instanceof Error) throw next;
+				if (next instanceof Error) {
+					if (
+						serialized?.oversizedAppendBudget &&
+						!sawFirstEvent &&
+						!signal?.aborted &&
+						isEarlySizeRefusal(next, this.#closedError)
+					) {
+						recordSizeRefusal(serialized.oversizedAppendBudget, serialized.bytes, true);
+					}
+					throw next;
+				}
 				const eventType = typeof next.type === "string" ? next.type : "";
 				const frameResponseId = extractFrameResponseId(next);
 				const frameSequence = extractFrameSequenceNumber(next);
@@ -545,6 +629,9 @@ export class ResponsesWebSocketConnection {
 						);
 					}
 					lastSequence = frameSequence;
+				}
+				if (serialized?.oversizedAppendBudget && !sawFirstEvent && !signal?.aborted && isSizeRefusalFrame(next)) {
+					recordSizeRefusal(serialized.oversizedAppendBudget, serialized.bytes, true);
 				}
 				sawFirstEvent = true;
 				lastEventAt = Date.now();
@@ -574,14 +661,17 @@ export class ResponsesWebSocketConnection {
 		}
 	}
 
-	sendControl(frame: Record<string, unknown>): WebSocketRequestInfo | undefined {
+	sendControl(
+		frame: Record<string, unknown>,
+		serialized?: SerializedResponsesRequest,
+	): WebSocketRequestInfo | undefined {
 		let payload: string | Uint8Array;
 		let request: WebSocketRequestInfo | undefined;
 		if (this.#options.codec) payload = this.#options.codec.encode(frame);
 		else {
-			payload = JSON.stringify(frame);
+			payload = serialized?.payload ?? JSON.stringify(frame);
 			if (frame.type === "response.create") {
-				request = { bytes: Buffer.byteLength(payload), compression: this.#compression };
+				request = { bytes: serialized?.bytes ?? Buffer.byteLength(payload), compression: this.#compression };
 			}
 			notifyFrame(this.#streamObserver, frame, payload, "→", request);
 		}
@@ -648,7 +738,11 @@ export class ResponsesWebSocketConnection {
 		const onPong = () => {
 			this.#lastInboundAt = Date.now();
 		};
-		if (typeof target.addEventListener === "function" && typeof target.removeEventListener === "function") {
+		if (heartbeat.trackUpgradePongs && this.#options.inspectUpgradeResponse) {
+			const inspectable = socket as UpgradeInspectableWebSocket;
+			inspectable.on("pong", onPong);
+			this.#removePongListener = () => inspectable.off("pong", onPong);
+		} else if (typeof target.addEventListener === "function" && typeof target.removeEventListener === "function") {
 			target.addEventListener("pong", onPong);
 			this.#removePongListener = () => target.removeEventListener("pong", onPong);
 		}

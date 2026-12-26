@@ -19,7 +19,6 @@ import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-sid
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
-import { fitBoundedContextImages } from "./provider-image-budget";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -223,7 +222,10 @@ export function createSettingsAwareStreamFn(
 			// Turn recovery owns Stencil retries and fallback. Never start a fresh transport retry loop per turn retry.
 			maxHttpAttempts: streamOptions?.maxHttpAttempts ?? (model.provider === "stencil" ? 1 : undefined),
 			preferWebsockets: resolveWebsocketPreference(settings, model, streamOptions?.preferWebsockets),
-			...(settings.maxContext && { codexSocketErrorFallback: true }),
+			...(settings.maxContext && {
+				codexSocketErrorFallback: true,
+				requestBudget: streamOptions?.requestBudget ?? { httpOnly: false },
+			}),
 			deltaTunnel: streamOptions?.deltaTunnel ?? cfgProvidersDeltaTunnel.get(settings),
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,
 			textVerbosity: streamOptions?.textVerbosity ?? textVerbosity,
@@ -258,9 +260,6 @@ export function createSettingsAwareStreamFn(
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
 		};
-		if (settings.maxContext) {
-			return fitBoundedContextImages(context, model).then(fitted => base(model, fitted, merged));
-		}
 		return base(model, context, merged);
 	};
 }

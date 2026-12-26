@@ -28,6 +28,7 @@ import type {
 	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
+import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -3203,6 +3204,180 @@ describe("openai-codex streaming", () => {
 		expect(ws.sockets.map(socket => socket.options?.headers?.["x-codex-routing-hint"])).toEqual([
 			`model=${model.requestModelId ?? model.id};tier=priority`,
 		]);
+	});
+
+	it("refuses an oversized uncompressed delta without losing the Codex response anchor", async () => {
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect: socket => {
+				socket.handshakeHeaders = { "x-request-id": "plain" };
+			},
+		});
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("bounded-delta");
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, { ...options, requestBudget: { httpOnly: false } });
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const failed = await runCodex(model, nextTurn(context, first, "界".repeat(34_000)), {
+			...options,
+			requestBudget,
+		});
+		expect(failed).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringContaining(REQUEST_SIZE_EXCEEDED),
+		});
+		expect(requestBudget).toMatchObject({ httpOnly: false, rejected: { incremental: true } });
+		expect(requestBudget.rejected?.bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
+		expect(ws.requests).toHaveLength(1);
+		const retried = await runCodex(model, nextTurn(context, first, "Shortened suffix"), {
+			...options,
+			requestBudget: { httpOnly: false },
+		});
+		expect(retried.stopReason).toBe("stop");
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
+		expect(ws.sockets).toHaveLength(1);
+	});
+
+	it.each(["reconnect", "payload hook"] as const)(
+		"falls back to SSE when an append becomes an oversized full Codex frame after %s",
+		async cause => {
+			const ws = installScriptedWebSocket(undefined, {
+				onConnect: socket => {
+					socket.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
+				},
+			});
+			const model = createCodexTestModel(CHATGPT_BACKEND);
+			const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
+			using options = wsSession("bounded-full", { fetch: fetchMock });
+			const context = createCodexTestContext("界".repeat(20_000));
+			const first = await runCodex(model, context, { ...options, requestBudget: { httpOnly: false } });
+			expect(first.stopReason).toBe("stop");
+			if (cause === "reconnect") ws.sockets[0]!.close();
+			const requestBudget: RequestBudget = { httpOnly: false };
+			const continued = await runCodex(model, nextTurn(context, first, "字".repeat(20_000)), {
+				...options,
+				requestBudget,
+				onPayload: payload => {
+					if (cause !== "payload hook") return undefined;
+					const { previous_response_id: _dropped, ...full } = requireRecord(payload, "payload");
+					return full;
+				},
+			});
+			expect(continued).toMatchObject({ stopReason: "stop", content: [expect.objectContaining({ text: "HTTP" })] });
+			expect(requestBudget.httpOnly).toBe(true);
+			const sticky = await runCodex(model, createCodexTestContext("Small request"), { ...options, requestBudget });
+			expect(sticky.stopReason).toBe("stop");
+			expect(fetchMock.requests).toHaveLength(2);
+			expect(ws.requests).toHaveLength(1);
+			expect(ws.sockets).toHaveLength(cause === "reconnect" ? 2 : 1);
+		},
+	);
+
+	it.each(["permessage-deflate", "unknown"] as const)(
+		"accepts an oversized Codex append with %s compression and reports raw bytes",
+		async compression => {
+			const ws = installScriptedWebSocket(undefined, {
+				onConnect: socket => {
+					if (compression === "permessage-deflate") {
+						socket.handshakeHeaders = { "sec-websocket-extensions": compression };
+					}
+				},
+			});
+			const model = createCodexTestModel(CHATGPT_BACKEND);
+			using options = wsSession("bounded-oversized-delta");
+			const context = createCodexTestContext();
+			const requestBudget: RequestBudget = { httpOnly: false };
+			const first = await runCodex(model, context, { ...options, requestBudget });
+			const onSseEvent = vi.fn();
+			const second = await runCodex(model, nextTurn(context, first, "界".repeat(34_000)), {
+				...options,
+				requestBudget,
+				onSseEvent,
+			});
+			expect(second.stopReason).toBe("stop");
+			expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
+			expect(ws.sockets).toHaveLength(1);
+			const bytes = Buffer.byteLength(JSON.stringify(ws.requests[1]));
+			expect(bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
+			expect(onSseEvent).toHaveBeenCalledWith(
+				expect.objectContaining({ webSocketRequest: { bytes, compression } }),
+				model,
+			);
+			expect(requestBudget.rejected).toBeUndefined();
+		},
+	);
+
+	it.each([
+		"1009",
+		"no close code",
+		"413",
+		"size-related 403",
+		"auth 403",
+		"rate limit",
+		"abort",
+		"after output",
+	] as const)("does not silently replay an oversized Codex append over SSE on %s", async mode => {
+		const controller = new AbortController();
+		const ws = installScriptedWebSocket(
+			(socket, request, index) => {
+				if (index !== 1) return replyWithAnswer(socket, request, index);
+				if (mode === "abort") {
+					controller.abort();
+					return;
+				}
+				if (mode === "after output") {
+					for (const event of codexResponseEvents({ text: "PARTIAL", responseId: "resp_partial" }).slice(0, 4)) {
+						socket.sendJson(event);
+					}
+				}
+				if (mode === "1009" || mode === "no close code" || mode === "after output") {
+					socket.close();
+					socket.emit("close", new CloseEvent("close", { code: mode === "no close code" ? 1006 : 1009 }));
+					return;
+				}
+				const error = {
+					"413": { status: "413", code: "payload_too_large", message: "Request body too large" },
+					"size-related 403": { status: "403", code: "request_body_too_large", message: "Rejected by proxy" },
+					"auth 403": { status: "403", code: "forbidden", message: "Access denied" },
+					"rate limit": { status: "429", code: "rate_limit_exceeded", message: "Slow down" },
+				}[mode];
+				socket.sendJson({ type: "error", ...error });
+			},
+			{
+				onConnect: socket => {
+					if (mode !== "no close code") {
+						socket.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
+					}
+				},
+			},
+		);
+		const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession(`bounded-compressed-${mode}`, { fetch: fetchMock, codexSocketErrorFallback: true });
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, { ...options, requestBudget: { httpOnly: false } });
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const result = await runCodex(model, nextTurn(context, first, "界".repeat(34_000)), {
+			...options,
+			requestBudget,
+			signal: controller.signal,
+		});
+		expect(result.stopReason).toBe(mode === "abort" ? "aborted" : "error");
+		if (mode === "after output") expect(JSON.stringify(result.content)).toContain("PARTIAL");
+		const bytes = Buffer.byteLength(JSON.stringify(ws.requests[1]));
+		const remote = mode === "1009" || mode === "no close code" || mode === "413" || mode === "size-related 403";
+		expect(requestBudget.rejected).toEqual(remote ? { bytes, incremental: true, remote: true } : undefined);
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
+		expect(fetchMock.requests).toHaveLength(0);
+		if (mode === "413") {
+			const next = await runCodex(model, nextTurn(context, first, "Shorter"), {
+				...options,
+				requestBudget: { httpOnly: false },
+			});
+			expect(next.stopReason).toBe("stop");
+			expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", "resp_1"]);
+			expect(ws.sockets).toHaveLength(1);
+			expect(fetchMock.requests).toHaveLength(0);
+		}
 	});
 
 	it.each(["closed", "idle", "token-refresh"] as const)(

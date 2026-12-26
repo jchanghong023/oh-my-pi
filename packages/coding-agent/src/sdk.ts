@@ -88,6 +88,7 @@ import { canUseCompanyModels, COMPANY_OFFLINE_ROLE_DEFAULTS, initializeModelLane
 import { COMPANY_PROVIDER_ID, companyModelCredentialError, usesCompanyModelLane } from "./config/company-provider";
 import { isJchFree } from "./config/jch-free";
 import { streamFreeModel } from "./session/free-router";
+import { streamBoundedRequest } from "./session/bounded-request";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import { usableProviderRegistrations } from "./config/provider-trial";
 import {
@@ -287,7 +288,6 @@ import {
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
 	dropUnreadableContextImages,
-	fitBoundedContextImages,
 } from "./session/provider-image-budget";
 import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import { loadProviderMedia } from "./session/provider-media";
@@ -5720,10 +5720,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
-				// The broker can upload images before the model stream sees the request.
-				if (settings.maxContext && blobBroker.current) {
-					transformed = await fitBoundedContextImages(transformed, transformModel);
-				}
 				// Switching kept-inline images to references over the byte budget is a sanctioned prefix move.
 				transformed = await blobBroker.decorateContext(transformed, transformModel, sent);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
@@ -6011,27 +6007,40 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				const fallbackCreditRedemption = session?.consumeActiveFallbackCreditRedemption(streamModel);
 				if (streamOptions?.promptCacheKey === undefined) session.promoteTaskSiblingCandidate(streamModel);
-				const { context: requestContext, options: merged } = session.prepareConversationRequest(
-					streamModel,
-					context,
-					streamOptions ?? {},
-				);
+				const {
+					context: requestContext,
+					options: merged,
+					limit,
+					source,
+				} = session.prepareConversationRequest(streamModel, context, streamOptions ?? {});
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
 				mainRequestProvider = streamModel.provider;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
-				const send = () =>
-					conversationStreamFn(streamModel, requestContext, {
-						...merged,
+				const dispatch: StreamFn = (model, body, opts) =>
+					conversationStreamFn(model, body, {
+						...opts,
 						...request.instrument(merged),
 						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 						onPayload: (payload, payloadModel, signal) => {
-							session.markPromptCacheDispatched(requestContext);
+							session.markPromptCacheDispatched(body);
 							return onPayload?.(payload, payloadModel, signal);
 						},
 					});
+				const send = () =>
+					limit
+						? streamBoundedRequest(
+								session,
+								limit,
+								streamModel,
+								source ?? context.messages,
+								requestContext,
+								merged,
+								dispatch,
+							)
+						: dispatch(streamModel, requestContext, merged);
 				const member = promptCacheMember;
 				promptCacheMember = undefined;
 				const stream = member
@@ -6056,7 +6065,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
 				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, requestContext, merged);
+				if (!limit) session.startCacheWarming(streamModel, requestContext, merged);
 				return stream;
 			},
 			cursorExecHandlers,

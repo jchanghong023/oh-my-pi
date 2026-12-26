@@ -4,6 +4,7 @@ export * from "@oh-my-pi/pi-catalog/types";
 import type { Type } from "@oh-my-pi/omptype";
 import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
+import type { RequestBudget } from "./utils/request-budget";
 import type {
 	DeleteArgs,
 	DeleteResult,
@@ -738,6 +739,8 @@ export interface StreamOptions {
 	 * Set to one when the caller owns transient retries and model fallback.
 	 */
 	maxHttpAttempts?: number;
+	/** @internal Per-attempt dispatch budget for bounded-context sessions. */
+	requestBudget?: RequestBudget;
 	apiKey?: string;
 	/** @internal Stored credential row serving this request, when known. */
 	credentialId?: number;

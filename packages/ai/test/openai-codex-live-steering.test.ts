@@ -213,6 +213,29 @@ async function steeredTurn(prompt: string, steerText: string) {
 }
 
 describe("codex live steering", () => {
+	it("leaves bounded live steering for the next size-checked create", async () => {
+		installSocket((frame, socket) => {
+			if (frame.type === "response.create") answerNext(socket, "OK", true);
+		});
+		const state: State = new Map();
+		try {
+			const hello = user("Draft a plan");
+			const steering = oneShotSteering("use tabs");
+			const first = await heldTurn(state, [hello], {
+				liveSteering: steering.source,
+				requestBudget: { httpOnly: false },
+			});
+			expect(first.stopReason).toBe("stop");
+			expect(steering.settled()).toBeUndefined();
+			expect(steers()).toHaveLength(0);
+			const second = await heldTurn(state, [hello, first, user("use tabs")], { requestBudget: { httpOnly: false } });
+			expect(second.stopReason).toBe("stop");
+			expectCreate(1, "resp_1", [steerInput("use tabs")]);
+		} finally {
+			for (const session of state.values()) session.close();
+		}
+	});
+
 	it("steers the streaming response and reads the server's automatic continuation without sending a request", async () => {
 		// Stream part of an answer, then wait for the steer.
 		installScript([created("resp_1"), ...messageFrames("msg_1", "Plan")], socket =>

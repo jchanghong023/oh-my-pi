@@ -13,6 +13,7 @@ import type {
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { recordSizeRefusal, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "./helpers/uai2";
@@ -150,6 +151,20 @@ describe("streamSimple resolver auth retry", () => {
 		expect(events.flatMap(event => (event.type === "text_delta" ? [event.delta] : []))).toEqual(["partial"]);
 		expect(keysOf(attempts)).toEqual(["denied-key"]);
 		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false]);
+	});
+
+	it("does not rotate or invalidate credentials when a gateway refuses the body with HTTP 403", async () => {
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const attempts = provider(() => {
+			recordSizeRefusal(requestBudget, 100_000, false);
+			return errorMessage("Forbidden", 403);
+		});
+		const result = await streamSimple(model, context, {
+			requestBudget,
+			apiKey: resolver("first", "sibling"),
+		}).result();
+		expect(result.errorStatus).toBe(403);
+		expect(keysOf(attempts)).toEqual(["first"]);
 	});
 
 	it("retries with a refreshed key when a 401 is thrown before the first event", async () => {

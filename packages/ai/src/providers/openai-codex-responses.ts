@@ -194,6 +194,8 @@ import {
 	isResponsesWebSocketProgressEvent,
 	ResponsesWebSocketConnection,
 	ResponsesWebSocketTransportError,
+	serializeBoundedResponsesRequest,
+	type SerializedResponsesRequest,
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
 
@@ -1697,12 +1699,16 @@ async function openInitialCodexEventStream(
 	// In --max-context mode a failure selects HTTP for this request only. The next
 	// request tries the socket again, still respecting model and user preferences.
 	if (options?.codexSocketErrorFallback && websocketState) websocketState.disableWebsocket = false;
-	if (websocketState && shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)) {
+	if (
+		websocketState &&
+		!options?.requestBudget?.httpOnly &&
+		shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)
+	) {
 		const websocketRetryBudget = options?.codexSocketErrorFallback ? 0 : CODEX_WEBSOCKET_RETRY_BUDGET;
 		let websocketRetries = 0;
 		while (true) {
 			try {
-				return await openCodexWebSocketTransport(
+				const initial = await openCodexWebSocketTransport(
 					model,
 					options,
 					requestContext,
@@ -1710,6 +1716,8 @@ async function openInitialCodexEventStream(
 					websocketState,
 					websocketRetries,
 				);
+				if (initial) return initial;
+				break;
 			} catch (error) {
 				if (!(error instanceof CodexWebSocketTransportError)) throw error;
 				if (options?.codexSocketErrorFallback && requestSetup.requestSignal.aborted) throw error;
@@ -1834,6 +1842,7 @@ async function* streamCodexCompactionEvents(
 			} catch (error) {
 				if (
 					options.signal?.aborted ||
+					options.requestBudget?.rejected?.remote ||
 					!(error instanceof CodexWebSocketTransportError) ||
 					options.allowPostSendSseReplay === false
 				) {
@@ -1915,11 +1924,19 @@ async function openCodexWebSocketTransport(
 	requestSetup: CodexRequestSetup,
 	websocketState: CodexWebSocketSessionState,
 	retry: number,
-): Promise<{
-	eventStream: AsyncGenerator<Record<string, unknown>>;
-	requestBodyForState: RequestBody;
-	transport: CodexTransport;
-}> {
+): Promise<
+	| {
+			eventStream: AsyncGenerator<Record<string, unknown>>;
+			requestBodyForState: RequestBody;
+			transport: CodexTransport;
+	  }
+	| undefined
+> {
+	const requestBudget = options?.requestBudget;
+	if (requestBudget?.httpOnly) {
+		releaseIdleCodexWebSocket(websocketState);
+		return undefined;
+	}
 	const onSseEvent = codexRawEventObserver(options, model);
 	let canAppendBeforeRequest = websocketState.canAppend === true;
 	let chainedBody = buildCodexChainedRequestBody(requestContext.transformedBody, websocketState);
@@ -1949,13 +1966,18 @@ async function openCodexWebSocketTransport(
 	const onOwned = () => {
 		if (websocketState.acceptedSteering === steered) websocketState.acceptedSteering = undefined;
 	};
+	const connectionOptions = {
+		signal: requestSetup.requestSignal,
+		captureResponseHeaders: options?.onResponse !== undefined,
+		trackUpgradePongs: !!requestBudget,
+	};
 	let websocketConnection = await getOrCreateCodexWebSocketConnection(
 		websocketState,
 		requestContext.turnState,
 		toWebSocketUrl(requestContext.url),
 		websocketHeaders,
 		model.provider,
-		{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
+		connectionOptions,
 	);
 	let releaseReservation = websocketConnection.reserveForRequest();
 	try {
@@ -1980,10 +2002,12 @@ async function openCodexWebSocketTransport(
 		const steers = steered?.connection === websocketConnection ? steered.steers : [];
 		const liveSteers = steers.filter(steer => !websocketConnection.hasFailedSteer([steer.id]));
 		if (liveSteers.length > 0) {
-			const plan = planSteeredRequest(
-				chainedBody.previous_response_id ? chainedBody.input : undefined,
-				liveSteers.flatMap(steer => steer.items),
-			);
+			const plan = requestBudget
+				? { kind: "discard" as const }
+				: planSteeredRequest(
+						chainedBody.previous_response_id ? chainedBody.input : undefined,
+						liveSteers.flatMap(steer => steer.items),
+					);
 			if (plan.kind === "attach") {
 				const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 				if (notification) await notification;
@@ -2022,7 +2046,7 @@ async function openCodexWebSocketTransport(
 					toWebSocketUrl(requestContext.url),
 					websocketHeaders,
 					model.provider,
-					{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
+					connectionOptions,
 				);
 				releaseReservation = websocketConnection.reserveForRequest();
 			}
@@ -2047,7 +2071,6 @@ async function openCodexWebSocketTransport(
 		if (replacementWebsocketRequest !== undefined) {
 			websocketRequest = replacementWebsocketRequest as RequestBody;
 		}
-		requestContext.recordSentLivePrefix?.(websocketRequest);
 		// The hook dropped the chain: the server no longer holds the chained
 		// prefix, so the frame must carry it. An untouched delta becomes the full
 		// transcript; a rewritten one keeps the hook's edits after that prefix.
@@ -2056,6 +2079,23 @@ async function openCodexWebSocketTransport(
 				? requestContext.transformedBody.input
 				: [...chainCarriedInput, ...(websocketRequest.input ?? [])];
 		}
+		let frame: RequestBody | undefined;
+		let serialized: SerializedResponsesRequest | undefined;
+		if (requestBudget) {
+			frame = withCodexRoutingFieldsFirst(websocketRequest);
+			serialized = serializeBoundedResponsesRequest(
+				frame,
+				requestBudget,
+				Boolean(chainedBody.previous_response_id && websocketRequest.previous_response_id),
+				websocketConnection.compression,
+			);
+			if (serialized === undefined) {
+				releaseReservation();
+				releaseIdleCodexWebSocket(websocketState);
+				return undefined;
+			}
+		}
+		requestContext.recordSentLivePrefix?.(websocketRequest);
 		const diagnostics = recordCodexTurnRequestDiagnostics(
 			websocketState,
 			websocketRequest,
@@ -2093,7 +2133,7 @@ async function openCodexWebSocketTransport(
 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 		if (notification) await notification;
 		const eventStream = websocketConnection.streamRequest(
-			{ send: withCodexRoutingFieldsFirst(websocketRequest), diagnostics },
+			{ send: frame ?? withCodexRoutingFieldsFirst(websocketRequest), serialized, diagnostics },
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -2263,7 +2303,11 @@ function shouldPreserveCodexWebSocketAppendState(context: CodexStreamFailureCont
 
 async function handleCodexStreamFailure(context: CodexStreamFailureContext, error: unknown): Promise<AssistantMessage> {
 	const { output } = context;
-	if (context.requestContext.websocketState && !shouldPreserveCodexWebSocketAppendState(context, error)) {
+	if (
+		context.requestContext.websocketState &&
+		!context.options?.requestBudget?.rejected?.incremental &&
+		!shouldPreserveCodexWebSocketAppendState(context, error)
+	) {
 		resetCodexWebSocketAppendState(context.requestContext.websocketState);
 		context.requestContext.websocketState.modelsEtag = undefined;
 	}
@@ -2603,8 +2647,10 @@ class CodexStreamProcessor {
 		const state = this.runtime.websocketState;
 		const connection = state?.connection;
 		const responseId = asRecord(rawEvent.response)?.id;
+		// Bounded sessions leave steering queued for the next size-checked turn.
 		if (
 			!source ||
+			this.options?.requestBudget ||
 			!connection ||
 			state?.steeringUnsupported ||
 			this.#steerPump ||
@@ -2966,6 +3012,12 @@ class CodexStreamProcessor {
 	}
 
 	async #recoverStreamError(error: unknown): Promise<boolean> {
+		if (
+			this.runtime.transport === "websocket" &&
+			(this.options?.requestBudget?.rejected?.remote || error instanceof ResponsesWebSocketTransportError)
+		) {
+			return false;
+		}
 		if (
 			error instanceof CodexSteerCommitError &&
 			this.runtime.websocketState &&
@@ -3417,6 +3469,10 @@ class CodexStreamProcessor {
 				state,
 				this.runtime.websocketStreamRetries,
 			);
+			if (!next) {
+				await this.#reopenSseStream(state, this.runtime.providerRetryAttempt);
+				return;
+			}
 			this.runtime.eventStream = next.eventStream;
 			this.runtime.requestBodyForState = next.requestBodyForState;
 			this.runtime.transport = next.transport;
@@ -3597,6 +3653,7 @@ export async function prewarmOpenAICodexResponses(
 		| "cacheRetention"
 		| "signal"
 		| "preferWebsockets"
+		| "requestBudget"
 		| "providerSessionState"
 		| "responsesLite"
 		| "serviceTier"
@@ -3605,6 +3662,7 @@ export async function prewarmOpenAICodexResponses(
 		captureResponseHeaders?: boolean;
 	},
 ): Promise<void> {
+	if (options?.requestBudget?.httpOnly) return;
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 	if (!apiKey) return;
 	const accountId = getCodexAccountId(apiKey);
@@ -3675,7 +3733,11 @@ export async function prewarmOpenAICodexResponses(
 			toWebSocketUrl(url),
 			headers,
 			model.provider,
-			{ signal: options?.signal, captureResponseHeaders: options?.captureResponseHeaders },
+			{
+				signal: options?.signal,
+				captureResponseHeaders: options?.captureResponseHeaders,
+				trackUpgradePongs: !!options?.requestBudget,
+			},
 		);
 	} catch (error) {
 		if (error instanceof CodexWebSocketBusyError) return;
@@ -4075,7 +4137,11 @@ interface CodexWebSocketRequestTimeouts {
 
 /** What {@link CodexWebSocketConnection.streamRequest} puts on the wire before reading a response. */
 type CodexWebSocketExchange =
-	| { send: Record<string, unknown>; diagnostics?: OpenAICodexTurnRequestDiagnostics }
+	| {
+			send: Record<string, unknown>;
+			serialized?: SerializedResponsesRequest;
+			diagnostics?: OpenAICodexTurnRequestDiagnostics;
+	  }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };
 
@@ -4087,6 +4153,7 @@ interface CodexSteerWaiter {
 
 interface CodexWebSocketConnectionOptions {
 	captureResponseHeaders?: boolean;
+	trackUpgradePongs?: boolean;
 	onHandshakeHeaders?: (headers: Headers) => void;
 	proxy?: string;
 }
@@ -4114,6 +4181,7 @@ class CodexWebSocketConnection {
 			heartbeat: {
 				intervalMs: CODEX_WEBSOCKET_PING_INTERVAL_MS,
 				pongTimeoutMs: CODEX_WEBSOCKET_PONG_TIMEOUT_MS,
+				trackUpgradePongs: options.trackUpgradePongs,
 			},
 			inspectUpgradeResponse: options.captureResponseHeaders,
 			onHandshakeHeaders: options.onHandshakeHeaders,
@@ -4252,8 +4320,10 @@ class CodexWebSocketConnection {
 	): AsyncGenerator<Record<string, unknown>> {
 		releaseReservation?.();
 		let owned = false;
+		let sawEvent = false;
+		const oversizedAppend = "send" in exchange && exchange.serialized?.oversizedAppendBudget !== undefined;
 		try {
-			yield* this.#channel.streamRequest(
+			const events = this.#channel.streamRequest(
 				"send" in exchange ? exchange : { receive: true },
 				timeouts,
 				signal,
@@ -4269,7 +4339,17 @@ class CodexWebSocketConnection {
 					}
 				},
 			);
+			if (oversizedAppend) {
+				for await (const event of events) {
+					sawEvent = true;
+					yield event;
+				}
+			} else {
+				yield* events;
+			}
 		} catch (error) {
+			// Acceptance precludes replaying an oversized append over SSE.
+			if (sawEvent && error instanceof ResponsesWebSocketTransportError) throw error;
 			CODEX_DEBUG &&
 				logger.debug("[codex] codex websocket transport failure", {
 					error: error instanceof Error ? error.message : String(error),
@@ -4361,7 +4441,7 @@ async function getOrCreateCodexWebSocketConnection(
 	url: string,
 	headers: Headers,
 	provider: string,
-	options: { signal?: AbortSignal; captureResponseHeaders?: boolean },
+	options: { signal?: AbortSignal; captureResponseHeaders?: boolean; trackUpgradePongs?: boolean },
 ): Promise<CodexWebSocketConnection> {
 	const proxy = getProxyForUrl(provider, new URL(url));
 	const headerRecord = headersToRecord(headers);
@@ -4414,6 +4494,7 @@ async function getOrCreateCodexWebSocketConnection(
 			updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
 		},
 		captureResponseHeaders: options.captureResponseHeaders,
+		trackUpgradePongs: options.trackUpgradePongs,
 		proxy,
 	});
 	await state.connection.connect(options.signal);

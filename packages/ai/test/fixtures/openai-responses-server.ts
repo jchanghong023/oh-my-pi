@@ -79,6 +79,7 @@ export type EndpointSetup = {
 	port?: number;
 	rejectUpgrade?: (request: Request) => Response | undefined | Promise<Response | undefined>;
 	upgradeHeaders?: Record<string, string>;
+	perMessageDeflate?: boolean;
 	httpResponse?: (body: Record<string, unknown>, index: number) => Response | undefined;
 };
 
@@ -137,6 +138,7 @@ export function endpoint(behavior?: EndpointBehavior, setup?: EndpointSetup) {
 			return response;
 		},
 		websocket: {
+			perMessageDeflate: setup?.perMessageDeflate,
 			open(socket) {
 				sockets.set(socket.data.id, socket);
 			},

@@ -11,6 +11,7 @@ import type {
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
+	boundedImageBytes,
 	dropUnreadableContextImages,
 	fitBoundedContextImages,
 } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
@@ -78,11 +79,21 @@ function native(imageUrl: string): ProviderPayload {
 	};
 }
 
+function denseImage(width: number, height: number): ImageContent {
+	const pixels = new Uint8Array(width * height * 3);
+	let seed = 7;
+	for (let i = 0; i < pixels.length; i++) {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		pixels[i] = seed >>> 24;
+	}
+	return { ...inline, data: encodeRawPng(pixels, width, height, 3, 0).toBase64() };
+}
+
 describe("--max-context image requests", () => {
 	installCodexTestHooks();
 
-	test("only bounded requests shrink images, replay frame errors over HTTP and return to WebSocket", async () => {
-		const large = { ...inline, data: encodeRawPng(new Uint8Array(600 * 600 * 3), 600, 600, 3, 0).toBase64() };
+	test("bounded requests keep images that fit, replay frame errors over HTTP and return to WebSocket", async () => {
+		const large = denseImage(130, 110);
 		const context = { messages: [user([plain, large, inline])] };
 		const codex = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"] });
 		const fetch = captureFetch();
@@ -126,33 +137,87 @@ describe("--max-context image requests", () => {
 		for (const body of [...ws.requests.slice(1), ...fetch.requests.map(request => request.body)]) {
 			const urls = JSON.stringify(body).match(/data:image\/[^"]+/g);
 			expect(urls).toHaveLength(2);
-			expect(urls?.[1]).toBe(`data:image/png;base64,${png}`);
-			expect(urls![0]!.length).toBeLessThan(50_000);
-			const decoded = Buffer.from(urls![0]!.split(",")[1]!, "base64");
-			expect((await new Bun.Image(decoded).metadata()).width).toBe(600);
+			expect(urls).toEqual([`data:image/png;base64,${large.data}`, `data:image/png;base64,${png}`]);
 		}
 		expect(context.messages[0]?.content).toEqual([plain, large, inline]);
 	});
 
-	test("caps native history and computer screenshots at the exact wire boundary without modifying originals", async () => {
-		const data = Buffer.alloc(37_483);
-		data.set(bytes);
-		const reference = `data:image/png;base64,${data.toBase64().replace(/=+$/, "")}`;
-		expect(reference.length).toBe(50_000);
+	test("shares one budget across messages, native replay and screenshots without changing originals", async () => {
+		const large = denseImage(201, 160);
+		const small = denseImage(110, 80);
+		const reference = `data:image/png;base64,${large.data}`;
+		const smallerReference = `data:image/png;base64,${small.data}`;
 		const screenshot: ToolResultMessage = {
-			...tool([plain]),
+			...tool([plain, large]),
+			toolName: "computer",
 			providerMetadata: {
 				type: "computer",
 				screenshot: { type: "computer_screenshot", image_url: reference },
 				acknowledgedSafetyChecks: [],
 			},
 		};
-		const context = { messages: [user([plain], native(reference)), screenshot] };
-		const fitted = await fitBoundedContextImages(context, model);
+		const first = user([plain, { ...large, data: "", url: reference }]);
+		const second = tool([small]);
+		const third = user([plain], native(reference));
+		const remote = user([{ ...large, url }]);
+		const video = {
+			...tool([plain]),
+			providerMetadata: {
+				type: "video_read",
+				execution: "client",
+				output: { frames: [{ timestamp_seconds: 3, image_url: reference }] },
+			},
+		} satisfies ToolResultMessage;
+		const context = { messages: [first, second, third, screenshot, remote, video] };
+		const used = 4 * reference.length + smallerReference.length;
+		expect(boundedImageBytes(context)).toBe(used);
+		expect(await fitBoundedContextImages(context, model, used)).toBe(context);
+
+		const budget = 12_000;
+		const fitted = await fitBoundedContextImages(context, model, budget);
+		expect(boundedImageBytes(fitted)).toBeLessThanOrEqual(budget);
+		expect(fitted.messages[4]).toBe(remote);
 		const urls = JSON.stringify(fitted).match(/data:image\/[^"]+/g);
-		expect(urls).toHaveLength(2);
-		for (const url of urls!) expect(url.length).toBeLessThan(50_000);
-		expect(JSON.stringify(context)).toContain(reference);
+		expect(urls).toHaveLength(4);
+		const result = fitted.messages[1];
+		if (result?.role !== "toolResult" || result.content[0]?.type !== "image") {
+			throw new Error("expected an inline tool result image");
+		}
+		const resized = result.content[0];
+		expect(`data:${resized.mimeType};base64,${resized.data}`.length).toBeLessThanOrEqual(
+			Math.floor((smallerReference.length * budget) / used),
+		);
+		expect((await new Bun.Image(Buffer.from(resized.data, "base64")).metadata()).width).toBeLessThanOrEqual(110);
+		for (const fittedUrl of urls!) {
+			expect(fittedUrl.length).toBeLessThanOrEqual(Math.floor((reference.length * budget) / used));
+			const image = new Bun.Image(Buffer.from(fittedUrl.split(",")[1]!, "base64"));
+			expect((await image.metadata()).width).toBeLessThanOrEqual(201);
+		}
+		expect(first.content).toEqual([plain, { ...large, data: "", url: reference }]);
+		expect(second.content).toEqual([small]);
+		expect(third.providerPayload).toEqual(native(reference));
+		expect(screenshot.providerMetadata).toMatchObject({ screenshot: { image_url: reference } });
+		expect(video.providerMetadata.output.frames[0]?.image_url).toBe(reference);
+	});
+
+	test("downscales dense images below the normal resize floor and omits only when no image fits", async () => {
+		const stb = { ...model, imageInputDecoder: "stb" } as const;
+		const large = denseImage(180, 110);
+		const context = { messages: [user([plain, large])] };
+		const fitted = await fitBoundedContextImages(context, stb, 160);
+		const message = fitted.messages[0];
+		const image = Array.isArray(message?.content) ? message.content[1] : undefined;
+		if (image?.type !== "image") throw new Error("expected a valid downscaled image");
+		const decoded = await new Bun.Image(Buffer.from(image.data, "base64")).metadata();
+		expect(decoded.width).toBeLessThan(100);
+		expect(decoded.height).toBeLessThan(100);
+		expect(boundedImageBytes(fitted, stb)).toBeLessThanOrEqual(160);
+
+		const omitted = await fitBoundedContextImages(context, stb, 16);
+		expect(omitted.messages[0]).toMatchObject({
+			content: [plain, { type: "text", text: expect.stringContaining("omitted") }],
+		});
+		expect(context.messages[0]?.content).toEqual([plain, large]);
 	});
 });
 

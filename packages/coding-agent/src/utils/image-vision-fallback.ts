@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, Context, completeSimple, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -40,8 +41,8 @@ import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import { cfgImagesBlockImages } from "../modes/settings";
 import type { CostGateApi } from "../session/cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
+import { completeBoundedImageRequest } from "../session/provider-image-budget";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
-import { fitBoundedImage } from "./image-loading";
 import describeUserPrompt from "../prompts/tools/image-attachment-describe.md" with { type: "text" };
 import describeSystemPrompt from "../prompts/tools/image-attachment-describe-system.md" with { type: "text" };
 import offlineNoVisionTemplate from "../prompts/tools/image-attachment-offline.md" with { type: "text" };
@@ -184,29 +185,33 @@ async function describeImage(
 	// that needed it.
 	const journal = journalCompletion(deps.usageLedger, { purpose: "image-describe", usageOnly: true });
 	try {
-		if (deps.settings.maxContext) image = await fitBoundedImage(image, visionModel);
-		const response = await instrumentedCompleteSimple(
-			visionModel,
-			{
-				systemPrompt: [prompt.render(describeSystemPrompt)],
-				messages: [
-					{
-						role: "user",
-						content: [
-							{ type: "image", data: image.data, mimeType: image.mimeType },
-							{ type: "text", text: prompt.render(describeUserPrompt) },
-						],
-						timestamp: Date.now(),
-					},
-				],
-			},
-			{
-				apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
-				signal,
-				...(deps.settings.maxContext && { codexSocketErrorFallback: true }),
-			},
-			{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
-		);
+		const context: Context = {
+			systemPrompt: [prompt.render(describeSystemPrompt)],
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "image", data: image.data, mimeType: image.mimeType },
+						{ type: "text", text: prompt.render(describeUserPrompt) },
+					],
+					timestamp: Date.now(),
+				},
+			],
+		};
+		const send = (outgoing: Context, requestBudget?: RequestBudget) =>
+			instrumentedCompleteSimple(
+				visionModel,
+				outgoing,
+				{
+					apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
+					signal,
+					...(requestBudget && { requestBudget, codexSocketErrorFallback: true }),
+				},
+				{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
+			);
+		const response = await (deps.settings.maxContext
+			? completeBoundedImageRequest(visionModel, context, send)
+			: send(context));
 		deps.costGate?.record(response.usage.cost.total);
 		journal?.(response);
 		if (response.stopReason === "error" || response.stopReason === "aborted") {
