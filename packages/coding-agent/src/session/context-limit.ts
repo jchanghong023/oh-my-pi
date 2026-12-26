@@ -10,15 +10,33 @@ import reminder from "../prompts/system/context-limit.md" with { type: "text" };
 
 export const NO_CONTEXT_ROOM = "--max-context: not enough room for instructions, tools and a reply";
 
+interface ReducedHistory {
+	source: Message[];
+	sent: Message[];
+	notice: Message;
+}
+
 /** One session, not one model. Only the wire projection is shortened. */
 export class ContextLimit {
 	failures = 0;
 	lastFailure?: string;
 	compactionFailed = false;
+	#accepted?: ReducedHistory;
+	#pending?: ReducedHistory;
 
 	constructor(readonly ceiling: number) {}
 
+	clearHistory(): void {
+		this.#accepted = this.#pending = undefined;
+	}
+
+	accept(): void {
+		if (this.#pending) this.#accepted = this.#pending;
+		this.reset();
+	}
+
 	reset(): void {
+		this.#pending = undefined;
 		this.failures = 0;
 		this.lastFailure = undefined;
 		this.compactionFailed = false;
@@ -31,7 +49,24 @@ export class ContextLimit {
 		const room = window - countFramingTokens(context, tokenizer) - headway;
 		const requested = Math.min(options.maxTokens ?? Infinity, model.maxTokens || window);
 		const reserve = Math.min(requested, MIN_FITTED_OUTPUT_TOKENS);
-		const { messages } = context;
+		const source = context.messages;
+		let messages = source;
+		if (main) {
+			this.#pending = undefined;
+			const prior = this.#accepted;
+			if (prior) {
+				// Only append to an unchanged source. Never replay stale content after a rewrite.
+				if (
+					source.length >= prior.source.length &&
+					prior.source.every((m, i) => m === source[i] || Bun.deepEquals(m, source[i]))
+				) {
+					messages = prior.sent.slice();
+					for (let i = prior.source.length; i < source.length; i++) messages.push(source[i]!);
+				} else {
+					this.#accepted = undefined;
+				}
+			}
+		}
 		const size = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
 		const level = main ? Math.max(this.failures, Number(this.compactionFailed)) : 0;
 		const divisor = 2 ** Math.min(level, 16);
@@ -48,14 +83,22 @@ export class ContextLimit {
 		if (size > budget) {
 			// Never silently truncate a summarizer's source and commit an incomplete summary.
 			if (!main || budget <= 0) throw new Error(NO_CONTEXT_ROOM);
-			const projected = project(messages, tokenizer, budget);
-			context = { ...context, messages: projected };
-			input = tokenizer.countMessages(projected) + projected.length * MESSAGE_FRAMING_TOKENS;
+			const notice =
+				this.#accepted?.notice ??
+				({
+					role: "developer",
+					content: reminder.trim(),
+					attribution: "agent",
+					timestamp: Date.now(),
+				} satisfies Message);
+			messages = project(messages, tokenizer, budget, notice);
+			input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
+			if (level || this.#accepted) this.#pending = { source: source.slice(), sent: messages, notice };
 		}
 		if (input + reserve > room) throw new Error(NO_CONTEXT_ROOM);
 		const output = Math.min(room - input, requested);
 		options.maxTokens = Math.max(reserve, Math.floor(output / divisor));
-		return context;
+		return messages === source ? context : { ...context, messages };
 	}
 }
 
@@ -66,13 +109,13 @@ export function clipUserText(text: string, length: number): string {
 		: "[... omitted ...]";
 }
 
-function project(messages: Message[], tokenizer: Tokenizer, budget: number): Message[] {
+function project(messages: Message[], tokenizer: Tokenizer, budget: number, notice: Message): Message[] {
 	const kept = new Map<number, Message>();
 	const cost = (message: Message) => tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
-	const notice: Message = { role: "developer", content: reminder.trim(), attribution: "agent", timestamp: Date.now() };
 	let remaining = budget - cost(notice);
 	const users: number[] = [];
 	for (const [i, message] of messages.entries()) {
+		if (message === notice) continue;
 		if (message.role === "developer") {
 			kept.set(i, message);
 			remaining -= cost(message);

@@ -4042,6 +4042,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
 			rebaseAfterCompaction: () => {
+				this.#recovery.limit?.clearHistory();
 				this.#stats.rebaseAfterCompaction();
 				// The history the head's cache covered is gone: fold held drift into the head now.
 				this.forceHeadFold().catch(error => {
@@ -8829,6 +8830,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the next allowed reconcile folds whatever differs.
 	 */
 	#restartHeads(): void {
+		this.#recovery.limit?.clearHistory();
 		this.#prefixEpoch++;
 		this.#prefixEpochGuard.reset();
 		this.#pinnedTextVerbosity.clear();

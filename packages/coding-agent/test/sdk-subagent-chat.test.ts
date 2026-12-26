@@ -539,6 +539,7 @@ describe("SDK subagent chat", () => {
 	it("shrinks rejected requests without losing a choice, its question, or the original transcript", async () => {
 		const goal = "Produce the route inventory";
 		const question = "A: group by module or B: by date?";
+		const secondLog = Array.from({ length: 240 }, (_, i) => `GET /routes/${i}`).join("\n");
 		const log = " service log".repeat(7_000);
 		const sessionManager = SessionManager.inMemory(kit.dir.path());
 		sessionManager.appendMessage({ role: "user", content: goal, timestamp: Date.now() });
@@ -549,21 +550,51 @@ describe("SDK subagent chat", () => {
 		const model = createMockModel({
 			handler(context) {
 				requests.push(context);
-				if (requests.length === 1)
+				if (requests.length === 1 || requests.length === 3)
 					return { stopReason: "error", errorMessage: "403", responseStatus: 403, responseHeaders: {} };
-				return { content: ["Grouped by module."] };
+				return {
+					content: [
+						requests.length === 2
+							? `Grouped by module.\n${secondLog}\nAll routes listed.`
+							: "Inventory complete.",
+					],
+				};
 			},
 		});
 		const options = quietOptions({ "retry.baseDelayMs": 1 });
 		options.settings.maxContext = 30_000;
 		const session = await kit.start({ ...options, sessionManager, model });
+		const attempts: number[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") attempts.push(event.attempt);
+		});
 		await session.prompt("选 A");
 		expect(requests).toHaveLength(2);
 		const retried = JSON.stringify(requests[1]?.messages);
 		expect(retried.length).toBeLessThan(JSON.stringify(requests[0]?.messages).length);
 		for (const text of [goal, question, "选 A"]) expect(retried).toContain(text);
 		expect(retried).not.toContain(log);
+		await session.prompt("Continue the inventory.");
+		const next = requests[2]!.messages;
+		const accepted = requests[1]!.messages;
+		expect(next.slice(0, accepted.length)).toEqual(accepted);
+		expect(JSON.stringify(next.slice(accepted.length))).toContain("Grouped by module.");
+		expect(JSON.stringify(next)).toContain("Continue the inventory.");
+		expect(JSON.stringify(next)).not.toContain(log);
+		expect(attempts).toEqual([1, 1]);
+		const reduced = requests[3]!.messages;
+		expect(JSON.stringify(next)).toContain("GET /routes/239");
+		expect(JSON.stringify(reduced)).not.toContain("GET /routes/239");
+		expect(JSON.stringify(reduced)).not.toContain(log);
+		expect(reduced.filter(m => m.role === "developer")).toHaveLength(
+			accepted.filter(m => m.role === "developer").length,
+		);
+		await session.prompt("Publish the result.");
+		expect(requests[4]!.messages.slice(0, reduced.length)).toEqual(reduced);
 		expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
+		await session.resetSessionContext();
+		await session.prompt("Fresh request.");
+		expect(JSON.stringify(requests.at(-1)!.messages)).not.toContain(goal);
 	});
 
 	it("budgets conversation and summary payloads against the effective window after switching models", async () => {

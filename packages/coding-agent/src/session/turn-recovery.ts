@@ -846,7 +846,7 @@ export class TurnRecovery {
 		if (!assistantTurnProducedOutput(message)) {
 			return;
 		}
-		if (message.stopReason !== "error" && message.stopReason !== "aborted") this.limit?.reset();
+		if (message.stopReason !== "error" && message.stopReason !== "aborted") this.limit?.accept();
 		// A turn that produced output is forward progress: later history growth is
 		// new, so the next exact full-replay body-read timeout gets its own single
 		// shake-and-retry. Back-to-back timeouts never reach this point, so the
